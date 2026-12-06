@@ -1,43 +1,49 @@
 #!/usr/bin/env python3
-"""Scan tracked text files for SHA-256 hashes of banned tokens."""
+"""Scan tracked text files for retired working names."""
 
 from __future__ import annotations
 
-import hashlib
 import re
-import string
 import subprocess
 import sys
 from pathlib import Path
 
-HASH_LINE_RE = re.compile(r"^[0-9a-f]{64}$")
-WORD_RE = re.compile(r"[a-z0-9]+")
-COMPOUND_RE = re.compile(r"[a-z0-9]+(?:[/_-][a-z0-9]+)+")
-COMPOUND_SPLIT_RE = re.compile(r"([/_-])")
-MAX_COMPOUND_PARTS = 16
 
+def load_retired_names(names_file: Path) -> tuple[str, ...]:
+    """Load and normalize retired tokens from names_file."""
+    if not names_file.is_file():
+        raise SystemExit(f"names-guard: missing retired-names file: {names_file}")
 
-def load_banned_hashes(hash_file: Path) -> frozenset[str]:
-    """Load and validate lowercase SHA-256 digests from hash_file."""
-    if not hash_file.is_file():
-        raise SystemExit(f"names-guard: missing hash file: {hash_file}")
-
-    hashes: set[str] = set()
+    seen: set[str] = set()
+    tokens: list[str] = []
     for line_no, raw_line in enumerate(
-        hash_file.read_text(encoding="utf-8").splitlines(), start=1
+        names_file.read_text(encoding="utf-8").splitlines(), start=1
     ):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if not HASH_LINE_RE.match(line):
+        if any(ch.isspace() for ch in line):
             raise SystemExit(
-                f"names-guard: invalid SHA-256 entry in {hash_file}:{line_no}"
+                f"names-guard: invalid whitespace in token at {names_file}:{line_no}"
             )
-        hashes.add(line)
+        token = line.lower()
+        if token not in seen:
+            seen.add(token)
+            tokens.append(token)
 
-    if not hashes:
-        raise SystemExit(f"names-guard: hash file is empty: {hash_file}")
-    return frozenset(hashes)
+    if not tokens:
+        raise SystemExit(f"names-guard: retired-names file is empty: {names_file}")
+    return tuple(tokens)
+
+
+def build_pattern(tokens: tuple[str, ...]) -> re.Pattern[str]:
+    """Compile a case-insensitive boundary-aware pattern for retired tokens."""
+    ordered = sorted(tokens, key=lambda t: (-len(t), t))
+    alternatives = "|".join(
+        f"{'(?<![a-z0-9/])' if token.startswith('/') else '(?<![a-z0-9])'}{re.escape(token)}"
+        for token in ordered
+    )
+    return re.compile(rf"(?:{alternatives})(?![a-z0-9])", re.IGNORECASE)
 
 
 def tracked_files(repo_root: Path) -> list[Path]:
@@ -70,47 +76,27 @@ def read_text_or_none(path: Path) -> str | None:
         return None
 
 
-def iter_line_tokens(lowered_line: str) -> set[str]:
-    """Extract lowercase whitespace, punctuation-split, and compound tokens."""
-    tokens: set[str] = set()
-
-    for ws_tok in lowered_line.split():
-        tokens.add(ws_tok)
-        stripped = ws_tok.strip(string.punctuation)
-        if stripped:
-            tokens.add(stripped)
-
-    for word in WORD_RE.findall(lowered_line):
-        tokens.add(word)
-
-    for match in COMPOUND_RE.finditer(lowered_line):
-        parts = COMPOUND_SPLIT_RE.split(match.group(0))
-        seg_count = (len(parts) + 1) // 2
-        for start in range(seg_count):
-            limit = min(seg_count, start + MAX_COMPOUND_PARTS)
-            for end in range(start + 2, limit + 1):
-                span = "".join(parts[start * 2 : (end * 2) - 1])
-                tokens.add(span)
-
-    return tokens
-
-
 def scan_repository(
-    repo_root: Path, banned: frozenset[str]
+    repo_root: Path,
+    pattern: re.Pattern[str],
+    excluded: set[Path],
 ) -> list[tuple[Path, int, str]]:
-    """Scan all tracked text files and return (path, line_no, digest) matches."""
+    """Scan all tracked text files and return (path, line_no, token) matches."""
     findings: list[tuple[Path, int, str]] = []
     for rel_path in tracked_files(repo_root):
-        text = read_text_or_none(repo_root / rel_path)
+        full_path = (repo_root / rel_path).resolve()
+        if full_path in excluded:
+            continue
+        text = read_text_or_none(full_path)
         if text is None:
             continue
         for line_no, line in enumerate(text.splitlines(), start=1):
-            seen_digests: set[str] = set()
-            for token in iter_line_tokens(line.lower()):
-                digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-                if digest in banned and digest not in seen_digests:
-                    seen_digests.add(digest)
-                    findings.append((rel_path, line_no, digest))
+            seen_tokens: set[str] = set()
+            for match in pattern.finditer(line):
+                token = match.group(0).lower()
+                if token not in seen_tokens:
+                    seen_tokens.add(token)
+                    findings.append((rel_path, line_no, token))
     return findings
 
 
@@ -121,18 +107,20 @@ def main() -> int:
 
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent
-    banned = load_banned_hashes(script_dir / "banned-hashes.txt")
-    findings = scan_repository(repo_root, banned)
+    names_file = script_dir / "retired-names.txt"
+    retired = load_retired_names(names_file)
+    pattern = build_pattern(retired)
+    findings = scan_repository(repo_root, pattern, {names_file.resolve()})
 
     if findings:
-        for rel_path, line_no, digest in findings:
+        for rel_path, line_no, token in findings:
             print(
-                f"{rel_path.as_posix()}:{line_no}: banned token hash {digest}",
+                f"{rel_path.as_posix()}:{line_no}: retired token {token}",
                 file=sys.stderr,
             )
         return 1
 
-    print(f"names-guard: ok ({len(banned)} banned hashes checked)")
+    print(f"names-guard: ok ({len(retired)} retired names checked)")
     return 0
 
 
