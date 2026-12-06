@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint GitHub Actions workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+          curl -fsSL -o "${tmpdir}/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${tmpdir}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${tmpdir}/actionlint.tar.gz" -C "${tmpdir}" actionlint
+          "${tmpdir}/actionlint"
+
+      - name: Lint Markdown
+        uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
+        with:
+          globs: "**/*.md"
+
+      - name: Check Apache-2.0 licence
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f LICENSE
+          python3 - <<'PY'
+          from pathlib import Path
+
+          text = Path("LICENSE").read_text(encoding="utf-8")
+          required = (
+              "Apache License",
+              "Version 2.0, January 2004",
+              "http://www.apache.org/licenses/",
+              "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION",
+              "1. Definitions.",
+              "9. Accepting Warranty or Additional Liability.",
+              "END OF TERMS AND CONDITIONS",
+          )
+          missing = [item for item in required if item not in text]
+          if missing:
+              raise SystemExit(f"LICENSE failed Apache-2.0 check, missing: {missing}")
+          print("LICENSE: Apache-2.0 check passed")
+          PY
+
+      - name: Run names-guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/names-guard
+
+      - name: Run repository tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f ./scripts/test ]]; then
+            ./scripts/test
+          else
+            echo "Skipping ./scripts/test: file does not exist."
+          fi

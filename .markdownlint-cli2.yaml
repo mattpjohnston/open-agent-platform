@@ -1,0 +1,6 @@
+config:
+  MD013: false
+ignores:
+  - ".git/**"
+  - "node_modules/**"
+  - ".venv/**"

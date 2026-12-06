@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Scan tracked text files for SHA-256 hashes of banned tokens."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import string
+import subprocess
+import sys
+from pathlib import Path
+
+HASH_LINE_RE = re.compile(r"^[0-9a-f]{64}$")
+WORD_RE = re.compile(r"[a-z0-9]+")
+COMPOUND_RE = re.compile(r"[a-z0-9]+(?:[/_-][a-z0-9]+)+")
+COMPOUND_SPLIT_RE = re.compile(r"([/_-])")
+MAX_COMPOUND_PARTS = 16
+
+
+def load_banned_hashes(hash_file: Path) -> frozenset[str]:
+    """Load and validate lowercase SHA-256 digests from hash_file."""
+    if not hash_file.is_file():
+        raise SystemExit(f"names-guard: missing hash file: {hash_file}")
+
+    hashes: set[str] = set()
+    for line_no, raw_line in enumerate(
+        hash_file.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not HASH_LINE_RE.match(line):
+            raise SystemExit(
+                f"names-guard: invalid SHA-256 entry in {hash_file}:{line_no}"
+            )
+        hashes.add(line)
+
+    if not hashes:
+        raise SystemExit(f"names-guard: hash file is empty: {hash_file}")
+    return frozenset(hashes)
+
+
+def tracked_files(repo_root: Path) -> list[Path]:
+    """Return tracked regular file paths relative to repo_root."""
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "-z"],
+        check=True,
+        capture_output=True,
+    )
+    paths: list[Path] = []
+    for raw_entry in result.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        rel = Path(raw_entry.decode("utf-8", errors="surrogateescape"))
+        full = repo_root / rel
+        if full.is_symlink() or not full.is_file():
+            continue
+        paths.append(rel)
+    return paths
+
+
+def read_text_or_none(path: Path) -> str | None:
+    """Read UTF-8 text from path, returning None for binary files."""
+    raw = path.read_bytes()
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def iter_line_tokens(lowered_line: str) -> set[str]:
+    """Extract lowercase whitespace, punctuation-split, and compound tokens."""
+    tokens: set[str] = set()
+
+    for ws_tok in lowered_line.split():
+        tokens.add(ws_tok)
+        stripped = ws_tok.strip(string.punctuation)
+        if stripped:
+            tokens.add(stripped)
+
+    for word in WORD_RE.findall(lowered_line):
+        tokens.add(word)
+
+    for match in COMPOUND_RE.finditer(lowered_line):
+        parts = COMPOUND_SPLIT_RE.split(match.group(0))
+        seg_count = (len(parts) + 1) // 2
+        for start in range(seg_count):
+            limit = min(seg_count, start + MAX_COMPOUND_PARTS)
+            for end in range(start + 2, limit + 1):
+                span = "".join(parts[start * 2 : (end * 2) - 1])
+                tokens.add(span)
+
+    return tokens
+
+
+def scan_repository(
+    repo_root: Path, banned: frozenset[str]
+) -> list[tuple[Path, int, str]]:
+    """Scan all tracked text files and return (path, line_no, digest) matches."""
+    findings: list[tuple[Path, int, str]] = []
+    for rel_path in tracked_files(repo_root):
+        text = read_text_or_none(repo_root / rel_path)
+        if text is None:
+            continue
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            seen_digests: set[str] = set()
+            for token in iter_line_tokens(line.lower()):
+                digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                if digest in banned and digest not in seen_digests:
+                    seen_digests.add(digest)
+                    findings.append((rel_path, line_no, digest))
+    return findings
+
+
+def main() -> int:
+    if len(sys.argv) != 1:
+        print("names-guard: arguments are not accepted", file=sys.stderr)
+        return 2
+
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parent
+    banned = load_banned_hashes(script_dir / "banned-hashes.txt")
+    findings = scan_repository(repo_root, banned)
+
+    if findings:
+        for rel_path, line_no, digest in findings:
+            print(
+                f"{rel_path.as_posix()}:{line_no}: banned token hash {digest}",
+                file=sys.stderr,
+            )
+        return 1
+
+    print(f"names-guard: ok ({len(banned)} banned hashes checked)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
