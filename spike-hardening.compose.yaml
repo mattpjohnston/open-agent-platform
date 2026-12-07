@@ -1,0 +1,12 @@
+services:
+  main:
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    group_add:
+      - "${OAP_HOST_GID:?Set OAP_HOST_GID to the host socket group ID}"
+    volumes:
+      - "${OAP_PROXY_SOCK_DIR}:/run/oap-proxy:${OAP_SOCK_MOUNT_OPTS:-rw}"
