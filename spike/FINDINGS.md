@@ -12,7 +12,7 @@ This file records defects found in the repository or in [runner-spike-plan.md](.
 
 - **Where.** `design/runner-spike-plan.md` (11 lines in headings, templates, and prose).
 - **What happened.** `python3 scripts/names-guard` failed on `design/runner-spike-plan.md` against two banned auth tokens in `scripts/retired-names.txt`. An earlier commit on this draft branch removed those two tokens from `scripts/retired-names.txt`. At 11:38 GMT on 7 Dec 2026, oap ruled that `scripts/retired-names.txt` must never be edited because dropping tokens weakens the check.
-- **Root-cause fix.** Reversed the ban-list edit by restoring `scripts/retired-names.txt` byte-for-byte from `origin/main` (all 29 retired tokens active). Renamed the affected identifiers and values in `design/runner-spike-plan.md` to `authMode`, `gemini_seat`, `OAP_AUTH_MODE`, and `auth_mode` so `python3 scripts/names-guard` passes against the full ban list.
+- **Root-cause fix.** Reversed the ban-list edit by restoring `scripts/retired-names.txt` byte-for-byte from `origin/main` (all 29 retired tokens active). Applied the shared OAP public-repo rename map (`oap-rename-map.md`) in `design/runner-spike-plan.md`, renaming the affected identifiers and values to `authMode`, `vendor_seat`, `OAP_AUTH_MODE`, and `auth_mode` so `python3 scripts/names-guard` passes against the full ban list.
 
 ## 3. Markdown lint errors in `design/runner-spike-plan.md`
 
