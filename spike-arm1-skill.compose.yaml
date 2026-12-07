@@ -1,0 +1,4 @@
+services:
+  main:
+    volumes:
+      - "${OAP_SKILL_HOST_DIR:?Set OAP_SKILL_HOST_DIR}:/runtime/skills/${OAP_SKILL_NAME:?Set OAP_SKILL_NAME}:ro${OAP_SELINUX_SUFFIX:-}"

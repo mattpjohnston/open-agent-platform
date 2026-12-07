@@ -1,0 +1,4 @@
+services:
+  main:
+    image: "${SPIKE_IMAGE:?Set SPIKE_IMAGE to a digest-pinned Python 3 image}"
+    command: ["sh", "-c", "sleep infinity"]

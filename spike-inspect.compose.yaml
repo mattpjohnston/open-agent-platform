@@ -1,0 +1,11 @@
+services:
+  default:
+    image: "${SPIKE_IMAGE:?Set SPIKE_IMAGE to a digest-pinned Python 3 image}"
+    command: ["sh", "-c", "sleep infinity"]
+    init: true
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
