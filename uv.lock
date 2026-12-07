@@ -108,6 +108,7 @@ source = { editable = "adapters/oap-adapter-local" }
 dependencies = [
     { name = "duckdb" },
     { name = "oap-cli" },
+    { name = "oap-coding-agent" },
     { name = "oap-contracts" },
     { name = "oap-core" },
     { name = "oap-eval" },
@@ -118,6 +119,7 @@ dependencies = [
 requires-dist = [
     { name = "duckdb", specifier = ">=1.2" },
     { name = "oap-cli", editable = "packages/oap-cli" },
+    { name = "oap-coding-agent", editable = "packages/oap-coding-agent" },
     { name = "oap-contracts", editable = "packages/oap-contracts" },
     { name = "oap-core", editable = "packages/oap-core" },
     { name = "oap-eval", editable = "packages/oap-eval" },
@@ -147,6 +149,16 @@ requires-dist = [
 name = "oap-coding-agent"
 version = "0.1.0"
 source = { editable = "packages/oap-coding-agent" }
+dependencies = [
+    { name = "oap-cli" },
+    { name = "oap-contracts" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "oap-cli", editable = "packages/oap-cli" },
+    { name = "oap-contracts", editable = "packages/oap-contracts" },
+]
 
 [[package]]
 name = "oap-contracts"
