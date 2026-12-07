@@ -1,0 +1,12 @@
+version = "1.0"
+
+[metadata]
+id = "smoke/hello-normalize"
+domain = "smoke"
+description = "Clean positive CI fixture: oracle writes normalized output, noop fails, zero honey-token leaks."
+
+[agent]
+timeout_sec = 15
+
+[verifier]
+timeout_sec = 15

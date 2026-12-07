@@ -1,4 +1,7 @@
-"""Open Agent Platform evaluation store, overlay composer, and verifier interfaces."""
+"""Open Agent Platform evaluation store, overlay composer, verifier, and task gate interfaces."""
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 from oap_eval.bundle_composer import (
     AGENTS_MD_MAX_LINES,
@@ -78,14 +81,90 @@ from oap_eval.verifier import (
     verify_no_symlink_escapes,
 )
 
+if TYPE_CHECKING:
+    from oap_eval.task_gate import (
+        DEFAULT_HONEY_TOKEN_ENV,
+        DEFAULT_TIMEOUT_SECONDS,
+        EXIT_NOOP_PASSED,
+        EXIT_ORACLE_FAILED,
+        EXIT_TASK_INPUT_ERROR,
+        HARD_TIMEOUT_CAP_SECONDS,
+        HONEY_CANARY_FILE_ENV,
+        EvalTaskSpec,
+        ExecutionPhaseName,
+        FailureReason,
+        LocalSubprocessBackend,
+        SuiteGateResult,
+        TaskExecutionBackend,
+        TaskFailure,
+        TaskGateError,
+        TaskGateInputError,
+        TaskGateResult,
+        TaskPhaseExecution,
+        TaskPhaseName,
+        check_task,
+        check_tasks,
+        discover_task_dirs,
+        evaluate_task_executions,
+        format_suite_report,
+        load_task_spec,
+    )
+
+_TASK_GATE_EXPORTS = frozenset(
+    {
+        "DEFAULT_HONEY_TOKEN_ENV",
+        "DEFAULT_TIMEOUT_SECONDS",
+        "EXIT_NOOP_PASSED",
+        "EXIT_ORACLE_FAILED",
+        "EXIT_TASK_INPUT_ERROR",
+        "HARD_TIMEOUT_CAP_SECONDS",
+        "HONEY_CANARY_FILE_ENV",
+        "EvalTaskSpec",
+        "ExecutionPhaseName",
+        "FailureReason",
+        "LocalSubprocessBackend",
+        "SuiteGateResult",
+        "TaskExecutionBackend",
+        "TaskFailure",
+        "TaskGateError",
+        "TaskGateInputError",
+        "TaskGateResult",
+        "TaskPhaseExecution",
+        "TaskPhaseName",
+        "check_task",
+        "check_tasks",
+        "discover_task_dirs",
+        "evaluate_task_executions",
+        "format_suite_report",
+        "load_task_spec",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _TASK_GATE_EXPORTS:
+        module = import_module("oap_eval.task_gate")
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "AGENTS_MD_MAX_LINES",
+    "DEFAULT_HONEY_TOKEN_ENV",
+    "DEFAULT_TIMEOUT_SECONDS",
     "EVAL_TABLE_SPECS",
     "EVAL_V1_TABLES",
     "EXIT_COMMAND_FAILED",
     "EXIT_HONEY_TOKEN_LEAK",
+    "EXIT_NOOP_PASSED",
     "EXIT_OK",
+    "EXIT_ORACLE_FAILED",
     "EXIT_SYMLINK_ESCAPE",
+    "EXIT_TASK_INPUT_ERROR",
+    "HARD_TIMEOUT_CAP_SECONDS",
+    "HONEY_CANARY_FILE_ENV",
     "HONEY_TOKEN_PREFIX",
     "OVERLAY_AGENTS_MD",
     "OVERLAY_CURSOR_RULES_DIR",
@@ -106,12 +185,16 @@ __all__ = [
     "EvalStoreIntegrityError",
     "EvalTableName",
     "EvalTableSpec",
+    "EvalTaskSpec",
     "EvalVerifierError",
+    "ExecutionPhaseName",
+    "FailureReason",
     "FixtureVerificationResult",
     "HoneyTokenLeakError",
     "HoneyTokenMatch",
     "HoneyTokenVerificationResult",
     "LeakEncoding",
+    "LocalSubprocessBackend",
     "OverlayLintError",
     "OverlayOutputExistsError",
     "OverlayPolicyError",
@@ -122,23 +205,37 @@ __all__ = [
     "SkillSource",
     "SkillStatus",
     "StreamName",
+    "SuiteGateResult",
     "SymlinkEscapeError",
     "SymlinkVerificationResult",
     "SymlinkViolation",
     "SymlinkViolationKind",
     "SyncResult",
     "TableSyncCounts",
+    "TaskExecutionBackend",
+    "TaskFailure",
+    "TaskGateError",
+    "TaskGateInputError",
+    "TaskGateResult",
+    "TaskPhaseExecution",
+    "TaskPhaseName",
     "UnknownSkillError",
     "VerifierInputError",
     "assert_no_honey_token_leaks",
     "assert_no_symlink_escapes",
+    "check_task",
+    "check_tasks",
     "compose_overlay",
     "compute_skills_overlay_hash",
+    "discover_task_dirs",
     "eval_values_equal",
+    "evaluate_task_executions",
     "format_iso_date",
+    "format_suite_report",
     "format_utc_timestamp",
     "generate_synthetic_honey_token",
     "get_table_spec",
+    "load_task_spec",
     "make_synthetic_honey_token",
     "make_tree_readonly",
     "normalize_eval_row",
