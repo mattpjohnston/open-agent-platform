@@ -8,3 +8,7 @@ Documentation in this repository follows the Diataxis structure from plan sectio
 - **Explanation.** Architecture notes, design decisions, and boundary tradeoffs.
 
 Pages will be added under these four sections as platform packages land in later slices.
+
+## Available reference pages
+
+- [Configuration and CLI reference](reference/config-and-cli.md)

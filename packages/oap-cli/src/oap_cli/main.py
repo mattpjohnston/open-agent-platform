@@ -9,12 +9,28 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import yaml
 from oap_contracts.validators import (
     ContractLoadError,
     ValidationIssue,
     ValidationResult,
     validate_coding_agent,
     validate_domain_pack,
+)
+from oap_core.config import (
+    ConfigMergeError,
+    ConfigParseError,
+    ConfigValidationError,
+    InitConflictError,
+    MergedConfig,
+    OperationInputError,
+    OperationValidationError,
+    add_plugin,
+    add_skill,
+    init_repository_config,
+    load_merged_config,
+    render_config_yaml,
+    validate_config_file,
 )
 from oap_core.skill_lint import (
     ALL_RULES,
@@ -31,6 +47,8 @@ CONTRACT_VALIDATORS: dict[str, Callable[[str | Path], ValidationResult[Any]]] = 
     "coding-agent": validate_coding_agent,
     "domain-pack": validate_domain_pack,
 }
+VALIDATE_TARGETS: tuple[str, ...] = (*CONTRACT_VALIDATORS, "config")
+INSTALL_SCOPES: tuple[str, ...] = ("user", "repository", "local")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -42,17 +60,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     validate_parser = subparsers.add_parser(
         "validate",
-        help="Validate a Layer 4 contract document.",
+        help="Validate a Layer 4 contract document or oap/config/v1 YAML file.",
     )
     validate_parser.add_argument(
         "contract",
-        choices=tuple(CONTRACT_VALIDATORS),
-        help="Contract type to validate.",
+        choices=VALIDATE_TARGETS,
+        help="Document type to validate.",
     )
     validate_parser.add_argument(
         "path",
         type=Path,
-        help="Path to the JSON or YAML contract file.",
+        help="Path to the JSON or YAML document.",
     )
 
     skill_lint_parser = subparsers.add_parser(
@@ -105,6 +123,132 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="List all Phase 1 skill-lint rules and guards and exit 0.",
     )
+
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Create the repository (.oap/config.yaml) configuration layer idempotently.",
+    )
+    init_parser.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Target directory (default: current working directory, resolving to git root).",
+    )
+    init_parser.add_argument(
+        "--working-dir",
+        action="store_true",
+        help="Initialize .oap/config.yaml in the target directory instead of the git root.",
+    )
+    init_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing .oap/config.yaml whose content differs.",
+    )
+
+    plugin_parser = subparsers.add_parser(
+        "plugin",
+        help="Manage locally installed OAP plugins.",
+    )
+    plugin_subparsers = plugin_parser.add_subparsers(
+        dest="plugin_command",
+        required=True,
+    )
+    plugin_add_parser = plugin_subparsers.add_parser(
+        "add",
+        help="Validate and install a local plugin directory.",
+    )
+    plugin_add_parser.add_argument(
+        "source",
+        type=str,
+        help="Local directory path to the plugin fixture.",
+    )
+    plugin_add_parser.add_argument(
+        "--scope",
+        choices=INSTALL_SCOPES,
+        default="user",
+        help="Target configuration layer to update (default: user).",
+    )
+    plugin_add_parser.add_argument(
+        "--cwd",
+        type=Path,
+        default=None,
+        help="Working directory used when resolving repository or local scopes.",
+    )
+
+    skill_parser = subparsers.add_parser(
+        "skill",
+        help="Manage locally installed OAP skills.",
+    )
+    skill_subparsers = skill_parser.add_subparsers(
+        dest="skill_command",
+        required=True,
+    )
+    skill_add_parser = skill_subparsers.add_parser(
+        "add",
+        help="Lint and install a local single-skill directory.",
+    )
+    skill_add_parser.add_argument(
+        "source",
+        type=str,
+        help="Local directory path to the skill directory containing SKILL.md.",
+    )
+    skill_add_parser.add_argument(
+        "--scope",
+        choices=INSTALL_SCOPES,
+        default="user",
+        help="Target configuration layer to update (default: user).",
+    )
+    skill_add_parser.add_argument(
+        "--tier",
+        choices=tuple(tier.value for tier in SkillTier),
+        default=None,
+        help="Explicit skill tier override.",
+    )
+    skill_add_parser.add_argument(
+        "--cwd",
+        type=Path,
+        default=None,
+        help="Working directory used when resolving repository or local scopes.",
+    )
+
+    config_parser = subparsers.add_parser(
+        "config",
+        help="Inspect the merged six-layer additive YAML configuration.",
+    )
+    config_subparsers = config_parser.add_subparsers(
+        dest="config_command",
+        required=True,
+    )
+    config_show_parser = config_subparsers.add_parser(
+        "show",
+        help="Merge all six layers and print the result, provenance, and scalar conflicts.",
+    )
+    config_show_parser.add_argument(
+        "--format",
+        choices=("text", "yaml", "json"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    config_show_parser.add_argument(
+        "--company-config",
+        type=Path,
+        default=None,
+        help="Explicit path to the Company layer YAML file.",
+    )
+    config_show_parser.add_argument(
+        "--group-config",
+        type=Path,
+        default=None,
+        help="Explicit path to the Group/Domain layer YAML file.",
+    )
+    config_show_parser.add_argument(
+        "--cwd",
+        type=Path,
+        default=None,
+        help="Working directory for repository, working_dir, and local_override discovery.",
+    )
+
     return parser
 
 
@@ -124,6 +268,18 @@ def _format_lint_finding(finding: LintFinding) -> str:
 
 
 def _run_validate(contract: str, path: Path) -> int:
+    if contract == "config":
+        try:
+            validate_config_file(path)
+        except ConfigParseError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except ConfigValidationError as exc:
+            print(f"config error: {exc}", file=sys.stderr)
+            return 1
+        print(f"ok: config {path}")
+        return 0
+
     validator = CONTRACT_VALIDATORS[contract]
     try:
         result = validator(path)
@@ -216,6 +372,145 @@ def _run_skill_lint(args: argparse.Namespace) -> int:
     return 1
 
 
+def _run_init(args: argparse.Namespace) -> int:
+    try:
+        result = init_repository_config(
+            args.path,
+            working_dir_only=args.working_dir,
+            force=args.force,
+        )
+    except InitConflictError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except OperationInputError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"{result.status}: {result.layer} config {result.config_path}")
+    return 0
+
+
+def _print_operation_validation_error(exc: OperationValidationError) -> None:
+    print(f"error: {exc}", file=sys.stderr)
+    for issue in exc.validation_issues:
+        print(_format_issue(issue), file=sys.stderr)
+    for finding in exc.lint_findings:
+        print(_format_lint_finding(finding), file=sys.stderr)
+
+
+def _run_plugin_add(args: argparse.Namespace) -> int:
+    try:
+        result = add_plugin(
+            args.source,
+            scope=args.scope,
+            cwd=args.cwd,
+        )
+    except OperationValidationError as exc:
+        _print_operation_validation_error(exc)
+        return 1
+    except (OperationInputError, ConfigParseError, ConfigValidationError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    print(
+        f"{result.status}: plugin {result.item_id} -> {result.install_path} "
+        f"(contract={result.contract_kind}, skills={len(result.skills)}, "
+        f"config={result.config_path})"
+    )
+    return 0
+
+
+def _run_skill_add(args: argparse.Namespace) -> int:
+    tier_override = SkillTier(args.tier) if args.tier is not None else None
+    try:
+        result = add_skill(
+            args.source,
+            scope=args.scope,
+            tier_override=tier_override,
+            cwd=args.cwd,
+        )
+    except OperationValidationError as exc:
+        _print_operation_validation_error(exc)
+        return 1
+    except (OperationInputError, ConfigParseError, ConfigValidationError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    print(
+        f"{result.status}: skill {result.item_id} -> {result.install_path} "
+        f"(tier={result.tier}, config={result.config_path})"
+    )
+    return 0
+
+
+def _format_merged_config_text(merged: MergedConfig) -> str:
+    lines: list[str] = [
+        "# Layers (rank 1 broadest to rank 6 most specific; higher rank wins conflicting scalars)",
+    ]
+    for status in merged.layers:
+        src = status.source if status.source is not None else "<none>"
+        lines.append(f"{status.rank}. {status.layer.value} [{status.status}] {src}")
+
+    lines.append("")
+    lines.append("# Merged configuration")
+    lines.append(render_config_yaml(merged.config).rstrip("\n"))
+
+    lines.append("")
+    lines.append("# Provenance")
+    if merged.provenance:
+        for path, owners in sorted(merged.provenance.items()):
+            owner_list = ", ".join(layer.value for layer in owners)
+            lines.append(f"{path}: {owner_list}")
+    else:
+        lines.append("(none)")
+
+    lines.append("")
+    lines.append(f"# Scalar conflicts ({len(merged.conflicts)})")
+    if merged.conflicts:
+        for conflict in merged.conflicts:
+            lines.append(
+                f"{conflict.path}: {conflict.winning_layer.value}={conflict.winning_value!r} "
+                f"overrode {conflict.overridden_layer.value}={conflict.overridden_value!r}"
+            )
+    else:
+        lines.append("(none)")
+
+    return "\n".join(lines)
+
+
+def _run_config_show(args: argparse.Namespace) -> int:
+    try:
+        merged = load_merged_config(
+            cwd=args.cwd,
+            company_config=args.company_config,
+            group_config=args.group_config,
+        )
+    except ConfigParseError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (ConfigValidationError, ConfigMergeError) as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.format == "json":
+        print(json.dumps(merged.to_dict(), indent=2))
+        return 0
+
+    if args.format == "yaml":
+        print(
+            yaml.safe_dump(
+                merged.to_dict(),
+                sort_keys=False,
+                default_flow_style=False,
+                allow_unicode=False,
+            ).rstrip("\n")
+        )
+        return 0
+
+    print(_format_merged_config_text(merged))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -223,6 +518,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_validate(args.contract, args.path)
     if args.command == "skill-lint":
         return _run_skill_lint(args)
+    if args.command == "init":
+        return _run_init(args)
+    if args.command == "plugin" and args.plugin_command == "add":
+        return _run_plugin_add(args)
+    if args.command == "skill" and args.skill_command == "add":
+        return _run_skill_add(args)
+    if args.command == "config" and args.config_command == "show":
+        return _run_config_show(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
