@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Scan tracked text files for retired working names."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def load_retired_names(names_file: Path) -> tuple[str, ...]:
+    """Load and normalize retired tokens from names_file."""
+    if not names_file.is_file():
+        raise SystemExit(f"names-guard: missing retired-names file: {names_file}")
+
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for line_no, raw_line in enumerate(
+        names_file.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if any(ch.isspace() for ch in line):
+            raise SystemExit(
+                f"names-guard: invalid whitespace in token at {names_file}:{line_no}"
+            )
+        token = line.lower()
+        if token not in seen:
+            seen.add(token)
+            tokens.append(token)
+
+    if not tokens:
+        raise SystemExit(f"names-guard: retired-names file is empty: {names_file}")
+    return tuple(tokens)
+
+
+def build_pattern(tokens: tuple[str, ...]) -> re.Pattern[str]:
+    """Compile a case-insensitive boundary-aware pattern for retired tokens."""
+    ordered = sorted(tokens, key=lambda t: (-len(t), t))
+    alternatives = "|".join(
+        f"{'(?<![a-z0-9/])' if token.startswith('/') else '(?<![a-z0-9])'}{re.escape(token)}"
+        for token in ordered
+    )
+    return re.compile(rf"(?:{alternatives})(?![a-z0-9])", re.IGNORECASE)
+
+
+def tracked_files(repo_root: Path) -> list[Path]:
+    """Return tracked regular file paths relative to repo_root."""
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "-z"],
+        check=True,
+        capture_output=True,
+    )
+    paths: list[Path] = []
+    for raw_entry in result.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        rel = Path(raw_entry.decode("utf-8", errors="surrogateescape"))
+        full = repo_root / rel
+        if full.is_symlink() or not full.is_file():
+            continue
+        paths.append(rel)
+    return paths
+
+
+def read_text_or_none(path: Path) -> str | None:
+    """Read UTF-8 text from path, returning None for binary files."""
+    raw = path.read_bytes()
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def scan_repository(
+    repo_root: Path,
+    pattern: re.Pattern[str],
+    excluded: set[Path],
+) -> list[tuple[Path, int, str]]:
+    """Scan all tracked text files and return (path, line_no, token) matches."""
+    findings: list[tuple[Path, int, str]] = []
+    for rel_path in tracked_files(repo_root):
+        full_path = (repo_root / rel_path).resolve()
+        if full_path in excluded:
+            continue
+        text = read_text_or_none(full_path)
+        if text is None:
+            continue
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            seen_tokens: set[str] = set()
+            for match in pattern.finditer(line):
+                token = match.group(0).lower()
+                if token not in seen_tokens:
+                    seen_tokens.add(token)
+                    findings.append((rel_path, line_no, token))
+    return findings
+
+
+def main() -> int:
+    if len(sys.argv) != 1:
+        print("names-guard: arguments are not accepted", file=sys.stderr)
+        return 2
+
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parent
+    names_file = script_dir / "retired-names.txt"
+    retired = load_retired_names(names_file)
+    pattern = build_pattern(retired)
+    findings = scan_repository(repo_root, pattern, {names_file.resolve()})
+
+    if findings:
+        for rel_path, line_no, token in findings:
+            print(
+                f"{rel_path.as_posix()}:{line_no}: retired token {token}",
+                file=sys.stderr,
+            )
+        return 1
+
+    print(f"names-guard: ok ({len(retired)} retired names checked)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

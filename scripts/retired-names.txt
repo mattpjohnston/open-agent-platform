@@ -1,0 +1,31 @@
+# Retired working names. Public CI fails if a tracked file contains one.
+# One token per line, compared case-insensitively.
+/correct
+/no-prose
+authtrack
+bezos/observer
+coding-factory
+coding_factory
+coding_factory_risk_classified
+counting_house
+counting_house_mrm_5_party
+factory-v1
+factory.yaml
+factory/v1
+log-papercut
+oap-counting-house
+oap-factory
+oap/factory
+oap/factory/v1
+papercut
+papercut_id
+papercuts
+seat-subscription
+seat_subscription
+skill-workshop
+skill_half_life
+skill_half_life_delta
+skill_papercuts
+stateless_clerk
+zero-cred
+zero-credential
