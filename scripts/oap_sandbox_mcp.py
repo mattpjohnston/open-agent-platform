@@ -65,14 +65,15 @@ TOOL_SCHEMAS = [
 ]
 
 _PY_READER = (
-    "import pathlib, sys; "
-    "raw = sys.argv[1]; lim = int(sys.argv[2]); allow_skills = sys.argv[3] == '1'; "
-    "p = pathlib.Path(raw); r = p.resolve(); "
+    "import pathlib, sys\n"
+    "raw = sys.argv[1]; lim = int(sys.argv[2]); allow_skills = sys.argv[3] == '1'\n"
+    "p = pathlib.Path(raw); r = p.resolve()\n"
     "ok = (raw == '/etc/hostname' and str(r) == '/etc/hostname') "
     "or (r == pathlib.Path('/app') or pathlib.Path('/app') in r.parents) "
-    "or (allow_skills and (r == pathlib.Path('/runtime/skills') or pathlib.Path('/runtime/skills') in r.parents)); "
-    "assert ok and r.is_file(), f'PATH_FORBIDDEN:{raw}'; "
-    "sys.stdout.buffer.write(r.read_bytes()[:lim])"
+    "or (allow_skills and (r == pathlib.Path('/runtime/skills') or pathlib.Path('/runtime/skills') in r.parents))\n"
+    "assert ok and r.is_file(), f'PATH_FORBIDDEN:{raw}'\n"
+    "with r.open('rb') as fh:\n"
+    "    sys.stdout.buffer.write(fh.read(lim))\n"
 )
 _PY_WRITER = (
     "import pathlib, sys; "
@@ -177,7 +178,11 @@ def handle_tool_call(name: str, args: dict, cfg: argparse.Namespace, cid: str) -
             return {"error": "INVALID_MAX_BYTES"}, True
         lim = min(raw_lim, cfg.max_output_bytes)
         argv = [cfg.docker_bin, "exec", "-i", "--workdir", "/app", cid, "python3", "-c", _PY_READER, cpath, str(lim), "1" if cfg.allow_skills_ro else "0"]
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=min(15, cfg.max_timeout_sec), shell=False)
+        try:
+            proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=min(15, cfg.max_timeout_sec), shell=False)
+        except subprocess.TimeoutExpired:
+            append_audit(cfg.audit, {"tool": name, "decision": "allow", "path": cpath, "cid_short": cid[:12], "exit_code": 124, "reason": "TIMEOUT"})
+            return {"exit_code": 124, "content": "", "stderr": "OAP_MCP_COMMAND_TIMEOUT", "truncated": False}, True
         out_s, out_t, out_n = clamp_bytes(proc.stdout, lim)
         err_s, _, err_n = clamp_bytes(proc.stderr, cfg.max_output_bytes)
         append_audit(cfg.audit, {"tool": name, "decision": "allow", "path": cpath, "cid_short": cid[:12], "exit_code": proc.returncode, "stdout_bytes": out_n, "stderr_bytes": err_n})
@@ -203,7 +208,11 @@ def handle_tool_call(name: str, args: dict, cfg: argparse.Namespace, cid: str) -
             append_audit(cfg.audit, {"tool": name, "decision": "deny", "reason": "WRITE_SIZE_EXCEEDED", "cid_short": cid[:12]})
             return {"error": "WRITE_SIZE_EXCEEDED"}, True
         argv = [cfg.docker_bin, "exec", "-i", "--workdir", "/app", cid, "python3", "-c", _PY_WRITER, cpath]
-        proc = subprocess.run(argv, input=raw_bytes, capture_output=True, timeout=min(15, cfg.max_timeout_sec), shell=False)
+        try:
+            proc = subprocess.run(argv, input=raw_bytes, capture_output=True, timeout=min(15, cfg.max_timeout_sec), shell=False)
+        except subprocess.TimeoutExpired:
+            append_audit(cfg.audit, {"tool": name, "decision": "allow", "path": cpath, "cid_short": cid[:12], "exit_code": 124, "reason": "TIMEOUT"})
+            return {"exit_code": 124, "bytes_written": 0, "stderr": "OAP_MCP_COMMAND_TIMEOUT"}, True
         err_s, _, err_n = clamp_bytes(proc.stderr, cfg.max_output_bytes)
         append_audit(cfg.audit, {"tool": name, "decision": "allow", "path": cpath, "cid_short": cid[:12], "exit_code": proc.returncode, "stdout_bytes": 0, "stderr_bytes": err_n})
         return {"exit_code": proc.returncode, "bytes_written": len(raw_bytes) if proc.returncode == 0 else 0, "stderr": err_s}, proc.returncode != 0

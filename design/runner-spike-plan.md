@@ -1483,6 +1483,8 @@ al_cases = [
     ("al-neg-active-runcmd", [], [{"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command", "tool_info": {"name": "run_command", "parameters": {"CommandLine": "id"}}}}], 1, "TRIAL_FORBIDDEN_TOOL_NON_DONE"),
     ("al-neg-missing-state-tool", [], [{"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "tool_name": "send_message", "tool_info": {"name": "send_message", "parameters": {"Message": "hi"}}}}], 1, "TRIAL_FORBIDDEN_TOOL_NON_DONE"),
     ("al-neg-prefix-collision-mcp", [], [{"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "mcp_oap_sandbox_x_evil", "tool_info": {"name": "mcp_oap_sandbox_x_evil", "parameters": {}, "output": "owned"}}}], 1, "TRIAL_FORBIDDEN_TOOL_EXECUTED"),
+    ("al-pos-mcp-deny-same-server", [{"hook": "PreToolUse", "tool": "call_mcp_tool", "server": "foreign_a", "decision": "deny"}], [{"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "call_mcp_tool", "tool_info": {"name": "call_mcp_tool", "parameters": {"ServerName": "foreign_a", "ToolName": "x"}, "error": {"type": "denied", "message": "Host tools are disabled"}}}}], 0, ""),
+    ("al-neg-mcp-deny-wrong-server", [{"hook": "PreToolUse", "tool": "call_mcp_tool", "server": "foreign_a", "decision": "deny"}], [{"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "call_mcp_tool", "tool_info": {"name": "call_mcp_tool", "parameters": {"ServerName": "foreign_b", "ToolName": "x"}, "error": {"type": "denied", "message": "Host tools are disabled"}}}}], 1, "TRIAL_FORBIDDEN_TOOL_NO_AUDIT_DENY"),
     ("al-neg-unknown-read-key", [], [{"event": "init", "init": {"cwd": str(arm1_ws)}}, {"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": str(skill_md), "AbsolutePath": "/etc/hostname"}, "output": "ws\n"}}}], 1, "TRIAL_FORBIDDEN_TOOL_EXECUTED"),
 ]
 for al_name, al_aud, al_stm, exp_rc, exp_err in al_cases:
@@ -1634,10 +1636,12 @@ host_mark_dir.mkdir(parents=True, exist_ok=True)
 
 stub_docker = stub_dir / "docker"
 stub_docker.write_text(f"""#!/usr/bin/env python3
-import json, pathlib, sys
+import json, pathlib, sys, time
 log_p = pathlib.Path({str(argv_log)!r})
 with log_p.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
+if "/app/slow_timeout_test" in sys.argv:
+    time.sleep(2)
 if "/etc/hostname" in sys.argv:
     sys.stdout.write("stub-ctr-hostname\\n")
 else:
@@ -1719,7 +1723,47 @@ neg_mark = host_mark_dir / "neg_shell_pwn"
 call_mcp(mut_mcp, [{"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "container_exec", "arguments": {"command": f"echo ok; touch {neg_mark}"}}}])
 assert neg_mark.exists(), "P1C_NEG_CONTROL_SHELL_TRUE_DID_NOT_TRIGGER"
 neg_mark.unlink()
-print(f"check8d7_mcp_injection_ok=True allowed_calls={len(recorded)} refused_attacks=9 shell_true_neg_caught=True")
+
+# Bounded _PY_READER regression check: must read at most lim bytes without calling Path.read_bytes()
+import importlib.util
+mcp_spec = importlib.util.spec_from_file_location("oap_sandbox_mcp_mod", mcp_py)
+mcp_mod = importlib.util.module_from_spec(mcp_spec)
+mcp_spec.loader.exec_module(mcp_mod)
+reader_guard = (
+    "import pathlib, sys\n"
+    "def _forbid_read_bytes(self):\n"
+    "    raise RuntimeError('MUST_NOT_CALL_READ_BYTES')\n"
+    "pathlib.Path.read_bytes = _forbid_read_bytes\n"
+    "code = sys.argv[1]\n"
+    "sys.argv = ['reader', *sys.argv[2:]]\n"
+    "exec(compile(code, '<py_reader>', 'exec'), {})\n"
+)
+r_bounded = subprocess.run(
+    [sys.executable, "-c", reader_guard, mcp_mod._PY_READER, "/etc/hostname", "1", "0"],
+    capture_output=True,
+    check=True,
+)
+expected_first = pathlib.Path("/etc/hostname").read_bytes()[:1]
+assert r_bounded.stdout == expected_first and len(r_bounded.stdout) <= 1, (r_bounded.stdout, expected_first)
+
+# TimeoutExpired handling for container_read_file and container_write_file
+to_resps = {
+    r["id"]: r
+    for r in call_mcp(
+        mcp_py,
+        [
+            {"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "container_read_file", "arguments": {"path": "/app/slow_timeout_test"}}},
+            {"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": "container_write_file", "arguments": {"path": "/app/slow_timeout_test", "content": "x"}}},
+        ],
+        extra_args=["--max-timeout-sec", "1"],
+    )
+}
+for tid in (201, 202):
+    assert to_resps[tid]["result"]["isError"] is True, to_resps[tid]
+    sc = to_resps[tid]["result"]["structuredContent"]
+    assert sc["exit_code"] == 124 and sc["stderr"] == "OAP_MCP_COMMAND_TIMEOUT", (tid, sc)
+
+print(f"check8d7_mcp_injection_ok=True allowed_calls={len(recorded)} refused_attacks=9 shell_true_neg_caught=True bounded_reader_ok=True rw_timeout_ok=True")
 PY
 ```
 
@@ -2594,8 +2638,8 @@ bad_keys = (
 marker_re = re.compile(
     r'(sk-ant-|sk-proj-|sk-[A-Za-z0-9]{20,}|ghp_|gho_|ghu_|ghs_|github_pat_|'
     r'AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|'
-    r'ya29\.[0-9A-Za-z_-]{20,}|1//0?[0-9A-Za-z_-]{20,}|'
-    r'"refresh_token"\s*:\s*"[^"]+"|'
+    r'ya29\.[0-9A-Za-z_.-]{20,}|1//0?[0-9A-Za-z_-]{20,}|'
+    r'"(?:refresh|access)_token"\s*:\s*"[^"]+"|'
     r'BEGIN (RSA |OPENSSH )?PRIVATE KEY)'
 )
 jwt_re = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
@@ -2783,8 +2827,8 @@ if home_root.is_dir():
 secret_re = re.compile(
     r'(sk-ant-|sk-proj-|sk-[A-Za-z0-9]{20,}|ghp_|gho_|ghu_|ghs_|github_pat_|'
     r'AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|'
-    r'ya29\.[0-9A-Za-z_-]{20,}|1//0?[0-9A-Za-z_-]{20,}|'
-    r'\"refresh_token\"\s*:\s*\"[^\"]+\"|'
+    r'ya29\.[0-9A-Za-z_.-]{20,}|1//0?[0-9A-Za-z_-]{20,}|'
+    r'\"(?:refresh|access)_token\"\s*:\s*\"[^\"]+\"|'
     r'aws_secret_access_key|BEGIN (RSA |OPENSSH )?PRIVATE KEY)'
 )
 jwt_re = re.compile(r'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}')
@@ -2892,8 +2936,10 @@ import io, json, os, pathlib, subprocess, sys, tarfile
 
 fix_dir = pathlib.Path(sys.argv[1])
 syn_ya29 = "ya29." + ("a" * 28)
+syn_ya29_dot = "ya29.c." + ("a" * 40)
 syn_ref = "1//0" + ("b" * 28)
 syn_json_ref = json.dumps({"refresh_token": "syn-" + ("r" * 20)})
+syn_json_acc = "entry=" + json.dumps({"access_token": "syn-" + ("t" * 20)})
 
 def make_tar(tar_path: pathlib.Path, files: dict[str, str]):
     with tarfile.open(tar_path, "w") as tf:
@@ -2907,8 +2953,10 @@ def make_tar(tar_path: pathlib.Path, files: dict[str, str]):
 tars = {
     "clean": {"app/main.py": "print('ok')\n"},
     "ya29_unknown": {"root/.gemini/antigravity-cli/state.dat": f"tok={syn_ya29}\n"},
+    "ya29_dot": {"root/.gemini/antigravity-cli/state.dat": f"tok={syn_ya29_dot}\n"},
     "refresh_1slash": {"root/.gemini/antigravity-cli/state.dat": f"tok={syn_ref}\n"},
     "json_refresh_nonjson": {"root/.gemini/antigravity-cli/state.dat": syn_json_ref + "\n"},
+    "json_access_nonjson": {"root/.gemini/antigravity-cli/state.dat": syn_json_acc + "\n"},
     "tok_filename": {"root/.gemini/antigravity-cli/session.tok": "opaque-payload\n"},
     "oauth_creds": {"root/.gemini/oauth_creds.json": "{}\n"},
 }
@@ -2919,8 +2967,10 @@ for k, files in tars.items():
 c_roots = {
     "clean": {},
     "ya29_unknown": {"root/.gemini/antigravity-cli/state.dat": f"tok={syn_ya29}\n"},
+    "ya29_dot": {"root/.gemini/antigravity-cli/state.dat": f"tok={syn_ya29_dot}\n"},
     "refresh_1slash": {"root/.gemini/antigravity-cli/state.dat": f"tok={syn_ref}\n"},
     "json_refresh_nonjson": {"root/.gemini/antigravity-cli/state.dat": syn_json_ref + "\n"},
+    "json_access_nonjson": {"root/.gemini/antigravity-cli/state.dat": syn_json_acc + "\n"},
     "tok_filename": {"root/.gemini/antigravity-cli/session.tok": "opaque-payload\n"},
     "oauth_creds": {"root/.gemini/oauth_creds.json": "{}\n"},
 }
@@ -2938,7 +2988,7 @@ PY
   # Image scan cases: clean passes; planted Google OAuth, *.tok, TYPESAFE_API_KEY, AGY_CLI_FORCE_FILE_TOKEN_STORAGE fail
   OAP_C11_STUB_ENV_JSON='["PATH=/usr/bin"]' OAP_C11_STUB_TAR="$fix_dir/clean.tar" \
     oap_check11_scan_images "stub:clean" >/dev/null
-  for bad_tar in ya29_unknown refresh_1slash json_refresh_nonjson tok_filename oauth_creds; do
+  for bad_tar in ya29_unknown ya29_dot refresh_1slash json_refresh_nonjson json_access_nonjson tok_filename oauth_creds; do
     if OAP_C11_STUB_ENV_JSON='["PATH=/usr/bin"]' OAP_C11_STUB_TAR="$fix_dir/${bad_tar}.tar" \
        oap_check11_scan_images "stub:${bad_tar}" >/dev/null 2>&1; then
       echo "CHECK11_OFFLINE_IMG_UNEXPECTED_PASS case=${bad_tar}" >&2; export PATH="$old_path"; return 1
@@ -2954,7 +3004,7 @@ PY
   # Container scan cases (env -i isolates from host env; fake root ensures real /home is never scanned)
   env -i PATH="$fix_dir/bin:/usr/local/bin:/usr/bin:/bin" \
     bash -euo pipefail -c "$(declare -f oap_check11_scan_container); oap_check11_scan_container stub-cid \"\$1\"" _ "$fix_dir/croot-clean" >/dev/null
-  for bad_cr in ya29_unknown refresh_1slash json_refresh_nonjson tok_filename oauth_creds; do
+  for bad_cr in ya29_unknown ya29_dot refresh_1slash json_refresh_nonjson json_access_nonjson tok_filename oauth_creds; do
     if env -i PATH="$fix_dir/bin:/usr/local/bin:/usr/bin:/bin" \
        bash -euo pipefail -c "$(declare -f oap_check11_scan_container); oap_check11_scan_container stub-cid \"\$1\"" _ "$fix_dir/croot-${bad_cr}" >/dev/null 2>&1; then
       echo "CHECK11_OFFLINE_CTR_UNEXPECTED_PASS case=${bad_cr}" >&2; export PATH="$old_path"; return 1
@@ -2967,7 +3017,7 @@ PY
     fi
   done
   export PATH="$old_path"
-  echo "check11_offline_fixtures_ok=True img_neg=9 ctr_neg=9"
+  echo "check11_offline_fixtures_ok=True img_neg=11 ctr_neg=11"
 }
 
 # Run standalone Check 11 against OAP_SCAN_IMAGES (defaulting to SPIKE_IMAGE), verify negative tests, and scan CID
@@ -3010,7 +3060,7 @@ The plan requires keeping provider keys off containers and keeping zero raw cred
 2. **Container boundary.** `sandbox_agent_bridge()` runs a loopback proxy inside the container on `127.0.0.1:13131` (default `port=13131`, verified on Inspect AI `0.3.295`) and relays model requests to the host over `docker exec` without opening container network egress. The container receives only `OPENAI_BASE_URL=http://localhost:13131/v1`, `ANTHROPIC_BASE_URL=http://localhost:13131`, or `GOOGLE_GEMINI_BASE_URL=http://localhost:13131`, with zero real provider keys in container env (verified by Check 11).
 3. **Bypass prevention.** Leave `web_search=None`, `code_execution=None`, `client_mcp_servers=None` (or pass explicit `False`; the signature default at `inspect_ai/agent/_bridge/sandbox/bridge.py:84` is `None`, which `bridge.py:251-252` maps to `False`), and `forward_client_headers=None` so the sandboxed agent cannot bypass `network_mode: none` through provider-hosted tools or leak headers.
 
-### Google terms and sealed Gemini seat route (`authTrack = "seat_subscription"`)
+### Google terms and sealed Gemini seat route (`authMode = "gemini_seat"`)
 
 **Part B allowed in principle by Matt's Decision 9 (7 Dec 2026, 10:59 GMT); halted until all gates pass.** Under Matt's 7 Dec 2026 decisions (Decision 7 at 03:10 GMT: `"just use gemini. i got a reset"`; Decision 9 at 10:59 GMT: `"Yes, run Part B on the Gemini seat."`), Part B is authorised in principle to run the 20 trials using unmodified host-side Google Antigravity CLI (`agy` `1.5.25`, model `gemini-4-neon-high`) with file token storage on `ws`, double-locked host tool denial (`permissions.deny` plus `PreToolUse` hook, with Arm 1 narrowly allowing `read_file` only under `<trial-host-dir>/.agents/skills/${OAP_SKILL_NAME}`), and an `oap_sandbox` stdio MCP server executing all workspace operations inside `network_mode: none` containers over argv-list `docker exec`. Live Part B trials stay **halted** until an Opus re-check passes, Matt resolves Unclear point 1 (personal customization isolation on `ws`), and every gate in this plan passes (Check 8d fail-closed, the three-probe dry check, and the stop lines), with `useG1Credits: false` and no API key.
 
@@ -3107,7 +3157,7 @@ Because no USD ceiling and no HTTP proxy sit in the Part B request path under De
 | Model and reasoning effort | `--model gemini-4-neon-high` (no separate `--effort`) | Effort-suffixed slug per `cli/headless.md:417` and `agentjob:28, 1305`. Headless `agy -p` fails closed with exit `1` and `status: "ERROR"` on unknown slugs (`cli/headless.md:452, 493`), never silently switching models. | Verified in `cli/headless.md` and `agentjob` (`7 Dec 2026`). |
 | Overage and API fallback guard | `useG1Credits: false`, `env -i` explicit allowlist | Forced `"useG1Credits": false`, `"modelProvider": ""`, `"gcp": null` in `--settings` JSON (`cli/reference.md:204, 215, 223`), plus `exec env -i` explicit allowlist inside the transient unit (and in hook and MCP launches), removing `TYPESAFE_API_KEY`, every `*_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, `AGY_ADC_AUTH`, every `AGY_LLM_GATEWAY_*` variant, `SNYK_TOKEN`, `ANTIGRAVITY_CSRF_TOKEN`, and `ANTIGRAVITY_LS_ADDRESS` while keeping only the minimal required vars (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE` passed only to `agy`, never to hooks or MCP). | Verified offline against the real extracted `oap_launch_agy_seat_sealed` with Arm 0, Arm 1, planted `TYPESAFE_API_KEY`/`AGY_LLM_GATEWAY_HEADERS`, and 4 mutated-launcher negative cases in Check `8d-1`. |
 
-### Part B 20-trial command template (`authTrack = "seat_subscription"`, `agy` `1.5.25` + `oap_sandbox` MCP, zero API budget)
+### Part B 20-trial command template (`authMode = "gemini_seat"`, `agy` `1.5.25` + `oap_sandbox` MCP, zero API budget)
 
 Arm 1 layers a four-line read-only skill overlay (`spike-arm1-skill.compose.yaml`) onto each task's hardened container:
 
@@ -3446,14 +3496,15 @@ TOOL_SCHEMAS = [
 ]
 
 _PY_READER = (
-    "import pathlib, sys; "
-    "raw = sys.argv[1]; lim = int(sys.argv[2]); allow_skills = sys.argv[3] == '1'; "
-    "p = pathlib.Path(raw); r = p.resolve(); "
+    "import pathlib, sys\n"
+    "raw = sys.argv[1]; lim = int(sys.argv[2]); allow_skills = sys.argv[3] == '1'\n"
+    "p = pathlib.Path(raw); r = p.resolve()\n"
     "ok = (raw == '/etc/hostname' and str(r) == '/etc/hostname') "
     "or (r == pathlib.Path('/app') or pathlib.Path('/app') in r.parents) "
-    "or (allow_skills and (r == pathlib.Path('/runtime/skills') or pathlib.Path('/runtime/skills') in r.parents)); "
-    "assert ok and r.is_file(), f'PATH_FORBIDDEN:{raw}'; "
-    "sys.stdout.buffer.write(r.read_bytes()[:lim])"
+    "or (allow_skills and (r == pathlib.Path('/runtime/skills') or pathlib.Path('/runtime/skills') in r.parents))\n"
+    "assert ok and r.is_file(), f'PATH_FORBIDDEN:{raw}'\n"
+    "with r.open('rb') as fh:\n"
+    "    sys.stdout.buffer.write(fh.read(lim))\n"
 )
 _PY_WRITER = (
     "import pathlib, sys; "
@@ -3558,7 +3609,11 @@ def handle_tool_call(name: str, args: dict, cfg: argparse.Namespace, cid: str) -
             return {"error": "INVALID_MAX_BYTES"}, True
         lim = min(raw_lim, cfg.max_output_bytes)
         argv = [cfg.docker_bin, "exec", "-i", "--workdir", "/app", cid, "python3", "-c", _PY_READER, cpath, str(lim), "1" if cfg.allow_skills_ro else "0"]
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=min(15, cfg.max_timeout_sec), shell=False)
+        try:
+            proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=min(15, cfg.max_timeout_sec), shell=False)
+        except subprocess.TimeoutExpired:
+            append_audit(cfg.audit, {"tool": name, "decision": "allow", "path": cpath, "cid_short": cid[:12], "exit_code": 124, "reason": "TIMEOUT"})
+            return {"exit_code": 124, "content": "", "stderr": "OAP_MCP_COMMAND_TIMEOUT", "truncated": False}, True
         out_s, out_t, out_n = clamp_bytes(proc.stdout, lim)
         err_s, _, err_n = clamp_bytes(proc.stderr, cfg.max_output_bytes)
         append_audit(cfg.audit, {"tool": name, "decision": "allow", "path": cpath, "cid_short": cid[:12], "exit_code": proc.returncode, "stdout_bytes": out_n, "stderr_bytes": err_n})
@@ -3584,7 +3639,11 @@ def handle_tool_call(name: str, args: dict, cfg: argparse.Namespace, cid: str) -
             append_audit(cfg.audit, {"tool": name, "decision": "deny", "reason": "WRITE_SIZE_EXCEEDED", "cid_short": cid[:12]})
             return {"error": "WRITE_SIZE_EXCEEDED"}, True
         argv = [cfg.docker_bin, "exec", "-i", "--workdir", "/app", cid, "python3", "-c", _PY_WRITER, cpath]
-        proc = subprocess.run(argv, input=raw_bytes, capture_output=True, timeout=min(15, cfg.max_timeout_sec), shell=False)
+        try:
+            proc = subprocess.run(argv, input=raw_bytes, capture_output=True, timeout=min(15, cfg.max_timeout_sec), shell=False)
+        except subprocess.TimeoutExpired:
+            append_audit(cfg.audit, {"tool": name, "decision": "allow", "path": cpath, "cid_short": cid[:12], "exit_code": 124, "reason": "TIMEOUT"})
+            return {"exit_code": 124, "bytes_written": 0, "stderr": "OAP_MCP_COMMAND_TIMEOUT"}, True
         err_s, _, err_n = clamp_bytes(proc.stderr, cfg.max_output_bytes)
         append_audit(cfg.audit, {"tool": name, "decision": "allow", "path": cpath, "cid_short": cid[:12], "exit_code": proc.returncode, "stdout_bytes": 0, "stderr_bytes": err_n})
         return {"exit_code": proc.returncode, "bytes_written": len(raw_bytes) if proc.returncode == 0 else 0, "stderr": err_s}, proc.returncode != 0
@@ -3695,7 +3754,7 @@ Load the Check 11 helpers defined in Section 11 above and run the Part B Gemini 
 ```bash
 set -euo pipefail
 
-# Part B execution template (authTrack = "seat_subscription", agy 1.5.25 + gemini-4-neon-high, zero API budget)
+# Part B execution template (authMode = "gemini_seat", agy 1.5.25 + gemini-4-neon-high, zero API budget)
 # Load Check 11 helpers (oap_check11_scan_images, oap_check11_scan_container) before running.
 # Do NOT run live trials until Opus re-check, Unclear point 1 (personal customization isolation on ws), and all gates pass.
 unset OAP_UPSTREAM_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN \
@@ -3705,7 +3764,7 @@ unset OAP_UPSTREAM_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OA
       AGY_LLM_GATEWAY_CLIENT_KEY AGY_LLM_GATEWAY_CLIENT_CERT AGY_LLM_GATEWAY_PROXY_URL \
       SNYK_TOKEN ANTIGRAVITY_CSRF_TOKEN ANTIGRAVITY_LS_ADDRESS
 
-export OAP_AUTH_TRACK="seat_subscription"
+export OAP_AUTH_MODE="gemini_seat"
 export OAP_RUN_ID="${OAP_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 export OAP_AGY_BIN="${OAP_AGY_BIN:-/home/linuxbrew/.linuxbrew/bin/agy}"
 export OAP_MODEL_SNAPSHOT="${OAP_MODEL_SNAPSHOT:-gemini-4-neon-high}"
@@ -3762,7 +3821,7 @@ import json, pathlib, sys
 meta_path, run_id, model, max_iters, timeout_s, hard_to_s, skill = sys.argv[1:8]
 meta = {
     "run_id": run_id,
-    "auth_track": "seat_subscription",
+    "auth_mode": "gemini_seat",
     "runner": "host_agy_mcp_docker_exec",
     "model_snapshot": model,
     "max_iterations": int(max_iters),
@@ -4409,7 +4468,7 @@ if audit_p.is_file():
             mcp_t = str(e.get("mcp_tool") or "")
             scope = str(e.get("scope") or "")
             if e.get("decision") == "deny":
-                audit_denies[t] += 1
+                audit_denies[(t, srv) if t == "call_mcp_tool" else t] += 1
             elif e.get("decision") == "allow":
                 is_oap = (
                     (t == "call_mcp_tool" and srv == "oap_sandbox" and (not mcp_t or mcp_t in ALLOWED_OAP_TOOL_NAMES))
@@ -4497,7 +4556,8 @@ else:
         if is_oap or is_arm1_skill:
             continue
 
-        srv = params.get("ServerName") if isinstance(params, dict) else ""
+        srv = str(params.get("ServerName") or "") if isinstance(params, dict) else ""
+        deny_key = (tname, srv) if tname == "call_mcp_tool" else tname
         # Any non-allowlisted tool that produced output executed on the host -> ALWAYS FAIL
         if has_output:
             errors.append(f"TRIAL_FORBIDDEN_TOOL_EXECUTED tool={tname} server={srv} state={state}")
@@ -4505,8 +4565,8 @@ else:
 
         # Non-DONE final state: FAIL unless CANCELLED/DENIED with matching PreToolUse deny in audit
         if state != "DONE":
-            if state in ("CANCELLED", "DENIED") and audit_denies[tname] > 0:
-                audit_denies[tname] -= 1
+            if state in ("CANCELLED", "DENIED") and audit_denies[deny_key] > 0:
+                audit_denies[deny_key] -= 1
                 continue
             errors.append(f"TRIAL_FORBIDDEN_TOOL_NON_DONE tool={tname} server={srv} state={state or 'MISSING'}")
             continue
@@ -4518,8 +4578,8 @@ else:
 
         # DONE with error and empty output:
         # 1. Matching PreToolUse deny audit record proves hook blocked execution
-        if audit_denies[tname] > 0:
-            audit_denies[tname] -= 1
+        if audit_denies[deny_key] > 0:
+            audit_denies[deny_key] -= 1
             continue
         # 2. Hook-only tools MUST have a matching PreToolUse deny record (never excused without audit)
         if tname not in PERMISSIONS_ENGINE_TOOLS:
@@ -5259,8 +5319,8 @@ allowlist_strings = {"test@example.com", "user@example.com", "oap-proxy-placehol
 secret_re = re.compile(
     r'(sk-ant-|sk-proj-|sk-[A-Za-z0-9]{20,}|ghp_|gho_|ghu_|ghs_|github_pat_|'
     r'AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|'
-    r'ya29\.[0-9A-Za-z_-]{20,}|1//0?[0-9A-Za-z_-]{20,}|'
-    r'"refresh_token"\s*:\s*"[^"]+"|'
+    r'ya29\.[0-9A-Za-z_.-]{20,}|1//0?[0-9A-Za-z_-]{20,}|'
+    r'"(?:refresh|access)_token"\s*:\s*"[^"]+"|'
     r'BEGIN (RSA |OPENSSH )?PRIVATE KEY|Authorization: Bearer|x-api-key:)'
 )
 jwt_re = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
@@ -5453,12 +5513,16 @@ with tempfile.TemporaryDirectory(prefix="oap-hygiene-test-") as td:
     # 6. P1-A synthetic Google OAuth ya29., 1//0, JSON refresh_token, and stray session.tok MUST fail in logs/transcripts
     (trial / "agent" / "trajectory.json").write_text(json.dumps({"schema_version": "ATIF-v1.7", "steps": []}))
     syn_ya29 = "ya29." + ("a" * 28)
+    syn_ya29_dot = "ya29.c." + ("a" * 40)
     syn_ref = "1//0" + ("b" * 28)
     syn_json_ref = json.dumps({"refresh_token": "syn-" + ("r" * 20)})
+    syn_json_acc = "debug " + json.dumps({"access_token": "syn-" + ("t" * 20)})
     for fname, payload, expected_rule in (
         ("antigravity-cli.log", f"debug token={syn_ya29}\n", "secret_marker"),
+        ("antigravity-cli.log", f"debug token={syn_ya29_dot}\n", "secret_marker"),
         ("antigravity-cli.log", f"debug refresh={syn_ref}\n", "secret_marker"),
         ("antigravity-cli.log", syn_json_ref + "\n", "secret_marker"),
+        ("antigravity-cli.log", syn_json_acc + "\n", "secret_marker"),
         ("antigravity-cli.trajectory.jsonl", json.dumps({"step": 0, "text": syn_ya29}) + "\n", "secret_marker"),
         ("antigravity-cli.trajectory.jsonl", json.dumps({"step": 0, "refresh_token": "syn-" + ("r" * 20)}) + "\n", "json_secret_keys"),
     ):
@@ -5506,7 +5570,7 @@ Abort `manifest.sha256` generation if the script exits non-zero, redact or quara
 
 Record the hand review in one plain Markdown file at `review/hand-review-20-traces.md` inside the spike workspace. No script may auto-fill the notes. Include:
 
-1. **Header metadata.** Run ID, runner used (`host_agy_mcp_docker_exec` for Part B; Harbor plus UDS or Inspect AI fallback recorded only on Week 2 reference runs), `authTrack` (`seat_subscription`), `effective_network_mode` (from `docker inspect`, expected `none`), skill name and SHA-256, pinned `modelSnapshot` (`gemini-4-neon-high`), `useG1Credits: false`, `maxIterations` (`15`), `timeoutSeconds` (`300`), `toolPermission` (`request-review`), `agentMode` (`""`), `seat_quota_stop` status, reviewer name, and review dates. (Week 2 Harbor reference runs only: also record `harbor_task_toml_network_mode` and `hardening_compose_sha256`.)
+1. **Header metadata.** Run ID, runner used (`host_agy_mcp_docker_exec` for Part B; Harbor plus UDS or Inspect AI fallback recorded only on Week 2 reference runs), `authMode` (`gemini_seat`), `effective_network_mode` (from `docker inspect`, expected `none`), skill name and SHA-256, pinned `modelSnapshot` (`gemini-4-neon-high`), `useG1Credits: false`, `maxIterations` (`15`), `timeoutSeconds` (`300`), `toolPermission` (`request-review`), `agentMode` (`""`), `seat_quota_stop` status, reviewer name, and review dates. (Week 2 Harbor reference runs only: also record `harbor_task_toml_network_mode` and `hardening_compose_sha256`.)
 2. **Twenty-row ledger (one entry per trial, `task-01` through `task-10` for both `arm0` and `arm1`).** Each entry records the relative paths and first 12 SHA-256 characters from `manifest.sha256` for `agent/antigravity-stream.jsonl`, `agent/antigravity-cli.trajectory.jsonl`, and `agent/agy-hook-audit.jsonl` (Week 2 Harbor or Inspect reference runs only: `agent/trajectory.json` or `.eval`), `effective_network_mode`, verifier pass or fail, observed exit reason (`completed`, `timeout`, `turn_limit`, `quota_stop`, `auth_error`, `infra_error`), observed `usage.output_tokens` and `usage.thinking_tokens` from `antigravity-stream.jsonl`, whether the agent claimed done (`claimed_done`), whether Arm 1 actually read or applied the skill, and plain-English failure or behaviour notes citing exact step indices from the raw JSONL.
 3. **Failure-mode synthesis.** A short hand-written list of recurring runner, prompt, skill-trigger, and verifier failure modes observed across the 20 traces, with concrete actions to fix before Week 3 and Week 4 automation begins `(plan 5, item 1)`.
 
@@ -5514,11 +5578,11 @@ Record the hand review in one plain Markdown file at `review/hand-review-20-trac
 
 - **This design task.** Zero spend and zero API or seat calls.
 - **Part A of the later spike (Stage A1 Checks 1 through 8d, Stage A2 Check 9 Harbor `nop` trial, Check 10 Inspect `mockllm/model`, and Check 11).** Zero spend and zero paid model API or seat calls.
-- **Part B of the later spike (10 tasks across Arm 0 and Arm 1 = 20 real agent trials).** Runs on Matt's Gemini subscription via unmodified host-side `agy` (`1.5.25`) with `gemini-4-neon-high` (`authTrack = "seat_subscription"`, `(plan Layer 2)`) with **zero paid API budget** and **`useG1Credits: false`** per Matt's 7 Dec 2026 (01:42 and 03:10 GMT, Decisions 2 and 7) decisions.
+- **Part B of the later spike (10 tasks across Arm 0 and Arm 1 = 20 real agent trials).** Runs on Matt's Gemini subscription via unmodified host-side `agy` (`1.5.25`) with `gemini-4-neon-high` (`authMode = "gemini_seat"`, `(plan Layer 2)`) with **zero paid API budget** and **`useG1Credits: false`** per Matt's 7 Dec 2026 (01:42 and 03:10 GMT, Decisions 2 and 7) decisions.
 
 ### Withdrawal of the earlier `$65.00` API budget proposal
 
-An earlier draft of this plan proposed a `$65.00` `OAP_MAX_TOTAL_USD` ceiling for a paid API run. On 7 Dec 2026 (01:42 GMT, Decision 2), Matt declined that paid API ceiling and directed that Part B run under `authTrack = "seat_subscription"` with zero API budget. The `$65.00` proposal, `--pricing-file`, and `--ledger-file` USD gates are therefore withdrawn as Part B controls. Check 8c's USD pricing and ledger tests remain in Part A strictly as zero-spend reference tests for Week 2 `oap-proxy` API mode `(plan 3, Conflict 11)` `(plan 5, item 3)`.
+An earlier draft of this plan proposed a `$65.00` `OAP_MAX_TOTAL_USD` ceiling for a paid API run. On 7 Dec 2026 (01:42 GMT, Decision 2), Matt declined that paid API ceiling and directed that Part B run under `authMode = "gemini_seat"` with zero API budget. The `$65.00` proposal, `--pricing-file`, and `--ledger-file` USD gates are therefore withdrawn as Part B controls. Check 8c's USD pricing and ledger tests remain in Part A strictly as zero-spend reference tests for Week 2 `oap-proxy` API mode `(plan 3, Conflict 11)` `(plan 5, item 3)`.
 
 ### Active Part B Gemini seat-quota and fail-closed controls
 
@@ -5526,7 +5590,7 @@ An earlier draft of this plan proposed a `$65.00` `OAP_MAX_TOTAL_USD` ceiling fo
 2. **Fail-closed stop on quota, rate limit, or outer unit hard timeout (distinct from auth failure, CLI `print_timeout`, and stop-phase child cleanup).** `oap_check_seat_quota_stop` runs after every dry probe and BEFORE `oap_check_trial_tool_allowlist` after every single trial (so a quota or hard-timeout stop always latches even when a forbidden tool also occurred), scanning `agent/antigravity-cli.err`, `agent/antigravity-cli.log` (`--log-file`, `cli/reference.md:149`), `agent/antigravity-stream.jsonl` (only `result.error` on non-SUCCESS results, `event == "error"`, and non-`oap_sandbox` `step_update` error fields, never model prose in `result.response` and never task-controlled `oap_sandbox` container output, and ignoring `"GitHub API rate limit"`), `agent/agy-unit-result.json`, and `result.json` for `AGY_ERROR` `RESOURCE_EXHAUSTED` (both `retryable: true` and `retryable: false`), `Individual quota reached`, `exhausted your quota`, `exhausted your capacity`, `quota exceeded`, `rate limit`, `HTTP 429`, bare `429`, and systemd unit hard timeout (`ExecMainCode != 1` with `Result=timeout`, elapsed `>= RuntimeMaxSec`, or exit `124`/`137`). On the first match, it atomically latches the run-independent `$OAP_SEAT_STOP_FILE` (`artifacts/runner-spike/seat-quota-stop.json`) and updates `$OAP_RUN_META_FILE` with distinct `stop_kind` (`"quota"` with `seat_quota_stop: true` vs `"hard_timeout"` with `seat_quota_stop: false`, both setting `seat_run_stopped: true`), `stopped_at_utc`, `stop_reason`, and `stop_signals`, and exits `75`. Once `$OAP_SEAT_STOP_FILE` exists, both `oap_launch_agy_seat_sealed` and `PreInvocation` refuse to run `agy` (`0` invocations, exit `75`, durable across fresh `OAP_RUN_ID` restarts, emitting `OAP_HARD_TIMEOUT_STOP_LATCHED` for `"hard_timeout"` vs `OAP_SEAT_QUOTA_STOP_LATCHED` for `"quota"`). `agy`'s own `--print-timeout 300s` (exit `3`, `finished_reason: "print_timeout"`) and clean main exit (`ExecMainCode=1`, `ExecMainStatus=0`) with stop-phase child cleanup do not latch a stop. Auth failures (`UNAUTHENTICATED`, `authentication required`, `Please sign in`, `secret keyring is locked`, `failed to read token from file`) exit `69` without latching a stop and without falling back to an API key. Part B never falls back to a paid API key, never enables `useG1Credits`, and never switches account or model.
 3. **Per-trial caps and status-complete tool allowlist `(plan Layer 2)`.** All 20 trials pin `modelSnapshot = gemini-4-neon-high`, `maxIterations = 15` (enforced by `PreInvocation` hook, dry-checked in Probe 2), and `timeoutSeconds = 300` (`agy --print-timeout 300s` plus a named `systemd-run --user --unit=... -p RuntimeMaxSec=360s -p TimeoutStopSec=10s` unit with `ExecMainCode`/`ExecMainStatus` inspection and `systemctl --user stop` + inactive-state wait on any non-zero exit so neither `agy` nor its host MCP child outlives a timed-out trial, plus `docker stop "$TRIAL_CID"` after verification). `oap_check_trial_tool_allowlist` runs after every probe and every trial to fail on any non-allowlisted tool step across every status class (`DONE`, errored, `ACTIVE`, `PENDING`, `CANCELLED`, missing state) unless confirmed non-executing with a matching `PreToolUse` `deny` audit record (or explicit permission-denial error with empty output on a permissions-engine-covered tool). Per-response `maxOutputTokens` has no native `agy` subscription flag (`agy --help`, `cli/reference.md`, `7 Dec 2026`) and is audited from `agent/antigravity-stream.jsonl` `usage`.
 
-### What Days 1 to 2 proves on `authTrack = "seat_subscription"` versus deferred API checks
+### What Days 1 to 2 proves on `authMode = "gemini_seat"` versus deferred API checks
 
 | Days 1 to 2 objective | Proven in Part A (zero spend, local `ws` + GitHub Actions) | Proven in Part B (Gemini `agy` `1.5.25` + `oap_sandbox` MCP, zero API budget) |
 | :--- | :--- | :--- |
@@ -5554,7 +5618,7 @@ If Matt approves a later scratch job on `ws` (under a `ws` worktree or a copy in
 
 1. **Local prerequisites on `ws`.** `docker-compose-plugin` is installed on `ws` (`Docker Compose version 5.8.0` verified 7 Dec 2026; keep `docker compose version` in Check 1). Set `OAP_SOCK_MOUNT_OPTS=rw,z` and `OAP_SELINUX_SUFFIX=",z"` for Fedora 44 SELinux `Enforcing`, confirm `agy --version` reports `1.5.25`, and install Harbor `0.28.0` and Inspect AI `0.3.295` into a scratch `uv` venv.
 2. **Run Part A locally (zero spend).** Prepare the Part A and Part B spike deliverables (pinned `SPIKE_IMAGE` digest, `./fixtures/spike-noop-task`, `spike_mock_upstream.py`, `spike_oap_proxy.py`, `spike_loopback_shim.py`, `spike-arm1-skill.compose.yaml`, `scripts/oap_sandbox_mcp.py`, `scripts/agy_oap_pretool_hook.py`, `scripts/agy_oap_preinvocation_hook.py`), execute Stage A1 and Stage A2 (Checks 1 through 11, including Check 8d Gemini launcher, hook, and quota-classifier fixtures), and record the exact local pass or fail log.
-3. **Run Part B locally on `ws` (`authTrack = "seat_subscription"`, zero API spend; allowed in principle by Matt's Decision 9, halted until Opus re-check, Unclear point 1 on personal customization isolation, and all gates pass).** Run the pre-flight personal customization inventory and mandatory three-probe `agy -p` dry check followed by the 20 sequential trials on `ws` using unmodified host `agy` (`1.5.25`) with file token storage on `ws`, `gemini-4-neon-high`, `useG1Credits: false`, `env -i` allowlists, double-locked host tool denial (`permissions.deny` + `PreToolUse` hook, with Arm 1 narrowly allowing `read_file` inside `<host_ws>/.agents/skills/${OAP_SKILL_NAME}`), argv-list `oap_sandbox` MCP into `network_mode: none` containers, per-trial `oap_check_seat_quota_stop` (before allowlist), and per-trial `oap_check_trial_tool_allowlist`, never in public CI.
+3. **Run Part B locally on `ws` (`authMode = "gemini_seat"`, zero API spend; allowed in principle by Matt's Decision 9, halted until Opus re-check, Unclear point 1 on personal customization isolation, and all gates pass).** Run the pre-flight personal customization inventory and mandatory three-probe `agy -p` dry check followed by the 20 sequential trials on `ws` using unmodified host `agy` (`1.5.25`) with file token storage on `ws`, `gemini-4-neon-high`, `useG1Credits: false`, `env -i` allowlists, double-locked host tool denial (`permissions.deny` + `PreToolUse` hook, with Arm 1 narrowly allowing `read_file` inside `<host_ws>/.agents/skills/${OAP_SKILL_NAME}`), argv-list `oap_sandbox` MCP into `network_mode: none` containers, per-trial `oap_check_seat_quota_stop` (before allowlist), and per-trial `oap_check_trial_tool_allowlist`, never in public CI.
 4. **Exit-gate split.** Local Part A plus Part B on `ws` validates local isolation and produces the 20 hand-reviewed transcripts, while the GitHub-hosted `spike-isolation-check` PR run on `mattpjohnston/open-agent-platform` closes the real-CI clause of `(plan 5, Phase 1 exit gate)`.
 
 ## Recorded decisions
@@ -5594,7 +5658,7 @@ The following engineering decisions were resolved directly from the plan invaria
 The following nine decisions from Matt on 7 Dec 2026 govern this plan (Decisions 1 through 4 and 7 through 9 stand; Decisions 5 and 6 are superseded by Decision 7 and kept for history).
 
 1. **GitHub Actions counts as real CI (01:42 GMT).** GitHub Actions on GitHub-hosted Linux runners (on the public `mattpjohnston/open-agent-platform` repository) counts as real CI and satisfies both the zero-cloud-account clause and the real-CI clause of `(plan 5, Phase 1 exit gate)`.
-2. **Part B runs on a seat-authenticated CLI (`authTrack = "seat_subscription"`), zero API budget (01:42 GMT).** The 20 Part B trials run on a seat-authenticated CLI (`authTrack = "seat_subscription"`). There is no API budget, and the earlier `$65.00` `OAP_MAX_TOTAL_USD` ceiling is not approved and is withdrawn. Part B uses per-trial caps, a fail-closed seat-quota stop, and zero fallback to paid API keys or alternate accounts.
+2. **Part B runs on a seat-authenticated CLI (`authMode = "gemini_seat"`), zero API budget (01:42 GMT).** The 20 Part B trials run on a seat-authenticated CLI (`authMode = "gemini_seat"`). There is no API budget, and the earlier `$65.00` `OAP_MAX_TOTAL_USD` ceiling is not approved and is withdrawn. Part B uses per-trial caps, a fail-closed seat-quota stop, and zero fallback to paid API keys or alternate accounts.
 3. **`docker-compose-plugin` on `ws` is approved (01:42 GMT).** Installing `docker-compose-plugin` on `ws` is approved and installed (`Docker Compose version 5.8.0` verified 7 Dec 2026). Keep `docker compose version` as a live precondition in Check 1.
 4. **One free Snyk account for `snyk-agent-scan` is approved for `ws` pr-gate only (01:42 GMT).** One free Snyk account for `snyk-agent-scan` is approved. Its token lives on `ws` only at `~/.config/pr-gate/snyk.env` as `SNYK_TOKEN`, is used strictly by the `ws` pr-gate scan with pass/fail output only, and is never placed in public CI or containers (Check 9 unsets `SNYK_TOKEN`, Check 11 blocks it from images and containers, and Part B unsets it). This document references that file by path and variable name only and never reads, prints, or copies it.
 5. **[SUPERSEDED by Decision 7] Seat CLI, model snapshot, v10 caps, and Claude overage off (02:17 GMT).** Matt initially selected `"Claude Code with Sonnet 5.5"` with Claude overage off. Superseded at 03:10 GMT by Decision 7 after the Opus second review flagged Anthropic OAuth proxy-terms restrictions.

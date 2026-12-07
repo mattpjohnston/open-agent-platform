@@ -2,6 +2,7 @@
 # One token per line, compared case-insensitively.
 /correct
 /no-prose
+authtrack
 bezos/observer
 coding-factory
 coding_factory
@@ -20,6 +21,7 @@ papercut
 papercut_id
 papercuts
 seat-subscription
+seat_subscription
 skill-workshop
 skill_half_life
 skill_half_life_delta
