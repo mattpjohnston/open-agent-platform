@@ -182,9 +182,10 @@ def _parity_warnings(
             out.append(DiffWarning(code, msg, key, ids))
     c_durs = [_duration_s(f.provenance) for f, _ in c_entries]
     v_durs = [_duration_s(f.provenance) for f, _ in v_entries]
-    c_med, v_med = float(statistics.median(c_durs)), float(statistics.median(v_durs))
+    c_med = float(statistics.median(c_durs))
     if any(not _within_tol(d, c_med, win_tol) for d in (*c_durs, *v_durs)):
-        msg = f"window duration mismatch for {key}: control_s={c_med:.3f} variable_s={v_med:.3f}"
+        cs, vs = [round(d, 3) for d in c_durs], [round(d, 3) for d in v_durs]
+        msg = f"window duration mismatch for {key}: control_s={cs} variable_s={vs}"
         out.append(DiffWarning(WarningCode.WINDOW_DURATION_MISMATCH, msg, key, ids))
     return tuple(out)
 

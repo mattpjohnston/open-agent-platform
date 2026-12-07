@@ -159,7 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
     try:
         return _run_collect(args) if args.command == "collect" else _run_diff(args)
-    except (OSError, ValueError, sqlite3.Error) as err:
+    except (OSError, OverflowError, ValueError, sqlite3.Error) as err:
         print(json.dumps({"error": str(err)}, sort_keys=True), file=sys.stderr)
         return 1
 

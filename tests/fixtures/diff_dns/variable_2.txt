@@ -1,6 +1,11 @@
 ; <<>> DiG 9.18.28 <<>> storage.internal A
+;; global options: +cmd
 ;; Got answer:
-;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 51031
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 53761
+;; flags: qr rd ra; QUERY: 1, ANSWER: 22, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 65494
 ;; QUESTION SECTION:
 ;storage.internal.		IN	A
 
@@ -29,11 +34,18 @@ storage.internal.	30	IN	A	10.42.3.21
 storage.internal.	30	IN	A	10.42.3.22
 
 ;; Query time: 12 msec
-;; WHEN: 2026-12-07T18:00:00Z
+;; SERVER: 127.0.0.53#53(127.0.0.53) (UDP)
+;; WHEN: Mon Dec 07 18:00:00 UTC 2026
+;; MSG SIZE  rcvd: 397
 
 ; <<>> DiG 9.18.28 <<>> health.internal A
+;; global options: +cmd
 ;; Got answer:
-;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 51032
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 19248
+;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 65494
 ;; QUESTION SECTION:
 ;health.internal.		IN	A
 
@@ -41,4 +53,6 @@ storage.internal.	30	IN	A	10.42.3.22
 health.internal.	30	IN	A	10.42.1.10
 
 ;; Query time: 13 msec
-;; WHEN: 2026-12-07T18:01:00Z
+;; SERVER: 127.0.0.53#53(127.0.0.53) (UDP)
+;; WHEN: Mon Dec 07 18:01:00 UTC 2026
+;; MSG SIZE  rcvd: 60

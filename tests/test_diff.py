@@ -290,6 +290,69 @@ def test_multiple_provenance_mismatches_and_point_in_time_windows() -> None:
     )
     mixed_report = diff_control_vs_variable(ctrl, mixed_var)
     assert [w.code for w in mixed_report.warnings] == [WarningCode.WINDOW_DURATION_MISMATCH]
+    assert "control_s=[60.0]" in mixed_report.warnings[0].message
+    assert "variable_s=[60.0, 60.0, 600.0]" in mixed_report.warnings[0].message
+
+    ctrl_drift = (
+        _make_fact(role="control", instance_id="c1", metrics={"m": 10}),
+        _make_fact(role="control", instance_id="c2", metrics={"m": 10}),
+        _make_fact(
+            role="control", instance_id="c3", metrics={"m": 10}, window_end="2026-12-07T18:10:00Z"
+        ),
+    )
+    drift_report = diff_control_vs_variable(
+        ctrl_drift, (_make_fact(role="variable", instance_id="v1", metrics={"m": 50}),)
+    )
+    assert [w.code for w in drift_report.warnings] == [WarningCode.WINDOW_DURATION_MISMATCH]
+    assert "control_s=[60.0, 60.0, 600.0]" in drift_report.warnings[0].message
+    assert "variable_s=[60.0]" in drift_report.warnings[0].message
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_code"),
+    [
+        ({"collector": "local-log"}, WarningCode.COLLECTOR_MISMATCH),
+        ({"tool_version": "oap-0.2.0"}, WarningCode.TOOL_VERSION_MISMATCH),
+        ({"target": "billing-client"}, WarningCode.TARGET_MISMATCH),
+    ],
+)
+def test_within_side_provenance_drift_flags_inconclusive(
+    overrides: dict[str, str], expected_code: WarningCode
+) -> None:
+    def _pair(role: FactRole, prefix: str) -> tuple[Fact, Fact]:
+        return (
+            _make_fact(role=role, instance_id=f"{prefix}1", metrics={"m": 5}),
+            _make_fact(
+                role=role,
+                instance_id=f"{prefix}2",
+                metrics={"m": 5 if role == "control" else 50},
+                collector=overrides.get("collector", "dns-capture"),
+                tool_version=overrides.get("tool_version", "oap-0.1.0"),
+                target=overrides.get("target", "storage-client"),
+            ),
+        )
+
+    both_mixed = diff_control_vs_variable(_pair("control", "c"), _pair("variable", "v"))
+    assert both_mixed.signals == ()
+    assert [w.code for w in both_mixed.warnings] == [expected_code]
+
+    ctrl_mixed = diff_control_vs_variable(
+        _pair("control", "c"), (_make_fact(role="variable", instance_id="v1", metrics={"m": 50}),)
+    )
+    assert ctrl_mixed.signals == ()
+    assert [w.code for w in ctrl_mixed.warnings] == [expected_code]
+
+
+def test_disagreeing_non_numeric_controls_classify_as_noise() -> None:
+    report = diff_control_vs_variable(
+        (
+            _make_fact(role="control", instance_id="c1", metrics={"mode": "a", "enabled": True}),
+            _make_fact(role="control", instance_id="c2", metrics={"mode": "b", "enabled": False}),
+        ),
+        (_make_fact(role="variable", instance_id="v1", metrics={"mode": "c", "enabled": False}),),
+    )
+    assert report.signals == ()
+    assert {d.metric_key for d in report.noise} == {"mode", "enabled"}
 
 
 def test_shared_bug_control_all_noise_and_failure_indicator_warnings() -> None:
