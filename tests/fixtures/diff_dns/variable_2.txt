@@ -1,0 +1,44 @@
+; <<>> DiG 9.18.28 <<>> storage.internal A
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 51031
+;; QUESTION SECTION:
+;storage.internal.		IN	A
+
+;; ANSWER SECTION:
+storage.internal.	30	IN	A	10.42.3.1
+storage.internal.	30	IN	A	10.42.3.2
+storage.internal.	30	IN	A	10.42.3.3
+storage.internal.	30	IN	A	10.42.3.4
+storage.internal.	30	IN	A	10.42.3.5
+storage.internal.	30	IN	A	10.42.3.6
+storage.internal.	30	IN	A	10.42.3.7
+storage.internal.	30	IN	A	10.42.3.8
+storage.internal.	30	IN	A	10.42.3.9
+storage.internal.	30	IN	A	10.42.3.10
+storage.internal.	30	IN	A	10.42.3.11
+storage.internal.	30	IN	A	10.42.3.12
+storage.internal.	30	IN	A	10.42.3.13
+storage.internal.	30	IN	A	10.42.3.14
+storage.internal.	30	IN	A	10.42.3.15
+storage.internal.	30	IN	A	10.42.3.16
+storage.internal.	30	IN	A	10.42.3.17
+storage.internal.	30	IN	A	10.42.3.18
+storage.internal.	30	IN	A	10.42.3.19
+storage.internal.	30	IN	A	10.42.3.20
+storage.internal.	30	IN	A	10.42.3.21
+storage.internal.	30	IN	A	10.42.3.22
+
+;; Query time: 12 msec
+;; WHEN: 2026-12-07T18:00:00Z
+
+; <<>> DiG 9.18.28 <<>> health.internal A
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 51032
+;; QUESTION SECTION:
+;health.internal.		IN	A
+
+;; ANSWER SECTION:
+health.internal.	30	IN	A	10.42.1.10
+
+;; Query time: 13 msec
+;; WHEN: 2026-12-07T18:01:00Z

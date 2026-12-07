@@ -1,0 +1,27 @@
+; <<>> DiG 9.18.28 <<>> storage.internal A
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 51001
+;; QUESTION SECTION:
+;storage.internal.		IN	A
+
+;; ANSWER SECTION:
+storage.internal.	30	IN	A	10.42.0.11
+storage.internal.	30	IN	A	10.42.0.12
+storage.internal.	30	IN	A	10.42.0.13
+storage.internal.	30	IN	A	10.42.0.14
+storage.internal.	30	IN	A	10.42.0.15
+
+;; Query time: 12 msec
+;; WHEN: 2026-12-07T18:00:00Z
+
+; <<>> DiG 9.18.28 <<>> health.internal A
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 51002
+;; QUESTION SECTION:
+;health.internal.		IN	A
+
+;; ANSWER SECTION:
+health.internal.	30	IN	A	10.42.1.10
+
+;; Query time: 11 msec
+;; WHEN: 2026-12-07T18:01:00Z
