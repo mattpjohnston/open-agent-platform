@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+check_root="${OAP_REPO_ROOT:-${repo_root}}"
+cd "${repo_root}"
+
+tracked="$(git -C "${check_root}" ls-files)"
+if mcp_files="$(printf '%s\n' "${tracked}" | grep -E '(^|/)\.mcp\.json$')"; then
+    echo "error: committed .mcp.json files are forbidden:" >&2
+    printf '%s\n' "${mcp_files}" >&2
+    exit 1
+fi
+
+uv run --frozen ruff check .
+uv run --frozen ruff format --check .
+uv run --frozen mypy src tests
+uv run --frozen pytest
