@@ -1,4 +1,4 @@
-"""Reality access: secret redaction, graduated read-only leases, Fact store, and collectors."""
+"""Reality access: secret redaction, read-only leases, Fact store, and collectors."""
 
 from oap.evidence.collectors import CollectionRequest, CollectorKind, collect_evidence
 from oap.evidence.leases import AuditLog, check_lease_preconditions, collect_fact
