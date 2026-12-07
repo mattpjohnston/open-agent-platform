@@ -28,53 +28,42 @@ class FactIntegrityError(ValueError):
     """Raised when stored JSONL, SQLite index, or artifacts fail integrity checks."""
 
 
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS facts (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    fact_id TEXT NOT NULL UNIQUE,
-    role TEXT NOT NULL CHECK (role IN ('control', 'variable', 'repro')),
-    target TEXT NOT NULL CHECK (length(target) > 0),
-    layer INTEGER NOT NULL CHECK (layer IN (1, 2, 3, 4)),
-    instance_id TEXT NOT NULL CHECK (length(instance_id) > 0),
-    collector TEXT NOT NULL CHECK (length(collector) > 0),
-    redaction_applied INTEGER NOT NULL CHECK (redaction_applied = 1),
-    fact_json TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_facts_target_layer ON facts (target, layer, seq);
-CREATE INDEX IF NOT EXISTS idx_facts_role_target ON facts (role, target, seq);
-CREATE TRIGGER IF NOT EXISTS trg_facts_no_update BEFORE UPDATE ON facts
-BEGIN SELECT RAISE(ABORT, 'facts are immutable'); END;
-CREATE TRIGGER IF NOT EXISTS trg_facts_no_delete BEFORE DELETE ON facts
-BEGIN SELECT RAISE(ABORT, 'facts are immutable'); END;
-"""
-_INSERT_SQL = (
-    "INSERT OR IGNORE INTO facts "
-    "(fact_id, role, target, layer, instance_id, collector, redaction_applied, fact_json) "
-    "VALUES (?, ?, ?, ?, ?, ?, 1, ?)"
+_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS facts (seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " fact_id TEXT NOT NULL UNIQUE,"
+    " role TEXT NOT NULL CHECK (role IN ('control','variable','repro')),"
+    " target TEXT NOT NULL CHECK (length(target)>0),"
+    " layer INTEGER NOT NULL CHECK (layer IN (1,2,3,4)),"
+    " instance_id TEXT NOT NULL CHECK (length(instance_id)>0),"
+    " collector TEXT NOT NULL CHECK (length(collector)>0),"
+    " redaction_applied INTEGER NOT NULL CHECK (redaction_applied=1), fact_json TEXT NOT NULL);"
+    "CREATE INDEX IF NOT EXISTS idx_tl ON facts (target, layer, seq);"
+    "CREATE INDEX IF NOT EXISTS idx_rt ON facts (role, target, seq);"
+    "CREATE TRIGGER IF NOT EXISTS trg_no_upd BEFORE UPDATE ON facts"
+    " BEGIN SELECT RAISE(ABORT,'facts are immutable'); END;"
+    "CREATE TRIGGER IF NOT EXISTS trg_no_del BEFORE DELETE ON facts"
+    " BEGIN SELECT RAISE(ABORT,'facts are immutable'); END;"
 )
-_QUERY_SQL = (
-    "SELECT fact_json FROM facts WHERE (:role IS NULL OR role = :role) "
-    "AND (:target IS NULL OR target = :target) AND (:layer IS NULL OR layer = :layer) "
-    "AND (:instance_id IS NULL OR instance_id = :instance_id) "
-    "AND (:collector IS NULL OR collector = :collector) ORDER BY seq ASC LIMIT :limit"
+_INS = (
+    "INSERT OR IGNORE INTO facts"
+    " (fact_id,role,target,layer,instance_id,collector,redaction_applied,fact_json)"
+    " VALUES (?,?,?,?,?,?,1,?)"
+)
+_QRY = (
+    "SELECT fact_json FROM facts WHERE (:role IS NULL OR role=:role)"
+    " AND (:target IS NULL OR target=:target) AND (:layer IS NULL OR layer=:layer)"
+    " AND (:instance_id IS NULL OR instance_id=:instance_id)"
+    " AND (:collector IS NULL OR collector=:collector) ORDER BY seq ASC LIMIT :limit"
 )
 
 
-def _serialize(fact: Fact) -> str:
-    return json.dumps(fact.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
+def _dump(f: Fact) -> str:
+    return json.dumps(f.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _params(fact: Fact, payload: str) -> tuple[object, ...]:
-    p = fact.provenance
-    return (
-        str(fact.fact_id),
-        fact.role,
-        p.target,
-        int(p.layer),
-        fact.instance_id,
-        p.collector,
-        payload,
-    )
+def _row(f: Fact, js: str) -> tuple[object, ...]:
+    p = f.provenance
+    return (str(f.fact_id), f.role, p.target, int(p.layer), f.instance_id, p.collector, js)
 
 
 class FactStore:
@@ -88,8 +77,17 @@ class FactStore:
         self._conn = sqlite3.connect(self.db_path, isolation_level=None)
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA busy_timeout = 5000")
-        self._conn.executescript(_SCHEMA_SQL)
-        self._sync_index_from_jsonl_if_empty()
+        self._conn.executescript(_SCHEMA)
+        row = self._conn.execute("SELECT COUNT(*) FROM facts").fetchone()
+        if not (row and int(row[0]) > 0) and (facts := self._load_jsonl()):
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for fact in facts:
+                    self._conn.execute(_INS, _row(fact, _dump(fact)))
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def close(self) -> None:
         self._conn.close()
@@ -121,23 +119,6 @@ class FactStore:
             facts.append(fact)
         return facts
 
-    def _sync_index_from_jsonl_if_empty(self) -> None:
-        row = self._conn.execute("SELECT COUNT(*) FROM facts").fetchone()
-        if (
-            (row and int(row[0]) > 0)
-            or not self.jsonl_path.is_file()
-            or not (facts := self._load_jsonl())
-        ):
-            return
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            for fact in facts:
-                self._conn.execute(_INSERT_SQL, _params(fact, _serialize(fact)))
-            self._conn.execute("COMMIT")
-        except Exception:
-            self._conn.execute("ROLLBACK")
-            raise
-
     def write_raw_artifact(self, scrubbed_text: str) -> str:
         """Write an immutable scrubbed raw capture and return its relative ref."""
         if contains_unredacted_secret(scrubbed_text, self._redactor):
@@ -162,7 +143,6 @@ class FactStore:
         return f"artifacts/{name}"
 
     def read_raw_artifact(self, ref: str) -> str:
-        """Read a stored scrubbed raw artifact by its relative reference."""
         cand = self._resolve_artifact(ref)
         if not cand.is_file():
             raise FileNotFoundError(f"Raw artifact not found: {ref}")
@@ -173,7 +153,7 @@ class FactStore:
         check_fact_redacted(fact, self._redactor)
         if fact.raw_artifact_ref is not None:
             self._resolve_artifact(fact.raw_artifact_ref)
-        payload = _serialize(fact)
+        payload = _dump(fact)
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             existing = self._conn.execute(
@@ -184,7 +164,7 @@ class FactStore:
                 if Fact.from_dict(json.loads(str(existing[0]))) != fact:
                     raise FactImmutabilityError(f"Fact {fact.fact_id} conflicts with stored data.")
                 return False
-            self._conn.execute(_INSERT_SQL, _params(fact, payload))
+            self._conn.execute(_INS, _row(fact, payload))
             with self.jsonl_path.open("a", encoding="utf-8") as fh:
                 fh.write(payload + "\n")
                 fh.flush()
@@ -222,7 +202,7 @@ class FactStore:
             "collector": collector,
             "limit": -1 if limit is None else limit,
         }
-        rows = self._conn.execute(_QUERY_SQL, params).fetchall()
+        rows = self._conn.execute(_QRY, params).fetchall()
         return tuple(Fact.from_dict(json.loads(str(r[0]))) for r in rows)
 
     def all_facts(self) -> tuple[Fact, ...]:

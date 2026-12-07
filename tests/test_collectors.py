@@ -422,3 +422,86 @@ def test_collectors_reject_malformed_inputs_and_archive_security_escapes(tmp_pat
     (bad_dir / "link.txt").symlink_to(outside)
     with pytest.raises(ValueError, match="Symlink"):
         collect_evidence("sysdiagnose", bad_dir, req)
+
+    # OTLP lines with explicit null scopeSpans / spans must not raise TypeError
+    null_otel = tmp_path / "null_spans.jsonl"
+    null_otel.write_text(
+        json.dumps({"resourceSpans": [{"scopeSpans": None}, {"scopeSpans": [{"spans": None}]}]})
+        + "\n"
+        + json.dumps({"name": "health.ping", "duration_ms": 1.0, "status": "OK"})
+        + "\n",
+        encoding="utf-8",
+    )
+    null_res = collect_evidence("otel-jsonl", null_otel, req)
+    assert null_res.fact is not None
+    assert null_res.fact.metrics_dict()["span_count"] == 1
+
+
+def test_collect_evidence_stores_benign_english_logs_and_blocks_or_scrubs_r3_bypasses(
+    tmp_path: Path, fake_secrets: FakeSecrets
+) -> None:
+    benign_lines = [
+        "2026-12-07T18:00:00Z ERROR basic authentication failed on worker 3",
+        "2026-12-07T18:00:01Z INFO basic validation passed for config",
+        "2026-12-07T18:00:02Z INFO Basic settings loaded cleanly",
+        "2026-12-07T18:00:03Z INFO bearer checking completed",
+        "2026-12-07T18:00:04Z INFO parsed token\n=count",
+        "2026-12-07T18:00:05Z ERROR invalid token: Optional[str]",
+        "2026-12-07T18:00:06Z INFO password: required for admin login",
+        "2026-12-07T18:00:07Z WARN api_key: missing",
+    ]
+    benign_log = tmp_path / "benign.log"
+    benign_log.write_text("\n".join(benign_lines) + "\n", encoding="utf-8")
+
+    kv = fake_secrets.kv_secret
+    ghp = fake_secrets.github_pat
+    pem_open = fake_secrets.pem_truncated.splitlines()[0]
+    bypass_log = tmp_path / "r3_bypasses.log"
+    bypass_log.write_text(
+        "\n".join(
+            [
+                f"err={pem_open}%0AFAKEBASE64KEYBODY0123456789ABCDEF",
+                json.dumps({"a": json.dumps({"k": fake_secrets.pem_truncated})}),
+                f"{fake_secrets.pem_truncated} \nSECONDLINEKEYBODY012345",
+                f"{pem_open}\nProc-Type: 4,ENCRYPTED\n\nFAKEBASE64KEYBODY0123456789ABCDEF",
+                "-----BEGIN "
+                + "PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\n"
+                + "FAKEBASE64KEYBODY0123456789ABCDEF\n-----END "
+                + "PGP PRIVATE KEY BLOCK-----",
+                f"https://x.test/?api_key%3Dpart1%20{kv}",
+                f"https://x.test/?api_key%3Dpart1%26{kv}",
+                f"https://x.test/?x={fake_secrets.oauth_ya29[:5]}abc%2F{kv}0123456789",
+                f"Authorization: ApiKey {kv}",
+                f'"{ghp[:10]}\n{ghp[10:]}"',
+                f"val={ghp[:10]}\n{ghp[10:]},ok=1",
+                json.dumps({"a": json.dumps({"b": json.dumps({"api_key": kv})})}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with FactStore(tmp_path / "store") as store:
+        req = CollectionRequest(
+            lease=_full_lease(),
+            role="control",
+            instance_id="host-1",
+            target="storage-client",
+            now_epoch=1000,
+            store=store,
+        )
+        res_benign = collect_evidence("local-log", benign_log, req)
+        assert res_benign.fact is not None
+        assert res_benign.fact.redactions_count == 0
+        assert res_benign.fact.raw_artifact_ref is not None
+        stored_benign = store.read_raw_artifact(res_benign.fact.raw_artifact_ref)
+        assert stored_benign == benign_log.read_text(encoding="utf-8")
+
+        res_bypass = collect_evidence("local-log", bypass_log, req)
+        assert res_bypass.fact is not None
+        assert res_bypass.fact.redactions_count >= 12
+        assert res_bypass.fact.raw_artifact_ref is not None
+        stored_bypass = store.read_raw_artifact(res_bypass.fact.raw_artifact_ref)
+        for leak in (kv, ghp[10:], "FAKEBASE64KEYBODY", "SECONDLINEKEYBODY"):
+            assert leak not in stored_bypass
+        assert store.verify_integrity() == 2
