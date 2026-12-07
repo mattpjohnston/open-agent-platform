@@ -7,7 +7,8 @@ import os
 import subprocess
 from pathlib import Path
 
-from oap.evidence import DEFAULT_SECRET_RULES, SecretRedactor, contains_unredacted_secret
+from oap.evidence import SecretRedactor, contains_unredacted_secret
+from oap.evidence.redaction import DEFAULT_SECRET_RULES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
@@ -23,6 +24,13 @@ FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
         "presidio_analyzer",
         "presidio_anonymizer",
         "spacy",
+        "urllib",
+        "urllib3",
+        "http",
+        "httpx",
+        "requests",
+        "aiohttp",
+        "socket",
     }
 )
 
@@ -69,7 +77,7 @@ def test_repo_has_no_committed_mcp_json_files() -> None:
     assert offending == []
 
 
-def test_src_oap_imports_zero_cloud_ssh_or_presidio_packages() -> None:
+def test_src_oap_imports_zero_cloud_ssh_network_or_presidio_packages() -> None:
     violations: list[str] = []
     for py_file in sorted((REPO_ROOT / "src" / "oap").rglob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -93,7 +101,7 @@ def test_fixtures_and_code_contain_no_secret_shaped_literals() -> None:
             assert not contains_unredacted_secret(text), f"Secret-shaped literal found in {path}"
 
     token_only_redactor = SecretRedactor(
-        rules=(*DEFAULT_SECRET_RULES[:2], *DEFAULT_SECRET_RULES[4:11])
+        rules=(*DEFAULT_SECRET_RULES[:2], *DEFAULT_SECRET_RULES[5:12])
     )
     for root in (REPO_ROOT / "src", REPO_ROOT / "tests"):
         for path in sorted(root.rglob("*.py")):

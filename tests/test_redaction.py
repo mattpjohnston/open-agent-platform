@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import pytest
+
 from oap.evidence import (
     DEFAULT_SECRET_REDACTOR,
     REDACTED,
@@ -64,27 +66,95 @@ def test_secret_redactor_scrubs_all_required_secret_classes(fake_secrets: FakeSe
     json_clean, _ = redactor.redact(
         json.dumps({"access_token": fake_secrets.kv_secret, "ok": True})
     )
-    parsed = json.loads(json_clean)
-    assert parsed == {"access_token": REDACTED, "ok": True}
+    assert json.loads(json_clean) == {"access_token": REDACTED, "ok": True}
 
     url_clean, _ = redactor.redact(
         f"postgres://svc:{fake_secrets.url_password}@db.internal:5432/app"
     )
-    assert fake_secrets.url_password not in url_clean
     assert url_clean == f"postgres://svc:{REDACTED}@db.internal:5432/app"
 
     kv_clean, _ = redactor.redact(f"api_key={fake_secrets.kv_secret}&region=eu")
     assert kv_clean == f"api_key={REDACTED}&region=eu"
 
 
-def test_secret_redactor_preserves_benign_identifiers_and_json_nulls() -> None:
+def test_secret_redactor_closes_encoded_json_pem_key_and_multiline_bypasses(
+    fake_secrets: FakeSecrets,
+) -> None:
+    kv = fake_secrets.kv_secret
+    bearer = fake_secrets.bearer_token
+    ghp = fake_secrets.github_pat
+    sk = fake_secrets.api_sk
+    ya29 = fake_secrets.oauth_ya29
+    jwt = fake_secrets.jwt_token
+    pem_trunc = fake_secrets.pem_truncated
+    pem_pct = pem_trunc.replace(" ", "%20").replace("\n", "%0A").replace("-", "%2D")
+
+    cases = [
+        # P0-2: escaped JSON, apostrophes, escaped quotes
+        ("json_nested_escaped", json.dumps({"msg": json.dumps({"api_key": kv})}), kv),
+        ("json_apostrophe", json.dumps({"password": f"don't-{kv}"}), kv),
+        ("json_escaped_quote", json.dumps({"password": f'a"b-{kv}'}), kv),
+        # P0-3: JSON-escaped, indented, and short-lined truncated PEM
+        ("json_pem_trunc", json.dumps({"err": pem_trunc}), "FAKEBASE64KEYBODY"),
+        ("pem_indented", "  " + pem_trunc.replace("\n", "\n  "), "FAKEBASE64KEYBODY"),
+        ("pem_short_last", f"{pem_trunc}\nSHORTKEY123=", "SHORTKEY123="),
+        # P0-4: URL-encoded assignments, headers, tokens, PEM, userinfo
+        ("url_kv_eq", f"https://app.internal/cb?next=https%3A%2F%2Fx%2F%3Fapi_key%3D{kv}", kv),
+        ("url_bearer_pct20", f"Authorization%3A%20Bearer%20{bearer}", bearer),
+        ("url_bearer_plus", f"Authorization:+Bearer+{bearer}", bearer),
+        ("url_ya29_pct2e", f"t={ya29.replace('.', '%2E')}", "fake0fake0"),
+        ("url_sk_pct2d", f"t={sk.replace('-', '%2D')}", "fake0fake0"),
+        ("url_ghp_pct5f", f"t={ghp.replace('_', '%5F')}", "fake0fake0"),
+        ("url_jwt_pct2e", f"t={jwt.replace('.', '%2E')}", "eyJaaaaaaaaaaaaaa"),
+        ("url_pem_pct0a", pem_pct, "FAKEBASE64KEYBODY"),
+        ("url_userinfo", f"postgres%3A%2F%2Fsvc%3A{kv}%40db.internal%2Fapp", kv),
+        ("ya29_pct2b", f"token=ya29.a0%2B{kv}", kv),
+        # P0-5: omitted keys, JSON Token/short Bearer, special chars, prefix lookaheads
+        ("json_api_token", json.dumps({"api_token": kv}), kv),
+        ("json_session_token", json.dumps({"session_token": kv}), kv),
+        ("kv_api_token", f"api_token={kv}", kv),
+        ("kv_secret_key", f"aws_secret_access_key={kv}", kv),
+        ("basic_alpha_b64", "Basic " + "dXNl" + "cjpwYXNz", "dXNl" + "cjpwYXNz"),
+        ("url_double_encoded", f"https://app.internal/?q=api_key%253D{kv}", kv),
+        ("json_auth_token", json.dumps({"authorization": f"Token {bearer}"}), bearer),
+        ("json_short_bearer", json.dumps({"authorization": "Bearer short_tok_99"}), "short_tok_99"),
+        ("bearer_special_char", f"Authorization: Bearer tok!{bearer}", bearer),
+        ("kv_null_prefix", f"api_key=null-{kv}", kv),
+        ("kv_redacted_prefix", f"api_key={REDACTED}{kv}", kv),
+        ("delimited_sk", f"host-{sk}", sk),
+        ("delimited_ghp", f"key_{ghp}", ghp),
+        # P0-6: multiline quoted KV and line-wrapped tokens
+        ("split_bearer_nl", f"Authorization: Bearer\n  {bearer}", bearer),
+        ("split_kv_nl", f"api_key=\n{kv}", kv),
+        ("multiline_quoted_kv", f'api_key="line1\n{kv}"', kv),
+        ("wrapped_ghp", ghp[:10] + "\n" + ghp[10:], ghp[10:]),
+        ("wrapped_ya29", ya29[:12] + "\n" + ya29[12:], ya29[12:]),
+    ]
+
+    for label, raw, leak_substr in cases:
+        cleaned, count = DEFAULT_SECRET_REDACTOR.redact(raw)
+        assert count >= 1, f"{label}: expected redaction"
+        assert leak_substr not in cleaned, f"{label}: leaked in {cleaned!r}"
+        assert not contains_unredacted_secret(cleaned), f"{label}: still matched {cleaned!r}"
+        again, second = DEFAULT_SECRET_REDACTOR.redact(cleaned)
+        assert again == cleaned, f"{label}: not idempotent"
+        assert second == 0, f"{label}: second pass reported {second}"
+
+    # Deeply nested JSON (3 levels of escaping) must still fail closed at the boundary check.
+    triple_nested = json.dumps({"a": json.dumps({"b": json.dumps({"api_key": kv})})})
+    assert contains_unredacted_secret(triple_nested)
+
+
+def test_secret_redactor_preserves_benign_identifiers_types_and_json_nulls() -> None:
     benign = (
         "disk-utilization-metric-01 task-scheduler-worker-99 sk_buff_allocator_count "
-        'token_count=42 max_tokens=100 {"api_key": null, "has_secret": false}'
+        'token_count=42 max_tokens=100 {"api_key": null, "has_secret": false} '
+        "url_password: str token = line.lower() https://example.com/hello%20world"
     )
     cleaned, count = DEFAULT_SECRET_REDACTOR.redact(benign)
     assert cleaned == benign
     assert count == 0
+    assert not contains_unredacted_secret(benign)
 
 
 def test_combined_key_and_token_redacts_once_without_double_count(
@@ -106,7 +176,7 @@ def test_combined_key_and_token_redacts_once_without_double_count(
     }
 
 
-def test_redact_metrics_scrubs_strings_and_preserves_scalars(fake_secrets: FakeSecrets) -> None:
+def test_redact_metrics_scrubs_strings_and_rejects_secret_keys(fake_secrets: FakeSecrets) -> None:
     cleaned, count = redact_metrics(
         {
             "dns_addresses": 400,
@@ -122,6 +192,8 @@ def test_redact_metrics_scrubs_strings_and_preserves_scalars(fake_secrets: FakeS
         "latency_ms": 12.5,
         "ok": True,
     }
+    with pytest.raises(ValueError, match="Metric key"):
+        redact_metrics({f"key_{fake_secrets.github_pat}": 1})
 
 
 def test_custom_redactor_protocol_substitutes_cleanly() -> None:

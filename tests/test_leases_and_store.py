@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import sqlite3
 from typing import TYPE_CHECKING, Any, cast
 
@@ -53,11 +54,12 @@ def _make_lease(
 
 def _make_prov(
     *,
+    source: str = "service.log",
     layer: SignalLayer = SignalLayer.L1_DEFAULT,
     target: str = "storage-client",
 ) -> Provenance:
     return Provenance(
-        source="service.log",
+        source=source,
         layer=layer,
         target=target,
         window_start="2026-12-07T18:00:00Z",
@@ -235,37 +237,86 @@ def test_lease_rejections_and_append_only_audit_log(tmp_path: Path) -> None:
     assert all(not entry.allowed and entry.bytes_returned == 0 for entry in reloaded)
 
 
-def test_store_rejects_unredacted_writes_at_every_boundary(
+def test_store_rejects_unredacted_writes_across_all_fact_fields_and_encodings(
     tmp_path: Path, fake_secrets: FakeSecrets
 ) -> None:
     prov = _make_prov()
     with FactStore(tmp_path / "store") as store:
-        leaky_summary_fact = Fact.create(
-            role="variable",
-            instance_id="host-1",
-            provenance=prov,
-            metrics={"errors": 1},
-            summary=f"leaked {fake_secrets.github_pat}",
-            redactions_count=0,
-        )
-        with pytest.raises(UnredactedWriteError):
-            store.append(leaky_summary_fact)
-
-        leaky_metric_fact = Fact.create(
-            role="variable",
-            instance_id="host-1",
-            provenance=prov,
-            metrics={"header": f"Bearer {fake_secrets.bearer_token}"},
-            summary="clean summary",
-            redactions_count=0,
-        )
-        with pytest.raises(UnredactedWriteError):
-            store.append(leaky_metric_fact)
+        leaky_facts = [
+            Fact.create(
+                role="variable",
+                instance_id="host-1",
+                provenance=prov,
+                metrics={"errors": 1},
+                summary=f"leaked {fake_secrets.github_pat}",
+                redactions_count=0,
+            ),
+            Fact.create(
+                role="variable",
+                instance_id="host-1",
+                provenance=prov,
+                metrics={"header": f"Bearer {fake_secrets.bearer_token}"},
+                summary="clean summary",
+                redactions_count=0,
+            ),
+            # P0-1: metadata fields and metric keys must also fail closed
+            Fact.create(
+                role="variable",
+                instance_id=f"host-{fake_secrets.api_sk}",
+                provenance=prov,
+                metrics={"errors": 1},
+                summary="clean",
+                redactions_count=0,
+            ),
+            Fact.create(
+                role="variable",
+                instance_id="host-1",
+                provenance=_make_prov(source=f"log-{fake_secrets.github_pat}.log"),
+                metrics={"errors": 1},
+                summary="clean",
+                redactions_count=0,
+            ),
+            Fact.create(
+                role="variable",
+                instance_id="host-1",
+                provenance=_make_prov(target=f"svc-{fake_secrets.api_sk}"),
+                metrics={"errors": 1},
+                summary="clean",
+                redactions_count=0,
+            ),
+            Fact.create(
+                role="variable",
+                instance_id="host-1",
+                provenance=prov,
+                metrics={f"key_{fake_secrets.github_pat}": 1},
+                summary="clean",
+                redactions_count=0,
+            ),
+            # Structural decoded-form boundary check (deeply escaped JSON)
+            Fact.create(
+                role="variable",
+                instance_id="host-1",
+                provenance=prov,
+                metrics={"errors": 1},
+                summary=json.dumps(
+                    {"a": json.dumps({"b": json.dumps({"api_key": fake_secrets.kv_secret})})}
+                ),
+                redactions_count=0,
+            ),
+        ]
+        for fact in leaky_facts:
+            with pytest.raises(UnredactedWriteError):
+                store.append(fact)
 
         with pytest.raises(UnredactedWriteError):
             store.write_raw_artifact(f"token={fake_secrets.oauth_ya29}")
 
-        with pytest.raises(ValueError, match="raw_artifact_ref"):
+        with pytest.raises(UnredactedWriteError):
+            store.write_raw_artifact(
+                f"https://cb.test/?next=https%3A%2F%2Fx%2F%3Fapi_key%3D{fake_secrets.kv_secret}"
+            )
+
+        with pytest.raises(UnredactedWriteError, match="raw_artifact_ref"):
             collect_fact(
                 lease=_make_lease(),
                 now_epoch=1000,
@@ -277,6 +328,32 @@ def test_store_rejects_unredacted_writes_at_every_boundary(
                 summary="clean",
                 raw_artifact_ref=f"artifacts/{fake_secrets.github_pat}.txt",
             )
+
+        bad_target = f"svc-{fake_secrets.api_sk}"
+        with pytest.raises(UnredactedWriteError, match=r"provenance\.target"):
+            collect_fact(
+                lease=_make_lease(target=bad_target),
+                now_epoch=1000,
+                current_qps=1.0,
+                role="variable",
+                instance_id="host-1",
+                provenance=_make_prov(target=bad_target),
+                metrics={"errors": 1},
+                summary="clean",
+            )
+
+        # P2-10: non-artifacts/ escaping ref rejected on append and on verify_integrity
+        escaping_fact = Fact.create(
+            role="control",
+            instance_id="host-1",
+            provenance=prov,
+            metrics={"errors": 0},
+            summary="clean",
+            redactions_count=0,
+            raw_artifact_ref="../outside.txt",
+        )
+        with pytest.raises(FactIntegrityError):
+            store.append(escaping_fact)
 
         clean_fact = Fact.create(
             role="control",
@@ -294,6 +371,26 @@ def test_store_rejects_unredacted_writes_at_every_boundary(
             Fact.from_dict(bad_dict)
 
         assert store.all_facts() == ()
+
+    # P2-10: verify_integrity also rejects an escaping ref loaded from disk
+    tamper_root = tmp_path / "tamper_store"
+    tamper_root.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("clean-but-outside", encoding="utf-8")
+    tamper_fact = Fact.create(
+        role="control",
+        instance_id="host-1",
+        provenance=prov,
+        metrics={"errors": 0},
+        summary="clean",
+        redactions_count=0,
+        raw_artifact_ref="../outside.txt",
+    )
+    (tamper_root / "facts.jsonl").write_text(
+        json.dumps(tamper_fact.to_dict(), sort_keys=True) + "\n", encoding="utf-8"
+    )
+    with FactStore(tamper_root) as tamper_store, pytest.raises(FactIntegrityError):
+        tamper_store.verify_integrity()
 
     conn = sqlite3.connect(tmp_path / "store" / "facts.sqlite3")
     try:

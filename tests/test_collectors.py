@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tarfile
 import zipfile
 from typing import TYPE_CHECKING
@@ -15,16 +16,13 @@ from oap.evidence import (
     AuditLog,
     CollectionRequest,
     FactStore,
-    collect_dns_capture,
-    collect_heaptrack,
-    collect_local_log,
-    collect_otel_jsonl,
-    collect_sysdiagnose,
+    collect_evidence,
 )
 from oap.models import AccessLease, AuditReason, LeaseId, SignalLayer
 from tests.conftest import FIXTURES_DIR
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from tests.conftest import FakeSecrets
@@ -65,7 +63,7 @@ def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> 
             store=store,
         )
 
-        log_res = collect_local_log(FIXTURES_DIR / "local_service.log", req)
+        log_res = collect_evidence("local-log", FIXTURES_DIR / "local_service.log", req)
         assert log_res.fact is not None
         assert log_res.fact.provenance.layer is SignalLayer.L1_DEFAULT
         assert log_res.fact.metrics_dict() == {
@@ -75,7 +73,7 @@ def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> 
             "warn_count": 1,
         }
 
-        otel_res = collect_otel_jsonl(FIXTURES_DIR / "otel_spans.jsonl", req)
+        otel_res = collect_evidence("otel-jsonl", FIXTURES_DIR / "otel_spans.jsonl", req)
         assert otel_res.fact is not None
         assert otel_res.fact.provenance.layer is SignalLayer.L1_DEFAULT
         assert otel_res.fact.metrics_dict()["span_count"] == 3
@@ -83,7 +81,7 @@ def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> 
         assert otel_res.fact.metrics_dict()["unique_operations"] == 2
         assert otel_res.fact.metrics_dict()["max_duration_ms"] == 250.0
 
-        dns_res = collect_dns_capture(FIXTURES_DIR / "dns_dig.txt", req)
+        dns_res = collect_evidence("dns-capture", FIXTURES_DIR / "dns_dig.txt", req)
         assert dns_res.fact is not None
         assert dns_res.fact.provenance.layer is SignalLayer.L2_BOUNDARY
         assert dns_res.fact.metrics_dict() == {
@@ -94,7 +92,7 @@ def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> 
             "dns_query_count": 2,
         }
 
-        heap_res = collect_heaptrack(FIXTURES_DIR / "heaptrack_summary.txt", req)
+        heap_res = collect_evidence("heaptrack", FIXTURES_DIR / "heaptrack_summary.txt", req)
         assert heap_res.fact is not None
         assert heap_res.fact.provenance.layer is SignalLayer.L3_PROCESS
         assert heap_res.fact.metrics_dict()["allocation_calls"] == 184_200
@@ -102,7 +100,7 @@ def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> 
         assert heap_res.fact.metrics_dict()["peak_heap_bytes"] == 512_500_000
         assert heap_res.fact.metrics_dict()["leaked_bytes"] == 128_000_000
 
-        sys_res = collect_sysdiagnose(FIXTURES_DIR / "sysdiagnose_bundle", req)
+        sys_res = collect_evidence("sysdiagnose", FIXTURES_DIR / "sysdiagnose_bundle", req)
         assert sys_res.fact is not None
         assert sys_res.fact.provenance.layer is SignalLayer.L4_KERNEL
         assert sys_res.fact.metrics_dict() == {
@@ -118,16 +116,18 @@ def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> 
         assert all(entry.allowed for entry in audit_log.entries())
 
 
-def test_all_collectors_scrub_runtime_synthesized_secrets_from_fixtures(
+def test_all_collectors_scrub_runtime_secrets_including_encoded_nested_and_metadata(
     tmp_path: Path, fake_secrets: FakeSecrets
 ) -> None:
-    log_copy = tmp_path / "dirty.log"
+    # Include a secret in the filename itself and in instance_id (P0-1)
+    log_copy = tmp_path / f"dirty-{fake_secrets.github_pat}.log"
     log_copy.write_text(
         (FIXTURES_DIR / "local_service.log").read_text(encoding="utf-8")
         + f"2026-12-07T18:00:12Z ERROR auth failed token={fake_secrets.github_pat}\n",
         encoding="utf-8",
     )
 
+    # Nested escaped JSON, JSON-escaped truncated PEM, and URL-encoded KV in OTel JSONL
     otel_copy = tmp_path / "dirty_otel.jsonl"
     otel_copy.write_text(
         (FIXTURES_DIR / "otel_spans.jsonl").read_text(encoding="utf-8")
@@ -136,25 +136,24 @@ def test_all_collectors_scrub_runtime_synthesized_secrets_from_fixtures(
                 "name": "auth.verify",
                 "duration_ms": 15.0,
                 "status": "ERROR",
-                "attributes": {"authorization": f"Bearer {fake_secrets.bearer_token}"},
+                "attributes": {
+                    "authorization": f"Bearer {fake_secrets.bearer_token}",
+                    "nested_log": json.dumps({"api_key": fake_secrets.kv_secret}),
+                    "pem_err": fake_secrets.pem_truncated,
+                    "callback": (
+                        f"https://x.test/?next=https%3A%2F%2Fy%2F%3Fapi_key%3D{fake_secrets.kv_secret}"
+                    ),
+                },
             }
         )
         + "\n",
         encoding="utf-8",
     )
 
-    dns_copy = tmp_path / "dirty_dns.jsonl"
+    dns_copy = tmp_path / "dirty_dns.txt"
     dns_copy.write_text(
-        json.dumps(
-            {
-                "query": "storage.internal",
-                "answers": ["10.0.0.1", "10.0.0.2"],
-                "status": "NOERROR",
-                "latency_ms": 9.5,
-                "debug_note": f"oauth={fake_secrets.oauth_ya29}",
-            }
-        )
-        + "\n",
+        (FIXTURES_DIR / "dns_dig.txt").read_text(encoding="utf-8")
+        + f"; debug oauth={fake_secrets.oauth_ya29}\n",
         encoding="utf-8",
     )
 
@@ -170,7 +169,14 @@ def test_all_collectors_scrub_runtime_synthesized_secrets_from_fixtures(
         for file_path in sorted((FIXTURES_DIR / "sysdiagnose_bundle").iterdir()):
             data = file_path.read_bytes()
             if file_path.name == "kernel.log":
-                data += f"\n{fake_secrets.pem_block}\n".encode()
+                extra = (
+                    f"\n{fake_secrets.pem_block}\n"
+                    f"api_token={fake_secrets.kv_secret}\n"
+                    f"Authorization%3A%20Bearer%20{fake_secrets.bearer_token}\n"
+                    + json.dumps({"msg": json.dumps({"client_secret": fake_secrets.kv_secret})})
+                    + "\n"
+                )
+                data += extra.encode()
             info = tarfile.TarInfo(name=f"bundle/{file_path.name}")
             info.size = len(data)
             arc.addfile(info, io.BytesIO(data))
@@ -180,18 +186,18 @@ def test_all_collectors_scrub_runtime_synthesized_secrets_from_fixtures(
         req = CollectionRequest(
             lease=_full_lease(),
             role="variable",
-            instance_id="host-dirty",
+            instance_id=f"host-{fake_secrets.api_sk}",
             target="storage-client",
             now_epoch=1000,
             audit_log=audit_log,
             store=store,
         )
         results = [
-            collect_local_log(log_copy, req),
-            collect_otel_jsonl(otel_copy, req),
-            collect_dns_capture(dns_copy, req),
-            collect_heaptrack(heap_copy, req),
-            collect_sysdiagnose(sys_tar, req),
+            collect_evidence("local-log", log_copy, req),
+            collect_evidence("otel-jsonl", otel_copy, req),
+            collect_evidence("dns-capture", dns_copy, req),
+            collect_evidence("heaptrack", heap_copy, req),
+            collect_evidence("sysdiagnose", sys_tar, req),
         ]
 
         injected_values = [
@@ -199,6 +205,7 @@ def test_all_collectors_scrub_runtime_synthesized_secrets_from_fixtures(
             fake_secrets.bearer_token,
             fake_secrets.oauth_ya29,
             fake_secrets.api_sk,
+            fake_secrets.kv_secret,
             "FAKEBASE64KEYBODY",
         ]
         for res in results:
@@ -208,6 +215,8 @@ def test_all_collectors_scrub_runtime_synthesized_secrets_from_fixtures(
             raw_artifact = store.read_raw_artifact(res.fact.raw_artifact_ref)
             assert REDACTED in raw_artifact
             for secret in injected_values:
+                assert secret not in res.fact.instance_id
+                assert secret not in res.fact.provenance.source
                 assert secret not in res.fact.summary
                 assert secret not in json.dumps(res.fact.metrics_dict())
                 assert secret not in raw_artifact
@@ -233,11 +242,12 @@ def test_collectors_enforce_lease_layer_target_expiry_qps_and_byte_caps(tmp_path
             audit_log=audit_log,
             store=store,
         )
-        res_layer = collect_sysdiagnose(FIXTURES_DIR / "sysdiagnose_bundle", l2_req)
+        res_layer = collect_evidence("sysdiagnose", FIXTURES_DIR / "sysdiagnose_bundle", l2_req)
         assert res_layer.fact is None
         assert res_layer.audit.reason is AuditReason.LAYER_EXCEEDS_LEASE
 
-        res_target = collect_dns_capture(
+        res_target = collect_evidence(
+            "dns-capture",
             FIXTURES_DIR / "dns_dig.txt",
             CollectionRequest(
                 lease=_full_lease(target="other-svc"),
@@ -252,7 +262,8 @@ def test_collectors_enforce_lease_layer_target_expiry_qps_and_byte_caps(tmp_path
         assert res_target.fact is None
         assert res_target.audit.reason is AuditReason.TARGET_OUT_OF_SCOPE
 
-        res_bytes = collect_heaptrack(
+        res_bytes = collect_evidence(
+            "heaptrack",
             FIXTURES_DIR / "heaptrack_summary.txt",
             CollectionRequest(
                 lease=_full_lease(max_bytes=64),
@@ -267,7 +278,30 @@ def test_collectors_enforce_lease_layer_target_expiry_qps_and_byte_caps(tmp_path
         assert res_bytes.fact is None
         assert res_bytes.audit.reason is AuditReason.BYTE_CAP_EXCEEDED
 
-        res_expired = collect_local_log(
+        # P1-9: directory bundle rejects an oversized sparse file via stat before reading it
+        sparse_dir = tmp_path / "sparse_bundle"
+        sparse_dir.mkdir()
+        huge = sparse_dir / "huge.log"
+        with huge.open("wb") as fh:
+            os.ftruncate(fh.fileno(), 512 * 1024 * 1024)
+        res_sparse = collect_evidence(
+            "sysdiagnose",
+            sparse_dir,
+            CollectionRequest(
+                lease=_full_lease(max_bytes=4096),
+                role="variable",
+                instance_id="host-1",
+                target="storage-client",
+                now_epoch=1000,
+                audit_log=audit_log,
+                store=store,
+            ),
+        )
+        assert res_sparse.fact is None
+        assert res_sparse.audit.reason is AuditReason.BYTE_CAP_EXCEEDED
+
+        res_expired = collect_evidence(
+            "local-log",
             FIXTURES_DIR / "local_service.log",
             CollectionRequest(
                 lease=_full_lease(expires_at_epoch=500),
@@ -282,7 +316,8 @@ def test_collectors_enforce_lease_layer_target_expiry_qps_and_byte_caps(tmp_path
         assert res_expired.fact is None
         assert res_expired.audit.reason is AuditReason.LEASE_EXPIRED
 
-        res_qps = collect_otel_jsonl(
+        res_qps = collect_evidence(
+            "otel-jsonl",
             FIXTURES_DIR / "otel_spans.jsonl",
             CollectionRequest(
                 lease=_full_lease(max_qps=1.0),
@@ -299,10 +334,10 @@ def test_collectors_enforce_lease_layer_target_expiry_qps_and_byte_caps(tmp_path
         assert res_qps.audit.reason is AuditReason.LOAD_CAP_EXCEEDED
 
         assert store.all_facts() == ()
-    assert len(audit_log.entries()) == 5
+    assert len(audit_log.entries()) == 6
 
 
-def test_collectors_reject_malformed_inputs_and_archive_traversal(tmp_path: Path) -> None:
+def test_collectors_reject_malformed_inputs_and_archive_security_escapes(tmp_path: Path) -> None:
     req = CollectionRequest(
         lease=_full_lease(),
         role="variable",
@@ -314,29 +349,69 @@ def test_collectors_reject_malformed_inputs_and_archive_traversal(tmp_path: Path
     bad_otel = tmp_path / "bad_otel.jsonl"
     bad_otel.write_text("{not valid json}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Malformed OTel JSONL"):
-        collect_otel_jsonl(bad_otel, req)
+        collect_evidence("otel-jsonl", bad_otel, req)
 
-    bad_zip = tmp_path / "escape.zip"
-    with zipfile.ZipFile(bad_zip, "w") as zf:
-        zf.writestr("../escape.txt", "evil")
-    with pytest.raises(ValueError, match="Unsafe archive member"):
-        collect_sysdiagnose(bad_zip, req)
+    # Zip traversal, backslash escape, and zip symlink (P2-13)
+    for name, member in (("escape.zip", "../escape.txt"), ("win.zip", "..\\escape.txt")):
+        zpath = tmp_path / name
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr(member, "evil")
+        with pytest.raises(ValueError, match="Unsafe archive member"):
+            collect_evidence("sysdiagnose", zpath, req)
 
-    bad_win_zip = tmp_path / "win_escape.zip"
-    with zipfile.ZipFile(bad_win_zip, "w") as zf:
-        zf.writestr("..\\escape.txt", "evil")
-    with pytest.raises(ValueError, match="Unsafe archive member"):
-        collect_sysdiagnose(bad_win_zip, req)
+    sym_zip = tmp_path / "symlink.zip"
+    with zipfile.ZipFile(sym_zip, "w") as zf:
+        zi = zipfile.ZipInfo("bundle/sym.txt")
+        zi.external_attr = 0o120777 << 16
+        zf.writestr(zi, "/etc/passwd")
+    with pytest.raises(ValueError, match="Symlink"):
+        collect_evidence("sysdiagnose", sym_zip, req)
+
+    # Zip bomb bounded read
+    zbomb = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(zbomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bundle/big.txt", "A" * 200_000)
+    res_bomb = collect_evidence("sysdiagnose", zbomb, req)
+    assert res_bomb.fact is None
+    assert res_bomb.audit.reason is AuditReason.BYTE_CAP_EXCEEDED
+
+    # Tar traversal, absolute path, symlink, hardlink, and FIFO (P2-13)
+    def _tar_link(arc: tarfile.TarFile, name: str, kind: bytes) -> None:
+        ti = tarfile.TarInfo(name)
+        ti.type = kind
+        ti.linkname = "/etc/passwd"
+        arc.addfile(ti)
+
+    def _tar_fifo(arc: tarfile.TarFile, name: str) -> None:
+        ti = tarfile.TarInfo(name)
+        ti.type = tarfile.FIFOTYPE
+        arc.addfile(ti)
+
+    tar_cases: list[tuple[str, Callable[[tarfile.TarFile], None]]] = [
+        ("dotdot.tar.gz", lambda a: a.addfile(tarfile.TarInfo("../evil.txt"), io.BytesIO(b"x"))),
+        ("abs.tar.gz", lambda a: a.addfile(tarfile.TarInfo("/etc/evil.txt"), io.BytesIO(b"x"))),
+        ("sym.tar.gz", lambda a: _tar_link(a, "bundle/sym.txt", tarfile.SYMTYPE)),
+        ("lnk.tar.gz", lambda a: _tar_link(a, "bundle/hard.txt", tarfile.LNKTYPE)),
+        ("fifo.tar.gz", lambda a: _tar_fifo(a, "bundle/pipe.txt")),
+    ]
+    for name, populate in tar_cases:
+        tpath = tmp_path / name
+        with tarfile.open(tpath, "w:gz") as arc:
+            populate(arc)
+        with pytest.raises(ValueError, match="Unsafe"):
+            collect_evidence("sysdiagnose", tpath, req)
 
     good_zip = tmp_path / "sysdiagnose.zip"
     with zipfile.ZipFile(good_zip, "w") as zf:
         for file_path in sorted((FIXTURES_DIR / "sysdiagnose_bundle").iterdir()):
             zf.writestr(f"bundle/{file_path.name}", file_path.read_text(encoding="utf-8"))
-    zip_res = collect_sysdiagnose(good_zip, req)
+    zip_res = collect_evidence("sysdiagnose", good_zip, req)
     assert zip_res.fact is not None
     assert zip_res.fact.metrics_dict()["unanswered_mach_reply_tickets"] == 2
 
-    single_res = collect_sysdiagnose(FIXTURES_DIR / "sysdiagnose_bundle" / "lsmp.txt", req)
+    single_res = collect_evidence(
+        "sysdiagnose", FIXTURES_DIR / "sysdiagnose_bundle" / "lsmp.txt", req
+    )
     assert single_res.fact is not None
     assert single_res.fact.metrics_dict()["total_mach_ports"] == 3
 
@@ -346,4 +421,4 @@ def test_collectors_reject_malformed_inputs_and_archive_traversal(tmp_path: Path
     outside.write_text("secret-outside", encoding="utf-8")
     (bad_dir / "link.txt").symlink_to(outside)
     with pytest.raises(ValueError, match="Symlink"):
-        collect_sysdiagnose(bad_dir, req)
+        collect_evidence("sysdiagnose", bad_dir, req)
