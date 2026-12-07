@@ -1,9 +1,10 @@
-"""Plain Unix JSON CLI for OAP evidence collection and control-vs-variable diffing."""
+"""Plain Unix JSON CLI for OAP evidence collection, diffing, matrix, and repro parity."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
 import sys
 import time
@@ -19,8 +20,16 @@ from oap.evidence import (
     check_fact_redacted,
     collect_evidence,
 )
-from oap.models import AccessLease, Fact, FactRole, LeaseId, SignalLayer
-from oap.verify import diff_control_vs_variable
+from oap.models import AccessLease, Fact, FactRole, LeaseId, MetricValue, SignalLayer
+from oap.verify import (
+    ReproVerdict,
+    build_challenge_bundle,
+    diff_control_vs_variable,
+    evaluate_hypothesis_matrix,
+    load_hypotheses,
+    run_elimination_rules,
+    verify_repro_signal_parity,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -93,6 +102,35 @@ def _build_parser() -> argparse.ArgumentParser:
         d.add_argument(flag, required=True, type=Path)
     for flag in ("--tolerance", "--window-tolerance"):
         d.add_argument(flag, type=float, default=0.10)
+
+    m = sub.add_parser("matrix", help="Evaluate hypotheses-by-fact matrix or export challenge.")
+    m_sub = m.add_subparsers(dest="matrix_action", required=True)
+    for action, desc in (
+        ("check", "Evaluate hypotheses against collected facts and run elimination rules."),
+        ("challenge", "Export JSON elimination-challenge bundle for external second-model review."),
+    ):
+        p = m_sub.add_parser(action, help=desc)
+        p.add_argument("--facts", required=True, type=Path)
+        p.add_argument("--hypotheses", required=True, type=Path)
+        for flag in ("--tolerance", "--window-tolerance"):
+            p.add_argument(flag, type=float, default=0.10)
+        if action == "challenge":
+            p.add_argument("--primary-model-family", default="unspecified")
+            p.add_argument("--reviewer-model-family")
+
+    r = sub.add_parser("repro", help="Verify derivative reproduction signal parity.")
+    rc = r.add_subparsers(dest="repro_action", required=True).add_parser(
+        "check", help="Check whether a repro bundle reproduces a strong signal."
+    )
+    rc.add_argument("--signal", required=True)
+    rc.add_argument("--repro", required=True, type=Path)
+    for flag in ("--facts", "--control"):
+        rc.add_argument(flag, type=Path)
+    rc.add_argument("--expected")
+    rc.add_argument("--min", dest="min_value", type=float)
+    rc.add_argument("--tolerance", type=float, default=0.10)
+    rc.add_argument("--repro-id")
+    rc.add_argument("--description", default="")
     return parser
 
 
@@ -154,11 +192,80 @@ def _run_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_metric(raw: str) -> MetricValue:
+    if (low := raw.lower()) in {"true", "false"}:
+        return low == "true"
+    for fn in (int, float):
+        try:
+            val = fn(raw)
+        except ValueError:
+            continue
+        if isinstance(val, int) or math.isfinite(val):
+            return val
+    return raw
+
+
+def _run_matrix(args: argparse.Namespace) -> int:
+    facts, hyps = _load_bundle(args.facts), load_hypotheses(args.hypotheses)
+    kw = {
+        "numeric_relative_tolerance": args.tolerance,
+        "window_duration_tolerance": args.window_tolerance,
+    }
+    if args.matrix_action == "challenge":
+        out: object = build_challenge_bundle(
+            facts=facts,
+            hypotheses=hyps,
+            primary_model_family=args.primary_model_family,
+            reviewer_model_family=args.reviewer_model_family,
+            **kw,
+        )
+    else:
+        ev = evaluate_hypothesis_matrix(facts=facts, hypotheses=hyps)
+        elim = run_elimination_rules(facts=facts, hypotheses=hyps, evaluation=ev, **kw)
+        out = {"deterministic_elimination": elim.to_dict(), "matrix_evaluation": ev.to_dict()}
+    print(_dump(out))
+    return 0
+
+
+def _run_repro(args: argparse.Namespace) -> int:
+    repro_all = _load_bundle(args.repro)
+    same = args.facts is not None and args.facts.resolve() == args.repro.resolve()
+    mixed = args.facts is None and {"repro", "variable"} <= {f.role for f in repro_all}
+    if same or mixed:
+        repro_facts = tuple(f for f in repro_all if f.role == "repro")
+        factual_facts = tuple(f for f in repro_all if f.role != "repro")
+    else:
+        repro_facts = _require_role(repro_all, "repro", "--repro")
+        factual_facts = _load_bundle(args.facts) if args.facts is not None else ()
+        if any(f.role == "repro" for f in factual_facts):
+            raise ValueError("--facts must contain only control or variable facts.")
+    ctrl = _require_role(_load_bundle(args.control), "control", "--control") if args.control else ()
+    attempt = verify_repro_signal_parity(
+        repro_facts=repro_facts,
+        strong_signal_key=args.signal,
+        repro_id=args.repro_id or args.repro.stem,
+        description=args.description,
+        factual_facts=factual_facts,
+        control_facts=ctrl,
+        expected_value=_parse_metric(args.expected) if args.expected is not None else None,
+        min_value=args.min_value,
+        numeric_relative_tolerance=args.tolerance,
+    )
+    print(_dump(attempt.to_dict()))
+    return 0 if attempt.verdict is ReproVerdict.VERIFIED_REPRO else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the oap CLI and return a Unix exit status."""
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    handlers = {
+        "collect": _run_collect,
+        "diff": _run_diff,
+        "matrix": _run_matrix,
+        "repro": _run_repro,
+    }
     try:
-        return _run_collect(args) if args.command == "collect" else _run_diff(args)
+        return handlers[args.command](args)
     except (OSError, OverflowError, ValueError, sqlite3.Error) as err:
         print(json.dumps({"error": str(err)}, sort_keys=True), file=sys.stderr)
         return 1
