@@ -377,3 +377,99 @@ def test_signal_vs_noise_separation_on_committed_dns_fixtures() -> None:
     assert shared_bug.signals == ()
     assert len(shared_bug.noise) == 5
     assert [w.code for w in shared_bug.warnings] == [WarningCode.SHARED_BUG_ALL_NOISE]
+
+
+def test_variable_matching_individual_control_instance_is_noise() -> None:
+    two_ctrl = (
+        _make_fact(role="control", instance_id="c0", metrics={"m": 10}),
+        _make_fact(role="control", instance_id="c1", metrics={"m": 100}),
+    )
+    rep_two = diff_control_vs_variable(
+        two_ctrl, (_make_fact(role="variable", instance_id="v0", metrics={"m": 10}),)
+    )
+    assert rep_two.signals == ()
+    assert [d.classification for d in rep_two.diffs] == [SignalClassification.NOISE]
+    assert "matches control instance" in rep_two.diffs[0].delta_summary
+
+    three_ctrl = (
+        _make_fact(role="control", instance_id="c0", metrics={"m": 10}),
+        _make_fact(role="control", instance_id="c1", metrics={"m": 50}),
+        _make_fact(role="control", instance_id="c2", metrics={"m": 100}),
+    )
+    rep_three = diff_control_vs_variable(
+        three_ctrl,
+        (
+            _make_fact(role="variable", instance_id="v0", metrics={"m": 100}),
+            _make_fact(role="variable", instance_id="v1", metrics={"m": 100}),
+        ),
+    )
+    assert rep_three.signals == ()
+    assert [d.classification for d in rep_three.diffs] == [SignalClassification.NOISE]
+
+
+def test_partial_missing_instance_mixed_collectors_and_duplicate_instance_flag_inconclusive() -> (
+    None
+):
+    var_partial = diff_control_vs_variable(
+        (_make_fact(role="control", instance_id="c0", metrics={"a": 5, "b": 5}),),
+        (
+            _make_fact(role="variable", instance_id="v0", metrics={"a": 5, "b": 50}),
+            _make_fact(role="variable", instance_id="v1", metrics={"a": 5}),
+        ),
+    )
+    by_key_v = _by_key(var_partial.diffs)
+    assert by_key_v["a"].classification is SignalClassification.NOISE
+    assert by_key_v["b"].classification is SignalClassification.INCONCLUSIVE
+    assert [w.code for w in by_key_v["b"].warnings] == [WarningCode.MISSING_INSTANCE]
+
+    ctrl_partial = diff_control_vs_variable(
+        (
+            _make_fact(role="control", instance_id="c0", metrics={"a": 5, "b": 5}),
+            _make_fact(role="control", instance_id="c1", metrics={"a": 5}),
+        ),
+        (_make_fact(role="variable", instance_id="v0", metrics={"a": 5, "b": 50}),),
+    )
+    by_key_c = _by_key(ctrl_partial.diffs)
+    assert by_key_c["b"].classification is SignalClassification.INCONCLUSIVE
+    assert [w.code for w in by_key_c["b"].warnings] == [WarningCode.MISSING_INSTANCE]
+
+    mixed_coll = diff_control_vs_variable(
+        (
+            _make_fact(role="control", instance_id="c0", metrics={"dns_addresses_returned": 5}),
+            _make_fact(role="control", instance_id="c1", metrics={"dns_addresses_returned": 5}),
+        ),
+        (
+            _make_fact(role="variable", instance_id="v0", metrics={"dns_addresses_returned": 50}),
+            _make_fact(
+                role="variable",
+                instance_id="v1",
+                metrics={"error_count": 3},
+                collector="local-log",
+                layer=SignalLayer.L1_DEFAULT,
+            ),
+        ),
+    )
+    assert mixed_coll.signals == ()
+    by_key_m = _by_key(mixed_coll.diffs)
+    assert by_key_m["dns_addresses_returned"].classification is SignalClassification.INCONCLUSIVE
+    assert [w.code for w in by_key_m["dns_addresses_returned"].warnings] == [
+        WarningCode.MISSING_INSTANCE
+    ]
+    assert [w.code for w in by_key_m["error_count"].warnings] == [WarningCode.MISSING_SIDE]
+
+    dup_ctrl = diff_control_vs_variable(
+        (
+            _make_fact(role="control", instance_id="host-a", metrics={"m": 5}),
+            _make_fact(
+                role="control",
+                instance_id="host-a",
+                metrics={"m": 6},
+                window_start="2026-12-07T18:01:00Z",
+                window_end="2026-12-07T18:02:00Z",
+            ),
+            _make_fact(role="control", instance_id="host-b", metrics={"m": 50}),
+        ),
+        (_make_fact(role="variable", instance_id="host-v", metrics={"m": 50}),),
+    )
+    assert dup_ctrl.signals == ()
+    assert [w.code for w in dup_ctrl.diffs[0].warnings] == [WarningCode.DUPLICATE_INSTANCE]

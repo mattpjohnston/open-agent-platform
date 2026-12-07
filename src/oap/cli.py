@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 import time
 from contextlib import ExitStack
@@ -63,27 +64,29 @@ def _load_bundle(path: Path) -> tuple[Fact, ...]:
     raise FileNotFoundError(f"Fact bundle not found: {path}")
 
 
+def _require_role(facts: tuple[Fact, ...], role: FactRole, flag: str) -> tuple[Fact, ...]:
+    if bad := [f"{f.fact_id}({f.role})" for f in facts if f.role != role]:
+        raise ValueError(f"{flag} requires role={role!r}, found: {', '.join(bad)}")
+    return facts
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="oap", description="Open Agent Platform CLI.")
     sub = parser.add_subparsers(dest="command", required=True)
     c = sub.add_parser("collect", help="Collect a lease-governed, secret-scrubbed Fact.")
-    for flag in ("--lease", "--target", "--instance"):
+    c.add_argument("--lease", required=True, help="Read-only lease ID (bounds built from flags).")
+    for flag in ("--target", "--instance"):
         c.add_argument(flag, required=True)
     c.add_argument("--role", required=True, choices=_ROLES)
     c.add_argument("--collector", required=True, choices=_COLLECTORS)
     c.add_argument("--input", required=True, type=Path)
-    for flag in ("--bundle", "--audit-log"):
-        c.add_argument(flag, type=Path)
+    c.add_argument("--bundle", type=Path)
     for flag in ("--lease-target", "--window-start", "--window-end"):
         c.add_argument(flag)
     for flag in ("--now-epoch", "--expires-at"):
         c.add_argument(flag, type=int)
-    c.add_argument("--actor", default="oap-cli")
     c.add_argument("--max-layer", type=int, choices=(1, 2, 3, 4), default=4)
     c.add_argument("--max-bytes", type=int, default=1_048_576)
-    c.add_argument("--max-qps", type=float, default=10.0)
-    c.add_argument("--current-qps", type=float, default=1.0)
-    c.add_argument("--no-raw-artifact", action="store_true")
 
     d = sub.add_parser("diff", help="Compare control and variable Fact bundles.")
     for flag in ("--control", "--variable"):
@@ -98,16 +101,15 @@ def _run_collect(args: argparse.Namespace) -> int:
     expires = now + 3600 if args.expires_at is None else args.expires_at
     lease = AccessLease(
         LeaseId(args.lease),
-        args.actor,
+        "oap-cli",
         args.lease_target or args.target,
         SignalLayer(args.max_layer),
         True,
         args.max_bytes,
-        args.max_qps,
+        10.0,
         expires,
     )
-    audit_path = args.audit_log or (args.bundle / "audit.jsonl" if args.bundle else None)
-    audit_log = AuditLog(audit_path) if audit_path is not None else None
+    audit_log = AuditLog(args.bundle / "audit.jsonl") if args.bundle else None
     with ExitStack() as stack:
         store = stack.enter_context(FactStore(args.bundle)) if args.bundle else None
         req = CollectionRequest(
@@ -116,12 +118,10 @@ def _run_collect(args: argparse.Namespace) -> int:
             args.instance,
             args.target,
             now,
-            args.current_qps,
-            args.window_start,
-            args.window_end,
+            window_start=args.window_start,
+            window_end=args.window_end,
             audit_log=audit_log,
             store=store,
-            include_raw_artifact=not args.no_raw_artifact,
         )
         res = collect_evidence(cast("CollectorKind", args.collector), args.input, req)
     out = {
@@ -139,8 +139,11 @@ def _run_diff(args: argparse.Namespace) -> int:
     if args.control.resolve() == args.variable.resolve():
         c_facts = tuple(f for f in c_facts if f.role == "control")
         v_facts = tuple(f for f in v_facts if f.role == "variable")
+    else:
+        c_facts = _require_role(c_facts, "control", "--control")
+        v_facts = _require_role(v_facts, "variable", "--variable")
     if not c_facts or not v_facts:
-        raise ValueError("Both --control and --variable bundles must contain at least one Fact.")
+        raise ValueError("Both --control and --variable require at least one matching Fact.")
     report = diff_control_vs_variable(
         c_facts,
         v_facts,
@@ -156,7 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
     try:
         return _run_collect(args) if args.command == "collect" else _run_diff(args)
-    except (OSError, ValueError) as err:
+    except (OSError, ValueError, sqlite3.Error) as err:
         print(json.dumps({"error": str(err)}, sort_keys=True), file=sys.stderr)
         return 1
 

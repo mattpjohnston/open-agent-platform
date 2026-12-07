@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import sys
 from typing import TYPE_CHECKING
 
-from oap import cli
 from oap.evidence import REDACTED, AuditLog, FactStore
 from oap.models import Fact, Provenance
 from tests.conftest import FIXTURES_DIR
@@ -20,9 +18,48 @@ if TYPE_CHECKING:
 
 
 def _run_oap(*args: str) -> subprocess.CompletedProcess[str]:
-    exe = shutil.which("oap")
-    cmd = [exe, *args] if exe is not None else [sys.executable, "-m", "oap.cli", *args]
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return subprocess.run(
+        [sys.executable, "-m", "oap.cli", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _collect_ok(
+    *,
+    role: str,
+    instance: str,
+    input_path: Path,
+    bundle: Path,
+    collector: str = "dns-capture",
+    target: str = "storage-client",
+    extra: tuple[str, ...] = (),
+) -> dict[str, object]:
+    proc = _run_oap(
+        "collect",
+        "--lease",
+        "lease-test",
+        "--role",
+        role,
+        "--collector",
+        collector,
+        "--target",
+        target,
+        "--instance",
+        instance,
+        "--input",
+        str(input_path),
+        "--bundle",
+        str(bundle),
+        "--now-epoch",
+        "1000",
+        *extra,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert isinstance(out, dict)
+    return out
 
 
 def test_cli_collect_and_diff_end_to_end_on_committed_fixtures(tmp_path: Path) -> None:
@@ -36,30 +73,12 @@ def test_cli_collect_and_diff_end_to_end_on_committed_fixtures(tmp_path: Path) -
         ("variable", var_bundle, "var-1", "variable_1.txt"),
         ("variable", var_bundle, "var-2", "variable_2.txt"),
     ):
-        proc = _run_oap(
-            "collect",
-            "--lease",
-            "lease-demo",
-            "--role",
-            role,
-            "--collector",
-            "dns-capture",
-            "--target",
-            "storage-client",
-            "--instance",
-            instance,
-            "--input",
-            str(dns_dir / name),
-            "--bundle",
-            str(bundle),
-            "--now-epoch",
-            "1000",
-        )
-        assert proc.returncode == 0, proc.stderr
-        out = json.loads(proc.stdout)
+        out = _collect_ok(role=role, instance=instance, input_path=dns_dir / name, bundle=bundle)
         assert out["allowed"] is True
-        assert out["fact"]["role"] == role
-        assert out["fact"]["provenance"]["redaction_applied"] is True
+        fact = out["fact"]
+        assert isinstance(fact, dict)
+        assert fact["role"] == role
+        assert fact["provenance"]["redaction_applied"] is True
 
     with FactStore(ctrl_bundle) as cs, FactStore(var_bundle) as vs:
         assert cs.verify_integrity() == 2
@@ -153,180 +172,139 @@ def test_cli_collect_scrubs_secrets_and_enforces_lease_bounds(
     assert denied_json["audit"]["reason"] == "layer_exceeds_lease"
 
 
-def test_cli_diff_shared_store_jsonl_provenance_warning_and_errors(
-    tmp_path: Path, fake_secrets: FakeSecrets
-) -> None:
+def test_cli_diff_enforces_roles_on_separate_bundles(tmp_path: Path) -> None:
+    dns_dir = FIXTURES_DIR / "diff_dns"
+    ctrl_bundle = tmp_path / "control"
+    var_bundle = tmp_path / "variable"
+    repro_bundle = tmp_path / "repro"
+    _collect_ok(
+        role="control", instance="c1", input_path=dns_dir / "control_1.txt", bundle=ctrl_bundle
+    )
+    _collect_ok(
+        role="variable", instance="v1", input_path=dns_dir / "variable_1.txt", bundle=var_bundle
+    )
+    _collect_ok(
+        role="repro", instance="r1", input_path=dns_dir / "variable_1.txt", bundle=repro_bundle
+    )
+
+    swapped = _run_oap("diff", "--control", str(var_bundle), "--variable", str(ctrl_bundle))
+    assert swapped.returncode == 1
+    assert "requires role='control'" in json.loads(swapped.stderr)["error"]
+
+    repro_as_ctrl = _run_oap("diff", "--control", str(repro_bundle), "--variable", str(var_bundle))
+    assert repro_as_ctrl.returncode == 1
+    assert "requires role='control'" in json.loads(repro_as_ctrl.stderr)["error"]
+
+    repro_as_var = _run_oap("diff", "--control", str(ctrl_bundle), "--variable", str(repro_bundle))
+    assert repro_as_var.returncode == 1
+    assert "requires role='variable'" in json.loads(repro_as_var.stderr)["error"]
+
+    _collect_ok(
+        role="variable", instance="v2", input_path=dns_dir / "variable_2.txt", bundle=ctrl_bundle
+    )
+    polluted = _run_oap("diff", "--control", str(ctrl_bundle), "--variable", str(var_bundle))
+    assert polluted.returncode == 1
+    assert "requires role='control'" in json.loads(polluted.stderr)["error"]
+
+
+def test_cli_diff_same_store_and_read_only_jsonl(tmp_path: Path) -> None:
     dns_dir = FIXTURES_DIR / "diff_dns"
     shared = tmp_path / "shared"
-    assert (
-        cli.main(
-            [
-                "collect",
-                "--lease",
-                "l1",
-                "--role",
-                "control",
-                "--collector",
-                "dns-capture",
-                "--target",
-                "storage-client",
-                "--instance",
-                "c1",
-                "--input",
-                str(dns_dir / "control_1.txt"),
-                "--bundle",
-                str(shared),
-                "--now-epoch",
-                "1000",
-            ]
-        )
-        == 0
-    )
-    assert (
-        cli.main(
-            [
-                "collect",
-                "--lease",
-                "l1",
-                "--role",
-                "variable",
-                "--collector",
-                "dns-capture",
-                "--target",
-                "storage-client",
-                "--instance",
-                "v1",
-                "--input",
-                str(dns_dir / "variable_1.txt"),
-                "--bundle",
-                str(shared),
-                "--now-epoch",
-                "1000",
-            ]
-        )
-        == 0
+    _collect_ok(role="control", instance="c1", input_path=dns_dir / "control_1.txt", bundle=shared)
+    _collect_ok(
+        role="variable", instance="v1", input_path=dns_dir / "variable_1.txt", bundle=shared
     )
 
     same_store = _run_oap("diff", "--control", str(shared), "--variable", str(shared))
-    assert same_store.returncode == 0
-    same_report = json.loads(same_store.stdout)
-    assert same_report["summary"]["high_fidelity_signal"] == 2
+    assert same_store.returncode == 0, same_store.stderr
+    assert json.loads(same_store.stdout)["summary"]["high_fidelity_signal"] == 2
 
-    jsonl_only_ctrl = tmp_path / "jsonl_ctrl"
-    jsonl_only_var = tmp_path / "jsonl_var"
-    jsonl_only_ctrl.mkdir()
-    jsonl_only_var.mkdir()
+    jsonl_ctrl = tmp_path / "jsonl_ctrl"
+    jsonl_var = tmp_path / "jsonl_var"
+    jsonl_ctrl.mkdir()
+    jsonl_var.mkdir()
     lines = (shared / "facts.jsonl").read_text(encoding="utf-8").splitlines()
-    (jsonl_only_ctrl / "facts.jsonl").write_text(lines[0] + "\n", encoding="utf-8")
-    (jsonl_only_var / "facts.jsonl").write_text(lines[1] + "\n", encoding="utf-8")
+    (jsonl_ctrl / "facts.jsonl").write_text(lines[0] + "\n", encoding="utf-8")
+    (jsonl_var / "facts.jsonl").write_text(lines[1] + "\n", encoding="utf-8")
     ro_diff = _run_oap(
-        "diff", "--control", str(jsonl_only_ctrl), "--variable", str(jsonl_only_var / "facts.jsonl")
+        "diff", "--control", str(jsonl_ctrl), "--variable", str(jsonl_var / "facts.jsonl")
     )
-    assert ro_diff.returncode == 0
-    assert not (jsonl_only_ctrl / "facts.sqlite3").exists()
+    assert ro_diff.returncode == 0, ro_diff.stderr
+    assert not (jsonl_ctrl / "facts.sqlite3").exists()
 
+
+def test_cli_diff_window_mismatch_and_shared_bug_warning(tmp_path: Path) -> None:
+    dns_dir = FIXTURES_DIR / "diff_dns"
     short_win = tmp_path / "short_win"
     long_win = tmp_path / "long_win"
-    _run_oap(
-        "collect",
-        "--lease",
-        "l1",
-        "--role",
-        "control",
-        "--collector",
-        "dns-capture",
-        "--target",
-        "storage-client",
-        "--instance",
-        "c1",
-        "--input",
-        str(dns_dir / "control_1.txt"),
-        "--bundle",
-        str(short_win),
-        "--window-start",
-        "2026-12-07T18:00:00Z",
-        "--window-end",
-        "2026-12-07T18:01:00Z",
-        "--now-epoch",
-        "1000",
+    _collect_ok(
+        role="control",
+        instance="c1",
+        input_path=dns_dir / "control_1.txt",
+        bundle=short_win,
+        extra=("--window-start", "2026-12-07T18:00:00Z", "--window-end", "2026-12-07T18:01:00Z"),
     )
-    _run_oap(
-        "collect",
-        "--lease",
-        "l1",
-        "--role",
-        "variable",
-        "--collector",
-        "dns-capture",
-        "--target",
-        "storage-client",
-        "--instance",
-        "v1",
-        "--input",
-        str(dns_dir / "variable_1.txt"),
-        "--bundle",
-        str(long_win),
-        "--window-start",
-        "2026-12-07T18:00:00Z",
-        "--window-end",
-        "2026-12-07T18:10:00Z",
-        "--now-epoch",
-        "1000",
+    _collect_ok(
+        role="variable",
+        instance="v1",
+        input_path=dns_dir / "variable_1.txt",
+        bundle=long_win,
+        extra=("--window-start", "2026-12-07T18:00:00Z", "--window-end", "2026-12-07T18:10:00Z"),
     )
     mismatch = _run_oap("diff", "--control", str(short_win), "--variable", str(long_win))
-    assert mismatch.returncode == 0
+    assert mismatch.returncode == 0, mismatch.stderr
     mm_report = json.loads(mismatch.stdout)
     assert mm_report["summary"]["inconclusive"] == 5
     assert all(w["code"] == "window_duration_mismatch" for w in mm_report["warnings"])
 
-    missing_dir = tmp_path / "does_not_exist"
-    err = _run_oap("diff", "--control", str(missing_dir), "--variable", str(short_win))
-    assert err.returncode == 1
-    assert "error" in json.loads(err.stderr)
-    assert not missing_dir.exists()
-
-    broken_a = tmp_path / "broken_a"
-    broken_b = tmp_path / "broken_b"
-    for bundle, instance, name in (
-        (broken_a, "var-1", "variable_1.txt"),
-        (broken_b, "var-2", "variable_2.txt"),
-    ):
-        res = _run_oap(
-            "collect",
-            "--lease",
-            "l1",
-            "--role",
-            "control",
-            "--collector",
-            "dns-capture",
-            "--target",
-            "storage-client",
-            "--instance",
-            instance,
-            "--input",
-            str(dns_dir / name),
-            "--bundle",
-            str(bundle),
-            "--now-epoch",
-            "1000",
-        )
-        assert res.returncode == 0
-    all_noise = _run_oap("diff", "--control", str(broken_a), "--variable", str(broken_b))
-    assert all_noise.returncode == 0
+    broken_ctrl = tmp_path / "broken_ctrl"
+    broken_var = tmp_path / "broken_var"
+    _collect_ok(
+        role="control", instance="var-1", input_path=dns_dir / "variable_1.txt", bundle=broken_ctrl
+    )
+    _collect_ok(
+        role="variable", instance="var-2", input_path=dns_dir / "variable_2.txt", bundle=broken_var
+    )
+    all_noise = _run_oap("diff", "--control", str(broken_ctrl), "--variable", str(broken_var))
+    assert all_noise.returncode == 0, all_noise.stderr
     noise_report = json.loads(all_noise.stdout)
     assert noise_report["summary"]["high_fidelity_signal"] == 0
     assert noise_report["summary"]["noise"] == 5
     assert [w["code"] for w in noise_report["warnings"]] == ["shared_bug_all_noise"]
 
-    corrupt = tmp_path / "corrupt.jsonl"
-    corrupt.write_text("{bad json\n", encoding="utf-8")
-    bad_diff = _run_oap("diff", "--control", str(corrupt), "--variable", str(short_win))
+
+def test_cli_diff_rejects_missing_corrupt_sqlite_malformed_jsonl_and_unredacted(
+    tmp_path: Path, fake_secrets: FakeSecrets
+) -> None:
+    dns_dir = FIXTURES_DIR / "diff_dns"
+    valid_var = tmp_path / "valid_var"
+    _collect_ok(
+        role="variable", instance="v1", input_path=dns_dir / "variable_1.txt", bundle=valid_var
+    )
+
+    missing_dir = tmp_path / "does_not_exist"
+    err = _run_oap("diff", "--control", str(missing_dir), "--variable", str(valid_var))
+    assert err.returncode == 1
+    assert "error" in json.loads(err.stderr)
+    assert not missing_dir.exists()
+
+    corrupt_db = tmp_path / "corrupt_db"
+    corrupt_db.mkdir()
+    (corrupt_db / "facts.sqlite3").write_text("not sqlite", encoding="utf-8")
+    db_err = _run_oap("diff", "--control", str(corrupt_db), "--variable", str(valid_var))
+    assert db_err.returncode == 1
+    assert "Traceback" not in db_err.stderr
+    assert "error" in json.loads(db_err.stderr)
+
+    corrupt_jsonl = tmp_path / "corrupt.jsonl"
+    corrupt_jsonl.write_text("{bad json\n", encoding="utf-8")
+    bad_diff = _run_oap("diff", "--control", str(corrupt_jsonl), "--variable", str(valid_var))
     assert bad_diff.returncode == 1
     assert "Malformed JSONL" in json.loads(bad_diff.stderr)["error"]
 
     tampered = tmp_path / "tampered.jsonl"
-    tampered_line = (short_win / "facts.jsonl").read_text(encoding="utf-8").splitlines()[0]
-    rec = json.loads(tampered_line)
+    valid_line = (valid_var / "facts.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    rec = json.loads(valid_line)
     rebuilt = Fact.create(
         role="control",
         instance_id="c1",
@@ -336,6 +314,6 @@ def test_cli_diff_shared_store_jsonl_provenance_warning_and_errors(
         redactions_count=0,
     )
     tampered.write_text(json.dumps(rebuilt.to_dict()) + "\n", encoding="utf-8")
-    secret_diff = _run_oap("diff", "--control", str(tampered), "--variable", str(short_win))
+    secret_diff = _run_oap("diff", "--control", str(tampered), "--variable", str(valid_var))
     assert secret_diff.returncode == 1
     assert "unredacted secret" in json.loads(secret_diff.stderr)["error"]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -26,6 +26,8 @@ class SignalClassification(StrEnum):
 
 class WarningCode(StrEnum):
     MISSING_SIDE = "missing_side"
+    MISSING_INSTANCE = "missing_instance"
+    DUPLICATE_INSTANCE = "duplicate_instance"
     COLLECTOR_MISMATCH = "collector_mismatch"
     TOOL_VERSION_MISMATCH = "tool_version_mismatch"
     TARGET_MISMATCH = "target_mismatch"
@@ -85,19 +87,20 @@ class DiffReport:
     control_instance_ids: tuple[str, ...]
     variable_instance_ids: tuple[str, ...]
 
+    def _by(self, cls: SignalClassification) -> tuple[SignalDiff, ...]:
+        return tuple(d for d in self.diffs if d.classification is cls)
+
     @property
     def signals(self) -> tuple[SignalDiff, ...]:
-        return tuple(
-            d for d in self.diffs if d.classification is SignalClassification.HIGH_FIDELITY_SIGNAL
-        )
+        return self._by(SignalClassification.HIGH_FIDELITY_SIGNAL)
 
     @property
     def noise(self) -> tuple[SignalDiff, ...]:
-        return tuple(d for d in self.diffs if d.classification is SignalClassification.NOISE)
+        return self._by(SignalClassification.NOISE)
 
     @property
     def inconclusive(self) -> tuple[SignalDiff, ...]:
-        return tuple(d for d in self.diffs if d.classification is SignalClassification.INCONCLUSIVE)
+        return self._by(SignalClassification.INCONCLUSIVE)
 
     def to_dict(self) -> dict[str, object]:
         base = {k: _plain(v) for k, v in asdict(self).items()}
@@ -112,10 +115,9 @@ class DiffReport:
 
 
 def _tol(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{name} must be a non-negative finite number.")
-    num = float(value)
-    if not math.isfinite(num) or num < 0.0:
+    if (num := float(value)) < 0.0:
         raise ValueError(f"{name} must be a non-negative finite number.")
     return num
 
@@ -124,16 +126,19 @@ def _is_num(value: MetricValue) -> TypeIs[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _kind(value: MetricValue) -> Literal["bool", "num", "str"]:
-    if isinstance(value, bool):
-        return "bool"
-    return "num" if isinstance(value, (int, float)) else "str"
+def _kind(v: MetricValue) -> Literal["bool", "num", "str"]:
+    return "bool" if isinstance(v, bool) else "num" if isinstance(v, (int, float)) else "str"
+
+
+def _within_tol(val: float, ref: float, tol: float) -> bool:
+    if ref == 0.0:
+        return val == 0.0
+    return abs(val - ref) <= abs(ref) * tol + 1e-12 * max(1.0, abs(ref))
 
 
 def _duration_s(p: Provenance) -> float:
-    return (
-        datetime.fromisoformat(p.window_end) - datetime.fromisoformat(p.window_start)
-    ).total_seconds()
+    t0, t1 = datetime.fromisoformat(p.window_start), datetime.fromisoformat(p.window_end)
+    return (t1 - t0).total_seconds()
 
 
 def _index_metrics(facts: Sequence[Fact]) -> dict[str, list[tuple[Fact, MetricValue]]]:
@@ -151,14 +156,24 @@ _PROV_FIELDS: tuple[tuple[WarningCode, str], ...] = (
 )
 
 
-def _provenance_warnings(
+def _parity_warnings(
     key: str,
     c_entries: list[tuple[Fact, MetricValue]],
     v_entries: list[tuple[Fact, MetricValue]],
+    c_inst: tuple[str, ...],
+    v_inst: tuple[str, ...],
     win_tol: float,
 ) -> tuple[DiffWarning, ...]:
     ids = tuple(f.fact_id for f, _ in (*c_entries, *v_entries))
     out: list[DiffWarning] = []
+    for side, entries, exp in (("control", c_entries, c_inst), ("variable", v_entries, v_inst)):
+        counts = Counter(f.instance_id for f, _ in entries)
+        if missing := [i for i in exp if i not in counts]:
+            msg = f"metric {key} missing from {side} instances {missing}"
+            out.append(DiffWarning(WarningCode.MISSING_INSTANCE, msg, key, ids))
+        if dups := sorted(i for i, n in counts.items() if n > 1):
+            msg = f"duplicate {side} facts for {key} on instances {dups}"
+            out.append(DiffWarning(WarningCode.DUPLICATE_INSTANCE, msg, key, ids))
     for code, field in _PROV_FIELDS:
         c_set = sorted({str(getattr(f.provenance, field)) for f, _ in c_entries})
         v_set = sorted({str(getattr(f.provenance, field)) for f, _ in v_entries})
@@ -168,11 +183,7 @@ def _provenance_warnings(
     c_durs = [_duration_s(f.provenance) for f, _ in c_entries]
     v_durs = [_duration_s(f.provenance) for f, _ in v_entries]
     c_med, v_med = float(statistics.median(c_durs)), float(statistics.median(v_durs))
-    band = c_med * win_tol + 1e-12 * max(1.0, c_med)
-    all_durs = (*c_durs, *v_durs)
-    if (c_med == 0.0 and any(d != 0.0 for d in all_durs)) or (
-        c_med > 0.0 and any(abs(d - c_med) > band for d in all_durs)
-    ):
+    if any(not _within_tol(d, c_med, win_tol) for d in (*c_durs, *v_durs)):
         msg = f"window duration mismatch for {key}: control_s={c_med:.3f} variable_s={v_med:.3f}"
         out.append(DiffWarning(WarningCode.WINDOW_DURATION_MISMATCH, msg, key, ids))
     return tuple(out)
@@ -182,6 +193,8 @@ def _diff_metric(
     key: str,
     c_entries: list[tuple[Fact, MetricValue]],
     v_entries: list[tuple[Fact, MetricValue]],
+    c_inst: tuple[str, ...],
+    v_inst: tuple[str, ...],
     num_tol: float,
     win_tol: float,
 ) -> SignalDiff:
@@ -204,8 +217,8 @@ def _diff_metric(
                 ),
             )
         )
-    if prov_w := _provenance_warnings(key, c_entries, v_entries, win_tol):
-        return _inc(prov_w)
+    if ws := _parity_warnings(key, c_entries, v_entries, c_inst, v_inst, win_tol):
+        return _inc(ws)
     if len(kinds := {_kind(v) for v in (*c_vals, *v_vals)}) != 1:
         msg = f"metric type mismatch for {key}: kinds={sorted(kinds)}"
         return _inc((DiffWarning(WarningCode.TYPE_MISMATCH, msg, key, all_ids),))
@@ -215,27 +228,28 @@ def _diff_metric(
         v_nums = [float(v) for v in v_vals if _is_num(v)]
         c_med, v_med = float(statistics.median(c_nums)), float(statistics.median(v_nums))
         v_r = round(v_med, 6)
-        if len(c_vals) == 1:
-            c_val: MetricValue = c_vals[0]
-        elif c_med.is_integer() and all(type(v) is int for v in c_vals):
-            c_val = int(c_med)
-        else:
-            c_val = round(c_med, 6)
-        delta, ratio = round(v_med - c_med, 6), (round(v_med / c_med, 6) if c_med != 0.0 else None)
-        band = abs(c_med) * num_tol + 1e-12 * max(1.0, abs(c_med))
-        out = (
-            all(vn != 0.0 for vn in v_nums)
-            if c_med == 0.0
-            else all(abs(vn - c_med) > band for vn in v_nums)
+        c_val: MetricValue = (
+            c_vals[0]
+            if len(c_vals) == 1
+            else int(c_med)
+            if c_med.is_integer() and all(type(v) is int for v in c_vals)
+            else round(c_med, 6)
         )
+        delta, ratio = round(v_med - c_med, 6), (round(v_med / c_med, 6) if c_med != 0.0 else None)
+        matches_ctrl = any(_within_tol(vn, cn, num_tol) for vn in v_nums for cn in c_nums)
+        outside = all(not _within_tol(vn, c_med, num_tol) for vn in v_nums)
         same_dir = all(vn > c_med for vn in v_nums) or all(vn < c_med for vn in v_nums)
-        if out and same_dir:
+        if outside and same_dir and not matches_ctrl:
             r_txt = f"{ratio:.2f}x" if ratio is not None else f"0 -> {v_r}"
             cls = SignalClassification.HIGH_FIDELITY_SIGNAL
             summary = f"control_median={c_val} variable={list(v_vals)} ({r_txt})"
         else:
             cls = SignalClassification.NOISE
-            why = "inconsistent direction" if out else "within tolerance"
+            why = (
+                "within tolerance"
+                if not outside
+                else ("matches control instance" if matches_ctrl else "inconsistent direction")
+            )
             summary = f"{why}: control_median={c_val} variable={list(v_vals)}"
         return SignalDiff(
             key, layer, c_val, c_vals, v_vals, cls, summary, c_ids, v_ids, v_r, delta, ratio
@@ -264,8 +278,13 @@ def check_shared_bug_control(
             "All compared metrics collapsed to noise; verify the control does not share "
             "the variable's bug or supply a sad-path control."
         )
-        ids = tuple(f.fact_id for f in control_facts)
-        out.append(DiffWarning(WarningCode.SHARED_BUG_ALL_NOISE, msg, fact_ids=ids))
+        out.append(
+            DiffWarning(
+                WarningCode.SHARED_BUG_ALL_NOISE,
+                msg,
+                fact_ids=tuple(f.fact_id for f in control_facts),
+            )
+        )
     for fact in control_facts if failure_indicators else ():
         metrics = fact.metrics_dict()
         for key, is_broken in sorted((failure_indicators or {}).items()):
@@ -274,9 +293,8 @@ def check_shared_bug_control(
                     f"Control fact {fact.fact_id} exhibits failure indicator "
                     f"{key}={metrics[key]!r}; pick an unaffected or sad-path control."
                 )
-                out.append(
-                    DiffWarning(WarningCode.SHARED_BUG_FAILURE_INDICATOR, msg, key, (fact.fact_id,))
-                )
+                code = WarningCode.SHARED_BUG_FAILURE_INDICATOR
+                out.append(DiffWarning(code, msg, key, (fact.fact_id,)))
     return tuple(out)
 
 
@@ -292,20 +310,16 @@ def diff_control_vs_variable(
     num_tol = _tol(numeric_relative_tolerance, "numeric_relative_tolerance")
     win_tol = _tol(window_duration_tolerance, "window_duration_tolerance")
     controls, variables = tuple(control_facts), tuple(variable_facts)
+    c_inst = tuple(dict.fromkeys(f.instance_id for f in controls))
+    v_inst = tuple(dict.fromkeys(f.instance_id for f in variables))
     c_map, v_map = _index_metrics(controls), _index_metrics(variables)
     diffs = tuple(
-        _diff_metric(key, c_map.get(key, []), v_map.get(key, []), num_tol, win_tol)
+        _diff_metric(key, c_map.get(key, []), v_map.get(key, []), c_inst, v_inst, num_tol, win_tol)
         for key in sorted(set(c_map) | set(v_map))
     )
-    shared_w = check_shared_bug_control(
+    shared = check_shared_bug_control(
         diffs, control_facts=controls, failure_indicators=failure_indicators
     )
-    warnings = (*(w for d in diffs for w in d.warnings), *shared_w)
-    return DiffReport(
-        diffs,
-        warnings,
-        tuple(f.fact_id for f in controls),
-        tuple(f.fact_id for f in variables),
-        tuple(dict.fromkeys(f.instance_id for f in controls)),
-        tuple(dict.fromkeys(f.instance_id for f in variables)),
-    )
+    warnings = (*(w for d in diffs for w in d.warnings), *shared)
+    c_fids, v_fids = tuple(f.fact_id for f in controls), tuple(f.fact_id for f in variables)
+    return DiffReport(diffs, warnings, c_fids, v_fids, c_inst, v_inst)
