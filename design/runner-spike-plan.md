@@ -2705,7 +2705,7 @@ oap_check11_negative_test() {
   local base_img="${1:?Pass digest-pinned base image}"
   local neg_dir
   neg_dir="$(mktemp -d)"
-  trap 'rm -rf "$neg_dir"; docker rmi -f oap-neg-env:test oap-neg-copy:test 2>/dev/null || true' RETURN
+  trap 'trap - RETURN; rm -rf "$neg_dir"; docker rmi -f oap-neg-env:test oap-neg-copy:test 2>/dev/null || true' RETURN
   mkdir -p "$neg_dir/env" "$neg_dir/copy"
   python3 - "$base_img" "$neg_dir" <<'PY'
 import pathlib, sys
@@ -2861,7 +2861,7 @@ sys.exit(0 if (not present_env and not flagged_files) else 1)
 oap_check11_offline_fixtures() {
   local fix_dir
   fix_dir="$(mktemp -d "/tmp/oap-check11-fix.XXXXXX")"
-  trap 'rm -rf "$fix_dir"' RETURN
+  trap 'trap - RETURN; rm -rf "$fix_dir"' RETURN
   mkdir -p "$fix_dir/bin"
   cat > "$fix_dir/bin/docker" <<'SH'
 #!/usr/bin/env bash
