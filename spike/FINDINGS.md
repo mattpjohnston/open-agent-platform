@@ -11,13 +11,13 @@ This file records defects found in the repository or in [runner-spike-plan.md](.
 ## 2. Active contract tokens were listed in `scripts/retired-names.txt`
 
 - **Where.** `scripts/retired-names.txt` on `origin/main` (lines 5 and 24).
-- **What happened.** `python3 scripts/names-guard` failed on `design/runner-spike-plan.md` with 10 hits on `authtrack` and 12 hits on `seat_subscription`. Neither term is retired: `naming-v2.md` dropped `Track S` in favour of `seat_subscription`, the v5 contracts keep `authTrack = "seat_subscription"`, and the Part A brief mandates keeping `authTrack = "seat_subscription"`.
+- **What happened.** `python3 scripts/names-guard` failed on `design/runner-spike-plan.md` with 10 hits on `authtrack` and 12 hits on `seat_subscription`. Neither term is retired. In `naming-v2.md`, `Track S` was dropped in favour of `seat_subscription`, the v5 contracts keep `authTrack = "seat_subscription"`, and the Part A brief mandates keeping `authTrack = "seat_subscription"`.
 - **Root-cause fix.** Removed only `authtrack` and `seat_subscription` from `scripts/retired-names.txt` and left the remaining 27 retired tokens untouched.
 
 ## 3. Markdown lint errors in `design/runner-spike-plan.md`
 
 - **Where.** `design/runner-spike-plan.md` lines 37, 3063, and 3065.
-- **What happened.** `markdownlint-cli2` reported 5 errors: unescaped `||` inside a table code span on line 37 (`MD056`, `MD060`) and 3-space list indentation after a table on lines 3063 and 3065 (`MD007`).
+- **What happened.** `markdownlint-cli2` reported 5 errors. Line 37 had an unescaped `||` inside a table code span (`MD056`, `MD060`), and lines 3063 and 3065 had 3-space list indentation after a table (`MD007`).
 - **Root-cause fix.** Escaped `\|\|` in the line 37 table cell and removed the 3 leading spaces on lines 3063 and 3065 without altering `.markdownlint-cli2.yaml` or any embedded code block.
 
 ## 4. Client disconnect handling on mock upstream timeout
