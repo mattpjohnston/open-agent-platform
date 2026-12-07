@@ -1,0 +1,9 @@
+schemaVersion: oap/config/v1
+plugins: []
+skills:
+  - id: api-review
+    tier: domain
+settings:
+  permissions:
+    ask:
+      - Bash(git push*)

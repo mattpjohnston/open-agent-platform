@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from conftest import write_socket_blocker as _write_socket_blocker
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_FIXTURES = REPO_ROOT / "packages" / "oap-core" / "tests" / "fixtures" / "config"
@@ -59,20 +60,6 @@ def _init_git_repo(repo_dir: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-
-
-def _write_socket_blocker(site_dir: Path) -> None:
-    site_dir.mkdir(parents=True, exist_ok=True)
-    (site_dir / "sitecustomize.py").write_text(
-        (
-            "import socket\n"
-            "def _blocked(*args, **kwargs):\n"
-            "    raise RuntimeError('network access is forbidden in Phase 1 tests')\n"
-            "socket.socket = _blocked\n"
-            "socket.create_connection = _blocked\n"
-        ),
-        encoding="utf-8",
-    )
 
 
 class TestOapInitCli:

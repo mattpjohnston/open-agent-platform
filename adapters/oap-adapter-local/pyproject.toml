@@ -10,12 +10,20 @@ license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
   "duckdb>=1.2",
+  "oap-cli",
   "oap-contracts",
+  "oap-core",
   "oap-eval",
+  "pyyaml>=6.0",
 ]
 
+[project.entry-points."oap.runtimes"]
+local = "oap_adapter_local.runtimes:get_runtime_adapters"
+
 [tool.uv.sources]
+oap-cli = { workspace = true }
 oap-contracts = { workspace = true }
+oap-core = { workspace = true }
 oap-eval = { workspace = true }
 
 [tool.hatch.build.targets.wheel]

@@ -1,0 +1,22 @@
+schemaVersion: oap/config/v1
+plugins:
+  - id: platform-guardrails
+    contractKind: coding-agent
+    contractPath: coding-agent.yaml
+    skills:
+      - guardrail-check
+skills:
+  - id: repo-hygiene
+    tier: always-on
+settings:
+  model: claude-sonnet-4-5
+  provider: anthropic
+  instructions:
+    - Follow Apache-2.0 licence rules.
+    - Never store provider credentials in repository files.
+  permissions:
+    allow:
+      - Bash(pytest)
+    deny:
+      - Read(.env*)
+  logLevel: warn

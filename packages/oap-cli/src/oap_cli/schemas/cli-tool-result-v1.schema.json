@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/cli-tool-result-v1.schema.json",
+  "title": "OAP Local CLI Tool Calling Result Schema v1",
+  "description": "Bounded result-file record written under /tmp/oap-results/<id>.json by OAP CLI Tool Calling helpers and oap agent run.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "kind",
+    "runtime",
+    "status",
+    "command",
+    "cwd",
+    "startedAt",
+    "finishedAt",
+    "durationMs",
+    "exitCode",
+    "signal",
+    "signalName",
+    "stdout",
+    "stderr",
+    "stdoutBytes",
+    "stderrBytes",
+    "stdoutTruncated",
+    "stderrTruncated",
+    "maxOutputBytes",
+    "error",
+    "translatedFiles",
+    "unsupported"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "oap/cli-tool-result/v1",
+      "description": "Result record schema version."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
+      "description": "Collision-safe, filesystem-safe result identifier."
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["agent_run", "tool_call"],
+      "description": "Whether the result came from oap agent run or a generic CLI tool call."
+    },
+    "runtime": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Runtime identifier when kind is agent_run, otherwise null."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["ok", "failed", "signaled", "missing_binary", "error"],
+      "description": "Terminal execution outcome."
+    },
+    "command": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Argv vector invoked for the child process."
+    },
+    "cwd": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Resolved working directory for process execution."
+    },
+    "startedAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$",
+      "description": "UTC RFC 3339 start timestamp."
+    },
+    "finishedAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$",
+      "description": "UTC RFC 3339 finish timestamp."
+    },
+    "durationMs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Elapsed wall-clock runtime in milliseconds."
+    },
+    "exitCode": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255,
+      "description": "POSIX exit code (128 + signal when terminated by a signal; 127 when binary is missing)."
+    },
+    "signal": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "description": "Positive POSIX signal number if terminated by signal, else null."
+    },
+    "signalName": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "POSIX signal name (for example SIGKILL) if terminated by signal, else null."
+    },
+    "stdout": {
+      "type": "string",
+      "description": "Captured UTF-8 stdout, bounded by maxOutputBytes."
+    },
+    "stderr": {
+      "type": "string",
+      "description": "Captured UTF-8 stderr, bounded by maxOutputBytes."
+    },
+    "stdoutBytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total raw bytes emitted on stdout before truncation."
+    },
+    "stderrBytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total raw bytes emitted on stderr before truncation."
+    },
+    "stdoutTruncated": {
+      "type": "boolean",
+      "description": "True when stdout exceeded maxOutputBytes and was truncated."
+    },
+    "stderrTruncated": {
+      "type": "boolean",
+      "description": "True when stderr exceeded maxOutputBytes and was truncated."
+    },
+    "maxOutputBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Per-stream byte cap applied to stdout and stderr."
+    },
+    "error": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Diagnostic error message when binary launch failed, else null."
+    },
+    "translatedFiles": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Sorted relative paths of native config files materialized before execution."
+    },
+    "unsupported": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "path", "reason"],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["plugin", "skill", "setting"]
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "description": "Merged config items reported as unsupported by the selected runtime translator."
+    },
+    "metadata": {
+      "type": "object",
+      "description": "Optional non-sensitive caller metadata."
+    }
+  }
+}

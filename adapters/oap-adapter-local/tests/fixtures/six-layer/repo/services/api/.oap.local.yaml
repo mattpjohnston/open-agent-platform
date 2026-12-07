@@ -1,0 +1,6 @@
+schemaVersion: oap/config/v1
+plugins: []
+skills: []
+settings:
+  logLevel: debug
+  experimentalFlag: true

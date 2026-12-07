@@ -107,15 +107,21 @@ version = "0.1.0"
 source = { editable = "adapters/oap-adapter-local" }
 dependencies = [
     { name = "duckdb" },
+    { name = "oap-cli" },
     { name = "oap-contracts" },
+    { name = "oap-core" },
     { name = "oap-eval" },
+    { name = "pyyaml" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "duckdb", specifier = ">=1.2" },
+    { name = "oap-cli", editable = "packages/oap-cli" },
     { name = "oap-contracts", editable = "packages/oap-contracts" },
+    { name = "oap-core", editable = "packages/oap-core" },
     { name = "oap-eval", editable = "packages/oap-eval" },
+    { name = "pyyaml", specifier = ">=6.0" },
 ]
 
 [[package]]
@@ -123,6 +129,7 @@ name = "oap-cli"
 version = "0.1.0"
 source = { editable = "packages/oap-cli" }
 dependencies = [
+    { name = "jsonschema" },
     { name = "oap-contracts" },
     { name = "oap-core" },
     { name = "pyyaml" },
@@ -130,6 +137,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "jsonschema", specifier = ">=4.23" },
     { name = "oap-contracts", editable = "packages/oap-contracts" },
     { name = "oap-core", editable = "packages/oap-core" },
     { name = "pyyaml", specifier = ">=6.0" },

@@ -1,0 +1,12 @@
+schemaVersion: oap/config/v1
+plugins:
+  - id: repo-workflow
+    contractKind: domain-pack
+    contractPath: domain-pack.yaml
+skills: []
+settings:
+  sandboxMode: workspace-write
+  approvalPolicy: on-request
+  instructions:
+    - Run ./scripts/test before opening a pull request.
+  logLevel: info

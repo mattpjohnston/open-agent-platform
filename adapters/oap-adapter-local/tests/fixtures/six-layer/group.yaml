@@ -1,0 +1,12 @@
+schemaVersion: oap/config/v1
+plugins: []
+skills:
+  - id: pr-checklist
+    tier: core
+settings:
+  reasoningEffort: medium
+  tools:
+    - read
+    - write
+    - edit
+    - bash
