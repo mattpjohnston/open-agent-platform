@@ -8,6 +8,15 @@ version = "0.1.0"
 description = "Local development adapters for Open Agent Platform."
 license = "Apache-2.0"
 requires-python = ">=3.12"
+dependencies = [
+  "duckdb>=1.2",
+  "oap-contracts",
+  "oap-eval",
+]
+
+[tool.uv.sources]
+oap-contracts = { workspace = true }
+oap-eval = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/oap_adapter_local"]

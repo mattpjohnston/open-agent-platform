@@ -8,6 +8,12 @@ version = "0.1.0"
 description = "Evaluation runner and store interfaces for Open Agent Platform."
 license = "Apache-2.0"
 requires-python = ">=3.12"
+dependencies = [
+  "oap-contracts",
+]
+
+[tool.uv.sources]
+oap-contracts = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/oap_eval"]

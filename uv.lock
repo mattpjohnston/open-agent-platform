@@ -105,6 +105,18 @@ wheels = [
 name = "oap-adapter-local"
 version = "0.1.0"
 source = { editable = "adapters/oap-adapter-local" }
+dependencies = [
+    { name = "duckdb" },
+    { name = "oap-contracts" },
+    { name = "oap-eval" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "duckdb", specifier = ">=1.2" },
+    { name = "oap-contracts", editable = "packages/oap-contracts" },
+    { name = "oap-eval", editable = "packages/oap-eval" },
+]
 
 [[package]]
 name = "oap-cli"
@@ -170,6 +182,12 @@ requires-dist = [
 name = "oap-eval"
 version = "0.1.0"
 source = { editable = "packages/oap-eval" }
+dependencies = [
+    { name = "oap-contracts" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "oap-contracts", editable = "packages/oap-contracts" }]
 
 [[package]]
 name = "oap-workflow"
