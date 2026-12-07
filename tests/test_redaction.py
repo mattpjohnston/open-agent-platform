@@ -117,7 +117,11 @@ def test_secret_redactor_closes_encoded_json_pem_key_and_multiline_bypasses(
         ("basic_alpha_b64", "Basic " + "dXNl" + "cjpwYXNz", "dXNl" + "cjpwYXNz"),
         ("url_double_encoded", f"https://app.internal/?q=api_key%253D{kv}", kv),
         ("json_auth_token", json.dumps({"authorization": f"Token {bearer}"}), bearer),
-        ("json_short_bearer", json.dumps({"authorization": "Bearer short_tok_99"}), "short_tok_99"),
+        (
+            "json_short_bearer",
+            json.dumps({"authorization": "Bearer " + "short_" + "tok_99"}),
+            "short_" + "tok_99",
+        ),
         ("bearer_special_char", f"Authorization: Bearer tok!{bearer}", bearer),
         ("kv_null_prefix", f"api_key=null-{kv}", kv),
         ("kv_redacted_prefix", f"api_key={REDACTED}{kv}", kv),
@@ -129,6 +133,62 @@ def test_secret_redactor_closes_encoded_json_pem_key_and_multiline_bypasses(
         ("multiline_quoted_kv", f'api_key="line1\n{kv}"', kv),
         ("wrapped_ghp", ghp[:10] + "\n" + ghp[10:], ghp[10:]),
         ("wrapped_ya29", ya29[:12] + "\n" + ya29[12:], ya29[12:]),
+        # Round-3 P0s: PEM/PGP edge cases, %20/%26 KV, ya29 %2F, wrapped delimiters, Auth schemes
+        (
+            "pem_space_hdr_pct0a",
+            f"err={pem_trunc.splitlines()[0]}%0AFAKEBASE64KEYBODY",
+            "FAKEBASE64KEYBODY",
+        ),
+        ("pem_double_json", json.dumps({"a": json.dumps({"k": pem_trunc})}), "FAKEBASE64KEYBODY"),
+        (
+            "pem_raw_double_esc",
+            f'log="\\"{pem_trunc.splitlines()[0]}\\\\nFAKEBASE64KEYBODY\\""',
+            "FAKEBASE64KEYBODY",
+        ),
+        ("pem_trailing_space", f"{pem_trunc} \nSECONDLINEKEYBODY012345", "SECONDLINEKEYBODY"),
+        (
+            "pem_proc_blank",
+            f"{pem_trunc.splitlines()[0]}\nProc-Type: 4,ENCRYPTED\n\nFAKEBASE64KEYBODY",
+            "FAKEBASE64KEYBODY",
+        ),
+        (
+            "pem_space_flat",
+            f"{pem_trunc.splitlines()[0]} FAKEBASE64KEYBODY0123456789ABCDEF next=ok",
+            "FAKEBASE64KEYBODY",
+        ),
+        (
+            "pgp_full",
+            "-----BEGIN "
+            + "PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\n"
+            + "FAKEBASE64KEYBODY0123456789ABCDEF\n=ABCD\n-----END "
+            + "PGP PRIVATE KEY BLOCK-----",
+            "FAKEBASE64KEYBODY",
+        ),
+        (
+            "pgp_trunc",
+            "-----BEGIN "
+            + "PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\n"
+            + "FAKEBASE64KEYBODY0123456789ABCDEF",
+            "FAKEBASE64KEYBODY",
+        ),
+        ("url_kv_pct20", f"https://x.test/?api_key%3Dpart1%20{kv}", kv),
+        ("url_kv_pct26", f"https://x.test/?api_key%3Dpart1%26{kv}", kv),
+        ("url_kv_eq_pct20", f"https://x.test/?api_key=part1%20{kv}", kv),
+        ("url_kv_enc_key_pct20", f"https://x.test/?api%5Fkey%3Dpart1%20{kv}", kv),
+        ("ya29_pct2f_no_key", f"https://x.test/?x={ya29[:5]}abc%2F{kv}0123456789", kv),
+        ("ya29_long_pct2f", f"https://x.test/?x={ya29[:5]}{'0123456789' * 2}%2F{kv}", kv),
+        ("auth_apikey_unquoted", f"Authorization: ApiKey {kv}", kv),
+        ("auth_hmac_unquoted", f"Authorization: AWS4-HMAC-SHA256 {kv}", kv),
+        ("auth_apikey_pct", f"Authorization%3A%20ApiKey%20{kv}", kv),
+        ("wrapped_ghp_quote", f'"{ghp[:10]}\n{ghp[10:]}"', ghp[10:]),
+        ("wrapped_ghp_comma", f"val={ghp[:10]}\n{ghp[10:]},ok=1", ghp[10:]),
+        ("wrapped_ghp_space", f"val={ghp[:10]}\n{ghp[10:]} ok=1", ghp[10:]),
+        (
+            "triple_nested_json",
+            json.dumps({"a": json.dumps({"b": json.dumps({"api_key": kv})})}),
+            kv,
+        ),
+        ("json_array_nested", json.dumps([json.dumps({"api_key": kv})]), kv),
     ]
 
     for label, raw, leak_substr in cases:
@@ -140,21 +200,34 @@ def test_secret_redactor_closes_encoded_json_pem_key_and_multiline_bypasses(
         assert again == cleaned, f"{label}: not idempotent"
         assert second == 0, f"{label}: second pass reported {second}"
 
-    # Deeply nested JSON (3 levels of escaping) must still fail closed at the boundary check.
-    triple_nested = json.dumps({"a": json.dumps({"b": json.dumps({"api_key": kv})})})
-    assert contains_unredacted_secret(triple_nested)
+    # Wrapped JWT fails closed at boundary detection even without in-place unwrap rule.
+    wrapped_jwt = jwt[:20] + "\n" + jwt[20:]
+    assert contains_unredacted_secret(wrapped_jwt)
 
 
 def test_secret_redactor_preserves_benign_identifiers_types_and_json_nulls() -> None:
-    benign = (
-        "disk-utilization-metric-01 task-scheduler-worker-99 sk_buff_allocator_count "
-        'token_count=42 max_tokens=100 {"api_key": null, "has_secret": false} '
-        "url_password: str token = line.lower() https://example.com/hello%20world"
-    )
-    cleaned, count = DEFAULT_SECRET_REDACTOR.redact(benign)
-    assert cleaned == benign
-    assert count == 0
-    assert not contains_unredacted_secret(benign)
+    benign_samples = [
+        "disk-utilization-metric-01 task-scheduler-worker-99 sk_buff_allocator_count",
+        'token_count=42 max_tokens=100 {"api_key": null, "has_secret": false}',
+        "url_password: str token = line.lower() https://example.com/hello%20world",
+        "2026-12-07T18:00:00Z ERROR basic authentication failed on worker 3",
+        "2026-12-07T18:00:00Z INFO basic validation passed for config",
+        "Basic settings loaded cleanly",
+        "Basic Authentication enabled for admin",
+        "ERROR basic misconfiguration detected in module",
+        "2026-12-07T18:00:00Z INFO bearer checking completed",
+        "2026-12-07T18:00:00Z INFO parsed token\n=count",
+        "checking secret\n=disabled",
+        "ERROR invalid token: Optional[str]",
+        "DEBUG secret: dict[str, Any]",
+        "2026-12-07T18:00:00Z INFO password: required for admin login",
+        "2026-12-07T18:00:00Z WARN api_key: missing",
+    ]
+    for benign in benign_samples:
+        cleaned, count = DEFAULT_SECRET_REDACTOR.redact(benign)
+        assert cleaned == benign, f"corrupted benign text: {benign!r} -> {cleaned!r}"
+        assert count == 0, f"false redaction count on {benign!r}"
+        assert not contains_unredacted_secret(benign), f"false flag on {benign!r}"
 
 
 def test_combined_key_and_token_redacts_once_without_double_count(
