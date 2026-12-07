@@ -1,0 +1,5 @@
+schemaVersion: oap/config/v1
+plugins: []
+skills: []
+settings:
+  reasoningEffort: high

@@ -8,6 +8,18 @@ version = "0.1.0"
 description = "Local development adapters for Open Agent Platform."
 license = "Apache-2.0"
 requires-python = ">=3.12"
+dependencies = [
+  "oap-cli",
+  "oap-core",
+  "pyyaml>=6.0",
+]
+
+[project.entry-points."oap.runtimes"]
+local = "oap_adapter_local.runtimes:get_runtime_adapters"
+
+[tool.uv.sources]
+oap-cli = { workspace = true }
+oap-core = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/oap_adapter_local"]

@@ -43,6 +43,14 @@ from oap_core.skill_lint import (
     lint_path,
 )
 
+from .agent_runner import run_agent
+from .results import DEFAULT_MAX_OUTPUT_BYTES, ResultError, ResultValidationError
+from .runtime_protocol import (
+    RuntimeRegistryError,
+    TranslationError,
+    UnknownRuntimeError,
+)
+
 CONTRACT_VALIDATORS: dict[str, Callable[[str | Path], ValidationResult[Any]]] = {
     "coding-agent": validate_coding_agent,
     "domain-pack": validate_domain_pack,
@@ -247,6 +255,71 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Working directory for repository, working_dir, and local_override discovery.",
+    )
+
+    agent_parser = subparsers.add_parser(
+        "agent",
+        help="Translate six-layer config and run a configured agent runtime.",
+    )
+    agent_subparsers = agent_parser.add_subparsers(
+        dest="agent_command",
+        required=True,
+    )
+    agent_run_parser = agent_subparsers.add_parser(
+        "run",
+        help=(
+            "Merge six-layer config, write native runtime config files, run the "
+            "runtime binary, and record a bounded result JSON file."
+        ),
+    )
+    agent_run_parser.add_argument(
+        "runtime",
+        type=str,
+        help="Target runtime identifier (registered by installed runtime adapters).",
+    )
+    agent_run_parser.add_argument(
+        "--cwd",
+        type=Path,
+        default=None,
+        help="Working directory for layer discovery and child execution.",
+    )
+    agent_run_parser.add_argument(
+        "--target-dir",
+        type=Path,
+        default=None,
+        help="Directory where native translated config files are written (default: --cwd).",
+    )
+    agent_run_parser.add_argument(
+        "--company-config",
+        type=Path,
+        default=None,
+        help="Explicit path to the Company layer YAML file.",
+    )
+    agent_run_parser.add_argument(
+        "--group-config",
+        type=Path,
+        default=None,
+        help="Explicit path to the Group/Domain layer YAML file.",
+    )
+    agent_run_parser.add_argument(
+        "--results-dir",
+        type=Path,
+        default=None,
+        help="Directory for result JSON files (default: OAP_RESULTS_DIR or /tmp/oap-results).",
+    )
+    agent_run_parser.add_argument(
+        "--max-output-bytes",
+        type=int,
+        default=DEFAULT_MAX_OUTPUT_BYTES,
+        help=(
+            "Maximum bytes retained per stream (stdout/stderr) in the result file "
+            f"(default: {DEFAULT_MAX_OUTPUT_BYTES})."
+        ),
+    )
+    agent_run_parser.add_argument(
+        "runtime_args",
+        nargs="*",
+        help="Extra arguments forwarded to the runtime binary (place after '--').",
     )
 
     return parser
@@ -511,6 +584,56 @@ def _run_config_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_agent_run(args: argparse.Namespace) -> int:
+    if args.max_output_bytes < 1:
+        print(
+            "error: --max-output-bytes must be a positive integer",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        outcome = run_agent(
+            args.runtime,
+            runtime_args=args.runtime_args,
+            cwd=args.cwd,
+            target_dir=args.target_dir,
+            company_config=args.company_config,
+            group_config=args.group_config,
+            results_dir=args.results_dir,
+            max_output_bytes=args.max_output_bytes,
+        )
+    except (
+        UnknownRuntimeError,
+        RuntimeRegistryError,
+        ConfigParseError,
+        ResultValidationError,
+        TranslationError,
+    ) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (ConfigValidationError, ConfigMergeError, ResultError) as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+
+    for item in outcome.plan.unsupported:
+        print(
+            f"warning: unsupported for {outcome.runtime_id}: {item.path} ({item.reason})",
+            file=sys.stderr,
+        )
+
+    if outcome.result.error is not None:
+        print(f"error: {outcome.result.error}", file=sys.stderr)
+
+    print(f"runtime: {outcome.runtime_id}")
+    print(f"status: {outcome.result.status}")
+    print(f"exit_code: {outcome.result.exit_code}")
+    print(f"translated_files: {len(outcome.written_files)}")
+    print(f"unsupported_items: {len(outcome.plan.unsupported)}")
+    print(f"result_file: {outcome.result_path}")
+    return outcome.result.exit_code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -526,6 +649,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_skill_add(args)
     if args.command == "config" and args.config_command == "show":
         return _run_config_show(args)
+    if args.command == "agent" and args.agent_command == "run":
+        return _run_agent_run(args)
     parser.error(f"unknown command: {args.command}")
     return 2
 
