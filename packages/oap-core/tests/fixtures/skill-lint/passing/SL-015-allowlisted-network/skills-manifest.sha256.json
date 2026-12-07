@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "oap/skill-manifest/v1",
+  "algorithm": "sha256",
+  "files": {
+    "plugins/core/release-check/SKILL.md": "7b2cf6319b9ae9e253a27b3f23c409c85d22095936f2416e9942009c8cb0c29c",
+    "plugins/core/release-check/references/checklist.md": "973acb4740945ade2ffa5bb99407d7a92355f0a92038229e83d313ce8acb355f",
+    "plugins/core/release-check/scripts/check_release.py": "993a9d34455dac21ce81920cf173d805f90ee64e67e0d476ba460688069e72aa",
+    "plugins/core/release-check/tests/test_check_release.sh": "292069fbce405c2cfd3307ff0ccedc11086d10f72e44a57b0dc66a4ab20862a6"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "oap/skill-manifest/v1",
+  "algorithm": "sha256",
+  "files": {
+    "plugins/always-on/guard-alpha/SKILL.md": "7833e61fe567dfbdd7b0cbf51d9f73af0602f43ab92faef9d8940aa709bee5bf",
+    "plugins/always-on/guard-alpha/references/checklist.md": "973acb4740945ade2ffa5bb99407d7a92355f0a92038229e83d313ce8acb355f",
+    "plugins/always-on/guard-beta/SKILL.md": "e1b079b16d48f250f8abd9136b801d726340d65c80ec238e36151b28be020a99",
+    "plugins/always-on/guard-beta/references/checklist.md": "973acb4740945ade2ffa5bb99407d7a92355f0a92038229e83d313ce8acb355f"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "ruleId": "SL-G02",
+  "materializeRenames": {
+    "dot-mcp.json.fixture": ".mcp.json"
+  },
+  "reason": "AGENTS.md invariant 7 forbids committing a literal .mcp.json file; tests copy this fixture to tmp_path and rename the template to .mcp.json."
+}
