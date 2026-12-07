@@ -1,0 +1,1 @@
+expect: stages contains | stages has 4 stages but omits mandatory repo_verify stage (plan 2 Layer 5).

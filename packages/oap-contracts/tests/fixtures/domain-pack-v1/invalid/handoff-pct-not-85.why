@@ -1,0 +1,1 @@
+expect: workerRuntime.handoffAtTokenPct const | workerRuntime.handoffAtTokenPct is 95 instead of 85 (plan 2 Layer 2, plan 4.3).

@@ -1,0 +1,86 @@
+{
+  "schemaVersion": "oap/domain-pack/v1",
+  "domainId": "invoice-disputes",
+  "governanceProfile": "workflow_mrm_5_party",
+  "privacyMode": "tokenize_reversible_vault",
+  "workerRuntime": {
+    "zeroCredentials": true,
+    "oneShotStateless": true,
+    "handoffAtTokenPct": 85
+  },
+  "codeowners": {
+    "ops": "@team-ops-disputes",
+    "qaDs": "@team-qa-ds",
+    "finance": "@team-finance-controls",
+    "legalCompliance": "@team-legal-compliance",
+    "platform": "@team-platform"
+  },
+  "intents": {
+    "confusionCostsPath": "intents/confusion-costs.yaml",
+    "policyRows": [
+      {
+        "intentId": "duplicate-charge-refund",
+        "policyRowVersion": "2026.12.1",
+        "autonomyTier": "shadow",
+        "sopId": "sop-duplicate-charge",
+        "sagaId": "saga-issue-refund",
+        "dailySpendCapUsd": 50.0,
+        "circuitBreaker": {
+          "enabled": true,
+          "maxErrorCostPer1kUsd": 25.0,
+          "demoteToTier": "off"
+        },
+        "exceptionQueues": {
+          "HARD_NO": "queue-hard-no",
+          "MAYBE_SUPERVISOR": "queue-supervisor-review",
+          "SYSTEM_FAILURE_IT": "queue-it-oncall"
+        }
+      }
+    ]
+  },
+  "sops": [
+    {
+      "sopId": "sop-duplicate-charge",
+      "version": "1.0.0",
+      "markdownPath": "sops/duplicate-charge.md",
+      "maxTokens": 1200,
+      "declineCodes": [
+        "DECLINE_OUT_OF_WINDOW",
+        "DECLINE_INSUFFICIENT_EVIDENCE"
+      ]
+    }
+  ],
+  "goldSets": {
+    "rubricPath": "gold-sets/rubric.yaml",
+    "devJsonlPath": "gold-sets/dev.jsonl",
+    "lockedHoldoutJsonlPath": "gold-sets/dev.jsonl",
+    "kappaReportPath": "gold-sets/kappa-report.json",
+    "requireJudgeKappaAtLeastHuman": true
+  },
+  "connectors": [
+    {
+      "connectorId": "ledger-read-mcp",
+      "readOnly": true,
+      "manifestPath": "connectors/ledger-read.mcp.json",
+      "manifestSha256": "9999999999999999999999999999999999999999999999999999999999999999",
+      "offlineMockPath": "connectors/mocks/ledger-read-mock.json",
+      "tokenizeEgressPii": true
+    }
+  ],
+  "sagas": [
+    {
+      "sagaId": "saga-issue-refund",
+      "actionType": "issue_duplicate_charge_refund",
+      "writeIntentSchemaPath": "sagas/issue-refund.schema.json",
+      "eligibilityCheckRef": "sagas.eligibility:check_refund_eligible",
+      "idempotencyTupleFields": [
+        "caseId",
+        "invoiceId",
+        "chargeId"
+      ],
+      "approvalGate": "human_supervisor",
+      "readBackCheckRef": "sagas.readback:verify_refund_posted",
+      "compensationRef": "sagas.compensate:reverse_pending_refund"
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+expect: limits.maxCiRounds maximum | limits.maxCiRounds is 3, exceeding the plan 2 Layer 5 cumulative cap of 2.

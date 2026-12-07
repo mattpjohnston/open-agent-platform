@@ -1,0 +1,1 @@
+expect: stages.1 required 'command' | deterministic_lint stage omits required command argv (plan 2 Layer 5).

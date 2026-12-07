@@ -1,0 +1,1 @@
+expect: sops.0.markdownPath pattern | sops[0].markdownPath contains '..' traversal segment outside sops/.

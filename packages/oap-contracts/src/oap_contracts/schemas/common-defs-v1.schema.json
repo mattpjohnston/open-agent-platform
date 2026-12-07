@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/common-defs-v1.schema.json",
+  "title": "OAP Shared Contract Definitions v1",
+  "description": "Shared primitive definitions referenced by Layer 4 contracts.",
+  "$defs": {
+    "ContentSha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Branded ContentSha256 lowercase 64-character hex digest (plan 4.3). Exact length 64 (blocking trailing newline) and lowercase hex pattern are PROPOSAL."
+    },
+    "AutonomyTier": {
+      "type": "string",
+      "enum": [
+        "off",
+        "shadow",
+        "assist",
+        "contain",
+        "transact"
+      ],
+      "description": "Autonomy tier (plan 4.3)."
+    }
+  }
+}

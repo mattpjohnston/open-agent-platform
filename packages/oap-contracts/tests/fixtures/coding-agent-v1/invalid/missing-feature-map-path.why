@@ -1,0 +1,1 @@
+expect: repoFoundations required 'featureMapPath' | repoFoundations omits required featureMapPath (plan 2 Layer 4).

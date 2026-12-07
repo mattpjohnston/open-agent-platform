@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/coding-agent-v1.schema.json",
+  "title": "OAP Coding Agent Workflow Contract v1",
+  "description": "Declarative contract for forkable repository-owned Coding Agent coding-agent.yaml workflows (plan 2 Layer 4, plan 2 Layer 5 Coding Agent, plan 5 week 1). Vendor-neutral; no cloud-provider fields. Draft 2020-12 selection, additionalProperties: false, nested key layout (workflowId, ownerTeam, repoFoundations, limits, stages, publish), integer int32 bounds, positive maxRunUsd, stages minItems: 4, and mandatory propose_patch_or_triage/deterministic_lint/repo_verify/publish_dry_run stage presence checks are PROPOSAL. Declarative flags validate config shape only; actual file existence, line counts, scan execution, and runtime credential isolation are checked by the repository loader and Layer 1/5 runtime.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "workflowId",
+    "ownerTeam",
+    "governanceProfile",
+    "autonomyTier",
+    "repoFoundations",
+    "limits",
+    "stages",
+    "publish"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "oap/coding-agent/v1",
+      "description": "Contract schema version identifier (plan 2 Layer 4, plan 5 week 1)."
+    },
+    "workflowId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+      "description": "PROPOSAL. Kebab-case identifier for this forkable coding-agent workflow."
+    },
+    "ownerTeam": {
+      "type": "string",
+      "minLength": 1,
+      "description": "PROPOSAL. Owning repository team responsible for this workflow (plan 2 Layer 4)."
+    },
+    "governanceProfile": {
+      "const": "coding_agent_risk_classified",
+      "description": "Governance profile for Coding Agent workflows (plan 3 conflict 8, plan 4.3)."
+    },
+    "autonomyTier": {
+      "type": "string",
+      "enum": [
+        "off",
+        "shadow",
+        "assist",
+        "contain"
+      ],
+      "description": "Coding Agent autonomy tier (plan 4.3). PROPOSAL: restricts enum to off, shadow, assist, contain because transact belongs to Workflow Engine sagas (plan 5 Phase 4)."
+    },
+    "repoFoundations": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "PROPOSAL structure for repo-owned Deterministic Checks Before Prose foundations (plan 2 Layer 4). Filesystem existence of paths and measured line counts are verified by the repository loader/CI.",
+      "required": [
+        "verifyCommand",
+        "lintCommand",
+        "featureMapPath",
+        "agentsMdPath",
+        "agentsMdMaxLines",
+        "banStaleWorkaroundComments"
+      ],
+      "properties": {
+        "verifyCommand": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "PROPOSAL. Committed runtime verification CLI argv (plan 2 Layer 4)."
+        },
+        "lintCommand": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "PROPOSAL. Deterministic local lint argv including custom fix-directing lints (plan 2 Layer 4, plan 2 Layer 5)."
+        },
+        "featureMapPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "PROPOSAL. Repository-relative path to the user-perspective feature map required by plan 2 Layer 4; existence on disk is checked by the repository loader/CI."
+        },
+        "agentsMdPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "PROPOSAL. Repository-relative path to concise AGENTS.md (plan 2 Layer 4); existence and actual line count are checked by the repository loader/CI."
+        },
+        "agentsMdMaxLines": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99,
+          "description": "Declared ceiling for AGENTS.md, strictly under 100 lines (maximum 99) per plan 2 Layer 4."
+        },
+        "banStaleWorkaroundComments": {
+          "type": "boolean",
+          "const": true,
+          "description": "PROPOSAL declaration flag for the Deterministic Checks Before Prose ban on stale workaround comments (plan 2 Layer 4, plan 5 week 1); actual enforcement runs in skill-lint and repo lints."
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declared spend, retry, and runtime caps enforced at runtime outside the LLM loop (plan 2 Layer 2, plan 2 Layer 5, plan 4.3). Grouping under limits, int32 bounds, and exclusiveMinimum: 0 on maxRunUsd are PROPOSAL.",
+      "required": [
+        "maxCiRounds",
+        "maxRunUsd",
+        "maxIterations",
+        "maxOutputTokens",
+        "timeoutSeconds"
+      ],
+      "properties": {
+        "maxCiRounds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2,
+          "description": "Declared cumulative CI repair round cap (<= 2) persisted in the orchestrator ledger across redrives (plan 2 Layer 5, plan 4.3). Runtime enforcement lives in the Layer 5 orchestrator."
+        },
+        "maxRunUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Declared cumulative spend cap in USD per run (plan 4.3). Positive exclusiveMinimum: 0 is PROPOSAL."
+        },
+        "maxIterations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Declared per-invocation iteration cap (plan 2 Layer 2, plan 4.3). int32 bounds are PROPOSAL."
+        },
+        "maxOutputTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Declared per-invocation output token cap (plan 2 Layer 2, plan 4.3). int32 bounds are PROPOSAL."
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Declared per-invocation wall-clock timeout in seconds (plan 2 Layer 2, plan 4.3). int32 bounds are PROPOSAL."
+        },
+        "maxOpenDraftPrsPerTeam": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Optional review-WIP cap per team enforced at admission (plan 2 Layer 5, plan 5 Phase 2). Optional in Phase 1 and int32 bounds are PROPOSAL."
+        }
+      }
+    },
+    "stages": {
+      "type": "array",
+      "minItems": 4,
+      "description": "Ordered deterministic workflow stages executed on the in-process SQLite state machine in Phase 1 (plan 2 Layer 5, plan 5 week 4). Stage object schema, minItems: 4, mandatory inclusion of propose_patch_or_triage, deterministic_lint, repo_verify, and publish_dry_run stages, and required command on lint/verify stages are PROPOSAL. Unique stage id values across the array are enforced by the semantic validator in validate.sh.",
+      "allOf": [
+        {
+          "description": "PROPOSAL: every coding-agent workflow must include a propose_patch_or_triage stage (plan 2 Layer 5).",
+          "contains": {
+            "type": "object",
+            "properties": { "kind": { "const": "propose_patch_or_triage" } },
+            "required": ["kind"]
+          }
+        },
+        {
+          "description": "PROPOSAL: every coding-agent workflow must include a deterministic_lint stage (plan 2 Layer 5).",
+          "contains": {
+            "type": "object",
+            "properties": { "kind": { "const": "deterministic_lint" } },
+            "required": ["kind"]
+          }
+        },
+        {
+          "description": "PROPOSAL: every coding-agent workflow must include a repo_verify stage (plan 2 Layer 5).",
+          "contains": {
+            "type": "object",
+            "properties": { "kind": { "const": "repo_verify" } },
+            "required": ["kind"]
+          }
+        },
+        {
+          "description": "PROPOSAL: every Phase 1 coding-agent workflow must include a publish_dry_run stage (plan 2 Layer 5).",
+          "contains": {
+            "type": "object",
+            "properties": { "kind": { "const": "publish_dry_run" } },
+            "required": ["kind"]
+          }
+        }
+      ],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "timeoutSeconds"],
+        "allOf": [
+          {
+            "description": "PROPOSAL. Deterministic local lint and repo verification stages must provide a shell command argv (plan 2 Layer 5).",
+            "if": {
+              "properties": {
+                "kind": { "enum": ["deterministic_lint", "repo_verify"] }
+              },
+              "required": ["kind"]
+            },
+            "then": {
+              "required": ["command"]
+            }
+          }
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+            "description": "PROPOSAL. Unique stage identifier within the workflow."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "propose_patch_or_triage",
+              "deterministic_lint",
+              "repo_verify",
+              "ci_loop",
+              "calibrated_check",
+              "publish_dry_run"
+            ],
+            "description": "PROPOSAL. Stage kind derived from Coding Agent stages in plan 2 Layer 5; publish_dry_run emits local patch artifacts without live forge writes in Phase 1."
+          },
+          "command": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 },
+            "description": "PROPOSAL. Shell argv executed outside the LLM loop for deterministic stages (plan 2 Layer 1, plan 2 Layer 5)."
+          },
+          "skillRefs": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "description": "PROPOSAL. Optional skill names injected into an agent worker stage."
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "PROPOSAL. Per-stage wall-clock timeout in seconds."
+          }
+        }
+      }
+    },
+    "publish": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Split-process publish boundary declarations (plan 2 Layer 5, plan 4.3). Object structure is PROPOSAL; actual scan execution and credential isolation are enforced at runtime by Layer 1 and Layer 5.",
+      "required": [
+        "mode",
+        "workerHoldsForgeCredentials",
+        "requireScanPass"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["local_patch_artifact"],
+          "description": "PROPOSAL. Phase 1 outputs local patch artifacts and dry-run audit records without live external writes (plan 2 Layer 5)."
+        },
+        "workerHoldsForgeCredentials": {
+          "const": false,
+          "description": "Declarative contract requirement that coding sandbox workers hold zero forge write credentials (plan 2 Layer 5, plan 4); enforced at runtime by Layer 1 and Layer 3."
+        },
+        "requireScanPass": {
+          "const": true,
+          "description": "Declarative contract requirement that patch integrity and security scans pass before publish (plan 2 Layer 5, plan 4.3 TrustedPublisherAdapter.scanPassed); actual scan execution runs in CI and Layer 5."
+        }
+      }
+    }
+  }
+}

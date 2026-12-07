@@ -1,0 +1,1 @@
+expect: repoFoundations.agentsMdMaxLines maximum | repoFoundations.agentsMdMaxLines is 100, violating the strictly under-100-lines ceiling (maximum 99, plan 2 Layer 4).

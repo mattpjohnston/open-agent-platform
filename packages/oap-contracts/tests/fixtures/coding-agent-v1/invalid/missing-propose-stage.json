@@ -1,0 +1,60 @@
+{
+  "schemaVersion": "oap/coding-agent/v1",
+  "workflowId": "coding-agent-service-api",
+  "ownerTeam": "payments-core",
+  "governanceProfile": "coding_agent_risk_classified",
+  "autonomyTier": "assist",
+  "repoFoundations": {
+    "verifyCommand": [
+      "./scripts/verify"
+    ],
+    "lintCommand": [
+      "./scripts/lint"
+    ],
+    "featureMapPath": "docs/feature-map.md",
+    "agentsMdPath": "AGENTS.md",
+    "agentsMdMaxLines": 80,
+    "banStaleWorkaroundComments": true
+  },
+  "limits": {
+    "maxCiRounds": 2,
+    "maxRunUsd": 5.0,
+    "maxIterations": 25,
+    "maxOutputTokens": 16384,
+    "timeoutSeconds": 900,
+    "maxOpenDraftPrsPerTeam": 5
+  },
+  "stages": [
+    {
+      "id": "check",
+      "kind": "calibrated_check",
+      "timeoutSeconds": 180
+    },
+    {
+      "id": "lint",
+      "kind": "deterministic_lint",
+      "command": [
+        "./scripts/lint"
+      ],
+      "timeoutSeconds": 120
+    },
+    {
+      "id": "verify",
+      "kind": "repo_verify",
+      "command": [
+        "./scripts/verify"
+      ],
+      "timeoutSeconds": 300
+    },
+    {
+      "id": "publish",
+      "kind": "publish_dry_run",
+      "timeoutSeconds": 60
+    }
+  ],
+  "publish": {
+    "mode": "local_patch_artifact",
+    "workerHoldsForgeCredentials": false,
+    "requireScanPass": true
+  }
+}

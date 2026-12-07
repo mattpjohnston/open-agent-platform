@@ -1,0 +1,1 @@
+expect: stages contains | stages has 4 stages but omits mandatory propose_patch_or_triage stage (plan 2 Layer 5).

@@ -1,0 +1,1 @@
+expect: intents.policyRows.0.circuitBreaker.demoteToTier const | circuitBreaker.demoteToTier is 'assist' instead of 'off' (plan 2 Layer 5, plan 3 conflict 11).

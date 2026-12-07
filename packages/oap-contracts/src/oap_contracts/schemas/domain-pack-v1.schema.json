@@ -1,0 +1,360 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/domain-pack-v1.schema.json",
+  "title": "OAP Workflow Engine DomainPack Contract v1",
+  "description": "Declarative contract for a Workflow Engine DomainPack under domains/<domain-id>/ covering all five sub-contracts: intents, sops, goldSets, connectors, and sagas (plan 2 Layer 4, plan 2 Layer 5 Workflow Engine, plan 5 week 1). Draft 2020-12 selection, additionalProperties: false, nested JSON field names, traversal-blocking path regexes, PolicyRow sopId/sagaId bindings, and int32 bounds are PROPOSAL. Declarative flags validate config shape only; file existence, dual-scoring/locked holdout provenance, finance approval, Git CODEOWNERS verification, PII transforms, and orchestrator circuit-breaker demotion are enforced by the repository loader, CI, and runtime adapters.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "domainId",
+    "governanceProfile",
+    "privacyMode",
+    "workerRuntime",
+    "codeowners",
+    "intents",
+    "sops",
+    "goldSets",
+    "connectors",
+    "sagas"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "oap/domain-pack/v1",
+      "description": "Contract schema version identifier (plan 2 Layer 4, plan 5 week 1)."
+    },
+    "domainId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+      "description": "Domain identifier matching domains/<domain-id>/ (plan 2 Layer 4). Kebab-case regex is PROPOSAL."
+    },
+    "governanceProfile": {
+      "const": "workflow_mrm_5_party",
+      "description": "Five-stakeholder MRM governance profile for Workflow Engine domains (plan 3 conflict 8, plan 4.3)."
+    },
+    "privacyMode": {
+      "const": "tokenize_reversible_vault",
+      "description": "Declared reversible PII tokenization mode for Workflow Engine (plan 2 Layer 3, plan 3 conflict 9); runtime tokenization is performed by PrivacyAdapter."
+    },
+    "workerRuntime": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declared stateless single-turn execution parameters (plan 2 Layer 2, plan 2 Layer 5 Workflow Engine, plan 4.3). Grouping under workerRuntime is PROPOSAL.",
+      "required": [
+        "zeroCredentials",
+        "oneShotStateless",
+        "handoffAtTokenPct"
+      ],
+      "properties": {
+        "zeroCredentials": {
+          "const": true,
+          "description": "Declared credential-free worker requirement (plan 2 Layer 3, plan 2 Layer 5 Workflow Engine); enforced at runtime by Layer 1 and Layer 3."
+        },
+        "oneShotStateless": {
+          "const": true,
+          "description": "Declared stateless one-shot worker mode (plan 2 Layer 2, plan 2 Layer 5 Workflow Engine)."
+        },
+        "handoffAtTokenPct": {
+          "const": 85,
+          "description": "Graceful handoff trigger at 85 percent of token cap (plan 2 Layer 2, plan 4.3 RuntimeMode)."
+        }
+      }
+    },
+    "codeowners": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "PROPOSAL. Five-stakeholder MRM CODEOWNERS declaration (Ops, QA/DS, Finance, Legal/Compliance, Platform; plan 3 conflict 8). Case-normalized distinctness across all five handles is checked by validate.sh; actual forge identities and Git CODEOWNERS merge enforcement run at the Git boundary.",
+      "required": [
+        "ops",
+        "qaDs",
+        "finance",
+        "legalCompliance",
+        "platform"
+      ],
+      "properties": {
+        "ops": { "type": "string", "minLength": 1 },
+        "qaDs": { "type": "string", "minLength": 1 },
+        "finance": { "type": "string", "minLength": 1 },
+        "legalCompliance": { "type": "string", "minLength": 1 },
+        "platform": { "type": "string", "minLength": 1 }
+      }
+    },
+    "intents": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Sub-contract 1 (intents/): taxonomy, PolicyRow table, and dollar confusion-costs.yaml (plan 2 Layer 4, plan 2 Layer 5 Workflow Engine). Exact key structure is PROPOSAL.",
+      "required": [
+        "confusionCostsPath",
+        "policyRows"
+      ],
+      "properties": {
+        "confusionCostsPath": {
+          "type": "string",
+          "pattern": "^(?!.*(^|/)\\.\\.(/|$))intents/[^\\\\]+\\.ya?ml$",
+          "description": "PROPOSAL. Traversal-safe domain-relative path to dollar confusion-costs.yaml (plan 2 Layer 4); file existence and finance approval (plan 2 Layer 6) are verified outside JSON Schema."
+        },
+        "policyRows": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/PolicyRow" }
+        }
+      }
+    },
+    "sops": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Sub-contract 2 (sops/): versioned Markdown SOPs with token caps and decline codes (plan 2 Layer 4). Entry shape is PROPOSAL.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sopId",
+          "version",
+          "markdownPath",
+          "maxTokens",
+          "declineCodes"
+        ],
+        "properties": {
+          "sopId": { "type": "string", "minLength": 1 },
+          "version": { "type": "string", "minLength": 1 },
+          "markdownPath": {
+            "type": "string",
+            "pattern": "^(?!.*(^|/)\\.\\.(/|$))sops/[^\\\\]+\\.md$",
+            "description": "PROPOSAL. Traversal-safe domain-relative path under sops/."
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "Explicit token cap for the SOP document (plan 2 Layer 4). int32 bounds are PROPOSAL."
+          },
+          "declineCodes": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 },
+            "description": "Enumerated decline codes referenced by this SOP (plan 2 Layer 4)."
+          }
+        }
+      }
+    },
+    "goldSets": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Sub-contract 3 (gold-sets/): binary rubrics, blind dual-scored dev and locked holdout JSONL, and Cohen's Kappa report (plan 2 Layer 4, plan 2 Layer 6). Key layout and traversal-safe regexes are PROPOSAL. Distinctness of devJsonlPath and lockedHoldoutJsonlPath is checked by validate.sh; file existence, dual-scoring, and holdout lock status are checked by the repository loader/CI.",
+      "required": [
+        "rubricPath",
+        "devJsonlPath",
+        "lockedHoldoutJsonlPath",
+        "kappaReportPath",
+        "requireJudgeKappaAtLeastHuman"
+      ],
+      "properties": {
+        "rubricPath": {
+          "type": "string",
+          "pattern": "^(?!.*(^|/)\\.\\.(/|$))gold-sets/[^\\\\]+$"
+        },
+        "devJsonlPath": {
+          "type": "string",
+          "pattern": "^(?!.*(^|/)\\.\\.(/|$))gold-sets/[^\\\\]+\\.jsonl$"
+        },
+        "lockedHoldoutJsonlPath": {
+          "type": "string",
+          "pattern": "^(?!.*(^|/)\\.\\.(/|$))gold-sets/[^\\\\]+\\.jsonl$"
+        },
+        "kappaReportPath": {
+          "type": "string",
+          "pattern": "^(?!.*(^|/)\\.\\.(/|$))gold-sets/[^\\\\]+$"
+        },
+        "requireJudgeKappaAtLeastHuman": {
+          "const": true,
+          "description": "PROPOSAL const: true declaration flag for the promotion gate requiring judge-human Cohen's Kappa >= human-human Cohen's Kappa (plan 2 Layer 6); actual Kappa comparison runs in evaluation promotion gates."
+        }
+      }
+    },
+    "connectors": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Sub-contract 4 (connectors/): read-only MCP manifests plus offline mocks (plan 2 Layer 4). Entry shape and traversal-safe path regexes are PROPOSAL.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "connectorId",
+          "readOnly",
+          "manifestPath",
+          "manifestSha256",
+          "offlineMockPath",
+          "tokenizeEgressPii"
+        ],
+        "properties": {
+          "connectorId": { "type": "string", "minLength": 1 },
+          "readOnly": {
+            "const": true,
+            "description": "Declared read-only worker connector invariant (plan 2 Layer 4, plan 4); runtime enforcement runs in ToolGatewayAdapter."
+          },
+          "manifestPath": {
+            "type": "string",
+            "pattern": "^(?!.*(^|/)\\.\\.(/|$))connectors/[^\\\\]+$"
+          },
+          "manifestSha256": {
+            "$ref": "common-defs-v1.schema.json#/$defs/ContentSha256",
+            "description": "SHA-256 manifest pin (plan 2 Layer 3, plan 5 week 1)."
+          },
+          "offlineMockPath": {
+            "type": "string",
+            "pattern": "^(?!.*(^|/)\\.\\.(/|$))connectors/[^\\\\]+$",
+            "description": "Offline mock connector path for Phase 1 local and CI validation (plan 2 Layer 4, plan 5 week 4)."
+          },
+          "tokenizeEgressPii": {
+            "const": true,
+            "description": "Declared requirement that read-connector egress passes through reversible PII tokenization (plan 2 Layer 3, plan 3 conflict 9); actual tokenization runs in PrivacyAdapter."
+          }
+        }
+      }
+    },
+    "sagas": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Sub-contract 5 (sagas/): typed WriteIntent schemas, live eligibility, canonical business-tuple idempotency keys, approval gate, read-back check, and compensation (plan 2 Layer 4, plan 2 Layer 5 Workflow Engine). Entry shape and traversal-safe path regex are PROPOSAL.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sagaId",
+          "actionType",
+          "writeIntentSchemaPath",
+          "eligibilityCheckRef",
+          "idempotencyTupleFields",
+          "approvalGate",
+          "readBackCheckRef",
+          "compensationRef"
+        ],
+        "properties": {
+          "sagaId": { "type": "string", "minLength": 1 },
+          "actionType": {
+            "type": "string",
+            "minLength": 1,
+            "description": "WriteIntent.actionType dispatched to this saga and validated against writeIntentSchemaPath (plan 4.3)."
+          },
+          "writeIntentSchemaPath": {
+            "type": "string",
+            "pattern": "^(?!.*(^|/)\\.\\.(/|$))sagas/[^\\\\]+\\.json$"
+          },
+          "eligibilityCheckRef": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Live system-of-record eligibility check handler reference (plan 2 Layer 4, plan 2 Layer 5 Workflow Engine); handler resolution is checked by the domain loader."
+          },
+          "idempotencyTupleFields": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 },
+            "description": "Canonical business-tuple fields used to mint deterministic idempotency keys (plan 2 Layer 4, plan 2 Layer 5 Workflow Engine)."
+          },
+          "approvalGate": {
+            "type": "string",
+            "enum": ["auto_approved_bounded", "human_supervisor"],
+            "description": "PROPOSAL. Approval gate mode (plan 2 Layer 5 Workflow Engine)."
+          },
+          "readBackCheckRef": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Read-back verification handler verifying every write (plan 2 Layer 4, plan 2 Layer 5 Workflow Engine)."
+          },
+          "compensationRef": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Explicit compensation step executed on saga failure (plan 2 Layer 4, plan 2 Layer 5 Workflow Engine)."
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "PolicyRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Reusable PolicyRow definition validated embedded inside DomainPack or standalone via ContractLoader.loadPolicyRow (plan 2 Layer 4). Exact fields, sopId/sagaId bindings, optional dailySpendCapUsd, and circuitBreaker object are PROPOSAL.",
+      "required": [
+        "intentId",
+        "policyRowVersion",
+        "autonomyTier",
+        "sopId",
+        "sagaId",
+        "circuitBreaker",
+        "exceptionQueues"
+      ],
+      "properties": {
+        "intentId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+          "description": "PROPOSAL. Intent taxonomy identifier (plan 4.1 oap.intent_id)."
+        },
+        "policyRowVersion": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Versioned PolicyRow identifier linked to telemetry and audit records (plan 4.1, plan 4.3)."
+        },
+        "autonomyTier": {
+          "$ref": "common-defs-v1.schema.json#/$defs/AutonomyTier",
+          "description": "Active autonomy tier for this intent row (healthy rows run at shadow, assist, contain, or transact; demoted rows revert to off) (plan 2 Layer 5, plan 4.3)."
+        },
+        "sopId": {
+          "type": "string",
+          "minLength": 1,
+          "description": "PROPOSAL. Explicit binding to a sopId declared in DomainPack.sops (referential integrity checked by validate.sh)."
+        },
+        "sagaId": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "PROPOSAL. Explicit binding to a sagaId declared in DomainPack.sagas, or null for non-transact intents (referential integrity checked by validate.sh)."
+        },
+        "dailySpendCapUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "PROPOSAL. Optional per-intent daily spend cap in USD (mentioned as a source-report pattern in plan 3 conflict 11, not mandated as a required field)."
+        },
+        "circuitBreaker": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "PROPOSAL. Orchestrator circuit-breaker configuration that demotes failing intents to off without forcing healthy rows to off (plan 2 Layer 5, plan 3 conflict 11). Runtime tripping and persistence live in the Layer 5 orchestrator.",
+          "required": [
+            "enabled",
+            "maxErrorCostPer1kUsd",
+            "demoteToTier"
+          ],
+          "properties": {
+            "enabled": {
+              "const": true,
+              "description": "PROPOSAL. Circuit breaker must be enabled for every PolicyRow."
+            },
+            "maxErrorCostPer1kUsd": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "description": "PROPOSAL. Error-cost threshold in USD per 1,000 cases that trips the circuit breaker."
+            },
+            "demoteToTier": {
+              "const": "off",
+              "description": "Target autonomy tier enforced by the orchestrator when the circuit breaker trips (plan 2 Layer 5, plan 3 conflict 11)."
+            }
+          }
+        },
+        "exceptionQueues": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Typed refusal and escalation queues (plan 2 Layer 5 Workflow Engine). Nested keys are PROPOSAL.",
+          "required": [
+            "HARD_NO",
+            "MAYBE_SUPERVISOR",
+            "SYSTEM_FAILURE_IT"
+          ],
+          "properties": {
+            "HARD_NO": { "type": "string", "minLength": 1 },
+            "MAYBE_SUPERVISOR": { "type": "string", "minLength": 1 },
+            "SYSTEM_FAILURE_IT": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  }
+}

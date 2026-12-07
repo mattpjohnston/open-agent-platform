@@ -1,0 +1,1 @@
+expect: connectors.0.readOnly const | connectors[0].readOnly is false, breaking the read-only worker connector declaration (plan 2 Layer 4, plan 4).
