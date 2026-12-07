@@ -86,6 +86,12 @@ source = { editable = "adapters/oap-adapter-local" }
 name = "oap-cli"
 version = "0.1.0"
 source = { editable = "packages/oap-cli" }
+dependencies = [
+    { name = "oap-contracts" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "oap-contracts", editable = "packages/oap-contracts" }]
 
 [[package]]
 name = "oap-coding-agent"

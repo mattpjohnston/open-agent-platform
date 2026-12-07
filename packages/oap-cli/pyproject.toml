@@ -8,6 +8,15 @@ version = "0.1.0"
 description = "Command-line interface for Open Agent Platform."
 license = "Apache-2.0"
 requires-python = ">=3.12"
+dependencies = [
+  "oap-contracts",
+]
+
+[project.scripts]
+oap = "oap_cli.main:main"
+
+[tool.uv.sources]
+oap-contracts = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/oap_cli"]
