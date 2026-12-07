@@ -1,0 +1,21 @@
+; <<>> DiG 9.18.28 <<>> storage.internal A
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 41231
+;; QUESTION SECTION:
+;storage.internal.		IN	A
+
+;; ANSWER SECTION:
+storage.internal.	30	IN	A	10.42.0.11
+storage.internal.	30	IN	A	10.42.0.12
+storage.internal.	30	IN	A	10.42.0.13
+storage.internal.	30	IN	A	10.42.0.14
+storage.internal.	30	IN	A	10.42.0.15
+
+;; Query time: 14 msec
+;; WHEN: 2026-12-07T18:01:00Z
+
+; <<>> DiG 9.18.28 <<>> fallback.internal A
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 41232
+;; Query time: 82 msec
+;; WHEN: 2026-12-07T18:01:02Z
