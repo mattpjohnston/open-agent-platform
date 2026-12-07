@@ -7,3 +7,4 @@ cd "${repo_root}"
 uv run --frozen --all-packages ruff check .
 uv run --frozen --all-packages python -m oap_contracts.ts_codegen --check
 uv run --frozen --all-packages pytest
+uv run --frozen --all-packages python -m oap_eval.task_gate packages/oap-eval/fixtures/tasks

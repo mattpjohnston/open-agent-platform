@@ -91,3 +91,9 @@ jobs:
           else
             echo "Skipping ./scripts/test: file does not exist."
           fi
+
+      - name: Run eval task CI gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --frozen --all-packages python -m oap_eval.task_gate packages/oap-eval/fixtures/tasks
