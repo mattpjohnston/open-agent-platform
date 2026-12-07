@@ -1,0 +1,52 @@
+schemaVersion: oap/coding-agent/v1
+workflowId: broken-contract-plugin
+ownerTeam: platform-core
+governanceProfile: coding_agent_risk_classified
+autonomyTier: assist
+repoFoundations:
+  verifyCommand:
+  - ./scripts/test
+  lintCommand:
+  - uv
+  - run
+  - ruff
+  - check
+  - .
+  featureMapPath: docs/feature-map.md
+  agentsMdPath: AGENTS.md
+  agentsMdMaxLines: 99
+  banStaleWorkaroundComments: true
+limits:
+  maxCiRounds: 2
+  maxRunUsd: 5.0
+  maxIterations: 20
+  maxOutputTokens: 16384
+  timeoutSeconds: 600
+  maxOpenDraftPrsPerTeam: 5
+stages:
+- id: propose
+  kind: propose_patch_or_triage
+  skillRefs:
+  - release-check
+  timeoutSeconds: 300
+- id: lint
+  kind: deterministic_lint
+  command:
+  - uv
+  - run
+  - ruff
+  - check
+  - .
+  timeoutSeconds: 120
+- id: verify
+  kind: repo_verify
+  command:
+  - ./scripts/test
+  timeoutSeconds: 300
+- id: publish
+  kind: publish_dry_run
+  timeoutSeconds: 60
+publish:
+  mode: local_patch_artifact
+  workerHoldsForgeCredentials: true
+  requireScanPass: true

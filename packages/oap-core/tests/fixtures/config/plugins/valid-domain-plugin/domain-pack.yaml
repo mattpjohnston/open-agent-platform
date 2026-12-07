@@ -1,0 +1,62 @@
+schemaVersion: oap/domain-pack/v1
+domainId: sample-domain-plugin
+governanceProfile: workflow_mrm_5_party
+privacyMode: tokenize_reversible_vault
+workerRuntime:
+  zeroCredentials: true
+  oneShotStateless: true
+  handoffAtTokenPct: 85
+codeowners:
+  ops: '@team-ops'
+  qaDs: '@team-qa-ds'
+  finance: '@team-finance'
+  legalCompliance: '@team-legal'
+  platform: '@team-platform'
+intents:
+  confusionCostsPath: intents/confusion-costs.yaml
+  policyRows:
+  - intentId: triage-refund-case
+    policyRowVersion: 2026.12.1
+    autonomyTier: shadow
+    sopId: sop-triage-refund
+    sagaId: saga-triage-refund
+    dailySpendCapUsd: 25.0
+    circuitBreaker:
+      enabled: true
+      maxErrorCostPer1kUsd: 10.0
+      demoteToTier: 'off'
+    exceptionQueues:
+      HARD_NO: queue-hard-no
+      MAYBE_SUPERVISOR: queue-supervisor
+      SYSTEM_FAILURE_IT: queue-it-oncall
+sops:
+- sopId: sop-triage-refund
+  version: 1.0.0
+  markdownPath: sops/triage-refund.md
+  maxTokens: 1200
+  declineCodes:
+  - DECLINE_OUT_OF_WINDOW
+goldSets:
+  rubricPath: gold-sets/rubric.yaml
+  devJsonlPath: gold-sets/dev.jsonl
+  lockedHoldoutJsonlPath: gold-sets/holdout.jsonl
+  kappaReportPath: gold-sets/kappa-report.json
+  requireJudgeKappaAtLeastHuman: true
+connectors:
+- connectorId: ledger-read-mcp
+  readOnly: true
+  manifestPath: connectors/ledger-read.mcp.json
+  manifestSha256: '1111111111111111111111111111111111111111111111111111111111111111'
+  offlineMockPath: connectors/mocks/ledger-read-mock.json
+  tokenizeEgressPii: true
+sagas:
+- sagaId: saga-triage-refund
+  actionType: triage_refund_case
+  writeIntentSchemaPath: sagas/triage-refund.schema.json
+  eligibilityCheckRef: sagas.eligibility:check_refund
+  idempotencyTupleFields:
+  - caseId
+  - invoiceId
+  approvalGate: human_supervisor
+  readBackCheckRef: sagas.readback:verify_refund
+  compensationRef: sagas.compensate:reverse_refund

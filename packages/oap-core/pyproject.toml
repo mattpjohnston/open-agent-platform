@@ -9,8 +9,14 @@ description = "Core orchestration, policy, and evaluation helpers for Open Agent
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
+  "oap-contracts",
+  "pydantic>=2.10",
+  "pyyaml>=6.0",
   "skills-ref==0.1.1",
 ]
+
+[tool.uv.sources]
+oap-contracts = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/oap_core"]

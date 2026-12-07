@@ -1,0 +1,8 @@
+{
+  "schemaVersion": "oap/skill-manifest/v1",
+  "algorithm": "sha256",
+  "files": {
+    "plugins/domain/triage-check/SKILL.md": "ded326e19d29123f05fea88069c1a83b4393985f1f2c2cab8ca5ded22f1e2f2e",
+    "plugins/domain/triage-check/references/checklist.md": "16226de7377997dd5fb2d4d28b5250196b89734d69c15b1524c5e061e0a138e8"
+  }
+}

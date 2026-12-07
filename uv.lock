@@ -113,12 +113,14 @@ source = { editable = "packages/oap-cli" }
 dependencies = [
     { name = "oap-contracts" },
     { name = "oap-core" },
+    { name = "pyyaml" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "oap-contracts", editable = "packages/oap-contracts" },
     { name = "oap-core", editable = "packages/oap-core" },
+    { name = "pyyaml", specifier = ">=6.0" },
 ]
 
 [[package]]
@@ -150,11 +152,19 @@ name = "oap-core"
 version = "0.1.0"
 source = { editable = "packages/oap-core" }
 dependencies = [
+    { name = "oap-contracts" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
     { name = "skills-ref" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "skills-ref", specifier = "==0.1.1" }]
+requires-dist = [
+    { name = "oap-contracts", editable = "packages/oap-contracts" },
+    { name = "pydantic", specifier = ">=2.10" },
+    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "skills-ref", specifier = "==0.1.1" },
+]
 
 [[package]]
 name = "oap-eval"
