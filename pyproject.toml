@@ -11,6 +11,9 @@ license = "Apache-2.0"
 requires-python = ">=3.13"
 dependencies = []
 
+[project.scripts]
+oap = "oap.cli:main"
+
 [dependency-groups]
 dev = [
     "mypy>=1.19.0",
