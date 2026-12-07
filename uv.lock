@@ -192,10 +192,14 @@ version = "0.1.0"
 source = { editable = "packages/oap-eval" }
 dependencies = [
     { name = "oap-contracts" },
+    { name = "oap-core" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "oap-contracts", editable = "packages/oap-contracts" }]
+requires-dist = [
+    { name = "oap-contracts", editable = "packages/oap-contracts" },
+    { name = "oap-core", editable = "packages/oap-core" },
+]
 
 [[package]]
 name = "oap-workflow"

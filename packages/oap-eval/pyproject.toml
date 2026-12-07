@@ -10,10 +10,12 @@ license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
   "oap-contracts",
+  "oap-core",
 ]
 
 [tool.uv.sources]
 oap-contracts = { workspace = true }
+oap-core = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/oap_eval"]
