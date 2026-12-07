@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "oap/sandbox-spec/v1",
+  "imageDigest": "6666666666666666666666666666666666666666666666666666666666666666",
+  "cpus": 2.0,
+  "memoryMiB": 4096,
+  "ephemeralDiskGiB": 10.0,
+  "timeoutSeconds": 600,
+  "networkMode": "none",
+  "mockSidecarNetwork": "oap-mock-internal",
+  "readOnlyMounts": [
+    {
+      "hostPath": "/tmp/oap-overlay-5555",
+      "containerPath": "/opt/oap/skills"
+    }
+  ],
+  "udsProxyPath": "/tmp/oap-proxy.sock",
+  "dropAllCapabilities": true,
+  "requireMmdsV2": true,
+  "noNewPrivileges": true,
+  "pidsLimit": 512
+}

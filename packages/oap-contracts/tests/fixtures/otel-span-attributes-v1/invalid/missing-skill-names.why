@@ -1,0 +1,1 @@
+expect: <root> required 'oap.skill_names' | Span omits oap.skill_names required on every run and skill hook (plan 4.1).

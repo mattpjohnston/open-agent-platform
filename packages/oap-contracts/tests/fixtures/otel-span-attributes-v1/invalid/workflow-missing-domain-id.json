@@ -1,0 +1,20 @@
+{
+  "oap.run_id": "run-workflow-20261206-0001",
+  "oap.case_id": "case-inv-9001",
+  "oap.idempotency_key": "idem:workflow:invoice-disputes:case-inv-9001",
+  "oap.plane": "workflow",
+  "oap.autonomy_tier": "shadow",
+  "oap.trigger_source": "queue",
+  "oap.config_id": "f6a3421cb61803da40ac011126572a8411e612c6f2dcdbde74b3b98e96cdc778",
+  "oap.runtime_name": "stateless_single_turn",
+  "oap.runtime_version": "1.0.0",
+  "oap.prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "oap.skills_overlay_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+  "oap.skill_names": [],
+  "oap.auth_mode": "gateway_api",
+  "oap.token_source": "gateway_wire",
+  "oap.telemetry_source": "native_hook",
+  "oap.intent_id": "duplicate-charge-refund",
+  "oap.policy_row_version": "2026.12.1",
+  "oap.concurrent_skills_in_window": 1
+}

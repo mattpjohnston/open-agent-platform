@@ -1,0 +1,7 @@
+{
+  "schemaVersion": "oap/allowed-mcp-servers/v1",
+  "governanceProfile": "skills_core_or_write_mcp",
+  "banSkillMcpJson": true,
+  "forbidUnattendedLaptopRuns": true,
+  "servers": []
+}

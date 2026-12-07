@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/eval-runs-row-v1.schema.json",
+  "title": "OAP Eval V1 eval_runs Row Schema",
+  "description": "Row schema for canonical table eval_runs (plan 4.2, plan 5 week 3). All 13 column names match plan 4.2; draft 2020-12 selection, additionalProperties: false, status/runner_backend/trace_backend enums, non-null finished_at on terminal statuses, finished_at >= started_at check, and runner_host_spec string bounds are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "plane",
+    "suite_id",
+    "suite_version",
+    "suite_type",
+    "git_sha",
+    "trigger_source",
+    "runner_backend",
+    "trace_backend",
+    "runner_host_spec",
+    "started_at",
+    "finished_at",
+    "status"
+  ],
+  "properties": {
+    "run_id": {
+      "$ref": "run-record-v1.schema.json#/$defs/RunId"
+    },
+    "plane": {
+      "$ref": "run-record-v1.schema.json#/$defs/ExecutionPlane"
+    },
+    "suite_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "suite_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Pinned benchmark suite version (plan 2 Layer 6, plan 4.2)."
+    },
+    "suite_type": {
+      "type": "string",
+      "minLength": 1
+    },
+    "git_sha": {
+      "$ref": "run-record-v1.schema.json#/$defs/GitSha"
+    },
+    "trigger_source": {
+      "$ref": "run-record-v1.schema.json#/$defs/TriggerSource"
+    },
+    "runner_backend": {
+      "type": "string",
+      "enum": ["harbor_docker", "inspect_ai", "in_process_stateless"],
+      "description": "Offline evaluation runner backend (plan 3 conflict 6, plan 4.2). Exact enum values are a PROPOSAL."
+    },
+    "trace_backend": {
+      "type": "string",
+      "enum": ["local_otel_jsonl", "none"],
+      "description": "Phase 1 trace backend (plan 2 Layer 6, plan 4.2). PROPOSAL: 'none' indicates no external trace backend is configured (does not disable required non-blocking OTel hooks from plan 5 week 3)."
+    },
+    "runner_host_spec": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Host environment description column (plan 4.2). Non-empty string format is PROPOSAL."
+    },
+    "started_at": {
+      "$ref": "run-record-v1.schema.json#/$defs/IsoDateTime"
+    },
+    "finished_at": {
+      "oneOf": [
+        { "$ref": "run-record-v1.schema.json#/$defs/IsoDateTime" },
+        { "type": "null" }
+      ],
+      "description": "Run completion timestamp, or null while status is running (plan 4.2). Nullability, terminal-status non-null rule, and finished_at >= started_at check are PROPOSAL."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["running", "completed", "failed", "aborted"],
+      "description": "Run lifecycle status (plan 4.2). Four-value enum is PROPOSAL."
+    }
+  },
+  "allOf": [
+    {
+      "description": "PROPOSAL: terminal run statuses (completed, failed, aborted) require a non-null finished_at timestamp.",
+      "if": {
+        "properties": {
+          "status": { "enum": ["completed", "failed", "aborted"] }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "finished_at": { "$ref": "run-record-v1.schema.json#/$defs/IsoDateTime" }
+        }
+      }
+    }
+  ]
+}

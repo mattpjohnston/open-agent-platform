@@ -57,17 +57,21 @@ def test_fixture_inventory_counts() -> None:
     assert len(VALID_FIXTURES) == 2
     assert len(INVALID_FIXTURES) == 13
     assert len(SEMANTIC_INVALID_FIXTURES) == 4
-    why_files = sorted(FIXTURES_ROOT.rglob("*.why"))
+    why_files = sorted(
+        path
+        for contract in ("coding-agent-v1", "domain-pack-v1")
+        for path in (FIXTURES_ROOT / contract).rglob("*.why")
+    )
     assert len(why_files) == 17
 
 
 def test_bundled_schemas_are_valid_draft_2020_12() -> None:
     schemas = load_bundled_schemas()
-    assert set(schemas) == {
+    assert {
         "common-defs-v1.schema.json",
         "coding-agent-v1.schema.json",
         "domain-pack-v1.schema.json",
-    }
+    } <= set(schemas)
     for doc in schemas.values():
         Draft202012Validator.check_schema(doc)
 

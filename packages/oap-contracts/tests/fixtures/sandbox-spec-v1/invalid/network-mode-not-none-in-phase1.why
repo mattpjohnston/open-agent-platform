@@ -1,0 +1,1 @@
+expect: networkMode const | networkMode is private_vpc, rejected in Phase 1 where containers must run with networkMode: none (plan 2 Layer 1, plan 5 days 1-2).

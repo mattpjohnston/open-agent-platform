@@ -1,0 +1,1 @@
+expect-semantic: unique_tool_names_per_server | server 'local-git-tools' declares conflicting read and interactive_write entries for 'git_diff_stat'.

@@ -1,0 +1,10 @@
+{
+  "schemaVersion": "oap/model-gateway-invoke/v1",
+  "runId": "run-20261206-0001",
+  "modelSnapshot": "example-frontier-2026-10-01",
+  "reasoningEffort": "high",
+  "apiProtocol": "messages",
+  "geographicProfile": "local",
+  "maxOutputTokens": 4096,
+  "messages": []
+}

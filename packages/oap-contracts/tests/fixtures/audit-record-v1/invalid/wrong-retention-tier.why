@@ -1,0 +1,1 @@
+expect: retentionTier const | retentionTier is diagnostics_ephemeral instead of required audit_worm (plan 4.1, plan 4.3).

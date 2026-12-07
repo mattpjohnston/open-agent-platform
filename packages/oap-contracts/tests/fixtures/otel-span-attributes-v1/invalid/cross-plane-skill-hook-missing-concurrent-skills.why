@@ -1,0 +1,1 @@
+expect: <root> required 'oap.concurrent_skills_in_window' | coding_agent native_hook skill span omits oap.concurrent_skills_in_window (plan 4.1).

@@ -1,0 +1,1 @@
+expect: <root> additionalProperties 'gen_ai.prompt' | Includes unallowlisted gen_ai.prompt key, rejected by the Phase 1 attribute key allowlist (plan 4.1, plan 5 week 3).

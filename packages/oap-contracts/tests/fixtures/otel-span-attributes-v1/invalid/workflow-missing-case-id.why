@@ -1,0 +1,1 @@
+expect: <root> required 'oap.case_id' | Workflow Engine span omits oap.case_id (plan 4.1).

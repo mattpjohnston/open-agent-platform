@@ -1,0 +1,33 @@
+{
+  "gen_ai.system": "example-provider",
+  "gen_ai.request.model": "example-frontier",
+  "gen_ai.response.model": "example-frontier-2026-10-01",
+  "gen_ai.usage.input_tokens": 18200,
+  "gen_ai.usage.output_tokens": 3100,
+  "oap.run_id": "run-20261206-0001",
+  "oap.trial_id": "a7659ecdad4ffc6c563850a25c5fdcb134e4e0d383b2a82ee0d47e982635bfd6",
+  "oap.idempotency_key": "idem:eval:run-20261206-0001:task-pr-review-001:0",
+  "oap.plane": "eval_offline",
+  "oap.autonomy_tier": "shadow",
+  "oap.trigger_source": "pr",
+  "oap.config_id": "e1101993834695f638c1fdf81baf5131d68e7d6860baf9fb0ecb5ddbe0579a08",
+  "oap.runtime_name": "claude_code",
+  "oap.runtime_version": "2.1.0",
+  "oap.prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "oap.skills_overlay_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+  "oap.skill_names": [
+    "pr-review"
+  ],
+  "oap.reasoning_effort": "high",
+  "oap.api_protocol": "messages",
+  "oap.retain_reasoning": true,
+  "oap.context_compaction": "native",
+  "oap.auth_mode": "gateway_api",
+  "oap.token_source": "gateway_wire",
+  "oap.telemetry_source": "proxy_wire",
+  "oap.usage.cache_read_tokens": 12000,
+  "oap.usage.cache_write_tokens": 1500,
+  "oap.usage.reasoning_tokens": 2400,
+  "oap.usage.turn0_input_tokens": 1450,
+  "gen_ai.prompt": "raw customer text"
+}

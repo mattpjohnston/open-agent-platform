@@ -1,0 +1,1 @@
+expect: <root> required 'oap.trial_id' | eval_offline span omits oap.trial_id required on every trial (plan 4.1).

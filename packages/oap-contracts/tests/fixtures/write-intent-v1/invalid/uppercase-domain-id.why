@@ -1,0 +1,1 @@
+expect: domainId pattern | domainId contains uppercase and underscore characters, failing the kebab-case domainId pattern.

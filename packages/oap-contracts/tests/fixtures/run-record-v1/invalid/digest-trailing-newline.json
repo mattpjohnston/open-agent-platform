@@ -1,0 +1,64 @@
+{
+  "schemaVersion": "oap/run-record/v1",
+  "runId": "run-20261206-0001",
+  "plane": "eval_offline",
+  "autonomyTier": "shadow",
+  "triggerSource": "pr",
+  "config": {
+    "configId": "e1101993834695f638c1fdf81baf5131d68e7d6860baf9fb0ecb5ddbe0579a08",
+    "runtimeName": "claude_code",
+    "runtimeVersion": "2.1.0",
+    "modelFamily": "frontier-family",
+    "modelId": "example-frontier",
+    "modelSnapshot": "example-frontier-2026-10-01",
+    "reasoningEffort": "high",
+    "thinkingBudgetTokens": 8192,
+    "apiProtocol": "messages",
+    "retainReasoning": true,
+    "contextCompaction": "native",
+    "temperature": null,
+    "gatewayEndpoint": "unix:///tmp/local-proxy.sock",
+    "activationMode": "passive",
+    "promptSha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n",
+    "skillsOverlayHash": "5555555555555555555555555555555555555555555555555555555555555555",
+    "skillRefs": [
+      {
+        "name": "pr-review",
+        "gitSha": "0123456789abcdef0123456789abcdef01234567",
+        "tokens": 420
+      }
+    ],
+    "contextFiles": [
+      "AGENTS.md"
+    ],
+    "mcpServers": [
+      "mock-git-read"
+    ],
+    "authMode": "gateway_api",
+    "maxIterations": 20,
+    "maxOutputTokens": 16384,
+    "timeoutSeconds": 600,
+    "cpuLimit": 2.0,
+    "memoryMb": 4096,
+    "networkMode": "none"
+  },
+  "idempotencyKey": "idem:eval:run-20261206-0001:task-pr-review-001:0",
+  "exitReason": "completed",
+  "durationSeconds": 42.5,
+  "usage": {
+    "turn0InputTokens": 1450,
+    "totalInputTokens": 18200,
+    "cachedInputTokens": 12000,
+    "cacheWriteTokens": 1500,
+    "reasoningTokens": 2400,
+    "outputTokens": 3100,
+    "subagentTokens": 0,
+    "tokenSource": "gateway_wire"
+  },
+  "billedCostUsd": 0.142,
+  "estimatedListUsd": 0.142,
+  "verificationTokenShare": 0.25,
+  "outputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "startedAtIso": "2026-12-06T12:00:00Z",
+  "finishedAtIso": "2026-12-06T12:00:42.5Z"
+}

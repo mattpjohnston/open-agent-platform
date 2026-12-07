@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/orchestrator-start-v1.schema.json",
+  "title": "OAP Layer 5 OrchestratorAdapter.startOrResume Request Schema v1",
+  "description": "Boundary request schema for Phase 1 in-process SQLite state machine running coding-agent.yaml stages and Workflow Engine mock sagas (plan 2 Layer 5, plan 4.3, plan 5 week 4). Draft 2020-12 selection, additionalProperties: false, schemaVersion, integer narrowing and ceiling of 2 on maxCiRounds, and exclusiveMinimum: 0 on maxRunUsd are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "plane",
+    "idempotencyKey",
+    "maxCiRounds",
+    "maxRunUsd",
+    "payload"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "oap/orchestrator-start/v1",
+      "description": "PROPOSAL. Boundary message schema version identifier."
+    },
+    "plane": {
+      "type": "string",
+      "enum": ["coding_agent", "workflow"],
+      "description": "Isolated execution plane discriminator (plan 2 Layer 5, plan 4.3)."
+    },
+    "idempotencyKey": {
+      "$ref": "run-record-v1.schema.json#/$defs/IdempotencyKey"
+    },
+    "maxCiRounds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2,
+      "description": "Cumulative CI round cap persisted in the SQLite ledger across redrives (plan 2 Layer 5, plan 4.3). Hard ceiling of 2 in schema is a PROPOSAL derived from plan 2 Layer 5."
+    },
+    "maxRunUsd": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Hard cumulative spend cap in USD per workflow run (plan 4.3). Positive exclusiveMinimum: 0 is PROPOSAL."
+    },
+    "payload": {
+      "description": "Plane-specific workflow input matching plan 4.3 payload: unknown (coding-agent.yaml stage inputs or mock saga WriteIntent) (plan 4.3, plan 5 week 4)."
+    }
+  }
+}

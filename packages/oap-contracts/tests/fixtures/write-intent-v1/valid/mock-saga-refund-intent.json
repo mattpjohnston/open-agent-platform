@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "oap/write-intent/v1",
+  "writeIntentId": "wi-20261206-0001",
+  "domainId": "invoice-disputes",
+  "caseId": "case-inv-9001",
+  "actionType": "issue_duplicate_charge_refund",
+  "idempotencyKey": "idem:workflow:invoice-disputes:case-inv-9001:inv-77:chg-12",
+  "payload": {
+    "invoiceId": "inv-77",
+    "chargeId": "chg-12",
+    "amountMinorUnits": 4900,
+    "currency": "GBP"
+  }
+}

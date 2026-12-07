@@ -1,0 +1,1 @@
+expect: verifier_sha pattern | verifier_sha fails the 64-character lowercase hex ContentSha256 pattern.

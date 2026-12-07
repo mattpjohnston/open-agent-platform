@@ -1,0 +1,32 @@
+{
+  "schemaVersion": "oap/allowed-mcp-servers/v1",
+  "governanceProfile": "skills_core_or_write_mcp",
+  "banSkillMcpJson": true,
+  "forbidUnattendedLaptopRuns": true,
+  "servers": [
+    {
+      "serverName": "local-git-tools",
+      "manifestSha256": "9999999999999999999999999999999999999999999999999999999999999999",
+      "transport": "stdio",
+      "tools": [
+        {
+          "toolName": "git_diff_stat",
+          "mode": "read",
+          "requireCliConfirmation": false,
+          "appSecApprovers": [
+            "@appsec-reviewer-1"
+          ]
+        },
+        {
+          "toolName": "git_create_local_branch",
+          "mode": "interactive_write",
+          "requireCliConfirmation": false,
+          "appSecApprovers": [
+            "@appsec-reviewer-1",
+            "@appsec-reviewer-2"
+          ]
+        }
+      ]
+    }
+  ]
+}

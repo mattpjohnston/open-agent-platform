@@ -1,0 +1,23 @@
+{
+  "run_id": "run-20261206-0001",
+  "suite_id": "oap-bench-skills-v1",
+  "suite_version": "1.0.0",
+  "is_anchor_task": true,
+  "domain_id": "payments-core",
+  "config_id": "e1101993834695f638c1fdf81baf5131d68e7d6860baf9fb0ecb5ddbe0579a08",
+  "n_tasks": 1,
+  "operational_pass_at_1": 0.5,
+  "operational_pass_pow_3": null,
+  "ci95_low": 0.9,
+  "ci95_high": 0.1,
+  "infra_crash_rate": 0.5,
+  "false_done_rate": 0.0,
+  "as_run_cpvs_usd": 0.284,
+  "constant_rate_cpvs_usd": 0.284,
+  "rg_corrected_rate": null,
+  "ppi_ci_low": null,
+  "ppi_ci_high": null,
+  "expected_error_cost_per_1k_usd": null,
+  "cross_model_skill_delta": null,
+  "avg_patch_bloat_ratio": 1.12
+}

@@ -1,0 +1,10 @@
+{
+  "model_snapshot": "example-frontier-2026-10-01",
+  "effective_from": "2026-10-01T00:00:00Z",
+  "effective_to": "2026-09-01T00:00:00Z",
+  "input_per_1m_usd": 3.0,
+  "cache_read_per_1m_usd": 0.3,
+  "cache_write_per_1m_usd": 3.75,
+  "reasoning_per_1m_usd": 15.0,
+  "output_per_1m_usd": 15.0
+}

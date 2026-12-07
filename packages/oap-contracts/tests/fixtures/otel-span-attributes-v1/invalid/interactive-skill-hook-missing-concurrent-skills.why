@@ -1,0 +1,1 @@
+expect: <root> required 'oap.concurrent_skills_in_window' | skills_interactive hook omits oap.concurrent_skills_in_window (plan 4.1).

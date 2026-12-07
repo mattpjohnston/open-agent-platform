@@ -1,0 +1,1 @@
+expect-semantic: effective_to_after_effective_from | effective_to precedes effective_from, rejected by semantic check and DuckDB CHECK constraint.

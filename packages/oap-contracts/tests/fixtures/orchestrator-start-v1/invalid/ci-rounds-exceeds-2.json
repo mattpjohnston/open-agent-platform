@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "oap/orchestrator-start/v1",
+  "plane": "coding_agent",
+  "idempotencyKey": "idem:coding-agent:payments-core:pr-1042",
+  "maxCiRounds": 4,
+  "maxRunUsd": 5.0,
+  "payload": {
+    "workflowId": "coding-agent-service-api",
+    "repoPath": "/workspace/payments-core",
+    "baseSha": "0123456789abcdef0123456789abcdef01234567"
+  }
+}

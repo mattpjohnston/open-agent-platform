@@ -1,0 +1,33 @@
+{
+  "config_id": "4295b38305e0a293d01bf282f8921437db97bb992ec1a4fee0f279565a16807e",
+  "logged_model_id": null,
+  "runtime_name": "claude_code",
+  "runtime_version": "2.1.0",
+  "model_family": "frontier-family",
+  "model_id": "example-frontier",
+  "model_snapshot": "example-frontier-2026-10-01",
+  "reasoning_effort": "high",
+  "thinking_budget_tokens": 8192,
+  "api_protocol": "messages",
+  "retain_reasoning": true,
+  "context_compaction": "native",
+  "temperature": null,
+  "gateway_endpoint": "unix:///tmp/local-proxy.sock",
+  "auth_mode": "gateway_api",
+  "activation_mode": "baseline",
+  "prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "skills_overlay_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "skills_json": [],
+  "context_files_json": [
+    "AGENTS.md"
+  ],
+  "mcp_servers_json": [
+    "mock-git-read"
+  ],
+  "max_iterations": 20,
+  "max_output_tokens": 16384,
+  "timeout_s": 600,
+  "cpu_limit": 2.0,
+  "memory_mb": 4096,
+  "network_mode": "none"
+}

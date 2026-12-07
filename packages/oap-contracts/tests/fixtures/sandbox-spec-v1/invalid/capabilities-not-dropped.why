@@ -1,0 +1,1 @@
+expect: dropAllCapabilities const | dropAllCapabilities is false, breaking the cap_drop: [ALL] invariant (plan 2 Layer 1, plan 4.3).

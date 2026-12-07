@@ -1,0 +1,1 @@
+expect: messages minItems | messages array is empty, violating PROPOSAL minItems: 1.

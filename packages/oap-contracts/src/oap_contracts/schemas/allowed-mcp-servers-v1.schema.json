@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/allowed-mcp-servers-v1.schema.json",
+  "title": "OAP Layer 3 Phase 1 Local MCP Allowlist Schema v1",
+  "description": "Boundary schema for versioned, AppSec-reviewed allowed-mcp-servers.yaml used in Phase 1 laptop and CI mode without a hosted gateway (plan 2 Layer 3, plan 3 conflict 2, plan 5 week 1 and week 2). Draft 2020-12 selection, additionalProperties: false, exact field names, servers minItems: 1, transport/mode enums, and semantic checks for unique serverName, unique toolName per server, and case-folded distinct appSecApprovers are PROPOSAL. Approver lists are declarative; actual 2-person AppSec + platform Git CODEOWNERS review is enforced at the Git boundary (plan 2 Layer 3, plan 3 conflict 8).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "governanceProfile",
+    "banSkillMcpJson",
+    "forbidUnattendedLaptopRuns",
+    "servers"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "oap/allowed-mcp-servers/v1",
+      "description": "PROPOSAL. Boundary configuration schema version identifier."
+    },
+    "governanceProfile": {
+      "const": "skills_core_or_write_mcp",
+      "description": "GovernanceProfile value from plan 4.3 (plan 3 conflict 8 spells this skills_core_or_write; this schema follows plan 4.3). PROPOSAL: binds allowed-mcp-servers.yaml changes to this governance profile."
+    },
+    "banSkillMcpJson": {
+      "const": true,
+      "description": "Invariant: .mcp.json files inside skills are banned and blocked in CI (plan 2 Layer 3, plan 5 week 1, plan 5 exit gate)."
+    },
+    "forbidUnattendedLaptopRuns": {
+      "const": true,
+      "description": "Invariant: unattended runs under personal laptop tokens are forbidden (plan 2 Layer 3, plan 5 week 2)."
+    },
+    "servers": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Allowlisted local or mock MCP servers with SHA-256 manifest pins (plan 2 Layer 3, plan 5 week 2). minItems: 1 is a PROPOSAL; unique serverName values across entries are enforced by the semantic validator in validate.sh.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "serverName",
+          "manifestSha256",
+          "transport",
+          "tools"
+        ],
+        "properties": {
+          "serverName": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "PROPOSAL. Canonical MCP server identifier."
+          },
+          "manifestSha256": {
+            "$ref": "run-record-v1.schema.json#/$defs/ContentSha256",
+            "description": "SHA-256 manifest pin enforced in Phase 1 (plan 2 Layer 3, plan 5 week 1)."
+          },
+          "transport": {
+            "type": "string",
+            "enum": ["stdio", "local_uds", "mock_internal_network"],
+            "description": "PROPOSAL. Phase 1 local or CI mock-sidecar transport."
+          },
+          "tools": {
+            "type": "array",
+            "minItems": 1,
+            "description": "Allowlisted tools for this server. Unique toolName values per server (preventing conflicting read and interactive_write entries) are enforced by validate.sh semantic checks (PROPOSAL).",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "toolName",
+                "mode",
+                "requireCliConfirmation",
+                "appSecApprovers"
+              ],
+              "properties": {
+                "toolName": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": ["read", "interactive_write"],
+                  "description": "Read tool or explicitly approved interactive write tool (plan 2 Layer 3, plan 5 week 2). Exact enum strings are a PROPOSAL."
+                },
+                "requireCliConfirmation": {
+                  "type": "boolean",
+                  "description": "Must be true for interactive_write tools (plan 2 Layer 3, plan 5 week 2)."
+                },
+                "appSecApprovers": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": { "type": "string", "minLength": 1 },
+                  "description": "Git AppSec reviewers; at least 2 distinct approvers required for interactive_write tools (plan 2 Layer 3, plan 5 week 2). Case-folded distinctness (so @Alice and @alice count as one reviewer) is enforced by validate.sh (PROPOSAL)."
+                }
+              },
+              "allOf": [
+                {
+                  "description": "Invariant: interactive_write tools require CLI human confirmation and 2-person AppSec review in Git (plan 2 Layer 3, plan 5 week 2).",
+                  "if": {
+                    "properties": { "mode": { "const": "interactive_write" } },
+                    "required": ["mode"]
+                  },
+                  "then": {
+                    "properties": {
+                      "requireCliConfirmation": { "const": true },
+                      "appSecApprovers": { "minItems": 2 }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

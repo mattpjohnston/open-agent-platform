@@ -1,0 +1,1 @@
+expect-semantic: distinct_normalized_approvers | interactive_write tool lists ['@Alice', '@alice'], which collapses to 1 approver after case-folding (plan 2 Layer 3, plan 5 week 2).

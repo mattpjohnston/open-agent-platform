@@ -1,0 +1,1 @@
+expect: grader_type enum | grader_type is outside [deterministic, llm_judge, human_audit].

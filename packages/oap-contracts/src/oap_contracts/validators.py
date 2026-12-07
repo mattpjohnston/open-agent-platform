@@ -1,4 +1,4 @@
-"""Draft 2020-12 JSON Schema, semantic, and Pydantic validators for Layer 4 contracts."""
+"""Draft 2020-12 JSON Schema, semantic, and Pydantic validators for OAP contracts."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import date, datetime
 from importlib import resources
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -18,13 +19,37 @@ from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 from referencing import Registry, Resource
 
+from oap_contracts.canonical_json import (
+    compute_canonical_trial_id,
+    compute_eval_config_id,
+    compute_run_config_id,
+)
 from oap_contracts.models.coding_agent import CodingAgentContract
 from oap_contracts.models.domain_pack import DomainPackContract, PolicyRow
 
+CONTRACT_SCHEMA_NAMES: tuple[str, ...] = (
+    "allowed-mcp-servers-v1",
+    "audit-record-v1",
+    "coding-agent-v1",
+    "domain-pack-v1",
+    "eval-configs-row-v1",
+    "eval-grades-row-v1",
+    "eval-runs-row-v1",
+    "eval-summary-metrics-row-v1",
+    "eval-tasks-row-v1",
+    "eval-trials-row-v1",
+    "model-gateway-invoke-v1",
+    "model-pricing-history-row-v1",
+    "orchestrator-start-v1",
+    "otel-span-attributes-v1",
+    "run-record-v1",
+    "sandbox-spec-v1",
+    "tool-call-request-v1",
+    "write-intent-v1",
+)
 SCHEMA_FILENAMES: tuple[str, ...] = (
     "common-defs-v1.schema.json",
-    "coding-agent-v1.schema.json",
-    "domain-pack-v1.schema.json",
+    *(f"{name}.schema.json" for name in CONTRACT_SCHEMA_NAMES),
 )
 CODING_AGENT_SCHEMA_ID = (
     "https://schemas.oap.example/oap/v1/coding-agent-v1.schema.json"
@@ -34,6 +59,18 @@ POLICY_ROW_SCHEMA: dict[str, str] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$ref": f"{DOMAIN_PACK_SCHEMA_ID}#/$defs/PolicyRow",
 }
+
+_DATETIME_FIELDS: tuple[str, ...] = (
+    "created_at",
+    "started_at",
+    "finished_at",
+    "graded_at",
+    "effective_from",
+    "effective_to",
+    "startedAtIso",
+    "finishedAtIso",
+    "recordedAtIso",
+)
 
 
 class ContractLoadError(Exception):
@@ -49,7 +86,7 @@ class ValidationIssue:
 
 
 @dataclass(frozen=True)
-class ValidationResult[ModelT: BaseModel]:
+class ValidationResult[ModelT]:
     valid: bool
     model: ModelT | None = None
     issues: tuple[ValidationIssue, ...] = ()
@@ -80,12 +117,14 @@ def _schema_registry() -> Registry[Any]:
     return Registry().with_resources(pairs)
 
 
-@functools.lru_cache(maxsize=4)
+@functools.lru_cache(maxsize=32)
 def _validator_for_schema(schema_key: str) -> Draft202012Validator:
     registry = _schema_registry()
     if schema_key == "policy-row":
         return Draft202012Validator(POLICY_ROW_SCHEMA, registry=registry)
     docs = _load_bundled_schema_docs()
+    if schema_key not in docs:
+        raise ValueError(f"Unknown contract schema: {schema_key!r}")
     return Draft202012Validator(docs[schema_key], registry=registry)
 
 
@@ -136,6 +175,72 @@ def _check_posix_subpath(path_str: str, prefix: str) -> bool:
         return False
     parts = PurePosixPath(path_str).parts
     return bool(parts) and parts[0] == prefix and ".." not in parts
+
+
+def parse_utc_datetime(value: str) -> datetime:
+    """Parse an RFC 3339 UTC timestamp ending in Z."""
+    return datetime.fromisoformat(value)
+
+
+def _check_calendar_dates(
+    data: Mapping[str, Any],
+) -> tuple[list[ValidationIssue], dict[str, datetime]]:
+    issues: list[ValidationIssue] = []
+    parsed_dts: dict[str, datetime] = {}
+    for field in _DATETIME_FIELDS:
+        val = data.get(field)
+        if isinstance(val, str):
+            try:
+                parsed_dts[field] = parse_utc_datetime(val)
+            except ValueError as exc:
+                issues.append(
+                    ValidationIssue(
+                        kind="semantic",
+                        path=field,
+                        validator_or_rule="valid_calendar_dates",
+                        message=f"{field}={val!r}: {exc}",
+                    )
+                )
+    suite_date = data.get("suite_date")
+    if isinstance(suite_date, str):
+        try:
+            date.fromisoformat(suite_date)
+        except ValueError as exc:
+            issues.append(
+                ValidationIssue(
+                    kind="semantic",
+                    path="suite_date",
+                    validator_or_rule="valid_calendar_dates",
+                    message=f"suite_date={suite_date!r}: {exc}",
+                )
+            )
+    if (
+        "started_at" in parsed_dts
+        and "finished_at" in parsed_dts
+        and parsed_dts["finished_at"] < parsed_dts["started_at"]
+    ):
+        issues.append(
+            ValidationIssue(
+                kind="semantic",
+                path="finished_at",
+                validator_or_rule="valid_calendar_dates",
+                message="finished_at precedes started_at",
+            )
+        )
+    if (
+        "startedAtIso" in parsed_dts
+        and "finishedAtIso" in parsed_dts
+        and parsed_dts["finishedAtIso"] < parsed_dts["startedAtIso"]
+    ):
+        issues.append(
+            ValidationIssue(
+                kind="semantic",
+                path="finishedAtIso",
+                validator_or_rule="valid_calendar_dates",
+                message="finishedAtIso precedes startedAtIso",
+            )
+        )
+    return issues, parsed_dts
 
 
 def _check_coding_agent_semantics(data: Mapping[str, Any]) -> list[ValidationIssue]:
@@ -250,6 +355,165 @@ def _check_domain_pack_semantics(data: Mapping[str, Any]) -> list[ValidationIssu
     return issues
 
 
+def _check_allowed_mcp_servers_semantics(
+    data: Mapping[str, Any],
+) -> list[ValidationIssue]:
+    issues: list[ValidationIssue] = []
+    names = [server["serverName"] for server in data["servers"]]
+    if len(names) != len(set(names)):
+        issues.append(
+            ValidationIssue(
+                kind="semantic",
+                path="servers",
+                validator_or_rule="unique_server_names",
+                message=f"duplicate serverName values in {names}",
+            )
+        )
+    for srv_idx, srv in enumerate(data["servers"]):
+        tool_names = [tool["toolName"] for tool in srv["tools"]]
+        if len(tool_names) != len(set(tool_names)):
+            issues.append(
+                ValidationIssue(
+                    kind="semantic",
+                    path=f"servers.{srv_idx}.tools",
+                    validator_or_rule="unique_tool_names_per_server",
+                    message=(
+                        f"duplicate toolName in server {srv['serverName']}: "
+                        f"{tool_names}"
+                    ),
+                )
+            )
+        for tool_idx, tool in enumerate(srv["tools"]):
+            norm_approvers = [a.strip().lower() for a in tool["appSecApprovers"]]
+            if len(norm_approvers) != len(set(norm_approvers)) or (
+                tool["mode"] == "interactive_write" and len(set(norm_approvers)) < 2
+            ):
+                issues.append(
+                    ValidationIssue(
+                        kind="semantic",
+                        path=f"servers.{srv_idx}.tools.{tool_idx}.appSecApprovers",
+                        validator_or_rule="distinct_normalized_approvers",
+                        message=(
+                            f"server {srv['serverName']} tool {tool['toolName']} has "
+                            f"non-distinct normalized approvers "
+                            f"{tool['appSecApprovers']}"
+                        ),
+                    )
+                )
+    return issues
+
+
+def check_semantic_invariants(
+    schema_name: str,
+    data: Mapping[str, Any],
+) -> list[ValidationIssue]:
+    """Enforce cross-field, canonical-digest, real-calendar, and uniqueness invariants."""
+    issues, parsed_dts = _check_calendar_dates(data)
+
+    if schema_name == "eval-trials-row-v1":
+        expected = compute_canonical_trial_id(
+            data["run_id"], data["config_id"], data["task_id"], data["trial_index"]
+        )
+        if data["trial_id"] != expected:
+            issues.append(
+                ValidationIssue(
+                    kind="semantic",
+                    path="trial_id",
+                    validator_or_rule="trial_id_sha256",
+                    message=(
+                        f"trial_id {data['trial_id']} != canonical "
+                        f"sha256(run_id|config_id|task_id|int(trial_index)) {expected}"
+                    ),
+                )
+            )
+    elif schema_name == "eval-configs-row-v1":
+        expected = compute_eval_config_id(data)
+        if data["config_id"] != expected:
+            issues.append(
+                ValidationIssue(
+                    kind="semantic",
+                    path="config_id",
+                    validator_or_rule="config_id_sha256",
+                    message=(
+                        f"config_id {data['config_id']} != unified 25-field "
+                        f"RFC 8785 digest {expected}"
+                    ),
+                )
+            )
+    elif schema_name == "run-record-v1":
+        cfg = data["config"]
+        expected = compute_run_config_id(cfg)
+        if cfg["configId"] != expected:
+            issues.append(
+                ValidationIssue(
+                    kind="semantic",
+                    path="config.configId",
+                    validator_or_rule="config_id_sha256",
+                    message=(
+                        f"config.configId {cfg['configId']} != unified 25-field "
+                        f"RFC 8785 digest {expected}"
+                    ),
+                )
+            )
+    elif schema_name == "model-pricing-history-row-v1":
+        if (
+            "effective_from" in parsed_dts
+            and "effective_to" in parsed_dts
+            and not (parsed_dts["effective_to"] > parsed_dts["effective_from"])
+        ):
+            issues.append(
+                ValidationIssue(
+                    kind="semantic",
+                    path="effective_to",
+                    validator_or_rule="effective_to_after_effective_from",
+                    message=(
+                        f"effective_to ({data['effective_to']}) <= "
+                        f"effective_from ({data['effective_from']})"
+                    ),
+                )
+            )
+    elif schema_name == "eval-summary-metrics-row-v1":
+        if (
+            data["ci95_low"] is not None
+            and data["ci95_high"] is not None
+            and data["ci95_low"] > data["ci95_high"]
+        ):
+            issues.append(
+                ValidationIssue(
+                    kind="semantic",
+                    path="ci95_low",
+                    validator_or_rule="valid_ci_intervals",
+                    message=(
+                        f"ci95_low ({data['ci95_low']}) > ci95_high ({data['ci95_high']})"
+                    ),
+                )
+            )
+        if (
+            data["ppi_ci_low"] is not None
+            and data["ppi_ci_high"] is not None
+            and data["ppi_ci_low"] > data["ppi_ci_high"]
+        ):
+            issues.append(
+                ValidationIssue(
+                    kind="semantic",
+                    path="ppi_ci_low",
+                    validator_or_rule="valid_ci_intervals",
+                    message=(
+                        f"ppi_ci_low ({data['ppi_ci_low']}) > "
+                        f"ppi_ci_high ({data['ppi_ci_high']})"
+                    ),
+                )
+            )
+    elif schema_name == "coding-agent-v1":
+        issues.extend(_check_coding_agent_semantics(data))
+    elif schema_name == "domain-pack-v1":
+        issues.extend(_check_domain_pack_semantics(data))
+    elif schema_name == "allowed-mcp-servers-v1":
+        issues.extend(_check_allowed_mcp_servers_semantics(data))
+
+    return issues
+
+
 def _validate_contract[ModelT: BaseModel](
     data_or_path: Any,
     *,
@@ -300,6 +564,48 @@ def _validate_contract[ModelT: BaseModel](
         return ValidationResult(valid=False, model=None, issues=model_issues)
 
     return ValidationResult(valid=True, model=parsed, issues=())
+
+
+def validate_contract(
+    schema_name: str,
+    data_or_path: Mapping[str, Any] | str | Path,
+) -> ValidationResult[Any]:
+    """Validate any bundled OAP contract schema (Draft 2020-12 + semantic invariants)."""
+    normalized = schema_name.removesuffix(".schema.json")
+    if normalized == "coding-agent-v1":
+        return validate_coding_agent(data_or_path)
+    if normalized == "domain-pack-v1":
+        return validate_domain_pack(data_or_path)
+    if normalized not in CONTRACT_SCHEMA_NAMES:
+        raise ValueError(f"Unknown contract schema: {schema_name!r}")
+
+    document = _load_document(data_or_path)
+    validator = _validator_for_schema(f"{normalized}.schema.json")
+    schema_errors = sorted(
+        validator.iter_errors(document),
+        key=lambda err: (_format_error_path(err), err.validator, err.message),
+    )
+    if schema_errors:
+        issues = tuple(
+            ValidationIssue(
+                kind="schema",
+                path=_format_error_path(err),
+                validator_or_rule=err.validator,
+                message=err.message,
+            )
+            for err in schema_errors
+        )
+        return ValidationResult(valid=False, model=None, issues=issues)
+
+    semantic_issues = check_semantic_invariants(normalized, document)
+    if semantic_issues:
+        return ValidationResult(
+            valid=False,
+            model=None,
+            issues=tuple(semantic_issues),
+        )
+
+    return ValidationResult(valid=True, model=document, issues=())
 
 
 def validate_coding_agent(

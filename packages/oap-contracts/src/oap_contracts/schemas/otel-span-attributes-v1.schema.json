@@ -1,0 +1,283 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/otel-span-attributes-v1.schema.json",
+  "title": "OAP OpenTelemetry GenAI v1.37+ Span Attributes v1",
+  "description": "Allowlisted OpenTelemetry GenAI v1.37+ and oap.* span attribute contract (33 attributes matching plan 4.1) for Phase 1 local OTel hooks and oap-proxy (plan 4.1, plan 5 week 3). additionalProperties: false enforces a key allowlist only (value-level prompt/PII scrubbing is the emitter and redaction processor's responsibility). Accepting gen_ai.system only without alias attributes is a PROPOSAL working default for Section 8.2 item 7. Conditional span/hook triggers, omitting unmeasured turn0_input_tokens on cli_reported inference spans, integer bounds, non-empty string lengths, and oap.telemetry_source enum are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "oap.run_id",
+    "oap.idempotency_key",
+    "oap.plane",
+    "oap.autonomy_tier",
+    "oap.trigger_source",
+    "oap.config_id",
+    "oap.runtime_name",
+    "oap.runtime_version",
+    "oap.prompt_sha256",
+    "oap.skills_overlay_hash",
+    "oap.skill_names",
+    "oap.auth_mode",
+    "oap.token_source",
+    "oap.telemetry_source"
+  ],
+  "properties": {
+    "gen_ai.system": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Model provider identifier per OTel GenAI v1.37+ (plan 4.1). minLength: 1 is PROPOSAL."
+    },
+    "gen_ai.request.model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Requested model identifier per OTel GenAI v1.37+ (plan 4.1). minLength: 1 is PROPOSAL."
+    },
+    "gen_ai.response.model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Pinned model_snapshot returned by the provider per OTel GenAI v1.37+ (plan 4.1). minLength: 1 is PROPOSAL."
+    },
+    "gen_ai.usage.input_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807,
+      "description": "Input token count per OTel GenAI v1.37+; wire counts from ModelGatewayAdapter when oap.token_source is gateway_wire (plan 4.1). int64 bounds are PROPOSAL."
+    },
+    "gen_ai.usage.output_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807,
+      "description": "Output token count per OTel GenAI v1.37+ (plan 4.1). int64 bounds are PROPOSAL."
+    },
+    "oap.run_id": {
+      "$ref": "run-record-v1.schema.json#/$defs/RunId",
+      "description": "Primary join key linking traces, analytical rows, and audit records (plan 4.1)."
+    },
+    "oap.trial_id": {
+      "$ref": "run-record-v1.schema.json#/$defs/TrialId",
+      "description": "Trial join key required on every trial (plan 4.1). Triggered on oap.plane == eval_offline (PROPOSAL)."
+    },
+    "oap.case_id": {
+      "$ref": "run-record-v1.schema.json#/$defs/CaseId",
+      "description": "Case join key required on Workflow Engine sagas and spans (plan 4.1). Triggered on oap.plane == workflow (PROPOSAL)."
+    },
+    "oap.idempotency_key": {
+      "$ref": "run-record-v1.schema.json#/$defs/IdempotencyKey",
+      "description": "Deduplication key across retries and redrives (plan 4.1)."
+    },
+    "oap.plane": {
+      "$ref": "run-record-v1.schema.json#/$defs/ExecutionPlane"
+    },
+    "oap.autonomy_tier": {
+      "$ref": "run-record-v1.schema.json#/$defs/AutonomyTier"
+    },
+    "oap.trigger_source": {
+      "$ref": "run-record-v1.schema.json#/$defs/TriggerSource"
+    },
+    "oap.config_id": {
+      "$ref": "run-record-v1.schema.json#/$defs/ConfigId"
+    },
+    "oap.runtime_name": {
+      "$ref": "run-record-v1.schema.json#/$defs/RuntimeName"
+    },
+    "oap.runtime_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "oap.prompt_sha256": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContentSha256"
+    },
+    "oap.skills_overlay_hash": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContentSha256"
+    },
+    "oap.skill_names": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Names of skills active in this run or skill hook, required on every run and skill hook (may be empty array when no skills ran) (plan 4.1)."
+    },
+    "oap.reasoning_effort": {
+      "$ref": "run-record-v1.schema.json#/$defs/ReasoningEffort"
+    },
+    "oap.api_protocol": {
+      "$ref": "run-record-v1.schema.json#/$defs/ApiProtocol"
+    },
+    "oap.retain_reasoning": {
+      "type": "boolean"
+    },
+    "oap.context_compaction": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContextCompaction"
+    },
+    "oap.auth_mode": {
+      "$ref": "run-record-v1.schema.json#/$defs/AuthMode"
+    },
+    "oap.token_source": {
+      "$ref": "run-record-v1.schema.json#/$defs/TokenSource"
+    },
+    "oap.telemetry_source": {
+      "type": "string",
+      "enum": [
+        "native_hook",
+        "inferred_read",
+        "proxy_wire",
+        "eval_runner"
+      ],
+      "description": "Separates native CLI hooks from inferred_read and wire proxy telemetry (plan 4.1). Four-value enum is PROPOSAL."
+    },
+    "oap.usage.cache_read_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "oap.usage.cache_write_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "oap.usage.reasoning_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807
+    },
+    "oap.usage.turn0_input_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9223372036854775807,
+      "description": "Turn-0 input token count (plan 4.1). PROPOSAL: required on gateway_wire inference spans; omitted rather than set to 0 when unmeasured on cli_reported spans (reconciling plan 4.3 TokenUsage.turn0InputTokens: number | null with OTel non-null attributes)."
+    },
+    "oap.domain_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "oap.intent_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "oap.policy_row_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "oap.concurrent_skills_in_window": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    }
+  },
+  "allOf": [
+    {
+      "description": "PROPOSAL inference-span rule (plan 4.1): if any inference attribute or proxy_wire telemetry_source is present, require gen_ai.system and all OTel GenAI v1.37+ inference, model-setting, and cache/reasoning usage attributes so omitting gen_ai.system cannot bypass inference validation.",
+      "if": {
+        "anyOf": [
+          { "required": ["gen_ai.system"] },
+          { "required": ["gen_ai.request.model"] },
+          { "required": ["gen_ai.response.model"] },
+          { "required": ["gen_ai.usage.input_tokens"] },
+          { "required": ["gen_ai.usage.output_tokens"] },
+          { "required": ["oap.reasoning_effort"] },
+          { "required": ["oap.api_protocol"] },
+          { "required": ["oap.retain_reasoning"] },
+          { "required": ["oap.context_compaction"] },
+          { "required": ["oap.usage.cache_read_tokens"] },
+          { "required": ["oap.usage.cache_write_tokens"] },
+          { "required": ["oap.usage.reasoning_tokens"] },
+          { "required": ["oap.usage.turn0_input_tokens"] },
+          {
+            "properties": { "oap.telemetry_source": { "const": "proxy_wire" } },
+            "required": ["oap.telemetry_source"]
+          }
+        ]
+      },
+      "then": {
+        "required": [
+          "gen_ai.system",
+          "gen_ai.request.model",
+          "gen_ai.response.model",
+          "gen_ai.usage.input_tokens",
+          "gen_ai.usage.output_tokens",
+          "oap.reasoning_effort",
+          "oap.api_protocol",
+          "oap.retain_reasoning",
+          "oap.context_compaction",
+          "oap.usage.cache_read_tokens",
+          "oap.usage.cache_write_tokens",
+          "oap.usage.reasoning_tokens"
+        ]
+      }
+    },
+    {
+      "description": "PROPOSAL Turn-0 token rule (plan 4.1, plan 4.3): require oap.usage.turn0_input_tokens on gateway_wire inference spans; omit when unmeasured on cli_reported spans.",
+      "if": {
+        "allOf": [
+          {
+            "properties": { "oap.token_source": { "const": "gateway_wire" } },
+            "required": ["oap.token_source"]
+          },
+          {
+            "anyOf": [
+              { "required": ["gen_ai.system"] },
+              { "required": ["gen_ai.request.model"] },
+              { "required": ["gen_ai.response.model"] },
+              {
+                "properties": { "oap.telemetry_source": { "const": "proxy_wire" } },
+                "required": ["oap.telemetry_source"]
+              }
+            ]
+          }
+        ]
+      },
+      "then": {
+        "required": ["oap.usage.turn0_input_tokens"]
+      }
+    },
+    {
+      "description": "PROPOSAL eval-trial rule (plan 4.1): eval_offline spans must carry oap.trial_id.",
+      "if": {
+        "properties": {
+          "oap.plane": { "const": "eval_offline" }
+        },
+        "required": ["oap.plane"]
+      },
+      "then": {
+        "required": ["oap.trial_id"]
+      }
+    },
+    {
+      "description": "PROPOSAL Workflow Engine rule (plan 4.1): workflow spans must carry case_id, domain_id, intent_id, policy_row_version, and concurrent_skills_in_window.",
+      "if": {
+        "properties": {
+          "oap.plane": { "const": "workflow" }
+        },
+        "required": ["oap.plane"]
+      },
+      "then": {
+        "required": [
+          "oap.case_id",
+          "oap.domain_id",
+          "oap.intent_id",
+          "oap.policy_row_version",
+          "oap.concurrent_skills_in_window"
+        ]
+      }
+    },
+    {
+      "description": "PROPOSAL cross-plane skill-hook rule (plan 4.1): skills_interactive spans and any native_hook or inferred_read skill hook across all planes must carry oap.concurrent_skills_in_window. Narrowing plan 4.1's domain_id/intent_id/policy_row_version requirement to workflow only (leaving domain_id optional on non-Workflow-Engine skill hooks) is PROPOSAL.",
+      "if": {
+        "anyOf": [
+          {
+            "properties": { "oap.plane": { "const": "skills_interactive" } },
+            "required": ["oap.plane"]
+          },
+          {
+            "properties": { "oap.telemetry_source": { "enum": ["native_hook", "inferred_read"] } },
+            "required": ["oap.telemetry_source"]
+          }
+        ]
+      },
+      "then": {
+        "required": ["oap.concurrent_skills_in_window"]
+      }
+    }
+  ]
+}

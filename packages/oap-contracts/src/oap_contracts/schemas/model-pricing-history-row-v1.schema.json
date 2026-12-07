@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/model-pricing-history-row-v1.schema.json",
+  "title": "OAP Eval V1 model_pricing_history Row Schema",
+  "description": "Row schema for canonical table model_pricing_history powering As-Run and Constant-Rate CPVS across model generations (plan 2 Layer 6, plan 4.2, plan 5 week 3). All 8 column names match plan 4.2; non-negative bounds, effective_from inclusivity, effective_to exclusivity, and effective_to nullability are PROPOSAL. Cross-field ordering (effective_to > effective_from) cannot be expressed in JSON Schema draft 2020-12 alone and is enforced by the semantic validator in validate.sh and the SQL CHECK constraint in eval-v1-duckdb.sql.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "model_snapshot",
+    "effective_from",
+    "effective_to",
+    "input_per_1m_usd",
+    "cache_read_per_1m_usd",
+    "cache_write_per_1m_usd",
+    "reasoning_per_1m_usd",
+    "output_per_1m_usd"
+  ],
+  "properties": {
+    "model_snapshot": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Immutable provider model snapshot (plan 2 Layer 6, plan 4.2)."
+    },
+    "effective_from": {
+      "$ref": "run-record-v1.schema.json#/$defs/IsoDateTime",
+      "description": "Start UTC timestamp when this price row takes effect (plan 4.2). Inclusive-start semantics are a PROPOSAL."
+    },
+    "effective_to": {
+      "oneOf": [
+        { "$ref": "run-record-v1.schema.json#/$defs/IsoDateTime" },
+        { "type": "null" }
+      ],
+      "description": "End UTC timestamp, or null for currently active pricing (plan 4.2). Exclusive-end semantics, nullability, and the requirement effective_to > effective_from (enforced by validate.sh semantic check and DuckDB CHECK) are PROPOSAL."
+    },
+    "input_per_1m_usd": { "type": "number", "minimum": 0 },
+    "cache_read_per_1m_usd": { "type": "number", "minimum": 0 },
+    "cache_write_per_1m_usd": { "type": "number", "minimum": 0 },
+    "reasoning_per_1m_usd": { "type": "number", "minimum": 0 },
+    "output_per_1m_usd": { "type": "number", "minimum": 0 }
+  }
+}

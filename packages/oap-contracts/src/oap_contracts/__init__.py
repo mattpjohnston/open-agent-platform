@@ -1,5 +1,18 @@
-"""Open Agent Platform contract schemas, models, and validators."""
+"""Open Agent Platform contract schemas, models, JCS digest, DDL, and validators."""
 
+from oap_contracts.canonical_json import (
+    compute_canonical_config_id,
+    compute_canonical_trial_id,
+    compute_eval_config_id,
+    compute_run_config_id,
+    jcs_bytes,
+    jcs_serialize,
+)
+from oap_contracts.ddl import (
+    EVAL_V1_DUCKDB_DDL_FILENAME,
+    apply_eval_v1_duckdb_ddl,
+    load_eval_v1_duckdb_ddl,
+)
 from oap_contracts.models import (
     AutonomyTier,
     CircuitBreaker,
@@ -21,16 +34,23 @@ from oap_contracts.models import (
     WorkerRuntime,
 )
 from oap_contracts.validators import (
+    CONTRACT_SCHEMA_NAMES,
+    SCHEMA_FILENAMES,
     ContractLoadError,
     ValidationIssue,
     ValidationResult,
+    check_semantic_invariants,
     load_bundled_schemas,
     validate_coding_agent,
+    validate_contract,
     validate_domain_pack,
     validate_policy_row,
 )
 
 __all__ = [
+    "CONTRACT_SCHEMA_NAMES",
+    "EVAL_V1_DUCKDB_DDL_FILENAME",
+    "SCHEMA_FILENAMES",
     "AutonomyTier",
     "CircuitBreaker",
     "Codeowners",
@@ -52,8 +72,18 @@ __all__ = [
     "ValidationIssue",
     "ValidationResult",
     "WorkerRuntime",
+    "apply_eval_v1_duckdb_ddl",
+    "check_semantic_invariants",
+    "compute_canonical_config_id",
+    "compute_canonical_trial_id",
+    "compute_eval_config_id",
+    "compute_run_config_id",
+    "jcs_bytes",
+    "jcs_serialize",
     "load_bundled_schemas",
+    "load_eval_v1_duckdb_ddl",
     "validate_coding_agent",
+    "validate_contract",
     "validate_domain_pack",
     "validate_policy_row",
 ]

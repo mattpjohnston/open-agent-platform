@@ -1,0 +1,39 @@
+{
+  "config_id": "8bace87ea9bd2d7850cd05c6f822ecedbade909f9db3943c7b7ba6eea09af396",
+  "logged_model_id": null,
+  "runtime_name": "claude_code",
+  "runtime_version": "2.1.0",
+  "model_family": "frontier-family",
+  "model_id": "example-frontier",
+  "model_snapshot": "example-frontier-2026-10-01",
+  "reasoning_effort": "high",
+  "thinking_budget_tokens": 8192,
+  "api_protocol": "messages",
+  "retain_reasoning": true,
+  "context_compaction": "native",
+  "temperature": null,
+  "gateway_endpoint": "unix:///tmp/local-proxy.sock",
+  "auth_mode": "gateway_api",
+  "activation_mode": "passive",
+  "prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "skills_overlay_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+  "skills_json": [
+    {
+      "name": "pr-review",
+      "gitSha": "0123456789abcdef0123456789abcdef01234567",
+      "tokens": 420
+    }
+  ],
+  "context_files_json": [
+    "AGENTS.md"
+  ],
+  "mcp_servers_json": [
+    "mock-git-read"
+  ],
+  "max_iterations": 20,
+  "max_output_tokens": 32768,
+  "timeout_s": 600,
+  "cpu_limit": 2.0,
+  "memory_mb": 4096,
+  "network_mode": "none"
+}

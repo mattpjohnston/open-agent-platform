@@ -1,0 +1,31 @@
+{
+  "gen_ai.system": "example-provider",
+  "gen_ai.request.model": "example-frontier",
+  "gen_ai.response.model": "example-frontier-2026-10-01",
+  "gen_ai.usage.input_tokens": 9400,
+  "gen_ai.usage.output_tokens": 1200,
+  "oap.run_id": "run-seat-20261206-0001",
+  "oap.idempotency_key": "idem:skills:run-seat-20261206-0001:local:0",
+  "oap.plane": "skills_interactive",
+  "oap.autonomy_tier": "assist",
+  "oap.trigger_source": "local",
+  "oap.config_id": "31c16e05905e04c02ce9491286a4d2ddea2dd182e160c804cddf145c24d044f5",
+  "oap.runtime_name": "copilot_cli",
+  "oap.runtime_version": "2.1.0",
+  "oap.prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "oap.skills_overlay_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+  "oap.skill_names": [
+    "pr-review"
+  ],
+  "oap.reasoning_effort": "high",
+  "oap.api_protocol": "messages",
+  "oap.retain_reasoning": true,
+  "oap.context_compaction": "native",
+  "oap.auth_mode": "vendor_seat",
+  "oap.token_source": "cli_reported",
+  "oap.telemetry_source": "native_hook",
+  "oap.usage.cache_read_tokens": 0,
+  "oap.usage.cache_write_tokens": 0,
+  "oap.usage.reasoning_tokens": 0,
+  "oap.concurrent_skills_in_window": 1
+}

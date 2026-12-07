@@ -1,0 +1,1 @@
+expect: difficulty enum | difficulty is 'extreme', outside [easy, medium, hard].

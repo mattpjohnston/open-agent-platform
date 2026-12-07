@@ -1,0 +1,1 @@
+expect-semantic: valid_calendar_dates | suite_date '2026-02-30' is not a real calendar date.

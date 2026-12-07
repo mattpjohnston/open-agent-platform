@@ -1,0 +1,16 @@
+{
+  "task_id": "task-pr-review-001",
+  "task_version": "1111111111111111111111111111111111111111111111111111111111111111",
+  "plane": "eval_offline",
+  "suite_type": "skill_ablation",
+  "domain_id": "payments-core",
+  "difficulty": "medium",
+  "is_anchor_task": true,
+  "introduced_epoch": "2026-Q4",
+  "retired_epoch": null,
+  "oracle_diff_loc": 34,
+  "dockerfile_digest": "6666666666666666666666666666666666666666666666666666666666666666",
+  "verifier_sha": "7777777777777777777777777777777777777777777777777777777777777777",
+  "oracle_sha": "8888888888888888888888888888888888888888888888888888888888888888",
+  "created_at": "2026-12-06T10:00:00Z"
+}

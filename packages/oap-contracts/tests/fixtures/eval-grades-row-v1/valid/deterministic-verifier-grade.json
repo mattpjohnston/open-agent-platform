@@ -1,0 +1,22 @@
+{
+  "grade_id": "grade-20261206-0001",
+  "assessment_id": null,
+  "trial_id": "a7659ecdad4ffc6c563850a25c5fdcb134e4e0d383b2a82ee0d47e982635bfd6",
+  "trace_id": "0123456789abcdef0123456789abcdef",
+  "grader_name": "pytest-verifier",
+  "grader_type": "deterministic",
+  "grader_version": "1.0.0",
+  "judge_model_id": null,
+  "judge_cost_usd": null,
+  "criterion": "unit_tests_pass",
+  "passed": true,
+  "triage_tag": null,
+  "raw_score": 1.0,
+  "rationale": "All 14 deterministic unit tests passed.",
+  "mast_failure_mode": null,
+  "ppi_audit_flag": false,
+  "calibration_id": null,
+  "judge_tpr": null,
+  "judge_tnr": null,
+  "graded_at": "2026-12-06T12:00:50Z"
+}

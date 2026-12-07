@@ -1,0 +1,1 @@
+expect: <root> required 'gen_ai.system' | Inference span omits gen_ai.system while carrying model/usage/proxy_wire attributes (plan 4.1).

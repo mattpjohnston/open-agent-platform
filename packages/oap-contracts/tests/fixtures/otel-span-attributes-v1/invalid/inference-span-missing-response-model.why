@@ -1,0 +1,1 @@
+expect: <root> required 'gen_ai.response.model' | Inference span omits gen_ai.response.model (pinned model_snapshot required by plan 4.1).

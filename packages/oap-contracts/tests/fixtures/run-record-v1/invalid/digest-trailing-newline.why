@@ -1,0 +1,1 @@
+expect: config.promptSha256 maxLength | config.promptSha256 has 65 characters (trailing LF), blocked by maxLength: 64.

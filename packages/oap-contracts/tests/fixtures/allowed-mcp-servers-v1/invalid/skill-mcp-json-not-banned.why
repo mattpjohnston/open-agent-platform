@@ -1,0 +1,1 @@
+expect: banSkillMcpJson const | banSkillMcpJson is false, violating the Phase 1 ban on .mcp.json files inside skills (plan 2 Layer 3, plan 5 week 1).

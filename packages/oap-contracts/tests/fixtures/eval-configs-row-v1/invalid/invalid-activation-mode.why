@@ -1,0 +1,1 @@
+expect: activation_mode enum | activation_mode is 'always_random', outside [baseline, passive, forced, standard].

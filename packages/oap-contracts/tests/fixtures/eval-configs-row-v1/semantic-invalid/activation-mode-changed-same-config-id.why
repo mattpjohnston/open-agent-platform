@@ -1,0 +1,1 @@
+expect-semantic: config_id_sha256 | activation_mode changed from passive to forced while keeping passive config_id (plan 4.2, plan 5 week 4).

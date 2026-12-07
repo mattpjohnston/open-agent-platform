@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "oap/orchestrator-start/v1",
+  "plane": "workflow",
+  "idempotencyKey": "idem:workflow:invoice-disputes:case-inv-9001",
+  "maxCiRounds": 0,
+  "maxRunUsd": 1.0,
+  "payload": {
+    "domainId": "invoice-disputes",
+    "caseId": "case-inv-9001",
+    "writeIntentId": "wi-20261206-0001"
+  }
+}

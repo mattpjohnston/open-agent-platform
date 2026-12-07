@@ -1,0 +1,1 @@
+expect: finished_at type | status is 'completed' so finished_at cannot be null (PROPOSAL).

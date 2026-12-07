@@ -1,0 +1,1 @@
+expect-semantic: trial_id_sha256 | trial_id is a placeholder digest instead of canonical sha256(run_id|config_id|task_id|int(trial_index)) (plan 4.2).

@@ -1,0 +1,1 @@
+expect: projectedOutputFields oneOf | projectedOutputFields is an empty array instead of null or at least one projected field name (PROPOSAL).

@@ -1,0 +1,1 @@
+expect: config.networkMode const | eval_offline requires container networkMode='none' in Phase 1 (plan 5 days 1-2).

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "oap/tool-call-request/v1",
+  "runId": "run-20261206-0001",
+  "server": "local-git-tools",
+  "tool": "git_diff_stat",
+  "argsJson": {
+    "baseRef": "main"
+  },
+  "readOnlyEnforced": true,
+  "projectedOutputFields": [
+    "path",
+    "insertions",
+    "deletions"
+  ],
+  "writeResultToFile": true
+}

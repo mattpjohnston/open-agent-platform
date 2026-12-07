@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/eval-trials-row-v1.schema.json",
+  "title": "OAP Eval V1 eval_trials Row Schema",
+  "description": "Row schema for canonical table eval_trials (plan 4.2, plan 5 week 3). All 33 column names match plan 4.2; draft 2020-12 selection, additionalProperties: false, int32/int64 width bounds, nullability, false_done consistency check, canonical integer trial_index normalization, and pipe separator for sha256(run_id|config_id|task_id|int(trial_index)) are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "trial_id",
+    "run_id",
+    "config_id",
+    "task_id",
+    "task_version",
+    "trial_index",
+    "trace_id",
+    "verifier_passed",
+    "claimed_done",
+    "false_done",
+    "exit_reason",
+    "duration_s",
+    "gateway_turn0_input_tokens",
+    "total_input_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "output_tokens",
+    "subagent_tokens",
+    "token_source",
+    "billed_cost_usd",
+    "estimated_list_usd",
+    "patch_bloat_ratio",
+    "out_of_scope_files",
+    "lint_clean",
+    "tool_calls_total",
+    "tool_errors_total",
+    "triggered_skills",
+    "container_image_digest",
+    "atif_artifact_uri",
+    "diff_artifact_uri",
+    "suite_date",
+    "created_at"
+  ],
+  "properties": {
+    "trial_id": {
+      "$ref": "run-record-v1.schema.json#/$defs/TrialId",
+      "description": "Deterministic SHA-256 of (run_id, config_id, task_id, trial_index) preventing duplicates on double-sync (plan 4.2, plan 5 exit gate). JSON Schema checks 64-hex format; exact sha256(run_id|config_id|task_id|trial_index) equality (pipe separator is PROPOSAL) is checked by the semantic validator in validate.sh."
+    },
+    "run_id": { "$ref": "run-record-v1.schema.json#/$defs/RunId" },
+    "config_id": { "$ref": "run-record-v1.schema.json#/$defs/ConfigId" },
+    "task_id": { "type": "string", "minLength": 1 },
+    "task_version": { "$ref": "run-record-v1.schema.json#/$defs/ContentSha256" },
+    "trial_index": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+    "trace_id": {
+      "type": ["string", "null"],
+      "minLength": 32,
+      "maxLength": 32,
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "W3C 32-hex OpenTelemetry trace ID, or null if unavailable (plan 4.2). Exact length 32, W3C format, and nullability are PROPOSAL."
+    },
+    "verifier_passed": { "type": "boolean" },
+    "claimed_done": { "type": "boolean" },
+    "false_done": {
+      "type": "boolean",
+      "description": "False-done indicator column (plan 4.2). PROPOSAL: enforced equal to (claimed_done AND NOT verifier_passed), encoding the plan 5 week 4 false-done audit rule."
+    },
+    "exit_reason": { "$ref": "run-record-v1.schema.json#/$defs/ExitReason" },
+    "duration_s": { "type": "number", "minimum": 0 },
+    "gateway_turn0_input_tokens": { "type": ["integer", "null"], "minimum": 0, "maximum": 9223372036854775807 },
+    "total_input_tokens": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+    "cached_input_tokens": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+    "cache_write_tokens": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+    "reasoning_tokens": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+    "output_tokens": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+    "subagent_tokens": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+    "token_source": { "$ref": "run-record-v1.schema.json#/$defs/TokenSource" },
+    "billed_cost_usd": { "type": ["number", "null"], "minimum": 0 },
+    "estimated_list_usd": { "type": "number", "minimum": 0 },
+    "patch_bloat_ratio": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "description": "Human review-tax ratio column (plan 2 Layer 6, plan 4.2). Non-negative bound and non-patch nullability are PROPOSAL."
+    },
+    "out_of_scope_files": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 2147483647,
+      "description": "Count of out-of-scope modified files column (plan 2 Layer 6, plan 4.2). int32 bounds and non-patch nullability are PROPOSAL."
+    },
+    "lint_clean": {
+      "type": ["boolean", "null"],
+      "description": "Lint status column (plan 2 Layer 6, plan 4.2). Nullability is PROPOSAL."
+    },
+    "tool_calls_total": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+    "tool_errors_total": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+    "triggered_skills": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Skills invoked during the trial (plan 4.2). Array of non-empty strings is PROPOSAL."
+    },
+    "container_image_digest": {
+      "oneOf": [
+        { "$ref": "run-record-v1.schema.json#/$defs/ContentSha256" },
+        { "type": "null" }
+      ]
+    },
+    "atif_artifact_uri": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "URI to ATIF-v1.8 trajectory artifact (plan 4.1, plan 4.2). Nullability and zero-PII sanitization are producer/runner responsibilities (PROPOSAL)."
+    },
+    "diff_artifact_uri": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "URI to output diff artifact (plan 4.2). Nullability and sanitization are producer/runner responsibilities (PROPOSAL)."
+    },
+    "suite_date": {
+      "$ref": "run-record-v1.schema.json#/$defs/IsoDate"
+    },
+    "created_at": {
+      "$ref": "run-record-v1.schema.json#/$defs/IsoDateTime"
+    }
+  },
+  "allOf": [
+    {
+      "description": "PROPOSAL. Enforce false_done === (claimed_done AND NOT verifier_passed) (plan 5 week 4).",
+      "if": {
+        "properties": {
+          "claimed_done": { "const": true },
+          "verifier_passed": { "const": false }
+        },
+        "required": ["claimed_done", "verifier_passed"]
+      },
+      "then": {
+        "properties": { "false_done": { "const": true } }
+      },
+      "else": {
+        "properties": { "false_done": { "const": false } }
+      }
+    }
+  ]
+}

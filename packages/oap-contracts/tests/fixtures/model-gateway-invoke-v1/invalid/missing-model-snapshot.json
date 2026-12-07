@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "oap/model-gateway-invoke/v1",
+  "runId": "run-20261206-0001",
+  "reasoningEffort": "high",
+  "apiProtocol": "messages",
+  "geographicProfile": "local",
+  "maxOutputTokens": 4096,
+  "messages": [
+    {
+      "role": "user",
+      "content": "Run unit tests and summarize failures."
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+expect: input_per_1m_usd minimum | input_per_1m_usd is -1.0, violating minimum: 0.

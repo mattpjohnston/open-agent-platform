@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "oap/audit-record/v1",
+  "auditId": "audit-20261206-0001",
+  "retentionTier": "audit_worm",
+  "runId": "run-coding-agent-20261206-0001",
+  "plane": "coding_agent",
+  "actorOrRequester": "local-dev-ci",
+  "configId": "4d2ae360775a73b11a7640c0df03607091195f7f7d88c76d94f9449d28266b8a",
+  "promptSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "skillsOverlayHash": "5555555555555555555555555555555555555555555555555555555555555555",
+  "sourceCommitOrCaseId": "0123456789abcdef0123456789abcdef01234567",
+  "authorizedToolNames": [
+    "local-git-tools:git_diff_stat"
+  ],
+  "eligibilitySnapshotHash": null,
+  "policyRowVersion": null,
+  "approverId": null,
+  "verifierPassed": true,
+  "billedCostUsd": 0.142,
+  "estimatedListUsd": 0.142,
+  "modelSystem": "example-provider",
+  "modelSnapshot": "example-frontier-2026-10-01",
+  "outputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "recordedAtIso": "2026-12-06T12:01:00Z",
+  "rawPrompt": "secret prompt"
+}

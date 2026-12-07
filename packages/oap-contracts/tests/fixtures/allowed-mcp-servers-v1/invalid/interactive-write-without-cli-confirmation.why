@@ -1,0 +1,1 @@
+expect: servers.0.tools.1.requireCliConfirmation const | interactive_write tool sets requireCliConfirmation: false, breaking the CLI human confirmation requirement (plan 2 Layer 3, plan 5 week 2).

@@ -1,0 +1,1 @@
+expect: effective_from pattern | effective_from omits ISO 8601 T separator and UTC Z suffix.

@@ -1,0 +1,62 @@
+{
+  "schemaVersion": "oap/run-record/v1",
+  "runId": "run-seat-20261206-0001",
+  "plane": "skills_interactive",
+  "autonomyTier": "shadow",
+  "triggerSource": "local",
+  "config": {
+    "configId": "31c16e05905e04c02ce9491286a4d2ddea2dd182e160c804cddf145c24d044f5",
+    "runtimeName": "copilot_cli",
+    "runtimeVersion": "2.1.0",
+    "modelFamily": "frontier-family",
+    "modelId": "example-frontier",
+    "modelSnapshot": "example-frontier-2026-10-01",
+    "reasoningEffort": "high",
+    "thinkingBudgetTokens": 8192,
+    "apiProtocol": "messages",
+    "retainReasoning": true,
+    "contextCompaction": "native",
+    "temperature": null,
+    "gatewayEndpoint": null,
+    "activationMode": "standard",
+    "promptSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "skillsOverlayHash": "5555555555555555555555555555555555555555555555555555555555555555",
+    "skillRefs": [
+      {
+        "name": "pr-review",
+        "gitSha": "0123456789abcdef0123456789abcdef01234567",
+        "tokens": 420
+      }
+    ],
+    "contextFiles": [
+      "AGENTS.md"
+    ],
+    "mcpServers": [],
+    "authMode": "vendor_seat",
+    "maxIterations": 20,
+    "maxOutputTokens": 16384,
+    "timeoutSeconds": 600,
+    "cpuLimit": null,
+    "memoryMb": null,
+    "networkMode": null
+  },
+  "idempotencyKey": "idem:skills:run-seat-20261206-0001:local:0",
+  "exitReason": "completed",
+  "durationSeconds": 42.5,
+  "usage": {
+    "turn0InputTokens": null,
+    "totalInputTokens": 18200,
+    "cachedInputTokens": 12000,
+    "cacheWriteTokens": 1500,
+    "reasoningTokens": 2400,
+    "outputTokens": 3100,
+    "subagentTokens": 0,
+    "tokenSource": "cli_reported"
+  },
+  "billedCostUsd": null,
+  "estimatedListUsd": 0.142,
+  "verificationTokenShare": 0.25,
+  "outputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "startedAtIso": "2026-12-06T12:00:00Z",
+  "finishedAtIso": "2026-12-06T12:00:42.5Z"
+}

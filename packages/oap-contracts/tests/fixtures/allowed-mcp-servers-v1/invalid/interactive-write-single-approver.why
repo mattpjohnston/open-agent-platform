@@ -1,0 +1,1 @@
+expect: servers.0.tools.1.appSecApprovers minItems | interactive_write tool has only 1 AppSec approver, violating the 2-person AppSec review requirement (plan 2 Layer 3, plan 5 week 2).

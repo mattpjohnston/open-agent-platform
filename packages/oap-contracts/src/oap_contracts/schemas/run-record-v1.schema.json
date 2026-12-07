@@ -1,0 +1,513 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/run-record-v1.schema.json",
+  "title": "OAP RunRecord v1",
+  "description": "Normalized run record emitted by every OAP workload across all execution planes (plan 4.1, plan 4.3). All 16 RunRecord fields (including schemaVersion), 8 TokenUsage fields, 18 plan 4.3 RunConfig fields, and all union members match plan 4.3. The 8 RunConfig reconciliation fields from plan 4.2 eval_configs (temperature, gatewayEndpoint, activationMode, contextFiles, mcpServers, cpuLimit, memoryMb, networkMode), eval_offline non-null container limits rule, draft 2020-12 selection, additionalProperties: false (key allowlist only, cannot inspect string values), integer and int32/int64 width narrowings of plan 4.3 number fields, helper $defs (GitSha, IsoDateTime, IsoDate, ActivationMode), regex and length bounds, strict UTC Z timestamps, unified RFC 8785 canonical configId hashing, and non-negative numeric bounds are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "runId",
+    "plane",
+    "autonomyTier",
+    "triggerSource",
+    "config",
+    "idempotencyKey",
+    "exitReason",
+    "durationSeconds",
+    "usage",
+    "billedCostUsd",
+    "estimatedListUsd",
+    "verificationTokenShare",
+    "outputDigest",
+    "startedAtIso",
+    "finishedAtIso"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "oap/run-record/v1",
+      "description": "Contract schema version identifier (plan 4.1, plan 4.3)."
+    },
+    "runId": {
+      "$ref": "#/$defs/RunId"
+    },
+    "plane": {
+      "$ref": "#/$defs/ExecutionPlane"
+    },
+    "autonomyTier": {
+      "$ref": "#/$defs/AutonomyTier"
+    },
+    "triggerSource": {
+      "$ref": "#/$defs/TriggerSource"
+    },
+    "config": {
+      "$ref": "#/$defs/RunConfig"
+    },
+    "idempotencyKey": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "exitReason": {
+      "$ref": "#/$defs/ExitReason"
+    },
+    "durationSeconds": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Total wall-clock run duration in seconds (plan 4.3). Non-negative bound is a PROPOSAL."
+    },
+    "usage": {
+      "$ref": "#/$defs/TokenUsage"
+    },
+    "billedCostUsd": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "description": "Actual gateway-billed USD cost, or null when unavailable (plan 4.3). Non-negative bound and seat-run nullability convention are PROPOSAL."
+    },
+    "estimatedListUsd": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Estimated USD cost (plan 4.3). Non-negative bound and derivation from model_pricing_history (plan 4.2) are PROPOSAL."
+    },
+    "verificationTokenShare": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Share of verification tokens, or null if unmeasured (plan 4.3). [0, 1] range and definition are PROPOSAL."
+    },
+    "outputDigest": {
+      "oneOf": [
+        { "$ref": "#/$defs/ContentSha256" },
+        { "type": "null" }
+      ],
+      "description": "SHA-256 digest of output diff or message without storing raw content, or null if none (plan 4.1, plan 4.3)."
+    },
+    "startedAtIso": {
+      "$ref": "#/$defs/IsoDateTime",
+      "description": "Run start timestamp string (plan 4.3). Strict UTC Z RFC 3339 format and calendar-date semantic check are PROPOSAL."
+    },
+    "finishedAtIso": {
+      "$ref": "#/$defs/IsoDateTime",
+      "description": "Run finish timestamp string (plan 4.3). Strict UTC Z RFC 3339 format, calendar-date check, and finishedAtIso >= startedAtIso semantic check are PROPOSAL."
+    }
+  },
+  "$defs": {
+    "RunId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "description": "Branded RunId identifier (plan 4.3). Character and length constraints are PROPOSAL."
+    },
+    "TrialId": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Branded TrialId computed as sha256(run_id, config_id, task_id, trial_index) (plan 4.2, plan 4.3). Exact 64-character lowercase hex bounds (blocking trailing newline) are PROPOSAL."
+    },
+    "ConfigId": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Branded ConfigId immutable SHA-256 hash of configuration (plan 4.1, plan 4.2, plan 4.3). Exact 64-hex length bounds and unified 25-field RFC 8785 JCS canonical JSON SHA-256 algorithm (prefix config:v1\\n shared across RunConfig, eval_configs, eval_trials, eval_summary_metrics, OTel oap.config_id, and AuditRecord) are PROPOSAL."
+    },
+    "CaseId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+      "description": "Branded CaseId for Workflow Engine casework (plan 4.1, plan 4.3). Character and length constraints are PROPOSAL."
+    },
+    "IdempotencyKey": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{7,255}$",
+      "description": "Branded IdempotencyKey join and deduplication key (plan 4.1, plan 4.3); Layer 5 uses it to prevent duplicate runs, PRs, or writes across retries (plan 2 Layer 5, plan 4.3 TrustedPublisherAdapter). Length bounds (8..256) and character pattern are PROPOSAL."
+    },
+    "ContentSha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Branded ContentSha256 lowercase 64-character hex digest (plan 4.3). Exact length 64 (blocking trailing newline) and lowercase hex pattern are PROPOSAL."
+    },
+    "GitSha": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "PROPOSAL helper definition for pinned 40-character lowercase Git commit SHAs (plan 4.3 types SkillRef.gitSha as plain string and does not define a GitSha branded type)."
+    },
+    "IsoDateTime": {
+      "type": "string",
+      "minLength": 20,
+      "maxLength": 64,
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?Z$",
+      "description": "PROPOSAL helper definition enforcing UTC Z RFC 3339 timestamps (plan 4.3 types startedAtIso and finishedAtIso as plain strings). Real calendar-date validity is checked by the semantic validator in validate.sh."
+    },
+    "IsoDate": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 10,
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
+      "description": "PROPOSAL helper definition enforcing ISO 8601 calendar date YYYY-MM-DD (plan 4.2 suite_date). Real calendar-date validity is checked by the semantic validator in validate.sh."
+    },
+    "ExecutionPlane": {
+      "type": "string",
+      "enum": [
+        "skills_interactive",
+        "eval_offline",
+        "coding_agent",
+        "workflow"
+      ],
+      "description": "Execution plane discriminator (plan 4.3)."
+    },
+    "AutonomyTier": {
+      "type": "string",
+      "enum": [
+        "off",
+        "shadow",
+        "assist",
+        "contain",
+        "transact"
+      ],
+      "description": "Autonomy tier (plan 4.3)."
+    },
+    "TriggerSource": {
+      "type": "string",
+      "enum": [
+        "local",
+        "pr",
+        "nightly",
+        "release",
+        "webhook",
+        "queue"
+      ],
+      "description": "Invocation trigger source; trigger_source = 'local' is excluded from executive dashboards (plan 4.1, plan 4.3)."
+    },
+    "AuthMode": {
+      "type": "string",
+      "enum": [
+        "gateway_api",
+        "vendor_seat"
+      ],
+      "description": "Authentication track separating metered gateway API runs from seat-authenticated subscriptions (plan 2 Layer 2, plan 4.1, plan 4.3)."
+    },
+    "TokenSource": {
+      "type": "string",
+      "enum": [
+        "gateway_wire",
+        "cli_reported"
+      ],
+      "description": "Provenance of token counts so consumers can distinguish wire counts from CLI-reported counts (plan 4.1, plan 4.3)."
+    },
+    "ExitReason": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "timeout",
+        "turn_limit",
+        "infra_error",
+        "cap_handoff"
+      ],
+      "description": "Terminal outcome of a run; infra_error trials are retained in operational pass metrics (plan 2 Layer 6, plan 4.3)."
+    },
+    "RetentionTier": {
+      "type": "string",
+      "enum": [
+        "audit_worm",
+        "diagnostics_ephemeral",
+        "eval_artifacts"
+      ],
+      "description": "Data retention tier separating WORM metadata, 14-day scrubbed diagnostics, and zero-PII eval artifacts (plan 4.1, plan 4.3)."
+    },
+    "GovernanceProfile": {
+      "type": "string",
+      "enum": [
+        "skills_domain",
+        "skills_core_or_write_mcp",
+        "coding_agent_risk_classified",
+        "workflow_mrm_5_party"
+      ],
+      "description": "Governance approval profile per artifact class (plan 4.3). Note: plan 3 conflict 8 spells the second value skills_core_or_write; this schema follows plan 4.3 (skills_core_or_write_mcp)."
+    },
+    "RuntimeName": {
+      "type": "string",
+      "enum": [
+        "claude_code",
+        "copilot_cli",
+        "pi",
+        "codex",
+        "opencode",
+        "managed_runner",
+        "stateless_single_turn"
+      ],
+      "description": "Agent runtime identifier (plan 4.3). Retains plan 4.3's shared union including managed_runner for forward compatibility; Phase 1 ships local CLIs and stateless_single_turn."
+    },
+    "ReasoningEffort": {
+      "type": "string",
+      "enum": [
+        "off",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "description": "Model reasoning effort setting recorded on every run (plan 2 Layer 2, plan 4.3)."
+    },
+    "ApiProtocol": {
+      "type": "string",
+      "enum": [
+        "responses",
+        "chat_completions",
+        "messages"
+      ],
+      "description": "Model wire API protocol recorded on every run (plan 2 Layer 2, plan 4.3)."
+    },
+    "ContextCompaction": {
+      "type": "string",
+      "enum": [
+        "none",
+        "native",
+        "runtime_summary"
+      ],
+      "description": "Context compaction strategy recorded on every run (plan 2 Layer 2, plan 4.3)."
+    },
+    "ActivationMode": {
+      "type": "string",
+      "enum": [
+        "baseline",
+        "passive",
+        "forced",
+        "standard"
+      ],
+      "description": "Skill activation arm for 3-arm ablations (Baseline, Passive, Forced) or standard non-ablation runs (plan 4.2, plan 5 week 4). Lowercase four-value enum is a PROPOSAL."
+    },
+    "SkillRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Pinned skill reference (plan 4.3). additionalProperties: false, non-empty name, GitSha pattern, and int32 token bounds are PROPOSAL.",
+      "required": ["name", "gitSha", "tokens"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Skill identifier name (plan 4.3). minLength: 1 is PROPOSAL."
+        },
+        "gitSha": {
+          "$ref": "#/$defs/GitSha",
+          "description": "Pinned Git commit SHA for the skill (plan 4.3)."
+        },
+        "tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "description": "Token footprint of the skill frontmatter or loaded payload (plan 4.3). Integer and int32 bounds are PROPOSAL."
+        }
+      }
+    },
+    "TokenUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Token usage block from plan 4.3. Narrowing plan 4.3 number fields to non-negative int64 integers and additionalProperties: false are PROPOSAL.",
+      "required": [
+        "turn0InputTokens",
+        "totalInputTokens",
+        "cachedInputTokens",
+        "cacheWriteTokens",
+        "reasoningTokens",
+        "outputTokens",
+        "subagentTokens",
+        "tokenSource"
+      ],
+      "properties": {
+        "turn0InputTokens": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Input tokens on Turn 0, or null when unmeasured (plan 4.1, plan 4.3)."
+        },
+        "totalInputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Total input tokens across the run (plan 4.3)."
+        },
+        "cachedInputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Prompt-cache read tokens (plan 4.1, plan 4.3)."
+        },
+        "cacheWriteTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Prompt-cache write tokens (plan 4.1, plan 4.3)."
+        },
+        "reasoningTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Reasoning or thinking output tokens (plan 4.1, plan 4.3)."
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Total completion output tokens (plan 4.3)."
+        },
+        "subagentTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "Tokens consumed by delegated subagents (plan 4.3)."
+        },
+        "tokenSource": {
+          "$ref": "#/$defs/TokenSource"
+        }
+      }
+    },
+    "RunConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Immutable run configuration matching all 18 plan 4.3 fields plus 8 PROPOSAL reconciliation fields from plan 4.2 eval_configs (temperature, gatewayEndpoint, activationMode, contextFiles, mcpServers, cpuLimit, memoryMb, networkMode) so one unified 25-field RFC 8785 canonical JSON SHA-256 configId covers all five identity dimensions across RunRecord, OTel, eval_configs, eval_trials, and AuditRecord. Narrowing plan 4.3 number fields to int32 integers, non-empty string lengths, unified canonical configId hashing, and additionalProperties: false are PROPOSAL.",
+      "required": [
+        "configId",
+        "runtimeName",
+        "runtimeVersion",
+        "modelFamily",
+        "modelId",
+        "modelSnapshot",
+        "reasoningEffort",
+        "thinkingBudgetTokens",
+        "apiProtocol",
+        "retainReasoning",
+        "contextCompaction",
+        "temperature",
+        "gatewayEndpoint",
+        "activationMode",
+        "promptSha256",
+        "skillsOverlayHash",
+        "skillRefs",
+        "contextFiles",
+        "mcpServers",
+        "authMode",
+        "maxIterations",
+        "maxOutputTokens",
+        "timeoutSeconds",
+        "cpuLimit",
+        "memoryMb",
+        "networkMode"
+      ],
+      "properties": {
+        "configId": { "$ref": "#/$defs/ConfigId" },
+        "runtimeName": { "$ref": "#/$defs/RuntimeName" },
+        "runtimeVersion": { "type": "string", "minLength": 1 },
+        "modelFamily": { "type": "string", "minLength": 1 },
+        "modelId": { "type": "string", "minLength": 1 },
+        "modelSnapshot": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Immutable provider model snapshot pinned from Day 1 (plan 2 Layer 2, plan 2 Layer 6, plan 4.3)."
+        },
+        "reasoningEffort": { "$ref": "#/$defs/ReasoningEffort" },
+        "thinkingBudgetTokens": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "apiProtocol": { "$ref": "#/$defs/ApiProtocol" },
+        "retainReasoning": { "type": "boolean" },
+        "contextCompaction": { "$ref": "#/$defs/ContextCompaction" },
+        "temperature": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 2,
+          "description": "PROPOSAL reconciliation field from plan 4.2 eval_configs.temperature. Range [0, 2] and nullability are PROPOSAL."
+        },
+        "gatewayEndpoint": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "PROPOSAL reconciliation field from plan 4.2 eval_configs.gateway_endpoint (null for seat-authenticated runs)."
+        },
+        "activationMode": {
+          "$ref": "#/$defs/ActivationMode",
+          "description": "PROPOSAL reconciliation field from plan 4.2 eval_configs.activation_mode."
+        },
+        "promptSha256": { "$ref": "#/$defs/ContentSha256" },
+        "skillsOverlayHash": { "$ref": "#/$defs/ContentSha256" },
+        "skillRefs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SkillRef" }
+        },
+        "contextFiles": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "PROPOSAL reconciliation field from plan 4.2 eval_configs.context_files_json."
+        },
+        "mcpServers": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "PROPOSAL reconciliation field from plan 4.2 eval_configs.mcp_servers_json."
+        },
+        "authMode": { "$ref": "#/$defs/AuthMode" },
+        "maxIterations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Hard per-invocation iteration cap (plan 2 Layer 2, plan 4.3). Integer int32 bounds are PROPOSAL."
+        },
+        "maxOutputTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Hard per-invocation output token cap (plan 2 Layer 2, plan 4.3). Integer int32 bounds are PROPOSAL."
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "Hard per-invocation wall-clock timeout in seconds (plan 2 Layer 2, plan 4.3). Integer int32 bounds are PROPOSAL."
+        },
+        "cpuLimit": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "description": "PROPOSAL reconciliation field from plan 4.2 eval_configs.cpu_limit (non-null for container runs, null for non-container host or in-process runs)."
+        },
+        "memoryMb": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 2147483647,
+          "description": "PROPOSAL reconciliation field from plan 4.2 eval_configs.memory_mb (non-null for container runs, null for non-container host or in-process runs)."
+        },
+        "networkMode": {
+          "enum": ["none", null],
+          "description": "PROPOSAL reconciliation field from plan 4.2 eval_configs.network_mode (Phase 1 narrows container networkMode to none, or null for non-container interactive or in-process runs)."
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "description": "PROPOSAL: Phase 1 eval_offline runs execute inside Docker containers with non-null cpuLimit, memoryMb, and networkMode = none (plan 5 days 1-2).",
+      "if": {
+        "properties": { "plane": { "const": "eval_offline" } },
+        "required": ["plane"]
+      },
+      "then": {
+        "properties": {
+          "config": {
+            "properties": {
+              "cpuLimit": { "type": "number", "exclusiveMinimum": 0 },
+              "memoryMb": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+              "networkMode": { "const": "none" }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

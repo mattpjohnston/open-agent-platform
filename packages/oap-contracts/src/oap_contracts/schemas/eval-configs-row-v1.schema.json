@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/eval-configs-row-v1.schema.json",
+  "title": "OAP Eval V1 eval_configs Row Schema",
+  "description": "Row schema for canonical table eval_configs (plan 4.2, plan 5 week 3). All 25 plan 4.2 column names match plan 4.2 verbatim; max_iterations and max_output_tokens are PROPOSAL reconciliation columns from plan 4.3 RunConfig so one unified 25-field RFC 8785 JCS canonical JSON SHA-256 config_id covers activation_mode, cpu_limit, memory_mb, max_iterations, max_output_tokens, and all remaining immutable settings across eval_configs, eval_trials, RunRecord, OTel oap.config_id, and AuditRecord. draft 2020-12 selection, additionalProperties: false, SQL PRIMARY KEY, unified canonical config_id hashing, int32 width bounds, nullability, inner JSON array shapes, activation_mode enum, temperature range, and Phase 1 network_mode narrowing to none are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "config_id",
+    "logged_model_id",
+    "runtime_name",
+    "runtime_version",
+    "model_family",
+    "model_id",
+    "model_snapshot",
+    "reasoning_effort",
+    "thinking_budget_tokens",
+    "api_protocol",
+    "retain_reasoning",
+    "context_compaction",
+    "temperature",
+    "gateway_endpoint",
+    "auth_mode",
+    "activation_mode",
+    "prompt_sha256",
+    "skills_overlay_hash",
+    "skills_json",
+    "context_files_json",
+    "mcp_servers_json",
+    "max_iterations",
+    "max_output_tokens",
+    "timeout_s",
+    "cpu_limit",
+    "memory_mb",
+    "network_mode"
+  ],
+  "properties": {
+    "config_id": {
+      "$ref": "run-record-v1.schema.json#/$defs/ConfigId",
+      "description": "SHA-256 hash of configuration (plan 4.2). Treating config_id as SQL PRIMARY KEY and computing it via the unified 25-field RFC 8785 JCS canonical JSON algorithm over the 25 immutable configuration columns (all 27 columns except config_id and logged_model_id, matching RunConfig.configId) are PROPOSAL."
+    },
+    "logged_model_id": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Optional external logged-model registry identifier (plan 4.2). Nullability and local-null convention are PROPOSAL."
+    },
+    "runtime_name": {
+      "$ref": "run-record-v1.schema.json#/$defs/RuntimeName"
+    },
+    "runtime_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model_family": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model_snapshot": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Immutable provider model snapshot pinned from Day 1 (plan 2 Layer 6, plan 4.2)."
+    },
+    "reasoning_effort": {
+      "$ref": "run-record-v1.schema.json#/$defs/ReasoningEffort"
+    },
+    "thinking_budget_tokens": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "api_protocol": {
+      "$ref": "run-record-v1.schema.json#/$defs/ApiProtocol"
+    },
+    "retain_reasoning": {
+      "type": "boolean"
+    },
+    "context_compaction": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContextCompaction"
+    },
+    "temperature": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 2,
+      "description": "Sampling temperature column (plan 4.2). Range [0, 2] and nullability are PROPOSAL."
+    },
+    "gateway_endpoint": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Model gateway endpoint column (plan 4.2). Local UDS path and seat-run nullability convention are PROPOSAL."
+    },
+    "auth_mode": {
+      "$ref": "run-record-v1.schema.json#/$defs/AuthMode"
+    },
+    "activation_mode": {
+      "$ref": "run-record-v1.schema.json#/$defs/ActivationMode",
+      "description": "Skill activation arm for 3-arm ablations (Baseline, Passive, Forced) or standard non-ablation runs (plan 4.2, plan 5 week 4). Lowercase four-value enum is a PROPOSAL."
+    },
+    "prompt_sha256": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContentSha256"
+    },
+    "skills_overlay_hash": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContentSha256"
+    },
+    "skills_json": {
+      "type": "array",
+      "items": {
+        "$ref": "run-record-v1.schema.json#/$defs/SkillRef"
+      },
+      "description": "Structured skill list stored in DuckDB JSON column (plan 4.2). Reuse of SkillRef item shape is a PROPOSAL."
+    },
+    "context_files_json": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Context file paths or digests stored in DuckDB JSON column (plan 4.2). String array shape is a PROPOSAL."
+    },
+    "mcp_servers_json": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Allowlisted or mock MCP server identifiers stored in DuckDB JSON column (plan 4.2). String array shape is a PROPOSAL."
+    },
+    "max_iterations": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "PROPOSAL reconciliation column from plan 4.3 RunConfig.maxIterations (plan 2 Layer 2, plan 4.3) so arms differing only in maxIterations receive distinct eval_configs.config_id and eval_trials.trial_id digests. int32 bounds are PROPOSAL."
+    },
+    "max_output_tokens": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "PROPOSAL reconciliation column from plan 4.3 RunConfig.maxOutputTokens (plan 2 Layer 2, plan 4.3) so arms differing only in maxOutputTokens receive distinct eval_configs.config_id and eval_trials.trial_id digests. int32 bounds are PROPOSAL."
+    },
+    "timeout_s": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "Per-trial timeout in seconds (plan 4.2). int32 bounds are PROPOSAL."
+    },
+    "cpu_limit": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Container CPU limit (plan 4.2). Positive bound is PROPOSAL."
+    },
+    "memory_mb": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "Container memory limit column (plan 4.2). int32 bounds and MiB/MB unit convention are PROPOSAL."
+    },
+    "network_mode": {
+      "const": "none",
+      "description": "Container network isolation mode (plan 4.2, plan 4.3, plan 5 days 1-2). PROPOSAL: Phase 1 narrows network_mode to none (also enforced by SQL CHECK in eval-v1-duckdb.sql)."
+    }
+  }
+}

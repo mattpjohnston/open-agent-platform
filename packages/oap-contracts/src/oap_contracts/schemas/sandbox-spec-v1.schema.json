@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/sandbox-spec-v1.schema.json",
+  "title": "OAP Layer 1 SandboxSpec Boundary Schema v1 (Phase 1)",
+  "description": "Boundary schema for SandboxSpec passed to SandboxRuntimeAdapter.provision in Phase 1 laptop and CI Docker Compose runners (plan 2 Layer 1, plan 4.3, plan 5 days 1-2). Draft 2020-12 selection, additionalProperties: false, schemaVersion, int32 bounds, narrowing networkMode to none in Phase 1, mockSidecarNetwork (runtime Layer 1 verifies internal: true), noNewPrivileges, and pidsLimit range 1..256 are PROPOSAL. Keeping requireMmdsV2: true is a PROPOSAL working default for Section 8.2 item 6.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "imageDigest",
+    "cpus",
+    "memoryMiB",
+    "ephemeralDiskGiB",
+    "timeoutSeconds",
+    "networkMode",
+    "mockSidecarNetwork",
+    "readOnlyMounts",
+    "udsProxyPath",
+    "dropAllCapabilities",
+    "requireMmdsV2",
+    "noNewPrivileges",
+    "pidsLimit"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "oap/sandbox-spec/v1",
+      "description": "PROPOSAL. Boundary message schema version identifier."
+    },
+    "imageDigest": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContentSha256",
+      "description": "Digest-pinned container image SHA-256 (plan 2 Layer 1, plan 4.3)."
+    },
+    "cpus": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "CPU allocation limit (plan 4.3)."
+    },
+    "memoryMiB": {
+      "type": "integer",
+      "minimum": 64,
+      "maximum": 2147483647,
+      "description": "Memory limit in MiB (plan 4.3). Integer int32 bounds and minimum 64 MiB are PROPOSAL."
+    },
+    "ephemeralDiskGiB": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "Ephemeral disk cap in GiB (plan 4.3). Positive bound is PROPOSAL."
+    },
+    "timeoutSeconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "Hard sandbox wall-clock timeout in seconds (plan 4.3). Integer int32 bounds are PROPOSAL."
+    },
+    "networkMode": {
+      "const": "none",
+      "description": "Container network isolation mode (plan 2 Layer 1, plan 4.3, plan 5 days 1-2). PROPOSAL: Phase 1 narrows plan 4.3's none | private_vpc to none because Phase 1 has no cloud VPC."
+    },
+    "mockSidecarNetwork": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "PROPOSAL field for optional internal: true Docker sidecar network hosting deterministic mock MCP servers (plan 2 Layer 1, matching allowed-mcp-servers mock_internal_network transport), or null when unused."
+    },
+    "readOnlyMounts": {
+      "type": "array",
+      "description": "Host-mounted read-only skill overlays or task inputs (plan 2 Layer 1, plan 4.3).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["hostPath", "containerPath"],
+        "properties": {
+          "hostPath": { "type": "string", "minLength": 1 },
+          "containerPath": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "udsProxyPath": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Bind-mounted Unix domain socket path to local oap-proxy, or null when using docker exec Inspect AI fallback (plan 2 Layer 1, plan 4.3, plan 5 days 1-2)."
+    },
+    "dropAllCapabilities": {
+      "const": true,
+      "description": "Invariant: every container drops all Linux capabilities (cap_drop: [ALL]) (plan 2 Layer 1, plan 4.3)."
+    },
+    "requireMmdsV2": {
+      "const": true,
+      "description": "Literal true carried from plan 4.3 SandboxSpec as a PROPOSAL working default for Section 8.2 item 6 (Firecracker applicability in Phase 1 Docker containers)."
+    },
+    "noNewPrivileges": {
+      "const": true,
+      "description": "PROPOSAL field encoding security_opt: [no-new-privileges:true] required by plan 1, plan 2 Layer 1, and plan 5 days 1-2."
+    },
+    "pidsLimit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 256,
+      "description": "PROPOSAL field encoding process cap default pids_limit: 256 from plan 2 Layer 1 and plan 5 days 1-2 (allowable range 1..256 is PROPOSAL)."
+    }
+  }
+}

@@ -1,0 +1,1 @@
+expect: <root> additionalProperties 'rawPrompt' | Contains unallowlisted rawPrompt key, rejected by PROPOSAL additionalProperties: false.

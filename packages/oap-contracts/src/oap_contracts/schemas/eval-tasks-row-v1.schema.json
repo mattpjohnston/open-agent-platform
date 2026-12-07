@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/eval-tasks-row-v1.schema.json",
+  "title": "OAP Eval V1 eval_tasks Row Schema",
+  "description": "Row schema for canonical table eval_tasks (plan 4.2, plan 5 week 3). All 14 column names match plan 4.2; draft 2020-12 selection, additionalProperties: false, int32 bounds, SHA-256 format on verifier_sha/oracle_sha/dockerfile_digest (plan 4.2 specifies SHA-256 explicitly on task_version), nullability, strict UTC Z timestamp, enums, and regex patterns are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "task_version",
+    "plane",
+    "suite_type",
+    "domain_id",
+    "difficulty",
+    "is_anchor_task",
+    "introduced_epoch",
+    "retired_epoch",
+    "oracle_diff_loc",
+    "dockerfile_digest",
+    "verifier_sha",
+    "oracle_sha",
+    "created_at"
+  ],
+  "properties": {
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Task identifier (plan 4.2)."
+    },
+    "task_version": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContentSha256",
+      "description": "SHA-256 content version of the task definition (plan 4.2)."
+    },
+    "plane": {
+      "$ref": "run-record-v1.schema.json#/$defs/ExecutionPlane"
+    },
+    "suite_type": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Suite classification column (plan 4.2). Free non-empty string and examples such as skill_ablation, coding_agent, or workflow_gold are PROPOSAL."
+    },
+    "domain_id": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Optional domain identifier for domain-sliced evaluation (plan 4.2). Nullability is a PROPOSAL."
+    },
+    "difficulty": {
+      "type": "string",
+      "enum": ["easy", "medium", "hard"],
+      "description": "Task difficulty tier (plan 4.2). Three-level enum is a PROPOSAL."
+    },
+    "is_anchor_task": {
+      "type": "boolean",
+      "description": "Marks immutable anchor tasks tracked longitudinally across model generations (plan 2 Layer 6, plan 4.2, plan 5 week 4)."
+    },
+    "introduced_epoch": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Benchmark epoch when the task was introduced (plan 4.2). String representation is a PROPOSAL."
+    },
+    "retired_epoch": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Benchmark epoch when the task was retired, or null if active (plan 4.2). Nullability is a PROPOSAL."
+    },
+    "oracle_diff_loc": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 2147483647,
+      "description": "Line count of the oracle solution diff (plan 4.2). int32 bounds and non-patch nullability are PROPOSAL."
+    },
+    "dockerfile_digest": {
+      "oneOf": [
+        { "$ref": "run-record-v1.schema.json#/$defs/ContentSha256" },
+        { "type": "null" }
+      ],
+      "description": "Digest of the task Dockerfile (plan 4.2). 64-hex SHA-256 format and nullability for non-container tasks are PROPOSAL."
+    },
+    "verifier_sha": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContentSha256",
+      "description": "Digest of the task verifier script or rubric (plan 4.2). 64-hex SHA-256 format is PROPOSAL."
+    },
+    "oracle_sha": {
+      "oneOf": [
+        { "$ref": "run-record-v1.schema.json#/$defs/ContentSha256" },
+        { "type": "null" }
+      ],
+      "description": "Digest of the oracle reference solution (plan 4.2). 64-hex SHA-256 format and nullability are PROPOSAL."
+    },
+    "created_at": {
+      "$ref": "run-record-v1.schema.json#/$defs/IsoDateTime",
+      "description": "Creation timestamp (plan 4.2). Strict UTC Z RFC 3339 format is PROPOSAL."
+    }
+  }
+}

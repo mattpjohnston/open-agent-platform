@@ -1,0 +1,1 @@
+expect: <root> required 'modelSnapshot' | Omits required modelSnapshot needed to pin immutable model snapshots on every invocation (plan 2 Layer 2, plan 4.3).

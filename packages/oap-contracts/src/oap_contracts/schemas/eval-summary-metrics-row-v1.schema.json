@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/eval-summary-metrics-row-v1.schema.json",
+  "title": "OAP Eval V1 eval_summary_metrics Row Schema",
+  "description": "Row schema for canonical table eval_summary_metrics storing longitudinal run history without charts or alerts (plan 2 Layer 6, plan 4.2, plan 5 week 3). All 21 column names match plan 4.2; draft 2020-12 selection, additionalProperties: false, int32 n_tasks bounds, nullability, ci95_low <= ci95_high and ppi_ci_low <= ppi_ci_high checks (enforced in validate.sh and SQL CHECK), and numeric bounds are PROPOSAL. Nullable domain_id is a PROPOSAL working default for Section 8.2 item 8.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "suite_id",
+    "suite_version",
+    "is_anchor_task",
+    "domain_id",
+    "config_id",
+    "n_tasks",
+    "operational_pass_at_1",
+    "operational_pass_pow_3",
+    "ci95_low",
+    "ci95_high",
+    "infra_crash_rate",
+    "false_done_rate",
+    "as_run_cpvs_usd",
+    "constant_rate_cpvs_usd",
+    "rg_corrected_rate",
+    "ppi_ci_low",
+    "ppi_ci_high",
+    "expected_error_cost_per_1k_usd",
+    "cross_model_skill_delta",
+    "avg_patch_bloat_ratio"
+  ],
+  "properties": {
+    "run_id": { "$ref": "run-record-v1.schema.json#/$defs/RunId" },
+    "suite_id": { "type": "string", "minLength": 1 },
+    "suite_version": { "type": "string", "minLength": 1 },
+    "is_anchor_task": { "type": "boolean" },
+    "domain_id": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Domain slice identifier, or null for suite-wide summary (plan 4.2). Nullable domain_id (rather than a sentinel string) is a PROPOSAL working default for Section 8.2 item 8."
+    },
+    "config_id": { "$ref": "run-record-v1.schema.json#/$defs/ConfigId" },
+    "n_tasks": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+    "operational_pass_at_1": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Crash-aware pass@1 including infra_error trials in the denominator (plan 2 Layer 6, plan 4.2)."
+    },
+    "operational_pass_pow_3": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Crash-aware pass^3 column (plan 2 Layer 6, plan 4.2; plan 5 week 4 uses n = 3 for ablations). PROPOSAL: nullable when fewer than 3 repeats ran."
+    },
+    "ci95_low": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "ci95_high": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "infra_crash_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+    "false_done_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+    "as_run_cpvs_usd": { "type": ["number", "null"], "minimum": 0 },
+    "constant_rate_cpvs_usd": { "type": ["number", "null"], "minimum": 0 },
+    "rg_corrected_rate": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Clipped Rogan-Gladen corrected rate column (plan 2 Layer 6, plan 4.2). Range [0, 1] and nullability when no calibrated judge ran are PROPOSAL."
+    },
+    "ppi_ci_low": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "ppi_ci_high": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "expected_error_cost_per_1k_usd": { "type": ["number", "null"], "minimum": 0 },
+    "cross_model_skill_delta": { "type": ["number", "null"] },
+    "avg_patch_bloat_ratio": { "type": ["number", "null"], "minimum": 0 }
+  }
+}

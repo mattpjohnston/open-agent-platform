@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/audit-record-v1.schema.json",
+  "title": "OAP Phase 1 Dry-Run AuditRecord Schema v1",
+  "description": "Metadata-only AuditRecord reconciling plan 4.3 AuditRecord fields with plan 4.1 audit_worm provenance requirements (skillsOverlayHash, sourceCommitOrCaseId, authorizedToolNames, eligibilitySnapshotHash, verifierPassed, cost, and inference identifiers) for Phase 1 local dry-run records (plan 2 Layer 5, plan 4.1, plan 4.3). Live WORM ComplianceArchiveAdapter storage (MinIO Object Lock) is out of Phase 1 (plan 2 Layer 6, plan 5 Phase 2). schemaVersion, plan 4.1 reconciliation fields, workflow non-null policyRowVersion rule, non-empty string lengths, non-negative bounds, and additionalProperties: false are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "auditId",
+    "retentionTier",
+    "runId",
+    "plane",
+    "actorOrRequester",
+    "configId",
+    "promptSha256",
+    "skillsOverlayHash",
+    "sourceCommitOrCaseId",
+    "authorizedToolNames",
+    "eligibilitySnapshotHash",
+    "policyRowVersion",
+    "approverId",
+    "verifierPassed",
+    "billedCostUsd",
+    "estimatedListUsd",
+    "modelSystem",
+    "modelSnapshot",
+    "outputDigest",
+    "recordedAtIso"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "oap/audit-record/v1",
+      "description": "PROPOSAL. Boundary message schema version identifier."
+    },
+    "auditId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Audit record identifier (plan 4.3). minLength: 1 and producer-side uniqueness are PROPOSAL."
+    },
+    "retentionTier": {
+      "const": "audit_worm",
+      "description": "Retention tier pinned to audit_worm (plan 4.1, plan 4.3). Phase 1 emits local dry-run records only; WORM object lock ships in Phase 2 (plan 2 Layer 6, plan 5 Phase 2)."
+    },
+    "runId": {
+      "$ref": "run-record-v1.schema.json#/$defs/RunId"
+    },
+    "plane": {
+      "$ref": "run-record-v1.schema.json#/$defs/ExecutionPlane"
+    },
+    "actorOrRequester": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Requester or workload actor identifier (plan 4.1, plan 4.3). minLength: 1 is PROPOSAL."
+    },
+    "configId": {
+      "$ref": "run-record-v1.schema.json#/$defs/ConfigId"
+    },
+    "promptSha256": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContentSha256"
+    },
+    "skillsOverlayHash": {
+      "$ref": "run-record-v1.schema.json#/$defs/ContentSha256",
+      "description": "PROPOSAL reconciliation field from plan 4.1 audit_worm (not listed on plan 4.3 AuditRecord)."
+    },
+    "sourceCommitOrCaseId": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "PROPOSAL reconciliation field from plan 4.1 audit_worm storing source Git SHA or CaseId, or null if not applicable."
+    },
+    "authorizedToolNames": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "PROPOSAL reconciliation field from plan 4.1 audit_worm listing authorized tool names (empty array when no tools were authorized)."
+    },
+    "eligibilitySnapshotHash": {
+      "oneOf": [
+        { "$ref": "run-record-v1.schema.json#/$defs/ContentSha256" },
+        { "type": "null" }
+      ],
+      "description": "PROPOSAL reconciliation field from plan 4.1 audit_worm storing SHA-256 of live eligibility snapshot for casework sagas, or null otherwise."
+    },
+    "policyRowVersion": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "PolicyRow version string or null (plan 4.3). Requiring non-null on workflow is PROPOSAL."
+    },
+    "approverId": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Human approver identifier or null (plan 4.1, plan 4.3). minLength: 1 is PROPOSAL."
+    },
+    "verifierPassed": {
+      "type": ["boolean", "null"],
+      "description": "PROPOSAL reconciliation field from plan 4.1 audit_worm recording verifier outcome, or null when no verifier ran."
+    },
+    "billedCostUsd": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "description": "PROPOSAL reconciliation field from plan 4.1 audit_worm recording gateway-billed USD cost, or null if unavailable."
+    },
+    "estimatedListUsd": {
+      "type": "number",
+      "minimum": 0,
+      "description": "PROPOSAL reconciliation field from plan 4.1 audit_worm recording estimated USD cost."
+    },
+    "modelSystem": {
+      "type": "string",
+      "minLength": 1,
+      "description": "PROPOSAL reconciliation field from plan 4.1 retaining gen_ai.system in audit_worm."
+    },
+    "modelSnapshot": {
+      "type": "string",
+      "minLength": 1,
+      "description": "PROPOSAL reconciliation field from plan 4.1 retaining pinned gen_ai.response.model (model_snapshot) in audit_worm."
+    },
+    "outputDigest": {
+      "oneOf": [
+        { "$ref": "run-record-v1.schema.json#/$defs/ContentSha256" },
+        { "type": "null" }
+      ],
+      "description": "SHA-256 digest of output diff or message with zero raw content, or null if none (plan 4.1, plan 4.3)."
+    },
+    "recordedAtIso": {
+      "$ref": "run-record-v1.schema.json#/$defs/IsoDateTime",
+      "description": "Timestamp when the audit record was recorded (plan 4.3). Strict UTC Z format is PROPOSAL."
+    }
+  },
+  "allOf": [
+    {
+      "description": "PROPOSAL: workflow audit records must carry a non-null policyRowVersion.",
+      "if": {
+        "properties": { "plane": { "const": "workflow" } },
+        "required": ["plane"]
+      },
+      "then": {
+        "properties": {
+          "policyRowVersion": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  ]
+}

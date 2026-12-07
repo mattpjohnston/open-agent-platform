@@ -1,0 +1,447 @@
+{
+  "jcs_vectors": [
+    {
+      "id": "num_1e_minus_6",
+      "value": 1e-06,
+      "expected_canonical": "0.000001",
+      "expected_sha256": "159fb29a827ad04b260aa6c8ab6d8637f8f2b38af5c4f3cb49d6a21205e040f8"
+    },
+    {
+      "id": "num_decimal_0_000001",
+      "value": 1e-06,
+      "expected_canonical": "0.000001",
+      "expected_sha256": "159fb29a827ad04b260aa6c8ab6d8637f8f2b38af5c4f3cb49d6a21205e040f8"
+    },
+    {
+      "id": "num_1e_minus_7",
+      "value": 1e-07,
+      "expected_canonical": "1e-7",
+      "expected_sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+    },
+    {
+      "id": "num_2_5e_minus_7",
+      "value": 2.5e-07,
+      "expected_canonical": "2.5e-7",
+      "expected_sha256": "76d524aaad7d540ae073f9915bb223c02fbb8883831db29fc8ee26bd99a4fb1d"
+    },
+    {
+      "id": "num_1e20",
+      "value": 1e+20,
+      "expected_canonical": "100000000000000000000",
+      "expected_sha256": "c344e9487bfbd5c4e03c9fb90d62a5dde5e00b54d55c46e9f4a803aea162b80c"
+    },
+    {
+      "id": "num_1e21",
+      "value": 1e+21,
+      "expected_canonical": "1e+21",
+      "expected_sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+    },
+    {
+      "id": "num_neg_zero",
+      "value": -0.0,
+      "expected_canonical": "0",
+      "expected_sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "id": "num_pos_zero",
+      "value": 0.0,
+      "expected_canonical": "0",
+      "expected_sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "id": "num_integral_float_2_0",
+      "value": 2.0,
+      "expected_canonical": "2",
+      "expected_sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35"
+    },
+    {
+      "id": "num_ieee754_0_30000000000000004",
+      "value": 0.30000000000000004,
+      "expected_canonical": "0.30000000000000004",
+      "expected_sha256": "06bad31060c1212ae832de4c031f7b31e3b48aed57858294478cb19450cf34ca"
+    },
+    {
+      "id": "num_neg_1e_minus_6",
+      "value": -1e-06,
+      "expected_canonical": "-0.000001",
+      "expected_sha256": "49ff0983cc219e6ecc913f851c68a92a585ed553098b80c7f7e8e35b726a5960"
+    },
+    {
+      "id": "num_neg_1e_minus_7",
+      "value": -1e-07,
+      "expected_canonical": "-1e-7",
+      "expected_sha256": "48113218bfca2aac308c535f12c50222d0b564be656573126bb5dc63386cc95e"
+    },
+    {
+      "id": "num_neg_1e21",
+      "value": -1e+21,
+      "expected_canonical": "-1e+21",
+      "expected_sha256": "d1b781c586a6becc3c6bba876b259268cbead2c6085737f4799c2fd0607f55a4"
+    },
+    {
+      "id": "num_max_safe_int",
+      "value": 9007199254740991,
+      "expected_canonical": "9007199254740991",
+      "expected_sha256": "f40b423c2dd95ff2b2f027e22208f438cf7242862e5e746860e697308c9add26"
+    },
+    {
+      "id": "obj_utf16_key_collation",
+      "value": {
+        "豈": "high-bmp",
+        "🚀": "astral-surrogate-before-f900",
+        "ärger": "u-00e4",
+        "Ärger": "u-00c4",
+        "z": "ascii-z",
+        "café": "nfc",
+        "café": "nfd",
+        "日本語": "cjk"
+      },
+      "expected_canonical": "{\"café\":\"nfd\",\"café\":\"nfc\",\"z\":\"ascii-z\",\"Ärger\":\"u-00c4\",\"ärger\":\"u-00e4\",\"日本語\":\"cjk\",\"🚀\":\"astral-surrogate-before-f900\",\"豈\":\"high-bmp\"}",
+      "expected_sha256": "7265d1a4311e9e6a4b35c4da17b0aaf1a41ea5c56c4b683b552bc67027ff4a4e"
+    },
+    {
+      "id": "str_control_and_slash_escaping",
+      "value": "a/b\"c\\d\be\ff\ng\rh\ti\u0000\u001f",
+      "expected_canonical": "\"a/b\\\"c\\\\d\\be\\ff\\ng\\rh\\ti\\u0000\\u001f\"",
+      "expected_sha256": "c438e192167c1135237979d8f03146a8c7707f55a293c95dbb7f57ecf4e59cf8"
+    }
+  ],
+  "config_vectors": [
+    {
+      "id": "passive_arm_eval_row",
+      "format": "eval_configs",
+      "payload": {
+        "runtime_name": "claude_code",
+        "runtime_version": "2.1.0",
+        "model_family": "frontier-family",
+        "model_id": "example-frontier",
+        "model_snapshot": "example-frontier-2026-10-01",
+        "reasoning_effort": "high",
+        "thinking_budget_tokens": 8192,
+        "api_protocol": "messages",
+        "retain_reasoning": true,
+        "context_compaction": "native",
+        "temperature": null,
+        "gateway_endpoint": "unix:///tmp/local-proxy.sock",
+        "auth_mode": "gateway_api",
+        "activation_mode": "passive",
+        "prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "skills_overlay_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+        "skills_json": [
+          {
+            "name": "pr-review",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 420
+          }
+        ],
+        "context_files_json": [
+          "AGENTS.md"
+        ],
+        "mcp_servers_json": [
+          "mock-git-read"
+        ],
+        "max_iterations": 20,
+        "max_output_tokens": 16384,
+        "timeout_s": 600,
+        "cpu_limit": 2.0,
+        "memory_mb": 4096,
+        "network_mode": "none"
+      },
+      "expected_canonical": "{\"activation_mode\":\"passive\",\"api_protocol\":\"messages\",\"auth_mode\":\"gateway_api\",\"context_compaction\":\"native\",\"context_files\":[\"AGENTS.md\"],\"cpu_limit\":2,\"gateway_endpoint\":\"unix:///tmp/local-proxy.sock\",\"max_iterations\":20,\"max_output_tokens\":16384,\"mcp_servers\":[\"mock-git-read\"],\"memory_mb\":4096,\"model_family\":\"frontier-family\",\"model_id\":\"example-frontier\",\"model_snapshot\":\"example-frontier-2026-10-01\",\"network_mode\":\"none\",\"prompt_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"reasoning_effort\":\"high\",\"retain_reasoning\":true,\"runtime_name\":\"claude_code\",\"runtime_version\":\"2.1.0\",\"skills\":[{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"pr-review\",\"tokens\":420}],\"skills_overlay_hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"temperature\":null,\"thinking_budget_tokens\":8192,\"timeout_s\":600}",
+      "expected_config_id": "e1101993834695f638c1fdf81baf5131d68e7d6860baf9fb0ecb5ddbe0579a08"
+    },
+    {
+      "id": "passive_arm_run_config",
+      "format": "run_config",
+      "payload": {
+        "runtimeName": "claude_code",
+        "runtimeVersion": "2.1.0",
+        "modelFamily": "frontier-family",
+        "modelId": "example-frontier",
+        "modelSnapshot": "example-frontier-2026-10-01",
+        "reasoningEffort": "high",
+        "thinkingBudgetTokens": 8192,
+        "apiProtocol": "messages",
+        "retainReasoning": true,
+        "contextCompaction": "native",
+        "temperature": null,
+        "gatewayEndpoint": "unix:///tmp/local-proxy.sock",
+        "authMode": "gateway_api",
+        "activationMode": "passive",
+        "promptSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "skillsOverlayHash": "5555555555555555555555555555555555555555555555555555555555555555",
+        "skillRefs": [
+          {
+            "name": "pr-review",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 420
+          }
+        ],
+        "contextFiles": [
+          "AGENTS.md"
+        ],
+        "mcpServers": [
+          "mock-git-read"
+        ],
+        "maxIterations": 20,
+        "maxOutputTokens": 16384,
+        "timeoutSeconds": 600,
+        "cpuLimit": 2.0,
+        "memoryMb": 4096,
+        "networkMode": "none"
+      },
+      "expected_canonical": "{\"activation_mode\":\"passive\",\"api_protocol\":\"messages\",\"auth_mode\":\"gateway_api\",\"context_compaction\":\"native\",\"context_files\":[\"AGENTS.md\"],\"cpu_limit\":2,\"gateway_endpoint\":\"unix:///tmp/local-proxy.sock\",\"max_iterations\":20,\"max_output_tokens\":16384,\"mcp_servers\":[\"mock-git-read\"],\"memory_mb\":4096,\"model_family\":\"frontier-family\",\"model_id\":\"example-frontier\",\"model_snapshot\":\"example-frontier-2026-10-01\",\"network_mode\":\"none\",\"prompt_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"reasoning_effort\":\"high\",\"retain_reasoning\":true,\"runtime_name\":\"claude_code\",\"runtime_version\":\"2.1.0\",\"skills\":[{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"pr-review\",\"tokens\":420}],\"skills_overlay_hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"temperature\":null,\"thinking_budget_tokens\":8192,\"timeout_s\":600}",
+      "expected_config_id": "e1101993834695f638c1fdf81baf5131d68e7d6860baf9fb0ecb5ddbe0579a08"
+    },
+    {
+      "id": "temp_1e_minus_6_eval_row",
+      "format": "eval_configs",
+      "payload": {
+        "runtime_name": "claude_code",
+        "runtime_version": "2.1.0",
+        "model_family": "frontier-family",
+        "model_id": "example-frontier",
+        "model_snapshot": "example-frontier-2026-10-01",
+        "reasoning_effort": "high",
+        "thinking_budget_tokens": 8192,
+        "api_protocol": "messages",
+        "retain_reasoning": true,
+        "context_compaction": "native",
+        "temperature": 1e-06,
+        "gateway_endpoint": "unix:///tmp/local-proxy.sock",
+        "auth_mode": "gateway_api",
+        "activation_mode": "passive",
+        "prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "skills_overlay_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+        "skills_json": [
+          {
+            "name": "pr-review",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 420
+          }
+        ],
+        "context_files_json": [
+          "AGENTS.md"
+        ],
+        "mcp_servers_json": [
+          "mock-git-read"
+        ],
+        "max_iterations": 20,
+        "max_output_tokens": 16384,
+        "timeout_s": 600,
+        "cpu_limit": 2.0,
+        "memory_mb": 4096,
+        "network_mode": "none"
+      },
+      "expected_canonical": "{\"activation_mode\":\"passive\",\"api_protocol\":\"messages\",\"auth_mode\":\"gateway_api\",\"context_compaction\":\"native\",\"context_files\":[\"AGENTS.md\"],\"cpu_limit\":2,\"gateway_endpoint\":\"unix:///tmp/local-proxy.sock\",\"max_iterations\":20,\"max_output_tokens\":16384,\"mcp_servers\":[\"mock-git-read\"],\"memory_mb\":4096,\"model_family\":\"frontier-family\",\"model_id\":\"example-frontier\",\"model_snapshot\":\"example-frontier-2026-10-01\",\"network_mode\":\"none\",\"prompt_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"reasoning_effort\":\"high\",\"retain_reasoning\":true,\"runtime_name\":\"claude_code\",\"runtime_version\":\"2.1.0\",\"skills\":[{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"pr-review\",\"tokens\":420}],\"skills_overlay_hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"temperature\":0.000001,\"thinking_budget_tokens\":8192,\"timeout_s\":600}",
+      "expected_config_id": "14105b0ff9356ab39c3251248c56592d1adeb17a5101dae8e601c5b8c43965ec"
+    },
+    {
+      "id": "temp_0_000001_run_config",
+      "format": "run_config",
+      "payload": {
+        "runtimeName": "claude_code",
+        "runtimeVersion": "2.1.0",
+        "modelFamily": "frontier-family",
+        "modelId": "example-frontier",
+        "modelSnapshot": "example-frontier-2026-10-01",
+        "reasoningEffort": "high",
+        "thinkingBudgetTokens": 8192,
+        "apiProtocol": "messages",
+        "retainReasoning": true,
+        "contextCompaction": "native",
+        "temperature": 1e-06,
+        "gatewayEndpoint": "unix:///tmp/local-proxy.sock",
+        "authMode": "gateway_api",
+        "activationMode": "passive",
+        "promptSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "skillsOverlayHash": "5555555555555555555555555555555555555555555555555555555555555555",
+        "skillRefs": [
+          {
+            "name": "pr-review",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 420
+          }
+        ],
+        "contextFiles": [
+          "AGENTS.md"
+        ],
+        "mcpServers": [
+          "mock-git-read"
+        ],
+        "maxIterations": 20,
+        "maxOutputTokens": 16384,
+        "timeoutSeconds": 600,
+        "cpuLimit": 2.0,
+        "memoryMb": 4096,
+        "networkMode": "none"
+      },
+      "expected_canonical": "{\"activation_mode\":\"passive\",\"api_protocol\":\"messages\",\"auth_mode\":\"gateway_api\",\"context_compaction\":\"native\",\"context_files\":[\"AGENTS.md\"],\"cpu_limit\":2,\"gateway_endpoint\":\"unix:///tmp/local-proxy.sock\",\"max_iterations\":20,\"max_output_tokens\":16384,\"mcp_servers\":[\"mock-git-read\"],\"memory_mb\":4096,\"model_family\":\"frontier-family\",\"model_id\":\"example-frontier\",\"model_snapshot\":\"example-frontier-2026-10-01\",\"network_mode\":\"none\",\"prompt_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"reasoning_effort\":\"high\",\"retain_reasoning\":true,\"runtime_name\":\"claude_code\",\"runtime_version\":\"2.1.0\",\"skills\":[{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"pr-review\",\"tokens\":420}],\"skills_overlay_hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"temperature\":0.000001,\"thinking_budget_tokens\":8192,\"timeout_s\":600}",
+      "expected_config_id": "14105b0ff9356ab39c3251248c56592d1adeb17a5101dae8e601c5b8c43965ec"
+    },
+    {
+      "id": "non_ascii_skills_unsorted",
+      "format": "eval_configs",
+      "payload": {
+        "runtime_name": "claude_code",
+        "runtime_version": "2.1.0",
+        "model_family": "frontier-family",
+        "model_id": "example-frontier",
+        "model_snapshot": "example-frontier-2026-10-01",
+        "reasoning_effort": "high",
+        "thinking_budget_tokens": 8192,
+        "api_protocol": "messages",
+        "retain_reasoning": true,
+        "context_compaction": "native",
+        "temperature": 0.30000000000000004,
+        "gateway_endpoint": "unix:///tmp/local-proxy.sock",
+        "auth_mode": "gateway_api",
+        "activation_mode": "passive",
+        "prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "skills_overlay_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+        "skills_json": [
+          {
+            "name": "豈-compat",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 100
+          },
+          {
+            "name": "🚀-deploy",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 110
+          },
+          {
+            "name": "ärger",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 120
+          },
+          {
+            "name": "Ärger",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 120
+          },
+          {
+            "name": "café",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 130
+          },
+          {
+            "name": "naïve",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 140
+          },
+          {
+            "name": "日本語-skill",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 150
+          },
+          {
+            "name": "z-last",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 90
+          }
+        ],
+        "context_files_json": [
+          "AGENTS.md"
+        ],
+        "mcp_servers_json": [
+          "mock-git-read"
+        ],
+        "max_iterations": 20,
+        "max_output_tokens": 16384,
+        "timeout_s": 600,
+        "cpu_limit": 2.0,
+        "memory_mb": 4096,
+        "network_mode": "none"
+      },
+      "expected_canonical": "{\"activation_mode\":\"passive\",\"api_protocol\":\"messages\",\"auth_mode\":\"gateway_api\",\"context_compaction\":\"native\",\"context_files\":[\"AGENTS.md\"],\"cpu_limit\":2,\"gateway_endpoint\":\"unix:///tmp/local-proxy.sock\",\"max_iterations\":20,\"max_output_tokens\":16384,\"mcp_servers\":[\"mock-git-read\"],\"memory_mb\":4096,\"model_family\":\"frontier-family\",\"model_id\":\"example-frontier\",\"model_snapshot\":\"example-frontier-2026-10-01\",\"network_mode\":\"none\",\"prompt_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"reasoning_effort\":\"high\",\"retain_reasoning\":true,\"runtime_name\":\"claude_code\",\"runtime_version\":\"2.1.0\",\"skills\":[{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"café\",\"tokens\":130},{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"naïve\",\"tokens\":140},{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"z-last\",\"tokens\":90},{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"Ärger\",\"tokens\":120},{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"ärger\",\"tokens\":120},{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"日本語-skill\",\"tokens\":150},{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"🚀-deploy\",\"tokens\":110},{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"豈-compat\",\"tokens\":100}],\"skills_overlay_hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"temperature\":0.30000000000000004,\"thinking_budget_tokens\":8192,\"timeout_s\":600}",
+      "expected_config_id": "11f3a9e355b25d3bd86bc71d3b434fccc58f020f15bc5303f038036067a325b4"
+    },
+    {
+      "id": "vendor_seat_eval_row",
+      "format": "eval_configs",
+      "payload": {
+        "runtime_name": "claude_code",
+        "runtime_version": "2.1.0",
+        "model_family": "frontier-family",
+        "model_id": "example-frontier",
+        "model_snapshot": "example-frontier-2026-10-01",
+        "reasoning_effort": "high",
+        "thinking_budget_tokens": 8192,
+        "api_protocol": "messages",
+        "retain_reasoning": true,
+        "context_compaction": "native",
+        "temperature": null,
+        "gateway_endpoint": null,
+        "auth_mode": "vendor_seat",
+        "activation_mode": "standard",
+        "prompt_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "skills_overlay_hash": "5555555555555555555555555555555555555555555555555555555555555555",
+        "skills_json": [
+          {
+            "name": "pr-review",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 420
+          }
+        ],
+        "context_files_json": [
+          "AGENTS.md"
+        ],
+        "mcp_servers_json": [
+          "mock-git-read"
+        ],
+        "max_iterations": 20,
+        "max_output_tokens": 16384,
+        "timeout_s": 600,
+        "cpu_limit": 2.0,
+        "memory_mb": 4096,
+        "network_mode": "none"
+      },
+      "expected_canonical": "{\"activation_mode\":\"standard\",\"api_protocol\":\"messages\",\"auth_mode\":\"vendor_seat\",\"context_compaction\":\"native\",\"context_files\":[\"AGENTS.md\"],\"cpu_limit\":2,\"gateway_endpoint\":null,\"max_iterations\":20,\"max_output_tokens\":16384,\"mcp_servers\":[\"mock-git-read\"],\"memory_mb\":4096,\"model_family\":\"frontier-family\",\"model_id\":\"example-frontier\",\"model_snapshot\":\"example-frontier-2026-10-01\",\"network_mode\":\"none\",\"prompt_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"reasoning_effort\":\"high\",\"retain_reasoning\":true,\"runtime_name\":\"claude_code\",\"runtime_version\":\"2.1.0\",\"skills\":[{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"pr-review\",\"tokens\":420}],\"skills_overlay_hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"temperature\":null,\"thinking_budget_tokens\":8192,\"timeout_s\":600}",
+      "expected_config_id": "8811b8c422d10f0de3beb390a9a2644ccedad47bd3ff0078b505400daa70c6fc"
+    },
+    {
+      "id": "vendor_seat_run_config",
+      "format": "run_config",
+      "payload": {
+        "runtimeName": "claude_code",
+        "runtimeVersion": "2.1.0",
+        "modelFamily": "frontier-family",
+        "modelId": "example-frontier",
+        "modelSnapshot": "example-frontier-2026-10-01",
+        "reasoningEffort": "high",
+        "thinkingBudgetTokens": 8192,
+        "apiProtocol": "messages",
+        "retainReasoning": true,
+        "contextCompaction": "native",
+        "temperature": null,
+        "gatewayEndpoint": null,
+        "authMode": "vendor_seat",
+        "activationMode": "standard",
+        "promptSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "skillsOverlayHash": "5555555555555555555555555555555555555555555555555555555555555555",
+        "skillRefs": [
+          {
+            "name": "pr-review",
+            "gitSha": "0123456789abcdef0123456789abcdef01234567",
+            "tokens": 420
+          }
+        ],
+        "contextFiles": [
+          "AGENTS.md"
+        ],
+        "mcpServers": [
+          "mock-git-read"
+        ],
+        "maxIterations": 20,
+        "maxOutputTokens": 16384,
+        "timeoutSeconds": 600,
+        "cpuLimit": 2.0,
+        "memoryMb": 4096,
+        "networkMode": "none"
+      },
+      "expected_canonical": "{\"activation_mode\":\"standard\",\"api_protocol\":\"messages\",\"auth_mode\":\"vendor_seat\",\"context_compaction\":\"native\",\"context_files\":[\"AGENTS.md\"],\"cpu_limit\":2,\"gateway_endpoint\":null,\"max_iterations\":20,\"max_output_tokens\":16384,\"mcp_servers\":[\"mock-git-read\"],\"memory_mb\":4096,\"model_family\":\"frontier-family\",\"model_id\":\"example-frontier\",\"model_snapshot\":\"example-frontier-2026-10-01\",\"network_mode\":\"none\",\"prompt_sha256\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"reasoning_effort\":\"high\",\"retain_reasoning\":true,\"runtime_name\":\"claude_code\",\"runtime_version\":\"2.1.0\",\"skills\":[{\"gitSha\":\"0123456789abcdef0123456789abcdef01234567\",\"name\":\"pr-review\",\"tokens\":420}],\"skills_overlay_hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"temperature\":null,\"thinking_budget_tokens\":8192,\"timeout_s\":600}",
+      "expected_config_id": "8811b8c422d10f0de3beb390a9a2644ccedad47bd3ff0078b505400daa70c6fc"
+    }
+  ]
+}

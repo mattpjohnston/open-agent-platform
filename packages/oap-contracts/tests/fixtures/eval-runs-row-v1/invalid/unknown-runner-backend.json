@@ -1,0 +1,15 @@
+{
+  "run_id": "run-20261206-0001",
+  "plane": "eval_offline",
+  "suite_id": "oap-bench-skills-v1",
+  "suite_version": "1.0.0",
+  "suite_type": "skill_ablation",
+  "git_sha": "0123456789abcdef0123456789abcdef01234567",
+  "trigger_source": "pr",
+  "runner_backend": "cloud_managed_runner",
+  "trace_backend": "local_otel_jsonl",
+  "runner_host_spec": "linux-x86_64-docker-27",
+  "started_at": "2026-12-06T12:00:00Z",
+  "finished_at": "2026-12-06T12:18:00Z",
+  "status": "completed"
+}

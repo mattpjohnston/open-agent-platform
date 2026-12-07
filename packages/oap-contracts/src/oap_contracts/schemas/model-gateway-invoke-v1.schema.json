@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/model-gateway-invoke-v1.schema.json",
+  "title": "OAP Layer 2 ModelGatewayAdapter.invoke Request Schema v1",
+  "description": "Boundary request schema crossing from sandbox or CLI to local oap-proxy over UDS (plan 2 Layer 2, plan 4.3, plan 5 week 2). Draft 2020-12 selection, additionalProperties: false, schemaVersion, non-empty string lengths, int32 maxOutputTokens bounds, geographicProfile='local' Phase 1 convention, and minItems: 1 on messages are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "runId",
+    "modelSnapshot",
+    "reasoningEffort",
+    "apiProtocol",
+    "geographicProfile",
+    "maxOutputTokens",
+    "messages"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "oap/model-gateway-invoke/v1",
+      "description": "PROPOSAL. Boundary message schema version identifier."
+    },
+    "runId": {
+      "$ref": "run-record-v1.schema.json#/$defs/RunId"
+    },
+    "modelSnapshot": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Immutable pinned model snapshot required on every invocation (plan 2 Layer 2, plan 4.3)."
+    },
+    "reasoningEffort": {
+      "$ref": "run-record-v1.schema.json#/$defs/ReasoningEffort"
+    },
+    "apiProtocol": {
+      "$ref": "run-record-v1.schema.json#/$defs/ApiProtocol"
+    },
+    "geographicProfile": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Geographic routing profile required by plan 4.3 (use 'local' in Phase 1 oap-proxy; PROPOSAL convention)."
+    },
+    "maxOutputTokens": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647,
+      "description": "Hard per-invocation output token cap enforced at the proxy (plan 2 Layer 2, plan 4.3). int32 bounds are PROPOSAL."
+    },
+    "messages": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Opaque provider-agnostic message items matching plan 4.3 readonly unknown[] forwarded by oap-proxy without storing raw text in telemetry (plan 4.3). minItems: 1 is a PROPOSAL.",
+      "items": {}
+    }
+  }
+}

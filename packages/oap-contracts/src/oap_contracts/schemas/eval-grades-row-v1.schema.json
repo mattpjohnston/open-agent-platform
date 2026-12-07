@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.oap.example/oap/v1/eval-grades-row-v1.schema.json",
+  "title": "OAP Eval V1 eval_grades Row Schema",
+  "description": "Row schema for canonical table eval_grades (plan 4.2, plan 5 week 3). All 20 column names match plan 4.2; draft 2020-12 selection, additionalProperties: false, grader_type enum, trace_id length 32, nullability, and bounds are PROPOSAL.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "grade_id",
+    "assessment_id",
+    "trial_id",
+    "trace_id",
+    "grader_name",
+    "grader_type",
+    "grader_version",
+    "judge_model_id",
+    "judge_cost_usd",
+    "criterion",
+    "passed",
+    "triage_tag",
+    "raw_score",
+    "rationale",
+    "mast_failure_mode",
+    "ppi_audit_flag",
+    "calibration_id",
+    "judge_tpr",
+    "judge_tnr",
+    "graded_at"
+  ],
+  "properties": {
+    "grade_id": { "type": "string", "minLength": 1 },
+    "assessment_id": { "type": ["string", "null"], "minLength": 1 },
+    "trial_id": { "$ref": "run-record-v1.schema.json#/$defs/TrialId" },
+    "trace_id": {
+      "type": ["string", "null"],
+      "minLength": 32,
+      "maxLength": 32,
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "grader_name": { "type": "string", "minLength": 1 },
+    "grader_type": {
+      "type": "string",
+      "enum": ["deterministic", "llm_judge", "human_audit"],
+      "description": "Grader mechanism (plan 4.2). Three-value enum is a PROPOSAL."
+    },
+    "grader_version": { "type": "string", "minLength": 1 },
+    "judge_model_id": { "type": ["string", "null"], "minLength": 1 },
+    "judge_cost_usd": { "type": ["number", "null"], "minimum": 0 },
+    "criterion": { "type": "string", "minLength": 1 },
+    "passed": { "type": "boolean" },
+    "triage_tag": { "type": ["string", "null"], "minLength": 1 },
+    "raw_score": { "type": ["number", "null"] },
+    "rationale": { "type": ["string", "null"] },
+    "mast_failure_mode": { "type": ["string", "null"], "minLength": 1 },
+    "ppi_audit_flag": {
+      "type": "boolean",
+      "description": "Marks human audit subsamples used by PPI++ calibration (plan 2 Layer 6, plan 4.2)."
+    },
+    "calibration_id": { "type": ["string", "null"], "minLength": 1 },
+    "judge_tpr": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Calibrated judge true positive rate for clipped Rogan-Gladen correction (plan 2 Layer 6, plan 4.2)."
+    },
+    "judge_tnr": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Calibrated judge true negative rate for clipped Rogan-Gladen correction (plan 2 Layer 6, plan 4.2)."
+    },
+    "graded_at": { "$ref": "run-record-v1.schema.json#/$defs/IsoDateTime" }
+  }
+}

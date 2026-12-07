@@ -1,0 +1,1 @@
+expect: git_sha pattern | git_sha is 7 characters instead of a pinned 40-character lowercase hex commit SHA.
