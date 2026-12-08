@@ -1,0 +1,56 @@
+; <<>> DiG 9.18.28 <<>> storage.internal A
+;; global options: +cmd
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 39106
+;; flags: qr rd ra; QUERY: 1, ANSWER: 20, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 65494
+;; QUESTION SECTION:
+;storage.internal.		IN	A
+
+;; ANSWER SECTION:
+storage.internal.	30	IN	A	10.42.2.1
+storage.internal.	30	IN	A	10.42.2.2
+storage.internal.	30	IN	A	10.42.2.3
+storage.internal.	30	IN	A	10.42.2.4
+storage.internal.	30	IN	A	10.42.2.5
+storage.internal.	30	IN	A	10.42.2.6
+storage.internal.	30	IN	A	10.42.2.7
+storage.internal.	30	IN	A	10.42.2.8
+storage.internal.	30	IN	A	10.42.2.9
+storage.internal.	30	IN	A	10.42.2.10
+storage.internal.	30	IN	A	10.42.2.11
+storage.internal.	30	IN	A	10.42.2.12
+storage.internal.	30	IN	A	10.42.2.13
+storage.internal.	30	IN	A	10.42.2.14
+storage.internal.	30	IN	A	10.42.2.15
+storage.internal.	30	IN	A	10.42.2.16
+storage.internal.	30	IN	A	10.42.2.17
+storage.internal.	30	IN	A	10.42.2.18
+storage.internal.	30	IN	A	10.42.2.19
+storage.internal.	30	IN	A	10.42.2.20
+
+;; Query time: 13 msec
+;; SERVER: 127.0.0.53#53(127.0.0.53) (UDP)
+;; WHEN: Mon Dec 07 18:00:00 UTC 2026
+;; MSG SIZE  rcvd: 365
+
+; <<>> DiG 9.18.28 <<>> health.internal A
+;; global options: +cmd
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 8542
+;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 65494
+;; QUESTION SECTION:
+;health.internal.		IN	A
+
+;; ANSWER SECTION:
+health.internal.	30	IN	A	10.42.1.10
+
+;; Query time: 12 msec
+;; SERVER: 127.0.0.53#53(127.0.0.53) (UDP)
+;; WHEN: Mon Dec 07 18:01:00 UTC 2026
+;; MSG SIZE  rcvd: 60
