@@ -63,8 +63,20 @@ class AuditLog:
         elif not self.path.is_file():
             return ()
         else:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
-            out = tuple(m.AuditEntry.from_dict(json.loads(ln)) for ln in lines if ln.strip())
+            try:
+                content = self.path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                raise ValueError("Audit log is not valid UTF-8.") from None
+            parsed: list[m.AuditEntry] = []
+            for idx, ln in enumerate(content.splitlines(), 1):
+                if not ln.strip():
+                    continue
+                try:
+                    loaded = json.loads(ln)
+                except json.JSONDecodeError:
+                    raise ValueError(f"Corrupt audit log JSON at line {idx}.") from None
+                parsed.append(m.AuditEntry.from_dict(loaded))
+            out = tuple(parsed)
         for entry in out:
             _validate_audit_entry(entry, self._backstop)
         return out
@@ -137,7 +149,7 @@ def collect_fact(
     for key, val in metrics.items():
         validate_identifier(key, "metric_key", backstop=backstop)
         if isinstance(val, str):
-            raise ValueError(f"Metric {key!r} must be numeric or boolean, not free text.")
+            raise ValueError("Fact metrics must be numeric or boolean, not free text.")
     if not _prechecked and (
         denial := check_lease_preconditions(
             lease=lease,
