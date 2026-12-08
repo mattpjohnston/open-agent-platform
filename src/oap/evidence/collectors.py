@@ -145,12 +145,17 @@ def _window(ts: list[str], now: int, start: str | None, end: str | None) -> tupl
 
 
 def _read_file(path: Path, cap: int) -> bytes | None:
-    if not path.is_file():
-        raise FileNotFoundError(f"Collector input file not found: {path}")
-    if path.stat().st_size > cap:
-        return None
-    with path.open("rb") as fh:
-        return None if len(raw := fh.read(cap + 1)) > cap else raw
+    try:
+        if not path.is_file():
+            raise FileNotFoundError("Collector input file not found.")
+        if path.stat().st_size > cap:
+            return None
+        with path.open("rb") as fh:
+            return None if len(raw := fh.read(cap + 1)) > cap else raw
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise FileNotFoundError("Collector input file not found.") from None
 
 
 def _safe_rel(name: str) -> PurePosixPath:
@@ -162,8 +167,12 @@ def _safe_rel(name: str) -> PurePosixPath:
 
 def _read_bundle(path: Path, cap: int) -> list[bytes] | None:
     """Read bounded text members from a directory, tar, zip, or file (names never retained)."""
-    if not path.exists():
-        raise FileNotFoundError(f"Sysdiagnose input not found: {path}")
+    try:
+        exists = path.exists()
+    except OSError:
+        exists = False
+    if not exists:
+        raise FileNotFoundError("Sysdiagnose input not found.")
     out, total = list[bytes](), 0
 
     def take(size: int, fh: IO[bytes]) -> bool:
@@ -177,31 +186,41 @@ def _read_bundle(path: Path, cap: int) -> list[bytes] | None:
     if path.is_file():
         low = path.name.lower()
         if low.endswith(_TAR_EXTS):
-            with tarfile.open(path, "r:*") as tf:
-                for mem in sorted(tf.getmembers(), key=lambda x: x.name):
-                    rel = _safe_rel(mem.name)
-                    if mem.issym() or mem.islnk() or mem.isdev():
-                        raise ValueError("Unsafe non-regular archive entry rejected.")
-                    if (
-                        mem.isfile()
-                        and rel.suffix.lower() in _TEXT_EXT
-                        and (fh := tf.extractfile(mem)) is not None
-                        and not take(mem.size, fh)
-                    ):
-                        return None
+            try:
+                with tarfile.open(path, "r:*") as tf:
+                    for mem in sorted(tf.getmembers(), key=lambda x: x.name):
+                        rel = _safe_rel(mem.name)
+                        if mem.issym() or mem.islnk() or mem.isdev():
+                            raise ValueError("Unsafe non-regular archive entry rejected.")
+                        if (
+                            mem.isfile()
+                            and rel.suffix.lower() in _TEXT_EXT
+                            and (fh := tf.extractfile(mem)) is not None
+                            and not take(mem.size, fh)
+                        ):
+                            return None
+            except tarfile.TarError:
+                raise ValueError("Malformed tar archive input.") from None
+            except OSError:
+                raise ValueError("Unable to read archive input.") from None
             return out
         if low.endswith(".zip"):
-            with zipfile.ZipFile(path, "r") as zf:
-                for info in sorted(zf.infolist(), key=lambda x: x.filename):
-                    rel = _safe_rel(info.filename)
-                    if info.is_dir():
-                        continue
-                    if ((info.external_attr >> 16) & 0o170000) == 0o120000:
-                        raise ValueError("Symlink inside zip bundle rejected.")
-                    if rel.suffix.lower() in _TEXT_EXT:
-                        with zf.open(info, "r") as zfh:
-                            if not take(info.file_size, zfh):
-                                return None
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                        rel = _safe_rel(info.filename)
+                        if info.is_dir():
+                            continue
+                        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                            raise ValueError("Symlink inside zip bundle rejected.")
+                        if rel.suffix.lower() in _TEXT_EXT:
+                            with zf.open(info, "r") as zfh:
+                                if not take(info.file_size, zfh):
+                                    return None
+            except zipfile.BadZipFile:
+                raise ValueError("Malformed zip archive input.") from None
+            except OSError:
+                raise ValueError("Unable to read archive input.") from None
             return out
         return None if (raw := _read_file(path, cap)) is None else [raw]
     if not path.is_dir():
@@ -214,11 +233,14 @@ def _read_bundle(path: Path, cap: int) -> list[bytes] | None:
             continue
         if not item.resolve().is_relative_to(root):
             raise ValueError("Path escapes bundle root.")
-        if (sz := item.stat().st_size) > cap - total:
-            return None
-        with item.open("rb") as dfh:
-            if not take(sz, dfh):
+        try:
+            if (sz := item.stat().st_size) > cap - total:
                 return None
+            with item.open("rb") as dfh:
+                if not take(sz, dfh):
+                    return None
+        except OSError:
+            raise ValueError("Unable to read diagnostic bundle.") from None
     return out
 
 
@@ -275,8 +297,8 @@ def _parse_otel_jsonl(raw: str, backstop: m.SecretBackstop) -> _Parsed:
             continue
         try:
             rec = json.loads(line)
-        except json.JSONDecodeError as err:
-            raise ValueError(f"Malformed OTel JSONL at line {ln}.") from err
+        except json.JSONDecodeError:
+            raise ValueError(f"Malformed OTel JSONL at line {ln}.") from None
         if not isinstance(rec, dict):
             raise ValueError(f"OTel JSONL line {ln} must be a JSON object.")
         rs = rec.get("resourceSpans")
@@ -442,7 +464,10 @@ def collect_evidence(
     kind: al.CollectorKind, path: Path, request: CollectionRequest
 ) -> m.CollectionResult:
     """Collect an allowlisted structured Fact (zero free text reaches the store)."""
-    r, layer = request, al.COLLECTOR_ALLOWLISTS[kind].layer
+    allowlist = al.COLLECTOR_ALLOWLISTS.get(kind)
+    if allowlist is None:
+        raise ValueError("Unsupported collector kind.")
+    r, layer = request, allowlist.layer
     validate_lease_boundary(r.lease, r.target, r.backstop)
     al.validate_identifier(r.instance_id, "instance_id", backstop=r.backstop)
     for wname, wval in (("window_start", r.window_start), ("window_end", r.window_end)):
