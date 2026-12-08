@@ -384,11 +384,11 @@ func hasUnsafePathSyntax(p string) bool {
 	if p == "" || p[0] != '/' {
 		return true
 	}
-	if strings.Contains(p, "//") || strings.Contains(p, "..") || strings.ContainsAny(p, "\\;\x00") {
+	if strings.Contains(p, "//") || strings.Contains(p, "..") || strings.Contains(p, "/./") || strings.ContainsAny(p, "\\;\x00\r\n") {
 		return true
 	}
 	lower := strings.ToLower(p)
-	for _, encoded := range []string{"%2e", "%2f", "%5c", "%00"} {
+	for _, encoded := range []string{"%2e", "%2f", "%5c", "%00", "%0a", "%0d"} {
 		if strings.Contains(lower, encoded) {
 			return true
 		}
@@ -455,6 +455,13 @@ func stripClientCredentials(req *http.Request, prov Provider) {
 	}
 	if bp, ok := prov.(*baseProvider); ok && bp.authHeader != "" {
 		req.Header.Del(bp.authHeader)
+	}
+	if req.URL != nil && req.URL.RawQuery != "" {
+		q := req.URL.Query()
+		if q.Has("key") {
+			q.Del("key")
+			req.URL.RawQuery = q.Encode()
+		}
 	}
 }
 

@@ -229,9 +229,15 @@ func runE2EChildHelper() int {
 		}
 	}
 
-	// 9. Disallowed path & traversal -> 403.
+	// 9. Disallowed path & traversal bypasses through shim -> 403.
 	rep.Disallowed, _, _ = doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+"/v1/admin/secret", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{}`)
 	rep.Traversal, _, _ = doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+"/v1/../v1/models", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{}`)
+	for _, bypass := range []string{"/v1/%2e%2e/v1/models", "/v1%2fmodels", "//v1/models", "/./v1/models"} {
+		bCode, _, _ := doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+bypass, "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{}`)
+		if bCode != http.StatusForbidden {
+			rep.Traversal = bCode
+		}
+	}
 
 	// 10. Echoed real-key scrubbing check via shim.
 	_, echoed, _ := doReq(http.MethodPost, os.Getenv("ANTHROPIC_BASE_URL")+"/v1/messages?echo=1", "x-api-key", os.Getenv("ANTHROPIC_API_KEY"), `{}`)
@@ -379,6 +385,7 @@ func TestEndToEndShimToUDSProxyAndMockUpstream(t *testing.T) {
 	baseEnv := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"ANTHROPIC_API_KEY=" + anthropicKey,
+		"ANTHROPIC_AUTH_TOKEN=" + anthropicKey,
 		"OPENAI_API_KEY=" + openAIKey,
 		"GEMINI_API_KEY=" + geminiKey,
 		"GOOGLE_API_KEY=" + geminiKey,

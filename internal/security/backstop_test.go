@@ -168,6 +168,35 @@ func TestSecretBackstopZeroFalsePositivesOnBenignLogs(t *testing.T) {
 	}
 }
 
+func TestSecretBackstopDetectsTrailingHyphenTokens(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+	tokens := []struct {
+		rule string
+		val  string
+	}{
+		{rule: "google_api_key", val: "AI" + "za" + synthChars(t, charsetAlphaNum, 34) + "-"},
+		{rule: "api_sk_key", val: "s" + "k-" + synthChars(t, charsetAlphaNum, 24) + "-"},
+		{rule: "google_oauth_token", val: "ya" + "29." + synthChars(t, charsetAlphaNum, 24) + "-"},
+		{rule: "slack_token", val: "xo" + "xb-" + synthChars(t, "0123456789", 10) + "-" + synthChars(t, charsetAlphaNum, 12) + "-"},
+		{rule: "jwt", val: "eyJ" + synthChars(t, charsetAlphaNum, 14) + ".eyJ" + synthChars(t, charsetAlphaNum, 14) + "." + synthChars(t, charsetAlphaNum, 14) + "-"},
+	}
+
+	for _, tc := range tokens {
+		for _, wrapped := range []string{tc.val, `{"k":"` + tc.val + `"}`} {
+			matches := backstop.Scan([]byte(wrapped))
+			found := false
+			for _, m := range matches {
+				if m.Rule == tc.rule && m.Encoding == "raw" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected %s match for trailing-hyphen token in %q", tc.rule, wrapped)
+			}
+		}
+	}
+}
+
 func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 	backstop := security.NewSecretBackstop()
 	const oneMB = 1 << 20

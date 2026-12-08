@@ -49,7 +49,7 @@ func NewSecretBackstop() *SecretBackstop {
 			},
 			{
 				name:      "api_sk_key",
-				re:        regexp.MustCompile(`\bsk-(?:ant-api[0-9]{2}-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b`),
+				re:        regexp.MustCompile(`\bsk-(?:ant-api[0-9]{2}-|proj-|svcacct-)?[A-Za-z0-9_-]{20,}`),
 				quickHint: []byte("sk-"),
 			},
 			{
@@ -64,22 +64,22 @@ func NewSecretBackstop() *SecretBackstop {
 			},
 			{
 				name:      "google_api_key",
-				re:        regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+				re:        regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}`),
 				quickHint: []byte("AIza"),
 			},
 			{
 				name:      "google_oauth_token",
-				re:        regexp.MustCompile(`\bya29\.[0-9A-Za-z_-]{20,}\b`),
+				re:        regexp.MustCompile(`\bya29\.[0-9A-Za-z_-]{20,}`),
 				quickHint: []byte("ya29."),
 			},
 			{
 				name:      "slack_token",
-				re:        regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
+				re:        regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}`),
 				quickHint: []byte("xox"),
 			},
 			{
 				name:      "jwt",
-				re:        regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
+				re:        regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
 				quickHint: []byte("eyJ"),
 			},
 			{

@@ -83,6 +83,9 @@ func BuildChildEnv(baseEnv []string, boundAddr, placeholderToken string) []strin
 		if !hasEq {
 			continue
 		}
+		if key == "ANTHROPIC_AUTH_TOKEN" {
+			continue
+		}
 		if _, replaced := overrides[key]; replaced {
 			continue
 		}
