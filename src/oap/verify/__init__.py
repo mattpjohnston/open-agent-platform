@@ -10,9 +10,6 @@ from oap.verify.diff import (
     diff_control_vs_variable,
 )
 from oap.verify.eliminate import (
-    CHALLENGE_BUNDLE_SCHEMA,
-    CHALLENGE_OBJECTIVE,
-    CHALLENGE_SCHEMA_VERSION,
     EliminationReport,
     EliminationRuleCode,
     EliminationStep,
@@ -27,12 +24,9 @@ from oap.verify.investigate import (
     ConstraintVerdict,
     EliminationFinding,
     FactConstraintCheck,
-    FactSignalScore,
     Hypothesis,
     HypothesisId,
     MatrixEvaluation,
-    NextAction,
-    OriginTactic,
     RefinementTactic,
     SignalStrength,
     evaluate_hypothesis_matrix,
@@ -42,9 +36,6 @@ from oap.verify.investigate import (
 from oap.verify.repro import ReproAttempt, ReproVerdict, verify_repro_signal_parity
 
 __all__ = [
-    "CHALLENGE_BUNDLE_SCHEMA",
-    "CHALLENGE_OBJECTIVE",
-    "CHALLENGE_SCHEMA_VERSION",
     "Cause",
     "ConstraintVerdict",
     "DiffReport",
@@ -54,12 +45,9 @@ __all__ = [
     "EliminationRuleCode",
     "EliminationStep",
     "FactConstraintCheck",
-    "FactSignalScore",
     "Hypothesis",
     "HypothesisId",
     "MatrixEvaluation",
-    "NextAction",
-    "OriginTactic",
     "RefinementTactic",
     "ReproAttempt",
     "ReproVerdict",

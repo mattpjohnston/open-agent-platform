@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sqlite3
 import sys
 import time
@@ -20,7 +19,7 @@ from oap.evidence import (
     check_fact_redacted,
     collect_evidence,
 )
-from oap.models import AccessLease, Fact, FactRole, LeaseId, MetricValue, SignalLayer
+from oap.models import AccessLease, Fact, FactRole, LeaseId, SignalLayer
 from oap.verify import (
     ReproVerdict,
     build_challenge_bundle,
@@ -100,37 +99,26 @@ def _build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("diff", help="Compare control and variable Fact bundles.")
     for flag in ("--control", "--variable"):
         d.add_argument(flag, required=True, type=Path)
-    for flag in ("--tolerance", "--window-tolerance"):
-        d.add_argument(flag, type=float, default=0.10)
-
     m = sub.add_parser("matrix", help="Evaluate hypotheses-by-fact matrix or export challenge.")
     m_sub = m.add_subparsers(dest="matrix_action", required=True)
-    for action, desc in (
-        ("check", "Evaluate hypotheses against collected facts and run elimination rules."),
-        ("challenge", "Export JSON elimination-challenge bundle for external second-model review."),
-    ):
-        p = m_sub.add_parser(action, help=desc)
-        p.add_argument("--facts", required=True, type=Path)
-        p.add_argument("--hypotheses", required=True, type=Path)
-        for flag in ("--tolerance", "--window-tolerance"):
-            p.add_argument(flag, type=float, default=0.10)
-        if action == "challenge":
+    m_ps = []
+    for act in ("check", "challenge"):
+        p = m_sub.add_parser(act)
+        for flag in ("--facts", "--hypotheses"):
+            p.add_argument(flag, required=True, type=Path)
+        if act == "challenge":
             p.add_argument("--primary-model-family", default="unspecified")
             p.add_argument("--reviewer-model-family")
-
+        m_ps.append(p)
     r = sub.add_parser("repro", help="Verify derivative reproduction signal parity.")
-    rc = r.add_subparsers(dest="repro_action", required=True).add_parser(
-        "check", help="Check whether a repro bundle reproduces a strong signal."
-    )
+    rc = r.add_subparsers(dest="repro_action", required=True).add_parser("check")
     rc.add_argument("--signal", required=True)
     rc.add_argument("--repro", required=True, type=Path)
     for flag in ("--facts", "--control"):
         rc.add_argument(flag, type=Path)
-    rc.add_argument("--expected")
-    rc.add_argument("--min", dest="min_value", type=float)
-    rc.add_argument("--tolerance", type=float, default=0.10)
-    rc.add_argument("--repro-id")
-    rc.add_argument("--description", default="")
+    for p in (d, *m_ps, rc):
+        for flag in ("--tolerance", "--window-tolerance"):
+            p.add_argument(flag, type=float, default=0.10)
     return parser
 
 
@@ -192,19 +180,6 @@ def _run_diff(args: argparse.Namespace) -> int:
     return 0
 
 
-def _parse_metric(raw: str) -> MetricValue:
-    if (low := raw.lower()) in {"true", "false"}:
-        return low == "true"
-    for fn in (int, float):
-        try:
-            val = fn(raw)
-        except ValueError:
-            continue
-        if isinstance(val, int) or math.isfinite(val):
-            return val
-    return raw
-
-
 def _run_matrix(args: argparse.Namespace) -> int:
     facts, hyps = _load_bundle(args.facts), load_hypotheses(args.hypotheses)
     kw = {
@@ -229,30 +204,28 @@ def _run_matrix(args: argparse.Namespace) -> int:
 
 def _run_repro(args: argparse.Namespace) -> int:
     repro_all = _load_bundle(args.repro)
-    same = args.facts is not None and args.facts.resolve() == args.repro.resolve()
-    mixed = args.facts is None and {"repro", "variable"} <= {f.role for f in repro_all}
-    if same or mixed:
-        repro_facts = tuple(f for f in repro_all if f.role == "repro")
-        factual_facts = tuple(f for f in repro_all if f.role != "repro")
+    if args.facts is None or args.facts.resolve() == args.repro.resolve():
+        repro_f = tuple(f for f in repro_all if f.role == "repro")
+        factual_f = tuple(f for f in repro_all if f.role != "repro")
     else:
-        repro_facts = _require_role(repro_all, "repro", "--repro")
-        factual_facts = _load_bundle(args.facts) if args.facts is not None else ()
-        if any(f.role == "repro" for f in factual_facts):
-            raise ValueError("--facts must contain only control or variable facts.")
+        repro_f = _require_role(repro_all, "repro", "--repro")
+        factual_f = _load_bundle(args.facts)
+        if not factual_f or any(f.role == "repro" for f in factual_f):
+            raise ValueError("--facts must contain non-empty control or variable facts.")
+    if not factual_f:
+        raise ValueError("Factual variable facts are required via --facts or combined --repro.")
     ctrl = _require_role(_load_bundle(args.control), "control", "--control") if args.control else ()
-    attempt = verify_repro_signal_parity(
-        repro_facts=repro_facts,
+    att = verify_repro_signal_parity(
+        repro_facts=repro_f,
+        factual_facts=factual_f,
         strong_signal_key=args.signal,
-        repro_id=args.repro_id or args.repro.stem,
-        description=args.description,
-        factual_facts=factual_facts,
+        repro_id=args.repro.stem,
         control_facts=ctrl,
-        expected_value=_parse_metric(args.expected) if args.expected is not None else None,
-        min_value=args.min_value,
         numeric_relative_tolerance=args.tolerance,
+        window_duration_tolerance=args.window_tolerance,
     )
-    print(_dump(attempt.to_dict()))
-    return 0 if attempt.verdict is ReproVerdict.VERIFIED_REPRO else 1
+    print(_dump(att.to_dict()))
+    return 0 if att.verdict is ReproVerdict.VERIFIED_REPRO else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
