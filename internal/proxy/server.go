@@ -530,6 +530,10 @@ func copySafeResponseHeaders(dst, src http.Header, secrets [][]byte, backstop *s
 		if isHopByHopHeader(k) {
 			continue
 		}
+		// Scrubbing may shorten/change body length; let net/http frame via chunked encoding.
+		if len(secrets) > 0 && strings.EqualFold(k, "Content-Length") {
+			continue
+		}
 		for _, v := range vals {
 			if containsAnySecretBytes([]byte(v), secrets) || (backstop != nil && backstop.HasSecret([]byte(v))) {
 				dst.Add(k, "[REDACTED]")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,30 @@ import (
 
 type rootOptions struct {
 	jsonOutput bool
+}
+
+type exitCoder interface {
+	ExitCode() int
+}
+
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e exitError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return ""
+}
+
+func (e exitError) Unwrap() error {
+	return e.err
+}
+
+func (e exitError) ExitCode() int {
+	return e.code
 }
 
 func newRootCmd(out, errOut io.Writer) *cobra.Command {
@@ -43,6 +68,13 @@ func run(args []string, out, errOut io.Writer) int {
 	cmd := newRootCmd(out, errOut)
 	cmd.SetArgs(args)
 	if err := cmd.Execute(); err != nil {
+		var ec exitCoder
+		if errors.As(err, &ec) {
+			if msg := err.Error(); msg != "" && ec.ExitCode() != 0 {
+				_, _ = fmt.Fprintln(errOut, msg)
+			}
+			return ec.ExitCode()
+		}
 		_, _ = fmt.Fprintln(errOut, err.Error())
 		return 1
 	}

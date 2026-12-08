@@ -88,10 +88,13 @@ func startTestProxy(t *testing.T, cfg proxy.ServerConfig) string {
 	return cfg.SocketPath
 }
 
-// TestMain handles optional subprocess execution for the mock external oap.plugin.v1 signer.
+// TestMain handles optional subprocess execution for the mock external signer and E2E child.
 func TestMain(m *testing.M) {
-	if os.Getenv("OAP_TEST_SIGNER_PLUGIN") == "1" {
+	switch {
+	case os.Getenv("OAP_TEST_SIGNER_PLUGIN") == "1":
 		os.Exit(runMockSignerHelper())
+	case os.Getenv("OAP_TEST_E2E_CHILD") == "1":
+		os.Exit(runE2EChildHelper())
 	}
 	os.Exit(m.Run())
 }
@@ -411,7 +414,6 @@ func TestProxySecurityGuardsScrubbingAndSSE(t *testing.T) {
 				}
 				return
 			}
-			w.WriteHeader(http.StatusFound)
 			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
 		case "/v1/models":
 			time.Sleep(250 * time.Millisecond)
@@ -497,10 +499,14 @@ func TestProxySecurityGuardsScrubbingAndSSE(t *testing.T) {
 		t.Fatalf("expected [REDACTED] in scrubbed SSE stream, got %q", string(sseBytes))
 	}
 
-	// 4. Redirect SSRF blocked (CheckRedirect returns 302 untouched, zero redirectTargetHits).
+	// 4. Redirect SSRF blocked (proxy CheckRedirect returns 302 untouched, zero redirectTargetHits).
+	noRedirectClient := newUnixHTTPClient(sockPath)
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	redReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/anthropic/v1/messages", strings.NewReader(`{}`))
 	redReq.Header.Set("x-api-key", proxy.DefaultPlaceholderToken)
-	redResp, err := client.Do(redReq)
+	redResp, err := noRedirectClient.Do(redReq)
 	if err != nil {
 		t.Fatal(err)
 	}
