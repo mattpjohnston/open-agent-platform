@@ -1,0 +1,2 @@
+2026-12-07T18:03:05Z kernel: VFS request timed out after 60s waiting on auth-daemon
+2026-12-07T18:03:12Z kernel: socket error ETIMEDOUT on worker channel 3
