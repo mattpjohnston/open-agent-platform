@@ -317,7 +317,7 @@ func (s *SecretBackstop) scanURLUserinfoLinear(buf []byte, encoding string) []Ma
 			}
 			start--
 		}
-		if start < sep && (start == 0 || !isWordByte(buf[start-1])) {
+		if start < sep && (start == 0 || !isWordByte(buf[start-1])) && hasUserinfoDelimiter(buf[sep+3:min(len(buf), sep+3+200)]) {
 			end := min(len(buf), sep+3+512)
 			if loc := s.urlUserRe.FindSubmatchIndex(buf[start:end]); loc != nil {
 				pass := buf[start+loc[2] : start+loc[3]]
@@ -468,6 +468,23 @@ func isSchemeByte(b byte) bool {
 
 func isKVKeyByte(b byte) bool {
 	return isWordByte(b) || b == '-'
+}
+
+func hasUserinfoDelimiter(authority []byte) bool {
+	colonPos := -1
+	for i, b := range authority {
+		switch b {
+		case '/', ' ', '\t', '\r', '\n', '"', '\'', '<', '>':
+			return false
+		case ':':
+			if colonPos < 0 {
+				colonPos = i
+			}
+		case '@':
+			return colonPos > 0 && i-colonPos-1 >= 6
+		}
+	}
+	return false
 }
 
 func decodePercentLinear(src []byte, maxPasses int) ([]byte, bool) {
