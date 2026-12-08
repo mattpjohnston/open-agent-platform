@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${repo_root}"
+
+echo "[1/6] Checking for banned .mcp.json files..."
+mcp_files="$(find . -path './.git' -prune -o -name '.mcp.json' -print)"
+if [[ -n "${mcp_files}" ]]; then
+  echo "ERROR: banned .mcp.json file(s) found:" >&2
+  echo "${mcp_files}" >&2
+  exit 1
+fi
+
+echo "[2/6] Running names-guard..."
+python3 scripts/names-guard
+
+echo "[3/6] Running go vet..."
+go vet ./...
+
+echo "[4/6] Running golangci-lint..."
+golangci-lint run
+
+echo "[5/6] Running go test -race..."
+go test -race -count=1 ./...
+
+echo "[6/6] Building static CGO_ENABLED=0 binary..."
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "${tmpdir}"' EXIT
+CGO_ENABLED=0 go build -trimpath -o "${tmpdir}/oap" ./cmd/oap
+
+echo "All checks passed."

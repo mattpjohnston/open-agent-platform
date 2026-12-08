@@ -223,3 +223,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Go build and test artifacts
+/oap
+/bin/
+*.test
+*.out
