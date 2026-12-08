@@ -38,15 +38,12 @@ def test_cli_matrix_check_isolates_strong_signal_and_enforces_multi_cause_necess
         str(S3_FIXTURES / "latency" / "hypotheses.json"),
     )
     assert lat.returncode == 0, lat.stderr
-    lat_json = json.loads(lat.stdout)
-    ev = lat_json["matrix_evaluation"]
+    ev = json.loads(lat.stdout)["matrix_evaluation"]
     assert ev["surviving_hypotheses"] == ["hyp_client_routing"]
-    assert ev["next_action"] == "validate_repro"
-    strengths: dict[int, list[str]] = {s["layer"]: [] for s in ev["signal_scores"]}
-    for s in ev["signal_scores"]:
-        strengths[s["layer"]].append(s["strength"])
-    assert strengths[1] == ["weak"]
-    assert "strong" in strengths[2]
+    assert ev["next_layer"] is None
+    strengths = [v["strength"] for v in ev["signal_strength_by_fact"].values()]
+    assert strengths.count("strong") == 1
+    assert strengths.count("weak") == 2
 
     ml_init = _run_oap(
         "matrix",
@@ -59,7 +56,6 @@ def test_cli_matrix_check_isolates_strong_signal_and_enforces_multi_cause_necess
     assert ml_init.returncode == 0, ml_init.stderr
     init_ev = json.loads(ml_init.stdout)["matrix_evaluation"]
     assert init_ev["surviving_hypotheses"] == []
-    assert init_ev["next_action"] == "refine_hypotheses"
     assert len(init_ev["recommended_tactics"]) == 5
 
     ml_comb = _run_oap(
@@ -76,8 +72,22 @@ def test_cli_matrix_check_isolates_strong_signal_and_enforces_multi_cause_necess
     rules = [f["rule"] for f in comb_json["deterministic_elimination"]["findings"]]
     assert "non_necessary_cause" in rules
 
+    bad_tol = _run_oap(
+        "matrix",
+        "check",
+        "--facts",
+        str(S3_FIXTURES / "latency" / "facts.jsonl"),
+        "--hypotheses",
+        str(S3_FIXTURES / "latency" / "hypotheses.json"),
+        "--tolerance",
+        "-1",
+    )
+    assert bad_tol.returncode == 1
+    assert "Traceback" not in bad_tol.stderr
+    assert "non-negative" in json.loads(bad_tol.stderr)["error"]
 
-def test_cli_matrix_challenge_exports_schema_valid_json_and_blocks_same_model_family() -> None:
+
+def test_cli_matrix_challenge_exports_schema_valid_json_and_blocks_invalid_reviewers() -> None:
     proc = _run_oap(
         "matrix",
         "challenge",
@@ -93,8 +103,6 @@ def test_cli_matrix_challenge_exports_schema_valid_json_and_blocks_same_model_fa
     validate_challenge_bundle(bundle)
     assert bundle["model_family"] is None
     assert bundle["primary_model_family"] == "claude"
-    assert bundle["reviewer_slot"]["model_family"] is None
-    assert bundle["reviewer_slot"]["must_differ_from"] == "claude"
 
     same = _run_oap(
         "matrix",
@@ -111,6 +119,19 @@ def test_cli_matrix_challenge_exports_schema_valid_json_and_blocks_same_model_fa
     assert same.returncode == 1
     assert "Traceback" not in same.stderr
     assert "must differ" in json.loads(same.stderr)["error"]
+
+    unspec = _run_oap(
+        "matrix",
+        "challenge",
+        "--facts",
+        str(S3_FIXTURES / "latency" / "facts.jsonl"),
+        "--hypotheses",
+        str(S3_FIXTURES / "latency" / "hypotheses.json"),
+        "--reviewer-model-family",
+        "unspecified",
+    )
+    assert unspec.returncode == 1
+    assert "unspecified" in json.loads(unspec.stderr)["error"]
 
 
 def test_cli_matrix_rejects_blank_citations_and_unredacted_facts(
@@ -183,17 +204,6 @@ def test_cli_repro_check_rejects_false_repro_and_verifies_true_repro(tmp_path: P
     assert false_json["verdict"] == "unmatched_repro"
     assert false_json["observed_value"] == 0
 
-    bare_false = _run_oap(
-        "repro",
-        "check",
-        "--signal",
-        "unanswered_mach_reply_tickets",
-        "--repro",
-        str(hang / "false_repro.jsonl"),
-    )
-    assert bare_false.returncode == 1
-    assert json.loads(bare_false.stdout)["verdict"] == "unmatched_repro"
-
     true_proc = _run_oap(
         "repro",
         "check",
@@ -208,6 +218,33 @@ def test_cli_repro_check_rejects_false_repro_and_verifies_true_repro(tmp_path: P
     true_json = json.loads(true_proc.stdout)
     assert true_json["verdict"] == "verified_repro"
     assert true_json["observed_value"] == 2
+
+    combined = tmp_path / "combined_case.jsonl"
+    combined.write_text(
+        (hang / "factual_facts.jsonl").read_text(encoding="utf-8")
+        + (hang / "true_repro.jsonl").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    two_flag = _run_oap(
+        "repro", "check", "--signal", "unanswered_mach_reply_tickets", "--repro", str(combined)
+    )
+    assert two_flag.returncode == 0, two_flag.stderr
+    assert json.loads(two_flag.stdout)["verdict"] == "verified_repro"
+
+    empty_facts = tmp_path / "empty.jsonl"
+    empty_facts.write_text("", encoding="utf-8")
+    empty_err = _run_oap(
+        "repro",
+        "check",
+        "--signal",
+        "unanswered_mach_reply_tickets",
+        "--repro",
+        str(hang / "true_repro.jsonl"),
+        "--facts",
+        str(empty_facts),
+    )
+    assert empty_err.returncode == 1
+    assert "non-empty" in json.loads(empty_err.stderr)["error"]
 
     repro_store = tmp_path / "collected_repro"
     col = _run_oap(
@@ -228,6 +265,10 @@ def test_cli_repro_check_rejects_false_repro_and_verifies_true_repro(tmp_path: P
         str(repro_store),
         "--now-epoch",
         "1000",
+        "--window-start",
+        "2026-12-07T18:00:00Z",
+        "--window-end",
+        "2026-12-07T18:05:00Z",
     )
     assert col.returncode == 0, col.stderr
     e2e = _run_oap(
@@ -252,4 +293,4 @@ def test_cli_repro_check_rejects_false_repro_and_verifies_true_repro(tmp_path: P
         str(hang / "factual_facts.jsonl"),
     )
     assert wrong_role.returncode == 1
-    assert "requires role='repro'" in json.loads(wrong_role.stderr)["error"]
+    assert "role='repro'" in json.loads(wrong_role.stderr)["error"]

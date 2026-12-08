@@ -9,9 +9,6 @@ import pytest
 
 from oap.models import Fact, FactId, FactRole, MetricValue, Provenance, SignalLayer
 from oap.verify import (
-    CHALLENGE_BUNDLE_SCHEMA,
-    CHALLENGE_OBJECTIVE,
-    CHALLENGE_SCHEMA_VERSION,
     Cause,
     ConstraintVerdict,
     EliminationRuleCode,
@@ -19,7 +16,6 @@ from oap.verify import (
     FactConstraintCheck,
     Hypothesis,
     HypothesisId,
-    NextAction,
     RefinementTactic,
     SignalStrength,
     build_challenge_bundle,
@@ -37,6 +33,20 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 S3_FIXTURES = FIXTURES_DIR / "s3"
+EXPECTED_CHALLENGE_KEYS = frozenset(
+    {
+        "schema_version",
+        "objective",
+        "primary_model_family",
+        "model_family",
+        "require_distinct_model_family",
+        "facts",
+        "hypotheses",
+        "matrix_evaluation",
+        "deterministic_elimination",
+        "challenge_prompts",
+    }
+)
 
 
 def _load_facts_jsonl(path: Path) -> tuple[Fact, ...]:
@@ -70,28 +80,14 @@ def _make_fact(
     )
 
 
-def _assert_matches_challenge_schema(bundle: dict[str, object]) -> None:
-    schema = CHALLENGE_BUNDLE_SCHEMA
-    required = schema["required"]
-    props = schema["properties"]
-    assert isinstance(required, list)
-    assert isinstance(props, dict)
-    assert set(bundle) == set(required)
-    assert bundle["schema_version"] == CHALLENGE_SCHEMA_VERSION
-    assert bundle["objective"] == CHALLENGE_OBJECTIVE
+def _assert_challenge_schema(bundle: dict[str, object]) -> None:
+    assert set(bundle) == EXPECTED_CHALLENGE_KEYS
+    assert bundle["schema_version"] == "oap.elimination_challenge.v1"
+    assert bundle["objective"] == "adversarial_elimination_only"
     assert bundle["require_distinct_model_family"] is True
     assert isinstance(bundle["primary_model_family"], str)
-    assert bundle["primary_model_family"]
+    assert bundle["primary_model_family"].strip()
     assert bundle["model_family"] is None or isinstance(bundle["model_family"], str)
-
-    slot = bundle["reviewer_slot"]
-    assert isinstance(slot, dict)
-    slot_schema = props["reviewer_slot"]
-    assert isinstance(slot_schema, dict)
-    assert set(slot) == set(slot_schema["required"])
-    assert slot["model_family"] == bundle["model_family"]
-    assert slot["must_differ_from"] == bundle["primary_model_family"]
-
     for list_key, min_items in (("facts", 1), ("hypotheses", 1), ("challenge_prompts", 3)):
         val = bundle[list_key]
         assert isinstance(val, list)
@@ -111,15 +107,13 @@ def test_latency_bug_strong_single_signal_beats_weak_p99() -> None:
     assert strengths[p99_fact.fact_id] == (7, SignalStrength.WEAK)
     assert strengths[dns_fact.fact_id] == (1, SignalStrength.STRONG)
     assert strengths[tcp_noise_fact.fact_id] == (6, SignalStrength.WEAK)
-    assert [s.fact_id for s in ev.strong_signals] == [dns_fact.fact_id]
     assert ev.surviving_hypotheses == (HypothesisId("hyp_client_routing"),)
-    assert ev.next_action is NextAction.VALIDATE_REPRO
     assert ev.recommended_tactics == ()
     assert ev.next_layer is None
 
     by_id = {f.hypothesis_id: f for f in ev.elimination_findings}
     assert not by_id[HypothesisId("hyp_client_routing")].eliminated
-    assert tcp_noise_fact.fact_id in by_id[HypothesisId("hyp_tcp_regression")].failed_fact_ids
+    assert "contradicted_or_unexplained" in by_id[HypothesisId("hyp_tcp_regression")].issue_codes
 
     l1_only_hyps = tuple(
         Hypothesis(
@@ -132,7 +126,6 @@ def test_latency_bug_strong_single_signal_beats_weak_p99() -> None:
     )
     l1_ev = evaluate_hypothesis_matrix(facts=(p99_fact,), hypotheses=l1_only_hyps)
     assert len(l1_ev.surviving_hypotheses) == 7
-    assert l1_ev.next_action is NextAction.DESCEND_LAYER
     assert l1_ev.next_layer is SignalLayer.L2_BOUNDARY
     l1_elim = run_elimination_rules(facts=(p99_fact,), hypotheses=l1_only_hyps, evaluation=l1_ev)
     assert not l1_elim.step_passed(EliminationStep.STEP_2_SIGNAL_AND_TACTICS)
@@ -146,7 +139,6 @@ def test_memory_leak_tactics_and_strict_multi_cause_necessity() -> None:
 
     ev_init = evaluate_hypothesis_matrix(facts=facts, hypotheses=initial_hyps)
     assert ev_init.surviving_hypotheses == ()
-    assert ev_init.next_action is NextAction.REFINE_HYPOTHESES
     assert ev_init.recommended_tactics == (
         RefinementTactic.REVERIFY_PROVENANCE,
         RefinementTactic.SPLIT_COARSE,
@@ -161,7 +153,7 @@ def test_memory_leak_tactics_and_strict_multi_cause_necessity() -> None:
     by_id = {f.hypothesis_id: f for f in ev_comb.elimination_findings}
     padded = by_id[HypothesisId("hyp_cache_reentry_padded")]
     assert padded.eliminated
-    assert "allocator_fragmentation" in padded.redundant_cause_ids
+    assert "non_necessary_cause" in padded.issue_codes
 
     elim = run_elimination_rules(facts=facts, hypotheses=combined_hyps, evaluation=ev_comb)
     assert any(
@@ -174,20 +166,27 @@ def test_memory_leak_tactics_and_strict_multi_cause_necessity() -> None:
     incomplete = Hypothesis(
         HypothesisId("hyp_missing_second_cause"),
         "Only cache cause, missing state machine cause",
-        (
-            valid.causes[0],
-            Cause("noop_cause", "Explains nothing new", ()),
-        ),
+        (valid.causes[0], Cause("noop_cause", "Explains nothing new", ())),
         valid.checks,
         RefinementTactic.COMBINE_COMPLEMENTARY,
     )
     ev_inc = evaluate_hypothesis_matrix(facts=facts, hypotheses=(incomplete,))
     assert ev_inc.surviving_hypotheses == ()
-    assert facts[2].fact_id in ev_inc.elimination_findings[0].uncovered_fact_ids
-    assert "noop_cause" in ev_inc.elimination_findings[0].redundant_cause_ids
+    assert "incomplete_cause_coverage" in ev_inc.elimination_findings[0].issue_codes
+    assert "non_necessary_cause" in ev_inc.elimination_findings[0].issue_codes
+
+    single_uncovered = Hypothesis(
+        HypothesisId("hyp_single_empty"),
+        "Single cause with empty explained_fact_ids",
+        (Cause("empty_cause", "No mapped facts", ()),),
+        valid.checks,
+    )
+    ev_single = evaluate_hypothesis_matrix(facts=facts, hypotheses=(single_uncovered,))
+    assert ev_single.surviving_hypotheses == ()
+    assert "incomplete_cause_coverage" in ev_single.elimination_findings[0].issue_codes
 
 
-def test_citation_and_type_boundary_enforcement() -> None:
+def test_citation_role_and_type_boundary_enforcement() -> None:
     f1 = _make_fact(metrics={"errors": 5}, summary="fact 1")
     f2 = _make_fact(metrics={"latency_ms": 900}, summary="fact 2")
 
@@ -201,23 +200,42 @@ def test_citation_and_type_boundary_enforcement() -> None:
         Hypothesis(
             HypothesisId("h_dup"),
             "Dup checks",
-            (Cause("c1", "desc"),),
+            (Cause("c1", "desc", (f1.fact_id,)),),
             (
                 FactConstraintCheck(f1.fact_id, ConstraintVerdict.SATISFIES, "cited once"),
                 FactConstraintCheck(f1.fact_id, ConstraintVerdict.SATISFIES, "cited twice"),
             ),
         )
 
+    repro_fact = _make_fact(role="repro", metrics={"errors": 5}, summary="repro")
+    h_repro = Hypothesis(
+        HypothesisId("h_rep"),
+        "Uses repro fact",
+        (Cause("c1", "desc", (repro_fact.fact_id,)),),
+        (FactConstraintCheck(repro_fact.fact_id, ConstraintVerdict.SATISFIES, "repro"),),
+    )
+    with pytest.raises(ValueError, match="factual tier"):
+        evaluate_hypothesis_matrix(facts=(repro_fact,), hypotheses=(h_repro,))
+
+    good_hyp = Hypothesis(
+        HypothesisId("hyp_good"),
+        "Valid full citation",
+        (Cause("c1", "full cause", (f1.fact_id, f2.fact_id)),),
+        (
+            FactConstraintCheck(f1.fact_id, ConstraintVerdict.SATISFIES, "matches f1"),
+            FactConstraintCheck(f2.fact_id, ConstraintVerdict.SATISFIES, "matches f2"),
+        ),
+    )
     uncited_hyp = Hypothesis(
         HypothesisId("hyp_uncited"),
-        "Skips second fact",
-        (Cause("c1", "partial cause", (f1.fact_id,)),),
-        (FactConstraintCheck(f1.fact_id, ConstraintVerdict.SATISFIES, "matches f1"),),
+        "Skips first fact",
+        (Cause("c2", "partial cause", (f2.fact_id,)),),
+        (FactConstraintCheck(f2.fact_id, ConstraintVerdict.SATISFIES, "matches f2"),),
     )
     unknown_hyp = Hypothesis(
         HypothesisId("hyp_hallucinated_ref"),
         "Cites nonexistent fact ID",
-        (Cause("c1", "hallucinated", (FactId("fact_0000000000000000"),)),),
+        (Cause("c3", "hallucinated", (FactId("fact_0000000000000000"),)),),
         (
             FactConstraintCheck(f1.fact_id, ConstraintVerdict.SATISFIES, "matches f1"),
             FactConstraintCheck(f2.fact_id, ConstraintVerdict.SATISFIES, "matches f2"),
@@ -226,15 +244,14 @@ def test_citation_and_type_boundary_enforcement() -> None:
             ),
         ),
     )
-    ev = evaluate_hypothesis_matrix(facts=(f1, f2), hypotheses=(uncited_hyp, unknown_hyp))
-    assert ev.surviving_hypotheses == ()
+    ev = evaluate_hypothesis_matrix(facts=(f1, f2), hypotheses=(good_hyp, uncited_hyp, unknown_hyp))
+    assert ev.surviving_hypotheses == (HypothesisId("hyp_good"),)
+    assert ev.signal_strength_by_fact[f2.fact_id] == (1, SignalStrength.STRONG)
     by_id = {f.hypothesis_id: f for f in ev.elimination_findings}
-    assert f2.fact_id in by_id[HypothesisId("hyp_uncited")].citation_issue_fact_ids
-    assert (
-        FactId("fact_0000000000000000")
-        in by_id[HypothesisId("hyp_hallucinated_ref")].citation_issue_fact_ids
-    )
-    elim = run_elimination_rules(facts=(f1, f2), hypotheses=(uncited_hyp, unknown_hyp))
+    assert "uncited_or_unknown_fact" in by_id[HypothesisId("hyp_uncited")].issue_codes
+    assert "uncited_or_unknown_fact" in by_id[HypothesisId("hyp_hallucinated_ref")].issue_codes
+
+    elim = run_elimination_rules(facts=(f1, f2), hypotheses=(good_hyp, uncited_hyp, unknown_hyp))
     s3_rules = {
         f.rule for f in elim.findings if f.step is EliminationStep.STEP_3_CONSTRAINT_VALIDATION
     }
@@ -260,12 +277,11 @@ def test_signal_strength_thresholds_and_l4_multi_survivor_guidance() -> None:
     )
     ev = evaluate_hypothesis_matrix(facts=(l4_fact,), hypotheses=hyps)
     assert len(ev.surviving_hypotheses) == 2
-    assert ev.next_action is NextAction.COLLECT_MORE_FACTS
     assert ev.next_layer is None
     assert ev.recommended_tactics == (RefinementTactic.REVERIFY_PROVENANCE,)
 
 
-def test_elimination_step1_and_step2_rules_detect_parity_tactics_and_descent_violations() -> None:
+def test_elimination_step1_and_step2_rules_and_tolerance_validation() -> None:
     ctrl_short = _make_fact(
         role="control",
         instance_id="c1",
@@ -280,7 +296,7 @@ def test_elimination_step1_and_step2_rules_detect_parity_tactics_and_descent_vio
         window_end="2026-12-07T18:10:00Z",
         metrics={"errors": 50},
     )
-    h_mismatched = Hypothesis(
+    h_mm = Hypothesis(
         HypothesisId("h_mm"),
         "Error spike",
         (Cause("c1", "error cause", (ctrl_short.fact_id, var_long.fact_id)),),
@@ -289,7 +305,7 @@ def test_elimination_step1_and_step2_rules_detect_parity_tactics_and_descent_vio
             FactConstraintCheck(var_long.fact_id, ConstraintVerdict.SATISFIES, "variable errors"),
         ),
     )
-    rep_mm = run_elimination_rules(facts=(ctrl_short, var_long), hypotheses=(h_mismatched,))
+    rep_mm = run_elimination_rules(facts=(ctrl_short, var_long), hypotheses=(h_mm,))
     assert not rep_mm.step_passed(EliminationStep.STEP_1_FACTUAL_PARITY)
     assert any(f.rule is EliminationRuleCode.PROVENANCE_MISMATCH for f in rep_mm.findings)
 
@@ -338,6 +354,11 @@ def test_elimination_step1_and_step2_rules_detect_parity_tactics_and_descent_vio
     assert EliminationRuleCode.PREMATURE_NEW_HYPOTHESIS in s2_rules
     assert EliminationRuleCode.PREMATURE_LAYER_DESCENT in s2_rules
 
+    with pytest.raises(ValueError, match="non-negative"):
+        run_elimination_rules(
+            facts=(l1_strong,), hypotheses=(h_winner,), numeric_relative_tolerance=-1.0
+        )
+
 
 def test_challenge_bundle_schema_and_distinct_model_family_enforcement() -> None:
     facts = _load_facts_jsonl(S3_FIXTURES / "latency" / "facts.jsonl")
@@ -346,7 +367,7 @@ def test_challenge_bundle_schema_and_distinct_model_family_enforcement() -> None
     bundle_open = build_challenge_bundle(
         facts=facts, hypotheses=hyps, primary_model_family="claude"
     )
-    _assert_matches_challenge_schema(bundle_open)
+    _assert_challenge_schema(bundle_open)
     assert bundle_open["model_family"] is None
     assert bundle_open["primary_model_family"] == "claude"
 
@@ -356,13 +377,14 @@ def test_challenge_bundle_schema_and_distinct_model_family_enforcement() -> None
         primary_model_family="claude",
         reviewer_model_family="gemini",
     )
-    _assert_matches_challenge_schema(bundle_assigned)
+    _assert_challenge_schema(bundle_assigned)
     assert bundle_assigned["model_family"] == "gemini"
-    assert isinstance(bundle_assigned["reviewer_slot"], dict)
-    assert bundle_assigned["reviewer_slot"]["model_family"] == "gemini"
 
     with pytest.raises(ValueError, match="must differ"):
         validate_reviewer_model_family("claude", "CLAUDE")
+
+    with pytest.raises(ValueError, match="unspecified"):
+        validate_reviewer_model_family("unspecified", "unspecified")
 
     with pytest.raises(ValueError, match="must differ"):
         build_challenge_bundle(
@@ -376,6 +398,11 @@ def test_challenge_bundle_schema_and_distinct_model_family_enforcement() -> None
     tampered["require_distinct_model_family"] = False
     with pytest.raises(ValueError, match="header"):
         validate_challenge_bundle(tampered)
+
+    bad_prompt = json.loads(json.dumps(bundle_open))
+    bad_prompt["challenge_prompts"][0]["question"] = "   "
+    with pytest.raises(ValueError, match="challenge_prompts"):
+        validate_challenge_bundle(bad_prompt)
 
     missing_key = {k: v for k, v in bundle_open.items() if k != "model_family"}
     with pytest.raises(ValueError, match="keys"):

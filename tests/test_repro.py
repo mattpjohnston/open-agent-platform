@@ -31,16 +31,13 @@ def _fact(
     *,
     layer: SignalLayer = SignalLayer.L3_PROCESS,
     collector: str = "heaptrack",
+    tool_version: str = "oap-0.1.0",
+    target: str = "worker-svc",
+    window_start: str = "2026-12-07T18:00:00Z",
+    window_end: str = "2026-12-07T18:05:00Z",
 ) -> Fact:
     prov = Provenance(
-        f"{collector}.txt",
-        layer,
-        "worker-svc",
-        "2026-12-07T18:00:00Z",
-        "2026-12-07T18:05:00Z",
-        "oap-0.1.0",
-        collector,
-        True,
+        f"{collector}.txt", layer, target, window_start, window_end, tool_version, collector, True
     )
     return Fact.create(
         role=role,
@@ -59,56 +56,186 @@ def test_hang_bug_rejects_symptom_only_clock_skew_repro_and_verifies_ipc_signal(
 
     rejected = verify_repro_signal_parity(
         repro_facts=false_repro,
+        factual_facts=factual,
         strong_signal_key="unanswered_mach_reply_tickets",
         repro_id="clock-skew-harness",
-        description="Simulated clock-skew timeout repro",
-        factual_facts=factual,
     )
     assert rejected.verdict is ReproVerdict.UNMATCHED_REPRO
     assert rejected.observed_value == 0
     assert rejected.repro_fact_ids == (false_repro[0].fact_id,)
     assert len(rejected.factual_fact_ids) == 2
 
-    rejected_standalone = verify_repro_signal_parity(
-        repro_facts=false_repro,
-        strong_signal_key="unanswered_mach_reply_tickets",
-    )
-    assert rejected_standalone.verdict is ReproVerdict.UNMATCHED_REPRO
-
     verified = verify_repro_signal_parity(
         repro_facts=true_repro,
+        factual_facts=factual,
         strong_signal_key="unanswered_mach_reply_tickets",
         repro_id="ipc-reply-hold",
-        description="Real IPC reply-ticket hang repro",
-        factual_facts=factual,
     )
     assert verified.verdict is ReproVerdict.VERIFIED_REPRO
     assert verified.observed_value == 2
     assert verified.to_dict()["verdict"] == "verified_repro"
 
 
-def test_repro_signal_parity_handles_missing_signal_strings_multi_instance_and_predicates() -> None:
+def test_repro_rejects_wrong_magnitude_numeric_signals_with_control_facts() -> None:
+    ctrl_dns = _fact(
+        "control",
+        "c1",
+        {"dns_max_addresses_per_query": 5},
+        layer=SignalLayer.L2_BOUNDARY,
+        collector="dns-capture",
+    )
+    var_dns = _fact(
+        "variable",
+        "v1",
+        {"dns_max_addresses_per_query": 400},
+        layer=SignalLayer.L2_BOUNDARY,
+        collector="dns-capture",
+    )
+    weak_repro = _fact(
+        "repro",
+        "r1",
+        {"dns_max_addresses_per_query": 6},
+        layer=SignalLayer.L2_BOUNDARY,
+        collector="dns-capture",
+        target="repro-env",
+    )
+    strong_repro = _fact(
+        "repro",
+        "r2",
+        {"dns_max_addresses_per_query": 390},
+        layer=SignalLayer.L2_BOUNDARY,
+        collector="dns-capture",
+        target="repro-env",
+    )
+    assert (
+        verify_repro_signal_parity(
+            repro_facts=(weak_repro,),
+            factual_facts=(ctrl_dns, var_dns),
+            strong_signal_key="dns_max_addresses_per_query",
+        ).verdict
+        is ReproVerdict.UNMATCHED_REPRO
+    )
+    assert (
+        verify_repro_signal_parity(
+            repro_facts=(strong_repro,),
+            factual_facts=(ctrl_dns, var_dns),
+            strong_signal_key="dns_max_addresses_per_query",
+        ).verdict
+        is ReproVerdict.VERIFIED_REPRO
+    )
+
+    factual_hang = _load_facts(HANG_DIR / "factual_facts.jsonl")
+    tiny_hang = _fact(
+        "repro",
+        "r-tiny",
+        {"unanswered_mach_reply_tickets": 0.001},
+        layer=SignalLayer.L4_KERNEL,
+        collector="sysdiagnose",
+        target="vfs-daemon-repro",
+    )
+    assert (
+        verify_repro_signal_parity(
+            repro_facts=(tiny_hang,),
+            factual_facts=factual_hang,
+            strong_signal_key="unanswered_mach_reply_tickets",
+        ).verdict
+        is ReproVerdict.UNMATCHED_REPRO
+    )
+
+    ctrl_fall = _fact("control", "cf1", {"throughput": 100})
+    var_fall = _fact("variable", "vf1", {"throughput": 10})
+    barely_fall = _fact("repro", "rf1", {"throughput": 89}, target="repro-env")
+    true_fall = _fact("repro", "rf2", {"throughput": 10.5}, target="repro-env")
+    assert (
+        verify_repro_signal_parity(
+            repro_facts=(barely_fall,),
+            factual_facts=(ctrl_fall, var_fall),
+            strong_signal_key="throughput",
+        ).verdict
+        is ReproVerdict.UNMATCHED_REPRO
+    )
+    assert (
+        verify_repro_signal_parity(
+            repro_facts=(true_fall,),
+            factual_facts=(ctrl_fall, var_fall),
+            strong_signal_key="throughput",
+        ).verdict
+        is ReproVerdict.VERIFIED_REPRO
+    )
+
+
+def test_repro_enforces_collector_layer_tool_version_and_window_provenance_parity() -> None:
+    factual = _load_facts(HANG_DIR / "factual_facts.jsonl")
+
+    mismatches = (
+        _fact(
+            "repro",
+            "r-col",
+            {"unanswered_mach_reply_tickets": 2},
+            layer=SignalLayer.L4_KERNEL,
+            collector="local-log",
+            target="vfs-daemon-repro",
+        ),
+        _fact(
+            "repro",
+            "r-layer",
+            {"unanswered_mach_reply_tickets": 2},
+            layer=SignalLayer.L1_DEFAULT,
+            collector="sysdiagnose",
+            target="vfs-daemon-repro",
+        ),
+        _fact(
+            "repro",
+            "r-tool",
+            {"unanswered_mach_reply_tickets": 2},
+            layer=SignalLayer.L4_KERNEL,
+            collector="sysdiagnose",
+            tool_version="different-tool-9.9",
+            target="vfs-daemon-repro",
+        ),
+        _fact(
+            "repro",
+            "r-win",
+            {"unanswered_mach_reply_tickets": 2},
+            layer=SignalLayer.L4_KERNEL,
+            collector="sysdiagnose",
+            target="vfs-daemon-repro",
+            window_start="2026-12-07T00:00:00Z",
+            window_end="2026-12-07T23:00:00Z",
+        ),
+    )
+    for bad_repro in mismatches:
+        res = verify_repro_signal_parity(
+            repro_facts=(bad_repro,),
+            factual_facts=factual,
+            strong_signal_key="unanswered_mach_reply_tickets",
+        )
+        assert res.verdict is ReproVerdict.UNMATCHED_REPRO, bad_repro.instance_id
+
+
+def test_repro_handles_missing_signal_strings_and_multi_instance_flakiness() -> None:
     var_frame = _fact("variable", "v1", {"leak_frame": "run_state_machine", "leaked_bytes": 128000})
     ctrl_frame = _fact("control", "c1", {"leak_frame": "none", "leaked_bytes": 0})
 
     missing = verify_repro_signal_parity(
         repro_facts=(_fact("repro", "r-miss", {"vfs_timeout_events": 3}),),
-        strong_signal_key="unanswered_mach_reply_tickets",
+        factual_facts=(ctrl_frame, var_frame),
+        strong_signal_key="leaked_bytes",
     )
     assert missing.verdict is ReproVerdict.UNMATCHED_REPRO
     assert missing.observed_value is None
 
     ok_str = verify_repro_signal_parity(
         repro_facts=(_fact("repro", "r-ok", {"leak_frame": "run_state_machine"}),),
-        strong_signal_key="leak_frame",
         factual_facts=(ctrl_frame, var_frame),
+        strong_signal_key="leak_frame",
     )
     assert ok_str.verdict is ReproVerdict.VERIFIED_REPRO
 
     bad_str = verify_repro_signal_parity(
         repro_facts=(_fact("repro", "r-bad", {"leak_frame": "other_alloc_site"}),),
-        strong_signal_key="leak_frame",
         factual_facts=(ctrl_frame, var_frame),
+        strong_signal_key="leak_frame",
     )
     assert bad_str.verdict is ReproVerdict.UNMATCHED_REPRO
 
@@ -117,25 +244,10 @@ def test_repro_signal_parity_handles_missing_signal_strings_multi_instance_and_p
             _fact("repro", "r1", {"leaked_bytes": 128000}),
             _fact("repro", "r2", {"leaked_bytes": 0}),
         ),
-        strong_signal_key="leaked_bytes",
         factual_facts=(ctrl_frame, var_frame),
+        strong_signal_key="leaked_bytes",
     )
     assert flaky.verdict is ReproVerdict.UNMATCHED_REPRO
-
-    pred_ok = verify_repro_signal_parity(
-        repro_facts=(_fact("repro", "r-dns", {"dns_max_addresses_per_query": 24}),),
-        strong_signal_key="dns_max_addresses_per_query",
-        expected_predicate=lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 20,
-        expected_description="dns_max_addresses_per_query >= 20",
-    )
-    assert pred_ok.verdict is ReproVerdict.VERIFIED_REPRO
-
-    min_fail = verify_repro_signal_parity(
-        repro_facts=(_fact("repro", "r-low", {"dns_max_addresses_per_query": 5}),),
-        strong_signal_key="dns_max_addresses_per_query",
-        min_value=20.0,
-    )
-    assert min_fail.verdict is ReproVerdict.UNMATCHED_REPRO
 
 
 def test_repro_enforces_tier_roles_and_works_with_sysdiagnose_collector() -> None:
@@ -144,14 +256,16 @@ def test_repro_enforces_tier_roles_and_works_with_sysdiagnose_collector() -> Non
 
     with pytest.raises(ValueError, match="role='repro'"):
         verify_repro_signal_parity(
-            repro_facts=(var_fact,), strong_signal_key="unanswered_mach_reply_tickets"
+            repro_facts=(var_fact,),
+            factual_facts=(var_fact,),
+            strong_signal_key="unanswered_mach_reply_tickets",
         )
 
     with pytest.raises(ValueError, match="control/variable"):
         verify_repro_signal_parity(
             repro_facts=(repro_fact,),
-            strong_signal_key="unanswered_mach_reply_tickets",
             factual_facts=(repro_fact,),
+            strong_signal_key="unanswered_mach_reply_tickets",
         )
 
     lease = AccessLease(
@@ -167,14 +281,22 @@ def test_repro_enforces_tier_roles_and_works_with_sysdiagnose_collector() -> Non
     collected = collect_evidence(
         "sysdiagnose",
         FIXTURES_DIR / "sysdiagnose_bundle",
-        CollectionRequest(lease, "repro", "repro-sysdiag-1", "vfs-daemon", now_epoch=1000),
+        CollectionRequest(
+            lease,
+            "repro",
+            "repro-sysdiag-1",
+            "vfs-daemon",
+            now_epoch=1000,
+            window_start="2026-12-07T18:00:00Z",
+            window_end="2026-12-07T18:05:00Z",
+        ),
     )
     assert collected.fact is not None
     factual = _load_facts(HANG_DIR / "factual_facts.jsonl")
     res = verify_repro_signal_parity(
         repro_facts=(collected.fact,),
-        strong_signal_key="unanswered_mach_reply_tickets",
         factual_facts=factual,
+        strong_signal_key="unanswered_mach_reply_tickets",
     )
     assert res.verdict is ReproVerdict.VERIFIED_REPRO
     assert res.observed_value == 2
