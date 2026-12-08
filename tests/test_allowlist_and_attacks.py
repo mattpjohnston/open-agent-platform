@@ -21,9 +21,10 @@ from oap.evidence import (
     FieldSpec,
     UnredactedWriteError,
     collect_evidence,
+    collect_fact,
     validate_output_metrics,
 )
-from oap.models import AccessLease, LeaseId, SignalLayer
+from oap.models import AccessLease, AuditEntry, AuditReason, LeaseId, Provenance, SignalLayer
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -187,6 +188,7 @@ def test_field_spec_and_output_allowlist_enforce_types_and_drop_invalid(
     assert flt_spec.parse("9.5") == 9.5
     assert flt_spec.parse(float("inf")) is None
     assert flt_spec.parse(float("nan")) is None
+    assert flt_spec.parse(10**400) is None
     assert flt_spec.parse(fake_secrets.ghp) is None
 
     enum_spec = FieldSpec(FieldKind.ENUM, allowed=frozenset({"OK", "ERROR"}))
@@ -202,6 +204,12 @@ def test_field_spec_and_output_allowlist_enforce_types_and_drop_invalid(
     assert (
         hash_spec.parse("local-log:sha256:0123456789abcdef") == "local-log:sha256:0123456789abcdef"
     )
+    assert hash_spec.parse("sha256:" + "0123456789abcdef" * 4) == (
+        "sha256:" + "0123456789abcdef" * 4
+    )
+    assert hash_spec.parse("deadbeefcafe001122") is None
+    assert hash_spec.parse("arbitrary-prefix:sha256:0123456789abcdef") is None
+    assert hash_spec.parse("local-log:sha256:0123456789abcdef01") is None
     assert hash_spec.parse(f"log-{fake_secrets.ghp}.log") is None
 
     id_spec = FieldSpec(FieldKind.IDENTIFIER)
@@ -361,6 +369,46 @@ def test_round_1_to_4_attacks_never_reach_store_through_any_collector(
         res_zip = collect_evidence("sysdiagnose", zip_path, req)
         assert res_zip.fact is not None
 
+        # 6. Attempted smuggling via lease fields and denied target must not touch audit.jsonl
+        bad_lease = AccessLease(
+            lease_id=LeaseId(f"lease-{fake_secrets.sk}"),
+            actor=f"actor-{fake_secrets.ghp}",
+            target="svc-a",
+            max_layer=SignalLayer.L4_KERNEL,
+            read_only=True,
+            max_bytes=2_000_000,
+            max_qps=10.0,
+            expires_at_epoch=2000,
+        )
+        with pytest.raises(UnredactedWriteError):
+            collect_evidence(
+                "local-log",
+                log_path,
+                CollectionRequest(
+                    lease=bad_lease,
+                    role="variable",
+                    instance_id="host-var-1",
+                    target="svc-a",
+                    now_epoch=1000,
+                    audit_log=audit_log,
+                    store=store,
+                ),
+            )
+        with pytest.raises(UnredactedWriteError):
+            collect_evidence(
+                "local-log",
+                log_path,
+                CollectionRequest(
+                    lease=_lease(),
+                    role="variable",
+                    instance_id="host-var-1",
+                    target=f"svc-{fake_secrets.akia} free text",
+                    now_epoch=1000,
+                    audit_log=audit_log,
+                    store=store,
+                ),
+            )
+
         assert store.verify_integrity() == 6
 
     # Inspect EVERY persisted store artifact: JSONL, SQLite, artifacts dir, and audit log.
@@ -416,3 +464,224 @@ def test_caller_metadata_secrets_fail_closed_at_boundary(
                 ),
             )
         assert store.all_facts() == ()
+
+
+def test_lease_and_audit_log_reject_secrets_and_free_text(
+    tmp_path: Path, fake_secrets: FakeSecrets
+) -> None:
+    audit_path = tmp_path / "audit.jsonl"
+    audit_log = AuditLog(audit_path)
+    log_path = tmp_path / "clean.log"
+    log_path.write_text("2026-12-07T18:00:00Z INFO ok\n", encoding="utf-8")
+
+    # Free text in AccessLease or AuditEntry is rejected at construction.
+    with pytest.raises(ValueError, match="bounded identifier"):
+        AccessLease(
+            lease_id=LeaseId("lease with spaces"),
+            actor="agent",
+            target="svc-a",
+            max_layer=SignalLayer.L1_DEFAULT,
+            read_only=True,
+            max_bytes=1024,
+            max_qps=1.0,
+            expires_at_epoch=2000,
+        )
+    with pytest.raises(ValueError, match="bounded identifier"):
+        AuditEntry(
+            1000,
+            "actor with spaces",
+            LeaseId("lease-1"),
+            "svc-a",
+            SignalLayer.L1_DEFAULT,
+            None,
+            0,
+            False,
+            AuditReason.TARGET_OUT_OF_SCOPE,
+        )
+
+    # Secrets in lease.actor, lease.lease_id, or denied target fail closed before audit write.
+    bad_lease = AccessLease(
+        lease_id=LeaseId(f"lease-{fake_secrets.sk}"),
+        actor=f"actor-{fake_secrets.ghp}",
+        target="svc-a",
+        max_layer=SignalLayer.L1_DEFAULT,
+        read_only=True,
+        max_bytes=1024,
+        max_qps=1.0,
+        expires_at_epoch=2000,
+    )
+    with FactStore(tmp_path / "store") as store:
+        with pytest.raises(UnredactedWriteError):
+            collect_evidence(
+                "local-log",
+                log_path,
+                CollectionRequest(
+                    lease=bad_lease,
+                    role="control",
+                    instance_id="h1",
+                    target="svc-a",
+                    now_epoch=1000,
+                    audit_log=audit_log,
+                    store=store,
+                ),
+            )
+        with pytest.raises(UnredactedWriteError):
+            collect_evidence(
+                "local-log",
+                log_path,
+                CollectionRequest(
+                    lease=_lease(),
+                    role="control",
+                    instance_id="h1",
+                    target=f"svc-{fake_secrets.akia}-out-of-scope",
+                    now_epoch=1000,
+                    audit_log=audit_log,
+                    store=store,
+                ),
+            )
+        with pytest.raises(ValueError, match="bounded identifier"):
+            collect_evidence(
+                "local-log",
+                log_path,
+                CollectionRequest(
+                    lease=_lease(),
+                    role="control",
+                    instance_id="h1",
+                    target="free text denied target",
+                    now_epoch=1000,
+                    audit_log=audit_log,
+                    store=store,
+                ),
+            )
+        # Direct AuditLog.append refuses secret tokens in actor/lease_id/target.
+        secret_entry = AuditEntry(
+            1000,
+            f"actor-{fake_secrets.ghp}",
+            LeaseId("lease-ok"),
+            "svc-a",
+            SignalLayer.L1_DEFAULT,
+            None,
+            0,
+            False,
+            AuditReason.LEASE_EXPIRED,
+        )
+        with pytest.raises(UnredactedWriteError):
+            audit_log.append(secret_entry)
+
+        # Direct collect_fact rejects free-text source and string metrics.
+        bad_prov = Provenance(
+            source="attacker-free-text-source",
+            layer=SignalLayer.L1_DEFAULT,
+            target="svc-a",
+            window_start="2026-12-07T18:00:00Z",
+            window_end="2026-12-07T18:05:00Z",
+            tool_version="oap-0.1.0",
+            collector="local-log",
+            redaction_applied=True,
+        )
+        with pytest.raises(ValueError, match="sha256"):
+            collect_fact(
+                lease=_lease(),
+                now_epoch=1000,
+                current_qps=1.0,
+                role="control",
+                instance_id="h1",
+                provenance=bad_prov,
+                metrics={"line_count": 1},
+                summary="clean",
+                audit_log=audit_log,
+                store=store,
+            )
+        good_prov = Provenance(
+            source="local-log:sha256:0123456789abcdef",
+            layer=SignalLayer.L1_DEFAULT,
+            target="svc-a",
+            window_start="2026-12-07T18:00:00Z",
+            window_end="2026-12-07T18:05:00Z",
+            tool_version="oap-0.1.0",
+            collector="local-log",
+            redaction_applied=True,
+        )
+        with pytest.raises(ValueError, match="free text"):
+            collect_fact(
+                lease=_lease(),
+                now_epoch=1000,
+                current_qps=1.0,
+                role="control",
+                instance_id="h1",
+                provenance=good_prov,
+                metrics={"note": "free text"},
+                summary="clean",
+                audit_log=audit_log,
+                store=store,
+            )
+
+        assert not audit_path.exists()
+        assert store.all_facts() == ()
+
+    # Tampered audit.jsonl on disk with a secret fails closed on read.
+    tampered = secret_entry.to_dict()
+    audit_path.write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+    with pytest.raises(UnredactedWriteError):
+        audit_log.entries()
+
+
+def test_collectors_drop_malformed_iso_timestamps_and_huge_json_ints(tmp_path: Path) -> None:
+    req = CollectionRequest(
+        lease=_lease(),
+        role="control",
+        instance_id="h1",
+        target="svc-a",
+        now_epoch=1000,
+    )
+
+    dns_bad = tmp_path / "dns_bad_ts.txt"
+    dns_bad.write_text(
+        ";; Got answer:\n;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+        "a.internal. 30 IN A 1.2.3.4\n;; WHEN: 2026-99-99T99:99:99Z\n",
+        encoding="utf-8",
+    )
+    res_dns = collect_evidence("dns-capture", dns_bad, req)
+    assert res_dns.fact is not None
+    assert res_dns.dropped_fields >= 1
+
+    heap_bad = tmp_path / "heap_bad_ts.txt"
+    heap_bad.write_text(
+        "captured at 2026-99-99T99:99:99Z\ntotal runtime: 1.0s.\n", encoding="utf-8"
+    )
+    res_heap = collect_evidence("heaptrack", heap_bad, req)
+    assert res_heap.fact is not None
+    assert res_heap.dropped_fields >= 1
+
+    sys_bad = tmp_path / "sys_bad_ts.log"
+    sys_bad.write_text("2026-99-99T99:99:99Z kernel: VFS timeout\n", encoding="utf-8")
+    res_sys = collect_evidence("sysdiagnose", sys_bad, req)
+    assert res_sys.fact is not None
+    assert res_sys.dropped_fields >= 1
+
+    log_big = tmp_path / "log_big_int.log"
+    log_big.write_text(
+        json.dumps({"ts": "2026-12-07T18:00:00Z", "latency_ms": 10**400})
+        + "\n"
+        + '{"ts": "2026-12-07T18:00:01Z", "latency_ms": '
+        + ("9" * 5000)
+        + "}\n",
+        encoding="utf-8",
+    )
+    res_log = collect_evidence("local-log", log_big, req)
+    assert res_log.fact is not None
+    assert "max_latency_ms" not in res_log.fact.metrics_dict()
+    assert res_log.dropped_fields >= 1
+
+    otel_big = tmp_path / "otel_big_int.jsonl"
+    otel_big.write_text(
+        json.dumps({"name": "bad.op", "duration_ms": 10**400, "status": "OK"})
+        + "\n"
+        + json.dumps({"name": "ok.op", "duration_ms": 12.5, "status": "OK"})
+        + "\n",
+        encoding="utf-8",
+    )
+    res_otel = collect_evidence("otel-jsonl", otel_big, req)
+    assert res_otel.fact is not None
+    assert res_otel.fact.metrics_dict()["span_count"] == 1
+    assert res_otel.dropped_fields >= 1

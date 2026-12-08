@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Literal
 
 from oap.evidence.backstop import DEFAULT_SECRET_BACKSTOP, UnredactedWriteError
-from oap.models import MetricValue, SignalLayer
+from oap.models import IDENT_RE, MetricValue, SignalLayer
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -21,8 +21,11 @@ CollectorKind = Literal["local-log", "otel-jsonl", "dns-capture", "heaptrack", "
 _ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$")
 _INT_RE = re.compile(r"^-?\d{1,20}$")
 _FLT_RE = re.compile(r"^-?\d{1,15}(?:\.\d{1,6})?$")
-_HASH_RE = re.compile(r"^(?:[a-z0-9-]+:)?(?:sha256:)?[0-9a-f]{16,64}$")
-_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
+_HASH_RE = re.compile(
+    r"^(?:(?:local-log|otel-jsonl|dns-capture|heaptrack|sysdiagnose):)?sha256:"
+    r"(?:[0-9a-f]{16}|[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})$"
+)
+_IDENT_RE = IDENT_RE
 
 
 class FieldKind(StrEnum):
@@ -60,15 +63,14 @@ class FieldSpec:
             )
             return v if v is not None and self._in_range(v) else None
         if k is FieldKind.FLOAT and not isinstance(raw, bool):
-            f = (
-                float(raw)
-                if isinstance(raw, (int, float))
-                else (
-                    float(s)
-                    if isinstance(raw, str) and _FLT_RE.fullmatch(s := raw.strip())
-                    else None
-                )
-            )
+            f: float | None = None
+            if isinstance(raw, (int, float)):
+                try:
+                    f = float(raw)
+                except OverflowError:
+                    return None
+            elif isinstance(raw, str) and _FLT_RE.fullmatch(s := raw.strip()):
+                f = float(s)
             return round(f, 3) if f is not None and math.isfinite(f) and self._in_range(f) else None
         if not isinstance(raw, str):
             return None

@@ -15,7 +15,13 @@ from typing import IO, TYPE_CHECKING
 from oap import models as m
 from oap.evidence import allowlist as al
 from oap.evidence.backstop import DEFAULT_SECRET_BACKSTOP
-from oap.evidence.leases import AuditLog, check_lease_preconditions, collect_fact, record_denial
+from oap.evidence.leases import (
+    AuditLog,
+    check_lease_preconditions,
+    collect_fact,
+    record_denial,
+    validate_lease_boundary,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -25,28 +31,48 @@ if TYPE_CHECKING:
 TOOL_VERSION = "oap-0.1.0"
 _ISO_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})\b")
 _DIG_WHEN_RE = re.compile(
-    r";;\s*WHEN:\s*([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+UTC\s+\d{4})"
+    r";;[ \t]{0,16}WHEN:[ \t]{0,16}"
+    r"([A-Z][a-z]{2}[ \t]{1,4}[A-Z][a-z]{2}[ \t]{1,4}\d{1,2}[ \t]{1,4}"
+    r"\d{2}:\d{2}:\d{2}[ \t]{1,4}UTC[ \t]{1,4}\d{4})"
 )
 _LOG_PATS = (
     ("level", re.compile(r"\b(ERROR|CRITICAL|FATAL|WARN|WARNING|INFO|DEBUG)\b")),
-    ("latency_ms", re.compile(r"\blatency_ms=([^\s,;]+)")),
-    ("code", re.compile(r"\b(?:status_)?code=([^\s,;]+)")),
+    ("latency_ms", re.compile(r"\blatency_ms=([^\s,;]{1,32})")),
+    ("code", re.compile(r"\b(?:status_)?code=([^\s,;]{1,16})")),
 )
-_DNS_ST_RE = re.compile(r"status:\s*([A-Z0-9_-]+)")
-_DNS_MS_RE = re.compile(r"Query time:\s*([^\s]+)\s*msec", re.I)
-_DNS_ANS_RE = re.compile(r"^\S+\s+\d+\s+IN\s+(?:A|AAAA|CNAME|SRV|TXT|PTR)\s+\S+", re.M)
+_DNS_ST_RE = re.compile(r"status:[ \t]{0,16}([A-Z0-9_-]{1,32})")
+_DNS_MS_RE = re.compile(r"Query time:[ \t]{0,16}([^\s]{1,32})[ \t]{0,16}msec", re.I)
+_DNS_ANS_RE = re.compile(
+    r"^[^\s]{1,255}[ \t]+\d{1,10}[ \t]+IN[ \t]+(?:A|AAAA|CNAME|SRV|TXT|PTR)[ \t]+[^\s]+", re.M
+)
 _HEAP_SCALARS = (
-    ("total runtime:", "total_runtime_seconds", re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*s\b")),
-    ("calls to allocation functions:", "allocation_calls", re.compile(r":\s*([0-9]+)")),
-    ("temporary memory allocations:", "temporary_allocations", re.compile(r":\s*([0-9]+)")),
+    (
+        "total runtime:",
+        "total_runtime_seconds",
+        re.compile(r"(?<![0-9.])([0-9]{1,15}(?:\.[0-9]{1,6})?)[ \t]{0,8}s\b"),
+    ),
+    (
+        "calls to allocation functions:",
+        "allocation_calls",
+        re.compile(r":[ \t]{0,16}([0-9]{1,20})\b"),
+    ),
+    (
+        "temporary memory allocations:",
+        "temporary_allocations",
+        re.compile(r":[ \t]{0,16}([0-9]{1,20})\b"),
+    ),
 )
 _HEAP_SIZES = (
     ("peak heap memory consumption", "peak_heap_bytes"),
     ("peak rss", "peak_rss_bytes"),
     ("total memory leaked", "leaked_bytes"),
 )
-_HEAP_SZ_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB|KiB|GB|MB|KB|G|M|K|B)\b", re.I)
-_MACH_RE = re.compile(r"(?:^\s*0x[0-9a-fA-F]+\b|\b(?:send-once|send|receive)\s+port\b)", re.I)
+_HEAP_SZ_RE = re.compile(
+    r"(?<![0-9.])([0-9]{1,15}(?:\.[0-9]{1,6})?)[ \t]{0,8}(GiB|MiB|KiB|GB|MB|KB|G|M|K|B)\b", re.I
+)
+_MACH_RE = re.compile(
+    r"(?:^[ \t]*0x[0-9a-fA-F]{1,16}\b|\b(?:send-once|send|receive)[ \t]+port\b)", re.I
+)
 _UNANS_RE = re.compile(r"\b(?:unanswered|no-receiver|reply[-_ ]?pending|dead-name)\b", re.I)
 _TAR_EXTS = (".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar")
 _TEXT_EXT = frozenset(
@@ -68,6 +94,7 @@ _OTEL_KEYS = frozenset(
     {"name", "operation", "status", "duration_ms", "startTimeUnixNano", "endTimeUnixNano"}
     | {"start_time", "end_time", "timestamp"}
 )
+_SPAN_MARKERS = frozenset({"duration_ms", "startTimeUnixNano", "name", "operation"})
 type _Parsed = tuple[dict[str, object], list[str], int]
 type _TextParser = Callable[[str, m.SecretBackstop], _Parsed]
 
@@ -91,6 +118,22 @@ class CollectionRequest:
 
 def _iso(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_timestamps(text: str) -> tuple[list[str], int]:
+    valid, seen_ok, seen_bad, dropped = list[str](), set[str](), set[str](), 0
+    for cand in _ISO_RE.findall(text):
+        if cand in seen_ok:
+            continue
+        if cand in seen_bad:
+            dropped += 1
+        elif isinstance(parsed := al.TS_SPEC.parse(cand), str):
+            seen_ok.add(parsed)
+            valid.append(parsed)
+        else:
+            seen_bad.add(cand)
+            dropped += 1
+    return valid, dropped
 
 
 def _window(ts: list[str], now: int, start: str | None, end: str | None) -> tuple[str, str]:
@@ -193,7 +236,7 @@ def _parse_local_log(raw: str, backstop: m.SecretBackstop) -> _Parsed:
             try:
                 if isinstance(loaded := json.loads(s), dict):
                     rec = loaded
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 pass
         if rec is None:
             first = s.split(None, 1)[0]
@@ -251,18 +294,26 @@ def _parse_otel_jsonl(raw: str, backstop: m.SecretBackstop) -> _Parsed:
             else [rec]
         )
         for sp in spans:
+            if not any(k in sp for k in _SPAN_MARKERS):
+                dropped += len(sp)
+                continue
             dropped += sum(1 for k in sp if k not in _OTEL_KEYS)
             raw_st = sp.get("status", "OK")
-            code = raw_st.get("code") if isinstance(raw_st, dict) else raw_st
+            if isinstance(raw_st, dict):
+                dropped += sum(1 for k in raw_st if k != "code")
+                code = raw_st.get("code", 0)
+            else:
+                code = raw_st
             st = al.OTEL_STATUS_SPEC.parse(str(code).upper() if code is not None else "")
             dropped, errors = (
                 dropped + (st is None),
                 errors + (st in ("2", "ERROR", "STATUS_CODE_ERROR")),
             )
-            if (op_raw := sp.get("name") or sp.get("operation")) is not None:
-                op = al.IDENT_SPEC.parse(op_raw, backstop=backstop)
-                ops.add(op) if isinstance(op, str) else None
-                dropped += op is None
+            for op_key in ("name", "operation"):
+                if op_key in sp:
+                    op = al.IDENT_SPEC.parse(sp[op_key], backstop=backstop)
+                    ops.add(op) if isinstance(op, str) else None
+                    dropped += op is None
             if "startTimeUnixNano" in sp:
                 s_ns = al.NANO_SPEC.parse(sp.get("startTimeUnixNano"))
                 e_ns = al.NANO_SPEC.parse(sp.get("endTimeUnixNano", s_ns))
@@ -296,15 +347,16 @@ def _parse_otel_jsonl(raw: str, backstop: m.SecretBackstop) -> _Parsed:
 
 
 def _parse_dns_capture(raw: str, _backstop: m.SecretBackstop) -> _Parsed:
-    queries = total_ans = max_ans = errors = dropped = 0
-    max_ms, ts = 0.0, _ISO_RE.findall(raw)
+    queries = total_ans = max_ans = errors = 0
+    ts, dropped = _extract_timestamps(raw)
+    max_ms = 0.0
     for mw in _DIG_WHEN_RE.finditer(raw):
         try:
             dt = datetime.strptime(mw.group(1), "%a %b %d %H:%M:%S UTC %Y").replace(tzinfo=UTC)
             ts.append(dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
         except ValueError:
             dropped += 1
-    for block in re.split(r"(?=;;\s+Got answer:|;\s+<<>>\s+DiG\b)", raw):
+    for block in re.split(r"(?=;;[ \t]+Got answer:|;[ \t]+<<>>[ \t]+DiG\b)", raw):
         raw_st, raw_t = _DNS_ST_RE.findall(block), _DNS_MS_RE.findall(block)
         st = [p for s in raw_st if isinstance(p := al.DNS_STATUS_SPEC.parse(s), str)]
         times = [p for t in raw_t if isinstance(p := al.MS_SPEC.parse(t), float)]
@@ -338,23 +390,27 @@ def _parse_heaptrack(raw: str, _backstop: m.SecretBackstop) -> _Parsed:
                 ms[key] = mt.group(1)
                 break
         else:
-            if ":" in line and (mt := _HEAP_SZ_RE.search(line.split(":", 1)[1])):
+            if ":" in line:
                 for needle, key in _HEAP_SIZES:
-                    if needle in low:
+                    if needle in low and (mt := _HEAP_SZ_RE.search(line.split(":", 1)[1])):
                         ms[key] = round(float(mt.group(1)) * _MULT[mt.group(2).lower()])
+                        break
     if not ms:
         raise ValueError("No valid heaptrack metrics found.")
-    return ms, _ISO_RE.findall(raw), 0
+    ts, dropped = _extract_timestamps(raw)
+    return ms, ts, dropped
 
 
 def _parse_sysdiagnose(bundle: list[bytes]) -> _Parsed:
     if not bundle:
         raise ValueError("No text diagnostic files found in sysdiagnose bundle.")
-    mach = unans = vfs = sock = 0
+    mach = unans = vfs = sock = dropped = 0
     ts: list[str] = []
     for raw_bytes in bundle:
         text = raw_bytes.decode("utf-8", "replace")
-        ts.extend(_ISO_RE.findall(text))
+        chunk_ts, chunk_dropped = _extract_timestamps(text)
+        ts.extend(chunk_ts)
+        dropped += chunk_dropped
         for line in text.splitlines():
             low = line.lower()
             mach += bool(_MACH_RE.search(line))
@@ -370,7 +426,7 @@ def _parse_sysdiagnose(bundle: list[bytes]) -> _Parsed:
             "socket_error_events": sock,
         },
         ts,
-        0,
+        dropped,
     )
 
 
@@ -387,9 +443,16 @@ def collect_evidence(
 ) -> m.CollectionResult:
     """Collect an allowlisted structured Fact (zero free text reaches the store)."""
     r, layer = request, al.COLLECTOR_ALLOWLISTS[kind].layer
+    validate_lease_boundary(r.lease, r.target, r.backstop)
+    al.validate_identifier(r.instance_id, "instance_id", backstop=r.backstop)
+    for wname, wval in (("window_start", r.window_start), ("window_end", r.window_end)):
+        if wval is not None and al.TS_SPEC.parse(wval, backstop=r.backstop) is None:
+            raise ValueError(f"{wname} must be a valid ISO-8601 timestamp with timezone.")
 
     def deny(reason: m.AuditReason) -> m.CollectionResult:
-        return record_denial(r.lease, r.now_epoch, r.target, layer, reason, r.audit_log)
+        return record_denial(
+            r.lease, r.now_epoch, r.target, layer, reason, r.audit_log, backstop=r.backstop
+        )
 
     if denial := check_lease_preconditions(
         lease=r.lease,

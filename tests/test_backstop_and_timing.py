@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import sqlite3
+import tarfile
 import time
 import urllib.parse
+import zipfile
 from typing import TYPE_CHECKING
 
 import pytest
@@ -62,6 +67,8 @@ def test_store_backstop_refuses_detected_secrets_across_all_fields_and_classes(
     tmp_path: Path, fake_secrets: FakeSecrets
 ) -> None:
     s = fake_secrets
+    neutral = "abc123456"
+    b64_uri = base64.b64encode(json.dumps({"api_key": neutral}).encode()).decode()
     secret_samples = [
         s.pem_full,
         s.pem_trunc,
@@ -83,15 +90,23 @@ def test_store_backstop_refuses_detected_secrets_across_all_fields_and_classes(
         f"Authorization: ApiKey {s.kv}",
         f'Authorization: Digest username="u", response="{s.kv}"',
         f"Authorization: Bearer\n  {s.bearer}",
+        f"Authorization:+Bearer+{s.bearer}",
         f"Bearer {s.bearer}",
         f"Basic {s.bearer}",
         "".join(["postgres", "://", "svc", ":", s.kv, "@db.internal/app"]),
         f"api_key={s.kv}",
         f'api_key="{s.kv}',
         f"api_key:\n{s.kv}",
+        f"private-key={neutral}",
         json.dumps({"api_key": s.kv}),
         json.dumps({"msg": json.dumps({"api_token": s.kv})}),
         f"https://x.test/?api_key%3D{s.kv}",
+        f"https://x.test/?q=api_key%253D{neutral}",
+        f"gh%70_{s.ghp[4:]}",
+        f"s%6b-{s.sk[3:]}",
+        f"form={s.pem_open.replace(' ', '+')}%0A{s.pem_body}",
+        f"data:application/json;base64,{b64_uri}",
+        f"{s.ghp[:10]}\n{s.ghp[10:]}",
         urllib.parse.quote(s.pem_trunc, safe=""),
     ]
     for sample in secret_samples:
@@ -149,6 +164,76 @@ def test_store_backstop_refuses_detected_secrets_across_all_fields_and_classes(
         with pytest.raises(UnredactedWriteError):
             store.write_raw_artifact(f"Authorization: Bearer {s.bearer}\n")
         assert store.all_facts() == ()
+
+
+def test_store_backstop_enforced_on_populated_sqlite_reopen_and_reads(
+    tmp_path: Path, fake_secrets: FakeSecrets
+) -> None:
+    class _AllowAll:
+        def contains_secret(self, _text: str) -> bool:
+            return False
+
+    bad_fact = Fact.create(
+        role="control",
+        instance_id="h1",
+        provenance=_prov(),
+        metrics={"a": 1},
+        summary=f"leak {fake_secrets.ghp}",
+    )
+    store_dir = tmp_path / "reopen_store"
+    with FactStore(store_dir, backstop=_AllowAll()) as permissive:
+        permissive.append(bad_fact)
+
+    # Reopening a populated SQLite store with DEFAULT_SECRET_BACKSTOP refuses the secret.
+    with pytest.raises(UnredactedWriteError):
+        FactStore(store_dir)
+
+    # Tampering facts.jsonl on a populated store also fails closed on reopen.
+    store2_dir = tmp_path / "tamper_jsonl_store"
+    clean_fact = Fact.create(
+        role="control", instance_id="h1", provenance=_prov(), metrics={"a": 1}, summary="clean"
+    )
+    with FactStore(store2_dir) as s2:
+        s2.append(clean_fact)
+    with (store2_dir / "facts.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(bad_fact.to_dict()) + "\n")
+    with pytest.raises(UnredactedWriteError):
+        FactStore(store2_dir)
+
+    # Even if SQLite is mutated while the store is open, get/query/all_facts refuse secrets.
+    store3_dir = tmp_path / "live_read_store"
+    with FactStore(store3_dir) as s3:
+        ref = s3.write_raw_artifact("clean artifact\n")
+        (store3_dir / ref).write_text(f"api_key={fake_secrets.kv}\n", encoding="utf-8")
+        with pytest.raises(UnredactedWriteError):
+            s3.read_raw_artifact(ref)
+
+        conn = sqlite3.connect(store3_dir / "facts.sqlite3")
+        try:
+            conn.execute(
+                "INSERT INTO facts"
+                " (fact_id,role,target,layer,instance_id,collector,redaction_applied,fact_json)"
+                " VALUES (?,?,?,?,?,?,1,?)",
+                (
+                    str(bad_fact.fact_id),
+                    bad_fact.role,
+                    bad_fact.provenance.target,
+                    int(bad_fact.provenance.layer),
+                    bad_fact.instance_id,
+                    bad_fact.provenance.collector,
+                    json.dumps(bad_fact.to_dict()),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(UnredactedWriteError):
+            s3.get(bad_fact.fact_id)
+        with pytest.raises(UnredactedWriteError):
+            s3.query(role="control")
+        with pytest.raises(UnredactedWriteError):
+            s3.all_facts()
 
 
 def test_benign_r3_and_r4_logs_have_zero_false_positives(tmp_path: Path) -> None:
@@ -227,19 +312,34 @@ def test_1mb_inputs_complete_under_one_second_for_every_collector_and_backstop(
         (
             "1mb_tok_many_wrapped_lines",
             ("tok=" + s.ghp[:8] + "\n" + ("a" * 20 + "\n") * 48_000)[:target_bytes],
-            False,
+            True,
         ),
+        ("1mb_tok_wrapped_nonmatch", ("tok=ghp_1\n!\n" * 90_000)[:target_bytes], False),
         (
             "1mb_pct_encoded_noise",
             ("https://x.test/?q=" + ("%41%42%43%44" * 85_000))[:target_bytes],
             False,
         ),
+        ("1mb_pct_all_percent_20", ("%20" * 340_000)[:target_bytes], False),
+        ("1mb_pct_double_percent_25", ("%2541" * 200_000)[:target_bytes], False),
         (
             "1mb_pct_encoded_many_tokens",
             (("https://x.test/?a=%20 " * 46_000) + f"https://x.test/?api_key%3D{s.kv}")[
                 -target_bytes:
             ],
             True,
+        ),
+        (
+            "1mb_plus_authorization_benign",
+            ("Authorization:+failed+for+alice\n" * 32_000)[:target_bytes],
+            False,
+        ),
+        (
+            "1mb_b64_uri_benign",
+            ("data:text/plain;base64,SGVsbG8gd29ybGQsIHRoaXMgaXMgYmVuaWduIQ==\n" * 16_000)[
+                :target_bytes
+            ],
+            False,
         ),
         ("1mb_many_unclosed_braces", ("{ not json " * 95_000)[:target_bytes], False),
         (
@@ -261,6 +361,13 @@ def test_1mb_inputs_complete_under_one_second_for_every_collector_and_backstop(
             ("Authorization: failed for user alice\n" * 28_000)[:target_bytes],
             False,
         ),
+        ("1mb_many_api_key_benign", ("api_key=required " * 60_000)[:target_bytes], False),
+        ("1mb_many_bearer_benign", ("Bearer " * 150_000)[:target_bytes], False),
+        (
+            "1mb_eyj_repeat",
+            (("eyJ" + "a" * 9) * (target_bytes // 12)).ljust(target_bytes, "a")[:target_bytes],
+            False,
+        ),
     ]
 
     for name, payload, expected in backstop_cases:
@@ -272,9 +379,30 @@ def test_1mb_inputs_complete_under_one_second_for_every_collector_and_backstop(
         assert elapsed_s < 1.0, f"Backstop {name} took {elapsed_s:.3f}s (>= 1.0s)"
         print(f"TIMING backstop {name}: {elapsed_s * 1000:.2f} ms (hit={hit})")
 
-    # 1 MB timing through EVERY collector end-to-end into FactStore
+    # 1 MB timing through EVERY collector end-to-end into FactStore (including adversarial shapes)
     log_1mb = tmp_path / "one_mb.log"
-    log_1mb.write_text(backstop_cases[9][1], encoding="utf-8")
+    log_1mb.write_text(
+        ((json.dumps({"ts": "2026-12-07T18:00:00Z", "api_key": s.kv}) + "\n") * 18_000)[
+            :target_bytes
+        ],
+        encoding="utf-8",
+    )
+
+    wide_obj: dict[str, str] = {"ts": "2026-12-07T18:00:00Z", "level": "INFO"}
+    for idx in range(42_000):
+        wide_obj[f"k{idx:05d}"] = "x1234567890"
+    log_wide = tmp_path / "one_mb_wide.log"
+    log_wide.write_text(json.dumps(wide_obj), encoding="utf-8")
+
+    log_ts = tmp_path / "one_mb_ts.log"
+    log_ts.write_text(
+        "\n".join(
+            f"2026-12-07T{(i // 3600) % 24:02d}:{(i % 3600) // 60:02d}:{i % 60:02d}Z"
+            " INFO latency_ms=1"
+            for i in range(30_000)
+        )[:target_bytes],
+        encoding="utf-8",
+    )
 
     otel_line = (
         json.dumps(
@@ -298,6 +426,9 @@ def test_1mb_inputs_complete_under_one_second_for_every_collector_and_backstop(
     dns_1mb = tmp_path / "one_mb_dns.txt"
     dns_1mb.write_text(dns_block * (target_bytes // len(dns_block)), encoding="utf-8")
 
+    dns_spaces = tmp_path / "one_mb_dns_spaces.txt"
+    dns_spaces.write_text(";; Got answer:\nstatus: NOERROR\n" + (" " * 999_000), encoding="utf-8")
+
     heap_1mb = tmp_path / "one_mb_heap.txt"
     heap_head = (
         "total runtime: 18.45s.\n"
@@ -306,6 +437,27 @@ def test_1mb_inputs_complete_under_one_second_for_every_collector_and_backstop(
     )
     heap_1mb.write_text(
         (heap_head + (f"noise api_key={s.kv}\n" * 30_000))[:target_bytes], encoding="utf-8"
+    )
+
+    heap_digits = tmp_path / "one_mb_heap_digits.txt"
+    heap_digits.write_text(
+        "total runtime: 1.0s.\npeak heap memory consumption: " + ("9" * 999_900) + "\n",
+        encoding="utf-8",
+    )
+
+    heap_rt_digits = tmp_path / "one_mb_heap_rt_digits.txt"
+    heap_rt_digits.write_text(
+        "total runtime: " + ("9" * 999_950) + "\ncalls to allocation functions: 1\n",
+        encoding="utf-8",
+    )
+
+    heap_colons = tmp_path / "one_mb_heap_colons.txt"
+    heap_colons.write_text(
+        heap_head
+        + (("calls to allocation functions" + (": " * 200) + "1\n") * 2_000)[
+            : target_bytes - len(heap_head)
+        ],
+        encoding="utf-8",
     )
 
     sys_dir = tmp_path / "one_mb_sys"
@@ -318,6 +470,17 @@ def test_1mb_inputs_complete_under_one_second_for_every_collector_and_backstop(
         ("0x00001003 0xffff0001 receive - 0 --- 1 vfs-daemon\n" * 10_000)[:500_000],
         encoding="utf-8",
     )
+    sys_tar = tmp_path / "one_mb_sys.tar.gz"
+    with tarfile.open(sys_tar, "w:gz") as tf:
+        for nm in ("kernel.log", "lsmp.txt"):
+            raw_b = (sys_dir / nm).read_bytes()
+            ti = tarfile.TarInfo(nm)
+            ti.size = len(raw_b)
+            tf.addfile(ti, io.BytesIO(raw_b))
+    sys_zip = tmp_path / "one_mb_sys.zip"
+    with zipfile.ZipFile(sys_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for nm in ("kernel.log", "lsmp.txt"):
+            zf.writestr(nm, (sys_dir / nm).read_bytes())
 
     with FactStore(tmp_path / "bench_store") as store:
         req = CollectionRequest(
@@ -328,18 +491,26 @@ def test_1mb_inputs_complete_under_one_second_for_every_collector_and_backstop(
             now_epoch=1000,
             store=store,
         )
-        cases: tuple[tuple[CollectorKind, Path], ...] = (
-            ("local-log", log_1mb),
-            ("otel-jsonl", otel_1mb),
-            ("dns-capture", dns_1mb),
-            ("heaptrack", heap_1mb),
-            ("sysdiagnose", sys_dir),
+        cases: tuple[tuple[str, CollectorKind, Path], ...] = (
+            ("local-log_json_secrets", "local-log", log_1mb),
+            ("local-log_wide_json", "local-log", log_wide),
+            ("local-log_30k_ts", "local-log", log_ts),
+            ("otel-jsonl_spans", "otel-jsonl", otel_1mb),
+            ("dns-capture_blocks", "dns-capture", dns_1mb),
+            ("dns-capture_spaces", "dns-capture", dns_spaces),
+            ("heaptrack_noise", "heaptrack", heap_1mb),
+            ("heaptrack_1mb_digits", "heaptrack", heap_digits),
+            ("heaptrack_1mb_rt_digits", "heaptrack", heap_rt_digits),
+            ("heaptrack_colons", "heaptrack", heap_colons),
+            ("sysdiagnose_dir", "sysdiagnose", sys_dir),
+            ("sysdiagnose_tar_gz", "sysdiagnose", sys_tar),
+            ("sysdiagnose_zip", "sysdiagnose", sys_zip),
         )
-        for kind, path in cases:
+        for label, kind, path in cases:
             t0 = time.perf_counter()
             res = collect_evidence(kind, path, req)
             elapsed_s = time.perf_counter() - t0
             assert res.fact is not None
-            assert elapsed_s < 1.0, f"Collector {kind} took {elapsed_s:.3f}s (>= 1.0s)"
-            print(f"TIMING collector {kind}: {elapsed_s * 1000:.2f} ms")
-        assert store.verify_integrity() == 5
+            assert elapsed_s < 1.0, f"Collector {label} took {elapsed_s:.3f}s (>= 1.0s)"
+            print(f"TIMING collector {label}: {elapsed_s * 1000:.2f} ms")
+        assert store.verify_integrity() >= 11

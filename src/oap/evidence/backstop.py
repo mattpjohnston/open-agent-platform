@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import re
 from typing import TYPE_CHECKING
 
@@ -43,17 +44,56 @@ _KV_RE = re.compile(
     r"(?![A-Za-z_][A-Za-z0-9_.]*[\(\[])\\?[\"']?[A-Za-z0-9._~+/=!-]{6,}"
 )
 _TOK_HINTS = ("gh", "github_pat_", "sk-", "sk_", "ya29.", "AIza", "AKIA", "ASIA", "xox", "eyJ")
-_KV_HINTS = ("token", "api_key", "api-key", "apikey", "secret", "password", "passwd", "private_")
-_HEX_MAP = {f"%{i:02x}": chr(i) for i in range(256)} | {f"%{i:02X}": chr(i) for i in range(256)}
-_PCT_RE = re.compile(r"%[0-9A-Fa-f]{2}")
-_PCT_HINT_RE = re.compile(r"%(?:3[dD]|3[aA]|20|40|0[aA]|2[eEfFdD]|5[fF])")
+_KV_HINTS = (
+    "token",
+    "api_key",
+    "api-key",
+    "apikey",
+    "secret",
+    "password",
+    "passwd",
+    "private_",
+    "private-",
+)
+_PLUS_HINTS = ("private+key", "bearer+", "basic+", "authorization")
+_WRAPPED_TOK_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|sk-(?:proj-|live-|test-)?|sk_(?:live|test)_|"
+    r"ya29\.|AIza|AKIA|ASIA|xox[baprs]-)"
+    r"(?:[A-Za-z0-9._-]{0,64}\r?\n[ \t]{0,8}){1,2}[A-Za-z0-9._-]{1,64}"
+)
+_B64_URI_RE = re.compile(r";base64,([A-Za-z0-9+/=_-]{16,4096})", re.I)
+_HEX_2 = {
+    f"{a}{b}": chr((int(a, 16) << 4) | int(b, 16))
+    for a in "0123456789abcdefABCDEF"
+    for b in "0123456789abcdefABCDEF"
+}
 
 
-def _scan(text: str, *, include_kv: bool) -> bool:
+def _unquote(text: str) -> str:
+    parts = text.split("%")
+    if len(parts) == 1:
+        return text
+    out = [parts[0]]
+    for part in parts[1:]:
+        if len(part) >= 2 and (ch := _HEX_2.get(part[:2])) is not None:
+            out.append(ch)
+            out.append(part[2:])
+        else:
+            out.append("%")
+            out.append(part)
+    return "".join(out)
+
+
+def _scan(text: str, *, include_kv: bool, allow_b64: bool = True) -> bool:
     if "PRIVATE KEY" in text and _PEM_RE.search(text):
         return True
-    if any(h in text for h in _TOK_HINTS) and _TOKEN_RE.search(text):
-        return True
+    if any(h in text for h in _TOK_HINTS):
+        if _TOKEN_RE.search(text):
+            return True
+        if "\n" in text:
+            for mt in _WRAPPED_TOK_RE.finditer(text):
+                if _TOKEN_RE.search(re.sub(r"\r?\n[ \t]*", "", mt.group(0))):
+                    return True
     if "://" in text and _USERINFO_RE.search(text):
         return True
     if not include_kv:
@@ -63,11 +103,31 @@ def _scan(text: str, *, include_kv: bool) -> bool:
         return True
     if ("bearer" in low or "basic" in low) and _BEARER_RE.search(text):
         return True
-    return (
+    if (
         ("=" in text or ":" in text)
         and any(h in low for h in _KV_HINTS)
         and bool(_KV_RE.search(text))
-    )
+    ):
+        return True
+    if allow_b64 and ";base64," in low:
+        for mt in _B64_URI_RE.finditer(text):
+            raw = mt.group(1).replace("-", "+").replace("_", "/")
+            raw += "=" * (-len(raw) % 4)
+            try:
+                decoded = base64.b64decode(raw, validate=False).decode("utf-8", "ignore")
+            except ValueError:
+                continue
+            if decoded and _scan(decoded, include_kv=include_kv, allow_b64=False):
+                return True
+    return False
+
+
+def _scan_with_plus(text: str, *, include_kv: bool) -> bool:
+    if _scan(text, include_kv=include_kv):
+        return True
+    if "+" in text and any(h in text.lower() for h in _PLUS_HINTS):
+        return _scan(text.replace("+", " "), include_kv=include_kv)
+    return False
 
 
 class DefaultSecretBackstop:
@@ -79,11 +139,18 @@ class DefaultSecretBackstop:
     def contains_secret(self, text: str) -> bool:
         if not text:
             return False
-        if _scan(text, include_kv=self._include_kv):
+        if _scan_with_plus(text, include_kv=self._include_kv):
             return True
-        if "%" in text and _PCT_HINT_RE.search(text):
-            decoded = _PCT_RE.sub(lambda m: _HEX_MAP[m.group(0)], text)
-            return decoded != text and _scan(decoded, include_kv=self._include_kv)
+        cur = text
+        for _ in range(2):
+            if "%" not in cur:
+                break
+            decoded = _unquote(cur)
+            if decoded == cur:
+                break
+            if _scan_with_plus(decoded, include_kv=self._include_kv):
+                return True
+            cur = decoded
         return False
 
 

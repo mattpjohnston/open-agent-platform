@@ -8,8 +8,12 @@ import os
 from typing import TYPE_CHECKING
 
 from oap import models as m
-from oap.evidence.allowlist import validate_identifier
-from oap.evidence.backstop import DEFAULT_SECRET_BACKSTOP, assert_fact_safe
+from oap.evidence.allowlist import SOURCE_HASH_SPEC, validate_identifier
+from oap.evidence.backstop import (
+    DEFAULT_SECRET_BACKSTOP,
+    UnredactedWriteError,
+    assert_fact_safe,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -18,14 +22,31 @@ if TYPE_CHECKING:
     from oap.evidence.store import FactStore
 
 
+def _validate_audit_entry(entry: m.AuditEntry, backstop: m.SecretBackstop) -> None:
+    validate_identifier(entry.actor, "audit.actor", backstop=backstop)
+    validate_identifier(entry.lease_id, "audit.lease_id", backstop=backstop)
+    validate_identifier(entry.target, "audit.target", backstop=backstop)
+
+
+def validate_lease_boundary(lease: m.AccessLease, target: str, backstop: m.SecretBackstop) -> None:
+    validate_identifier(lease.actor, "lease.actor", backstop=backstop)
+    validate_identifier(lease.lease_id, "lease.lease_id", backstop=backstop)
+    validate_identifier(lease.target, "lease.target", backstop=backstop)
+    validate_identifier(target, "target", backstop=backstop)
+
+
 class AuditLog:
     """Append-only AuditEntry log backed by JSONL or in-memory storage."""
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(
+        self, path: Path | None = None, *, backstop: m.SecretBackstop = DEFAULT_SECRET_BACKSTOP
+    ) -> None:
         self.path = path.resolve() if path is not None else None
+        self._backstop = backstop
         self._memory: list[m.AuditEntry] = []
 
     def append(self, entry: m.AuditEntry) -> None:
+        _validate_audit_entry(entry, self._backstop)
         if self.path is None:
             self._memory.append(entry)
             return
@@ -38,11 +59,15 @@ class AuditLog:
 
     def entries(self) -> tuple[m.AuditEntry, ...]:
         if self.path is None:
-            return tuple(self._memory)
-        if not self.path.is_file():
+            out = tuple(self._memory)
+        elif not self.path.is_file():
             return ()
-        lines = self.path.read_text(encoding="utf-8").splitlines()
-        return tuple(m.AuditEntry.from_dict(json.loads(ln)) for ln in lines if ln.strip())
+        else:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+            out = tuple(m.AuditEntry.from_dict(json.loads(ln)) for ln in lines if ln.strip())
+        for entry in out:
+            _validate_audit_entry(entry, self._backstop)
+        return out
 
 
 def check_lease_preconditions(
@@ -71,7 +96,10 @@ def record_denial(
     layer: m.SignalLayer,
     reason: m.AuditReason,
     audit_log: AuditLog | None = None,
+    *,
+    backstop: m.SecretBackstop = DEFAULT_SECRET_BACKSTOP,
 ) -> m.CollectionResult:
+    validate_lease_boundary(lease, target, backstop)
     entry = m.AuditEntry(
         now_epoch, lease.actor, lease.lease_id, target, layer, None, 0, False, reason
     )
@@ -98,6 +126,18 @@ def collect_fact(
     _prechecked: bool = False,
 ) -> m.CollectionResult:
     """Enforce a read-only lease, verify backstop safety, and emit a structured Fact."""
+    validate_lease_boundary(lease, provenance.target, backstop)
+    validate_identifier(instance_id, "instance_id", backstop=backstop)
+    validate_identifier(provenance.collector, "provenance.collector", backstop=backstop)
+    validate_identifier(provenance.tool_version, "provenance.tool_version", backstop=backstop)
+    if backstop.contains_secret(provenance.source):
+        raise UnredactedWriteError("provenance.source must not contain detected secrets.")
+    if SOURCE_HASH_SPEC.parse(provenance.source, backstop=backstop) is None:
+        raise ValueError("provenance.source must be a valid sha256 source digest.")
+    for key, val in metrics.items():
+        validate_identifier(key, "metric_key", backstop=backstop)
+        if isinstance(val, str):
+            raise ValueError(f"Metric {key!r} must be numeric or boolean, not free text.")
     if not _prechecked and (
         denial := check_lease_preconditions(
             lease=lease,
@@ -108,10 +148,14 @@ def collect_fact(
         )
     ):
         return record_denial(
-            lease, now_epoch, provenance.target, provenance.layer, denial, audit_log
+            lease,
+            now_epoch,
+            provenance.target,
+            provenance.layer,
+            denial,
+            audit_log,
+            backstop=backstop,
         )
-    validate_identifier(instance_id, "instance_id", backstop=backstop)
-    validate_identifier(provenance.target, "provenance.target", backstop=backstop)
     fact = m.Fact.create(
         role=role,
         instance_id=instance_id,
@@ -133,6 +177,7 @@ def collect_fact(
             provenance.layer,
             m.AuditReason.BYTE_CAP_EXCEEDED,
             audit_log,
+            backstop=backstop,
         )
     if store is not None:
         store.append(fact)

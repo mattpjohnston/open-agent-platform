@@ -195,6 +195,44 @@ def test_collectors_handle_null_otel_lists_and_dig_utc_when_dates(tmp_path: Path
     assert res_dig.fact.provenance.window_start == "2026-12-07T18:01:00Z"
 
 
+def test_otel_collector_ignores_non_span_objects_and_handles_empty_status_and_falsy_names(
+    tmp_path: Path,
+) -> None:
+    req = CollectionRequest(
+        lease=_lease(), role="control", instance_id="h1", target="storage-client", now_epoch=1000
+    )
+    only_noise = tmp_path / "noise.jsonl"
+    only_noise.write_text(json.dumps({"hello": "world"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="No valid OTel spans"):
+        collect_evidence("otel-jsonl", only_noise, req)
+
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_text(
+        "\n".join(
+            [
+                json.dumps({"hello": "world"}),
+                json.dumps({"name": 0, "duration_ms": 5.0, "status": {}}),
+                json.dumps(
+                    {"name": "", "duration_ms": 15.0, "status": {"code": 1, "message": "x"}}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res = collect_evidence("otel-jsonl", mixed, req)
+    assert res.fact is not None
+    assert res.fact.metrics_dict() == {
+        "error_span_count": 0,
+        "max_duration_ms": 15.0,
+        "mean_duration_ms": 10.0,
+        "span_count": 2,
+        "unique_operations": 0,
+    }
+    # 1 non-span key + name=0 + name="" + status.message = 4 dropped fields; status={} is valid.
+    assert res.dropped_fields == 4
+
+
 def _add_tar_special(tf: tarfile.TarFile, name: str, kind: bytes, linkname: str = "") -> None:
     ti = tarfile.TarInfo(name)
     ti.type = kind

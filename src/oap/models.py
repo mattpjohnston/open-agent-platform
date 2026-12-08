@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
@@ -15,6 +16,8 @@ FactId = NewType("FactId", str)
 LeaseId = NewType("LeaseId", str)
 FactRole = Literal["control", "variable", "repro"]
 MetricValue = float | int | str | bool
+IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
+_FACT_ID_RE = re.compile(r"^fact_[0-9a-f]{16}$")
 _ROLES = frozenset({"control", "variable", "repro"})
 
 
@@ -41,6 +44,12 @@ class SecretBackstop(Protocol):
 def _str(v: object, name: str) -> str:
     if not isinstance(v, str) or not v.strip():
         raise ValueError(f"{name} must be a non-empty string.")
+    return v
+
+
+def _ident(v: object, name: str) -> str:
+    if not isinstance(v, str) or not IDENT_RE.fullmatch(v):
+        raise ValueError(f"{name} must be a bounded identifier (1-64 safe chars).")
     return v
 
 
@@ -80,8 +89,9 @@ class Provenance:
     def __post_init__(self) -> None:
         if self.redaction_applied is not True or not isinstance(self.layer, SignalLayer):
             raise ValueError("Provenance requires redaction_applied=True and SignalLayer.")
-        for f in ("source", "target", "tool_version", "collector"):
-            _str(getattr(self, f), f)
+        _str(self.source, "source")
+        for f in ("target", "tool_version", "collector"):
+            _ident(getattr(self, f), f)
         if _ts(self.window_end, "window_end") < _ts(self.window_start, "window_start"):
             raise ValueError("Provenance.window_end must not precede window_start.")
 
@@ -110,7 +120,7 @@ class AccessLease:
         if self.read_only is not True or not isinstance(self.max_layer, SignalLayer):
             raise ValueError("AccessLease requires read_only=True and SignalLayer.")
         for f in ("lease_id", "actor", "target"):
-            _str(getattr(self, f), f)
+            _ident(getattr(self, f), f)
         _int(self.max_bytes, "max_bytes", 1)
         _int(self.expires_at_epoch, "expires_at_epoch", 1)
         q = self.max_qps
@@ -134,7 +144,10 @@ class AuditEntry:
         _int(self.timestamp_epoch, "timestamp_epoch")
         _int(self.bytes_returned, "bytes_returned")
         for f in ("actor", "lease_id", "target"):
-            _str(getattr(self, f), f)
+            _ident(getattr(self, f), f)
+        valid_fid = self.fact_id is None or (
+            isinstance(self.fact_id, str) and bool(_FACT_ID_RE.fullmatch(self.fact_id))
+        )
         ok = (
             self.fact_id is not None and self.reason is AuditReason.OK
             if self.allowed
@@ -142,7 +155,7 @@ class AuditEntry:
         )
         if not (
             isinstance(self.allowed, bool)
-            and (self.fact_id is None or isinstance(self.fact_id, str))
+            and valid_fid
             and isinstance(self.layer, SignalLayer)
             and isinstance(self.reason, AuditReason)
             and ok
@@ -176,7 +189,7 @@ class Fact:
             raise ValueError("Fact requires redaction_applied=True and valid role.")
         if not isinstance(self.summary, str):
             raise ValueError("Fact.summary must be a string.")
-        _str(self.instance_id, "instance_id")
+        _ident(self.instance_id, "instance_id")
         _int(self.redactions_count, "redactions_count")
         if self.raw_artifact_ref is not None:
             _str(self.raw_artifact_ref, "raw_artifact_ref")

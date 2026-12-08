@@ -75,19 +75,28 @@ class FactStore:
         self.jsonl_path, self.db_path = self.root / "facts.jsonl", self.root / "facts.sqlite3"
         self._artifacts_dir, self._backstop = self.root / "artifacts", backstop
         self._conn = sqlite3.connect(self.db_path, isolation_level=None)
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.execute("PRAGMA busy_timeout = 5000")
-        self._conn.executescript(_SCHEMA)
-        row = self._conn.execute("SELECT COUNT(*) FROM facts").fetchone()
-        if not (row and int(row[0]) > 0) and (facts := self._load_jsonl()):
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                for fact in facts:
-                    self._conn.execute(_INS, _row(fact, _dump(fact)))
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+        try:
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.execute("PRAGMA busy_timeout = 5000")
+            self._conn.executescript(_SCHEMA)
+            row = self._conn.execute("SELECT COUNT(*) FROM facts").fetchone()
+            if row and int(row[0]) > 0:
+                for db_row in self._conn.execute("SELECT fact_json FROM facts").fetchall():
+                    self._decode_checked(str(db_row[0]))
+                if self.jsonl_path.is_file():
+                    self._load_jsonl()
+            elif facts := self._load_jsonl():
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for fact in facts:
+                        self._conn.execute(_INS, _row(fact, _dump(fact)))
+                    self._conn.execute("COMMIT")
+                except Exception:
+                    self._conn.execute("ROLLBACK")
+                    raise
+        except Exception:
+            self._conn.close()
+            raise
 
     def close(self) -> None:
         self._conn.close()
@@ -103,6 +112,14 @@ class FactStore:
         if not cand.is_relative_to(root) or cand == root:
             raise FactIntegrityError(f"Artifact reference escapes artifacts directory: {ref!r}")
         return cand
+
+    def _decode_checked(self, raw_json: str) -> Fact:
+        try:
+            fact = Fact.from_dict(json.loads(raw_json))
+        except (ValueError, json.JSONDecodeError) as err:
+            raise FactIntegrityError(f"Corrupt stored Fact: {err}") from err
+        assert_fact_safe(fact, self._backstop)
+        return fact
 
     def _load_jsonl(self) -> list[Fact]:
         if not self.jsonl_path.is_file():
@@ -146,7 +163,10 @@ class FactStore:
         cand = self._resolve_artifact(ref)
         if not cand.is_file():
             raise FileNotFoundError(f"Raw artifact not found: {ref}")
-        return cand.read_text(encoding="utf-8")
+        text = cand.read_text(encoding="utf-8")
+        if contains_detected_secret(text, self._backstop):
+            raise UnredactedWriteError(f"Artifact {ref} contains a detected secret.")
+        return text
 
     def append(self, fact: Fact) -> bool:
         """Persist an immutable Fact to SQLite and JSONL. Returns False if already stored."""
@@ -180,7 +200,7 @@ class FactStore:
         row = self._conn.execute(
             "SELECT fact_json FROM facts WHERE fact_id = ?", (str(fact_id),)
         ).fetchone()
-        return Fact.from_dict(json.loads(str(row[0]))) if row is not None else None
+        return self._decode_checked(str(row[0])) if row is not None else None
 
     def query(
         self,
@@ -203,7 +223,7 @@ class FactStore:
             "limit": -1 if limit is None else limit,
         }
         rows = self._conn.execute(_QRY, params).fetchall()
-        return tuple(Fact.from_dict(json.loads(str(r[0]))) for r in rows)
+        return tuple(self._decode_checked(str(r[0])) for r in rows)
 
     def all_facts(self) -> tuple[Fact, ...]:
         return self.query()
@@ -214,8 +234,6 @@ class FactStore:
         if jsonl_facts != sqlite_facts:
             raise FactIntegrityError("JSONL and SQLite store contents diverged.")
         for fact in sqlite_facts:
-            if fact.raw_artifact_ref is not None and contains_detected_secret(
-                self.read_raw_artifact(fact.raw_artifact_ref), self._backstop
-            ):
-                raise FactIntegrityError(f"Artifact {fact.raw_artifact_ref} has detected secret.")
+            if fact.raw_artifact_ref is not None:
+                self.read_raw_artifact(fact.raw_artifact_ref)
         return len(sqlite_facts)
