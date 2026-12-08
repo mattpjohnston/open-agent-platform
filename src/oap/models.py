@@ -59,19 +59,42 @@ def _int(v: object, name: str, lo: int = 0) -> int:
     return v
 
 
-def _ts(v: str, name: str) -> datetime:
-    if (dt := datetime.fromisoformat(_str(v, name))).tzinfo is None:
-        raise ValueError(f"{name} must include a timezone offset: {v!r}")
+def _ts(v: object, name: str) -> datetime:
+    raw = _str(v, name)
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a valid ISO-8601 timestamp.") from None
+    if dt.tzinfo is None:
+        raise ValueError(f"{name} must include a timezone offset.")
     return dt
 
 
-def _metric(k: str, v: object) -> MetricValue:
+def _metric(v: object) -> MetricValue:
     if isinstance(v, (bool, int, str)) or (isinstance(v, float) and math.isfinite(v)):
         return v
-    raise ValueError(f"Invalid metric value for {k!r}: {v!r}")
+    raise ValueError("Fact metric values must be finite numbers, booleans, or strings.")
+
+
+def _layer(v: object) -> SignalLayer:
+    n = _int(v, "layer", 1)
+    try:
+        return SignalLayer(n)
+    except ValueError:
+        raise ValueError("layer must be a valid SignalLayer (1-4).") from None
+
+
+def _reason(v: object) -> AuditReason:
+    raw = _str(v, "reason")
+    try:
+        return AuditReason(raw)
+    except ValueError:
+        raise ValueError("reason must be a valid AuditReason.") from None
 
 
 def _pick(cls: type[Any], d: Mapping[str, object]) -> dict[str, Any]:
+    if not isinstance(d, Mapping):
+        raise ValueError(f"{cls.__name__} data must be a mapping.")
     return {f.name: d.get(f.name) for f in fields(cls)}
 
 
@@ -101,7 +124,7 @@ class Provenance:
     @classmethod
     def from_dict(cls, d: Mapping[str, object]) -> Provenance:
         data = _pick(cls, d)
-        data["layer"] = SignalLayer(_int(data["layer"], "layer", 1))
+        data["layer"] = _layer(data["layer"])
         return cls(**data)
 
 
@@ -168,8 +191,8 @@ class AuditEntry:
     @classmethod
     def from_dict(cls, d: Mapping[str, object]) -> AuditEntry:
         data = _pick(cls, d)
-        data["layer"] = SignalLayer(_int(data["layer"], "layer", 1))
-        data["reason"] = AuditReason(_str(data["reason"], "reason"))
+        data["layer"] = _layer(data["layer"])
+        data["reason"] = _reason(data["reason"])
         return cls(**data)
 
 
@@ -185,7 +208,12 @@ class Fact:
     raw_artifact_ref: str | None = None
 
     def __post_init__(self) -> None:
-        if self.provenance.redaction_applied is not True or self.role not in _ROLES:
+        if (
+            not isinstance(self.provenance, Provenance)
+            or self.provenance.redaction_applied is not True
+            or not isinstance(self.role, str)
+            or self.role not in _ROLES
+        ):
             raise ValueError("Fact requires redaction_applied=True and valid role.")
         if not isinstance(self.summary, str):
             raise ValueError("Fact.summary must be a string.")
@@ -199,7 +227,7 @@ class Fact:
             if prev is not None and key <= prev:
                 raise ValueError("Fact.metrics keys must be unique and sorted.")
             prev = key
-            _metric(k, v)
+            _metric(v)
         exp = Fact.compute_id(
             self.role,
             self.instance_id,
@@ -208,10 +236,12 @@ class Fact:
             self.summary,
             self.raw_artifact_ref,
         )
+        if not isinstance(self.fact_id, str):
+            raise ValueError("Fact.fact_id must be a string.")
         if not self.fact_id:
             object.__setattr__(self, "fact_id", exp)
         elif self.fact_id != exp:
-            raise ValueError(f"Fact.fact_id mismatch: expected {exp}, got {self.fact_id}.")
+            raise ValueError("Fact.fact_id does not match content hash.")
 
     def metrics_dict(self) -> dict[str, MetricValue]:
         return dict(self.metrics)
@@ -258,7 +288,7 @@ class Fact:
             role,
             instance_id,
             provenance,
-            tuple(sorted(metrics.items())),
+            tuple(sorted((_str(k, "metric"), _metric(v)) for k, v in metrics.items())),
             summary,
             redactions_count,
             raw_artifact_ref,
@@ -273,14 +303,15 @@ class Fact:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, object]) -> Fact:
+        if not isinstance(d, Mapping):
+            raise ValueError("Fact data must be a mapping.")
         prov, raw_m = d.get("provenance"), d.get("metrics")
         if not isinstance(prov, Mapping) or not isinstance(raw_m, Mapping):
             raise ValueError("Fact provenance and metrics must be mappings.")
         data = _pick(cls, d)
+        data["fact_id"] = _str(data["fact_id"], "fact_id")
         data["provenance"] = Provenance.from_dict(prov)
-        data["metrics"] = tuple(
-            sorted((_str(k, "m"), _metric(str(k), v)) for k, v in raw_m.items())
-        )
+        data["metrics"] = tuple(sorted((_str(k, "metric"), _metric(v)) for k, v in raw_m.items()))
         return cls(**data)
 
 

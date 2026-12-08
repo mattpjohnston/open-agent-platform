@@ -108,30 +108,47 @@ class FactStore:
         self.close()
 
     def _resolve_artifact(self, ref: str) -> Path:
-        root, cand = self._artifacts_dir.resolve(), (self.root / ref).resolve()
+        if not isinstance(ref, str) or "\x00" in ref:
+            raise FactIntegrityError("Invalid artifact reference.")
+        try:
+            root, cand = self._artifacts_dir.resolve(), (self.root / ref).resolve()
+        except (ValueError, OSError):
+            raise FactIntegrityError("Invalid artifact reference.") from None
         if not cand.is_relative_to(root) or cand == root:
-            raise FactIntegrityError(f"Artifact reference escapes artifacts directory: {ref!r}")
+            raise FactIntegrityError("Artifact reference escapes artifacts directory.")
         return cand
 
     def _decode_checked(self, raw_json: str) -> Fact:
         try:
-            fact = Fact.from_dict(json.loads(raw_json))
-        except (ValueError, json.JSONDecodeError) as err:
-            raise FactIntegrityError(f"Corrupt stored Fact: {err}") from err
+            loaded = json.loads(raw_json)
+        except json.JSONDecodeError:
+            raise FactIntegrityError("Corrupt stored Fact JSON.") from None
+        try:
+            fact = Fact.from_dict(loaded)
+        except ValueError as err:
+            raise FactIntegrityError(f"Corrupt stored Fact: {err}") from None
         assert_fact_safe(fact, self._backstop)
         return fact
 
     def _load_jsonl(self) -> list[Fact]:
         if not self.jsonl_path.is_file():
             return []
+        try:
+            content = self.jsonl_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise FactIntegrityError("Stored JSONL is not valid UTF-8.") from None
         facts: list[Fact] = []
-        for idx, line in enumerate(self.jsonl_path.read_text(encoding="utf-8").splitlines(), 1):
+        for idx, line in enumerate(content.splitlines(), 1):
             if not line.strip():
                 continue
             try:
-                fact = Fact.from_dict(json.loads(line))
-            except (ValueError, json.JSONDecodeError) as err:
-                raise FactIntegrityError(f"Corrupt JSONL at line {idx}: {err}") from err
+                loaded = json.loads(line)
+            except json.JSONDecodeError:
+                raise FactIntegrityError(f"Corrupt JSONL at line {idx}.") from None
+            try:
+                fact = Fact.from_dict(loaded)
+            except ValueError as err:
+                raise FactIntegrityError(f"Corrupt JSONL at line {idx}: {err}") from None
             assert_fact_safe(fact, self._backstop)
             facts.append(fact)
         return facts
@@ -146,7 +163,7 @@ class FactStore:
         target = self._artifacts_dir / name
         if target.exists():
             if target.read_bytes() != data:
-                raise FactImmutabilityError(f"Artifact conflict for {name}.")
+                raise FactImmutabilityError("Artifact content conflicts with stored hash.")
             return f"artifacts/{name}"
         tmp = self._artifacts_dir / f".{name}.{os.getpid()}.tmp"
         try:
@@ -161,11 +178,20 @@ class FactStore:
 
     def read_raw_artifact(self, ref: str) -> str:
         cand = self._resolve_artifact(ref)
-        if not cand.is_file():
-            raise FileNotFoundError(f"Raw artifact not found: {ref}")
-        text = cand.read_text(encoding="utf-8")
+        try:
+            exists = cand.is_file()
+        except OSError:
+            raise FactIntegrityError("Invalid artifact reference.") from None
+        if not exists:
+            raise FileNotFoundError("Raw artifact not found.")
+        try:
+            text = cand.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise FactIntegrityError("Stored artifact is not valid UTF-8.") from None
+        except OSError:
+            raise FactIntegrityError("Unable to read stored artifact.") from None
         if contains_detected_secret(text, self._backstop):
-            raise UnredactedWriteError(f"Artifact {ref} contains a detected secret.")
+            raise UnredactedWriteError("Artifact contains a detected secret.")
         return text
 
     def append(self, fact: Fact) -> bool:
@@ -181,8 +207,8 @@ class FactStore:
             ).fetchone()
             if existing is not None:
                 self._conn.execute("ROLLBACK")
-                if Fact.from_dict(json.loads(str(existing[0]))) != fact:
-                    raise FactImmutabilityError(f"Fact {fact.fact_id} conflicts with stored data.")
+                if self._decode_checked(str(existing[0])) != fact:
+                    raise FactImmutabilityError("Fact conflicts with stored data.")
                 return False
             self._conn.execute(_INS, _row(fact, payload))
             with self.jsonl_path.open("a", encoding="utf-8") as fh:
@@ -214,6 +240,8 @@ class FactStore:
     ) -> tuple[Fact, ...]:
         if limit is not None and (isinstance(limit, bool) or limit <= 0):
             raise ValueError("limit must be a positive integer.")
+        if layer is not None and not isinstance(layer, SignalLayer):
+            raise ValueError("layer must be a valid SignalLayer.")
         params = {
             "role": role,
             "target": target,

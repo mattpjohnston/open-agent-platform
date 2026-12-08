@@ -150,7 +150,10 @@ def validate_output_metrics(
     backstop: SecretBackstop = DEFAULT_SECRET_BACKSTOP,
 ) -> tuple[dict[str, MetricValue], int]:
     """Keep only allowlisted, type-valid output metrics; count and drop all others."""
-    schema, cleaned, dropped = COLLECTOR_ALLOWLISTS[kind].output_fields, dict[str, MetricValue](), 0
+    allowlist = COLLECTOR_ALLOWLISTS.get(kind)
+    if allowlist is None:
+        raise ValueError("Unsupported collector kind.")
+    schema, cleaned, dropped = allowlist.output_fields, dict[str, MetricValue](), 0
     for key, raw in metrics.items():
         spec = schema.get(key)
         if (parsed := spec.parse(raw, backstop=backstop) if spec is not None else None) is None:
@@ -164,6 +167,8 @@ def validate_identifier(
     value: str, name: str, *, backstop: SecretBackstop = DEFAULT_SECRET_BACKSTOP
 ) -> str:
     """Reject caller metadata that contains secrets or violates bounded identifier rules."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a bounded identifier (1-64 safe chars).")
     if backstop.contains_secret(value):
         raise UnredactedWriteError(f"{name} must not contain detected secrets.")
     if not _IDENT_RE.fullmatch(value):
