@@ -184,7 +184,7 @@ def test_cli_matrix_rejects_blank_citations_and_unredacted_facts(
         str(S3_FIXTURES / "latency" / "hypotheses.json"),
     )
     assert sec_err.returncode == 1
-    assert "unredacted secret" in json.loads(sec_err.stderr)["error"]
+    assert "detected secret" in json.loads(sec_err.stderr)["error"]
 
 
 def test_cli_repro_check_rejects_false_repro_and_verifies_true_repro(tmp_path: Path) -> None:
