@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from oap.evidence import UnredactedWriteError
 from oap.models import Fact, FactId, FactRole, MetricValue, Provenance, SignalLayer
 from oap.verify import (
     Cause,
@@ -31,6 +32,8 @@ from tests.conftest import FIXTURES_DIR
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
+
+    from tests.conftest import FakeSecrets
 
 S3_FIXTURES = FIXTURES_DIR / "s3"
 EXPECTED_CHALLENGE_KEYS = frozenset(
@@ -407,3 +410,120 @@ def test_challenge_bundle_schema_and_distinct_model_family_enforcement() -> None
     missing_key = {k: v for k, v in bundle_open.items() if k != "model_family"}
     with pytest.raises(ValueError, match="keys"):
         validate_challenge_bundle(missing_key)
+
+
+def test_premature_descent_ignores_uncited_and_padded_hypotheses() -> None:
+    f_l1 = _make_fact(layer=SignalLayer.L1_DEFAULT, metrics={"m1": 1}, summary="L1")
+    f_l2 = _make_fact(
+        layer=SignalLayer.L2_BOUNDARY, collector="dns-capture", metrics={"m2": 2}, summary="L2"
+    )
+    h_omit_l2 = Hypothesis(
+        HypothesisId("h_omit_l2"),
+        "Omits L2 citation",
+        (Cause("c1", "l1 only", (f_l1.fact_id,)),),
+        (FactConstraintCheck(f_l1.fact_id, ConstraintVerdict.SATISFIES, "fits L1"),),
+    )
+    h_other = Hypothesis(
+        HypothesisId("h_other"),
+        "Fails L1",
+        (Cause("c2", "l2 only", (f_l2.fact_id,)),),
+        (
+            FactConstraintCheck(f_l1.fact_id, ConstraintVerdict.CONTRADICTS, "fails L1"),
+            FactConstraintCheck(f_l2.fact_id, ConstraintVerdict.SATISFIES, "fits L2"),
+        ),
+    )
+    rep_omit = run_elimination_rules(facts=(f_l1, f_l2), hypotheses=(h_omit_l2, h_other))
+    assert not any(f.rule is EliminationRuleCode.PREMATURE_LAYER_DESCENT for f in rep_omit.findings)
+
+    h_padded = Hypothesis(
+        HypothesisId("h_padded"),
+        "Padded redundant cause",
+        (
+            Cause("c1", "full", (f_l1.fact_id, f_l2.fact_id)),
+            Cause("c2", "redundant", (f_l1.fact_id,)),
+        ),
+        (
+            FactConstraintCheck(f_l1.fact_id, ConstraintVerdict.SATISFIES, "fits L1"),
+            FactConstraintCheck(f_l2.fact_id, ConstraintVerdict.SATISFIES, "fits L2"),
+        ),
+    )
+    rep_pad = run_elimination_rules(facts=(f_l1, f_l2), hypotheses=(h_padded, h_other))
+    assert not any(f.rule is EliminationRuleCode.PREMATURE_LAYER_DESCENT for f in rep_pad.findings)
+
+
+def test_matrix_and_challenge_api_enforce_secret_backstop_and_value_free_errors(
+    tmp_path: Path, fake_secrets: FakeSecrets
+) -> None:
+    f1 = _make_fact(metrics={"errors": 5}, summary="clean fact")
+    secret_pat = fake_secrets.github_pat
+    secret_bearer = f"Bearer {fake_secrets.bearer}"
+    marker = "untrusted_api_marker_771"
+
+    with pytest.raises(UnredactedWriteError) as e_hid:
+        Hypothesis(
+            HypothesisId(secret_pat),
+            "Clean",
+            (Cause("c1", "clean", (f1.fact_id,)),),
+            (FactConstraintCheck(f1.fact_id, ConstraintVerdict.SATISFIES, "ok"),),
+        )
+    assert secret_pat not in str(e_hid.value)
+
+    with pytest.raises(UnredactedWriteError) as e_cite:
+        FactConstraintCheck(f1.fact_id, ConstraintVerdict.SATISFIES, f"saw {secret_bearer}")
+    assert secret_bearer not in str(e_cite.value)
+
+    with pytest.raises(UnredactedWriteError) as e_desc:
+        Cause("c1", f"leaked {secret_pat}", (f1.fact_id,))
+    assert secret_pat not in str(e_desc.value)
+
+    with pytest.raises(ValueError, match="Duplicate") as e_dup:
+        Hypothesis(
+            HypothesisId(marker),
+            "Dup",
+            (Cause("c1", "a", (f1.fact_id,)), Cause("c1", "b", (f1.fact_id,))),
+            (FactConstraintCheck(f1.fact_id, ConstraintVerdict.SATISFIES, "ok"),),
+        )
+    assert marker not in str(e_dup.value)
+
+    with pytest.raises(ValueError, match="must differ") as e_same_mf:
+        validate_reviewer_model_family(marker, marker)
+    assert marker not in str(e_same_mf.value)
+
+    with pytest.raises(UnredactedWriteError) as e_sec_mf:
+        validate_reviewer_model_family("claude", secret_pat)
+    assert secret_pat not in str(e_sec_mf.value)
+
+    bad_fact = _make_fact(metrics={"errors": 5}, summary=f"leaked {secret_pat}")
+    clean_hyp = Hypothesis(
+        HypothesisId("h_ok"),
+        "Clean",
+        (Cause("c1", "clean", (bad_fact.fact_id,)),),
+        (FactConstraintCheck(bad_fact.fact_id, ConstraintVerdict.SATISFIES, "ok"),),
+    )
+    with pytest.raises(UnredactedWriteError) as e_mat:
+        evaluate_hypothesis_matrix(facts=(bad_fact,), hypotheses=(clean_hyp,))
+    assert secret_pat not in str(e_mat.value)
+
+    with pytest.raises(UnredactedWriteError) as e_ch:
+        build_challenge_bundle(facts=(bad_fact,), hypotheses=(clean_hyp,))
+    assert secret_pat not in str(e_ch.value)
+
+    facts = _load_facts_jsonl(S3_FIXTURES / "latency" / "facts.jsonl")
+    hyps = load_hypotheses(S3_FIXTURES / "latency" / "hypotheses.json")
+    bundle = build_challenge_bundle(facts=facts, hypotheses=hyps, primary_model_family="claude")
+    tampered = json.loads(json.dumps(bundle))
+    tampered["challenge_prompts"][0]["question"] = f"Check {secret_bearer}"
+    with pytest.raises(UnredactedWriteError) as e_val:
+        validate_challenge_bundle(tampered)
+    assert secret_bearer not in str(e_val.value)
+
+    bad_keys = dict(bundle)
+    bad_keys[marker] = "extra"
+    with pytest.raises(ValueError, match="keys") as e_keys:
+        validate_challenge_bundle(bad_keys)
+    assert marker not in str(e_keys.value)
+
+    missing_path = tmp_path / f"{secret_pat}.json"
+    with pytest.raises(FileNotFoundError) as e_miss:
+        load_hypotheses(missing_path)
+    assert secret_pat not in str(e_miss.value)

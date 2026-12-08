@@ -7,14 +7,16 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from oap.evidence import CollectionRequest, collect_evidence
+from oap.evidence import CollectionRequest, UnredactedWriteError, collect_evidence
 from oap.models import AccessLease, Fact, FactRole, LeaseId, MetricValue, Provenance, SignalLayer
-from oap.verify import ReproVerdict, verify_repro_signal_parity
+from oap.verify import ReproAttempt, ReproVerdict, verify_repro_signal_parity
 from tests.conftest import FIXTURES_DIR
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
+
+    from tests.conftest import FakeSecrets
 
 HANG_DIR = FIXTURES_DIR / "s3" / "hang"
 
@@ -300,3 +302,74 @@ def test_repro_enforces_tier_roles_and_works_with_sysdiagnose_collector() -> Non
     )
     assert res.verdict is ReproVerdict.VERIFIED_REPRO
     assert res.observed_value == 2
+
+
+def test_repro_api_blocks_secrets_and_never_echoes_signal_values(
+    fake_secrets: FakeSecrets,
+) -> None:
+    factual = _load_facts(HANG_DIR / "factual_facts.jsonl")
+    true_repro = _load_facts(HANG_DIR / "true_repro.jsonl")
+    secret = fake_secrets.github_pat
+    marker = "untrusted_signal_key_8812"
+
+    with pytest.raises(UnredactedWriteError) as e_sig:
+        verify_repro_signal_parity(
+            repro_facts=true_repro,
+            factual_facts=factual,
+            strong_signal_key=secret,
+        )
+    assert secret not in str(e_sig.value)
+
+    with pytest.raises(UnredactedWriteError) as e_rid:
+        verify_repro_signal_parity(
+            repro_facts=true_repro,
+            factual_facts=factual,
+            strong_signal_key="unanswered_mach_reply_tickets",
+            repro_id=secret,
+        )
+    assert secret not in str(e_rid.value)
+
+    with pytest.raises(ValueError, match="requested signal") as e_miss:
+        verify_repro_signal_parity(
+            repro_facts=true_repro,
+            factual_facts=factual,
+            strong_signal_key=marker,
+        )
+    assert marker not in str(e_miss.value)
+
+    v1 = _fact("variable", "v1", {marker: 1})
+    v2 = _fact("variable", "v2", {marker: "one"})
+    r1 = _fact("repro", "r1", {marker: 1}, target="repro-env")
+    with pytest.raises(ValueError, match="mixed types") as e_mix:
+        verify_repro_signal_parity(
+            repro_facts=(r1,),
+            factual_facts=(v1, v2),
+            strong_signal_key=marker,
+        )
+    assert marker not in str(e_mix.value)
+
+    bad_repro = Fact.create(
+        role="repro",
+        instance_id="r-sec",
+        provenance=true_repro[0].provenance,
+        metrics=true_repro[0].metrics_dict(),
+        summary=f"token {secret}",
+    )
+    with pytest.raises(UnredactedWriteError) as e_fact:
+        verify_repro_signal_parity(
+            repro_facts=(bad_repro,),
+            factual_facts=factual,
+            strong_signal_key="unanswered_mach_reply_tickets",
+        )
+    assert secret not in str(e_fact.value)
+
+    with pytest.raises(UnredactedWriteError) as e_obs:
+        ReproAttempt(
+            repro_id="r-1",
+            strong_signal_key="signal_a",
+            observed_value=secret,
+            verdict=ReproVerdict.UNMATCHED_REPRO,
+            reason="clean reason",
+            repro_fact_ids=(true_repro[0].fact_id,),
+        )
+    assert secret not in str(e_obs.value)
