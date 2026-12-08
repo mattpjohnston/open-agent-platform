@@ -1,0 +1,89 @@
+{
+  "hypotheses": [
+    {
+      "causes": [
+        {
+          "cause_id": "process_wide_cache",
+          "description": "Release 2.4.0 added a default-on process cache shared across calls",
+          "explained_fact_ids": [
+            "fact_6d6acf51eca37d1a",
+            "fact_126317dae0493590"
+          ]
+        },
+        {
+          "cause_id": "single_use_state_machine",
+          "description": "State machine assumes single entry and stacks recursive frames on re-entry",
+          "explained_fact_ids": [
+            "fact_034e413da0d257ce"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Process-wide cache shipped enabled by default in release 2.4.0",
+          "fact_id": "fact_6d6acf51eca37d1a",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Process-wide cache runs even when opt-in batch mode is disabled",
+          "fact_id": "fact_126317dae0493590",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Re-entering single-use state machine stacks frames at run_state_machine",
+          "fact_id": "fact_034e413da0d257ce",
+          "verdict": "satisfies"
+        }
+      ],
+      "hypothesis_id": "hyp_cache_reentry_combined",
+      "origin_tactic": "combine_complementary",
+      "title": "Default-on process cache re-enters single-use state machine"
+    },
+    {
+      "causes": [
+        {
+          "cause_id": "process_wide_cache",
+          "description": "Release 2.4.0 added a default-on process cache",
+          "explained_fact_ids": [
+            "fact_6d6acf51eca37d1a",
+            "fact_126317dae0493590"
+          ]
+        },
+        {
+          "cause_id": "single_use_state_machine",
+          "description": "State machine stacks recursive frames on re-entry",
+          "explained_fact_ids": [
+            "fact_034e413da0d257ce"
+          ]
+        },
+        {
+          "cause_id": "allocator_fragmentation",
+          "description": "Speculative heap fragmentation",
+          "explained_fact_ids": [
+            "fact_034e413da0d257ce"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Process-wide cache shipped enabled by default in release 2.4.0",
+          "fact_id": "fact_6d6acf51eca37d1a",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Process-wide cache runs even when opt-in batch mode is disabled",
+          "fact_id": "fact_126317dae0493590",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Re-entering single-use state machine stacks frames at run_state_machine",
+          "fact_id": "fact_034e413da0d257ce",
+          "verdict": "satisfies"
+        }
+      ],
+      "hypothesis_id": "hyp_cache_reentry_padded",
+      "origin_tactic": "combine_complementary",
+      "title": "Padded multi-cause narrative with redundant allocator cause"
+    }
+  ]
+}

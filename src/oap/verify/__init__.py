@@ -1,4 +1,4 @@
-"""Empirical verification engine: control-versus-variable signal diffing."""
+"""Empirical verification engine: diffing, hypothesis matrix, elimination, and repro parity."""
 
 from oap.verify.diff import (
     DiffReport,
@@ -9,13 +9,61 @@ from oap.verify.diff import (
     check_shared_bug_control,
     diff_control_vs_variable,
 )
+from oap.verify.eliminate import (
+    EliminationReport,
+    EliminationRuleCode,
+    EliminationStep,
+    RuleFinding,
+    build_challenge_bundle,
+    run_elimination_rules,
+    validate_challenge_bundle,
+    validate_reviewer_model_family,
+)
+from oap.verify.investigate import (
+    Cause,
+    ConstraintVerdict,
+    EliminationFinding,
+    FactConstraintCheck,
+    Hypothesis,
+    HypothesisId,
+    MatrixEvaluation,
+    RefinementTactic,
+    SignalStrength,
+    evaluate_hypothesis_matrix,
+    load_hypotheses,
+    score_signal_strength,
+)
+from oap.verify.repro import ReproAttempt, ReproVerdict, verify_repro_signal_parity
 
 __all__ = [
+    "Cause",
+    "ConstraintVerdict",
     "DiffReport",
     "DiffWarning",
+    "EliminationFinding",
+    "EliminationReport",
+    "EliminationRuleCode",
+    "EliminationStep",
+    "FactConstraintCheck",
+    "Hypothesis",
+    "HypothesisId",
+    "MatrixEvaluation",
+    "RefinementTactic",
+    "ReproAttempt",
+    "ReproVerdict",
+    "RuleFinding",
     "SignalClassification",
     "SignalDiff",
+    "SignalStrength",
     "WarningCode",
+    "build_challenge_bundle",
     "check_shared_bug_control",
     "diff_control_vs_variable",
+    "evaluate_hypothesis_matrix",
+    "load_hypotheses",
+    "run_elimination_rules",
+    "score_signal_strength",
+    "validate_challenge_bundle",
+    "validate_reviewer_model_family",
+    "verify_repro_signal_parity",
 ]

@@ -1,0 +1,223 @@
+{
+  "hypotheses": [
+    {
+      "causes": [
+        {
+          "cause_id": "client_routing",
+          "description": "Multi-zone DNS answer set expanded from 5 to 24 endpoints",
+          "explained_fact_ids": [
+            "fact_f79b1200433079fe",
+            "fact_97c0c4b2b9572ebf",
+            "fact_3dea61555d44103c"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Consistent with 840ms server P99 latency regression",
+          "fact_id": "fact_f79b1200433079fe",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "DNS answer expansion from 5 to 24 addresses drives routing tail latency",
+          "fact_id": "fact_97c0c4b2b9572ebf",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "TCP handshake unchanged at 11ms",
+          "fact_id": "fact_3dea61555d44103c",
+          "verdict": "satisfies"
+        }
+      ],
+      "hypothesis_id": "hyp_client_routing",
+      "origin_tactic": "initial",
+      "title": "Client-side routing fanout from expanded DNS answer set"
+    },
+    {
+      "causes": [
+        {
+          "cause_id": "cert_reload",
+          "description": "Repeated certificate parsing stalls server threads",
+          "explained_fact_ids": [
+            "fact_f79b1200433079fe"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Consistent with 840ms server P99 latency regression",
+          "fact_id": "fact_f79b1200433079fe",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Certificate reload does not change DNS address count from 5 to 24",
+          "fact_id": "fact_97c0c4b2b9572ebf",
+          "verdict": "contradicts"
+        },
+        {
+          "citation": "TCP handshake unchanged at 11ms",
+          "fact_id": "fact_3dea61555d44103c",
+          "verdict": "satisfies"
+        }
+      ],
+      "hypothesis_id": "hyp_cert_reload",
+      "origin_tactic": "initial",
+      "title": "Expensive TLS certificate reload on request path"
+    },
+    {
+      "causes": [
+        {
+          "cause_id": "server_capacity",
+          "description": "Backend worker pool lacks CPU headroom",
+          "explained_fact_ids": [
+            "fact_f79b1200433079fe"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Consistent with 840ms server P99 latency regression",
+          "fact_id": "fact_f79b1200433079fe",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Server capacity exhaustion cannot inflate DNS query answer count",
+          "fact_id": "fact_97c0c4b2b9572ebf",
+          "verdict": "contradicts"
+        },
+        {
+          "citation": "TCP handshake unchanged at 11ms",
+          "fact_id": "fact_3dea61555d44103c",
+          "verdict": "satisfies"
+        }
+      ],
+      "hypothesis_id": "hyp_server_capacity",
+      "origin_tactic": "initial",
+      "title": "Server pool CPU saturation under steady traffic"
+    },
+    {
+      "causes": [
+        {
+          "cause_id": "event_loop_stall",
+          "description": "Blocking call on async loop delays requests",
+          "explained_fact_ids": [
+            "fact_f79b1200433079fe"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Consistent with 840ms server P99 latency regression",
+          "fact_id": "fact_f79b1200433079fe",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Event loop stall cannot alter DNS resolver answer count",
+          "fact_id": "fact_97c0c4b2b9572ebf",
+          "verdict": "contradicts"
+        },
+        {
+          "citation": "TCP handshake unchanged at 11ms",
+          "fact_id": "fact_3dea61555d44103c",
+          "verdict": "satisfies"
+        }
+      ],
+      "hypothesis_id": "hyp_event_loop_stall",
+      "origin_tactic": "initial",
+      "title": "Server event loop stall during request dispatch"
+    },
+    {
+      "causes": [
+        {
+          "cause_id": "rate_throttling",
+          "description": "Token bucket throttling queues requests",
+          "explained_fact_ids": [
+            "fact_f79b1200433079fe"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Consistent with 840ms server P99 latency regression",
+          "fact_id": "fact_f79b1200433079fe",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Rate throttling does not increase DNS answer addresses to 24",
+          "fact_id": "fact_97c0c4b2b9572ebf",
+          "verdict": "contradicts"
+        },
+        {
+          "citation": "TCP handshake unchanged at 11ms",
+          "fact_id": "fact_3dea61555d44103c",
+          "verdict": "satisfies"
+        }
+      ],
+      "hypothesis_id": "hyp_rate_throttling",
+      "origin_tactic": "initial",
+      "title": "Upstream rate limiter delaying requests"
+    },
+    {
+      "causes": [
+        {
+          "cause_id": "slow_upstream",
+          "description": "Storage tier read latency increased",
+          "explained_fact_ids": [
+            "fact_f79b1200433079fe"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Consistent with 840ms server P99 latency regression",
+          "fact_id": "fact_f79b1200433079fe",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Slow storage responses do not change client DNS answer count",
+          "fact_id": "fact_97c0c4b2b9572ebf",
+          "verdict": "contradicts"
+        },
+        {
+          "citation": "TCP handshake unchanged at 11ms",
+          "fact_id": "fact_3dea61555d44103c",
+          "verdict": "satisfies"
+        }
+      ],
+      "hypothesis_id": "hyp_slow_upstream",
+      "origin_tactic": "initial",
+      "title": "Downstream storage backend slow responses"
+    },
+    {
+      "causes": [
+        {
+          "cause_id": "tcp_regression",
+          "description": "Packet loss slows TCP connection setup",
+          "explained_fact_ids": [
+            "fact_f79b1200433079fe"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Consistent with 840ms server P99 latency regression",
+          "fact_id": "fact_f79b1200433079fe",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "TCP packet loss does not increase DNS addresses to 24",
+          "fact_id": "fact_97c0c4b2b9572ebf",
+          "verdict": "contradicts"
+        },
+        {
+          "citation": "TCP handshake remained 11.2ms matching control noise baseline",
+          "fact_id": "fact_3dea61555d44103c",
+          "verdict": "contradicts"
+        }
+      ],
+      "hypothesis_id": "hyp_tcp_regression",
+      "origin_tactic": "initial",
+      "title": "Network path TCP handshake regression"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-"""Plain Unix JSON CLI for OAP evidence collection and control-vs-variable diffing."""
+"""Plain Unix JSON CLI for OAP evidence collection, diffing, matrix, and repro parity."""
 
 from __future__ import annotations
 
@@ -18,9 +18,18 @@ from oap.evidence import (
     FactStore,
     assert_fact_safe,
     collect_evidence,
+    contains_detected_secret,
 )
 from oap.models import AccessLease, Fact, FactRole, LeaseId, SignalLayer
-from oap.verify import diff_control_vs_variable
+from oap.verify import (
+    ReproVerdict,
+    build_challenge_bundle,
+    diff_control_vs_variable,
+    evaluate_hypothesis_matrix,
+    load_hypotheses,
+    run_elimination_rules,
+    verify_repro_signal_parity,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -33,17 +42,28 @@ def _dump(payload: object) -> str:
     return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
 
 
+def _float_arg(raw: str) -> float:
+    try:
+        return float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number.") from None
+
+
 def _load_jsonl(path: Path) -> tuple[Fact, ...]:
     facts: list[Fact] = []
-    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise ValueError("Failed to read JSONL bundle.") from None
+    for idx, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         try:
             raw = json.loads(line)
-        except json.JSONDecodeError as err:
-            raise ValueError(f"Malformed JSONL in {path} at line {idx}: {err}") from err
+        except json.JSONDecodeError:
+            raise ValueError(f"Malformed JSONL at line {idx}.") from None
         if not isinstance(raw, dict):
-            raise ValueError(f"Expected JSON object in {path} at line {idx}.")
+            raise ValueError(f"Expected JSON object at line {idx}.")
         fact = Fact.from_dict(raw)
         assert_fact_safe(fact)
         facts.append(fact)
@@ -51,17 +71,21 @@ def _load_jsonl(path: Path) -> tuple[Fact, ...]:
 
 
 def _load_bundle(path: Path) -> tuple[Fact, ...]:
-    if path.is_file():
+    try:
+        is_file, is_dir = path.is_file(), path.is_dir()
+    except OSError:
+        raise FileNotFoundError("Fact bundle not found.") from None
+    if is_file:
         return _load_jsonl(path)
-    if path.is_dir():
+    if is_dir:
         if (path / "facts.sqlite3").is_file():
             with FactStore(path) as store:
                 store.verify_integrity()
                 return store.all_facts()
         if (jsonl := path / "facts.jsonl").is_file():
             return _load_jsonl(jsonl)
-        raise FileNotFoundError(f"No facts.sqlite3 or facts.jsonl found in bundle: {path}")
-    raise FileNotFoundError(f"Fact bundle not found: {path}")
+        raise FileNotFoundError("No facts.sqlite3 or facts.jsonl found in bundle.")
+    raise FileNotFoundError("Fact bundle not found.")
 
 
 def _require_role(facts: tuple[Fact, ...], role: FactRole, flag: str) -> tuple[Fact, ...]:
@@ -91,8 +115,26 @@ def _build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("diff", help="Compare control and variable Fact bundles.")
     for flag in ("--control", "--variable"):
         d.add_argument(flag, required=True, type=Path)
-    for flag in ("--tolerance", "--window-tolerance"):
-        d.add_argument(flag, type=float, default=0.10)
+    m = sub.add_parser("matrix", help="Evaluate hypotheses-by-fact matrix or export challenge.")
+    m_sub = m.add_subparsers(dest="matrix_action", required=True)
+    m_ps = []
+    for act in ("check", "challenge"):
+        p = m_sub.add_parser(act)
+        for flag in ("--facts", "--hypotheses"):
+            p.add_argument(flag, required=True, type=Path)
+        if act == "challenge":
+            p.add_argument("--primary-model-family", default="unspecified")
+            p.add_argument("--reviewer-model-family")
+        m_ps.append(p)
+    r = sub.add_parser("repro", help="Verify derivative reproduction signal parity.")
+    rc = r.add_subparsers(dest="repro_action", required=True).add_parser("check")
+    rc.add_argument("--signal", required=True)
+    rc.add_argument("--repro", required=True, type=Path)
+    for flag in ("--facts", "--control"):
+        rc.add_argument(flag, type=Path)
+    for p in (d, *m_ps, rc):
+        for flag in ("--tolerance", "--window-tolerance"):
+            p.add_argument(flag, type=_float_arg, default=0.10)
     return parser
 
 
@@ -154,13 +196,74 @@ def _run_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_matrix(args: argparse.Namespace) -> int:
+    facts, hyps = _load_bundle(args.facts), load_hypotheses(args.hypotheses)
+    kw = {
+        "numeric_relative_tolerance": args.tolerance,
+        "window_duration_tolerance": args.window_tolerance,
+    }
+    if args.matrix_action == "challenge":
+        out: object = build_challenge_bundle(
+            facts=facts,
+            hypotheses=hyps,
+            primary_model_family=args.primary_model_family,
+            reviewer_model_family=args.reviewer_model_family,
+            **kw,
+        )
+    else:
+        ev = evaluate_hypothesis_matrix(facts=facts, hypotheses=hyps)
+        elim = run_elimination_rules(facts=facts, hypotheses=hyps, evaluation=ev, **kw)
+        out = {"deterministic_elimination": elim.to_dict(), "matrix_evaluation": ev.to_dict()}
+    print(_dump(out))
+    return 0
+
+
+def _run_repro(args: argparse.Namespace) -> int:
+    repro_all = _load_bundle(args.repro)
+    if args.facts is None or args.facts.resolve() == args.repro.resolve():
+        repro_f = tuple(f for f in repro_all if f.role == "repro")
+        factual_f = tuple(f for f in repro_all if f.role != "repro")
+    else:
+        repro_f = _require_role(repro_all, "repro", "--repro")
+        factual_f = _load_bundle(args.facts)
+        if not factual_f or any(f.role == "repro" for f in factual_f):
+            raise ValueError("--facts must contain non-empty control or variable facts.")
+    if not factual_f:
+        raise ValueError("Factual variable facts are required via --facts or combined --repro.")
+    ctrl: tuple[Fact, ...] = ()
+    if args.control:
+        ctrl = _require_role(_load_bundle(args.control), "control", "--control")
+        if not ctrl:
+            raise ValueError("--control must contain at least one role='control' Fact.")
+    att = verify_repro_signal_parity(
+        repro_facts=repro_f,
+        factual_facts=factual_f,
+        strong_signal_key=args.signal,
+        repro_id=args.repro.stem,
+        control_facts=ctrl,
+        numeric_relative_tolerance=args.tolerance,
+        window_duration_tolerance=args.window_tolerance,
+    )
+    print(_dump(att.to_dict()))
+    return 0 if att.verdict is ReproVerdict.VERIFIED_REPRO else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the oap CLI and return a Unix exit status."""
     args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    handlers = {
+        "collect": _run_collect,
+        "diff": _run_diff,
+        "matrix": _run_matrix,
+        "repro": _run_repro,
+    }
     try:
-        return _run_collect(args) if args.command == "collect" else _run_diff(args)
+        return handlers[args.command](args)
     except (OSError, OverflowError, ValueError, sqlite3.Error) as err:
-        print(json.dumps({"error": str(err)}, sort_keys=True), file=sys.stderr)
+        msg = "I/O error." if isinstance(err, OSError) and err.filename is not None else str(err)
+        if contains_detected_secret(msg):
+            msg = "Operation failed."
+        print(json.dumps({"error": msg}, sort_keys=True), file=sys.stderr)
         return 1
 
 

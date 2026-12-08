@@ -1,0 +1,67 @@
+{
+  "hypotheses": [
+    {
+      "causes": [
+        {
+          "cause_id": "legacy_sm",
+          "description": "State machine never bounded retries",
+          "explained_fact_ids": [
+            "fact_126317dae0493590",
+            "fact_034e413da0d257ce"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Long-standing state machine code predates release 2.4.0 regression",
+          "fact_id": "fact_6d6acf51eca37d1a",
+          "verdict": "contradicts"
+        },
+        {
+          "citation": "Applies even when batch amortization flag is disabled",
+          "fact_id": "fact_126317dae0493590",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Heap profile points at recursive run_state_machine frame",
+          "fact_id": "fact_034e413da0d257ce",
+          "verdict": "satisfies"
+        }
+      ],
+      "hypothesis_id": "hyp_legacy_state_machine",
+      "origin_tactic": "initial",
+      "title": "Long-standing bug in state machine retry recursion"
+    },
+    {
+      "causes": [
+        {
+          "cause_id": "batch_opt",
+          "description": "New batch amortization path retains frames",
+          "explained_fact_ids": [
+            "fact_6d6acf51eca37d1a"
+          ]
+        }
+      ],
+      "checks": [
+        {
+          "citation": "Batch work landed in release 2.4.0",
+          "fact_id": "fact_6d6acf51eca37d1a",
+          "verdict": "satisfies"
+        },
+        {
+          "citation": "Batch amortization flag was disabled by default for reporter",
+          "fact_id": "fact_126317dae0493590",
+          "verdict": "contradicts"
+        },
+        {
+          "citation": "Heap profile points to plain recursion rather than batch entry point",
+          "fact_id": "fact_034e413da0d257ce",
+          "verdict": "contradicts"
+        }
+      ],
+      "hypothesis_id": "hyp_batch_mode_bug",
+      "origin_tactic": "initial",
+      "title": "Opt-in batch amortization feature leaks buffers"
+    }
+  ]
+}
