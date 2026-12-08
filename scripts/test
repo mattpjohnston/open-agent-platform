@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
 
-echo "[1/6] Checking for banned .mcp.json files..."
+echo "[1/7] Checking for banned .mcp.json files..."
 mcp_files="$(find . -path './.git' -prune -o -name '.mcp.json' -print)"
 if [[ -n "${mcp_files}" ]]; then
   echo "ERROR: banned .mcp.json file(s) found:" >&2
@@ -12,19 +12,22 @@ if [[ -n "${mcp_files}" ]]; then
   exit 1
 fi
 
-echo "[2/6] Running names-guard..."
+echo "[2/7] Running names-guard..."
 python3 scripts/names-guard
 
-echo "[3/6] Running go vet..."
+echo "[3/7] Running go vet..."
 go vet ./...
 
-echo "[4/6] Running golangci-lint..."
+echo "[4/7] Running golangci-lint..."
 golangci-lint run
 
-echo "[5/6] Running go test -race..."
+echo "[5/7] Running go test -race..."
 go test -race -count=1 ./...
 
-echo "[6/6] Building static CGO_ENABLED=0 binary..."
+echo "[6/7] Running 1 MB SecretBackstop timing SLA (<50ms)..."
+go test -count=1 ./internal/security -run TestSecretBackstopAdversarial1MBTiming
+
+echo "[7/7] Building static CGO_ENABLED=0 binary..."
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT
 CGO_ENABLED=0 go build -trimpath -o "${tmpdir}/oap" ./cmd/oap

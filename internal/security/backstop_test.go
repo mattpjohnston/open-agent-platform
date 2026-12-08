@@ -1,0 +1,254 @@
+package security_test
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/url"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+const (
+	charsetAlphaNum    = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	charsetUpperNum    = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	charsetURLSafeAlnum = charsetAlphaNum + "_-"
+)
+
+func synthChars(t *testing.T, alphabet string, n int) string {
+	t.Helper()
+	b := make([]byte, n)
+	max := big.NewInt(int64(len(alphabet)))
+	for i := range b {
+		idx, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			t.Fatalf("rand.Int failed: %v", err)
+		}
+		b[i] = alphabet[idx.Int64()]
+	}
+	return string(b)
+}
+
+type attackCase struct {
+	name     string
+	rule     string
+	token    string
+	payload  string
+	skipB64  bool
+	skipPct  bool
+}
+
+func buildRuntimeAttackCorpus(t *testing.T) []attackCase {
+	t.Helper()
+
+	ghpTok := "gh" + "p_" + synthChars(t, charsetAlphaNum, 36)
+	ghPatTok := "github_" + "pat_" + synthChars(t, charsetAlphaNum, 22) + "_" + synthChars(t, charsetAlphaNum, 24)
+	skTok := "s" + "k-" + "ant-api03-" + synthChars(t, charsetURLSafeAlnum, 32)
+	skLiveTok := "s" + "k_live_" + synthChars(t, charsetAlphaNum, 24)
+	akiaTok := "AK" + "IA" + synthChars(t, charsetUpperNum, 16)
+	aizaTok := "AI" + "za" + synthChars(t, charsetURLSafeAlnum, 35)
+	ya29Tok := "ya" + "29." + synthChars(t, charsetURLSafeAlnum, 32)
+	xoxbTok := "xo" + "xb-" + synthChars(t, "0123456789", 10) + "-" + synthChars(t, charsetAlphaNum, 24)
+
+	bearerSecret := synthChars(t, charsetAlphaNum, 32)
+	jwtPart := func() string { return "eyJ" + synthChars(t, charsetURLSafeAlnum, 18) }
+	jwtTok := jwtPart() + "." + jwtPart() + "." + synthChars(t, charsetURLSafeAlnum, 24)
+	pemMarker := "-----" + "BEGIN RSA " + "PRIVATE KEY-----"
+	urlSecret := "P4ss" + synthChars(t, charsetAlphaNum, 12)
+	urlPayload := "https://svcuser:" + urlSecret + "@git.internal.example/repo.git"
+	kvSecret := "Sec" + synthChars(t, charsetAlphaNum, 20)
+	kvPayload := "api_key=" + kvSecret
+
+	return []attackCase{
+		{name: "github_pat_classic", rule: "github_pat_classic", token: ghpTok, payload: "token=" + ghpTok},
+		{name: "github_pat_fine_grained", rule: "github_pat_fine_grained", token: ghPatTok, payload: "token=" + ghPatTok},
+		{name: "api_sk_key", rule: "api_sk_key", token: skTok, payload: "auth=" + skTok},
+		{name: "stripe_live_key", rule: "stripe_live_key", token: skLiveTok, payload: "key=" + skLiveTok},
+		{name: "aws_access_key", rule: "aws_access_key", token: akiaTok, payload: "id=" + akiaTok},
+		{name: "google_api_key", rule: "google_api_key", token: aizaTok, payload: "key=" + aizaTok},
+		{name: "google_oauth_token", rule: "google_oauth_token", token: ya29Tok, payload: "oauth=" + ya29Tok},
+		{name: "slack_token", rule: "slack_token", token: xoxbTok, payload: "bot=" + xoxbTok},
+		{name: "bearer_token", rule: "bearer_token", token: bearerSecret, payload: "Authorization: Bearer " + bearerSecret},
+		{name: "jwt", rule: "jwt", token: jwtTok, payload: "jwt=" + jwtTok},
+		{name: "pem_private_key", rule: "pem_private_key", token: pemMarker, payload: pemMarker + "\nABC"},
+		{name: "url_userinfo", rule: "url_userinfo", token: urlSecret, payload: "remote=" + urlPayload},
+		{name: "kv_secret", rule: "kv_secret", token: kvSecret, payload: kvPayload},
+		{name: "kv_secret_json", rule: "kv_secret", token: kvSecret, payload: `{"api_key": "` + kvSecret + `"}`},
+	}
+}
+
+func TestSecretBackstopDetectsAllVariantsAndIsValueFree(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+	corpus := buildRuntimeAttackCorpus(t)
+
+	for _, tc := range corpus {
+		t.Run(tc.name, func(t *testing.T) {
+			// Raw detection.
+			rawMatches := backstop.Scan([]byte(tc.payload))
+			if len(rawMatches) == 0 {
+				t.Fatalf("expected raw match for %s", tc.name)
+			}
+			err := backstop.Check([]byte(tc.payload))
+			if !errors.Is(err, security.ErrSecretDetected) {
+				t.Fatalf("expected ErrSecretDetected, got %v", err)
+			}
+			if strings.Contains(err.Error(), tc.token) {
+				t.Fatalf("boundary error leaked raw token: %q", err.Error())
+			}
+
+			// Percent-encoded detection.
+			if !tc.skipPct {
+				pct := url.QueryEscape(tc.payload)
+				pctMatches := backstop.Scan([]byte("q=" + pct))
+				hasPct := false
+				for _, m := range pctMatches {
+					if m.Encoding == "percent" && m.Rule == tc.rule {
+						hasPct = true
+					}
+				}
+				if !hasPct {
+					t.Fatalf("expected percent-encoded match for rule %s", tc.rule)
+				}
+			}
+
+			// Base64-encoded detection (standard, raw URL, and prefixed embedded).
+			if !tc.skipB64 {
+				variants := map[string]string{
+					"std":         base64.StdEncoding.EncodeToString([]byte(tc.payload)),
+					"raw_url":     base64.RawURLEncoding.EncodeToString([]byte(tc.payload)),
+					"prefixed":    "id-" + base64.StdEncoding.EncodeToString([]byte("msg "+tc.payload+" end")),
+				}
+				for vName, encoded := range variants {
+					b64Matches := backstop.Scan([]byte("blob=" + encoded))
+					hasB64 := false
+					for _, m := range b64Matches {
+						if m.Encoding == "base64" && m.Rule == tc.rule {
+							hasB64 = true
+						}
+					}
+					if !hasB64 {
+						t.Fatalf("expected base64 (%s) match for rule %s", vName, tc.rule)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSecretBackstopZeroFalsePositivesOnBenignLogs(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+
+	benignLines := []string{
+		`{"ts":"2026-12-08T01:02:03Z","level":"info","msg":"proxy listening","addr":"127.0.0.1:18080"}`,
+		`go test -race -count=1 ./... ok github.com/mattpjohnston/open-agent-platform/internal/proxy 0.412s`,
+		`commit b03f5fd5783a2feff7167fde7abb39fff4b5563a sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`,
+		`uuid=550e8400-e29b-41d4-a716-446655440000 request_id=req_01JABCXYZ1234567890`,
+		`Authorization: Bearer [REDACTED]`,
+		`api_key_env=OPENAI_API_KEY`,
+		`MY_API_KEY=OPENAI_API_KEY_PLACEHOLDER`,
+		`https://github.com/mattpjohnston/open-agent-platform.git`,
+		`ssh://git@github.com/mattpjohnston/open-agent-platform.git`,
+		`https://user:***@proxy.internal:8443/v1/messages`,
+		`-----` + `BEGIN CERTIFICATE` + `-----`,
+		`goroutine 1 [running]: main.run(...) /workspace/cmd/oap/main.go:42 +0x1a8`,
+		`diff --git a/internal/proxy/server.go b/internal/proxy/server.go`,
+	}
+
+	corpus := []byte(strings.Join(benignLines, "\n"))
+	matches := backstop.Scan(corpus)
+	if len(matches) != 0 {
+		t.Fatalf("expected 0 false positives on benign logs, got %+v", matches)
+	}
+}
+
+func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+	const oneMB = 1 << 20
+
+	tailToken := "gh" + "p_" + synthChars(t, charsetAlphaNum, 36)
+
+	adversarialInputs := []struct {
+		name     string
+		buf      []byte
+		wantFind bool
+	}{
+		{
+			name:     "repeated_bearer_prefix_with_tail_secret",
+			buf:      append(bytes.Repeat([]byte("Bearer "), oneMB/7), []byte(" "+tailToken)...),
+			wantFind: true,
+		},
+		{
+			name:     "continuous_1mb_base64_noise_with_tail_secret",
+			buf:      append(bytes.Repeat([]byte("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5"), oneMB/48), []byte(" "+base64.StdEncoding.EncodeToString([]byte(tailToken)))...),
+			wantFind: true,
+		},
+		{
+			name:     "percent_encoded_noise_with_tail_secret",
+			buf:      append(bytes.Repeat([]byte("%25%20%3D%2Fabc123"), oneMB/18), []byte(" "+url.QueryEscape(tailToken))...),
+			wantFind: true,
+		},
+		{
+			name:     "url_scheme_noise",
+			buf:      bytes.Repeat([]byte("https://api.example.com/v1/messages "), oneMB/36),
+			wantFind: false,
+		},
+		{
+			name:     "dense_trigger_noise_with_tail_secret",
+			buf:      append(bytes.Repeat([]byte("Bearer x https://u@h/p api_key=short "), oneMB/37), []byte(" "+tailToken)...),
+			wantFind: true,
+		},
+	}
+
+	const runs = 7
+	budget := 50 * time.Millisecond
+	if raceEnabled {
+		// Race instrumentation adds ~10-16x overhead on byte scans; strict <50ms runs without -race.
+		budget = 1500 * time.Millisecond
+	}
+	for _, tc := range adversarialInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			durations := make([]time.Duration, 0, runs)
+			for i := 0; i < runs; i++ {
+				start := time.Now()
+				matches := backstop.Scan(tc.buf)
+				elapsed := time.Since(start)
+				durations = append(durations, elapsed)
+				if tc.wantFind && len(matches) == 0 {
+					t.Fatalf("expected match at tail of 1 MB input %s", tc.name)
+				}
+				if !tc.wantFind && len(matches) != 0 {
+					t.Fatalf("unexpected match on %s: %+v", tc.name, matches)
+				}
+			}
+			sorted := slices.Clone(durations)
+			slices.Sort(sorted)
+			median := sorted[len(sorted)/2]
+			t.Logf("%s (%d bytes, race=%v): median=%s min=%s max=%s", tc.name, len(tc.buf), raceEnabled, median, sorted[0], sorted[len(sorted)-1])
+			if median >= budget {
+				t.Fatalf("%s median %s exceeded %s budget", tc.name, median, budget)
+			}
+			if sorted[len(sorted)-1] >= budget {
+				t.Fatalf("%s max %s exceeded %s budget", tc.name, sorted[len(sorted)-1], budget)
+			}
+		})
+	}
+}
+
+func BenchmarkSecretBackstop1MB(b *testing.B) {
+	backstop := security.NewSecretBackstop()
+	payload := bytes.Repeat([]byte(fmt.Sprintf("%s\n", strings.Repeat("safe_log_field=123456789 ", 10))), (1<<20)/250)
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for b.Loop() {
+		if backstop.HasSecret(payload) {
+			b.Fatal("unexpected match")
+		}
+	}
+}
