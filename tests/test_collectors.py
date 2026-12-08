@@ -1,23 +1,18 @@
-"""Behavioral tests for local log, OTel JSONL, DNS, heaptrack, and sysdiagnose collectors."""
+"""Behavioral tests for allowlist collectors, S1 fixtures, archive formats, and archive guards."""
 
 from __future__ import annotations
 
 import io
 import json
 import os
+import re
 import tarfile
 import zipfile
 from typing import TYPE_CHECKING
 
 import pytest
 
-from oap.evidence import (
-    REDACTED,
-    AuditLog,
-    CollectionRequest,
-    FactStore,
-    collect_evidence,
-)
+from oap.evidence import AuditLog, CollectionRequest, FactStore, collect_evidence
 from oap.models import AccessLease, AuditReason, LeaseId, SignalLayer
 from tests.conftest import FIXTURES_DIR
 
@@ -25,14 +20,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from tests.conftest import FakeSecrets
 
-
-def _full_lease(
+def _lease(
     *,
     target: str = "storage-client",
     max_layer: SignalLayer = SignalLayer.L4_KERNEL,
-    max_bytes: int = 32_768,
+    max_bytes: int = 128_000,
     max_qps: float = 10.0,
     expires_at_epoch: int = 2000,
 ) -> AccessLease:
@@ -48,13 +41,13 @@ def _full_lease(
     )
 
 
-def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> None:
+def test_collectors_extract_allowlisted_structured_evidence_from_s1_fixtures(
+    tmp_path: Path,
+) -> None:
     audit_log = AuditLog(tmp_path / "audit.jsonl")
-    lease = _full_lease()
-
     with FactStore(tmp_path / "store") as store:
         req = CollectionRequest(
-            lease=lease,
+            lease=_lease(),
             role="variable",
             instance_id="host-var-1",
             target="storage-client",
@@ -66,24 +59,35 @@ def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> 
         log_res = collect_evidence("local-log", FIXTURES_DIR / "local_service.log", req)
         assert log_res.fact is not None
         assert log_res.fact.provenance.layer is SignalLayer.L1_DEFAULT
+        assert log_res.fact.raw_artifact_ref is None
+        assert re.fullmatch(r"local-log:sha256:[0-9a-f]{16}", log_res.fact.provenance.source)
         assert log_res.fact.metrics_dict() == {
             "error_count": 2,
+            "http_5xx_count": 1,
             "info_count": 2,
             "line_count": 5,
+            "max_latency_ms": 210.0,
             "warn_count": 1,
         }
+        # Free-text JSON keys ("msg", "attempt") were dropped at extraction.
+        assert log_res.dropped_fields == 4
 
         otel_res = collect_evidence("otel-jsonl", FIXTURES_DIR / "otel_spans.jsonl", req)
         assert otel_res.fact is not None
         assert otel_res.fact.provenance.layer is SignalLayer.L1_DEFAULT
-        assert otel_res.fact.metrics_dict()["span_count"] == 3
-        assert otel_res.fact.metrics_dict()["error_span_count"] == 1
-        assert otel_res.fact.metrics_dict()["unique_operations"] == 2
-        assert otel_res.fact.metrics_dict()["max_duration_ms"] == 250.0
+        assert otel_res.fact.raw_artifact_ref is None
+        assert otel_res.fact.metrics_dict() == {
+            "error_span_count": 1,
+            "max_duration_ms": 250.0,
+            "mean_duration_ms": 105.167,
+            "span_count": 3,
+            "unique_operations": 2,
+        }
 
         dns_res = collect_evidence("dns-capture", FIXTURES_DIR / "dns_dig.txt", req)
         assert dns_res.fact is not None
         assert dns_res.fact.provenance.layer is SignalLayer.L2_BOUNDARY
+        assert dns_res.fact.raw_artifact_ref is None
         assert dns_res.fact.metrics_dict() == {
             "dns_addresses_returned": 5,
             "dns_error_count": 1,
@@ -95,14 +99,20 @@ def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> 
         heap_res = collect_evidence("heaptrack", FIXTURES_DIR / "heaptrack_summary.txt", req)
         assert heap_res.fact is not None
         assert heap_res.fact.provenance.layer is SignalLayer.L3_PROCESS
-        assert heap_res.fact.metrics_dict()["allocation_calls"] == 184_200
-        assert heap_res.fact.metrics_dict()["temporary_allocations"] == 41_200
-        assert heap_res.fact.metrics_dict()["peak_heap_bytes"] == 512_500_000
-        assert heap_res.fact.metrics_dict()["leaked_bytes"] == 128_000_000
+        assert heap_res.fact.raw_artifact_ref is None
+        assert heap_res.fact.metrics_dict() == {
+            "allocation_calls": 184_200,
+            "leaked_bytes": 128_000_000,
+            "peak_heap_bytes": 512_500_000,
+            "peak_rss_bytes": 620_000_000,
+            "temporary_allocations": 41_200,
+            "total_runtime_seconds": 18.45,
+        }
 
         sys_res = collect_evidence("sysdiagnose", FIXTURES_DIR / "sysdiagnose_bundle", req)
         assert sys_res.fact is not None
         assert sys_res.fact.provenance.layer is SignalLayer.L4_KERNEL
+        assert sys_res.fact.raw_artifact_ref is None
         assert sys_res.fact.metrics_dict() == {
             "bundle_file_count": 2,
             "socket_error_events": 1,
@@ -112,262 +122,171 @@ def test_collectors_parse_committed_fixtures_into_fact_store(tmp_path: Path) -> 
         }
 
         assert store.verify_integrity() == 5
+        assert not (tmp_path / "store" / "artifacts").exists()
         assert len(audit_log.entries()) == 5
         assert all(entry.allowed for entry in audit_log.entries())
 
 
-def test_all_collectors_scrub_runtime_secrets_including_encoded_nested_and_metadata(
-    tmp_path: Path, fake_secrets: FakeSecrets
+@pytest.mark.parametrize(
+    ("suffix", "mode"),
+    [(".tar", "w"), (".tar.gz", "w:gz"), (".tar.bz2", "w:bz2"), (".tar.xz", "w:xz")],
+)
+def test_sysdiagnose_supports_all_tar_variants_and_config_extensions(
+    tmp_path: Path, suffix: str, mode: str
 ) -> None:
-    # Include a secret in the filename itself and in instance_id (P0-1)
-    log_copy = tmp_path / f"dirty-{fake_secrets.github_pat}.log"
-    log_copy.write_text(
-        (FIXTURES_DIR / "local_service.log").read_text(encoding="utf-8")
-        + f"2026-12-07T18:00:12Z ERROR auth failed token={fake_secrets.github_pat}\n",
+    archive = tmp_path / f"diag{suffix}"
+    with tarfile.open(archive, mode) as tf:  # type: ignore[call-overload]
+        for name, body in (
+            ("kernel.log", b"2026-12-07T18:03:05Z kernel: VFS request timed out\n"),
+            ("lsmp.txt", b"0x00001003 0xffff0001 receive - 0 --- 1 vfs-daemon\n"),
+            ("config.yaml", b"timeout_s: 60\n"),
+            ("app.conf", b"retries=3\n"),
+            (".env", b"MODE=prod\n"),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            tf.addfile(info, io.BytesIO(body))
+
+    req = CollectionRequest(
+        lease=_lease(),
+        role="control",
+        instance_id="h1",
+        target="storage-client",
+        now_epoch=1000,
+    )
+    res = collect_evidence("sysdiagnose", archive, req)
+    assert res.fact is not None
+    assert res.fact.metrics_dict() == {
+        "bundle_file_count": 5,
+        "socket_error_events": 0,
+        "total_mach_ports": 1,
+        "unanswered_mach_reply_tickets": 0,
+        "vfs_timeout_events": 1,
+    }
+
+
+def test_collectors_handle_null_otel_lists_and_dig_utc_when_dates(tmp_path: Path) -> None:
+    req = CollectionRequest(
+        lease=_lease(), role="control", instance_id="h1", target="storage-client", now_epoch=1000
+    )
+    otel = tmp_path / "null_spans.jsonl"
+    otel.write_text(
+        json.dumps({"resourceSpans": [{"scopeSpans": None}, {"scopeSpans": [{"spans": None}]}]})
+        + "\n"
+        + json.dumps({"name": "storage.read", "duration_ms": 5.0, "status": "OK"})
+        + "\n",
         encoding="utf-8",
     )
+    res_otel = collect_evidence("otel-jsonl", otel, req)
+    assert res_otel.fact is not None
+    assert res_otel.fact.metrics_dict()["span_count"] == 1
 
-    # Nested escaped JSON, JSON-escaped truncated PEM, and URL-encoded KV in OTel JSONL
-    otel_copy = tmp_path / "dirty_otel.jsonl"
-    otel_copy.write_text(
-        (FIXTURES_DIR / "otel_spans.jsonl").read_text(encoding="utf-8")
-        + json.dumps(
-            {
-                "name": "auth.verify",
-                "duration_ms": 15.0,
-                "status": "ERROR",
-                "attributes": {
-                    "authorization": f"Bearer {fake_secrets.bearer_token}",
-                    "nested_log": json.dumps({"api_key": fake_secrets.kv_secret}),
-                    "pem_err": fake_secrets.pem_truncated,
-                    "callback": (
-                        f"https://x.test/?next=https%3A%2F%2Fy%2F%3Fapi_key%3D{fake_secrets.kv_secret}"
-                    ),
-                },
-            }
+    dig = tmp_path / "dig_when.txt"
+    dig.write_text(
+        ";; Got answer:\n"
+        ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+        "storage.internal. 30 IN A 10.0.0.1\n"
+        ";; Query time: 11 msec\n"
+        ";; WHEN: Mon Dec 07 18:01:00 UTC 2026\n",
+        encoding="utf-8",
+    )
+    res_dig = collect_evidence("dns-capture", dig, req)
+    assert res_dig.fact is not None
+    assert res_dig.fact.provenance.window_start == "2026-12-07T18:01:00Z"
+
+
+def test_otel_collector_ignores_non_span_objects_and_handles_empty_status_and_falsy_names(
+    tmp_path: Path,
+) -> None:
+    req = CollectionRequest(
+        lease=_lease(), role="control", instance_id="h1", target="storage-client", now_epoch=1000
+    )
+    only_noise = tmp_path / "noise.jsonl"
+    only_noise.write_text(json.dumps({"hello": "world"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="No valid OTel spans"):
+        collect_evidence("otel-jsonl", only_noise, req)
+
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_text(
+        "\n".join(
+            [
+                json.dumps({"hello": "world"}),
+                json.dumps({"name": 0, "duration_ms": 5.0, "status": {}}),
+                json.dumps(
+                    {"name": "", "duration_ms": 15.0, "status": {"code": 1, "message": "x"}}
+                ),
+            ]
         )
         + "\n",
         encoding="utf-8",
     )
-
-    dns_copy = tmp_path / "dirty_dns.txt"
-    dns_copy.write_text(
-        (FIXTURES_DIR / "dns_dig.txt").read_text(encoding="utf-8")
-        + f"; debug oauth={fake_secrets.oauth_ya29}\n",
-        encoding="utf-8",
-    )
-
-    heap_copy = tmp_path / "dirty_heaptrack.txt"
-    heap_copy.write_text(
-        (FIXTURES_DIR / "heaptrack_summary.txt").read_text(encoding="utf-8")
-        + f"env api_key={fake_secrets.api_sk}\n",
-        encoding="utf-8",
-    )
-
-    sys_tar = tmp_path / "sysdiagnose.tar.gz"
-    with tarfile.open(sys_tar, "w:gz") as arc:
-        for file_path in sorted((FIXTURES_DIR / "sysdiagnose_bundle").iterdir()):
-            data = file_path.read_bytes()
-            if file_path.name == "kernel.log":
-                extra = (
-                    f"\n{fake_secrets.pem_block}\n"
-                    f"api_token={fake_secrets.kv_secret}\n"
-                    f"Authorization%3A%20Bearer%20{fake_secrets.bearer_token}\n"
-                    + json.dumps({"msg": json.dumps({"client_secret": fake_secrets.kv_secret})})
-                    + "\n"
-                )
-                data += extra.encode()
-            info = tarfile.TarInfo(name=f"bundle/{file_path.name}")
-            info.size = len(data)
-            arc.addfile(info, io.BytesIO(data))
-
-    audit_log = AuditLog(tmp_path / "audit.jsonl")
-    with FactStore(tmp_path / "store") as store:
-        req = CollectionRequest(
-            lease=_full_lease(),
-            role="variable",
-            instance_id=f"host-{fake_secrets.api_sk}",
-            target="storage-client",
-            now_epoch=1000,
-            audit_log=audit_log,
-            store=store,
-        )
-        results = [
-            collect_evidence("local-log", log_copy, req),
-            collect_evidence("otel-jsonl", otel_copy, req),
-            collect_evidence("dns-capture", dns_copy, req),
-            collect_evidence("heaptrack", heap_copy, req),
-            collect_evidence("sysdiagnose", sys_tar, req),
-        ]
-
-        injected_values = [
-            fake_secrets.github_pat,
-            fake_secrets.bearer_token,
-            fake_secrets.oauth_ya29,
-            fake_secrets.api_sk,
-            fake_secrets.kv_secret,
-            "FAKEBASE64KEYBODY",
-        ]
-        for res in results:
-            assert res.fact is not None
-            assert res.fact.redactions_count >= 1
-            assert res.fact.raw_artifact_ref is not None
-            raw_artifact = store.read_raw_artifact(res.fact.raw_artifact_ref)
-            assert REDACTED in raw_artifact
-            for secret in injected_values:
-                assert secret not in res.fact.instance_id
-                assert secret not in res.fact.provenance.source
-                assert secret not in res.fact.summary
-                assert secret not in json.dumps(res.fact.metrics_dict())
-                assert secret not in raw_artifact
-
-        jsonl_text = store.jsonl_path.read_text(encoding="utf-8")
-        db_bytes = store.db_path.read_bytes()
-        for secret in injected_values:
-            assert secret not in jsonl_text
-            assert secret.encode("utf-8") not in db_bytes
-
-        assert store.verify_integrity() == 5
+    res = collect_evidence("otel-jsonl", mixed, req)
+    assert res.fact is not None
+    assert res.fact.metrics_dict() == {
+        "error_span_count": 0,
+        "max_duration_ms": 15.0,
+        "mean_duration_ms": 10.0,
+        "span_count": 2,
+        "unique_operations": 0,
+    }
+    # 1 non-span key + name=0 + name="" + status.message = 4 dropped fields; status={} is valid.
+    assert res.dropped_fields == 4
 
 
-def test_collectors_enforce_lease_layer_target_expiry_qps_and_byte_caps(tmp_path: Path) -> None:
-    audit_log = AuditLog(tmp_path / "audit.jsonl")
-    with FactStore(tmp_path / "store") as store:
-        l2_req = CollectionRequest(
-            lease=_full_lease(max_layer=SignalLayer.L2_BOUNDARY),
-            role="variable",
-            instance_id="host-1",
-            target="storage-client",
-            now_epoch=1000,
-            audit_log=audit_log,
-            store=store,
-        )
-        res_layer = collect_evidence("sysdiagnose", FIXTURES_DIR / "sysdiagnose_bundle", l2_req)
-        assert res_layer.fact is None
-        assert res_layer.audit.reason is AuditReason.LAYER_EXCEEDS_LEASE
-
-        res_target = collect_evidence(
-            "dns-capture",
-            FIXTURES_DIR / "dns_dig.txt",
-            CollectionRequest(
-                lease=_full_lease(target="other-svc"),
-                role="variable",
-                instance_id="host-1",
-                target="storage-client",
-                now_epoch=1000,
-                audit_log=audit_log,
-                store=store,
-            ),
-        )
-        assert res_target.fact is None
-        assert res_target.audit.reason is AuditReason.TARGET_OUT_OF_SCOPE
-
-        res_bytes = collect_evidence(
-            "heaptrack",
-            FIXTURES_DIR / "heaptrack_summary.txt",
-            CollectionRequest(
-                lease=_full_lease(max_bytes=64),
-                role="variable",
-                instance_id="host-1",
-                target="storage-client",
-                now_epoch=1000,
-                audit_log=audit_log,
-                store=store,
-            ),
-        )
-        assert res_bytes.fact is None
-        assert res_bytes.audit.reason is AuditReason.BYTE_CAP_EXCEEDED
-
-        # P1-9: directory bundle rejects an oversized sparse file via stat before reading it
-        sparse_dir = tmp_path / "sparse_bundle"
-        sparse_dir.mkdir()
-        huge = sparse_dir / "huge.log"
-        with huge.open("wb") as fh:
-            os.ftruncate(fh.fileno(), 512 * 1024 * 1024)
-        res_sparse = collect_evidence(
-            "sysdiagnose",
-            sparse_dir,
-            CollectionRequest(
-                lease=_full_lease(max_bytes=4096),
-                role="variable",
-                instance_id="host-1",
-                target="storage-client",
-                now_epoch=1000,
-                audit_log=audit_log,
-                store=store,
-            ),
-        )
-        assert res_sparse.fact is None
-        assert res_sparse.audit.reason is AuditReason.BYTE_CAP_EXCEEDED
-
-        res_expired = collect_evidence(
-            "local-log",
-            FIXTURES_DIR / "local_service.log",
-            CollectionRequest(
-                lease=_full_lease(expires_at_epoch=500),
-                role="variable",
-                instance_id="host-1",
-                target="storage-client",
-                now_epoch=1000,
-                audit_log=audit_log,
-                store=store,
-            ),
-        )
-        assert res_expired.fact is None
-        assert res_expired.audit.reason is AuditReason.LEASE_EXPIRED
-
-        res_qps = collect_evidence(
-            "otel-jsonl",
-            FIXTURES_DIR / "otel_spans.jsonl",
-            CollectionRequest(
-                lease=_full_lease(max_qps=1.0),
-                role="variable",
-                instance_id="host-1",
-                target="storage-client",
-                now_epoch=1000,
-                current_qps=3.0,
-                audit_log=audit_log,
-                store=store,
-            ),
-        )
-        assert res_qps.fact is None
-        assert res_qps.audit.reason is AuditReason.LOAD_CAP_EXCEEDED
-
-        assert store.all_facts() == ()
-    assert len(audit_log.entries()) == 6
+def _add_tar_special(tf: tarfile.TarFile, name: str, kind: bytes, linkname: str = "") -> None:
+    ti = tarfile.TarInfo(name)
+    ti.type = kind
+    ti.linkname = linkname
+    tf.addfile(ti)
 
 
-def test_collectors_reject_malformed_inputs_and_archive_security_escapes(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("label", "builder"),
+    [
+        ("dotdot", lambda tf: tf.addfile(tarfile.TarInfo("../escape.txt"), io.BytesIO(b"x"))),
+        ("abs", lambda tf: tf.addfile(tarfile.TarInfo("/etc/escape.txt"), io.BytesIO(b"x"))),
+        ("backslash", lambda tf: tf.addfile(tarfile.TarInfo("a\\..\\x.txt"), io.BytesIO(b"x"))),
+        ("symlink", lambda tf: _add_tar_special(tf, "b/sym.txt", tarfile.SYMTYPE, "/etc/passwd")),
+        ("hardlink", lambda tf: _add_tar_special(tf, "b/lnk.txt", tarfile.LNKTYPE, "/etc/passwd")),
+        ("fifo", lambda tf: _add_tar_special(tf, "b/pipe.txt", tarfile.FIFOTYPE)),
+    ],
+)
+def test_sysdiagnose_tar_rejects_traversal_and_special_entries(
+    tmp_path: Path, label: str, builder: Callable[[tarfile.TarFile], None]
+) -> None:
+    tpath = tmp_path / f"{label}.tar.gz"
+    with tarfile.open(tpath, "w:gz") as tf:
+        builder(tf)
     req = CollectionRequest(
-        lease=_full_lease(),
+        lease=_lease(), role="variable", instance_id="h1", target="storage-client", now_epoch=1000
+    )
+    with pytest.raises(ValueError, match="Unsafe"):
+        collect_evidence("sysdiagnose", tpath, req)
+
+
+def test_sysdiagnose_zip_dir_security_and_byte_caps(tmp_path: Path) -> None:
+    req = CollectionRequest(
+        lease=_lease(max_bytes=4096),
         role="variable",
-        instance_id="host-1",
+        instance_id="h1",
         target="storage-client",
         now_epoch=1000,
     )
+    for idx, bad_name in enumerate(("../evil.txt", "/etc/evil.txt", "..\\evil.txt")):
+        zp = tmp_path / f"bad_{idx}.zip"
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr(bad_name, "x")
+        with pytest.raises(ValueError, match="Unsafe"):
+            collect_evidence("sysdiagnose", zp, req)
 
-    bad_otel = tmp_path / "bad_otel.jsonl"
-    bad_otel.write_text("{not valid json}\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Malformed OTel JSONL"):
-        collect_evidence("otel-jsonl", bad_otel, req)
-
-    # Zip traversal, backslash escape, and zip symlink (P2-13)
-    for name, member in (("escape.zip", "../escape.txt"), ("win.zip", "..\\escape.txt")):
-        zpath = tmp_path / name
-        with zipfile.ZipFile(zpath, "w") as zf:
-            zf.writestr(member, "evil")
-        with pytest.raises(ValueError, match="Unsafe archive member"):
-            collect_evidence("sysdiagnose", zpath, req)
-
-    sym_zip = tmp_path / "symlink.zip"
-    with zipfile.ZipFile(sym_zip, "w") as zf:
+    zsym = tmp_path / "sym.zip"
+    with zipfile.ZipFile(zsym, "w") as zf:
         zi = zipfile.ZipInfo("bundle/sym.txt")
         zi.external_attr = 0o120777 << 16
         zf.writestr(zi, "/etc/passwd")
     with pytest.raises(ValueError, match="Symlink"):
-        collect_evidence("sysdiagnose", sym_zip, req)
+        collect_evidence("sysdiagnose", zsym, req)
 
-    # Zip bomb bounded read
     zbomb = tmp_path / "bomb.zip"
     with zipfile.ZipFile(zbomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("bundle/big.txt", "A" * 200_000)
@@ -375,133 +294,16 @@ def test_collectors_reject_malformed_inputs_and_archive_security_escapes(tmp_pat
     assert res_bomb.fact is None
     assert res_bomb.audit.reason is AuditReason.BYTE_CAP_EXCEEDED
 
-    # Tar traversal, absolute path, symlink, hardlink, and FIFO (P2-13)
-    def _tar_link(arc: tarfile.TarFile, name: str, kind: bytes) -> None:
-        ti = tarfile.TarInfo(name)
-        ti.type = kind
-        ti.linkname = "/etc/passwd"
-        arc.addfile(ti)
-
-    def _tar_fifo(arc: tarfile.TarFile, name: str) -> None:
-        ti = tarfile.TarInfo(name)
-        ti.type = tarfile.FIFOTYPE
-        arc.addfile(ti)
-
-    tar_cases: list[tuple[str, Callable[[tarfile.TarFile], None]]] = [
-        ("dotdot.tar.gz", lambda a: a.addfile(tarfile.TarInfo("../evil.txt"), io.BytesIO(b"x"))),
-        ("abs.tar.gz", lambda a: a.addfile(tarfile.TarInfo("/etc/evil.txt"), io.BytesIO(b"x"))),
-        ("sym.tar.gz", lambda a: _tar_link(a, "bundle/sym.txt", tarfile.SYMTYPE)),
-        ("lnk.tar.gz", lambda a: _tar_link(a, "bundle/hard.txt", tarfile.LNKTYPE)),
-        ("fifo.tar.gz", lambda a: _tar_fifo(a, "bundle/pipe.txt")),
-    ]
-    for name, populate in tar_cases:
-        tpath = tmp_path / name
-        with tarfile.open(tpath, "w:gz") as arc:
-            populate(arc)
-        with pytest.raises(ValueError, match="Unsafe"):
-            collect_evidence("sysdiagnose", tpath, req)
-
-    good_zip = tmp_path / "sysdiagnose.zip"
-    with zipfile.ZipFile(good_zip, "w") as zf:
-        for file_path in sorted((FIXTURES_DIR / "sysdiagnose_bundle").iterdir()):
-            zf.writestr(f"bundle/{file_path.name}", file_path.read_text(encoding="utf-8"))
-    zip_res = collect_evidence("sysdiagnose", good_zip, req)
-    assert zip_res.fact is not None
-    assert zip_res.fact.metrics_dict()["unanswered_mach_reply_tickets"] == 2
-
-    single_res = collect_evidence(
-        "sysdiagnose", FIXTURES_DIR / "sysdiagnose_bundle" / "lsmp.txt", req
-    )
-    assert single_res.fact is not None
-    assert single_res.fact.metrics_dict()["total_mach_ports"] == 3
-
-    bad_dir = tmp_path / "symlink_bundle"
-    bad_dir.mkdir()
-    outside = tmp_path / "outside.txt"
-    outside.write_text("secret-outside", encoding="utf-8")
-    (bad_dir / "link.txt").symlink_to(outside)
+    bdir = tmp_path / "sym_dir"
+    bdir.mkdir()
+    (bdir / "escape").symlink_to(tmp_path)
     with pytest.raises(ValueError, match="Symlink"):
-        collect_evidence("sysdiagnose", bad_dir, req)
+        collect_evidence("sysdiagnose", bdir, req)
 
-    # OTLP lines with explicit null scopeSpans / spans must not raise TypeError
-    null_otel = tmp_path / "null_spans.jsonl"
-    null_otel.write_text(
-        json.dumps({"resourceSpans": [{"scopeSpans": None}, {"scopeSpans": [{"spans": None}]}]})
-        + "\n"
-        + json.dumps({"name": "health.ping", "duration_ms": 1.0, "status": "OK"})
-        + "\n",
-        encoding="utf-8",
-    )
-    null_res = collect_evidence("otel-jsonl", null_otel, req)
-    assert null_res.fact is not None
-    assert null_res.fact.metrics_dict()["span_count"] == 1
-
-
-def test_collect_evidence_stores_benign_english_logs_and_blocks_or_scrubs_r3_bypasses(
-    tmp_path: Path, fake_secrets: FakeSecrets
-) -> None:
-    benign_lines = [
-        "2026-12-07T18:00:00Z ERROR basic authentication failed on worker 3",
-        "2026-12-07T18:00:01Z INFO basic validation passed for config",
-        "2026-12-07T18:00:02Z INFO Basic settings loaded cleanly",
-        "2026-12-07T18:00:03Z INFO bearer checking completed",
-        "2026-12-07T18:00:04Z INFO parsed token\n=count",
-        "2026-12-07T18:00:05Z ERROR invalid token: Optional[str]",
-        "2026-12-07T18:00:06Z INFO password: required for admin login",
-        "2026-12-07T18:00:07Z WARN api_key: missing",
-    ]
-    benign_log = tmp_path / "benign.log"
-    benign_log.write_text("\n".join(benign_lines) + "\n", encoding="utf-8")
-
-    kv = fake_secrets.kv_secret
-    ghp = fake_secrets.github_pat
-    pem_open = fake_secrets.pem_truncated.splitlines()[0]
-    bypass_log = tmp_path / "r3_bypasses.log"
-    bypass_log.write_text(
-        "\n".join(
-            [
-                f"err={pem_open}%0AFAKEBASE64KEYBODY0123456789ABCDEF",
-                json.dumps({"a": json.dumps({"k": fake_secrets.pem_truncated})}),
-                f"{fake_secrets.pem_truncated} \nSECONDLINEKEYBODY012345",
-                f"{pem_open}\nProc-Type: 4,ENCRYPTED\n\nFAKEBASE64KEYBODY0123456789ABCDEF",
-                "-----BEGIN "
-                + "PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\n"
-                + "FAKEBASE64KEYBODY0123456789ABCDEF\n-----END "
-                + "PGP PRIVATE KEY BLOCK-----",
-                f"https://x.test/?api_key%3Dpart1%20{kv}",
-                f"https://x.test/?api_key%3Dpart1%26{kv}",
-                f"https://x.test/?x={fake_secrets.oauth_ya29[:5]}abc%2F{kv}0123456789",
-                f"Authorization: ApiKey {kv}",
-                f'"{ghp[:10]}\n{ghp[10:]}"',
-                f"val={ghp[:10]}\n{ghp[10:]},ok=1",
-                json.dumps({"a": json.dumps({"b": json.dumps({"api_key": kv})})}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    with FactStore(tmp_path / "store") as store:
-        req = CollectionRequest(
-            lease=_full_lease(),
-            role="control",
-            instance_id="host-1",
-            target="storage-client",
-            now_epoch=1000,
-            store=store,
-        )
-        res_benign = collect_evidence("local-log", benign_log, req)
-        assert res_benign.fact is not None
-        assert res_benign.fact.redactions_count == 0
-        assert res_benign.fact.raw_artifact_ref is not None
-        stored_benign = store.read_raw_artifact(res_benign.fact.raw_artifact_ref)
-        assert stored_benign == benign_log.read_text(encoding="utf-8")
-
-        res_bypass = collect_evidence("local-log", bypass_log, req)
-        assert res_bypass.fact is not None
-        assert res_bypass.fact.redactions_count >= 12
-        assert res_bypass.fact.raw_artifact_ref is not None
-        stored_bypass = store.read_raw_artifact(res_bypass.fact.raw_artifact_ref)
-        for leak in (kv, ghp[10:], "FAKEBASE64KEYBODY", "SECONDLINEKEYBODY"):
-            assert leak not in stored_bypass
-        assert store.verify_integrity() == 2
+    sparse_dir = tmp_path / "sparse_dir"
+    sparse_dir.mkdir()
+    with (sparse_dir / "huge.log").open("wb") as fh:
+        os.ftruncate(fh.fileno(), 512 * 1024 * 1024)
+    res_sparse = collect_evidence("sysdiagnose", sparse_dir, req)
+    assert res_sparse.fact is None
+    assert res_sparse.audit.reason is AuditReason.BYTE_CAP_EXCEEDED

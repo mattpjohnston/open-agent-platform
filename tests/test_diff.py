@@ -408,7 +408,6 @@ def test_signal_vs_noise_separation_on_committed_dns_fixtures() -> None:
             instance_id=instance,
             target="storage-client",
             now_epoch=1000,
-            include_raw_artifact=False,
         )
         res = collect_evidence("dns-capture", dns_dir / filename, req)
         assert res.fact is not None

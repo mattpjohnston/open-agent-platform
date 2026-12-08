@@ -1,10 +1,11 @@
-"""Core frozen domain models and boundary protocols for Slice S1."""
+"""Core frozen domain models and boundary protocols for Slice S1b."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
@@ -15,6 +16,8 @@ FactId = NewType("FactId", str)
 LeaseId = NewType("LeaseId", str)
 FactRole = Literal["control", "variable", "repro"]
 MetricValue = float | int | str | bool
+IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
+_FACT_ID_RE = re.compile(r"^fact_[0-9a-f]{16}$")
 _ROLES = frozenset({"control", "variable", "repro"})
 
 
@@ -34,13 +37,19 @@ class AuditReason(StrEnum):
     BYTE_CAP_EXCEEDED = "byte_cap_exceeded"
 
 
-class Redactor(Protocol):
-    def redact(self, text: str) -> tuple[str, int]: ...
+class SecretBackstop(Protocol):
+    def contains_secret(self, text: str) -> bool: ...
 
 
 def _str(v: object, name: str) -> str:
     if not isinstance(v, str) or not v.strip():
         raise ValueError(f"{name} must be a non-empty string.")
+    return v
+
+
+def _ident(v: object, name: str) -> str:
+    if not isinstance(v, str) or not IDENT_RE.fullmatch(v):
+        raise ValueError(f"{name} must be a bounded identifier (1-64 safe chars).")
     return v
 
 
@@ -51,8 +60,7 @@ def _int(v: object, name: str, lo: int = 0) -> int:
 
 
 def _ts(v: str, name: str) -> datetime:
-    dt = datetime.fromisoformat(_str(v, name))
-    if dt.tzinfo is None:
+    if (dt := datetime.fromisoformat(_str(v, name))).tzinfo is None:
         raise ValueError(f"{name} must include a timezone offset: {v!r}")
     return dt
 
@@ -61,6 +69,10 @@ def _metric(k: str, v: object) -> MetricValue:
     if isinstance(v, (bool, int, str)) or (isinstance(v, float) and math.isfinite(v)):
         return v
     raise ValueError(f"Invalid metric value for {k!r}: {v!r}")
+
+
+def _pick(cls: type[Any], d: Mapping[str, object]) -> dict[str, Any]:
+    return {f.name: d.get(f.name) for f in fields(cls)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,8 +89,9 @@ class Provenance:
     def __post_init__(self) -> None:
         if self.redaction_applied is not True or not isinstance(self.layer, SignalLayer):
             raise ValueError("Provenance requires redaction_applied=True and SignalLayer.")
-        for f in ("source", "target", "tool_version", "collector"):
-            _str(getattr(self, f), f)
+        _str(self.source, "source")
+        for f in ("target", "tool_version", "collector"):
+            _ident(getattr(self, f), f)
         if _ts(self.window_end, "window_end") < _ts(self.window_start, "window_start"):
             raise ValueError("Provenance.window_end must not precede window_start.")
 
@@ -87,7 +100,7 @@ class Provenance:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, object]) -> Provenance:
-        data: dict[str, Any] = {f.name: d.get(f.name) for f in fields(cls)}
+        data = _pick(cls, d)
         data["layer"] = SignalLayer(_int(data["layer"], "layer", 1))
         return cls(**data)
 
@@ -107,7 +120,7 @@ class AccessLease:
         if self.read_only is not True or not isinstance(self.max_layer, SignalLayer):
             raise ValueError("AccessLease requires read_only=True and SignalLayer.")
         for f in ("lease_id", "actor", "target"):
-            _str(getattr(self, f), f)
+            _ident(getattr(self, f), f)
         _int(self.max_bytes, "max_bytes", 1)
         _int(self.expires_at_epoch, "expires_at_epoch", 1)
         q = self.max_qps
@@ -131,17 +144,21 @@ class AuditEntry:
         _int(self.timestamp_epoch, "timestamp_epoch")
         _int(self.bytes_returned, "bytes_returned")
         for f in ("actor", "lease_id", "target"):
-            _str(getattr(self, f), f)
-        if (
-            not isinstance(self.allowed, bool)
-            or (self.fact_id is not None and not isinstance(self.fact_id, str))
-            or not isinstance(self.layer, SignalLayer)
-            or not isinstance(self.reason, AuditReason)
-        ):
-            raise ValueError("AuditEntry fields are invalid.")
-        if (self.allowed and (self.fact_id is None or self.reason is not AuditReason.OK)) or (
-            not self.allowed
-            and (self.fact_id is not None or self.bytes_returned or self.reason == "ok")
+            _ident(getattr(self, f), f)
+        valid_fid = self.fact_id is None or (
+            isinstance(self.fact_id, str) and bool(_FACT_ID_RE.fullmatch(self.fact_id))
+        )
+        ok = (
+            self.fact_id is not None and self.reason is AuditReason.OK
+            if self.allowed
+            else self.fact_id is None and self.bytes_returned == 0 and self.reason != "ok"
+        )
+        if not (
+            isinstance(self.allowed, bool)
+            and valid_fid
+            and isinstance(self.layer, SignalLayer)
+            and isinstance(self.reason, AuditReason)
+            and ok
         ):
             raise ValueError("AuditEntry invariant violated.")
 
@@ -150,7 +167,7 @@ class AuditEntry:
 
     @classmethod
     def from_dict(cls, d: Mapping[str, object]) -> AuditEntry:
-        data: dict[str, Any] = {f.name: d.get(f.name) for f in fields(cls)}
+        data = _pick(cls, d)
         data["layer"] = SignalLayer(_int(data["layer"], "layer", 1))
         data["reason"] = AuditReason(_str(data["reason"], "reason"))
         return cls(**data)
@@ -164,7 +181,7 @@ class Fact:
     provenance: Provenance
     metrics: tuple[tuple[str, MetricValue], ...]
     summary: str
-    redactions_count: int
+    redactions_count: int = 0
     raw_artifact_ref: str | None = None
 
     def __post_init__(self) -> None:
@@ -172,15 +189,16 @@ class Fact:
             raise ValueError("Fact requires redaction_applied=True and valid role.")
         if not isinstance(self.summary, str):
             raise ValueError("Fact.summary must be a string.")
-        _str(self.instance_id, "instance_id")
+        _ident(self.instance_id, "instance_id")
         _int(self.redactions_count, "redactions_count")
         if self.raw_artifact_ref is not None:
             _str(self.raw_artifact_ref, "raw_artifact_ref")
         prev: str | None = None
         for k, v in self.metrics:
-            if prev is not None and _str(k, "metric") <= prev:
+            key = _str(k, "metric")
+            if prev is not None and key <= prev:
                 raise ValueError("Fact.metrics keys must be unique and sorted.")
-            prev = _str(k, "metric")
+            prev = key
             _metric(k, v)
         exp = Fact.compute_id(
             self.role,
@@ -207,8 +225,7 @@ class Fact:
         summary: str,
         raw_artifact_ref: str | None = None,
     ) -> FactId:
-        p = provenance.to_dict()
-        p.pop("redaction_applied", None)
+        p = {k: v for k, v in provenance.to_dict().items() if k != "redaction_applied"}
         body = json.dumps(
             {
                 "role": role,
@@ -233,16 +250,15 @@ class Fact:
         provenance: Provenance,
         metrics: Mapping[str, MetricValue],
         summary: str,
-        redactions_count: int,
+        redactions_count: int = 0,
         raw_artifact_ref: str | None = None,
     ) -> Fact:
-        ms = tuple(sorted((k, _metric(k, v)) for k, v in metrics.items()))
         return cls(
             FactId(""),
             role,
             instance_id,
             provenance,
-            ms,
+            tuple(sorted(metrics.items())),
             summary,
             redactions_count,
             raw_artifact_ref,
@@ -260,7 +276,7 @@ class Fact:
         prov, raw_m = d.get("provenance"), d.get("metrics")
         if not isinstance(prov, Mapping) or not isinstance(raw_m, Mapping):
             raise ValueError("Fact provenance and metrics must be mappings.")
-        data: dict[str, Any] = {f.name: d.get(f.name) for f in fields(cls)}
+        data = _pick(cls, d)
         data["provenance"] = Provenance.from_dict(prov)
         data["metrics"] = tuple(
             sorted((_str(k, "m"), _metric(str(k), v)) for k, v in raw_m.items())
@@ -272,7 +288,9 @@ class Fact:
 class CollectionResult:
     fact: Fact | None
     audit: AuditEntry
+    dropped_fields: int = 0
 
     def __post_init__(self) -> None:
         if (self.fact is not None) != self.audit.allowed:
             raise ValueError("CollectionResult.fact presence must match audit.allowed.")
+        _int(self.dropped_fields, "dropped_fields")

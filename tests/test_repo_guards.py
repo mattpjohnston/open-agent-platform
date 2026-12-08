@@ -1,4 +1,4 @@
-"""Behavioral tests for repo invariants: .mcp.json ban, zero cloud/SSH/PII imports, zero secrets."""
+"""Behavioral tests for repo invariants (.mcp.json ban, zero forbidden imports, zero secrets)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from oap.evidence import SecretRedactor, contains_unredacted_secret
-from oap.evidence.redaction import DEFAULT_SECRET_RULES
+from oap.evidence import TOKEN_ONLY_BACKSTOP, contains_detected_secret
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
@@ -98,14 +97,11 @@ def test_fixtures_and_code_contain_no_secret_shaped_literals() -> None:
     for path in sorted((REPO_ROOT / "tests" / "fixtures").rglob("*")):
         if path.is_file():
             text = path.read_text(encoding="utf-8")
-            assert not contains_unredacted_secret(text), f"Secret-shaped literal found in {path}"
+            assert not contains_detected_secret(text), f"Secret-shaped literal found in {path}"
 
-    token_only_redactor = SecretRedactor(
-        rules=(*DEFAULT_SECRET_RULES[:2], *DEFAULT_SECRET_RULES[5:12])
-    )
     for root in (REPO_ROOT / "src", REPO_ROOT / "tests"):
         for path in sorted(root.rglob("*.py")):
             text = path.read_text(encoding="utf-8")
-            assert not contains_unredacted_secret(text, token_only_redactor), (
+            assert not contains_detected_secret(text, TOKEN_ONLY_BACKSTOP), (
                 f"Token-shaped literal found in {path}"
             )
