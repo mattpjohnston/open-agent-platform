@@ -7,7 +7,7 @@ import subprocess
 import sys
 from typing import TYPE_CHECKING
 
-from oap.evidence import REDACTED, AuditLog, FactStore
+from oap.evidence import AuditLog, FactStore
 from oap.models import Fact, Provenance
 from tests.conftest import FIXTURES_DIR
 
@@ -105,7 +105,7 @@ def test_cli_collect_and_diff_end_to_end_on_committed_fixtures(tmp_path: Path) -
     assert signals["dns_max_addresses_per_query"]["ratio"] == 4.2
 
 
-def test_cli_collect_scrubs_secrets_and_enforces_lease_bounds(
+def test_cli_collect_drops_secrets_and_enforces_lease_bounds(
     tmp_path: Path, fake_secrets: FakeSecrets
 ) -> None:
     dirty_log = tmp_path / "service.log"
@@ -113,11 +113,11 @@ def test_cli_collect_scrubs_secrets_and_enforces_lease_bounds(
         f"2026-12-07T18:00:01Z ERROR auth failed token={fake_secrets.github_pat}\n",
         encoding="utf-8",
     )
-    bundle = tmp_path / "scrubbed"
+    bundle = tmp_path / "allowlisted"
     proc = _run_oap(
         "collect",
         "--lease",
-        "lease-scrub",
+        "lease-allowlist",
         "--role",
         "variable",
         "--collector",
@@ -136,13 +136,17 @@ def test_cli_collect_scrubs_secrets_and_enforces_lease_bounds(
     assert proc.returncode == 0, proc.stderr
     assert fake_secrets.github_pat not in proc.stdout
     out = json.loads(proc.stdout)
-    assert out["fact"]["redactions_count"] >= 1
+    assert out["fact"]["raw_artifact_ref"] is None
+    assert out["fact"]["metrics"] == {
+        "error_count": 1,
+        "info_count": 0,
+        "line_count": 1,
+        "warn_count": 0,
+    }
+    assert not (bundle / "artifacts").exists()
+    assert fake_secrets.github_pat not in (bundle / "facts.jsonl").read_text(encoding="utf-8")
     with FactStore(bundle) as store:
-        raw_ref = out["fact"]["raw_artifact_ref"]
-        assert raw_ref is not None
-        raw = store.read_raw_artifact(raw_ref)
-        assert REDACTED in raw
-        assert fake_secrets.github_pat not in raw
+        assert store.verify_integrity() == 1
 
     for idx, (extra_flags, expected_reason) in enumerate(
         (
@@ -329,32 +333,35 @@ def test_cli_diff_rejects_missing_corrupt_sqlite_malformed_jsonl_and_unredacted(
     tampered.write_text(json.dumps(rebuilt.to_dict()) + "\n", encoding="utf-8")
     secret_diff = _run_oap("diff", "--control", str(tampered), "--variable", str(valid_var))
     assert secret_diff.returncode == 1
-    assert "unredacted secret" in json.loads(secret_diff.stderr)["error"]
+    assert "detected secret" in json.loads(secret_diff.stderr)["error"]
 
-    huge_ctrl_file = tmp_path / "huge_heaptrack.txt"
-    huge_var_file = tmp_path / "normal_heaptrack.txt"
-    huge_ctrl_file.write_text(
-        f"calls to allocation functions: {'9' * 400}\npeak heap memory consumption: 1.0MB\n",
+    prov = Provenance.from_dict(rec["provenance"])
+    huge_ctrl, huge_var = tmp_path / "huge_ctrl.jsonl", tmp_path / "huge_var.jsonl"
+    huge_ctrl.write_text(
+        json.dumps(
+            Fact.create(
+                role="control",
+                instance_id="h1",
+                provenance=prov,
+                metrics={"allocation_calls": 10**400},
+                summary="heaptrack: allocation_calls=huge",
+            ).to_dict()
+        )
+        + "\n",
         encoding="utf-8",
     )
-    huge_var_file.write_text(
-        "calls to allocation functions: 5\npeak heap memory consumption: 1.0MB\n",
+    huge_var.write_text(
+        json.dumps(
+            Fact.create(
+                role="variable",
+                instance_id="h2",
+                provenance=prov,
+                metrics={"allocation_calls": 5},
+                summary="heaptrack: allocation_calls=5",
+            ).to_dict()
+        )
+        + "\n",
         encoding="utf-8",
-    )
-    huge_ctrl, huge_var = tmp_path / "huge_ctrl", tmp_path / "huge_var"
-    _collect_ok(
-        role="control",
-        instance="h1",
-        input_path=huge_ctrl_file,
-        bundle=huge_ctrl,
-        collector="heaptrack",
-    )
-    _collect_ok(
-        role="variable",
-        instance="h2",
-        input_path=huge_var_file,
-        bundle=huge_var,
-        collector="heaptrack",
     )
     overflow_diff = _run_oap("diff", "--control", str(huge_ctrl), "--variable", str(huge_var))
     assert overflow_diff.returncode == 1

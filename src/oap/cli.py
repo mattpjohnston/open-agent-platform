@@ -16,7 +16,7 @@ from oap.evidence import (
     CollectionRequest,
     CollectorKind,
     FactStore,
-    check_fact_redacted,
+    assert_fact_safe,
     collect_evidence,
 )
 from oap.models import AccessLease, Fact, FactRole, LeaseId, SignalLayer
@@ -45,7 +45,7 @@ def _load_jsonl(path: Path) -> tuple[Fact, ...]:
         if not isinstance(raw, dict):
             raise ValueError(f"Expected JSON object in {path} at line {idx}.")
         fact = Fact.from_dict(raw)
-        check_fact_redacted(fact)
+        assert_fact_safe(fact)
         facts.append(fact)
     return tuple(facts)
 
@@ -73,7 +73,7 @@ def _require_role(facts: tuple[Fact, ...], role: FactRole, flag: str) -> tuple[F
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="oap", description="Open Agent Platform CLI.")
     sub = parser.add_subparsers(dest="command", required=True)
-    c = sub.add_parser("collect", help="Collect a lease-governed, secret-scrubbed Fact.")
+    c = sub.add_parser("collect", help="Collect a lease-governed, allowlisted Fact.")
     c.add_argument("--lease", required=True, help="Read-only lease ID (bounds built from flags).")
     for flag in ("--target", "--instance"):
         c.add_argument(flag, required=True)
