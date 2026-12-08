@@ -7,8 +7,9 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from oap.evidence import UnredactedWriteError, assert_fact_safe, contains_detected_secret
 from oap.verify import diff as _diff
-from oap.verify.investigate import _req_str
+from oap.verify.investigate import _req_fids, _req_id, _req_str
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -34,8 +35,15 @@ class ReproAttempt:
     factual_fact_ids: tuple[FactId, ...] = ()
 
     def __post_init__(self) -> None:
-        for name in ("repro_id", "strong_signal_key", "reason"):
-            _req_str(getattr(self, name), f"ReproAttempt.{name}")
+        _req_id(self.repro_id, "ReproAttempt.repro_id")
+        _req_id(self.strong_signal_key, "ReproAttempt.strong_signal_key")
+        _req_str(self.reason, "ReproAttempt.reason")
+        if isinstance(self.observed_value, str) and contains_detected_secret(self.observed_value):
+            raise UnredactedWriteError(
+                "ReproAttempt.observed_value must not contain detected secrets."
+            )
+        _req_fids(self.repro_fact_ids, "ReproAttempt.repro_fact_ids")
+        _req_fids(self.factual_fact_ids, "ReproAttempt.factual_fact_ids")
         if not isinstance(self.verdict, ReproVerdict):
             raise ValueError("ReproAttempt.verdict must be a ReproVerdict.")
 
@@ -58,8 +66,8 @@ def verify_repro_signal_parity(
     window_duration_tolerance: float = 0.10,
 ) -> ReproAttempt:
     """Verify repro facts reproduce the factual tier's strong signal and provenance."""
-    key = _req_str(strong_signal_key, "strong_signal_key")
-    rid = _req_str(repro_id, "repro_id")
+    key = _req_id(strong_signal_key, "strong_signal_key")
+    rid = _req_id(repro_id, "repro_id")
     tol = _diff._tol(numeric_relative_tolerance, "numeric_relative_tolerance")
     wtol = _diff._tol(window_duration_tolerance, "window_duration_tolerance")
     repros = tuple(repro_facts)
@@ -71,10 +79,12 @@ def verify_repro_signal_parity(
         raise ValueError("factual_facts must be control/variable and control_facts role='control'.")
     v_f = tuple(f for f in factual_facts if f.role == "variable")
     c_f = (*control_facts, *(f for f in factual_facts if f.role == "control"))
+    for fact in (*repros, *c_f, *v_f):
+        assert_fact_safe(fact)
     f_ids = tuple(dict.fromkeys(f.fact_id for f in (*c_f, *v_f)))
     v_e, c_e, r_e = _entries(v_f, key), _entries(c_f, key), _entries(repros, key)
     if not v_e:
-        raise ValueError(f"Factual variable facts do not contain signal {key!r}.")
+        raise ValueError("Factual variable facts do not contain the requested signal.")
 
     def _out(ok: bool, obs: MetricValue | None, msg: str, rids: tuple[FactId, ...]) -> ReproAttempt:
         v = ReproVerdict.VERIFIED_REPRO if ok else ReproVerdict.UNMATCHED_REPRO
@@ -105,7 +115,7 @@ def verify_repro_signal_parity(
         if sig.classification is not _diff.SignalClassification.HIGH_FIDELITY_SIGNAL:
             return _out(False, rvals[0], f"factual {key} is {sig.classification}", rids)
     if len(vkinds := {_diff._kind(v) for v in vvals}) != 1:
-        raise ValueError(f"Factual variable facts have mixed types for {key!r}.")
+        raise ValueError("Factual variable facts have mixed types for the requested signal.")
     if any(_diff._kind(v) != (vk := next(iter(vkinds))) for v in rvals):
         return _out(False, rvals[0], f"type mismatch for {key}: {list(rvals)!r}", rids)
     if vk != "num":

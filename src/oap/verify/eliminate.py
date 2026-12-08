@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Literal
 
+from oap.evidence import UnredactedWriteError, assert_fact_safe, contains_detected_secret
 from oap.verify import diff as _diff
 from oap.verify import investigate as _inv
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from oap.models import Fact, FactId
 
@@ -88,19 +91,28 @@ class EliminationReport:
 
 
 def _premature_descent(
-    facts: tuple[Fact, ...], hyps: tuple[_inv.Hypothesis, ...]
+    facts: tuple[Fact, ...], hyps: tuple[_inv.Hypothesis, ...], ev: _inv.MatrixEvaluation
 ) -> RuleFinding | None:
     layers = sorted({f.provenance.layer for f in facts})
     sv, ss = _inv.ConstraintVerdict.SATISFIES, _inv.SignalStrength.STRONG
+    bad_c, bad_n = set[_inv.HypothesisId](), set[_inv.HypothesisId]()
+    for ef in ev.elimination_findings:
+        if "uncited_or_unknown_fact" in ef.issue_codes:
+            bad_c.add(ef.hypothesis_id)
+        if "non_necessary_cause" in ef.issue_codes:
+            bad_n.add(ef.hypothesis_id)
+    valid_hyps = tuple(h for h in hyps if h.hypothesis_id not in bad_c)
     for layer in layers[:-1]:
         sids = {f.fact_id for f in facts if f.provenance.layer <= layer}
         sat = {
-            k: sum(c.verdict is sv for h in hyps for c in h.checks if c.fact_id == k) for k in sids
+            k: sum(c.verdict is sv for h in valid_hyps for c in h.checks if c.fact_id == k)
+            for k in sids
         }
         surv = [
             h.hypothesis_id
-            for h in hyps
-            if {c.fact_id for c in h.checks if c.verdict is sv and c.fact_id in sids} == sids
+            for h in valid_hyps
+            if h.hypothesis_id not in bad_n
+            and {c.fact_id for c in h.checks if c.verdict is sv and c.fact_id in sids} == sids
         ]
         strong = tuple(k for k, n in sorted(sat.items()) if _inv.score_signal_strength(n) is ss)
         if len(surv) == 1 and strong:
@@ -123,6 +135,9 @@ def run_elimination_rules(
     ntol = _diff._tol(numeric_relative_tolerance, "numeric_relative_tolerance")
     wtol = _diff._tol(window_duration_tolerance, "window_duration_tolerance")
     f_tup, h_tup = tuple(facts), tuple(hypotheses)
+    if evaluation is not None:
+        for fact in f_tup:
+            assert_fact_safe(fact)
     ev = evaluation or _inv.evaluate_hypothesis_matrix(facts=f_tup, hypotheses=h_tup)
     out: list[RuleFinding] = []
     s1, s2, s3 = EliminationStep
@@ -159,7 +174,7 @@ def run_elimination_rules(
             if h.origin_tactic is _RT.FORM_NEW_HYPOTHESIS:
                 msg = f"{h.hypothesis_id} skipped tactics 2-4"
                 out.append(rf(s2, rc.PREMATURE_NEW_HYPOTHESIS, sevn, msg, h.hypothesis_id))
-    if descent := _premature_descent(f_tup, h_tup):
+    if descent := _premature_descent(f_tup, h_tup, ev):
         out.append(descent)
     for ef in ev.elimination_findings:
         msg = f"{ef.hypothesis_id}: {'; '.join(ef.reasons)}"
@@ -168,28 +183,30 @@ def run_elimination_rules(
 
 
 def validate_reviewer_model_family(primary_model_family: str, reviewer_model_family: str) -> None:
-    """Reject empty, unspecified, or identical reviewer model_family."""
-    p = _inv._req_str(primary_model_family, "primary_model_family").strip().lower()
-    r = _inv._req_str(reviewer_model_family, "reviewer_model_family").strip().lower()
+    """Reject empty, unspecified, secret-bearing, or identical reviewer model_family."""
+    p = _inv._req_id(primary_model_family, "primary_model_family").lower()
+    r = _inv._req_id(reviewer_model_family, "reviewer_model_family").lower()
     if r == "unspecified":
         raise ValueError("Reviewer model_family must be concrete, not 'unspecified'.")
     if p != "unspecified" and r == p:
-        raise ValueError(f"Reviewer model_family {reviewer_model_family!r} must differ from {p!r}.")
+        raise ValueError("Reviewer model_family must differ from primary_model_family.")
 
 
 def validate_challenge_bundle(bundle: Mapping[str, object]) -> None:
     """Validate an exported elimination challenge bundle contract."""
+    if not isinstance(bundle, Mapping):
+        raise ValueError("Challenge bundle must be a mapping.")
     if set(bundle) != _KEYS:
-        raise ValueError(f"Challenge bundle keys {sorted(bundle)} != {sorted(_KEYS)}.")
+        raise ValueError("Challenge bundle keys do not match the required schema.")
     if (
         bundle["schema_version"] != CHALLENGE_SCHEMA_VERSION
         or bundle["objective"] != CHALLENGE_OBJECTIVE
         or bundle["require_distinct_model_family"] is not True
     ):
         raise ValueError("Challenge bundle header metadata is invalid.")
-    primary = _inv._req_str(bundle["primary_model_family"], "primary_model_family")
+    primary = _inv._req_id(bundle["primary_model_family"], "primary_model_family")
     if (mf := bundle["model_family"]) is not None:
-        validate_reviewer_model_family(primary, _inv._req_str(mf, "model_family"))
+        validate_reviewer_model_family(primary, _inv._req_id(mf, "model_family"))
     bad_l = any(not isinstance(bundle[k], list) or not bundle[k] for k in ("facts", "hypotheses"))
     bad_d = any(
         not isinstance(bundle[k], dict) for k in ("matrix_evaluation", "deterministic_elimination")
@@ -206,6 +223,12 @@ def validate_challenge_bundle(bundle: Mapping[str, object]) -> None:
     )
     if not ok_p or not isinstance(ps, list) or {p["step"] for p in ps} != {1, 2, 3}:
         raise ValueError("challenge_prompts must cover steps 1, 2, and 3 with non-empty questions.")
+    try:
+        encoded = json.dumps(dict(bundle), sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError):
+        raise ValueError("Challenge bundle must be JSON-serializable.") from None
+    if contains_detected_secret(encoded):
+        raise UnredactedWriteError("Challenge bundle must not contain detected secrets.")
 
 
 def build_challenge_bundle(
@@ -219,10 +242,12 @@ def build_challenge_bundle(
     window_duration_tolerance: float = 0.10,
 ) -> dict[str, object]:
     """Export a schema-valid JSON challenge bundle for an external second model family."""
-    _inv._req_str(primary_model_family, "primary_model_family")
+    _inv._req_id(primary_model_family, "primary_model_family")
     if reviewer_model_family is not None:
         validate_reviewer_model_family(primary_model_family, reviewer_model_family)
     f_tup, h_tup = tuple(facts), tuple(hypotheses)
+    for fact in f_tup:
+        assert_fact_safe(fact)
     elim = elimination_report or run_elimination_rules(
         facts=f_tup,
         hypotheses=h_tup,
