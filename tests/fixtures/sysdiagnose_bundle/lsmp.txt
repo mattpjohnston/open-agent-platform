@@ -1,0 +1,6 @@
+Process (412) : vfs-daemon
+2026-12-07T18:03:00Z
+  name      ipc-object    rights       flags   boost  reqs  recv  process
+0x00001003  0xffff0001    receive      -       0      ---   1     vfs-daemon
+0x00001107  0xffff0002    send-once    -       0      ---   0     auth-daemon (unanswered reply)
+0x0000110b  0xffff0003    send-once    -       0      ---   0     auth-daemon (NO-RECEIVER)

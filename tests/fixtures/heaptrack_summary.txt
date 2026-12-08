@@ -1,0 +1,9 @@
+reading file heaptrack.storage-client.4182.zst - please wait...
+captured at 2026-12-07T18:02:00Z
+total runtime: 18.45s.
+calls to allocation functions: 184200 (9983/s)
+temporary memory allocations: 41200 (2233/s)
+peak heap memory consumption: 512.5MB
+peak RSS (including heaptrack overhead): 620.0MB
+total memory leaked: 128.0MB
+4096 calls to allocator with 128.0MB leaked from cache_engine_init

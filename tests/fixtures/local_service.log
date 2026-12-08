@@ -1,0 +1,5 @@
+2026-12-07T18:00:01Z INFO storage-client starting request batch=42
+2026-12-07T18:00:03Z WARN storage-client slow upstream lookup latency_ms=210
+2026-12-07T18:00:05Z ERROR storage-client request failed code=504 shard=7
+{"ts": "2026-12-07T18:00:08Z", "level": "INFO", "msg": "retry scheduled", "attempt": 1}
+{"ts": "2026-12-07T18:00:10Z", "level": "ERROR", "msg": "deadline exceeded", "attempt": 2}

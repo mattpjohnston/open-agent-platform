@@ -1,0 +1,2 @@
+{"resourceSpans": [{"scopeSpans": [{"spans": [{"name": "storage.read", "startTimeUnixNano": "1796666400000000000", "endTimeUnixNano": "1796666400045000000", "status": {"code": 1}}, {"name": "storage.lookup", "startTimeUnixNano": "1796666401000000000", "endTimeUnixNano": "1796666401250000000", "status": {"code": 2}}]}]}]}
+{"name": "storage.read", "duration_ms": 20.5, "status": "OK", "start_time": "2026-12-07T18:00:02Z", "end_time": "2026-12-07T18:00:03Z"}
