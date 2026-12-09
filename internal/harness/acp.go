@@ -1,0 +1,547 @@
+package harness
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+const (
+	acpHandshakeTimeout = 15 * time.Second
+	acpMaxLineBytes     = 1024 * 1024
+)
+
+// ACPAdapter speaks Agent Client Protocol (JSON-RPC 2.0 NDJSON over stdio) to an agent
+// running inside a sandbox Runner instance.
+type ACPAdapter struct{}
+
+// Name returns "acp".
+func (a *ACPAdapter) Name() string {
+	return "acp"
+}
+
+type acpRPCEnvelope struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *acpRPCError    `json:"error,omitempty"`
+}
+
+type acpRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type acpNewSessionResult struct {
+	SessionID string `json:"sessionId"`
+}
+
+type acpSessionUpdateParams struct {
+	SessionID string `json:"sessionId"`
+	Update    struct {
+		SessionUpdate string `json:"sessionUpdate"`
+		Status        string `json:"status"`
+		Title         string `json:"title"`
+		Message       string `json:"message"`
+		Content       struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"update"`
+}
+
+// Start launches cfg.Command under cfg.Runner, performs ACP initialize + session/new,
+// starts streaming notifications as domain.Events, and dispatches any initial cfg.Prompt.
+func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, error) {
+	backstop, env, err := validateStartConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Backstop = backstop
+
+	sessCtx, cancel := context.WithCancel(ctx)
+	sess := newSession(cfg, cancel)
+
+	stdinR, stdinW, perr := os.Pipe()
+	if perr != nil {
+		cancel()
+		return nil, security.InvalidInputError("cannot create stdin pipe for acp session")
+	}
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+
+	var (
+		writeMu sync.Mutex
+		nextID  atomic.Int64
+
+		pendingMu sync.Mutex
+		pending   = make(map[int64]chan acpRPCEnvelope)
+
+		errMu       sync.Mutex
+		protocolErr error
+
+		execCode int
+		execErr  error
+	)
+
+	recordProtocolErr := func(perr error) {
+		if perr == nil {
+			return
+		}
+		errMu.Lock()
+		if protocolErr == nil {
+			protocolErr = perr
+		}
+		errMu.Unlock()
+	}
+
+	getProtocolErr := func() error {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return protocolErr
+	}
+
+	closeInput := func() error {
+		writeMu.Lock()
+		w := stdinW
+		stdinW = nil
+		writeMu.Unlock()
+		if w != nil {
+			return w.Close()
+		}
+		return nil
+	}
+
+	writeJSONLine := func(payload any) error {
+		encoded, merr := json.Marshal(payload)
+		if merr != nil {
+			return security.InvalidInputError("cannot encode acp json-rpc payload")
+		}
+		encoded = append(encoded, '\n')
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if stdinW == nil {
+			return security.PluginFailedError("acp input pipe is closed")
+		}
+		if _, werr := stdinW.Write(encoded); werr != nil {
+			return security.PluginFailedError("cannot write acp json-rpc payload")
+		}
+		return nil
+	}
+
+	stdoutDone := make(chan struct{})
+	failAllPending := func() {
+		pendingMu.Lock()
+		for id, ch := range pending {
+			close(ch)
+			delete(pending, id)
+		}
+		pendingMu.Unlock()
+	}
+
+	callRPC := func(callCtx context.Context, method string, params any) (acpRPCEnvelope, error) {
+		id := nextID.Add(1)
+		respCh := make(chan acpRPCEnvelope, 1)
+
+		pendingMu.Lock()
+		select {
+		case <-stdoutDone:
+			pendingMu.Unlock()
+			return acpRPCEnvelope{}, security.PluginFailedError("acp stdout stream closed")
+		default:
+			pending[id] = respCh
+		}
+		pendingMu.Unlock()
+
+		removePending := func() {
+			pendingMu.Lock()
+			delete(pending, id)
+			pendingMu.Unlock()
+		}
+
+		req := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  method,
+			"params":  params,
+		}
+		if werr := writeJSONLine(req); werr != nil {
+			removePending()
+			return acpRPCEnvelope{}, werr
+		}
+
+		select {
+		case resp, ok := <-respCh:
+			if !ok {
+				if perr := getProtocolErr(); perr != nil {
+					return acpRPCEnvelope{}, perr
+				}
+				return acpRPCEnvelope{}, security.PluginFailedError("acp agent closed stream before responding")
+			}
+			if resp.Error != nil {
+				return acpRPCEnvelope{}, security.PluginFailedError("acp agent returned json-rpc error")
+			}
+			return resp, nil
+		case <-stdoutDone:
+			removePending()
+			if perr := getProtocolErr(); perr != nil {
+				return acpRPCEnvelope{}, perr
+			}
+			return acpRPCEnvelope{}, security.PluginFailedError("acp agent exited before responding")
+		case <-callCtx.Done():
+			removePending()
+			return acpRPCEnvelope{}, security.PluginFailedError("acp request canceled or timed out")
+		}
+	}
+
+	var (
+		execWG    sync.WaitGroup
+		readersWG sync.WaitGroup
+		stdoutWG  sync.WaitGroup
+		promptWG  sync.WaitGroup
+	)
+
+	execWG.Add(1)
+	go func() {
+		defer execWG.Done()
+		code, rerr := cfg.Runner.Exec(sessCtx, cfg.Instance, sandbox.ExecRequest{
+			Argv:   cfg.Command,
+			Env:    env,
+			Stdin:  stdinR,
+			Stdout: stdoutW,
+			Stderr: stderrW,
+		})
+		errMu.Lock()
+		execCode = code
+		execErr = rerr
+		errMu.Unlock()
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+		_ = closeInput()
+		_ = stdinR.Close()
+	}()
+
+	readersWG.Add(1)
+	go func() {
+		defer readersWG.Done()
+		streamPipeLines(sess, stderrR, "output.stderr", "stderr")
+		_ = stderrR.Close()
+	}()
+
+	stdoutWG.Add(1)
+	go func() {
+		defer stdoutWG.Done()
+		defer func() {
+			close(stdoutDone)
+			failAllPending()
+			_ = stdoutR.Close()
+		}()
+		readACPLines(stdoutR, sess, pendingMuLock{mu: &pendingMu, pending: pending}, func(perr error) {
+			recordProtocolErr(perr)
+			cancel()
+		})
+	}()
+
+	cleanupFailedHandshake := func() {
+		_ = closeInput()
+		cancel()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		_ = stdoutW.Close()
+		_ = stderrW.Close()
+		execWG.Wait()
+		stdoutWG.Wait()
+		readersWG.Wait()
+	}
+
+	hsCtx, hsCancel := context.WithTimeout(sessCtx, acpHandshakeTimeout)
+	defer hsCancel()
+
+	if _, herr := callRPC(hsCtx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]string{
+			"name":    "oap",
+			"version": "0.2.0",
+		},
+	}); herr != nil {
+		cleanupFailedHandshake()
+		return nil, herr
+	}
+
+	newResp, herr := callRPC(hsCtx, "session/new", map[string]any{
+		"cwd":        ".",
+		"mcpServers": []any{},
+	})
+	if herr != nil {
+		cleanupFailedHandshake()
+		return nil, herr
+	}
+	var newResult acpNewSessionResult
+	if len(newResp.Result) == 0 || json.Unmarshal(newResp.Result, &newResult) != nil || strings.TrimSpace(newResult.SessionID) == "" {
+		cleanupFailedHandshake()
+		return nil, security.PluginFailedError("acp session/new missing sessionId")
+	}
+	sessionID := strings.TrimSpace(newResult.SessionID)
+
+	sess.sendFn = func(sendCtx context.Context, input string) error {
+		_, rerr := callRPC(sendCtx, "session/prompt", map[string]any{
+			"sessionId": sessionID,
+			"prompt": []map[string]string{
+				{"type": "text", "text": input},
+			},
+		})
+		return rerr
+	}
+	sess.closeInputFn = closeInput
+	sess.stopFn = func(stopCtx context.Context) error {
+		_ = writeJSONLine(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/cancel",
+			"params": map[string]string{
+				"sessionId": sessionID,
+			},
+		})
+		_ = closeInput()
+
+		graceTimer := time.NewTimer(300 * time.Millisecond)
+		defer graceTimer.Stop()
+		select {
+		case <-sess.done:
+			cancel()
+			return nil
+		case <-graceTimer.C:
+		case <-stopCtx.Done():
+			cancel()
+			sess.abortWaiters()
+			return stopCtx.Err()
+		}
+
+		cancel()
+		select {
+		case <-sess.done:
+			return nil
+		case <-stopCtx.Done():
+			sess.abortWaiters()
+			return stopCtx.Err()
+		}
+	}
+
+	sess.emit(domain.Event{
+		Type:    "session.started",
+		Summary: "started acp session",
+		Metadata: map[string]string{
+			"harness":    a.Name(),
+			"session_id": sessionID,
+		},
+	})
+
+	if cfg.Prompt != "" {
+		promptWG.Add(1)
+		go func() {
+			defer promptWG.Done()
+			if _, perr := callRPC(sessCtx, "session/prompt", map[string]any{
+				"sessionId": sessionID,
+				"prompt": []map[string]string{
+					{"type": "text", "text": cfg.Prompt},
+				},
+			}); perr != nil {
+				recordProtocolErr(perr)
+				cancel()
+				return
+			}
+			if !cfg.Interactive {
+				_ = closeInput()
+			}
+		}()
+	} else if !cfg.Interactive {
+		_ = closeInput()
+	}
+
+	go func() {
+		execWG.Wait()
+		stdoutWG.Wait()
+		readersWG.Wait()
+		promptWG.Wait()
+		cancel()
+
+		errMu.Lock()
+		code := execCode
+		runErr := execErr
+		perr := protocolErr
+		errMu.Unlock()
+
+		if perr != nil {
+			if code == 0 {
+				code = defaultExitOnError
+			}
+			runErr = perr
+		}
+		sess.finish(code, runErr)
+	}()
+
+	return sess, nil
+}
+
+// SendInput dispatches a follow-up session/prompt turn over ACP JSON-RPC.
+func (a *ACPAdapter) SendInput(ctx context.Context, sess *Session, input string) error {
+	return sess.SendInput(ctx, input)
+}
+
+// Events returns the normalized domain.Event stream from the ACP session.
+func (a *ACPAdapter) Events(sess *Session) <-chan domain.Event {
+	if sess == nil {
+		return nil
+	}
+	return sess.Events()
+}
+
+// Stop sends session/cancel, closes stdin, cancels the session context, and waits cleanly.
+func (a *ACPAdapter) Stop(ctx context.Context, sess *Session) error {
+	return sess.Stop(ctx)
+}
+
+type pendingMuLock struct {
+	mu      *sync.Mutex
+	pending map[int64]chan acpRPCEnvelope
+}
+
+func (p pendingMuLock) resolve(id int64, env acpRPCEnvelope) bool {
+	p.mu.Lock()
+	ch, ok := p.pending[id]
+	if ok {
+		delete(p.pending, id)
+	}
+	p.mu.Unlock()
+	if !ok {
+		return false
+	}
+	ch <- env
+	return true
+}
+
+func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onFatal func(error)) {
+	br := bufio.NewReaderSize(r, acpMaxLineBytes)
+	for {
+		line, err := br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			drainAndScanRemainder(br, line, sess)
+			onFatal(security.PluginFailedError("acp stdout message exceeded maximum size"))
+			return
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			if !handleACPRawLine(trimmed, sess, pending, onFatal) {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func drainAndScanRemainder(br *bufio.Reader, firstChunk []byte, sess *Session) {
+	if err := sess.scanSecurity(firstChunk); errors.Is(err, security.ErrCanaryLeak) {
+		sess.triggerCanaryAbort(err)
+	}
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if scanErr := sess.scanSecurity(chunk); errors.Is(scanErr, security.ErrCanaryLeak) {
+			sess.triggerCanaryAbort(scanErr)
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return
+		}
+	}
+}
+
+func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onFatal func(error)) bool {
+	if err := sess.canary.Scan(trimmed); err != nil {
+		sess.triggerCanaryAbort(err)
+		onFatal(err)
+		return false
+	}
+
+	var env acpRPCEnvelope
+	if json.Unmarshal(trimmed, &env) != nil || env.JSONRPC != "2.0" {
+		onFatal(security.PluginFailedError("acp agent sent invalid json-rpc frame"))
+		return false
+	}
+
+	if env.Method != "" {
+		return emitACPNotification(sess, env, trimmed)
+	}
+
+	if len(env.ID) == 0 || bytes.Equal(bytes.TrimSpace(env.ID), []byte("null")) {
+		onFatal(security.PluginFailedError("acp json-rpc response missing id"))
+		return false
+	}
+	var id int64
+	if json.Unmarshal(env.ID, &id) != nil {
+		onFatal(security.PluginFailedError("acp json-rpc response id is invalid"))
+		return false
+	}
+	pending.resolve(id, env)
+	return true
+}
+
+func emitACPNotification(sess *Session, env acpRPCEnvelope, rawLine []byte) bool {
+	summary := env.Method
+	meta := map[string]string{
+		"method": env.Method,
+	}
+
+	if env.Method == "session/update" {
+		var upd acpSessionUpdateParams
+		if json.Unmarshal(env.Params, &upd) == nil {
+			if upd.Update.SessionUpdate != "" {
+				meta["update_type"] = upd.Update.SessionUpdate
+			}
+			if upd.Update.Status != "" {
+				meta["status"] = upd.Update.Status
+			}
+			switch {
+			case strings.TrimSpace(upd.Update.Content.Text) != "":
+				summary = upd.Update.Content.Text
+			case strings.TrimSpace(upd.Update.Message) != "":
+				summary = upd.Update.Message
+			case strings.TrimSpace(upd.Update.Title) != "":
+				summary = upd.Update.Title
+			case upd.Update.SessionUpdate != "":
+				summary = upd.Update.SessionUpdate
+			}
+		}
+	}
+
+	if err := sess.scanSecurity(rawLine); err != nil {
+		if errors.Is(err, security.ErrCanaryLeak) {
+			sess.triggerCanaryAbort(err)
+			return false
+		}
+		sess.emit(domain.Event{
+			Type:    "security.redacted",
+			Summary: "output redacted: secret pattern detected",
+			Metadata: map[string]string{
+				"stream": "acp",
+			},
+		})
+		return true
+	}
+
+	return sess.emitSafeLine("acp.update", "acp", summary, meta)
+}
