@@ -36,7 +36,6 @@ type SecretBackstop struct {
 	googleOAuthRe   *regexp.Regexp
 	slackTokenRe    *regexp.Regexp
 	jwtRe           *regexp.Regexp
-	urlUserRe       *regexp.Regexp
 }
 
 // NewSecretBackstop compiles all RE2 detection rules once for repeated linear scans.
@@ -51,7 +50,6 @@ func NewSecretBackstop() *SecretBackstop {
 		googleOAuthRe:   regexp.MustCompile(`^ya29\.[0-9A-Za-z_-]{20,}`),
 		slackTokenRe:    regexp.MustCompile(`^xox[baprs]-[0-9A-Za-z-]{10,}`),
 		jwtRe:           regexp.MustCompile(`^eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
-		urlUserRe:       regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,15}://[^/\s:@"'<>]{1,64}:([^/\s@"'<>{}$*]{6,128})@[^\s"'<>]+`),
 	}
 	s.literalMatchers = []literalMatcher{
 		{
@@ -523,6 +521,9 @@ func extractPercentWindows(data []byte) []byteWindow {
 
 func (s *SecretBackstop) scanFormPlusWindows(buf []byte, baseOffset int, encoding string, firstOnly bool) []Match {
 	wins := extractFormPlusWindows(buf)
+	if bytes.Contains(buf, []byte("KEY-----")) {
+		wins = append(wins, extractFormPEMWindows(buf)...)
+	}
 	if len(wins) == 0 {
 		return nil
 	}
@@ -536,12 +537,46 @@ func (s *SecretBackstop) scanFormPlusWindows(buf []byte, baseOffset int, encodin
 		for i := range winMatches {
 			winMatches[i].Offset += baseOffset + w.start
 		}
-		matches = append(matches, winMatches...)
+		matches = appendUniqueRuleMatches(matches, winMatches)
 		if firstOnly && len(matches) > 0 {
 			return matches
 		}
 	}
 	return matches
+}
+
+func extractFormPEMWindows(buf []byte) []byteWindow {
+	var wins []byteWindow
+	n := len(buf)
+	for i := 0; i < n; {
+		rel := bytes.Index(buf[i:], []byte("KEY-----"))
+		if rel < 0 {
+			break
+		}
+		k := i + rel
+		lookStart := max(0, k-56)
+		span := buf[lookStart:k]
+		if bytes.Contains(span, []byte("-----BEGIN")) && bytes.IndexByte(span, '+') >= 0 {
+			wins = appendMergedWindow(wins, lookStart, min(n, k+8))
+		}
+		i = k + len("KEY-----")
+	}
+	return wins
+}
+
+func kvKeyEndsBeforeSeparator(buf []byte, sep int) bool {
+	k := sep
+	for k > 0 && (buf[k-1] == ' ' || buf[k-1] == '\t' || buf[k-1] == '+') {
+		k--
+	}
+	if k > 0 && (buf[k-1] == '"' || buf[k-1] == '\'') {
+		q := buf[k-1]
+		k--
+		if q == '"' && k > 0 && buf[k-1] == '\\' {
+			k--
+		}
+	}
+	return hasKVKeySuffix(buf[:k])
 }
 
 func extractFormPlusWindows(buf []byte) []byteWindow {
@@ -559,20 +594,19 @@ func extractFormPlusWindows(buf []byte) []byteWindow {
 			wins = appendMergedWindow(wins, max(0, p-6), min(n, p+4104))
 		case p >= 5 && equalFoldASCII(buf[p-5:p], []byte("basic")) && (p == 5 || !isWordByte(buf[p-6])):
 			wins = appendMergedWindow(wins, max(0, p-5), min(n, p+1032))
-		case p+9 <= n && bytes.Equal(buf[p:p+9], []byte("+KEY-----")):
-			// Case 2: PEM header "-----BEGIN+...+PRIVATE+KEY-----".
-			lookStart := max(0, p-56)
-			if bytes.Contains(buf[lookStart:p], []byte("BEGIN+")) {
-				wins = appendMergedWindow(wins, lookStart, min(n, p+32))
-			}
 		case p > 0 && (buf[p-1] == ':' || buf[p-1] == '='):
-			// Case 3: KV separator followed by '+' (e.g. "secret%3A+<secret>").
-			keyEnd := p - 1
-			if keyEnd > 0 && (buf[keyEnd-1] == '"' || buf[keyEnd-1] == '\'') {
-				keyEnd--
+			// Case 2: KV separator followed by '+' (e.g. "secret%3A+<secret>" or JSON/escaped spaced KV).
+			if kvKeyEndsBeforeSeparator(buf, p-1) {
+				wins = appendMergedWindow(wins, max(0, p-96), min(n, p+544))
 			}
-			if hasKVKeySuffix(buf[:keyEnd]) {
-				wins = appendMergedWindow(wins, max(0, keyEnd-80), min(n, p+544))
+		default:
+			// Case 3: '+' immediately before KV separator (e.g. "api_key = <secret>" form-encoded).
+			sep := p
+			for sep < n && buf[sep] == '+' {
+				sep++
+			}
+			if sep < n && (buf[sep] == ':' || buf[sep] == '=') && kvKeyEndsBeforeSeparator(buf, sep) {
+				wins = appendMergedWindow(wins, max(0, p-96), min(n, sep+544))
 			}
 		}
 		i = p + 1
@@ -831,36 +865,29 @@ func (s *SecretBackstop) scanURLUserinfoLinear(buf []byte, encoding string, firs
 		sep := offset + rel
 		start := sep
 		for start > 0 && sep-start < 16 {
-			b := buf[start-1]
-			if !isSchemeByte(b) {
+			if !isSchemeByte(buf[start-1]) {
 				break
 			}
 			start--
 		}
-		if start < sep && (start == 0 || !isWordByte(buf[start-1])) {
-			authSlice := buf[sep+3 : min(len(buf), sep+3+200)]
-			if passStart, passEnd, hasPass := parseUserinfoPasswordSpan(authSlice); hasPass {
-				if isKnownPlaceholder(authSlice[passStart:passEnd]) {
-					offset = sep + 3 + passEnd + 1
+		if sep-start >= 2 && isAlphaByte(buf[start]) && (start == 0 || !isWordByte(buf[start-1])) {
+			matchEnd, pass, atPos, ok := parseURLUserinfoAt(buf, sep)
+			if ok {
+				if isKnownPlaceholder(pass) {
+					offset = atPos + 1
 					continue
 				}
-				end := min(len(buf), sep+3+512)
-				if loc := s.urlUserRe.FindSubmatchIndex(buf[start:end]); loc != nil {
-					pass := buf[start+loc[2] : start+loc[3]]
-					if !isKnownPlaceholder(pass) {
-						matches = append(matches, Match{
-							Rule:     "url_userinfo",
-							Encoding: encoding,
-							Offset:   start,
-							Length:   loc[1],
-						})
-						if firstOnly {
-							return matches
-						}
-						offset = start + loc[1]
-						continue
-					}
+				matches = append(matches, Match{
+					Rule:     "url_userinfo",
+					Encoding: encoding,
+					Offset:   start,
+					Length:   matchEnd - start,
+				})
+				if firstOnly {
+					return matches
 				}
+				offset = matchEnd
+				continue
 			}
 		}
 		offset = sep + 3
@@ -940,16 +967,10 @@ func (s *SecretBackstop) scanKVLinear(buf []byte, encoding string, firstOnly boo
 			v++
 		}
 		valSlice, valEnd, ok := scanKVTokenCandidate(buf, v, n)
-		if !ok {
-			if valEnd > pos {
-				i = valEnd
-			} else {
-				i = pos + 1
-			}
-			continue
-		}
-		if isKnownPlaceholder(valSlice) || !hasTwoAlnumClasses(valSlice) {
-			i = valEnd
+		if !ok || isKnownPlaceholder(valSlice) || !hasTwoAlnumClasses(valSlice) {
+			// Always step to pos+1 on rejected values so '=' inside quoted or spaced
+			// nested KV secrets (e.g. token: api_key="<secret>") is never skipped.
+			i = pos + 1
 			continue
 		}
 
@@ -1014,22 +1035,31 @@ var nonSecretTokenSuffixes = [][]byte{
 	[]byte("nexttoken"),
 	[]byte("prev_token"),
 	[]byte("prev-token"),
+	[]byte("prevtoken"),
 	[]byte("previous_token"),
 	[]byte("previous-token"),
+	[]byte("previoustoken"),
 	[]byte("continuation_token"),
 	[]byte("continuation-token"),
+	[]byte("continuationtoken"),
 	[]byte("pagination_token"),
 	[]byte("pagination-token"),
+	[]byte("paginationtoken"),
 	[]byte("cancellation_token"),
 	[]byte("cancellation-token"),
+	[]byte("cancellationtoken"),
 	[]byte("cancel_token"),
 	[]byte("cancel-token"),
+	[]byte("canceltoken"),
 	[]byte("resume_token"),
 	[]byte("resume-token"),
+	[]byte("resumetoken"),
 	[]byte("sync_token"),
 	[]byte("sync-token"),
+	[]byte("synctoken"),
 	[]byte("cursor_token"),
 	[]byte("cursor-token"),
+	[]byte("cursortoken"),
 }
 
 func isSecretKVKeyASCII(key []byte) bool {
@@ -1046,8 +1076,10 @@ func isSecretKVKeyASCII(key []byte) bool {
 				if len(key) == len(suffix) {
 					return false
 				}
-				prev := key[len(key)-len(suffix)-1]
-				if prev == '_' || prev == '-' {
+				idx := len(key) - len(suffix)
+				prev := key[idx-1]
+				first := key[idx]
+				if prev == '_' || prev == '-' || (first >= 'A' && first <= 'Z') {
 					return false
 				}
 			}
@@ -1091,13 +1123,13 @@ func scanKVTokenCandidate(buf []byte, start, n int) ([]byte, int, bool) {
 	for i < end && isTokenByteNoEq(buf[i]) {
 		i++
 	}
-	// Accept trailing Base64 '=' or '==' padding without consuming mid-token '='
-	// separators belonging to subsequent KV pairs.
+	// Accept trailing Base64 '=' or '==' padding only once the candidate has
+	// token length >=16, without swallowing '=' separators for subsequent KV pairs.
 	padEnd := i
 	for padEnd < end && buf[padEnd] == '=' && padEnd-i < 2 {
 		padEnd++
 	}
-	if padEnd > i && (padEnd == n || (!isTokenByteNoEq(buf[padEnd]) && buf[padEnd] != '=')) {
+	if padEnd > i && padEnd-start >= 16 && (padEnd == n || (!isTokenByteNoEq(buf[padEnd]) && buf[padEnd] != '=')) {
 		i = padEnd
 	}
 	if i-start < 16 {
@@ -1170,24 +1202,57 @@ func isKVKeyByte(b byte) bool {
 	return isWordByte(b) || b == '-'
 }
 
-func parseUserinfoPasswordSpan(authority []byte) (int, int, bool) {
-	colonPos := -1
-	for i, b := range authority {
-		switch b {
-		case '/', ' ', '\t', '\r', '\n', '"', '\'', '<', '>':
-			return 0, 0, false
-		case ':':
-			if colonPos < 0 {
-				colonPos = i
-			}
-		case '@':
-			if colonPos > 0 && i-colonPos-1 >= 6 {
-				return colonPos + 1, i, true
-			}
-			return 0, 0, false
-		}
+func isAlphaByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func isURLSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+func isURLHostDelim(b byte) bool {
+	return isURLSpaceByte(b) || b == '"' || b == '\'' || b == '<' || b == '>'
+}
+
+func isURLUserDisallowed(b byte) bool {
+	return b == '/' || b == ':' || b == '@' || isURLHostDelim(b)
+}
+
+func isURLPassDisallowed(b byte) bool {
+	return b == '/' || b == '@' || isURLHostDelim(b) || b == '{' || b == '}' || b == '$' || b == '*'
+}
+
+func parseURLUserinfoAt(buf []byte, sep int) (matchEnd int, pass []byte, atPos int, ok bool) {
+	limit := min(len(buf), sep+3+512)
+	uStart := sep + 3
+	i := uStart
+	uLimit := min(limit, uStart+64)
+	for i < uLimit && !isURLUserDisallowed(buf[i]) {
+		i++
 	}
-	return 0, 0, false
+	if i == uStart || i >= limit || buf[i] != ':' {
+		return 0, nil, 0, false
+	}
+
+	pStart := i + 1
+	pLimit := min(limit, pStart+128)
+	j := pStart
+	for j < pLimit && !isURLPassDisallowed(buf[j]) {
+		j++
+	}
+	if j-pStart < 6 || j >= limit || buf[j] != '@' {
+		return 0, nil, 0, false
+	}
+
+	hStart := j + 1
+	h := hStart
+	for h < limit && !isURLHostDelim(buf[h]) {
+		h++
+	}
+	if h == hStart {
+		return 0, nil, 0, false
+	}
+	return h, buf[pStart:j], j, true
 }
 
 func decodePercentLinear(src []byte, maxPasses int) ([]byte, bool) {

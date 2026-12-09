@@ -29,7 +29,7 @@ const DefaultPlaceholderToken = "oap-placeholder-token"
 const (
 	defaultSocketMode      = os.FileMode(0o600)
 	maxUsageCaptureBytes   = 1 << 20
-	maxSSETailCaptureBytes = 16 << 10
+	maxSSETailCaptureBytes = maxUsageCaptureBytes
 )
 
 // CostEstimator estimates USD cost for a provider response when usage tokens are reported.
@@ -402,7 +402,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case uerr != nil:
 			s.breaker.Trip("chore mode usage parse failed")
-		case r.Method == http.MethodPost && usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.EstimatedUSD <= 0:
+		case r.Method == http.MethodPost && !isNonBillablePath(upstreamPath) && usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.EstimatedUSD <= 0:
 			// Fail closed on 2xx inference POST responses (such as OpenAI chat SSE without
 			// stream_options.include_usage) that report zero verifiable token or spend usage.
 			s.breaker.Trip("chore mode inference response missing usage")
@@ -410,6 +410,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.recordAudit(providerName, upstreamPath, resp.StatusCode, "allow", "")
+}
+
+func isNonBillablePath(upstreamPath string) bool {
+	return upstreamPath == "/v1/messages/count_tokens" || strings.HasSuffix(upstreamPath, ":countTokens")
 }
 
 func rawPathBeforeQuery(r *http.Request) string {

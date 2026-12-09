@@ -1279,6 +1279,72 @@ func TestHardeningAllowlistYAMLConfigSpendCapsAuditAndSemaphore(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 	})
+
+	t.Run("chore spend cap exempts count_tokens and handles large responses SSE events", func(t *testing.T) {
+		anthKey := synthKey(t, "sk", "-ant-")
+		gemKey := synthKey(t, "AI", "za")
+		openAIKey := synthKey(t, "sk", "-proj-")
+		longText := strings.Repeat("word ", 4800) // ~24 KiB > prior 16 KiB SSE tail cap
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/messages/count_tokens":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"input_tokens":500}`))
+			case "/v1/messages":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"usage":{"input_tokens":20,"output_tokens":10}}`))
+			case "/v1beta/models/gemini-2.5-flash:countTokens":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"totalTokens":500}`))
+			case "/v1beta/models/gemini-2.5-flash:generateContent":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":10}}`))
+			case "/v1/responses":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"text\":%q}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n", longText)
+			}
+		}))
+		defer upstream.Close()
+
+		anth, _ := proxy.NewAnthropicProvider(proxy.BuiltinConfig{BaseURL: upstream.URL, APIKey: anthKey})
+		gem, _ := proxy.NewGeminiProvider(proxy.BuiltinConfig{BaseURL: upstream.URL, APIKey: gemKey})
+		oai, _ := proxy.NewOpenAIProvider(proxy.BuiltinConfig{BaseURL: upstream.URL, APIKey: openAIKey})
+		reg := proxy.NewRegistry()
+		_ = reg.Register(anth)
+		_ = reg.Register(gem)
+		_ = reg.Register(oai)
+		breaker, _ := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{MaxSpendUSD: 10.0})
+		sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg, Breaker: breaker})
+		client := newUnixHTTPClient(sockPath)
+
+		steps := []struct {
+			path string
+			hdr  string
+			val  string
+		}{
+			{"/anthropic/v1/messages/count_tokens", "x-api-key", proxy.DefaultPlaceholderToken},
+			{"/anthropic/v1/messages", "x-api-key", proxy.DefaultPlaceholderToken},
+			{"/gemini/v1beta/models/gemini-2.5-flash:countTokens", "x-goog-api-key", proxy.DefaultPlaceholderToken},
+			{"/gemini/v1beta/models/gemini-2.5-flash:generateContent", "x-goog-api-key", proxy.DefaultPlaceholderToken},
+			{"/openai/v1/responses", "Authorization", "Bearer " + proxy.DefaultPlaceholderToken},
+			{"/openai/v1/responses", "Authorization", "Bearer " + proxy.DefaultPlaceholderToken},
+		}
+		for i, st := range steps {
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy"+st.path, strings.NewReader(`{}`))
+			req.Header.Set(st.hdr, st.val)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("step %d (%s) failed: %v", i, st.path, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("step %d (%s) expected 200, got %d", i, st.path, resp.StatusCode)
+			}
+		}
+	})
 }
 
 func synthCharsProxy(t *testing.T, n int) string {

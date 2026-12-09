@@ -184,6 +184,9 @@ func TestSecretBackstopZeroFalsePositivesOnBenignLogs(t *testing.T) {
 		`pagination_token=ey1234567890abcdef`,
 		`grpc_cancellation_token=tok_01JABCXYZ123456`,
 		`drive_sync_token=sync_01JABCXYZ123456`,
+		`nextPageToken=AbCdEfGh1234567890`,
+		`cancellationToken=ctx_cancel_01JABCXYZ`,
+		`grpcCancellationToken=tok_01JABCXYZ123456`,
 	}
 
 	corpus := []byte(strings.Join(benignLines, "\n"))
@@ -248,6 +251,25 @@ func TestSecretBackstopEdgeCasesAndKVNestedNoBypass(t *testing.T) {
 		{name: "stripe_live_suffixed", input: stripeSec + "_suffix", rule: "stripe_live_key"},
 		{name: "openrouter_lowercase_hex_sk", input: openRouterHex, rule: "api_sk_key"},
 		{name: "api_token_kv_still_caught", input: "api_token=" + kvSec, rule: "kv_secret"},
+		{name: "camel_case_apiToken_still_caught", input: "apiToken=" + kvSec, rule: "kv_secret"},
+		// P1: valid KV keys preceding quoted/spaced '=' secrets must not skip over '='.
+		{name: "valid_key_colon_quoted_api_key", input: `token: api_key="` + kvSec + `"`, rule: "kv_secret"},
+		{name: "secret_colon_quoted_api_key", input: `secret: api_key="` + kvSec + `"`, rule: "kv_secret"},
+		{name: "valid_key_eq_quoted_api_key", input: `token=api_key="` + kvSec + `"`, rule: "kv_secret"},
+		{name: "secret_eq_single_quoted_password", input: `secret=password='` + kvSec + `'`, rule: "kv_secret"},
+		{name: "valid_key_colon_spaced_eq_api_key", input: `token: api_key= ` + kvSec, rule: "kv_secret"},
+		{name: "valid_key_quoted_escaped_kv", input: `token="api_key=\"` + kvSec + `\""`, rule: "kv_secret"},
+		{name: "valid_key_eq_nested_something_api_key", input: `token=something_api_key="` + kvSec + `"`, rule: "kv_secret"},
+		{name: "placeholder_api_key_before_eq_secret", input: `api_key=PLACEHOLDER_API_KEY="` + kvSec + `"`, rule: "kv_secret"},
+		{name: "structured_log_invalid_token_quoted_kv", input: `level=error msg="invalid token: api_key=\"` + kvSec + `\""`, rule: "kv_secret"},
+		// P2: url.QueryEscape spaced KV and mixed %20/+ PEM headers.
+		{name: "query_escape_spaced_api_key_eq", input: "q=" + url.QueryEscape("api_key = "+kvSec), rule: "kv_secret"},
+		{name: "query_escape_spaced_secret_colon", input: "q=" + url.QueryEscape("secret : "+kvSec), rule: "kv_secret"},
+		{name: "query_escape_spaced_json_kv", input: "q=" + url.QueryEscape(`{"api_key" : "`+kvSec+`"}`), rule: "kv_secret"},
+		{name: "query_escape_escaped_json_kv", input: "q=" + url.QueryEscape(`\"api_key\": \"`+kvSec+`\"`), rule: "kv_secret"},
+		{name: "mixed_pct_and_plus_pem_1", input: "pem=-----" + "BEGIN%20RSA+PRIVATE+KEY-----", rule: "pem_private_key"},
+		{name: "mixed_pct_and_plus_pem_2", input: "pem=-----" + "BEGIN+RSA+PRIVATE%20KEY-----", rule: "pem_private_key"},
+		{name: "mixed_space_and_plus_pem", input: "pem=-----" + "BEGIN RSA+PRIVATE+KEY-----", rule: "pem_private_key"},
 	}
 
 	for _, tc := range cases {
@@ -358,6 +380,26 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 			name:     "pct_plus_bearer_placeholder_zero_matches",
 			buf:      append([]byte("%20+"), bytes.Repeat([]byte("Bearer oap-placeholder-token "), (oneMB-4)/29)...),
 			wantFind: false,
+		},
+		{
+			name:     "periodic_pct_url_invalid_host_space",
+			buf:      bytes.Repeat(append(bytes.Repeat([]byte("ab://c:123456@ "), 3800/15), []byte("%20")...), oneMB/3800),
+			wantFind: false,
+		},
+		{
+			name:     "periodic_pct_url_invalid_host_quote",
+			buf:      bytes.Repeat(append(bytes.Repeat([]byte("ab://c:123456@\""), 3800/15), []byte("%20")...), oneMB/3800),
+			wantFind: false,
+		},
+		{
+			name:     "periodic_pct_url_forbidden_pass_char",
+			buf:      bytes.Repeat(append(bytes.Repeat([]byte("http://a:AbCdEf12$x@b "), 3800/22), []byte("%20")...), oneMB/3800),
+			wantFind: false,
+		},
+		{
+			name:     "periodic_pct_url_dense_matches",
+			buf:      bytes.Repeat(append(bytes.Repeat([]byte("ab://c:123456@d "), 3800/16), []byte("%20")...), oneMB/3800),
+			wantFind: true,
 		},
 	}
 
