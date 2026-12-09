@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -17,14 +16,15 @@ import (
 )
 
 type proxyOptions struct {
-	sockPath         string
-	configPath       string
-	auditLogPath     string
-	choreMode        bool
-	maxDuration      time.Duration
-	maxRequests      int
-	maxSpendUSD      float64
-	placeholderToken string
+	sockPath              string
+	configPath            string
+	auditLogPath          string
+	choreMode             bool
+	maxDuration           time.Duration
+	maxRequests           int
+	maxSpendUSD           float64
+	responseHeaderTimeout time.Duration
+	placeholderToken      string
 }
 
 type proxyStartupInfo struct {
@@ -45,7 +45,7 @@ func newProxyCmd(rootOpts *rootOptions) *cobra.Command {
 		},
 	}
 
-	defaultSock := filepath.Join(os.TempDir(), "oap-proxy.sock")
+	defaultSock := defaultProxySocketPath()
 	cmd.Flags().StringVar(&opts.sockPath, "sock", defaultSock, "host Unix domain socket path")
 	cmd.Flags().StringVar(&opts.configPath, "config", "", "path to oap.yaml provider configuration")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
@@ -53,6 +53,7 @@ func newProxyCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().DurationVar(&opts.maxDuration, "max-duration", 0, "chore-mode wall duration limit")
 	cmd.Flags().IntVar(&opts.maxRequests, "max-requests", 0, "chore-mode request count limit")
 	cmd.Flags().Float64Var(&opts.maxSpendUSD, "max-spend-usd", 0, "chore-mode estimated USD spend cap")
+	cmd.Flags().DurationVar(&opts.responseHeaderTimeout, "response-header-timeout", 0, "optional upstream response header timeout (0 = unlimited)")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder bearer/key token")
 
 	return cmd
@@ -100,12 +101,13 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 	}
 
 	srv, err := proxy.NewServer(proxy.ServerConfig{
-		SocketPath:       opts.sockPath,
-		Registry:         reg,
-		PlaceholderToken: opts.placeholderToken,
-		Breaker:          breaker,
-		AuditLog:         auditLog,
-		Backstop:         backstop,
+		SocketPath:            opts.sockPath,
+		Registry:              reg,
+		PlaceholderToken:      opts.placeholderToken,
+		Breaker:               breaker,
+		AuditLog:              auditLog,
+		Backstop:              backstop,
+		ResponseHeaderTimeout: opts.responseHeaderTimeout,
 	})
 	if err != nil {
 		return err

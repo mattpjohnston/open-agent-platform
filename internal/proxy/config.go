@@ -260,7 +260,55 @@ func buildConfiguredProvider(name string, pc ProviderConfig, lookupEnv func(stri
 		if name == "gemini" && len(pc.AllowedPaths) == 0 {
 			return NewGeminiProvider(bcfg)
 		}
-		return buildBuiltinOrNamedCustom(name, defaultGeminiBaseURL, "x-goog-api-key", pc.AllowedPaths, pc, apiKey, signer)
+		baseURL := strings.TrimSpace(pc.BaseURL)
+		if baseURL == "" {
+			baseURL = defaultGeminiBaseURL
+		}
+		base, err := validateBaseURL(baseURL)
+		if err != nil {
+			return nil, err
+		}
+		authHeader := strings.TrimSpace(pc.AuthHeader)
+		if authHeader == "" {
+			authHeader = "x-goog-api-key"
+		}
+		if !isValidHeaderName(authHeader) || hasForbiddenHeader(authHeader) {
+			return nil, security.InvalidInputError("invalid gemini provider auth_header")
+		}
+		if hasControlOrCRLF(pc.AuthValueTemplate) {
+			return nil, security.InvalidInputError("invalid gemini provider auth_value_template")
+		}
+		if len(pc.AllowedPaths) == 0 {
+			return &geminiProvider{
+				baseProvider: &baseProvider{
+					name:              name,
+					baseURL:           base,
+					authHeader:        authHeader,
+					authValueTemplate: pc.AuthValueTemplate,
+					apiKey:            apiKey,
+					allowEmptyKey:     pc.AllowEmptyKey,
+					signer:            signer,
+					stripKeyQuery:     true,
+					usageParser:       parseGeminiUsage,
+				},
+			}, nil
+		}
+		rules, err := parseAllowRules(pc.AllowedPaths)
+		if err != nil {
+			return nil, err
+		}
+		return &baseProvider{
+			name:              name,
+			baseURL:           base,
+			rules:             rules,
+			authHeader:        authHeader,
+			authValueTemplate: pc.AuthValueTemplate,
+			apiKey:            apiKey,
+			allowEmptyKey:     pc.AllowEmptyKey,
+			signer:            signer,
+			stripKeyQuery:     true,
+			usageParser:       parseGeminiUsage,
+		}, nil
 	case "openai-compat":
 		if name == "openai-compat" && len(pc.AllowedPaths) == 0 {
 			return NewOpenAICompatProvider(bcfg)

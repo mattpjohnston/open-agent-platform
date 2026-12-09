@@ -23,19 +23,20 @@ const defaultShimShutdownTimeout = 5 * time.Second
 
 // ShimConfig configures the in-container loopback-to-UDS HTTP/SSE forwarder and child execution.
 type ShimConfig struct {
-	SocketPath       string
-	ListenAddr       string
-	PlaceholderToken string
-	Command          []string
-	Env              []string
-	Stdin            io.Reader
-	Stdout           io.Writer
-	Stderr           io.Writer
-	ShutdownTimeout  time.Duration
-	OnReady          func(boundAddr string)
+	SocketPath            string
+	ListenAddr            string
+	PlaceholderToken      string
+	Command               []string
+	Env                   []string
+	Stdin                 io.Reader
+	Stdout                io.Writer
+	Stderr                io.Writer
+	ShutdownTimeout       time.Duration
+	ResponseHeaderTimeout time.Duration
+	OnReady               func(boundAddr string)
 }
 
-// ValidateLoopbackListenAddr verifies addr binds strictly to a loopback host and valid port.
+// ValidateLoopbackListenAddr verifies addr binds strictly to a loopback IP literal and valid port.
 func ValidateLoopbackListenAddr(addr string) error {
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
@@ -45,12 +46,9 @@ func ValidateLoopbackListenAddr(addr string) error {
 	if err != nil || port < 0 || port > 65535 {
 		return security.InvalidInputError("shim listen port must be between 0 and 65535")
 	}
-	if strings.EqualFold(host, "localhost") {
-		return nil
-	}
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
-		return security.InvalidInputError("shim listen address must be loopback-only (127.0.0.1, ::1, or localhost)")
+		return security.InvalidInputError("shim listen address must be a loopback IP literal (127.0.0.1 or ::1)")
 	}
 	return nil
 }
@@ -65,9 +63,10 @@ func BuildChildEnv(baseEnv []string, boundAddr, placeholderToken string) []strin
 	baseURL := "http://" + boundAddr
 	overrides := map[string]string{
 		"ANTHROPIC_BASE_URL":     baseURL + "/anthropic",
-		"OPENAI_BASE_URL":        baseURL + "/openai",
+		"OPENAI_BASE_URL":        baseURL + "/openai/v1",
 		"GEMINI_API_BASE":        baseURL + "/gemini",
-		"OPENAI_COMPAT_BASE_URL": baseURL + "/openai-compat",
+		"GOOGLE_GEMINI_BASE_URL": baseURL + "/gemini",
+		"OPENAI_COMPAT_BASE_URL": baseURL + "/openai-compat/v1",
 		"OAP_PROXY_URL":          baseURL,
 		"ANTHROPIC_API_KEY":      placeholderToken,
 		"OPENAI_API_KEY":         placeholderToken,
@@ -127,12 +126,12 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 		return 1, security.InvalidInputError("shim cannot bind loopback listener")
 	}
 
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	udsTransport := &http.Transport{
 		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
 			return dialer.DialContext(dialCtx, "unix", cfg.SocketPath)
 		},
-		ResponseHeaderTimeout: 60 * time.Second,
+		ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 		IdleConnTimeout:       30 * time.Second,
 	}
 
@@ -150,9 +149,13 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 		},
 	}
 
+	srvCtx, srvCancel := context.WithCancel(context.Background())
 	httpSrv := &http.Server{
 		Handler:           rev,
 		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return srvCtx
+		},
 	}
 
 	serveErrCh := make(chan error, 1)
@@ -162,14 +165,20 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 
 	var serveErr error
 	stopServer := func() {
+		srvCancel()
 		shutCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		if shutErr := httpSrv.Shutdown(shutCtx); shutErr != nil {
+			_ = httpSrv.Close()
+		}
 		udsTransport.CloseIdleConnections()
 		if err := <-serveErrCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr = err
 		}
 	}
+
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 
 	boundAddr := ln.Addr().String()
 	if cfg.OnReady != nil {
@@ -181,29 +190,58 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 		baseEnv = os.Environ()
 	}
 
-	sigCtx, stopSignals := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-	defer stopSignals()
-
-	cmd := exec.CommandContext(sigCtx, cfg.Command[0], cfg.Command[1:]...) //nolint:gosec // intentional user-configured child process inside shim (2026-12-08)
+	cmdCtx, cmdKill := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(cmdCtx, cfg.Command[0], cfg.Command[1:]...) //nolint:gosec // intentional user-configured child process inside shim (2026-12-08)
 	cmd.Env = BuildChildEnv(baseEnv, boundAddr, cfg.PlaceholderToken)
 	cmd.Stdin = cfg.Stdin
 	cmd.Stdout = cfg.Stdout
 	cmd.Stderr = cfg.Stderr
 	cmd.WaitDelay = cfg.ShutdownTimeout
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return cmd.Process.Signal(syscall.SIGTERM)
-	}
 
 	if startErr := cmd.Start(); startErr != nil {
+		signal.Stop(sigCh)
+		cmdKill()
 		stopServer()
 		return 1, security.InvalidInputError("shim failed to start child command")
 	}
 
-	waitErr := cmd.Wait()
-	stopSignals()
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	var cancelTimer *time.Timer
+	var cancelTimerCh <-chan time.Time
+	ctxDoneCh := ctx.Done()
+	var waitErr error
+
+waitLoop:
+	for {
+		select {
+		case sig := <-sigCh:
+			if cmd.Process != nil {
+				_ = cmd.Process.Signal(sig)
+			}
+		case <-ctxDoneCh:
+			ctxDoneCh = nil
+			if cmd.Process != nil {
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+			}
+			cancelTimer = time.NewTimer(cfg.ShutdownTimeout)
+			cancelTimerCh = cancelTimer.C
+		case <-cancelTimerCh:
+			cancelTimerCh = nil
+			cmdKill()
+		case waitErr = <-waitCh:
+			break waitLoop
+		}
+	}
+
+	if cancelTimer != nil {
+		cancelTimer.Stop()
+	}
+	signal.Stop(sigCh)
+	cmdKill()
 	stopServer()
 
 	if waitErr == nil {

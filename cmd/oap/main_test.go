@@ -2,16 +2,42 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("OAP_TEST_SHIM_CHILD") == "1" {
+		os.Exit(runTestShimChild())
+	}
+	os.Exit(m.Run())
+}
+
+func runTestShimChild() int {
+	ch := make(chan os.Signal, 2)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	_, _ = fmt.Fprintln(os.Stdout, "READY")
+	sig := <-ch
+	if sig == syscall.SIGINT {
+		_, _ = fmt.Fprintln(os.Stdout, "GOT_SIGINT")
+		return 77
+	}
+	_, _ = fmt.Fprintln(os.Stdout, "GOT_SIGTERM")
+	return 88
+}
 
 func TestVersionCommand(t *testing.T) {
 	var out, errOut bytes.Buffer
@@ -99,5 +125,86 @@ func TestShimCLIExitCodePropagation(t *testing.T) {
 	}, &out, &errOut)
 	if code != 42 {
 		t.Fatalf("expected child exit code 42, got %d (stderr=%q)", code, errOut.String())
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func TestShimPreservesSIGINTForChild(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "oapsig-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "p.sock")
+
+	reg := proxy.NewRegistry()
+	srv, err := proxy.NewServer(proxy.ServerConfig{SocketPath: sockPath, Registry: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, err := srv.ListenAndServeInBackground()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = srv.Shutdown(context.Background())
+		_ = wait()
+	}()
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out syncBuffer
+	ready := make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		code, runErr := proxy.RunShim(context.Background(), proxy.ShimConfig{
+			SocketPath: sockPath,
+			ListenAddr: "127.0.0.1:0",
+			Command:    []string{exePath},
+			Env:        []string{"PATH=" + os.Getenv("PATH"), "OAP_TEST_SHIM_CHILD=1"},
+			Stdout:     &out,
+			OnReady:    func(string) { close(ready) },
+		})
+		if runErr != nil {
+			t.Errorf("RunShim error: %v", runErr)
+		}
+		done <- code
+	}()
+
+	<-ready
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(out.String(), "READY") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+
+	select {
+	case code := <-done:
+		if code != 77 || !strings.Contains(out.String(), "GOT_SIGINT") {
+			t.Fatalf("expected child trap on SIGINT (code 77, GOT_SIGINT), got code=%d out=%q", code, out.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shim child to receive SIGINT")
 	}
 }

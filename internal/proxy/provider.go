@@ -34,6 +34,10 @@ type secretBearer interface {
 	SecretValues() []string
 }
 
+type authHeaderProvider interface {
+	AuthHeader() string
+}
+
 // Registry stores named inference providers safely for concurrent proxy lookups.
 type Registry struct {
 	mu        sync.RWMutex

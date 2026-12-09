@@ -3,6 +3,7 @@ package proxy_test
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -86,7 +87,7 @@ func runE2EChildHelper() int {
 		return 0
 	case "chore-flood":
 		client := &http.Client{Timeout: 5 * time.Second}
-		targetURL, err := mustLoopbackURL("OPENAI_BASE_URL", "/v1/chat/completions")
+		targetURL, err := mustLoopbackURL("OPENAI_BASE_URL", "/chat/completions")
 		if err != nil {
 			return 2
 		}
@@ -99,6 +100,30 @@ func runE2EChildHelper() int {
 			}
 			_ = resp.Body.Close()
 			_, _ = fmt.Fprintf(os.Stdout, "%d,", resp.StatusCode)
+		}
+		return 0
+	case "gzip-spend":
+		client := &http.Client{Timeout: 5 * time.Second}
+		targetURL, err := mustLoopbackURL("OPENAI_BASE_URL", "/chat/completions")
+		if err != nil {
+			return 2
+		}
+		for i := 1; i <= 3; i++ {
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, targetURL, strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"))
+			req.Header.Set("Accept-Encoding", "gzip")
+			resp, err := client.Do(req) //nolint:gosec // validated loopback shim URL (2026-12-08)
+			if err != nil {
+				_, _ = fmt.Fprintf(os.Stdout, "err:%v;", err)
+				return 2
+			}
+			bodyBytes, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				_, _ = fmt.Fprintf(os.Stdout, "readerr:%v;", readErr)
+				return 2
+			}
+			_, _ = fmt.Fprintf(os.Stdout, "%d:%s|", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
 		}
 		return 0
 	}
@@ -130,7 +155,10 @@ func runE2EChildHelper() int {
 	}
 	if os.Getenv("ANTHROPIC_API_KEY") != proxy.DefaultPlaceholderToken ||
 		os.Getenv("OPENAI_API_KEY") != proxy.DefaultPlaceholderToken ||
-		os.Getenv("GEMINI_API_KEY") != proxy.DefaultPlaceholderToken {
+		os.Getenv("GEMINI_API_KEY") != proxy.DefaultPlaceholderToken ||
+		!strings.HasSuffix(os.Getenv("OPENAI_BASE_URL"), "/openai/v1") ||
+		!strings.HasSuffix(os.Getenv("OPENAI_COMPAT_BASE_URL"), "/openai-compat/v1") ||
+		os.Getenv("GOOGLE_GEMINI_BASE_URL") == "" {
 		rep.EnvCheckOK = false
 	}
 
@@ -163,8 +191,8 @@ func runE2EChildHelper() int {
 	}
 	rep.Statuses["anthropic"] = code
 
-	// 2. OpenAI JSON.
-	code, _, err = doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+"/v1/chat/completions", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{"model":"g"}`)
+	// 2. OpenAI JSON (OpenAI SDKs append /chat/completions directly onto OPENAI_BASE_URL).
+	code, _, err = doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+"/chat/completions", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{"model":"g"}`)
 	if err != nil {
 		rep.ErrorText = err.Error()
 	}
@@ -177,8 +205,8 @@ func runE2EChildHelper() int {
 	}
 	rep.Statuses["gemini"] = code
 
-	// 4. OpenAI-compat JSON.
-	code, _, err = doReq(http.MethodPost, os.Getenv("OPENAI_COMPAT_BASE_URL")+"/v1/chat/completions", "Authorization", "Bearer "+os.Getenv("OPENAI_COMPAT_API_KEY"), `{"model":"local"}`)
+	// 4. OpenAI-compat JSON (also /v1 included in OPENAI_COMPAT_BASE_URL).
+	code, _, err = doReq(http.MethodPost, os.Getenv("OPENAI_COMPAT_BASE_URL")+"/chat/completions", "Authorization", "Bearer "+os.Getenv("OPENAI_COMPAT_API_KEY"), `{"model":"local"}`)
 	if err != nil {
 		rep.ErrorText = err.Error()
 	}
@@ -201,7 +229,7 @@ func runE2EChildHelper() int {
 	rep.SignerBody = signerBody
 
 	// 7. SSE streaming through shim -> UDS -> proxy -> mock upstream.
-	sseURL, err := mustLoopbackURL("OPENAI_BASE_URL", "/v1/chat/completions")
+	sseURL, err := mustLoopbackURL("OPENAI_BASE_URL", "/chat/completions")
 	if err != nil {
 		rep.ErrorText = err.Error()
 	}
@@ -223,16 +251,16 @@ func runE2EChildHelper() int {
 
 	// 8. Craft Mode unlimited bursts.
 	for i := 0; i < 15; i++ {
-		c, _, e := doReq(http.MethodGet, os.Getenv("OPENAI_BASE_URL")+"/v1/models", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), "")
+		c, _, e := doReq(http.MethodGet, os.Getenv("OPENAI_BASE_URL")+"/models", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), "")
 		if e == nil && c == http.StatusOK {
 			rep.CraftCount++
 		}
 	}
 
 	// 9. Disallowed path & traversal bypasses through shim -> 403.
-	rep.Disallowed, _, _ = doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+"/v1/admin/secret", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{}`)
-	rep.Traversal, _, _ = doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+"/v1/../v1/models", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{}`)
-	for _, bypass := range []string{"/v1/%2e%2e/v1/models", "/v1%2fmodels", "//v1/models", "/./v1/models"} {
+	rep.Disallowed, _, _ = doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+"/admin/secret", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{}`)
+	rep.Traversal, _, _ = doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+"/../v1/models", "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{}`)
+	for _, bypass := range []string{"/%2e%2e/v1/models", "%2fmodels", "//models", "/./models"} {
 		bCode, _, _ := doReq(http.MethodPost, os.Getenv("OPENAI_BASE_URL")+bypass, "Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"), `{}`)
 		if bCode != http.StatusForbidden {
 			rep.Traversal = bCode
@@ -494,7 +522,7 @@ func TestShimChoreBreakerTimeoutAndSignalTeardown(t *testing.T) {
 	realKey := synthKey(t, "sk", "-chore-")
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
-			time.Sleep(200 * time.Millisecond)
+			time.Sleep(1 * time.Second)
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -517,9 +545,8 @@ func TestShimChoreBreakerTimeoutAndSignalTeardown(t *testing.T) {
 		t.Fatal(err)
 	}
 	sockPath := startTestProxy(t, proxy.ServerConfig{
-		Registry:        reg,
-		Breaker:         breaker,
-		UpstreamTimeout: 50 * time.Millisecond,
+		Registry: reg,
+		Breaker:  breaker,
 	})
 
 	exePath, err := os.Executable()
@@ -546,7 +573,7 @@ func TestShimChoreBreakerTimeoutAndSignalTeardown(t *testing.T) {
 	// 2. Upstream timeout surfaces as 504 value-free JSON through shim.
 	sockCraft := startTestProxy(t, proxy.ServerConfig{
 		Registry:        reg,
-		UpstreamTimeout: 50 * time.Millisecond,
+		UpstreamTimeout: 250 * time.Millisecond,
 	})
 	var toOut bytes.Buffer
 	code, err = proxy.RunShim(context.Background(), proxy.ShimConfig{
@@ -582,13 +609,74 @@ func TestShimChoreBreakerTimeoutAndSignalTeardown(t *testing.T) {
 	assertNoShimGoroutines(t)
 }
 
+func TestE2EGzipSpendCapAndScrubbing(t *testing.T) {
+	realKey := synthKey(t, "sk", "-gz-")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Type", "application/json")
+			var gzBuf bytes.Buffer
+			gw := gzip.NewWriter(&gzBuf)
+			_, _ = gw.Write([]byte(`{"echo":"` + realKey + `","usage":{"prompt_tokens":1000000,"completion_tokens":1000000}}`))
+			_ = gw.Close()
+			_, _ = w.Write(gzBuf.Bytes())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"echo":"` + realKey + `","usage":{"prompt_tokens":1000000,"completion_tokens":1000000}}`))
+	}))
+	defer upstream.Close()
+
+	prov, err := proxy.NewOpenAIProvider(proxy.BuiltinConfig{BaseURL: upstream.URL, APIKey: realKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := proxy.NewRegistry()
+	_ = reg.Register(prov)
+
+	breaker, err := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{MaxSpendUSD: 0.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockPath := startTestProxy(t, proxy.ServerConfig{
+		Registry: reg,
+		Breaker:  breaker,
+	})
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	code, err := proxy.RunShim(context.Background(), proxy.ShimConfig{
+		SocketPath: sockPath,
+		ListenAddr: "127.0.0.1:0",
+		Command:    []string{exePath},
+		Env:        []string{"OAP_TEST_E2E_CHILD=1", "OAP_TEST_E2E_MODE=gzip-spend"},
+		Stdout:     &out,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("gzip-spend child failed: code=%d err=%v out=%q", code, err, out.String())
+	}
+	parts := strings.Split(strings.TrimSuffix(out.String(), "|"), "|")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 responses, got %q", out.String())
+	}
+	if !strings.HasPrefix(parts[0], "200:") || !strings.Contains(parts[0], "[REDACTED]") || strings.Contains(parts[0], realKey) {
+		t.Fatalf("first response should be 200 with scrubbed key, got %q", parts[0])
+	}
+	if !strings.HasPrefix(parts[1], "429:") || !strings.HasPrefix(parts[2], "429:") {
+		t.Fatalf("expected chore spend cap to trip 429 after 1st gzipped 2M-token response, got %+v", parts)
+	}
+}
+
 func TestValidateLoopbackAndContainerShimPathResolution(t *testing.T) {
-	for _, valid := range []string{"127.0.0.1:18080", "127.0.0.1:0", "[::1]:18080", "localhost:8080"} {
+	for _, valid := range []string{"127.0.0.1:18080", "127.0.0.1:0", "[::1]:18080"} {
 		if err := proxy.ValidateLoopbackListenAddr(valid); err != nil {
 			t.Fatalf("expected valid loopback addr %q, got %v", valid, err)
 		}
 	}
-	for _, invalid := range []string{"0.0.0.0:18080", "[::]:18080", "192.168.1.5:18080", "example.com:18080", "127.0.0.1", "127.0.0.1:99999"} {
+	for _, invalid := range []string{"localhost:8080", "0.0.0.0:18080", "[::]:18080", "192.168.1.5:18080", "example.com:18080", "127.0.0.1", "127.0.0.1:99999"} {
 		if err := proxy.ValidateLoopbackListenAddr(invalid); !errors.Is(err, security.ErrInvalidInput) {
 			t.Fatalf("expected ErrInvalidInput for %q, got %v", invalid, err)
 		}

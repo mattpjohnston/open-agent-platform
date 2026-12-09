@@ -6,9 +6,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 )
+
+func defaultProxySocketPath() string {
+	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
+		return filepath.Join(runtimeDir, "oap-proxy.sock")
+	}
+	return filepath.Join(os.TempDir(), "oap-proxy.sock")
+}
 
 type rootOptions struct {
 	jsonOutput bool

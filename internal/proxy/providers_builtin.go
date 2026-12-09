@@ -52,6 +52,10 @@ func (p *baseProvider) AllowedPath(method, reqPath string) bool {
 	return matchAllowRules(p.rules, method, reqPath)
 }
 
+func (p *baseProvider) AuthHeader() string {
+	return p.authHeader
+}
+
 func (p *baseProvider) SecretValues() []string {
 	if p.apiKey == "" {
 		return nil
@@ -84,7 +88,7 @@ func (p *baseProvider) Rewrite(ctx context.Context, req *http.Request) error {
 	}
 
 	if p.signer != nil {
-		digest, err := computeAndRewindBodySHA256(req)
+		digest, err := computeAndRewindBodySHA256(ctx, req)
 		if err != nil {
 			return err
 		}
@@ -311,21 +315,31 @@ func parseAnthropicUsage(body []byte) (Usage, error) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return Usage{}, nil
 	}
+	type anthropicUsageFields struct {
+		InputTokens              int64 `json:"input_tokens"`
+		OutputTokens             int64 `json:"output_tokens"`
+		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	}
 	var payload struct {
-		Usage *struct {
-			InputTokens  int64 `json:"input_tokens"`
-			OutputTokens int64 `json:"output_tokens"`
-		} `json:"usage"`
+		Usage   *anthropicUsageFields `json:"usage"`
+		Message *struct {
+			Usage *anthropicUsageFields `json:"usage"`
+		} `json:"message"`
 	}
 	if err := json.Unmarshal(trimmed, &payload); err != nil {
 		return Usage{}, err
 	}
-	if payload.Usage == nil {
+	u := payload.Usage
+	if u == nil && payload.Message != nil {
+		u = payload.Message.Usage
+	}
+	if u == nil {
 		return Usage{}, nil
 	}
 	return Usage{
-		InputTokens:  payload.Usage.InputTokens,
-		OutputTokens: payload.Usage.OutputTokens,
+		InputTokens:  u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
+		OutputTokens: u.OutputTokens,
 	}, nil
 }
 
@@ -370,23 +384,50 @@ func parseGeminiUsage(body []byte) (Usage, error) {
 		return Usage{}, nil
 	}
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 {
 		return Usage{}, nil
 	}
-	var payload struct {
+	type geminiEntry struct {
 		UsageMetadata *struct {
 			PromptTokenCount     int64 `json:"promptTokenCount"`
 			CandidatesTokenCount int64 `json:"candidatesTokenCount"`
 		} `json:"usageMetadata"`
 	}
-	if err := json.Unmarshal(trimmed, &payload); err != nil {
-		return Usage{}, err
-	}
-	if payload.UsageMetadata == nil {
+	switch trimmed[0] {
+	case '{':
+		var payload geminiEntry
+		if err := json.Unmarshal(trimmed, &payload); err != nil {
+			return Usage{}, err
+		}
+		if payload.UsageMetadata == nil {
+			return Usage{}, nil
+		}
+		return Usage{
+			InputTokens:  payload.UsageMetadata.PromptTokenCount,
+			OutputTokens: payload.UsageMetadata.CandidatesTokenCount,
+		}, nil
+	case '[':
+		var entries []geminiEntry
+		if err := json.Unmarshal(trimmed, &entries); err != nil {
+			return Usage{}, err
+		}
+		var maxIn, maxOut int64
+		for _, item := range entries {
+			if item.UsageMetadata == nil {
+				continue
+			}
+			if item.UsageMetadata.PromptTokenCount > maxIn {
+				maxIn = item.UsageMetadata.PromptTokenCount
+			}
+			if item.UsageMetadata.CandidatesTokenCount > maxOut {
+				maxOut = item.UsageMetadata.CandidatesTokenCount
+			}
+		}
+		return Usage{
+			InputTokens:  maxIn,
+			OutputTokens: maxOut,
+		}, nil
+	default:
 		return Usage{}, nil
 	}
-	return Usage{
-		InputTokens:  payload.UsageMetadata.PromptTokenCount,
-		OutputTokens: payload.UsageMetadata.CandidatesTokenCount,
-	}, nil
 }

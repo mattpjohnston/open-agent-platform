@@ -27,11 +27,9 @@ import (
 const DefaultPlaceholderToken = "oap-placeholder-token"
 
 const (
-	defaultUpstreamTimeout       = 5 * time.Minute
-	defaultResponseHeaderTimeout = 60 * time.Second
-	defaultSocketMode            = os.FileMode(0o600)
-	maxUsageCaptureBytes         = 1 << 20
-	maxSSETailCaptureBytes       = 16 << 10
+	defaultSocketMode      = os.FileMode(0o600)
+	maxUsageCaptureBytes   = 1 << 20
+	maxSSETailCaptureBytes = 16 << 10
 )
 
 // CostEstimator estimates USD cost for a provider response when usage tokens are reported.
@@ -74,6 +72,8 @@ type Server struct {
 	backstop      *security.SecretBackstop
 	breaker       *Breaker
 	costEstimator CostEstimator
+	baseCtx       context.Context
+	baseCancel    context.CancelFunc
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -94,11 +94,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.SocketMode == 0 {
 		cfg.SocketMode = defaultSocketMode
 	}
-	if cfg.UpstreamTimeout <= 0 {
-		cfg.UpstreamTimeout = defaultUpstreamTimeout
+	if cfg.UpstreamTimeout < 0 {
+		return nil, security.InvalidInputError("upstream timeout must be non-negative")
 	}
-	if cfg.ResponseHeaderTimeout <= 0 {
-		cfg.ResponseHeaderTimeout = defaultResponseHeaderTimeout
+	if cfg.ResponseHeaderTimeout < 0 {
+		return nil, security.InvalidInputError("response header timeout must be non-negative")
 	}
 	if cfg.Backstop == nil {
 		cfg.Backstop = security.NewSecretBackstop()
@@ -119,18 +119,26 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	transport := cfg.Transport
 	if transport == nil {
 		transport = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   30 * time.Second,
 			ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 			IdleConnTimeout:       90 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 		}
 	}
 
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	srv := &Server{
 		cfg:           cfg,
 		backstop:      cfg.Backstop,
 		breaker:       breaker,
 		costEstimator: costFn,
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
 		client: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -142,31 +150,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	srv.httpServer = &http.Server{
 		Handler:           srv,
 		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return srv.baseCtx
+		},
 	}
 	return srv, nil
 }
 
 // Start binds the Unix domain socket and serves requests until ctx is cancelled or Shutdown is called.
 func (s *Server) Start(ctx context.Context) error {
-	ln, err := s.listenUnix()
+	errCh, err := s.startListener()
 	if err != nil {
 		return err
 	}
-
-	s.mu.Lock()
-	if s.started {
-		s.mu.Unlock()
-		_ = ln.Close()
-		return security.InvalidInputError("proxy server already started")
-	}
-	s.listener = ln
-	s.started = true
-	s.mu.Unlock()
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- s.httpServer.Serve(ln)
-	}()
 
 	select {
 	case <-ctx.Done():
@@ -190,6 +186,20 @@ func (s *Server) Start(ctx context.Context) error {
 // ListenAndServeInBackground starts the UDS listener synchronously so callers know the
 // socket is ready immediately, returning a wait function for graceful shutdown.
 func (s *Server) ListenAndServeInBackground() (wait func() error, err error) {
+	errCh, err := s.startListener()
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		err := <-errCh
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}, nil
+}
+
+func (s *Server) startListener() (<-chan error, error) {
 	ln, err := s.listenUnix()
 	if err != nil {
 		return nil, err
@@ -208,13 +218,7 @@ func (s *Server) ListenAndServeInBackground() (wait func() error, err error) {
 	go func() {
 		errCh <- s.httpServer.Serve(ln)
 	}()
-	return func() error {
-		err := <-errCh
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-	}, nil
+	return errCh, nil
 }
 
 // Addr returns the bound Unix socket path if listening.
@@ -227,9 +231,16 @@ func (s *Server) Addr() string {
 	return s.listener.Addr().String()
 }
 
-// Shutdown gracefully stops the proxy server and removes its Unix socket file.
+// Shutdown gracefully stops the proxy server, forces active stream teardown if the
+// deadline expires, and removes its Unix socket file.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.baseCancel()
 	err := s.httpServer.Shutdown(ctx)
+	if err != nil {
+		if closeErr := s.httpServer.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}
 	s.client.CloseIdleConnections()
 	s.cleanupSocket()
 	return err
@@ -275,7 +286,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providerName, upstreamPath, ok := splitProviderPath(rawPath)
+	// Route and allowlist against the decoded path after verifying wire syntax is safe
+	// (so safe encodings such as %3A pass without double-encoding upstream).
+	routePath := r.URL.Path
+	if routePath == "" {
+		routePath = rawPath
+	}
+	providerName, upstreamPath, ok := splitProviderPath(routePath)
 	if !ok {
 		s.writeErrorAndAudit(w, http.StatusNotFound, "provider_not_found", "missing provider route", "", "", "deny")
 		return
@@ -302,10 +319,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.UpstreamTimeout)
-	defer cancel()
+	reqCtx := r.Context()
+	reqTimeout := s.cfg.UpstreamTimeout
+	if rem := s.breaker.RemainingDuration(); rem > 0 && (reqTimeout <= 0 || rem < reqTimeout) {
+		reqTimeout = rem
+	}
+	if reqTimeout > 0 {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(reqCtx, reqTimeout)
+		defer cancel()
+	}
 
-	outReq := r.Clone(ctx)
+	outReq := r.Clone(reqCtx)
 	outReq.RequestURI = ""
 	outReq.URL = cloneURL(r.URL)
 	outReq.URL.Path = upstreamPath
@@ -313,7 +338,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	stripClientCredentials(outReq, prov)
 
 	preRewriteHeaders := snapshotHeaders(outReq.Header)
-	if err := prov.Rewrite(ctx, outReq); err != nil {
+	if err := prov.Rewrite(reqCtx, outReq); err != nil {
 		switch {
 		case errors.Is(err, security.ErrPluginFailed):
 			s.writeErrorAndAudit(w, http.StatusBadGateway, "plugin_failed", "external auth signer failed", providerName, upstreamPath, "error")
@@ -329,7 +354,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := s.client.Do(outReq) //nolint:gosec // intentional proxy forwarding to configured provider origin (2026-12-08)
 	if err != nil {
-		if isTimeoutErr(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if isTimeoutErr(err) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
 			s.writeErrorAndAudit(w, http.StatusGatewayTimeout, "upstream_timeout", "upstream request timed out", providerName, upstreamPath, "error")
 			return
 		}
@@ -343,6 +368,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	sw := newScrubbingFlushWriter(w, secrets)
+	if sw.flusher != nil {
+		sw.flusher.Flush()
+	}
 	capture := newUsageCapture(isSSE)
 
 	buf := make([]byte, 32*1024)
@@ -364,6 +392,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if usage, uerr := prov.ParseUsage(capture.Bytes()); uerr == nil {
 		usage.EstimatedUSD = s.costEstimator(providerName, usage)
 		s.breaker.RecordUsage(usage)
+	} else if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.breaker.HasSpendCap() {
+		s.breaker.Trip("chore mode usage parse failed")
 	}
 
 	s.recordAudit(providerName, upstreamPath, resp.StatusCode, "allow", "")
@@ -426,8 +456,8 @@ func (s *Server) validPlaceholder(r *http.Request, prov Provider) bool {
 	if k := r.Header.Get("x-goog-api-key"); k != "" {
 		candidates = append(candidates, strings.TrimSpace(k))
 	}
-	if bp, ok := prov.(*baseProvider); ok && bp.authHeader != "" {
-		if v := r.Header.Get(bp.authHeader); v != "" {
+	if ahp, ok := prov.(authHeaderProvider); ok && ahp.AuthHeader() != "" {
+		if v := r.Header.Get(ahp.AuthHeader()); v != "" {
 			if strings.HasPrefix(strings.ToLower(v), "bearer ") {
 				candidates = append(candidates, strings.TrimSpace(v[len("bearer "):]))
 			} else {
@@ -450,11 +480,25 @@ func (s *Server) validPlaceholder(r *http.Request, prov Provider) bool {
 }
 
 func stripClientCredentials(req *http.Request, prov Provider) {
-	for _, h := range []string{"Authorization", "x-api-key", "x-goog-api-key", "Proxy-Authorization", "Cookie"} {
+	for _, h := range []string{
+		"Authorization",
+		"x-api-key",
+		"x-goog-api-key",
+		"Proxy-Authorization",
+		"Cookie",
+		// Strip Accept-Encoding so Go's Transport negotiates compression and
+		// transparently decompresses responses before key scrubbing and ParseUsage.
+		"Accept-Encoding",
+		// Strip method-override headers so clients cannot bypass method allowlists.
+		"X-HTTP-Method-Override",
+		"X-Method-Override",
+		"X-Http-Method",
+		"X-Original-Method",
+	} {
 		req.Header.Del(h)
 	}
-	if bp, ok := prov.(*baseProvider); ok && bp.authHeader != "" {
-		req.Header.Del(bp.authHeader)
+	if ahp, ok := prov.(authHeaderProvider); ok && ahp.AuthHeader() != "" {
+		req.Header.Del(ahp.AuthHeader())
 	}
 	if req.URL != nil && req.URL.RawQuery != "" {
 		q := req.URL.Query()
@@ -599,17 +643,30 @@ func (s *Server) recordAudit(provider, reqPath string, status int, outcome, deta
 	if s.cfg.AuditLog == nil {
 		return
 	}
-	_ = s.cfg.AuditLog.Append(domain.AuditEntry{
+	safePath := reqPath
+	if s.backstop != nil && safePath != "" && s.backstop.HasSecret([]byte(safePath)) {
+		safePath = "[REDACTED_PATH]"
+	}
+	safeDetail := detail
+	if s.backstop != nil && safeDetail != "" && s.backstop.HasSecret([]byte(safeDetail)) {
+		safeDetail = "[REDACTED_DETAIL]"
+	}
+	entry := domain.AuditEntry{
 		Timestamp:  time.Now().UTC(),
 		Actor:      "proxy",
 		Action:     "proxy.forward",
 		Resource:   provider,
 		Outcome:    outcome,
 		Provider:   provider,
-		Path:       reqPath,
+		Path:       safePath,
 		StatusCode: status,
-		Detail:     detail,
-	})
+		Detail:     safeDetail,
+	}
+	if err := s.cfg.AuditLog.Append(entry); errors.Is(err, security.ErrSecretDetected) {
+		entry.Path = "[REDACTED_PATH]"
+		entry.Detail = "[REDACTED_DETAIL]"
+		_ = s.cfg.AuditLog.Append(entry)
+	}
 }
 
 // scrubbingFlushWriter streams bytes immediately while holding only trailing bytes
@@ -695,8 +752,9 @@ func longestSecretPrefixOverlap(buf []byte, secrets [][]byte) int {
 }
 
 type usageCapture struct {
-	sse bool
-	buf []byte
+	sse          bool
+	buf          []byte
+	messageStart []byte
 }
 
 func newUsageCapture(sse bool) *usageCapture {
@@ -718,6 +776,15 @@ func (u *usageCapture) Write(p []byte) {
 		}
 		return
 	}
+	if len(u.messageStart) == 0 && bytes.Contains(p, []byte(`"message_start"`)) {
+		for _, line := range bytes.Split(p, []byte("\n")) {
+			trimmed := bytes.TrimSpace(line)
+			if bytes.HasPrefix(trimmed, []byte("data:")) && bytes.Contains(trimmed, []byte(`"message_start"`)) {
+				u.messageStart = append([]byte(nil), bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))...)
+				break
+			}
+		}
+	}
 	u.buf = append(u.buf, p...)
 	if len(u.buf) > maxSSETailCaptureBytes {
 		u.buf = append([]byte(nil), u.buf[len(u.buf)-maxSSETailCaptureBytes:]...)
@@ -728,6 +795,7 @@ func (u *usageCapture) Bytes() []byte {
 	if !u.sse {
 		return u.buf
 	}
+	var tailPayload []byte
 	lines := bytes.Split(u.buf, []byte("\n"))
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := bytes.TrimSpace(lines[i])
@@ -736,8 +804,41 @@ func (u *usageCapture) Bytes() []byte {
 		}
 		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
 		if len(payload) > 0 && payload[0] == '{' && (bytes.Contains(payload, []byte("usage")) || bytes.Contains(payload, []byte("usageMetadata"))) {
-			return payload
+			tailPayload = payload
+			break
 		}
 	}
-	return nil
+	if len(u.messageStart) > 0 && len(tailPayload) > 0 && !bytes.Equal(u.messageStart, tailPayload) {
+		if merged, ok := mergeAnthropicSSEUsage(u.messageStart, tailPayload); ok {
+			return merged
+		}
+	}
+	if len(tailPayload) > 0 {
+		return tailPayload
+	}
+	return u.messageStart
+}
+
+func mergeAnthropicSSEUsage(startEvent, deltaEvent []byte) ([]byte, bool) {
+	startUsage, err1 := parseAnthropicUsage(startEvent)
+	deltaUsage, err2 := parseAnthropicUsage(deltaEvent)
+	if err1 != nil || err2 != nil {
+		return nil, false
+	}
+	inTok := max(startUsage.InputTokens, deltaUsage.InputTokens)
+	outTok := max(startUsage.OutputTokens, deltaUsage.OutputTokens)
+	if inTok == 0 && outTok == 0 {
+		return nil, false
+	}
+	combined := map[string]any{
+		"usage": map[string]int64{
+			"input_tokens":  inTok,
+			"output_tokens": outTok,
+		},
+	}
+	raw, err := json.Marshal(combined)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
 }

@@ -70,6 +70,37 @@ func (b *Breaker) Mode() domain.RunMode {
 	return b.mode
 }
 
+// HasSpendCap reports whether a Chore Mode spend limit is active.
+func (b *Breaker) HasSpendCap() bool {
+	return b != nil && b.mode == domain.RunModeChore && b.maxSpendUSD > 0
+}
+
+// RemainingDuration returns the wall-time remaining before Chore Mode max_duration trips,
+// or 0 if no duration cap is active.
+func (b *Breaker) RemainingDuration() time.Duration {
+	if b == nil || b.mode != domain.RunModeChore || b.maxDuration <= 0 {
+		return 0
+	}
+	rem := b.maxDuration - b.now().Sub(b.startedAt)
+	if rem < time.Millisecond {
+		return time.Millisecond
+	}
+	return rem
+}
+
+// Trip forces the Chore Mode breaker open with reason. It is a no-op in Craft Mode.
+func (b *Breaker) Trip(reason string) {
+	if b == nil || b.mode != domain.RunModeChore {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.tripped {
+		b.tripped = true
+		b.trippedBy = reason
+	}
+}
+
 // Allow checks whether another request may proceed and increments request count in Chore Mode.
 func (b *Breaker) Allow() error {
 	if b == nil || b.mode == domain.RunModeCraft {

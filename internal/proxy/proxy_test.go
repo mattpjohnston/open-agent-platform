@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,6 +129,15 @@ func runMockSignerHelper() int {
 		_, _ = fmt.Fprintln(os.Stdout, `{"protocol":"oap.plugin.v1","error":"denied by policy"}`)
 		return 0
 	case "sleep":
+		time.Sleep(500 * time.Millisecond)
+		return 0
+	case "grandchild-hang":
+		// Spawn a grandchild holding inherited stdout/stderr pipes open so
+		// CommandSigner must kill the process group rather than waiting forever.
+		cmd := exec.CommandContext(context.Background(), "sleep", "10") //nolint:gosec // test helper spawning grandchild to verify pgid kill (2026-12-09)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		_ = cmd.Start()
 		time.Sleep(500 * time.Millisecond)
 		return 0
 	}
@@ -416,7 +427,7 @@ func TestProxySecurityGuardsScrubbingAndSSE(t *testing.T) {
 			}
 			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
 		case "/v1/models":
-			time.Sleep(250 * time.Millisecond)
+			time.Sleep(900 * time.Millisecond)
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
@@ -436,7 +447,7 @@ func TestProxySecurityGuardsScrubbingAndSSE(t *testing.T) {
 
 	sockPath := startTestProxy(t, proxy.ServerConfig{
 		Registry:        reg,
-		UpstreamTimeout: 80 * time.Millisecond,
+		UpstreamTimeout: 250 * time.Millisecond,
 	})
 	client := newUnixHTTPClient(sockPath)
 
@@ -602,18 +613,23 @@ func TestCommandSignerErrorModesAreValueFree(t *testing.T) {
 	t.Setenv("OAP_TEST_SIGNER_PLUGIN", "1")
 	t.Setenv("OAP_TEST_SIGNER_SECRET", synthKey(t, "sig", "-"))
 
-	for _, mode := range []string{"bad-protocol", "bad-header", "plugin-error", "sleep"} {
+	for _, mode := range []string{"bad-protocol", "bad-header", "plugin-error", "sleep", "grandchild-hang"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("OAP_TEST_SIGNER_MODE", mode)
 			signer := &proxy.CommandSigner{
 				Command:      []string{exePath},
-				Timeout:      50 * time.Millisecond,
+				Timeout:      120 * time.Millisecond,
 				ProviderName: "signed",
 			}
+			start := time.Now()
 			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://llm.internal/v1/invoke", nil)
 			_, err := signer.Sign(context.Background(), req, "abc")
+			elapsed := time.Since(start)
 			if !errors.Is(err, security.ErrPluginFailed) {
 				t.Fatalf("mode %s expected ErrPluginFailed, got %v", mode, err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("mode %s took too long (%s); process group kill may have hung", mode, elapsed)
 			}
 			if strings.Contains(err.Error(), "denied by policy") || strings.Contains(err.Error(), "evil.example") {
 				t.Fatalf("signer error leaked untrusted plugin output: %q", err.Error())
@@ -668,4 +684,246 @@ func TestInspectSELinuxAndSSEFlush(t *testing.T) {
 		t.Fatalf("expected immediate first SSE chunk before upstream closes, got %q err=%v", firstLine, err)
 	}
 	close(gateCh)
+}
+
+func TestProxyAuditSanitizationEncodedPathMethodOverrideAndHeaderFlush(t *testing.T) {
+	geminiKey := synthKey(t, "AI", "za")
+	headerGate := make(chan struct{})
+	var lastMethodOverride string
+	var seenGeminiPath string
+	var mu sync.Mutex
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastMethodOverride = r.Header.Get("X-HTTP-Method-Override") + r.Header.Get("X-Method-Override")
+		seenGeminiPath = r.URL.Path
+		mu.Unlock()
+
+		if r.URL.Path == "/v1beta/models" {
+			// Flush headers immediately and stall body until test releases gate.
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-headerGate:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":15}}]`))
+	}))
+	defer upstream.Close()
+	defer close(headerGate)
+
+	yamlCfg := fmt.Sprintf(`providers:
+  corp-gemini:
+    kind: gemini
+    base_url: %s
+    api_key_env: TEST_GEMINI_KEY
+`, upstream.URL)
+	cfg, err := proxy.ParseConfig([]byte(yamlCfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := proxy.BuildRegistryWithLookup(cfg, func(string) string { return geminiKey })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	auditPath := filepath.Join(t.TempDir(), "audit-sanitized.jsonl")
+	auditLog, err := security.OpenAuditLog(auditPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sockPath := startTestProxy(t, proxy.ServerConfig{
+		Registry: reg,
+		AuditLog: auditLog,
+	})
+	client := newUnixHTTPClient(sockPath)
+
+	// 1. Secret-shaped path must be allowed upstream if allowlisted AND still logged redacted in AuditLog.
+	secretSeg := "gh" + "p_" + synthCharsProxy(t, 36)
+	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://oap.proxy/corp-gemini/v1beta/models/"+secretSeg, nil)
+	req1.Header.Set("x-goog-api-key", proxy.DefaultPlaceholderToken)
+	resp1, err := client.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on secret-named model path, got %d", resp1.StatusCode)
+	}
+
+	// 2. Percent-encoded %3A action in Gemini path + method-override headers stripped.
+	req2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/corp-gemini/v1beta/models/gemini-2.5-flash%3AgenerateContent", strings.NewReader(`{}`))
+	req2.Header.Set("x-goog-api-key", proxy.DefaultPlaceholderToken)
+	req2.Header.Set("X-HTTP-Method-Override", "DELETE")
+	req2.Header.Set("X-Method-Override", "PUT")
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on percent-encoded Gemini action, got %d", resp2.StatusCode)
+	}
+	mu.Lock()
+	if lastMethodOverride != "" {
+		mu.Unlock()
+		t.Fatalf("expected method-override headers stripped, got %q", lastMethodOverride)
+	}
+	if seenGeminiPath != "/v1beta/models/gemini-2.5-flash:generateContent" {
+		mu.Unlock()
+		t.Fatalf("expected decoded Gemini path upstream, got %q", seenGeminiPath)
+	}
+	mu.Unlock()
+
+	// Verify audit entries were both written (not suppressed) and path redacted for secretSeg.
+	var entries []domain.AuditEntry
+	auditDeadline := time.Now().Add(2 * time.Second)
+	for {
+		entries, err = auditLog.ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) == 2 || time.Now().After(auditDeadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 audit entries without suppression, got %d", len(entries))
+	}
+	if entries[0].Path != "[REDACTED_PATH]" {
+		t.Fatalf("expected redacted path in audit entry 0, got %q", entries[0].Path)
+	}
+
+	// 3. Headers flush immediately before first body byte arrives.
+	hdrReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://oap.proxy/corp-gemini/v1beta/models", nil)
+	hdrReq.Header.Set("x-goog-api-key", proxy.DefaultPlaceholderToken)
+	hdrClient := newUnixHTTPClient(sockPath)
+	hdrClient.Timeout = 1 * time.Second
+	hdrResp, err := hdrClient.Do(hdrReq)
+	if err != nil {
+		t.Fatalf("expected immediate headers before body stalled: %v", err)
+	}
+	if hdrResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 headers, got %d", hdrResp.StatusCode)
+	}
+	_ = hdrResp.Body.Close()
+}
+
+func TestProxyStartCancelTearsDownStalledStreamCleanly(t *testing.T) {
+	realKey := synthKey(t, "sk", "-stream-")
+	streamOpen := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(streamOpen)
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	prov, _ := proxy.NewOpenAIProvider(proxy.BuiltinConfig{BaseURL: upstream.URL, APIKey: realKey})
+	reg := proxy.NewRegistry()
+	_ = reg.Register(prov)
+
+	sockPath := shortSockPath(t)
+	srv, err := proxy.NewServer(proxy.ServerConfig{SocketPath: sockPath, Registry: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseline := runtime.NumGoroutine()
+	ctx, cancel := context.WithCancel(context.Background())
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- srv.Start(ctx)
+	}()
+
+	// Wait for socket creation.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sockPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	client := newUnixHTTPClient(sockPath)
+	client.Timeout = 0
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+	resp, err := client.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatalf("failed to open stalled stream: %v", err)
+	}
+	<-streamOpen
+
+	// Cancelling ctx while stream is open must tear down within Shutdown deadline (not hang).
+	cancel()
+	select {
+	case err := <-startErrCh:
+		if err != nil {
+			t.Fatalf("Start returned unexpected error: %v", err)
+		}
+	case <-time.After(7 * time.Second):
+		t.Fatal("Start did not return after ctx cancellation with active stalled stream")
+	}
+	_ = resp.Body.Close()
+	client.CloseIdleConnections()
+	upstream.CloseClientConnections()
+
+	checkDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(checkDeadline) {
+		if runtime.NumGoroutine() <= baseline+1 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("goroutine leak after Start cancellation: baseline=%d got=%d", baseline, runtime.NumGoroutine())
+}
+
+func TestUsageParsingCacheTokensAndGeminiArray(t *testing.T) {
+	anth, _ := proxy.NewAnthropicProvider(proxy.BuiltinConfig{APIKey: "k"})
+	u, err := anth.ParseUsage([]byte(`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":50,"cache_read_input_tokens":100,"output_tokens":20}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.InputTokens != 160 || u.OutputTokens != 20 {
+		t.Fatalf("unexpected Anthropic cache usage: %+v", u)
+	}
+
+	gem, _ := proxy.NewGeminiProvider(proxy.BuiltinConfig{APIKey: "k"})
+	gu, err := gem.ParseUsage([]byte(`[{"candidates":[]},{"usageMetadata":{"promptTokenCount":42,"candidatesTokenCount":18}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gu.InputTokens != 42 || gu.OutputTokens != 18 {
+		t.Fatalf("unexpected Gemini array usage: %+v", gu)
+	}
+}
+
+func synthCharsProxy(t *testing.T, n int) string {
+	t.Helper()
+	b := make([]byte, n)
+	max := big.NewInt(int64(len(testAlphaNum)))
+	for i := range b {
+		idx, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[i] = testAlphaNum[idx.Int64()]
+	}
+	return string(b)
 }

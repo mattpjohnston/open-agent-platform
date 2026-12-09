@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -33,7 +31,7 @@ func newShimCmd(rootOpts *rootOptions) *cobra.Command {
 		},
 	}
 
-	defaultSock := filepath.Join(os.TempDir(), "oap-proxy.sock")
+	defaultSock := defaultProxySocketPath()
 	cmd.Flags().SetInterspersed(false)
 	cmd.Flags().StringVar(&opts.sockPath, "sock", defaultSock, "mounted host Unix domain socket path")
 	cmd.Flags().StringVar(&opts.listenAddr, "listen", "127.0.0.1:18080", "loopback listen host:port")

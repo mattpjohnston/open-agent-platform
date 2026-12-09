@@ -18,7 +18,10 @@ import (
 const (
 	defaultSignerTimeout   = 5 * time.Second
 	maxSignerResponseBytes = 64 << 10
+	maxSignBodyBytes       = 4 << 20
 )
+
+var signBodySem = make(chan struct{}, 8)
 
 // Signer produces upstream authentication headers on the host for a provider request.
 type Signer interface {
@@ -88,6 +91,7 @@ func (s *CommandSigner) Sign(ctx context.Context, req *http.Request, bodySHA256 
 	inBytes = append(inBytes, '\n')
 
 	cmd := exec.CommandContext(runCtx, s.Command[0], s.Command[1:]...) //nolint:gosec // intentional host-configured signer plugin command (2026-12-08)
+	configureSignerProcessGroup(cmd)
 	cmd.Stdin = bytes.NewReader(inBytes)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -179,17 +183,23 @@ func hasForbiddenHeader(name string) bool {
 	}
 }
 
-func computeAndRewindBodySHA256(req *http.Request) (string, error) {
+func computeAndRewindBodySHA256(ctx context.Context, req *http.Request) (string, error) {
 	if req.Body == nil || req.Body == http.NoBody {
 		return "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", nil
 	}
-	const maxSignBody = 32 << 20
-	raw, err := io.ReadAll(io.LimitReader(req.Body, maxSignBody+1))
+	select {
+	case signBodySem <- struct{}{}:
+		defer func() { <-signBodySem }()
+	case <-ctx.Done():
+		return "", security.PluginFailedError("request cancelled before signing body")
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(req.Body, maxSignBodyBytes+1))
 	_ = req.Body.Close()
 	if err != nil {
 		return "", security.InvalidInputError("cannot read request body for signing")
 	}
-	if len(raw) > maxSignBody {
+	if len(raw) > maxSignBodyBytes {
 		return "", security.InvalidInputError("request body exceeds signing size limit")
 	}
 	req.Body = io.NopCloser(bytes.NewReader(raw))
