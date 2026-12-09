@@ -401,6 +401,21 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 			buf:      bytes.Repeat(append(bytes.Repeat([]byte("ab://c:123456@d "), 3800/16), []byte("%20")...), oneMB/3800),
 			wantFind: true,
 		},
+		{
+			name:     "pure_plus_1mb",
+			buf:      bytes.Repeat([]byte("+"), oneMB),
+			wantFind: false,
+		},
+		{
+			name:     "api_key_1mb_plus_eq",
+			buf:      append(append([]byte("api_key"), bytes.Repeat([]byte("+"), oneMB-8)...), '='),
+			wantFind: false,
+		},
+		{
+			name:     "api_key_plus_eq_secret_tail",
+			buf:      append(append(append([]byte("api_key"), bytes.Repeat([]byte("+"), oneMB-64)...), '='), []byte("+"+tailToken)...),
+			wantFind: true,
+		},
 	}
 
 	const runs = 7

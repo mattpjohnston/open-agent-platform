@@ -605,9 +605,11 @@ func extractFormPlusWindows(buf []byte) []byteWindow {
 			for sep < n && buf[sep] == '+' {
 				sep++
 			}
-			if sep < n && (buf[sep] == ':' || buf[sep] == '=') && kvKeyEndsBeforeSeparator(buf, sep) {
+			if sep < n && (buf[sep] == ':' || buf[sep] == '=') && kvKeyEndsBeforeSeparator(buf, p) {
 				wins = appendMergedWindow(wins, max(0, p-96), min(n, sep+544))
 			}
+			i = sep
+			continue
 		}
 		i = p + 1
 	}

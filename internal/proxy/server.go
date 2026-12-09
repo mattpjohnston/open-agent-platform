@@ -828,10 +828,16 @@ func (u *usageCapture) Write(p []byte) {
 			u.lineBuf = u.lineBuf[:len(u.lineBuf)-nl-1]
 		}
 	}
-	u.buf = append(u.buf, p...)
-	if len(u.buf) > maxSSETailCaptureBytes {
-		u.buf = append([]byte(nil), u.buf[len(u.buf)-maxSSETailCaptureBytes:]...)
+	if len(p) >= maxSSETailCaptureBytes {
+		u.buf = append(u.buf[:0], p[len(p)-maxSSETailCaptureBytes:]...)
+		return
 	}
+	if len(u.buf)+len(p) > 2*maxSSETailCaptureBytes {
+		keep := maxSSETailCaptureBytes - len(p)
+		copy(u.buf, u.buf[len(u.buf)-keep:])
+		u.buf = u.buf[:keep]
+	}
+	u.buf = append(u.buf, p...)
 }
 
 func (u *usageCapture) Bytes() []byte {
