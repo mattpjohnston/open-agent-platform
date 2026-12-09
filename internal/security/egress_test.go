@@ -33,11 +33,24 @@ func TestVerifyWorkspaceNoSymlinkEscape(t *testing.T) {
 		if err := os.Symlink(target, filepath.Join(root, "link-abs")); err != nil {
 			t.Fatal(err)
 		}
+		targetDir := filepath.Join(root, "targetdir")
+		if err := os.MkdirAll(filepath.Join(targetDir, "sub"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, "file.txt"), []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("targetdir", filepath.Join(root, "link")); err != nil {
+			t.Fatal(err)
+		}
 		if err := security.VerifyWorkspaceNoSymlinkEscape(root); err != nil {
 			t.Fatalf("expected valid internal symlinks to pass, got %v", err)
 		}
 		if err := security.VerifyPathWithinRoot(root, "link-rel"); err != nil {
 			t.Fatalf("VerifyPathWithinRoot failed: %v", err)
+		}
+		if err := security.VerifyPathWithinRoot(root, "link/sub/../../link/file.txt"); err != nil {
+			t.Fatalf("VerifyPathWithinRoot false loop on valid revisit: %v", err)
 		}
 	})
 

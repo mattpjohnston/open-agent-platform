@@ -113,10 +113,11 @@ func walkSegmentsWithinRoot(canonicalRoot string, relSegs, remaining []string, h
 		if hops > maxSymlinkHops {
 			return SymlinkBlockedError("symlink_loop")
 		}
-		if _, seen := visited[candidate]; seen {
+		visitKey := candidate + "\x00" + strings.Join(remaining, "/")
+		if _, seen := visited[visitKey]; seen {
 			return SymlinkBlockedError("symlink_loop")
 		}
-		visited[candidate] = struct{}{}
+		visited[visitKey] = struct{}{}
 
 		target, err := os.Readlink(candidate)
 		if err != nil || target == "" {

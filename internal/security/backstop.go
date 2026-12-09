@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"regexp"
-	"strings"
 )
 
 const minBase64RunLen = 20
@@ -18,10 +17,10 @@ type Match struct {
 }
 
 type literalMatcher struct {
-	name          string
-	hints         [][]byte
+	name           string
+	hints          [][]byte
 	spaceSensitive bool
-	scanAt        func(buf []byte, hintPos int, hint []byte) (start int, length int, ok bool)
+	scanAt         func(buf []byte, hintPos int, hint []byte) (start int, length int, ok bool)
 }
 
 // SecretBackstop scans byte buffers in guaranteed linear O(n) time using pure-Go RE2
@@ -37,12 +36,7 @@ type SecretBackstop struct {
 	googleOAuthRe   *regexp.Regexp
 	slackTokenRe    *regexp.Regexp
 	jwtRe           *regexp.Regexp
-	pemPrivateRe    *regexp.Regexp
-	bearerValRe     *regexp.Regexp
-	basicValRe      *regexp.Regexp
 	urlUserRe       *regexp.Regexp
-	kvKeyRe         *regexp.Regexp
-	kvValRe         *regexp.Regexp
 }
 
 // NewSecretBackstop compiles all RE2 detection rules once for repeated linear scans.
@@ -51,18 +45,13 @@ func NewSecretBackstop() *SecretBackstop {
 		githubClassicRe: regexp.MustCompile(`^gh[pousr]_[A-Za-z0-9]{20,}`),
 		githubFineRe:    regexp.MustCompile(`^github_pat_[A-Za-z0-9_]{22,}\b`),
 		apiSKRe:         regexp.MustCompile(`^sk-(?:(ant-api[0-9]{2}-|proj-|svcacct-))?([A-Za-z0-9_-]{20,})`),
-		stripeLiveRe:    regexp.MustCompile(`^[sr]k_live_[A-Za-z0-9]{16,}\b`),
+		stripeLiveRe:    regexp.MustCompile(`^[sr]k_live_[A-Za-z0-9]{16,}`),
 		awsAccessRe:     regexp.MustCompile(`^(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
 		googleAPIRe:     regexp.MustCompile(`^AIza[0-9A-Za-z_-]{35}`),
 		googleOAuthRe:   regexp.MustCompile(`^ya29\.[0-9A-Za-z_-]{20,}`),
 		slackTokenRe:    regexp.MustCompile(`^xox[baprs]-[0-9A-Za-z-]{10,}`),
 		jwtRe:           regexp.MustCompile(`^eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
-		pemPrivateRe:    regexp.MustCompile(`^-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----`),
-		bearerValRe:     regexp.MustCompile(`^[ \t]+([A-Za-z0-9._~+/=-]{20,})`),
-		basicValRe:      regexp.MustCompile(`^[ \t]+([A-Za-z0-9+/=-]{12,})`),
 		urlUserRe:       regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]{1,15}://[^/\s:@"'<>]{1,64}:([^/\s@"'<>{}$*]{6,128})@[^\s"'<>]+`),
-		kvKeyRe:         regexp.MustCompile(`^(?:[a-z0-9_-]*)(?:api[_-]?key|apikey|api[_-]?secret|access[_-]?key|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|signing[_-]?key|secret[_-]?key|db[_-]?password|database[_-]?password|password|passwd|token|secret)$`),
-		kvValRe:         regexp.MustCompile(`^[ \t]*["']?([A-Za-z0-9._~+/=-]{16,})["']?`),
 	}
 	s.literalMatchers = []literalMatcher{
 		{
@@ -221,8 +210,17 @@ func NewSecretBackstop() *SecretBackstop {
 					return 0, 0, false
 				}
 				win := buf[pos:min(len(buf), pos+4096)]
-				dot := bytes.IndexByte(win, '.')
-				if dot < 13 || dot+4 >= len(win) || win[dot+1] != 'e' || win[dot+2] != 'y' || win[dot+3] != 'J' {
+				dot1 := bytes.IndexByte(win, '.')
+				if dot1 < 13 || dot1+4 >= len(win) || win[dot1+1] != 'e' || win[dot1+2] != 'y' || win[dot1+3] != 'J' {
+					return 0, 0, false
+				}
+				// Verify segment 2 length (>=10 chars after eyJ), second '.', and segment 3 >= 10 chars
+				// before calling RE2 so non-JWT two-part "eyJ...eyJ..." strings fail in O(1).
+				seg2End := dot1 + 4
+				for seg2End < len(win) && isURLSafeB64Byte(win[seg2End]) {
+					seg2End++
+				}
+				if seg2End-(dot1+1) < 13 || seg2End+1 >= len(win) || win[seg2End] != '.' || !hasNBytes(win[seg2End+1:], 10, isURLSafeB64Byte) {
 					return 0, 0, false
 				}
 				loc := s.jwtRe.FindIndex(win)
@@ -243,12 +241,19 @@ func NewSecretBackstop() *SecretBackstop {
 					return 0, 0, false
 				}
 				start := searchStart + beginRel
-				end := min(len(buf), pos+len(hint))
-				loc := s.pemPrivateRe.FindIndex(buf[start:end])
-				if loc == nil {
-					return 0, 0, false
+				labelStart := start + len("-----BEGIN ")
+				if labelStart < pos {
+					if buf[pos-1] != ' ' || pos-1 == labelStart {
+						return 0, 0, false
+					}
+					for i := labelStart; i < pos-1; i++ {
+						if !isUpperNumSpaceByte(buf[i]) {
+							return 0, 0, false
+						}
+					}
 				}
-				return start, loc[1], true
+				end := min(len(buf), pos+len(hint))
+				return start, end - start, true
 			},
 		},
 	}
@@ -258,7 +263,23 @@ func NewSecretBackstop() *SecretBackstop {
 func acceptGenericSKRest(rest []byte) bool {
 	var hasUpper, hasLower bool
 	var digitCount, hyphenCount int
-	for _, b := range rest {
+	var segStart int
+	var hasLongNumericSeg bool
+	checkSeg := func(seg []byte) {
+		if len(seg) < 16 {
+			return
+		}
+		segDigits := 0
+		for _, c := range seg {
+			if c >= '0' && c <= '9' {
+				segDigits++
+			}
+		}
+		if segDigits >= 4 {
+			hasLongNumericSeg = true
+		}
+	}
+	for i, b := range rest {
 		switch {
 		case b >= 'A' && b <= 'Z':
 			hasUpper = true
@@ -268,72 +289,125 @@ func acceptGenericSKRest(rest []byte) bool {
 			digitCount++
 		case b == '-':
 			hyphenCount++
+			checkSeg(rest[segStart:i])
+			segStart = i + 1
 		}
 	}
+	checkSeg(rest[segStart:])
 	if hasUpper && (hasLower || digitCount > 0) {
 		return true
 	}
-	return hyphenCount == 0 && digitCount >= 4
-}
-
-func isKnownPlaceholder(val []byte) bool {
-	if len(val) == 0 {
-		return false
-	}
-	if strings.EqualFold(string(val), "oap-placeholder-token") {
+	if hyphenCount == 0 && digitCount >= 4 {
 		return true
 	}
-	// Any digit inside a token disqualifies it as a placeholder word marker
-	// (prevents attacks like "RealSecret123Example" or "Secret_9_Example").
-	for _, b := range val {
-		if b >= '0' && b <= '9' {
-			return false
-		}
-	}
-	parts := strings.FieldsFunc(string(val), func(r rune) bool {
-		return r == '_' || r == '-' || r == '.' || r == '/'
-	})
-	if len(parts) == 0 {
+	return hasLongNumericSeg
+}
+
+var placeholderMarkers = [][]byte{
+	[]byte("REDACTED"),
+	[]byte("PLACEHOLDER"),
+	[]byte("CHANGEME"),
+	[]byte("EXAMPLE"),
+	[]byte("YOUR"),
+	[]byte("API"),
+	[]byte("KEY"),
+	[]byte("TOKEN"),
+	[]byte("SECRET"),
+	[]byte("PASSWORD"),
+	[]byte("PASSWD"),
+	[]byte("VALUE"),
+	[]byte("HERE"),
+	[]byte("TEST"),
+	[]byte("DUMMY"),
+	[]byte("NONE"),
+	[]byte("NULL"),
+	[]byte("OPENAI"),
+	[]byte("ANTHROPIC"),
+	[]byte("GEMINI"),
+	[]byte("SAMPLE"),
+	[]byte("FAKE"),
+	[]byte("MOCK"),
+}
+
+func equalFoldASCII(a, b []byte) bool {
+	if len(a) != len(b) {
 		return false
 	}
-	for _, part := range parts {
-		switch strings.ToUpper(part) {
-		case "REDACTED", "PLACEHOLDER", "CHANGEME", "EXAMPLE",
-			"YOUR", "API", "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
-			"VALUE", "HERE", "TEST", "DUMMY", "NONE", "NULL",
-			"OPENAI", "ANTHROPIC", "GEMINI", "SAMPLE", "FAKE", "MOCK":
-			continue
-		default:
+	for i := range a {
+		ca := a[i]
+		if ca >= 'a' && ca <= 'z' {
+			ca -= 'a' - 'A'
+		}
+		cb := b[i]
+		if cb >= 'a' && cb <= 'z' {
+			cb -= 'a' - 'A'
+		}
+		if ca != cb {
 			return false
 		}
 	}
 	return true
 }
 
+func isPlaceholderMarker(seg []byte) bool {
+	for _, marker := range placeholderMarkers {
+		if equalFoldASCII(seg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+var oapPlaceholderBytes = []byte("oap-placeholder-token")
+
+func isKnownPlaceholder(val []byte) bool {
+	if len(val) == 0 {
+		return false
+	}
+	if equalFoldASCII(val, oapPlaceholderBytes) {
+		return true
+	}
+	// Any digit inside a token disqualifies it as a placeholder word marker
+	// (prevents attacks like "RealSecret123Example" or "Secret_9_Example").
+	segStart := 0
+	parts := 0
+	for i, b := range val {
+		if b >= '0' && b <= '9' {
+			return false
+		}
+		if b == '_' || b == '-' || b == '.' || b == '/' {
+			if i > segStart {
+				if !isPlaceholderMarker(val[segStart:i]) {
+					return false
+				}
+				parts++
+			}
+			segStart = i + 1
+		}
+	}
+	if segStart < len(val) {
+		if !isPlaceholderMarker(val[segStart:]) {
+			return false
+		}
+		parts++
+	}
+	return parts > 0
+}
+
 // hasTwoAlnumClasses filters constant-style identifiers (such as SOME_CONST_NAME)
 // while keeping mixed-case tokens, alphanumeric secrets, and lowercase+digit hex values.
 func hasTwoAlnumClasses(val []byte) bool {
-	var hasUpper, hasLower, hasDigit bool
+	var seen byte
 	for _, b := range val {
 		switch {
 		case b >= 'A' && b <= 'Z':
-			hasUpper = true
+			seen |= 1
 		case b >= 'a' && b <= 'z':
-			hasLower = true
+			seen |= 2
 		case b >= '0' && b <= '9':
-			hasDigit = true
+			seen |= 4
 		}
-		count := 0
-		if hasUpper {
-			count++
-		}
-		if hasLower {
-			count++
-		}
-		if hasDigit {
-			count++
-		}
-		if count >= 2 {
+		if seen == 3 || seen >= 5 {
 			return true
 		}
 	}
@@ -342,28 +416,55 @@ func hasTwoAlnumClasses(val []byte) bool {
 
 // Scan inspects data in raw, percent-encoded, and base64-encoded forms in O(n) time.
 func (s *SecretBackstop) Scan(data []byte) []Match {
+	return s.scan(data, false)
+}
+
+func (s *SecretBackstop) scan(data []byte, firstOnly bool) []Match {
 	if len(data) == 0 {
 		return nil
 	}
 
 	var matches []Match
-	matches = append(matches, s.scanPass(data, "raw", false)...)
+	matches = append(matches, s.scanPass(data, "raw", false, firstOnly)...)
+	if firstOnly && len(matches) > 0 {
+		return matches
+	}
 
 	if bytes.IndexByte(data, '%') >= 0 {
-		if decoded, changed := decodePercentLinear(data, 2); changed {
-			pctMatches := s.scanPass(decoded, "percent", false)
+		wins := extractPercentWindows(data)
+		for _, w := range wins {
+			decoded, changed := decodePercentLinear(data[w.start:w.end], 2)
+			if !changed {
+				continue
+			}
+			pctMatches := s.scanPass(decoded, "percent", false, firstOnly)
+			for i := range pctMatches {
+				pctMatches[i].Offset += w.start
+			}
 			matches = append(matches, pctMatches...)
-			// Handle application/x-www-form-urlencoded spaces encoded as '+'.
+			if firstOnly && len(matches) > 0 {
+				return matches
+			}
 			if bytes.IndexByte(decoded, '+') >= 0 {
-				formDecoded := bytes.ReplaceAll(decoded, []byte("+"), []byte(" "))
-				formMatches := s.scanPass(formDecoded, "percent", true)
+				formMatches := s.scanFormPlusWindows(decoded, w.start, "percent", firstOnly)
 				matches = appendUniqueRuleMatches(matches, formMatches)
+				if firstOnly && len(matches) > 0 {
+					return matches
+				}
 			}
 		}
 	}
 
+	if bytes.IndexByte(data, '+') >= 0 {
+		formMatches := s.scanFormPlusWindows(data, 0, "percent", firstOnly)
+		matches = appendUniqueRuleMatches(matches, formMatches)
+		if firstOnly && len(matches) > 0 {
+			return matches
+		}
+	}
+
 	if decoded, offsets := decodeBase64RunsLinear(data); len(decoded) > 0 {
-		b64Matches := s.scanPass(decoded, "base64", false)
+		b64Matches := s.scanPass(decoded, "base64", false, firstOnly)
 		for i := range b64Matches {
 			b64Matches[i].Offset = mapDecodedOffset(offsets, b64Matches[i].Offset)
 		}
@@ -373,7 +474,116 @@ func (s *SecretBackstop) Scan(data []byte) []Match {
 	return matches
 }
 
+type byteWindow struct {
+	start int
+	end   int
+}
+
+func appendMergedWindow(wins []byteWindow, start, end int) []byteWindow {
+	if start >= end {
+		return wins
+	}
+	if n := len(wins); n > 0 && start <= wins[n-1].end {
+		if end > wins[n-1].end {
+			wins[n-1].end = end
+		}
+		return wins
+	}
+	return append(wins, byteWindow{start: start, end: end})
+}
+
+func extractPercentWindows(data []byte) []byteWindow {
+	const (
+		leftPad  = 512
+		rightPad = 4096
+	)
+	var wins []byteWindow
+	n := len(data)
+	for i := 0; i < n; {
+		rel := bytes.IndexByte(data[i:], '%')
+		if rel < 0 {
+			break
+		}
+		pos := i + rel
+		if pos+2 < n {
+			if _, ok1 := hexNibble(data[pos+1]); ok1 {
+				if _, ok2 := hexNibble(data[pos+2]); ok2 {
+					wStart := max(0, pos-leftPad)
+					wEnd := min(n, pos+3+rightPad)
+					wins = appendMergedWindow(wins, wStart, wEnd)
+					i = pos + 3
+					continue
+				}
+			}
+		}
+		i = pos + 1
+	}
+	return wins
+}
+
+func (s *SecretBackstop) scanFormPlusWindows(buf []byte, baseOffset int, encoding string, firstOnly bool) []Match {
+	wins := extractFormPlusWindows(buf)
+	if len(wins) == 0 {
+		return nil
+	}
+	var matches []Match
+	for _, w := range wins {
+		if !bytes.ContainsAny(buf[w.start:w.end], "+") {
+			continue
+		}
+		replaced := bytes.ReplaceAll(buf[w.start:w.end], []byte("+"), []byte(" "))
+		winMatches := s.scanPass(replaced, encoding, true, firstOnly)
+		for i := range winMatches {
+			winMatches[i].Offset += baseOffset + w.start
+		}
+		matches = append(matches, winMatches...)
+		if firstOnly && len(matches) > 0 {
+			return matches
+		}
+	}
+	return matches
+}
+
+func extractFormPlusWindows(buf []byte) []byteWindow {
+	var wins []byteWindow
+	n := len(buf)
+	for i := 0; i < n; {
+		rel := bytes.IndexByte(buf[i:], '+')
+		if rel < 0 {
+			break
+		}
+		p := i + rel
+		switch {
+		case p >= 6 && equalFoldASCII(buf[p-6:p], []byte("bearer")) && (p == 6 || !isWordByte(buf[p-7])):
+			// Case 1: "Bearer+" or "Basic+" (handles query strings with '+' instead of ' ').
+			wins = appendMergedWindow(wins, max(0, p-6), min(n, p+4104))
+		case p >= 5 && equalFoldASCII(buf[p-5:p], []byte("basic")) && (p == 5 || !isWordByte(buf[p-6])):
+			wins = appendMergedWindow(wins, max(0, p-5), min(n, p+1032))
+		case p+9 <= n && bytes.Equal(buf[p:p+9], []byte("+KEY-----")):
+			// Case 2: PEM header "-----BEGIN+...+PRIVATE+KEY-----".
+			lookStart := max(0, p-56)
+			if bytes.Contains(buf[lookStart:p], []byte("BEGIN+")) {
+				wins = appendMergedWindow(wins, lookStart, min(n, p+32))
+			}
+		case p > 0 && (buf[p-1] == ':' || buf[p-1] == '='):
+			// Case 3: KV separator followed by '+' (e.g. "secret%3A+<secret>").
+			keyEnd := p - 1
+			if keyEnd > 0 && (buf[keyEnd-1] == '"' || buf[keyEnd-1] == '\'') {
+				keyEnd--
+			}
+			if hasKVKeySuffix(buf[:keyEnd]) {
+				wins = appendMergedWindow(wins, max(0, keyEnd-80), min(n, p+544))
+			}
+		}
+		i = p + 1
+	}
+	return wins
+}
+
 func appendUniqueRuleMatches(dst, extra []Match) []Match {
+	if len(extra) == 0 {
+		return dst
+	}
 	seen := make(map[string]struct{}, len(dst))
 	for _, m := range dst {
 		seen[m.Rule+"|"+m.Encoding] = struct{}{}
@@ -391,19 +601,19 @@ func appendUniqueRuleMatches(dst, extra []Match) []Match {
 
 // HasSecret reports whether data contains any secret match.
 func (s *SecretBackstop) HasSecret(data []byte) bool {
-	return len(s.Scan(data)) > 0
+	return len(s.scan(data, true)) > 0
 }
 
 // Check returns a value-free BoundaryError if data contains a secret.
 func (s *SecretBackstop) Check(data []byte) error {
-	matches := s.Scan(data)
+	matches := s.scan(data, true)
 	if len(matches) == 0 {
 		return nil
 	}
 	return SecretBlockedError(matches[0].Rule, matches[0].Encoding)
 }
 
-func (s *SecretBackstop) scanPass(buf []byte, encoding string, spaceSensitiveOnly bool) []Match {
+func (s *SecretBackstop) scanPass(buf []byte, encoding string, spaceSensitiveOnly, firstOnly bool) []Match {
 	var matches []Match
 	for _, rule := range s.literalMatchers {
 		if spaceSensitiveOnly && !rule.spaceSensitive {
@@ -425,6 +635,9 @@ func (s *SecretBackstop) scanPass(buf []byte, encoding string, spaceSensitiveOnl
 						Offset:   start,
 						Length:   length,
 					})
+					if firstOnly {
+						return matches
+					}
 					pos = start + length
 					continue
 				}
@@ -432,18 +645,24 @@ func (s *SecretBackstop) scanPass(buf []byte, encoding string, spaceSensitiveOnl
 			}
 		}
 	}
-	matches = append(matches, s.scanAuthHeaderLinear(buf, encoding)...)
-	if !spaceSensitiveOnly {
-		matches = append(matches, s.scanURLUserinfoLinear(buf, encoding)...)
+	matches = append(matches, s.scanAuthHeaderLinear(buf, encoding, firstOnly)...)
+	if firstOnly && len(matches) > 0 {
+		return matches
 	}
-	matches = append(matches, s.scanKVLinear(buf, encoding)...)
+	if !spaceSensitiveOnly {
+		matches = append(matches, s.scanURLUserinfoLinear(buf, encoding, firstOnly)...)
+		if firstOnly && len(matches) > 0 {
+			return matches
+		}
+	}
+	matches = append(matches, s.scanKVLinear(buf, encoding, firstOnly)...)
 	return matches
 }
 
-func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string) []Match {
+func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string, firstOnly bool) []Match {
 	var matches []Match
 	n := len(buf)
-	limit := n - 18
+	limit := n - 17
 	nextLower := -1
 	nextUpper := -1
 	for i := 0; i < limit; {
@@ -456,7 +675,7 @@ func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string) []Mat
 			i++
 			continue
 		}
-		// Match "bearer" (len 6) or "basic" (len 5) in ASCII without case-fold tables.
+		// Match "bearer" (len 6) or "basic" (len 5) in ASCII without case-fold tables or regex.
 		if i+26 < n &&
 			(buf[i+1]|0x20) == 'e' && (buf[i+2]|0x20) == 'a' &&
 			(buf[i+3]|0x20) == 'r' && (buf[i+4]|0x20) == 'e' && (buf[i+5]|0x20) == 'r' {
@@ -468,28 +687,30 @@ func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string) []Mat
 			for j < n && (buf[j] == ' ' || buf[j] == '\t') {
 				j++
 			}
-			if !hasNBytes(buf[j:], 20, isTokenByte) {
+			tokEnd := j
+			tokLimit := min(n, i+6+4096)
+			for tokEnd < tokLimit && isTokenByte(buf[tokEnd]) {
+				tokEnd++
+			}
+			if tokEnd-j < 20 {
 				i = j
 				continue
 			}
-			end := min(n, i+6+4096)
-			loc := s.bearerValRe.FindSubmatchIndex(buf[i+6 : end])
-			if loc == nil {
-				i = j
-				continue
-			}
-			tok := buf[i+6+loc[2] : i+6+loc[3]]
+			tok := buf[j:tokEnd]
 			if isKnownPlaceholder(tok) {
-				i += 6 + loc[1]
+				i = tokEnd
 				continue
 			}
 			matches = append(matches, Match{
 				Rule:     "bearer_token",
 				Encoding: encoding,
 				Offset:   i,
-				Length:   6 + loc[1],
+				Length:   tokEnd - i,
 			})
-			i += 6 + loc[1]
+			if firstOnly {
+				return matches
+			}
+			i = tokEnd
 			continue
 		}
 
@@ -503,25 +724,27 @@ func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string) []Mat
 			for j < n && (buf[j] == ' ' || buf[j] == '\t') {
 				j++
 			}
-			if !hasNBytes(buf[j:], 12, isBasicB64Byte) {
+			tokEnd := j
+			tokLimit := min(n, i+5+1024)
+			for tokEnd < tokLimit && isBasicB64Byte(buf[tokEnd]) {
+				tokEnd++
+			}
+			if tokEnd-j < 12 {
 				i = j
 				continue
 			}
-			end := min(n, i+5+1024)
-			loc := s.basicValRe.FindSubmatchIndex(buf[i+5 : end])
-			if loc == nil {
-				i = j
-				continue
-			}
-			tok := buf[i+5+loc[2] : i+5+loc[3]]
+			tok := buf[j:tokEnd]
 			if isValidBasicCredential(tok) {
 				matches = append(matches, Match{
 					Rule:     "basic_auth",
 					Encoding: encoding,
 					Offset:   i,
-					Length:   5 + loc[1],
+					Length:   tokEnd - i,
 				})
-				i += 5 + loc[1]
+				if firstOnly {
+					return matches
+				}
+				i = tokEnd
 				continue
 			}
 			i = j
@@ -533,10 +756,33 @@ func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string) []Mat
 }
 
 func isValidBasicCredential(b64 []byte) bool {
-	decoded, ok := decodeSingleBase64Run(b64, false)
-	if !ok || len(decoded) < 5 {
+	if len(b64) == 0 || len(b64)%4 == 1 {
 		return false
 	}
+	hasPad := b64[len(b64)-1] == '='
+	var enc *base64.Encoding
+	switch {
+	case hasPad || len(b64)%4 == 0:
+		enc = base64.StdEncoding
+	default:
+		enc = base64.RawStdEncoding
+	}
+	decLen := enc.DecodedLen(len(b64))
+	if decLen < 5 {
+		return false
+	}
+	var scratch [768]byte
+	var dst []byte
+	if decLen <= len(scratch) {
+		dst = scratch[:decLen]
+	} else {
+		dst = make([]byte, decLen)
+	}
+	n, err := enc.Decode(dst, b64)
+	if err != nil || n < 5 {
+		return false
+	}
+	decoded := dst[:n]
 	for _, b := range decoded {
 		if b < 0x20 || b > 0x7e {
 			return false
@@ -571,7 +817,7 @@ func findNextEitherByte(buf []byte, start, end int, a, b byte, nextA, nextB *int
 	return pos
 }
 
-func (s *SecretBackstop) scanURLUserinfoLinear(buf []byte, encoding string) []Match {
+func (s *SecretBackstop) scanURLUserinfoLinear(buf []byte, encoding string, firstOnly bool) []Match {
 	if !bytes.Contains(buf, []byte("://")) || bytes.IndexByte(buf, '@') < 0 {
 		return nil
 	}
@@ -591,19 +837,29 @@ func (s *SecretBackstop) scanURLUserinfoLinear(buf []byte, encoding string) []Ma
 			}
 			start--
 		}
-		if start < sep && (start == 0 || !isWordByte(buf[start-1])) && hasUserinfoDelimiter(buf[sep+3:min(len(buf), sep+3+200)]) {
-			end := min(len(buf), sep+3+512)
-			if loc := s.urlUserRe.FindSubmatchIndex(buf[start:end]); loc != nil {
-				pass := buf[start+loc[2] : start+loc[3]]
-				if !isKnownPlaceholder(pass) {
-					matches = append(matches, Match{
-						Rule:     "url_userinfo",
-						Encoding: encoding,
-						Offset:   start,
-						Length:   loc[1],
-					})
-					offset = start + loc[1]
+		if start < sep && (start == 0 || !isWordByte(buf[start-1])) {
+			authSlice := buf[sep+3 : min(len(buf), sep+3+200)]
+			if passStart, passEnd, hasPass := parseUserinfoPasswordSpan(authSlice); hasPass {
+				if isKnownPlaceholder(authSlice[passStart:passEnd]) {
+					offset = sep + 3 + passEnd + 1
 					continue
+				}
+				end := min(len(buf), sep+3+512)
+				if loc := s.urlUserRe.FindSubmatchIndex(buf[start:end]); loc != nil {
+					pass := buf[start+loc[2] : start+loc[3]]
+					if !isKnownPlaceholder(pass) {
+						matches = append(matches, Match{
+							Rule:     "url_userinfo",
+							Encoding: encoding,
+							Offset:   start,
+							Length:   loc[1],
+						})
+						if firstOnly {
+							return matches
+						}
+						offset = start + loc[1]
+						continue
+					}
 				}
 			}
 		}
@@ -612,7 +868,7 @@ func (s *SecretBackstop) scanURLUserinfoLinear(buf []byte, encoding string) []Ma
 	return matches
 }
 
-func (s *SecretBackstop) scanKVLinear(buf []byte, encoding string) []Match {
+func (s *SecretBackstop) scanKVLinear(buf []byte, encoding string, firstOnly bool) []Match {
 	var matches []Match
 	n := len(buf)
 	nextColon := -1
@@ -632,30 +888,63 @@ func (s *SecretBackstop) scanKVLinear(buf []byte, encoding string) []Match {
 			continue
 		}
 		var quote byte
+		escapedQuote := false
 		if buf[keyEnd-1] == '"' || buf[keyEnd-1] == '\'' {
 			quote = buf[keyEnd-1]
 			keyEnd--
+			if quote == '"' && keyEnd > 0 && buf[keyEnd-1] == '\\' {
+				escapedQuote = true
+				keyEnd--
+			}
 		}
 		if !hasKVKeySuffix(buf[:keyEnd]) {
 			i++
 			continue
 		}
 
-		// Fast value scan before walking key backwards or calling regexp:
-		// rejects both short values (<16) and single-class noise ("aaaaaaaaaaaa...") in one pass.
-		v := i + 1
+		// Validate the key (<=64 bytes backwards) before scanning the value so
+		// rejected *key prefixes (monkey=, key:, cache_key=) advance to pos+1
+		// instead of jumping over '='-joined secrets inside the rejected span.
+		keyStart := keyEnd
+		for keyStart > 0 && keyEnd-keyStart < 64 && isKVKeyByte(buf[keyStart-1]) {
+			keyStart--
+		}
+		switch {
+		case escapedQuote:
+			if keyStart < 2 || buf[keyStart-2] != '\\' || buf[keyStart-1] != '"' {
+				i = pos + 1
+				continue
+			}
+		case quote != 0:
+			if keyStart == 0 || buf[keyStart-1] != quote {
+				i = pos + 1
+				continue
+			}
+		case keyStart > 0 && isWordByte(buf[keyStart-1]):
+			i = pos + 1
+			continue
+		}
+
+		if !isSecretKVKeyASCII(buf[keyStart:keyEnd]) {
+			i = pos + 1
+			continue
+		}
+
+		v := pos + 1
 		for v < n && (buf[v] == ' ' || buf[v] == '\t') {
 			v++
 		}
-		if v < n && (buf[v] == '"' || buf[v] == '\'') {
+		if v+1 < n && buf[v] == '\\' && buf[v+1] == '"' {
+			v += 2
+		} else if v < n && (buf[v] == '"' || buf[v] == '\'') {
 			v++
 		}
 		valSlice, valEnd, ok := scanKVTokenCandidate(buf, v, n)
 		if !ok {
-			if valEnd > i {
+			if valEnd > pos {
 				i = valEnd
 			} else {
-				i = v
+				i = pos + 1
 			}
 			continue
 		}
@@ -664,51 +953,22 @@ func (s *SecretBackstop) scanKVLinear(buf []byte, encoding string) []Match {
 			continue
 		}
 
-		keyStart := keyEnd
-		for keyStart > 0 && keyEnd-keyStart < 64 && isKVKeyByte(buf[keyStart-1]) {
-			keyStart--
-		}
-		if quote != 0 {
-			if keyStart == 0 || buf[keyStart-1] != quote {
-				i = valEnd
-				continue
-			}
-		} else if keyStart > 0 && isWordByte(buf[keyStart-1]) {
-			i = valEnd
-			continue
-		}
-		var lowerKey [64]byte
-		keyLen := keyEnd - keyStart
-		for k := 0; k < keyLen; k++ {
-			b := buf[keyStart+k]
-			if b >= 'A' && b <= 'Z' {
-				b += 'a' - 'A'
-			}
-			lowerKey[k] = b
-		}
-		if !s.kvKeyRe.Match(lowerKey[:keyLen]) {
-			i = valEnd
-			continue
-		}
-
-		end := min(n, i+1+512)
-		loc := s.kvValRe.FindSubmatchIndex(buf[i+1 : end])
-		if loc == nil {
-			i = valEnd
-			continue
-		}
-		val := buf[i+1+loc[2] : i+1+loc[3]]
-		if isKnownPlaceholder(val) || !hasTwoAlnumClasses(val) {
-			i += 1 + loc[1]
-			continue
+		matchEnd := valEnd
+		if matchEnd+1 < n && buf[matchEnd] == '\\' && buf[matchEnd+1] == '"' {
+			matchEnd += 2
+		} else if matchEnd < n && (buf[matchEnd] == '"' || buf[matchEnd] == '\'') {
+			matchEnd++
 		}
 		matches = append(matches, Match{
 			Rule:     "kv_secret",
 			Encoding: encoding,
 			Offset:   keyStart,
-			Length:   (i + 1 + loc[1]) - keyStart,
+			Length:   matchEnd - keyStart,
 		})
-		i += 1 + loc[1]
+		if firstOnly {
+			return matches
+		}
+		i = matchEnd
 	}
 	return matches
 }
@@ -745,11 +1005,100 @@ func hasKVKeySuffix(b []byte) bool {
 	}
 }
 
+var nonSecretTokenSuffixes = [][]byte{
+	[]byte("page_token"),
+	[]byte("page-token"),
+	[]byte("pagetoken"),
+	[]byte("next_token"),
+	[]byte("next-token"),
+	[]byte("nexttoken"),
+	[]byte("prev_token"),
+	[]byte("prev-token"),
+	[]byte("previous_token"),
+	[]byte("previous-token"),
+	[]byte("continuation_token"),
+	[]byte("continuation-token"),
+	[]byte("pagination_token"),
+	[]byte("pagination-token"),
+	[]byte("cancellation_token"),
+	[]byte("cancellation-token"),
+	[]byte("cancel_token"),
+	[]byte("cancel-token"),
+	[]byte("resume_token"),
+	[]byte("resume-token"),
+	[]byte("sync_token"),
+	[]byte("sync-token"),
+	[]byte("cursor_token"),
+	[]byte("cursor-token"),
+}
+
+func isSecretKVKeyASCII(key []byte) bool {
+	n := len(key)
+	if n < 5 {
+		return false
+	}
+	switch key[n-1] | 0x20 {
+	case 't', 'd':
+		return true
+	case 'n':
+		for _, suffix := range nonSecretTokenSuffixes {
+			if len(key) >= len(suffix) && equalFoldASCII(key[len(key)-len(suffix):], suffix) {
+				if len(key) == len(suffix) {
+					return false
+				}
+				prev := key[len(key)-len(suffix)-1]
+				if prev == '_' || prev == '-' {
+					return false
+				}
+			}
+		}
+		return true
+	case 'y':
+		base := key[:n-3] // strip "key"
+		if len(base) > 0 && (base[len(base)-1] == '_' || base[len(base)-1] == '-') {
+			base = base[:len(base)-1]
+		}
+		return hasASCIISuffix(base, "api") ||
+			hasASCIISuffix(base, "access") ||
+			hasASCIISuffix(base, "secret") ||
+			hasASCIISuffix(base, "private") ||
+			hasASCIISuffix(base, "signing")
+	default:
+		return false
+	}
+}
+
+func hasASCIISuffix(b []byte, suffix string) bool {
+	if len(b) < len(suffix) {
+		return false
+	}
+	start := len(b) - len(suffix)
+	for i := 0; i < len(suffix); i++ {
+		c := b[start+i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != suffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func scanKVTokenCandidate(buf []byte, start, n int) ([]byte, int, bool) {
 	end := min(n, start+512)
 	i := start
-	for i < end && isTokenByte(buf[i]) {
+	for i < end && isTokenByteNoEq(buf[i]) {
 		i++
+	}
+	// Accept trailing Base64 '=' or '==' padding without consuming mid-token '='
+	// separators belonging to subsequent KV pairs.
+	padEnd := i
+	for padEnd < end && buf[padEnd] == '=' && padEnd-i < 2 {
+		padEnd++
+	}
+	if padEnd > i && (padEnd == n || (!isTokenByteNoEq(buf[padEnd]) && buf[padEnd] != '=')) {
+		i = padEnd
 	}
 	if i-start < 16 {
 		return nil, i, false
@@ -777,6 +1126,10 @@ func isUpperNumByte(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
+func isUpperNumSpaceByte(b byte) bool {
+	return isUpperNumByte(b) || b == ' '
+}
+
 func isURLSafeB64Byte(b byte) bool {
 	return isAlphaNumByte(b) || b == '_' || b == '-'
 }
@@ -789,16 +1142,20 @@ func isBasicB64Byte(b byte) bool {
 	return isAlphaNumByte(b) || b == '+' || b == '/' || b == '=' || b == '-'
 }
 
-func isTokenByte(b byte) bool {
+func isTokenByteNoEq(b byte) bool {
 	if isAlphaNumByte(b) {
 		return true
 	}
 	switch b {
-	case '.', '_', '~', '+', '/', '=', '-':
+	case '.', '_', '~', '+', '/', '-':
 		return true
 	default:
 		return false
 	}
+}
+
+func isTokenByte(b byte) bool {
+	return isTokenByteNoEq(b) || b == '='
 }
 
 func isWordByte(b byte) bool {
@@ -813,21 +1170,24 @@ func isKVKeyByte(b byte) bool {
 	return isWordByte(b) || b == '-'
 }
 
-func hasUserinfoDelimiter(authority []byte) bool {
+func parseUserinfoPasswordSpan(authority []byte) (int, int, bool) {
 	colonPos := -1
 	for i, b := range authority {
 		switch b {
 		case '/', ' ', '\t', '\r', '\n', '"', '\'', '<', '>':
-			return false
+			return 0, 0, false
 		case ':':
 			if colonPos < 0 {
 				colonPos = i
 			}
 		case '@':
-			return colonPos > 0 && i-colonPos-1 >= 6
+			if colonPos > 0 && i-colonPos-1 >= 6 {
+				return colonPos + 1, i, true
+			}
+			return 0, 0, false
 		}
 	}
-	return false
+	return 0, 0, false
 }
 
 func decodePercentLinear(src []byte, maxPasses int) ([]byte, bool) {
@@ -904,14 +1264,14 @@ func decodeBase64RunsLinear(src []byte) ([]byte, []decodedSpan) {
 		if len(run) < minBase64RunLen {
 			return
 		}
-		// If a run has len%4 == 1 (such as a 1-byte prefix prepended onto valid base64),
-		// skip the single leading byte rather than discarding the entire run.
-		if len(run)%4 == 1 {
-			if len(run)-1 < minBase64RunLen {
+		// Trim unseparated 1-byte prefixes (len%4 == 1) and 2/3-byte prefixes before
+		// padded base64 (run ends with '=' while len%4 != 0).
+		if rem := len(run) % 4; rem == 1 || (rem != 0 && run[len(run)-1] == '=') {
+			if len(run)-rem < minBase64RunLen {
 				return
 			}
-			run = run[1:]
-			srcOffset++
+			run = run[rem:]
+			srcOffset += rem
 		}
 		decoded, ok := decodeSingleBase64Run(run, urlSafe)
 		if !ok || len(decoded) == 0 {

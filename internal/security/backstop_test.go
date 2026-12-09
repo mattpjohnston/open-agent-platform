@@ -128,11 +128,18 @@ func TestSecretBackstopDetectsAllVariantsAndIsValueFree(t *testing.T) {
 
 			// Base64-encoded detection (standard, raw URL, and prefixed embedded).
 			if !tc.skipB64 {
+				paddedSrc := []byte("p " + tc.payload)
+				if len(paddedSrc)%3 == 0 {
+					paddedSrc = append(paddedSrc, ' ')
+				}
+				paddedB64 := base64.StdEncoding.EncodeToString(paddedSrc)
 				variants := map[string]string{
-					"std":            base64.StdEncoding.EncodeToString([]byte(tc.payload)),
-					"raw_url":        base64.RawURLEncoding.EncodeToString([]byte(tc.payload)),
-					"prefixed":       "id-" + base64.StdEncoding.EncodeToString([]byte("msg "+tc.payload+" end")),
-					"one_byte_shift": "x" + base64.StdEncoding.EncodeToString([]byte(tc.payload)),
+					"std":              base64.StdEncoding.EncodeToString([]byte(tc.payload)),
+					"raw_url":          base64.RawURLEncoding.EncodeToString([]byte(tc.payload)),
+					"prefixed":         "id-" + base64.StdEncoding.EncodeToString([]byte("msg "+tc.payload+" end")),
+					"one_byte_shift":   "x" + base64.StdEncoding.EncodeToString([]byte(tc.payload)),
+					"two_byte_shift":   "ab" + paddedB64,
+					"three_byte_shift": "abc" + paddedB64,
 				}
 				for vName, encoded := range variants {
 					b64Matches := backstop.Scan([]byte("blob=" + encoded))
@@ -172,6 +179,11 @@ func TestSecretBackstopZeroFalsePositivesOnBenignLogs(t *testing.T) {
 		`pkg=sk-learn-compatible-estimator-wrapper`,
 		`Basic authentication completed cleanly for session`,
 		`X-Api-Key: oap-placeholder-token`,
+		`next_page_token=AbCdEfGh1234567890`,
+		`cancellation_token=ctx_cancel_01JABCXYZ`,
+		`pagination_token=ey1234567890abcdef`,
+		`grpc_cancellation_token=tok_01JABCXYZ123456`,
+		`drive_sync_token=sync_01JABCXYZ123456`,
 	}
 
 	corpus := []byte(strings.Join(benignLines, "\n"))
@@ -207,6 +219,47 @@ func TestSecretBackstopDetectsTrailingHyphenTokens(t *testing.T) {
 				t.Fatalf("expected %s match for trailing-hyphen token in %q", tc.rule, wrapped)
 			}
 		}
+	}
+}
+
+func TestSecretBackstopEdgeCasesAndKVNestedNoBypass(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+	kvSec := "Sec" + synthChars(t, charsetAlphaNum, 20)
+	bearerSec := synthChars(t, charsetAlphaNum, 28)
+	stripeSec := "s" + "k_live_" + synthChars(t, charsetAlphaNum, 24)
+	openRouterHex := "s" + "k-or-v1-" + synthChars(t, "0123456789abcdef", 32)
+	longIdent := strings.Repeat("a", 70)
+
+	cases := []struct {
+		name  string
+		input string
+		rule  string
+	}{
+		{name: "monkey_eq_api_key", input: "monkey=api_key=" + kvSec, rule: "kv_secret"},
+		{name: "key_colon_token", input: "key:token=" + kvSec, rule: "kv_secret"},
+		{name: "cache_key_nested_api_key", input: "cache_key=foo/bar/api_key=" + kvSec, rule: "kv_secret"},
+		{name: "mismatched_quote_nested_api_key", input: `foo'key":api_key=` + kvSec, rule: "kv_secret"},
+		{name: "oversized_key_nested_token", input: longIdent + "_api_key=token=" + kvSec, rule: "kv_secret"},
+		{name: "json_escaped_kv", input: `log="{\"api_key\":\"` + kvSec + `\"}"`, rule: "kv_secret"},
+		{name: "basic_auth_12char_at_eof", input: "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("user:pass")), rule: "basic_auth"},
+		{name: "basic_auth_bare_12char_at_eof", input: "Basic " + base64.StdEncoding.EncodeToString([]byte("user:pass")), rule: "basic_auth"},
+		{name: "form_plus_bearer_without_percent", input: "q=Bearer+" + bearerSec, rule: "bearer_token"},
+		{name: "form_plus_pem_without_percent", input: "pem=-----" + "BEGIN+RSA+PRIVATE+KEY-----", rule: "pem_private_key"},
+		{name: "stripe_live_suffixed", input: stripeSec + "_suffix", rule: "stripe_live_key"},
+		{name: "openrouter_lowercase_hex_sk", input: openRouterHex, rule: "api_sk_key"},
+		{name: "api_token_kv_still_caught", input: "api_token=" + kvSec, rule: "kv_secret"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			matches := backstop.Scan([]byte(tc.input))
+			for _, m := range matches {
+				if m.Rule == tc.rule {
+					return
+				}
+			}
+			t.Fatalf("expected rule %s for %s (%q), got %+v", tc.rule, tc.name, tc.input, matches)
+		})
 	}
 }
 
@@ -270,6 +323,41 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 			name:     "mixed_percent_base64_eyJ_with_tail_secret",
 			buf:      append(bytes.Repeat([]byte("%41%42QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo+eyJ+"), oneMB/48), []byte(" "+tailToken)...),
 			wantFind: true,
+		},
+		{
+			name:     "pct_plus_dense_kv_matches",
+			buf:      append([]byte("%20+"), bytes.Repeat([]byte("api_key=AbCdEfGh12345678 "), (oneMB-4)/25)...),
+			wantFind: true,
+		},
+		{
+			name:     "pct_plus_dense_bearer_matches",
+			buf:      append([]byte("%20+"), bytes.Repeat([]byte("Bearer "+strings.Repeat("A", 20)+" "), (oneMB-4)/28)...),
+			wantFind: true,
+		},
+		{
+			name:     "pct_plus_url_placeholder_zero_matches",
+			buf:      append([]byte("%20"), bytes.Repeat([]byte("http://a:PLACEHOLDER@b "), (oneMB-3)/23)...),
+			wantFind: false,
+		},
+		{
+			name:     "pct_two_segment_jwt_zero_matches",
+			buf:      append([]byte("%20"), bytes.Repeat([]byte("eyJ0123456789.eyJ0123456789 "), (oneMB-3)/28)...),
+			wantFind: false,
+		},
+		{
+			name:     "pct_plus_dense_pem_matches",
+			buf:      append([]byte("%20+"), bytes.Repeat([]byte("-----BEGIN RSA "+"PRIVATE KEY----- "), (oneMB-4)/32)...),
+			wantFind: true,
+		},
+		{
+			name:     "pct_plus_basic_noise_zero_matches",
+			buf:      append([]byte("%20+"), bytes.Repeat([]byte("Basic AAAAAAAAAAAA "), (oneMB-4)/19)...),
+			wantFind: false,
+		},
+		{
+			name:     "pct_plus_bearer_placeholder_zero_matches",
+			buf:      append([]byte("%20+"), bytes.Repeat([]byte("Bearer oap-placeholder-token "), (oneMB-4)/29)...),
+			wantFind: false,
 		},
 	}
 

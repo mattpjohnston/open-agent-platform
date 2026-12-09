@@ -3,6 +3,7 @@ package domain
 
 import (
 	"errors"
+	"math"
 	"net/url"
 	"strings"
 	"time"
@@ -122,6 +123,9 @@ type Policy struct {
 func (p Policy) Validate() error {
 	if !p.Mode.Valid() {
 		return errors.New("invalid policy mode")
+	}
+	if math.IsNaN(p.MaxSpendUSD) || math.IsInf(p.MaxSpendUSD, 0) {
+		return errors.New("policy max_spend_usd must be finite")
 	}
 	if p.MaxDuration < 0 || p.MaxRequests < 0 || p.MaxSpendUSD < 0 {
 		return errors.New("policy limits must be non-negative")

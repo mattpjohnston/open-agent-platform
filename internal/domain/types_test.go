@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -79,6 +80,21 @@ func TestPolicyCraftModeRejectsLimits(t *testing.T) {
 		{
 			name:    "chore mode rejects negative request limit",
 			policy:  Policy{Mode: RunModeChore, MaxRequests: -1},
+			wantErr: true,
+		},
+		{
+			name:    "craft mode rejects NaN spend limit",
+			policy:  Policy{Mode: RunModeCraft, MaxSpendUSD: math.NaN()},
+			wantErr: true,
+		},
+		{
+			name:    "chore mode rejects +Inf spend limit",
+			policy:  Policy{Mode: RunModeChore, MaxSpendUSD: math.Inf(1)},
+			wantErr: true,
+		},
+		{
+			name:    "chore mode rejects -Inf spend limit",
+			policy:  Policy{Mode: RunModeChore, MaxSpendUSD: math.Inf(-1)},
 			wantErr: true,
 		},
 	}
