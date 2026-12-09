@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 )
@@ -56,6 +57,9 @@ type Run struct {
 	Status    RunStatus         `json:"status"`
 	Repo      string            `json:"repo"`
 	Harness   string            `json:"harness"`
+	Runner    string            `json:"runner,omitempty"`
+	ExitCode  int               `json:"exit_code,omitempty"`
+	Summary   string            `json:"summary,omitempty"`
 	CreatedAt time.Time         `json:"created_at"`
 	UpdatedAt time.Time         `json:"updated_at"`
 	Labels    map[string]string `json:"labels,omitempty"`
@@ -268,6 +272,61 @@ func (s ProviderSpec) Validate() error {
 	for _, p := range s.AllowedPaths {
 		if strings.TrimSpace(p) == "" {
 			return errors.New("provider allowed_paths must not contain blank entries")
+		}
+	}
+	return nil
+}
+
+// RepoConfig defines optional repository-owned settings from .oap.yaml.
+type RepoConfig struct {
+	Image        string   `json:"image,omitempty" yaml:"image,omitempty"`
+	Dockerfile   string   `json:"dockerfile,omitempty" yaml:"dockerfile,omitempty"`
+	Setup        []string `json:"setup,omitempty" yaml:"setup,omitempty"`
+	Verify       string   `json:"verify,omitempty" yaml:"verify,omitempty"`
+	Harness      string   `json:"harness,omitempty" yaml:"harness,omitempty"`
+	AllowedPaths []string `json:"allowed_paths,omitempty" yaml:"allowed_paths,omitempty"`
+	DeniedPaths  []string `json:"denied_paths,omitempty" yaml:"denied_paths,omitempty"`
+}
+
+func hasControlBytes(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
+// Validate checks structural invariants for an optional .oap.yaml RepoConfig value.
+func (c RepoConfig) Validate() error {
+	img := strings.TrimSpace(c.Image)
+	df := strings.TrimSpace(c.Dockerfile)
+	if img != "" && df != "" {
+		return errors.New("repo config cannot specify both image and dockerfile")
+	}
+	if hasControlBytes(c.Image) || hasControlBytes(c.Dockerfile) || hasControlBytes(c.Verify) || hasControlBytes(c.Harness) {
+		return errors.New("repo config contains unsafe control characters")
+	}
+	if df != "" {
+		if strings.HasPrefix(df, "/") || strings.Contains(df, "\\") {
+			return errors.New("repo config dockerfile must be a relative path")
+		}
+		cleaned := path.Clean(df)
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(df, "..") {
+			return errors.New("repo config dockerfile must stay within repository root")
+		}
+	}
+	if h := strings.TrimSpace(c.Harness); h != "" && h != "exec" && h != "acp" {
+		return errors.New("repo config harness must be exec or acp")
+	}
+	for _, cmd := range c.Setup {
+		if strings.TrimSpace(cmd) == "" || strings.ContainsRune(cmd, '\x00') {
+			return errors.New("repo config setup command must not be blank")
+		}
+	}
+	for _, p := range c.AllowedPaths {
+		if strings.TrimSpace(p) == "" || hasControlBytes(p) || strings.Contains(p, "..") {
+			return errors.New("repo config allowed_paths contains invalid entry")
+		}
+	}
+	for _, p := range c.DeniedPaths {
+		if strings.TrimSpace(p) == "" || hasControlBytes(p) || strings.Contains(p, "..") {
+			return errors.New("repo config denied_paths contains invalid entry")
 		}
 	}
 	return nil
