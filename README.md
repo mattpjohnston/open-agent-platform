@@ -22,7 +22,7 @@ CGO_ENABLED=0 go build ./cmd/oap
 
 - `oap version`: Print build version and target platform (`--json` supported).
 - `oap proxy`: Start the host UDS proxy (`--sock`, `--config`, `--audit-log`, `--chore-mode`).
-- `oap shim`: Bridge loopback HTTP/SSE (`--listen 127.0.0.1:<port>`) to the mounted UDS socket (`--sock`) and exec `-- <command...>`.
+- `oap shim`: Bridge loopback HTTP/SSE (`--listen 127.0.0.1:<port>`) to the mounted UDS socket (`--sock`) and exec `-- <command...>`. Container deployments that run `oap shim` as PID 1 should launch with `--init` (or an equivalent init reaper) so terminated grandchild processes do not remain zombies.
 
 ## Security model
 

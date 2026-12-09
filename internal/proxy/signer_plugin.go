@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -183,26 +184,68 @@ func hasForbiddenHeader(name string) bool {
 	}
 }
 
+type releaseOnCloseReader struct {
+	rc       io.ReadCloser
+	mu       sync.Mutex
+	detached bool
+	release  func()
+}
+
+func (r *releaseOnCloseReader) Read(p []byte) (int, error) {
+	return r.rc.Read(p)
+}
+
+func (r *releaseOnCloseReader) Close() error {
+	err := r.rc.Close()
+	r.mu.Lock()
+	detached := r.detached
+	r.mu.Unlock()
+	if !detached {
+		r.release()
+	}
+	return err
+}
+
+func detachDeferredRelease(rc io.ReadCloser) func() {
+	r, ok := rc.(*releaseOnCloseReader)
+	if !ok || r == nil {
+		return func() {}
+	}
+	r.mu.Lock()
+	r.detached = true
+	r.mu.Unlock()
+	return r.release
+}
+
 func computeAndRewindBodySHA256(ctx context.Context, req *http.Request) (string, error) {
 	if req.Body == nil || req.Body == http.NoBody {
 		return "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", nil
 	}
 	select {
 	case signBodySem <- struct{}{}:
-		defer func() { <-signBodySem }()
 	case <-ctx.Done():
 		return "", security.PluginFailedError("request cancelled before signing body")
+	}
+
+	var relOnce sync.Once
+	release := func() {
+		relOnce.Do(func() { <-signBodySem })
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(req.Body, maxSignBodyBytes+1))
 	_ = req.Body.Close()
 	if err != nil {
+		release()
 		return "", security.InvalidInputError("cannot read request body for signing")
 	}
 	if len(raw) > maxSignBodyBytes {
+		release()
 		return "", security.InvalidInputError("request body exceeds signing size limit")
 	}
-	req.Body = io.NopCloser(bytes.NewReader(raw))
+	req.Body = &releaseOnCloseReader{
+		rc:      io.NopCloser(bytes.NewReader(raw)),
+		release: release,
+	}
 	req.ContentLength = int64(len(raw))
 	req.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(raw)), nil

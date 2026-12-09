@@ -177,8 +177,8 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 		}
 	}
 
-	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	sigCh := make(chan os.Signal, 8)
+	signal.Notify(sigCh, forwardedShimSignals...)
 
 	boundAddr := ln.Addr().String()
 	if cfg.OnReady != nil {

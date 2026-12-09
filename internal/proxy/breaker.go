@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"math"
 	"sync"
 	"time"
 
@@ -39,6 +40,9 @@ type Breaker struct {
 func NewBreaker(mode domain.RunMode, cfg BreakerConfig) (*Breaker, error) {
 	if !mode.Valid() {
 		return nil, security.InvalidInputError("invalid run mode for circuit breaker")
+	}
+	if math.IsNaN(cfg.MaxSpendUSD) || math.IsInf(cfg.MaxSpendUSD, 0) {
+		return nil, security.InvalidInputError("circuit breaker max_spend_usd must be finite")
 	}
 	if cfg.MaxDuration < 0 || cfg.MaxRequests < 0 || cfg.MaxSpendUSD < 0 {
 		return nil, security.InvalidInputError("circuit breaker limits must be non-negative")

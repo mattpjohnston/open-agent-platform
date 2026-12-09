@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -912,6 +913,372 @@ func TestUsageParsingCacheTokensAndGeminiArray(t *testing.T) {
 	if gu.InputTokens != 42 || gu.OutputTokens != 18 {
 		t.Fatalf("unexpected Gemini array usage: %+v", gu)
 	}
+}
+
+func TestHardeningAllowlistYAMLConfigSpendCapsAuditAndSemaphore(t *testing.T) {
+	t.Run("trailing slash-dot wildcard bypass returns 403 without hitting upstream", func(t *testing.T) {
+		var hits atomic.Int64
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		key := synthKey(t, "corp", "-")
+		prov, err := proxy.NewCustomProvider(proxy.CustomProviderConfig{
+			Name:         "corp",
+			BaseURL:      upstream.URL,
+			AllowedPaths: []string{"GET /v1/models/*"},
+			APIKey:       key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg := proxy.NewRegistry()
+		_ = reg.Register(prov)
+		sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg})
+		client := newUnixHTTPClient(sockPath)
+
+		badReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://oap.proxy/corp/v1/models/.", nil)
+		badReq.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+		badResp, err := client.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 on trailing /. wildcard bypass, got %d", badResp.StatusCode)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 upstream hits on trailing /. bypass, got %d", hits.Load())
+		}
+
+		okReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://oap.proxy/corp/v1/models/llama-3", nil)
+		okReq.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+		okResp, err := client.Do(okReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = okResp.Body.Close()
+		if okResp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 on allowed child path, got %d", okResp.StatusCode)
+		}
+	})
+
+	t.Run("yaml builtin auth override and custom-named kind anthropic preserve headers and spend accounting", func(t *testing.T) {
+		openAIKey := synthKey(t, "sk", "-proj-")
+		claudeKey := synthKey(t, "sk", "-ant-")
+		var mu sync.Mutex
+		var seenOpenAIHdr, seenOpenAIAuth, seenAnthropicVer string
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			switch r.URL.Path {
+			case "/v1/chat/completions":
+				seenOpenAIHdr = r.Header.Get("X-Corp-OpenAI")
+				seenOpenAIAuth = r.Header.Get("Authorization")
+			case "/v1/messages":
+				seenAnthropicVer = r.Header.Get("anthropic-version")
+			}
+			mu.Unlock()
+
+			if r.URL.Path == "/v1/messages" && r.Header.Get("Accept") == "text/event-stream" {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				// Split across `"message_start"` boundary to test cross-chunk line buffering.
+				part1 := `event: message_start` + "\n" + `data: {"type":"message_`
+				part2 := `start","message":{"usage":{"input_tokens":700000,"output_tokens":5}}}` + "\n\n"
+				_, _ = w.Write([]byte(part1))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				_, _ = w.Write([]byte(part2))
+				_, _ = w.Write([]byte(`data: {"type":"message_delta","usage":{"output_tokens":15}}` + "\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer upstream.Close()
+
+		yamlCfg := fmt.Sprintf(`providers:
+  openai:
+    kind: openai
+    base_url: %s
+    auth_header: X-Corp-OpenAI
+    auth_value_template: "CorpKey {{.APIKey}}"
+    api_key_env: KEY_OAI
+  corp-claude:
+    kind: anthropic
+    base_url: %s
+    api_key_env: KEY_CLAUDE
+`, upstream.URL, upstream.URL)
+		cfg, err := proxy.ParseConfig([]byte(yamlCfg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg, err := proxy.BuildRegistryWithLookup(cfg, func(k string) string {
+			if k == "KEY_OAI" {
+				return openAIKey
+			}
+			return claudeKey
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		breaker, err := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{MaxSpendUSD: 0.05})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg, Breaker: breaker})
+		client := newUnixHTTPClient(sockPath)
+
+		reqOAI, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{}`))
+		reqOAI.Header.Set("X-Corp-OpenAI", proxy.DefaultPlaceholderToken)
+		respOAI, err := client.Do(reqOAI)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respOAI.Body.Close()
+		if respOAI.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 on overridden builtin openai, got %d", respOAI.StatusCode)
+		}
+
+		mu.Lock()
+		if seenOpenAIHdr != "CorpKey "+openAIKey || seenOpenAIAuth != "" {
+			mu.Unlock()
+			t.Fatalf("builtin openai auth override failed: X-Corp-OpenAI=%q Authorization=%q", seenOpenAIHdr, seenOpenAIAuth)
+		}
+		mu.Unlock()
+
+		// Custom-named kind: anthropic with split message_start (700k tokens > $0.05 cap).
+		reqC1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/corp-claude/v1/messages", strings.NewReader(`{}`))
+		reqC1.Header.Set("x-api-key", proxy.DefaultPlaceholderToken)
+		reqC1.Header.Set("Accept", "text/event-stream")
+		respC1, err := client.Do(reqC1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(respC1.Body)
+		_ = respC1.Body.Close()
+		if respC1.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 on first corp-claude request, got %d", respC1.StatusCode)
+		}
+
+		mu.Lock()
+		if seenAnthropicVer != "2023-06-01" {
+			mu.Unlock()
+			t.Fatalf("custom-named kind anthropic missing anthropic-version, got %q", seenAnthropicVer)
+		}
+		mu.Unlock()
+
+		reqC2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/corp-claude/v1/messages", strings.NewReader(`{}`))
+		reqC2.Header.Set("x-api-key", proxy.DefaultPlaceholderToken)
+		respC2, err := client.Do(reqC2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respC2.Body.Close()
+		if respC2.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 after split message_start spend cap trip on corp-claude, got %d", respC2.StatusCode)
+		}
+	})
+
+	t.Run("chore spend cap handles openai responses SSE and fails closed on usage-less chat SSE", func(t *testing.T) {
+		key := synthKey(t, "sk", "-proj-")
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if r.URL.Path == "/v1/responses" {
+				_, _ = w.Write([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"usage\":{\"input_tokens\":1000000,\"output_tokens\":1000000}}}\n\n"))
+				return
+			}
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"))
+		}))
+		defer upstream.Close()
+
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{name: "responses_nested_usage", path: "/openai/v1/responses"},
+			{name: "chat_sse_missing_usage_fails_closed", path: "/openai/v1/chat/completions"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prov, _ := proxy.NewOpenAIProvider(proxy.BuiltinConfig{BaseURL: upstream.URL, APIKey: key})
+				reg := proxy.NewRegistry()
+				_ = reg.Register(prov)
+				breaker, _ := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{MaxSpendUSD: 0.01})
+				sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg, Breaker: breaker})
+				client := newUnixHTTPClient(sockPath)
+
+				r1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy"+tc.path, strings.NewReader(`{}`))
+				r1.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+				resp1, err := client.Do(r1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.ReadAll(resp1.Body)
+				_ = resp1.Body.Close()
+				if resp1.StatusCode != http.StatusOK {
+					t.Fatalf("expected 200 on first request, got %d", resp1.StatusCode)
+				}
+
+				r2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy"+tc.path, strings.NewReader(`{}`))
+				r2.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+				resp2, err := client.Do(r2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp2.Body.Close()
+				if resp2.StatusCode != http.StatusTooManyRequests {
+					t.Fatalf("%s expected 429 on 2nd request, got %d", tc.name, resp2.StatusCode)
+				}
+			})
+		}
+	})
+
+	t.Run("unknown provider 404 with secret-shaped name writes audit entry", func(t *testing.T) {
+		reg := proxy.NewRegistry()
+		auditPath := filepath.Join(t.TempDir(), "audit-404.jsonl")
+		auditLog, err := security.OpenAuditLog(auditPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg, AuditLog: auditLog})
+		client := newUnixHTTPClient(sockPath)
+
+		secretSeg := "gh" + "p_" + synthCharsProxy(t, 36)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://oap.proxy/"+secretSeg+"/v1/models", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404, got %d", resp.StatusCode)
+		}
+		entries, err := auditLog.ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Provider != "[UNKNOWN_PROVIDER]" {
+			t.Fatalf("expected 1 sanitized 404 audit entry, got %+v", entries)
+		}
+	})
+
+	t.Run("signer body semaphore limits concurrent buffered bodies to 8", func(t *testing.T) {
+		exePath, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OAP_TEST_SIGNER_PLUGIN", "1")
+		t.Setenv("OAP_TEST_SIGNER_SECRET", synthKey(t, "sig", "-"))
+
+		var inflight, maxInflight atomic.Int64
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cur := inflight.Add(1)
+			for {
+				prev := maxInflight.Load()
+				if cur <= prev || maxInflight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(40 * time.Millisecond)
+			_, _ = io.Copy(io.Discard, r.Body)
+			inflight.Add(-1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+
+		prov, err := proxy.NewCustomProvider(proxy.CustomProviderConfig{
+			Name:         "signed-bulk",
+			BaseURL:      upstream.URL,
+			AllowedPaths: []string{"POST /v1/invoke"},
+			Signer: &proxy.CommandSigner{
+				Command:      []string{exePath},
+				Timeout:      5 * time.Second,
+				ProviderName: "signed-bulk",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg := proxy.NewRegistry()
+		_ = reg.Register(prov)
+		sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg})
+
+		payload := bytes.Repeat([]byte("A"), 2<<20)
+		var wg sync.WaitGroup
+		errCh := make(chan error, 12)
+		for i := 0; i < 12; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				client := newUnixHTTPClient(sockPath)
+				req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/signed-bulk/v1/invoke", bytes.NewReader(payload))
+				req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+				resp, reqErr := client.Do(req)
+				if reqErr != nil {
+					errCh <- reqErr
+					return
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					errCh <- fmt.Errorf("unexpected status %d", resp.StatusCode)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			t.Fatal(e)
+		}
+		if got := maxInflight.Load(); got > 8 {
+			t.Fatalf("expected maxInflight <= 8 under signBodySem, got %d", got)
+		}
+	})
+
+	t.Run("breaker rejects NaN and Inf and duplicate ListenAndServeInBackground keeps active socket", func(t *testing.T) {
+		for _, mode := range []domain.RunMode{domain.RunModeCraft, domain.RunModeChore} {
+			for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+				if _, err := proxy.NewBreaker(mode, proxy.BreakerConfig{MaxSpendUSD: bad}); !errors.Is(err, security.ErrInvalidInput) {
+					t.Fatalf("expected ErrInvalidInput for mode=%s bad=%v, got %v", mode, bad, err)
+				}
+			}
+		}
+
+		reg := proxy.NewRegistry()
+		sockPath := shortSockPath(t)
+		srv, err := proxy.NewServer(proxy.ServerConfig{SocketPath: sockPath, Registry: reg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wait, err := srv.ListenAndServeInBackground()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = srv.Shutdown(context.Background())
+			_ = wait()
+		})
+
+		if _, dupErr := srv.ListenAndServeInBackground(); !errors.Is(dupErr, security.ErrInvalidInput) {
+			t.Fatalf("expected duplicate ListenAndServeInBackground error, got %v", dupErr)
+		}
+		client := newUnixHTTPClient(sockPath)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://oap.proxy/missing/v1/models", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("active socket broken after duplicate Start attempt: %v", err)
+		}
+		_ = resp.Body.Close()
+	})
 }
 
 func synthCharsProxy(t *testing.T, n int) string {

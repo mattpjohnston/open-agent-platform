@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/pprof"
 	"strings"
 	"sync"
@@ -496,10 +497,10 @@ func TestEndToEndShimToUDSProxyAndMockUpstream(t *testing.T) {
 	}
 
 	// Verify no goroutines from RunShim / ReverseProxy remain after RunShim returns.
-	assertNoShimGoroutines(t)
+	assertNoShimGoroutines(t, 0)
 }
 
-func assertNoShimGoroutines(t *testing.T) {
+func assertNoShimGoroutines(t *testing.T, maxGoroutines int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -508,14 +509,77 @@ func assertNoShimGoroutines(t *testing.T) {
 			_ = prof.WriteTo(&stacks, 2)
 		}
 		text := stacks.String()
-		if !strings.Contains(text, "RunShim") && !strings.Contains(text, "ReverseProxy") {
+		cleanStacks := !strings.Contains(text, "RunShim") &&
+			!strings.Contains(text, "ReverseProxy") &&
+			!strings.Contains(text, "DialContext")
+		countOK := maxGoroutines <= 0 || runtime.NumGoroutine() <= maxGoroutines
+		if cleanStacks && countOK {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("shim goroutine leaked after RunShim returned:\n%s", text)
+			t.Fatalf("shim goroutine leaked after RunShim returned (cur=%d max=%d):\n%s", runtime.NumGoroutine(), maxGoroutines, text)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func TestShimZeroGoroutineCountLeak(t *testing.T) {
+	realKey := synthKey(t, "sk", "-leak-")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	prov, err := proxy.NewOpenAIProvider(proxy.BuiltinConfig{BaseURL: upstream.URL, APIKey: realKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := proxy.NewRegistry()
+	_ = reg.Register(prov)
+	sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg})
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm one normal request so proxy.Server's own upstream keepalive pool is settled before baseline.
+	_, err = proxy.RunShim(context.Background(), proxy.ShimConfig{
+		SocketPath: sockPath,
+		ListenAddr: "127.0.0.1:0",
+		Command:    []string{exePath},
+		Env:        []string{"OAP_TEST_E2E_CHILD=1", "OAP_TEST_E2E_MODE=chore-flood"},
+		Stdout:     io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoShimGoroutines(t, 0)
+	baseline := runtime.NumGoroutine()
+
+	for i := 0; i < 3; i++ {
+		_, err = proxy.RunShim(context.Background(), proxy.ShimConfig{
+			SocketPath: sockPath,
+			ListenAddr: "127.0.0.1:0",
+			Command:    []string{exePath},
+			Env:        []string{"OAP_TEST_E2E_CHILD=1", "OAP_TEST_E2E_MODE=chore-flood"},
+			Stdout:     io.Discard,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertNoShimGoroutines(t, baseline)
 }
 
 func TestShimChoreBreakerTimeoutAndSignalTeardown(t *testing.T) {
@@ -606,7 +670,7 @@ func TestShimChoreBreakerTimeoutAndSignalTeardown(t *testing.T) {
 	if code == 0 {
 		t.Fatal("expected non-zero exit code when child terminated by signal")
 	}
-	assertNoShimGoroutines(t)
+	assertNoShimGoroutines(t, 0)
 }
 
 func TestE2EGzipSpendCapAndScrubbing(t *testing.T) {

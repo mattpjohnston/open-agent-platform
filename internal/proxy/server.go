@@ -200,19 +200,17 @@ func (s *Server) ListenAndServeInBackground() (wait func() error, err error) {
 }
 
 func (s *Server) startListener() (<-chan error, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		return nil, security.InvalidInputError("proxy server already started")
+	}
 	ln, err := s.listenUnix()
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	if s.started {
-		s.mu.Unlock()
-		_ = ln.Close()
-		return nil, security.InvalidInputError("proxy server already started")
-	}
 	s.listener = ln
 	s.started = true
-	s.mu.Unlock()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -300,7 +298,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	prov, found := s.cfg.Registry.Get(providerName)
 	if !found {
-		s.writeErrorAndAudit(w, http.StatusNotFound, "provider_not_found", "unknown provider", providerName, upstreamPath, "deny")
+		s.writeErrorAndAudit(w, http.StatusNotFound, "provider_not_found", "unknown provider", "[UNKNOWN_PROVIDER]", upstreamPath, "deny")
 		return
 	}
 
@@ -351,8 +349,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	secrets := collectScrubSecrets(prov, preRewriteHeaders, outReq.Header)
+	releaseSignSlot := detachDeferredRelease(outReq.Body)
 
-	resp, err := s.client.Do(outReq) //nolint:gosec // intentional proxy forwarding to configured provider origin (2026-12-08)
+	resp, err := func() (*http.Response, error) {
+		defer releaseSignSlot()
+		return s.client.Do(outReq) //nolint:gosec // intentional proxy forwarding to configured provider origin (2026-12-08)
+	}()
+	outReq.GetBody = nil
+	closeBodyQuietly(outReq.Body)
 	if err != nil {
 		if isTimeoutErr(err) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
 			s.writeErrorAndAudit(w, http.StatusGatewayTimeout, "upstream_timeout", "upstream request timed out", providerName, upstreamPath, "error")
@@ -389,11 +393,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = sw.Flush()
 
-	if usage, uerr := prov.ParseUsage(capture.Bytes()); uerr == nil {
+	usage, uerr := prov.ParseUsage(capture.Bytes())
+	if uerr == nil {
 		usage.EstimatedUSD = s.costEstimator(providerName, usage)
 		s.breaker.RecordUsage(usage)
-	} else if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.breaker.HasSpendCap() {
-		s.breaker.Trip("chore mode usage parse failed")
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.breaker.HasSpendCap() {
+		switch {
+		case uerr != nil:
+			s.breaker.Trip("chore mode usage parse failed")
+		case r.Method == http.MethodPost && usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.EstimatedUSD <= 0:
+			// Fail closed on 2xx inference POST responses (such as OpenAI chat SSE without
+			// stream_options.include_usage) that report zero verifiable token or spend usage.
+			s.breaker.Trip("chore mode inference response missing usage")
+		}
 	}
 
 	s.recordAudit(providerName, upstreamPath, resp.StatusCode, "allow", "")
@@ -414,7 +427,7 @@ func hasUnsafePathSyntax(p string) bool {
 	if p == "" || p[0] != '/' {
 		return true
 	}
-	if strings.Contains(p, "//") || strings.Contains(p, "..") || strings.Contains(p, "/./") || strings.ContainsAny(p, "\\;\x00\r\n") {
+	if strings.Contains(p, "//") || strings.Contains(p, "..") || strings.Contains(p, "/./") || strings.HasSuffix(p, "/.") || strings.ContainsAny(p, "\\;\x00\r\n") {
 		return true
 	}
 	lower := strings.ToLower(p)
@@ -643,6 +656,10 @@ func (s *Server) recordAudit(provider, reqPath string, status int, outcome, deta
 	if s.cfg.AuditLog == nil {
 		return
 	}
+	safeProvider := provider
+	if s.backstop != nil && safeProvider != "" && s.backstop.HasSecret([]byte(safeProvider)) {
+		safeProvider = "[REDACTED_PROVIDER]"
+	}
 	safePath := reqPath
 	if s.backstop != nil && safePath != "" && s.backstop.HasSecret([]byte(safePath)) {
 		safePath = "[REDACTED_PATH]"
@@ -655,14 +672,16 @@ func (s *Server) recordAudit(provider, reqPath string, status int, outcome, deta
 		Timestamp:  time.Now().UTC(),
 		Actor:      "proxy",
 		Action:     "proxy.forward",
-		Resource:   provider,
+		Resource:   safeProvider,
 		Outcome:    outcome,
-		Provider:   provider,
+		Provider:   safeProvider,
 		Path:       safePath,
 		StatusCode: status,
 		Detail:     safeDetail,
 	}
 	if err := s.cfg.AuditLog.Append(entry); errors.Is(err, security.ErrSecretDetected) {
+		entry.Provider = "[REDACTED_PROVIDER]"
+		entry.Resource = "[REDACTED_PROVIDER]"
 		entry.Path = "[REDACTED_PATH]"
 		entry.Detail = "[REDACTED_DETAIL]"
 		_ = s.cfg.AuditLog.Append(entry)
@@ -754,8 +773,12 @@ func longestSecretPrefixOverlap(buf []byte, secrets [][]byte) int {
 type usageCapture struct {
 	sse          bool
 	buf          []byte
+	lineBuf      []byte
+	sseBytesSeen int
 	messageStart []byte
 }
+
+const maxSSEMessageStartScanBytes = 64 << 10
 
 func newUsageCapture(sse bool) *usageCapture {
 	return &usageCapture{sse: sse}
@@ -776,13 +799,29 @@ func (u *usageCapture) Write(p []byte) {
 		}
 		return
 	}
-	if len(u.messageStart) == 0 && bytes.Contains(p, []byte(`"message_start"`)) {
-		for _, line := range bytes.Split(p, []byte("\n")) {
-			trimmed := bytes.TrimSpace(line)
-			if bytes.HasPrefix(trimmed, []byte("data:")) && bytes.Contains(trimmed, []byte(`"message_start"`)) {
-				u.messageStart = append([]byte(nil), bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))...)
+	if len(u.messageStart) == 0 && u.sseBytesSeen < maxSSEMessageStartScanBytes {
+		u.sseBytesSeen += len(p)
+		if rem := maxSSEMessageStartScanBytes - len(u.lineBuf); rem > 0 {
+			if len(p) > rem {
+				u.lineBuf = append(u.lineBuf, p[:rem]...)
+			} else {
+				u.lineBuf = append(u.lineBuf, p...)
+			}
+		}
+		for {
+			nl := bytes.IndexByte(u.lineBuf, '\n')
+			if nl < 0 {
 				break
 			}
+			lineCopy := bytes.TrimSpace(u.lineBuf[:nl])
+			matched := bytes.HasPrefix(lineCopy, []byte("data:")) && bytes.Contains(lineCopy, []byte(`"message_start"`))
+			if matched {
+				u.messageStart = append([]byte(nil), bytes.TrimSpace(bytes.TrimPrefix(lineCopy, []byte("data:")))...)
+				u.lineBuf = nil
+				break
+			}
+			copy(u.lineBuf, u.lineBuf[nl+1:])
+			u.lineBuf = u.lineBuf[:len(u.lineBuf)-nl-1]
 		}
 	}
 	u.buf = append(u.buf, p...)
@@ -794,6 +833,13 @@ func (u *usageCapture) Write(p []byte) {
 func (u *usageCapture) Bytes() []byte {
 	if !u.sse {
 		return u.buf
+	}
+	if len(u.messageStart) == 0 && len(u.lineBuf) > 0 {
+		trimmed := bytes.TrimSpace(u.lineBuf)
+		if bytes.HasPrefix(trimmed, []byte("data:")) && bytes.Contains(trimmed, []byte(`"message_start"`)) {
+			u.messageStart = append([]byte(nil), bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))...)
+		}
+		u.lineBuf = nil
 	}
 	var tailPayload []byte
 	lines := bytes.Split(u.buf, []byte("\n"))

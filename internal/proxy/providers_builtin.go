@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -14,6 +15,37 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
+
+func closeBodyQuietly(rc io.ReadCloser) {
+	if rc != nil {
+		_ = rc.Close()
+	}
+}
+
+func resolveAuthConfig(header, fallbackHeader, tmpl string) (string, string, error) {
+	h := strings.TrimSpace(header)
+	if h == "" {
+		h = fallbackHeader
+	}
+	if !isValidHeaderName(h) || hasForbiddenHeader(h) {
+		return "", "", security.InvalidInputError("invalid provider auth_header")
+	}
+	if hasControlOrCRLF(tmpl) {
+		return "", "", security.InvalidInputError("invalid provider auth_value_template")
+	}
+	return h, tmpl, nil
+}
+
+func resolveProviderName(name, fallback string) (string, error) {
+	resolved := strings.TrimSpace(name)
+	if resolved == "" {
+		resolved = fallback
+	}
+	if !validProviderNameRe.MatchString(resolved) {
+		return "", security.InvalidInputError("invalid provider name")
+	}
+	return resolved, nil
+}
 
 const (
 	defaultAnthropicBaseURL   = "https://api.anthropic.com"
@@ -94,6 +126,7 @@ func (p *baseProvider) Rewrite(ctx context.Context, req *http.Request) error {
 		}
 		signed, err := p.signer.Sign(ctx, req, digest)
 		if err != nil {
+			closeBodyQuietly(req.Body)
 			return err
 		}
 		for k, vals := range signed {
@@ -159,14 +192,29 @@ func validateBaseURL(raw string) (*url.URL, error) {
 
 // BuiltinConfig configures one of the four built-in inference providers.
 type BuiltinConfig struct {
-	BaseURL       string
-	APIKey        string
-	AllowEmptyKey bool
-	Signer        Signer
+	Name              string
+	BaseURL           string
+	AllowedPaths      []string
+	AuthHeader        string
+	AuthValueTemplate string
+	APIKey            string
+	AllowEmptyKey     bool
+	Signer            Signer
+}
+
+func resolveRulesOrDefault(paths, defaults []string) ([]allowRule, error) {
+	if len(paths) > 0 {
+		return parseAllowRules(paths)
+	}
+	return parseAllowRules(defaults)
 }
 
 // NewAnthropicProvider builds the built-in Anthropic provider adapter.
 func NewAnthropicProvider(cfg BuiltinConfig) (Provider, error) {
+	name, err := resolveProviderName(cfg.Name, "anthropic")
+	if err != nil {
+		return nil, err
+	}
 	baseRaw := cfg.BaseURL
 	if strings.TrimSpace(baseRaw) == "" {
 		baseRaw = defaultAnthropicBaseURL
@@ -175,18 +223,27 @@ func NewAnthropicProvider(cfg BuiltinConfig) (Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	rules, err := resolveRulesOrDefault(cfg.AllowedPaths, []string{
+		"POST /v1/messages",
+		"POST /v1/messages/count_tokens",
+		"GET /v1/models",
+	})
+	if err != nil {
+		return nil, err
+	}
+	authHeader, authTmpl, err := resolveAuthConfig(cfg.AuthHeader, "x-api-key", cfg.AuthValueTemplate)
+	if err != nil {
+		return nil, err
+	}
 	return &baseProvider{
-		name:    "anthropic",
-		baseURL: base,
-		rules: []allowRule{
-			{method: http.MethodPost, exact: "/v1/messages"},
-			{method: http.MethodPost, exact: "/v1/messages/count_tokens"},
-			{method: http.MethodGet, exact: "/v1/models"},
-		},
-		authHeader:    "x-api-key",
-		apiKey:        cfg.APIKey,
-		allowEmptyKey: cfg.AllowEmptyKey,
-		signer:        cfg.Signer,
+		name:              name,
+		baseURL:           base,
+		rules:             rules,
+		authHeader:        authHeader,
+		authValueTemplate: authTmpl,
+		apiKey:            cfg.APIKey,
+		allowEmptyKey:     cfg.AllowEmptyKey,
+		signer:            cfg.Signer,
 		defaultHeaders: map[string]string{
 			"anthropic-version": defaultAnthropicAPIVer,
 		},
@@ -196,6 +253,10 @@ func NewAnthropicProvider(cfg BuiltinConfig) (Provider, error) {
 
 // NewOpenAIProvider builds the built-in OpenAI provider adapter.
 func NewOpenAIProvider(cfg BuiltinConfig) (Provider, error) {
+	name, err := resolveProviderName(cfg.Name, "openai")
+	if err != nil {
+		return nil, err
+	}
 	baseRaw := cfg.BaseURL
 	if strings.TrimSpace(baseRaw) == "" {
 		baseRaw = defaultOpenAIBaseURL
@@ -204,26 +265,39 @@ func NewOpenAIProvider(cfg BuiltinConfig) (Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	rules, err := resolveRulesOrDefault(cfg.AllowedPaths, []string{
+		"POST /v1/chat/completions",
+		"POST /v1/responses",
+		"POST /v1/embeddings",
+		"GET /v1/models",
+	})
+	if err != nil {
+		return nil, err
+	}
+	authHeader, authTmpl, err := resolveAuthConfig(cfg.AuthHeader, "Authorization", cfg.AuthValueTemplate)
+	if err != nil {
+		return nil, err
+	}
 	return &baseProvider{
-		name:    "openai",
-		baseURL: base,
-		rules: []allowRule{
-			{method: http.MethodPost, exact: "/v1/chat/completions"},
-			{method: http.MethodPost, exact: "/v1/responses"},
-			{method: http.MethodPost, exact: "/v1/embeddings"},
-			{method: http.MethodGet, exact: "/v1/models"},
-		},
-		authHeader:    "Authorization",
-		apiKey:        cfg.APIKey,
-		allowEmptyKey: cfg.AllowEmptyKey,
-		signer:        cfg.Signer,
-		usageParser:   parseOpenAIUsage,
+		name:              name,
+		baseURL:           base,
+		rules:             rules,
+		authHeader:        authHeader,
+		authValueTemplate: authTmpl,
+		apiKey:            cfg.APIKey,
+		allowEmptyKey:     cfg.AllowEmptyKey,
+		signer:            cfg.Signer,
+		usageParser:       parseOpenAIUsage,
 	}, nil
 }
 
 // NewOpenAICompatProvider builds the built-in OpenAI-compatible gateway provider
 // for vLLM, Ollama, LiteLLM, or internal corporate gateways.
 func NewOpenAICompatProvider(cfg BuiltinConfig) (Provider, error) {
+	name, err := resolveProviderName(cfg.Name, "openai-compat")
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(cfg.BaseURL) == "" {
 		return nil, security.InvalidInputError("openai-compat provider requires base_url")
 	}
@@ -231,21 +305,30 @@ func NewOpenAICompatProvider(cfg BuiltinConfig) (Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	rules, err := resolveRulesOrDefault(cfg.AllowedPaths, []string{
+		"POST /v1/chat/completions",
+		"POST /v1/completions",
+		"POST /v1/responses",
+		"POST /v1/embeddings",
+		"GET /v1/models",
+	})
+	if err != nil {
+		return nil, err
+	}
+	authHeader, authTmpl, err := resolveAuthConfig(cfg.AuthHeader, "Authorization", cfg.AuthValueTemplate)
+	if err != nil {
+		return nil, err
+	}
 	return &baseProvider{
-		name:    "openai-compat",
-		baseURL: base,
-		rules: []allowRule{
-			{method: http.MethodPost, exact: "/v1/chat/completions"},
-			{method: http.MethodPost, exact: "/v1/completions"},
-			{method: http.MethodPost, exact: "/v1/responses"},
-			{method: http.MethodPost, exact: "/v1/embeddings"},
-			{method: http.MethodGet, exact: "/v1/models"},
-		},
-		authHeader:    "Authorization",
-		apiKey:        cfg.APIKey,
-		allowEmptyKey: cfg.AllowEmptyKey,
-		signer:        cfg.Signer,
-		usageParser:   parseOpenAIUsage,
+		name:              name,
+		baseURL:           base,
+		rules:             rules,
+		authHeader:        authHeader,
+		authValueTemplate: authTmpl,
+		apiKey:            cfg.APIKey,
+		allowEmptyKey:     cfg.AllowEmptyKey,
+		signer:            cfg.Signer,
+		usageParser:       parseOpenAIUsage,
 	}, nil
 }
 
@@ -255,6 +338,10 @@ type geminiProvider struct {
 
 // NewGeminiProvider builds the built-in Gemini API provider adapter.
 func NewGeminiProvider(cfg BuiltinConfig) (Provider, error) {
+	name, err := resolveProviderName(cfg.Name, "gemini")
+	if err != nil {
+		return nil, err
+	}
 	baseRaw := cfg.BaseURL
 	if strings.TrimSpace(baseRaw) == "" {
 		baseRaw = defaultGeminiBaseURL
@@ -263,18 +350,30 @@ func NewGeminiProvider(cfg BuiltinConfig) (Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &geminiProvider{
-		baseProvider: &baseProvider{
-			name:          "gemini",
-			baseURL:       base,
-			authHeader:    "x-goog-api-key",
-			apiKey:        cfg.APIKey,
-			allowEmptyKey: cfg.AllowEmptyKey,
-			signer:        cfg.Signer,
-			stripKeyQuery: true,
-			usageParser:   parseGeminiUsage,
-		},
-	}, nil
+	authHeader, authTmpl, err := resolveAuthConfig(cfg.AuthHeader, "x-goog-api-key", cfg.AuthValueTemplate)
+	if err != nil {
+		return nil, err
+	}
+	bp := &baseProvider{
+		name:              name,
+		baseURL:           base,
+		authHeader:        authHeader,
+		authValueTemplate: authTmpl,
+		apiKey:            cfg.APIKey,
+		allowEmptyKey:     cfg.AllowEmptyKey,
+		signer:            cfg.Signer,
+		stripKeyQuery:     true,
+		usageParser:       parseGeminiUsage,
+	}
+	if len(cfg.AllowedPaths) > 0 {
+		rules, err := parseAllowRules(cfg.AllowedPaths)
+		if err != nil {
+			return nil, err
+		}
+		bp.rules = rules
+		return bp, nil
+	}
+	return &geminiProvider{baseProvider: bp}, nil
 }
 
 func (g *geminiProvider) AllowedPath(method, reqPath string) bool {
@@ -351,27 +450,35 @@ func parseOpenAIUsage(body []byte) (Usage, error) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return Usage{}, nil
 	}
+	type openAIUsageFields struct {
+		PromptTokens     int64 `json:"prompt_tokens"`
+		CompletionTokens int64 `json:"completion_tokens"`
+		InputTokens      int64 `json:"input_tokens"`
+		OutputTokens     int64 `json:"output_tokens"`
+	}
 	var payload struct {
-		Usage *struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-			InputTokens      int64 `json:"input_tokens"`
-			OutputTokens     int64 `json:"output_tokens"`
-		} `json:"usage"`
+		Usage    *openAIUsageFields `json:"usage"`
+		Response *struct {
+			Usage *openAIUsageFields `json:"usage"`
+		} `json:"response"`
 	}
 	if err := json.Unmarshal(trimmed, &payload); err != nil {
 		return Usage{}, err
 	}
-	if payload.Usage == nil {
+	u := payload.Usage
+	if u == nil && payload.Response != nil {
+		u = payload.Response.Usage
+	}
+	if u == nil {
 		return Usage{}, nil
 	}
-	inTok := payload.Usage.PromptTokens
-	if payload.Usage.InputTokens > 0 {
-		inTok = payload.Usage.InputTokens
+	inTok := u.PromptTokens
+	if u.InputTokens > 0 {
+		inTok = u.InputTokens
 	}
-	outTok := payload.Usage.CompletionTokens
-	if payload.Usage.OutputTokens > 0 {
-		outTok = payload.Usage.OutputTokens
+	outTok := u.CompletionTokens
+	if u.OutputTokens > 0 {
+		outTok = u.OutputTokens
 	}
 	return Usage{
 		InputTokens:  inTok,

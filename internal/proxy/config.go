@@ -88,7 +88,7 @@ func matchAllowRules(rules []allowRule, method, reqPath string) bool {
 		}
 		if rule.wildcard != "" && strings.HasPrefix(reqPath, rule.wildcard) {
 			rem := strings.TrimPrefix(reqPath, rule.wildcard)
-			if rem != "" && !strings.Contains(rem, "/") {
+			if rem != "" && rem != "." && rem != ".." && !strings.Contains(rem, "/") {
 				return true
 			}
 		}
@@ -239,81 +239,25 @@ func buildConfiguredProvider(name string, pc ProviderConfig, lookupEnv func(stri
 	}
 
 	bcfg := BuiltinConfig{
-		BaseURL:       pc.BaseURL,
-		APIKey:        apiKey,
-		AllowEmptyKey: pc.AllowEmptyKey,
-		Signer:        signer,
+		Name:              name,
+		BaseURL:           pc.BaseURL,
+		AllowedPaths:      pc.AllowedPaths,
+		AuthHeader:        pc.AuthHeader,
+		AuthValueTemplate: pc.AuthValueTemplate,
+		APIKey:            apiKey,
+		AllowEmptyKey:     pc.AllowEmptyKey,
+		Signer:            signer,
 	}
 
 	switch kind {
 	case "anthropic":
-		if name == "anthropic" && len(pc.AllowedPaths) == 0 {
-			return NewAnthropicProvider(bcfg)
-		}
-		return buildBuiltinOrNamedCustom(name, defaultAnthropicBaseURL, "x-api-key", []string{"POST /v1/messages", "POST /v1/messages/count_tokens", "GET /v1/models"}, pc, apiKey, signer)
+		return NewAnthropicProvider(bcfg)
 	case "openai":
-		if name == "openai" && len(pc.AllowedPaths) == 0 {
-			return NewOpenAIProvider(bcfg)
-		}
-		return buildBuiltinOrNamedCustom(name, defaultOpenAIBaseURL, "Authorization", []string{"POST /v1/chat/completions", "POST /v1/responses", "POST /v1/embeddings", "GET /v1/models"}, pc, apiKey, signer)
+		return NewOpenAIProvider(bcfg)
 	case "gemini":
-		if name == "gemini" && len(pc.AllowedPaths) == 0 {
-			return NewGeminiProvider(bcfg)
-		}
-		baseURL := strings.TrimSpace(pc.BaseURL)
-		if baseURL == "" {
-			baseURL = defaultGeminiBaseURL
-		}
-		base, err := validateBaseURL(baseURL)
-		if err != nil {
-			return nil, err
-		}
-		authHeader := strings.TrimSpace(pc.AuthHeader)
-		if authHeader == "" {
-			authHeader = "x-goog-api-key"
-		}
-		if !isValidHeaderName(authHeader) || hasForbiddenHeader(authHeader) {
-			return nil, security.InvalidInputError("invalid gemini provider auth_header")
-		}
-		if hasControlOrCRLF(pc.AuthValueTemplate) {
-			return nil, security.InvalidInputError("invalid gemini provider auth_value_template")
-		}
-		if len(pc.AllowedPaths) == 0 {
-			return &geminiProvider{
-				baseProvider: &baseProvider{
-					name:              name,
-					baseURL:           base,
-					authHeader:        authHeader,
-					authValueTemplate: pc.AuthValueTemplate,
-					apiKey:            apiKey,
-					allowEmptyKey:     pc.AllowEmptyKey,
-					signer:            signer,
-					stripKeyQuery:     true,
-					usageParser:       parseGeminiUsage,
-				},
-			}, nil
-		}
-		rules, err := parseAllowRules(pc.AllowedPaths)
-		if err != nil {
-			return nil, err
-		}
-		return &baseProvider{
-			name:              name,
-			baseURL:           base,
-			rules:             rules,
-			authHeader:        authHeader,
-			authValueTemplate: pc.AuthValueTemplate,
-			apiKey:            apiKey,
-			allowEmptyKey:     pc.AllowEmptyKey,
-			signer:            signer,
-			stripKeyQuery:     true,
-			usageParser:       parseGeminiUsage,
-		}, nil
+		return NewGeminiProvider(bcfg)
 	case "openai-compat":
-		if name == "openai-compat" && len(pc.AllowedPaths) == 0 {
-			return NewOpenAICompatProvider(bcfg)
-		}
-		return buildBuiltinOrNamedCustom(name, pc.BaseURL, "Authorization", []string{"POST /v1/chat/completions", "POST /v1/completions", "POST /v1/responses", "POST /v1/embeddings", "GET /v1/models"}, pc, apiKey, signer)
+		return NewOpenAICompatProvider(bcfg)
 	case "custom":
 		return NewCustomProvider(CustomProviderConfig{
 			Name:              name,
@@ -328,31 +272,6 @@ func buildConfiguredProvider(name string, pc ProviderConfig, lookupEnv func(stri
 	default:
 		return nil, security.InvalidInputError("unsupported provider kind")
 	}
-}
-
-func buildBuiltinOrNamedCustom(name, fallbackBaseURL, fallbackHeader string, fallbackPaths []string, pc ProviderConfig, apiKey string, signer Signer) (Provider, error) {
-	baseURL := strings.TrimSpace(pc.BaseURL)
-	if baseURL == "" {
-		baseURL = fallbackBaseURL
-	}
-	authHeader := strings.TrimSpace(pc.AuthHeader)
-	if authHeader == "" {
-		authHeader = fallbackHeader
-	}
-	paths := pc.AllowedPaths
-	if len(paths) == 0 {
-		paths = fallbackPaths
-	}
-	return NewCustomProvider(CustomProviderConfig{
-		Name:              name,
-		BaseURL:           baseURL,
-		AllowedPaths:      paths,
-		AuthHeader:        authHeader,
-		AuthValueTemplate: pc.AuthValueTemplate,
-		APIKey:            apiKey,
-		AllowEmptyKey:     pc.AllowEmptyKey,
-		Signer:            signer,
-	})
 }
 
 // BuildDefaultRegistry builds built-in providers from standard host environment variables.
