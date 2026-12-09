@@ -98,7 +98,10 @@ func walkSegmentsWithinRoot(canonicalRoot string, relSegs, remaining []string, h
 		info, err := os.Lstat(candidate)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return SymlinkBlockedError("broken_symlink")
+				if hops > 0 {
+					return SymlinkBlockedError("broken_symlink")
+				}
+				return SymlinkBlockedError("missing_path")
 			}
 			return SymlinkBlockedError("unreadable_target")
 		}

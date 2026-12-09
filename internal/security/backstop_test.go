@@ -68,6 +68,7 @@ func buildRuntimeAttackCorpus(t *testing.T) []attackCase {
 
 	return []attackCase{
 		{name: "github_pat_classic", rule: "github_pat_classic", token: ghpTok, payload: "token=" + ghpTok},
+		{name: "github_pat_classic_suffixed", rule: "github_pat_classic", token: ghpTok, payload: "k=" + ghpTok + "_suffix"},
 		{name: "github_pat_fine_grained", rule: "github_pat_fine_grained", token: ghPatTok, payload: "token=" + ghPatTok},
 		{name: "api_sk_key", rule: "api_sk_key", token: skTok, payload: "auth=" + skTok},
 		{name: "stripe_live_key", rule: "stripe_live_key", token: skLiveTok, payload: "key=" + skLiveTok},
@@ -76,11 +77,18 @@ func buildRuntimeAttackCorpus(t *testing.T) []attackCase {
 		{name: "google_oauth_token", rule: "google_oauth_token", token: ya29Tok, payload: "oauth=" + ya29Tok},
 		{name: "slack_token", rule: "slack_token", token: xoxbTok, payload: "bot=" + xoxbTok},
 		{name: "bearer_token", rule: "bearer_token", token: bearerSecret, payload: "Authorization: Bearer " + bearerSecret},
+		{name: "basic_auth", rule: "basic_auth", token: base64.StdEncoding.EncodeToString([]byte("svcuser:" + kvSecret)), payload: "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("svcuser:"+kvSecret))},
 		{name: "jwt", rule: "jwt", token: jwtTok, payload: "jwt=" + jwtTok},
 		{name: "pem_private_key", rule: "pem_private_key", token: pemMarker, payload: pemMarker + "\nABC"},
 		{name: "url_userinfo", rule: "url_userinfo", token: urlSecret, payload: "remote=" + urlPayload},
 		{name: "kv_secret", rule: "kv_secret", token: kvSecret, payload: kvPayload},
 		{name: "kv_secret_json", rule: "kv_secret", token: kvSecret, payload: `{"api_key": "` + kvSecret + `"}`},
+		{name: "kv_x_api_key_header", rule: "kv_secret", token: kvSecret, payload: "X-Api-Key: " + kvSecret},
+		{name: "kv_aws_secret_access_key", rule: "kv_secret", token: kvSecret, payload: "AWS_SECRET_ACCESS_KEY=" + kvSecret},
+		{name: "kv_github_token", rule: "kv_secret", token: kvSecret, payload: "GITHUB_TOKEN=" + kvSecret},
+		{name: "kv_bare_token", rule: "kv_secret", token: kvSecret, payload: "token=" + kvSecret},
+		{name: "kv_bare_secret", rule: "kv_secret", token: kvSecret, payload: "secret: " + kvSecret},
+		{name: "kv_example_suffix_bypass_blocked", rule: "kv_secret", token: kvSecret + "Example", payload: "api_key=" + kvSecret + "Example"},
 	}
 }
 
@@ -121,9 +129,10 @@ func TestSecretBackstopDetectsAllVariantsAndIsValueFree(t *testing.T) {
 			// Base64-encoded detection (standard, raw URL, and prefixed embedded).
 			if !tc.skipB64 {
 				variants := map[string]string{
-					"std":         base64.StdEncoding.EncodeToString([]byte(tc.payload)),
-					"raw_url":     base64.RawURLEncoding.EncodeToString([]byte(tc.payload)),
-					"prefixed":    "id-" + base64.StdEncoding.EncodeToString([]byte("msg "+tc.payload+" end")),
+					"std":            base64.StdEncoding.EncodeToString([]byte(tc.payload)),
+					"raw_url":        base64.RawURLEncoding.EncodeToString([]byte(tc.payload)),
+					"prefixed":       "id-" + base64.StdEncoding.EncodeToString([]byte("msg "+tc.payload+" end")),
+					"one_byte_shift": "x" + base64.StdEncoding.EncodeToString([]byte(tc.payload)),
 				}
 				for vName, encoded := range variants {
 					b64Matches := backstop.Scan([]byte("blob=" + encoded))
@@ -159,6 +168,10 @@ func TestSecretBackstopZeroFalsePositivesOnBenignLogs(t *testing.T) {
 		`-----` + `BEGIN CERTIFICATE` + `-----`,
 		`goroutine 1 [running]: main.run(...) /workspace/cmd/oap/main.go:42 +0x1a8`,
 		`diff --git a/internal/proxy/server.go b/internal/proxy/server.go`,
+		`branch=sk-onboarding-flow-improvements-v2`,
+		`pkg=sk-learn-compatible-estimator-wrapper`,
+		`Basic authentication completed cleanly for session`,
+		`X-Api-Key: oap-placeholder-token`,
 	}
 
 	corpus := []byte(strings.Join(benignLines, "\n"))
@@ -231,6 +244,31 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 		{
 			name:     "dense_trigger_noise_with_tail_secret",
 			buf:      append(bytes.Repeat([]byte("Bearer x https://u@h/p api_key=short "), oneMB/37), []byte(" "+tailToken)...),
+			wantFind: true,
+		},
+		{
+			name:     "all_literal_hints_repeated_with_tail_secret",
+			buf:      append(bytes.Repeat([]byte("ghp_ sk- AKIA AIza ya29. xoxb- eyJ PRIVATE KEY----- "), oneMB/51), []byte(" "+tailToken)...),
+			wantFind: true,
+		},
+		{
+			name:     "all_hints_percent_and_plus_separators_with_tail_secret",
+			buf:      append(bytes.Repeat([]byte("ghp_%20+sk-%20+AKIA+AIza+ya29.+xoxb-+eyJ+PRIVATE+KEY-----%20"), oneMB/60), []byte("%20"+url.QueryEscape(tailToken))...),
+			wantFind: true,
+		},
+		{
+			name:     "repeated_y_colon_key_walk_with_tail_secret",
+			buf:      append(bytes.Repeat([]byte(strings.Repeat("a", 63)+"y:"), oneMB/65), []byte(" "+tailToken)...),
+			wantFind: true,
+		},
+		{
+			name:     "repeated_password_single_class_with_tail_secret",
+			buf:      append(bytes.Repeat([]byte("password="+strings.Repeat("a", 24)+" "), oneMB/34), []byte(" "+tailToken)...),
+			wantFind: true,
+		},
+		{
+			name:     "mixed_percent_base64_eyJ_with_tail_secret",
+			buf:      append(bytes.Repeat([]byte("%41%42QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo+eyJ+"), oneMB/48), []byte(" "+tailToken)...),
 			wantFind: true,
 		},
 	}

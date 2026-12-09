@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,13 +38,38 @@ func OpenAuditLog(path string, backstop *SecretBackstop) (*AuditLog, error) {
 	}, nil
 }
 
-// Append validates entry, checks it with SecretBackstop before disk I/O, and appends one JSON line.
+func checkEntryFields(backstop *SecretBackstop, entry domain.AuditEntry) error {
+	for _, field := range []string{
+		entry.RunID,
+		entry.Actor,
+		entry.Action,
+		entry.Resource,
+		entry.Outcome,
+		entry.Provider,
+		entry.Path,
+		entry.Detail,
+	} {
+		if field == "" {
+			continue
+		}
+		if err := backstop.Check([]byte(field)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Append validates entry, checks raw field values and marshaled JSON with SecretBackstop
+// before disk I/O, and appends one JSON line.
 func (l *AuditLog) Append(entry domain.AuditEntry) error {
 	if l == nil {
 		return InvalidInputError("audit log is nil")
 	}
 	if err := entry.Validate(); err != nil {
 		return InvalidInputError("invalid audit entry")
+	}
+	if err := checkEntryFields(l.backstop, entry); err != nil {
+		return err
 	}
 	line, err := json.Marshal(entry)
 	if err != nil {
@@ -83,7 +107,7 @@ func (l *AuditLog) Append(entry domain.AuditEntry) error {
 }
 
 // ReadAll reads and validates every entry from the JSONL audit log, failing closed if
-// any line triggers SecretBackstop or fails JSON decoding.
+// any line exceeds maxAuditLineBytes, triggers SecretBackstop, or fails JSON decoding.
 func (l *AuditLog) ReadAll() ([]domain.AuditEntry, error) {
 	if l == nil {
 		return nil, InvalidInputError("audit log is nil")
@@ -101,34 +125,35 @@ func (l *AuditLog) ReadAll() ([]domain.AuditEntry, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	reader := bufio.NewReaderSize(f, 64*1024)
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), maxAuditLineBytes)
 	var entries []domain.AuditEntry
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > maxAuditLineBytes {
+	for scanner.Scan() {
+		trimmed := strings.TrimSpace(scanner.Text())
+		if trimmed == "" {
+			continue
+		}
+		raw := []byte(trimmed)
+		if err := l.backstop.Check(raw); err != nil {
+			return nil, err
+		}
+		var entry domain.AuditEntry
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return nil, InvalidInputError("corrupt audit log line")
+		}
+		if err := entry.Validate(); err != nil {
+			return nil, InvalidInputError("invalid audit entry in log")
+		}
+		if err := checkEntryFields(l.backstop, entry); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
 			return nil, InvalidInputError("audit log line exceeds size limit")
 		}
-		trimmed := strings.TrimSpace(string(line))
-		if trimmed != "" {
-			raw := []byte(trimmed)
-			if err := l.backstop.Check(raw); err != nil {
-				return nil, err
-			}
-			var entry domain.AuditEntry
-			if err := json.Unmarshal(raw, &entry); err != nil {
-				return nil, InvalidInputError("corrupt audit log line")
-			}
-			if err := entry.Validate(); err != nil {
-				return nil, InvalidInputError("invalid audit entry in log")
-			}
-			entries = append(entries, entry)
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, NewBoundaryError(ErrInvalidInput, "audit_read_failed", "cannot read audit log")
-		}
+		return nil, NewBoundaryError(ErrInvalidInput, "audit_read_failed", "cannot read audit log")
 	}
 	return entries, nil
 }

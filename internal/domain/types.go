@@ -3,7 +3,6 @@ package domain
 
 import (
 	"errors"
-	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -67,10 +66,10 @@ func (r Run) Validate() error {
 		return errors.New("run id must not be empty")
 	}
 	if !r.Mode.Valid() {
-		return fmt.Errorf("invalid run mode: %q", r.Mode)
+		return errors.New("invalid run mode")
 	}
 	if !r.Status.Valid() {
-		return fmt.Errorf("invalid run status: %q", r.Status)
+		return errors.New("invalid run status")
 	}
 	if r.CreatedAt.IsZero() {
 		return errors.New("run created_at must not be zero")
@@ -122,7 +121,7 @@ type Policy struct {
 // Validate enforces Policy invariants, including zero limits in Craft Mode.
 func (p Policy) Validate() error {
 	if !p.Mode.Valid() {
-		return fmt.Errorf("invalid policy mode: %q", p.Mode)
+		return errors.New("invalid policy mode")
 	}
 	if p.MaxDuration < 0 || p.MaxRequests < 0 || p.MaxSpendUSD < 0 {
 		return errors.New("policy limits must be non-negative")
@@ -184,10 +183,10 @@ func (g Gate) Validate() error {
 		return errors.New("gate run_id must not be empty")
 	}
 	if !g.Kind.Valid() {
-		return fmt.Errorf("invalid gate kind: %q", g.Kind)
+		return errors.New("invalid gate kind")
 	}
 	if !g.Decision.Valid() {
-		return fmt.Errorf("invalid gate decision: %q", g.Decision)
+		return errors.New("invalid gate decision")
 	}
 	if g.CreatedAt.IsZero() {
 		return errors.New("gate created_at must not be zero")

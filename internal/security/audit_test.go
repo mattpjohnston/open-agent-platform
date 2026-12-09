@@ -46,6 +46,13 @@ func TestAuditLogAppendReadAndFailClosedOnSecrets(t *testing.T) {
 		t.Fatalf("AuditLog Append error leaked secret: %q", err.Error())
 	}
 
+	// JSON-escaped payload inside Detail must still be caught before disk write.
+	escapedKV := good
+	escapedKV.Detail = `{"api_key":"` + synthChars(t, charsetAlphaNum, 32) + `"}`
+	if err := log.Append(escapedKV); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for JSON-escaped KV in Detail, got %v", err)
+	}
+
 	entries, err := log.ReadAll()
 	if err != nil {
 		t.Fatalf("ReadAll failed: %v", err)
