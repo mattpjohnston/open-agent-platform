@@ -27,6 +27,7 @@ type ShimConfig struct {
 	ListenAddr            string
 	PlaceholderToken      string
 	Command               []string
+	Dir                   string
 	Env                   []string
 	Stdin                 io.Reader
 	Stdout                io.Writer
@@ -192,6 +193,9 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 
 	cmdCtx, cmdKill := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(cmdCtx, cfg.Command[0], cfg.Command[1:]...) //nolint:gosec // intentional user-configured child process inside shim (2026-12-08)
+	if strings.TrimSpace(cfg.Dir) != "" {
+		cmd.Dir = cfg.Dir
+	}
 	cmd.Env = BuildChildEnv(baseEnv, boundAddr, cfg.PlaceholderToken)
 	cmd.Stdin = cfg.Stdin
 	cmd.Stdout = cfg.Stdout

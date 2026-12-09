@@ -1,0 +1,290 @@
+package sandbox_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("OAP_TEST_SANDBOX_PLUGIN") == "1" {
+		os.Exit(runMockSandboxPlugin())
+	}
+	if os.Getenv("OAP_TEST_DOCKER_PROXY") == "1" {
+		os.Exit(runDockerTestProxy())
+	}
+	os.Exit(m.Run())
+}
+
+func runMockSandboxPlugin() int {
+	raw, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return 2
+	}
+	var req struct {
+		Protocol string            `json:"protocol"`
+		Op       string            `json:"op"`
+		RunID    string            `json:"run_id"`
+		WorkDir  string            `json:"work_dir"`
+		Meta     map[string]string `json:"meta"`
+		Argv     []string          `json:"argv"`
+		Stdin    string            `json:"stdin"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &req); err != nil {
+		return 2
+	}
+
+	mode := os.Getenv("OAP_TEST_PLUGIN_MODE")
+	switch mode {
+	case "bad-protocol":
+		_, _ = fmt.Fprintln(os.Stdout, `{"protocol":"wrong.v0"}`)
+		return 0
+	case "plugin-error":
+		_, _ = fmt.Fprintln(os.Stdout, `{"protocol":"oap.plugin.v1","error":"sensitive internal stack trace"}`)
+		return 0
+	case "grandchild-hang":
+		cmd := exec.CommandContext(context.Background(), "sleep", "10") //nolint:gosec // test helper verifying pgid kill (2026-12-09)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		_ = cmd.Start()
+		time.Sleep(500 * time.Millisecond)
+		return 0
+	case "secret-diff":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/x b/x\n+token=" + os.Getenv("OAP_TEST_PLUGIN_SECRET") + "\n",
+			})
+			return 0
+		}
+	}
+
+	switch req.Op {
+	case "prepare":
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"protocol": domain.PluginProtocol,
+			"image":    "plugin-prepared:1",
+			"meta":     map[string]string{"prepared_by": "mock-plugin"},
+		})
+	case "start":
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"protocol": domain.PluginProtocol,
+			"meta":     map[string]string{"vm": "vm-42"},
+		})
+	case "exec":
+		target := filepath.Join(req.WorkDir, "plugin-out.txt")
+		_ = os.WriteFile(target, []byte("plugin:"+strings.Join(req.Argv, " ")+":"+req.Stdin+"\n"), 0o600)
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"protocol":  domain.PluginProtocol,
+			"exit_code": 0,
+			"stdout":    "ok:" + req.Meta["vm"] + "\n",
+		})
+	case "extract_diff", "destroy":
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"protocol": domain.PluginProtocol,
+		})
+	}
+	return 0
+}
+
+func TestDirectRunnerLifecycleProxyAndCredentialIsolation(t *testing.T) {
+	realKey := synthSecret(t, "sk-proj-", 28)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+realKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"mock-ok"}`))
+	}))
+	defer upstream.Close()
+
+	prov, err := proxy.NewOpenAIProvider(proxy.BuiltinConfig{BaseURL: upstream.URL, APIKey: realKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := proxy.NewRegistry()
+	_ = reg.Register(prov)
+
+	sockDir, err := os.MkdirTemp("/tmp", "oapdir-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "p.sock")
+
+	srv, err := proxy.NewServer(proxy.ServerConfig{SocketPath: sockPath, Registry: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, err := srv.ListenAndServeInBackground()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = srv.Shutdown(context.Background())
+		_ = wait()
+	}()
+
+	// Deliberately place realKey in host process env; DirectRunner must strip it.
+	t.Setenv("OPENAI_API_KEY", realKey)
+
+	repoDir := initTestGitRepo(t, map[string]string{"note.txt": "v1\n"})
+	runner := &sandbox.DirectRunner{}
+	ctx := context.Background()
+
+	env, err := runner.Prepare(ctx, sandbox.SandboxSpec{
+		RunID:           "direct-1",
+		RepoDir:         repoDir,
+		ProxySocketPath: sockPath,
+	})
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	inst, err := runner.Start(ctx, env)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = runner.Destroy(ctx, inst) }()
+
+	// Child runs python3 querying $OPENAI_BASE_URL/models using $OPENAI_API_KEY (placeholder)
+	// and verifying real host key is absent from env.
+	script := `set -e
+test "$OPENAI_API_KEY" = "oap-placeholder-token"
+case "$(env)" in
+  *"sk-proj-"*) exit 99 ;;
+esac
+python3 -c '
+import os, urllib.request
+req = urllib.request.Request(
+    os.environ["OPENAI_BASE_URL"] + "/models",
+    headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    open("model.json", "wb").write(resp.read())
+'
+`
+	var stdout, stderr bytes.Buffer
+	code, err := runner.Exec(ctx, inst, sandbox.ExecRequest{
+		Argv:   []string{"sh", "-c", script},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("DirectRunner Exec failed: code=%d err=%v stderr=%s", code, err, stderr.String())
+	}
+
+	// Verify Exec refuses direct secret env injection.
+	if _, eerr := runner.Exec(ctx, inst, sandbox.ExecRequest{
+		Argv: []string{"true"},
+		Env:  []string{"CUSTOM_LEAK=" + realKey},
+	}); !errors.Is(eerr, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in ExecRequest.Env, got %v", eerr)
+	}
+
+	patch, err := runner.ExtractDiff(ctx, inst)
+	if err != nil {
+		t.Fatalf("ExtractDiff failed: %v", err)
+	}
+	if !strings.Contains(string(patch), `"model":"mock-ok"`) {
+		t.Fatalf("expected verified diff with proxy response, got:\n%s", string(patch))
+	}
+}
+
+func TestCommandRunnerPluginProtocolAndSecurityChecks(t *testing.T) {
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OAP_TEST_SANDBOX_PLUGIN", "1")
+
+	repoDir := initTestGitRepo(t, map[string]string{"a.txt": "one\n"})
+	ctx := context.Background()
+
+	runner := &sandbox.CommandRunner{
+		RunnerName: "mock-cloud",
+		Command:    []string{exePath},
+		Timeout:    2 * time.Second,
+	}
+	reg := sandbox.NewRegistry()
+	if err := reg.Register(runner); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := reg.Get("mock-cloud"); !ok || got.Name() != "mock-cloud" {
+		t.Fatal("Registry failed to look up mock-cloud runner")
+	}
+
+	env, err := runner.Prepare(ctx, sandbox.SandboxSpec{
+		RunID:      "cmd-1",
+		RepoDir:    repoDir,
+		RepoConfig: domain.RepoConfig{Image: "base:1"},
+	})
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	inst, err := runner.Start(ctx, env)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = runner.Destroy(ctx, inst) }()
+
+	var stdout bytes.Buffer
+	code, err := runner.Exec(ctx, inst, sandbox.ExecRequest{
+		Argv:   []string{"agent", "--step"},
+		Stdin:  strings.NewReader("go"),
+		Stdout: &stdout,
+	})
+	if err != nil || code != 0 || stdout.String() != "ok:vm-42\n" {
+		t.Fatalf("Exec unexpected: code=%d err=%v out=%q", code, err, stdout.String())
+	}
+
+	patch, err := runner.ExtractDiff(ctx, inst)
+	if err != nil {
+		t.Fatalf("ExtractDiff failed: %v", err)
+	}
+	if !strings.Contains(string(patch), "plugin:agent --step:go") {
+		t.Fatalf("expected plugin workspace diff, got:\n%s", string(patch))
+	}
+
+	// Secret returned inside plugin diff must fail closed.
+	t.Setenv("OAP_TEST_PLUGIN_MODE", "secret-diff")
+	t.Setenv("OAP_TEST_PLUGIN_SECRET", synthSecret(t, "gh"+"p_", 36))
+	if _, err := runner.ExtractDiff(ctx, inst); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in plugin diff, got %v", err)
+	}
+
+	// Verify plugin error modes are value-free and kill grandchildren cleanly.
+	for _, mode := range []string{"bad-protocol", "plugin-error", "grandchild-hang"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("OAP_TEST_PLUGIN_MODE", mode)
+			badRunner := &sandbox.CommandRunner{Command: []string{exePath}, Timeout: 120 * time.Millisecond}
+			start := time.Now()
+			_, perr := badRunner.Prepare(ctx, sandbox.SandboxSpec{RunID: "err-1", RepoDir: repoDir})
+			if !errors.Is(perr, security.ErrPluginFailed) {
+				t.Fatalf("mode %s expected ErrPluginFailed, got %v", mode, perr)
+			}
+			if time.Since(start) > 2*time.Second {
+				t.Fatalf("mode %s hung past timeout (%s)", mode, time.Since(start))
+			}
+			if strings.Contains(perr.Error(), "sensitive internal") {
+				t.Fatalf("plugin error leaked raw payload: %q", perr.Error())
+			}
+		})
+	}
+}

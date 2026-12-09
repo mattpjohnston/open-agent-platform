@@ -1,0 +1,366 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+const (
+	defaultCommandRunnerTimeout  = 2 * time.Minute
+	maxCommandPluginResponseSize = 16 << 20
+	maxCommandPluginStdinSize    = 4 << 20
+)
+
+// CommandRunner delegates sandbox lifecycle operations to an external executable speaking
+// the out-of-process JSON-over-stdio domain.PluginProtocol ("oap.plugin.v1").
+type CommandRunner struct {
+	RunnerName string
+	Command    []string
+	Timeout    time.Duration
+}
+
+type runnerPluginRequest struct {
+	Protocol string            `json:"protocol"`
+	Op       string            `json:"op"`
+	RunID    string            `json:"run_id"`
+	RepoDir  string            `json:"repo_dir,omitempty"`
+	Image    string            `json:"image,omitempty"`
+	WorkDir  string            `json:"work_dir,omitempty"`
+	Meta     map[string]string `json:"meta,omitempty"`
+	Argv     []string          `json:"argv,omitempty"`
+	Env      []string          `json:"env,omitempty"`
+	Dir      string            `json:"dir,omitempty"`
+	Stdin    string            `json:"stdin,omitempty"`
+}
+
+type runnerPluginResponse struct {
+	Protocol string            `json:"protocol"`
+	Image    string            `json:"image,omitempty"`
+	WorkDir  string            `json:"work_dir,omitempty"`
+	ExitCode int               `json:"exit_code,omitempty"`
+	Stdout   string            `json:"stdout,omitempty"`
+	Stderr   string            `json:"stderr,omitempty"`
+	Diff     string            `json:"diff,omitempty"`
+	Meta     map[string]string `json:"meta,omitempty"`
+	Error    string            `json:"error,omitempty"`
+}
+
+// Name returns the configured runner name or "command".
+func (c *CommandRunner) Name() string {
+	if strings.TrimSpace(c.RunnerName) != "" {
+		return strings.TrimSpace(c.RunnerName)
+	}
+	return "command"
+}
+
+// Prepare invokes the plugin "prepare" op.
+func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*PreparedEnv, error) {
+	if err := validateSandboxID(spec.RunID); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(spec.RepoDir) == "" {
+		return nil, security.InvalidInputError("repository path must not be empty")
+	}
+	backstop := spec.Backstop
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+
+	resp, err := c.invoke(ctx, runnerPluginRequest{
+		Op:      "prepare",
+		RunID:   spec.RunID,
+		RepoDir: spec.RepoDir,
+		Image:   spec.RepoConfig.Image,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedEnv{
+		RunID:            spec.RunID,
+		Runner:           c.Name(),
+		Image:            resp.Image,
+		RepoDir:          spec.RepoDir,
+		WorkRoot:         spec.WorkRoot,
+		ProxySocketPath:  spec.ProxySocketPath,
+		ShimBinaryPath:   spec.ShimBinaryPath,
+		PlaceholderToken: spec.PlaceholderToken,
+		Backstop:         backstop,
+		Canary:           spec.Canary,
+		Meta:             cloneStringMap(resp.Meta),
+	}, nil
+}
+
+// Start creates a host workspace snapshot and invokes the plugin "start" op.
+func (c *CommandRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, error) {
+	if env == nil {
+		return nil, security.InvalidInputError("prepared environment must not be nil")
+	}
+	if err := validateSandboxID(env.RunID); err != nil {
+		return nil, err
+	}
+	snap, err := CreateSnapshot(ctx, env.RunID, env.RepoDir, env.WorkRoot)
+	if err != nil {
+		return nil, err
+	}
+	cleanupSnap := true
+	defer func() {
+		if cleanupSnap {
+			_ = snap.Cleanup()
+		}
+	}()
+
+	resp, err := c.invoke(ctx, runnerPluginRequest{
+		Op:      "start",
+		RunID:   env.RunID,
+		RepoDir: env.RepoDir,
+		Image:   env.Image,
+		WorkDir: snap.WorkDir,
+		Meta:    cloneStringMap(env.Meta),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	workDir := snap.WorkDir
+	if strings.TrimSpace(resp.WorkDir) != "" && resp.WorkDir != snap.WorkDir {
+		return nil, security.PluginFailedError("sandbox plugin returned unexpected work directory")
+	}
+
+	backstop := env.Backstop
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+
+	cleanupSnap = false
+	return &Instance{
+		RunID:     env.RunID,
+		Runner:    c.Name(),
+		WorkDir:   workDir,
+		Workspace: snap,
+		Prepared:  env,
+		Backstop:  backstop,
+		Canary:    env.Canary,
+		Meta:      mergeStringMaps(env.Meta, resp.Meta),
+	}, nil
+}
+
+// Exec delegates command execution to the plugin "exec" op with checked env vars.
+func (c *CommandRunner) Exec(ctx context.Context, inst *Instance, req ExecRequest) (int, error) {
+	if inst == nil || inst.Prepared == nil {
+		return 1, security.InvalidInputError("command sandbox instance is not running")
+	}
+	if len(req.Argv) == 0 || strings.TrimSpace(req.Argv[0]) == "" {
+		return 1, security.InvalidInputError("exec command must not be empty")
+	}
+
+	backstop := inst.Backstop
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	for _, kv := range req.Env {
+		if err := validateSafeExecEnvKV(kv, backstop); err != nil {
+			return 1, err
+		}
+	}
+
+	var stdinStr string
+	if req.Stdin != nil {
+		rawStdin, rerr := io.ReadAll(io.LimitReader(req.Stdin, maxCommandPluginStdinSize+1))
+		if rerr != nil {
+			return 1, security.InvalidInputError("cannot read exec stdin")
+		}
+		if len(rawStdin) > maxCommandPluginStdinSize {
+			return 1, security.InvalidInputError("exec stdin exceeds plugin limit")
+		}
+		stdinStr = string(rawStdin)
+	}
+
+	resp, err := c.invoke(ctx, runnerPluginRequest{
+		Op:      "exec",
+		RunID:   inst.RunID,
+		WorkDir: inst.WorkDir,
+		Meta:    cloneStringMap(inst.Meta),
+		Argv:    req.Argv,
+		Env:     req.Env,
+		Dir:     req.Dir,
+		Stdin:   stdinStr,
+	})
+	if err != nil {
+		return 1, err
+	}
+	if req.Stdout != nil && resp.Stdout != "" {
+		_, _ = io.WriteString(req.Stdout, resp.Stdout)
+	}
+	if req.Stderr != nil && resp.Stderr != "" {
+		_, _ = io.WriteString(req.Stderr, resp.Stderr)
+	}
+	return resp.ExitCode, nil
+}
+
+// ExtractDiff invokes the plugin "extract_diff" op and enforces workspace symlink,
+// .mcp.json, SecretBackstop, and Canary checks on both local files and returned patches.
+func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte, error) {
+	if inst == nil || inst.Workspace == nil {
+		return nil, security.InvalidInputError("command sandbox workspace is unavailable")
+	}
+	backstop := inst.Backstop
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+
+	if err := VerifyCleanWorkspaceTree(inst.Workspace.WorkDir); err != nil {
+		return nil, err
+	}
+
+	resp, err := c.invoke(ctx, runnerPluginRequest{
+		Op:      "extract_diff",
+		RunID:   inst.RunID,
+		WorkDir: inst.WorkDir,
+		Meta:    cloneStringMap(inst.Meta),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.Diff != "" {
+		patch := []byte(resp.Diff)
+		if len(patch) > maxSnapshotDiffBytes {
+			return nil, security.InvalidInputError("plugin diff exceeds size limit")
+		}
+		if strings.Contains(resp.Diff, "/.mcp.json") || strings.Contains(resp.Diff, "rename to .mcp.json") {
+			return nil, security.PathDeniedError("plugin diff touches banned .mcp.json")
+		}
+		if err := backstop.Check(patch); err != nil {
+			return nil, err
+		}
+		if inst.Canary != nil {
+			if err := inst.Canary.Scan(patch); err != nil {
+				return nil, err
+			}
+		}
+		return patch, nil
+	}
+	return ExtractSnapshotDiff(ctx, inst.Workspace, backstop, inst.Canary)
+}
+
+// Destroy invokes the plugin "destroy" op and cleans up the host snapshot.
+func (c *CommandRunner) Destroy(ctx context.Context, inst *Instance) error {
+	if inst == nil {
+		return nil
+	}
+	var errs []error
+	if _, err := c.invoke(ctx, runnerPluginRequest{
+		Op:      "destroy",
+		RunID:   inst.RunID,
+		WorkDir: inst.WorkDir,
+		Meta:    cloneStringMap(inst.Meta),
+	}); err != nil {
+		errs = append(errs, err)
+	}
+	if inst.Workspace != nil {
+		if err := inst.Workspace.Cleanup(); err != nil {
+			errs = append(errs, security.InvalidInputError("failed to cleanup sandbox snapshot"))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (c *CommandRunner) invoke(ctx context.Context, req runnerPluginRequest) (*runnerPluginResponse, error) {
+	if c == nil || len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
+		return nil, security.PluginFailedError("sandbox plugin command is not configured")
+	}
+
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = defaultCommandRunnerTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req.Protocol = domain.PluginProtocol
+	rawIn, err := json.Marshal(req)
+	if err != nil {
+		return nil, security.PluginFailedError("cannot encode sandbox plugin request")
+	}
+	rawIn = append(rawIn, '\n')
+
+	cmd := exec.CommandContext(runCtx, c.Command[0], c.Command[1:]...) //nolint:gosec // intentional host-configured sandbox plugin command (2026-12-09)
+	configureRunnerProcessGroup(cmd)
+	cmd.Stdin = bytes.NewReader(rawIn)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &limitedBuffer{buf: &stdout, max: maxCommandPluginResponseSize + 1}
+	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 4 << 10}
+
+	if err := cmd.Run(); err != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return nil, security.PluginFailedError("sandbox plugin timed out")
+		}
+		return nil, security.PluginFailedError("sandbox plugin exited with error")
+	}
+	if stdout.Len() > maxCommandPluginResponseSize {
+		return nil, security.PluginFailedError("sandbox plugin response exceeded size limit")
+	}
+
+	var resp runnerPluginResponse
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &resp); err != nil {
+		return nil, security.PluginFailedError("sandbox plugin emitted invalid json")
+	}
+	if resp.Protocol != domain.PluginProtocol {
+		return nil, security.PluginFailedError("sandbox plugin protocol mismatch")
+	}
+	if strings.TrimSpace(resp.Error) != "" {
+		return nil, security.PluginFailedError("sandbox plugin reported an error")
+	}
+	return &resp, nil
+}
+
+type limitedBuffer struct {
+	buf *bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.buf.Len() < l.max {
+		rem := l.max - l.buf.Len()
+		if len(p) > rem {
+			l.buf.Write(p[:rem])
+		} else {
+			l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func mergeStringMaps(a, b map[string]string) map[string]string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}
