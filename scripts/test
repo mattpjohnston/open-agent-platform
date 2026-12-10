@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
 
-echo "[1/7] Checking for banned .mcp.json files..."
+echo "[1/12] Checking for banned .mcp.json files..."
 mcp_files="$(find . -path './.git' -prune -o -name '.mcp.json' -print)"
 if [[ -n "${mcp_files}" ]]; then
   echo "ERROR: banned .mcp.json file(s) found:" >&2
@@ -12,24 +12,52 @@ if [[ -n "${mcp_files}" ]]; then
   exit 1
 fi
 
-echo "[2/7] Running names-guard..."
+echo "[2/12] Running names-guard..."
 python3 scripts/names-guard
 
-echo "[3/7] Running go vet..."
+echo "[3/12] Checking gofmt formatting..."
+unformatted="$(gofmt -l .)"
+if [[ -n "${unformatted}" ]]; then
+  echo "ERROR: unformatted Go files:" >&2
+  echo "${unformatted}" >&2
+  exit 1
+fi
+
+echo "[4/12] Running AST architecture & invariant checker (archcheck)..."
+go run ./tools/archcheck
+
+echo "[5/12] Running Z3 formal SMT proofs..."
+./scripts/verify-formal
+
+echo "[6/12] Running go vet..."
 go vet ./...
 
-echo "[4/7] Running golangci-lint..."
+echo "[7/12] Running golangci-lint..."
 golangci-lint run
 
-echo "[5/7] Running go test -race..."
+echo "[8/12] Running go test -race..."
 go test -race -count=1 ./...
 
-echo "[6/7] Running 1 MB SecretBackstop timing SLA (<50ms)..."
+echo "[9/12] Running 1 MB SecretBackstop timing SLA (<50ms)..."
 go test -count=1 ./internal/security -run TestSecretBackstopAdversarial1MBTiming
 
-echo "[7/7] Building static CGO_ENABLED=0 binary..."
+echo "[10/12] Running targeted AST mutation gate (>=85%)..."
+go run ./tools/mutate --gate --min-score 85
+
+echo "[11/12] Verifying hermetic reproducible static CGO_ENABLED=0 build..."
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT
-CGO_ENABLED=0 go build -trimpath -o "${tmpdir}/oap" ./cmd/oap
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "${tmpdir}/oap-a" ./cmd/oap
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "${tmpdir}/oap-b" ./cmd/oap
+sha_a="$(sha256sum "${tmpdir}/oap-a" | awk '{print $1}')"
+sha_b="$(sha256sum "${tmpdir}/oap-b" | awk '{print $1}')"
+if [[ -z "${sha_a}" || "${sha_a}" != "${sha_b}" ]]; then
+  echo "ERROR: static build is not reproducible (${sha_a} vs ${sha_b})" >&2
+  exit 1
+fi
+echo "Reproducible static binary sha256: ${sha_a}"
 
-echo "All checks passed."
+echo "[12/12] Running deterministic agent-judgment eval gate..."
+./scripts/eval --deterministic
+
+echo "All 12 verification gates passed."

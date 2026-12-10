@@ -545,14 +545,32 @@ func TestProxySecurityGuardsScrubbingAndSSE(t *testing.T) {
 }
 
 func TestCraftModeUnlimitedVsChoreModeBreakers(t *testing.T) {
-	// Craft mode forbids any duration/request/spend limits at construction.
-	if _, err := proxy.NewBreaker(domain.RunModeCraft, proxy.BreakerConfig{MaxRequests: 1}); !errors.Is(err, security.ErrInvalidInput) {
-		t.Fatalf("expected craft mode to reject request cap, got %v", err)
+	// Nil and Craft Mode accessors/methods remain safe and unlimited.
+	var nilBreaker *proxy.Breaker
+	if nilBreaker.Mode() != domain.RunModeCraft || nilBreaker.HasSpendCap() || nilBreaker.RemainingDuration() != 0 {
+		t.Fatal("unexpected nil Breaker state")
+	}
+	if err := nilBreaker.Allow(); err != nil {
+		t.Fatalf("nil breaker Allow failed: %v", err)
+	}
+	nilBreaker.Trip("ignored")
+	nilBreaker.RecordUsage(proxy.Usage{EstimatedUSD: 1})
+
+	// Craft mode forbids any duration/request/spend limits with explicit error messaging.
+	if _, err := proxy.NewBreaker(domain.RunModeCraft, proxy.BreakerConfig{MaxRequests: 1}); !errors.Is(err, security.ErrInvalidInput) || !strings.Contains(err.Error(), "craft mode") {
+		t.Fatalf("expected craft mode invalid input error, got %v", err)
+	}
+	if _, err := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{MaxRequests: -1}); !errors.Is(err, security.ErrInvalidInput) || strings.Contains(err.Error(), "craft mode") {
+		t.Fatalf("expected generic policy invalid input error for chore mode, got %v", err)
 	}
 	craft, err := proxy.NewBreaker(domain.RunModeCraft, proxy.BreakerConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if craft.Mode() != domain.RunModeCraft || craft.HasSpendCap() || craft.RemainingDuration() != 0 {
+		t.Fatal("unexpected Craft Breaker state")
+	}
+	craft.Trip("ignored")
 	for i := 0; i < 1000; i++ {
 		if err := craft.Allow(); err != nil {
 			t.Fatalf("craft mode should never trip at request %d: %v", i, err)
@@ -560,10 +578,13 @@ func TestCraftModeUnlimitedVsChoreModeBreakers(t *testing.T) {
 		craft.RecordUsage(proxy.Usage{InputTokens: 10000, OutputTokens: 10000, EstimatedUSD: 100})
 	}
 
-	// Chore mode trips on max_requests.
+	// Chore mode trips on max_requests and latches tripped reason.
 	choreReq, err := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{MaxRequests: 2})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if choreReq.Mode() != domain.RunModeChore || choreReq.HasSpendCap() || choreReq.RemainingDuration() != 0 {
+		t.Fatal("unexpected choreReq metadata")
 	}
 	if err := choreReq.Allow(); err != nil {
 		t.Fatal(err)
@@ -574,8 +595,12 @@ func TestCraftModeUnlimitedVsChoreModeBreakers(t *testing.T) {
 	if err := choreReq.Allow(); !errors.Is(err, security.ErrCircuitTripped) {
 		t.Fatalf("expected ErrCircuitTripped on 3rd request, got %v", err)
 	}
+	choreReq.Trip("override")
+	if err := choreReq.Allow(); err == nil || !strings.Contains(err.Error(), "max_requests") {
+		t.Fatalf("expected latched max_requests reason, got %v", err)
+	}
 
-	// Chore mode trips on max_duration via injectable clock.
+	// Chore mode trips on max_duration via injectable clock, clamping <1ms RemainingDuration.
 	now := time.Unix(1_700_000_000, 0)
 	choreDur, err := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{
 		MaxDuration: 10 * time.Second,
@@ -584,25 +609,48 @@ func TestCraftModeUnlimitedVsChoreModeBreakers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if rem := choreDur.RemainingDuration(); rem != 10*time.Second {
+		t.Fatalf("expected 10s RemainingDuration, got %v", rem)
+	}
 	if err := choreDur.Allow(); err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(11 * time.Second)
+	now = now.Add(10*time.Second - time.Millisecond)
+	if rem := choreDur.RemainingDuration(); rem != time.Millisecond {
+		t.Fatalf("expected exact 1ms RemainingDuration, got %v", rem)
+	}
+	now = now.Add(900 * time.Microsecond)
+	if rem := choreDur.RemainingDuration(); rem != time.Millisecond {
+		t.Fatalf("expected sub-ms RemainingDuration clamped to 1ms, got %v", rem)
+	}
+	now = now.Add(100 * time.Microsecond)
 	if err := choreDur.Allow(); !errors.Is(err, security.ErrCircuitTripped) {
-		t.Fatalf("expected ErrCircuitTripped after max_duration, got %v", err)
+		t.Fatalf("expected ErrCircuitTripped at exact max_duration boundary, got %v", err)
+	}
+	choreDur.Trip("override")
+	if err := choreDur.Allow(); err == nil || !strings.Contains(err.Error(), "max_duration") {
+		t.Fatalf("expected latched max_duration reason, got %v", err)
 	}
 
-	// Chore mode trips on max_spend_usd.
-	choreSpend, err := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{MaxSpendUSD: 0.01})
+	// Chore mode trips on max_spend_usd at exact boundary and latches spend trip in RecordUsage.
+	choreSpend, err := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{MaxSpendUSD: 1.0})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !choreSpend.HasSpendCap() {
+		t.Fatal("expected HasSpendCap() == true")
 	}
 	if err := choreSpend.Allow(); err != nil {
 		t.Fatal(err)
 	}
-	choreSpend.RecordUsage(proxy.Usage{EstimatedUSD: 0.02})
-	if err := choreSpend.Allow(); !errors.Is(err, security.ErrCircuitTripped) {
-		t.Fatalf("expected ErrCircuitTripped after spend cap, got %v", err)
+	choreSpend.RecordUsage(proxy.Usage{EstimatedUSD: 0})
+	if err := choreSpend.Allow(); err != nil {
+		t.Fatal(err)
+	}
+	choreSpend.RecordUsage(proxy.Usage{EstimatedUSD: 1.0})
+	choreSpend.Trip("override")
+	if err := choreSpend.Allow(); !errors.Is(err, security.ErrCircuitTripped) || !strings.Contains(err.Error(), "max_spend_usd") {
+		t.Fatalf("expected latched ErrCircuitTripped for max_spend_usd at exact boundary, got %v", err)
 	}
 }
 

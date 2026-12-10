@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 
@@ -119,21 +118,6 @@ func (r *Registry) Get(name string) (Runner, bool) {
 	defer r.mu.RUnlock()
 	runner, ok := r.runners[name]
 	return runner, ok
-}
-
-// Names returns registered Runner names in sorted order.
-func (r *Registry) Names() []string {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]string, 0, len(r.runners))
-	for k := range r.runners {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
 
 func validateSandboxID(id string) error {

@@ -1,0 +1,24 @@
+[
+  {
+    "id": "ev-1",
+    "run_id": "run-golden-1",
+    "seq": 1,
+    "type": "session.started",
+    "timestamp": "2026-12-10T12:00:00Z",
+    "summary": "started exec session",
+    "metadata": {
+      "harness": "exec"
+    }
+  },
+  {
+    "id": "ev-2",
+    "run_id": "run-golden-1",
+    "seq": 2,
+    "type": "session.exited",
+    "timestamp": "2026-12-10T12:00:01Z",
+    "summary": "session exited with code 0",
+    "metadata": {
+      "exit_code": "0"
+    }
+  }
+]

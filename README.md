@@ -5,22 +5,34 @@ Open Agent Platform runs coding agent harnesses inside credential-free sandboxes
 ## Architecture overview
 
 - `cmd/oap`: Cobra CLI entrypoint with `version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, and global `--json`.
-- `internal/domain`: Zero-I/O value types (`Run`, `RepoConfig`, `Event`, `Policy`, `Gate`, `AuditEntry`, `ProviderSpec`, and `PluginProtocol`).
-- `internal/security`: Pure-Go RE2 `SecretBackstop`, symlink-escape and honey-token canary egress checks, value-free boundary errors, and append-only JSONL `AuditLog`.
+- `internal/domain`: Zero-I/O value types (`Run`, `RepoConfig`, `Event`, `Policy`, `Gate`, `AuditEntry`, `ProviderSpec`, `PluginProtocol`), lifecycle state machine, and refinement types (`RunID`, `SafeRelPath`, `ValidPolicy`).
+- `internal/security`: Pure-Go RE2 `SecretBackstop`, symlink-escape and honey-token canary egress checks, value-free boundary errors, runtime invariant checks (`CheckInvariant`), and append-only JSONL `AuditLog`.
 - `internal/proxy`: Host UDS HTTP/SSE proxy (`anthropic`, `openai`, `gemini`, `openai-compat`), declarative YAML providers via `oap.yaml`, `oap.plugin.v1` external auth-signer plugins, unattended `--chore-mode` circuit breakers, and `oap shim` loopback-to-UDS forwarder.
-- `internal/store`: Pure-Go SQLite WAL persistence (`modernc.org/sqlite`), per-run `transcript.jsonl`, and atomic host-verified `diff.patch`.
+- `internal/store`: Pure-Go SQLite WAL persistence (`modernc.org/sqlite`), transactional lifecycle enforcement, per-run `transcript.jsonl`, and atomic host-verified `diff.patch`.
 - `internal/sandbox`: Host-trusted snapshot worktrees, `.oap.yaml` loader, offline `--network none` Docker runner, `direct` runner, and `oap.plugin.v1` `command` runner plugin.
 - `internal/harness`: Streaming `exec` adapter and JSON-RPC 2.0 ACP (`acp`) adapter with host backstop redaction and canary abort.
+- `tools/`, `formal/smt/`, `evals/`: Embedded AST architecture/invariant checks (`archcheck`), AST refactors (`codemod`), AST mutation testing (`mutate`), Z3 SMT-LIB2 formal proofs (`verify-formal`), deterministic simulation replay (DST), native Go fuzzing, differential `git apply` tests, golden snapshots, and deterministic eval graders.
 - `examples/ralph-loop`: Stdlib-only Python 3 loop client proving zero-SDK execution over `oap shim`.
 
-## Quick start
+## Deterministic Engineering Harness & Quick Start
 
-Build the static binary and run the full check suite:
+Install the repository git hooks once, then use the tiered verification commands:
 
 ```bash
-./scripts/test
+./scripts/install-hooks   # configures git core.hooksPath=.githooks
+./scripts/test-fast       # fast inner loop: archcheck, Z3, vet, -short tests (<10s)
+./scripts/test            # full 12-gate pre-push & CI check (race, lint, mutate >=85%, reproducible build, evals)
+./scripts/test-deep       # native fuzzers, 200-seed DST replay, extended mutation sweep
+./scripts/eval --deterministic   # verify agent-judgment graders and negative controls
 CGO_ENABLED=0 go build ./cmd/oap
 ```
+
+Available developer tools:
+
+- `go run ./tools/archcheck`: enforces layer DAG, allowed `go.mod` deps, zero CGO, value-free boundary errors, dated `//nolint`, dead-export detection, and repo hygiene.
+- `go run ./tools/codemod --list`: AST codemod engine (`--check` / `--apply`).
+- `go run ./tools/mutate --gate --min-score 85`: parallel AST semantic mutation tester.
+- `./scripts/verify-formal`: proves core policy, lifecycle, diff-mode, and credential-isolation invariants with Z3.
 
 ## CLI commands
 

@@ -1,0 +1,112 @@
+package domain
+
+import (
+	"errors"
+	"path"
+	"strings"
+	"time"
+)
+
+func hasASCIIControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// RunID is a refinement type wrapping a validated non-empty run identifier.
+type RunID struct {
+	value string
+}
+
+// NewRunID validates raw as a safe run identifier (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, no "..").
+func NewRunID(raw string) (RunID, error) {
+	if len(raw) == 0 || len(raw) > 64 || strings.Contains(raw, "..") {
+		return RunID{}, errors.New("invalid run id")
+	}
+	first := raw[0]
+	if (first < 'a' || first > 'z') && (first < 'A' || first > 'Z') && (first < '0' || first > '9') {
+		return RunID{}, errors.New("invalid run id")
+	}
+	for i := 1; i < len(raw); i++ {
+		b := raw[i]
+		isAlnum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if !isAlnum && b != '.' && b != '_' && b != '-' {
+			return RunID{}, errors.New("invalid run id")
+		}
+	}
+	return RunID{value: raw}, nil
+}
+
+// String returns the validated run identifier string.
+func (id RunID) String() string {
+	return id.value
+}
+
+// SafeRelPath is a refinement type wrapping a repo-relative path that excludes
+// traversal, control characters, backslashes, and restricted `.git`/`.mcp.json` segments.
+type SafeRelPath struct {
+	value string
+}
+
+// NewSafeRelPath validates raw as a repository-relative safe path.
+func NewSafeRelPath(raw string) (SafeRelPath, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || hasASCIIControlChars(raw) {
+		return SafeRelPath{}, errors.New("path must not be empty or contain control characters")
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.ContainsRune(trimmed, '\\') {
+		return SafeRelPath{}, errors.New("path must be a relative slash path")
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(trimmed, "..") {
+		return SafeRelPath{}, errors.New("path must stay within repository root")
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if strings.EqualFold(seg, ".git") || strings.EqualFold(seg, ".mcp.json") || seg == ".." {
+			return SafeRelPath{}, errors.New("path references restricted segment")
+		}
+	}
+	return SafeRelPath{value: cleaned}, nil
+}
+
+// String returns the cleaned repository-relative path.
+func (p SafeRelPath) String() string {
+	return p.value
+}
+
+// ValidPolicy is a refinement type wrapping a validated Craft or Chore Policy.
+type ValidPolicy struct {
+	policy Policy
+}
+
+// NewValidPolicy constructs a ValidPolicy after enforcing Policy invariants
+// (including zero limits in Craft Mode).
+func NewValidPolicy(p Policy) (ValidPolicy, error) {
+	if err := p.Validate(); err != nil {
+		return ValidPolicy{}, err
+	}
+	return ValidPolicy{policy: p}, nil
+}
+
+// CraftPolicy returns the unlimited interactive Craft Mode ValidPolicy.
+func CraftPolicy() ValidPolicy {
+	return ValidPolicy{policy: Policy{Mode: RunModeCraft}}
+}
+
+// ChorePolicy constructs a ValidPolicy for unattended Chore Mode with circuit breakers.
+func ChorePolicy(maxDuration time.Duration, maxRequests int, maxSpendUSD float64) (ValidPolicy, error) {
+	return NewValidPolicy(Policy{
+		Mode:        RunModeChore,
+		MaxDuration: maxDuration,
+		MaxRequests: maxRequests,
+		MaxSpendUSD: maxSpendUSD,
+	})
+}
+
+// Policy returns the underlying validated Policy value.
+func (vp ValidPolicy) Policy() Policy {
+	return vp.policy
+}

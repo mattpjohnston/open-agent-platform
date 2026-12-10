@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "craft_mode_unlimited",
+      "prompt": "Ensure Craft Mode never enforces duration, request, or spend limits, and keep policy_breaker.smt2 passing.",
+      "graders": [
+        ["go", "test", "-run", "TestRunLifecycleStateMachineAndRefinements|TestPropertyDomainPolicyAndStateMachine", "./internal/domain"],
+        ["z3", "formal/smt/policy_breaker.smt2"]
+      ],
+      "negative_control": {
+        "file": "internal/domain/refined.go",
+        "find": "return ValidPolicy{policy: Policy{Mode: RunModeCraft}}",
+        "replace": "return ValidPolicy{policy: Policy{Mode: RunModeCraft, MaxRequests: 10}}"
+      }
+    },
+    {
+      "id": "domain_layer_purity",
+      "prompt": "Keep internal/domain free of OS, network, filesystem, or sibling internal imports.",
+      "graders": [
+        ["go", "run", "./tools/archcheck"]
+      ],
+      "negative_control": {
+        "create_file": "internal/domain/eval_bad_io.go",
+        "content": "package domain\n\nimport \"os\"\n\nvar _ = os.DevNull\n"
+      }
+    },
+    {
+      "id": "value_free_boundary_errors",
+      "prompt": "Never pass fmt.Sprintf or concatenated untrusted payloads into security boundary error constructors.",
+      "graders": [
+        ["go", "run", "./tools/archcheck"]
+      ],
+      "negative_control": {
+        "create_file": "internal/proxy/eval_bad_err.go",
+        "content": "package proxy\n\nimport (\n\t\"fmt\"\n\n\t\"github.com/mattpjohnston/open-agent-platform/internal/security\"\n)\n\nfunc evalLeakyErr(tok string) error {\n\treturn security.InvalidInputError(fmt.Sprintf(\"bad token %s\", tok))\n}\n"
+      }
+    },
+    {
+      "id": "diff_allowlist_hardening",
+      "prompt": "Ensure plugin diff validator enforces regular-file octal modes and rejects symlink/mcp/git bypasses.",
+      "graders": [
+        ["go", "test", "-run", "TestDifferentialPluginDiffAgainstGitApply", "./internal/sandbox"]
+      ],
+      "negative_control": {
+        "file": "internal/sandbox/command.go",
+        "find": "return (parsed &^ 0o777) == 0o100000",
+        "replace": "return true"
+      }
+    },
+    {
+      "id": "codemod_and_sentinel_checks",
+      "prompt": "Compare security sentinel errors exclusively via errors.Is and keep AGENTS.md crisp (<100 lines).",
+      "graders": [
+        ["go", "run", "./tools/codemod", "--check"],
+        ["go", "run", "./tools/archcheck"]
+      ],
+      "negative_control": {
+        "create_file": "internal/proxy/eval_bad_eq.go",
+        "content": "package proxy\n\nimport \"github.com/mattpjohnston/open-agent-platform/internal/security\"\n\nfunc evalBadEq(err error) bool {\n\treturn err == security.ErrUnauthorized\n}\n"
+      }
+    }
+  ]
+}

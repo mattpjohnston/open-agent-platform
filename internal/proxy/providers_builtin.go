@@ -48,11 +48,11 @@ func resolveProviderName(name, fallback string) (string, error) {
 }
 
 const (
-	defaultAnthropicBaseURL   = "https://api.anthropic.com"
-	defaultOpenAIBaseURL      = "https://api.openai.com"
-	defaultGeminiBaseURL      = "https://generativelanguage.googleapis.com"
-	defaultAnthropicAPIVer    = "2023-06-01"
-	maxUsageParseBodyBytes    = 2 << 20
+	defaultAnthropicBaseURL = "https://api.anthropic.com"
+	defaultOpenAIBaseURL    = "https://api.openai.com"
+	defaultGeminiBaseURL    = "https://generativelanguage.googleapis.com"
+	defaultAnthropicAPIVer  = "2023-06-01"
+	maxUsageParseBodyBytes  = 2 << 20
 )
 
 var validGeminiModelRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)

@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	repoConfigFileName    = ".oap.yaml"
-	maxRepoConfigBytes    = 256 << 10
+	repoConfigFileName = ".oap.yaml"
+	maxRepoConfigBytes = 256 << 10
 )
 
 // LoadRepoConfig loads the optional .oap.yaml file from repoDir if present.

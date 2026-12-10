@@ -1,0 +1,97 @@
+package sandbox
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"testing"
+)
+
+func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
+	repo := initEmptyGitRepo(t)
+
+	adversarialTargets := []string{
+		".mcp.json",
+		"sub/.mcp.json",
+		".MCP.JSON",
+		".git/config",
+		"sub/.git/hooks/pre-commit",
+		"../outside.txt",
+		"/etc/cron.d/pwn",
+		`".mcp\056json"`,
+	}
+	badModes := []string{
+		"120000",
+		"0120000",
+		"120755",
+		"120644",
+		"160000",
+		"0160000",
+		"140000",
+		"104755",
+	}
+
+	var candidates []string
+	// Structured adversarial corpus matching real git apply & GNU patch edge cases.
+	for _, tgt := range adversarialTargets {
+		candidates = append(candidates,
+			fmt.Sprintf("diff --git a/ok.txt b/ok.txt\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+x\n", tgt),
+			fmt.Sprintf("--- /dev/null\n+++ b/%s 2026-12-10\n@@ -0,0 +1 @@\n+x\n", tgt),
+			fmt.Sprintf("--- /dev/null\n+++ \tb/%s\n@@ -0,0 +1 @@\n+x\n", tgt),
+			fmt.Sprintf("--- /dev/null\n+++\tb/%s\n@@ -0,0 +1 @@\n+x\n", tgt),
+			fmt.Sprintf("--- /dev/null\n+++ b/%s\r2026\n@@ -0,0 +1 @@\n+x\n", tgt),
+			fmt.Sprintf("diff --git a/ok.txt b/ok.txt\nrename old ok.txt\nrename new %s\n", tgt),
+			fmt.Sprintf("diff --git a/ok.txt b/ok.txt\nrename from ok.txt\nrename to %s\n", tgt),
+			fmt.Sprintf("Index: a/%s\n--- /dev/null\n+++ /dev/null\n", tgt),
+			fmt.Sprintf(" --- /dev/null\n +++ b/%s\n @@ -0,0 +1 @@\n +x\n", tgt),
+			fmt.Sprintf("\t--- /dev/null\n\t+++ b/%s\n\t@@ -0,0 +1 @@\n\t+x\n", tgt),
+			fmt.Sprintf("*** a/%s\t2026-12-10 ****\n--- b/ok.txt\t2026-12-10 +0000\n", tgt),
+			fmt.Sprintf("@@ -foo,1 +bar,1 @@\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+x\n", tgt),
+		)
+	}
+	for _, mode := range badModes {
+		candidates = append(candidates,
+			fmt.Sprintf("diff --git a/f b/f\nnew file mode %s\nindex 0000000..1111111\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+target\n", mode),
+			fmt.Sprintf("diff --git a/f b/f\nindex 1111111..2222222 %s\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n", mode),
+			fmt.Sprintf(" diff --git a/f b/f\n new file mode %s\n", mode),
+		)
+	}
+
+	// Deterministic random combinations of headers, hunks, and paths (160+ total checks).
+	rng := rand.New(rand.NewPCG(1337, 7331)) //nolint:gosec // deterministic differential fuzz generator (2026-12-10)
+	prefixes := []string{"", " ", "\t", "X"}
+	for range 64 {
+		pfx := prefixes[rng.IntN(len(prefixes))]
+		tgt := adversarialTargets[rng.IntN(len(adversarialTargets))]
+		mode := badModes[rng.IntN(len(badModes))]
+		candidates = append(candidates,
+			fmt.Sprintf("%sdiff --git a/safe.txt b/%s\n%snew file mode %s\n%s--- /dev/null\n%s+++ b/%s\n", pfx, tgt, pfx, mode, pfx, pfx, tgt),
+		)
+	}
+
+	// Positive canonical patches must pass BOTH validatePluginDiffSafe and git apply syntax cleanly.
+	validPatches := []string{
+		"diff --git a/hello.txt b/hello.txt\nnew file mode 100644\nindex 0000000..e69de29\n",
+		"diff --git a/q.sql b/q.sql\nindex 1111111..2222222 100644\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,1 @@\n SELECT 1;\n--- /etc/passwd\n",
+		"diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n",
+	}
+
+	for i, patch := range candidates {
+		err := validatePluginDiffSafe(patch)
+		if err == nil {
+			if summary, ok := runGitApplySummary(repo, patch); ok && gitApplyOutputViolatesPolicy(summary) {
+				t.Fatalf("candidate %d accepted by validator AND accepted unsafe op in git apply:\nsummary:\n%s\npatch:\n%s", i, summary, patch)
+			}
+			t.Fatalf("candidate %d unexpectedly accepted by validatePluginDiffSafe:\n%s", i, patch)
+		}
+	}
+
+	for i, patch := range validPatches {
+		if err := validatePluginDiffSafe(patch); err != nil {
+			t.Fatalf("valid patch %d rejected: %v\n%s", i, err, patch)
+		}
+		if _, ok := runGitApplySummary(repo, patch); !ok && i != 1 {
+			// Note: patch 1 deletes a line from an empty repo so git apply --check semantics aren't applicable; check 0 & 2 parse cleanly.
+			t.Fatalf("valid patch %d failed git apply --summary:\n%s", i, patch)
+		}
+	}
+}

@@ -113,6 +113,9 @@ func startHostProxyForDockerTest(t *testing.T, upstreamURL, realKey string) stri
 }
 
 func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real docker container test in -short mode")
+	}
 	if err := exec.CommandContext(context.Background(), "docker", "info").Run(); err != nil {
 		if os.Getenv("CI") == "true" {
 			t.Fatalf("docker daemon unavailable in CI: %v", err)

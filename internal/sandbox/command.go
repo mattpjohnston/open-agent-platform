@@ -280,6 +280,9 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 }
 
 func validatePluginDiffSafe(diffText string) error {
+	if strings.ContainsRune(diffText, '\x00') {
+		return security.PathDeniedError("plugin diff contains NUL byte")
+	}
 	var oldRem, newRem int
 	var sawOldHeader, hunkAllowed bool
 	for _, line := range strings.Split(diffText, "\n") {

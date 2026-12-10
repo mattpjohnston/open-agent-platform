@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"math"
 	"sync"
 	"time"
 
@@ -28,39 +27,38 @@ type Breaker struct {
 	now         func() time.Time
 	startedAt   time.Time
 
-	mu          sync.Mutex
-	requests    int
-	spendUSD    float64
-	tripped     bool
-	trippedBy   string
+	mu        sync.Mutex
+	requests  int
+	spendUSD  float64
+	tripped   bool
+	trippedBy string
 }
 
 // NewBreaker constructs a Breaker enforcing zero limits in Craft Mode and configured
 // wall-time, request-count, and spend limits in Chore Mode.
 func NewBreaker(mode domain.RunMode, cfg BreakerConfig) (*Breaker, error) {
-	if !mode.Valid() {
-		return nil, security.InvalidInputError("invalid run mode for circuit breaker")
-	}
-	if math.IsNaN(cfg.MaxSpendUSD) || math.IsInf(cfg.MaxSpendUSD, 0) {
-		return nil, security.InvalidInputError("circuit breaker max_spend_usd must be finite")
-	}
-	if cfg.MaxDuration < 0 || cfg.MaxRequests < 0 || cfg.MaxSpendUSD < 0 {
-		return nil, security.InvalidInputError("circuit breaker limits must be non-negative")
-	}
-	if mode == domain.RunModeCraft {
-		if cfg.MaxDuration > 0 || cfg.MaxRequests > 0 || cfg.MaxSpendUSD > 0 {
+	vp, err := domain.NewValidPolicy(domain.Policy{
+		Mode:        mode,
+		MaxDuration: cfg.MaxDuration,
+		MaxRequests: cfg.MaxRequests,
+		MaxSpendUSD: cfg.MaxSpendUSD,
+	})
+	if err != nil {
+		if mode == domain.RunModeCraft {
 			return nil, security.InvalidInputError("craft mode forbids duration, request, or spend limits")
 		}
+		return nil, security.InvalidInputError("invalid circuit breaker policy")
 	}
+	pol := vp.Policy()
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &Breaker{
-		mode:        mode,
-		maxDuration: cfg.MaxDuration,
-		maxRequests: cfg.MaxRequests,
-		maxSpendUSD: cfg.MaxSpendUSD,
+		mode:        pol.Mode,
+		maxDuration: pol.MaxDuration,
+		maxRequests: pol.MaxRequests,
+		maxSpendUSD: pol.MaxSpendUSD,
 		now:         nowFn,
 		startedAt:   nowFn(),
 	}, nil
@@ -107,12 +105,16 @@ func (b *Breaker) Trip(reason string) {
 
 // Allow checks whether another request may proceed and increments request count in Chore Mode.
 func (b *Breaker) Allow() error {
-	if b == nil || b.mode == domain.RunModeCraft {
+	if b == nil {
 		return nil
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	if b.mode == domain.RunModeCraft {
+		return security.CheckInvariant(!b.tripped, "craft mode breaker must never trip")
+	}
 
 	if b.tripped {
 		return security.CircuitTrippedError(b.trippedBy)
