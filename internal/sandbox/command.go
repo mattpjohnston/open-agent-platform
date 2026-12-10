@@ -358,6 +358,16 @@ func validatePluginDiffSafe(diffText string) error {
 				return err
 			}
 			sawOldHeader, hunkAllowed = false, false
+		case strings.HasPrefix(line, "rename old "):
+			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename old ")); err != nil {
+				return err
+			}
+			sawOldHeader, hunkAllowed = false, false
+		case strings.HasPrefix(line, "rename new "):
+			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename new ")); err != nil {
+				return err
+			}
+			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "copy from "):
 			if err := checkPluginDiffPath(strings.TrimPrefix(line, "copy from ")); err != nil {
 				return err
@@ -554,7 +564,33 @@ func checkUnifiedHeaderPath(raw string) error {
 	if before, _, hasTab := strings.Cut(raw, "\t"); hasTab {
 		raw = before
 	}
-	return checkPluginDiffPath(raw)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "/dev/null" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		tok, _, ok := readDiffToken(trimmed)
+		if !ok {
+			return security.PathDeniedError("plugin diff contains malformed quoted path")
+		}
+		return checkPluginDiffPath(tok)
+	}
+	if err := checkPluginDiffPath(trimmed); err != nil {
+		return err
+	}
+	// Traditional unified headers use space-delimited dates/timestamps accepted by
+	// git apply/patch; validate every space-delimited prefix as well.
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == ' ' {
+			prefix := strings.TrimSpace(trimmed[:i])
+			if prefix != "" {
+				if err := checkPluginDiffPath(prefix); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func checkPluginDiffPath(raw string) error {

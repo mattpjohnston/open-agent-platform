@@ -259,6 +259,54 @@ func runMockSandboxPlugin() int {
 			})
 			return 0
 		}
+	case "diff-rename-old-new-mcp":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/tmp.txt b/tmp.txt\nrename old tmp.txt\nrename new .mcp.json\n",
+			})
+			return 0
+		}
+	case "diff-rename-old-git":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/tmp.txt b/tmp.txt\nrename old .git/hooks/post-checkout\nrename new tmp.txt\n",
+			})
+			return 0
+		}
+	case "diff-space-ts-mcp":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "--- /dev/null\n+++ b/.mcp.json 2026-12-10\n@@ -0,0 +1 @@\n+{}\n",
+			})
+			return 0
+		}
+	case "diff-space-ts-dir-mcp":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "--- /dev/null\n+++ b/dir with space/.mcp.json 2026-12-10 01:02:03 +0000\n@@ -0,0 +1 @@\n+{}\n",
+			})
+			return 0
+		}
+	case "diff-space-ts-old-git":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "--- a/sub/.git 2026-12-10\n+++ /dev/null\n",
+			})
+			return 0
+		}
+	case "diff-quoted-space-ts-mcp":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "--- /dev/null\n+++ \"b/.mcp\\056json\" 2026-12-10\n",
+			})
+			return 0
+		}
 	}
 
 	switch req.Op {
@@ -510,6 +558,12 @@ func TestCommandRunnerPluginProtocolAndSecurityChecks(t *testing.T) {
 		{"diff-preamble-spaced-hunk", security.ErrPathDenied},
 		{"diff-preamble-signed-hunk", security.ErrPathDenied},
 		{"diff-after-valid-blank-hunk", security.ErrPathDenied},
+		{"diff-rename-old-new-mcp", security.ErrPathDenied},
+		{"diff-rename-old-git", security.ErrPathDenied},
+		{"diff-space-ts-mcp", security.ErrPathDenied},
+		{"diff-space-ts-dir-mcp", security.ErrPathDenied},
+		{"diff-space-ts-old-git", security.ErrPathDenied},
+		{"diff-quoted-space-ts-mcp", security.ErrPathDenied},
 	} {
 		t.Setenv("OAP_TEST_PLUGIN_MODE", tc.mode)
 		if _, derr := runner.ExtractDiff(ctx, inst); !errors.Is(derr, tc.want) {
