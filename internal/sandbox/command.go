@@ -336,18 +336,28 @@ func validatePluginDiffSafe(diffText string) error {
 			return security.PathDeniedError("plugin diff contains unscannable binary patch")
 		case hasForbiddenDiffModeLine(line):
 			return security.SymlinkBlockedError("plugin_diff_forbidden_mode")
-		case strings.HasPrefix(line, "+++ "):
-			if err := checkUnifiedHeaderPath(strings.TrimPrefix(line, "+++ ")); err != nil {
+		case strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "+++\t"):
+			if err := checkUnifiedHeaderPath(line[3:]); err != nil {
 				return err
 			}
 			hunkAllowed = sawOldHeader
 			sawOldHeader = false
-		case strings.HasPrefix(line, "--- "):
-			if err := checkUnifiedHeaderPath(strings.TrimPrefix(line, "--- ")); err != nil {
+		case strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "---\t"):
+			if err := checkUnifiedHeaderPath(line[3:]); err != nil {
 				return err
 			}
 			sawOldHeader = true
 			hunkAllowed = false
+		case strings.HasPrefix(line, "Index:"):
+			if err := checkUnifiedHeaderPath(strings.TrimPrefix(line, "Index:")); err != nil {
+				return err
+			}
+			sawOldHeader, hunkAllowed = false, false
+		case (strings.HasPrefix(line, "*** ") || strings.HasPrefix(line, "***\t")) && !strings.HasSuffix(line, " ****"):
+			if err := checkUnifiedHeaderPath(line[3:]); err != nil {
+				return err
+			}
+			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "rename from "):
 			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename from ")); err != nil {
 				return err
@@ -480,28 +490,53 @@ func hasForbiddenDiffModeLine(line string) bool {
 	return false
 }
 
+func hasASCIIControlBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func checkDiffGitLine(rest string) error {
+	if hasASCIIControlBytes(rest) {
+		return security.PathDeniedError("plugin diff header contains control characters")
+	}
 	trimmed := strings.TrimSpace(rest)
 	if trimmed == "" {
 		return security.PathDeniedError("plugin diff header missing paths")
 	}
 	if strings.HasPrefix(trimmed, "\"") {
-		p1, p2, rem, ok := splitQuotedOrSimplePair(trimmed)
-		if !ok || strings.TrimSpace(rem) != "" {
+		p1, after, ok := readDiffToken(trimmed)
+		if !ok {
 			return security.PathDeniedError("plugin diff contains malformed git header")
+		}
+		after = strings.TrimSpace(after)
+		if after == "" {
+			return security.PathDeniedError("plugin diff contains malformed git header")
+		}
+		p2 := after
+		if strings.HasPrefix(after, "\"") {
+			tok2, rem, ok2 := readDiffToken(after)
+			if !ok2 || strings.TrimSpace(rem) != "" {
+				return security.PathDeniedError("plugin diff contains malformed git header")
+			}
+			p2 = tok2
 		}
 		if err := checkPluginDiffPath(p1); err != nil {
 			return err
 		}
 		return checkPluginDiffPath(p2)
 	}
-	// Check every unquoted split at " b/" boundary so multi-space paths cannot hide restricted targets.
+	// Check every mixed-quote split (" \"") and every unquoted " b/" split so
+	// multi-space or mixed-quote paths cannot hide restricted targets.
 	validatedAny := false
 	for i := 0; i < len(trimmed); i++ {
-		if i > 0 && trimmed[i] == ' ' && strings.HasPrefix(trimmed[i+1:], "b/") {
+		if i > 0 && trimmed[i] == ' ' && strings.HasPrefix(trimmed[i+1:], "\"") {
 			p1 := trimmed[:i]
-			p2 := trimmed[i+1:]
-			if strings.HasPrefix(p1, "a/") {
+			p2, rem, ok := readDiffToken(trimmed[i+1:])
+			if ok && strings.TrimSpace(rem) == "" {
 				if err := checkPluginDiffPath(p1); err != nil {
 					return err
 				}
@@ -509,6 +544,23 @@ func checkDiffGitLine(rest string) error {
 					return err
 				}
 				validatedAny = true
+			}
+		}
+	}
+	if !strings.ContainsRune(trimmed, '"') {
+		for i := 0; i < len(trimmed); i++ {
+			if i > 0 && trimmed[i] == ' ' && strings.HasPrefix(trimmed[i+1:], "b/") {
+				p1 := trimmed[:i]
+				p2 := trimmed[i+1:]
+				if strings.HasPrefix(p1, "a/") {
+					if err := checkPluginDiffPath(p1); err != nil {
+						return err
+					}
+					if err := checkPluginDiffPath(p2); err != nil {
+						return err
+					}
+					validatedAny = true
+				}
 			}
 		}
 	}
@@ -561,11 +613,21 @@ func readDiffToken(s string) (string, string, bool) {
 }
 
 func checkUnifiedHeaderPath(raw string) error {
-	if before, _, hasTab := strings.Cut(raw, "\t"); hasTab {
-		raw = before
+	for i := 0; i < len(raw); i++ {
+		if (raw[i] < 0x20 && raw[i] != '\t') || raw[i] == 0x7f {
+			return security.PathDeniedError("plugin diff header contains control characters")
+		}
 	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "/dev/null" {
+	// Strip leading horizontal whitespace before splitting on \t timestamp delimiter.
+	trimmed := strings.TrimLeft(raw, " \t")
+	if before, _, hasTab := strings.Cut(trimmed, "\t"); hasTab {
+		trimmed = before
+	}
+	trimmed = strings.TrimRight(trimmed, " ")
+	if trimmed == "" {
+		return security.PathDeniedError("plugin diff header missing path")
+	}
+	if trimmed == "/dev/null" {
 		return nil
 	}
 	if strings.HasPrefix(trimmed, "\"") {
@@ -594,23 +656,30 @@ func checkUnifiedHeaderPath(raw string) error {
 }
 
 func checkPluginDiffPath(raw string) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "/dev/null" {
+	// Trim only ASCII space so embedded/trailing control characters (\r, \t, \v, \f)
+	// are rejected explicitly rather than hidden from path inspection.
+	trimmed := strings.Trim(raw, " ")
+	if trimmed == "" {
+		return security.PathDeniedError("plugin diff header missing path")
+	}
+	if trimmed == "/dev/null" {
 		return nil
 	}
-	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsRune(trimmed, '\\') {
-		if !strings.HasPrefix(trimmed, "\"") {
+	if hasASCIIControlBytes(trimmed) {
+		return security.PathDeniedError("plugin diff references forbidden path syntax")
+	}
+	if !strings.HasPrefix(trimmed, "\"") {
+		if strings.ContainsRune(trimmed, '\\') || strings.ContainsRune(trimmed, '"') {
 			return security.PathDeniedError("plugin diff references forbidden path syntax")
 		}
-	}
-	if strings.HasPrefix(trimmed, "\"") {
+	} else {
 		unq, err := strconv.Unquote(trimmed)
 		if err != nil {
 			return security.PathDeniedError("plugin diff contains malformed quoted path")
 		}
 		trimmed = unq
 	}
-	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsRune(trimmed, '\\') {
+	if hasASCIIControlBytes(trimmed) || strings.ContainsRune(trimmed, '\\') {
 		return security.PathDeniedError("plugin diff references forbidden path syntax")
 	}
 	trimmed = strings.TrimPrefix(trimmed, "a/")
