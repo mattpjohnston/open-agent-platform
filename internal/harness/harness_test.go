@@ -635,7 +635,7 @@ func TestACPAdapterHandshakeStreamingSteerCancelAndErrors(t *testing.T) {
 			}
 		}
 		code, err := sess.Wait()
-		if err != nil || code != 0 || len(summaries) < 2 {
+		if err != nil || code != 0 || len(summaries) != 2 || summaries[0] != "turn-1:step one" || summaries[1] != "turn-2:steer two" {
 			t.Fatalf("acp steer failed: code=%d err=%v updates=%v", code, err, summaries)
 		}
 	})

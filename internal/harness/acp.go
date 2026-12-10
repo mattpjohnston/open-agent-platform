@@ -154,7 +154,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		pendingMu.Unlock()
 	}
 
-	callRPC := func(callCtx context.Context, method string, params any) (acpRPCEnvelope, error) {
+	startRPC := func(method string, params any) (int64, chan acpRPCEnvelope, error) {
 		id := nextID.Add(1)
 		respCh := make(chan acpRPCEnvelope, 1)
 
@@ -162,17 +162,11 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		select {
 		case <-stdoutDone:
 			pendingMu.Unlock()
-			return acpRPCEnvelope{}, security.PluginFailedError("acp stdout stream closed")
+			return 0, nil, security.PluginFailedError("acp stdout stream closed")
 		default:
 			pending[id] = respCh
 		}
 		pendingMu.Unlock()
-
-		removePending := func() {
-			pendingMu.Lock()
-			delete(pending, id)
-			pendingMu.Unlock()
-		}
 
 		req := map[string]any{
 			"jsonrpc": "2.0",
@@ -181,12 +175,21 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			"params":  params,
 		}
 		if werr := writeJSONLine(req); werr != nil {
-			removePending()
-			return acpRPCEnvelope{}, werr
+			pendingMu.Lock()
+			delete(pending, id)
+			pendingMu.Unlock()
+			return 0, nil, werr
 		}
+		return id, respCh, nil
+	}
 
-		select {
-		case resp, ok := <-respCh:
+	awaitRPC := func(callCtx context.Context, id int64, respCh chan acpRPCEnvelope) (acpRPCEnvelope, error) {
+		removePending := func() {
+			pendingMu.Lock()
+			delete(pending, id)
+			pendingMu.Unlock()
+		}
+		checkResp := func(resp acpRPCEnvelope, ok bool) (acpRPCEnvelope, error) {
 			if !ok {
 				if perr := getProtocolErr(); perr != nil {
 					return acpRPCEnvelope{}, perr
@@ -197,8 +200,27 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 				return acpRPCEnvelope{}, security.PluginFailedError("acp agent returned json-rpc error")
 			}
 			return resp, nil
+		}
+
+		// Prefer an already-delivered response over stdoutDone if both became ready.
+		select {
+		case resp, ok := <-respCh:
+			return checkResp(resp, ok)
+		default:
+		}
+
+		select {
+		case resp, ok := <-respCh:
+			return checkResp(resp, ok)
 		case <-stdoutDone:
 			removePending()
+			select {
+			case resp, ok := <-respCh:
+				if ok {
+					return checkResp(resp, ok)
+				}
+			default:
+			}
 			if perr := getProtocolErr(); perr != nil {
 				return acpRPCEnvelope{}, perr
 			}
@@ -207,6 +229,14 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			removePending()
 			return acpRPCEnvelope{}, security.PluginFailedError("acp request canceled or timed out")
 		}
+	}
+
+	callRPC := func(callCtx context.Context, method string, params any) (acpRPCEnvelope, error) {
+		id, respCh, rerr := startRPC(method, params)
+		if rerr != nil {
+			return acpRPCEnvelope{}, rerr
+		}
+		return awaitRPC(callCtx, id, respCh)
 	}
 
 	var (
@@ -382,6 +412,26 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		},
 	})
 
+	var (
+		initID     int64
+		initRespCh chan acpRPCEnvelope
+	)
+	if cfg.Prompt != "" {
+		// Dispatch initial prompt synchronously before Start returns so immediate
+		// SendInput / CloseInput calls cannot overtake it on slow runners.
+		var serr error
+		initID, initRespCh, serr = startRPC("session/prompt", map[string]any{
+			"sessionId": sessionID,
+			"prompt": []map[string]string{
+				{"type": "text", "text": cfg.Prompt},
+			},
+		})
+		if serr != nil {
+			cleanupFailedHandshake()
+			return nil, serr
+		}
+	}
+
 	var ctxWatchWG sync.WaitGroup
 	ctxWatchWG.Add(1)
 	go func() { //nolint:gosec // fresh grace timeout after parent ctx cancellation to send session/cancel (2026-12-10)
@@ -399,15 +449,10 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		promptWG.Add(1)
 		go func() {
 			defer promptWG.Done()
-			resp, perr := callRPC(procCtx, "session/prompt", map[string]any{
-				"sessionId": sessionID,
-				"prompt": []map[string]string{
-					{"type": "text", "text": cfg.Prompt},
-				},
-			})
-			if perr != nil {
+			resp, rerr := awaitRPC(procCtx, initID, initRespCh)
+			if rerr != nil {
 				if !sess.stopping.Load() {
-					recordProtocolErr(perr)
+					recordProtocolErr(rerr)
 				}
 				cancel()
 				return
