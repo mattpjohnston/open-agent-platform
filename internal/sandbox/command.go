@@ -285,27 +285,18 @@ func validatePluginDiffSafe(diffText string) error {
 		switch {
 		case line == "GIT binary patch" || strings.HasPrefix(line, "Binary files "):
 			return security.PathDeniedError("plugin diff contains unscannable binary patch")
-		case strings.HasPrefix(line, "new file mode 120000") ||
-			strings.HasPrefix(line, "new mode 120000") ||
-			strings.HasPrefix(line, "deleted file mode 120000") ||
-			strings.HasPrefix(line, "old mode 120000"):
-			return security.SymlinkBlockedError("plugin_diff_symlink")
+		case hasForbiddenDiffModeLine(line):
+			return security.SymlinkBlockedError("plugin_diff_forbidden_mode")
 		case strings.HasPrefix(line, "diff --git "):
-			rest := strings.TrimPrefix(line, "diff --git ")
-			if p1, p2, ok := splitDiffPair(rest); ok {
-				if err := checkPluginDiffPath(p1); err != nil {
-					return err
-				}
-				if err := checkPluginDiffPath(p2); err != nil {
-					return err
-				}
+			if err := checkDiffGitLine(strings.TrimPrefix(line, "diff --git ")); err != nil {
+				return err
 			}
 		case strings.HasPrefix(line, "+++ "):
-			if err := checkPluginDiffPath(strings.TrimPrefix(line, "+++ ")); err != nil {
+			if err := checkUnifiedHeaderPath(strings.TrimPrefix(line, "+++ ")); err != nil {
 				return err
 			}
 		case strings.HasPrefix(line, "--- "):
-			if err := checkPluginDiffPath(strings.TrimPrefix(line, "--- ")); err != nil {
+			if err := checkUnifiedHeaderPath(strings.TrimPrefix(line, "--- ")); err != nil {
 				return err
 			}
 		case strings.HasPrefix(line, "rename from "):
@@ -329,17 +320,83 @@ func validatePluginDiffSafe(diffText string) error {
 	return nil
 }
 
-func splitDiffPair(rest string) (string, string, bool) {
+func hasForbiddenDiffModeLine(line string) bool {
+	for _, prefix := range []string{"new file mode ", "new mode ", "deleted file mode ", "old mode "} {
+		if strings.HasPrefix(line, prefix) {
+			mode := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			if mode == "120000" || mode == "160000" {
+				return true
+			}
+		}
+	}
+	if strings.HasPrefix(line, "index ") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 {
+			mode := fields[len(fields)-1]
+			if mode == "120000" || mode == "160000" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkDiffGitLine(rest string) error {
+	trimmed := strings.TrimSpace(rest)
+	if trimmed == "" {
+		return security.PathDeniedError("plugin diff header missing paths")
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		p1, p2, rem, ok := splitQuotedOrSimplePair(trimmed)
+		if !ok || strings.TrimSpace(rem) != "" {
+			return security.PathDeniedError("plugin diff contains malformed git header")
+		}
+		if err := checkPluginDiffPath(p1); err != nil {
+			return err
+		}
+		return checkPluginDiffPath(p2)
+	}
+	// Check every unquoted split at " b/" boundary so multi-space paths cannot hide restricted targets.
+	validatedAny := false
+	for i := 0; i < len(trimmed); i++ {
+		if i > 0 && trimmed[i] == ' ' && strings.HasPrefix(trimmed[i+1:], "b/") {
+			p1 := trimmed[:i]
+			p2 := trimmed[i+1:]
+			if strings.HasPrefix(p1, "a/") {
+				if err := checkPluginDiffPath(p1); err != nil {
+					return err
+				}
+				if err := checkPluginDiffPath(p2); err != nil {
+					return err
+				}
+				validatedAny = true
+			}
+		}
+	}
+	if validatedAny {
+		return nil
+	}
+	p1, p2, rem, ok := splitQuotedOrSimplePair(trimmed)
+	if !ok || strings.TrimSpace(rem) != "" {
+		return security.PathDeniedError("plugin diff contains malformed git header")
+	}
+	if err := checkPluginDiffPath(p1); err != nil {
+		return err
+	}
+	return checkPluginDiffPath(p2)
+}
+
+func splitQuotedOrSimplePair(rest string) (string, string, string, bool) {
 	rest = strings.TrimSpace(rest)
 	first, after, ok := readDiffToken(rest)
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
-	second, _, ok := readDiffToken(strings.TrimSpace(after))
+	second, rem, ok := readDiffToken(strings.TrimSpace(after))
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
-	return first, second, true
+	return first, second, rem, true
 }
 
 func readDiffToken(s string) (string, string, bool) {
@@ -364,10 +421,22 @@ func readDiffToken(s string) (string, string, bool) {
 	return s, "", true
 }
 
+func checkUnifiedHeaderPath(raw string) error {
+	if before, _, hasTab := strings.Cut(raw, "\t"); hasTab {
+		raw = before
+	}
+	return checkPluginDiffPath(raw)
+}
+
 func checkPluginDiffPath(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "/dev/null" {
 		return nil
+	}
+	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsRune(trimmed, '\\') {
+		if !strings.HasPrefix(trimmed, "\"") {
+			return security.PathDeniedError("plugin diff references forbidden path syntax")
+		}
 	}
 	if strings.HasPrefix(trimmed, "\"") {
 		unq, err := strconv.Unquote(trimmed)
@@ -376,10 +445,16 @@ func checkPluginDiffPath(raw string) error {
 		}
 		trimmed = unq
 	}
+	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsRune(trimmed, '\\') {
+		return security.PathDeniedError("plugin diff references forbidden path syntax")
+	}
 	trimmed = strings.TrimPrefix(trimmed, "a/")
 	trimmed = strings.TrimPrefix(trimmed, "b/")
+	if strings.HasPrefix(trimmed, "/") {
+		return security.PathDeniedError("plugin diff references absolute path")
+	}
 	for _, seg := range strings.Split(path.Clean(trimmed), "/") {
-		if seg == ".mcp.json" || seg == ".git" || seg == ".." {
+		if strings.EqualFold(seg, ".mcp.json") || strings.EqualFold(seg, ".git") || seg == ".." {
 			return security.PathDeniedError("plugin diff references forbidden path")
 		}
 	}

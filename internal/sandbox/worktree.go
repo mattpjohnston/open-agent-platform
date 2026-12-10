@@ -68,6 +68,11 @@ func CreateSnapshot(ctx context.Context, runID, repoDir, workRoot string) (*Snap
 	if strings.TrimSpace(parent) == "" {
 		parent = os.TempDir()
 	}
+	absParent, err := filepath.Abs(parent)
+	if err != nil {
+		return nil, security.InvalidInputError("cannot resolve snapshot root directory")
+	}
+	parent = absParent
 	if err := os.MkdirAll(parent, 0o750); err != nil {
 		return nil, security.InvalidInputError("cannot prepare snapshot root directory")
 	}
@@ -213,10 +218,10 @@ func extractTarArchiveSafe(archive []byte, dstRoot string) error {
 // no nested .git files/directories, and no escaping/looping/broken symlinks outside top-level .git.
 func VerifyCleanWorkspaceTree(root string) error {
 	return walkNonGitTree(root, func(_ string, d fs.DirEntry, fullPath string) error {
-		if d.Name() == ".mcp.json" {
+		if strings.EqualFold(d.Name(), ".mcp.json") {
 			return security.PathDeniedError("workspace contains banned .mcp.json")
 		}
-		if d.Name() == ".git" {
+		if strings.EqualFold(d.Name(), ".git") {
 			return security.PathDeniedError("workspace contains restricted nested .git entry")
 		}
 		if d.Type()&os.ModeSymlink != 0 {
@@ -373,10 +378,10 @@ func stageDirWithinRoot(srcRootPath string, srcObj *os.Root, dstRoot, relDir str
 
 	for _, d := range entries {
 		name := d.Name()
-		if name == ".mcp.json" {
+		if strings.EqualFold(name, ".mcp.json") {
 			return security.PathDeniedError("workspace contains banned .mcp.json")
 		}
-		if name == ".git" {
+		if strings.EqualFold(name, ".git") {
 			if relDir == "." {
 				continue
 			}
@@ -420,6 +425,22 @@ func stageDirWithinRoot(srcRootPath string, srcObj *os.Root, dstRoot, relDir str
 			}
 		default:
 			return security.PathDeniedError("workspace contains unsupported special file")
+		}
+	}
+	return nil
+}
+
+func clearNonGitWorkspaceEntries(workDir string) error {
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		return security.InvalidInputError("cannot inspect sandbox work directory")
+	}
+	for _, entry := range entries {
+		if entry.Name() == ".git" {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(workDir, entry.Name())); err != nil {
+			return security.InvalidInputError("cannot reset sandbox work directory for setup overlay")
 		}
 	}
 	return nil

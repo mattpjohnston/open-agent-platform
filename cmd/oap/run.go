@@ -467,6 +467,11 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	if strings.TrimSpace(stateDir) == "" {
 		stateDir = defaultStateDir()
 	}
+	absStateDir, err := filepath.Abs(stateDir)
+	if err != nil {
+		return resolvedRunSetup{}, security.InvalidInputError("cannot resolve state directory")
+	}
+	stateDir = absStateDir
 
 	return resolvedRunSetup{
 		absRepo:   absRepo,

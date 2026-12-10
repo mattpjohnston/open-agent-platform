@@ -188,12 +188,12 @@ func (s *Session) abortWaiters() {
 	s.mu.Unlock()
 }
 
-func (s *Session) emit(ev domain.Event) {
+func (s *Session) emit(ev domain.Event) bool {
 	if ev.Type != "security.redacted" && ev.Type != "security.blocked" {
 		if err := s.scanEventFields(ev); err != nil {
 			if errors.Is(err, security.ErrCanaryLeak) {
 				s.triggerCanaryAbort(err)
-				return
+				return false
 			}
 			streamName := ""
 			if ev.Metadata != nil {
@@ -216,7 +216,7 @@ func (s *Session) emit(ev domain.Event) {
 	finished := s.finished
 	s.mu.Unlock()
 	if finished {
-		return
+		return false
 	}
 
 	s.nextSeq++
@@ -238,7 +238,7 @@ func (s *Session) emit(ev domain.Event) {
 		case <-s.hardStop:
 		default:
 		}
-		return
+		return true
 	}
 
 	select {
@@ -246,6 +246,7 @@ func (s *Session) emit(ev domain.Event) {
 	case <-s.stopCh:
 	case <-s.hardStop:
 	}
+	return true
 }
 
 func (s *Session) scanEventFields(ev domain.Event) error {
@@ -286,12 +287,11 @@ func (s *Session) emitSafeLine(eventType, streamName, rawLine string, extraMeta 
 	if streamName != "" {
 		meta["stream"] = streamName
 	}
-	s.emit(domain.Event{
+	return s.emit(domain.Event{
 		Type:     eventType,
 		Summary:  strings.TrimRight(rawLine, "\r"),
 		Metadata: meta,
 	})
-	return true
 }
 
 func (s *Session) scanSecurity(raw []byte) error {
@@ -360,12 +360,13 @@ func (s *Session) finish(code int, runErr error) {
 		Metadata: meta,
 	})
 
+	s.emitMu.Lock()
 	s.mu.Lock()
 	s.finished = true
 	s.mu.Unlock()
-
 	close(s.events)
 	close(s.done)
+	s.emitMu.Unlock()
 }
 
 func validateStartConfig(cfg StartConfig) (*security.SecretBackstop, []string, error) {

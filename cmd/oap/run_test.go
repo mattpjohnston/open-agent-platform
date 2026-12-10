@@ -357,6 +357,28 @@ for line in sys.stdin:
 			t.Fatalf("unexpected docker ACP diff (code=%d):\n%s", diffCode, string(diffOut))
 		}
 	})
+
+	t.Run("relative --state-dir works cleanly with --runner docker bind mounts", func(t *testing.T) {
+		workDir := t.TempDir()
+		relCmd := exec.CommandContext(ctx, oapBin, //nolint:gosec // executes built oap binary under test (2026-12-10)
+			"--json", "run",
+			"--repo", repo,
+			"--runner", "docker",
+			"--image", "alpine:latest",
+			"--verify", "",
+			"--state-dir", "./relstate",
+			"--", "true",
+		)
+		relCmd.Dir = workDir
+		out, err := relCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("relative --state-dir docker run failed: %v\n%s", err, string(out))
+		}
+		var res runResultInfo
+		if err := json.Unmarshal(out, &res); err != nil || res.Status != domain.RunStatusSucceeded {
+			t.Fatalf("unexpected relative state-dir result: err=%v out=%s", err, string(out))
+		}
+	})
 }
 
 func TestCLIRunDirectACPAndFollowLogs(t *testing.T) {

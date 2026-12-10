@@ -50,8 +50,14 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 	if strings.TrimSpace(spec.ProxySocketPath) == "" {
 		return nil, security.InvalidInputError("docker runner requires proxy socket path")
 	}
+	if err := validateSocketDirSafe(spec.ProxySocketPath); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(spec.ShimBinaryPath) == "" {
 		return nil, security.InvalidInputError("docker runner requires shim binary path")
+	}
+	if _, err := os.Stat(spec.ShimBinaryPath); err != nil {
+		return nil, security.InvalidInputError("shim binary path is unavailable")
 	}
 	if spec.Backstop == nil {
 		spec.Backstop = security.NewSecretBackstop()
@@ -201,6 +207,13 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 	if env == nil {
 		return nil, security.InvalidInputError("prepared environment must not be nil")
 	}
+	cleanupOnStartFail := true
+	defer func() {
+		if cleanupOnStartFail {
+			d.cleanupPreparedEnv(env)
+		}
+	}()
+
 	if err := validateSandboxID(env.RunID); err != nil {
 		return nil, err
 	}
@@ -214,13 +227,6 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 		return nil, security.InvalidInputError("shim binary path is unavailable")
 	}
 
-	cleanupOnStartFail := true
-	defer func() {
-		if cleanupOnStartFail {
-			d.cleanupPreparedEnv(env)
-		}
-	}()
-
 	snap, err := CreateSnapshot(ctx, env.RunID, env.RepoDir, env.WorkRoot)
 	if err != nil {
 		return nil, err
@@ -233,6 +239,9 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 	}()
 
 	if env.SetupDir != "" {
+		if err := clearNonGitWorkspaceEntries(snap.WorkDir); err != nil {
+			return nil, err
+		}
 		if err := stageCleanTree(env.SetupDir, snap.WorkDir); err != nil {
 			return nil, err
 		}
@@ -380,8 +389,14 @@ func (d *DockerRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte,
 		return nil, security.InvalidInputError("docker sandbox workspace is unavailable")
 	}
 	if strings.TrimSpace(inst.ContainerID) != "" {
-		runningOut, ierr := runDockerCommand(ctx, "inspect", "-f", "{{.State.Running}}", inst.ContainerID)
-		if ierr == nil && strings.TrimSpace(string(runningOut)) == "true" {
+		stateOut, ierr := runDockerCommand(ctx, "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", inst.ContainerID)
+		if ierr != nil {
+			return nil, security.UpstreamFailedError("cannot inspect docker container state before diff extraction")
+		}
+		fields := strings.Fields(string(stateOut))
+		running := len(fields) >= 1 && fields[0] == "true"
+		paused := len(fields) >= 2 && fields[1] == "true"
+		if running && !paused {
 			if err := runDockerChecked(ctx, "pause", inst.ContainerID); err != nil {
 				return nil, security.UpstreamFailedError("cannot quiesce running container before diff extraction")
 			}

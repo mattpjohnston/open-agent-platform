@@ -74,7 +74,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 	}
 	cfg.Backstop = backstop
 
-	sessCtx, cancel := context.WithCancel(ctx)
+	procCtx, cancel := context.WithCancel(context.Background())
 	sess := newSession(cfg, cancel)
 
 	stdinR, stdinW, perr := os.Pipe()
@@ -219,7 +219,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 	execWG.Add(1)
 	go func() {
 		defer execWG.Done()
-		code, rerr := cfg.Runner.Exec(sessCtx, cfg.Instance, sandbox.ExecRequest{
+		code, rerr := cfg.Runner.Exec(procCtx, cfg.Instance, sandbox.ExecRequest{
 			Argv:   cfg.Command,
 			Env:    env,
 			Stdin:  stdinR,
@@ -283,7 +283,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		readersWG.Wait()
 	}
 
-	hsCtx, hsCancel := context.WithTimeout(sessCtx, acpHandshakeTimeout)
+	hsCtx, hsCancel := context.WithTimeout(ctx, acpHandshakeTimeout)
 	defer hsCancel()
 
 	initResp, herr := callRPC(hsCtx, "initialize", map[string]any{
@@ -382,11 +382,24 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		},
 	})
 
+	var ctxWatchWG sync.WaitGroup
+	ctxWatchWG.Add(1)
+	go func() { //nolint:gosec // fresh grace timeout after parent ctx cancellation to send session/cancel (2026-12-10)
+		defer ctxWatchWG.Done()
+		select {
+		case <-ctx.Done():
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), acpCancelGrace+time.Second)
+			_ = sess.Stop(stopCtx)
+			stopCancel()
+		case <-procCtx.Done():
+		}
+	}()
+
 	if cfg.Prompt != "" {
 		promptWG.Add(1)
 		go func() {
 			defer promptWG.Done()
-			resp, perr := callRPC(sessCtx, "session/prompt", map[string]any{
+			resp, perr := callRPC(procCtx, "session/prompt", map[string]any{
 				"sessionId": sessionID,
 				"prompt": []map[string]string{
 					{"type": "text", "text": cfg.Prompt},
@@ -435,6 +448,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			runErr = perr
 		}
 		sess.finish(code, runErr)
+		ctxWatchWG.Wait()
 	}()
 
 	return sess, nil
@@ -482,8 +496,11 @@ func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onAgentReq 
 	for {
 		line, err := br.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			drainAndScanRemainder(br, line, sess)
+			if scanErr := sess.scanSecurity(line); errors.Is(scanErr, security.ErrCanaryLeak) {
+				sess.triggerCanaryAbort(scanErr)
+			}
 			onFatal(security.PluginFailedError("acp stdout message exceeded maximum size"))
+			drainAndScanRemainder(br, line, sess)
 			return
 		}
 		trimmed := bytes.TrimSpace(line)
@@ -499,12 +516,11 @@ func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onAgentReq 
 }
 
 func drainAndScanRemainder(br *bufio.Reader, firstChunk []byte, sess *Session) {
-	if err := sess.scanSecurity(firstChunk); errors.Is(err, security.ErrCanaryLeak) {
-		sess.triggerCanaryAbort(err)
-	}
 	tail := tailOverlapBytes(firstChunk)
-	for {
+	var scanned int
+	for scanned < 4*acpMaxLineBytes {
 		chunk, err := br.ReadSlice('\n')
+		scanned += len(chunk)
 		combined := make([]byte, len(tail)+len(chunk))
 		copy(combined, tail)
 		copy(combined[len(tail):], chunk)
@@ -594,6 +610,9 @@ func scanJSONAny(sess *Session, v any) error {
 	case map[string]any:
 		for k, item := range x {
 			if err := sess.scanSecurity([]byte(k)); err != nil {
+				if errors.Is(err, security.ErrCanaryLeak) {
+					sess.triggerCanaryAbort(err)
+				}
 				return err
 			}
 			if err := scanJSONAny(sess, item); err != nil {

@@ -107,6 +107,54 @@ func runMockSandboxPlugin() int {
 			})
 			return 0
 		}
+	case "diff-tab-mcp":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "--- a/x\n+++ b/.mcp.json\t2026-12-10 00:00:00 +0000\n+{}\n",
+			})
+			return 0
+		}
+	case "diff-abs-path":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "--- /dev/null\n+++ a//etc/cron.d/pwn\n+evil\n",
+			})
+			return 0
+		}
+	case "diff-index-symlink":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/s b/s\nindex 1111111..2222222 120000\n--- a/s\n+++ b/s\n",
+			})
+			return 0
+		}
+	case "diff-gitlink":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/sub b/sub\nnew file mode 160000\n",
+			})
+			return 0
+		}
+	case "diff-space-mcp":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/x y/.mcp.json b/x y/.mcp.json\nnew file mode 100644\n",
+			})
+			return 0
+		}
+	case "diff-bad-quote":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git \"a/unterminated b/x\n",
+			})
+			return 0
+		}
 	}
 
 	switch req.Op {
@@ -338,8 +386,14 @@ func TestCommandRunnerPluginProtocolAndSecurityChecks(t *testing.T) {
 	}{
 		{"diff-noprefix-mcp", security.ErrPathDenied},
 		{"diff-cquoted-mcp", security.ErrPathDenied},
+		{"diff-tab-mcp", security.ErrPathDenied},
+		{"diff-abs-path", security.ErrPathDenied},
+		{"diff-space-mcp", security.ErrPathDenied},
+		{"diff-bad-quote", security.ErrPathDenied},
 		{"diff-binary", security.ErrPathDenied},
 		{"diff-symlink", security.ErrSymlinkEscape},
+		{"diff-index-symlink", security.ErrSymlinkEscape},
+		{"diff-gitlink", security.ErrSymlinkEscape},
 	} {
 		t.Setenv("OAP_TEST_PLUGIN_MODE", tc.mode)
 		if _, derr := runner.ExtractDiff(ctx, inst); !errors.Is(derr, tc.want) {

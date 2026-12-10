@@ -126,6 +126,11 @@ func runMockACPAgent(behavior string) int {
 				})
 				return 0
 			}
+			if behavior == "oversized-init" {
+				_, _ = os.Stdout.WriteString(strings.Repeat("x", 1200*1024))
+				time.Sleep(10 * time.Second)
+				return 0
+			}
 			if behavior == "bad-json" {
 				fmt.Println("not-valid-json")
 				return 0
@@ -832,6 +837,61 @@ func TestACPAdapterHandshakeStreamingSteerCancelAndErrors(t *testing.T) {
 		if err != nil || code != 0 || !sawHandled {
 			t.Fatalf("agent-request failed: code=%d err=%v handled=%v", code, err, sawHandled)
 		}
+	})
+
+	t.Run("oversized frame without newline fails closed immediately without hanging", func(t *testing.T) {
+		baseG := runtime.NumGoroutine()
+		start := time.Now()
+		_, err := adapter.Start(context.Background(), harness.StartConfig{
+			RunID:    "acp-oversize",
+			Runner:   runner,
+			Instance: inst,
+			Command:  []string{exe},
+			Env: []string{
+				"OAP_TEST_HARNESS_HELPER=acp-agent",
+				"OAP_ACP_MODE=oversized-init",
+			},
+		})
+		elapsed := time.Since(start)
+		if !errors.Is(err, security.ErrPluginFailed) || elapsed > 5*time.Second {
+			t.Fatalf("expected immediate ErrPluginFailed on oversized frame, got err=%v elapsed=%v", err, elapsed)
+		}
+		waitBaselineGoroutines(t, baseG)
+	})
+
+	t.Run("context cancel sends session/cancel cleanly before teardown", func(t *testing.T) {
+		baseG := runtime.NumGoroutine()
+		marker := filepath.Join(t.TempDir(), "ctx-cancelled.flag")
+		ctx, cancelCtx := context.WithCancel(context.Background())
+		defer cancelCtx()
+		sess, err := adapter.Start(ctx, harness.StartConfig{
+			RunID:    "acp-ctx-cancel",
+			Runner:   runner,
+			Instance: inst,
+			Command:  []string{exe},
+			Prompt:   "work until ctx cancel",
+			Env: []string{
+				"OAP_TEST_HARNESS_HELPER=acp-agent",
+				"OAP_ACP_MODE=wait-cancel",
+				"CANCEL_MARKER=" + marker,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for ev := range sess.Events() {
+			if ev.Summary == "working..." {
+				cancelCtx()
+			}
+		}
+		code, err := sess.Wait()
+		if err != nil || code != 0 {
+			t.Fatalf("expected clean exit on ctx cancel session/cancel, got code=%d err=%v", code, err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("expected session/cancel marker on ctx cancel: %v", err)
+		}
+		waitBaselineGoroutines(t, baseG)
 	})
 }
 

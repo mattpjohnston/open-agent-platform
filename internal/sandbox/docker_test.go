@@ -145,7 +145,23 @@ func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
 		t.Fatalf("failed building static oap shim: %v\n%s", err, string(out))
 	}
 
-	repoDir := initTestGitRepo(t, map[string]string{"app.txt": "initial\n"})
+	repoDir := initTestGitRepo(t, map[string]string{
+		"app.txt":     "initial\n",
+		"v2/doc.txt":  "v2\n",
+		"obsolete.md": "remove me\n",
+	})
+	if err := os.Symlink("v2", filepath.Join(repoDir, "latest")); err != nil {
+		t.Fatal(err)
+	}
+	for _, gargs := range [][]string{
+		{"add", "latest"},
+		{"commit", "-q", "-m", "add internal symlink"},
+	} {
+		gcmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", repoDir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, gargs...)...) //nolint:gosec // test git repo commit (2026-12-10)
+		if gout, gerr := gcmd.CombinedOutput(); gerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", gargs, gerr, string(gout))
+		}
+	}
 	canary, err := security.GenerateCanary()
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +171,7 @@ func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	// Exercise Phase 1 setup commit (writes marker file inside image /opt/prep-ok) + Phase 2 offline run.
+	// Exercise Phase 1 setup commit (writes marker file inside image /tmp/prep-marker, deletes obsolete.md while repo has internal symlink) + Phase 2 offline run.
 	env, err := runner.Prepare(ctx, sandbox.SandboxSpec{
 		RunID:           "dk1",
 		RepoDir:         repoDir,
@@ -167,6 +183,7 @@ func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
 			Setup: []string{
 				"echo prepared > /tmp/prep-marker",
 				"echo ws-dep > /workspace/prep-dep.txt",
+				"rm -f /workspace/obsolete.md",
 			},
 		},
 	})
@@ -180,13 +197,18 @@ func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
 	defer func() { _ = runner.Destroy(context.Background(), inst) }()
 
 	// Verify inside container:
-	// 1) Phase 1 setup file exists in container (/tmp/prep-marker)
+	// 1) Phase 1 setup file exists in container (/tmp/prep-marker) and obsolete.md stayed deleted while symlink latest -> v2 intact
 	// 2) Only lo interface exists (network_mode: none)
 	// 3) Real host key is absent from env
 	// 4) Host UDS proxy works via $OPENAI_BASE_URL & $OPENAI_API_KEY
 	agentScript := `set -e
 grep -q '^prepared$' /tmp/prep-marker
 grep -q '^ws-dep$' /workspace/prep-dep.txt
+grep -q '^v2$' /workspace/latest/doc.txt
+if [ -e /workspace/obsolete.md ]; then
+  echo "OBSOLETE_REAPPEARED" >&2
+  exit 8
+fi
 if touch /run/oap-proxy/should-fail 2>/dev/null || rm -f /run/oap-proxy/proxy.sock 2>/dev/null; then
   echo "SOCK_DIR_WRITABLE" >&2
   exit 9
