@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math/big"
@@ -192,5 +193,53 @@ func TestOpenSQLiteConcurrentWALInit(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent OpenSQLite failed: %v", err)
+	}
+
+	info, err := os.Stat(filepath.Join(stateDir, "oap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected oap.db mode 0600, got %#o", perm)
+	}
+	dirInfo, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected stateDir mode 0700, got %#o", perm)
+	}
+}
+
+func TestSQLiteStoreReadSideSecretBlocking(t *testing.T) {
+	stateDir := t.TempDir()
+	st, err := store.OpenSQLite(stateDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Tamper directly into oap.db bypassing CreateRun to prove GetRun and ListRuns
+	// enforce SecretBackstop on read.
+	rawDB, err := sql.Open("sqlite", filepath.Join(stateDir, "oap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+
+	tampered := synthToken(t, "ghp_", 28)
+	ctx := context.Background()
+	if _, err := rawDB.ExecContext(ctx,
+		`INSERT INTO runs (id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json) VALUES (?, 'craft', 'failed', '/tmp/r', 'exec', 'direct', 1, ?, 1, 1, '')`,
+		"run-tampered", tampered,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := st.GetRun(ctx, "run-tampered"); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected GetRun to reject tampered secret, got %v", err)
+	}
+	if _, err := st.ListRuns(ctx, 10); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ListRuns to reject tampered secret, got %v", err)
 	}
 }

@@ -143,5 +143,44 @@ func TestSnapshotDiffExtractionAndHostileTamperingBlocks(t *testing.T) {
 		if _, err := sandbox.ExtractSnapshotDiff(ctx, snap, nil, canary); !errors.Is(err, security.ErrCanaryLeak) {
 			t.Fatalf("expected ErrCanaryLeak, got %v", err)
 		}
+		_ = os.Remove(canaryFile)
+
+		// 5. Nested .git directory (gitlink/embedded repo spoofing) must fail closed.
+		nestedGitDir := filepath.Join(snap.WorkDir, "sub", ".git")
+		if err := os.MkdirAll(nestedGitDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sandbox.ExtractSnapshotDiff(ctx, snap, nil, nil); !errors.Is(err, security.ErrPathDenied) {
+			t.Fatalf("expected ErrPathDenied for nested .git dir, got %v", err)
+		}
+		_ = os.RemoveAll(nestedGitDir)
+
+		// 6. Nested .git pointer file (gitdir: external host repo) must fail closed.
+		nestedGitFile := filepath.Join(snap.WorkDir, "sub", ".git")
+		if err := os.WriteFile(nestedGitFile, []byte("gitdir: "+repoDir+"/.git\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sandbox.ExtractSnapshotDiff(ctx, snap, nil, nil); !errors.Is(err, security.ErrPathDenied) {
+			t.Fatalf("expected ErrPathDenied for nested .git file, got %v", err)
+		}
+		_ = os.Remove(nestedGitFile)
+	})
+
+	t.Run("preserves files larger than 8 MiB without silent truncation", func(t *testing.T) {
+		bigContent := strings.Repeat("A", 9<<20)
+		bigRepo := initTestGitRepo(t, map[string]string{"big.dat": bigContent})
+		snap, err := sandbox.CreateSnapshot(ctx, "snap-big-1", bigRepo, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = snap.Cleanup() }()
+
+		baseInfo, err := os.Stat(filepath.Join(snap.WorkDir, "big.dat"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if baseInfo.Size() != int64(len(bigContent)) {
+			t.Fatalf("expected un-truncated %d bytes in snapshot, got %d", len(bigContent), baseInfo.Size())
+		}
 	})
 }

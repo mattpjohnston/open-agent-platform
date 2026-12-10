@@ -292,6 +292,26 @@ func hasControlBytes(s string) bool {
 	return strings.ContainsAny(s, "\r\n\x00")
 }
 
+func isValidOCIImageRef(img string) bool {
+	if len(img) == 0 || len(img) > 256 || strings.Contains(img, "..") {
+		return false
+	}
+	first := img[0]
+	if (first < 'a' || first > 'z') && (first < 'A' || first > 'Z') && (first < '0' || first > '9') {
+		return false
+	}
+	for i := 0; i < len(img); i++ {
+		b := img[i]
+		isAlnum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		switch {
+		case isAlnum, b == '.', b == '_', b == '/', b == ':', b == '@', b == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Validate checks structural invariants for an optional .oap.yaml RepoConfig value.
 func (c RepoConfig) Validate() error {
 	img := strings.TrimSpace(c.Image)
@@ -302,6 +322,9 @@ func (c RepoConfig) Validate() error {
 	if hasControlBytes(c.Image) || hasControlBytes(c.Dockerfile) || hasControlBytes(c.Verify) || hasControlBytes(c.Harness) {
 		return errors.New("repo config contains unsafe control characters")
 	}
+	if img != "" && !isValidOCIImageRef(img) {
+		return errors.New("repo config image must be a valid OCI image reference")
+	}
 	if df != "" {
 		if strings.HasPrefix(df, "/") || strings.Contains(df, "\\") {
 			return errors.New("repo config dockerfile must be a relative path")
@@ -309,6 +332,11 @@ func (c RepoConfig) Validate() error {
 		cleaned := path.Clean(df)
 		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(df, "..") {
 			return errors.New("repo config dockerfile must stay within repository root")
+		}
+		for _, seg := range strings.Split(path.Clean(df), "/") {
+			if seg == ".git" || seg == ".mcp.json" {
+				return errors.New("repo config dockerfile references restricted path")
+			}
 		}
 	}
 	if h := strings.TrimSpace(c.Harness); h != "" && h != "exec" && h != "acp" {

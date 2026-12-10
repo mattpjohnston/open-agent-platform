@@ -38,6 +38,7 @@ type PreparedEnv struct {
 	ProxySocketPath  string
 	ShimBinaryPath   string
 	PlaceholderToken string
+	SetupDir         string
 	Backstop         *security.SecretBackstop
 	Canary           *security.Canary
 	Meta             map[string]string

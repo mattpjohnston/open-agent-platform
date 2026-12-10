@@ -57,7 +57,7 @@ func startHostProxyForDockerTest(t *testing.T, upstreamURL, realKey string) stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(sockDir, 0o755); err != nil { //nolint:gosec // test container socket parent dir (2026-12-09)
+	if err := os.Chmod(sockDir, 0o700); err != nil { //nolint:gosec // private owner-only 0o700 socket directory (2026-12-10)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
@@ -114,10 +114,15 @@ func startHostProxyForDockerTest(t *testing.T, upstreamURL, realKey string) stri
 
 func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
 	if err := exec.CommandContext(context.Background(), "docker", "info").Run(); err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("docker daemon unavailable in CI: %v", err)
+		}
 		t.Skipf("docker daemon unavailable, skipping real container test: %v", err)
 	}
-	// Ensure alpine:latest is available locally (avoid network pulls in offline CI if missing).
 	if err := exec.CommandContext(context.Background(), "docker", "image", "inspect", "alpine:latest").Run(); err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("alpine:latest image missing in CI: %v", err)
+		}
 		t.Skipf("alpine:latest image not cached locally, skipping offline container test: %v", err)
 	}
 
@@ -159,7 +164,10 @@ func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
 		Canary:          canary,
 		RepoConfig: domain.RepoConfig{
 			Image: "alpine:latest",
-			Setup: []string{"echo prepared > /tmp/prep-marker"},
+			Setup: []string{
+				"echo prepared > /tmp/prep-marker",
+				"echo ws-dep > /workspace/prep-dep.txt",
+			},
 		},
 	})
 	if err != nil {
@@ -178,6 +186,11 @@ func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
 	// 4) Host UDS proxy works via $OPENAI_BASE_URL & $OPENAI_API_KEY
 	agentScript := `set -e
 grep -q '^prepared$' /tmp/prep-marker
+grep -q '^ws-dep$' /workspace/prep-dep.txt
+if touch /run/oap-proxy/should-fail 2>/dev/null || rm -f /run/oap-proxy/proxy.sock 2>/dev/null; then
+  echo "SOCK_DIR_WRITABLE" >&2
+  exit 9
+fi
 if ls /sys/class/net | grep -vx lo; then
   echo "UNEXPECTED_NET_IFACE" >&2
   exit 10
@@ -223,5 +236,24 @@ echo "updated" >> app.txt
 	}
 	if _, err := runner.ExtractDiff(ctx, inst); !errors.Is(err, security.ErrSymlinkEscape) {
 		t.Fatalf("expected ErrSymlinkEscape for container symlink escape, got %v", err)
+	}
+
+	// Remove symlink and verify honey-token canary leak inside container fails closed.
+	rmCode, err := runner.Exec(ctx, inst, sandbox.ExecRequest{
+		Argv: []string{"sh", "-c", "rm -f /workspace/evil-link"},
+	})
+	if err != nil || rmCode != 0 {
+		t.Fatalf("cleaning symlink in container failed: code=%d err=%v", rmCode, err)
+	}
+	half := len(canary.Token()) / 2
+	canaryCmd := fmt.Sprintf("printf '%%s%%s\\n' %q %q > /workspace/canary.txt", canary.Token()[:half], canary.Token()[half:])
+	cCode, err := runner.Exec(ctx, inst, sandbox.ExecRequest{
+		Argv: []string{"sh", "-c", canaryCmd},
+	})
+	if err != nil || cCode != 0 {
+		t.Fatalf("writing canary file failed: code=%d err=%v", cCode, err)
+	}
+	if _, err := runner.ExtractDiff(ctx, inst); !errors.Is(err, security.ErrCanaryLeak) {
+		t.Fatalf("expected ErrCanaryLeak for container canary leak, got %v", err)
 	}
 }

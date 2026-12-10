@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os/signal"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -125,11 +128,17 @@ func runLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOptions, run
 		return nil
 	}
 
+	followCtx, stopFollow := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopFollow()
+
 	var afterSeq int64
 	ndjsonEnc := json.NewEncoder(cmd.OutOrStdout())
 	for {
-		events, err := st.ListEvents(cmd.Context(), runID, afterSeq)
+		events, err := st.ListEvents(followCtx, runID, afterSeq)
 		if err != nil {
+			if followCtx.Err() != nil {
+				return nil
+			}
 			return err
 		}
 		for _, ev := range events {
@@ -145,13 +154,16 @@ func runLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOptions, run
 			}
 		}
 
-		run, found, err = st.GetRun(cmd.Context(), runID)
+		run, found, err = st.GetRun(followCtx, runID)
 		if err != nil {
+			if followCtx.Err() != nil {
+				return nil
+			}
 			return err
 		}
 		if !found || isTerminalRunStatus(run.Status) {
 			// Perform one final catch-up read so any event written right before terminal UpdateRun is emitted.
-			tail, terr := st.ListEvents(cmd.Context(), runID, afterSeq)
+			tail, terr := st.ListEvents(context.Background(), runID, afterSeq)
 			if terr != nil {
 				return terr
 			}
@@ -168,7 +180,7 @@ func runLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOptions, run
 		}
 
 		select {
-		case <-cmd.Context().Done():
+		case <-followCtx.Done():
 			return nil
 		case <-time.After(75 * time.Millisecond):
 		}

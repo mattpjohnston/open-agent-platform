@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -72,13 +73,34 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
 	}
-	runsDir := filepath.Join(stateDir, "runs")
-	if err := os.MkdirAll(runsDir, 0o750); err != nil {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot prepare state directory")
 	}
+	_ = os.Chmod(stateDir, 0o700) //nolint:gosec // owner-only directory requires execute bit 0o700 (2026-12-10)
+	runsDir := filepath.Join(stateDir, "runs")
+	if err := os.MkdirAll(runsDir, 0o700); err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot prepare state directory")
+	}
+	_ = os.Chmod(runsDir, 0o700) //nolint:gosec // owner-only directory requires execute bit 0o700 (2026-12-10)
 
-	dbPath := filepath.Join(stateDir, "oap.db")
-	db, err := sql.Open("sqlite", dbPath)
+	absState, err := filepath.Abs(stateDir)
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot resolve state directory")
+	}
+	dbPath := filepath.Join(absState, "oap.db")
+	dbf, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // creates owner-only SQLite database inside validated stateDir (2026-12-09)
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot prepare sqlite file")
+	}
+	_ = dbf.Close()
+	_ = os.Chmod(dbPath, 0o600)
+
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot open sqlite database")
 	}
@@ -87,17 +109,6 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	for _, pragma := range []string{
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA foreign_keys=ON;",
-	} {
-		if err := execSQLiteWithBusyRetry(ctx, db, pragma); err != nil {
-			_ = db.Close()
-			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot configure sqlite pragmas")
-		}
-	}
 	if err := execSQLiteWithBusyRetry(ctx, db, sqliteSchema); err != nil {
 		_ = db.Close()
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot initialize sqlite schema")
@@ -229,7 +240,7 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run domain.Run) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := os.MkdirAll(s.runArtifactDir(run.ID), 0o750); err != nil {
+	if err := os.MkdirAll(s.runArtifactDir(run.ID), 0o700); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare run artifact directory")
 	}
 
@@ -317,6 +328,9 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 	if err != nil {
 		return domain.Run{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run record")
 	}
+	if _, serr := s.checkRunSecrets(run); serr != nil {
+		return domain.Run{}, false, serr
+	}
 	return run, true, nil
 }
 
@@ -346,6 +360,9 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, er
 		r, scanErr := scanRun(rows)
 		if scanErr != nil {
 			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode run record")
+		}
+		if _, serr := s.checkRunSecrets(r); serr != nil {
+			return nil, serr
 		}
 		out = append(out, r)
 	}
@@ -382,8 +399,14 @@ func (s *SQLiteStore) AppendEvent(ctx context.Context, ev domain.Event) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin event transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	const q = `INSERT INTO events (id, run_id, seq, type, ts_ns, summary, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)`
-	if _, err := s.db.ExecContext(ctx, q,
+	if _, err := tx.ExecContext(ctx, q,
 		ev.ID,
 		ev.RunID,
 		ev.Seq,
@@ -396,7 +419,7 @@ func (s *SQLiteStore) AppendEvent(ctx context.Context, ev domain.Event) error {
 	}
 
 	runDir := s.runArtifactDir(ev.RunID)
-	if err := os.MkdirAll(runDir, 0o750); err != nil {
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare transcript directory")
 	}
 	transcriptPath := filepath.Join(runDir, "transcript.jsonl")
@@ -405,9 +428,13 @@ func (s *SQLiteStore) AppendEvent(ctx context.Context, ev domain.Event) error {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot open transcript file")
 	}
 	_, werr := f.Write(append(line, '\n'))
+	serr := f.Sync()
 	cerr := f.Close()
-	if werr != nil || cerr != nil {
+	if werr != nil || serr != nil || cerr != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot append transcript line")
+	}
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit run event")
 	}
 	return nil
 }
@@ -474,24 +501,55 @@ func (s *SQLiteStore) SaveDiff(ctx context.Context, runID string, patch []byte) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin diff transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	const q = `INSERT INTO diffs (run_id, patch, updated_at_ns) VALUES (?, ?, ?)
 ON CONFLICT(run_id) DO UPDATE SET patch=excluded.patch, updated_at_ns=excluded.updated_at_ns`
-	if _, err := s.db.ExecContext(ctx, q, runID, patch, time.Now().UTC().UnixNano()); err != nil {
+	if _, err := tx.ExecContext(ctx, q, runID, patch, time.Now().UTC().UnixNano()); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run diff")
 	}
 
 	runDir := s.runArtifactDir(runID)
-	if err := os.MkdirAll(runDir, 0o750); err != nil {
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare diff directory")
 	}
-	diffPath := filepath.Join(runDir, "diff.patch")
-	tmpPath := diffPath + ".tmp"
-	if err := os.WriteFile(tmpPath, patch, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(runDir, "diff-*.tmp")
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot create temporary diff artifact")
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if cerr := tmpFile.Chmod(0o600); cerr != nil {
+		_ = tmpFile.Close()
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot restrict temporary diff artifact")
+	}
+	if _, werr := tmpFile.Write(patch); werr != nil {
+		_ = tmpFile.Close()
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot write diff artifact")
 	}
+	if serr := tmpFile.Sync(); serr != nil {
+		_ = tmpFile.Close()
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot sync diff artifact")
+	}
+	if cerr := tmpFile.Close(); cerr != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close diff artifact")
+	}
+	diffPath := filepath.Join(runDir, "diff.patch")
 	if err := os.Rename(tmpPath, diffPath); err != nil {
-		_ = os.Remove(tmpPath)
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize diff artifact")
+	}
+	cleanupTmp = false
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit diff record")
 	}
 	return nil
 }

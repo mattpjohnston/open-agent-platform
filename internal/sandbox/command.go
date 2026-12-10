@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
+	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,17 +32,21 @@ type CommandRunner struct {
 }
 
 type runnerPluginRequest struct {
-	Protocol string            `json:"protocol"`
-	Op       string            `json:"op"`
-	RunID    string            `json:"run_id"`
-	RepoDir  string            `json:"repo_dir,omitempty"`
-	Image    string            `json:"image,omitempty"`
-	WorkDir  string            `json:"work_dir,omitempty"`
-	Meta     map[string]string `json:"meta,omitempty"`
-	Argv     []string          `json:"argv,omitempty"`
-	Env      []string          `json:"env,omitempty"`
-	Dir      string            `json:"dir,omitempty"`
-	Stdin    string            `json:"stdin,omitempty"`
+	Protocol         string            `json:"protocol"`
+	Op               string            `json:"op"`
+	RunID            string            `json:"run_id"`
+	RepoDir          string            `json:"repo_dir,omitempty"`
+	Image            string            `json:"image,omitempty"`
+	Dockerfile       string            `json:"dockerfile,omitempty"`
+	Setup            []string          `json:"setup,omitempty"`
+	ProxySocketPath  string            `json:"proxy_socket_path,omitempty"`
+	PlaceholderToken string            `json:"placeholder_token,omitempty"`
+	WorkDir          string            `json:"work_dir,omitempty"`
+	Meta             map[string]string `json:"meta,omitempty"`
+	Argv             []string          `json:"argv,omitempty"`
+	Env              []string          `json:"env,omitempty"`
+	Dir              string            `json:"dir,omitempty"`
+	Stdin            string            `json:"stdin,omitempty"`
 }
 
 type runnerPluginResponse struct {
@@ -76,10 +83,14 @@ func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepare
 	}
 
 	resp, err := c.invoke(ctx, runnerPluginRequest{
-		Op:      "prepare",
-		RunID:   spec.RunID,
-		RepoDir: spec.RepoDir,
-		Image:   spec.RepoConfig.Image,
+		Op:               "prepare",
+		RunID:            spec.RunID,
+		RepoDir:          spec.RepoDir,
+		Image:            spec.RepoConfig.Image,
+		Dockerfile:       spec.RepoConfig.Dockerfile,
+		Setup:            append([]string(nil), spec.RepoConfig.Setup...),
+		ProxySocketPath:  spec.ProxySocketPath,
+		PlaceholderToken: spec.PlaceholderToken,
 	})
 	if err != nil {
 		return nil, err
@@ -119,12 +130,14 @@ func (c *CommandRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance,
 	}()
 
 	resp, err := c.invoke(ctx, runnerPluginRequest{
-		Op:      "start",
-		RunID:   env.RunID,
-		RepoDir: env.RepoDir,
-		Image:   env.Image,
-		WorkDir: snap.WorkDir,
-		Meta:    cloneStringMap(env.Meta),
+		Op:               "start",
+		RunID:            env.RunID,
+		RepoDir:          env.RepoDir,
+		Image:            env.Image,
+		ProxySocketPath:  env.ProxySocketPath,
+		PlaceholderToken: env.PlaceholderToken,
+		WorkDir:          snap.WorkDir,
+		Meta:             cloneStringMap(env.Meta),
 	})
 	if err != nil {
 		return nil, err
@@ -162,6 +175,12 @@ func (c *CommandRunner) Exec(ctx context.Context, inst *Instance, req ExecReques
 		return 1, security.InvalidInputError("exec command must not be empty")
 	}
 
+	if strings.TrimSpace(req.Dir) != "" {
+		if err := security.VerifyPathWithinRoot(inst.WorkDir, req.Dir); err != nil {
+			return 1, err
+		}
+	}
+
 	backstop := inst.Backstop
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
@@ -174,6 +193,14 @@ func (c *CommandRunner) Exec(ctx context.Context, inst *Instance, req ExecReques
 
 	var stdinStr string
 	if req.Stdin != nil {
+		if _, isPipeReader := req.Stdin.(*io.PipeReader); isPipeReader {
+			return 1, security.InvalidInputError("command runner does not support interactive streaming stdin pipes")
+		}
+		if f, ok := req.Stdin.(*os.File); ok {
+			if fi, serr := f.Stat(); serr == nil && fi.Mode()&os.ModeNamedPipe != 0 {
+				return 1, security.InvalidInputError("command runner does not support interactive streaming stdin pipes")
+			}
+		}
 		rawStdin, rerr := io.ReadAll(io.LimitReader(req.Stdin, maxCommandPluginStdinSize+1))
 		if rerr != nil {
 			return 1, security.InvalidInputError("cannot read exec stdin")
@@ -236,8 +263,8 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 		if len(patch) > maxSnapshotDiffBytes {
 			return nil, security.InvalidInputError("plugin diff exceeds size limit")
 		}
-		if strings.Contains(resp.Diff, "/.mcp.json") || strings.Contains(resp.Diff, "rename to .mcp.json") {
-			return nil, security.PathDeniedError("plugin diff touches banned .mcp.json")
+		if err := validatePluginDiffSafe(resp.Diff); err != nil {
+			return nil, err
 		}
 		if err := backstop.Check(patch); err != nil {
 			return nil, err
@@ -250,6 +277,113 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 		return patch, nil
 	}
 	return ExtractSnapshotDiff(ctx, inst.Workspace, backstop, inst.Canary)
+}
+
+func validatePluginDiffSafe(diffText string) error {
+	for _, line := range strings.Split(diffText, "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case line == "GIT binary patch" || strings.HasPrefix(line, "Binary files "):
+			return security.PathDeniedError("plugin diff contains unscannable binary patch")
+		case strings.HasPrefix(line, "new file mode 120000") ||
+			strings.HasPrefix(line, "new mode 120000") ||
+			strings.HasPrefix(line, "deleted file mode 120000") ||
+			strings.HasPrefix(line, "old mode 120000"):
+			return security.SymlinkBlockedError("plugin_diff_symlink")
+		case strings.HasPrefix(line, "diff --git "):
+			rest := strings.TrimPrefix(line, "diff --git ")
+			if p1, p2, ok := splitDiffPair(rest); ok {
+				if err := checkPluginDiffPath(p1); err != nil {
+					return err
+				}
+				if err := checkPluginDiffPath(p2); err != nil {
+					return err
+				}
+			}
+		case strings.HasPrefix(line, "+++ "):
+			if err := checkPluginDiffPath(strings.TrimPrefix(line, "+++ ")); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "--- "):
+			if err := checkPluginDiffPath(strings.TrimPrefix(line, "--- ")); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "rename from "):
+			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename from ")); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "rename to "):
+			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename to ")); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "copy from "):
+			if err := checkPluginDiffPath(strings.TrimPrefix(line, "copy from ")); err != nil {
+				return err
+			}
+		case strings.HasPrefix(line, "copy to "):
+			if err := checkPluginDiffPath(strings.TrimPrefix(line, "copy to ")); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func splitDiffPair(rest string) (string, string, bool) {
+	rest = strings.TrimSpace(rest)
+	first, after, ok := readDiffToken(rest)
+	if !ok {
+		return "", "", false
+	}
+	second, _, ok := readDiffToken(strings.TrimSpace(after))
+	if !ok {
+		return "", "", false
+	}
+	return first, second, true
+}
+
+func readDiffToken(s string) (string, string, bool) {
+	if s == "" {
+		return "", "", false
+	}
+	if s[0] == '"' {
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\\' {
+				i++
+				continue
+			}
+			if s[i] == '"' {
+				return s[:i+1], s[i+1:], true
+			}
+		}
+		return "", "", false
+	}
+	if idx := strings.IndexByte(s, ' '); idx >= 0 {
+		return s[:idx], s[idx:], true
+	}
+	return s, "", true
+}
+
+func checkPluginDiffPath(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "/dev/null" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		unq, err := strconv.Unquote(trimmed)
+		if err != nil {
+			return security.PathDeniedError("plugin diff contains malformed quoted path")
+		}
+		trimmed = unq
+	}
+	trimmed = strings.TrimPrefix(trimmed, "a/")
+	trimmed = strings.TrimPrefix(trimmed, "b/")
+	for _, seg := range strings.Split(path.Clean(trimmed), "/") {
+		if seg == ".mcp.json" || seg == ".git" || seg == ".." {
+			return security.PathDeniedError("plugin diff references forbidden path")
+		}
+	}
+	return nil
 }
 
 // Destroy invokes the plugin "destroy" op and cleans up the host snapshot.

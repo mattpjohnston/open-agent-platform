@@ -201,6 +201,7 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 	cmd.Stdout = cfg.Stdout
 	cmd.Stderr = cfg.Stderr
 	cmd.WaitDelay = cfg.ShutdownTimeout
+	configureChildProcessGroup(cmd)
 
 	if startErr := cmd.Start(); startErr != nil {
 		signal.Stop(sigCh)
@@ -223,18 +224,19 @@ waitLoop:
 	for {
 		select {
 		case sig := <-sigCh:
-			if cmd.Process != nil {
+			if s, ok := sig.(syscall.Signal); ok {
+				signalChildProcessGroup(cmd, s)
+			} else if cmd.Process != nil {
 				_ = cmd.Process.Signal(sig)
 			}
 		case <-ctxDoneCh:
 			ctxDoneCh = nil
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-			}
+			signalChildProcessGroup(cmd, syscall.SIGTERM)
 			cancelTimer = time.NewTimer(cfg.ShutdownTimeout)
 			cancelTimerCh = cancelTimer.C
 		case <-cancelTimerCh:
 			cancelTimerCh = nil
+			killChildProcessGroup(cmd)
 			cmdKill()
 		case waitErr = <-waitCh:
 			break waitLoop
@@ -245,6 +247,7 @@ waitLoop:
 		cancelTimer.Stop()
 	}
 	signal.Stop(sigCh)
+	killChildProcessGroup(cmd)
 	cmdKill()
 	stopServer()
 

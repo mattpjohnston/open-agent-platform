@@ -20,6 +20,7 @@ import (
 
 const (
 	acpHandshakeTimeout = 15 * time.Second
+	acpCancelGrace      = 2 * time.Second
 	acpMaxLineBytes     = 1024 * 1024
 )
 
@@ -250,13 +251,27 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			failAllPending()
 			_ = stdoutR.Close()
 		}()
-		readACPLines(stdoutR, sess, pendingMuLock{mu: &pendingMu, pending: pending}, func(perr error) {
-			recordProtocolErr(perr)
-			cancel()
-		})
+		readACPLines(stdoutR, sess, pendingMuLock{mu: &pendingMu, pending: pending},
+			func(reqID json.RawMessage) {
+				_ = writeJSONLine(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      reqID,
+					"error": map[string]any{
+						"code":    -32601,
+						"message": "method not found",
+					},
+				})
+			},
+			func(perr error) {
+				recordProtocolErr(perr)
+				cancel()
+			},
+		)
 	}()
 
 	cleanupFailedHandshake := func() {
+		sess.beginStopping()
+		sess.abortWaiters()
 		_ = closeInput()
 		cancel()
 		_ = stdoutR.Close()
@@ -271,16 +286,21 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 	hsCtx, hsCancel := context.WithTimeout(sessCtx, acpHandshakeTimeout)
 	defer hsCancel()
 
-	if _, herr := callRPC(hsCtx, "initialize", map[string]any{
+	initResp, herr := callRPC(hsCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]string{
 			"name":    "oap",
 			"version": "0.2.0",
 		},
-	}); herr != nil {
+	})
+	if herr != nil {
 		cleanupFailedHandshake()
 		return nil, herr
+	}
+	if err := scanDecodedJSONSecurity(sess, initResp.Result); err != nil {
+		cleanupFailedHandshake()
+		return nil, err
 	}
 
 	newResp, herr := callRPC(hsCtx, "session/new", map[string]any{
@@ -291,24 +311,36 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		cleanupFailedHandshake()
 		return nil, herr
 	}
+	if err := scanDecodedJSONSecurity(sess, newResp.Result); err != nil {
+		cleanupFailedHandshake()
+		return nil, err
+	}
 	var newResult acpNewSessionResult
 	if len(newResp.Result) == 0 || json.Unmarshal(newResp.Result, &newResult) != nil || strings.TrimSpace(newResult.SessionID) == "" {
 		cleanupFailedHandshake()
 		return nil, security.PluginFailedError("acp session/new missing sessionId")
 	}
 	sessionID := strings.TrimSpace(newResult.SessionID)
+	if err := sess.scanSecurity([]byte(sessionID)); err != nil {
+		cleanupFailedHandshake()
+		return nil, err
+	}
 
 	sess.sendFn = func(sendCtx context.Context, input string) error {
-		_, rerr := callRPC(sendCtx, "session/prompt", map[string]any{
+		resp, rerr := callRPC(sendCtx, "session/prompt", map[string]any{
 			"sessionId": sessionID,
 			"prompt": []map[string]string{
 				{"type": "text", "text": input},
 			},
 		})
-		return rerr
+		if rerr != nil {
+			return rerr
+		}
+		return scanDecodedJSONSecurity(sess, resp.Result)
 	}
 	sess.closeInputFn = closeInput
 	sess.stopFn = func(stopCtx context.Context) error {
+		sess.beginStopping()
 		_ = writeJSONLine(map[string]any{
 			"jsonrpc": "2.0",
 			"method":  "session/cancel",
@@ -318,7 +350,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		})
 		_ = closeInput()
 
-		graceTimer := time.NewTimer(300 * time.Millisecond)
+		graceTimer := time.NewTimer(acpCancelGrace)
 		defer graceTimer.Stop()
 		select {
 		case <-sess.done:
@@ -354,13 +386,24 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		promptWG.Add(1)
 		go func() {
 			defer promptWG.Done()
-			if _, perr := callRPC(sessCtx, "session/prompt", map[string]any{
+			resp, perr := callRPC(sessCtx, "session/prompt", map[string]any{
 				"sessionId": sessionID,
 				"prompt": []map[string]string{
 					{"type": "text", "text": cfg.Prompt},
 				},
-			}); perr != nil {
-				recordProtocolErr(perr)
+			})
+			if perr != nil {
+				if !sess.stopping.Load() {
+					recordProtocolErr(perr)
+				}
+				cancel()
+				return
+			}
+			if serr := scanDecodedJSONSecurity(sess, resp.Result); serr != nil {
+				if errors.Is(serr, security.ErrCanaryLeak) {
+					sess.triggerCanaryAbort(serr)
+				}
+				recordProtocolErr(serr)
 				cancel()
 				return
 			}
@@ -434,7 +477,7 @@ func (p pendingMuLock) resolve(id int64, env acpRPCEnvelope) bool {
 	return true
 }
 
-func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onFatal func(error)) {
+func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onAgentReq func(json.RawMessage), onFatal func(error)) {
 	br := bufio.NewReaderSize(r, acpMaxLineBytes)
 	for {
 		line, err := br.ReadSlice('\n')
@@ -445,7 +488,7 @@ func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onFatal fun
 		}
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			if !handleACPRawLine(trimmed, sess, pending, onFatal) {
+			if !handleACPRawLine(trimmed, sess, pending, onAgentReq, onFatal) {
 				return
 			}
 		}
@@ -459,18 +502,23 @@ func drainAndScanRemainder(br *bufio.Reader, firstChunk []byte, sess *Session) {
 	if err := sess.scanSecurity(firstChunk); errors.Is(err, security.ErrCanaryLeak) {
 		sess.triggerCanaryAbort(err)
 	}
+	tail := tailOverlapBytes(firstChunk)
 	for {
 		chunk, err := br.ReadSlice('\n')
-		if scanErr := sess.scanSecurity(chunk); errors.Is(scanErr, security.ErrCanaryLeak) {
+		combined := make([]byte, len(tail)+len(chunk))
+		copy(combined, tail)
+		copy(combined[len(tail):], chunk)
+		if scanErr := sess.scanSecurity(combined); errors.Is(scanErr, security.ErrCanaryLeak) {
 			sess.triggerCanaryAbort(scanErr)
 		}
+		tail = tailOverlapBytes(combined)
 		if !errors.Is(err, bufio.ErrBufferFull) {
 			return
 		}
 	}
 }
 
-func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onFatal func(error)) bool {
+func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onAgentReq func(json.RawMessage), onFatal func(error)) bool {
 	if err := sess.canary.Scan(trimmed); err != nil {
 		sess.triggerCanaryAbort(err)
 		onFatal(err)
@@ -484,6 +532,20 @@ func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onFa
 	}
 
 	if env.Method != "" {
+		trimmedID := bytes.TrimSpace(env.ID)
+		if len(trimmedID) > 0 && !bytes.Equal(trimmedID, []byte("null")) {
+			if err := sess.scanSecurity([]byte(env.Method)); errors.Is(err, security.ErrCanaryLeak) {
+				sess.triggerCanaryAbort(err)
+				onFatal(err)
+				return false
+			}
+			if onAgentReq != nil {
+				idCopy := make([]byte, len(trimmedID))
+				copy(idCopy, trimmedID)
+				onAgentReq(idCopy)
+			}
+			return true
+		}
 		return emitACPNotification(sess, env, trimmed)
 	}
 
@@ -496,8 +558,50 @@ func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onFa
 		onFatal(security.PluginFailedError("acp json-rpc response id is invalid"))
 		return false
 	}
-	pending.resolve(id, env)
+	if !pending.resolve(id, env) {
+		return true
+	}
 	return true
+}
+
+func scanDecodedJSONSecurity(sess *Session, raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var decoded any
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return security.PluginFailedError("acp agent returned invalid json payload")
+	}
+	return scanJSONAny(sess, decoded)
+}
+
+func scanJSONAny(sess *Session, v any) error {
+	switch x := v.(type) {
+	case string:
+		if err := sess.scanSecurity([]byte(x)); err != nil {
+			if errors.Is(err, security.ErrCanaryLeak) {
+				sess.triggerCanaryAbort(err)
+			}
+			return err
+		}
+	case []any:
+		for _, item := range x {
+			if err := scanJSONAny(sess, item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for k, item := range x {
+			if err := sess.scanSecurity([]byte(k)); err != nil {
+				return err
+			}
+			if err := scanJSONAny(sess, item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func emitACPNotification(sess *Session, env acpRPCEnvelope, rawLine []byte) bool {

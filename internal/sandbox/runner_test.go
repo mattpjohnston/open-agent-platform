@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -70,6 +72,38 @@ func runMockSandboxPlugin() int {
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 				"protocol": domain.PluginProtocol,
 				"diff":     "diff --git a/x b/x\n+token=" + os.Getenv("OAP_TEST_PLUGIN_SECRET") + "\n",
+			})
+			return 0
+		}
+	case "diff-noprefix-mcp":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "--- /dev/null\n+++ .mcp.json\n+{}\n",
+			})
+			return 0
+		}
+	case "diff-cquoted-mcp":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git \"a/sub/.mcp\\056json\" \"b/sub/.mcp\\056json\"\nnew file mode 100644\n",
+			})
+			return 0
+		}
+	case "diff-symlink":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/link b/link\nnew file mode 120000\n+/etc/passwd\n",
+			})
+			return 0
+		}
+	case "diff-binary":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/x.bin b/x.bin\nGIT binary patch\nliteral 4\nLcmZQzU|<0R002M$\n",
 			})
 			return 0
 		}
@@ -205,6 +239,36 @@ with urllib.request.urlopen(req, timeout=5) as resp:
 	if !strings.Contains(string(patch), `"model":"mock-ok"`) {
 		t.Fatalf("expected verified diff with proxy response, got:\n%s", string(patch))
 	}
+
+	// Verify background grandchild spawned during DirectRunner Exec is killed via process group.
+	bgStart := time.Now()
+	var bgOut bytes.Buffer
+	bgCode, bgErr := runner.Exec(ctx, inst, sandbox.ExecRequest{
+		Argv:   []string{"sh", "-c", "sleep 20 >/dev/null 2>&1 & echo $! > bg.pid; echo bg-parent-done"},
+		Stdout: &bgOut,
+	})
+	if bgErr != nil || bgCode != 0 || time.Since(bgStart) > 3*time.Second || !strings.Contains(bgOut.String(), "bg-parent-done") {
+		t.Fatalf("DirectRunner bg child cleanup failed: code=%d err=%v elapsed=%v out=%q", bgCode, bgErr, time.Since(bgStart), bgOut.String())
+	}
+	pidRaw, perr := os.ReadFile(filepath.Join(inst.WorkDir, "bg.pid"))
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	bgPID, perr := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if perr != nil || bgPID <= 0 {
+		t.Fatalf("invalid bg.pid %q: %v", string(pidRaw), perr)
+	}
+	killDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(killDeadline) {
+		if kerr := syscall.Kill(bgPID, 0); errors.Is(kerr, syscall.ESRCH) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if kerr := syscall.Kill(bgPID, 0); !errors.Is(kerr, syscall.ESRCH) {
+		_ = syscall.Kill(bgPID, syscall.SIGKILL)
+		t.Fatalf("expected background grandchild pid %d to be killed on shim exit, still alive (err=%v)", bgPID, kerr)
+	}
 }
 
 func TestCommandRunnerPluginProtocolAndSecurityChecks(t *testing.T) {
@@ -262,11 +326,43 @@ func TestCommandRunnerPluginProtocolAndSecurityChecks(t *testing.T) {
 		t.Fatalf("expected plugin workspace diff, got:\n%s", string(patch))
 	}
 
-	// Secret returned inside plugin diff must fail closed.
+	// Secret and disguised .mcp.json/symlink/binary patches returned by plugin must fail closed.
 	t.Setenv("OAP_TEST_PLUGIN_MODE", "secret-diff")
 	t.Setenv("OAP_TEST_PLUGIN_SECRET", synthSecret(t, "gh"+"p_", 36))
 	if _, err := runner.ExtractDiff(ctx, inst); !errors.Is(err, security.ErrSecretDetected) {
 		t.Fatalf("expected ErrSecretDetected for secret in plugin diff, got %v", err)
+	}
+	for _, tc := range []struct {
+		mode string
+		want error
+	}{
+		{"diff-noprefix-mcp", security.ErrPathDenied},
+		{"diff-cquoted-mcp", security.ErrPathDenied},
+		{"diff-binary", security.ErrPathDenied},
+		{"diff-symlink", security.ErrSymlinkEscape},
+	} {
+		t.Setenv("OAP_TEST_PLUGIN_MODE", tc.mode)
+		if _, derr := runner.ExtractDiff(ctx, inst); !errors.Is(derr, tc.want) {
+			t.Fatalf("plugin diff mode %s: expected %v, got %v", tc.mode, tc.want, derr)
+		}
+	}
+
+	// Reject req.Dir traversal and streaming stdin pipes in CommandRunner.Exec.
+	if _, derr := runner.Exec(ctx, inst, sandbox.ExecRequest{
+		Argv: []string{"true"},
+		Dir:  "../outside",
+	}); !errors.Is(derr, security.ErrSymlinkEscape) {
+		t.Fatalf("expected ErrSymlinkEscape for CommandRunner req.Dir escape, got %v", derr)
+	}
+	pr, pw, perr := os.Pipe()
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	_ = pw.Close()
+	_, serr := runner.Exec(ctx, inst, sandbox.ExecRequest{Argv: []string{"true"}, Stdin: pr})
+	_ = pr.Close()
+	if !errors.Is(serr, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for streaming pipe stdin, got %v", serr)
 	}
 
 	// Verify plugin error modes are value-free and kill grandchildren cleanly.

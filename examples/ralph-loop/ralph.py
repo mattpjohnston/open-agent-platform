@@ -41,9 +41,11 @@ def safe_write_path(root: Path, rel_path: str) -> Path:
         raise ValueError(f"refusing to write through symlink: {rel_path!r}")
     candidate = raw_target.resolve(strict=False)
     try:
-        candidate.relative_to(root)
+        rel = candidate.relative_to(root)
     except ValueError as exc:
         raise ValueError(f"path escapes workspace root: {rel_path!r}") from exc
+    if candidate == root or any(part in ("..", ".git", ".mcp.json") for part in rel.parts):
+        raise ValueError(f"resolved path is forbidden: {rel_path!r}")
     return candidate
 
 
@@ -102,7 +104,7 @@ def main() -> int:
         try:
             reply_text = chat_completion(base_url, api_key, args.model, messages)
             reply = extract_json_object(reply_text)
-        except (urllib.error.URLError, json.JSONDecodeError, KeyError, ValueError) as exc:
+        except (urllib.error.URLError, json.JSONDecodeError, KeyError, ValueError, OSError, IndexError, TypeError) as exc:
             print(f"ralph[iter {step}]: model error: {exc}", file=sys.stderr)
             return 1
 
@@ -119,7 +121,7 @@ def main() -> int:
                 target = safe_write_path(root, str(item.get("path", "")))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(str(item.get("content", "")), encoding="utf-8")
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             print(f"ralph[iter {step}]: unsafe edit rejected: {exc}", file=sys.stderr)
             return 1
 

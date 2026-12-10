@@ -78,6 +78,13 @@ jobs:
           version: v2.15.0
           install-only: true
 
+      - name: Pull offline sandbox test container images
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull alpine:latest
+          docker pull python:3.13-slim
+
       - name: Run repository tests
         shell: bash
         run: |

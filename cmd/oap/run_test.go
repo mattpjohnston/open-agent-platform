@@ -119,6 +119,9 @@ func TestCLIRunDockerOfflineRalphLoopAndSecurityBlock(t *testing.T) {
 	defer cancel()
 
 	if !dockerImagesAvailable(ctx, "python:3.13-slim", "alpine:latest") {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("docker daemon or cached python:3.13-slim/alpine:latest images unavailable in CI")
+		}
 		t.Skip("docker daemon or cached python:3.13-slim/alpine:latest images unavailable")
 	}
 
@@ -134,12 +137,17 @@ func TestCLIRunDockerOfflineRalphLoopAndSecurityBlock(t *testing.T) {
 		turn int
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/chat/completions" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
 		if r.Header.Get("Authorization") != "Bearer "+realKey {
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"mock-model"}]}`))
+			return
+		}
+		if r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		reqBody, _ := io.ReadAll(r.Body)
@@ -287,6 +295,66 @@ verify: "python3 -c 'import mathlib; assert mathlib.mul(3, 4) == 12'"
 		_, _, diffCode, _ := runCLI(ctx, oapBin, "diff", "--state-dir", stateDir, res.RunID)
 		if diffCode == 0 {
 			t.Fatal("expected oap diff to refuse blocked run")
+		}
+	})
+
+	t.Run("offline docker container runs mock ACP agent through host UDS proxy", func(t *testing.T) {
+		acpDockerScript := `import json, os, pathlib, sys, urllib.request
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "dk-acp-1"}}), flush=True)
+    elif m == "session/prompt":
+        assert os.environ["OPENAI_API_KEY"] == "oap-placeholder-token"
+        req = urllib.request.Request(
+            os.environ["OPENAI_BASE_URL"] + "/models",
+            headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            model_body = resp.read().decode("utf-8")
+        pathlib.Path("acp_docker_out.txt").write_text(model_body + "\n", encoding="utf-8")
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "dk-acp-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "acp-docker-ok"}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}}), flush=True)
+`
+		acpRepo := initCLITestGitRepo(t, map[string]string{
+			"acp_docker_mock.py": acpDockerScript,
+		})
+		stdout, stderr, code, err := runCLI(ctx, oapBin,
+			"--json", "run",
+			"--repo", acpRepo,
+			"--runner", "docker",
+			"--image", "python:3.13-slim",
+			"--harness", "acp",
+			"--verify", "",
+			"--state-dir", stateDir,
+			"--config", cfgPath,
+			"--prompt", "query models over proxy",
+			"--", "python3", "acp_docker_mock.py",
+		)
+		if err != nil || code != 0 {
+			t.Fatalf("docker ACP oap run failed: code=%d err=%v\nstdout=%s\nstderr=%s", code, err, string(stdout), string(stderr))
+		}
+		var res runResultInfo
+		if err := json.Unmarshal(stdout, &res); err != nil {
+			t.Fatalf("invalid docker ACP run json: %v\n%s", err, string(stdout))
+		}
+		if res.Status != domain.RunStatusSucceeded || res.Harness != "acp" || res.Runner != "docker" {
+			t.Fatalf("unexpected docker ACP result: %+v", res)
+		}
+		logsOut, _, _, _ := runCLI(ctx, oapBin, "--json", "logs", "--state-dir", stateDir, res.RunID)
+		if !strings.Contains(string(logsOut), "acp-docker-ok") || strings.Contains(string(logsOut), realKey) {
+			t.Fatalf("unexpected docker ACP logs: %s", string(logsOut))
+		}
+		diffOut, _, diffCode, _ := runCLI(ctx, oapBin, "diff", "--state-dir", stateDir, res.RunID)
+		if diffCode != 0 || !strings.Contains(string(diffOut), "acp_docker_out.txt") {
+			t.Fatalf("unexpected docker ACP diff (code=%d):\n%s", diffCode, string(diffOut))
 		}
 	})
 }
@@ -467,4 +535,111 @@ else:
 	if badCode == 0 || !strings.Contains(string(badErr), "craft mode") {
 		t.Fatalf("expected craft mode rejection on oap run, got code=%d err=%q", badCode, string(badErr))
 	}
+
+	// Reject secret-shaped --placeholder-token.
+	_, tokErr, tokCode, _ := runCLI(ctx, oapBin,
+		"run", "--repo", repo, "--runner", "direct", "--placeholder-token", synthTestSecret("ghp_", 36), "--", "true",
+	)
+	if tokCode == 0 || len(tokErr) == 0 {
+		t.Fatalf("expected secret-shaped placeholder-token rejection, got code=%d", tokCode)
+	}
+}
+
+func TestCLIRunChoreModeDurationAndRequestBreakers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	oapBin := buildTestOAPBinary(t)
+	stateDir := t.TempDir()
+
+	realKey := synthTestSecret("sk-proj-", 28)
+	t.Setenv("OPENAI_API_KEY", realKey)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+realKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer upstream.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "oap.yaml")
+	oapCfgYAML := fmt.Sprintf("providers:\n  openai:\n    kind: openai\n    base_url: %s\n    api_key_env: OPENAI_API_KEY\n", upstream.URL)
+	if err := os.WriteFile(cfgPath, []byte(oapCfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := initCLITestGitRepo(t, map[string]string{
+		".oap.yaml": "verify: \"exit 42\"\n",
+	})
+
+	t.Run("--verify empty overrides .oap.yaml verify", func(t *testing.T) {
+		stdout, stderr, code, err := runCLI(ctx, oapBin,
+			"--json", "run",
+			"--repo", repo,
+			"--runner", "direct",
+			"--verify", "",
+			"--state-dir", stateDir,
+			"--", "true",
+		)
+		if err != nil || code != 0 {
+			t.Fatalf("expected --verify '' to override .oap.yaml verify: code=%d err=%v out=%s stderr=%s", code, err, string(stdout), string(stderr))
+		}
+	})
+
+	t.Run("chore-mode --max-duration enforces wall timeout on sandbox command", func(t *testing.T) {
+		start := time.Now()
+		stdout, _, code, _ := runCLI(ctx, oapBin,
+			"--json", "run",
+			"--repo", repo,
+			"--runner", "direct",
+			"--verify", "",
+			"--chore-mode",
+			"--max-duration", "400ms",
+			"--state-dir", stateDir,
+			"--", "sleep", "10",
+		)
+		elapsed := time.Since(start)
+		if code != 124 || elapsed > 4*time.Second {
+			t.Fatalf("expected exit 124 within 4s on chore timeout, got code=%d elapsed=%v out=%s", code, elapsed, string(stdout))
+		}
+		var res runResultInfo
+		if err := json.Unmarshal(stdout, &res); err != nil || res.Status != domain.RunStatusFailed || res.ExitCode != 124 {
+			t.Fatalf("unexpected chore timeout json: err=%v res=%+v", err, res)
+		}
+		logsOut, _, _, _ := runCLI(ctx, oapBin, "--json", "logs", "--state-dir", stateDir, res.RunID)
+		if !strings.Contains(string(logsOut), `"chore.timeout"`) {
+			t.Fatalf("expected chore.timeout event in logs: %s", string(logsOut))
+		}
+	})
+
+	t.Run("chore-mode --max-requests trips proxy breaker after cap", func(t *testing.T) {
+		pyScript := `import os, sys, urllib.error, urllib.request
+url = os.environ["OPENAI_BASE_URL"] + "/chat/completions"
+hdr = {"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"], "Content-Type": "application/json"}
+r1 = urllib.request.urlopen(urllib.request.Request(url, data=b"{}", headers=hdr, method="POST"), timeout=5)
+assert r1.status == 200
+try:
+    urllib.request.urlopen(urllib.request.Request(url, data=b"{}", headers=hdr, method="POST"), timeout=5)
+    sys.exit(99)
+except urllib.error.HTTPError as e:
+    assert e.code == 429, f"expected 429, got {e.code}"
+`
+		stdout, stderr, code, err := runCLI(ctx, oapBin,
+			"--json", "run",
+			"--repo", repo,
+			"--runner", "direct",
+			"--verify", "",
+			"--chore-mode",
+			"--max-requests", "1",
+			"--config", cfgPath,
+			"--state-dir", stateDir,
+			"--", "python3", "-c", pyScript,
+		)
+		if err != nil || code != 0 {
+			t.Fatalf("chore max-requests E2E failed: code=%d err=%v out=%s stderr=%s", code, err, string(stdout), string(stderr))
+		}
+	})
 }

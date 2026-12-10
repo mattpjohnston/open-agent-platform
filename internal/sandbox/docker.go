@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
@@ -63,6 +64,9 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 	if baseImg == "" {
 		baseImg = defaultDockerImage
 	}
+	if err := (domain.RepoConfig{Image: baseImg}).Validate(); err != nil {
+		return nil, security.InvalidInputError("invalid docker image reference")
+	}
 
 	env := &PreparedEnv{
 		RunID:            spec.RunID,
@@ -80,17 +84,37 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 	prepCtx, cancel := context.WithTimeout(ctx, dockerPrepTimeout)
 	defer cancel()
 
+	builtEphemeral := false
+	cleanupPrepTag := ""
+	defer func() {
+		if cleanupPrepTag != "" {
+			cleanCtx, ccancel := context.WithTimeout(context.Background(), dockerDestroyTimeout)
+			_, _ = runDockerCommand(cleanCtx, "rmi", "-f", cleanupPrepTag)
+			ccancel()
+		}
+	}()
+
 	if df := strings.TrimSpace(spec.RepoConfig.Dockerfile); df != "" {
-		if err := security.VerifyPathWithinRoot(spec.RepoDir, df); err != nil {
+		if err := (domain.RepoConfig{Dockerfile: df}).Validate(); err != nil {
+			return nil, security.InvalidInputError("invalid dockerfile path")
+		}
+		buildSnap, berr := CreateSnapshot(prepCtx, spec.RunID+"-df", spec.RepoDir, spec.WorkRoot)
+		if berr != nil {
+			return nil, berr
+		}
+		defer func() { _ = buildSnap.Cleanup() }()
+		if err := security.VerifyPathWithinRoot(buildSnap.WorkDir, df); err != nil {
 			return nil, err
 		}
 		prepTag := fmt.Sprintf("oap-prep-%s:latest", strings.ToLower(spec.RunID))
-		dfPath := filepath.Join(spec.RepoDir, filepath.FromSlash(df))
-		if err := runDockerChecked(prepCtx, "build", "-f", dfPath, "-t", prepTag, spec.RepoDir); err != nil {
+		dfPath := filepath.Join(buildSnap.WorkDir, filepath.FromSlash(df))
+		if err := runDockerChecked(prepCtx, "build", "-f", dfPath, "-t", prepTag, buildSnap.WorkDir); err != nil {
 			return nil, security.UpstreamFailedError("docker prepare image build failed")
 		}
 		env.Image = prepTag
 		env.EphemeralImage = true
+		builtEphemeral = true
+		cleanupPrepTag = prepTag
 	}
 
 	if len(spec.RepoConfig.Setup) > 0 {
@@ -113,26 +137,62 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 			_, _ = runDockerCommand(context.Background(), "rm", "-f", prepCont)
 		}()
 
-		mountArg := setupSnap.WorkDir + ":/workspace"
-		if proxy.InspectSELinux().Enforcing {
-			mountArg += ":z"
-		}
 		if err := runDockerChecked(prepCtx,
-			"run", "--name", prepCont,
-			"-v", mountArg,
+			"create", "--name", prepCont,
+			"--init",
+			"--pids-limit", "256",
+			"--security-opt", "no-new-privileges:true",
 			"-w", "/workspace",
-			env.Image,
+			"--", env.Image,
 			"sh", "-ec", setupScript,
 		); err != nil {
+			return nil, security.UpstreamFailedError("docker prepare container creation failed")
+		}
+		if err := runDockerChecked(prepCtx, "cp", setupSnap.WorkDir+"/.", prepCont+":/workspace"); err != nil {
+			return nil, security.UpstreamFailedError("docker prepare workspace copy failed")
+		}
+		if err := runDockerChecked(prepCtx, "start", "-a", prepCont); err != nil {
 			return nil, security.UpstreamFailedError("docker prepare setup command failed")
 		}
+
+		setupOutParent := spec.WorkRoot
+		if strings.TrimSpace(setupOutParent) == "" {
+			setupOutParent = os.TempDir()
+		}
+		if err := os.MkdirAll(setupOutParent, 0o700); err != nil {
+			return nil, security.InvalidInputError("cannot create setup workspace output parent")
+		}
+		setupOutDir, err := os.MkdirTemp(setupOutParent, "oap-setupout-"+spec.RunID+"-")
+		if err != nil {
+			return nil, security.InvalidInputError("cannot create setup workspace output dir")
+		}
+		cleanupSetupOut := true
+		defer func() {
+			if cleanupSetupOut {
+				_ = os.RemoveAll(setupOutDir)
+			}
+		}()
+		if err := runDockerChecked(prepCtx, "cp", prepCont+":/workspace/.", setupOutDir); err != nil {
+			return nil, security.UpstreamFailedError("docker prepare workspace capture failed")
+		}
+		if err := VerifyCleanWorkspaceTree(setupOutDir); err != nil {
+			return nil, err
+		}
+
 		if err := runDockerChecked(prepCtx, "commit", prepCont, prepTag); err != nil {
 			return nil, security.UpstreamFailedError("docker prepare commit failed")
 		}
+		env.SetupDir = setupOutDir
+		cleanupSetupOut = false
 		env.Image = prepTag
 		env.EphemeralImage = true
+		builtEphemeral = true
+		cleanupPrepTag = prepTag
 	}
 
+	if builtEphemeral {
+		cleanupPrepTag = ""
+	}
 	return env, nil
 }
 
@@ -144,13 +204,22 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 	if err := validateSandboxID(env.RunID); err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(env.ProxySocketPath)
-	if err != nil || info.Mode()&os.ModeSocket == 0 {
-		return nil, security.InvalidInputError("proxy socket is missing or not a unix socket")
+	if err := (domain.RepoConfig{Image: env.Image}).Validate(); err != nil {
+		return nil, security.InvalidInputError("invalid docker image reference")
+	}
+	if err := validateSocketDirSafe(env.ProxySocketPath); err != nil {
+		return nil, err
 	}
 	if _, err := os.Stat(env.ShimBinaryPath); err != nil {
 		return nil, security.InvalidInputError("shim binary path is unavailable")
 	}
+
+	cleanupOnStartFail := true
+	defer func() {
+		if cleanupOnStartFail {
+			d.cleanupPreparedEnv(env)
+		}
+	}()
 
 	snap, err := CreateSnapshot(ctx, env.RunID, env.RepoDir, env.WorkRoot)
 	if err != nil {
@@ -163,6 +232,12 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 		}
 	}()
 
+	if env.SetupDir != "" {
+		if err := stageCleanTree(env.SetupDir, snap.WorkDir); err != nil {
+			return nil, err
+		}
+	}
+
 	// Stage a disposable copy of the host shim binary so applying SELinux :ro,z
 	// never mutates security labels on the user's original binary.
 	stagedShim := filepath.Join(snap.RootDir, "oap-shim")
@@ -172,16 +247,20 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 
 	selinuxEnforcing := proxy.InspectSELinux().Enforcing
 	shimMount := stagedShim + ":/opt/oap/oap:ro"
-	sockMount := filepath.Dir(env.ProxySocketPath) + ":/run/oap-proxy"
+	sockMount := filepath.Dir(env.ProxySocketPath) + ":/run/oap-proxy:ro"
 	workMount := snap.WorkDir + ":/workspace"
 	if selinuxEnforcing {
 		shimMount += ",z"
-		sockMount += ":z"
+		sockMount += ",z"
 		workMount += ":z"
 	}
 
 	containerName := "oap-run-" + env.RunID
-	userSpec := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	uid, gid := os.Getuid(), os.Getgid()
+	if uid == 0 || gid == 0 {
+		uid, gid = 65532, 65532
+	}
+	userSpec := fmt.Sprintf("%d:%d", uid, gid)
 
 	args := []string{
 		"run", "-d",
@@ -196,7 +275,7 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 		"-v", sockMount,
 		"-v", workMount,
 		"-w", "/workspace",
-		env.Image,
+		"--", env.Image,
 		"sh", "-c", dockerStandbyScript,
 	}
 
@@ -216,6 +295,7 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 	}
 
 	cleanupSnap = false
+	cleanupOnStartFail = false
 	return &Instance{
 		RunID:          env.RunID,
 		Runner:         d.Name(),
@@ -284,14 +364,33 @@ func (d *DockerRunner) Exec(ctx context.Context, inst *Instance, req ExecRequest
 	cmd.Stdin = req.Stdin
 	cmd.Stdout = req.Stdout
 	cmd.Stderr = req.Stderr
+	cmd.WaitDelay = 2 * time.Second
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		killCtx, kcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = runDockerCommand(killCtx, "kill", "--signal=SIGKILL", inst.ContainerID)
+		kcancel()
+	}
 	return exitCodeFromExecErr(err)
 }
 
-// ExtractDiff delegates diff extraction and security verification to the host snapshot verifier.
+// ExtractDiff freezes the container before delegating diff extraction and security verification.
 func (d *DockerRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte, error) {
 	if inst == nil || inst.Workspace == nil {
 		return nil, security.InvalidInputError("docker sandbox workspace is unavailable")
+	}
+	if strings.TrimSpace(inst.ContainerID) != "" {
+		runningOut, ierr := runDockerCommand(ctx, "inspect", "-f", "{{.State.Running}}", inst.ContainerID)
+		if ierr == nil && strings.TrimSpace(string(runningOut)) == "true" {
+			if err := runDockerChecked(ctx, "pause", inst.ContainerID); err != nil {
+				return nil, security.UpstreamFailedError("cannot quiesce running container before diff extraction")
+			}
+			defer func() {
+				unpauseCtx, ucancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _ = runDockerCommand(unpauseCtx, "unpause", inst.ContainerID)
+				ucancel()
+			}()
+		}
 	}
 	return ExtractSnapshotDiff(ctx, inst.Workspace, inst.Backstop, inst.Canary)
 }
@@ -310,9 +409,16 @@ func (d *DockerRunner) Destroy(_ context.Context, inst *Instance) error {
 			errs = append(errs, security.UpstreamFailedError("failed to remove docker sandbox container"))
 		}
 	}
-	if inst.Prepared != nil && inst.Prepared.EphemeralImage && inst.Prepared.Image != "" {
-		if _, err := runDockerCommand(cleanCtx, "rmi", "-f", inst.Prepared.Image); err != nil {
-			errs = append(errs, security.UpstreamFailedError("failed to remove ephemeral prepared image"))
+	if inst.Prepared != nil {
+		if inst.Prepared.EphemeralImage && inst.Prepared.Image != "" {
+			if _, err := runDockerCommand(cleanCtx, "rmi", "-f", inst.Prepared.Image); err != nil {
+				errs = append(errs, security.UpstreamFailedError("failed to remove ephemeral prepared image"))
+			}
+		}
+		if inst.Prepared.SetupDir != "" {
+			if err := os.RemoveAll(inst.Prepared.SetupDir); err != nil {
+				errs = append(errs, security.InvalidInputError("failed to remove setup workspace cache"))
+			}
 		}
 	}
 	if inst.Workspace != nil {
@@ -321,6 +427,43 @@ func (d *DockerRunner) Destroy(_ context.Context, inst *Instance) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (d *DockerRunner) cleanupPreparedEnv(env *PreparedEnv) {
+	if env == nil {
+		return
+	}
+	if env.SetupDir != "" {
+		_ = os.RemoveAll(env.SetupDir)
+	}
+	if env.EphemeralImage && env.Image != "" {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), dockerDestroyTimeout)
+		_, _ = runDockerCommand(cleanCtx, "rmi", "-f", env.Image)
+		cancel()
+	}
+}
+
+func validateSocketDirSafe(sockPath string) error {
+	info, err := os.Lstat(sockPath)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return security.InvalidInputError("proxy socket is missing or not a unix socket")
+	}
+	sockDir := filepath.Dir(sockPath)
+	dirInfo, err := os.Lstat(sockDir)
+	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+		return security.PathDeniedError("proxy socket directory must be a real private directory")
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		return security.PathDeniedError("proxy socket directory must have 0700 permissions")
+	}
+	if !isOwnedByCurrentUser(dirInfo) {
+		return security.PathDeniedError("proxy socket directory must be owned by current user")
+	}
+	entries, err := os.ReadDir(sockDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(sockPath) {
+		return security.PathDeniedError("proxy socket directory must contain only the proxy socket")
+	}
+	return nil
 }
 
 func validateSafeExecEnvKV(kv string, backstop *security.SecretBackstop) error {

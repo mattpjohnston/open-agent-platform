@@ -219,4 +219,20 @@ func TestRepoConfigValidate(t *testing.T) {
 	if err := badHarness.Validate(); err == nil {
 		t.Fatal("expected unsupported harness rejection")
 	}
+
+	for _, badImg := range []string{"-e", "--privileged", "alpine latest", "ghcr.io/org/app\n", "-v=/etc:/host"} {
+		if err := (RepoConfig{Image: badImg}).Validate(); err == nil {
+			t.Fatalf("expected invalid image rejection for %q", badImg)
+		}
+	}
+	for _, okImg := range []string{"alpine:latest", "python:3.13-slim", "ghcr.io/org/oap-runner:v1.2@sha256:abcdef0123456789"} {
+		if err := (RepoConfig{Image: okImg}).Validate(); err != nil {
+			t.Fatalf("expected valid image %q, got %v", okImg, err)
+		}
+	}
+	for _, badDF := range []string{".git/config", "sub/.git/Dockerfile", ".mcp.json"} {
+		if err := (RepoConfig{Dockerfile: badDF}).Validate(); err == nil {
+			t.Fatalf("expected restricted dockerfile rejection for %q", badDF)
+		}
+	}
 }

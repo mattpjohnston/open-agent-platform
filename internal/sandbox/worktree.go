@@ -18,6 +18,7 @@ import (
 const (
 	maxSnapshotDiffBytes  = 16 << 20
 	maxChangedFileScanLen = 8 << 20
+	maxSnapshotFileBytes  = 64 << 20
 )
 
 // Snapshot holds a host-trusted baseline tree and an isolated agent-writable work directory.
@@ -39,7 +40,8 @@ func isolatedGitEnv() []string {
 }
 
 func runIsolatedGit(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // explicit git invocation with isolated config env (2026-12-09)
+	fullArgs := append([]string{"-c", "core.fsmonitor=false"}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...) //nolint:gosec // explicit git invocation with isolated config env (2026-12-09)
 	cmd.Env = append(isolatedGitEnv(), extraEnv...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -173,6 +175,9 @@ func extractTarArchiveSafe(archive []byte, dstRoot string) error {
 				return security.InvalidInputError("cannot create snapshot directory")
 			}
 		case tar.TypeReg:
+			if hdr.Size > maxSnapshotFileBytes {
+				return security.InvalidInputError("archive file exceeds size limit")
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 				return security.InvalidInputError("cannot create snapshot parent directory")
 			}
@@ -184,10 +189,13 @@ func extractTarArchiveSafe(archive []byte, dstRoot string) error {
 			if err != nil {
 				return security.InvalidInputError("cannot write snapshot file")
 			}
-			_, copyErr := io.Copy(f, io.LimitReader(tr, maxChangedFileScanLen))
+			written, copyErr := io.Copy(f, io.LimitReader(tr, maxSnapshotFileBytes+1))
 			closeErr := f.Close()
 			if copyErr != nil || closeErr != nil {
 				return security.InvalidInputError("cannot populate snapshot file")
+			}
+			if written > maxSnapshotFileBytes {
+				return security.InvalidInputError("archive file exceeds size limit")
 			}
 		case tar.TypeSymlink:
 			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
@@ -201,11 +209,15 @@ func extractTarArchiveSafe(archive []byte, dstRoot string) error {
 	return nil
 }
 
-// VerifyCleanWorkspaceTree verifies tree has no banned .mcp.json files and no escaping/looping/broken symlinks outside .git.
+// VerifyCleanWorkspaceTree verifies tree has no banned .mcp.json files,
+// no nested .git files/directories, and no escaping/looping/broken symlinks outside top-level .git.
 func VerifyCleanWorkspaceTree(root string) error {
 	return walkNonGitTree(root, func(_ string, d fs.DirEntry, fullPath string) error {
 		if d.Name() == ".mcp.json" {
 			return security.PathDeniedError("workspace contains banned .mcp.json")
+		}
+		if d.Name() == ".git" {
+			return security.PathDeniedError("workspace contains restricted nested .git entry")
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			rel, err := filepath.Rel(root, fullPath)
@@ -253,12 +265,9 @@ func ExtractSnapshotDiff(ctx context.Context, snap *Snapshot, backstop *security
 		backstop = security.NewSecretBackstop()
 	}
 
-	if err := VerifyCleanWorkspaceTree(snap.WorkDir); err != nil {
-		return nil, err
-	}
-
-	// Copy only verified non-.git regular files and internal symlinks into a temporary stage
-	// directory so untrusted WorkDir/.git metadata or FIFOs/devices can never interfere with host git.
+	// Stage regular files and verified internal symlinks in a single root-confined pass
+	// using os.OpenRoot so untrusted .git metadata, escaping symlinks, or special files
+	// can never be followed or exposed to host git.
 	stageDir, err := os.MkdirTemp(snap.RootDir, "stage-")
 	if err != nil {
 		return nil, security.InvalidInputError("cannot create diff staging directory")
@@ -266,6 +275,9 @@ func ExtractSnapshotDiff(ctx context.Context, snap *Snapshot, backstop *security
 	defer func() { _ = os.RemoveAll(stageDir) }()
 
 	if err := stageCleanTree(snap.WorkDir, stageDir); err != nil {
+		return nil, err
+	}
+	if err := VerifyCleanWorkspaceTree(stageDir); err != nil {
 		return nil, err
 	}
 
@@ -339,39 +351,111 @@ func ExtractSnapshotDiff(ctx context.Context, snap *Snapshot, backstop *security
 }
 
 func stageCleanTree(srcRoot, dstRoot string) error {
-	return walkNonGitTree(srcRoot, func(rel string, d fs.DirEntry, fullPath string) error {
-		dstPath := filepath.Join(dstRoot, rel)
-		info, err := os.Lstat(fullPath)
-		if err != nil {
+	srcRootObj, err := os.OpenRoot(srcRoot)
+	if err != nil {
+		return security.SymlinkBlockedError("invalid_root")
+	}
+	defer func() { _ = srcRootObj.Close() }()
+
+	return stageDirWithinRoot(srcRoot, srcRootObj, dstRoot, ".")
+}
+
+func stageDirWithinRoot(srcRootPath string, srcObj *os.Root, dstRoot, relDir string) error {
+	dirFile, err := srcObj.Open(relDir)
+	if err != nil {
+		return security.SymlinkBlockedError("unreadable_entry")
+	}
+	entries, readErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if readErr != nil {
+		return security.SymlinkBlockedError("unreadable_entry")
+	}
+
+	for _, d := range entries {
+		name := d.Name()
+		if name == ".mcp.json" {
+			return security.PathDeniedError("workspace contains banned .mcp.json")
+		}
+		if name == ".git" {
+			if relDir == "." {
+				continue
+			}
+			return security.PathDeniedError("workspace contains restricted nested .git entry")
+		}
+
+		relSlash := name
+		if relDir != "." {
+			relSlash = relDir + "/" + name
+		}
+		dstPath := filepath.Join(dstRoot, filepath.FromSlash(relSlash))
+
+		info, lerr := srcObj.Lstat(relSlash)
+		if lerr != nil {
 			return security.SymlinkBlockedError("unreadable_entry")
 		}
 		mode := info.Mode()
+
 		switch {
 		case mode&os.ModeSymlink != 0:
-			target, rerr := os.Readlink(fullPath)
+			if err := security.VerifyPathWithinRoot(srcRootPath, filepath.FromSlash(relSlash)); err != nil {
+				return err
+			}
+			target, rerr := srcObj.Readlink(relSlash)
 			if rerr != nil {
 				return security.SymlinkBlockedError("broken_symlink")
 			}
 			if err := os.Symlink(target, dstPath); err != nil {
 				return security.InvalidInputError("cannot stage verified symlink")
 			}
-			return nil
 		case mode.IsDir():
-			return os.MkdirAll(dstPath, 0o750)
+			if err := os.MkdirAll(dstPath, 0o750); err != nil {
+				return security.InvalidInputError("cannot stage directory")
+			}
+			if err := stageDirWithinRoot(srcRootPath, srcObj, dstRoot, relSlash); err != nil {
+				return err
+			}
 		case mode.IsRegular():
-			if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
-				return security.InvalidInputError("cannot stage file directory")
+			if err := copyRegularFileWithinRoot(srcObj, relSlash, dstPath, info); err != nil {
+				return err
 			}
-			raw, rerr := readFileBounded(fullPath, maxChangedFileScanLen)
-			if rerr != nil {
-				return security.InvalidInputError("workspace file exceeds size limit")
-			}
-			return os.WriteFile(dstPath, raw, mode.Perm()|0o600)
 		default:
-			_ = d
 			return security.PathDeniedError("workspace contains unsupported special file")
 		}
-	})
+	}
+	return nil
+}
+
+func copyRegularFileWithinRoot(srcObj *os.Root, relSlash, dstPath string, expectedInfo fs.FileInfo) error {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
+		return security.InvalidInputError("cannot stage file directory")
+	}
+	srcFile, err := srcObj.Open(relSlash)
+	if err != nil {
+		return security.SymlinkBlockedError("unreadable_entry")
+	}
+	defer func() { _ = srcFile.Close() }()
+
+	actualInfo, err := srcFile.Stat()
+	if err != nil || !actualInfo.Mode().IsRegular() || !os.SameFile(expectedInfo, actualInfo) {
+		return security.SymlinkBlockedError("concurrent_workspace_mutation")
+	}
+	if actualInfo.Size() > maxSnapshotFileBytes {
+		return security.InvalidInputError("workspace file exceeds size limit")
+	}
+
+	dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, actualInfo.Mode().Perm()|0o600) //nolint:gosec // dstPath inside host-private stageDir (2026-12-10)
+	if err != nil {
+		return security.InvalidInputError("cannot create staged workspace file")
+	}
+	written, copyErr := io.Copy(dstFile, io.LimitReader(srcFile, maxSnapshotFileBytes+1))
+	closeErr := dstFile.Close()
+	if copyErr != nil || closeErr != nil {
+		return security.InvalidInputError("cannot copy staged workspace file")
+	}
+	if written > maxSnapshotFileBytes {
+		return security.InvalidInputError("workspace file exceeds size limit")
+	}
+	return nil
 }
 
 func readFileBounded(path string, maxBytes int64) ([]byte, error) {

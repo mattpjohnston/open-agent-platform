@@ -85,6 +85,7 @@ func (a *ExecAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, err
 	}
 	sess.closeInputFn = closeInput
 	sess.stopFn = func(stopCtx context.Context) error {
+		sess.beginStopping()
 		_ = closeInput()
 		cancel()
 		select {

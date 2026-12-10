@@ -62,6 +62,12 @@ func runHarnessHelper(mode string) int {
 		fmt.Println("sleeping")
 		time.Sleep(30 * time.Second)
 		return 0
+	case "exec-flood":
+		for i := range 320 {
+			fmt.Printf("flood-line-%d\n", i)
+		}
+		time.Sleep(15 * time.Second)
+		return 0
 	case "acp-agent":
 		return runMockACPAgent(os.Getenv("OAP_ACP_MODE"))
 	default:
@@ -85,12 +91,41 @@ func runMockACPAgent(behavior string) int {
 			ID      any            `json:"id"`
 			Method  string         `json:"method"`
 			Params  map[string]any `json:"params"`
+			Error   *struct {
+				Code int `json:"code"`
+			} `json:"error"`
 		}
 		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
 			continue
 		}
 		switch req.Method {
+		case "":
+			if behavior == "agent-request" && fmt.Sprintf("%v", req.ID) == "99" && req.Error != nil && req.Error.Code == -32601 {
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-123",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "handled-32601"},
+						},
+					},
+				})
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": float64(3), "result": map[string]any{"stopReason": "end_turn"}})
+			}
 		case "initialize":
+			if behavior == "flood-stderr-init-fail" {
+				for i := range 320 {
+					fmt.Fprintf(os.Stderr, "hs-flood-%d\n", i)
+				}
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32001, "message": "init denied"},
+				})
+				return 0
+			}
 			if behavior == "bad-json" {
 				fmt.Println("not-valid-json")
 				return 0
@@ -117,6 +152,13 @@ func runMockACPAgent(behavior string) int {
 				})
 				return 0
 			}
+			if behavior == "leak-escaped-canary-session" {
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				tok := strings.TrimSpace(string(canaryRaw))
+				escaped := `\u006f` + tok[1:]
+				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%v,"result":{"sessionId":"%s"}}`+"\n", req.ID, escaped)
+				return 0
+			}
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
@@ -126,6 +168,19 @@ func runMockACPAgent(behavior string) int {
 			turn++
 			fmt.Fprintf(os.Stderr, "acp-stderr-turn-%d\n", turn)
 			switch behavior {
+			case "leak-escaped-canary-update":
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				tok := strings.TrimSpace(string(canaryRaw))
+				escaped := `\u006f` + tok[1:]
+				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"%s","status":"ok","content":{"type":"text","text":"innocent"}}}}`+"\n", escaped)
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			case "agent-request":
+				writeMsg(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      99,
+					"method":  "session/request_permission",
+					"params":  map[string]any{"tool": "bash"},
+				})
 			case "leak-canary":
 				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-09)
 				writeMsg(map[string]any{
@@ -482,6 +537,31 @@ func TestExecAdapterStreamingRedactionCanaryAndStop(t *testing.T) {
 		_, _ = sess.Wait()
 		waitBaselineGoroutines(t, baseG)
 	})
+
+	t.Run("Stop does not deadlock when >256 events fill buffer", func(t *testing.T) {
+		baseG := runtime.NumGoroutine()
+		sess, err := adapter.Start(context.Background(), harness.StartConfig{
+			RunID:    "run-flood-stop",
+			Runner:   runner,
+			Instance: inst,
+			Command:  []string{exe},
+			Env:      []string{"OAP_TEST_HARNESS_HELPER=exec-flood"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(150 * time.Millisecond)
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err = adapter.Stop(stopCtx, sess)
+		cancel()
+		if err != nil {
+			t.Fatalf("Stop on full buffer failed: %v", err)
+		}
+		for range sess.Events() {
+		}
+		_, _ = sess.Wait()
+		waitBaselineGoroutines(t, baseG)
+	})
 }
 
 func TestACPAdapterHandshakeStreamingSteerCancelAndErrors(t *testing.T) {
@@ -579,14 +659,17 @@ func TestACPAdapterHandshakeStreamingSteerCancelAndErrors(t *testing.T) {
 				cancel()
 			}
 		}
-		_, _ = sess.Wait()
+		stopCode, stopErr := sess.Wait()
+		if stopErr != nil || stopCode != 0 {
+			t.Fatalf("expected clean Stop exit code 0 err nil, got code=%d err=%v", stopCode, stopErr)
+		}
 		if _, err := os.Stat(marker); err != nil {
 			t.Fatalf("expected session/cancel marker to be written: %v", err)
 		}
 	})
 
-	t.Run("fails closed on invalid json, init error, and missing sessionId", func(t *testing.T) {
-		for _, mode := range []string{"bad-json", "init-error", "missing-session"} {
+	t.Run("fails closed on invalid json, init error, missing sessionId, and stderr flood", func(t *testing.T) {
+		for _, mode := range []string{"bad-json", "init-error", "missing-session", "flood-stderr-init-fail"} {
 			t.Run(mode, func(t *testing.T) {
 				baseG := runtime.NumGoroutine()
 				_, err := adapter.Start(context.Background(), harness.StartConfig{
@@ -672,6 +755,82 @@ func TestACPAdapterHandshakeStreamingSteerCancelAndErrors(t *testing.T) {
 		_, werr := csess.Wait()
 		if !errors.Is(werr, security.ErrCanaryLeak) || !sawBlocked {
 			t.Fatalf("expected ErrCanaryLeak and security.blocked, got werr=%v blocked=%v", werr, sawBlocked)
+		}
+
+		// JSON-escaped \u006fap_canary_... in sessionId must fail handshake without leaking.
+		if _, serr := adapter.Start(context.Background(), harness.StartConfig{
+			RunID:    "acp-esc-sess",
+			Runner:   runner,
+			Instance: inst,
+			Command:  []string{exe},
+			Canary:   canary,
+			Env: []string{
+				"OAP_TEST_HARNESS_HELPER=acp-agent",
+				"OAP_ACP_MODE=leak-escaped-canary-session",
+				"CANARY_FILE=" + canaryFile,
+			},
+		}); !errors.Is(serr, security.ErrCanaryLeak) {
+			t.Fatalf("expected ErrCanaryLeak on escaped sessionId, got %v", serr)
+		}
+
+		// JSON-escaped \u006fap_canary_... inside update_type metadata must abort cleanly and never reach Events().
+		esess, err := adapter.Start(context.Background(), harness.StartConfig{
+			RunID:    "acp-esc-upd",
+			Runner:   runner,
+			Instance: inst,
+			Command:  []string{exe},
+			Prompt:   "trigger escaped",
+			Canary:   canary,
+			Env: []string{
+				"OAP_TEST_HARNESS_HELPER=acp-agent",
+				"OAP_ACP_MODE=leak-escaped-canary-update",
+				"CANARY_FILE=" + canaryFile,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawEscBlocked bool
+		for ev := range esess.Events() {
+			if ev.Type == "security.blocked" {
+				sawEscBlocked = true
+			}
+			for _, v := range ev.Metadata {
+				if strings.Contains(v, canary.Token()) {
+					t.Fatal("escaped canary leaked into ACP event metadata")
+				}
+			}
+		}
+		_, ewerr := esess.Wait()
+		if !errors.Is(ewerr, security.ErrCanaryLeak) || !sawEscBlocked {
+			t.Fatalf("expected ErrCanaryLeak and security.blocked for escaped metadata, got %v blocked=%v", ewerr, sawEscBlocked)
+		}
+	})
+
+	t.Run("replies -32601 to agent-initiated JSON-RPC requests and completes turn", func(t *testing.T) {
+		sess, err := adapter.Start(context.Background(), harness.StartConfig{
+			RunID:    "acp-agent-req",
+			Runner:   runner,
+			Instance: inst,
+			Command:  []string{exe},
+			Prompt:   "ask permission",
+			Env: []string{
+				"OAP_TEST_HARNESS_HELPER=acp-agent",
+				"OAP_ACP_MODE=agent-request",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sawHandled bool
+		for ev := range sess.Events() {
+			if ev.Type == "acp.update" && ev.Summary == "handled-32601" {
+				sawHandled = true
+			}
+		}
+		code, err := sess.Wait()
+		if err != nil || code != 0 || !sawHandled {
+			t.Fatalf("agent-request failed: code=%d err=%v handled=%v", code, err, sawHandled)
 		}
 	})
 }

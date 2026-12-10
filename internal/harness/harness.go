@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -55,11 +56,14 @@ type Session struct {
 
 	events   chan domain.Event
 	done     chan struct{}
+	stopCh   chan struct{}
 	hardStop chan struct{}
 	cancel   context.CancelFunc
 
 	emitMu   sync.Mutex
 	nextSeq  int64
+	stopping atomic.Bool
+	stopOnce sync.Once
 
 	mu         sync.Mutex
 	exitCode   int
@@ -85,6 +89,7 @@ func newSession(cfg StartConfig, cancel context.CancelFunc) *Session {
 		canary:   cfg.Canary,
 		events:   make(chan domain.Event, eventBufferSize),
 		done:     make(chan struct{}),
+		stopCh:   make(chan struct{}),
 		hardStop: make(chan struct{}),
 		cancel:   cancel,
 	}
@@ -122,6 +127,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	if s.stopFn != nil {
 		return s.stopFn(ctx)
 	}
+	s.beginStopping()
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -165,7 +171,15 @@ func (s *Session) checkOutboundText(text string) error {
 	return nil
 }
 
+func (s *Session) beginStopping() {
+	s.stopping.Store(true)
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+}
+
 func (s *Session) abortWaiters() {
+	s.beginStopping()
 	s.mu.Lock()
 	if !s.hardOnce {
 		s.hardOnce = true
@@ -175,6 +189,26 @@ func (s *Session) abortWaiters() {
 }
 
 func (s *Session) emit(ev domain.Event) {
+	if ev.Type != "security.redacted" && ev.Type != "security.blocked" {
+		if err := s.scanEventFields(ev); err != nil {
+			if errors.Is(err, security.ErrCanaryLeak) {
+				s.triggerCanaryAbort(err)
+				return
+			}
+			streamName := ""
+			if ev.Metadata != nil {
+				streamName = ev.Metadata["stream"]
+			}
+			ev = domain.Event{
+				Type:    "security.redacted",
+				Summary: "output redacted: secret pattern detected",
+				Metadata: map[string]string{
+					"stream": streamName,
+				},
+			}
+		}
+	}
+
 	s.emitMu.Lock()
 	defer s.emitMu.Unlock()
 
@@ -198,10 +232,35 @@ func (s *Session) emit(ev domain.Event) {
 		ev.Timestamp = time.Now().UTC()
 	}
 
+	if s.stopping.Load() {
+		select {
+		case s.events <- ev:
+		case <-s.hardStop:
+		default:
+		}
+		return
+	}
+
 	select {
 	case s.events <- ev:
+	case <-s.stopCh:
 	case <-s.hardStop:
 	}
+}
+
+func (s *Session) scanEventFields(ev domain.Event) error {
+	if err := s.scanSecurity([]byte(ev.Summary)); err != nil {
+		return err
+	}
+	for k, v := range ev.Metadata {
+		if err := s.scanSecurity([]byte(k)); err != nil {
+			return err
+		}
+		if err := s.scanSecurity([]byte(v)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Session) emitSafeLine(eventType, streamName, rawLine string, extraMeta map[string]string) bool {
@@ -379,7 +438,7 @@ func readBoundedLines(r io.Reader, maxBytes int, onLine func(line string) bool, 
 		lineBuf := make([]byte, len(frag))
 		copy(lineBuf, frag)
 		redacted := !onOverflowCheck(lineBuf)
-		tail := tailBytes(lineBuf, overlapScanBytes)
+		tail := tailOverlapBytes(lineBuf)
 		discardedBytes := 0
 		for errors.Is(err, bufio.ErrBufferFull) {
 			frag, err = br.ReadSlice('\n')
@@ -390,7 +449,7 @@ func readBoundedLines(r io.Reader, maxBytes int, onLine func(line string) bool, 
 			if !onOverflowCheck(combined) {
 				redacted = true
 			}
-			tail = tailBytes(combined, overlapScanBytes)
+			tail = tailOverlapBytes(combined)
 		}
 		if !redacted {
 			note := fmt.Sprintf("%s ... [truncated %d bytes]", string(bytes.TrimRight(lineBuf, "\r\n")), discardedBytes)
@@ -404,14 +463,14 @@ func readBoundedLines(r io.Reader, maxBytes int, onLine func(line string) bool, 
 	}
 }
 
-func tailBytes(b []byte, n int) []byte {
-	if len(b) <= n {
+func tailOverlapBytes(b []byte) []byte {
+	if len(b) <= overlapScanBytes {
 		cp := make([]byte, len(b))
 		copy(cp, b)
 		return cp
 	}
-	cp := make([]byte, n)
-	copy(cp, b[len(b)-n:])
+	cp := make([]byte, overlapScanBytes)
+	copy(cp, b[len(b)-overlapScanBytes:])
 	return cp
 }
 

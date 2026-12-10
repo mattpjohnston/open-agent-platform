@@ -1,13 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -97,7 +97,7 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 		return err
 	}
 
-	resolved, err := resolveRunSetup(opts, backstop)
+	resolved, err := resolveRunSetup(cmd, opts, backstop)
 	if err != nil {
 		return err
 	}
@@ -128,21 +128,32 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 		return err
 	}
 
-	var seqMu sync.Mutex
-	var nextSeq int64
+	var (
+		seqMu                sync.Mutex
+		nextSeq              int64
+		appendErr            error
+		eventSecurityBlocked bool
+	)
 	recordEvent := func(ev domain.Event) {
 		seqMu.Lock()
 		nextSeq++
 		seq := nextSeq
-		seqMu.Unlock()
-
 		ev.RunID = runID
 		ev.Seq = seq
 		ev.ID = fmt.Sprintf("%s-%d", runID, seq)
 		if ev.Timestamp.IsZero() {
 			ev.Timestamp = time.Now().UTC()
 		}
-		_ = st.AppendEvent(context.Background(), ev)
+		err := st.AppendEvent(context.Background(), ev)
+		if err != nil {
+			if appendErr == nil {
+				appendErr = err
+			}
+			if isSecurityFailure(err) {
+				eventSecurityBlocked = true
+			}
+		}
+		seqMu.Unlock()
 	}
 
 	finalizeFailure := func(status domain.RunStatus, summary string, retErr error) error {
@@ -165,6 +176,13 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 	sigCtx, stopSig := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSig()
 
+	runCtx := sigCtx
+	cancelRun := func() {}
+	if opts.choreMode && opts.maxDuration > 0 {
+		runCtx, cancelRun = context.WithTimeout(sigCtx, opts.maxDuration)
+	}
+	defer cancelRun()
+
 	spec := sandbox.SandboxSpec{
 		RunID:            runID,
 		RepoDir:          resolved.absRepo,
@@ -177,13 +195,13 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 		Canary:           canary,
 	}
 
-	prepEnv, err := resolved.runner.Prepare(sigCtx, spec)
+	prepEnv, err := resolved.runner.Prepare(runCtx, spec)
 	if err != nil {
 		recordEvent(domain.Event{Type: "run.failed", Summary: "sandbox prepare failed"})
 		return finalizeFailure(domain.RunStatusFailed, "sandbox prepare failed", err)
 	}
 
-	inst, err := resolved.runner.Start(sigCtx, prepEnv)
+	inst, err := resolved.runner.Start(runCtx, prepEnv)
 	if err != nil {
 		recordEvent(domain.Event{Type: "run.failed", Summary: "sandbox start failed"})
 		return finalizeFailure(domain.RunStatusFailed, "sandbox start failed", err)
@@ -200,7 +218,7 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 		return err
 	}
 
-	sess, err := resolved.adapter.Start(sigCtx, harness.StartConfig{
+	sess, err := resolved.adapter.Start(runCtx, harness.StartConfig{
 		RunID:    runID,
 		Runner:   resolved.runner,
 		Instance: inst,
@@ -220,10 +238,25 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 		return finalizeFailure(status, "harness startup failed", err)
 	}
 
-	exitCode, sessErr := drainHarnessSession(cmd, rootOpts, resolved.adapter, sess, recordEvent)
+	watchDone := make(chan struct{})
+	stopWatchDone := make(chan struct{})
+	go func() {
+		defer close(stopWatchDone)
+		select {
+		case <-runCtx.Done():
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = resolved.adapter.Stop(stopCtx, sess)
+			stopCancel()
+		case <-watchDone:
+		}
+	}()
 
-	if sessErr == nil && exitCode == 0 && strings.TrimSpace(resolved.verifyCmd) != "" {
-		vCode, vErr := runSandboxVerify(sigCtx, cmd, rootOpts, resolved.runner, inst, runID, resolved.verifyCmd, backstop, canary, recordEvent)
+	exitCode, sessErr := drainHarnessSession(cmd, rootOpts, resolved.adapter, sess, recordEvent)
+	close(watchDone)
+	<-stopWatchDone
+
+	if sessErr == nil && exitCode == 0 && runCtx.Err() == nil && strings.TrimSpace(resolved.verifyCmd) != "" {
+		vCode, vErr := runSandboxVerify(runCtx, cmd, rootOpts, resolved.runner, inst, runID, resolved.verifyCmd, backstop, canary, recordEvent)
 		if vErr != nil {
 			sessErr = vErr
 		}
@@ -236,15 +269,23 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 	diffBytes := 0
 	var finalErr error
 
+	seqMu.Lock()
+	evBlocked := eventSecurityBlocked
+	evAppendErr := appendErr
+	seqMu.Unlock()
+
 	switch {
-	case isSecurityFailure(sessErr) || isSecurityFailure(diffErr):
+	case evBlocked || isSecurityFailure(sessErr) || isSecurityFailure(diffErr):
 		runRec.Status = domain.RunStatusBlocked
 		exitCode = 1
 		runRec.Summary = "run blocked by host security policy"
-		if diffErr != nil {
+		switch {
+		case diffErr != nil:
 			finalErr = diffErr
-		} else {
+		case sessErr != nil:
 			finalErr = sessErr
+		default:
+			finalErr = evAppendErr
 		}
 		recordEvent(domain.Event{Type: "security.blocked", Summary: runRec.Summary})
 	case diffErr != nil:
@@ -274,6 +315,19 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 				exitCode = 130
 			}
 			runRec.Summary = "run cancelled"
+		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+			runRec.Status = domain.RunStatusFailed
+			exitCode = 124
+			runRec.Summary = "chore-mode max_duration exceeded"
+			finalErr = security.CircuitTrippedError(runRec.Summary)
+			recordEvent(domain.Event{Type: "chore.timeout", Summary: runRec.Summary})
+		case evAppendErr != nil:
+			runRec.Status = domain.RunStatusFailed
+			if exitCode == 0 {
+				exitCode = 1
+			}
+			runRec.Summary = "transcript persistence failed"
+			finalErr = evAppendErr
 		case exitCode == 0 && sessErr == nil:
 			runRec.Status = domain.RunStatusSucceeded
 			runRec.Summary = "run succeeded"
@@ -308,7 +362,16 @@ type resolvedRunSetup struct {
 	shimBin   string
 }
 
-func resolveRunSetup(opts runOptions, backstop *security.SecretBackstop) (resolvedRunSetup, error) {
+func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.SecretBackstop) (resolvedRunSetup, error) {
+	if strings.ContainsAny(opts.placeholderToken, "\r\n\x00") || strings.TrimSpace(opts.placeholderToken) == "" {
+		return resolvedRunSetup{}, security.InvalidInputError("invalid placeholder token")
+	}
+	if opts.placeholderToken != proxy.DefaultPlaceholderToken {
+		if err := backstop.Check([]byte(opts.placeholderToken)); err != nil {
+			return resolvedRunSetup{}, err
+		}
+	}
+
 	absRepo, err := filepath.Abs(opts.repoDir)
 	if err != nil {
 		return resolvedRunSetup{}, security.InvalidInputError("cannot resolve repo path")
@@ -335,16 +398,28 @@ func resolveRunSetup(opts runOptions, backstop *security.SecretBackstop) (resolv
 	if err != nil {
 		return resolvedRunSetup{}, err
 	}
-	if strings.TrimSpace(opts.image) != "" {
+	imageChanged := cmd.Flags().Changed("image")
+	dfChanged := cmd.Flags().Changed("dockerfile")
+	if imageChanged && dfChanged {
+		return resolvedRunSetup{}, security.InvalidInputError("cannot pass both --image and --dockerfile")
+	}
+	if imageChanged {
 		repoCfg.Image = opts.image
+		repoCfg.Dockerfile = ""
 	}
-	if strings.TrimSpace(opts.dockerfile) != "" {
+	if dfChanged {
 		repoCfg.Dockerfile = opts.dockerfile
+		repoCfg.Image = ""
 	}
+
 	verifyCmd := repoCfg.Verify
-	if strings.TrimSpace(opts.verifyCmd) != "" {
+	if cmd.Flags().Changed("verify") {
 		verifyCmd = opts.verifyCmd
 	}
+	if strings.ContainsAny(verifyCmd, "\r\n\x00") {
+		return resolvedRunSetup{}, security.InvalidInputError("verify command contains invalid control characters")
+	}
+
 	harnessName := strings.TrimSpace(opts.harnessName)
 	if harnessName == "" {
 		harnessName = strings.TrimSpace(repoCfg.Harness)
@@ -360,6 +435,9 @@ func resolveRunSetup(opts runOptions, backstop *security.SecretBackstop) (resolv
 	adapter, ok := hReg.Get(harnessName)
 	if !ok {
 		return resolvedRunSetup{}, security.InvalidInputError("unknown harness adapter")
+	}
+	if strings.TrimSpace(opts.runnerName) == "command" && adapter.Name() == "acp" {
+		return resolvedRunSetup{}, security.InvalidInputError("--runner command does not support interactive --harness acp")
 	}
 
 	var runner sandbox.Runner
@@ -506,8 +584,7 @@ func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath s
 	proxyCtx, cancelProxy := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(proxyCtx, "runcon", proxyArgs...) //nolint:gosec // transitions host proxy process into spc_t on SELinux-enforcing Fedora hosts (2026-12-09)
 	cmd.Stdout = io.Discard
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
 		cancelProxy()
 		_ = os.RemoveAll(sockDir)
@@ -538,9 +615,11 @@ func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath s
 		_ = os.RemoveAll(sockDir)
 	}
 
+	dialer := &net.Dialer{Timeout: 100 * time.Millisecond}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if info, serr := os.Lstat(sockPath); serr == nil && info.Mode()&os.ModeSocket != 0 {
+		if conn, derr := dialer.DialContext(proxyCtx, "unix", sockPath); derr == nil {
+			_ = conn.Close()
 			return sockPath, stopChild, nil
 		}
 		select {
