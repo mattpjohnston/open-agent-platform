@@ -308,6 +308,12 @@ func (s *Session) scanSecurity(raw []byte) error {
 	return nil
 }
 
+func (s *Session) canaryError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.canaryErr
+}
+
 func (s *Session) triggerCanaryAbort(err error) {
 	emitBlocked := false
 	s.mu.Lock()
@@ -323,6 +329,9 @@ func (s *Session) triggerCanaryAbort(err error) {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	// Unblock any producer stuck on s.events before trying to emit security.blocked
+	// so pre-handshake floods never hang callers holding s.emitMu.
+	s.beginStopping()
 	if emitBlocked {
 		s.emit(domain.Event{
 			Type:    "security.blocked",

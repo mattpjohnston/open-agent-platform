@@ -281,10 +281,12 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 
 func validatePluginDiffSafe(diffText string) error {
 	var oldRem, newRem int
+	var sawOldHeader, hunkAllowed bool
 	for _, line := range strings.Split(diffText, "\n") {
 		line = strings.TrimRight(line, "\r")
 		if strings.HasPrefix(line, "diff --git ") {
 			oldRem, newRem = 0, 0
+			sawOldHeader, hunkAllowed = false, false
 			if err := checkDiffGitLine(strings.TrimPrefix(line, "diff --git ")); err != nil {
 				return err
 			}
@@ -314,11 +316,19 @@ func validatePluginDiffSafe(diffText string) error {
 				continue
 			}
 			oldRem, newRem = 0, 0
+			sawOldHeader, hunkAllowed = false, false
+		}
+		if strings.HasPrefix(line, "\\") {
+			continue
 		}
 		if strings.HasPrefix(line, "@@ ") {
-			if oc, nc, ok := parseUnifiedHunkCounts(line); ok {
-				oldRem, newRem = oc, nc
+			if hunkAllowed {
+				if oc, nc, ok := parseUnifiedHunkCounts(line); ok {
+					oldRem, newRem = oc, nc
+					continue
+				}
 			}
+			sawOldHeader, hunkAllowed = false, false
 			continue
 		}
 		switch {
@@ -330,50 +340,63 @@ func validatePluginDiffSafe(diffText string) error {
 			if err := checkUnifiedHeaderPath(strings.TrimPrefix(line, "+++ ")); err != nil {
 				return err
 			}
+			hunkAllowed = sawOldHeader
+			sawOldHeader = false
 		case strings.HasPrefix(line, "--- "):
 			if err := checkUnifiedHeaderPath(strings.TrimPrefix(line, "--- ")); err != nil {
 				return err
 			}
+			sawOldHeader = true
+			hunkAllowed = false
 		case strings.HasPrefix(line, "rename from "):
 			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename from ")); err != nil {
 				return err
 			}
+			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "rename to "):
 			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename to ")); err != nil {
 				return err
 			}
+			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "copy from "):
 			if err := checkPluginDiffPath(strings.TrimPrefix(line, "copy from ")); err != nil {
 				return err
 			}
+			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "copy to "):
 			if err := checkPluginDiffPath(strings.TrimPrefix(line, "copy to ")); err != nil {
 				return err
 			}
+			sawOldHeader, hunkAllowed = false, false
+		default:
+			sawOldHeader, hunkAllowed = false, false
 		}
 	}
 	return nil
 }
 
 func parseUnifiedHunkCounts(line string) (int, int, bool) {
-	if !strings.HasPrefix(line, "@@ ") {
+	if !strings.HasPrefix(line, "@@ -") {
 		return 0, 0, false
 	}
-	rest := strings.TrimPrefix(line, "@@ ")
+	rest := strings.TrimPrefix(line, "@@ -")
 	endIdx := strings.Index(rest, " @@")
 	if endIdx < 0 {
 		return 0, 0, false
 	}
-	rangeSpec := strings.TrimSpace(rest[:endIdx])
-	parts := strings.Fields(rangeSpec)
-	if len(parts) != 2 || !strings.HasPrefix(parts[0], "-") || !strings.HasPrefix(parts[1], "+") {
+	afterClose := rest[endIdx+len(" @@"):]
+	if afterClose != "" && afterClose[0] != ' ' {
 		return 0, 0, false
 	}
-	oldCount, ok := parseHunkRangeCount(strings.TrimPrefix(parts[0], "-"))
+	oldSpec, newSpec, hasPlus := strings.Cut(rest[:endIdx], " +")
+	if !hasPlus {
+		return 0, 0, false
+	}
+	oldCount, ok := parseHunkRangeCount(oldSpec)
 	if !ok {
 		return 0, 0, false
 	}
-	newCount, ok := parseHunkRangeCount(strings.TrimPrefix(parts[1], "+"))
+	newCount, ok := parseHunkRangeCount(newSpec)
 	if !ok {
 		return 0, 0, false
 	}
@@ -384,20 +407,30 @@ func parseHunkRangeCount(spec string) (int, bool) {
 	if spec == "" {
 		return 0, false
 	}
-	if _, after, hasComma := strings.Cut(spec, ","); hasComma {
-		if after == "" {
-			return 0, false
-		}
-		n, err := strconv.Atoi(after)
-		if err != nil || n < 0 {
-			return 0, false
-		}
-		return n, true
-	}
-	if _, err := strconv.Atoi(spec); err != nil {
+	startStr, countStr, hasComma := strings.Cut(spec, ",")
+	if _, ok := parseStrictASCIIUint(startStr); !ok {
 		return 0, false
 	}
-	return 1, true
+	if !hasComma {
+		return 1, true
+	}
+	return parseStrictASCIIUint(countStr)
+}
+
+func parseStrictASCIIUint(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func isAllowedRegularDiffMode(mode string) bool {

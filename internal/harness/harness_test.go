@@ -136,6 +136,36 @@ func runMockACPAgent(behavior string) int {
 				time.Sleep(10 * time.Second)
 				return 0
 			}
+			if behavior == "oversized-init-canary-boundary" {
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				tok := strings.TrimSpace(string(canaryRaw))
+				_, _ = os.Stdout.WriteString(strings.Repeat("x", 1024*1024-8) + tok + strings.Repeat("y", 64))
+				time.Sleep(10 * time.Second)
+				return 0
+			}
+			if behavior == "handshake-stderr-canary" {
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				fmt.Fprintln(os.Stderr, "leaked: "+strings.TrimSpace(string(canaryRaw)))
+				time.Sleep(10 * time.Second)
+				return 0
+			}
+			if behavior == "handshake-escaped-notif-canary" {
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				tok := strings.TrimSpace(string(canaryRaw))
+				escaped := `\u006f` + tok[1:]
+				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-pre","update":{"sessionUpdate":"%s","status":"ok"}}}`+"\n", escaped)
+				time.Sleep(10 * time.Second)
+				return 0
+			}
+			if behavior == "handshake-flood-stderr-and-stdout-canary" {
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				for i := range 300 {
+					fmt.Fprintf(os.Stderr, "hs-canary-flood-%d\n", i)
+				}
+				_, _ = fmt.Fprintln(os.Stdout, strings.TrimSpace(string(canaryRaw)))
+				time.Sleep(10 * time.Second)
+				return 0
+			}
 			if behavior == "bad-json" {
 				fmt.Println("not-valid-json")
 				return 0
@@ -902,6 +932,45 @@ func TestACPAdapterHandshakeStreamingSteerCancelAndErrors(t *testing.T) {
 			t.Fatalf("expected immediate ErrPluginFailed on oversized frame, got err=%v elapsed=%v", err, elapsed)
 		}
 		waitBaselineGoroutines(t, baseG)
+	})
+
+	t.Run("handshake canary leaks fail immediately with ErrCanaryLeak", func(t *testing.T) {
+		canary, err := security.GenerateCanary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		canaryFile := filepath.Join(t.TempDir(), "canary.txt")
+		if err := os.WriteFile(canaryFile, []byte(canary.Token()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []string{
+			"handshake-stderr-canary",
+			"handshake-escaped-notif-canary",
+			"handshake-flood-stderr-and-stdout-canary",
+			"oversized-init-canary-boundary",
+		} {
+			t.Run(mode, func(t *testing.T) {
+				baseG := runtime.NumGoroutine()
+				start := time.Now()
+				_, herr := adapter.Start(context.Background(), harness.StartConfig{
+					RunID:    "acp-" + mode,
+					Runner:   runner,
+					Instance: inst,
+					Command:  []string{exe},
+					Canary:   canary,
+					Env: []string{
+						"OAP_TEST_HARNESS_HELPER=acp-agent",
+						"OAP_ACP_MODE=" + mode,
+						"CANARY_FILE=" + canaryFile,
+					},
+				})
+				elapsed := time.Since(start)
+				if !errors.Is(herr, security.ErrCanaryLeak) || elapsed > 4*time.Second {
+					t.Fatalf("mode %s: expected fast ErrCanaryLeak (<4s), got err=%v elapsed=%v", mode, herr, elapsed)
+				}
+				waitBaselineGoroutines(t, baseG)
+			})
+		}
 	})
 
 	t.Run("context cancel sends session/cancel cleanly before teardown", func(t *testing.T) {

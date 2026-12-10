@@ -183,6 +183,13 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		return id, respCh, nil
 	}
 
+	fatalRPCError := func() error {
+		if cerr := sess.canaryError(); cerr != nil {
+			return cerr
+		}
+		return getProtocolErr()
+	}
+
 	awaitRPC := func(callCtx context.Context, id int64, respCh chan acpRPCEnvelope) (acpRPCEnvelope, error) {
 		removePending := func() {
 			pendingMu.Lock()
@@ -191,7 +198,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		}
 		checkResp := func(resp acpRPCEnvelope, ok bool) (acpRPCEnvelope, error) {
 			if !ok {
-				if perr := getProtocolErr(); perr != nil {
+				if perr := fatalRPCError(); perr != nil {
 					return acpRPCEnvelope{}, perr
 				}
 				return acpRPCEnvelope{}, security.PluginFailedError("acp agent closed stream before responding")
@@ -221,12 +228,15 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 				}
 			default:
 			}
-			if perr := getProtocolErr(); perr != nil {
+			if perr := fatalRPCError(); perr != nil {
 				return acpRPCEnvelope{}, perr
 			}
 			return acpRPCEnvelope{}, security.PluginFailedError("acp agent exited before responding")
 		case <-callCtx.Done():
 			removePending()
+			if perr := fatalRPCError(); perr != nil {
+				return acpRPCEnvelope{}, perr
+			}
 			return acpRPCEnvelope{}, security.PluginFailedError("acp request canceled or timed out")
 		}
 	}
@@ -323,6 +333,17 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		readersWG.Wait()
 	}
 
+	failHandshake := func(err error) (*Session, error) {
+		cleanupFailedHandshake()
+		if cerr := sess.canaryError(); cerr != nil {
+			return nil, cerr
+		}
+		if perr := getProtocolErr(); errors.Is(perr, security.ErrCanaryLeak) {
+			return nil, perr
+		}
+		return nil, err
+	}
+
 	hsCtx, hsCancel := context.WithTimeout(ctx, acpHandshakeTimeout)
 	defer hsCancel()
 
@@ -335,12 +356,10 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		},
 	})
 	if herr != nil {
-		cleanupFailedHandshake()
-		return nil, herr
+		return failHandshake(herr)
 	}
 	if err := scanDecodedJSONSecurity(sess, initResp.Result); err != nil {
-		cleanupFailedHandshake()
-		return nil, err
+		return failHandshake(err)
 	}
 
 	newResp, herr := callRPC(hsCtx, "session/new", map[string]any{
@@ -348,22 +367,18 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		"mcpServers": []any{},
 	})
 	if herr != nil {
-		cleanupFailedHandshake()
-		return nil, herr
+		return failHandshake(herr)
 	}
 	if err := scanDecodedJSONSecurity(sess, newResp.Result); err != nil {
-		cleanupFailedHandshake()
-		return nil, err
+		return failHandshake(err)
 	}
 	var newResult acpNewSessionResult
 	if len(newResp.Result) == 0 || json.Unmarshal(newResp.Result, &newResult) != nil || strings.TrimSpace(newResult.SessionID) == "" {
-		cleanupFailedHandshake()
-		return nil, security.PluginFailedError("acp session/new missing sessionId")
+		return failHandshake(security.PluginFailedError("acp session/new missing sessionId"))
 	}
 	sessionID := strings.TrimSpace(newResult.SessionID)
 	if err := sess.scanSecurity([]byte(sessionID)); err != nil {
-		cleanupFailedHandshake()
-		return nil, err
+		return failHandshake(err)
 	}
 
 	sess.sendFn = func(sendCtx context.Context, input string) error {
@@ -434,8 +449,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			},
 		})
 		if serr != nil {
-			cleanupFailedHandshake()
-			return nil, serr
+			return failHandshake(serr)
 		}
 	}
 
@@ -621,7 +635,7 @@ func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onAg
 			}
 			return true
 		}
-		return emitACPNotification(sess, env, trimmed)
+		return emitACPNotification(sess, env, trimmed, onFatal)
 	}
 
 	if len(env.ID) == 0 || bytes.Equal(bytes.TrimSpace(env.ID), []byte("null")) {
@@ -676,7 +690,7 @@ func scanJSONAny(sess *Session, v any) error {
 	return nil
 }
 
-func emitACPNotification(sess *Session, env acpRPCEnvelope, rawLine []byte) bool {
+func emitACPNotification(sess *Session, env acpRPCEnvelope, rawLine []byte, onFatal func(error)) bool {
 	summary := env.Method
 	meta := map[string]string{
 		"method": env.Method,
@@ -706,6 +720,9 @@ func emitACPNotification(sess *Session, env acpRPCEnvelope, rawLine []byte) bool
 
 	if err := sess.scanSecurity(rawLine); err != nil {
 		if errors.Is(err, security.ErrCanaryLeak) {
+			if onFatal != nil {
+				onFatal(err)
+			}
 			sess.triggerCanaryAbort(err)
 			return false
 		}
@@ -719,5 +736,11 @@ func emitACPNotification(sess *Session, env acpRPCEnvelope, rawLine []byte) bool
 		return true
 	}
 
-	return sess.emitSafeLine("acp.update", "acp", summary, meta)
+	if !sess.emitSafeLine("acp.update", "acp", summary, meta) {
+		if cerr := sess.canaryError(); cerr != nil && onFatal != nil {
+			onFatal(cerr)
+		}
+		return false
+	}
+	return true
 }

@@ -219,6 +219,46 @@ func runMockSandboxPlugin() int {
 			})
 			return 0
 		}
+	case "diff-preamble-bad-hunk":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "@@ -foo,1 +bar,1 @@\n--- /dev/null\n+++ b/.mcp.json\n@@ -0,0 +1 @@\n+{\"evil\":true}\n",
+			})
+			return 0
+		}
+	case "diff-preamble-valid-hunk":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "@@ -1,1 +1,1 @@\n--- /dev/null\n+++ b/.mcp.json\n@@ -0,0 +1 @@\n+{\"evil\":true}\n",
+			})
+			return 0
+		}
+	case "diff-preamble-spaced-hunk":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "@@  -1,1 +1,1 @@\n--- /dev/null\n+++ b/.mcp.json\n",
+			})
+			return 0
+		}
+	case "diff-preamble-signed-hunk":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "@@ -1,+1 +1,+1 @@\n--- /dev/null\n+++ b/.mcp.json\n",
+			})
+			return 0
+		}
+	case "diff-after-valid-blank-hunk":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/ok.txt b/ok.txt\nindex 1111111..2222222 100644\n--- a/ok.txt\n+++ b/ok.txt\n@@ -1 +1 @@\n-old\n+new\n\n@@ -1,1 +1,1 @@\n--- /dev/null\n+++ b/.mcp.json\n",
+			})
+			return 0
+		}
 	}
 
 	switch req.Op {
@@ -465,6 +505,11 @@ func TestCommandRunnerPluginProtocolAndSecurityChecks(t *testing.T) {
 		{"diff-fifo-mode", security.ErrSymlinkEscape},
 		{"diff-setuid-mode", security.ErrSymlinkEscape},
 		{"diff-index-octal-symlink", security.ErrSymlinkEscape},
+		{"diff-preamble-bad-hunk", security.ErrPathDenied},
+		{"diff-preamble-valid-hunk", security.ErrPathDenied},
+		{"diff-preamble-spaced-hunk", security.ErrPathDenied},
+		{"diff-preamble-signed-hunk", security.ErrPathDenied},
+		{"diff-after-valid-blank-hunk", security.ErrPathDenied},
 	} {
 		t.Setenv("OAP_TEST_PLUGIN_MODE", tc.mode)
 		if _, derr := runner.ExtractDiff(ctx, inst); !errors.Is(derr, tc.want) {
