@@ -27,6 +27,7 @@ type ShimConfig struct {
 	ListenAddr            string
 	PlaceholderToken      string
 	Command               []string
+	Dir                   string
 	Env                   []string
 	Stdin                 io.Reader
 	Stdout                io.Writer
@@ -192,11 +193,15 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 
 	cmdCtx, cmdKill := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(cmdCtx, cfg.Command[0], cfg.Command[1:]...) //nolint:gosec // intentional user-configured child process inside shim (2026-12-08)
+	if strings.TrimSpace(cfg.Dir) != "" {
+		cmd.Dir = cfg.Dir
+	}
 	cmd.Env = BuildChildEnv(baseEnv, boundAddr, cfg.PlaceholderToken)
 	cmd.Stdin = cfg.Stdin
 	cmd.Stdout = cfg.Stdout
 	cmd.Stderr = cfg.Stderr
 	cmd.WaitDelay = cfg.ShutdownTimeout
+	configureChildProcessGroup(cmd)
 
 	if startErr := cmd.Start(); startErr != nil {
 		signal.Stop(sigCh)
@@ -219,18 +224,19 @@ waitLoop:
 	for {
 		select {
 		case sig := <-sigCh:
-			if cmd.Process != nil {
+			if s, ok := sig.(syscall.Signal); ok {
+				signalChildProcessGroup(cmd, s)
+			} else if cmd.Process != nil {
 				_ = cmd.Process.Signal(sig)
 			}
 		case <-ctxDoneCh:
 			ctxDoneCh = nil
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-			}
+			signalChildProcessGroup(cmd, syscall.SIGTERM)
 			cancelTimer = time.NewTimer(cfg.ShutdownTimeout)
 			cancelTimerCh = cancelTimer.C
 		case <-cancelTimerCh:
 			cancelTimerCh = nil
+			killChildProcessGroup(cmd)
 			cmdKill()
 		case waitErr = <-waitCh:
 			break waitLoop
@@ -241,6 +247,7 @@ waitLoop:
 		cancelTimer.Stop()
 	}
 	signal.Stop(sigCh)
+	killChildProcessGroup(cmd)
 	cmdKill()
 	stopServer()
 

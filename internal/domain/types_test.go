@@ -186,3 +186,53 @@ func TestEventAuditAndProviderSpecValidate(t *testing.T) {
 		t.Fatal("expected provider base_url with userinfo to fail validation")
 	}
 }
+
+func TestRepoConfigValidate(t *testing.T) {
+	valid := RepoConfig{
+		Image:        "alpine:latest",
+		Setup:        []string{"apk add --no-cache git"},
+		Verify:       "./scripts/test",
+		Harness:      "exec",
+		AllowedPaths: []string{"internal/**"},
+		DeniedPaths:  []string{".github/**"},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid RepoConfig failed: %v", err)
+	}
+
+	both := RepoConfig{Image: "alpine:latest", Dockerfile: "Dockerfile"}
+	if err := both.Validate(); err == nil {
+		t.Fatal("expected image+dockerfile conflict error")
+	}
+
+	escapeDF := RepoConfig{Dockerfile: "../outside/Dockerfile"}
+	if err := escapeDF.Validate(); err == nil {
+		t.Fatal("expected escaping dockerfile rejection")
+	}
+
+	absDF := RepoConfig{Dockerfile: "/etc/Dockerfile"}
+	if err := absDF.Validate(); err == nil {
+		t.Fatal("expected absolute dockerfile rejection")
+	}
+
+	badHarness := RepoConfig{Harness: "unknown"}
+	if err := badHarness.Validate(); err == nil {
+		t.Fatal("expected unsupported harness rejection")
+	}
+
+	for _, badImg := range []string{"-e", "--privileged", "alpine latest", "ghcr.io/org/app\n", "-v=/etc:/host"} {
+		if err := (RepoConfig{Image: badImg}).Validate(); err == nil {
+			t.Fatalf("expected invalid image rejection for %q", badImg)
+		}
+	}
+	for _, okImg := range []string{"alpine:latest", "python:3.13-slim", "ghcr.io/org/oap-runner:v1.2@sha256:abcdef0123456789"} {
+		if err := (RepoConfig{Image: okImg}).Validate(); err != nil {
+			t.Fatalf("expected valid image %q, got %v", okImg, err)
+		}
+	}
+	for _, badDF := range []string{".git/config", "sub/.git/Dockerfile", ".mcp.json", ".MCP.JSON", ".GIT/Dockerfile"} {
+		if err := (RepoConfig{Dockerfile: badDF}).Validate(); err == nil {
+			t.Fatalf("expected restricted dockerfile rejection for %q", badDF)
+		}
+	}
+}

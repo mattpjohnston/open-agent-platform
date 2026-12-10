@@ -1,0 +1,245 @@
+package store_test
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
+)
+
+const testChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+func synthToken(t *testing.T, prefix string, n int) string {
+	t.Helper()
+	b := make([]byte, n)
+	max := big.NewInt(int64(len(testChars)))
+	for i := range b {
+		idx, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[i] = testChars[idx.Int64()]
+	}
+	return prefix + string(b)
+}
+
+func TestSQLiteStoreLifecyclePersistenceAndSecurity(t *testing.T) {
+	stateDir := t.TempDir()
+	st, err := store.OpenSQLite(stateDir, nil)
+	if err != nil {
+		t.Fatalf("OpenSQLite failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	run1 := domain.Run{
+		ID:        "run-1",
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusRunning,
+		Repo:      "/workspace/app",
+		Harness:   "exec",
+		Runner:    "direct",
+		CreatedAt: now,
+		UpdatedAt: now,
+		Labels:    map[string]string{"env": "local"},
+	}
+	if err := st.CreateRun(ctx, run1); err != nil {
+		t.Fatalf("CreateRun failed: %v", err)
+	}
+
+	// Reject path-traversal runIDs before touching disk or SQLite.
+	for _, badID := range []string{"", "../escape", "a/b", "run\\x", ".hidden"} {
+		badRun := run1
+		badRun.ID = badID
+		if err := st.CreateRun(ctx, badRun); !errors.Is(err, security.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for runID %q, got %v", badID, err)
+		}
+	}
+
+	// Concurrent event writers under -race.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 10)
+	for i := 0; i < 10; i++ {
+		seq := int64(i + 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := domain.Event{
+				ID:        fmt.Sprintf("ev-%d", seq),
+				RunID:     "run-1",
+				Seq:       seq,
+				Type:      "stdout",
+				Timestamp: now.Add(time.Duration(seq) * time.Millisecond),
+				Summary:   fmt.Sprintf("line %d", seq),
+			}
+			if aerr := st.AppendEvent(ctx, ev); aerr != nil {
+				errCh <- aerr
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("concurrent AppendEvent error: %v", e)
+	}
+
+	events, err := st.ListEvents(ctx, "run-1", 4)
+	if err != nil {
+		t.Fatalf("ListEvents failed: %v", err)
+	}
+	if len(events) != 6 || events[0].Seq != 5 || events[5].Seq != 10 {
+		t.Fatalf("unexpected filtered events: %+v", events)
+	}
+
+	// Reject secrets in events and diffs without writing to disk or DB.
+	secretTok := synthToken(t, "gh"+"p_", 36)
+	badEv := domain.Event{
+		ID:        "ev-secret",
+		RunID:     "run-1",
+		Seq:       99,
+		Type:      "stdout",
+		Timestamp: now,
+		Summary:   "token=" + secretTok,
+	}
+	if err := st.AppendEvent(ctx, badEv); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret event, got %v", err)
+	}
+	if err := st.SaveDiff(ctx, "run-1", []byte("+api_key=" + secretTok + "\n")); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret diff, got %v", err)
+	}
+
+	// Verify transcript.jsonl contains 10 lines and zero secrets.
+	transcriptRaw, err := os.ReadFile(filepath.Join(stateDir, "runs", "run-1", "transcript.jsonl")) //nolint:gosec // test reading stateDir transcript (2026-12-09)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(transcriptRaw), secretTok) {
+		t.Fatal("secret leaked into transcript.jsonl")
+	}
+	lines := strings.Split(strings.TrimSpace(string(transcriptRaw)), "\n")
+	if len(lines) != 10 {
+		t.Fatalf("expected 10 transcript lines, got %d", len(lines))
+	}
+
+	patch := []byte("diff --git a/a.txt b/a.txt\n+hello\n")
+	if err := st.SaveDiff(ctx, "run-1", patch); err != nil {
+		t.Fatalf("SaveDiff failed: %v", err)
+	}
+	run1.Status = domain.RunStatusSucceeded
+	run1.ExitCode = 0
+	run1.Summary = "completed cleanly"
+	if err := st.UpdateRun(ctx, run1); err != nil {
+		t.Fatalf("UpdateRun failed: %v", err)
+	}
+
+	// Reopen SQLite store and verify durability.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.OpenSQLite(stateDir, nil)
+	if err != nil {
+		t.Fatalf("reopen OpenSQLite failed: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	gotRun, found, err := reopened.GetRun(ctx, "run-1")
+	if err != nil || !found {
+		t.Fatalf("GetRun after reopen failed: found=%v err=%v", found, err)
+	}
+	if gotRun.Status != domain.RunStatusSucceeded || gotRun.Runner != "direct" || gotRun.Labels["env"] != "local" {
+		t.Fatalf("unexpected reopened run: %+v", gotRun)
+	}
+	gotDiff, found, err := reopened.GetDiff(ctx, "run-1")
+	if err != nil || !found || string(gotDiff) != string(patch) {
+		t.Fatalf("GetDiff after reopen failed: found=%v err=%v diff=%q", found, err, string(gotDiff))
+	}
+	runs, err := reopened.ListRuns(ctx, 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("ListRuns after reopen failed: len=%d err=%v", len(runs), err)
+	}
+}
+
+func TestOpenSQLiteConcurrentWALInit(t *testing.T) {
+	stateDir := t.TempDir()
+	const workers = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, err := store.OpenSQLite(stateDir, nil)
+			if err != nil {
+				errs <- err
+				return
+			}
+			_ = st.Close()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent OpenSQLite failed: %v", err)
+	}
+
+	info, err := os.Stat(filepath.Join(stateDir, "oap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected oap.db mode 0600, got %#o", perm)
+	}
+	dirInfo, err := os.Stat(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected stateDir mode 0700, got %#o", perm)
+	}
+}
+
+func TestSQLiteStoreReadSideSecretBlocking(t *testing.T) {
+	stateDir := t.TempDir()
+	st, err := store.OpenSQLite(stateDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Tamper directly into oap.db bypassing CreateRun to prove GetRun and ListRuns
+	// enforce SecretBackstop on read.
+	rawDB, err := sql.Open("sqlite", filepath.Join(stateDir, "oap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+
+	tampered := synthToken(t, "ghp_", 28)
+	ctx := context.Background()
+	if _, err := rawDB.ExecContext(ctx,
+		`INSERT INTO runs (id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json) VALUES (?, 'craft', 'failed', '/tmp/r', 'exec', 'direct', 1, ?, 1, 1, '')`,
+		"run-tampered", tampered,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := st.GetRun(ctx, "run-tampered"); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected GetRun to reject tampered secret, got %v", err)
+	}
+	if _, err := st.ListRuns(ctx, 10); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ListRuns to reject tampered secret, got %v", err)
+	}
+}
