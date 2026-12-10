@@ -1,0 +1,671 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/harness"
+	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
+)
+
+type runOptions struct {
+	repoDir          string
+	runnerName       string
+	runnerCmd        []string
+	harnessName      string
+	prompt           string
+	image            string
+	dockerfile       string
+	verifyCmd        string
+	stateDir         string
+	configPath       string
+	choreMode        bool
+	maxDuration      time.Duration
+	maxRequests      int
+	maxSpendUSD      float64
+	placeholderToken string
+	keepSandbox      bool
+}
+
+type runResultInfo struct {
+	RunID     string           `json:"run_id"`
+	Mode      domain.RunMode   `json:"mode"`
+	Status    domain.RunStatus `json:"status"`
+	Runner    string           `json:"runner"`
+	Harness   string           `json:"harness"`
+	ExitCode  int              `json:"exit_code"`
+	DiffBytes int              `json:"diff_bytes"`
+	Summary   string           `json:"summary"`
+}
+
+func newRunCmd(rootOpts *rootOptions) *cobra.Command {
+	var opts runOptions
+	cmd := &cobra.Command{
+		Use:   "run [flags] [-- <command...>]",
+		Short: "Execute an agent or command inside a credential-free sandbox",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runExecuteCmd(cmd, rootOpts, opts, args)
+		},
+	}
+
+	cmd.Flags().SetInterspersed(false)
+	cmd.Flags().StringVar(&opts.repoDir, "repo", ".", "target git repository path")
+	cmd.Flags().StringVar(&opts.runnerName, "runner", "docker", "sandbox runner backend (docker|direct|command)")
+	cmd.Flags().StringArrayVar(&opts.runnerCmd, "runner-cmd", nil, "plugin command argv when --runner=command")
+	cmd.Flags().StringVar(&opts.harnessName, "harness", "", "harness adapter (exec|acp; overrides .oap.yaml)")
+	cmd.Flags().StringVar(&opts.prompt, "prompt", "", "initial task prompt for the agent")
+	cmd.Flags().StringVar(&opts.image, "image", "", "container image override (overrides .oap.yaml)")
+	cmd.Flags().StringVar(&opts.dockerfile, "dockerfile", "", "Dockerfile path relative to repo (overrides .oap.yaml)")
+	cmd.Flags().StringVar(&opts.verifyCmd, "verify", "", "post-run verification command inside sandbox")
+	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.configPath, "config", "", "path to host oap.yaml proxy configuration")
+	cmd.Flags().BoolVar(&opts.choreMode, "chore-mode", false, "enable unattended chore-mode circuit breakers")
+	cmd.Flags().DurationVar(&opts.maxDuration, "max-duration", 0, "chore-mode wall duration limit")
+	cmd.Flags().IntVar(&opts.maxRequests, "max-requests", 0, "chore-mode request count limit")
+	cmd.Flags().Float64Var(&opts.maxSpendUSD, "max-spend-usd", 0, "chore-mode estimated USD spend cap")
+	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder bearer/key token")
+	cmd.Flags().BoolVar(&opts.keepSandbox, "keep-sandbox", false, "keep sandbox container/workspace after run completes")
+
+	return cmd
+}
+
+func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, args []string) error {
+	backstop := security.NewSecretBackstop()
+	canary, err := security.GenerateCanary()
+	if err != nil {
+		return err
+	}
+
+	resolved, err := resolveRunSetup(opts, backstop)
+	if err != nil {
+		return err
+	}
+
+	st, err := store.OpenSQLite(resolved.stateDir, backstop)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	runID, err := generateRunID()
+	if err != nil {
+		return err
+	}
+
+	now := time.Now().UTC()
+	runRec := domain.Run{
+		ID:        runID,
+		Mode:      resolved.mode,
+		Status:    domain.RunStatusPending,
+		Repo:      resolved.absRepo,
+		Harness:   resolved.adapter.Name(),
+		Runner:    resolved.runner.Name(),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.CreateRun(context.Background(), runRec); err != nil {
+		return err
+	}
+
+	var seqMu sync.Mutex
+	var nextSeq int64
+	recordEvent := func(ev domain.Event) {
+		seqMu.Lock()
+		nextSeq++
+		seq := nextSeq
+		seqMu.Unlock()
+
+		ev.RunID = runID
+		ev.Seq = seq
+		ev.ID = fmt.Sprintf("%s-%d", runID, seq)
+		if ev.Timestamp.IsZero() {
+			ev.Timestamp = time.Now().UTC()
+		}
+		_ = st.AppendEvent(context.Background(), ev)
+	}
+
+	finalizeFailure := func(status domain.RunStatus, summary string, retErr error) error {
+		runRec.Status = status
+		runRec.ExitCode = 1
+		runRec.Summary = summary
+		runRec.UpdatedAt = time.Now().UTC()
+		_ = st.UpdateRun(context.Background(), runRec)
+		return finishRunOutput(cmd, rootOpts, runRec, 0, retErr)
+	}
+
+	auditPath := filepath.Join(resolved.stateDir, "runs", runID, "audit.jsonl")
+	sockPath, stopProxy, err := startRunProxy(opts, resolved, auditPath, backstop)
+	if err != nil {
+		recordEvent(domain.Event{Type: "run.failed", Summary: "proxy startup failed"})
+		return finalizeFailure(domain.RunStatusFailed, "proxy startup failed", err)
+	}
+	defer stopProxy()
+
+	sigCtx, stopSig := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+
+	spec := sandbox.SandboxSpec{
+		RunID:            runID,
+		RepoDir:          resolved.absRepo,
+		RepoConfig:       resolved.repoCfg,
+		ProxySocketPath:  sockPath,
+		ShimBinaryPath:   resolved.shimBin,
+		PlaceholderToken: opts.placeholderToken,
+		WorkRoot:         filepath.Join(resolved.stateDir, "sandboxes"),
+		Backstop:         backstop,
+		Canary:           canary,
+	}
+
+	prepEnv, err := resolved.runner.Prepare(sigCtx, spec)
+	if err != nil {
+		recordEvent(domain.Event{Type: "run.failed", Summary: "sandbox prepare failed"})
+		return finalizeFailure(domain.RunStatusFailed, "sandbox prepare failed", err)
+	}
+
+	inst, err := resolved.runner.Start(sigCtx, prepEnv)
+	if err != nil {
+		recordEvent(domain.Event{Type: "run.failed", Summary: "sandbox start failed"})
+		return finalizeFailure(domain.RunStatusFailed, "sandbox start failed", err)
+	}
+	defer func() {
+		if !opts.keepSandbox {
+			_ = resolved.runner.Destroy(context.Background(), inst)
+		}
+	}()
+
+	runRec.Status = domain.RunStatusRunning
+	runRec.UpdatedAt = time.Now().UTC()
+	if err := st.UpdateRun(context.Background(), runRec); err != nil {
+		return err
+	}
+
+	sess, err := resolved.adapter.Start(sigCtx, harness.StartConfig{
+		RunID:    runID,
+		Runner:   resolved.runner,
+		Instance: inst,
+		Command:  args,
+		Prompt:   opts.prompt,
+		Backstop: backstop,
+		Canary:   canary,
+	})
+	if err != nil {
+		status := domain.RunStatusFailed
+		if isSecurityFailure(err) {
+			status = domain.RunStatusBlocked
+			recordEvent(domain.Event{Type: "security.blocked", Summary: "session blocked by host security policy"})
+		} else {
+			recordEvent(domain.Event{Type: "run.failed", Summary: "harness startup failed"})
+		}
+		return finalizeFailure(status, "harness startup failed", err)
+	}
+
+	exitCode, sessErr := drainHarnessSession(cmd, rootOpts, resolved.adapter, sess, recordEvent)
+
+	if sessErr == nil && exitCode == 0 && strings.TrimSpace(resolved.verifyCmd) != "" {
+		vCode, vErr := runSandboxVerify(sigCtx, cmd, rootOpts, resolved.runner, inst, runID, resolved.verifyCmd, backstop, canary, recordEvent)
+		if vErr != nil {
+			sessErr = vErr
+		}
+		if vCode != 0 {
+			exitCode = vCode
+		}
+	}
+
+	patch, diffErr := resolved.runner.ExtractDiff(context.Background(), inst)
+	diffBytes := 0
+	var finalErr error
+
+	switch {
+	case isSecurityFailure(sessErr) || isSecurityFailure(diffErr):
+		runRec.Status = domain.RunStatusBlocked
+		exitCode = 1
+		runRec.Summary = "run blocked by host security policy"
+		if diffErr != nil {
+			finalErr = diffErr
+		} else {
+			finalErr = sessErr
+		}
+		recordEvent(domain.Event{Type: "security.blocked", Summary: runRec.Summary})
+	case diffErr != nil:
+		runRec.Status = domain.RunStatusFailed
+		if exitCode == 0 {
+			exitCode = 1
+		}
+		runRec.Summary = "diff extraction failed"
+		finalErr = diffErr
+		recordEvent(domain.Event{Type: "run.failed", Summary: runRec.Summary})
+	default:
+		if len(patch) > 0 {
+			if serr := st.SaveDiff(context.Background(), runID, patch); serr != nil {
+				runRec.Status = domain.RunStatusBlocked
+				exitCode = 1
+				runRec.Summary = "diff persistence blocked"
+				finalErr = serr
+				recordEvent(domain.Event{Type: "security.blocked", Summary: runRec.Summary})
+				break
+			}
+			diffBytes = len(patch)
+		}
+		switch {
+		case sigCtx.Err() != nil:
+			runRec.Status = domain.RunStatusCancelled
+			if exitCode == 0 {
+				exitCode = 130
+			}
+			runRec.Summary = "run cancelled"
+		case exitCode == 0 && sessErr == nil:
+			runRec.Status = domain.RunStatusSucceeded
+			runRec.Summary = "run succeeded"
+		default:
+			runRec.Status = domain.RunStatusFailed
+			if exitCode == 0 {
+				exitCode = 1
+			}
+			runRec.Summary = fmt.Sprintf("run exited with code %d", exitCode)
+			finalErr = sessErr
+		}
+	}
+
+	runRec.ExitCode = exitCode
+	runRec.UpdatedAt = time.Now().UTC()
+	if err := st.UpdateRun(context.Background(), runRec); err != nil {
+		return err
+	}
+
+	return finishRunOutput(cmd, rootOpts, runRec, diffBytes, finalErr)
+}
+
+type resolvedRunSetup struct {
+	absRepo   string
+	stateDir  string
+	mode      domain.RunMode
+	breaker   *proxy.Breaker
+	repoCfg   domain.RepoConfig
+	verifyCmd string
+	runner    sandbox.Runner
+	adapter   harness.Adapter
+	shimBin   string
+}
+
+func resolveRunSetup(opts runOptions, backstop *security.SecretBackstop) (resolvedRunSetup, error) {
+	absRepo, err := filepath.Abs(opts.repoDir)
+	if err != nil {
+		return resolvedRunSetup{}, security.InvalidInputError("cannot resolve repo path")
+	}
+	info, err := os.Stat(absRepo)
+	if err != nil || !info.IsDir() {
+		return resolvedRunSetup{}, security.InvalidInputError("repo path must be an existing directory")
+	}
+
+	mode := domain.RunModeCraft
+	if opts.choreMode {
+		mode = domain.RunModeChore
+	}
+	breaker, err := proxy.NewBreaker(mode, proxy.BreakerConfig{
+		MaxDuration: opts.maxDuration,
+		MaxRequests: opts.maxRequests,
+		MaxSpendUSD: opts.maxSpendUSD,
+	})
+	if err != nil {
+		return resolvedRunSetup{}, err
+	}
+
+	repoCfg, _, err := sandbox.LoadRepoConfig(absRepo, backstop)
+	if err != nil {
+		return resolvedRunSetup{}, err
+	}
+	if strings.TrimSpace(opts.image) != "" {
+		repoCfg.Image = opts.image
+	}
+	if strings.TrimSpace(opts.dockerfile) != "" {
+		repoCfg.Dockerfile = opts.dockerfile
+	}
+	verifyCmd := repoCfg.Verify
+	if strings.TrimSpace(opts.verifyCmd) != "" {
+		verifyCmd = opts.verifyCmd
+	}
+	harnessName := strings.TrimSpace(opts.harnessName)
+	if harnessName == "" {
+		harnessName = strings.TrimSpace(repoCfg.Harness)
+	}
+	if harnessName == "" {
+		harnessName = "exec"
+	}
+	if err := repoCfg.Validate(); err != nil {
+		return resolvedRunSetup{}, err
+	}
+
+	hReg := harness.DefaultRegistry()
+	adapter, ok := hReg.Get(harnessName)
+	if !ok {
+		return resolvedRunSetup{}, security.InvalidInputError("unknown harness adapter")
+	}
+
+	var runner sandbox.Runner
+	var shimBin string
+	switch strings.TrimSpace(opts.runnerName) {
+	case "docker":
+		runner = &sandbox.DockerRunner{DefaultImage: "alpine:latest"}
+		shimBin, err = proxy.ResolveCurrentContainerShimPath()
+		if err != nil {
+			return resolvedRunSetup{}, err
+		}
+		if _, serr := os.Stat(shimBin); serr != nil {
+			return resolvedRunSetup{}, security.InvalidInputError("container shim binary not found on host")
+		}
+	case "direct":
+		runner = &sandbox.DirectRunner{}
+	case "command":
+		if len(opts.runnerCmd) == 0 || strings.TrimSpace(opts.runnerCmd[0]) == "" {
+			return resolvedRunSetup{}, security.InvalidInputError("--runner command requires --runner-cmd")
+		}
+		runner = &sandbox.CommandRunner{RunnerName: "command", Command: opts.runnerCmd}
+	default:
+		return resolvedRunSetup{}, security.InvalidInputError("unsupported runner; expected docker, direct, or command")
+	}
+
+	stateDir := opts.stateDir
+	if strings.TrimSpace(stateDir) == "" {
+		stateDir = defaultStateDir()
+	}
+
+	return resolvedRunSetup{
+		absRepo:   absRepo,
+		stateDir:  stateDir,
+		mode:      mode,
+		breaker:   breaker,
+		repoCfg:   repoCfg,
+		verifyCmd: verifyCmd,
+		runner:    runner,
+		adapter:   adapter,
+		shimBin:   shimBin,
+	}, nil
+}
+
+func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop) (string, func(), error) {
+	sockDir, err := os.MkdirTemp("/tmp", "oap-run-*")
+	if err != nil {
+		return "", nil, security.InvalidInputError("cannot create proxy socket directory")
+	}
+	sockPath := filepath.Join(sockDir, "proxy.sock")
+
+	if setup.runner.Name() == "docker" && needsSELinuxSPCProxy() {
+		return startSELinuxProxySubprocess(opts, sockDir, sockPath, auditPath)
+	}
+
+	var reg *proxy.Registry
+	if opts.configPath != "" {
+		cfg, loadErr := proxy.LoadConfig(opts.configPath)
+		if loadErr != nil {
+			_ = os.RemoveAll(sockDir)
+			return "", nil, loadErr
+		}
+		reg, err = proxy.BuildRegistry(cfg)
+		if err != nil {
+			_ = os.RemoveAll(sockDir)
+			return "", nil, err
+		}
+	} else {
+		reg, err = proxy.BuildDefaultRegistry(os.Getenv)
+		if err != nil {
+			_ = os.RemoveAll(sockDir)
+			return "", nil, err
+		}
+	}
+
+	auditLog, err := security.OpenAuditLog(auditPath, backstop)
+	if err != nil {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, err
+	}
+
+	srv, err := proxy.NewServer(proxy.ServerConfig{
+		SocketPath:       sockPath,
+		Registry:         reg,
+		PlaceholderToken: opts.placeholderToken,
+		Breaker:          setup.breaker,
+		AuditLog:         auditLog,
+		Backstop:         backstop,
+	})
+	if err != nil {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, err
+	}
+	wait, err := srv.ListenAndServeInBackground()
+	if err != nil {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, err
+	}
+
+	cleanup := func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		_ = wait()
+		_ = os.RemoveAll(sockDir)
+	}
+	return sockPath, cleanup, nil
+}
+
+func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath string) (string, func(), error) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, security.InvalidInputError("cannot locate oap executable for SELinux proxy")
+	}
+	if _, err := exec.LookPath("runcon"); err != nil {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, security.InvalidInputError("runcon not available on SELinux-enforcing host")
+	}
+
+	proxyArgs := []string{
+		"-t", "spc_t",
+		"/bin/sh", "-c", `exec "$@"`, "_",
+		selfExe, "proxy",
+		"--sock", sockPath,
+		"--audit-log", auditPath,
+		"--placeholder-token", opts.placeholderToken,
+	}
+	if strings.TrimSpace(opts.configPath) != "" {
+		proxyArgs = append(proxyArgs, "--config", opts.configPath)
+	}
+	if opts.choreMode {
+		proxyArgs = append(proxyArgs, "--chore-mode")
+		if opts.maxDuration > 0 {
+			proxyArgs = append(proxyArgs, "--max-duration", opts.maxDuration.String())
+		}
+		if opts.maxRequests > 0 {
+			proxyArgs = append(proxyArgs, "--max-requests", strconv.Itoa(opts.maxRequests))
+		}
+		if opts.maxSpendUSD > 0 {
+			proxyArgs = append(proxyArgs, "--max-spend-usd", strconv.FormatFloat(opts.maxSpendUSD, 'f', -1, 64))
+		}
+	}
+
+	proxyCtx, cancelProxy := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(proxyCtx, "runcon", proxyArgs...) //nolint:gosec // transitions host proxy process into spc_t on SELinux-enforcing Fedora hosts (2026-12-09)
+	cmd.Stdout = io.Discard
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		cancelProxy()
+		_ = os.RemoveAll(sockDir)
+		return "", nil, security.PluginFailedError("cannot start SELinux spc_t proxy process")
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	stopChild := func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+		}
+		select {
+		case waitErr := <-waitCh:
+			_ = waitErr
+		case <-time.After(3 * time.Second):
+			cancelProxy()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			waitErr := <-waitCh
+			_ = waitErr
+		}
+		cancelProxy()
+		_ = os.RemoveAll(sockDir)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, serr := os.Lstat(sockPath); serr == nil && info.Mode()&os.ModeSocket != 0 {
+			return sockPath, stopChild, nil
+		}
+		select {
+		case waitErr := <-waitCh:
+			_ = waitErr
+			cancelProxy()
+			_ = os.RemoveAll(sockDir)
+			return "", nil, security.PluginFailedError("SELinux proxy process exited before socket became ready")
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+
+	stopChild()
+	return "", nil, security.PluginFailedError("timed out waiting for SELinux proxy socket")
+}
+
+func drainHarnessSession(
+	cmd *cobra.Command,
+	rootOpts *rootOptions,
+	adapter harness.Adapter,
+	sess *harness.Session,
+	recordEvent func(domain.Event),
+) (int, error) {
+	for ev := range adapter.Events(sess) {
+		recordEvent(ev)
+		if !rootOpts.jsonOutput {
+			printHumanEvent(cmd, ev)
+		}
+	}
+	return sess.Wait()
+}
+
+func runSandboxVerify(
+	ctx context.Context,
+	cmd *cobra.Command,
+	rootOpts *rootOptions,
+	runner sandbox.Runner,
+	inst *sandbox.Instance,
+	runID string,
+	verifyCmd string,
+	backstop *security.SecretBackstop,
+	canary *security.Canary,
+	recordEvent func(domain.Event),
+) (int, error) {
+	if err := backstop.Check([]byte(verifyCmd)); err != nil {
+		return 1, err
+	}
+	execAdapter := &harness.ExecAdapter{}
+	recordEvent(domain.Event{Type: "verify.started", Summary: "running post-execution verification"})
+	sess, err := execAdapter.Start(ctx, harness.StartConfig{
+		RunID:    runID,
+		Runner:   runner,
+		Instance: inst,
+		Command:  []string{"sh", "-c", verifyCmd},
+		Backstop: backstop,
+		Canary:   canary,
+	})
+	if err != nil {
+		return 1, err
+	}
+	code, werr := drainHarnessSession(cmd, rootOpts, execAdapter, sess, recordEvent)
+	recordEvent(domain.Event{
+		Type:     "verify.finished",
+		Summary:  fmt.Sprintf("verification exited with code %d", code),
+		Metadata: map[string]string{"exit_code": strconv.Itoa(code)},
+	})
+	return code, werr
+}
+
+func printHumanEvent(cmd *cobra.Command, ev domain.Event) {
+	switch ev.Type {
+	case "output.stdout":
+		_, _ = fmt.Fprintln(cmd.OutOrStdout(), ev.Summary)
+	case "output.stderr":
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), ev.Summary)
+	case "acp.update":
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "[acp] %s\n", ev.Summary)
+	case "security.redacted", "security.blocked":
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[security] %s\n", ev.Summary)
+	}
+}
+
+func finishRunOutput(cmd *cobra.Command, rootOpts *rootOptions, run domain.Run, diffBytes int, runErr error) error {
+	res := runResultInfo{
+		RunID:     run.ID,
+		Mode:      run.Mode,
+		Status:    run.Status,
+		Runner:    run.Runner,
+		Harness:   run.Harness,
+		ExitCode:  run.ExitCode,
+		DiffBytes: diffBytes,
+		Summary:   run.Summary,
+	}
+	if rootOpts.jsonOutput {
+		if err := writeJSON(cmd.OutOrStdout(), res); err != nil {
+			return err
+		}
+		if run.ExitCode != 0 {
+			return exitError{code: run.ExitCode}
+		}
+		return nil
+	}
+
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "oap run %s: status=%s exit=%d diff=%dB\n",
+		run.ID, run.Status, run.ExitCode, diffBytes)
+	if run.ExitCode != 0 {
+		return exitError{code: run.ExitCode, err: runErr}
+	}
+	return nil
+}
+
+func generateRunID() (string, error) {
+	buf := make([]byte, 6)
+	if _, err := rand.Read(buf); err != nil {
+		return "", security.InvalidInputError("cannot generate run identifier")
+	}
+	return "run-" + hex.EncodeToString(buf), nil
+}
+
+func isSecurityFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, security.ErrSecretDetected) ||
+		errors.Is(err, security.ErrSymlinkEscape) ||
+		errors.Is(err, security.ErrCanaryLeak) ||
+		errors.Is(err, security.ErrPathDenied)
+}

@@ -88,10 +88,10 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	defer cancel()
 
 	for _, pragma := range []string{
+		"PRAGMA busy_timeout=5000;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
 	} {
 		if _, err := db.ExecContext(ctx, pragma); err != nil {
 			_ = db.Close()

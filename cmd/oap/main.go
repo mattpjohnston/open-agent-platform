@@ -18,6 +18,16 @@ func defaultProxySocketPath() string {
 	return filepath.Join(os.TempDir(), "oap-proxy.sock")
 }
 
+func defaultStateDir() string {
+	if stateDir := os.Getenv("OAP_STATE_DIR"); stateDir != "" {
+		return stateDir
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".oap")
+	}
+	return filepath.Join(os.TempDir(), "oap-state")
+}
+
 type rootOptions struct {
 	jsonOutput bool
 }
@@ -62,6 +72,10 @@ func newRootCmd(out, errOut io.Writer) *cobra.Command {
 		newVersionCmd(opts),
 		newProxyCmd(opts),
 		newShimCmd(opts),
+		newRunCmd(opts),
+		newRunsCmd(opts),
+		newLogsCmd(opts),
+		newDiffCmd(opts),
 	)
 	return cmd
 }
