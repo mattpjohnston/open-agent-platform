@@ -93,12 +93,12 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
 	} {
-		if _, err := db.ExecContext(ctx, pragma); err != nil {
+		if err := execSQLiteWithBusyRetry(ctx, db, pragma); err != nil {
 			_ = db.Close()
 			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot configure sqlite pragmas")
 		}
 	}
-	if _, err := db.ExecContext(ctx, sqliteSchema); err != nil {
+	if err := execSQLiteWithBusyRetry(ctx, db, sqliteSchema); err != nil {
 		_ = db.Close()
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot initialize sqlite schema")
 	}
@@ -108,6 +108,24 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 		runsDir:  runsDir,
 		backstop: backstop,
 	}, nil
+}
+
+func execSQLiteWithBusyRetry(ctx context.Context, db *sql.DB, stmt string) error {
+	for {
+		_, err := db.ExecContext(ctx, stmt)
+		if err == nil {
+			return nil
+		}
+		lower := strings.ToLower(err.Error())
+		if !strings.Contains(lower, "busy") && !strings.Contains(lower, "locked") {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
 }
 
 // Close closes the underlying SQLite connection pool.

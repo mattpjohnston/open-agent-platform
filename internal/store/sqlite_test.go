@@ -170,3 +170,27 @@ func TestSQLiteStoreLifecyclePersistenceAndSecurity(t *testing.T) {
 		t.Fatalf("ListRuns after reopen failed: len=%d err=%v", len(runs), err)
 	}
 }
+
+func TestOpenSQLiteConcurrentWALInit(t *testing.T) {
+	stateDir := t.TempDir()
+	const workers = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, err := store.OpenSQLite(stateDir, nil)
+			if err != nil {
+				errs <- err
+				return
+			}
+			_ = st.Close()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent OpenSQLite failed: %v", err)
+	}
+}

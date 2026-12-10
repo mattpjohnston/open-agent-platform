@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -59,7 +58,8 @@ type Session struct {
 	hardStop chan struct{}
 	cancel   context.CancelFunc
 
-	seq atomic.Int64
+	emitMu   sync.Mutex
+	nextSeq  int64
 
 	mu         sync.Mutex
 	exitCode   int
@@ -175,7 +175,18 @@ func (s *Session) abortWaiters() {
 }
 
 func (s *Session) emit(ev domain.Event) {
-	seq := s.seq.Add(1)
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
+
+	s.mu.Lock()
+	finished := s.finished
+	s.mu.Unlock()
+	if finished {
+		return
+	}
+
+	s.nextSeq++
+	seq := s.nextSeq
 	if ev.RunID == "" {
 		ev.RunID = s.runID
 	}
@@ -185,13 +196,6 @@ func (s *Session) emit(ev domain.Event) {
 	}
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
-	}
-
-	s.mu.Lock()
-	finished := s.finished
-	s.mu.Unlock()
-	if finished {
-		return
 	}
 
 	select {
