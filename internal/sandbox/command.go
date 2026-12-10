@@ -263,9 +263,6 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 		if len(patch) > maxSnapshotDiffBytes {
 			return nil, security.InvalidInputError("plugin diff exceeds size limit")
 		}
-		if err := validatePluginDiffSafe(resp.Diff); err != nil {
-			return nil, err
-		}
 		if err := backstop.Check(patch); err != nil {
 			return nil, err
 		}
@@ -273,6 +270,9 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 			if err := inst.Canary.Scan(patch); err != nil {
 				return nil, err
 			}
+		}
+		if err := validatePluginDiffSafe(resp.Diff); err != nil {
+			return nil, err
 		}
 		return patch, nil
 	}
@@ -284,78 +284,78 @@ func validatePluginDiffSafe(diffText string) error {
 	var sawOldHeader, hunkAllowed bool
 	for _, line := range strings.Split(diffText, "\n") {
 		line = strings.TrimRight(line, "\r")
-		if strings.HasPrefix(line, "diff --git ") {
-			oldRem, newRem = 0, 0
+		if oldRem > 0 || newRem > 0 {
+			if strings.HasPrefix(line, "diff --git ") {
+				return security.PathDeniedError("plugin diff contains truncated hunk")
+			}
+			switch {
+			case line == "" || strings.HasPrefix(line, " "):
+				if oldRem == 0 || newRem == 0 {
+					return security.PathDeniedError("plugin diff contains malformed hunk context line")
+				}
+				oldRem--
+				newRem--
+				continue
+			case strings.HasPrefix(line, "-"):
+				if oldRem == 0 {
+					return security.PathDeniedError("plugin diff contains extra removal line in hunk")
+				}
+				oldRem--
+				continue
+			case strings.HasPrefix(line, "+"):
+				if newRem == 0 {
+					return security.PathDeniedError("plugin diff contains extra addition line in hunk")
+				}
+				newRem--
+				continue
+			case strings.HasPrefix(line, "\\ "):
+				continue
+			default:
+				return security.PathDeniedError("plugin diff contains malformed hunk line")
+			}
+		}
+
+		// Outside hunks, enforce a strict column-0 allowlist of canonical git/unified diff headers.
+		switch {
+		case line == "":
+			sawOldHeader, hunkAllowed = false, false
+		case hunkAllowed && strings.HasPrefix(line, "\\ "):
+			if hasASCIIControlBytes(line) {
+				return security.PathDeniedError("plugin diff contains control characters")
+			}
+			continue
+		case strings.HasPrefix(line, "diff --git "):
 			sawOldHeader, hunkAllowed = false, false
 			if err := checkDiffGitLine(strings.TrimPrefix(line, "diff --git ")); err != nil {
 				return err
 			}
-			continue
-		}
-		if oldRem > 0 || newRem > 0 {
-			switch {
-			case line == "" || strings.HasPrefix(line, " "):
-				if oldRem > 0 {
-					oldRem--
-				}
-				if newRem > 0 {
-					newRem--
-				}
-				continue
-			case strings.HasPrefix(line, "-"):
-				if oldRem > 0 {
-					oldRem--
-					continue
-				}
-			case strings.HasPrefix(line, "+"):
-				if newRem > 0 {
-					newRem--
-					continue
-				}
-			case strings.HasPrefix(line, "\\"):
-				continue
+		case strings.HasPrefix(line, "@@ "):
+			if !hunkAllowed {
+				return security.PathDeniedError("plugin diff contains invalid hunk header")
 			}
-			oldRem, newRem = 0, 0
-			sawOldHeader, hunkAllowed = false, false
-		}
-		if strings.HasPrefix(line, "\\") {
-			continue
-		}
-		if strings.HasPrefix(line, "@@ ") {
-			if hunkAllowed {
-				if oc, nc, ok := parseUnifiedHunkCounts(line); ok {
-					oldRem, newRem = oc, nc
-					continue
-				}
+			oc, nc, ok := parseUnifiedHunkCounts(line)
+			if !ok {
+				return security.PathDeniedError("plugin diff contains invalid hunk header")
 			}
-			sawOldHeader, hunkAllowed = false, false
-			continue
-		}
-		switch {
+			oldRem, newRem = oc, nc
 		case line == "GIT binary patch" || strings.HasPrefix(line, "Binary files "):
 			return security.PathDeniedError("plugin diff contains unscannable binary patch")
-		case hasForbiddenDiffModeLine(line):
-			return security.SymlinkBlockedError("plugin_diff_forbidden_mode")
-		case strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "+++\t"):
-			if err := checkUnifiedHeaderPath(line[3:]); err != nil {
-				return err
-			}
-			hunkAllowed = sawOldHeader
-			sawOldHeader = false
-		case strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "---\t"):
-			if err := checkUnifiedHeaderPath(line[3:]); err != nil {
-				return err
-			}
-			sawOldHeader = true
-			hunkAllowed = false
-		case strings.HasPrefix(line, "Index:"):
-			if err := checkUnifiedHeaderPath(strings.TrimPrefix(line, "Index:")); err != nil {
-				return err
+		case hasDiffModePrefix(line):
+			if hasForbiddenDiffModeLine(line) {
+				return security.SymlinkBlockedError("plugin_diff_forbidden_mode")
 			}
 			sawOldHeader, hunkAllowed = false, false
-		case (strings.HasPrefix(line, "*** ") || strings.HasPrefix(line, "***\t")) && !strings.HasSuffix(line, " ****"):
-			if err := checkUnifiedHeaderPath(line[3:]); err != nil {
-				return err
+		case strings.HasPrefix(line, "index "):
+			if hasForbiddenDiffModeLine(line) {
+				return security.SymlinkBlockedError("plugin_diff_forbidden_mode")
+			}
+			if !isValidGitIndexLine(line) {
+				return security.PathDeniedError("plugin diff contains invalid index header")
+			}
+			sawOldHeader, hunkAllowed = false, false
+		case strings.HasPrefix(line, "similarity index ") || strings.HasPrefix(line, "dissimilarity index "):
+			if !isValidSimilarityLine(line) {
+				return security.PathDeniedError("plugin diff contains invalid similarity header")
 			}
 			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "rename from "):
@@ -365,16 +365,6 @@ func validatePluginDiffSafe(diffText string) error {
 			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "rename to "):
 			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename to ")); err != nil {
-				return err
-			}
-			sawOldHeader, hunkAllowed = false, false
-		case strings.HasPrefix(line, "rename old "):
-			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename old ")); err != nil {
-				return err
-			}
-			sawOldHeader, hunkAllowed = false, false
-		case strings.HasPrefix(line, "rename new "):
-			if err := checkPluginDiffPath(strings.TrimPrefix(line, "rename new ")); err != nil {
 				return err
 			}
 			sawOldHeader, hunkAllowed = false, false
@@ -388,9 +378,24 @@ func validatePluginDiffSafe(diffText string) error {
 				return err
 			}
 			sawOldHeader, hunkAllowed = false, false
+		case strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "---\t"):
+			if err := checkUnifiedHeaderPath(line[3:]); err != nil {
+				return err
+			}
+			sawOldHeader = true
+			hunkAllowed = false
+		case strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "+++\t"):
+			if err := checkUnifiedHeaderPath(line[3:]); err != nil {
+				return err
+			}
+			hunkAllowed = sawOldHeader
+			sawOldHeader = false
 		default:
-			sawOldHeader, hunkAllowed = false, false
+			return security.PathDeniedError("plugin diff contains unsupported header line")
 		}
+	}
+	if oldRem > 0 || newRem > 0 {
+		return security.PathDeniedError("plugin diff contains truncated hunk")
 	}
 	return nil
 }
@@ -471,10 +476,63 @@ func isAllowedRegularDiffMode(mode string) bool {
 	return (parsed &^ 0o777) == 0o100000
 }
 
-func hasForbiddenDiffModeLine(line string) bool {
+func hasDiffModePrefix(line string) bool {
 	for _, prefix := range []string{"new file mode ", "new mode ", "deleted file mode ", "old mode "} {
 		if strings.HasPrefix(line, prefix) {
-			mode := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			return true
+		}
+	}
+	return false
+}
+
+func isValidGitIndexLine(line string) bool {
+	if hasASCIIControlBytes(line) || !strings.HasPrefix(line, "index ") {
+		return false
+	}
+	fields := strings.Fields(line)
+	if len(fields) != 2 && len(fields) != 3 {
+		return false
+	}
+	if !strings.Contains(fields[1], "..") {
+		return false
+	}
+	for i := 0; i < len(fields[1]); i++ {
+		b := fields[1][i]
+		isHex := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+		if !isHex && b != '.' && b != ',' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidSimilarityLine(line string) bool {
+	if hasASCIIControlBytes(line) {
+		return false
+	}
+	var rest string
+	switch {
+	case strings.HasPrefix(line, "similarity index "):
+		rest = strings.TrimPrefix(line, "similarity index ")
+	case strings.HasPrefix(line, "dissimilarity index "):
+		rest = strings.TrimPrefix(line, "dissimilarity index ")
+	default:
+		return false
+	}
+	if !strings.HasSuffix(rest, "%") {
+		return false
+	}
+	pct, ok := parseStrictASCIIUint(strings.TrimSuffix(rest, "%"))
+	return ok && pct <= 100
+}
+
+func hasForbiddenDiffModeLine(line string) bool {
+	if hasASCIIControlBytes(line) {
+		return true
+	}
+	for _, prefix := range []string{"new file mode ", "new mode ", "deleted file mode ", "old mode "} {
+		if strings.HasPrefix(line, prefix) {
+			mode := strings.Trim(strings.TrimPrefix(line, prefix), " ")
 			return !isAllowedRegularDiffMode(mode)
 		}
 	}
