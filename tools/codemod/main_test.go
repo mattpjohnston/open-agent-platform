@@ -1,32 +1,90 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestCodemodErrorsIsAndMathRand(t *testing.T) {
+func TestCodemodErrorsIsAndMathRandCompile(t *testing.T) {
 	root := t.TempDir()
-	sample := filepath.Join(root, "sample.go")
-	orig := `package sample
+	modFile := filepath.Join(root, "go.mod")
+	if err := os.WriteFile(modFile, []byte("module example.com/codemodfix\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secDir := filepath.Join(root, "internal", "security")
+	if err := os.MkdirAll(secDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	secSrc := `package security
 
-import (
-	"math/rand"
+import "errors"
 
-	"github.com/mattpjohnston/open-agent-platform/internal/security"
-)
+var ErrCanaryLeak = errors.New("canary_leak")
+var ErrSecretDetected = errors.New("secret_detected")
 
-func check(err error) bool {
-	_ = rand.Intn(3)
-	if err == security.ErrCanaryLeak || security.ErrSecretDetected != err {
-		return true
+func isCanary(err error) bool {
+	return err == ErrCanaryLeak
+}
+`
+	if err := os.WriteFile(filepath.Join(secDir, "errors.go"), []byte(secSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgDir := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	prodSrc := `package pkg
+
+import sec "example.com/codemodfix/internal/security"
+
+var pkgCheck = func(err error) bool { return err == sec.ErrCanaryLeak }(nil)
+
+func CheckComplex(err error, ch chan struct{}) bool {
+	_ = pkgCheck
+	flags := []bool{err == sec.ErrSecretDetected}
+	select {
+	case <-ch:
+		if err != sec.ErrCanaryLeak {
+			return flags[0]
+		}
+	default:
 	}
 	return err == nil
 }
 `
-	if err := os.WriteFile(sample, []byte(orig), 0o600); err != nil {
+	prodPath := filepath.Join(pkgDir, "check.go")
+	if err := os.WriteFile(prodPath, []byte(prodSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	testSrc := `package pkg
+
+import (
+	"math/rand"
+	"testing"
+
+	sec "example.com/codemodfix/internal/security"
+)
+
+func TestSampleRandAndErr(t *testing.T) {
+	_ = rand.Intn(3)
+	ch := make(chan struct{})
+	close(ch)
+	if !CheckComplex(sec.ErrSecretDetected, ch) {
+		t.Fatal("expected match")
+	}
+	if sec.ErrCanaryLeak != nil && CheckComplex(nil, ch) {
+		t.Fatal("nil unexpected")
+	}
+}
+`
+	testPath := filepath.Join(pkgDir, "check_test.go")
+	if err := os.WriteFile(testPath, []byte(testSrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -40,21 +98,45 @@ func check(err error) bool {
 		t.Fatalf("expected --apply exit 0, got %d", code)
 	}
 
-	updatedRaw, err := os.ReadFile(sample) //nolint:gosec // test fixture file in temp dir (2026-12-10)
+	secUpdated, err := os.ReadFile(filepath.Join(secDir, "errors.go")) //nolint:gosec // temp fixture path (2026-12-10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated := string(updatedRaw)
+	if !strings.Contains(string(secUpdated), "errors.Is(err, ErrCanaryLeak)") {
+		t.Fatalf("expected unqualified security Err comparison rewrite, got:\n%s", string(secUpdated))
+	}
+
+	prodUpdated, err := os.ReadFile(prodPath) //nolint:gosec // temp fixture path (2026-12-10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
 		`"errors"`,
-		`"math/rand/v2"`,
-		`errors.Is(err, security.ErrCanaryLeak)`,
-		`!errors.Is(err, security.ErrSecretDetected)`,
+		`errors.Is(err, sec.ErrCanaryLeak)`,
+		`!errors.Is(err, sec.ErrCanaryLeak)`,
+		`errors.Is(err, sec.ErrSecretDetected)`,
 		`return err == nil`,
 	} {
-		if !strings.Contains(updated, want) {
-			t.Fatalf("expected %q in rewritten output:\n%s", want, updated)
+		if !strings.Contains(string(prodUpdated), want) {
+			t.Fatalf("expected %q in rewritten prod file:\n%s", want, string(prodUpdated))
 		}
+	}
+
+	testUpdated, err := os.ReadFile(testPath) //nolint:gosec // temp fixture path (2026-12-10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"math/rand/v2"`, `rand.IntN(3)`} {
+		if !strings.Contains(string(testUpdated), want) {
+			t.Fatalf("expected %q in rewritten test file:\n%s", want, string(testUpdated))
+		}
+	}
+
+	// Verify the rewritten workspace actually compiles cleanly with go test.
+	cmd := exec.CommandContext(context.Background(), "go", "test", "./...") //nolint:gosec // compiles temp rewritten module with go compiler (2026-12-10)
+	cmd.Dir = root
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("rewritten Go code failed to compile/test: %v\n%s", cerr, string(out))
 	}
 
 	// Idempotent after apply: --check must pass cleanly.

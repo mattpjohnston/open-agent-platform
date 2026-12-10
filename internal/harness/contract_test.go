@@ -38,8 +38,8 @@ func runHarnessAdapterContract(t *testing.T, hc harnessCaseConfig) {
 
 	// Contract 1: starts with session.started, emits strictly monotonic Seq, exits 0 without leaking goroutines.
 	t.Run("normal_lifecycle", func(t *testing.T) {
-		baseG := runtime.NumGoroutine()
 		runner, inst := makeInst(t)
+		baseG := runtime.NumGoroutine()
 		cmd, env := hc.normalConfig(exe)
 		adapter := hc.newAdapter()
 		sess, serr := adapter.Start(context.Background(), harness.StartConfig{
@@ -143,9 +143,9 @@ func runHarnessAdapterContract(t *testing.T, hc harnessCaseConfig) {
 
 	// Contract 4: Stop() cleanly halts an active agent without hanging.
 	t.Run("clean_stop", func(t *testing.T) {
-		baseG := runtime.NumGoroutine()
 		marker := filepath.Join(t.TempDir(), "stop.flag")
 		runner, inst := makeInst(t)
+		baseG := runtime.NumGoroutine()
 		cmd, env, triggerSummary := hc.cancelConfig(exe, marker)
 		adapter := hc.newAdapter()
 		sess, serr := adapter.Start(context.Background(), harness.StartConfig{
@@ -162,8 +162,11 @@ func runHarnessAdapterContract(t *testing.T, hc harnessCaseConfig) {
 		for ev := range adapter.Events(sess) {
 			if strings.Contains(ev.Summary, triggerSummary) {
 				stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = adapter.Stop(stopCtx, sess)
+				stopErr := adapter.Stop(stopCtx, sess)
 				stopCancel()
+				if stopErr != nil {
+					t.Fatalf("%s Stop failed: %v", hc.name, stopErr)
+				}
 			}
 		}
 		_, _ = sess.Wait()
@@ -199,8 +202,9 @@ func TestHarnessAdapterContractSuite(t *testing.T) {
 			normalConfig: func(exe string) ([]string, []string) {
 				return []string{exe}, []string{"OAP_TEST_HARNESS_HELPER=acp-agent"}
 			},
-			secretConfig: func(exe, _ string) ([]string, []string) {
-				return []string{exe}, []string{"OAP_TEST_HARNESS_HELPER=acp-agent", "OAP_ACP_MODE=leak-secret"}
+			secretConfig: func(exe, secret string) ([]string, []string) {
+				suffix := strings.TrimPrefix(secret, "ghp_")
+				return []string{exe}, []string{"OAP_TEST_HARNESS_HELPER=acp-agent", "OAP_ACP_MODE=leak-secret", "OAP_ACP_SECRET_PART=" + suffix}
 			},
 			canaryConfig: func(exe, _, canaryFile string) ([]string, []string) {
 				return []string{exe}, []string{"OAP_TEST_HARNESS_HELPER=acp-agent", "OAP_ACP_MODE=leak-canary", "CANARY_FILE=" + canaryFile}

@@ -237,6 +237,9 @@ func runMockACPAgent(behavior string) int {
 				writeMsg(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
 			case "leak-secret":
 				sec := "ghp_" + "ABCDEF1234567890" + "abcdefghijklmnopqr"
+				if part := os.Getenv("OAP_ACP_SECRET_PART"); part != "" {
+					sec = "ghp_" + part
+				}
 				writeMsg(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  "session/update",

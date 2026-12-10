@@ -45,7 +45,7 @@
       "negative_control": {
         "file": "internal/sandbox/command.go",
         "find": "return (parsed &^ 0o777) == 0o100000",
-        "replace": "return true"
+        "replace": "_ = parsed\n\treturn true"
       }
     },
     {

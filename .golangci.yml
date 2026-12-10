@@ -44,22 +44,24 @@ linters:
             - pkg: "github.com/Azure/"
               desc: "no cloud SDKs in core"
         domain-pure:
+          list-mode: strict
           files:
             - "**/internal/domain/*.go"
+            - "**/internal/domain/**/*.go"
             - "!$test"
-          deny:
-            - pkg: "os"
-              desc: "internal/domain must stay zero-I/O"
-            - pkg: "io"
-              desc: "internal/domain must stay zero-I/O"
-            - pkg: "net/http"
-              desc: "internal/domain must stay zero-I/O"
-            - pkg: "database/sql"
-              desc: "internal/domain must stay zero-I/O"
-            - pkg: "os/exec"
-              desc: "internal/domain must stay zero-I/O"
-            - pkg: "github.com/mattpjohnston/open-agent-platform/internal/"
-              desc: "internal/domain is the root layer"
+          allow:
+            - "errors"
+            - "fmt"
+            - "math"
+            - "net/url"
+            - "path"
+            - "regexp"
+            - "sort"
+            - "strconv"
+            - "strings"
+            - "time"
+            - "unicode"
+            - "unicode/utf8"
     forbidigo:
       forbid:
         - pattern: "^fmt\\.Print"

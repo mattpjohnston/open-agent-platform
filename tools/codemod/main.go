@@ -13,8 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
+
+const securityImportSuffix = "/internal/security"
 
 type ruleDef struct {
 	Name        string
@@ -30,9 +33,9 @@ func rules() []ruleDef {
 			Apply:       applyErrorsIsRule,
 		},
 		{
-			Name:        "no-raw-math-rand",
-			Description: "Upgrade production `math/rand` imports to `math/rand/v2`",
-			Apply:       applyNoRawMathRandRule,
+			Name:        "test-math-rand-v2",
+			Description: "Upgrade *_test.go `math/rand` imports and v1 selector calls to `math/rand/v2`",
+			Apply:       applyTestMathRandV2Rule,
 		},
 	}
 }
@@ -164,126 +167,250 @@ func processRoot(root string, selected []ruleDef, writeChanges bool) ([]string, 
 	return changed, walkErr
 }
 
-func applyNoRawMathRandRule(_ *token.FileSet, file *ast.File, relPath string) bool {
-	if strings.HasSuffix(relPath, "_test.go") {
+func applyTestMathRandV2Rule(_ *token.FileSet, file *ast.File, relPath string) bool {
+	if !strings.HasSuffix(relPath, "_test.go") {
 		return false
 	}
+	randAlias := ""
 	changed := false
 	for _, imp := range file.Imports {
-		if imp.Path != nil && imp.Path.Value == `"math/rand"` {
+		if imp.Path == nil {
+			continue
+		}
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if p == "math/rand" {
 			imp.Path.Value = `"math/rand/v2"`
 			changed = true
+			if imp.Name != nil {
+				if imp.Name.Name != "_" && imp.Name.Name != "." {
+					randAlias = imp.Name.Name
+				}
+			} else {
+				randAlias = "rand"
+			}
 		}
 	}
-	return changed
+	if !changed || randAlias == "" {
+		return changed
+	}
+
+	v1ToV2Methods := map[string]string{
+		"Intn":   "IntN",
+		"Int63n": "Int64N",
+		"Int31n": "Int32N",
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pkgId, ok := sel.X.(*ast.Ident)
+		if !ok || pkgId.Name != randAlias {
+			return true
+		}
+		if nextName, mapped := v1ToV2Methods[sel.Sel.Name]; mapped {
+			sel.Sel.Name = nextName
+		}
+		return true
+	})
+	return true
+}
+
+type errorsIsCtx struct {
+	secAlias  string
+	inSecPkg  bool
+	errAlias  string
+	needError bool
 }
 
 func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
-	changed := false
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
+	ctx := &errorsIsCtx{
+		inSecPkg: file.Name != nil && file.Name.Name == "security",
+		errAlias: "errors",
+	}
+	for _, imp := range file.Imports {
+		if imp.Path == nil {
 			continue
 		}
-		if rewriteBlock(fn.Body) {
-			changed = true
+		impPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if impPath == "errors" {
+			if imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != "." {
+				ctx.errAlias = imp.Name.Name
+			}
+		}
+		if impPath == "internal/security" || strings.HasSuffix(impPath, securityImportSuffix) {
+			if imp.Name != nil {
+				if imp.Name.Name != "_" && imp.Name.Name != "." {
+					ctx.secAlias = imp.Name.Name
+				}
+			} else {
+				ctx.secAlias = "security"
+			}
 		}
 	}
-	if changed {
+	if ctx.secAlias == "" && !ctx.inSecPkg {
+		return false
+	}
+
+	changed := false
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body != nil && ctx.rewriteBlock(d.Body) {
+				changed = true
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i := range vs.Values {
+					if ctx.rewriteExprSlot(&vs.Values[i]) {
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	if changed && ctx.needError {
 		ensureImport(file, "errors")
 	}
 	return changed
 }
 
-func rewriteBlock(blk *ast.BlockStmt) bool {
+func (c *errorsIsCtx) rewriteBlock(blk *ast.BlockStmt) bool {
 	if blk == nil {
 		return false
 	}
 	changed := false
 	for _, stmt := range blk.List {
-		if rewriteStmt(stmt) {
+		if c.rewriteStmt(stmt) {
 			changed = true
 		}
 	}
 	return changed
 }
 
-func rewriteStmt(stmt ast.Stmt) bool {
+func (c *errorsIsCtx) rewriteStmt(stmt ast.Stmt) bool {
 	if stmt == nil {
 		return false
 	}
 	changed := false
 	switch s := stmt.(type) {
 	case *ast.BlockStmt:
-		return rewriteBlock(s)
+		return c.rewriteBlock(s)
+	case *ast.LabeledStmt:
+		return c.rewriteStmt(s.Stmt)
 	case *ast.IfStmt:
-		if rewriteStmt(s.Init) {
+		if c.rewriteStmt(s.Init) {
 			changed = true
 		}
-		if rewriteExprSlot(&s.Cond) {
+		if c.rewriteExprSlot(&s.Cond) {
 			changed = true
 		}
-		if rewriteBlock(s.Body) {
+		if c.rewriteBlock(s.Body) {
 			changed = true
 		}
-		if rewriteStmt(s.Else) {
+		if c.rewriteStmt(s.Else) {
 			changed = true
 		}
 	case *ast.ForStmt:
-		if rewriteStmt(s.Init) {
+		if c.rewriteStmt(s.Init) {
 			changed = true
 		}
-		if rewriteExprSlot(&s.Cond) {
+		if c.rewriteExprSlot(&s.Cond) {
 			changed = true
 		}
-		if rewriteStmt(s.Post) {
+		if c.rewriteStmt(s.Post) {
 			changed = true
 		}
-		if rewriteBlock(s.Body) {
+		if c.rewriteBlock(s.Body) {
 			changed = true
 		}
 	case *ast.RangeStmt:
-		if rewriteExprSlot(&s.X) {
+		if c.rewriteExprSlot(&s.X) {
 			changed = true
 		}
-		if rewriteBlock(s.Body) {
+		if c.rewriteBlock(s.Body) {
 			changed = true
 		}
 	case *ast.SwitchStmt:
-		if rewriteStmt(s.Init) {
+		if c.rewriteStmt(s.Init) {
 			changed = true
 		}
-		if rewriteExprSlot(&s.Tag) {
+		if c.rewriteExprSlot(&s.Tag) {
 			changed = true
 		}
-		if rewriteBlock(s.Body) {
+		if c.rewriteBlock(s.Body) {
+			changed = true
+		}
+	case *ast.TypeSwitchStmt:
+		if c.rewriteStmt(s.Init) {
+			changed = true
+		}
+		if c.rewriteStmt(s.Assign) {
+			changed = true
+		}
+		if c.rewriteBlock(s.Body) {
+			changed = true
+		}
+	case *ast.SelectStmt:
+		if c.rewriteBlock(s.Body) {
 			changed = true
 		}
 	case *ast.CaseClause:
 		for i := range s.List {
-			if rewriteExprSlot(&s.List[i]) {
+			if c.rewriteExprSlot(&s.List[i]) {
 				changed = true
 			}
 		}
 		for _, sub := range s.Body {
-			if rewriteStmt(sub) {
+			if c.rewriteStmt(sub) {
+				changed = true
+			}
+		}
+	case *ast.CommClause:
+		if c.rewriteStmt(s.Comm) {
+			changed = true
+		}
+		for _, sub := range s.Body {
+			if c.rewriteStmt(sub) {
 				changed = true
 			}
 		}
 	case *ast.AssignStmt:
-		for i := range s.Rhs {
-			if rewriteExprSlot(&s.Rhs[i]) {
+		for i := range s.Lhs {
+			if c.rewriteExprSlot(&s.Lhs[i]) {
 				changed = true
 			}
 		}
+		for i := range s.Rhs {
+			if c.rewriteExprSlot(&s.Rhs[i]) {
+				changed = true
+			}
+		}
+	case *ast.SendStmt:
+		if c.rewriteExprSlot(&s.Chan) {
+			changed = true
+		}
+		if c.rewriteExprSlot(&s.Value) {
+			changed = true
+		}
 	case *ast.ReturnStmt:
 		for i := range s.Results {
-			if rewriteExprSlot(&s.Results[i]) {
+			if c.rewriteExprSlot(&s.Results[i]) {
 				changed = true
 			}
 		}
 	case *ast.ExprStmt:
-		if rewriteExprSlot(&s.X) {
+		if c.rewriteExprSlot(&s.X) {
 			changed = true
 		}
 	case *ast.DeclStmt:
@@ -297,7 +424,7 @@ func rewriteStmt(stmt ast.Stmt) bool {
 				continue
 			}
 			for i := range vs.Values {
-				if rewriteExprSlot(&vs.Values[i]) {
+				if c.rewriteExprSlot(&vs.Values[i]) {
 					changed = true
 				}
 			}
@@ -305,14 +432,14 @@ func rewriteStmt(stmt ast.Stmt) bool {
 	case *ast.DeferStmt:
 		if s.Call != nil {
 			var e ast.Expr = s.Call
-			if rewriteExprSlot(&e) {
+			if c.rewriteExprSlot(&e) {
 				changed = true
 			}
 		}
 	case *ast.GoStmt:
 		if s.Call != nil {
 			var e ast.Expr = s.Call
-			if rewriteExprSlot(&e) {
+			if c.rewriteExprSlot(&e) {
 				changed = true
 			}
 		}
@@ -320,55 +447,109 @@ func rewriteStmt(stmt ast.Stmt) bool {
 	return changed
 }
 
-func rewriteExprSlot(slot *ast.Expr) bool {
+func (c *errorsIsCtx) rewriteExprSlot(slot *ast.Expr) bool {
 	if slot == nil || *slot == nil {
 		return false
 	}
 	changed := false
 	switch e := (*slot).(type) {
 	case *ast.ParenExpr:
-		if rewriteExprSlot(&e.X) {
+		if c.rewriteExprSlot(&e.X) {
 			changed = true
 		}
 	case *ast.UnaryExpr:
-		if rewriteExprSlot(&e.X) {
+		if c.rewriteExprSlot(&e.X) {
+			changed = true
+		}
+	case *ast.StarExpr:
+		if c.rewriteExprSlot(&e.X) {
 			changed = true
 		}
 	case *ast.CallExpr:
+		if c.rewriteExprSlot(&e.Fun) {
+			changed = true
+		}
 		for i := range e.Args {
-			if rewriteExprSlot(&e.Args[i]) {
+			if c.rewriteExprSlot(&e.Args[i]) {
 				changed = true
 			}
 		}
 	case *ast.FuncLit:
-		if rewriteBlock(e.Body) {
+		if c.rewriteBlock(e.Body) {
+			changed = true
+		}
+	case *ast.CompositeLit:
+		for i := range e.Elts {
+			if c.rewriteExprSlot(&e.Elts[i]) {
+				changed = true
+			}
+		}
+	case *ast.KeyValueExpr:
+		if c.rewriteExprSlot(&e.Key) {
+			changed = true
+		}
+		if c.rewriteExprSlot(&e.Value) {
+			changed = true
+		}
+	case *ast.IndexExpr:
+		if c.rewriteExprSlot(&e.X) {
+			changed = true
+		}
+		if c.rewriteExprSlot(&e.Index) {
+			changed = true
+		}
+	case *ast.IndexListExpr:
+		if c.rewriteExprSlot(&e.X) {
+			changed = true
+		}
+		for i := range e.Indices {
+			if c.rewriteExprSlot(&e.Indices[i]) {
+				changed = true
+			}
+		}
+	case *ast.SliceExpr:
+		if c.rewriteExprSlot(&e.X) {
+			changed = true
+		}
+		if c.rewriteExprSlot(&e.Low) {
+			changed = true
+		}
+		if c.rewriteExprSlot(&e.High) {
+			changed = true
+		}
+		if c.rewriteExprSlot(&e.Max) {
+			changed = true
+		}
+	case *ast.TypeAssertExpr:
+		if c.rewriteExprSlot(&e.X) {
 			changed = true
 		}
 	case *ast.BinaryExpr:
-		if rewriteExprSlot(&e.X) {
+		if c.rewriteExprSlot(&e.X) {
 			changed = true
 		}
-		if rewriteExprSlot(&e.Y) {
+		if c.rewriteExprSlot(&e.Y) {
 			changed = true
 		}
-		if replacement, ok := convertSecuritySentinelCompare(e); ok {
+		if replacement, ok := c.convertSecuritySentinelCompare(e); ok {
 			*slot = replacement
+			c.needError = true
 			return true
 		}
 	}
 	return changed
 }
 
-func convertSecuritySentinelCompare(bin *ast.BinaryExpr) (ast.Expr, bool) {
+func (c *errorsIsCtx) convertSecuritySentinelCompare(bin *ast.BinaryExpr) (ast.Expr, bool) {
 	if bin.Op != token.EQL && bin.Op != token.NEQ {
 		return nil, false
 	}
 	var errArg, target ast.Expr
 	switch {
-	case isSecurityErrSentinel(bin.Y) && !isNilIdent(bin.X):
+	case c.isSecurityErrSentinel(bin.Y) && !isNilIdent(bin.X):
 		errArg = bin.X
 		target = bin.Y
-	case isSecurityErrSentinel(bin.X) && !isNilIdent(bin.Y):
+	case c.isSecurityErrSentinel(bin.X) && !isNilIdent(bin.Y):
 		errArg = bin.Y
 		target = bin.X
 	default:
@@ -376,7 +557,7 @@ func convertSecuritySentinelCompare(bin *ast.BinaryExpr) (ast.Expr, bool) {
 	}
 	call := &ast.CallExpr{
 		Fun: &ast.SelectorExpr{
-			X:   ast.NewIdent("errors"),
+			X:   ast.NewIdent(c.errAlias),
 			Sel: ast.NewIdent("Is"),
 		},
 		Args: []ast.Expr{errArg, target},
@@ -387,13 +568,21 @@ func convertSecuritySentinelCompare(bin *ast.BinaryExpr) (ast.Expr, bool) {
 	return call, true
 }
 
-func isSecurityErrSentinel(expr ast.Expr) bool {
+func (c *errorsIsCtx) isSecurityErrSentinel(expr ast.Expr) bool {
+	if c.inSecPkg {
+		if id, ok := expr.(*ast.Ident); ok && strings.HasPrefix(id.Name, "Err") {
+			return true
+		}
+	}
+	if c.secAlias == "" {
+		return false
+	}
 	sel, ok := expr.(*ast.SelectorExpr)
 	if !ok {
 		return false
 	}
 	pkg, ok := sel.X.(*ast.Ident)
-	return ok && pkg.Name == "security" && strings.HasPrefix(sel.Sel.Name, "Err")
+	return ok && pkg.Name == c.secAlias && strings.HasPrefix(sel.Sel.Name, "Err")
 }
 
 func isNilIdent(expr ast.Expr) bool {

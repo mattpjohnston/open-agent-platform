@@ -3,15 +3,12 @@ package sandbox
 import (
 	"context"
 	"io"
-	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
-
-var validSandboxIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // SandboxSpec configures isolated workspace and compute setup for a single run.
 type SandboxSpec struct {
@@ -97,7 +94,7 @@ func (r *Registry) Register(runner Runner) error {
 		return security.InvalidInputError("cannot register nil sandbox runner")
 	}
 	name := strings.TrimSpace(runner.Name())
-	if !validSandboxIDRe.MatchString(name) {
+	if _, err := domain.NewRunID(name); err != nil {
 		return security.InvalidInputError("invalid sandbox runner name")
 	}
 	r.mu.Lock()
@@ -121,7 +118,7 @@ func (r *Registry) Get(name string) (Runner, bool) {
 }
 
 func validateSandboxID(id string) error {
-	if !validSandboxIDRe.MatchString(id) || strings.Contains(id, "..") {
+	if _, err := domain.NewRunID(id); err != nil {
 		return security.InvalidInputError("invalid sandbox run id")
 	}
 	return nil

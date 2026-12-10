@@ -62,7 +62,7 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 				t.Helper()
 				_ = os.WriteFile(filepath.Join(root, "internal/domain/io.go"), []byte("package domain\nimport \"os\"\nvar _ = os.DevNull\n"), 0o600)
 			},
-			wantSub: "cannot import I/O stdlib package os",
+			wantSub: "cannot import I/O or non-pure package os",
 		},
 		{
 			name: "forbidden layer import security -> store",
@@ -89,12 +89,50 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 			wantSub: "CGO import",
 		},
 		{
-			name: "dynamic interpolation in boundary error",
+			name: "domain importing net",
 			mutate: func(t *testing.T, root string) {
 				t.Helper()
-				_ = os.WriteFile(filepath.Join(root, "internal/security/err.go"), []byte("package security\nimport \"fmt\"\nfunc Fail(x string) error { return security.InvalidInputError(fmt.Sprintf(\"bad %s\", x)) }\n"), 0o600)
+				_ = os.WriteFile(filepath.Join(root, "internal/domain/net.go"), []byte("package domain\nimport \"net\"\nvar _ = net.IPv4len\n"), 0o600)
 			},
-			wantSub: "dynamic interpolation in security.InvalidInputError",
+			wantSub: "cannot import I/O or non-pure package net",
+		},
+		{
+			name: "unapproved subpackage under internal/domain",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				sub := filepath.Join(root, "internal/domain/sub")
+				_ = os.MkdirAll(sub, 0o750)
+				_ = os.WriteFile(filepath.Join(sub, "sub.go"), []byte("package sub\nimport \"os\"\nvar _ = os.DevNull\n"), 0o600)
+			},
+			wantSub: "unapproved package directory internal/domain/sub",
+		},
+		{
+			name: "unapproved top-level internal package",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				sub := filepath.Join(root, "internal/rogue")
+				_ = os.MkdirAll(sub, 0o750)
+				_ = os.WriteFile(filepath.Join(sub, "r.go"), []byte("package rogue\n"), 0o600)
+			},
+			wantSub: "unapproved package directory internal/rogue",
+		},
+		{
+			name: "unqualified dynamic interpolation in boundary error inside security",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "internal/security/err.go"), []byte("package security\nimport \"fmt\"\nfunc InvalidInputError(s string) error { return nil }\nfunc Fail(x string) error { msg := fmt.Sprintf(\"bad %s\", x); return InvalidInputError(msg) }\n"), 0o600)
+			},
+			wantSub: "dynamic or non-constant value in security.InvalidInputError",
+		},
+		{
+			name: "aliased security boundary error leak",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				sub := filepath.Join(root, "internal/proxy")
+				_ = os.MkdirAll(sub, 0o750)
+				_ = os.WriteFile(filepath.Join(sub, "p.go"), []byte("package proxy\nimport sec \"github.com/mattpjohnston/open-agent-platform/internal/security\"\nfunc Leak(tok string) error { return sec.InvalidInputError(tok) }\n"), 0o600)
+			},
+			wantSub: "dynamic or non-constant value in security.InvalidInputError",
 		},
 		{
 			name: "math/rand in production code",
@@ -105,28 +143,45 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 			wantSub: "must not import math/rand/v2",
 		},
 		{
-			name: "os.Exit inside internal",
+			name: "aliased os.Exit outside cmd",
 			mutate: func(t *testing.T, root string) {
 				t.Helper()
-				_ = os.WriteFile(filepath.Join(root, "internal/security/exit.go"), []byte("package security\nimport \"os\"\nfunc Die() { os.Exit(1) }\n"), 0o600)
+				_ = os.WriteFile(filepath.Join(root, "internal/security/exit.go"), []byte("package security\nimport o \"os\"\nfunc Die() { o.Exit(1) }\n"), 0o600)
 			},
 			wantSub: "os.Exit forbidden outside cmd/ and tools/",
 		},
 		{
-			name: "undated nolint directive",
+			name: "whitespace nolint without date",
 			mutate: func(t *testing.T, root string) {
 				t.Helper()
-				_ = os.WriteFile(filepath.Join(root, "internal/security/nl.go"), []byte("package security\n//nolint:gosec\nfunc Ok() {}\n"), 0o600)
+				_ = os.WriteFile(filepath.Join(root, "internal/security/nl.go"), []byte("package security\n// nolint:gosec // missing date\nfunc Ok() {}\n"), 0o600)
 			},
 			wantSub: "//nolint must include both a reason comment and YYYY-MM-DD date",
 		},
 		{
-			name: "dead exported internal function",
+			name: "block nolint without date or reason",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "internal/security/nl2.go"), []byte("package security\n/*nolint:gosec*/\nfunc Ok2() {}\n"), 0o600)
+			},
+			wantSub: "//nolint must include both a reason comment and YYYY-MM-DD date",
+		},
+		{
+			name: "test-only dead exported internal function",
 			mutate: func(t *testing.T, root string) {
 				t.Helper()
 				_ = os.WriteFile(filepath.Join(root, "internal/domain/dead.go"), []byte("package domain\nfunc DeadHelper() {}\n"), 0o600)
+				_ = os.WriteFile(filepath.Join(root, "internal/domain/dead_test.go"), []byte("package domain\nimport \"testing\"\nfunc TestDeadHelper(t *testing.T) { DeadHelper() }\n"), 0o600)
 			},
 			wantSub: "dead exported symbol internal/domain.DeadHelper",
+		},
+		{
+			name: "forbidden cloud sdk marked indirect in go.mod",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "go.mod"), []byte("module github.com/mattpjohnston/open-agent-platform\n\nrequire github.com/aws/aws-sdk-go v1.0.0 // indirect\n"), 0o600)
+			},
+			wantSub: "forbidden cloud SDK dependency",
 		},
 		{
 			name: "banned .mcp.json file",

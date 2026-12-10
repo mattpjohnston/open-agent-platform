@@ -47,8 +47,8 @@ go run ./tools/mutate --gate --min-score 85
 echo "[11/12] Verifying hermetic reproducible static CGO_ENABLED=0 build..."
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT
-CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "${tmpdir}/oap-a" ./cmd/oap
-CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "${tmpdir}/oap-b" ./cmd/oap
+CGO_ENABLED=0 GOCACHE="${tmpdir}/cache-a" go build -trimpath -buildvcs=false -o "${tmpdir}/oap-a" ./cmd/oap
+CGO_ENABLED=0 GOCACHE="${tmpdir}/cache-b" go build -trimpath -buildvcs=false -o "${tmpdir}/oap-b" ./cmd/oap
 sha_a="$(sha256sum "${tmpdir}/oap-a" | awk '{print $1}')"
 sha_b="$(sha256sum "${tmpdir}/oap-b" | awk '{print $1}')"
 if [[ -z "${sha_a}" || "${sha_a}" != "${sha_b}" ]]; then

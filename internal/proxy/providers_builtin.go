@@ -385,7 +385,7 @@ func (g *geminiProvider) AllowedPath(method, reqPath string) bool {
 		return false
 	}
 	rest := strings.TrimPrefix(reqPath, prefix)
-	if strings.Contains(rest, "/") || rest == "" {
+	if strings.Contains(rest, "/") || strings.Contains(rest, "..") || rest == "" {
 		return false
 	}
 	if method == http.MethodGet {

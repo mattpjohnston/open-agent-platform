@@ -67,6 +67,7 @@ func runHarnessSim(seed uint64) (string, error) {
 
 	synthSecret := "ghp_" + "SimSecret0123456789" + "AbCdEfGhIjKlMnOpQr"
 	canaryLeaked := false
+	canaryEmitAllowed := false
 
 	go func() {
 		sess.emit(domain.Event{
@@ -80,25 +81,27 @@ func runHarnessSim(seed uint64) (string, error) {
 			switch rng.IntN(4) {
 			case 0:
 				if !sess.emitSafeLine("output.stdout", "stdout", fmt.Sprintf("normal step %d", step), nil) {
-					sess.finish(1, security.ErrCanaryLeak)
+					sess.finish(0, nil)
 					return
 				}
 			case 1:
 				if !sess.emitSafeLine("output.stderr", "stderr", "warn token="+synthSecret, nil) {
-					sess.finish(1, security.ErrCanaryLeak)
+					sess.finish(0, nil)
 					return
 				}
 			case 2:
 				if !sess.emitSafeLine("acp.update", "acp", "ok status", map[string]string{"step": strconv.Itoa(step)}) {
-					sess.finish(1, security.ErrCanaryLeak)
+					sess.finish(0, nil)
 					return
 				}
 			case 3:
-				// Inject canary with low probability so both full runs and aborted runs are simulated.
+				// Inject canary with low probability; verify Session triggers abort without manual ErrCanaryLeak injection.
 				if rng.IntN(10) == 0 {
 					canaryLeaked = true
-					_ = sess.emitSafeLine("output.stdout", "stdout", "leak="+canary.Token(), nil)
-					sess.finish(1, security.ErrCanaryLeak)
+					if sess.emitSafeLine("output.stdout", "stdout", "leak="+canary.Token(), nil) {
+						canaryEmitAllowed = true
+					}
+					sess.finish(0, nil)
 					return
 				}
 			}
@@ -108,7 +111,11 @@ func runHarnessSim(seed uint64) (string, error) {
 
 	var trace bytes.Buffer
 	var prevSeq int64
+	var sawBlocked bool
 	for ev := range sess.Events() {
+		if ev.Type == "security.blocked" {
+			sawBlocked = true
+		}
 		if ev.Seq != prevSeq+1 {
 			return "", fmt.Errorf("seed=%d non-monotonic seq: prev=%d got=%d", seed, prevSeq, ev.Seq)
 		}
@@ -136,8 +143,13 @@ func runHarnessSim(seed uint64) (string, error) {
 	}
 
 	code, werr := sess.Wait()
-	if canaryLeaked && !errors.Is(werr, security.ErrCanaryLeak) {
-		return "", fmt.Errorf("seed=%d canary leaked without ErrCanaryLeak: %w", seed, werr)
+	if canaryLeaked {
+		if canaryEmitAllowed {
+			return "", fmt.Errorf("seed=%d emitSafeLine unexpectedly accepted canary line", seed)
+		}
+		if !sawBlocked || code == 0 || !errors.Is(werr, security.ErrCanaryLeak) {
+			return "", fmt.Errorf("seed=%d canary leaked: sawBlocked=%v code=%d werr=%w", seed, sawBlocked, code, werr)
+		}
 	}
 	_, _ = fmt.Fprintf(&trace, "exit=%d err=%v\n", code, werr != nil)
 	sum := sha256.Sum256(trace.Bytes())

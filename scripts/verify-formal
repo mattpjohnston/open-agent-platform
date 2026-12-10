@@ -9,6 +9,7 @@ if ! command -v z3 >/dev/null 2>&1; then
   exit 1
 fi
 
+shopt -s nullglob
 proof_files=(formal/smt/*.smt2)
 if [[ ${#proof_files[@]} -eq 0 ]]; then
   echo "ERROR: no formal/smt/*.smt2 files found" >&2

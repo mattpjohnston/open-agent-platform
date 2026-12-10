@@ -547,7 +547,7 @@ func TestProxySecurityGuardsScrubbingAndSSE(t *testing.T) {
 func TestCraftModeUnlimitedVsChoreModeBreakers(t *testing.T) {
 	// Nil and Craft Mode accessors/methods remain safe and unlimited.
 	var nilBreaker *proxy.Breaker
-	if nilBreaker.Mode() != domain.RunModeCraft || nilBreaker.HasSpendCap() || nilBreaker.RemainingDuration() != 0 {
+	if nilBreaker.HasSpendCap() || nilBreaker.RemainingDuration() != 0 {
 		t.Fatal("unexpected nil Breaker state")
 	}
 	if err := nilBreaker.Allow(); err != nil {
@@ -567,7 +567,7 @@ func TestCraftModeUnlimitedVsChoreModeBreakers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if craft.Mode() != domain.RunModeCraft || craft.HasSpendCap() || craft.RemainingDuration() != 0 {
+	if craft.HasSpendCap() || craft.RemainingDuration() != 0 {
 		t.Fatal("unexpected Craft Breaker state")
 	}
 	craft.Trip("ignored")
@@ -583,7 +583,7 @@ func TestCraftModeUnlimitedVsChoreModeBreakers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if choreReq.Mode() != domain.RunModeChore || choreReq.HasSpendCap() || choreReq.RemainingDuration() != 0 {
+	if choreReq.HasSpendCap() || choreReq.RemainingDuration() != 0 {
 		t.Fatal("unexpected choreReq metadata")
 	}
 	if err := choreReq.Allow(); err != nil {

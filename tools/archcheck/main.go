@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -24,22 +25,30 @@ const (
 )
 
 var (
-	datedNolintRe = regexp.MustCompile(`\b20\d{2}-\d{2}-\d{2}\b`)
-
-	allowedDirectDeps = map[string]bool{
+	datedNolintRe    = regexp.MustCompile(`\b20\d{2}-\d{2}-\d{2}\b`)
+	nolintDirective  = regexp.MustCompile(`(?://|/\*)\s*nolint\b`)
+	versionSuffixRe  = regexp.MustCompile(`^v[0-9]+$`)
+	bannedDepPrefix  = []string{"github.com/aws/", "cloud.google.com/", "github.com/Azure/"}
+	allowedDirectDep = map[string]bool{
 		"github.com/spf13/cobra": true,
 		"gopkg.in/yaml.v3":       true,
 		"modernc.org/sqlite":     true,
 	}
 
-	forbiddenDomainStdlib = map[string]bool{
-		"os":           true,
-		"io":           true,
-		"io/fs":        true,
-		"net/http":     true,
-		"database/sql": true,
-		"os/exec":      true,
-		"syscall":      true,
+	// Fail-closed allowlist of pure stdlib packages permitted inside internal/domain.
+	allowedDomainStdlib = map[string]bool{
+		"errors":       true,
+		"fmt":          true,
+		"math":         true,
+		"net/url":      true,
+		"path":         true,
+		"regexp":       true,
+		"sort":         true,
+		"strconv":      true,
+		"strings":      true,
+		"time":         true,
+		"unicode":      true,
+		"unicode/utf8": true,
 	}
 
 	allowedInternalImports = map[string]map[string]bool{
@@ -65,6 +74,17 @@ var (
 			"internal/security": true,
 			"internal/sandbox":  true,
 		},
+		"cmd/oap": {
+			"internal/domain":   true,
+			"internal/security": true,
+			"internal/store":    true,
+			"internal/proxy":    true,
+			"internal/sandbox":  true,
+			"internal/harness":  true,
+		},
+		"tools/archcheck": {},
+		"tools/codemod":   {},
+		"tools/mutate":    {},
 	}
 
 	allowedExternalImports = map[string]map[string]bool{
@@ -83,19 +103,28 @@ var (
 		"cmd/oap": {
 			"github.com/spf13/cobra": true,
 		},
+		"tools/archcheck": {},
+		"tools/codemod":   {},
+		"tools/mutate":    {},
 	}
 
-	boundaryErrorFns = map[string]bool{
-		"AuthDeniedError":     true,
-		"PathDeniedError":     true,
-		"CircuitTrippedError": true,
-		"InvalidInputError":   true,
-		"UpstreamFailedError": true,
-		"PluginFailedError":   true,
-		"NewBoundaryError":    true,
-		"SecretBlockedError":  true,
-		"SymlinkBlockedError": true,
-		"CanaryBlockedError":  true,
+	// Boundary error helpers requiring compile-time constant string reasons outside internal/security/errors.go & invariants.go.
+	strictBoundaryErrorFns = map[string]int{
+		"AuthDeniedError":     0,
+		"PathDeniedError":     0,
+		"CircuitTrippedError": 0,
+		"InvalidInputError":   0,
+		"UpstreamFailedError": 0,
+		"PluginFailedError":   0,
+		"SymlinkBlockedError": 0,
+		"CheckInvariant":      1,
+	}
+
+	// Enum-reasoned security helpers allowed scanner field values inside internal/security,
+	// but also restricted to compile-time constants outside internal/security.
+	enumBoundaryErrorFns = map[string]bool{
+		"SecretBlockedError": true,
+		"CanaryBlockedError": true,
 	}
 
 	// Interface/framework method allowlist not scanned as dead standalone exports.
@@ -108,6 +137,11 @@ var (
 		"AppendEvent": true, "ListEvents": true, "SaveDiff": true, "GetDiff": true,
 		"ServeHTTP": true,
 	}
+
+	// Production code must never extract raw canary tokens; Token() is intentionally scoped to test fixtures.
+	intentionalTestAccessors = map[string]bool{
+		"internal/security.Token": true,
+	}
 )
 
 type parsedFile struct {
@@ -115,15 +149,14 @@ type parsedFile struct {
 	dirRel  string
 	pkgName string
 	isTest  bool
-	fset    *token.FileSet
 	file    *ast.File
 }
 
 type exportedDecl struct {
-	pkgRel  string
-	name    string
-	declPos token.Pos
-	loc     string
+	pkgRel   string
+	name     string
+	isMethod bool
+	loc      string
 }
 
 func main() {
@@ -159,30 +192,24 @@ func CheckRepo(root string) ([]string, error) {
 	}
 
 	var violations []string
-	modPath, directDeps, err := parseGoMod(filepath.Join(absRoot, "go.mod"))
+	modPath, modViolations, err := parseGoMod(filepath.Join(absRoot, "go.mod"))
 	if err != nil {
 		return nil, err
 	}
 	if modPath == "" {
 		modPath = defaultModulePath
 	}
-
-	for _, dep := range directDeps {
-		if !allowedDirectDeps[dep] {
-			violations = append(violations, fmt.Sprintf("go.mod unapproved direct dependency: %s", dep))
-		}
-	}
-
+	violations = append(violations, modViolations...)
 	violations = append(violations, checkRepoHygiene(absRoot)...)
 
-	files, parseViolations, err := parseGoFiles(absRoot)
+	fset, files, parseViolations, err := parseGoFiles(absRoot)
 	if err != nil {
 		return nil, err
 	}
 	violations = append(violations, parseViolations...)
 
-	violations = append(violations, checkASTFiles(absRoot, modPath, files)...)
-	violations = append(violations, checkDeadInternalExports(modPath, files)...)
+	violations = append(violations, checkASTFiles(fset, modPath, files)...)
+	violations = append(violations, checkDeadInternalExports(fset, modPath, files)...)
 
 	sort.Strings(violations)
 	return violations, nil
@@ -194,10 +221,12 @@ func parseGoMod(modFile string) (string, []string, error) {
 		return "", nil, err
 	}
 	var modPath string
-	var directDeps []string
+	var violations []string
 	inRequireBlock := false
 	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	lineNo := 0
 	for sc.Scan() {
+		lineNo++
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "//") {
 			continue
@@ -219,15 +248,25 @@ func parseGoMod(modFile string) (string, []string, error) {
 			line = strings.TrimSpace(strings.TrimPrefix(line, "require "))
 			isReqLine = true
 		}
-		if !isReqLine || strings.Contains(line, "// indirect") {
+		if !isReqLine {
 			continue
 		}
+		isIndirect := strings.Contains(line, "// indirect")
 		fields := strings.Fields(line)
-		if len(fields) >= 2 {
-			directDeps = append(directDeps, fields[0])
+		if len(fields) < 2 {
+			continue
+		}
+		dep := fields[0]
+		for _, pfx := range bannedDepPrefix {
+			if strings.HasPrefix(dep, pfx) {
+				violations = append(violations, fmt.Sprintf("go.mod:%d: forbidden cloud SDK dependency: %s", lineNo, dep))
+			}
+		}
+		if !isIndirect && !allowedDirectDep[dep] {
+			violations = append(violations, fmt.Sprintf("go.mod unapproved direct dependency: %s", dep))
 		}
 	}
-	return modPath, directDeps, sc.Err()
+	return modPath, violations, sc.Err()
 }
 
 func checkRepoHygiene(absRoot string) []string {
@@ -276,8 +315,8 @@ func checkRepoHygiene(absRoot string) []string {
 	return violations
 }
 
-func countFileLines(path string) (int, error) {
-	raw, err := os.ReadFile(path) //nolint:gosec // reads repository documentation and example files for line limits (2026-12-10)
+func countFileLines(p string) (int, error) {
+	raw, err := os.ReadFile(p) //nolint:gosec // reads repository documentation and example files for line limits (2026-12-10)
 	if err != nil {
 		return 0, err
 	}
@@ -292,7 +331,8 @@ func countFileLines(path string) (int, error) {
 	return count, sc.Err()
 }
 
-func parseGoFiles(absRoot string) ([]parsedFile, []string, error) {
+func parseGoFiles(absRoot string) (*token.FileSet, []parsedFile, []string, error) {
+	fset := token.NewFileSet()
 	var out []parsedFile
 	var parseErrs []string
 	err := filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, werr error) error {
@@ -314,7 +354,6 @@ func parseGoFiles(absRoot string) ([]parsedFile, []string, error) {
 			return rerr
 		}
 		relSlash := filepath.ToSlash(rel)
-		fset := token.NewFileSet()
 		file, perr := parser.ParseFile(fset, p, nil, parser.ParseComments)
 		if perr != nil {
 			parseErrs = append(parseErrs, fmt.Sprintf("parse failure in %s: %v", relSlash, perr))
@@ -326,17 +365,73 @@ func parseGoFiles(absRoot string) ([]parsedFile, []string, error) {
 			dirRel:  dirSlash,
 			pkgName: file.Name.Name,
 			isTest:  strings.HasSuffix(d.Name(), "_test.go"),
-			fset:    fset,
 			file:    file,
 		})
 		return nil
 	})
-	return out, parseErrs, err
+	return fset, out, parseErrs, err
 }
 
-func checkASTFiles(_, modPath string, files []parsedFile) []string {
-	var violations []string
+func resolveImportLocalName(imp *ast.ImportSpec, impPath string) string {
+	if imp.Name != nil {
+		return imp.Name.Name
+	}
+	base := path.Base(impPath)
+	if versionSuffixRe.MatchString(base) {
+		parent := path.Base(path.Dir(impPath))
+		return sanitizePkgIdent(parent)
+	}
+	if idx := strings.IndexByte(base, '.'); idx > 0 && versionSuffixRe.MatchString("v"+base[idx+1:]) {
+		return sanitizePkgIdent(base[:idx])
+	}
+	return sanitizePkgIdent(base)
+}
+
+func sanitizePkgIdent(raw string) string {
+	return strings.ReplaceAll(raw, "-", "_")
+}
+
+func collectPackageStringConsts(files []parsedFile) map[string]map[string]bool {
+	constsByPkg := make(map[string]map[string]bool)
 	for _, pf := range files {
+		if pf.isTest {
+			continue
+		}
+		if constsByPkg[pf.dirRel] == nil {
+			constsByPkg[pf.dirRel] = make(map[string]bool)
+		}
+		for _, decl := range pf.file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, id := range vs.Names {
+					if i < len(vs.Values) && isCompileTimeConstantStringExpr(vs.Values[i], constsByPkg[pf.dirRel]) {
+						constsByPkg[pf.dirRel][id.Name] = true
+					}
+				}
+			}
+		}
+	}
+	return constsByPkg
+}
+
+func checkASTFiles(fset *token.FileSet, modPath string, files []parsedFile) []string {
+	var violations []string
+	pkgConsts := collectPackageStringConsts(files)
+
+	for _, pf := range files {
+		_, approvedDir := allowedInternalImports[pf.dirRel]
+		if !approvedDir {
+			violations = append(violations, fmt.Sprintf("%s: unapproved package directory %s (not registered in layer DAG)", pf.rel, pf.dirRel))
+		}
+
+		aliases := make(map[string]string)
 		for _, imp := range pf.file.Imports {
 			if imp.Path == nil {
 				continue
@@ -345,23 +440,25 @@ func checkASTFiles(_, modPath string, files []parsedFile) []string {
 			if err != nil {
 				continue
 			}
-			pos := pf.fset.Position(imp.Pos())
+			pos := fset.Position(imp.Pos())
+			localName := resolveImportLocalName(imp, impPath)
+			if localName == "." && !pf.isTest {
+				violations = append(violations, fmt.Sprintf("%s:%d: dot imports are forbidden outside tests (%s)", pf.rel, pos.Line, impPath))
+			}
+			if localName != "_" && localName != "." {
+				aliases[localName] = impPath
+			}
 			if impPath == "C" {
 				violations = append(violations, fmt.Sprintf("%s:%d: CGO import \"C\" is forbidden", pf.rel, pos.Line))
 			}
-			if !pf.isTest {
-				if impPath == "math/rand" || impPath == "math/rand/v2" {
-					violations = append(violations, fmt.Sprintf("%s:%d: non-test code must not import %s", pf.rel, pos.Line, impPath))
-				}
-				violations = append(violations, checkLayerImport(pf, modPath, impPath, pos.Line)...)
-			}
+			violations = append(violations, checkPackageImport(pf, modPath, impPath, pos.Line, approvedDir)...)
 		}
 
 		for _, cg := range pf.file.Comments {
 			for _, c := range cg.List {
-				if strings.Contains(c.Text, "//nolint") {
+				if nolintDirective.MatchString(c.Text) {
 					if !datedNolintRe.MatchString(c.Text) || !hasNolintReason(c.Text) {
-						pos := pf.fset.Position(c.Pos())
+						pos := fset.Position(c.Pos())
 						violations = append(violations, fmt.Sprintf("%s:%d: //nolint must include both a reason comment and YYYY-MM-DD date", pf.rel, pos.Line))
 					}
 				}
@@ -372,29 +469,34 @@ func checkASTFiles(_, modPath string, files []parsedFile) []string {
 			continue
 		}
 
+		localConsts := pkgConsts[pf.dirRel]
 		allowExit := strings.HasPrefix(pf.dirRel, "cmd/") || strings.HasPrefix(pf.dirRel, "tools/")
 		ast.Inspect(pf.file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			pkgIdent, ok := sel.X.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			pos := pf.fset.Position(call.Pos())
-			if pkgIdent.Name == "os" && sel.Sel.Name == "Exit" && !allowExit {
-				violations = append(violations, fmt.Sprintf("%s:%d: os.Exit forbidden outside cmd/ and tools/", pf.rel, pos.Line))
-			}
-			if pkgIdent.Name == "security" && boundaryErrorFns[sel.Sel.Name] {
-				for _, arg := range call.Args {
-					if hasDynamicInterpolation(arg) {
-						violations = append(violations, fmt.Sprintf("%s:%d: dynamic interpolation in security.%s breaks value-free error invariant", pf.rel, pos.Line, sel.Sel.Name))
-					}
+			pos := fset.Position(call.Pos())
+
+			switch fn := call.Fun.(type) {
+			case *ast.SelectorExpr:
+				pkgIdent, ok := fn.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				impPath, imported := aliases[pkgIdent.Name]
+				if !imported {
+					impPath = pkgIdent.Name
+				}
+				if (impPath == "os" || pkgIdent.Name == "os") && fn.Sel.Name == "Exit" && !allowExit {
+					violations = append(violations, fmt.Sprintf("%s:%d: os.Exit forbidden outside cmd/ and tools/", pf.rel, pos.Line))
+				}
+				if impPath == modPath+"/internal/security" {
+					violations = append(violations, checkBoundaryCall(pf, pos.Line, fn.Sel.Name, call.Args, localConsts, false)...)
+				}
+			case *ast.Ident:
+				if pf.dirRel == "internal/security" {
+					violations = append(violations, checkBoundaryCall(pf, pos.Line, fn.Name, call.Args, localConsts, true)...)
 				}
 			}
 			return true
@@ -403,77 +505,152 @@ func checkASTFiles(_, modPath string, files []parsedFile) []string {
 	return violations
 }
 
-func checkLayerImport(pf parsedFile, modPath, impPath string, line int) []string {
-	var violations []string
-	if strings.HasPrefix(pf.dirRel, "internal/domain") && forbiddenDomainStdlib[impPath] {
-		violations = append(violations, fmt.Sprintf("%s:%d: internal/domain cannot import I/O stdlib package %s", pf.rel, line, impPath))
+func checkBoundaryCall(pf parsedFile, line int, fnName string, args []ast.Expr, localConsts map[string]bool, samePkg bool) []string {
+	if samePkg && (pf.rel == "internal/security/errors.go" || pf.rel == "internal/security/invariants.go") {
+		return nil
 	}
-
-	internalPrefix := modPath + "/internal/"
-	if strings.HasPrefix(impPath, internalPrefix) {
-		targetLayer := "internal/" + strings.SplitN(strings.TrimPrefix(impPath, internalPrefix), "/", 2)[0]
-		if allowed, ok := allowedInternalImports[pf.dirRel]; ok && targetLayer != pf.dirRel {
-			if !allowed[targetLayer] {
-				violations = append(violations, fmt.Sprintf("%s:%d: forbidden layer dependency %s -> %s", pf.rel, line, pf.dirRel, targetLayer))
+	var violations []string
+	if fnName == "NewBoundaryError" {
+		for idx := 1; idx <= 2 && idx < len(args); idx++ {
+			if !isCompileTimeConstantStringExpr(args[idx], localConsts) {
+				violations = append(violations, fmt.Sprintf("%s:%d: dynamic or non-constant value in security.%s breaks value-free error invariant", pf.rel, line, fnName))
+				break
 			}
 		}
 		return violations
 	}
-
-	if isExternalImport(impPath) {
-		if strings.HasPrefix(pf.dirRel, "tools/") {
-			violations = append(violations, fmt.Sprintf("%s:%d: tools packages must be zero-external-dep, found %s", pf.rel, line, impPath))
-			return violations
+	if argIdx, isStrict := strictBoundaryErrorFns[fnName]; isStrict {
+		if argIdx < len(args) && !isCompileTimeConstantStringExpr(args[argIdx], localConsts) {
+			violations = append(violations, fmt.Sprintf("%s:%d: dynamic or non-constant value in security.%s breaks value-free error invariant", pf.rel, line, fnName))
 		}
-		if allowedExt, ok := allowedExternalImports[pf.dirRel]; ok {
-			if !allowedExt[impPath] {
-				violations = append(violations, fmt.Sprintf("%s:%d: unapproved external import %s in %s", pf.rel, line, impPath, pf.dirRel))
+		return violations
+	}
+	if enumBoundaryErrorFns[fnName] {
+		if !samePkg {
+			for _, arg := range args {
+				if !isCompileTimeConstantStringExpr(arg, localConsts) {
+					violations = append(violations, fmt.Sprintf("%s:%d: dynamic or non-constant value in security.%s breaks value-free error invariant", pf.rel, line, fnName))
+					break
+				}
+			}
+		} else {
+			for _, arg := range args {
+				if hasForbiddenExprInEnumErr(arg) {
+					violations = append(violations, fmt.Sprintf("%s:%d: dynamic call or concatenation in security.%s breaks value-free error invariant", pf.rel, line, fnName))
+					break
+				}
 			}
 		}
 	}
 	return violations
 }
 
-func isExternalImport(impPath string) bool {
+func hasForbiddenExprInEnumErr(expr ast.Expr) bool {
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			found = true
+			return false
+		case *ast.BinaryExpr:
+			if node.Op == token.ADD && (!isStringLiteral(node.X) || !isStringLiteral(node.Y)) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func isCompileTimeConstantStringExpr(expr ast.Expr, localConsts map[string]bool) bool {
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		return e.Kind == token.STRING
+	case *ast.Ident:
+		return localConsts[e.Name]
+	case *ast.ParenExpr:
+		return isCompileTimeConstantStringExpr(e.X, localConsts)
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return false
+		}
+		return isCompileTimeConstantStringExpr(e.X, localConsts) && isCompileTimeConstantStringExpr(e.Y, localConsts)
+	default:
+		return false
+	}
+}
+
+func checkPackageImport(pf parsedFile, modPath, impPath string, line int, approvedDir bool) []string {
+	var violations []string
+	if !pf.isTest {
+		if impPath == "math/rand" || impPath == "math/rand/v2" {
+			violations = append(violations, fmt.Sprintf("%s:%d: non-test code must not import %s", pf.rel, line, impPath))
+		}
+		if strings.HasPrefix(pf.dirRel, "internal/domain") && !strings.HasPrefix(impPath, modPath+"/") {
+			if !allowedDomainStdlib[impPath] {
+				violations = append(violations, fmt.Sprintf("%s:%d: internal/domain cannot import I/O or non-pure package %s", pf.rel, line, impPath))
+			}
+		}
+
+		if approvedDir {
+			internalPrefix := modPath + "/internal/"
+			if strings.HasPrefix(impPath, internalPrefix) {
+				targetLayer := "internal/" + strings.SplitN(strings.TrimPrefix(impPath, internalPrefix), "/", 2)[0]
+				allowed := allowedInternalImports[pf.dirRel]
+				if targetLayer != pf.dirRel && !allowed[targetLayer] {
+					violations = append(violations, fmt.Sprintf("%s:%d: forbidden layer dependency %s -> %s", pf.rel, line, pf.dirRel, targetLayer))
+				}
+				return violations
+			}
+		}
+	}
+
+	if approvedDir && isExternalImport(modPath, impPath) {
+		if strings.HasPrefix(pf.dirRel, "tools/") {
+			violations = append(violations, fmt.Sprintf("%s:%d: tools packages must be zero-external-dep, found %s", pf.rel, line, impPath))
+			return violations
+		}
+		allowedExt := allowedExternalImports[pf.dirRel]
+		if !allowedExt[impPath] {
+			violations = append(violations, fmt.Sprintf("%s:%d: unapproved external import %s in %s", pf.rel, line, impPath, pf.dirRel))
+		}
+	}
+	return violations
+}
+
+func isExternalImport(modPath, impPath string) bool {
+	if impPath == modPath || strings.HasPrefix(impPath, modPath+"/") {
+		return false
+	}
 	first := strings.SplitN(impPath, "/", 2)[0]
 	return strings.Contains(first, ".")
 }
 
 func hasNolintReason(text string) bool {
-	idx := strings.Index(text, "//nolint")
-	if idx < 0 {
+	loc := nolintDirective.FindStringIndex(text)
+	if loc == nil {
 		return false
 	}
-	rest := text[idx:]
-	slashIdx := strings.Index(rest[len("//nolint"):], "//")
-	if slashIdx < 0 {
-		return false
+	rest := text[loc[1]:]
+	rest = strings.TrimSuffix(rest, "*/")
+	var reason string
+	if idx := strings.Index(rest, "//"); idx >= 0 {
+		reason = rest[idx+2:]
+	} else if strings.HasPrefix(strings.TrimSpace(rest), ":") {
+		fields := strings.Fields(rest)
+		if len(fields) > 1 {
+			reason = strings.Join(fields[1:], " ")
+		}
+	} else {
+		reason = rest
 	}
-	commentBody := strings.TrimSpace(rest[len("//nolint")+slashIdx+2:])
-	withoutDate := strings.TrimSpace(datedNolintRe.ReplaceAllString(commentBody, ""))
-	withoutPunct := strings.Trim(withoutDate, "()[]{}:-., ")
+	withoutDate := strings.TrimSpace(datedNolintRe.ReplaceAllString(reason, ""))
+	withoutPunct := strings.Trim(withoutDate, "()[]{}:-., \t")
 	return len(withoutPunct) >= 3
-}
-
-func hasDynamicInterpolation(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.CallExpr:
-		if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
-			if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "fmt" && sel.Sel.Name == "Sprintf" {
-				return true
-			}
-		}
-	case *ast.BinaryExpr:
-		if e.Op == token.ADD {
-			if !isStringLiteral(e.X) || !isStringLiteral(e.Y) {
-				return true
-			}
-		}
-		return hasDynamicInterpolation(e.X) || hasDynamicInterpolation(e.Y)
-	case *ast.ParenExpr:
-		return hasDynamicInterpolation(e.X)
-	}
-	return false
 }
 
 func isStringLiteral(expr ast.Expr) bool {
@@ -481,7 +658,7 @@ func isStringLiteral(expr ast.Expr) bool {
 	return ok && lit.Kind == token.STRING
 }
 
-func checkDeadInternalExports(modPath string, files []parsedFile) []string {
+func checkDeadInternalExports(fset *token.FileSet, modPath string, files []parsedFile) []string {
 	var decls []exportedDecl
 	declPositions := make(map[token.Pos]bool)
 	for _, pf := range files {
@@ -495,13 +672,13 @@ func checkDeadInternalExports(modPath string, files []parsedFile) []string {
 					continue
 				}
 				if d.Name.IsExported() {
-					pos := pf.fset.Position(d.Name.Pos())
+					pos := fset.Position(d.Name.Pos())
 					declPositions[d.Name.Pos()] = true
 					decls = append(decls, exportedDecl{
-						pkgRel:  pf.dirRel,
-						name:    d.Name.Name,
-						declPos: d.Name.Pos(),
-						loc:     fmt.Sprintf("%s:%d", pf.rel, pos.Line),
+						pkgRel:   pf.dirRel,
+						name:     d.Name.Name,
+						isMethod: d.Recv != nil,
+						loc:      fmt.Sprintf("%s:%d", pf.rel, pos.Line),
 					})
 				}
 			case *ast.GenDecl:
@@ -509,25 +686,23 @@ func checkDeadInternalExports(modPath string, files []parsedFile) []string {
 					switch s := spec.(type) {
 					case *ast.TypeSpec:
 						if s.Name.IsExported() {
-							pos := pf.fset.Position(s.Name.Pos())
+							pos := fset.Position(s.Name.Pos())
 							declPositions[s.Name.Pos()] = true
 							decls = append(decls, exportedDecl{
-								pkgRel:  pf.dirRel,
-								name:    s.Name.Name,
-								declPos: s.Name.Pos(),
-								loc:     fmt.Sprintf("%s:%d", pf.rel, pos.Line),
+								pkgRel: pf.dirRel,
+								name:   s.Name.Name,
+								loc:    fmt.Sprintf("%s:%d", pf.rel, pos.Line),
 							})
 						}
 					case *ast.ValueSpec:
 						for _, id := range s.Names {
 							if id.IsExported() {
-								pos := pf.fset.Position(id.Pos())
+								pos := fset.Position(id.Pos())
 								declPositions[id.Pos()] = true
 								decls = append(decls, exportedDecl{
-									pkgRel:  pf.dirRel,
-									name:    id.Name,
-									declPos: id.Pos(),
-									loc:     fmt.Sprintf("%s:%d", pf.rel, pos.Line),
+									pkgRel: pf.dirRel,
+									name:   id.Name,
+									loc:    fmt.Sprintf("%s:%d", pf.rel, pos.Line),
 								})
 							}
 						}
@@ -537,19 +712,24 @@ func checkDeadInternalExports(modPath string, files []parsedFile) []string {
 		}
 	}
 
-	// Count all AST identifier references outside declaration positions:
-	// - selector references from external callers/tests importing pkgRel
-	// - same-package references (e.g. constructors returning SQLiteStore or test callers)
-	identRefsByPkg := make(map[string]map[string]int)
-	addRef := func(pkgRel, name string) {
-		if identRefsByPkg[pkgRel] == nil {
-			identRefsByPkg[pkgRel] = make(map[string]int)
+	// Count ONLY non-test production references so test-only exports fail the dead-export check:
+	// - Package-level symbols require qualified `internalAlias.Symbol` or same-package refs.
+	// - Methods allow receiver selector refs `expr.Method` when receiver is not an external/stdlib pkg ident.
+	pkgRefs := make(map[string]map[string]int)
+	methodRefs := make(map[string]int)
+	addPkgRef := func(pkgRel, name string) {
+		if pkgRefs[pkgRel] == nil {
+			pkgRefs[pkgRel] = make(map[string]int)
 		}
-		identRefsByPkg[pkgRel][name]++
+		pkgRefs[pkgRel][name]++
 	}
 
 	for _, pf := range files {
-		importsInternal := make(map[string]bool)
+		if pf.isTest {
+			continue
+		}
+		internalAliasToPkg := make(map[string]string)
+		nonInternalAliases := make(map[string]bool)
 		for _, imp := range pf.file.Imports {
 			if imp.Path == nil {
 				continue
@@ -558,25 +738,49 @@ func checkDeadInternalExports(modPath string, files []parsedFile) []string {
 			if err != nil {
 				continue
 			}
+			local := resolveImportLocalName(imp, impPath)
+			if local == "_" || local == "." {
+				continue
+			}
 			prefix := modPath + "/"
 			if strings.HasPrefix(impPath, prefix) {
 				target := strings.TrimPrefix(impPath, prefix)
 				if strings.HasPrefix(target, "internal/") {
-					importsInternal[target] = true
+					internalAliasToPkg[local] = target
+					continue
 				}
 			}
+			nonInternalAliases[local] = true
 		}
+
+		selectorChildren := make(map[token.Pos]bool)
+		ast.Inspect(pf.file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || !sel.Sel.IsExported() {
+				return true
+			}
+			selectorChildren[sel.Sel.Pos()] = true
+			if pkgIdent, ok := sel.X.(*ast.Ident); ok {
+				if targetPkg, isInternalPkg := internalAliasToPkg[pkgIdent.Name]; isInternalPkg {
+					addPkgRef(targetPkg, sel.Sel.Name)
+					methodRefs[sel.Sel.Name]++
+					return true
+				}
+				if nonInternalAliases[pkgIdent.Name] {
+					return true
+				}
+			}
+			methodRefs[sel.Sel.Name]++
+			return true
+		})
 
 		ast.Inspect(pf.file, func(n ast.Node) bool {
 			id, ok := n.(*ast.Ident)
-			if !ok || !id.IsExported() || declPositions[id.Pos()] {
+			if !ok || !id.IsExported() || declPositions[id.Pos()] || selectorChildren[id.Pos()] {
 				return true
 			}
 			if strings.HasPrefix(pf.dirRel, "internal/") {
-				addRef(pf.dirRel, id.Name)
-			}
-			for targetPkg := range importsInternal {
-				addRef(targetPkg, id.Name)
+				addPkgRef(pf.dirRel, id.Name)
 			}
 			return true
 		})
@@ -586,12 +790,16 @@ func checkDeadInternalExports(modPath string, files []parsedFile) []string {
 	var violations []string
 	for _, decl := range decls {
 		key := decl.pkgRel + "." + decl.name
-		if seen[key] {
+		if seen[key] || intentionalTestAccessors[key] {
 			continue
 		}
 		seen[key] = true
-		if identRefsByPkg[decl.pkgRel][decl.name] == 0 {
-			violations = append(violations, fmt.Sprintf("%s: dead exported symbol %s.%s has zero references in repo", decl.loc, decl.pkgRel, decl.name))
+		count := pkgRefs[decl.pkgRel][decl.name]
+		if decl.isMethod {
+			count = methodRefs[decl.name]
+		}
+		if count == 0 {
+			violations = append(violations, fmt.Sprintf("%s: dead exported symbol %s has zero production references", decl.loc, key))
 		}
 	}
 	return violations

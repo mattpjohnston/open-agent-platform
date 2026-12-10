@@ -157,10 +157,14 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 	}
 
 	finalizeFailure := func(status domain.RunStatus, summary string, retErr error) error {
-		runRec.Status = status
+		if !runRec.Status.IsTerminal() {
+			if terr := runRec.TransitionTo(status, time.Now().UTC()); terr != nil {
+				runRec.Status = status
+				runRec.UpdatedAt = time.Now().UTC()
+			}
+		}
 		runRec.ExitCode = 1
 		runRec.Summary = summary
-		runRec.UpdatedAt = time.Now().UTC()
 		_ = st.UpdateRun(context.Background(), runRec)
 		return finishRunOutput(cmd, rootOpts, runRec, 0, retErr)
 	}
@@ -212,8 +216,9 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 		}
 	}()
 
-	runRec.Status = domain.RunStatusRunning
-	runRec.UpdatedAt = time.Now().UTC()
+	if err := runRec.TransitionTo(domain.RunStatusRunning, time.Now().UTC()); err != nil {
+		return err
+	}
 	if err := st.UpdateRun(context.Background(), runRec); err != nil {
 		return err
 	}
@@ -266,6 +271,14 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 	}
 
 	patch, diffErr := resolved.runner.ExtractDiff(context.Background(), inst)
+	var auditErr error
+	if _, statErr := os.Stat(auditPath); statErr == nil {
+		if auditLog, oerr := security.OpenAuditLog(auditPath, backstop); oerr != nil {
+			auditErr = oerr
+		} else if _, rerr := auditLog.ReadAll(); rerr != nil {
+			auditErr = rerr
+		}
+	}
 	diffBytes := 0
 	var finalErr error
 
@@ -274,9 +287,10 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 	evAppendErr := appendErr
 	seqMu.Unlock()
 
+	var nextStatus domain.RunStatus
 	switch {
-	case evBlocked || isSecurityFailure(sessErr) || isSecurityFailure(diffErr):
-		runRec.Status = domain.RunStatusBlocked
+	case evBlocked || isSecurityFailure(sessErr) || isSecurityFailure(diffErr) || isSecurityFailure(auditErr):
+		nextStatus = domain.RunStatusBlocked
 		exitCode = 1
 		runRec.Summary = "run blocked by host security policy"
 		switch {
@@ -284,22 +298,32 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 			finalErr = diffErr
 		case sessErr != nil:
 			finalErr = sessErr
+		case auditErr != nil:
+			finalErr = auditErr
 		default:
 			finalErr = evAppendErr
 		}
 		recordEvent(domain.Event{Type: "security.blocked", Summary: runRec.Summary})
 	case diffErr != nil:
-		runRec.Status = domain.RunStatusFailed
+		nextStatus = domain.RunStatusFailed
 		if exitCode == 0 {
 			exitCode = 1
 		}
 		runRec.Summary = "diff extraction failed"
 		finalErr = diffErr
 		recordEvent(domain.Event{Type: "run.failed", Summary: runRec.Summary})
+	case auditErr != nil:
+		nextStatus = domain.RunStatusFailed
+		if exitCode == 0 {
+			exitCode = 1
+		}
+		runRec.Summary = "audit log integrity check failed"
+		finalErr = auditErr
+		recordEvent(domain.Event{Type: "run.failed", Summary: runRec.Summary})
 	default:
 		if len(patch) > 0 {
 			if serr := st.SaveDiff(context.Background(), runID, patch); serr != nil {
-				runRec.Status = domain.RunStatusBlocked
+				nextStatus = domain.RunStatusBlocked
 				exitCode = 1
 				runRec.Summary = "diff persistence blocked"
 				finalErr = serr
@@ -310,29 +334,29 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 		}
 		switch {
 		case sigCtx.Err() != nil:
-			runRec.Status = domain.RunStatusCancelled
+			nextStatus = domain.RunStatusCancelled
 			if exitCode == 0 {
 				exitCode = 130
 			}
 			runRec.Summary = "run cancelled"
 		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
-			runRec.Status = domain.RunStatusFailed
+			nextStatus = domain.RunStatusFailed
 			exitCode = 124
 			runRec.Summary = "chore-mode max_duration exceeded"
-			finalErr = security.CircuitTrippedError(runRec.Summary)
+			finalErr = security.CircuitTrippedError("chore-mode max_duration exceeded")
 			recordEvent(domain.Event{Type: "chore.timeout", Summary: runRec.Summary})
 		case evAppendErr != nil:
-			runRec.Status = domain.RunStatusFailed
+			nextStatus = domain.RunStatusFailed
 			if exitCode == 0 {
 				exitCode = 1
 			}
 			runRec.Summary = "transcript persistence failed"
 			finalErr = evAppendErr
 		case exitCode == 0 && sessErr == nil:
-			runRec.Status = domain.RunStatusSucceeded
+			nextStatus = domain.RunStatusSucceeded
 			runRec.Summary = "run succeeded"
 		default:
-			runRec.Status = domain.RunStatusFailed
+			nextStatus = domain.RunStatusFailed
 			if exitCode == 0 {
 				exitCode = 1
 			}
@@ -341,8 +365,10 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 		}
 	}
 
+	if err := runRec.TransitionTo(nextStatus, time.Now().UTC()); err != nil {
+		return err
+	}
 	runRec.ExitCode = exitCode
-	runRec.UpdatedAt = time.Now().UTC()
 	if err := st.UpdateRun(context.Background(), runRec); err != nil {
 		return err
 	}
@@ -440,11 +466,23 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 		return resolvedRunSetup{}, security.InvalidInputError("--runner command does not support interactive --harness acp")
 	}
 
-	var runner sandbox.Runner
+	sReg := sandbox.NewRegistry()
+	if err := sReg.Register(&sandbox.DockerRunner{DefaultImage: "alpine:latest"}); err != nil {
+		return resolvedRunSetup{}, err
+	}
+	if err := sReg.Register(&sandbox.DirectRunner{}); err != nil {
+		return resolvedRunSetup{}, err
+	}
+	if len(opts.runnerCmd) > 0 && strings.TrimSpace(opts.runnerCmd[0]) != "" {
+		if err := sReg.Register(&sandbox.CommandRunner{RunnerName: "command", Command: opts.runnerCmd}); err != nil {
+			return resolvedRunSetup{}, err
+		}
+	}
+
+	runnerName := strings.TrimSpace(opts.runnerName)
 	var shimBin string
-	switch strings.TrimSpace(opts.runnerName) {
+	switch runnerName {
 	case "docker":
-		runner = &sandbox.DockerRunner{DefaultImage: "alpine:latest"}
 		shimBin, err = proxy.ResolveCurrentContainerShimPath()
 		if err != nil {
 			return resolvedRunSetup{}, err
@@ -453,13 +491,15 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 			return resolvedRunSetup{}, security.InvalidInputError("container shim binary not found on host")
 		}
 	case "direct":
-		runner = &sandbox.DirectRunner{}
 	case "command":
 		if len(opts.runnerCmd) == 0 || strings.TrimSpace(opts.runnerCmd[0]) == "" {
 			return resolvedRunSetup{}, security.InvalidInputError("--runner command requires --runner-cmd")
 		}
-		runner = &sandbox.CommandRunner{RunnerName: "command", Command: opts.runnerCmd}
 	default:
+		return resolvedRunSetup{}, security.InvalidInputError("unsupported runner; expected docker, direct, or command")
+	}
+	runner, ok := sReg.Get(runnerName)
+	if !ok {
 		return resolvedRunSetup{}, security.InvalidInputError("unsupported runner; expected docker, direct, or command")
 	}
 

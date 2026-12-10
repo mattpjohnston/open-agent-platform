@@ -127,6 +127,7 @@ func (s *Session) Stop(ctx context.Context) error {
 		return s.stopFn(ctx)
 	}
 	s.beginStopping()
+	_ = s.CloseInput()
 	if s.cancel != nil {
 		s.cancel()
 	}
