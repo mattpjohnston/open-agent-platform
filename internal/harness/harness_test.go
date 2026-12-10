@@ -126,6 +126,11 @@ func runMockACPAgent(behavior string) int {
 				})
 				return 0
 			}
+			if behavior == "flood-stderr-then-succeed" {
+				for i := range 300 {
+					fmt.Fprintf(os.Stderr, "hs-ok-flood-%d\n", i)
+				}
+			}
 			if behavior == "oversized-init" {
 				_, _ = os.Stdout.WriteString(strings.Repeat("x", 1200*1024))
 				time.Sleep(10 * time.Second)
@@ -692,6 +697,46 @@ func TestACPAdapterHandshakeStreamingSteerCancelAndErrors(t *testing.T) {
 				}
 				waitBaselineGoroutines(t, baseG)
 			})
+		}
+	})
+
+	t.Run("completes handshake and streams cleanly when pre-handshake stderr floods 256+ lines", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sess, err := adapter.Start(ctx, harness.StartConfig{
+			RunID:    "acp-flood-ok",
+			Runner:   runner,
+			Instance: inst,
+			Command:  []string{exe},
+			Prompt:   "after flood",
+			Env: []string{
+				"OAP_TEST_HARNESS_HELPER=acp-agent",
+				"OAP_ACP_MODE=flood-stderr-then-succeed",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start deadlocked or failed under stderr flood: %v", err)
+		}
+		var (
+			firstType string
+			stderrCnt int
+			gotUpdate bool
+		)
+		for ev := range sess.Events() {
+			if firstType == "" {
+				firstType = ev.Type
+			}
+			if ev.Type == "output.stderr" {
+				stderrCnt++
+			}
+			if ev.Type == "acp.update" && ev.Summary == "turn-1:after flood" {
+				gotUpdate = true
+			}
+		}
+		code, werr := sess.Wait()
+		// 300 pre-handshake flood lines + 1 turn stderr line ("acp-stderr-turn-1").
+		if werr != nil || code != 0 || firstType != "session.started" || stderrCnt != 301 || !gotUpdate {
+			t.Fatalf("unexpected flood result: code=%d err=%v first=%q stderr=%d update=%v", code, werr, firstType, stderrCnt, gotUpdate)
 		}
 	})
 

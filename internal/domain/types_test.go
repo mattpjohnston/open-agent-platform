@@ -230,7 +230,7 @@ func TestRepoConfigValidate(t *testing.T) {
 			t.Fatalf("expected valid image %q, got %v", okImg, err)
 		}
 	}
-	for _, badDF := range []string{".git/config", "sub/.git/Dockerfile", ".mcp.json"} {
+	for _, badDF := range []string{".git/config", "sub/.git/Dockerfile", ".mcp.json", ".MCP.JSON", ".GIT/Dockerfile"} {
 		if err := (RepoConfig{Dockerfile: badDF}).Validate(); err == nil {
 			t.Fatalf("expected restricted dockerfile rejection for %q", badDF)
 		}

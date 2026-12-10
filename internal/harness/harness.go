@@ -320,14 +320,14 @@ func (s *Session) triggerCanaryAbort(err error) {
 	}
 	s.mu.Unlock()
 
+	if s.cancel != nil {
+		s.cancel()
+	}
 	if emitBlocked {
 		s.emit(domain.Event{
 			Type:    "security.blocked",
 			Summary: "canary token leak blocked",
 		})
-	}
-	if s.cancel != nil {
-		s.cancel()
 	}
 }
 

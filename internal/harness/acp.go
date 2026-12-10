@@ -104,7 +104,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			return
 		}
 		errMu.Lock()
-		if protocolErr == nil {
+		if protocolErr == nil || (errors.Is(perr, security.ErrCanaryLeak) && !errors.Is(protocolErr, security.ErrCanaryLeak)) {
 			protocolErr = perr
 		}
 		errMu.Unlock()
@@ -239,6 +239,16 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		return awaitRPC(callCtx, id, respCh)
 	}
 
+	// Emit session.started before spawning stdout/stderr readers so a pre-handshake
+	// flood (>=256 events) cannot fill sess.events and block Start on sess.emitMu.
+	sess.emit(domain.Event{
+		Type:    "session.started",
+		Summary: "started acp session",
+		Metadata: map[string]string{
+			"harness": a.Name(),
+		},
+	})
+
 	var (
 		execWG    sync.WaitGroup
 		readersWG sync.WaitGroup
@@ -366,7 +376,13 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		if rerr != nil {
 			return rerr
 		}
-		return scanDecodedJSONSecurity(sess, resp.Result)
+		if serr := scanDecodedJSONSecurity(sess, resp.Result); serr != nil {
+			if errors.Is(serr, security.ErrCanaryLeak) {
+				sess.triggerCanaryAbort(serr)
+			}
+			return serr
+		}
+		return nil
 	}
 	sess.closeInputFn = closeInput
 	sess.stopFn = func(stopCtx context.Context) error {
@@ -402,15 +418,6 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			return stopCtx.Err()
 		}
 	}
-
-	sess.emit(domain.Event{
-		Type:    "session.started",
-		Summary: "started acp session",
-		Metadata: map[string]string{
-			"harness":    a.Name(),
-			"session_id": sessionID,
-		},
-	})
 
 	var (
 		initID     int64
@@ -541,11 +548,17 @@ func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onAgentReq 
 	for {
 		line, err := br.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
+			var fatalErr error = security.PluginFailedError("acp stdout message exceeded maximum size")
+			canaryFound := false
 			if scanErr := sess.scanSecurity(line); errors.Is(scanErr, security.ErrCanaryLeak) {
-				sess.triggerCanaryAbort(scanErr)
+				fatalErr = scanErr
+				canaryFound = true
 			}
-			onFatal(security.PluginFailedError("acp stdout message exceeded maximum size"))
-			drainAndScanRemainder(br, line, sess)
+			onFatal(fatalErr)
+			if canaryFound {
+				sess.triggerCanaryAbort(fatalErr)
+			}
+			drainAndScanRemainder(br, line, sess, onFatal)
 			return
 		}
 		trimmed := bytes.TrimSpace(line)
@@ -560,7 +573,7 @@ func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onAgentReq 
 	}
 }
 
-func drainAndScanRemainder(br *bufio.Reader, firstChunk []byte, sess *Session) {
+func drainAndScanRemainder(br *bufio.Reader, firstChunk []byte, sess *Session, onFatal func(error)) {
 	tail := tailOverlapBytes(firstChunk)
 	var scanned int
 	for scanned < 4*acpMaxLineBytes {
@@ -570,6 +583,7 @@ func drainAndScanRemainder(br *bufio.Reader, firstChunk []byte, sess *Session) {
 		copy(combined, tail)
 		copy(combined[len(tail):], chunk)
 		if scanErr := sess.scanSecurity(combined); errors.Is(scanErr, security.ErrCanaryLeak) {
+			onFatal(scanErr)
 			sess.triggerCanaryAbort(scanErr)
 		}
 		tail = tailOverlapBytes(combined)
@@ -581,8 +595,8 @@ func drainAndScanRemainder(br *bufio.Reader, firstChunk []byte, sess *Session) {
 
 func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onAgentReq func(json.RawMessage), onFatal func(error)) bool {
 	if err := sess.canary.Scan(trimmed); err != nil {
-		sess.triggerCanaryAbort(err)
 		onFatal(err)
+		sess.triggerCanaryAbort(err)
 		return false
 	}
 
@@ -596,8 +610,8 @@ func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onAg
 		trimmedID := bytes.TrimSpace(env.ID)
 		if len(trimmedID) > 0 && !bytes.Equal(trimmedID, []byte("null")) {
 			if err := sess.scanSecurity([]byte(env.Method)); errors.Is(err, security.ErrCanaryLeak) {
-				sess.triggerCanaryAbort(err)
 				onFatal(err)
+				sess.triggerCanaryAbort(err)
 				return false
 			}
 			if onAgentReq != nil {
@@ -641,9 +655,6 @@ func scanJSONAny(sess *Session, v any) error {
 	switch x := v.(type) {
 	case string:
 		if err := sess.scanSecurity([]byte(x)); err != nil {
-			if errors.Is(err, security.ErrCanaryLeak) {
-				sess.triggerCanaryAbort(err)
-			}
 			return err
 		}
 	case []any:
@@ -655,9 +666,6 @@ func scanJSONAny(sess *Session, v any) error {
 	case map[string]any:
 		for k, item := range x {
 			if err := sess.scanSecurity([]byte(k)); err != nil {
-				if errors.Is(err, security.ErrCanaryLeak) {
-					sess.triggerCanaryAbort(err)
-				}
 				return err
 			}
 			if err := scanJSONAny(sess, item); err != nil {

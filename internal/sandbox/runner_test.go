@@ -155,6 +155,70 @@ func runMockSandboxPlugin() int {
 			})
 			return 0
 		}
+	case "diff-octal-symlink":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/link b/link\nnew file mode 0120000\n+/etc/passwd\n",
+			})
+			return 0
+		}
+	case "diff-symlink-perms":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/link b/link\nnew file mode 120755\n+/etc/passwd\n",
+			})
+			return 0
+		}
+	case "diff-mode-change-symlink":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/f b/f\nold mode 100644\nnew mode 120644\n",
+			})
+			return 0
+		}
+	case "diff-octal-gitlink":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/sub b/sub\nnew file mode 0160000\n",
+			})
+			return 0
+		}
+	case "diff-fifo-mode":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/pipe b/pipe\nnew file mode 140000\n",
+			})
+			return 0
+		}
+	case "diff-setuid-mode":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/bin b/bin\nnew file mode 104755\n",
+			})
+			return 0
+		}
+	case "diff-index-octal-symlink":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/s b/s\nindex 1111111..2222222 120755\n--- a/s\n+++ b/s\n",
+			})
+			return 0
+		}
+	case "diff-hunk-sql-comment":
+		if req.Op == "extract_diff" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     "diff --git a/q.sql b/q.sql\nindex 1111111..2222222 100644\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,1 @@\n SELECT 1;\n--- /etc/passwd\n",
+			})
+			return 0
+		}
 	}
 
 	switch req.Op {
@@ -394,11 +458,24 @@ func TestCommandRunnerPluginProtocolAndSecurityChecks(t *testing.T) {
 		{"diff-symlink", security.ErrSymlinkEscape},
 		{"diff-index-symlink", security.ErrSymlinkEscape},
 		{"diff-gitlink", security.ErrSymlinkEscape},
+		{"diff-octal-symlink", security.ErrSymlinkEscape},
+		{"diff-symlink-perms", security.ErrSymlinkEscape},
+		{"diff-mode-change-symlink", security.ErrSymlinkEscape},
+		{"diff-octal-gitlink", security.ErrSymlinkEscape},
+		{"diff-fifo-mode", security.ErrSymlinkEscape},
+		{"diff-setuid-mode", security.ErrSymlinkEscape},
+		{"diff-index-octal-symlink", security.ErrSymlinkEscape},
 	} {
 		t.Setenv("OAP_TEST_PLUGIN_MODE", tc.mode)
 		if _, derr := runner.ExtractDiff(ctx, inst); !errors.Is(derr, tc.want) {
 			t.Fatalf("plugin diff mode %s: expected %v, got %v", tc.mode, tc.want, derr)
 		}
+	}
+
+	t.Setenv("OAP_TEST_PLUGIN_MODE", "diff-hunk-sql-comment")
+	sqlPatch, derr := runner.ExtractDiff(ctx, inst)
+	if derr != nil || !strings.Contains(string(sqlPatch), "--- /etc/passwd") {
+		t.Fatalf("expected valid SQL comment deletion hunk to pass without false positive, got err=%v patch=%q", derr, string(sqlPatch))
 	}
 
 	// Reject req.Dir traversal and streaming stdin pipes in CommandRunner.Exec.

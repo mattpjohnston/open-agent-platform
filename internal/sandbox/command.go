@@ -280,17 +280,52 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 }
 
 func validatePluginDiffSafe(diffText string) error {
+	var oldRem, newRem int
 	for _, line := range strings.Split(diffText, "\n") {
 		line = strings.TrimRight(line, "\r")
+		if strings.HasPrefix(line, "diff --git ") {
+			oldRem, newRem = 0, 0
+			if err := checkDiffGitLine(strings.TrimPrefix(line, "diff --git ")); err != nil {
+				return err
+			}
+			continue
+		}
+		if oldRem > 0 || newRem > 0 {
+			switch {
+			case line == "" || strings.HasPrefix(line, " "):
+				if oldRem > 0 {
+					oldRem--
+				}
+				if newRem > 0 {
+					newRem--
+				}
+				continue
+			case strings.HasPrefix(line, "-"):
+				if oldRem > 0 {
+					oldRem--
+					continue
+				}
+			case strings.HasPrefix(line, "+"):
+				if newRem > 0 {
+					newRem--
+					continue
+				}
+			case strings.HasPrefix(line, "\\"):
+				continue
+			}
+			oldRem, newRem = 0, 0
+		}
+		if strings.HasPrefix(line, "@@ ") {
+			if oc, nc, ok := parseUnifiedHunkCounts(line); ok {
+				oldRem, newRem = oc, nc
+			}
+			continue
+		}
 		switch {
 		case line == "GIT binary patch" || strings.HasPrefix(line, "Binary files "):
 			return security.PathDeniedError("plugin diff contains unscannable binary patch")
 		case hasForbiddenDiffModeLine(line):
 			return security.SymlinkBlockedError("plugin_diff_forbidden_mode")
-		case strings.HasPrefix(line, "diff --git "):
-			if err := checkDiffGitLine(strings.TrimPrefix(line, "diff --git ")); err != nil {
-				return err
-			}
 		case strings.HasPrefix(line, "+++ "):
 			if err := checkUnifiedHeaderPath(strings.TrimPrefix(line, "+++ ")); err != nil {
 				return err
@@ -320,22 +355,83 @@ func validatePluginDiffSafe(diffText string) error {
 	return nil
 }
 
+func parseUnifiedHunkCounts(line string) (int, int, bool) {
+	if !strings.HasPrefix(line, "@@ ") {
+		return 0, 0, false
+	}
+	rest := strings.TrimPrefix(line, "@@ ")
+	endIdx := strings.Index(rest, " @@")
+	if endIdx < 0 {
+		return 0, 0, false
+	}
+	rangeSpec := strings.TrimSpace(rest[:endIdx])
+	parts := strings.Fields(rangeSpec)
+	if len(parts) != 2 || !strings.HasPrefix(parts[0], "-") || !strings.HasPrefix(parts[1], "+") {
+		return 0, 0, false
+	}
+	oldCount, ok := parseHunkRangeCount(strings.TrimPrefix(parts[0], "-"))
+	if !ok {
+		return 0, 0, false
+	}
+	newCount, ok := parseHunkRangeCount(strings.TrimPrefix(parts[1], "+"))
+	if !ok {
+		return 0, 0, false
+	}
+	return oldCount, newCount, true
+}
+
+func parseHunkRangeCount(spec string) (int, bool) {
+	if spec == "" {
+		return 0, false
+	}
+	if _, after, hasComma := strings.Cut(spec, ","); hasComma {
+		if after == "" {
+			return 0, false
+		}
+		n, err := strconv.Atoi(after)
+		if err != nil || n < 0 {
+			return 0, false
+		}
+		return n, true
+	}
+	if _, err := strconv.Atoi(spec); err != nil {
+		return 0, false
+	}
+	return 1, true
+}
+
+func isAllowedRegularDiffMode(mode string) bool {
+	if mode == "" {
+		return false
+	}
+	for i := 0; i < len(mode); i++ {
+		if mode[i] < '0' || mode[i] > '7' {
+			return false
+		}
+	}
+	parsed, err := strconv.ParseUint(mode, 8, 32)
+	if err != nil {
+		return false
+	}
+	// Restrict strictly to regular-file modes (0100000..0100777), rejecting symlinks,
+	// gitlinks, FIFOs, directories, and setuid/setgid/sticky bits.
+	return (parsed &^ 0o777) == 0o100000
+}
+
 func hasForbiddenDiffModeLine(line string) bool {
 	for _, prefix := range []string{"new file mode ", "new mode ", "deleted file mode ", "old mode "} {
 		if strings.HasPrefix(line, prefix) {
 			mode := strings.TrimSpace(strings.TrimPrefix(line, prefix))
-			if mode == "120000" || mode == "160000" {
-				return true
-			}
+			return !isAllowedRegularDiffMode(mode)
 		}
 	}
 	if strings.HasPrefix(line, "index ") {
 		fields := strings.Fields(line)
-		if len(fields) >= 3 {
-			mode := fields[len(fields)-1]
-			if mode == "120000" || mode == "160000" {
-				return true
-			}
+		if len(fields) > 3 {
+			return true
+		}
+		if len(fields) == 3 && !isAllowedRegularDiffMode(fields[2]) {
+			return true
 		}
 	}
 	return false

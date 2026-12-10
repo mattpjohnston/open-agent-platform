@@ -334,7 +334,7 @@ func (c RepoConfig) Validate() error {
 			return errors.New("repo config dockerfile must stay within repository root")
 		}
 		for _, seg := range strings.Split(path.Clean(df), "/") {
-			if seg == ".git" || seg == ".mcp.json" {
+			if strings.EqualFold(seg, ".git") || strings.EqualFold(seg, ".mcp.json") {
 				return errors.New("repo config dockerfile references restricted path")
 			}
 		}
