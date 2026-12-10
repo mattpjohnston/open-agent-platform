@@ -135,6 +135,24 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 			wantSub: "dynamic or non-constant value in security.InvalidInputError",
 		},
 		{
+			name: "keyed BoundaryError composite literal leak",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				sub := filepath.Join(root, "internal/proxy")
+				_ = os.MkdirAll(sub, 0o750)
+				_ = os.WriteFile(filepath.Join(sub, "lit.go"), []byte("package proxy\nimport (\n\t\"fmt\"\n\tsec \"github.com/mattpjohnston/open-agent-platform/internal/security\"\n)\nfunc Leak(tok string) error { return &sec.BoundaryError{Code: \"bad\", Reason: fmt.Sprintf(\"leak %s\", tok)} }\n"), 0o600)
+			},
+			wantSub: "dynamic or non-constant field Reason in BoundaryError",
+		},
+		{
+			name: "positional BoundaryError composite literal leak",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "internal/security/lit.go"), []byte("package security\ntype BoundaryError struct{ Code, Reason string; Sentinel error }\nfunc Leak(tok string) *BoundaryError { return &BoundaryError{\"bad\", tok, nil} }\n"), 0o600)
+			},
+			wantSub: "dynamic or non-constant field in BoundaryError",
+		},
+		{
 			name: "math/rand in production code",
 			mutate: func(t *testing.T, root string) {
 				t.Helper()

@@ -427,15 +427,28 @@ func rawPathBeforeQuery(r *http.Request) string {
 	return target
 }
 
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
 func hasUnsafePathSyntax(p string) bool {
 	if p == "" || p[0] != '/' {
 		return true
 	}
-	if strings.Contains(p, "//") || strings.Contains(p, "..") || strings.Contains(p, "/./") || strings.HasSuffix(p, "/.") || strings.ContainsAny(p, "\\;\x00\r\n") {
+	for i := 0; i < len(p); i++ {
+		b := p[i]
+		if b <= 0x20 || b == 0x7f || b == '\\' || b == ';' || b == '?' || b == '#' {
+			return true
+		}
+		if b == '%' && (i+2 >= len(p) || !isHexByte(p[i+1]) || !isHexByte(p[i+2])) {
+			return true
+		}
+	}
+	if strings.Contains(p, "//") || strings.Contains(p, "..") || strings.Contains(p, "/./") || strings.HasSuffix(p, "/.") {
 		return true
 	}
 	lower := strings.ToLower(p)
-	for _, encoded := range []string{"%2e", "%2f", "%5c", "%00", "%0a", "%0d"} {
+	for _, encoded := range []string{"%2e", "%2f", "%5c", "%00", "%0a", "%0d", "%3f", "%23", "%3b"} {
 		if strings.Contains(lower, encoded) {
 			return true
 		}

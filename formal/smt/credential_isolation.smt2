@@ -1,21 +1,27 @@
 ; Formal SMT-LIB2 compositional safety and non-interference proof for host-proxy credential isolation.
-; Models host route/auth gating, secret-dependent upstream responses, backstop scrubbing, and constant error values.
+; Models host route/auth gating, secret-dependent upstream responses, backstop scrubbing, and fixed error outputs.
 
 (declare-sort HostSecret 0)
 (declare-sort OutputVal 0)
+
+(declare-const ERR_OUT OutputVal)
+(declare-const REDACTED_OUT OutputVal)
 
 (declare-fun raw_upstream_resp (HostSecret Int Bool) OutputVal)
 (declare-fun raw_has_secret (HostSecret OutputVal) Bool)
 (declare-fun backstop_allows (HostSecret OutputVal) Bool)
 (declare-fun output_contains_secret (HostSecret OutputVal) Bool)
 
-; Host-enforced invariants (established by archcheck constant-error rules & SecretBackstop/Canary):
-; 1) Fixed boundary errors and redaction summaries never contain any HostSecret.
-; 2) If upstream response contains HostSecret k, host SecretBackstop/Canary rejects it.
-; 3) If upstream response passes SecretBackstop without leaking k, clean_out depends only on public summary.
-(assert (forall ((k HostSecret) (err_out OutputVal) (redacted_out OutputVal))
-  (and (not (output_contains_secret k err_out))
-       (not (output_contains_secret k redacted_out)))))
+; Host-enforced invariants scoped strictly to constant error/redaction tokens and scanner soundness:
+; 1) Fixed constants ERR_OUT and REDACTED_OUT contain zero HostSecrets.
+; 2) Output containment reflects raw containment for every value (does NOT assert all outputs are secret-free!).
+; 3) Host SecretBackstop/Canary soundness rejects any upstream payload containing k.
+(assert (forall ((k HostSecret))
+  (and (not (output_contains_secret k ERR_OUT))
+       (not (output_contains_secret k REDACTED_OUT)))))
+
+(assert (forall ((k HostSecret) (v OutputVal))
+  (= (output_contains_secret k v) (raw_has_secret k v))))
 
 (assert (forall ((k HostSecret) (raw OutputVal))
   (= (backstop_allows k raw) (not (raw_has_secret k raw)))))
@@ -24,19 +30,20 @@
   (and auth_ok path_ok))
 
 (define-fun proxy_forward_result
-  ((k HostSecret) (req_id Int) (auth_ok Bool) (path_ok Bool) (upstream_ok Bool)
-   (clean_out OutputVal) (err_out OutputVal) (redacted_out OutputVal))
+  ((k HostSecret) (req_id Int) (auth_ok Bool) (path_ok Bool) (upstream_ok Bool))
   OutputVal
-  (ite (not (invoke_upstream auth_ok path_ok))
-       err_out
-       (ite (not upstream_ok)
-            err_out
-            (ite (not (backstop_allows k (raw_upstream_resp k req_id upstream_ok)))
-                 redacted_out
-                 clean_out))))
+  (let ((raw (raw_upstream_resp k req_id upstream_ok)))
+    (ite (not (invoke_upstream auth_ok path_ok))
+         ERR_OUT
+         (ite (not upstream_ok)
+              ERR_OUT
+              (ite (not (backstop_allows k raw))
+                   REDACTED_OUT
+                   raw)))))
 
-; Obligation 1 (Non-Interference): Even when distinct host secrets k1 != k2 produce distinct raw
-; upstream responses (both clean OR both leaking), container-visible proxy output is identical.
+; Obligation 1 (Non-Interference): For distinct host secrets k1 != k2, whenever either both raw
+; upstream responses leak secrets (even if distinct) OR both are safe & equal public payloads,
+; container-visible proxy output is identical.
 (push)
 (declare-const k1 HostSecret)
 (declare-const k2 HostSecret)
@@ -44,48 +51,42 @@
 (declare-const auth_ok Bool)
 (declare-const path_ok Bool)
 (declare-const upstream_ok Bool)
-(declare-const clean_out OutputVal)
-(declare-const err_out OutputVal)
-(declare-const redacted_out OutputVal)
 (assert (not (= k1 k2)))
-(assert (= (raw_has_secret k1 (raw_upstream_resp k1 req_id upstream_ok))
-           (raw_has_secret k2 (raw_upstream_resp k2 req_id upstream_ok))))
+(assert (or (and (raw_has_secret k1 (raw_upstream_resp k1 req_id upstream_ok))
+                 (raw_has_secret k2 (raw_upstream_resp k2 req_id upstream_ok)))
+            (and (not (raw_has_secret k1 (raw_upstream_resp k1 req_id upstream_ok)))
+                 (not (raw_has_secret k2 (raw_upstream_resp k2 req_id upstream_ok)))
+                 (= (raw_upstream_resp k1 req_id upstream_ok)
+                    (raw_upstream_resp k2 req_id upstream_ok)))))
 (assert (not (=
-  (proxy_forward_result k1 req_id auth_ok path_ok upstream_ok clean_out err_out redacted_out)
-  (proxy_forward_result k2 req_id auth_ok path_ok upstream_ok clean_out err_out redacted_out))))
+  (proxy_forward_result k1 req_id auth_ok path_ok upstream_ok)
+  (proxy_forward_result k2 req_id auth_ok path_ok upstream_ok))))
 (check-sat)
 (pop)
 
 ; Obligation 2 (Fail-Closed Route & Auth Gating): Disallowed path or bad placeholder never invokes
-; upstream credential injection and always returns constant err_out.
+; upstream credential injection and always returns constant ERR_OUT.
 (push)
 (declare-const k HostSecret)
 (declare-const req_id Int)
 (declare-const auth_ok Bool)
 (declare-const path_ok Bool)
 (declare-const upstream_ok Bool)
-(declare-const clean_out OutputVal)
-(declare-const err_out OutputVal)
-(declare-const redacted_out OutputVal)
 (assert (or (not auth_ok) (not path_ok)))
 (assert (or (invoke_upstream auth_ok path_ok)
-            (not (= (proxy_forward_result k req_id auth_ok path_ok upstream_ok clean_out err_out redacted_out) err_out))))
+            (not (= (proxy_forward_result k req_id auth_ok path_ok upstream_ok) ERR_OUT))))
 (check-sat)
 (pop)
 
-; Obligation 3 (Compromised Upstream Echo Containment): Whenever upstream echoes k in raw_upstream_resp,
-; container-visible proxy output never contains k (for any clean_out verified secret-free).
+; Obligation 3 (Secret Containment): Container-visible proxy output never contains HostSecret k,
+; even when raw_upstream_resp contains k (fails closed unless backstop blocks raw echo).
 (push)
 (declare-const k HostSecret)
 (declare-const req_id Int)
 (declare-const auth_ok Bool)
 (declare-const path_ok Bool)
 (declare-const upstream_ok Bool)
-(declare-const clean_out OutputVal)
-(declare-const err_out OutputVal)
-(declare-const redacted_out OutputVal)
-(assert (not (output_contains_secret k clean_out)))
 (assert (raw_has_secret k (raw_upstream_resp k req_id upstream_ok)))
-(assert (output_contains_secret k (proxy_forward_result k req_id auth_ok path_ok upstream_ok clean_out err_out redacted_out)))
+(assert (output_contains_secret k (proxy_forward_result k req_id auth_ok path_ok upstream_ok)))
 (check-sat)
 (pop)

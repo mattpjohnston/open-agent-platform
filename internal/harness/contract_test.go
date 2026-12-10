@@ -159,8 +159,10 @@ func runHarnessAdapterContract(t *testing.T, hc harnessCaseConfig) {
 		if serr != nil {
 			t.Fatalf("%s Start failed: %v", hc.name, serr)
 		}
+		stopped := false
 		for ev := range adapter.Events(sess) {
-			if strings.Contains(ev.Summary, triggerSummary) {
+			if strings.Contains(ev.Summary, triggerSummary) && !stopped {
+				stopped = true
 				stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
 				stopErr := adapter.Stop(stopCtx, sess)
 				stopCancel()
@@ -168,6 +170,9 @@ func runHarnessAdapterContract(t *testing.T, hc harnessCaseConfig) {
 					t.Fatalf("%s Stop failed: %v", hc.name, stopErr)
 				}
 			}
+		}
+		if !stopped {
+			t.Fatalf("%s clean_stop never observed trigger summary %q to invoke Stop()", hc.name, triggerSummary)
 		}
 		_, _ = sess.Wait()
 		waitBaselineGoroutines(t, baseG)
@@ -190,7 +195,7 @@ func TestHarnessAdapterContractSuite(t *testing.T) {
 				return []string{"sh", "-c", `printf 'canary=%s\n' "$(cat "$CANARY_FILE")"`}, []string{"CANARY_FILE=" + canaryFile}
 			},
 			cancelConfig: func(exe, _ string) ([]string, []string, string) {
-				return []string{exe}, []string{"OAP_TEST_HARNESS_HELPER=exec-interactive"}, "ready"
+				return []string{exe}, []string{"OAP_TEST_HARNESS_HELPER=exec-sleep"}, "sleeping"
 			},
 		})
 	})

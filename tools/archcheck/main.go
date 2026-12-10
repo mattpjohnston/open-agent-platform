@@ -472,6 +472,11 @@ func checkASTFiles(fset *token.FileSet, modPath string, files []parsedFile) []st
 		localConsts := pkgConsts[pf.dirRel]
 		allowExit := strings.HasPrefix(pf.dirRel, "cmd/") || strings.HasPrefix(pf.dirRel, "tools/")
 		ast.Inspect(pf.file, func(n ast.Node) bool {
+			if cl, ok := n.(*ast.CompositeLit); ok {
+				pos := fset.Position(cl.Pos())
+				violations = append(violations, checkBoundaryCompositeLit(pf, modPath, pos.Line, cl, aliases, localConsts)...)
+				return true
+			}
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -503,6 +508,44 @@ func checkASTFiles(fset *token.FileSet, modPath string, files []parsedFile) []st
 		})
 	}
 	return violations
+}
+
+func checkBoundaryCompositeLit(pf parsedFile, modPath string, line int, cl *ast.CompositeLit, aliases map[string]string, localConsts map[string]bool) []string {
+	if pf.rel == "internal/security/errors.go" {
+		return nil
+	}
+	isBoundaryLit := false
+	switch typ := cl.Type.(type) {
+	case *ast.SelectorExpr:
+		if pkgIdent, ok := typ.X.(*ast.Ident); ok && typ.Sel.Name == "BoundaryError" {
+			if aliases[pkgIdent.Name] == modPath+"/internal/security" {
+				isBoundaryLit = true
+			}
+		}
+	case *ast.Ident:
+		if pf.dirRel == "internal/security" && typ.Name == "BoundaryError" {
+			isBoundaryLit = true
+		}
+	}
+	if !isBoundaryLit {
+		return nil
+	}
+	for i, elt := range cl.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "Code" || k.Name == "Reason") {
+				if !isCompileTimeConstantStringExpr(kv.Value, localConsts) {
+					return []string{fmt.Sprintf("%s:%d: dynamic or non-constant field %s in BoundaryError breaks value-free error invariant", pf.rel, line, k.Name)}
+				}
+			}
+			continue
+		}
+		if i == 0 || i == 1 {
+			if !isCompileTimeConstantStringExpr(elt, localConsts) {
+				return []string{fmt.Sprintf("%s:%d: dynamic or non-constant field in BoundaryError breaks value-free error invariant", pf.rel, line)}
+			}
+		}
+	}
+	return nil
 }
 
 func checkBoundaryCall(pf parsedFile, line int, fnName string, args []ast.Expr, localConsts map[string]bool, samePkg bool) []string {

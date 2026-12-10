@@ -175,7 +175,9 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 		recordEvent(domain.Event{Type: "run.failed", Summary: "proxy startup failed"})
 		return finalizeFailure(domain.RunStatusFailed, "proxy startup failed", err)
 	}
-	defer stopProxy()
+	var stopProxyOnce sync.Once
+	closeProxy := func() { stopProxyOnce.Do(stopProxy) }
+	defer closeProxy()
 
 	sigCtx, stopSig := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSig()
@@ -271,6 +273,7 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 	}
 
 	patch, diffErr := resolved.runner.ExtractDiff(context.Background(), inst)
+	closeProxy()
 	var auditErr error
 	if _, statErr := os.Stat(auditPath); statErr == nil {
 		if auditLog, oerr := security.OpenAuditLog(auditPath, backstop); oerr != nil {

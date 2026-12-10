@@ -40,12 +40,21 @@ func isCanary(err error) bool {
 	}
 	prodSrc := `package pkg
 
-import sec "example.com/codemodfix/internal/security"
+import (
+	_ "errors"
+
+	sec "example.com/codemodfix/internal/security"
+)
+
+type box struct{ ok bool }
 
 var pkgCheck = func(err error) bool { return err == sec.ErrCanaryLeak }(nil)
 
 func CheckComplex(err error, ch chan struct{}) bool {
 	_ = pkgCheck
+	if (func() box { return box{ok: err == sec.ErrCanaryLeak} }()).ok {
+		return true
+	}
 	flags := []bool{err == sec.ErrSecretDetected}
 	select {
 	case <-ch:
@@ -111,10 +120,10 @@ func TestSampleRandAndErr(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`"errors"`,
-		`errors.Is(err, sec.ErrCanaryLeak)`,
-		`!errors.Is(err, sec.ErrCanaryLeak)`,
-		`errors.Is(err, sec.ErrSecretDetected)`,
+		`stderrors "errors"`,
+		`stderrors.Is(err, sec.ErrCanaryLeak)`,
+		`!stderrors.Is(err, sec.ErrCanaryLeak)`,
+		`stderrors.Is(err, sec.ErrSecretDetected)`,
 		`return err == nil`,
 	} {
 		if !strings.Contains(string(prodUpdated), want) {

@@ -220,10 +220,11 @@ func applyTestMathRandV2Rule(_ *token.FileSet, file *ast.File, relPath string) b
 }
 
 type errorsIsCtx struct {
-	secAlias  string
-	inSecPkg  bool
-	errAlias  string
-	needError bool
+	secAlias     string
+	inSecPkg     bool
+	errAlias     string
+	needErrAlias string
+	needError    bool
 }
 
 func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
@@ -231,6 +232,9 @@ func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
 		inSecPkg: file.Name != nil && file.Name.Name == "security",
 		errAlias: "errors",
 	}
+	hasNamedErrorsImport := false
+	hasBlankOrDotErrors := false
+	usedIdents := make(map[string]bool)
 	for _, imp := range file.Imports {
 		if imp.Path == nil {
 			continue
@@ -239,9 +243,19 @@ func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
 		if err != nil {
 			continue
 		}
+		if imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != "." {
+			usedIdents[imp.Name.Name] = true
+		}
 		if impPath == "errors" {
-			if imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != "." {
+			switch {
+			case imp.Name == nil:
+				ctx.errAlias = "errors"
+				hasNamedErrorsImport = true
+			case imp.Name.Name == "_" || imp.Name.Name == ".":
+				hasBlankOrDotErrors = true
+			default:
 				ctx.errAlias = imp.Name.Name
+				hasNamedErrorsImport = true
 			}
 		}
 		if impPath == "internal/security" || strings.HasSuffix(impPath, securityImportSuffix) {
@@ -256,6 +270,14 @@ func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
 	}
 	if ctx.secAlias == "" && !ctx.inSecPkg {
 		return false
+	}
+	if !hasNamedErrorsImport && hasBlankOrDotErrors {
+		alias := "stderrors"
+		for usedIdents[alias] {
+			alias += "1"
+		}
+		ctx.errAlias = alias
+		ctx.needErrAlias = alias
 	}
 
 	changed := false
@@ -279,8 +301,8 @@ func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
 			}
 		}
 	}
-	if changed && ctx.needError {
-		ensureImport(file, "errors")
+	if changed && ctx.needError && !hasNamedErrorsImport {
+		ensureImportWithAlias(file, ctx.needErrAlias, "errors")
 	}
 	return changed
 }
@@ -524,6 +546,10 @@ func (c *errorsIsCtx) rewriteExprSlot(slot *ast.Expr) bool {
 		if c.rewriteExprSlot(&e.X) {
 			changed = true
 		}
+	case *ast.SelectorExpr:
+		if c.rewriteExprSlot(&e.X) {
+			changed = true
+		}
 	case *ast.BinaryExpr:
 		if c.rewriteExprSlot(&e.X) {
 			changed = true
@@ -590,15 +616,24 @@ func isNilIdent(expr ast.Expr) bool {
 	return ok && id.Name == "nil"
 }
 
-func ensureImport(file *ast.File, pkgPath string) {
+func ensureImportWithAlias(file *ast.File, alias, pkgPath string) {
 	quoted := `"` + pkgPath + `"`
 	for _, imp := range file.Imports {
 		if imp.Path != nil && imp.Path.Value == quoted {
-			return
+			if alias == "" {
+				if imp.Name == nil {
+					return
+				}
+			} else if imp.Name != nil && imp.Name.Name == alias {
+				return
+			}
 		}
 	}
 	spec := &ast.ImportSpec{
 		Path: &ast.BasicLit{Kind: token.STRING, Value: quoted},
+	}
+	if alias != "" {
+		spec.Name = ast.NewIdent(alias)
 	}
 	for _, decl := range file.Decls {
 		gd, ok := decl.(*ast.GenDecl)

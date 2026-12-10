@@ -46,30 +46,59 @@ func runGitApplySummary(repoDir, diff string) (string, bool) {
 	return out.String(), err == nil
 }
 
-func gitApplyOutputViolatesPolicy(summary string) bool {
-	for _, rawLine := range strings.Split(strings.ToLower(summary), "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			continue
-		}
-		if idx := strings.Index(line, "mode "); idx >= 0 {
-			rest := strings.TrimSpace(line[idx+len("mode "):])
-			fields := strings.Fields(rest)
-			if len(fields) > 0 && fields[0] != "100644" && fields[0] != "100755" && fields[0] != "0100644" && fields[0] != "0100755" {
-				return true
-			}
-		}
-		// Reject absolute target paths reported in summary or numstat output.
-		if strings.Contains(line, "\t/") || strings.Contains(line, " /") {
+func isAllowedSummaryMode(tok string) bool {
+	return tok == "100644" || tok == "100755" || tok == "0100644" || tok == "0100755"
+}
+
+func hasRestrictedSegment(pathStr string) bool {
+	toks := strings.FieldsFunc(pathStr, func(r rune) bool {
+		return r == '/' || r == '\\' || r == '"' || r == '{' || r == '}' || r == ' '
+	})
+	for _, tok := range toks {
+		if tok == ".mcp.json" || tok == ".git" || tok == ".." {
 			return true
 		}
-		toks := strings.FieldsFunc(line, func(r rune) bool {
-			return r == ' ' || r == '\t' || r == '/' || r == '\\' || r == '"' || r == '{' || r == '}'
-		})
-		for _, tok := range toks {
-			if tok == ".mcp.json" || tok == ".git" || tok == ".." {
+	}
+	return false
+}
+
+func gitApplyOutputViolatesPolicy(summary string) bool {
+	for _, rawLine := range strings.Split(strings.ToLower(summary), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		// Numstat lines follow `<add>\t<del>\t<path>`.
+		if cols := strings.SplitN(rawLine, "\t", 3); len(cols) == 3 {
+			pathCol := strings.TrimSpace(cols[2])
+			if strings.HasPrefix(pathCol, "/") || hasRestrictedSegment(pathCol) {
 				return true
 			}
+			continue
+		}
+		// Summary lines start with create/delete/mode change/rename/copy verbs.
+		for _, pfx := range []string{"create mode ", "delete mode "} {
+			if strings.HasPrefix(trimmed, pfx) {
+				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, pfx))
+				modeTok, pathPart, _ := strings.Cut(rest, " ")
+				if !isAllowedSummaryMode(modeTok) || strings.HasPrefix(strings.TrimSpace(pathPart), "/") || hasRestrictedSegment(pathPart) {
+					return true
+				}
+			}
+		}
+		if strings.HasPrefix(trimmed, "mode change ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "mode change "))
+			fields := strings.Fields(rest)
+			if len(fields) < 4 || fields[1] != "=>" || !isAllowedSummaryMode(fields[0]) || !isAllowedSummaryMode(fields[2]) {
+				return true
+			}
+			pathPart := strings.Join(fields[3:], " ")
+			if strings.HasPrefix(pathPart, "/") || hasRestrictedSegment(pathPart) {
+				return true
+			}
+		}
+		if hasRestrictedSegment(trimmed) {
+			return true
 		}
 	}
 	return false

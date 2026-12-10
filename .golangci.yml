@@ -62,6 +62,9 @@ linters:
             - "time"
             - "unicode"
             - "unicode/utf8"
+          deny:
+            - pkg: "path/filepath"
+              desc: "internal/domain must stay zero-I/O"
     forbidigo:
       forbid:
         - pattern: "^fmt\\.Print"

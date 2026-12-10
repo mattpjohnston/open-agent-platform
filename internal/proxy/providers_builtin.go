@@ -377,6 +377,9 @@ func NewGeminiProvider(cfg BuiltinConfig) (Provider, error) {
 }
 
 func (g *geminiProvider) AllowedPath(method, reqPath string) bool {
+	if hasUnsafePathSyntax(reqPath) {
+		return false
+	}
 	if method == http.MethodGet && reqPath == "/v1beta/models" {
 		return true
 	}
@@ -385,7 +388,7 @@ func (g *geminiProvider) AllowedPath(method, reqPath string) bool {
 		return false
 	}
 	rest := strings.TrimPrefix(reqPath, prefix)
-	if strings.Contains(rest, "/") || strings.Contains(rest, "..") || rest == "" {
+	if rest == "" || rest == "." || rest == ".." || strings.Contains(rest, "/") || strings.Contains(rest, "..") {
 		return false
 	}
 	if method == http.MethodGet {
@@ -395,7 +398,7 @@ func (g *geminiProvider) AllowedPath(method, reqPath string) bool {
 		return false
 	}
 	model, action, ok := strings.Cut(rest, ":")
-	if !ok || !validGeminiModelRe.MatchString(model) {
+	if !ok || model == "." || !validGeminiModelRe.MatchString(model) {
 		return false
 	}
 	switch action {

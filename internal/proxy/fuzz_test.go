@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -10,9 +11,17 @@ func FuzzProxyPathAllowlist(f *testing.F) {
 	f.Add("POST", "/v1/messages")
 	f.Add("POST", "/v1beta/models/gemini-2.5-flash:generateContent")
 	f.Add("GET", "/v1beta/models/gemini-2.5-flash")
-	f.Add("GET", "/v1beta/models/..:generateContent")
+	f.Add("GET", "/v1beta/models/.")
+	f.Add("GET", "/v1beta/models/..")
+	f.Add("POST", "/v1beta/models/..:generateContent")
 	f.Add("POST", "/v1/../admin")
+	f.Add("POST", "/v1/%2e%2e")
 	f.Add("POST", "/v1/%2e%2e/secrets")
+	f.Add("POST", "/v1/a..b")
+	f.Add("POST", "/v1/a\\b")
+	f.Add("POST", "v1/%")
+	f.Add("POST", "/v1/a b")
+	f.Add("POST", "/v1/a#frag")
 	f.Add("GET", "/v1/models")
 	f.Add("POST", "/v1/custom/ok")
 	f.Add("DELETE", "/v1/files/abc")
@@ -61,17 +70,38 @@ func FuzzProxyPathAllowlist(f *testing.F) {
 
 	providers := []Provider{openaiProv, anthropicProv, geminiProv, compatProv, wildcardProv}
 
-	f.Fuzz(func(t *testing.T, method, reqPath string) {
-		if len(method) > 32 || len(reqPath) > 512 {
+	f.Fuzz(func(t *testing.T, method, rawPath string) {
+		if len(method) > 32 || len(rawPath) > 512 {
 			return
 		}
-		lower := strings.ToLower(reqPath)
-		unsafeSyntax := hasUnsafePathSyntax(reqPath)
+		lower := strings.ToLower(rawPath)
 		for _, prov := range providers {
-			allowed := prov.AllowedPath(method, reqPath)
-			if allowed && !unsafeSyntax {
-				if strings.Contains(lower, "..") || strings.Contains(lower, "%2e") || strings.Contains(lower, "\\") {
-					t.Fatalf("%s proxy gate accepted traversal/encoded path (%q, %q)", prov.Name(), method, reqPath)
+			// Direct AllowedPath contract: AllowedPath itself must never admit traversal, encoded dot/slash,
+			// backslash, trailing ".", or unsafe HTTP path syntax regardless of caller pre-checks.
+			if prov.AllowedPath(method, rawPath) {
+				if hasUnsafePathSyntax(rawPath) || strings.Contains(lower, "..") || strings.Contains(lower, "%2e") || strings.Contains(lower, "\\") || strings.HasSuffix(rawPath, "/.") {
+					t.Fatalf("%s AllowedPath accepted unsafe path (%q, %q)", prov.Name(), method, rawPath)
+				}
+				if method == "DELETE" {
+					t.Fatalf("%s AllowedPath permitted disallowed method DELETE on %q", prov.Name(), rawPath)
+				}
+			}
+
+			// Full proxy routing pipeline check: prefixed URL -> hasUnsafePathSyntax -> splitProviderPath -> AllowedPath.
+			prefixed := "/" + prov.Name() + rawPath
+			if !strings.HasPrefix(rawPath, "/") {
+				prefixed = "/" + prov.Name() + "/" + rawPath
+			}
+			if hasUnsafePathSyntax(prefixed) {
+				continue
+			}
+			name, upstreamPath, ok := splitProviderPath(prefixed)
+			if !ok || name != prov.Name() {
+				continue
+			}
+			if prov.AllowedPath(method, upstreamPath) {
+				if parsed, perr := url.ParseRequestURI("https://upstream.example" + upstreamPath); perr != nil || parsed.Host != "upstream.example" {
+					t.Fatalf("%s upstream route %q escaped host or failed URI parse: %v", prov.Name(), upstreamPath, perr)
 				}
 			}
 		}
