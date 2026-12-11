@@ -417,3 +417,303 @@ func TestRunLifecycleStateMachineAndRefinements(t *testing.T) {
 		t.Fatal("expected Craft policy with limit to fail")
 	}
 }
+
+func TestGovernanceTypesAndTransitions(t *testing.T) {
+	now := time.Now().UTC()
+	if id, err := NewGateID("gate-abc_1.2"); err != nil || id.String() != "gate-abc_1.2" {
+		t.Fatalf("expected valid GateID, got %v err=%v", id, err)
+	}
+	for _, bad := range []string{"", "../gate", "gate/1", "-bad", "a..b"} {
+		if _, err := NewGateID(bad); err == nil {
+			t.Fatalf("expected invalid GateID %q to fail", bad)
+		}
+	}
+
+	if GateDecisionPending.IsTerminal() {
+		t.Fatal("pending gate decision must not be terminal")
+	}
+	if !GateDecisionApproved.IsTerminal() || !GateDecisionRejected.IsTerminal() {
+		t.Fatal("approved and rejected gate decisions must be terminal")
+	}
+	if GateDecisionPending.CanTransitionTo(GateDecisionPending) || GateDecisionApproved.CanTransitionTo(GateDecisionRejected) {
+		t.Fatal("illegal gate transition should be denied")
+	}
+
+	pendingWithTime := Gate{
+		ID:         "gate-p1",
+		RunID:      "run-1",
+		Kind:       GateKindMeatProxy,
+		Decision:   GateDecisionPending,
+		CreatedAt:  now,
+		ResolvedAt: now,
+	}
+	if err := pendingWithTime.Validate(); err == nil {
+		t.Fatal("expected pending gate with non-zero resolved_at to fail validation")
+	}
+
+	g := Gate{
+		ID:        "gate-r1",
+		RunID:     "run-1",
+		Kind:      GateKindMeatProxy,
+		Decision:  GateDecisionPending,
+		Assignee:  "matt",
+		Channel:   "slack",
+		Reason:    "missing sandbox self-service binary cache",
+		CreatedAt: now,
+	}
+	if err := g.Resolve(GateDecisionApproved, "matt", "installed cache", now.Add(time.Minute)); err != nil {
+		t.Fatalf("expected clean gate resolve: %v", err)
+	}
+	if g.Decision != GateDecisionApproved || g.ResolvedBy != "matt" {
+		t.Fatalf("unexpected resolved gate state: %+v", g)
+	}
+	if err := g.Resolve(GateDecisionRejected, "matt", "flip", now.Add(2*time.Minute)); err == nil {
+		t.Fatal("expected resolving already-resolved gate to fail")
+	}
+	if err := (*Gate)(nil).Resolve(GateDecisionApproved, "matt", "", now); err == nil {
+		t.Fatal("expected nil gate resolve to fail")
+	}
+
+	if err := (PacingBudget{MaxPendingPerHuman: 5, MaxOutboundPerChannelHour: 10}).Validate(); err != nil {
+		t.Fatalf("valid PacingBudget rejected: %v", err)
+	}
+	if err := (PacingBudget{MaxPendingPerHuman: -1}).Validate(); err == nil {
+		t.Fatal("expected negative max_pending_per_human to fail")
+	}
+
+	validWindows := []PublishWindow{
+		{},
+		{Timezone: "UTC", Days: []string{"mon", "Friday"}, Start: "09:00", End: "17:30"},
+		{Timezone: "UTC+05:30", Days: []string{"tue"}, Start: "22:00", End: "06:00"},
+		{Timezone: "America/Los_Angeles", Days: []string{"wed", "thu"}},
+	}
+	for _, w := range validWindows {
+		if err := w.Validate(); err != nil {
+			t.Fatalf("expected valid PublishWindow %+v, got %v", w, err)
+		}
+	}
+	invalidWindows := []PublishWindow{
+		{Timezone: "../etc/UTC"},
+		{Timezone: "America/Los Angeles"},
+		{Days: []string{"funday"}},
+		{Start: "09:00"},
+		{End: "17:00"},
+		{Start: "24:00", End: "01:00"},
+		{Start: "09:60", End: "17:00"},
+		{Start: "09:00", End: "09:00"},
+	}
+	for _, w := range invalidWindows {
+		if err := w.Validate(); err == nil {
+			t.Fatalf("expected invalid PublishWindow %+v to fail", w)
+		}
+	}
+
+	rc := RepoConfig{
+		Harness:       "exec",
+		AllowedPaths:  []string{"internal/**"},
+		DeniedPaths:   []string{".github/**"},
+		PacingBudget:  &PacingBudget{MaxPendingPerHuman: 3, MaxOutboundPerChannelHour: 6},
+		PublishWindow: &PublishWindow{Timezone: "UTC", Start: "08:00", End: "18:00"},
+	}
+	if err := rc.Validate(); err != nil {
+		t.Fatalf("valid RepoConfig with governance rejected: %v", err)
+	}
+	rcBad := rc
+	rcBad.PacingBudget = &PacingBudget{MaxOutboundPerChannelHour: -2}
+	if err := rcBad.Validate(); err == nil {
+		t.Fatal("expected invalid PacingBudget inside RepoConfig to fail")
+	}
+	rcBadWin := rc
+	rcBadWin.PublishWindow = &PublishWindow{Timezone: "UTC", Start: "25:00", End: "18:00"}
+	if err := rcBadWin.Validate(); err == nil {
+		t.Fatal("expected invalid PublishWindow inside RepoConfig to fail")
+	}
+
+	// Exhaustively cover status/decision defaults, weekday/clock/timezone parser edges,
+	// PacingBudget zero vs negative asymmetry, and Gate.Validate/Resolve boundaries.
+	bogusStatus := RunStatus("bogus")
+	if bogusStatus.Valid() || bogusStatus.IsTerminal() || bogusStatus.CanTransitionTo(RunStatusRunning) {
+		t.Fatal("expected unknown RunStatus to be non-valid, non-terminal, and unable to transition")
+	}
+	for _, term := range []RunStatus{RunStatusSucceeded, RunStatusFailed, RunStatusCancelled, RunStatusBlocked} {
+		if !term.IsTerminal() || term.CanTransitionTo(RunStatusRunning) {
+			t.Fatalf("expected %q to be terminal with no transitions", term)
+		}
+	}
+	if RunStatusRunning.IsTerminal() {
+		t.Fatal("expected running status to be non-terminal")
+	}
+
+	bogusDec := GateDecision("bogus")
+	if bogusDec.Valid() || bogusDec.IsTerminal() || bogusDec.CanTransitionTo(GateDecisionApproved) {
+		t.Fatal("expected unknown GateDecision to be non-valid and non-terminal")
+	}
+
+	zeroBudget := PacingBudget{}
+	if err := zeroBudget.Validate(); err != nil {
+		t.Fatalf("expected empty PacingBudget to be valid, got %v", err)
+	}
+	if err := (PacingBudget{MaxPendingPerHuman: -1}).Validate(); err == nil {
+		t.Fatal("expected negative MaxPendingPerHuman to fail")
+	}
+	if err := (PacingBudget{MaxPendingPerHuman: 1}).Validate(); err != nil {
+		t.Fatalf("expected positive MaxPendingPerHuman with 0 outbound to pass, got %v", err)
+	}
+
+	weekdayCases := map[string]time.Weekday{
+		"mon":       time.Monday,
+		"Monday":    time.Monday,
+		"tue":       time.Tuesday,
+		"tuesday":   time.Tuesday,
+		"wed":       time.Wednesday,
+		"wednesday": time.Wednesday,
+		"thu":       time.Thursday,
+		"thursday":  time.Thursday,
+		"fri":       time.Friday,
+		"friday":    time.Friday,
+		"sat":       time.Saturday,
+		"saturday":  time.Saturday,
+		"sun":       time.Sunday,
+		"sunday":    time.Sunday,
+	}
+	for rawDay, wantDay := range weekdayCases {
+		if got, ok := ParseWeekday(rawDay); !ok || got != wantDay {
+			t.Fatalf("ParseWeekday(%q) = (%v, %v), want (%v, true)", rawDay, got, ok, wantDay)
+		}
+	}
+	if _, ok := ParseWeekday("holiday"); ok {
+		t.Fatal("expected unknown weekday to fail")
+	}
+
+	for _, clk := range []struct {
+		raw  string
+		want int
+		ok   bool
+	}{
+		{"00:00", 0, true},
+		{"23:59", 23*60 + 59, true},
+		{"9:00", 0, false},
+		{"09:00:00", 0, false},
+		{"09-00", 0, false},
+		{"/0:00", 0, false},
+		{":0:00", 0, false},
+		{"0/:00", 0, false},
+		{"0::00", 0, false},
+		{"00:/0", 0, false},
+		{"00::0", 0, false},
+		{"00:0/", 0, false},
+		{"00:0:", 0, false},
+		{"24:00", 0, false},
+		{"00:60", 0, false},
+	} {
+		got, ok := ParseClockMinutes(clk.raw)
+		if ok != clk.ok || (ok && got != clk.want) {
+			t.Fatalf("ParseClockMinutes(%q) = (%d, %v), want (%d, %v)", clk.raw, got, ok, clk.want, clk.ok)
+		}
+	}
+
+	tzValid := []string{
+		"Local",
+		"UTC+00:00",
+		"UTC-14:00",
+		"+00:00",
+		"-14:00",
+		"UTC+14:00",
+		strings.Repeat("a", 64),
+		"America/Argentina/Buenos_Aires",
+	}
+	for _, tz := range tzValid {
+		if err := (PublishWindow{Timezone: tz}).Validate(); err != nil {
+			t.Fatalf("expected timezone %q valid, got %v", tz, err)
+		}
+	}
+	tzInvalid := []string{
+		strings.Repeat("a", 65),
+		"/UTC",
+		"UTC/",
+		"America//Chicago",
+		"America/Chi@cago",
+		"UTC+14:01",
+		"UTC+15:00",
+		"UTC+00:60",
+		"UTC+0/:00",
+		"UTC+0::00",
+		"UTC+00:/0",
+		"UTC+00::0",
+		"UTC+0a:00",
+		"UTC+00:0a",
+		"UTC*00:00",
+		"+12:3",
+		"+12-30",
+	}
+	for _, tz := range tzInvalid {
+		if err := (PublishWindow{Timezone: tz}).Validate(); err == nil {
+			t.Fatalf("expected invalid timezone %q to fail", tz)
+		}
+	}
+
+	checkNow := time.Now().UTC()
+	validGate := Gate{
+		ID:        "gate-valid-1",
+		RunID:     "run-valid-1",
+		Kind:      GateKindTaste,
+		Assignee:  "matt",
+		Channel:   "github",
+		Reason:    "review required",
+		Decision:  GateDecisionPending,
+		CreatedAt: checkNow,
+	}
+	if err := validGate.Validate(); err != nil {
+		t.Fatalf("expected valid Gate, got %v", err)
+	}
+	badGates := []func(*Gate){
+		func(g *Gate) { g.ID = "" },
+		func(g *Gate) { g.RunID = "" },
+		func(g *Gate) { g.Kind = GateKind("bad") },
+		func(g *Gate) { g.Decision = GateDecision("bad") },
+		func(g *Gate) { g.Assignee = "bad\x01" },
+		func(g *Gate) { g.Channel = "bad\x7f" },
+		func(g *Gate) { g.Reason = "bad\x00reason" },
+		func(g *Gate) { g.ResolutionNote = "bad\x00note" },
+		func(g *Gate) { g.ResolvedBy = "bad\x01user" },
+		func(g *Gate) { g.CreatedAt = time.Time{} },
+		func(g *Gate) { g.ResolvedAt = checkNow },
+		func(g *Gate) { g.Decision = GateDecisionApproved; g.ResolvedAt = time.Time{} },
+	}
+	for i, mutateFn := range badGates {
+		g := validGate
+		mutateFn(&g)
+		if err := g.Validate(); err == nil {
+			t.Fatalf("expected invalid Gate case #%d to fail", i)
+		}
+	}
+
+	var nilGate *Gate
+	if err := nilGate.Resolve(GateDecisionApproved, "matt", "ok", checkNow); err == nil {
+		t.Fatal("expected nil gate Resolve to fail")
+	}
+	if err := validGate.Resolve(GateDecisionPending, "matt", "ok", checkNow); err == nil {
+		t.Fatal("expected resolving to non-terminal pending decision to fail")
+	}
+	if err := validGate.Resolve(GateDecision("bogus"), "matt", "ok", checkNow); err == nil {
+		t.Fatal("expected resolving to bogus decision to fail")
+	}
+	if err := validGate.Resolve(GateDecisionApproved, "   ", "ok", checkNow); err == nil {
+		t.Fatal("expected empty resolver actor to fail")
+	}
+	if err := validGate.Resolve(GateDecisionApproved, "matt\x01", "ok", checkNow); err == nil {
+		t.Fatal("expected control character in resolver actor to fail")
+	}
+	if err := validGate.Resolve(GateDecisionApproved, "matt", "bad\x00", checkNow); err == nil {
+		t.Fatal("expected NUL byte in resolution note to fail")
+	}
+	if err := validGate.Resolve(GateDecisionApproved, "matt", "ok", time.Time{}); err == nil {
+		t.Fatal("expected zero timestamp in Resolve to fail")
+	}
+	if err := validGate.Resolve(GateDecisionApproved, "matt", "ok", checkNow); err != nil || validGate.ResolvedBy != "matt" || validGate.ResolvedAt.IsZero() {
+		t.Fatalf("expected Resolve to transition pending->approved, got g=%+v err=%v", validGate, err)
+	}
+	if err := validGate.Resolve(GateDecisionRejected, "matt", "flip", checkNow); err == nil {
+		t.Fatal("expected resolving already-resolved gate to fail")
+	}
+}

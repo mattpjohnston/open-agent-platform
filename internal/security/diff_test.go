@@ -1,0 +1,213 @@
+package security
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestExtractSafeDiffFiles(t *testing.T) {
+	validDiffs := []struct {
+		name      string
+		diff      string
+		wantFiles []string
+	}{
+		{
+			name:      "empty_diff_returns_empty_slice",
+			diff:      "",
+			wantFiles: []string{},
+		},
+		{
+			name: "standard_git_patch_modes_and_hunk",
+			diff: "diff --git a/app.go b/app.go\n" +
+				"old mode 100644\n" +
+				"new mode 100755\n" +
+				"index 09afAF..09afAF,777 100755\n" +
+				"--- a/app.go\n" +
+				"+++ b/app.go\n" +
+				"@@ -1,2 +1,2 @@\n" +
+				" ctx\n" +
+				"-old\n" +
+				"\\ No newline at end of file\n" +
+				"+new\n" +
+				"\\ No newline at end of file\n",
+			wantFiles: []string{"app.go"},
+		},
+		{
+			name: "all_allowed_regular_mode_bounds",
+			diff: "diff --git a/x b/x\nnew file mode 0100000\n" +
+				"diff --git a/y b/y\nnew file mode 0100777\n" +
+				"diff --git a/z b/z\ndeleted file mode 100644\n",
+			wantFiles: []string{"x", "y", "z"},
+		},
+		{
+			name: "copy_and_rename_and_similarity",
+			diff: "diff --git a/src.txt b/dst.txt\n" +
+				"similarity index 100%\n" +
+				"dissimilarity index 0%\n" +
+				"rename from prev.txt\n" +
+				"rename to next.txt\n" +
+				"copy from src.txt\n" +
+				"copy to dst.txt\n" +
+				"--- a/src.txt\t2026-12-10\n" +
+				"+++ b/dst.txt\t2026-12-10\n" +
+				"@@ -1 +1 @@ func f()\n" +
+				"-a\n" +
+				"+b\n",
+			wantFiles: []string{"dst.txt", "next.txt", "prev.txt", "src.txt"},
+		},
+		{
+			name: "quoted_mixed_and_multispace_git_headers",
+			diff: "diff --git \"a/dir space/one.txt\" \"b/dir space/two.txt\"\n" +
+				"diff --git \"a/q 1.txt\" b/plain.txt\n" +
+				"diff --git a/plain.txt \"b/q 2.txt\"\n" +
+				"diff --git a/two words.txt b/two words.txt\n" +
+				"--- \"a/q 1.txt\"\n" +
+				"+++ /dev/null\n",
+			wantFiles: []string{"dir space/one.txt", "dir space/two.txt", "plain.txt", "q 1.txt", "q 2.txt", "two words.txt"},
+		},
+		{
+			name:      "trailing_no_newline_marker_outside_hunk",
+			diff:      "--- /dev/null\n+++ ok.txt\n@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n",
+			wantFiles: []string{"ok.txt"},
+		},
+		{
+			name:      "unified_space_timestamp_collects_prefix_and_full",
+			diff:      "--- /dev/null\n+++ b/docs/note.txt 2026-12-10\n@@ -0,0 +1 @@\n+x\n",
+			wantFiles: []string{"docs/note.txt", "docs/note.txt 2026-12-10"},
+		},
+		{
+			name:      "unified_header_without_tab_matches_active_git_path",
+			diff:      "diff --git a/my file.txt b/my file.txt\n--- a/my file.txt\n+++ b/my file.txt\n@@ -1 +1 @@\n-a\n+b\n",
+			wantFiles: []string{"my file.txt"},
+		},
+	}
+
+	for _, tc := range validDiffs {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			files, err := ExtractSafeDiffFiles(tc.diff)
+			if err != nil {
+				t.Fatalf("expected valid diff %s to pass, got %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(files, tc.wantFiles) {
+				t.Fatalf("case %s: got files=%v, want %v", tc.name, files, tc.wantFiles)
+			}
+		})
+	}
+
+	invalidDiffs := []struct {
+		name string
+		diff string
+		want error
+	}{
+		{"nul_byte_in_hunk", "--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+\x00\n", ErrPathDenied},
+		{"truncated_hunk_eof", "--- a/a\n+++ b/a\n@@ -1,2 +1,1 @@\n a\n", ErrPathDenied},
+		{"truncated_hunk_next_file", "--- a/a\n+++ b/a\n@@ -1,2 +1,1 @@\ndiff --git a/b b/b\n", ErrPathDenied},
+		{"extra_context_zero_rem", "--- a/a\n+++ b/a\n@@ -0,0 +1,1 @@\n \n", ErrPathDenied},
+		{"extra_context_zero_new_rem", "--- a/a\n+++ b/a\n@@ -1,1 +0,0 @@\n \n", ErrPathDenied},
+		{"extra_removal", "--- a/a\n+++ b/a\n@@ -0,0 +1,1 @@\n-x\n", ErrPathDenied},
+		{"extra_addition", "--- a/a\n+++ b/a\n@@ -1,1 +0,0 @@\n+x\n", ErrPathDenied},
+		{"malformed_hunk_line", "--- a/a\n+++ b/a\n@@ -1,1 +1,1 @@\nbadline\n", ErrPathDenied},
+		{"control_in_trailing_backslash_marker", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n\\ No newline\x01\n", ErrPathDenied},
+		{"hunk_without_headers", "@@ -1 +1 @@\n-a\n+b\n", ErrPathDenied},
+		{"invalid_hunk_header_missing_close", "--- a/a\n+++ b/a\n@@ -1 +1\n", ErrPathDenied},
+		{"invalid_hunk_header_suffix", "--- a/a\n+++ b/a\n@@ -1 +1 @@trailing\n", ErrPathDenied},
+		{"invalid_hunk_header_missing_plus", "--- a/a\n+++ b/a\n@@ -1 1 @@\n", ErrPathDenied},
+		{"invalid_hunk_header_empty_start", "--- a/a\n+++ b/a\n@@ - +1 @@\n", ErrPathDenied},
+		{"invalid_hunk_header_empty_count", "--- a/a\n+++ b/a\n@@ -1, +1 @@\n", ErrPathDenied},
+		{"invalid_hunk_header_nondigit_low", "--- a/a\n+++ b/a\n@@ -1,/ +1 @@\n", ErrPathDenied},
+		{"invalid_hunk_header_nondigit_high", "--- a/a\n+++ b/a\n@@ -1,: +1 @@\n", ErrPathDenied},
+		{"invalid_hunk_header_bad_new", "--- a/a\n+++ b/a\n@@ -1 +x @@\n", ErrPathDenied},
+		{"git_binary_patch", "GIT binary patch\nliteral 1\n", ErrPathDenied},
+		{"binary_files_header", "Binary files a/x and b/y differ\n", ErrPathDenied},
+		{"mode_symlink", "diff --git a/l b/l\nnew file mode 120000\n", ErrSymlinkEscape},
+		{"mode_gitlink", "diff --git a/m b/m\nnew file mode 160000\n", ErrSymlinkEscape},
+		{"mode_suid", "diff --git a/s b/s\nnew file mode 104755\n", ErrSymlinkEscape},
+		{"mode_nondigit", "new file mode 100800\n", ErrSymlinkEscape},
+		{"mode_below_zero", "new file mode 100/00\n", ErrSymlinkEscape},
+		{"mode_empty", "new file mode \n", ErrSymlinkEscape},
+		{"mode_control", "new file mode 100644\x01\n", ErrSymlinkEscape},
+		{"index_bad_mode", "index 1111..2222 120000\n", ErrSymlinkEscape},
+		{"index_extra_fields", "index 1111..2222 100644 extra\n", ErrSymlinkEscape},
+		{"index_missing_dots", "index 11112222\n", ErrPathDenied},
+		{"index_below_zero", "index 111/..2222\n", ErrPathDenied},
+		{"index_above_nine", "index 111:..2222\n", ErrPathDenied},
+		{"index_below_lower_a", "index 111`..2222\n", ErrPathDenied},
+		{"index_above_lower_f", "index 111g..2222\n", ErrPathDenied},
+		{"index_below_upper_a", "index 111@..2222\n", ErrPathDenied},
+		{"index_above_upper_f", "index 111G..2222\n", ErrPathDenied},
+		{"similarity_over_100", "similarity index 101%\n", ErrPathDenied},
+		{"similarity_no_percent", "similarity index 50\n", ErrPathDenied},
+		{"similarity_empty_pct", "similarity index %\n", ErrPathDenied},
+		{"similarity_ctrl", "dissimilarity index 50\x01%\n", ErrPathDenied},
+		{"rename_from_git", "rename from .git/config\n", ErrPathDenied},
+		{"rename_to_mcp", "rename to .mcp.json\n", ErrPathDenied},
+		{"copy_from_git", "copy from .git/config\n", ErrPathDenied},
+		{"copy_to_mcp", "copy to .mcp.json\n", ErrPathDenied},
+		{"rename_from_dev_null", "rename from /dev/null\n", ErrPathDenied},
+		{"rename_to_dev_null", "rename to /dev/null\n", ErrPathDenied},
+		{"copy_from_dev_null", "copy from /dev/null\n", ErrPathDenied},
+		{"copy_to_dev_null", "copy to /dev/null\n", ErrPathDenied},
+		{"diff_git_dev_null", "diff --git /dev/null b/ok.txt\n", ErrPathDenied},
+		{"diff_git_ctrl", "diff --git a/ok\x01 b/ok\n", ErrPathDenied},
+		{"diff_git_del", "diff --git a/ok\x7f b/ok\n", ErrPathDenied},
+		{"diff_git_empty", "diff --git   \n", ErrPathDenied},
+		{"diff_git_quoted_unterminated", "diff --git \"a/ok b/ok\n", ErrPathDenied},
+		{"diff_git_quoted_missing_second", "diff --git \"a/ok\"   \n", ErrPathDenied},
+		{"diff_git_quoted_bad_second_quote", "diff --git \"a/ok\" \"b/ok\n", ErrPathDenied},
+		{"diff_git_quoted_second_extra", "diff --git \"a/ok\" \"b/ok\" extra\n", ErrPathDenied},
+		{"diff_git_quoted_first_forbidden", "diff --git \"a/.mcp.json\" b/ok.txt\n", ErrPathDenied},
+		{"diff_git_quoted_second_forbidden", "diff --git \"a/ok.txt\" \"b/.git/x\"\n", ErrPathDenied},
+		{"diff_git_mixed_first_forbidden", "diff --git a/.mcp.json \"b/ok.txt\"\n", ErrPathDenied},
+		{"diff_git_mixed_second_forbidden", "diff --git a/ok.txt \"b/.mcp.json\"\n", ErrPathDenied},
+		{"diff_git_spaced_first_forbidden", "diff --git a/.mcp.json/dir x b/ok.txt\n", ErrPathDenied},
+		{"diff_git_spaced_second_forbidden", "diff --git a/ok.txt b/.git/hooks x\n", ErrPathDenied},
+		{"diff_git_single_token", "diff --git onlyone\n", ErrPathDenied},
+		{"diff_git_extra_token", "diff --git x y extra\n", ErrPathDenied},
+		{"unified_ctrl", "--- a/ok\x01\n", ErrPathDenied},
+		{"unified_del", "+++ b/ok\x7f\n", ErrPathDenied},
+		{"unified_empty", "+++   \n", ErrPathDenied},
+		{"unified_quoted_bad", "+++ \"b/unterminated\n", ErrPathDenied},
+		{"unified_quoted_bad_old", "--- \"a/unterminated\n", ErrPathDenied},
+		{"unified_quoted_forbidden", "+++ \"b/.mcp.json\"\n", ErrPathDenied},
+		{"unified_backslash", "+++ b\\ok\n", ErrPathDenied},
+		{"unified_embedded_quote", "+++ a\"b\n", ErrPathDenied},
+		{"unified_bad_cquote_escape", "+++ \"b/\\q\"\n", ErrPathDenied},
+		{"unified_quoted_ctrl_inside", "+++ \"b/foo\\nbar\"\n", ErrPathDenied},
+		{"unified_quoted_backslash_inside", "+++ \"b/foo\\\\bar\"\n", ErrPathDenied},
+		{"unified_prefix_traversal", "+++ b/.git 2026-12-10\n", ErrPathDenied},
+		{"unified_prefix_dotdot", "+++ b/sub/.. 2026-12-10\n", ErrPathDenied},
+		{"unified_active_git_prefix_traversal", "diff --git \"a/.git x\" \"b/.git x\"\n+++ b/.git x\n", ErrPathDenied},
+		{"double_slash_p1_abs", "--- /dev/null\n+++ x//etc/passwd\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
+		{"root_dot_path", "--- /dev/null\n+++ a/.\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
+		{"leading_dotdot_clean", "--- /dev/null\n+++ ..\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
+		{"dotdot_p1_escape", "--- /dev/null\n+++ x/../foo\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
+		{"dotdot_p1_root", "--- /dev/null\n+++ x/..\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
+		{"dotdot_p1_dot_prefix", "--- /dev/null\n+++ x/./../foo\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
+		{"dotdot_git_canceled", "--- /dev/null\n+++ a/.git/../foo\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
+		{"dotdot_b_canceled", "--- /dev/null\n+++ b/dir/../foo\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
+		{"unsupported_header", "Subject: bogus patch header\n", ErrPathDenied},
+	}
+
+	for _, tc := range invalidDiffs {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if _, err := ExtractSafeDiffFiles(tc.diff); !errors.Is(err, tc.want) {
+				t.Fatalf("expected %v for %s, got %v", tc.want, tc.name, err)
+			}
+		})
+	}
+
+	// Verify C0 control boundary helper directly.
+	if HasASCIIControlBytes("clean ASCII 123") {
+		t.Fatal("expected normal ASCII to have no control bytes")
+	}
+	for _, s := range []string{"a\x00b", "a\x1fb", "a\x7fb", "\nb"} {
+		if !HasASCIIControlBytes(s) {
+			t.Fatalf("expected control byte detection for %q", s)
+		}
+	}
+	if strings.TrimSpace("x") == "" {
+		t.Fatal("unreachable sanity")
+	}
+}

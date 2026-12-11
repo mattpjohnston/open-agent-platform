@@ -76,9 +76,24 @@ func deepTargets() []mutTarget {
 			RunRegex: ".",
 		},
 		mutTarget{
+			File:     "internal/security/diff.go",
+			Pkg:      "./internal/security",
+			RunRegex: "TestExtractSafeDiffFiles",
+		},
+		mutTarget{
 			File:     "internal/sandbox/command.go",
 			Pkg:      "./internal/sandbox",
 			RunRegex: "TestCommandDiffParserAndRunnerEdges|TestCommandRunnerPluginProtocolAndSecurityChecks|TestDifferentialPluginDiffAgainstGitApply|TestSandboxRunnerContractSuite/(direct|command)",
+		},
+		mutTarget{
+			File:     "internal/gate/pacing.go",
+			Pkg:      "./internal/gate",
+			RunRegex: "TestPacingBudgetAndQueue",
+		},
+		mutTarget{
+			File:     "internal/gate/scope.go",
+			Pkg:      "./internal/gate",
+			RunRegex: "TestEvaluateDiffScopeContracts|TestPropertyGateScopeDominanceAndWindowNextOpen",
 		},
 	)
 }

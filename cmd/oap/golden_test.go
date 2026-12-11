@@ -99,6 +99,32 @@ func TestGoldenCLIOutputs(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.CreateGate(ctx, domain.Gate{
+		ID:         "gate-golden-1",
+		RunID:      "run-golden-1",
+		Kind:       domain.GateKindTaste,
+		Decision:   domain.GateDecisionApproved,
+		Assignee:   "matt",
+		Channel:    "pr",
+		Reason:     "review api surface",
+		CreatedAt:  ts.Add(2 * time.Second),
+		ResolvedAt: ts.Add(3 * time.Second),
+		ResolvedBy: "matt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateGate(ctx, domain.Gate{
+		ID:        "gate-golden-2",
+		RunID:     "run-golden-1",
+		Kind:      domain.GateKindMeatProxy,
+		Decision:  domain.GateDecisionPending,
+		Assignee:  "matt",
+		Channel:   "slack",
+		Reason:    "manual env setup gap",
+		CreatedAt: ts.Add(4 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	_ = st.Close()
 
 	// 1. version --json (normalize runtime.Version so golden stays stable across Go patch updates)
@@ -145,4 +171,20 @@ func TestGoldenCLIOutputs(t *testing.T) {
 		t.Fatalf("unexpected diff output: %q", out.String())
 	}
 	assertGolden(t, "diff.patch", out.Bytes())
+
+	// 5. gate list --json
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"--json", "gate", "list", "--state-dir", stateDir}, &out, &errOut); code != 0 {
+		t.Fatalf("gate list --json exited %d: %s", code, errOut.String())
+	}
+	assertGolden(t, "gate_list.json", out.Bytes())
+
+	// 6. gate stats --json
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"--json", "gate", "stats", "--state-dir", stateDir}, &out, &errOut); code != 0 {
+		t.Fatalf("gate stats --json exited %d: %s", code, errOut.String())
+	}
+	assertGolden(t, "gate_stats.json", out.Bytes())
 }

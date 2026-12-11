@@ -3,11 +3,21 @@ package store
 
 import (
 	"context"
+	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 )
 
-// Store defines the persistence contract for local Craft Mode and worker runs.
+// GateFilter narrows Gate queue queries across runs, kinds, decisions, and assignees.
+type GateFilter struct {
+	RunID    string
+	Kind     domain.GateKind
+	Decision domain.GateDecision
+	Assignee string
+	Limit    int
+}
+
+// Store defines the persistence contract for local Craft Mode, worker runs, and governance gates.
 type Store interface {
 	CreateRun(ctx context.Context, run domain.Run) error
 	UpdateRun(ctx context.Context, run domain.Run) error
@@ -17,5 +27,13 @@ type Store interface {
 	ListEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.Event, error)
 	SaveDiff(ctx context.Context, runID string, patch []byte) error
 	GetDiff(ctx context.Context, runID string) ([]byte, bool, error)
+	CreateGate(ctx context.Context, gate domain.Gate) error
+	GetGate(ctx context.Context, gateID string) (domain.Gate, bool, error)
+	ListGates(ctx context.Context, filter GateFilter) ([]domain.Gate, error)
+	ResolveGate(ctx context.Context, gateID string, decision domain.GateDecision, actor, note string, at time.Time) (domain.Gate, error)
+	CountPendingGates(ctx context.Context, assignee string) (int, error)
+	RecordOutboundEvent(ctx context.Context, channel, kind, runID string, at time.Time) error
+	CountOutboundEventsSince(ctx context.Context, channel string, since time.Time) (int, error)
+	GetGateStats(ctx context.Context, runID string) (domain.GateStats, error)
 	Close() error
 }

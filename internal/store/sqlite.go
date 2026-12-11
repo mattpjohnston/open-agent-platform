@@ -50,6 +50,30 @@ CREATE TABLE IF NOT EXISTS diffs (
 	updated_at_ns INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at_ns DESC, id DESC);
+CREATE TABLE IF NOT EXISTS gates (
+	id TEXT PRIMARY KEY,
+	run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	kind TEXT NOT NULL,
+	decision TEXT NOT NULL,
+	assignee TEXT NOT NULL DEFAULT '',
+	channel TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	resolution_note TEXT NOT NULL DEFAULT '',
+	metadata_json TEXT NOT NULL DEFAULT '',
+	created_at_ns INTEGER NOT NULL,
+	resolved_at_ns INTEGER NOT NULL DEFAULT 0,
+	resolved_by TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_gates_decision_assignee ON gates(decision, assignee, created_at_ns DESC);
+CREATE INDEX IF NOT EXISTS idx_gates_run ON gates(run_id, created_at_ns DESC);
+CREATE TABLE IF NOT EXISTS outbound_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	channel TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	run_id TEXT NOT NULL DEFAULT '',
+	ts_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbound_channel_ts ON outbound_events(channel, ts_ns DESC);
 `
 )
 
@@ -157,8 +181,15 @@ func (s *SQLiteStore) runArtifactDir(runID string) string {
 	return filepath.Join(s.runsDir, runID)
 }
 
-func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, error) {
-	for _, field := range []string{run.ID, run.Repo, run.Harness, run.Runner, run.Summary} {
+func validateGateID(gateID string) error {
+	if _, err := domain.NewGateID(gateID); err != nil {
+		return security.InvalidInputError("invalid gate id")
+	}
+	return nil
+}
+
+func (s *SQLiteStore) checkFieldsAndMapSecrets(fields []string, m map[string]string) (string, error) {
+	for _, field := range fields {
 		if field == "" {
 			continue
 		}
@@ -166,7 +197,7 @@ func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, error) {
 			return "", err
 		}
 	}
-	for k, v := range run.Labels {
+	for k, v := range m {
 		if err := s.backstop.Check([]byte(k)); err != nil {
 			return "", err
 		}
@@ -174,12 +205,12 @@ func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, error) {
 			return "", err
 		}
 	}
-	if len(run.Labels) == 0 {
+	if len(m) == 0 {
 		return "", nil
 	}
-	raw, err := json.Marshal(run.Labels)
+	raw, err := json.Marshal(m)
 	if err != nil {
-		return "", security.InvalidInputError("cannot encode run labels")
+		return "", security.InvalidInputError("cannot encode metadata map")
 	}
 	if err := s.backstop.Check(raw); err != nil {
 		return "", err
@@ -187,34 +218,24 @@ func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, error) {
 	return string(raw), nil
 }
 
+func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, error) {
+	return s.checkFieldsAndMapSecrets([]string{run.ID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
+}
+
 func (s *SQLiteStore) checkEventSecrets(ev domain.Event) (string, error) {
-	for _, field := range []string{ev.ID, ev.RunID, ev.Type, ev.Summary} {
-		if field == "" {
-			continue
-		}
-		if err := s.backstop.Check([]byte(field)); err != nil {
-			return "", err
-		}
-	}
-	for k, v := range ev.Metadata {
-		if err := s.backstop.Check([]byte(k)); err != nil {
-			return "", err
-		}
-		if err := s.backstop.Check([]byte(v)); err != nil {
-			return "", err
-		}
-	}
-	if len(ev.Metadata) == 0 {
-		return "", nil
-	}
-	raw, err := json.Marshal(ev.Metadata)
-	if err != nil {
-		return "", security.InvalidInputError("cannot encode event metadata")
-	}
-	if err := s.backstop.Check(raw); err != nil {
-		return "", err
-	}
-	return string(raw), nil
+	return s.checkFieldsAndMapSecrets([]string{ev.ID, ev.RunID, ev.Type, ev.Summary}, ev.Metadata)
+}
+
+func (s *SQLiteStore) checkGateSecrets(gate domain.Gate) (string, error) {
+	return s.checkFieldsAndMapSecrets([]string{
+		gate.ID,
+		gate.RunID,
+		gate.Assignee,
+		gate.Channel,
+		gate.Reason,
+		gate.ResolutionNote,
+		gate.ResolvedBy,
+	}, gate.Metadata)
 }
 
 // CreateRun persists a new validated Run record and creates its run artifact directory.
@@ -639,4 +660,393 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 		}
 	}
 	return r, nil
+}
+
+// CreateGate persists a new validated governance Gate record checked by SecretBackstop.
+func (s *SQLiteStore) CreateGate(ctx context.Context, gate domain.Gate) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if err := gate.Validate(); err != nil {
+		return security.InvalidInputError("invalid gate record")
+	}
+	metaJSON, err := s.checkGateSecrets(gate)
+	if err != nil {
+		return err
+	}
+
+	var resolvedNs int64
+	if !gate.ResolvedAt.IsZero() {
+		resolvedNs = gate.ResolvedAt.UTC().UnixNano()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	const q = `INSERT INTO gates (id, run_id, kind, decision, assignee, channel, reason, resolution_note, metadata_json, created_at_ns, resolved_at_ns, resolved_by)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	if _, err := s.db.ExecContext(ctx, q,
+		gate.ID,
+		gate.RunID,
+		string(gate.Kind),
+		string(gate.Decision),
+		gate.Assignee,
+		gate.Channel,
+		gate.Reason,
+		gate.ResolutionNote,
+		metaJSON,
+		gate.CreatedAt.UTC().UnixNano(),
+		resolvedNs,
+		gate.ResolvedBy,
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert gate record")
+	}
+	return nil
+}
+
+// GetGate retrieves a single Gate by ID and checks it with SecretBackstop.
+func (s *SQLiteStore) GetGate(ctx context.Context, gateID string) (domain.Gate, bool, error) {
+	if s == nil || s.db == nil {
+		return domain.Gate{}, false, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateGateID(gateID); err != nil {
+		return domain.Gate{}, false, err
+	}
+
+	const q = `SELECT id, run_id, kind, decision, assignee, channel, reason, resolution_note, metadata_json, created_at_ns, resolved_at_ns, resolved_by FROM gates WHERE id=?`
+	g, err := scanGate(s.db.QueryRowContext(ctx, q, gateID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Gate{}, false, nil
+	}
+	if err != nil {
+		return domain.Gate{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read gate record")
+	}
+	if _, serr := s.checkGateSecrets(g); serr != nil {
+		return domain.Gate{}, false, serr
+	}
+	return g, true, nil
+}
+
+// ListGates returns filtered Gate records ordered newest-first.
+func (s *SQLiteStore) ListGates(ctx context.Context, filter GateFilter) ([]domain.Gate, error) {
+	if s == nil || s.db == nil {
+		return nil, security.InvalidInputError("store is not initialized")
+	}
+	if filter.Limit < 0 {
+		return nil, security.InvalidInputError("list limit must be non-negative")
+	}
+	if filter.RunID != "" {
+		if err := validateRunID(filter.RunID); err != nil {
+			return nil, err
+		}
+	}
+	if filter.Kind != "" && !filter.Kind.Valid() {
+		return nil, security.InvalidInputError("invalid gate kind filter")
+	}
+	if filter.Decision != "" && !filter.Decision.Valid() {
+		return nil, security.InvalidInputError("invalid gate decision filter")
+	}
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if filter.Limit > 0 {
+		const qLimit = `SELECT id, run_id, kind, decision, assignee, channel, reason, resolution_note, metadata_json, created_at_ns, resolved_at_ns, resolved_by
+FROM gates
+WHERE (? = '' OR run_id = ?)
+  AND (? = '' OR kind = ?)
+  AND (? = '' OR decision = ?)
+  AND (? = '' OR assignee = ?)
+ORDER BY created_at_ns DESC, id DESC
+LIMIT ?`
+		rows, err = s.db.QueryContext(ctx, qLimit,
+			filter.RunID, filter.RunID,
+			string(filter.Kind), string(filter.Kind),
+			string(filter.Decision), string(filter.Decision),
+			filter.Assignee, filter.Assignee,
+			filter.Limit,
+		)
+	} else {
+		const qAll = `SELECT id, run_id, kind, decision, assignee, channel, reason, resolution_note, metadata_json, created_at_ns, resolved_at_ns, resolved_by
+FROM gates
+WHERE (? = '' OR run_id = ?)
+  AND (? = '' OR kind = ?)
+  AND (? = '' OR decision = ?)
+  AND (? = '' OR assignee = ?)
+ORDER BY created_at_ns DESC, id DESC`
+		rows, err = s.db.QueryContext(ctx, qAll,
+			filter.RunID, filter.RunID,
+			string(filter.Kind), string(filter.Kind),
+			string(filter.Decision), string(filter.Decision),
+			filter.Assignee, filter.Assignee,
+		)
+	}
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query gates")
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []domain.Gate
+	for rows.Next() {
+		g, scanErr := scanGate(rows)
+		if scanErr != nil {
+			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode gate record")
+		}
+		if _, serr := s.checkGateSecrets(g); serr != nil {
+			return nil, serr
+		}
+		out = append(out, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate gates")
+	}
+	return out, nil
+}
+
+// ResolveGate atomically resolves a pending gate to approved or rejected.
+func (s *SQLiteStore) ResolveGate(ctx context.Context, gateID string, decision domain.GateDecision, actor, note string, at time.Time) (domain.Gate, error) {
+	if s == nil || s.db == nil {
+		return domain.Gate{}, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateGateID(gateID); err != nil {
+		return domain.Gate{}, err
+	}
+	if decision != domain.GateDecisionApproved && decision != domain.GateDecisionRejected {
+		return domain.Gate{}, security.InvalidInputError("gate resolution must be approved or rejected")
+	}
+	if strings.TrimSpace(actor) == "" {
+		return domain.Gate{}, security.InvalidInputError("gate resolver must not be empty")
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	if _, serr := s.checkFieldsAndMapSecrets([]string{actor, note}, nil); serr != nil {
+		return domain.Gate{}, serr
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Gate{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin gate resolution transaction")
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	const sel = `SELECT id, run_id, kind, decision, assignee, channel, reason, resolution_note, metadata_json, created_at_ns, resolved_at_ns, resolved_by FROM gates WHERE id=?`
+	cur, err := scanGate(tx.QueryRowContext(ctx, sel, gateID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Gate{}, security.InvalidInputError("gate not found")
+	}
+	if err != nil {
+		return domain.Gate{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read gate record")
+	}
+	if _, serr := s.checkGateSecrets(cur); serr != nil {
+		return domain.Gate{}, serr
+	}
+	if err := security.CheckInvariant(cur.Decision.CanTransitionTo(decision), "illegal gate decision transition"); err != nil {
+		return domain.Gate{}, err
+	}
+	if err := cur.Resolve(decision, actor, note, at); err != nil {
+		return domain.Gate{}, security.InvalidInputError("invalid gate resolution")
+	}
+
+	const upd = `UPDATE gates SET decision=?, resolved_at_ns=?, resolved_by=?, resolution_note=? WHERE id=?`
+	res, err := tx.ExecContext(ctx, upd,
+		string(cur.Decision),
+		cur.ResolvedAt.UTC().UnixNano(),
+		cur.ResolvedBy,
+		cur.ResolutionNote,
+		cur.ID,
+	)
+	if err != nil {
+		return domain.Gate{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update gate record")
+	}
+	affected, err := res.RowsAffected()
+	if err != nil || affected == 0 {
+		return domain.Gate{}, security.InvalidInputError("gate not found")
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.Gate{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit gate resolution")
+	}
+	tx = nil
+	return cur, nil
+}
+
+// CountPendingGates returns the count of pending gates, optionally scoped to one assignee.
+func (s *SQLiteStore) CountPendingGates(ctx context.Context, assignee string) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, security.InvalidInputError("store is not initialized")
+	}
+	if strings.TrimSpace(assignee) == "" {
+		var count int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gates WHERE decision=?`, string(domain.GateDecisionPending)).Scan(&count); err != nil {
+			return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count pending gates")
+		}
+		return count, nil
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gates WHERE decision=? AND assignee=?`, string(domain.GateDecisionPending), assignee).Scan(&count); err != nil {
+		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count pending gates")
+	}
+	return count, nil
+}
+
+// RecordOutboundEvent records a secret-checked outbound publish/notification event for pacing backpressure.
+func (s *SQLiteStore) RecordOutboundEvent(ctx context.Context, channel, kind, runID string, at time.Time) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	channel = strings.TrimSpace(channel)
+	kind = strings.TrimSpace(kind)
+	if channel == "" || kind == "" {
+		return security.InvalidInputError("outbound channel and kind must not be empty")
+	}
+	if runID != "" {
+		if err := validateRunID(runID); err != nil {
+			return err
+		}
+	}
+	if _, serr := s.checkFieldsAndMapSecrets([]string{channel, kind, runID}, nil); serr != nil {
+		return serr
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO outbound_events (channel, kind, run_id, ts_ns) VALUES (?, ?, ?, ?)`,
+		channel, kind, runID, at.UTC().UnixNano(),
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot record outbound event")
+	}
+	return nil
+}
+
+// CountOutboundEventsSince counts recorded outbound events on channel with timestamp >= since.
+func (s *SQLiteStore) CountOutboundEventsSince(ctx context.Context, channel string, since time.Time) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, security.InvalidInputError("store is not initialized")
+	}
+	channel = strings.TrimSpace(channel)
+	if channel == "" {
+		return 0, security.InvalidInputError("outbound channel must not be empty")
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM outbound_events WHERE channel=? AND ts_ns>=?`,
+		channel, since.UTC().UnixNano(),
+	).Scan(&count); err != nil {
+		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count outbound events")
+	}
+	return count, nil
+}
+
+// GetGateStats aggregates gate counts and meat_proxy metrics, optionally filtered by runID.
+func (s *SQLiteStore) GetGateStats(ctx context.Context, runID string) (domain.GateStats, error) {
+	if s == nil || s.db == nil {
+		return domain.GateStats{}, security.InvalidInputError("store is not initialized")
+	}
+	if runID != "" {
+		if err := validateRunID(runID); err != nil {
+			return domain.GateStats{}, err
+		}
+	}
+
+	stats := domain.GateStats{
+		ByKind: map[domain.GateKind]int{
+			domain.GateKindTaste:          0,
+			domain.GateKindAccountability: 0,
+			domain.GateKindMeatProxy:      0,
+		},
+	}
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if runID != "" {
+		rows, err = s.db.QueryContext(ctx, `SELECT kind, decision FROM gates WHERE run_id=?`, runID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `SELECT kind, decision FROM gates`)
+	}
+	if err != nil {
+		return domain.GateStats{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query gate stats")
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var kindStr, decStr string
+		if scanErr := rows.Scan(&kindStr, &decStr); scanErr != nil {
+			return domain.GateStats{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode gate stats")
+		}
+		stats.Total++
+		kind := domain.GateKind(kindStr)
+		stats.ByKind[kind]++
+		if kind == domain.GateKindMeatProxy {
+			stats.MeatProxyCount++
+		}
+		switch domain.GateDecision(decStr) {
+		case domain.GateDecisionPending:
+			stats.Pending++
+		case domain.GateDecisionApproved:
+			stats.Approved++
+		case domain.GateDecisionRejected:
+			stats.Rejected++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return domain.GateStats{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate gate stats")
+	}
+	if stats.Total > 0 {
+		stats.MeatProxyRatio = float64(stats.MeatProxyCount) / float64(stats.Total)
+	}
+	return stats, nil
+}
+
+func scanGate(rs rowScanner) (domain.Gate, error) {
+	var (
+		g          domain.Gate
+		kindStr    string
+		decStr     string
+		metaJSON   string
+		createdNs  int64
+		resolvedNs int64
+	)
+	if err := rs.Scan(
+		&g.ID,
+		&g.RunID,
+		&kindStr,
+		&decStr,
+		&g.Assignee,
+		&g.Channel,
+		&g.Reason,
+		&g.ResolutionNote,
+		&metaJSON,
+		&createdNs,
+		&resolvedNs,
+		&g.ResolvedBy,
+	); err != nil {
+		return domain.Gate{}, err
+	}
+	g.Kind = domain.GateKind(kindStr)
+	g.Decision = domain.GateDecision(decStr)
+	g.CreatedAt = time.Unix(0, createdNs).UTC()
+	if resolvedNs > 0 {
+		g.ResolvedAt = time.Unix(0, resolvedNs).UTC()
+	}
+	if metaJSON != "" {
+		if err := json.Unmarshal([]byte(metaJSON), &g.Metadata); err != nil {
+			return domain.Gate{}, err
+		}
+	}
+	return g, nil
 }

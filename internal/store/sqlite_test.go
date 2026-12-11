@@ -249,3 +249,125 @@ func TestSQLiteStoreReadSideSecretBlocking(t *testing.T) {
 		t.Fatalf("expected ListRuns to reject tampered secret, got %v", err)
 	}
 }
+
+func TestSQLiteStoreGatesAndPacing(t *testing.T) {
+	stateDir := t.TempDir()
+	st, err := store.OpenSQLite(stateDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	if err := st.CreateRun(ctx, domain.Run{
+		ID:        "run-g1",
+		Mode:      domain.RunModeChore,
+		Status:    domain.RunStatusRunning,
+		Repo:      "mattpjohnston/open-agent-platform",
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	g1 := domain.Gate{
+		ID:        "gate-1",
+		RunID:     "run-g1",
+		Kind:      domain.GateKindTaste,
+		Decision:  domain.GateDecisionPending,
+		Assignee:  "alice",
+		Channel:   "pr",
+		Reason:    "review API shape",
+		Metadata:  map[string]string{"pr": "31"},
+		CreatedAt: now,
+	}
+	g2 := domain.Gate{
+		ID:        "gate-2",
+		RunID:     "run-g1",
+		Kind:      domain.GateKindMeatProxy,
+		Decision:  domain.GateDecisionPending,
+		Assignee:  "alice",
+		Channel:   "slack",
+		Reason:    "no self-service test env",
+		CreatedAt: now.Add(time.Second),
+	}
+	if err := st.CreateGate(ctx, g1); err != nil {
+		t.Fatalf("CreateGate g1 failed: %v", err)
+	}
+	if err := st.CreateGate(ctx, g2); err != nil {
+		t.Fatalf("CreateGate g2 failed: %v", err)
+	}
+
+	secretGate := g1
+	secretGate.ID = "gate-sec"
+	secretGate.Reason = synthToken(t, "ghp_", 28)
+	if err := st.CreateGate(ctx, secretGate); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected in gate reason, got %v", err)
+	}
+
+	got, found, err := st.GetGate(ctx, "gate-1")
+	if err != nil || !found || got.Assignee != "alice" || got.Metadata["pr"] != "31" {
+		t.Fatalf("unexpected GetGate result: got=%+v found=%v err=%v", got, found, err)
+	}
+	pendingCount, err := st.CountPendingGates(ctx, "alice")
+	if err != nil || pendingCount != 2 {
+		t.Fatalf("expected 2 pending gates for alice, got %d err=%v", pendingCount, err)
+	}
+
+	resolved, err := st.ResolveGate(ctx, "gate-1", domain.GateDecisionApproved, "alice", "lgtm", now.Add(2*time.Second))
+	if err != nil || resolved.Decision != domain.GateDecisionApproved || resolved.ResolutionNote != "lgtm" {
+		t.Fatalf("ResolveGate failed: resolved=%+v err=%v", resolved, err)
+	}
+	if _, err := st.ResolveGate(ctx, "gate-1", domain.GateDecisionRejected, "alice", "retry", now.Add(3*time.Second)); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput resolving already-resolved gate, got %v", err)
+	}
+
+	meatOnly, err := st.ListGates(ctx, store.GateFilter{RunID: "run-g1", Kind: domain.GateKindMeatProxy})
+	if err != nil || len(meatOnly) != 1 || meatOnly[0].ID != "gate-2" {
+		t.Fatalf("unexpected ListGates result: %+v err=%v", meatOnly, err)
+	}
+
+	stats, err := st.GetGateStats(ctx, "")
+	if err != nil {
+		t.Fatalf("GetGateStats failed: %v", err)
+	}
+	if stats.Total != 2 || stats.Approved != 1 || stats.Pending != 1 || stats.MeatProxyCount != 1 || stats.MeatProxyRatio != 0.5 {
+		t.Fatalf("unexpected gate stats: %+v", stats)
+	}
+
+	if err := st.RecordOutboundEvent(ctx, "pr", "publish", "run-g1", now); err != nil {
+		t.Fatalf("RecordOutboundEvent failed: %v", err)
+	}
+	if err := st.RecordOutboundEvent(ctx, "pr", "publish", "run-g1", now.Add(-2*time.Hour)); err != nil {
+		t.Fatalf("RecordOutboundEvent old failed: %v", err)
+	}
+	if err := st.RecordOutboundEvent(ctx, synthToken(t, "xoxb-", 24), "publish", "run-g1", now); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected secret detection in RecordOutboundEvent, got %v", err)
+	}
+	sinceCount, err := st.CountOutboundEventsSince(ctx, "pr", now.Add(-time.Hour))
+	if err != nil || sinceCount != 1 {
+		t.Fatalf("expected 1 outbound event within 1h window, got %d err=%v", sinceCount, err)
+	}
+
+	// Verify read-side SecretBackstop scanning on raw SQLite gates rows.
+	rawDB, err := sql.Open("sqlite", filepath.Join(stateDir, "oap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	if _, err := rawDB.ExecContext(ctx,
+		`INSERT INTO gates (id, run_id, kind, decision, reason, created_at_ns) VALUES ('gate-tamper', 'run-g1', 'taste', 'pending', ?, 1)`,
+		synthToken(t, "sk_live_", 26),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.GetGate(ctx, "gate-tamper"); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected GetGate to block tampered secret, got %v", err)
+	}
+	if _, err := st.ListGates(ctx, store.GateFilter{RunID: "run-g1"}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ListGates to block tampered secret, got %v", err)
+	}
+}

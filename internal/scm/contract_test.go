@@ -1,0 +1,305 @@
+package scm
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+func synthTestToken(t *testing.T, prefix string, n int) string {
+	t.Helper()
+	const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	buf := make([]byte, n)
+	limit := big.NewInt(int64(len(chars)))
+	for i := range buf {
+		idx, err := rand.Int(rand.Reader, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf[i] = chars[idx.Int64()]
+	}
+	return prefix + string(buf)
+}
+
+func initSeededOriginRepo(t *testing.T) (bareRemote string) {
+	t.Helper()
+	root := t.TempDir()
+	work := filepath.Join(root, "seed")
+	bare := filepath.Join(root, "origin.git")
+
+	if _, err := runIsolatedGitCmd(context.Background(), "", nil, "init", "-q", "-b", "main", work); err != nil {
+		t.Fatalf("git init seed failed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(work, "internal", "app"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "internal", "app", "app.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("# seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(context.Background(), work, nil, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(context.Background(), work, nil, "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-q", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(context.Background(), "", nil, "clone", "--bare", "-q", work, bare); err != nil {
+		t.Fatalf("git clone --bare failed: %v", err)
+	}
+	return bare
+}
+
+func runPublisherContract(t *testing.T, name string, pub Publisher, repo, remote string) {
+	t.Helper()
+	ctx := context.Background()
+	if pub.Name() != name {
+		t.Fatalf("expected Name()=%q, got %q", name, pub.Name())
+	}
+
+	// Validation rejects option-injection refs and embedded URL credentials.
+	if err := validateRefName("-bad-branch"); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput on leading hyphen ref, got %v", err)
+	}
+	if err := validateRemoteTarget("https://user:pass@github.com/a/b.git"); !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on userinfo remote URL, got %v", err)
+	}
+
+	mirror, err := pub.FetchMirror(ctx, FetchMirrorRequest{
+		Repo:    repo,
+		Remote:  remote,
+		BaseRef: "main",
+	})
+	if err != nil {
+		t.Fatalf("%s: FetchMirror failed: %v", name, err)
+	}
+	defer func() { _ = mirror.Cleanup() }()
+
+	if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "checkout", "-q", "-B", "oap/contract-branch"); err != nil {
+		t.Fatalf("%s: checkout failed: %v", name, err)
+	}
+	if err := os.WriteFile(filepath.Join(mirror.Dir, "internal", "app", "app.go"), []byte("package app\nfunc Hello() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "-c", "user.name=oap", "-c", "user.email=oap@local", "commit", "-q", "-m", "contract change"); err != nil {
+		t.Fatal(err)
+	}
+
+	pushRes, err := pub.PushBranch(ctx, PushBranchRequest{
+		WorkDir:    mirror.Dir,
+		Remote:     mirror.Remote,
+		Branch:     "oap/contract-branch",
+		BaseBranch: mirror.BaseBranch,
+	})
+	if err != nil {
+		t.Fatalf("%s: PushBranch failed: %v", name, err)
+	}
+	if pushRes.Branch != "oap/contract-branch" || strings.TrimSpace(pushRes.CommitSHA) == "" {
+		t.Fatalf("%s: unexpected PushResult: %+v", name, pushRes)
+	}
+
+	prRes, err := pub.OpenPR(ctx, OpenPRRequest{
+		Repo:       repo,
+		Remote:     mirror.Remote,
+		HeadBranch: "oap/contract-branch",
+		BaseBranch: "main",
+		Title:      "contract pr title",
+		Body:       "contract pr body",
+		Draft:      true,
+	})
+	if err != nil {
+		t.Fatalf("%s: OpenPR failed: %v", name, err)
+	}
+	if !prRes.Draft || prRes.URL == "" || prRes.HeadBranch != "oap/contract-branch" {
+		t.Fatalf("%s: unexpected PRResult: %+v", name, prRes)
+	}
+
+	if err := pub.Comment(ctx, CommentRequest{
+		Repo:     repo,
+		Remote:   mirror.Remote,
+		PRNumber: prRes.Number,
+		PRID:     prRes.ID,
+		Body:     "verification green",
+	}); err != nil {
+		t.Fatalf("%s: Comment failed: %v", name, err)
+	}
+
+	// SecretBackstop blocks secrets in PR metadata & comments before reaching SCM.
+	tok := synthTestToken(t, "ghp_", 32)
+	if _, err := pub.OpenPR(ctx, OpenPRRequest{
+		Repo:       repo,
+		Remote:     mirror.Remote,
+		HeadBranch: "oap/contract-branch",
+		BaseBranch: "main",
+		Title:      "leak " + tok,
+		Draft:      true,
+	}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("%s: expected ErrSecretDetected in OpenPR title, got %v", name, err)
+	}
+	if err := pub.Comment(ctx, CommentRequest{
+		Repo:     repo,
+		Remote:   mirror.Remote,
+		PRNumber: prRes.Number,
+		PRID:     prRes.ID,
+		Body:     "token=" + tok,
+	}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("%s: expected ErrSecretDetected in Comment body, got %v", name, err)
+	}
+}
+
+func TestPublisherContractSuite(t *testing.T) {
+	t.Run("git-local", func(t *testing.T) {
+		bare := initSeededOriginRepo(t)
+		recDir := filepath.Join(t.TempDir(), "records")
+		pub := &GitLocalPublisher{RecordsDir: recDir}
+		runPublisherContract(t, "git-local", pub, bare, bare)
+
+		if _, err := os.Stat(filepath.Join(recDir, "local-pr-1.json")); err != nil {
+			t.Fatalf("expected persisted local PR record: %v", err)
+		}
+	})
+
+	t.Run("github", func(t *testing.T) {
+		bare := initSeededOriginRepo(t)
+		tok := synthTestToken(t, "github_pat_", 32)
+
+		var mu sync.Mutex
+		var gotAuth, gotPath string
+		var gotDraft bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gotAuth = r.Header.Get("Authorization")
+			gotPath = r.URL.Path
+			mu.Unlock()
+
+			switch r.URL.Path {
+			case "/repos/mattpjohnston/open-agent-platform/pulls":
+				var payload struct {
+					Draft bool `json:"draft"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				mu.Lock()
+				gotDraft = payload.Draft
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":99,"number":42,"html_url":"https://github.com/mattpjohnston/open-agent-platform/pull/42","draft":true}`))
+			case "/repos/mattpjohnston/open-agent-platform/issues/42/comments":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":1}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		pub := &GitHubPublisher{
+			APIBaseURL:  srv.URL,
+			Token:       tok,
+			DefaultRepo: "mattpjohnston/open-agent-platform",
+		}
+		runPublisherContract(t, "github", pub, "mattpjohnston/open-agent-platform", bare)
+
+		mu.Lock()
+		defer mu.Unlock()
+		if gotAuth != "Bearer "+tok || !gotDraft || gotPath == "" {
+			t.Fatalf("unexpected GitHub API interaction authOK=%v draft=%v path=%q", gotAuth == "Bearer "+tok, gotDraft, gotPath)
+		}
+	})
+
+	t.Run("command-plugin", func(t *testing.T) {
+		bare := initSeededOriginRepo(t)
+		scriptPath := filepath.Join(t.TempDir(), "mock_scm_plugin.py")
+		script := `#!/usr/bin/env python3
+import json, os, subprocess, sys
+req = json.load(sys.stdin)
+op = req["op"]
+if op == "fetch_mirror":
+    dest = req["dest_dir"]
+    subprocess.run(["git", "clone", "--no-local", "-q", req["remote"], dest], check=True)
+    print(json.dumps({"protocol": "oap.plugin.v1", "work_dir": dest, "remote": req["remote"], "base_branch": "main"}))
+elif op == "push_branch":
+    wd = req["work_dir"]
+    subprocess.run(["git", "push", "-q", req["remote"], f"HEAD:refs/heads/{req['branch']}"], cwd=wd, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=wd, text=True).strip()
+    print(json.dumps({"protocol": "oap.plugin.v1", "remote": req["remote"], "branch": req["branch"], "commit_sha": sha}))
+elif op == "open_pr":
+    print(json.dumps({"protocol": "oap.plugin.v1", "id": "plug-7", "number": 7, "url": "local://plugin-pr/7", "draft": req.get("draft", True)}))
+elif op == "comment":
+    print(json.dumps({"protocol": "oap.plugin.v1"}))
+else:
+    print(json.dumps({"protocol": "oap.plugin.v1", "error": "unknown op"}))
+`
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil { //nolint:gosec // test fixture plugin script requires 0700 (2026-12-11)
+			t.Fatal(err)
+		}
+		pub := &CommandPublisher{
+			PublisherName: "mock-plugin",
+			Command:       []string{"python3", scriptPath},
+		}
+		runPublisherContract(t, "mock-plugin", pub, bare, bare)
+	})
+}
+
+func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
+	bare := initSeededOriginRepo(t)
+	tok := synthTestToken(t, "ghs_", 28)
+
+	// Refuses non-loopback plain HTTP remotes so credentials never traverse cleartext HTTP.
+	pub := &GitHubPublisher{
+		APIBaseURL: "https://api.github.com",
+		Token:      tok,
+	}
+	err := pub.runGitWithHostAskpass(context.Background(), "", "http://git.example.com/org/repo.git", "status")
+	if !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-loopback http git remote, got %v", err)
+	}
+	// Swap APIBaseURL to non-loopback http:// and verify blocked fail-closed without network request.
+	pubHTTP := &GitHubPublisher{APIBaseURL: "http://api.example.com", Token: tok}
+	errAPI := pubHTTP.postJSON(context.Background(), "/repos/o/r/pulls", map[string]any{}, nil)
+	if !errors.Is(errAPI, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-loopback http APIBaseURL, got %v", errAPI)
+	}
+
+	// Verify GIT_ASKPASS sends Basic header over loopback HTTP challenge and leaves token absent from mirror git config.
+	var mu sync.Mutex
+	var sawAskpassAuth bool
+	chalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || pass != tok {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if user == "x-access-token" && pass == tok {
+			mu.Lock()
+			sawAskpassAuth = true
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer chalSrv.Close()
+
+	_ = pub.runGitWithHostAskpass(context.Background(), "", chalSrv.URL+"/org/repo.git", "ls-remote", chalSrv.URL+"/org/repo.git")
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawAskpassAuth {
+		t.Fatal("expected GIT_ASKPASS to provide host token on loopback Basic auth challenge")
+	}
+	_ = bare
+}

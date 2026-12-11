@@ -228,25 +228,55 @@ func (d GateDecision) Valid() bool {
 	return d == GateDecisionPending || d == GateDecisionApproved || d == GateDecisionRejected
 }
 
+// IsTerminal reports whether d is a finalized gate decision.
+func (d GateDecision) IsTerminal() bool {
+	switch d {
+	case GateDecisionApproved, GateDecisionRejected:
+		return true
+	case GateDecisionPending:
+		return false
+	default:
+		return false
+	}
+}
+
+// CanTransitionTo reports whether transitioning from d to next is legal.
+func (d GateDecision) CanTransitionTo(next GateDecision) bool {
+	if d != GateDecisionPending {
+		return false
+	}
+	return next == GateDecisionApproved || next == GateDecisionRejected
+}
+
 // Gate represents a human-attention checkpoint for a run.
 type Gate struct {
-	ID         string       `json:"id"`
-	RunID      string       `json:"run_id"`
-	Kind       GateKind     `json:"kind"`
-	Decision   GateDecision `json:"decision"`
-	Reason     string       `json:"reason,omitempty"`
-	CreatedAt  time.Time    `json:"created_at"`
-	ResolvedAt time.Time    `json:"resolved_at,omitempty"`
-	ResolvedBy string       `json:"resolved_by,omitempty"`
+	ID             string            `json:"id"`
+	RunID          string            `json:"run_id"`
+	Kind           GateKind          `json:"kind"`
+	Decision       GateDecision      `json:"decision"`
+	Assignee       string            `json:"assignee,omitempty"`
+	Channel        string            `json:"channel,omitempty"`
+	Reason         string            `json:"reason,omitempty"`
+	ResolutionNote string            `json:"resolution_note,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	ResolvedAt     time.Time         `json:"resolved_at,omitempty"`
+	ResolvedBy     string            `json:"resolved_by,omitempty"`
 }
 
 // Validate checks structural invariants for a Gate value.
 func (g Gate) Validate() error {
-	if strings.TrimSpace(g.ID) == "" {
-		return errors.New("gate id must not be empty")
+	if _, err := NewGateID(g.ID); err != nil {
+		return errors.New("invalid gate id")
 	}
-	if strings.TrimSpace(g.RunID) == "" {
-		return errors.New("gate run_id must not be empty")
+	if _, err := NewRunID(g.RunID); err != nil {
+		return errors.New("invalid gate run_id")
+	}
+	if hasASCIIControlChars(g.Assignee) || hasASCIIControlChars(g.Channel) || hasASCIIControlChars(g.ResolvedBy) {
+		return errors.New("gate identifier field contains control characters")
+	}
+	if strings.ContainsRune(g.Reason, '\x00') || strings.ContainsRune(g.ResolutionNote, '\x00') {
+		return errors.New("gate text contains NUL byte")
 	}
 	if !g.Kind.Valid() {
 		return errors.New("invalid gate kind")
@@ -257,10 +287,49 @@ func (g Gate) Validate() error {
 	if g.CreatedAt.IsZero() {
 		return errors.New("gate created_at must not be zero")
 	}
+	if g.Decision == GateDecisionPending && !g.ResolvedAt.IsZero() {
+		return errors.New("pending gate must not record resolved_at")
+	}
 	if g.Decision != GateDecisionPending && g.ResolvedAt.IsZero() {
 		return errors.New("resolved gate must record resolved_at")
 	}
 	return nil
+}
+
+// Resolve transitions a pending gate monotonically to approved or rejected.
+func (g *Gate) Resolve(decision GateDecision, actor, note string, at time.Time) error {
+	if g == nil {
+		return errors.New("gate must not be nil")
+	}
+	actor = strings.TrimSpace(actor)
+	if actor == "" || hasASCIIControlChars(actor) {
+		return errors.New("gate resolver must not be empty or contain control characters")
+	}
+	if strings.ContainsRune(note, '\x00') {
+		return errors.New("gate resolution note must not contain NUL bytes")
+	}
+	if at.IsZero() {
+		return errors.New("gate resolution timestamp must not be zero")
+	}
+	if !g.Decision.CanTransitionTo(decision) {
+		return errors.New("gate can only transition once from pending to approved or rejected")
+	}
+	g.Decision = decision
+	g.ResolvedBy = actor
+	g.ResolutionNote = note
+	g.ResolvedAt = at.UTC()
+	return nil
+}
+
+// GateStats summarizes gate queue volume, including meat_proxy infrastructure gaps.
+type GateStats struct {
+	Total          int              `json:"total"`
+	Pending        int              `json:"pending"`
+	Approved       int              `json:"approved"`
+	Rejected       int              `json:"rejected"`
+	ByKind         map[GateKind]int `json:"by_kind"`
+	MeatProxyCount int              `json:"meat_proxy_count"`
+	MeatProxyRatio float64          `json:"meat_proxy_ratio"`
 }
 
 // AuditEntry captures one append-only host boundary audit event without secrets.
@@ -335,15 +404,143 @@ func (s ProviderSpec) Validate() error {
 	return nil
 }
 
+// PacingBudget bounds unattended human attention load and outbound channel frequency.
+type PacingBudget struct {
+	MaxPendingPerHuman        int `json:"max_pending_per_human,omitempty" yaml:"max_pending_per_human,omitempty"`
+	MaxOutboundPerChannelHour int `json:"max_outbound_per_channel_hour,omitempty" yaml:"max_outbound_per_channel_hour,omitempty"`
+}
+
+// Validate checks that pacing limits are non-negative.
+func (b PacingBudget) Validate() error {
+	if b.MaxPendingPerHuman < 0 || b.MaxOutboundPerChannelHour < 0 {
+		return errors.New("repo config pacing_budget limits must be non-negative")
+	}
+	return nil
+}
+
+// ParseWeekday parses a weekday abbreviation or full name into time.Weekday.
+func ParseWeekday(raw string) (time.Weekday, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "sun", "sunday":
+		return time.Sunday, true
+	case "mon", "monday":
+		return time.Monday, true
+	case "tue", "tuesday":
+		return time.Tuesday, true
+	case "wed", "wednesday":
+		return time.Wednesday, true
+	case "thu", "thursday":
+		return time.Thursday, true
+	case "fri", "friday":
+		return time.Friday, true
+	case "sat", "saturday":
+		return time.Saturday, true
+	default:
+		return time.Sunday, false
+	}
+}
+
+// ParseClockMinutes parses strict 24-hour "HH:MM" strings into minutes since midnight [0, 1440).
+func ParseClockMinutes(raw string) (int, bool) {
+	if len(raw) != 5 || raw[2] != ':' {
+		return 0, false
+	}
+	if raw[0] < '0' || raw[0] > '9' || raw[1] < '0' || raw[1] > '9' || raw[3] < '0' || raw[3] > '9' || raw[4] < '0' || raw[4] > '9' {
+		return 0, false
+	}
+	hh := int(raw[0]-'0')*10 + int(raw[1]-'0')
+	mm := int(raw[3]-'0')*10 + int(raw[4]-'0')
+	if hh > 23 || mm > 59 {
+		return 0, false
+	}
+	return hh*60 + mm, true
+}
+
+func isValidTimezoneSpec(tz string) bool {
+	if tz == "" || tz == "UTC" || tz == "Local" {
+		return true
+	}
+	if strings.HasPrefix(tz, "UTC") && len(tz) == 9 && (tz[3] == '+' || tz[3] == '-') {
+		return isValidOffsetPair(tz[4:])
+	}
+	if len(tz) == 6 && (tz[0] == '+' || tz[0] == '-') {
+		return isValidOffsetPair(tz[1:])
+	}
+	if len(tz) > 64 || strings.HasPrefix(tz, "/") || strings.HasSuffix(tz, "/") || strings.Contains(tz, "..") || strings.Contains(tz, "//") {
+		return false
+	}
+	for i := 0; i < len(tz); i++ {
+		b := tz[i]
+		isAlnum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if !isAlnum && b != '/' && b != '_' && b != '-' && b != '+' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidOffsetPair(hhmm string) bool {
+	if len(hhmm) != 5 || hhmm[2] != ':' {
+		return false
+	}
+	for _, idx := range []int{0, 1, 3, 4} {
+		if hhmm[idx] < '0' || hhmm[idx] > '9' {
+			return false
+		}
+	}
+	hh := int(hhmm[0]-'0')*10 + int(hhmm[1]-'0')
+	mm := int(hhmm[3]-'0')*10 + int(hhmm[4]-'0')
+	return hh <= 14 && mm < 60 && (hh != 14 || mm == 0)
+}
+
+// PublishWindow restricts unattended chore publishing to active weekdays and local hours.
+type PublishWindow struct {
+	Timezone string   `json:"timezone,omitempty" yaml:"timezone,omitempty"`
+	Days     []string `json:"days,omitempty" yaml:"days,omitempty"`
+	Start    string   `json:"start,omitempty" yaml:"start,omitempty"`
+	End      string   `json:"end,omitempty" yaml:"end,omitempty"`
+}
+
+// Validate checks timezone syntax, weekday labels, and HH:MM clock bounds.
+func (w PublishWindow) Validate() error {
+	tz := strings.TrimSpace(w.Timezone)
+	if hasASCIIControlChars(w.Timezone) || !isValidTimezoneSpec(tz) {
+		return errors.New("repo config publish_window timezone is invalid")
+	}
+	for _, d := range w.Days {
+		if _, ok := ParseWeekday(d); !ok {
+			return errors.New("repo config publish_window contains invalid weekday")
+		}
+	}
+	start := strings.TrimSpace(w.Start)
+	end := strings.TrimSpace(w.End)
+	if (start == "") != (end == "") {
+		return errors.New("repo config publish_window start and end must both be set or both be empty")
+	}
+	if start != "" {
+		startMin, ok1 := ParseClockMinutes(start)
+		endMin, ok2 := ParseClockMinutes(end)
+		if !ok1 || !ok2 {
+			return errors.New("repo config publish_window must use 24h HH:MM format")
+		}
+		if startMin == endMin {
+			return errors.New("repo config publish_window start and end must differ")
+		}
+	}
+	return nil
+}
+
 // RepoConfig defines optional repository-owned settings from .oap.yaml.
 type RepoConfig struct {
-	Image        string   `json:"image,omitempty" yaml:"image,omitempty"`
-	Dockerfile   string   `json:"dockerfile,omitempty" yaml:"dockerfile,omitempty"`
-	Setup        []string `json:"setup,omitempty" yaml:"setup,omitempty"`
-	Verify       string   `json:"verify,omitempty" yaml:"verify,omitempty"`
-	Harness      string   `json:"harness,omitempty" yaml:"harness,omitempty"`
-	AllowedPaths []string `json:"allowed_paths,omitempty" yaml:"allowed_paths,omitempty"`
-	DeniedPaths  []string `json:"denied_paths,omitempty" yaml:"denied_paths,omitempty"`
+	Image         string         `json:"image,omitempty" yaml:"image,omitempty"`
+	Dockerfile    string         `json:"dockerfile,omitempty" yaml:"dockerfile,omitempty"`
+	Setup         []string       `json:"setup,omitempty" yaml:"setup,omitempty"`
+	Verify        string         `json:"verify,omitempty" yaml:"verify,omitempty"`
+	Harness       string         `json:"harness,omitempty" yaml:"harness,omitempty"`
+	AllowedPaths  []string       `json:"allowed_paths,omitempty" yaml:"allowed_paths,omitempty"`
+	DeniedPaths   []string       `json:"denied_paths,omitempty" yaml:"denied_paths,omitempty"`
+	PacingBudget  *PacingBudget  `json:"pacing_budget,omitempty" yaml:"pacing_budget,omitempty"`
+	PublishWindow *PublishWindow `json:"publish_window,omitempty" yaml:"publish_window,omitempty"`
 }
 
 func hasControlBytes(s string) bool {
@@ -404,6 +601,16 @@ func (c RepoConfig) Validate() error {
 	for _, p := range c.DeniedPaths {
 		if strings.TrimSpace(p) == "" || hasControlBytes(p) || strings.Contains(p, "..") {
 			return errors.New("repo config denied_paths contains invalid entry")
+		}
+	}
+	if c.PacingBudget != nil {
+		if err := c.PacingBudget.Validate(); err != nil {
+			return err
+		}
+	}
+	if c.PublishWindow != nil {
+		if err := c.PublishWindow.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil
