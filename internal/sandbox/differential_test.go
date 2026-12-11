@@ -18,6 +18,12 @@ func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
 		"../outside.txt",
 		"/etc/cron.d/pwn",
 		`".mcp\056json"`,
+		"x/../outside.txt",
+		"x/..",
+		"x/./../outside.txt",
+		"a/.git/../outside.txt",
+		"b/dir/../outside.txt",
+		"x//etc/passwd",
 	}
 	badModes := []string{
 		"120000",
@@ -101,7 +107,8 @@ func TestGitApplyOutputViolatesPolicy(t *testing.T) {
 		"1\t0\t{.mcp.json\n create {.mcp.json\n",
 		"1\t0\t1 .mcp.json\n create 1 .mcp.json\n",
 		"1\t0\ta{..}b\n create a{..}b\n",
-		"1\t0\t\"foo .git\"\n create \"foo .git\"\n",
+		"1\t0\t\"\\\"foo .git\\\"\"\n create \"foo .git\"\n",
+		"1\t0\t\"\\\".mcp.json\\\"\"\n create \".mcp.json\"\n",
 		"1\t0\tfile mode 999\n create mode 100644 file mode 999\n",
 		"1\t0\ta /b\n create mode 100755 a /b\n",
 		"1\t0\ta => .mcp.json\n create a => .mcp.json\n",
@@ -110,6 +117,7 @@ func TestGitApplyOutputViolatesPolicy(t *testing.T) {
 		"0\t0\tx => .git\n mode change 100644 => 100755 x => .git\n",
 		"0\t0\tb/x}/y\n rename a/{.mcp.json => b/x}/y (100%)\n",
 		"1\t0\tdir/{old => .mcp.json}\n create dir/{old => .mcp.json}\n",
+		"1\t0\ta\tb\n create a\tb\n",
 	}
 	for _, s := range benign {
 		if gitApplyOutputViolatesPolicy(s) {

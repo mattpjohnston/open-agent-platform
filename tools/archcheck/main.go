@@ -381,7 +381,7 @@ func resolveImportLocalName(imp *ast.ImportSpec, impPath string) string {
 		parent := path.Base(path.Dir(impPath))
 		return sanitizePkgIdent(parent)
 	}
-	if idx := strings.IndexByte(base, '.'); idx > 0 && versionSuffixRe.MatchString("v"+base[idx+1:]) {
+	if idx := strings.IndexByte(base, '.'); idx > 0 && versionSuffixRe.MatchString(base[idx+1:]) {
 		return sanitizePkgIdent(base[:idx])
 	}
 	return sanitizePkgIdent(base)

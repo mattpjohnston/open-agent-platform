@@ -195,6 +195,18 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 			wantSub: "dynamic or non-constant field reason in BoundaryError",
 		},
 		{
+			name: "gopkg.in yaml.v3 selector does not mask dead internal method",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "go.mod"), []byte("module github.com/mattpjohnston/open-agent-platform\n\ngo 1.27\n\nrequire (\n\tgithub.com/spf13/cobra v1.10.2\n\tgopkg.in/yaml.v3 v3.0.1\n)\n"), 0o600)
+				_ = os.WriteFile(filepath.Join(root, "internal/domain/deadmethod.go"), []byte("package domain\nfunc (Model) Unmarshal() {}\n"), 0o600)
+				proxyDir := filepath.Join(root, "internal/proxy")
+				_ = os.MkdirAll(proxyDir, 0o750)
+				_ = os.WriteFile(filepath.Join(proxyDir, "cfg.go"), []byte("package proxy\nimport \"gopkg.in/yaml.v3\"\nfunc Load(b []byte, v any) error { return yaml.Unmarshal(b, v) }\n"), 0o600)
+			},
+			wantSub: "dead exported symbol internal/domain.Unmarshal",
+		},
+		{
 			name: "math/rand in production code",
 			mutate: func(t *testing.T, root string) {
 				t.Helper()

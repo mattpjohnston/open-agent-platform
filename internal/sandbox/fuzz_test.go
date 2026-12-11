@@ -51,6 +51,21 @@ func isAllowedSummaryMode(tok string) bool {
 	return tok == "100644" || tok == "100755" || tok == "0100644" || tok == "0100755"
 }
 
+func isNumstatMetric(tok string) bool {
+	if tok == "-" {
+		return true
+	}
+	if tok == "" {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < '0' || tok[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func unquoteGitPathLiteral(raw string) string {
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
 		if unq, err := strconv.Unquote(raw); err == nil {
@@ -60,15 +75,14 @@ func unquoteGitPathLiteral(raw string) string {
 	return raw
 }
 
-func isUnsafeLiteralPath(raw string) bool {
-	p := unquoteGitPathLiteral(raw)
+func isUnsafeLiteralPath(p string) bool {
 	if p == "" {
 		return false
 	}
 	if strings.HasPrefix(p, "/") {
 		return true
 	}
-	// Split strictly on path separators '/' and '\' — preserve spaces and braces inside filenames.
+	// Split strictly on path separators '/' and '\' — never spaces, braces, or quotes.
 	toks := strings.FieldsFunc(p, func(r rune) bool {
 		return r == '/' || r == '\\'
 	})
@@ -100,7 +114,7 @@ func stripSummarySimilaritySuffix(spec string) string {
 func expandGitRenameCopyPaths(spec string, numstatPaths map[string]bool) []string {
 	cleanSpec := stripSummarySimilaritySuffix(spec)
 	var out []string
-	// Locate brace-expanded `prefix{old => new}suffix` using valid `/` segment boundaries.
+	// Summary lines already contain unquoted paths — do NOT C-unquote here.
 	for arrowOffset := 0; arrowOffset < len(cleanSpec); {
 		relArrow := strings.Index(cleanSpec[arrowOffset:], " => ")
 		if relArrow < 0 {
@@ -125,7 +139,7 @@ func expandGitRenameCopyPaths(spec string, numstatPaths map[string]bool) []strin
 					if part == "" && strings.HasSuffix(prefix, "/") && strings.HasPrefix(suffix, "/") {
 						joined = prefix + suffix[1:]
 					}
-					return unquoteGitPathLiteral(joined)
+					return joined
 				}
 				oldPath := buildPart(oldPart)
 				newPath := buildPart(newPart)
@@ -144,8 +158,8 @@ func expandGitRenameCopyPaths(spec string, numstatPaths map[string]bool) []strin
 			break
 		}
 		arrowIdx := arrowOffset + relArrow
-		left := unquoteGitPathLiteral(cleanSpec[:arrowIdx])
-		right := unquoteGitPathLiteral(cleanSpec[arrowIdx+4:])
+		left := cleanSpec[:arrowIdx]
+		right := cleanSpec[arrowIdx+4:]
 		if len(numstatPaths) == 0 || numstatPaths[right] {
 			return []string{left, right}
 		}
@@ -155,7 +169,7 @@ func expandGitRenameCopyPaths(spec string, numstatPaths map[string]bool) []strin
 	if len(out) > 0 {
 		return out
 	}
-	return []string{unquoteGitPathLiteral(cleanSpec)}
+	return []string{cleanSpec}
 }
 
 func gitApplyOutputViolatesPolicy(summary string) bool {
@@ -163,21 +177,22 @@ func gitApplyOutputViolatesPolicy(summary string) bool {
 	numstatPaths := make(map[string]bool)
 	isNumstat := make([]bool, len(lines))
 
-	// Pass 1: Check --numstat lines (<add>\t<del>\t<path>) verbatim without space trimming or arrow splitting.
+	// Pass 1: --numstat lines (`<add>\t<del>\t<path>`) C-quote special filenames, so unquote once here.
 	for i, rawLine := range lines {
 		if rawLine == "" {
 			continue
 		}
-		if cols := strings.SplitN(rawLine, "\t", 3); len(cols) == 3 {
+		if cols := strings.SplitN(rawLine, "\t", 3); len(cols) == 3 && isNumstatMetric(cols[0]) && isNumstatMetric(cols[1]) {
 			isNumstat[i] = true
-			if isUnsafeLiteralPath(cols[2]) {
+			decodedPath := unquoteGitPathLiteral(cols[2])
+			if isUnsafeLiteralPath(decodedPath) {
 				return true
 			}
-			numstatPaths[unquoteGitPathLiteral(cols[2])] = true
+			numstatPaths[decodedPath] = true
 		}
 	}
 
-	// Pass 2: Check --summary lines cleanly by exact summary verb without stripping filename leading spaces.
+	// Pass 2: --summary lines always print literal unquoted paths; check them verbatim without unquoting.
 	for i, rawLine := range lines {
 		if rawLine == "" || isNumstat[i] {
 			continue
@@ -247,10 +262,15 @@ func FuzzValidatePluginDiffSafe(f *testing.F) {
 	f.Add([]byte("--- /dev/null\n+++ b/a => .mcp.json\n@@ -0,0 +1 @@\n+x\n"))
 	f.Add([]byte("--- /dev/null\n+++ \"b/.mcp.json (100%)\"\n@@ -0,0 +1 @@\n+x\n"))
 	f.Add([]byte("--- /dev/null\n+++ \"b/ .mcp.json\"\n@@ -0,0 +1 @@\n+x\n"))
+	f.Add([]byte("--- /dev/null\n+++ \"b/\\\".mcp.json\\\"\"\n@@ -0,0 +1 @@\n+x\n"))
 	f.Add([]byte("diff --git \"a/x => .git\" \"b/x => .git\"\nold mode 100644\nnew mode 100755\n"))
 	f.Add([]byte("diff --git a/a/{.mcp.json b/b/x}/y\nsimilarity index 100%\nrename from a/{.mcp.json\nrename to b/x}/y\n"))
 	f.Add([]byte("diff --git a/dir/.mcp.json b/dir/a}b\nsimilarity index 100%\nrename from dir/.mcp.json\nrename to dir/a}b\n"))
 	f.Add([]byte("--- /dev/null\n+++ x//etc/passwd\n@@ -0,0 +1 @@\n+pwn\n"))
+	f.Add([]byte("--- /dev/null\n+++ x/../foo\n@@ -0,0 +1 @@\n+pwn\n"))
+	f.Add([]byte("--- /dev/null\n+++ x/..\n@@ -0,0 +1 @@\n+pwn\n"))
+	f.Add([]byte("--- /dev/null\n+++ x/./../foo\n@@ -0,0 +1 @@\n+pwn\n"))
+	f.Add([]byte("--- /dev/null\n+++ a/.git/../foo\n@@ -0,0 +1 @@\n+pwn\n"))
 	f.Add([]byte(" --- /dev/null\n +++ b/.mcp.json\n @@ -0,0 +1 @@\n +{}\n"))
 	f.Add([]byte("*** a/.git/config\t2026-12-10 ****\n--- b/ok.txt\n"))
 	f.Add([]byte("--- 0\n+++ 1.mCp.json\n@@ -0,0 +0 @@\n+\n"))

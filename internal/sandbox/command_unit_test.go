@@ -130,6 +130,11 @@ func TestCommandDiffParserAndRunnerEdges(t *testing.T) {
 		{"unified_embedded_quote", "+++ a\"b\n", security.ErrPathDenied},
 		{"unified_bad_cquote_escape", "+++ \"b/\\q\"\n", security.ErrPathDenied},
 		{"double_slash_p1_abs", "--- /dev/null\n+++ x//etc/passwd\n@@ -0,0 +1 @@\n+pwn\n", security.ErrPathDenied},
+		{"dotdot_p1_escape", "--- /dev/null\n+++ x/../foo\n@@ -0,0 +1 @@\n+pwn\n", security.ErrPathDenied},
+		{"dotdot_p1_root", "--- /dev/null\n+++ x/..\n@@ -0,0 +1 @@\n+pwn\n", security.ErrPathDenied},
+		{"dotdot_p1_dot_prefix", "--- /dev/null\n+++ x/./../foo\n@@ -0,0 +1 @@\n+pwn\n", security.ErrPathDenied},
+		{"dotdot_git_canceled", "--- /dev/null\n+++ a/.git/../foo\n@@ -0,0 +1 @@\n+pwn\n", security.ErrPathDenied},
+		{"dotdot_b_canceled", "--- /dev/null\n+++ b/dir/../foo\n@@ -0,0 +1 @@\n+pwn\n", security.ErrPathDenied},
 		{"nul_byte_in_hunk", "--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+\x00\n", security.ErrPathDenied},
 	}
 	for _, tc := range invalidDiffs {

@@ -748,6 +748,11 @@ func checkPluginDiffPath(raw string) error {
 	if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "//") {
 		return security.PathDeniedError("plugin diff references absolute path")
 	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if strings.EqualFold(seg, ".mcp.json") || strings.EqualFold(seg, ".git") || seg == ".." {
+			return security.PathDeniedError("plugin diff references forbidden path")
+		}
+	}
 	for _, seg := range strings.Split(path.Clean(trimmed), "/") {
 		if strings.EqualFold(seg, ".mcp.json") || strings.EqualFold(seg, ".git") || seg == ".." {
 			return security.PathDeniedError("plugin diff references forbidden path")
