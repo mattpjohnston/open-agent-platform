@@ -1,0 +1,224 @@
+package scm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
+)
+
+func seedRunAndDiff(t *testing.T, st store.Store, runID string, mode domain.RunMode, status domain.RunStatus, repo string, patch []byte) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
+	if err := st.CreateRun(ctx, domain.Run{
+		ID:        runID,
+		Mode:      mode,
+		Status:    status,
+		Repo:      repo,
+		Harness:   "exec",
+		Runner:    "direct",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(patch) > 0 {
+		if err := st.SaveDiff(ctx, runID, patch); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
+	bare := initSeededOriginRepo(t)
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	goodPatch := []byte(`diff --git a/internal/app/app.go b/internal/app/app.go
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -1 +1,2 @@
+ package app
++func Published() {}
+`)
+	seedRunAndDiff(t, st, "run-craft-ok", domain.RunModeCraft, domain.RunStatusSucceeded, bare, goodPatch)
+	seedRunAndDiff(t, st, "run-chore-ok", domain.RunModeChore, domain.RunStatusSucceeded, bare, goodPatch)
+	seedRunAndDiff(t, st, "run-bad-scope", domain.RunModeChore, domain.RunStatusSucceeded, bare, []byte("diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-# seed\n+# changed\n"))
+	seedRunAndDiff(t, st, "run-failed", domain.RunModeChore, domain.RunStatusFailed, bare, goodPatch)
+
+	tok := synthTestToken(t, "github_pat_", 32)
+	var apiHitCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHitCount++
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":1,"number":12,"html_url":"https://github.com/mattpjohnston/open-agent-platform/pull/12","draft":true}`))
+	}))
+	defer srv.Close()
+
+	// Set host process credentials to prove repo `verify` runs in stripped env without them!
+	t.Setenv("GITHUB_TOKEN", tok)
+	t.Setenv("ANTHROPIC_API_KEY", synthTestToken(t, "sk-ant-", 24))
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	auditLog, err := security.OpenAuditLog(auditPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	closedNow := time.Date(2026, 12, 11, 2, 0, 0, 0, time.UTC) // 02:00 UTC
+	openNow := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)  // 12:00 UTC
+	window := &domain.PublishWindow{Timezone: "UTC", Days: []string{"fri"}, Start: "09:00", End: "17:00"}
+	budget := &domain.PacingBudget{MaxPendingPerHuman: 1, MaxOutboundPerChannelHour: 1}
+
+	pipe := &PublishPipeline{
+		Store: st,
+		Publisher: &GitHubPublisher{
+			APIBaseURL:  srv.URL,
+			Token:       tok,
+			DefaultRepo: "mattpjohnston/open-agent-platform",
+		},
+		AuditLog: auditLog,
+		Now:      func() time.Time { return closedNow },
+	}
+
+	ctx := context.Background()
+
+	// 1. Failed runs are blocked before touching repo/remote.
+	if _, err := pipe.Execute(ctx, PublishRequest{RunID: "run-failed", Draft: true}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked for non-succeeded run, got %v", err)
+	}
+
+	// 2. Out-of-scope diff fails closed.
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:        "run-bad-scope",
+		AllowedPaths: []string{"internal/**"},
+		Draft:        true,
+	}); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected ErrPathDenied for out-of-scope diff, got %v", err)
+	}
+
+	// 3. Chore mode blocked outside publish_window.
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-chore-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		AllowedPaths:  []string{"internal/**"},
+		PublishWindow: window,
+		Draft:         true,
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked outside chore publish_window, got %v", err)
+	}
+
+	// 4. Verify failure blocks push & PR cleanly.
+	pipe.Now = func() time.Time { return openNow }
+	prevHits := apiHitCount
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-chore-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		AllowedPaths:  []string{"internal/**"},
+		PublishWindow: window,
+		VerifyCommand: "false",
+		Draft:         true,
+	}); !errors.Is(err, security.ErrVerifyFailed) {
+		t.Fatalf("expected ErrVerifyFailed when repo verify fails, got %v", err)
+	}
+	if apiHitCount != prevHits {
+		t.Fatal("PR API must not be invoked when verify fails")
+	}
+
+	// 5. Verify command executes strictly without host tokens, and host push+PR succeed inside window.
+	envMarker := filepath.Join(t.TempDir(), "verify-env.txt")
+	verifyScript := `test -z "${GITHUB_TOKEN:-}" && test -z "${ANTHROPIC_API_KEY:-}" && test -z "${OAP_GIT_ASKPASS_TOKEN:-}" && test -z "${GIT_ASKPASS:-}" && env > "` + envMarker + `"`
+	res, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-chore-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		AllowedPaths:  []string{"internal/**"},
+		PublishWindow: window,
+		PacingBudget:  budget,
+		VerifyCommand: verifyScript,
+		Draft:         true,
+	})
+	if err != nil {
+		t.Fatalf("expected chore publish to succeed inside open window: %v", err)
+	}
+	if !res.Verified || !res.PR.Draft || res.PR.Number != 12 || res.Branch != "oap/run-chore-ok" {
+		t.Fatalf("unexpected PublishResult: %+v", res)
+	}
+	envBytes, err := os.ReadFile(envMarker) //nolint:gosec // reading temp verify env output from this test (2026-12-11)
+	if err != nil || strings.Contains(string(envBytes), tok) {
+		t.Fatalf("verify env missing or leaked token: err=%v", err)
+	}
+
+	// 6. Second Chore publish within 1h saturates MaxOutboundPerChannelHour=1 -> ErrGateBlocked.
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-chore-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		Branch:        "oap/run-chore-ok-2",
+		AllowedPaths:  []string{"internal/**"},
+		PublishWindow: window,
+		PacingBudget:  budget,
+		Draft:         true,
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked on saturated chore outbound pacing, got %v", err)
+	}
+
+	// 7. Craft Mode has zero pacing/window caps EVEN when closed window + saturated budget passed.
+	pipe.Now = func() time.Time { return closedNow }
+	craftRes, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-craft-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		AllowedPaths:  []string{"internal/**"},
+		PublishWindow: window,
+		PacingBudget:  budget,
+		Draft:         true,
+	})
+	if err != nil || craftRes.Mode != domain.RunModeCraft {
+		t.Fatalf("craft mode must never be blocked by pacing/window caps, got res=%+v err=%v", craftRes, err)
+	}
+
+	// 8. Secret in verify stdout or PR title fails closed, and AuditLog stays clean and readable.
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:  "run-craft-ok",
+		Remote: bare,
+		Repo:   "mattpjohnston/open-agent-platform",
+		Title:  "secret " + tok,
+		Draft:  true,
+	}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected in PR title, got %v", err)
+	}
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-craft-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		Branch:        "oap/run-craft-secret-out",
+		VerifyCommand: "echo " + synthTestToken(t, "ghp_", 28),
+		Draft:         true,
+	}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected when verify stdout leaks secret, got %v", err)
+	}
+
+	entries, err := auditLog.ReadAll()
+	if err != nil || len(entries) < 4 {
+		t.Fatalf("expected readable secret-checked audit entries, got len=%d err=%v", len(entries), err)
+	}
+}

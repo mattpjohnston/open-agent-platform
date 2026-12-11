@@ -271,6 +271,26 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 			},
 			wantSub: "AGENTS.md has 105 lines",
 		},
+		{
+			name: "forbidden layer import gate -> scm",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.MkdirAll(filepath.Join(root, "internal/gate"), 0o750)
+				_ = os.MkdirAll(filepath.Join(root, "internal/scm"), 0o750)
+				_ = os.WriteFile(filepath.Join(root, "internal/scm/pub.go"), []byte("package scm\nfunc Touch() {}\n"), 0o600)
+				_ = os.WriteFile(filepath.Join(root, "internal/gate/bad.go"), []byte("package gate\nimport \"github.com/mattpjohnston/open-agent-platform/internal/scm\"\nfunc Bad() { scm.Touch() }\n"), 0o600)
+			},
+			wantSub: "forbidden layer dependency internal/gate -> internal/scm",
+		},
+		{
+			name: "dynamic reason in GateBlockedError",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.MkdirAll(filepath.Join(root, "internal/gate"), 0o750)
+				_ = os.WriteFile(filepath.Join(root, "internal/gate/dyn.go"), []byte("package gate\nimport \"github.com/mattpjohnston/open-agent-platform/internal/security\"\nfunc Fail(x string) error { return security.GateBlockedError(x) }\n"), 0o600)
+			},
+			wantSub: "dynamic or non-constant value in security.GateBlockedError",
+		},
 	}
 
 	for _, tc := range tests {

@@ -26,6 +26,10 @@ var (
 	ErrUpstreamFailed = errors.New("upstream request failed")
 	// ErrPluginFailed indicates a failure running an external oap plugin.
 	ErrPluginFailed = errors.New("external plugin failed")
+	// ErrGateBlocked indicates governance pacing, window, or gate review blocked progression.
+	ErrGateBlocked = errors.New("gate blocked")
+	// ErrVerifyFailed indicates the repository verify command failed before publishing.
+	ErrVerifyFailed = errors.New("verify failed")
 )
 
 // BoundaryError reports a classified failure without echoing raw untrusted inputs,
@@ -122,4 +126,14 @@ func UpstreamFailedError(reason string) *BoundaryError {
 // PluginFailedError returns a value-free external plugin failure description.
 func PluginFailedError(reason string) *BoundaryError {
 	return NewBoundaryError(ErrPluginFailed, "plugin_failed", reason)
+}
+
+// GateBlockedError returns a value-free governance gate or pacing rejection.
+func GateBlockedError(reason string) *BoundaryError {
+	return NewBoundaryError(ErrGateBlocked, "gate_blocked", reason)
+}
+
+// VerifyFailedError returns a value-free repository verification failure description.
+func VerifyFailedError(reason string) *BoundaryError {
+	return NewBoundaryError(ErrVerifyFailed, "verify_failed", reason)
 }

@@ -1,0 +1,357 @@
+package scm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+const (
+	defaultGitHubAPIURL     = "https://api.github.com"
+	maxGitHubAPIResponseLen = 2 << 20
+)
+
+// GitHubPublisher publishes branches, Draft PRs, and comments against GitHub.com or GHES
+// while isolating tokens exclusively inside host-only ephemeral GIT_ASKPASS helpers.
+type GitHubPublisher struct {
+	APIBaseURL    string
+	Token         string
+	DefaultRepo   string
+	GitRemoteBase string
+	Client        *http.Client
+	Backstop      *security.SecretBackstop
+}
+
+var _ Publisher = (*GitHubPublisher)(nil)
+
+// Name returns "github".
+func (g *GitHubPublisher) Name() string {
+	return "github"
+}
+
+// FetchMirror clones a clean host-side checkout from GitHub/GHES or a configured local remote.
+func (g *GitHubPublisher) FetchMirror(ctx context.Context, req FetchMirrorRequest) (*MirrorWorkspace, error) {
+	remote, err := g.resolveRemote(req.Repo, req.Remote)
+	if err != nil {
+		return nil, err
+	}
+	if req.BaseRef != "" {
+		if err := validateRefName(req.BaseRef); err != nil {
+			return nil, err
+		}
+	}
+
+	destDir := strings.TrimSpace(req.DestDir)
+	createdTemp := ""
+	if destDir == "" {
+		tmp, err := os.MkdirTemp("", "oap-gh-mirror-")
+		if err != nil {
+			return nil, security.InvalidInputError("cannot create github mirror workspace")
+		}
+		createdTemp = tmp
+		destDir = filepath.Join(tmp, "work")
+	}
+	cleanupOnErr := true
+	defer func() {
+		if cleanupOnErr && createdTemp != "" {
+			_ = os.RemoveAll(createdTemp)
+		}
+	}()
+
+	args := []string{"clone", "-q"}
+	if req.BaseRef != "" {
+		args = append(args, "--branch", req.BaseRef)
+	}
+	args = append(args, remote, destDir)
+
+	if err := g.runGitWithHostAskpass(ctx, "", remote, args...); err != nil {
+		return nil, security.UpstreamFailedError("failed to clone repository mirror")
+	}
+	if err := security.VerifyWorkspaceNoSymlinkEscape(destDir); err != nil {
+		return nil, err
+	}
+	if err := sandbox.VerifyCleanWorkspaceTree(destDir); err != nil {
+		return nil, err
+	}
+
+	baseBranch := strings.TrimSpace(req.BaseRef)
+	if baseBranch == "" {
+		baseBranch = detectHeadBranch(ctx, destDir)
+	}
+	_, _ = runIsolatedGitCmd(ctx, destDir, nil, "config", "user.name", "oap")
+	_, _ = runIsolatedGitCmd(ctx, destDir, nil, "config", "user.email", "oap@local")
+
+	cleanupOnErr = false
+	return &MirrorWorkspace{
+		Dir:        destDir,
+		Remote:     remote,
+		BaseBranch: baseBranch,
+		cleanupDir: createdTemp,
+	}, nil
+}
+
+// PushBranch pushes the verified commit to req.Branch using host-only credentials.
+func (g *GitHubPublisher) PushBranch(ctx context.Context, req PushBranchRequest) (PushResult, error) {
+	if strings.TrimSpace(req.WorkDir) == "" {
+		return PushResult{}, security.InvalidInputError("push work_dir must not be empty")
+	}
+	if err := validateRemoteTarget(req.Remote); err != nil {
+		return PushResult{}, err
+	}
+	if err := validateRefName(req.Branch); err != nil {
+		return PushResult{}, err
+	}
+	if err := g.runGitWithHostAskpass(ctx, req.WorkDir, req.Remote, "push", "-q", req.Remote, "HEAD:refs/heads/"+req.Branch); err != nil {
+		return PushResult{}, security.UpstreamFailedError("failed to push branch to remote")
+	}
+	sha, err := headCommitSHA(ctx, req.WorkDir)
+	if err != nil {
+		return PushResult{}, err
+	}
+	return PushResult{
+		Remote:    req.Remote,
+		Branch:    req.Branch,
+		CommitSHA: sha,
+	}, nil
+}
+
+// OpenPR creates a pull request via the GitHub/GHES REST API after scanning text for secrets.
+func (g *GitHubPublisher) OpenPR(ctx context.Context, req OpenPRRequest) (PRResult, error) {
+	owner, repoName, err := validateGitHubRepoSlug(g.pickRepo(req.Repo))
+	if err != nil {
+		return PRResult{}, err
+	}
+	if err := validateRefName(req.HeadBranch); err != nil {
+		return PRResult{}, err
+	}
+	if err := validateRefName(req.BaseBranch); err != nil {
+		return PRResult{}, err
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		return PRResult{}, security.InvalidInputError("pr title must not be empty")
+	}
+	backstop := g.effectiveBackstop()
+	for _, s := range []string{req.Title, req.Body, req.HeadBranch, req.BaseBranch} {
+		if err := backstop.Check([]byte(s)); err != nil {
+			return PRResult{}, err
+		}
+	}
+
+	payload := struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+		Head  string `json:"head"`
+		Base  string `json:"base"`
+		Draft bool   `json:"draft"`
+	}{
+		Title: req.Title,
+		Body:  req.Body,
+		Head:  req.HeadBranch,
+		Base:  req.BaseBranch,
+		Draft: req.Draft,
+	}
+
+	var apiResp struct {
+		ID      int64  `json:"id"`
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+		Draft   bool   `json:"draft"`
+	}
+	endpointPath := fmt.Sprintf("/repos/%s/%s/pulls", owner, repoName)
+	if err := g.postJSON(ctx, endpointPath, payload, &apiResp); err != nil {
+		return PRResult{}, err
+	}
+	if err := backstop.Check([]byte(apiResp.HTMLURL)); err != nil {
+		return PRResult{}, err
+	}
+
+	return PRResult{
+		ID:         fmt.Sprintf("%d", apiResp.Number),
+		Number:     apiResp.Number,
+		URL:        apiResp.HTMLURL,
+		Draft:      apiResp.Draft,
+		HeadBranch: req.HeadBranch,
+		BaseBranch: req.BaseBranch,
+	}, nil
+}
+
+// Comment posts an issue/PR comment via the GitHub/GHES REST API after SecretBackstop checks.
+func (g *GitHubPublisher) Comment(ctx context.Context, req CommentRequest) error {
+	owner, repoName, err := validateGitHubRepoSlug(g.pickRepo(req.Repo))
+	if err != nil {
+		return err
+	}
+	if req.PRNumber <= 0 {
+		return security.InvalidInputError("pr_number must be positive for github comments")
+	}
+	if strings.TrimSpace(req.Body) == "" {
+		return security.InvalidInputError("comment body must not be empty")
+	}
+	if err := g.effectiveBackstop().Check([]byte(req.Body)); err != nil {
+		return err
+	}
+
+	payload := struct {
+		Body string `json:"body"`
+	}{Body: req.Body}
+	endpointPath := fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repoName, req.PRNumber)
+	return g.postJSON(ctx, endpointPath, payload, nil)
+}
+
+func (g *GitHubPublisher) pickRepo(repo string) string {
+	if strings.TrimSpace(repo) != "" {
+		return strings.TrimSpace(repo)
+	}
+	if g != nil {
+		return strings.TrimSpace(g.DefaultRepo)
+	}
+	return ""
+}
+
+func (g *GitHubPublisher) resolveRemote(repo, remote string) (string, error) {
+	if r := strings.TrimSpace(remote); r != "" {
+		if err := validateRemoteTarget(r); err != nil {
+			return "", err
+		}
+		return r, nil
+	}
+	slug := g.pickRepo(repo)
+	owner, repoName, err := validateGitHubRepoSlug(slug)
+	if err != nil {
+		return "", err
+	}
+	base := ""
+	if g != nil {
+		base = strings.TrimRight(strings.TrimSpace(g.GitRemoteBase), "/")
+	}
+	if base == "" {
+		base = "https://github.com"
+	}
+	candidate := fmt.Sprintf("%s/%s/%s.git", base, owner, repoName)
+	if err := validateRemoteTarget(candidate); err != nil {
+		return "", err
+	}
+	return candidate, nil
+}
+
+func (g *GitHubPublisher) runGitWithHostAskpass(ctx context.Context, dir, remote string, args ...string) error {
+	var extraEnv []string
+	token := ""
+	if g != nil {
+		token = g.Token
+	}
+	if token != "" && (strings.HasPrefix(remote, "https://") || strings.HasPrefix(remote, "http://")) {
+		if strings.HasPrefix(remote, "http://") && !isLoopbackHTTPURL(remote) {
+			return security.AuthDeniedError("refusing credential injection over non-loopback http remote")
+		}
+		askDir, err := os.MkdirTemp("", "oap-askpass-")
+		if err != nil {
+			return security.InvalidInputError("cannot create askpass helper directory")
+		}
+		defer func() { _ = os.RemoveAll(askDir) }()
+		scriptPath := filepath.Join(askDir, "askpass.sh")
+		const scriptBody = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"x-access-token\" ;;\n  *) printf '%s\\n' \"$OAP_GIT_ASKPASS_TOKEN\" ;;\nesac\n"
+		if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // owner-only temporary GIT_ASKPASS helper script (2026-12-11)
+			return security.InvalidInputError("cannot write askpass helper")
+		}
+		extraEnv = []string{
+			"GIT_ASKPASS=" + scriptPath,
+			"GIT_ASKPASS_REQUIRE=force",
+			"OAP_GIT_ASKPASS_TOKEN=" + token,
+		}
+	}
+	_, err := runIsolatedGitCmd(ctx, dir, extraEnv, args...)
+	return err
+}
+
+func (g *GitHubPublisher) postJSON(ctx context.Context, relPath string, reqBody, out any) error {
+	rawBase := defaultGitHubAPIURL
+	if g != nil && strings.TrimSpace(g.APIBaseURL) != "" {
+		rawBase = strings.TrimRight(strings.TrimSpace(g.APIBaseURL), "/")
+	}
+	parsedBase, err := url.Parse(rawBase)
+	if err != nil || parsedBase.Scheme == "" || parsedBase.Host == "" {
+		return security.InvalidInputError("invalid github api_base_url")
+	}
+	if parsedBase.User != nil {
+		return security.AuthDeniedError("github api_base_url must not contain userinfo")
+	}
+	if parsedBase.Scheme != "https" && (parsedBase.Scheme != "http" || !isLoopbackHost(parsedBase.Hostname())) {
+		return security.AuthDeniedError("github api_base_url requires https outside loopback tests")
+	}
+
+	rawJSON, err := json.Marshal(reqBody)
+	if err != nil {
+		return security.InvalidInputError("cannot marshal github api payload")
+	}
+
+	targetURL := rawBase + relPath
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(rawJSON))
+	if err != nil {
+		return security.InvalidInputError("cannot construct github api request")
+	}
+	httpReq.Header.Set("Accept", "application/vnd.github+json")
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("User-Agent", "oap-scm")
+	if g != nil && strings.TrimSpace(g.Token) != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(g.Token))
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	if g != nil && g.Client != nil {
+		client = g.Client
+	}
+	resp, err := client.Do(httpReq) //nolint:gosec // intentional outbound request to host-configured GitHub API URL (2026-12-11)
+	if err != nil {
+		return security.UpstreamFailedError("github api request failed")
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubAPIResponseLen+1))
+	if err != nil {
+		return security.UpstreamFailedError("failed reading github api response")
+	}
+	if len(respBytes) > maxGitHubAPIResponseLen {
+		return security.UpstreamFailedError("github api response exceeded size limit")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return security.UpstreamFailedError("github api returned non-success status")
+	}
+	if out != nil && len(bytes.TrimSpace(respBytes)) > 0 {
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return security.UpstreamFailedError("github api returned malformed json")
+		}
+	}
+	return nil
+}
+
+func (g *GitHubPublisher) effectiveBackstop() *security.SecretBackstop {
+	if g != nil && g.Backstop != nil {
+		return g.Backstop
+	}
+	return security.NewSecretBackstop()
+}
+
+func isLoopbackHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return isLoopbackHost(u.Hostname())
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
