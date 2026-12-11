@@ -329,6 +329,10 @@ func TestSQLiteStoreGatesAndPacing(t *testing.T) {
 	if err != nil || len(meatOnly) != 1 || meatOnly[0].ID != "gate-2" {
 		t.Fatalf("unexpected ListGates result: %+v err=%v", meatOnly, err)
 	}
+	trimmedPending, err := st.CountPendingGates(ctx, " alice ")
+	if err != nil || trimmedPending != 1 {
+		t.Fatalf("expected CountPendingGates to trim assignee whitespace, got %d err=%v", trimmedPending, err)
+	}
 
 	stats, err := st.GetGateStats(ctx, "")
 	if err != nil {

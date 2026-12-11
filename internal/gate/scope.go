@@ -4,9 +4,9 @@ package gate
 
 import (
 	"bytes"
-	"path"
 	"strings"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
@@ -83,21 +83,9 @@ func normalizeGlobPatterns(rawPatterns []string) ([]string, error) {
 	}
 	out := make([]string, 0, len(rawPatterns))
 	for _, raw := range rawPatterns {
-		if security.HasASCIIControlBytes(raw) {
-			return nil, security.InvalidInputError("scope pattern contains control characters")
-		}
-		p := strings.TrimSpace(raw)
-		if p == "" || strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\\') || strings.Contains(p, "//") {
-			return nil, security.InvalidInputError("scope pattern must be a clean relative glob")
-		}
-		for _, seg := range strings.Split(p, "/") {
-			if seg == "" || seg == ".." {
-				return nil, security.InvalidInputError("scope pattern contains invalid path segment")
-			}
-		}
-		cleaned := path.Clean(p)
-		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-			return nil, security.InvalidInputError("scope pattern escapes repository root")
+		cleaned, err := domain.ValidateRepoGlobPattern(raw)
+		if err != nil {
+			return nil, security.InvalidInputError("invalid scope glob pattern")
 		}
 		out = append(out, cleaned)
 	}

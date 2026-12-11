@@ -82,6 +82,24 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 			diff:      "diff --git a/my file.txt b/my file.txt\n--- a/my file.txt\n+++ b/my file.txt\n@@ -1 +1 @@\n-a\n+b\n",
 			wantFiles: []string{"my file.txt"},
 		},
+		{
+			name:      "a_slash_b_slash_strips_prefix_strictly_once",
+			diff:      "--- a/b/secret.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-secret\n",
+			wantFiles: []string{"b/secret.txt"},
+		},
+		{
+			name:      "top_level_b_dir_no_spurious_double_entry",
+			diff:      "diff --git a/b/foo.go b/b/foo.go\n--- a/b/foo.go\n+++ b/b/foo.go\n@@ -1 +1 @@\n-old\n+new\n",
+			wantFiles: []string{"b/foo.go"},
+		},
+		{
+			name: "rename_copy_do_not_strip_b_prefix",
+			diff: "diff --git a/b/denied.txt b/internal/ok.txt\n" +
+				"similarity index 100%\n" +
+				"rename from b/denied.txt\n" +
+				"rename to internal/ok.txt\n",
+			wantFiles: []string{"b/denied.txt", "internal/ok.txt"},
+		},
 	}
 
 	for _, tc := range validDiffs {
@@ -179,6 +197,10 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 		{"unified_prefix_traversal", "+++ b/.git 2026-12-10\n", ErrPathDenied},
 		{"unified_prefix_dotdot", "+++ b/sub/.. 2026-12-10\n", ErrPathDenied},
 		{"unified_active_git_prefix_traversal", "diff --git \"a/.git x\" \"b/.git x\"\n+++ b/.git x\n", ErrPathDenied},
+		{"p1_arbitrary_prefix_spoof_unified", "--- /dev/null\n+++ internal/.github/workflows/pwn.yml\n@@ -0,0 +1 @@\n+name: pwn\n", ErrPathDenied},
+		{"p1_arbitrary_prefix_spoof_git", "diff --git internal/.github/workflows/pwn.yml internal/.github/workflows/pwn.yml\n", ErrPathDenied},
+		{"unquoted_trailing_space_unified", "--- /dev/null\n+++ b/internal/ok.txt   \n@@ -0,0 +1 @@\n+x\n", ErrPathDenied},
+		{"unquoted_trailing_space_rename", "rename from b/ok.txt   \n", ErrPathDenied},
 		{"double_slash_p1_abs", "--- /dev/null\n+++ x//etc/passwd\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
 		{"root_dot_path", "--- /dev/null\n+++ a/.\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
 		{"leading_dotdot_clean", "--- /dev/null\n+++ ..\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},

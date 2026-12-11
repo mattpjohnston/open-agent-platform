@@ -94,21 +94,25 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		}
 	}
 
-	candidate := strings.TrimSpace(opts.repo)
-	if candidate == "" {
-		if storedRun, found, rerr := st.GetRun(cmd.Context(), strings.TrimSpace(opts.runID)); rerr != nil {
-			return rerr
-		} else if found {
-			candidate = strings.TrimSpace(storedRun.Repo)
-		}
-	}
 	var repoCfg domain.RepoConfig
-	if candidate != "" {
+	for _, cand := range []string{strings.TrimSpace(opts.repo), ""} {
+		candidate := cand
+		if candidate == "" {
+			if storedRun, found, rerr := st.GetRun(cmd.Context(), strings.TrimSpace(opts.runID)); rerr != nil {
+				return rerr
+			} else if found {
+				candidate = strings.TrimSpace(storedRun.Repo)
+			}
+		}
+		if candidate == "" {
+			continue
+		}
 		if info, serr := os.Stat(candidate); serr == nil && info.IsDir() {
 			repoCfg, _, err = sandbox.LoadRepoConfig(candidate, backstop)
 			if err != nil {
 				return err
 			}
+			break
 		}
 	}
 

@@ -221,4 +221,92 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 	if err != nil || len(entries) < 4 {
 		t.Fatalf("expected readable secret-checked audit entries, got len=%d err=%v", len(entries), err)
 	}
+
+	// 9. P0-1: Verify executes inside an exported .git-free directory (cannot read/poison mirror .git or amend HEAD).
+	noGitRes, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-craft-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		Branch:        "oap/run-craft-nogit-verify",
+		AllowedPaths:  []string{"internal/**"},
+		VerifyCommand: "test ! -e .git",
+		Draft:         true,
+	})
+	if err != nil || !noGitRes.Verified {
+		t.Fatalf("expected verify command to run in .git-free export dir, got res=%+v err=%v", noGitRes, err)
+	}
+
+	// 10. P1-1: An approved meat_proxy gate must NEVER satisfy --gate-kind accountability.
+	if err := st.CreateGate(ctx, domain.Gate{
+		ID:         "gate-other-kind-1",
+		RunID:      "run-craft-ok",
+		Kind:       domain.GateKindMeatProxy,
+		Decision:   domain.GateDecisionApproved,
+		Assignee:   "matt",
+		Channel:    "cli",
+		Reason:     "approved infra setup",
+		CreatedAt:  openNow,
+		ResolvedAt: openNow,
+		ResolvedBy: "matt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:        "run-craft-ok",
+		Remote:       bare,
+		Repo:         "mattpjohnston/open-agent-platform",
+		Branch:       "oap/run-craft-wrong-kind",
+		AllowedPaths: []string{"internal/**"},
+		GateKind:     domain.GateKindAccountability,
+		Assignee:     "matt",
+		Draft:        true,
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when only unrelated gate kind is approved, got %v", err)
+	}
+
+	// 11. P1-5: Secrets embedded inside remote query parameters fail closed upfront.
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:        "run-craft-ok",
+		Remote:       "https://github.com/mattpjohnston/open-agent-platform.git?token=" + tok,
+		Repo:         "mattpjohnston/open-agent-platform",
+		Branch:       "oap/run-craft-secret-remote",
+		AllowedPaths: []string{"internal/**"},
+		Draft:        true,
+	}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in remote URL query, got %v", err)
+	}
+
+	// 12. P1-2: Base-branch .oap.yaml governance in the fetched mirror is enforced even if RepoConfig is zero.
+	cfgSeed := filepath.Join(t.TempDir(), "cfg-seed")
+	if _, err := runIsolatedGitCmd(ctx, "", nil, "init", "-q", "-b", "main", cfgSeed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgSeed, ".oap.yaml"), []byte("allowed_paths:\n  - docs/**\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cfgSeed, "internal", "app"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgSeed, "internal", "app", "app.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(ctx, cfgSeed, nil, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(ctx, cfgSeed, nil, "-c", "user.name=t", "-c", "user.email=t@local", "commit", "-q", "-m", "cfg"); err != nil {
+		t.Fatal(err)
+	}
+	cfgBare := filepath.Join(t.TempDir(), "cfg-origin.git")
+	if _, err := runIsolatedGitCmd(ctx, "", nil, "clone", "--bare", "-q", cfgSeed, cfgBare); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:  "run-craft-ok",
+		Remote: cfgBare,
+		Repo:   "mattpjohnston/open-agent-platform",
+		Branch: "oap/run-base-oap-yaml-block",
+		Draft:  true,
+	}); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected base-branch .oap.yaml allowed_paths to block internal/app/app.go, got %v", err)
+	}
 }

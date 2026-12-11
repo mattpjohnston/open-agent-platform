@@ -883,7 +883,8 @@ func (s *SQLiteStore) CountPendingGates(ctx context.Context, assignee string) (i
 	if s == nil || s.db == nil {
 		return 0, security.InvalidInputError("store is not initialized")
 	}
-	if strings.TrimSpace(assignee) == "" {
+	assignee = strings.TrimSpace(assignee)
+	if assignee == "" {
 		var count int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gates WHERE decision=?`, string(domain.GateDecisionPending)).Scan(&count); err != nil {
 			return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count pending gates")

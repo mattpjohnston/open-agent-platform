@@ -13,7 +13,7 @@ type WindowDecision struct {
 	Allowed    bool      `json:"allowed"`
 	Now        time.Time `json:"now"`
 	Timezone   string    `json:"timezone"`
-	NextOpenAt time.Time `json:"next_open_at,omitempty"`
+	NextOpenAt time.Time `json:"next_open_at,omitzero"`
 	Reason     string    `json:"reason,omitempty"`
 }
 
@@ -73,7 +73,7 @@ func EvaluatePublishWindow(win domain.PublishWindow, now time.Time) (WindowDecis
 		}, nil
 	}
 
-	nextOpen := findNextOpenInstant(nowUTC, loc, startMin, hasHours, isOpenAt)
+	nextOpen := findNextOpenInstant(nowUTC, isOpenAt)
 	return WindowDecision{
 		Allowed:    false,
 		Now:        nowUTC,
@@ -125,26 +125,20 @@ func buildWeekdaySet(days []string) ([7]bool, bool) {
 	return set, true
 }
 
-func findNextOpenInstant(now time.Time, loc *time.Location, startMin int, hasHours bool, isOpenAt func(time.Time) bool) time.Time {
-	localNow := now.In(loc)
-	baseDay := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
-	startHour, startMinute := startMin/60, startMin%60
-
-	var earliest time.Time
-	for dayOffset := 0; dayOffset <= 8; dayOffset++ {
-		dayStart := baseDay.AddDate(0, 0, dayOffset)
-		candidates := []time.Time{dayStart}
-		if hasHours {
-			candidates = append(candidates, time.Date(dayStart.Year(), dayStart.Month(), dayStart.Day(), startHour, startMinute, 0, 0, loc))
+func findNextOpenInstant(now time.Time, isOpenAt func(time.Time) bool) time.Time {
+	// Step minute-by-minute across 8 days (1-minute ParseClockMinutes granularity)
+	// so ambiguous fall-back hours and skipped spring-forward hours yield the
+	// exact opening UTC instant.
+	base := now.UTC().Truncate(time.Minute)
+	const maxSearchMinutes = 8 * 24 * 60
+	for step := 1; step <= maxSearchMinutes; step++ {
+		cand := base.Add(time.Duration(step) * time.Minute)
+		if !cand.After(now) {
+			continue
 		}
-		for _, cand := range candidates {
-			if !cand.After(now) {
-				continue
-			}
-			if isOpenAt(cand) && (earliest.IsZero() || cand.Before(earliest)) {
-				earliest = cand.UTC()
-			}
+		if isOpenAt(cand) {
+			return cand
 		}
 	}
-	return earliest
+	return time.Time{}
 }

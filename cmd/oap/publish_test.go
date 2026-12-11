@@ -143,12 +143,19 @@ pacing_budget:
 	ghToken := synthCLIToken(t, "github_pat_", 32)
 	t.Setenv("OAP_CLI_TEST_TOKEN", ghToken)
 
-	// 1. Out-of-scope / denied diff fails closed.
+	// 1. Out-of-scope / denied diff fails closed (both with default repo and owner/repo slug override).
 	var out, errOut bytes.Buffer
 	if code := run([]string{
 		"publish", "--run", "run-cli-denied", "--state-dir", stateDir, "--remote", bareRemote,
 	}, &out, &errOut); code == 0 {
 		t.Fatal("expected out-of-scope diff to fail publish")
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{
+		"publish", "--run", "run-cli-denied", "--state-dir", stateDir, "--repo", "mattpjohnston/open-agent-platform", "--remote", bareRemote,
+	}, &out, &errOut); code == 0 {
+		t.Fatal("expected slug --repo fallback to storedRun.Repo to load .oap.yaml and block denied path")
 	}
 
 	// 2. Chore publish requiring accountability gate enqueues gate and blocks until approved.

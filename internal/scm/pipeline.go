@@ -136,8 +136,24 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		effectiveChannel = p.Publisher.Name()
 	}
 
-	// Scan patch and PR metadata before any mirror, verify, or remote operation.
-	for _, raw := range [][]byte{patch, []byte(title), []byte(req.Body), []byte(branch), []byte(req.BaseBranch)} {
+	// Validate remote target and scan patch plus all metadata before mirror, verify, or remote ops.
+	if req.Remote != "" {
+		if err := validateRemoteTarget(req.Remote); err != nil {
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, err
+		}
+	}
+	for _, raw := range [][]byte{
+		patch,
+		[]byte(title),
+		[]byte(req.Body),
+		[]byte(branch),
+		[]byte(req.BaseBranch),
+		[]byte(req.Remote),
+		[]byte(effectiveRepo),
+		[]byte(req.Assignee),
+		[]byte(effectiveChannel),
+	} {
 		if err := backstop.Check(raw); err != nil {
 			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 			return PublishResult{}, err
@@ -193,7 +209,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		if req.GateKind != "" && !req.GateKind.Valid() {
 			return PublishResult{}, security.InvalidInputError("invalid publish gate_kind")
 		}
-		approved, gerr := p.hasApprovedGate(ctx, run.ID)
+		approved, gerr := p.hasApprovedGate(ctx, run.ID, req.GateKind)
 		if gerr != nil {
 			return PublishResult{}, gerr
 		}
@@ -220,11 +236,67 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	}
 	defer func() { _ = mirror.Cleanup() }()
 
+	if linfo, lerr := os.Lstat(mirror.Dir); lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+		return PublishResult{}, security.SymlinkBlockedError("workspace_root_symlink")
+	}
 	if err := security.VerifyWorkspaceNoSymlinkEscape(mirror.Dir); err != nil {
 		return PublishResult{}, err
 	}
 	if err := sandbox.VerifyCleanWorkspaceTree(mirror.Dir); err != nil {
 		return PublishResult{}, err
+	}
+
+	// Enforce trusted base-branch .oap.yaml governance if not already supplied by caller
+	// before applying any untrusted patch onto the mirror.
+	baseCfg, foundBaseCfg, cfgErr := sandbox.LoadRepoConfig(mirror.Dir, backstop)
+	if cfgErr != nil {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, cfgErr
+	}
+	verifyCmd := strings.TrimSpace(req.VerifyCommand)
+	if verifyCmd == "" {
+		verifyCmd = strings.TrimSpace(req.RepoConfig.Verify)
+	}
+	if foundBaseCfg {
+		addedScope := false
+		if len(allowed) == 0 && len(baseCfg.AllowedPaths) > 0 {
+			allowed = baseCfg.AllowedPaths
+			addedScope = true
+		}
+		if len(denied) == 0 && len(baseCfg.DeniedPaths) > 0 {
+			denied = baseCfg.DeniedPaths
+			addedScope = true
+		}
+		if addedScope {
+			scopeRep, err = gate.EvaluateDiffScope(patch, allowed, denied)
+			if err != nil {
+				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+				return PublishResult{}, err
+			}
+		}
+		if mode == domain.RunModeChore {
+			if req.PublishWindow == nil && req.RepoConfig.PublishWindow == nil && baseCfg.PublishWindow != nil {
+				winDec, werr := gate.EvaluatePublishWindow(*baseCfg.PublishWindow, now)
+				if werr != nil {
+					p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+					return PublishResult{}, werr
+				}
+				if !winDec.Allowed {
+					p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+					return PublishResult{}, security.GateBlockedError("chore publish blocked outside publish_window")
+				}
+			}
+			if budget == nil && baseCfg.PacingBudget != nil {
+				budget = baseCfg.PacingBudget
+				if _, perr := gate.CheckPacing(ctx, p.Store, *budget, req.Assignee, effectiveChannel, now); perr != nil {
+					p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+					return PublishResult{}, perr
+				}
+			}
+		}
+		if verifyCmd == "" {
+			verifyCmd = strings.TrimSpace(baseCfg.Verify)
+		}
 	}
 
 	baseBranch := strings.TrimSpace(req.BaseBranch)
@@ -235,8 +307,8 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		baseBranch = "main"
 	}
 
-	// Checkout feature branch, apply diff, verify tree, and commit cleanly BEFORE repo verify
-	// so temporary verify artifacts never pollute the published git commit.
+	// Checkout feature branch, apply diff, verify tree, and commit cleanly BEFORE exporting
+	// a detached .git-free snapshot for repo verify.
 	if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "checkout", "-q", "-B", branch); err != nil {
 		return PublishResult{}, security.UpstreamFailedError("cannot prepare target branch in mirror")
 	}
@@ -258,21 +330,48 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	); err != nil {
 		return PublishResult{}, security.UpstreamFailedError("cannot commit patched changes in mirror")
 	}
-
-	verifyCmd := strings.TrimSpace(req.VerifyCommand)
-	if verifyCmd == "" {
-		verifyCmd = strings.TrimSpace(req.RepoConfig.Verify)
+	expectedSHA, err := headCommitSHA(ctx, mirror.Dir)
+	if err != nil {
+		return PublishResult{}, err
 	}
+
 	verified := false
 	if verifyCmd != "" {
 		if err := backstop.Check([]byte(verifyCmd)); err != nil {
 			return PublishResult{}, err
 		}
-		if err := runIsolatedRepoVerify(ctx, mirror.Dir, verifyCmd, req.VerifyTimeout, backstop); err != nil {
+		archiveBytes, aerr := runIsolatedGitCmd(ctx, mirror.Dir, nil, "archive", "--format=tar", "HEAD")
+		if aerr != nil {
+			return PublishResult{}, security.UpstreamFailedError("cannot export committed tree for verify")
+		}
+		verifyDir, merr := os.MkdirTemp("", "oap-verify-tree-")
+		if merr != nil {
+			return PublishResult{}, security.InvalidInputError("cannot create isolated verify tree")
+		}
+		defer func() { _ = os.RemoveAll(verifyDir) }()
+		if err := sandbox.ExtractTarArchiveSafe(archiveBytes, verifyDir); err != nil {
+			return PublishResult{}, err
+		}
+		if err := security.VerifyWorkspaceNoSymlinkEscape(verifyDir); err != nil {
+			return PublishResult{}, err
+		}
+		if err := sandbox.VerifyCleanWorkspaceTree(verifyDir); err != nil {
+			return PublishResult{}, err
+		}
+		if err := runIsolatedRepoVerify(ctx, verifyDir, verifyCmd, req.VerifyTimeout, backstop); err != nil {
 			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 			return PublishResult{}, err
 		}
 		verified = true
+	}
+
+	postVerifySHA, err := headCommitSHA(ctx, mirror.Dir)
+	if err != nil {
+		return PublishResult{}, err
+	}
+	if postVerifySHA != expectedSHA {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.GateBlockedError("mirror HEAD commit changed unexpectedly during verify")
 	}
 
 	pushRemote := strings.TrimSpace(req.Remote)
@@ -289,6 +388,10 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	if err != nil {
 		p.recordAudit(now, run.ID, effectiveRepo, branch, "error", p.Publisher.Name())
 		return PublishResult{}, err
+	}
+	if pushRes.CommitSHA != "" && pushRes.CommitSHA != expectedSHA {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.GateBlockedError("pushed commit SHA does not match verified commit")
 	}
 
 	prRes, err := p.Publisher.OpenPR(ctx, OpenPRRequest{
@@ -322,9 +425,10 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	}, nil
 }
 
-func (p *PublishPipeline) hasApprovedGate(ctx context.Context, runID string) (bool, error) {
+func (p *PublishPipeline) hasApprovedGate(ctx context.Context, runID string, gateKind domain.GateKind) (bool, error) {
 	gates, err := p.Store.ListGates(ctx, store.GateFilter{
 		RunID:    runID,
+		Kind:     gateKind,
 		Decision: domain.GateDecisionApproved,
 		Limit:    1,
 	})

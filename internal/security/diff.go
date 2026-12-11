@@ -7,6 +7,13 @@ import (
 	"strings"
 )
 
+type diffPathKind uint8
+
+const (
+	diffPathGit diffPathKind = iota
+	diffPathRepoRelative
+)
+
 // ExtractSafeDiffFiles validates unified/git diff syntax, rejects binary
 // patches, forbidden paths (.git, .mcp.json, traversal, absolute paths,
 // non-regular file modes such as symlinks/gitlinks/special files), control
@@ -40,30 +47,30 @@ func ExtractSafeDiffFiles(diffText string) ([]string, error) {
 				}
 				oldRem--
 				newRem--
-				continue
 			case strings.HasPrefix(line, "-"):
 				if oldRem == 0 {
 					return nil, PathDeniedError("diff contains extra removal line in hunk")
 				}
 				oldRem--
-				continue
 			case strings.HasPrefix(line, "+"):
 				if newRem == 0 {
 					return nil, PathDeniedError("diff contains extra addition line in hunk")
 				}
 				newRem--
-				continue
 			case strings.HasPrefix(line, "\\ "):
-				continue
 			default:
 				return nil, PathDeniedError("diff contains malformed hunk line")
 			}
+			if oldRem == 0 && newRem == 0 {
+				activeGitPaths = nil
+			}
+			continue
 		}
 
 		// Outside hunks, enforce a strict column-0 allowlist of canonical git/unified diff headers.
 		switch {
 		case line == "":
-			sawOldHeader, hunkAllowed = false, false
+			sawOldHeader, hunkAllowed, activeGitPaths = false, false, nil
 		case hunkAllowed && strings.HasPrefix(line, "\\ "):
 			if HasASCIIControlBytes(line) {
 				return nil, PathDeniedError("diff contains control characters")
@@ -109,28 +116,28 @@ func ExtractSafeDiffFiles(diffText string) ([]string, error) {
 			}
 			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "rename from "):
-			p, err := cleanDiffPath(strings.TrimPrefix(line, "rename from "))
+			p, err := cleanDiffPath(strings.TrimPrefix(line, "rename from "), diffPathRepoRelative)
 			if err != nil {
 				return nil, err
 			}
 			addFile(p)
 			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "rename to "):
-			p, err := cleanDiffPath(strings.TrimPrefix(line, "rename to "))
+			p, err := cleanDiffPath(strings.TrimPrefix(line, "rename to "), diffPathRepoRelative)
 			if err != nil {
 				return nil, err
 			}
 			addFile(p)
 			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "copy from "):
-			p, err := cleanDiffPath(strings.TrimPrefix(line, "copy from "))
+			p, err := cleanDiffPath(strings.TrimPrefix(line, "copy from "), diffPathRepoRelative)
 			if err != nil {
 				return nil, err
 			}
 			addFile(p)
 			sawOldHeader, hunkAllowed = false, false
 		case strings.HasPrefix(line, "copy to "):
-			p, err := cleanDiffPath(strings.TrimPrefix(line, "copy to "))
+			p, err := cleanDiffPath(strings.TrimPrefix(line, "copy to "), diffPathRepoRelative)
 			if err != nil {
 				return nil, err
 			}
@@ -156,6 +163,7 @@ func ExtractSafeDiffFiles(diffText string) ([]string, error) {
 			}
 			hunkAllowed = sawOldHeader
 			sawOldHeader = false
+			activeGitPaths = nil
 		default:
 			return nil, PathDeniedError("diff contains unsupported header line")
 		}
@@ -197,11 +205,11 @@ func parseDiffGitPaths(rest string) ([]string, error) {
 			}
 			p2 = tok2
 		}
-		c1, err := cleanDiffPath(p1)
+		c1, err := cleanDiffPath(p1, diffPathGit)
 		if err != nil {
 			return nil, err
 		}
-		c2, err := cleanDiffPath(p2)
+		c2, err := cleanDiffPath(p2, diffPathGit)
 		if err != nil {
 			return nil, err
 		}
@@ -217,11 +225,11 @@ func parseDiffGitPaths(rest string) ([]string, error) {
 			p1 := trimmed[:i]
 			p2, rem, ok := readDiffToken(trimmed[i+1:])
 			if ok && strings.TrimSpace(rem) == "" {
-				c1, err := cleanDiffPath(p1)
+				c1, err := cleanDiffPath(p1, diffPathGit)
 				if err != nil {
 					return nil, err
 				}
-				c2, err := cleanDiffPath(p2)
+				c2, err := cleanDiffPath(p2, diffPathGit)
 				if err != nil {
 					return nil, err
 				}
@@ -236,11 +244,11 @@ func parseDiffGitPaths(rest string) ([]string, error) {
 				p1 := trimmed[:i]
 				p2 := trimmed[i+1:]
 				if strings.HasPrefix(p1, "a/") {
-					c1, err := cleanDiffPath(p1)
+					c1, err := cleanDiffPath(p1, diffPathGit)
 					if err != nil {
 						return nil, err
 					}
-					c2, err := cleanDiffPath(p2)
+					c2, err := cleanDiffPath(p2, diffPathGit)
 					if err != nil {
 						return nil, err
 					}
@@ -257,11 +265,11 @@ func parseDiffGitPaths(rest string) ([]string, error) {
 	if !ok || strings.TrimSpace(rem) != "" {
 		return nil, PathDeniedError("diff contains malformed git header")
 	}
-	c1, err := cleanDiffPath(p1)
+	c1, err := cleanDiffPath(p1, diffPathGit)
 	if err != nil {
 		return nil, err
 	}
-	c2, err := cleanDiffPath(p2)
+	c2, err := cleanDiffPath(p2, diffPathGit)
 	if err != nil {
 		return nil, err
 	}
@@ -316,7 +324,6 @@ func parseUnifiedHeaderPaths(raw string, activeGitPaths map[string]bool) ([]stri
 		trimmed = before
 		hasTab = true
 	}
-	trimmed = strings.TrimRight(trimmed, " ")
 	if trimmed == "" {
 		return nil, PathDeniedError("diff header missing path")
 	}
@@ -328,13 +335,13 @@ func parseUnifiedHeaderPaths(raw string, activeGitPaths map[string]bool) ([]stri
 		if !ok {
 			return nil, PathDeniedError("diff contains malformed quoted path")
 		}
-		clean, err := cleanDiffPath(tok)
+		clean, err := cleanDiffPath(tok, diffPathGit)
 		if err != nil {
 			return nil, err
 		}
 		return []string{clean}, nil
 	}
-	cleanFull, err := cleanDiffPath(trimmed)
+	cleanFull, err := cleanDiffPath(trimmed, diffPathGit)
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +353,7 @@ func parseUnifiedHeaderPaths(raw string, activeGitPaths map[string]bool) ([]stri
 		if trimmed[i] == ' ' {
 			prefix := strings.TrimSpace(trimmed[:i])
 			if prefix != "" {
-				cp, perr := cleanDiffPath(prefix)
+				cp, perr := cleanDiffPath(prefix, diffPathGit)
 				if perr != nil {
 					return nil, perr
 				}
@@ -359,17 +366,18 @@ func parseUnifiedHeaderPaths(raw string, activeGitPaths map[string]bool) ([]stri
 	return out, nil
 }
 
-func cleanDiffPath(raw string) (string, error) {
-	// Trim only ASCII space so embedded/trailing control characters (\r, \t, \v, \f)
-	// are rejected explicitly rather than hidden from path inspection.
-	trimmed := strings.Trim(raw, " ")
-	if trimmed == "" {
+func cleanDiffPath(raw string, kind diffPathKind) (string, error) {
+	if raw == "" {
 		return "", PathDeniedError("diff header missing path")
 	}
-	if HasASCIIControlBytes(trimmed) {
+	if HasASCIIControlBytes(raw) {
 		return "", PathDeniedError("diff references forbidden path syntax")
 	}
-	if !strings.HasPrefix(trimmed, "\"") {
+	trimmed := raw
+	if !strings.HasPrefix(raw, "\"") {
+		if strings.HasPrefix(raw, " ") || strings.HasSuffix(raw, " ") {
+			return "", PathDeniedError("diff path contains unquoted leading or trailing space")
+		}
 		if strings.ContainsRune(trimmed, '\\') || strings.ContainsRune(trimmed, '"') {
 			return "", PathDeniedError("diff references forbidden path syntax")
 		}
@@ -380,11 +388,24 @@ func cleanDiffPath(raw string) (string, error) {
 		}
 		trimmed = unq
 	}
+	if trimmed == "" {
+		return "", PathDeniedError("diff header missing path")
+	}
 	if HasASCIIControlBytes(trimmed) || strings.ContainsRune(trimmed, '\\') {
 		return "", PathDeniedError("diff references forbidden path syntax")
 	}
-	trimmed = strings.TrimPrefix(trimmed, "a/")
-	trimmed = strings.TrimPrefix(trimmed, "b/")
+	if kind == diffPathGit {
+		// Strip strictly one canonical git diff prefix (never both a/ and b/), and
+		// reject non-canonical multi-segment prefixes that git apply -p1 would strip.
+		switch {
+		case strings.HasPrefix(trimmed, "a/"):
+			trimmed = trimmed[2:]
+		case strings.HasPrefix(trimmed, "b/"):
+			trimmed = trimmed[2:]
+		case strings.ContainsRune(trimmed, '/'):
+			return "", PathDeniedError("diff path must use canonical a/ or b/ prefix")
+		}
+	}
 	if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "//") {
 		return "", PathDeniedError("diff references absolute path")
 	}

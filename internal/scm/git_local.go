@@ -102,7 +102,7 @@ func (p *GitLocalPublisher) PushBranch(ctx context.Context, req PushBranchReques
 	if err := validateRefName(req.Branch); err != nil {
 		return PushResult{}, err
 	}
-	if _, err := runIsolatedGitCmd(ctx, req.WorkDir, nil, "push", "-q", req.Remote, "HEAD:refs/heads/"+req.Branch); err != nil {
+	if _, err := runIsolatedGitCmd(ctx, req.WorkDir, nil, "push", "--no-verify", "-q", req.Remote, "HEAD:refs/heads/"+req.Branch); err != nil {
 		return PushResult{}, security.UpstreamFailedError("failed to push branch to local remote")
 	}
 	sha, err := headCommitSHA(ctx, req.WorkDir)
@@ -168,7 +168,11 @@ func (p *GitLocalPublisher) Comment(_ context.Context, req CommentRequest) error
 	if dir := strings.TrimSpace(p.RecordsDir); dir != "" {
 		name := fmt.Sprintf("comment-%d.json", req.PRNumber)
 		if req.PRID != "" {
-			name = "comment-" + req.PRID + ".json"
+			cleanID := strings.TrimSpace(req.PRID)
+			if cleanID == "" || cleanID == "." || cleanID == ".." || strings.ContainsAny(cleanID, "/\\") || hasASCIIControl(cleanID) {
+				return security.PathDeniedError("invalid local pr_id for comment")
+			}
+			name = "comment-" + cleanID + ".json"
 		}
 		return p.writeRecord(dir, name, req, p.effectiveBackstop())
 	}

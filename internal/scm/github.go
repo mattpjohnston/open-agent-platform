@@ -112,7 +112,7 @@ func (g *GitHubPublisher) PushBranch(ctx context.Context, req PushBranchRequest)
 	if err := validateRefName(req.Branch); err != nil {
 		return PushResult{}, err
 	}
-	if err := g.runGitWithHostAskpass(ctx, req.WorkDir, req.Remote, "push", "-q", req.Remote, "HEAD:refs/heads/"+req.Branch); err != nil {
+	if err := g.runGitWithHostAskpass(ctx, req.WorkDir, req.Remote, "push", "--no-verify", "-q", req.Remote, "HEAD:refs/heads/"+req.Branch); err != nil {
 		return PushResult{}, security.UpstreamFailedError("failed to push branch to remote")
 	}
 	sha, err := headCommitSHA(ctx, req.WorkDir)
@@ -251,8 +251,9 @@ func (g *GitHubPublisher) runGitWithHostAskpass(ctx context.Context, dir, remote
 	if g != nil {
 		token = g.Token
 	}
-	if token != "" && (strings.HasPrefix(remote, "https://") || strings.HasPrefix(remote, "http://")) {
-		if strings.HasPrefix(remote, "http://") && !isLoopbackHTTPURL(remote) {
+	lowerRemote := strings.ToLower(remote)
+	if token != "" && (strings.HasPrefix(lowerRemote, "https://") || strings.HasPrefix(lowerRemote, "http://")) {
+		if strings.HasPrefix(lowerRemote, "http://") && !isLoopbackHTTPURL(remote) {
 			return security.AuthDeniedError("refusing credential injection over non-loopback http remote")
 		}
 		askDir, err := os.MkdirTemp("", "oap-askpass-")
@@ -308,7 +309,13 @@ func (g *GitHubPublisher) postJSON(ctx context.Context, relPath string, reqBody,
 		httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(g.Token))
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			// Refuse 3xx redirects so https->http or cross-host responses cannot leak Bearer credentials.
+			return http.ErrUseLastResponse
+		},
+	}
 	if g != nil && g.Client != nil {
 		client = g.Client
 	}

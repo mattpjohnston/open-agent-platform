@@ -117,11 +117,26 @@ func (c *CommandPublisher) FetchMirror(ctx context.Context, req FetchMirrorReque
 	} else if filepath.Clean(workDir) != filepath.Clean(destDir) {
 		return nil, security.PluginFailedError("scm plugin returned unexpected work_dir")
 	}
+	if linfo, lerr := os.Lstat(workDir); lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+		return nil, security.SymlinkBlockedError("workspace_root_symlink")
+	}
 	if err := security.VerifyWorkspaceNoSymlinkEscape(workDir); err != nil {
 		return nil, err
 	}
 	if err := sandbox.VerifyCleanWorkspaceTree(workDir); err != nil {
 		return nil, err
+	}
+	backstop := c.effectiveBackstop()
+	if err := backstop.Check([]byte(resp.Remote)); err != nil {
+		return nil, err
+	}
+	if err := backstop.Check([]byte(resp.BaseBranch)); err != nil {
+		return nil, err
+	}
+	if resp.Remote != "" {
+		if err := validateRemoteTarget(resp.Remote); err != nil {
+			return nil, err
+		}
 	}
 	baseBranch := strings.TrimSpace(resp.BaseBranch)
 	if baseBranch == "" {
@@ -144,8 +159,19 @@ func (c *CommandPublisher) PushBranch(ctx context.Context, req PushBranchRequest
 	if strings.TrimSpace(req.WorkDir) == "" {
 		return PushResult{}, security.InvalidInputError("push work_dir must not be empty")
 	}
+	if req.Remote != "" {
+		if err := validateRemoteTarget(req.Remote); err != nil {
+			return PushResult{}, err
+		}
+	}
 	if err := validateRefName(req.Branch); err != nil {
 		return PushResult{}, err
+	}
+	backstop := c.effectiveBackstop()
+	for _, s := range []string{req.Remote, req.Branch, req.BaseBranch, req.CommitMessage} {
+		if err := backstop.Check([]byte(s)); err != nil {
+			return PushResult{}, err
+		}
 	}
 	resp, err := c.invoke(ctx, publisherPluginRequest{
 		Op:            "push_branch",
@@ -158,8 +184,10 @@ func (c *CommandPublisher) PushBranch(ctx context.Context, req PushBranchRequest
 	if err != nil {
 		return PushResult{}, err
 	}
-	if err := c.effectiveBackstop().Check([]byte(resp.CommitSHA)); err != nil {
-		return PushResult{}, err
+	for _, s := range []string{resp.CommitSHA, resp.Branch, resp.Remote} {
+		if err := backstop.Check([]byte(s)); err != nil {
+			return PushResult{}, err
+		}
 	}
 	branch := resp.Branch
 	if branch == "" {
@@ -172,7 +200,7 @@ func (c *CommandPublisher) PushBranch(ctx context.Context, req PushBranchRequest
 	}, nil
 }
 
-// OpenPR invokes the external publisher "open_pr" op after checking title/body secrets.
+// OpenPR invokes the external publisher "open_pr" op after checking title/body/repo/remote secrets.
 func (c *CommandPublisher) OpenPR(ctx context.Context, req OpenPRRequest) (PRResult, error) {
 	if err := validateRefName(req.HeadBranch); err != nil {
 		return PRResult{}, err
@@ -180,11 +208,16 @@ func (c *CommandPublisher) OpenPR(ctx context.Context, req OpenPRRequest) (PRRes
 	if err := validateRefName(req.BaseBranch); err != nil {
 		return PRResult{}, err
 	}
+	if req.Remote != "" {
+		if err := validateRemoteTarget(req.Remote); err != nil {
+			return PRResult{}, err
+		}
+	}
 	if strings.TrimSpace(req.Title) == "" {
 		return PRResult{}, security.InvalidInputError("pr title must not be empty")
 	}
 	backstop := c.effectiveBackstop()
-	for _, s := range []string{req.Title, req.Body} {
+	for _, s := range []string{req.Repo, req.Remote, req.Title, req.Body} {
 		if err := backstop.Check([]byte(s)); err != nil {
 			return PRResult{}, err
 		}
@@ -218,13 +251,21 @@ func (c *CommandPublisher) OpenPR(ctx context.Context, req OpenPRRequest) (PRRes
 	}, nil
 }
 
-// Comment invokes the external publisher "comment" op after checking body secrets.
+// Comment invokes the external publisher "comment" op after checking body/repo/remote secrets.
 func (c *CommandPublisher) Comment(ctx context.Context, req CommentRequest) error {
 	if strings.TrimSpace(req.Body) == "" {
 		return security.InvalidInputError("comment body must not be empty")
 	}
-	if err := c.effectiveBackstop().Check([]byte(req.Body)); err != nil {
-		return err
+	if req.Remote != "" {
+		if err := validateRemoteTarget(req.Remote); err != nil {
+			return err
+		}
+	}
+	backstop := c.effectiveBackstop()
+	for _, s := range []string{req.Repo, req.Remote, req.PRID, req.Body} {
+		if err := backstop.Check([]byte(s)); err != nil {
+			return err
+		}
 	}
 	_, err := c.invoke(ctx, publisherPluginRequest{
 		Op:       "comment",

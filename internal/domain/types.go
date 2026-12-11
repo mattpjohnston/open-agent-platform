@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 )
@@ -260,7 +261,7 @@ type Gate struct {
 	ResolutionNote string            `json:"resolution_note,omitempty"`
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	CreatedAt      time.Time         `json:"created_at"`
-	ResolvedAt     time.Time         `json:"resolved_at,omitempty"`
+	ResolvedAt     time.Time         `json:"resolved_at,omitzero"`
 	ResolvedBy     string            `json:"resolved_by,omitempty"`
 }
 
@@ -594,12 +595,12 @@ func (c RepoConfig) Validate() error {
 		}
 	}
 	for _, p := range c.AllowedPaths {
-		if strings.TrimSpace(p) == "" || hasControlBytes(p) || strings.Contains(p, "..") {
+		if _, err := ValidateRepoGlobPattern(p); err != nil {
 			return errors.New("repo config allowed_paths contains invalid entry")
 		}
 	}
 	for _, p := range c.DeniedPaths {
-		if strings.TrimSpace(p) == "" || hasControlBytes(p) || strings.Contains(p, "..") {
+		if _, err := ValidateRepoGlobPattern(p); err != nil {
 			return errors.New("repo config denied_paths contains invalid entry")
 		}
 	}
@@ -614,4 +615,28 @@ func (c RepoConfig) Validate() error {
 		}
 	}
 	return nil
+}
+
+// ValidateRepoGlobPattern validates and normalizes an allowed_paths/denied_paths
+// repository-relative glob pattern, rejecting control bytes, empty values,
+// backslashes, absolute paths, and traversal segments while allowing filenames
+// containing ".." such as foo..bar.go.
+func ValidateRepoGlobPattern(raw string) (string, error) {
+	if hasASCIIControlChars(raw) {
+		return "", errors.New("scope pattern contains control characters")
+	}
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\\') || strings.Contains(p, "//") {
+		return "", errors.New("scope pattern must be a clean relative glob")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == ".." {
+			return "", errors.New("scope pattern contains invalid path segment")
+		}
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", errors.New("scope pattern escapes repository root")
+	}
+	return cleaned, nil
 }

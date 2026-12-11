@@ -151,6 +151,27 @@ diff --git a/internal/app/helper.go b/internal/app/helper.go
 		if _, err := EvaluateDiffScope(noFiles, nil, nil); !errors.Is(err, security.ErrInvalidInput) {
 			t.Fatalf("expected ErrInvalidInput for zero-file diff, got %v", err)
 		}
+
+		// P0 regression checks: -p1 arbitrary prefix spoof, a/b/ double-strip,
+		// rename b/ prefix preservation, and activeGitPaths reset across sections.
+		p1Spoof := []byte("--- /dev/null\n+++ internal/.github/workflows/pwn.yml\n@@ -0,0 +1 @@\n+name: pwn\n")
+		if _, err := EvaluateDiffScope(p1Spoof, []string{"internal/**"}, []string{".github/**"}); !errors.Is(err, security.ErrPathDenied) {
+			t.Fatalf("expected arbitrary -p1 prefix spoof to fail closed, got %v", err)
+		}
+		abDelete := []byte("--- a/b/secret.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-secret\n")
+		if _, err := EvaluateDiffScope(abDelete, []string{"**"}, []string{"b/**"}); !errors.Is(err, security.ErrPathDenied) {
+			t.Fatalf("expected a/b/secret.txt deletion to match denied b/**, got %v", err)
+		}
+		staleGitPaths := []byte("diff --git \"a/internal/secret.txt 2026-12-10\" \"b/internal/secret.txt 2026-12-10\"\n" +
+			"--- /dev/null\n" +
+			"+++ \"b/internal/secret.txt 2026-12-10\"\n" +
+			"@@ -0,0 +1 @@\n+ok\n\n" +
+			"--- /dev/null\n" +
+			"+++ b/internal/secret.txt 2026-12-10\n" +
+			"@@ -0,0 +1 @@\n+pwn\n")
+		if _, err := EvaluateDiffScope(staleGitPaths, []string{"internal/**"}, []string{"internal/secret.txt"}); !errors.Is(err, security.ErrPathDenied) {
+			t.Fatalf("expected second section space-timestamped unified diff to trigger deny rule, got %v", err)
+		}
 	})
 }
 
@@ -198,6 +219,41 @@ func TestEvaluatePublishWindow(t *testing.T) {
 	decClosedNight, err := EvaluatePublishWindow(overnight, sat23IST)
 	if err != nil || decClosedNight.Allowed || decClosedNight.NextOpenAt.IsZero() || !decClosedNight.NextOpenAt.After(sat23IST) {
 		t.Fatalf("expected Saturday 23:00 IST closed with NextOpenAt strictly after query time, got %+v err=%v", decClosedNight, err)
+	}
+
+	// Verify DST fall-back and spring-forward NextOpenAt transitions in America/Los_Angeles.
+	dstWinFall := domain.PublishWindow{
+		Timezone: "America/Los_Angeles",
+		Days:     []string{"sun"},
+		Start:    "01:30",
+		End:      "05:00",
+	}
+	// 2026-11-01T09:15:00Z is 01:15 PST (after clocks fell back from 01:59 PDT -> 01:00 PST).
+	fallNow := time.Date(2026, 11, 1, 9, 15, 0, 0, time.UTC)
+	decFall, err := EvaluatePublishWindow(dstWinFall, fallNow)
+	if err != nil {
+		t.Fatalf("DST fall-back EvaluatePublishWindow failed: %v", err)
+	}
+	wantFallOpen := time.Date(2026, 11, 1, 9, 30, 0, 0, time.UTC)
+	if decFall.Allowed || !decFall.NextOpenAt.Equal(wantFallOpen) {
+		t.Fatalf("expected fall-back NextOpenAt=%v, got %+v", wantFallOpen, decFall)
+	}
+
+	dstWinSpring := domain.PublishWindow{
+		Timezone: "America/Los_Angeles",
+		Days:     []string{"sun"},
+		Start:    "02:30",
+		End:      "03:15",
+	}
+	// 2026-03-08T09:00:00Z is 01:00 PST (before 02:00 PST -> 03:00 PDT spring-forward).
+	springNow := time.Date(2026, 3, 8, 9, 0, 0, 0, time.UTC)
+	decSpring, err := EvaluatePublishWindow(dstWinSpring, springNow)
+	if err != nil {
+		t.Fatalf("DST spring-forward EvaluatePublishWindow failed: %v", err)
+	}
+	wantSpringOpen := time.Date(2026, 3, 8, 10, 0, 0, 0, time.UTC) // 03:00 PDT
+	if decSpring.Allowed || !decSpring.NextOpenAt.Equal(wantSpringOpen) {
+		t.Fatalf("expected spring-forward NextOpenAt=%v, got %+v", wantSpringOpen, decSpring)
 	}
 
 	// Verify zero/invalid inputs and unrecognized tzdb zone.

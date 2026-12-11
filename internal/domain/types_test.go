@@ -518,6 +518,18 @@ func TestGovernanceTypesAndTransitions(t *testing.T) {
 	if err := rc.Validate(); err != nil {
 		t.Fatalf("valid RepoConfig with governance rejected: %v", err)
 	}
+	rcDotName := rc
+	rcDotName.AllowedPaths = []string{"internal/foo..bar.go"}
+	if err := rcDotName.Validate(); err != nil {
+		t.Fatalf("expected filename containing double dots to be valid glob pattern, got %v", err)
+	}
+	for _, badGlob := range []string{"/abs/*", "internal\\*.go", "internal//a.go", "../escape", "."} {
+		rcBadGlob := rc
+		rcBadGlob.AllowedPaths = []string{badGlob}
+		if err := rcBadGlob.Validate(); err == nil {
+			t.Fatalf("expected RepoConfig.Validate to reject invalid glob %q", badGlob)
+		}
+	}
 	rcBad := rc
 	rcBad.PacingBudget = &PacingBudget{MaxOutboundPerChannelHour: -2}
 	if err := rcBad.Validate(); err == nil {

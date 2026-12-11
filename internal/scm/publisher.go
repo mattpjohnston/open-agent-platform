@@ -130,16 +130,32 @@ func validateRemoteTarget(remote string) error {
 	}
 	if strings.Contains(trimmed, "://") {
 		u, err := url.Parse(trimmed)
-		if err != nil || u.Scheme == "" || u.Host == "" {
+		if err != nil || u.Scheme == "" {
 			return security.InvalidInputError("invalid git remote URL")
 		}
 		if u.User != nil {
 			return security.AuthDeniedError("git remote URL must not embed credentials")
 		}
 		switch u.Scheme {
-		case "https", "http", "ssh", "file":
+		case "https", "http", "ssh":
+			if u.Host == "" {
+				return security.InvalidInputError("invalid git remote URL")
+			}
+		case "file":
+			if u.Path == "" {
+				return security.InvalidInputError("invalid file git remote URL")
+			}
 		default:
 			return security.InvalidInputError("unsupported git remote scheme")
+		}
+		return nil
+	}
+	// Reject SCP-style ssh remotes embedding passwords (user:pass@host:repo.git).
+	if atIdx := strings.IndexByte(trimmed, '@'); atIdx >= 0 {
+		colonIdx := strings.IndexByte(trimmed, ':')
+		slashIdx := strings.IndexByte(trimmed, '/')
+		if colonIdx >= 0 && colonIdx < atIdx && (slashIdx < 0 || atIdx < slashIdx) {
+			return security.AuthDeniedError("git remote must not embed credentials")
 		}
 	}
 	return nil
@@ -180,7 +196,7 @@ func isolatedGitEnv(extraEnv []string) []string {
 }
 
 func runIsolatedGitCmd(ctx context.Context, dir string, extraEnv []string, args ...string) ([]byte, error) {
-	fullArgs := append([]string{"-c", "core.fsmonitor=false"}, args...)
+	fullArgs := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...) //nolint:gosec // explicit isolated git invocation on host side (2026-12-11)
 	if dir != "" {
 		cmd.Dir = dir
