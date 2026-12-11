@@ -36,15 +36,15 @@ func initEmptyGitRepo(t *testing.T) string {
 }
 
 func runGitApplySummary(repoDir, diff string) (string, bool) {
-	cmd := exec.CommandContext(context.Background(), "git", "apply", "--summary", "--numstat", "-") //nolint:gosec // differential test executes local git apply --summary inside temp repo (2026-12-10)
+	cmd := exec.CommandContext(context.Background(), "git", "apply", "--whitespace=nowarn", "--summary", "--numstat", "-") //nolint:gosec // differential test executes local git apply --summary inside temp repo (2026-12-10)
 	cmd.Dir = repoDir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 	cmd.Stdin = strings.NewReader(diff)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	err := cmd.Run()
-	return out.String(), err == nil
+	return stdout.String(), err == nil
 }
 
 func isAllowedSummaryMode(tok string) bool {
@@ -172,6 +172,16 @@ func expandGitRenameCopyPaths(spec string, numstatPaths map[string]bool) []strin
 	return []string{cleanSpec}
 }
 
+func summaryModeLineViolatesPolicy(line, verb string, numstatPaths map[string]bool) bool {
+	afterVerb := strings.TrimPrefix(line, verb+" ")
+	rest := strings.TrimPrefix(line, verb+" mode ")
+	modeTok, pathPart, hasSpace := strings.Cut(rest, " ")
+	if numstatPaths[afterVerb] && (!hasSpace || !numstatPaths[pathPart]) {
+		return isUnsafeLiteralPath(afterVerb)
+	}
+	return !hasSpace || !isAllowedSummaryMode(modeTok) || isUnsafeLiteralPath(pathPart)
+}
+
 func gitApplyOutputViolatesPolicy(summary string) bool {
 	lines := strings.Split(summary, "\n")
 	numstatPaths := make(map[string]bool)
@@ -200,15 +210,11 @@ func gitApplyOutputViolatesPolicy(summary string) bool {
 		line := strings.TrimPrefix(rawLine, " ")
 		switch {
 		case strings.HasPrefix(line, "create mode "):
-			rest := strings.TrimPrefix(line, "create mode ")
-			modeTok, pathPart, _ := strings.Cut(rest, " ")
-			if !isAllowedSummaryMode(modeTok) || isUnsafeLiteralPath(pathPart) {
+			if summaryModeLineViolatesPolicy(line, "create", numstatPaths) {
 				return true
 			}
 		case strings.HasPrefix(line, "delete mode "):
-			rest := strings.TrimPrefix(line, "delete mode ")
-			modeTok, pathPart, _ := strings.Cut(rest, " ")
-			if !isAllowedSummaryMode(modeTok) || isUnsafeLiteralPath(pathPart) {
+			if summaryModeLineViolatesPolicy(line, "delete", numstatPaths) {
 				return true
 			}
 		case strings.HasPrefix(line, "mode change "):
@@ -277,6 +283,8 @@ func FuzzValidatePluginDiffSafe(f *testing.F) {
 	f.Add([]byte("--- 0\n+++ 0\n@@ -0,0 +0 @@\n+\x00"))
 	f.Add([]byte("diff --git a/ok b/ok\n--- /dev/null\n+++ b/\".mcp\\056json\"\n@@ -0,0 +1 @@\n+x\n"))
 	f.Add([]byte("diff --git a/ok b/ok\nnew file mode 104755\n--- /dev/null\n+++ b/ok\n@@ -0,0 +1 @@\n+x\n"))
+	f.Add([]byte("--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+// hello \n"))
+	f.Add([]byte("--- /dev/null\n+++ b/mode a\n@@ -0,0 +1 @@\n+x\n"))
 
 	repo := f.TempDir()
 	initGitRepoDir(f, repo)

@@ -79,6 +79,8 @@ func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
 		"diff --git a/hello.txt b/hello.txt\nnew file mode 100644\nindex 0000000..e69de29\n",
 		"diff --git a/q.sql b/q.sql\nindex 1111111..2222222 100644\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,1 @@\n SELECT 1;\n--- /etc/passwd\n",
 		"diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n",
+		"--- /dev/null\n+++ b/ws.txt\n@@ -0,0 +1 @@\n+// hello \n",
+		"--- /dev/null\n+++ b/mode a\n@@ -0,0 +1 @@\n+x\n",
 	}
 
 	for i, patch := range candidates {
@@ -95,9 +97,13 @@ func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
 		if err := validatePluginDiffSafe(patch); err != nil {
 			t.Fatalf("valid patch %d rejected: %v\n%s", i, err, patch)
 		}
-		if _, ok := runGitApplySummary(repo, patch); !ok && i != 1 {
-			// Note: patch 1 deletes a line from an empty repo so git apply --check semantics aren't applicable; check 0 & 2 parse cleanly.
+		summary, ok := runGitApplySummary(repo, patch)
+		if !ok && i != 1 {
+			// Note: patch 1 deletes a line from an empty repo so git apply --check semantics aren't applicable; check remaining parse cleanly.
 			t.Fatalf("valid patch %d failed git apply --summary:\n%s", i, patch)
+		}
+		if ok && gitApplyOutputViolatesPolicy(summary) {
+			t.Fatalf("valid patch %d falsely flagged by policy oracle:\nsummary:\n%s\npatch:\n%s", i, summary, patch)
 		}
 	}
 }
@@ -118,6 +124,10 @@ func TestGitApplyOutputViolatesPolicy(t *testing.T) {
 		"0\t0\tb/x}/y\n rename a/{.mcp.json => b/x}/y (100%)\n",
 		"1\t0\tdir/{old => .mcp.json}\n create dir/{old => .mcp.json}\n",
 		"1\t0\ta\tb\n create a\tb\n",
+		"1\t0\tmode a\n create mode a\n",
+		"0\t1\tmode a\n delete mode a\n",
+		"1\t0\tmode 100644 .mcp.json\n create mode 100644 .mcp.json\n",
+		"0\t1\tmode 100644 .mcp.json\n delete mode 100644 .mcp.json\n",
 	}
 	for _, s := range benign {
 		if gitApplyOutputViolatesPolicy(s) {
@@ -135,6 +145,9 @@ func TestGitApplyOutputViolatesPolicy(t *testing.T) {
 		"0\t0\tf\n mode change 100644 => 120000 f\n",
 		"0\t0\t../escape\n create ../escape\n",
 		"1\t0\t/etc/passwd\n create /etc/passwd\n",
+		"1\t0\tmode a\n create mode 120000 mode a\n",
+		"1\t0\tmode 100644/.mcp.json\n create mode 100644/.mcp.json\n",
+		"1\t0\tmode 120000 link\n1\t0\tlink\n create mode 120000 link\n",
 	}
 	for _, s := range unsafe {
 		if !gitApplyOutputViolatesPolicy(s) {
