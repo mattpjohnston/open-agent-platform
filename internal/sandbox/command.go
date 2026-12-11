@@ -723,9 +723,6 @@ func checkPluginDiffPath(raw string) error {
 	if trimmed == "" {
 		return security.PathDeniedError("plugin diff header missing path")
 	}
-	if trimmed == "/dev/null" {
-		return nil
-	}
 	if hasASCIIControlBytes(trimmed) {
 		return security.PathDeniedError("plugin diff references forbidden path syntax")
 	}

@@ -73,6 +73,12 @@ func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
 			fmt.Sprintf("%sdiff --git a/safe.txt b/%s\n%snew file mode %s\n%s--- /dev/null\n%s+++ b/%s\n", pfx, tgt, pfx, mode, pfx, pfx, tgt),
 		)
 	}
+	candidates = append(candidates,
+		"diff --git a/x b/x\nsimilarity index 100%\nrename from x\nrename to /dev/null\n",
+		"diff --git a/x b/x\nsimilarity index 100%\nrename from /dev/null\nrename to x\n",
+		"diff --git a/x b/x\nsimilarity index 100%\ncopy from x\ncopy to /dev/null\n",
+		"diff --git a/x b/x\nsimilarity index 100%\ncopy from /dev/null\ncopy to x\n",
+	)
 
 	// Positive canonical patches must pass BOTH validatePluginDiffSafe and git apply syntax cleanly.
 	validPatches := []string{
@@ -81,6 +87,9 @@ func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
 		"diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n",
 		"--- /dev/null\n+++ b/ws.txt\n@@ -0,0 +1 @@\n+// hello \n",
 		"--- /dev/null\n+++ b/mode a\n@@ -0,0 +1 @@\n+x\n",
+		"diff --git a/old b/new\nold mode 100644\nnew mode 100755\nsimilarity index 100%\nrename from old\nrename to new\n",
+		"diff --git a/old b/new\nold mode 100644\nnew mode 100755\nsimilarity index 100%\ncopy from old\ncopy to new\n",
+		"diff --git a/a b/a\nold mode 100644\nnew mode 100755\ndissimilarity index 100%\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n",
 	}
 
 	for i, patch := range candidates {
@@ -128,6 +137,9 @@ func TestGitApplyOutputViolatesPolicy(t *testing.T) {
 		"0\t1\tmode a\n delete mode a\n",
 		"1\t0\tmode 100644 .mcp.json\n create mode 100644 .mcp.json\n",
 		"0\t1\tmode 100644 .mcp.json\n delete mode 100644 .mcp.json\n",
+		"0\t0\tnew\n rename old => new (100%)\n mode change 100644 => 100755\n",
+		"0\t0\tnew\n copy old => new (100%)\n mode change 100644 => 100755\n",
+		"1\t1\ta\n rewrite a (100%)\n mode change 100644 => 100755\n",
 	}
 	for _, s := range benign {
 		if gitApplyOutputViolatesPolicy(s) {
@@ -148,6 +160,10 @@ func TestGitApplyOutputViolatesPolicy(t *testing.T) {
 		"1\t0\tmode a\n create mode 120000 mode a\n",
 		"1\t0\tmode 100644/.mcp.json\n create mode 100644/.mcp.json\n",
 		"1\t0\tmode 120000 link\n1\t0\tlink\n create mode 120000 link\n",
+		"0\t0\tf\n mode change 100644 => 100755\n",
+		"0\t0\tnew\n rename old => new (100%)\n mode change 100644 => 120000\n",
+		"0\t0\tnew\n rename old => new (100%)\n mode change 100644 => 100755\n mode change 100644 => 100755\n",
+		"0\t0\tf\n mode change 100644 => 100755 \n",
 	}
 	for _, s := range unsafe {
 		if !gitApplyOutputViolatesPolicy(s) {

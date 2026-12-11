@@ -203,11 +203,14 @@ func gitApplyOutputViolatesPolicy(summary string) bool {
 	}
 
 	// Pass 2: --summary lines always print literal unquoted paths; check them verbatim without unquoting.
+	prevSummaryAllowsPathlessModeChange := false
 	for i, rawLine := range lines {
 		if rawLine == "" || isNumstat[i] {
 			continue
 		}
 		line := strings.TrimPrefix(rawLine, " ")
+		allowPathlessModeChange := prevSummaryAllowsPathlessModeChange
+		prevSummaryAllowsPathlessModeChange = false
 		switch {
 		case strings.HasPrefix(line, "create mode "):
 			if summaryModeLineViolatesPolicy(line, "create", numstatPaths) {
@@ -221,7 +224,14 @@ func gitApplyOutputViolatesPolicy(summary string) bool {
 			rest := strings.TrimPrefix(line, "mode change ")
 			oldMode, rest1, ok1 := strings.Cut(rest, " => ")
 			newMode, pathPart, ok2 := strings.Cut(rest1, " ")
-			if !ok1 || !ok2 || !isAllowedSummaryMode(oldMode) || !isAllowedSummaryMode(newMode) || isUnsafeLiteralPath(pathPart) {
+			if !ok1 || !isAllowedSummaryMode(oldMode) || !isAllowedSummaryMode(newMode) {
+				return true
+			}
+			if !ok2 {
+				if !allowPathlessModeChange {
+					return true
+				}
+			} else if pathPart == "" || isUnsafeLiteralPath(pathPart) {
 				return true
 			}
 		case strings.HasPrefix(line, "create "):
@@ -233,17 +243,20 @@ func gitApplyOutputViolatesPolicy(summary string) bool {
 				return true
 			}
 		case strings.HasPrefix(line, "rewrite "):
+			prevSummaryAllowsPathlessModeChange = true
 			spec := stripSummarySimilaritySuffix(strings.TrimPrefix(line, "rewrite "))
 			if isUnsafeLiteralPath(spec) {
 				return true
 			}
 		case strings.HasPrefix(line, "rename "):
+			prevSummaryAllowsPathlessModeChange = true
 			for _, p := range expandGitRenameCopyPaths(strings.TrimPrefix(line, "rename "), numstatPaths) {
 				if isUnsafeLiteralPath(p) {
 					return true
 				}
 			}
 		case strings.HasPrefix(line, "copy "):
+			prevSummaryAllowsPathlessModeChange = true
 			for _, p := range expandGitRenameCopyPaths(strings.TrimPrefix(line, "copy "), numstatPaths) {
 				if isUnsafeLiteralPath(p) {
 					return true
@@ -285,6 +298,9 @@ func FuzzValidatePluginDiffSafe(f *testing.F) {
 	f.Add([]byte("diff --git a/ok b/ok\nnew file mode 104755\n--- /dev/null\n+++ b/ok\n@@ -0,0 +1 @@\n+x\n"))
 	f.Add([]byte("--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+// hello \n"))
 	f.Add([]byte("--- /dev/null\n+++ b/mode a\n@@ -0,0 +1 @@\n+x\n"))
+	f.Add([]byte("diff --git a/old b/new\nold mode 100644\nnew mode 100755\nsimilarity index 100%\nrename from old\nrename to new\n"))
+	f.Add([]byte("diff --git a/x b/x\nsimilarity index 100%\nrename from x\nrename to /dev/null\n"))
+	f.Add([]byte("diff --git a/x b/x\nsimilarity index 100%\ncopy from x\ncopy to /dev/null\n"))
 
 	repo := f.TempDir()
 	initGitRepoDir(f, repo)
