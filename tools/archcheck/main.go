@@ -474,7 +474,12 @@ func checkASTFiles(fset *token.FileSet, modPath string, files []parsedFile) []st
 		ast.Inspect(pf.file, func(n ast.Node) bool {
 			if cl, ok := n.(*ast.CompositeLit); ok {
 				pos := fset.Position(cl.Pos())
-				violations = append(violations, checkBoundaryCompositeLit(pf, modPath, pos.Line, cl, aliases, localConsts)...)
+				violations = append(violations, checkBoundaryContainerCompositeLit(pf, fset, modPath, pos.Line, cl, aliases, localConsts)...)
+				return true
+			}
+			if as, ok := n.(*ast.AssignStmt); ok {
+				pos := fset.Position(as.Pos())
+				violations = append(violations, checkBoundaryFieldAssign(pf, modPath, pos.Line, as, aliases, localConsts)...)
 				return true
 			}
 			call, ok := n.(*ast.CallExpr)
@@ -510,29 +515,29 @@ func checkASTFiles(fset *token.FileSet, modPath string, files []parsedFile) []st
 	return violations
 }
 
-func checkBoundaryCompositeLit(pf parsedFile, modPath string, line int, cl *ast.CompositeLit, aliases map[string]string, localConsts map[string]bool) []string {
-	if pf.rel == "internal/security/errors.go" {
-		return nil
+func isBoundaryErrorTypeExpr(pf parsedFile, modPath string, expr ast.Expr, aliases map[string]string) bool {
+	for {
+		star, ok := expr.(*ast.StarExpr)
+		if !ok {
+			break
+		}
+		expr = star.X
 	}
-	isBoundaryLit := false
-	switch typ := cl.Type.(type) {
+	switch typ := expr.(type) {
 	case *ast.SelectorExpr:
 		if pkgIdent, ok := typ.X.(*ast.Ident); ok && typ.Sel.Name == "BoundaryError" {
-			if aliases[pkgIdent.Name] == modPath+"/internal/security" {
-				isBoundaryLit = true
-			}
+			return aliases[pkgIdent.Name] == modPath+"/internal/security"
 		}
 	case *ast.Ident:
-		if pf.dirRel == "internal/security" && typ.Name == "BoundaryError" {
-			isBoundaryLit = true
-		}
+		return pf.dirRel == "internal/security" && typ.Name == "BoundaryError"
 	}
-	if !isBoundaryLit {
-		return nil
-	}
+	return false
+}
+
+func validateBoundaryCompositeElts(pf parsedFile, line int, cl *ast.CompositeLit, localConsts map[string]bool) []string {
 	for i, elt := range cl.Elts {
 		if kv, ok := elt.(*ast.KeyValueExpr); ok {
-			if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "Code" || k.Name == "Reason") {
+			if k, ok := kv.Key.(*ast.Ident); ok && (k.Name == "code" || k.Name == "reason" || k.Name == "Code" || k.Name == "Reason") {
 				if !isCompileTimeConstantStringExpr(kv.Value, localConsts) {
 					return []string{fmt.Sprintf("%s:%d: dynamic or non-constant field %s in BoundaryError breaks value-free error invariant", pf.rel, line, k.Name)}
 				}
@@ -546,6 +551,56 @@ func checkBoundaryCompositeLit(pf parsedFile, modPath string, line int, cl *ast.
 		}
 	}
 	return nil
+}
+
+func checkBoundaryContainerCompositeLit(pf parsedFile, fset *token.FileSet, modPath string, line int, cl *ast.CompositeLit, aliases map[string]string, localConsts map[string]bool) []string {
+	if pf.rel == "internal/security/errors.go" {
+		return nil
+	}
+	if isBoundaryErrorTypeExpr(pf, modPath, cl.Type, aliases) {
+		return validateBoundaryCompositeElts(pf, line, cl, localConsts)
+	}
+	// Catch elided element composite literals in containers, e.g. []*security.BoundaryError{{Reason: tok}}.
+	var elemType ast.Expr
+	switch container := cl.Type.(type) {
+	case *ast.ArrayType:
+		elemType = container.Elt
+	case *ast.MapType:
+		elemType = container.Value
+	}
+	if elemType == nil || !isBoundaryErrorTypeExpr(pf, modPath, elemType, aliases) {
+		return nil
+	}
+	var violations []string
+	for _, elt := range cl.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			elt = kv.Value
+		}
+		if inner, ok := elt.(*ast.CompositeLit); ok && inner.Type == nil {
+			innerPos := fset.Position(inner.Pos())
+			violations = append(violations, validateBoundaryCompositeElts(pf, innerPos.Line, inner, localConsts)...)
+		}
+	}
+	return violations
+}
+
+func checkBoundaryFieldAssign(pf parsedFile, _ string, line int, as *ast.AssignStmt, _ map[string]string, localConsts map[string]bool) []string {
+	if pf.dirRel != "internal/security" || pf.rel == "internal/security/errors.go" {
+		return nil
+	}
+	var violations []string
+	for idx, lhs := range as.Lhs {
+		sel, ok := lhs.(*ast.SelectorExpr)
+		if !ok {
+			continue
+		}
+		if sel.Sel.Name == "code" || sel.Sel.Name == "reason" || sel.Sel.Name == "Code" || sel.Sel.Name == "Reason" {
+			if idx < len(as.Rhs) && !isCompileTimeConstantStringExpr(as.Rhs[idx], localConsts) {
+				violations = append(violations, fmt.Sprintf("%s:%d: dynamic post-construction write to BoundaryError.%s breaks value-free error invariant", pf.rel, line, sel.Sel.Name))
+			}
+		}
+	}
+	return violations
 }
 
 func checkBoundaryCall(pf parsedFile, line int, fnName string, args []ast.Expr, localConsts map[string]bool, samePkg bool) []string {

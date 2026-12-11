@@ -153,6 +153,24 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 			wantSub: "dynamic or non-constant field in BoundaryError",
 		},
 		{
+			name: "elided slice BoundaryError composite literal leak",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				sub := filepath.Join(root, "internal/proxy")
+				_ = os.MkdirAll(sub, 0o750)
+				_ = os.WriteFile(filepath.Join(sub, "elided.go"), []byte("package proxy\nimport sec \"github.com/mattpjohnston/open-agent-platform/internal/security\"\nfunc LeakList(tok string) []*sec.BoundaryError { return []*sec.BoundaryError{{Code: \"bad\", Reason: tok}} }\n"), 0o600)
+			},
+			wantSub: "dynamic or non-constant field Reason in BoundaryError",
+		},
+		{
+			name: "post-construction BoundaryError field mutation leak",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "internal/security/mut.go"), []byte("package security\ntype BoundaryError struct{ code, reason string }\nfunc Mutate(e *BoundaryError, tok string) { e.reason = tok }\n"), 0o600)
+			},
+			wantSub: "dynamic post-construction write to BoundaryError.reason",
+		},
+		{
 			name: "math/rand in production code",
 			mutate: func(t *testing.T, root string) {
 				t.Helper()

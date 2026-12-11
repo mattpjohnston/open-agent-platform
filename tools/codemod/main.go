@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -243,8 +244,12 @@ func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
 		if err != nil {
 			continue
 		}
-		if imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != "." {
+		switch {
+		case imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != ".":
 			usedIdents[imp.Name.Name] = true
+		case imp.Name == nil:
+			base := path.Base(impPath)
+			usedIdents[strings.ReplaceAll(base, "-", "_")] = true
 		}
 		if impPath == "errors" {
 			switch {

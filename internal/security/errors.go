@@ -31,9 +31,9 @@ var (
 // BoundaryError reports a classified failure without echoing raw untrusted inputs,
 // credentials, headers, or payloads.
 type BoundaryError struct {
-	Code     string
-	Reason   string
-	Sentinel error
+	code     string
+	reason   string
+	sentinel error
 }
 
 // Error returns a strictly value-free error string.
@@ -41,13 +41,13 @@ func (e *BoundaryError) Error() string {
 	if e == nil {
 		return ""
 	}
-	if e.Code == "" {
-		return e.Reason
+	if e.code == "" {
+		return e.reason
 	}
-	if e.Reason == "" {
-		return e.Code
+	if e.reason == "" {
+		return e.code
 	}
-	return fmt.Sprintf("%s: %s", e.Code, e.Reason)
+	return fmt.Sprintf("%s: %s", e.code, e.reason)
 }
 
 // Unwrap exposes the underlying sentinel error for errors.Is checks.
@@ -55,15 +55,15 @@ func (e *BoundaryError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
-	return e.Sentinel
+	return e.sentinel
 }
 
 // NewBoundaryError builds a value-free BoundaryError.
 func NewBoundaryError(sentinel error, code, reason string) *BoundaryError {
 	return &BoundaryError{
-		Code:     code,
-		Reason:   reason,
-		Sentinel: sentinel,
+		code:     code,
+		reason:   reason,
+		sentinel: sentinel,
 	}
 }
 

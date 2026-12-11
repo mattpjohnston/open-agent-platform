@@ -95,3 +95,33 @@ func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
 		}
 	}
 }
+
+func TestGitApplyOutputViolatesPolicy(t *testing.T) {
+	benign := []string{
+		"1\t0\t{.mcp.json\n create {.mcp.json\n",
+		"1\t0\t1 .mcp.json\n create 1 .mcp.json\n",
+		"1\t0\ta{..}b\n create a{..}b\n",
+		"1\t0\t\"foo .git\"\n create \"foo .git\"\n",
+		"1\t0\tfile mode 999\n create mode 100644 file mode 999\n",
+		"1\t0\ta /b\n create mode 100755 a /b\n",
+	}
+	for _, s := range benign {
+		if gitApplyOutputViolatesPolicy(s) {
+			t.Fatalf("benign git apply output flagged as policy violation:\n%s", s)
+		}
+	}
+
+	unsafe := []string{
+		"0\t0\tdir/{old => .mcp.json}\n rename dir/{old => .mcp.json} (100%)\n",
+		"0\t0\ta => /etc/passwd\n rename a => /etc/passwd (100%)\n",
+		"0\t0\tsub/.GIT/hooks\n create mode 100644 sub/.GIT/hooks\n",
+		"1\t0\tlink\n create mode 120000 link\n",
+		"0\t0\tf\n mode change 100644 => 120000 f\n",
+		"0\t0\t../escape\n create ../escape\n",
+	}
+	for _, s := range unsafe {
+		if !gitApplyOutputViolatesPolicy(s) {
+			t.Fatalf("unsafe git apply output missed by policy oracle:\n%s", s)
+		}
+	}
+}

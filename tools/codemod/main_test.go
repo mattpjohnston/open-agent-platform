@@ -34,6 +34,14 @@ func isCanary(err error) bool {
 		t.Fatal(err)
 	}
 
+	stderrorsDir := filepath.Join(root, "stderrors")
+	if err := os.MkdirAll(stderrorsDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stderrorsDir, "helper.go"), []byte("package stderrors\nfunc Mark() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	pkgDir := filepath.Join(root, "pkg")
 	if err := os.MkdirAll(pkgDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -44,6 +52,7 @@ import (
 	_ "errors"
 
 	sec "example.com/codemodfix/internal/security"
+	"example.com/codemodfix/stderrors"
 )
 
 type box struct{ ok bool }
@@ -51,6 +60,7 @@ type box struct{ ok bool }
 var pkgCheck = func(err error) bool { return err == sec.ErrCanaryLeak }(nil)
 
 func CheckComplex(err error, ch chan struct{}) bool {
+	stderrors.Mark()
 	_ = pkgCheck
 	if (func() box { return box{ok: err == sec.ErrCanaryLeak} }()).ok {
 		return true
@@ -120,10 +130,10 @@ func TestSampleRandAndErr(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`stderrors "errors"`,
-		`stderrors.Is(err, sec.ErrCanaryLeak)`,
-		`!stderrors.Is(err, sec.ErrCanaryLeak)`,
-		`stderrors.Is(err, sec.ErrSecretDetected)`,
+		`stderrors1 "errors"`,
+		`stderrors1.Is(err, sec.ErrCanaryLeak)`,
+		`!stderrors1.Is(err, sec.ErrCanaryLeak)`,
+		`stderrors1.Is(err, sec.ErrSecretDetected)`,
 		`return err == nil`,
 	} {
 		if !strings.Contains(string(prodUpdated), want) {
