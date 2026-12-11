@@ -34,11 +34,18 @@ func isCanary(err error) bool {
 		t.Fatal(err)
 	}
 
-	stderrorsDir := filepath.Join(root, "stderrors")
+	stderrorsDir := filepath.Join(root, "stderrors", "v2")
 	if err := os.MkdirAll(stderrorsDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(stderrorsDir, "helper.go"), []byte("package stderrors\nfunc Mark() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	customErrDir := filepath.Join(root, "thirdparty", "errors")
+	if err := os.MkdirAll(customErrDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customErrDir, "custom.go"), []byte("package errors\nfunc Tag() {}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -52,7 +59,7 @@ import (
 	_ "errors"
 
 	sec "example.com/codemodfix/internal/security"
-	"example.com/codemodfix/stderrors"
+	"example.com/codemodfix/stderrors/v2"
 )
 
 type box struct{ ok bool }
@@ -78,6 +85,23 @@ func CheckComplex(err error, ch chan struct{}) bool {
 `
 	prodPath := filepath.Join(pkgDir, "check.go")
 	if err := os.WriteFile(prodPath, []byte(prodSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	customErrCaller := `package pkg
+
+import (
+	sec "example.com/codemodfix/internal/security"
+	"example.com/codemodfix/thirdparty/errors"
+)
+
+func CheckWithNonStdErrorsPkg(err error) bool {
+	errors.Tag()
+	return err == sec.ErrCanaryLeak
+}
+`
+	customCallerPath := filepath.Join(pkgDir, "thirdparty_err.go")
+	if err := os.WriteFile(customCallerPath, []byte(customErrCaller), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -149,6 +173,14 @@ func TestSampleRandAndErr(t *testing.T) {
 		if !strings.Contains(string(testUpdated), want) {
 			t.Fatalf("expected %q in rewritten test file:\n%s", want, string(testUpdated))
 		}
+	}
+
+	customUpdated, err := os.ReadFile(customCallerPath) //nolint:gosec // temp fixture path (2026-12-10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(customUpdated), `stderrors "errors"`) || !strings.Contains(string(customUpdated), `stderrors.Is(err, sec.ErrCanaryLeak)`) {
+		t.Fatalf("expected aliased stdlib errors import alongside non-stdlib errors pkg, got:\n%s", string(customUpdated))
 	}
 
 	// Verify the rewritten workspace actually compiles cleanly with go test.

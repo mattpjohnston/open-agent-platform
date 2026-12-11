@@ -104,6 +104,12 @@ func TestGitApplyOutputViolatesPolicy(t *testing.T) {
 		"1\t0\t\"foo .git\"\n create \"foo .git\"\n",
 		"1\t0\tfile mode 999\n create mode 100644 file mode 999\n",
 		"1\t0\ta /b\n create mode 100755 a /b\n",
+		"1\t0\ta => .mcp.json\n create a => .mcp.json\n",
+		"1\t0\t.mcp.json (100%)\n create .mcp.json (100%)\n",
+		"1\t0\t .mcp.json\n create  .mcp.json\n",
+		"0\t0\tx => .git\n mode change 100644 => 100755 x => .git\n",
+		"0\t0\tb/x}/y\n rename a/{.mcp.json => b/x}/y (100%)\n",
+		"1\t0\tdir/{old => .mcp.json}\n create dir/{old => .mcp.json}\n",
 	}
 	for _, s := range benign {
 		if gitApplyOutputViolatesPolicy(s) {
@@ -112,12 +118,15 @@ func TestGitApplyOutputViolatesPolicy(t *testing.T) {
 	}
 
 	unsafe := []string{
-		"0\t0\tdir/{old => .mcp.json}\n rename dir/{old => .mcp.json} (100%)\n",
-		"0\t0\ta => /etc/passwd\n rename a => /etc/passwd (100%)\n",
+		"0\t0\tdir/.mcp.json\n rename dir/{old => .mcp.json} (100%)\n",
+		"0\t0\tdir/ok\n rename dir/{.mcp.json => ok} (100%)\n",
+		"0\t0\tdir/a}b\n rename dir/{.mcp.json => a}b} (100%)\n",
+		"0\t0\t/etc/passwd\n rename a => /etc/passwd (100%)\n",
 		"0\t0\tsub/.GIT/hooks\n create mode 100644 sub/.GIT/hooks\n",
 		"1\t0\tlink\n create mode 120000 link\n",
 		"0\t0\tf\n mode change 100644 => 120000 f\n",
 		"0\t0\t../escape\n create ../escape\n",
+		"1\t0\t/etc/passwd\n create /etc/passwd\n",
 	}
 	for _, s := range unsafe {
 		if !gitApplyOutputViolatesPolicy(s) {

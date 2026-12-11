@@ -171,6 +171,30 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 			wantSub: "dynamic post-construction write to BoundaryError.reason",
 		},
 		{
+			name: "multi-return tuple write to BoundaryError field",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "internal/security/mut2.go"), []byte("package security\ntype BoundaryError struct{ code, reason string }\nfunc pair() (int, string) { return 0, \"x\" }\nfunc MutateTuple(e *BoundaryError) { _, e.reason = pair() }\n"), 0o600)
+			},
+			wantSub: "dynamic post-construction write to BoundaryError.reason",
+		},
+		{
+			name: "nested slice BoundaryError elided composite literal",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "internal/security/nested.go"), []byte("package security\ntype BoundaryError struct{ code, reason string }\nfunc Nested(tok string) [][]*BoundaryError { return [][]*BoundaryError{{{code: \"bad\", reason: tok}}} }\n"), 0o600)
+			},
+			wantSub: "dynamic or non-constant field reason in BoundaryError",
+		},
+		{
+			name: "map key BoundaryError elided composite literal",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "internal/security/mapkey.go"), []byte("package security\ntype BoundaryError struct{ code, reason string }\nfunc MapKey(tok string) map[BoundaryError]int { return map[BoundaryError]int{{code: \"bad\", reason: tok}: 1} }\n"), 0o600)
+			},
+			wantSub: "dynamic or non-constant field reason in BoundaryError",
+		},
+		{
 			name: "math/rand in production code",
 			mutate: func(t *testing.T, root string) {
 				t.Helper()

@@ -13,12 +13,15 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 const securityImportSuffix = "/internal/security"
+
+var versionSuffixRe = regexp.MustCompile(`^v[0-9]+$`)
 
 type ruleDef struct {
 	Name        string
@@ -228,6 +231,19 @@ type errorsIsCtx struct {
 	needError    bool
 }
 
+func resolveImportLocalName(imp *ast.ImportSpec, impPath string) string {
+	if imp.Name != nil {
+		return imp.Name.Name
+	}
+	base := path.Base(impPath)
+	if versionSuffixRe.MatchString(base) {
+		base = path.Base(path.Dir(impPath))
+	} else if idx := strings.IndexByte(base, '.'); idx > 0 && versionSuffixRe.MatchString(base[idx+1:]) {
+		base = base[:idx]
+	}
+	return strings.ReplaceAll(base, "-", "_")
+}
+
 func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
 	ctx := &errorsIsCtx{
 		inSecPkg: file.Name != nil && file.Name.Name == "security",
@@ -244,12 +260,9 @@ func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
 		if err != nil {
 			continue
 		}
-		switch {
-		case imp.Name != nil && imp.Name.Name != "_" && imp.Name.Name != ".":
-			usedIdents[imp.Name.Name] = true
-		case imp.Name == nil:
-			base := path.Base(impPath)
-			usedIdents[strings.ReplaceAll(base, "-", "_")] = true
+		localName := resolveImportLocalName(imp, impPath)
+		if localName != "_" && localName != "." {
+			usedIdents[localName] = true
 		}
 		if impPath == "errors" {
 			switch {
@@ -264,19 +277,15 @@ func applyErrorsIsRule(_ *token.FileSet, file *ast.File, _ string) bool {
 			}
 		}
 		if impPath == "internal/security" || strings.HasSuffix(impPath, securityImportSuffix) {
-			if imp.Name != nil {
-				if imp.Name.Name != "_" && imp.Name.Name != "." {
-					ctx.secAlias = imp.Name.Name
-				}
-			} else {
-				ctx.secAlias = "security"
+			if localName != "_" && localName != "." {
+				ctx.secAlias = localName
 			}
 		}
 	}
 	if ctx.secAlias == "" && !ctx.inSecPkg {
 		return false
 	}
-	if !hasNamedErrorsImport && hasBlankOrDotErrors {
+	if !hasNamedErrorsImport && (hasBlankOrDotErrors || usedIdents["errors"]) {
 		alias := "stderrors"
 		for usedIdents[alias] {
 			alias += "1"

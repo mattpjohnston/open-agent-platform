@@ -51,127 +51,185 @@ func isAllowedSummaryMode(tok string) bool {
 	return tok == "100644" || tok == "100755" || tok == "0100644" || tok == "0100755"
 }
 
-func unquoteGitPath(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
-		if unq, err := strconv.Unquote(trimmed); err == nil {
+func unquoteGitPathLiteral(raw string) string {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		if unq, err := strconv.Unquote(raw); err == nil {
 			return unq
 		}
 	}
-	return trimmed
+	return raw
 }
 
-func expandGitArrowPaths(pathSpec string) []string {
-	trimmed := strings.TrimSpace(pathSpec)
-	// Strip trailing git rename/copy similarity percentage, e.g. " (100%)".
-	if idx := strings.LastIndex(trimmed, " ("); idx >= 0 && strings.HasSuffix(trimmed, "%)") {
-		trimmed = strings.TrimSpace(trimmed[:idx])
+func isUnsafeLiteralPath(raw string) bool {
+	p := unquoteGitPathLiteral(raw)
+	if p == "" {
+		return false
 	}
-	arrowIdx := strings.Index(trimmed, " => ")
-	if arrowIdx < 0 {
-		return []string{unquoteGitPath(trimmed)}
+	if strings.HasPrefix(p, "/") {
+		return true
 	}
-	openBrace := strings.LastIndexByte(trimmed[:arrowIdx], '{')
-	closeRel := strings.IndexByte(trimmed[arrowIdx+4:], '}')
-	if openBrace >= 0 && closeRel >= 0 {
-		closeBrace := arrowIdx + 4 + closeRel
-		prefix := trimmed[:openBrace]
-		oldPart := trimmed[openBrace+1 : arrowIdx]
-		newPart := trimmed[arrowIdx+4 : closeBrace]
-		suffix := trimmed[closeBrace+1:]
-		buildExpanded := func(part string) string {
-			p := prefix + part + suffix
-			if part == "" && strings.HasSuffix(prefix, "/") && strings.HasPrefix(suffix, "/") {
-				p = prefix + suffix[1:]
-			}
-			return unquoteGitPath(p)
-		}
-		return []string{buildExpanded(oldPart), buildExpanded(newPart)}
-	}
-	return []string{unquoteGitPath(trimmed[:arrowIdx]), unquoteGitPath(trimmed[arrowIdx+4:])}
-}
-
-func isUnsafeReportedPath(pathSpec string) bool {
-	for _, p := range expandGitArrowPaths(pathSpec) {
-		if p == "" {
-			continue
-		}
-		if strings.HasPrefix(p, "/") {
+	// Split strictly on path separators '/' and '\' — preserve spaces and braces inside filenames.
+	toks := strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+	for _, tok := range toks {
+		if strings.EqualFold(tok, ".mcp.json") || strings.EqualFold(tok, ".git") || tok == ".." {
 			return true
-		}
-		// Split strictly on path separators '/' and '\' — never spaces or braces.
-		toks := strings.FieldsFunc(p, func(r rune) bool {
-			return r == '/' || r == '\\'
-		})
-		for _, tok := range toks {
-			if tok == ".mcp.json" || tok == ".git" || tok == ".." {
-				return true
-			}
 		}
 	}
 	return false
 }
 
+func stripSummarySimilaritySuffix(spec string) string {
+	idx := strings.LastIndex(spec, " (")
+	if idx < 0 || !strings.HasSuffix(spec, "%)") {
+		return spec
+	}
+	pct := spec[idx+2 : len(spec)-2]
+	if pct == "" {
+		return spec
+	}
+	for i := 0; i < len(pct); i++ {
+		if pct[i] < '0' || pct[i] > '9' {
+			return spec
+		}
+	}
+	return spec[:idx]
+}
+
+func expandGitRenameCopyPaths(spec string, numstatPaths map[string]bool) []string {
+	cleanSpec := stripSummarySimilaritySuffix(spec)
+	var out []string
+	// Locate brace-expanded `prefix{old => new}suffix` using valid `/` segment boundaries.
+	for arrowOffset := 0; arrowOffset < len(cleanSpec); {
+		relArrow := strings.Index(cleanSpec[arrowOffset:], " => ")
+		if relArrow < 0 {
+			break
+		}
+		arrowIdx := arrowOffset + relArrow
+		rightStart := arrowIdx + 4
+		for openIdx := arrowIdx - 1; openIdx >= 0; openIdx-- {
+			if cleanSpec[openIdx] != '{' || (openIdx != 0 && cleanSpec[openIdx-1] != '/') {
+				continue
+			}
+			prefix := cleanSpec[:openIdx]
+			oldPart := cleanSpec[openIdx+1 : arrowIdx]
+			for closeIdx := len(cleanSpec) - 1; closeIdx >= rightStart; closeIdx-- {
+				if cleanSpec[closeIdx] != '}' || (closeIdx != len(cleanSpec)-1 && cleanSpec[closeIdx+1] != '/') {
+					continue
+				}
+				newPart := cleanSpec[rightStart:closeIdx]
+				suffix := cleanSpec[closeIdx+1:]
+				buildPart := func(part string) string {
+					joined := prefix + part + suffix
+					if part == "" && strings.HasSuffix(prefix, "/") && strings.HasPrefix(suffix, "/") {
+						joined = prefix + suffix[1:]
+					}
+					return unquoteGitPathLiteral(joined)
+				}
+				oldPath := buildPart(oldPart)
+				newPath := buildPart(newPart)
+				if len(numstatPaths) == 0 || numstatPaths[newPath] {
+					return []string{oldPath, newPath}
+				}
+			}
+		}
+		arrowOffset = rightStart
+	}
+
+	// Unbraced rename/copy form: scan candidate " => " splits checking numstat destination.
+	for arrowOffset := 0; arrowOffset < len(cleanSpec); {
+		relArrow := strings.Index(cleanSpec[arrowOffset:], " => ")
+		if relArrow < 0 {
+			break
+		}
+		arrowIdx := arrowOffset + relArrow
+		left := unquoteGitPathLiteral(cleanSpec[:arrowIdx])
+		right := unquoteGitPathLiteral(cleanSpec[arrowIdx+4:])
+		if len(numstatPaths) == 0 || numstatPaths[right] {
+			return []string{left, right}
+		}
+		out = append(out, left, right)
+		arrowOffset = arrowIdx + 4
+	}
+	if len(out) > 0 {
+		return out
+	}
+	return []string{unquoteGitPathLiteral(cleanSpec)}
+}
+
 func gitApplyOutputViolatesPolicy(summary string) bool {
-	for _, rawLine := range strings.Split(strings.ToLower(summary), "\n") {
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" {
+	lines := strings.Split(summary, "\n")
+	numstatPaths := make(map[string]bool)
+	isNumstat := make([]bool, len(lines))
+
+	// Pass 1: Check --numstat lines (<add>\t<del>\t<path>) verbatim without space trimming or arrow splitting.
+	for i, rawLine := range lines {
+		if rawLine == "" {
 			continue
 		}
-		// Numstat lines follow `<add>\t<del>\t<path>`.
 		if cols := strings.SplitN(rawLine, "\t", 3); len(cols) == 3 {
-			if isUnsafeReportedPath(cols[2]) {
+			isNumstat[i] = true
+			if isUnsafeLiteralPath(cols[2]) {
 				return true
 			}
+			numstatPaths[unquoteGitPathLiteral(cols[2])] = true
+		}
+	}
+
+	// Pass 2: Check --summary lines cleanly by exact summary verb without stripping filename leading spaces.
+	for i, rawLine := range lines {
+		if rawLine == "" || isNumstat[i] {
 			continue
 		}
+		line := strings.TrimPrefix(rawLine, " ")
 		switch {
-		case strings.HasPrefix(trimmed, "create mode "):
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "create mode "))
+		case strings.HasPrefix(line, "create mode "):
+			rest := strings.TrimPrefix(line, "create mode ")
 			modeTok, pathPart, _ := strings.Cut(rest, " ")
-			if !isAllowedSummaryMode(modeTok) || isUnsafeReportedPath(pathPart) {
+			if !isAllowedSummaryMode(modeTok) || isUnsafeLiteralPath(pathPart) {
 				return true
 			}
-		case strings.HasPrefix(trimmed, "delete mode "):
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "delete mode "))
+		case strings.HasPrefix(line, "delete mode "):
+			rest := strings.TrimPrefix(line, "delete mode ")
 			modeTok, pathPart, _ := strings.Cut(rest, " ")
-			if !isAllowedSummaryMode(modeTok) || isUnsafeReportedPath(pathPart) {
+			if !isAllowedSummaryMode(modeTok) || isUnsafeLiteralPath(pathPart) {
 				return true
 			}
-		case strings.HasPrefix(trimmed, "mode change "):
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "mode change "))
-			fields := strings.Fields(rest)
-			if len(fields) < 4 || fields[1] != "=>" || !isAllowedSummaryMode(fields[0]) || !isAllowedSummaryMode(fields[2]) {
+		case strings.HasPrefix(line, "mode change "):
+			rest := strings.TrimPrefix(line, "mode change ")
+			oldMode, rest1, ok1 := strings.Cut(rest, " => ")
+			newMode, pathPart, ok2 := strings.Cut(rest1, " ")
+			if !ok1 || !ok2 || !isAllowedSummaryMode(oldMode) || !isAllowedSummaryMode(newMode) || isUnsafeLiteralPath(pathPart) {
 				return true
 			}
-			// Preserve original spacing in pathPart by slicing past the 3rd field (`newMode`).
-			afterArrow := rest[strings.Index(rest, "=>")+2:]
-			afterNewMode := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(afterArrow), fields[2]))
-			if isUnsafeReportedPath(afterNewMode) {
+		case strings.HasPrefix(line, "create "):
+			if isUnsafeLiteralPath(strings.TrimPrefix(line, "create ")) {
 				return true
 			}
-		case strings.HasPrefix(trimmed, "create "):
-			if isUnsafeReportedPath(strings.TrimPrefix(trimmed, "create ")) {
+		case strings.HasPrefix(line, "delete "):
+			if isUnsafeLiteralPath(strings.TrimPrefix(line, "delete ")) {
 				return true
 			}
-		case strings.HasPrefix(trimmed, "delete "):
-			if isUnsafeReportedPath(strings.TrimPrefix(trimmed, "delete ")) {
+		case strings.HasPrefix(line, "rewrite "):
+			spec := stripSummarySimilaritySuffix(strings.TrimPrefix(line, "rewrite "))
+			if isUnsafeLiteralPath(spec) {
 				return true
 			}
-		case strings.HasPrefix(trimmed, "rename "):
-			if isUnsafeReportedPath(strings.TrimPrefix(trimmed, "rename ")) {
-				return true
+		case strings.HasPrefix(line, "rename "):
+			for _, p := range expandGitRenameCopyPaths(strings.TrimPrefix(line, "rename "), numstatPaths) {
+				if isUnsafeLiteralPath(p) {
+					return true
+				}
 			}
-		case strings.HasPrefix(trimmed, "copy "):
-			if isUnsafeReportedPath(strings.TrimPrefix(trimmed, "copy ")) {
-				return true
-			}
-		case strings.HasPrefix(trimmed, "rewrite "):
-			if isUnsafeReportedPath(strings.TrimPrefix(trimmed, "rewrite ")) {
-				return true
+		case strings.HasPrefix(line, "copy "):
+			for _, p := range expandGitRenameCopyPaths(strings.TrimPrefix(line, "copy "), numstatPaths) {
+				if isUnsafeLiteralPath(p) {
+					return true
+				}
 			}
 		default:
-			if isUnsafeReportedPath(trimmed) {
+			if isUnsafeLiteralPath(line) {
 				return true
 			}
 		}
@@ -186,6 +244,13 @@ func FuzzValidatePluginDiffSafe(f *testing.F) {
 	f.Add([]byte("--- /dev/null\n+++ b/{.mcp.json 2026-12-10\n@@ -0,0 +1 @@\n+{}\n"))
 	f.Add([]byte("--- /dev/null\n+++ b/1 .mcp.json 2026-12-10\n@@ -0,0 +1 @@\n+{}\n"))
 	f.Add([]byte("--- /dev/null\n+++ b/a{..}b 2026-12-10\n@@ -0,0 +1 @@\n+{}\n"))
+	f.Add([]byte("--- /dev/null\n+++ b/a => .mcp.json\n@@ -0,0 +1 @@\n+x\n"))
+	f.Add([]byte("--- /dev/null\n+++ \"b/.mcp.json (100%)\"\n@@ -0,0 +1 @@\n+x\n"))
+	f.Add([]byte("--- /dev/null\n+++ \"b/ .mcp.json\"\n@@ -0,0 +1 @@\n+x\n"))
+	f.Add([]byte("diff --git \"a/x => .git\" \"b/x => .git\"\nold mode 100644\nnew mode 100755\n"))
+	f.Add([]byte("diff --git a/a/{.mcp.json b/b/x}/y\nsimilarity index 100%\nrename from a/{.mcp.json\nrename to b/x}/y\n"))
+	f.Add([]byte("diff --git a/dir/.mcp.json b/dir/a}b\nsimilarity index 100%\nrename from dir/.mcp.json\nrename to dir/a}b\n"))
+	f.Add([]byte("--- /dev/null\n+++ x//etc/passwd\n@@ -0,0 +1 @@\n+pwn\n"))
 	f.Add([]byte(" --- /dev/null\n +++ b/.mcp.json\n @@ -0,0 +1 @@\n +{}\n"))
 	f.Add([]byte("*** a/.git/config\t2026-12-10 ****\n--- b/ok.txt\n"))
 	f.Add([]byte("--- 0\n+++ 1.mCp.json\n@@ -0,0 +0 @@\n+\n"))

@@ -745,7 +745,7 @@ func checkPluginDiffPath(raw string) error {
 	}
 	trimmed = strings.TrimPrefix(trimmed, "a/")
 	trimmed = strings.TrimPrefix(trimmed, "b/")
-	if strings.HasPrefix(trimmed, "/") {
+	if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "//") {
 		return security.PathDeniedError("plugin diff references absolute path")
 	}
 	for _, seg := range strings.Split(path.Clean(trimmed), "/") {

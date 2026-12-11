@@ -553,32 +553,64 @@ func validateBoundaryCompositeElts(pf parsedFile, line int, cl *ast.CompositeLit
 	return nil
 }
 
-func checkBoundaryContainerCompositeLit(pf parsedFile, fset *token.FileSet, modPath string, line int, cl *ast.CompositeLit, aliases map[string]string, localConsts map[string]bool) []string {
-	if pf.rel == "internal/security/errors.go" {
+func checkBoundaryContainerCompositeLit(pf parsedFile, fset *token.FileSet, modPath string, _ int, cl *ast.CompositeLit, aliases map[string]string, localConsts map[string]bool) []string {
+	if pf.rel == "internal/security/errors.go" || cl.Type == nil {
 		return nil
 	}
-	if isBoundaryErrorTypeExpr(pf, modPath, cl.Type, aliases) {
+	return checkBoundaryTypedExpr(pf, fset, modPath, cl.Type, cl, aliases, localConsts)
+}
+
+func checkBoundaryTypedExpr(pf parsedFile, fset *token.FileSet, modPath string, expectedType ast.Expr, expr ast.Expr, aliases map[string]string, localConsts map[string]bool) []string {
+	if expectedType == nil || expr == nil {
+		return nil
+	}
+	// Strip pointer indirections on type & &expr when checking composite literals.
+	for {
+		star, ok := expectedType.(*ast.StarExpr)
+		if !ok {
+			break
+		}
+		expectedType = star.X
+	}
+	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		expr = unary.X
+	}
+	cl, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return nil
+	}
+	if cl.Type != nil {
+		expectedType = cl.Type
+		for {
+			star, ok := expectedType.(*ast.StarExpr)
+			if !ok {
+				break
+			}
+			expectedType = star.X
+		}
+	}
+	line := fset.Position(cl.Pos()).Line
+	if isBoundaryErrorTypeExpr(pf, modPath, expectedType, aliases) {
 		return validateBoundaryCompositeElts(pf, line, cl, localConsts)
 	}
-	// Catch elided element composite literals in containers, e.g. []*security.BoundaryError{{Reason: tok}}.
-	var elemType ast.Expr
-	switch container := cl.Type.(type) {
-	case *ast.ArrayType:
-		elemType = container.Elt
-	case *ast.MapType:
-		elemType = container.Value
-	}
-	if elemType == nil || !isBoundaryErrorTypeExpr(pf, modPath, elemType, aliases) {
-		return nil
-	}
+
 	var violations []string
-	for _, elt := range cl.Elts {
-		if kv, ok := elt.(*ast.KeyValueExpr); ok {
-			elt = kv.Value
+	switch container := expectedType.(type) {
+	case *ast.ArrayType:
+		for _, elt := range cl.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				elt = kv.Value
+			}
+			violations = append(violations, checkBoundaryTypedExpr(pf, fset, modPath, container.Elt, elt, aliases, localConsts)...)
 		}
-		if inner, ok := elt.(*ast.CompositeLit); ok && inner.Type == nil {
-			innerPos := fset.Position(inner.Pos())
-			violations = append(violations, validateBoundaryCompositeElts(pf, innerPos.Line, inner, localConsts)...)
+	case *ast.MapType:
+		for _, elt := range cl.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			violations = append(violations, checkBoundaryTypedExpr(pf, fset, modPath, container.Key, kv.Key, aliases, localConsts)...)
+			violations = append(violations, checkBoundaryTypedExpr(pf, fset, modPath, container.Value, kv.Value, aliases, localConsts)...)
 		}
 	}
 	return violations
@@ -595,7 +627,7 @@ func checkBoundaryFieldAssign(pf parsedFile, _ string, line int, as *ast.AssignS
 			continue
 		}
 		if sel.Sel.Name == "code" || sel.Sel.Name == "reason" || sel.Sel.Name == "Code" || sel.Sel.Name == "Reason" {
-			if idx < len(as.Rhs) && !isCompileTimeConstantStringExpr(as.Rhs[idx], localConsts) {
+			if idx >= len(as.Rhs) || !isCompileTimeConstantStringExpr(as.Rhs[idx], localConsts) {
 				violations = append(violations, fmt.Sprintf("%s:%d: dynamic post-construction write to BoundaryError.%s breaks value-free error invariant", pf.rel, line, sel.Sel.Name))
 			}
 		}
