@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	charsetAlphaNum    = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-	charsetUpperNum    = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	charsetAlphaNum     = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	charsetUpperNum     = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	charsetURLSafeAlnum = charsetAlphaNum + "_-"
 )
 
@@ -37,12 +37,12 @@ func synthChars(t *testing.T, alphabet string, n int) string {
 }
 
 type attackCase struct {
-	name     string
-	rule     string
-	token    string
-	payload  string
-	skipB64  bool
-	skipPct  bool
+	name    string
+	rule    string
+	token   string
+	payload string
+	skipB64 bool
+	skipPct bool
 }
 
 func buildRuntimeAttackCorpus(t *testing.T) []attackCase {
@@ -286,6 +286,9 @@ func TestSecretBackstopEdgeCasesAndKVNestedNoBypass(t *testing.T) {
 }
 
 func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
+	if testing.Short() {
+		t.Skip("1MB timing SLA runs in dedicated isolated gate")
+	}
 	backstop := security.NewSecretBackstop()
 	const oneMB = 1 << 20
 

@@ -161,7 +161,7 @@ func runLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOptions, run
 			}
 			return err
 		}
-		if !found || isTerminalRunStatus(run.Status) {
+		if !found || run.Status.IsTerminal() {
 			// Perform one final catch-up read so any event written right before terminal UpdateRun is emitted.
 			tail, terr := st.ListEvents(context.Background(), runID, afterSeq)
 			if terr != nil {
@@ -242,13 +242,4 @@ func runDiffCmd(cmd *cobra.Command, rootOpts *rootOptions, opts diffOptions, run
 func printLogLine(cmd *cobra.Command, ev domain.Event) {
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s [%d] %s: %s\n",
 		ev.Timestamp.UTC().Format(time.RFC3339), ev.Seq, ev.Type, strings.TrimRight(ev.Summary, "\r\n"))
-}
-
-func isTerminalRunStatus(s domain.RunStatus) bool {
-	switch s {
-	case domain.RunStatusSucceeded, domain.RunStatusFailed, domain.RunStatusCancelled, domain.RunStatusBlocked:
-		return true
-	default:
-		return false
-	}
 }

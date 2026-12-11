@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${repo_root}"
+
+echo "[1/5] Checking AST codemod rules..."
+go run ./tools/codemod --check
+
+echo "[2/5] Running extended DST replay sweep (200 seeds)..."
+OAP_SIM_SEEDS=200 go test -race -count=1 ./internal/proxy -run TestDeterministicSimulationBreakerReplay
+OAP_SIM_SEEDS=200 go test -race -count=1 ./internal/harness -run TestDeterministicSimulationHarnessReplay
+
+echo "[3/5] Running native Go fuzzers (5s each)..."
+go test -run='^$' ./internal/security -fuzz='^FuzzSecretBackstop$' -fuzztime=5s
+go test -run='^$' ./internal/proxy -fuzz='^FuzzProxyPathAllowlist$' -fuzztime=5s
+go test -run='^$' ./internal/sandbox -fuzz='^FuzzValidatePluginDiffSafe$' -fuzztime=5s
+
+echo "[4/5] Running extended AST mutation sweep (--all >=80%)..."
+go run ./tools/mutate --all --min-score 80
+
+echo "[5/5] Verifying eval suite end-to-end..."
+./scripts/eval --deterministic
+
+echo "Deep verification suite passed."

@@ -115,6 +115,9 @@ func runCLI(ctx context.Context, bin string, args ...string) ([]byte, []byte, in
 }
 
 func TestCLIRunDockerOfflineRalphLoopAndSecurityBlock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real docker CLI integration test in -short mode")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 

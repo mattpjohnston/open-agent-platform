@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"net/url"
-	"path"
 	"strings"
 	"time"
 )
@@ -39,6 +38,49 @@ const (
 	RunStatusCancelled RunStatus = "cancelled"
 	RunStatusBlocked   RunStatus = "blocked"
 )
+
+// IsTerminal reports whether s is a final, non-transitioning run status.
+func (s RunStatus) IsTerminal() bool {
+	switch s {
+	case RunStatusSucceeded, RunStatusFailed, RunStatusCancelled, RunStatusBlocked:
+		return true
+	case RunStatusPending, RunStatusRunning:
+		return false
+	default:
+		return false
+	}
+}
+
+// CanTransitionTo reports whether moving from s to next obeys the Run lifecycle DAG.
+func (s RunStatus) CanTransitionTo(next RunStatus) bool {
+	if !next.Valid() {
+		return false
+	}
+	switch s {
+	case RunStatusPending:
+		switch next {
+		case RunStatusPending, RunStatusRunning, RunStatusFailed, RunStatusCancelled, RunStatusBlocked:
+			return true
+		case RunStatusSucceeded:
+			return false
+		default:
+			return false
+		}
+	case RunStatusRunning:
+		switch next {
+		case RunStatusRunning, RunStatusSucceeded, RunStatusFailed, RunStatusCancelled, RunStatusBlocked:
+			return true
+		case RunStatusPending:
+			return false
+		default:
+			return false
+		}
+	case RunStatusSucceeded, RunStatusFailed, RunStatusCancelled, RunStatusBlocked:
+		return false
+	default:
+		return false
+	}
+}
 
 // Valid reports whether s is a recognized run status.
 func (s RunStatus) Valid() bool {
@@ -79,6 +121,22 @@ func (r Run) Validate() error {
 	if r.CreatedAt.IsZero() {
 		return errors.New("run created_at must not be zero")
 	}
+	return nil
+}
+
+// TransitionTo moves r to next if the lifecycle edge is permitted and records at.
+func (r *Run) TransitionTo(next RunStatus, at time.Time) error {
+	if r == nil {
+		return errors.New("run must not be nil")
+	}
+	if at.IsZero() {
+		return errors.New("transition timestamp must not be zero")
+	}
+	if !r.Status.CanTransitionTo(next) {
+		return errors.New("illegal run status transition")
+	}
+	r.Status = next
+	r.UpdatedAt = at.UTC()
 	return nil
 }
 
@@ -326,17 +384,8 @@ func (c RepoConfig) Validate() error {
 		return errors.New("repo config image must be a valid OCI image reference")
 	}
 	if df != "" {
-		if strings.HasPrefix(df, "/") || strings.Contains(df, "\\") {
-			return errors.New("repo config dockerfile must be a relative path")
-		}
-		cleaned := path.Clean(df)
-		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(df, "..") {
-			return errors.New("repo config dockerfile must stay within repository root")
-		}
-		for _, seg := range strings.Split(path.Clean(df), "/") {
-			if strings.EqualFold(seg, ".git") || strings.EqualFold(seg, ".mcp.json") {
-				return errors.New("repo config dockerfile references restricted path")
-			}
+		if _, err := NewSafeRelPath(df); err != nil {
+			return err
 		}
 	}
 	if h := strings.TrimSpace(c.Harness); h != "" && h != "exec" && h != "acp" {

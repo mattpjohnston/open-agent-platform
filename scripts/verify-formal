@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${repo_root}"
+
+if ! command -v z3 >/dev/null 2>&1; then
+  echo "ERROR: z3 is required for formal SMT verification (install via apt/brew: z3)" >&2
+  exit 1
+fi
+
+shopt -s nullglob
+proof_files=(formal/smt/*.smt2)
+if [[ ${#proof_files[@]} -eq 0 ]]; then
+  echo "ERROR: no formal/smt/*.smt2 files found" >&2
+  exit 1
+fi
+
+total_obligations=0
+for f in "${proof_files[@]}"; do
+  out="$(z3 "${f}")"
+  count="$(printf '%s\n' "${out}" | grep -c '^unsat$' || true)"
+  bad="$(printf '%s\n' "${out}" | grep -v '^unsat$' || true)"
+  if [[ -n "${bad}" || "${count}" -eq 0 ]]; then
+    echo "ERROR: formal proof failed in ${f}:" >&2
+    printf '%s\n' "${out}" >&2
+    exit 1
+  fi
+  total_obligations=$((total_obligations + count))
+done
+
+echo "verify-formal: ok (${#proof_files[@]} modules, ${total_obligations} Z3 unsat obligations proved)"

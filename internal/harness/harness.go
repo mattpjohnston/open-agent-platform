@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,6 +127,7 @@ func (s *Session) Stop(ctx context.Context) error {
 		return s.stopFn(ctx)
 	}
 	s.beginStopping()
+	_ = s.CloseInput()
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -219,8 +219,12 @@ func (s *Session) emit(ev domain.Event) bool {
 		return false
 	}
 
+	prevSeq := s.nextSeq
 	s.nextSeq++
 	seq := s.nextSeq
+	if err := security.CheckInvariant(seq == prevSeq+1 && seq > 0, "non-monotonic event sequence"); err != nil {
+		return false
+	}
 	if ev.RunID == "" {
 		ev.RunID = s.runID
 	}
@@ -529,16 +533,4 @@ func (r *Registry) Get(name string) (Adapter, bool) {
 	defer r.mu.RUnlock()
 	a, ok := r.adapters[strings.TrimSpace(name)]
 	return a, ok
-}
-
-// Names returns sorted registered harness names.
-func (r *Registry) Names() []string {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	names := make([]string, 0, len(r.adapters))
-	for k := range r.adapters {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	return names
 }

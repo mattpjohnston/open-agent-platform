@@ -1,17 +1,78 @@
 version: "2"
 run:
   timeout: 3m
+formatters:
+  enable:
+    - gofmt
 linters:
   default: standard
   enable:
     - bodyclose
+    - copyloopvar
+    - depguard
     - durationcheck
     - errname
     - errorlint
+    - exhaustive
+    - forbidigo
     - gocritic
     - gosec
     - misspell
     - nilerr
     - noctx
+    - reassign
     - unconvert
     - unparam
+  settings:
+    exhaustive:
+      default-signifies-exhaustive: false
+    depguard:
+      rules:
+        global-ban:
+          files:
+            - "$all"
+            - "!$test"
+          deny:
+            - pkg: "math/rand"
+              desc: "use crypto/rand in production code"
+            - pkg: "math/rand/v2"
+              desc: "use crypto/rand in production code"
+            - pkg: "github.com/aws/"
+              desc: "no cloud SDKs in core"
+            - pkg: "cloud.google.com/"
+              desc: "no cloud SDKs in core"
+            - pkg: "github.com/Azure/"
+              desc: "no cloud SDKs in core"
+        domain-pure:
+          list-mode: strict
+          files:
+            - "**/internal/domain/*.go"
+            - "**/internal/domain/**/*.go"
+            - "!$test"
+          allow:
+            - "errors"
+            - "fmt"
+            - "math"
+            - "net/url"
+            - "path"
+            - "regexp"
+            - "sort"
+            - "strconv"
+            - "strings"
+            - "time"
+            - "unicode"
+            - "unicode/utf8"
+          deny:
+            - pkg: "path/filepath"
+              desc: "internal/domain must stay zero-I/O"
+    forbidigo:
+      forbid:
+        - pattern: "^fmt\\.Print"
+          msg: "use cobra streams or structured logging outside cmd/ and tools/"
+        - pattern: "^os\\.Exit$"
+          msg: "only cmd/oap and tools/ may call os.Exit"
+  exclusions:
+    rules:
+      - path: "(^cmd/|^tools/|_test\\.go$)"
+        linters:
+          - forbidigo

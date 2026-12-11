@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Deterministic grader and optional agent A/B eval harness for open-agent-platform."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def run_cmd(cmd: list[str], cwd: Path, extra_env: dict[str, str] | None = None) -> tuple[int, str]:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout
+
+
+def grade_case(case: dict, workdir: Path) -> tuple[bool, list[dict]]:
+    results = []
+    all_ok = True
+    for cmd in case["graders"]:
+        # Special Z3 rule assertion: z3 must print strictly unsat lines.
+        rc, out = run_cmd(cmd, workdir)
+        passed = rc == 0
+        if passed and cmd and cmd[0] == "z3":
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            passed = bool(lines) and all(ln == "unsat" for ln in lines)
+        results.append({"cmd": cmd, "rc": rc, "passed": passed, "output": out.strip()})
+        if not passed:
+            all_ok = False
+    return all_ok, results
+
+
+def inject_negative_control(neg: dict, workdir: Path) -> None:
+    if "create_file" in neg:
+        target = workdir / neg["create_file"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(neg["content"], encoding="utf-8")
+        return
+    if "file" in neg:
+        target = workdir / neg["file"]
+        src = target.read_text(encoding="utf-8")
+        find = neg["find"]
+        if find not in src:
+            raise RuntimeError(f"negative control target snippet not found in {neg['file']}: {find!r}")
+        target.write_text(src.replace(find, neg["replace"], 1), encoding="utf-8")
+        return
+    raise RuntimeError(f"unsupported negative_control shape: {neg!r}")
+
+
+def run_deterministic(repo_root: Path, cases: list[dict]) -> int:
+    start = time.monotonic()
+    agents_lines = len((repo_root / "AGENTS.md").read_text(encoding="utf-8").splitlines())
+    if agents_lines >= 100:
+        print(f"ERROR: AGENTS.md has {agents_lines} lines (must be <100)", file=sys.stderr)
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="oap-eval-") as tmp:
+        ws = Path(tmp) / "repo"
+        shutil.copytree(repo_root, ws, ignore=shutil.ignore_patterns(".git"))
+
+        passed_cases = 0
+        for case in cases:
+            cid = case["id"]
+            ok, details = grade_case(case, ws)
+            if not ok:
+                print(f"EVAL FAIL (clean baseline) [{cid}]:", file=sys.stderr)
+                print(json.dumps(details, indent=2), file=sys.stderr)
+                return 1
+
+            # Verify grader catches a concrete broken implementation in an isolated copy.
+            neg_ws = Path(tmp) / f"neg-{cid}"
+            shutil.copytree(ws, neg_ws)
+            inject_negative_control(case["negative_control"], neg_ws)
+            neg_ok, _ = grade_case(case, neg_ws)
+            if neg_ok:
+                print(f"EVAL FAIL (negative control was not caught!) [{cid}]", file=sys.stderr)
+                return 1
+            passed_cases += 1
+
+    elapsed = time.monotonic() - start
+    print(f"eval --deterministic: ok ({passed_cases}/{len(cases)} cases passed baseline + caught negative controls in {elapsed:.2f}s)")
+    return 0
+
+
+def run_agent_eval(repo_root: Path, cases: list[dict], agent_cmd: str) -> int:
+    argv = shlex.split(agent_cmd)
+    if not argv:
+        print("ERROR: --agent-cmd must not be empty", file=sys.stderr)
+        return 2
+
+    summary = []
+    passed = 0
+    for case in cases:
+        cid = case["id"]
+        with tempfile.TemporaryDirectory(prefix=f"oap-agent-eval-{cid}-") as tmp:
+            ws = Path(tmp) / "repo"
+            shutil.copytree(repo_root, ws, ignore=shutil.ignore_patterns(".git"))
+            inject_negative_control(case["negative_control"], ws)
+            pre_ok, _ = grade_case(case, ws)
+            if pre_ok:
+                print(f"EVAL FAIL (negative control did not break workspace) [{cid}]", file=sys.stderr)
+                return 1
+            t0 = time.monotonic()
+            agent_rc, agent_out = run_cmd(
+                argv,
+                ws,
+                extra_env={
+                    "OAP_EVAL_ID": cid,
+                    "OAP_EVAL_PROMPT": case["prompt"],
+                    "OAP_EVAL_WORKDIR": str(ws),
+                },
+            )
+            ok, details = grade_case(case, ws)
+            dt = time.monotonic() - t0
+            case_ok = agent_rc == 0 and ok
+            if case_ok:
+                passed += 1
+            summary.append(
+                {
+                    "id": cid,
+                    "passed": case_ok,
+                    "agent_rc": agent_rc,
+                    "duration_sec": round(dt, 2),
+                    "agent_output_tail": agent_out[-400:],
+                    "graders": details,
+                }
+            )
+
+    report = {"passed": passed, "total": len(cases), "cases": summary}
+    print(json.dumps(report, indent=2))
+    return 0 if passed == len(cases) else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="OAP deterministic eval harness")
+    parser.add_argument("--deterministic", action="store_true", help="verify baseline passes and negative controls fail")
+    parser.add_argument("--agent-cmd", default="", help="agent CLI command to evaluate across evals/cases.json")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    cases_path = repo_root / "evals" / "cases.json"
+    data = json.loads(cases_path.read_text(encoding="utf-8"))
+    cases = data.get("cases", [])
+    if not cases:
+        print("ERROR: evals/cases.json defines zero cases", file=sys.stderr)
+        return 1
+
+    if args.agent_cmd:
+        return run_agent_eval(repo_root, cases, args.agent_cmd)
+    return run_deterministic(repo_root, cases)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

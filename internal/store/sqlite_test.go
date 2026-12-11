@@ -117,7 +117,7 @@ func TestSQLiteStoreLifecyclePersistenceAndSecurity(t *testing.T) {
 	if err := st.AppendEvent(ctx, badEv); !errors.Is(err, security.ErrSecretDetected) {
 		t.Fatalf("expected ErrSecretDetected for secret event, got %v", err)
 	}
-	if err := st.SaveDiff(ctx, "run-1", []byte("+api_key=" + secretTok + "\n")); !errors.Is(err, security.ErrSecretDetected) {
+	if err := st.SaveDiff(ctx, "run-1", []byte("+api_key="+secretTok+"\n")); !errors.Is(err, security.ErrSecretDetected) {
 		t.Fatalf("expected ErrSecretDetected for secret diff, got %v", err)
 	}
 
@@ -143,6 +143,12 @@ func TestSQLiteStoreLifecyclePersistenceAndSecurity(t *testing.T) {
 	run1.Summary = "completed cleanly"
 	if err := st.UpdateRun(ctx, run1); err != nil {
 		t.Fatalf("UpdateRun failed: %v", err)
+	}
+	// Terminal runs cannot transition back to running or another terminal state.
+	illegal := run1
+	illegal.Status = domain.RunStatusRunning
+	if err := st.UpdateRun(ctx, illegal); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput on illegal terminal transition, got %v", err)
 	}
 
 	// Reopen SQLite store and verify durability.

@@ -280,6 +280,9 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 }
 
 func validatePluginDiffSafe(diffText string) error {
+	if strings.ContainsRune(diffText, '\x00') {
+		return security.PathDeniedError("plugin diff contains NUL byte")
+	}
 	var oldRem, newRem int
 	var sawOldHeader, hunkAllowed bool
 	for _, line := range strings.Split(diffText, "\n") {
@@ -720,9 +723,6 @@ func checkPluginDiffPath(raw string) error {
 	if trimmed == "" {
 		return security.PathDeniedError("plugin diff header missing path")
 	}
-	if trimmed == "/dev/null" {
-		return nil
-	}
 	if hasASCIIControlBytes(trimmed) {
 		return security.PathDeniedError("plugin diff references forbidden path syntax")
 	}
@@ -742,8 +742,13 @@ func checkPluginDiffPath(raw string) error {
 	}
 	trimmed = strings.TrimPrefix(trimmed, "a/")
 	trimmed = strings.TrimPrefix(trimmed, "b/")
-	if strings.HasPrefix(trimmed, "/") {
+	if strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "//") {
 		return security.PathDeniedError("plugin diff references absolute path")
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if strings.EqualFold(seg, ".mcp.json") || strings.EqualFold(seg, ".git") || seg == ".." {
+			return security.PathDeniedError("plugin diff references forbidden path")
+		}
 	}
 	for _, seg := range strings.Split(path.Clean(trimmed), "/") {
 		if strings.EqualFold(seg, ".mcp.json") || strings.EqualFold(seg, ".git") || seg == ".." {

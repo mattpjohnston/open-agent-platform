@@ -285,6 +285,9 @@ func ExtractSnapshotDiff(ctx context.Context, snap *Snapshot, backstop *security
 	if err := VerifyCleanWorkspaceTree(stageDir); err != nil {
 		return nil, err
 	}
+	if err := security.VerifyWorkspaceNoSymlinkEscape(stageDir); err != nil {
+		return nil, err
+	}
 
 	// Reuse a cloned temporary host git index so ExtractDiff never mutates HostGitDir across calls.
 	indexDir, err := os.MkdirTemp(snap.RootDir, "idx-")

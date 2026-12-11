@@ -79,6 +79,9 @@ func parseAllowRules(patterns []string) ([]allowRule, error) {
 }
 
 func matchAllowRules(rules []allowRule, method, reqPath string) bool {
+	if hasUnsafePathSyntax(reqPath) {
+		return false
+	}
 	for _, rule := range rules {
 		if rule.method != "" && rule.method != method {
 			continue

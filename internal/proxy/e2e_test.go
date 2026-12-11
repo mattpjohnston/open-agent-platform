@@ -31,16 +31,16 @@ import (
 )
 
 type childReport struct {
-	EnvCheckOK  bool              `json:"env_check_ok"`
-	Statuses    map[string]int    `json:"statuses"`
-	SSEChunks   []string          `json:"sse_chunks"`
-	CustomBody  string            `json:"custom_body"`
-	SignerBody  string            `json:"signer_body"`
-	CraftCount  int               `json:"craft_count"`
-	Disallowed  int               `json:"disallowed_status"`
-	Traversal   int               `json:"traversal_status"`
-	EchoedBody  string            `json:"echoed_body"`
-	ErrorText   string            `json:"error_text,omitempty"`
+	EnvCheckOK bool           `json:"env_check_ok"`
+	Statuses   map[string]int `json:"statuses"`
+	SSEChunks  []string       `json:"sse_chunks"`
+	CustomBody string         `json:"custom_body"`
+	SignerBody string         `json:"signer_body"`
+	CraftCount int            `json:"craft_count"`
+	Disallowed int            `json:"disallowed_status"`
+	Traversal  int            `json:"traversal_status"`
+	EchoedBody string         `json:"echoed_body"`
+	ErrorText  string         `json:"error_text,omitempty"`
 }
 
 func mustLoopbackURL(envKey, suffix string) (string, error) {

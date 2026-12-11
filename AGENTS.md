@@ -4,31 +4,37 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 
 ## Layout
 
-- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, global `--json`).
-- `internal/domain`: pure value types (`Run`, `RepoConfig`, `Event`, `Policy`, `Gate`, `AuditEntry`, `ProviderSpec`, `PluginProtocol`) with zero I/O.
-- `internal/security`: linear-time RE2 `SecretBackstop`, symlink and canary egress checks, value-free errors, and JSONL audit log.
-- `internal/proxy`: host UDS HTTP/SSE proxy, provider registry, YAML provider config, `oap.plugin.v1` external signer hook, chore circuit breaker, and `oap shim` forwarder.
-- `internal/store`: pure-Go SQLite WAL store (`modernc.org/sqlite`) + JSONL transcripts and atomic verified diffs.
-- `internal/sandbox`: host-trusted git snapshot/diff extraction, `.oap.yaml` loader, and pluggable runners (`docker`, `direct`, `command` `oap.plugin.v1`).
-- `internal/harness`: streaming `exec` and ACP JSON-RPC (`acp`) adapters with host backstop redaction and canary abort.
-- `examples/ralph-loop`: minimal Python 3 stdlib-only loop demonstrating unmodified client execution over `oap shim`.
+- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `--json`).
+- `internal/domain`: Pure zero-I/O value types, lifecycle state machine, and refinement types (`RunID`, `SafeRelPath`, `ValidPolicy`).
+- `internal/security`: Linear-time RE2 `SecretBackstop`, egress symlink/canary checks, value-free errors, runtime `CheckInvariant`, JSONL `AuditLog`.
+- `internal/proxy`: Host UDS proxy, provider registry, YAML config, `oap.plugin.v1` signer hook, chore circuit breaker, `oap shim`.
+- `internal/store`: Pure-Go SQLite WAL store (`modernc.org/sqlite`) + JSONL transcripts and verified diffs.
+- `internal/sandbox`: Host-trusted snapshot worktrees, `.oap.yaml`, `docker`/`direct`/`command` runners.
+- `internal/harness`: Streaming `exec` and ACP (`acp`) adapters with redaction and canary abort.
+- `tools/`: Zero-external-dep Go AST tools (`archcheck`, `codemod`, `mutate`).
+- `formal/smt/`: Z3 SMT-LIB2 proofs (`./scripts/verify-formal`).
+- `evals/`: Deterministic and agent-comparison evaluation suite (`./scripts/eval`).
 
-## Hard invariants
+## Hard invariants (enforced in code & CI)
 
-- Never edit `scripts/retired-names.txt` or weaken `scripts/names-guard`.
-- Never commit `.mcp.json` files anywhere in the repository.
-- Never commit real or realistic secret strings; synthesize test attack tokens at runtime.
-- Keep direct Go dependencies minimal: Go stdlib, `github.com/spf13/cobra`, `gopkg.in/yaml.v3`, and `modernc.org/sqlite`. Never import cloud SDKs or enable CGO.
-- Keep boundary errors strictly value-free; never echo raw tokens, headers, payloads, or host credentials in errors, logs, or container responses.
-- Keep Craft Mode free of request, duration, and spend limits; enforce circuit breakers only when `--chore-mode` is enabled.
-- Never diff or extract patches using untrusted container `.git` metadata; extract diffs strictly from host-owned baseline snapshots.
-- Keep `AGENTS.md` under 100 lines.
+- Never edit `scripts/retired-names.txt`, weaken `scripts/names-guard`, or commit `.mcp.json` or real secrets.
+- Enforced automatically by `tools/archcheck`, `.golangci.yml`, `formal/smt/`, and `tools/mutate --gate`:
+  - Layer DAG & zero-I/O purity of `internal/domain`.
+  - Direct deps in `go.mod` limited to stdlib, `cobra`, `yaml.v3`, `modernc.org/sqlite`; zero CGO; zero `math/rand` in prod.
+  - Value-free boundary errors, zero dead `internal/` exports, dated `//nolint`, `AGENTS.md` < 100 lines.
+  - Craft Mode strictly unlimited (circuit breakers only with `--chore-mode`); host-owned diff extraction only.
 
-## Verification
+## Agent judgment (beyond mechanical tools)
 
-Run these commands from the repository root after changes:
+- Design deep modules with narrow interfaces; make illegal states unrepresentable with refinement types.
+- Delete dead code and legacy patterns immediately so agents never copy stale idioms.
+- Write behavioral, contract, differential, or property tests (avoid brittle mocks); run `go run ./tools/codemod --apply` for repo-wide AST refactors.
+
+## Verification workflow
 
 ```bash
-./scripts/test
-python3 scripts/names-guard
+./scripts/install-hooks   # one-time local hook install (.githooks)
+./scripts/test-fast       # pre-commit fast check (<10s)
+./scripts/test            # authoritative 12-gate pre-push / CI suite
+./scripts/test-deep       # fuzzing + 200-seed DST + extended mutation sweep
 ```

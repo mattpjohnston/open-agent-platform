@@ -1,0 +1,7 @@
+{
+  "version": "0.1.0-dev",
+  "commit": "dev",
+  "go": "GO_VERSION",
+  "os": "OS",
+  "arch": "ARCH"
+}

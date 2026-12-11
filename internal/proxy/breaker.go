@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"math"
 	"sync"
 	"time"
 
@@ -28,50 +27,52 @@ type Breaker struct {
 	now         func() time.Time
 	startedAt   time.Time
 
-	mu          sync.Mutex
-	requests    int
-	spendUSD    float64
-	tripped     bool
-	trippedBy   string
+	mu        sync.Mutex
+	requests  int
+	spendUSD  float64
+	tripped   bool
+	trippedBy string
 }
 
 // NewBreaker constructs a Breaker enforcing zero limits in Craft Mode and configured
 // wall-time, request-count, and spend limits in Chore Mode.
 func NewBreaker(mode domain.RunMode, cfg BreakerConfig) (*Breaker, error) {
-	if !mode.Valid() {
-		return nil, security.InvalidInputError("invalid run mode for circuit breaker")
+	var (
+		vp  domain.ValidPolicy
+		err error
+	)
+	switch {
+	case mode == domain.RunModeCraft && cfg.MaxDuration == 0 && cfg.MaxRequests == 0 && cfg.MaxSpendUSD == 0:
+		vp = domain.CraftPolicy()
+	case mode == domain.RunModeChore:
+		vp, err = domain.ChorePolicy(cfg.MaxDuration, cfg.MaxRequests, cfg.MaxSpendUSD)
+	default:
+		vp, err = domain.NewValidPolicy(domain.Policy{
+			Mode:        mode,
+			MaxDuration: cfg.MaxDuration,
+			MaxRequests: cfg.MaxRequests,
+			MaxSpendUSD: cfg.MaxSpendUSD,
+		})
 	}
-	if math.IsNaN(cfg.MaxSpendUSD) || math.IsInf(cfg.MaxSpendUSD, 0) {
-		return nil, security.InvalidInputError("circuit breaker max_spend_usd must be finite")
-	}
-	if cfg.MaxDuration < 0 || cfg.MaxRequests < 0 || cfg.MaxSpendUSD < 0 {
-		return nil, security.InvalidInputError("circuit breaker limits must be non-negative")
-	}
-	if mode == domain.RunModeCraft {
-		if cfg.MaxDuration > 0 || cfg.MaxRequests > 0 || cfg.MaxSpendUSD > 0 {
+	if err != nil {
+		if mode == domain.RunModeCraft {
 			return nil, security.InvalidInputError("craft mode forbids duration, request, or spend limits")
 		}
+		return nil, security.InvalidInputError("invalid circuit breaker policy")
 	}
+	pol := vp.Policy()
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &Breaker{
-		mode:        mode,
-		maxDuration: cfg.MaxDuration,
-		maxRequests: cfg.MaxRequests,
-		maxSpendUSD: cfg.MaxSpendUSD,
+		mode:        pol.Mode,
+		maxDuration: pol.MaxDuration,
+		maxRequests: pol.MaxRequests,
+		maxSpendUSD: pol.MaxSpendUSD,
 		now:         nowFn,
 		startedAt:   nowFn(),
 	}, nil
-}
-
-// Mode returns the RunMode the breaker was constructed with.
-func (b *Breaker) Mode() domain.RunMode {
-	if b == nil {
-		return domain.RunModeCraft
-	}
-	return b.mode
 }
 
 // HasSpendCap reports whether a Chore Mode spend limit is active.
@@ -105,32 +106,53 @@ func (b *Breaker) Trip(reason string) {
 	}
 }
 
+func (b *Breaker) trippedError() error {
+	switch b.trippedBy {
+	case "chore mode max_duration exceeded":
+		return security.CircuitTrippedError("chore mode max_duration exceeded")
+	case "chore mode max_requests exceeded":
+		return security.CircuitTrippedError("chore mode max_requests exceeded")
+	case "chore mode max_spend_usd exceeded":
+		return security.CircuitTrippedError("chore mode max_spend_usd exceeded")
+	case "chore mode usage parse failed":
+		return security.CircuitTrippedError("chore mode usage parse failed")
+	case "chore mode inference response missing usage":
+		return security.CircuitTrippedError("chore mode inference response missing usage")
+	default:
+		return security.CircuitTrippedError("chore mode circuit breaker tripped")
+	}
+}
+
 // Allow checks whether another request may proceed and increments request count in Chore Mode.
 func (b *Breaker) Allow() error {
-	if b == nil || b.mode == domain.RunModeCraft {
+	if b == nil {
 		return nil
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.mode == domain.RunModeCraft {
+		return security.CheckInvariant(!b.tripped, "craft mode breaker must never trip")
+	}
+
 	if b.tripped {
-		return security.CircuitTrippedError(b.trippedBy)
+		return b.trippedError()
 	}
 	if b.maxDuration > 0 && b.now().Sub(b.startedAt) >= b.maxDuration {
 		b.tripped = true
 		b.trippedBy = "chore mode max_duration exceeded"
-		return security.CircuitTrippedError(b.trippedBy)
+		return security.CircuitTrippedError("chore mode max_duration exceeded")
 	}
 	if b.maxRequests > 0 && b.requests >= b.maxRequests {
 		b.tripped = true
 		b.trippedBy = "chore mode max_requests exceeded"
-		return security.CircuitTrippedError(b.trippedBy)
+		return security.CircuitTrippedError("chore mode max_requests exceeded")
 	}
 	if b.maxSpendUSD > 0 && b.spendUSD >= b.maxSpendUSD {
 		b.tripped = true
 		b.trippedBy = "chore mode max_spend_usd exceeded"
-		return security.CircuitTrippedError(b.trippedBy)
+		return security.CircuitTrippedError("chore mode max_spend_usd exceeded")
 	}
 	b.requests++
 	return nil

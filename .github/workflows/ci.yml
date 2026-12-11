@@ -85,6 +85,13 @@ jobs:
           docker pull alpine:latest
           docker pull python:3.13-slim
 
+      - name: Install Z3 theorem prover
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends z3
+
       - name: Run repository tests
         shell: bash
         run: |

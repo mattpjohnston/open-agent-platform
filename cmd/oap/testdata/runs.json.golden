@@ -1,0 +1,13 @@
+[
+  {
+    "id": "run-golden-1",
+    "mode": "craft",
+    "status": "succeeded",
+    "repo": "mattpjohnston/open-agent-platform",
+    "harness": "exec",
+    "runner": "direct",
+    "summary": "run succeeded",
+    "created_at": "2026-12-10T12:00:00Z",
+    "updated_at": "2026-12-10T12:00:01Z"
+  }
+]

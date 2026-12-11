@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -54,8 +53,6 @@ CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at_ns DESC, id DESC)
 `
 )
 
-var validRunIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-
 // SQLiteStore implements Store using pure-Go SQLite WAL plus per-run JSONL
 // transcripts and patch artifacts checked by SecretBackstop.
 type SQLiteStore struct {
@@ -64,6 +61,8 @@ type SQLiteStore struct {
 	backstop *security.SecretBackstop
 	mu       sync.Mutex
 }
+
+var _ Store = (*SQLiteStore)(nil)
 
 // OpenSQLite initializes or opens a WAL-mode SQLite store and run artifact directory under stateDir.
 func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStore, error) {
@@ -148,7 +147,7 @@ func (s *SQLiteStore) Close() error {
 }
 
 func validateRunID(runID string) error {
-	if !validRunIDRe.MatchString(runID) || strings.Contains(runID, "..") {
+	if _, err := domain.NewRunID(runID); err != nil {
 		return security.InvalidInputError("invalid run id")
 	}
 	return nil
@@ -287,8 +286,29 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin run update transaction")
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var curStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM runs WHERE id=?`, run.ID).Scan(&curStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return security.InvalidInputError("run not found")
+		}
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read current run status")
+	}
+	if err := security.CheckInvariant(domain.RunStatus(curStatus).CanTransitionTo(run.Status), "illegal run status transition"); err != nil {
+		return err
+	}
+
 	const q = `UPDATE runs SET mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=? WHERE id=?`
-	res, err := s.db.ExecContext(ctx, q,
+	res, err := tx.ExecContext(ctx, q,
 		string(run.Mode),
 		string(run.Status),
 		run.Repo,
@@ -307,6 +327,10 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 	if err != nil || affected == 0 {
 		return security.InvalidInputError("run not found")
 	}
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit run update")
+	}
+	tx = nil
 	return nil
 }
 

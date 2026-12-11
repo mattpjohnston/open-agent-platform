@@ -48,11 +48,11 @@ func resolveProviderName(name, fallback string) (string, error) {
 }
 
 const (
-	defaultAnthropicBaseURL   = "https://api.anthropic.com"
-	defaultOpenAIBaseURL      = "https://api.openai.com"
-	defaultGeminiBaseURL      = "https://generativelanguage.googleapis.com"
-	defaultAnthropicAPIVer    = "2023-06-01"
-	maxUsageParseBodyBytes    = 2 << 20
+	defaultAnthropicBaseURL = "https://api.anthropic.com"
+	defaultOpenAIBaseURL    = "https://api.openai.com"
+	defaultGeminiBaseURL    = "https://generativelanguage.googleapis.com"
+	defaultAnthropicAPIVer  = "2023-06-01"
+	maxUsageParseBodyBytes  = 2 << 20
 )
 
 var validGeminiModelRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
@@ -377,6 +377,9 @@ func NewGeminiProvider(cfg BuiltinConfig) (Provider, error) {
 }
 
 func (g *geminiProvider) AllowedPath(method, reqPath string) bool {
+	if hasUnsafePathSyntax(reqPath) {
+		return false
+	}
 	if method == http.MethodGet && reqPath == "/v1beta/models" {
 		return true
 	}
@@ -385,7 +388,7 @@ func (g *geminiProvider) AllowedPath(method, reqPath string) bool {
 		return false
 	}
 	rest := strings.TrimPrefix(reqPath, prefix)
-	if strings.Contains(rest, "/") || rest == "" {
+	if rest == "" || rest == "." || rest == ".." || strings.Contains(rest, "/") || strings.Contains(rest, "..") {
 		return false
 	}
 	if method == http.MethodGet {
@@ -395,7 +398,7 @@ func (g *geminiProvider) AllowedPath(method, reqPath string) bool {
 		return false
 	}
 	model, action, ok := strings.Cut(rest, ":")
-	if !ok || !validGeminiModelRe.MatchString(model) {
+	if !ok || model == "." || !validGeminiModelRe.MatchString(model) {
 		return false
 	}
 	switch action {
