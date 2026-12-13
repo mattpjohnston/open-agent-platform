@@ -155,6 +155,9 @@ func (c *CommandPublisher) FetchMirror(ctx context.Context, req FetchMirrorReque
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
+	if err := validateRefName(baseBranch); err != nil {
+		return nil, err
+	}
 	cleanupOnErr = false
 	return &MirrorWorkspace{
 		Dir:        workDir,
@@ -227,7 +230,7 @@ func (c *CommandPublisher) OpenPR(ctx context.Context, req OpenPRRequest) (PRRes
 		return PRResult{}, security.InvalidInputError("pr title must not be empty")
 	}
 	backstop := c.effectiveBackstop()
-	for _, s := range []string{req.Repo, req.Remote, req.Title, req.Body} {
+	for _, s := range []string{req.Repo, req.Remote, req.HeadBranch, req.BaseBranch, req.Title, req.Body} {
 		if err := backstop.Check([]byte(s)); err != nil {
 			return PRResult{}, err
 		}
@@ -309,13 +312,16 @@ func (c *CommandPublisher) invoke(ctx context.Context, req publisherPluginReques
 
 	cmd := exec.CommandContext(runCtx, c.Command[0], c.Command[1:]...) //nolint:gosec // intentional host-configured scm plugin command (2026-12-11)
 	configurePluginProcessGroup(cmd)
+	defer killPluginProcessGroup(cmd)
 	cmd.Env = c.buildEnv()
 	cmd.Stdin = bytes.NewReader(rawIn)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &boundedBuffer{buf: &stdout, max: maxCommandPublisherRespSize + 1}
 	cmd.Stderr = &boundedBuffer{buf: &stderr, max: 4 << 10}
 
-	if err := cmd.Run(); err != nil {
+	err = cmd.Run()
+	killPluginProcessGroup(cmd)
+	if err != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return nil, security.PluginFailedError("scm plugin timed out")
 		}
@@ -353,7 +359,7 @@ func (c *CommandPublisher) buildEnv() []string {
 		}
 	}
 	for _, kv := range c.Env {
-		if kv == "" || !strings.Contains(kv, "=") || strings.ContainsRune(kv, '\x00') {
+		if eqIdx := strings.IndexByte(kv, '='); eqIdx <= 0 || strings.ContainsRune(kv, '\x00') {
 			continue
 		}
 		env = append(env, kv)

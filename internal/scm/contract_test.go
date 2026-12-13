@@ -368,7 +368,7 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 	}
 
 	envScript := filepath.Join(t.TempDir(), "env_plugin.py")
-	envCode := "#!/usr/bin/env python3\nimport json, os, sys\n_ = json.load(sys.stdin)\nif os.environ.get('OAP_TEST_ALLOWED') != 'yes' or os.environ.get('OAP_TEST_EXPLICIT') != 'v1' or 'OAP_TEST_UNRELATED' in os.environ:\n    print(json.dumps({'protocol': 'oap.plugin.v1', 'error': 'unexpected env'}))\nelse:\n    print(json.dumps({'protocol': 'oap.plugin.v1'}))\n"
+	envCode := "#!/usr/bin/env python3\nimport json, os, sys\n_ = json.load(sys.stdin)\nif os.environ.get('OAP_TEST_ALLOWED') != 'yes' or os.environ.get('OAP_TEST_EXPLICIT') != 'v1' or 'OAP_TEST_UNRELATED' in os.environ or '' in os.environ:\n    print(json.dumps({'protocol': 'oap.plugin.v1', 'error': 'unexpected env'}))\nelse:\n    print(json.dumps({'protocol': 'oap.plugin.v1'}))\n"
 	if err := os.WriteFile(envScript, []byte(envCode), 0o700); err != nil { //nolint:gosec // temp plugin env test script (2026-12-13)
 		t.Fatal(err)
 	}
@@ -377,7 +377,7 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 	envPub := &CommandPublisher{
 		Command: []string{"python3", envScript},
 		PassEnv: []string{"OAP_TEST_ALLOWED"},
-		Env:     []string{"OAP_TEST_EXPLICIT=v1"},
+		Env:     []string{"=dropped_empty_key", "OAP_TEST_EXPLICIT=v1"},
 	}
 	if err := envPub.Comment(context.Background(), CommentRequest{PRID: "pr-1", Body: "ok"}); err != nil {
 		t.Fatalf("expected selective PassEnv/Env in CommandPublisher, got %v", err)
@@ -404,6 +404,14 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 		Repo: "o/r-" + tok,
 	}); !errors.Is(err, security.ErrSecretDetected) {
 		t.Fatalf("expected CommandPublisher.FetchMirror to scan repo for secrets, got %v", err)
+	}
+	if _, err := cmdPub.OpenPR(context.Background(), OpenPRRequest{
+		Repo:       "o/r",
+		HeadBranch: "feat/" + tok,
+		BaseBranch: "main",
+		Title:      "valid",
+	}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected CommandPublisher.OpenPR to scan HeadBranch for secrets, got %v", err)
 	}
 	_ = bare
 }

@@ -315,6 +315,9 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
+	if err := validateRefName(baseBranch); err != nil {
+		return PublishResult{}, err
+	}
 
 	// Checkout feature branch, apply diff, verify tree, and commit cleanly BEFORE exporting
 	// a detached .git-free copy for repo verify.
@@ -338,6 +341,12 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		"commit", "-q", "--no-verify", "-m", title,
 	); err != nil {
 		return PublishResult{}, security.UpstreamFailedError("cannot commit patched changes in mirror")
+	}
+	// Reject any .gitignore-induced verify-to-commit divergence before copying or testing.
+	statusOut, serr := runIsolatedGitCmd(ctx, mirror.Dir, nil, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching")
+	if serr != nil || len(bytes.TrimSpace(statusOut)) > 0 {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.PathDeniedError("mirror working tree contains uncommitted or ignored patch artifacts")
 	}
 	expectedSHA, err := headCommitSHA(ctx, mirror.Dir)
 	if err != nil {
@@ -546,6 +555,7 @@ func runIsolatedRepoVerify(ctx context.Context, workDir, verifyCmd string, timeo
 
 	cmd := exec.CommandContext(runCtx, "sh", "-c", verifyCmd) //nolint:gosec // intentional repository-configured verify command inside isolated host mirror (2026-12-11)
 	configurePluginProcessGroup(cmd)
+	defer killPluginProcessGroup(cmd)
 	cmd.Dir = workDir
 	// Strip host credentials completely from repository verify environment.
 	cmd.Env = []string{
@@ -562,6 +572,7 @@ func runIsolatedRepoVerify(ctx context.Context, workDir, verifyCmd string, timeo
 	cmd.Stderr = &boundedBuffer{buf: &stderr, max: 1 << 20}
 
 	runErr := cmd.Run()
+	killPluginProcessGroup(cmd)
 	if err := backstop.Check(stdout.Bytes()); err != nil {
 		return err
 	}
@@ -575,7 +586,15 @@ func runIsolatedRepoVerify(ctx context.Context, workDir, verifyCmd string, timeo
 }
 
 func readMirrorGitConfig(mirrorDir string) ([]byte, bool, error) {
-	gitEntry := filepath.Join(mirrorDir, ".git")
+	cleanMirrorDir := filepath.Clean(mirrorDir)
+	minfo, merr := os.Lstat(cleanMirrorDir)
+	if merr != nil {
+		return nil, false, security.SymlinkBlockedError("unreadable_workspace")
+	}
+	if minfo.Mode()&os.ModeSymlink != 0 || !minfo.IsDir() {
+		return nil, false, security.SymlinkBlockedError("workspace_root_symlink")
+	}
+	gitEntry := filepath.Join(cleanMirrorDir, ".git")
 	ginfo, gerr := os.Lstat(gitEntry)
 	if gerr != nil {
 		if errors.Is(gerr, os.ErrNotExist) {
@@ -662,7 +681,10 @@ func copyWorkspaceWithoutGit(srcRoot, dstRoot string) error {
 			return nil
 		}
 		if info.IsDir() {
-			return dstRootObj.MkdirAll(rel, 0o750)
+			if derr := dstRootObj.MkdirAll(rel, 0o750); derr != nil {
+				return security.InvalidInputError("cannot create verify directory")
+			}
+			return nil
 		}
 		if !info.Mode().IsRegular() {
 			return security.PathDeniedError("unsupported non-regular file in verify export")

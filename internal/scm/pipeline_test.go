@@ -397,4 +397,76 @@ else:
 	}); !errors.Is(err, security.ErrGateBlocked) {
 		t.Fatalf("expected ErrGateBlocked when publisher omits pushed commit_sha, got %v", err)
 	}
+
+	// 17. Round 3 P1-1: .gitignore matching a newly patched file fails closed instead of running verify on untracked files.
+	giPatch := []byte("diff --git a/internal/app/.gitignore b/internal/app/.gitignore\n" +
+		"new file mode 100644\n--- /dev/null\n+++ b/internal/app/.gitignore\n@@ -0,0 +1 @@\n+ignored_bypass.go\n" +
+		"diff --git a/internal/app/ignored_bypass.go b/internal/app/ignored_bypass.go\n" +
+		"new file mode 100644\n--- /dev/null\n+++ b/internal/app/ignored_bypass.go\n@@ -0,0 +1 @@\n+package app\n")
+	seedRunAndDiff(t, st, "run-gitignore-bypass", domain.RunModeCraft, domain.RunStatusSucceeded, bare, giPatch)
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-gitignore-bypass",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		Branch:        "oap/run-gitignore-bypass",
+		AllowedPaths:  []string{"internal/**"},
+		VerifyCommand: "true",
+		Draft:         true,
+	}); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected ErrPathDenied when patch introduces gitignored file omitted from commit, got %v", err)
+	}
+
+	// 18. Round 3 P1-2: Background process spawned by verifyCmd is killed immediately on exit.
+	bgMarker := filepath.Join(t.TempDir(), "bg-survived")
+	bgRes, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-craft-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		Branch:        "oap/run-bg-reap",
+		AllowedPaths:  []string{"internal/**"},
+		VerifyCommand: `(sleep 0.25; touch "` + bgMarker + `") </dev/null >/dev/null 2>&1 & exit 0`,
+		Draft:         true,
+	})
+	if err != nil || !bgRes.Verified {
+		t.Fatalf("expected verifyCmd exiting 0 with background child to pass and reap pgid, got res=%+v err=%v", bgRes, err)
+	}
+	time.Sleep(350 * time.Millisecond)
+	if _, statErr := os.Stat(bgMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("background process in verifyCmd process group survived exit: statErr=%v", statErr)
+	}
+
+	// 19. Round 3 P2-1: Plugin-returned invalid base_branch is rejected before verify/push.
+	badBaseScript := filepath.Join(t.TempDir(), "bad_base_plugin.py")
+	badBaseCode := `#!/usr/bin/env python3
+import json, subprocess, sys
+req = json.load(sys.stdin)
+if req["op"] == "fetch_mirror":
+    dest = req["dest_dir"]
+    subprocess.run(["git", "clone", "--no-local", "-q", req["remote"], dest], check=True)
+    print(json.dumps({"protocol": "oap.plugin.v1", "work_dir": dest, "remote": req["remote"], "base_branch": "-bad"}))
+else:
+    print(json.dumps({"protocol": "oap.plugin.v1", "error": "should not reach later ops"}))
+`
+	if err := os.WriteFile(badBaseScript, []byte(badBaseCode), 0o700); err != nil { //nolint:gosec // temp plugin fixture in test (2026-12-13)
+		t.Fatal(err)
+	}
+	badBasePipe := &PublishPipeline{
+		Store: st,
+		Publisher: &CommandPublisher{
+			PublisherName: "bad-base",
+			Command:       []string{"python3", badBaseScript},
+			PassEnv:       []string{"PATH"},
+		},
+		Now: func() time.Time { return openNow },
+	}
+	if _, err := badBasePipe.Execute(ctx, PublishRequest{
+		RunID:        "run-craft-ok",
+		Remote:       bare,
+		Repo:         bare,
+		Branch:       "oap/run-bad-base",
+		AllowedPaths: []string{"internal/**"},
+		Draft:        true,
+	}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for plugin base_branch=-bad, got %v", err)
+	}
 }
