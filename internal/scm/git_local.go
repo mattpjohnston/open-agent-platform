@@ -157,7 +157,7 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 	return res, nil
 }
 
-// Comment validates the comment body with SecretBackstop and stores a local comment record when configured.
+// Comment validates the comment body and PRID with SecretBackstop/path rules and stores a local comment record when configured.
 func (p *GitLocalPublisher) Comment(_ context.Context, req CommentRequest) error {
 	if strings.TrimSpace(req.Body) == "" {
 		return security.InvalidInputError("comment body must not be empty")
@@ -165,13 +165,16 @@ func (p *GitLocalPublisher) Comment(_ context.Context, req CommentRequest) error
 	if err := p.effectiveBackstop().Check([]byte(req.Body)); err != nil {
 		return err
 	}
+	var cleanID string
+	if req.PRID != "" {
+		cleanID = strings.TrimSpace(req.PRID)
+		if cleanID == "" || cleanID == "." || cleanID == ".." || strings.ContainsAny(cleanID, "/\\") || hasASCIIControl(cleanID) {
+			return security.PathDeniedError("invalid local pr_id for comment")
+		}
+	}
 	if dir := strings.TrimSpace(p.RecordsDir); dir != "" {
 		name := fmt.Sprintf("comment-%d.json", req.PRNumber)
-		if req.PRID != "" {
-			cleanID := strings.TrimSpace(req.PRID)
-			if cleanID == "" || cleanID == "." || cleanID == ".." || strings.ContainsAny(cleanID, "/\\") || hasASCIIControl(cleanID) {
-				return security.PathDeniedError("invalid local pr_id for comment")
-			}
+		if cleanID != "" {
 			name = "comment-" + cleanID + ".json"
 		}
 		return p.writeRecord(dir, name, req, p.effectiveBackstop())

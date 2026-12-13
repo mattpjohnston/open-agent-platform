@@ -309,4 +309,92 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 	}); !errors.Is(err, security.ErrPathDenied) {
 		t.Fatalf("expected base-branch .oap.yaml allowed_paths to block internal/app/app.go, got %v", err)
 	}
+
+	// 13. P1-3: Base-branch .oap.yaml must block BEFORE enqueuePublishGate mutates gate store.
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:    "run-chore-ok",
+		Remote:   cfgBare,
+		Repo:     "mattpjohnston/open-agent-platform",
+		Branch:   "oap/run-no-premature-gate",
+		GateKind: domain.GateKindAccountability,
+		Assignee: "zoe",
+		Draft:    true,
+	}); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected base-branch .oap.yaml scope denial before gate enqueue, got %v", err)
+	}
+	if pendingZoe, cerr := st.CountPendingGates(ctx, "zoe"); cerr != nil || pendingZoe != 0 {
+		t.Fatalf("expected 0 enqueued gates for zoe when base .oap.yaml denied scope, got %d err=%v", pendingZoe, cerr)
+	}
+
+	// 14. P1-1: .gitattributes export-ignore cannot hide files from verifyDir.
+	attrPatch := []byte("diff --git a/internal/app/.gitattributes b/internal/app/.gitattributes\n" +
+		"new file mode 100644\n--- /dev/null\n+++ b/internal/app/.gitattributes\n@@ -0,0 +1 @@\n+*.marker export-ignore\n" +
+		"diff --git a/internal/app/app.marker b/internal/app/app.marker\n" +
+		"new file mode 100644\n--- /dev/null\n+++ b/internal/app/app.marker\n@@ -0,0 +1 @@\n+secret_test\n")
+	seedRunAndDiff(t, st, "run-attr-export", domain.RunModeCraft, domain.RunStatusSucceeded, bare, attrPatch)
+	attrRes, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-attr-export",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		Branch:        "oap/run-attr-export",
+		AllowedPaths:  []string{"internal/**"},
+		VerifyCommand: "test -f internal/app/app.marker",
+		Draft:         true,
+	})
+	if err != nil || !attrRes.Verified {
+		t.Fatalf("expected copyWorkspaceWithoutGit to preserve .gitattributes export-ignore files, got res=%+v err=%v", attrRes, err)
+	}
+
+	// 15. P1-2: Tampering with mirror .git/config during verify is caught before PushBranch.
+	isoTmp := t.TempDir()
+	t.Setenv("TMPDIR", isoTmp)
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-craft-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		Branch:        "oap/run-gitconfig-tamper",
+		AllowedPaths:  []string{"internal/**"},
+		VerifyCommand: "for f in " + isoTmp + "/oap-gh-mirror-*/work/.git/config; do echo '# tampered' >> \"$f\"; done",
+		Draft:         true,
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when verify mutates mirror .git/config, got %v", err)
+	}
+
+	// 16. P2-2: CommandPublisher returning empty commit_sha fails SHA verification cleanly.
+	emptySHAScript := filepath.Join(t.TempDir(), "empty_sha_plugin.py")
+	emptySHACode := `#!/usr/bin/env python3
+import json, subprocess, sys
+req = json.load(sys.stdin)
+op = req["op"]
+if op == "fetch_mirror":
+    dest = req["dest_dir"]
+    subprocess.run(["git", "clone", "--no-local", "-q", req["remote"], dest], check=True)
+    print(json.dumps({"protocol": "oap.plugin.v1", "work_dir": dest, "remote": req["remote"], "base_branch": "main"}))
+elif op == "push_branch":
+    print(json.dumps({"protocol": "oap.plugin.v1", "remote": req["remote"], "branch": req["branch"], "commit_sha": ""}))
+else:
+    print(json.dumps({"protocol": "oap.plugin.v1", "error": "unexpected op"}))
+`
+	if err := os.WriteFile(emptySHAScript, []byte(emptySHACode), 0o700); err != nil { //nolint:gosec // temp plugin fixture in test (2026-12-13)
+		t.Fatal(err)
+	}
+	emptySHAPipe := &PublishPipeline{
+		Store: st,
+		Publisher: &CommandPublisher{
+			PublisherName: "empty-sha",
+			Command:       []string{"python3", emptySHAScript},
+			PassEnv:       []string{"PATH"},
+		},
+		Now: func() time.Time { return openNow },
+	}
+	if _, err := emptySHAPipe.Execute(ctx, PublishRequest{
+		RunID:        "run-craft-ok",
+		Remote:       bare,
+		Repo:         bare,
+		Branch:       "oap/run-empty-sha-reject",
+		AllowedPaths: []string{"internal/**"},
+		Draft:        true,
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when publisher omits pushed commit_sha, got %v", err)
+	}
 }

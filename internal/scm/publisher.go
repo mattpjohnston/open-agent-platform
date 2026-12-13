@@ -150,12 +150,21 @@ func validateRemoteTarget(remote string) error {
 		}
 		return nil
 	}
-	// Reject SCP-style ssh remotes embedding passwords (user:pass@host:repo.git).
+	// Reject SCP-style ssh remotes embedding passwords (user:pass@host:repo.git) and
+	// Git external remote-helper specs (<helper>::<arg>) before url-free fallback.
 	if atIdx := strings.IndexByte(trimmed, '@'); atIdx >= 0 {
 		colonIdx := strings.IndexByte(trimmed, ':')
 		slashIdx := strings.IndexByte(trimmed, '/')
 		if colonIdx >= 0 && colonIdx < atIdx && (slashIdx < 0 || atIdx < slashIdx) {
 			return security.AuthDeniedError("git remote must not embed credentials")
+		}
+	}
+	if !strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "./") && !strings.HasPrefix(trimmed, "../") {
+		if helperIdx := strings.Index(trimmed, "::"); helperIdx >= 0 {
+			slashIdx := strings.IndexByte(trimmed, '/')
+			if slashIdx < 0 || helperIdx < slashIdx {
+				return security.InvalidInputError("git remote must not invoke external remote helper")
+			}
 		}
 	}
 	return nil
@@ -196,7 +205,7 @@ func isolatedGitEnv(extraEnv []string) []string {
 }
 
 func runIsolatedGitCmd(ctx context.Context, dir string, extraEnv []string, args ...string) ([]byte, error) {
-	fullArgs := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"}, args...)
+	fullArgs := append([]string{"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=", "-c", "protocol.ext.allow=never"}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...) //nolint:gosec // explicit isolated git invocation on host side (2026-12-11)
 	if dir != "" {
 		cmd.Dir = dir

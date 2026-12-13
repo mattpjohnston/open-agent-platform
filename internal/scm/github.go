@@ -249,8 +249,9 @@ func (g *GitHubPublisher) runGitWithHostAskpass(ctx context.Context, dir, remote
 	var extraEnv []string
 	token := ""
 	if g != nil {
-		token = g.Token
+		token = strings.TrimSpace(g.Token)
 	}
+	gitArgs := append([]string{"-c", "http.followRedirects=false"}, args...)
 	lowerRemote := strings.ToLower(remote)
 	if token != "" && (strings.HasPrefix(lowerRemote, "https://") || strings.HasPrefix(lowerRemote, "http://")) {
 		if strings.HasPrefix(lowerRemote, "http://") && !isLoopbackHTTPURL(remote) {
@@ -272,7 +273,7 @@ func (g *GitHubPublisher) runGitWithHostAskpass(ctx context.Context, dir, remote
 			"OAP_GIT_ASKPASS_TOKEN=" + token,
 		}
 	}
-	_, err := runIsolatedGitCmd(ctx, dir, extraEnv, args...)
+	_, err := runIsolatedGitCmd(ctx, dir, extraEnv, gitArgs...)
 	return err
 }
 
@@ -309,15 +310,19 @@ func (g *GitHubPublisher) postJSON(ctx context.Context, relPath string, reqBody,
 		httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(g.Token))
 	}
 
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			// Refuse 3xx redirects so https->http or cross-host responses cannot leak Bearer credentials.
-			return http.ErrUseLastResponse
-		},
+	refuseRedirect := func(*http.Request, []*http.Request) error {
+		// Refuse 3xx redirects so https->http or cross-host responses cannot leak Bearer credentials.
+		return http.ErrUseLastResponse
+	}
+	client := http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: refuseRedirect,
 	}
 	if g != nil && g.Client != nil {
-		client = g.Client
+		client = *g.Client
+		if client.CheckRedirect == nil {
+			client.CheckRedirect = refuseRedirect
+		}
 	}
 	resp, err := client.Do(httpReq) //nolint:gosec // intentional outbound request to host-configured GitHub API URL (2026-12-11)
 	if err != nil {

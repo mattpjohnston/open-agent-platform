@@ -25,6 +25,8 @@ const (
 type CommandPublisher struct {
 	PublisherName string
 	Command       []string
+	Env           []string
+	PassEnv       []string
 	Timeout       time.Duration
 	Backstop      *security.SecretBackstop
 }
@@ -84,6 +86,12 @@ func (c *CommandPublisher) FetchMirror(ctx context.Context, req FetchMirrorReque
 			return nil, err
 		}
 	}
+	backstop := c.effectiveBackstop()
+	for _, s := range []string{req.Repo, req.Remote, req.BaseRef} {
+		if err := backstop.Check([]byte(s)); err != nil {
+			return nil, err
+		}
+	}
 	destDir := strings.TrimSpace(req.DestDir)
 	createdTemp := ""
 	if destDir == "" {
@@ -113,9 +121,12 @@ func (c *CommandPublisher) FetchMirror(ctx context.Context, req FetchMirrorReque
 	}
 	workDir := strings.TrimSpace(resp.WorkDir)
 	if workDir == "" {
-		workDir = destDir
-	} else if filepath.Clean(workDir) != filepath.Clean(destDir) {
-		return nil, security.PluginFailedError("scm plugin returned unexpected work_dir")
+		workDir = filepath.Clean(destDir)
+	} else {
+		workDir = filepath.Clean(workDir)
+		if workDir != filepath.Clean(destDir) {
+			return nil, security.PluginFailedError("scm plugin returned unexpected work_dir")
+		}
 	}
 	if linfo, lerr := os.Lstat(workDir); lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
 		return nil, security.SymlinkBlockedError("workspace_root_symlink")
@@ -126,7 +137,6 @@ func (c *CommandPublisher) FetchMirror(ctx context.Context, req FetchMirrorReque
 	if err := sandbox.VerifyCleanWorkspaceTree(workDir); err != nil {
 		return nil, err
 	}
-	backstop := c.effectiveBackstop()
 	if err := backstop.Check([]byte(resp.Remote)); err != nil {
 		return nil, err
 	}
@@ -299,7 +309,7 @@ func (c *CommandPublisher) invoke(ctx context.Context, req publisherPluginReques
 
 	cmd := exec.CommandContext(runCtx, c.Command[0], c.Command[1:]...) //nolint:gosec // intentional host-configured scm plugin command (2026-12-11)
 	configurePluginProcessGroup(cmd)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	cmd.Env = c.buildEnv()
 	cmd.Stdin = bytes.NewReader(rawIn)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &boundedBuffer{buf: &stdout, max: maxCommandPublisherRespSize + 1}
@@ -326,6 +336,29 @@ func (c *CommandPublisher) invoke(ctx context.Context, req publisherPluginReques
 		return nil, security.PluginFailedError("scm plugin reported an error")
 	}
 	return &resp, nil
+}
+
+func (c *CommandPublisher) buildEnv() []string {
+	env := []string{"PATH=" + os.Getenv("PATH")}
+	if c == nil {
+		return env
+	}
+	for _, key := range c.PassEnv {
+		trimmed := strings.TrimSpace(key)
+		if trimmed == "" || strings.ContainsAny(trimmed, "=\x00") {
+			continue
+		}
+		if val, ok := os.LookupEnv(trimmed); ok {
+			env = append(env, trimmed+"="+val)
+		}
+	}
+	for _, kv := range c.Env {
+		if kv == "" || !strings.Contains(kv, "=") || strings.ContainsRune(kv, '\x00') {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return env
 }
 
 func (c *CommandPublisher) effectiveBackstop() *security.SecretBackstop {

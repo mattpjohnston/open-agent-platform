@@ -190,7 +190,7 @@ func parseDiffGitPaths(rest string) ([]string, error) {
 	}
 	if strings.HasPrefix(trimmed, "\"") {
 		p1, after, ok := readDiffToken(trimmed)
-		if !ok {
+		if !ok || after == "" || after[0] != ' ' {
 			return nil, PathDeniedError("diff contains malformed git header")
 		}
 		after = strings.TrimSpace(after)
@@ -331,8 +331,8 @@ func parseUnifiedHeaderPaths(raw string, activeGitPaths map[string]bool) ([]stri
 		return nil, nil
 	}
 	if strings.HasPrefix(trimmed, "\"") {
-		tok, _, ok := readDiffToken(trimmed)
-		if !ok {
+		tok, rem, ok := readDiffToken(trimmed)
+		if !ok || (rem != "" && rem[0] != ' ' && rem[0] != '\t') {
 			return nil, PathDeniedError("diff contains malformed quoted path")
 		}
 		clean, err := cleanDiffPath(tok, diffPathGit)
@@ -382,9 +382,9 @@ func cleanDiffPath(raw string, kind diffPathKind) (string, error) {
 			return "", PathDeniedError("diff references forbidden path syntax")
 		}
 	} else {
-		unq, err := strconv.Unquote(trimmed)
+		unq, err := unquoteGitCStyle(trimmed)
 		if err != nil {
-			return "", PathDeniedError("diff contains malformed quoted path")
+			return "", err
 		}
 		trimmed = unq
 	}
@@ -424,6 +424,61 @@ func cleanDiffPath(raw string, kind diffPathKind) (string, error) {
 		}
 	}
 	return cleaned, nil
+}
+
+func unquoteGitCStyle(raw string) (string, error) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", PathDeniedError("diff contains malformed quoted path")
+	}
+	var b strings.Builder
+	b.Grow(len(raw) - 2)
+	for i := 1; i < len(raw)-1; i++ {
+		ch := raw[i]
+		if ch == '"' {
+			return "", PathDeniedError("diff contains malformed quoted path")
+		}
+		if ch != '\\' {
+			b.WriteByte(ch)
+			continue
+		}
+		i++
+		if i >= len(raw)-1 {
+			return "", PathDeniedError("diff contains malformed quoted path")
+		}
+		esc := raw[i]
+		switch esc {
+		case '"', '\\':
+			b.WriteByte(esc)
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '0', '1', '2', '3':
+			if i+2 >= len(raw)-1 {
+				return "", PathDeniedError("diff contains malformed quoted path")
+			}
+			d1, d2 := raw[i+1], raw[i+2]
+			if d1 < '0' || d1 > '7' || d2 < '0' || d2 > '7' {
+				return "", PathDeniedError("diff contains malformed quoted path")
+			}
+			val := (esc-'0')*64 + (d1-'0')*8 + (d2 - '0')
+			b.WriteByte(val)
+			i += 2
+		default:
+			return "", PathDeniedError("diff contains malformed quoted path")
+		}
+	}
+	return b.String(), nil
 }
 
 func parseUnifiedHunkCounts(line string) (int, int, bool) {

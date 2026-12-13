@@ -219,6 +219,7 @@ func ExtractTarArchiveSafe(archive []byte, dstRoot string) error {
 // VerifyCleanWorkspaceTree verifies tree has no banned .mcp.json files,
 // no nested .git files/directories, and no escaping/looping/broken symlinks outside top-level .git.
 func VerifyCleanWorkspaceTree(root string) error {
+	root = filepath.Clean(root)
 	info, err := os.Lstat(root)
 	if err != nil {
 		return security.SymlinkBlockedError("unreadable_workspace")

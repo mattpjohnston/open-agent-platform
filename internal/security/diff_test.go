@@ -100,6 +100,11 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 				"rename to internal/ok.txt\n",
 			wantFiles: []string{"b/denied.txt", "internal/ok.txt"},
 		},
+		{
+			name:      "git_cstyle_octal_and_quote_escapes",
+			diff:      "diff --git a/x b/x\n--- \"a/dir\\040space/a\\\"b.txt\"\n+++ \"b/dir\\040space/a\\\"b.txt\"\n@@ -1 +1 @@\n-old\n+new\n",
+			wantFiles: []string{"dir space/a\"b.txt", "x"},
+		},
 	}
 
 	for _, tc := range validDiffs {
@@ -201,6 +206,14 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 		{"p1_arbitrary_prefix_spoof_git", "diff --git internal/.github/workflows/pwn.yml internal/.github/workflows/pwn.yml\n", ErrPathDenied},
 		{"unquoted_trailing_space_unified", "--- /dev/null\n+++ b/internal/ok.txt   \n@@ -0,0 +1 @@\n+x\n", ErrPathDenied},
 		{"unquoted_trailing_space_rename", "rename from b/ok.txt   \n", ErrPathDenied},
+		{"p0_x2f_bypass_unified", "--- /dev/null\n+++ \"b\\x2finternal\\x2fok.txt\"/.github/workflows/pwn.yml\n@@ -0,0 +1 @@\n+name: pwn\n", ErrPathDenied},
+		{"p0_x2f_bypass_rename", "rename to \"internal\\x2fok.txt\"\n", ErrPathDenied},
+		{"p0_unicode_escape_reject", "+++ \"b/internal\\u002fok.txt\"\n", ErrPathDenied},
+		{"p0_post_quote_trailing_slash", "+++ \"b/internal/ok.txt\"/.github/workflows/pwn.yml\n", ErrPathDenied},
+		{"p0_diff_git_no_space_after_quote", "diff --git \"a/ok.txt\"\"b/ok.txt\"\n", ErrPathDenied},
+		{"git_cstyle_short_octal", "+++ \"b/x\\05\"\n", ErrPathDenied},
+		{"git_cstyle_octal_over_377", "+++ \"b/x\\400\"\n", ErrPathDenied},
+		{"git_cstyle_octal_bad_digit", "+++ \"b/x\\088\"\n", ErrPathDenied},
 		{"double_slash_p1_abs", "--- /dev/null\n+++ x//etc/passwd\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
 		{"root_dot_path", "--- /dev/null\n+++ a/.\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
 		{"leading_dotdot_clean", "--- /dev/null\n+++ ..\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},

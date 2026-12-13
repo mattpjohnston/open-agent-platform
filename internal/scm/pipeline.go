@@ -3,8 +3,13 @@ package scm
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -205,27 +210,13 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 	}
 
-	if req.RequireApprovedGate || req.GateKind != "" {
-		if req.GateKind != "" && !req.GateKind.Valid() {
-			return PublishResult{}, security.InvalidInputError("invalid publish gate_kind")
-		}
-		approved, gerr := p.hasApprovedGate(ctx, run.ID, req.GateKind)
-		if gerr != nil {
-			return PublishResult{}, gerr
-		}
-		if !approved {
-			if req.GateKind != "" {
-				q := gate.NewQueue(p.Store, backstop, func() time.Time { return now })
-				if _, qerr := p.enqueuePublishGate(ctx, q, req, run.ID, mode, effectiveChannel, budget); qerr != nil {
-					return PublishResult{}, qerr
-				}
-			}
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-			return PublishResult{}, security.GateBlockedError("run lacks an approved governance gate")
-		}
+	if req.GateKind != "" && !req.GateKind.Valid() {
+		return PublishResult{}, security.InvalidInputError("invalid publish gate_kind")
 	}
 
-	// Fetch clean host mirror without exposing container state.
+	// Fetch clean host mirror BEFORE queueing gates so remote repositories with
+	// base-branch .oap.yaml still enforce allowed_paths, denied_paths,
+	// publish_window, and PacingBudget before mutating gate state.
 	mirror, err := p.Publisher.FetchMirror(ctx, FetchMirrorRequest{
 		Repo:    effectiveRepo,
 		Remote:  req.Remote,
@@ -236,6 +227,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	}
 	defer func() { _ = mirror.Cleanup() }()
 
+	mirror.Dir = filepath.Clean(mirror.Dir)
 	if linfo, lerr := os.Lstat(mirror.Dir); lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
 		return PublishResult{}, security.SymlinkBlockedError("workspace_root_symlink")
 	}
@@ -247,7 +239,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	}
 
 	// Enforce trusted base-branch .oap.yaml governance if not already supplied by caller
-	// before applying any untrusted patch onto the mirror.
+	// before queueing gates or applying any untrusted patch onto the mirror.
 	baseCfg, foundBaseCfg, cfgErr := sandbox.LoadRepoConfig(mirror.Dir, backstop)
 	if cfgErr != nil {
 		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
@@ -299,6 +291,23 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 	}
 
+	if req.RequireApprovedGate || req.GateKind != "" {
+		approved, gerr := p.hasApprovedGate(ctx, run.ID, req.GateKind)
+		if gerr != nil {
+			return PublishResult{}, gerr
+		}
+		if !approved {
+			if req.GateKind != "" {
+				q := gate.NewQueue(p.Store, backstop, func() time.Time { return now })
+				if _, qerr := p.enqueuePublishGate(ctx, q, req, run.ID, mode, effectiveChannel, budget); qerr != nil {
+					return PublishResult{}, qerr
+				}
+			}
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, security.GateBlockedError("run lacks an approved governance gate")
+		}
+	}
+
 	baseBranch := strings.TrimSpace(req.BaseBranch)
 	if baseBranch == "" {
 		baseBranch = mirror.BaseBranch
@@ -308,7 +317,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	}
 
 	// Checkout feature branch, apply diff, verify tree, and commit cleanly BEFORE exporting
-	// a detached .git-free snapshot for repo verify.
+	// a detached .git-free copy for repo verify.
 	if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "checkout", "-q", "-B", branch); err != nil {
 		return PublishResult{}, security.UpstreamFailedError("cannot prepare target branch in mirror")
 	}
@@ -334,22 +343,23 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	if err != nil {
 		return PublishResult{}, err
 	}
+	origGitCfg, origGitCfgPresent, cfgReadErr := readMirrorGitConfig(mirror.Dir)
+	if cfgReadErr != nil {
+		return PublishResult{}, cfgReadErr
+	}
 
 	verified := false
 	if verifyCmd != "" {
 		if err := backstop.Check([]byte(verifyCmd)); err != nil {
 			return PublishResult{}, err
 		}
-		archiveBytes, aerr := runIsolatedGitCmd(ctx, mirror.Dir, nil, "archive", "--format=tar", "HEAD")
-		if aerr != nil {
-			return PublishResult{}, security.UpstreamFailedError("cannot export committed tree for verify")
-		}
 		verifyDir, merr := os.MkdirTemp("", "oap-verify-tree-")
 		if merr != nil {
 			return PublishResult{}, security.InvalidInputError("cannot create isolated verify tree")
 		}
 		defer func() { _ = os.RemoveAll(verifyDir) }()
-		if err := sandbox.ExtractTarArchiveSafe(archiveBytes, verifyDir); err != nil {
+		// Copy verified files directly without .git so .gitattributes export-ignore/subst cannot bypass tests.
+		if err := copyWorkspaceWithoutGit(mirror.Dir, verifyDir); err != nil {
 			return PublishResult{}, err
 		}
 		if err := security.VerifyWorkspaceNoSymlinkEscape(verifyDir); err != nil {
@@ -373,6 +383,10 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 		return PublishResult{}, security.GateBlockedError("mirror HEAD commit changed unexpectedly during verify")
 	}
+	if err := verifyMirrorGitConfigUnchanged(mirror.Dir, origGitCfg, origGitCfgPresent); err != nil {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, err
+	}
 
 	pushRemote := strings.TrimSpace(req.Remote)
 	if pushRemote == "" {
@@ -389,7 +403,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		p.recordAudit(now, run.ID, effectiveRepo, branch, "error", p.Publisher.Name())
 		return PublishResult{}, err
 	}
-	if pushRes.CommitSHA != "" && pushRes.CommitSHA != expectedSHA {
+	if strings.TrimSpace(pushRes.CommitSHA) != expectedSHA {
 		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 		return PublishResult{}, security.GateBlockedError("pushed commit SHA does not match verified commit")
 	}
@@ -558,4 +572,120 @@ func runIsolatedRepoVerify(ctx context.Context, workDir, verifyCmd string, timeo
 		return security.VerifyFailedError("repository verify command failed before publish")
 	}
 	return nil
+}
+
+func readMirrorGitConfig(mirrorDir string) ([]byte, bool, error) {
+	gitEntry := filepath.Join(mirrorDir, ".git")
+	ginfo, gerr := os.Lstat(gitEntry)
+	if gerr != nil {
+		if errors.Is(gerr, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, security.PathDeniedError("cannot inspect mirror .git directory")
+	}
+	if ginfo.Mode()&os.ModeSymlink != 0 || !ginfo.IsDir() {
+		return nil, false, security.SymlinkBlockedError("mirror_git_not_regular_dir")
+	}
+	cfgPath := filepath.Join(gitEntry, "config")
+	cinfo, cerr := os.Lstat(cfgPath)
+	if cerr != nil {
+		if errors.Is(cerr, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, security.PathDeniedError("cannot inspect mirror .git/config")
+	}
+	if cinfo.Mode()&os.ModeSymlink != 0 || !cinfo.Mode().IsRegular() {
+		return nil, false, security.SymlinkBlockedError("mirror_git_config_symlink")
+	}
+	data, err := os.ReadFile(cfgPath) //nolint:gosec // reads verified mirror .git/config to detect verify tampering (2026-12-13)
+	if err != nil {
+		return nil, false, security.PathDeniedError("cannot read mirror .git/config")
+	}
+	return data, true, nil
+}
+
+func verifyMirrorGitConfigUnchanged(mirrorDir string, orig []byte, wasPresent bool) error {
+	cur, isPresent, err := readMirrorGitConfig(mirrorDir)
+	if err != nil {
+		return err
+	}
+	if isPresent != wasPresent || (wasPresent && !bytes.Equal(cur, orig)) {
+		return security.GateBlockedError("mirror .git/config changed unexpectedly during verify")
+	}
+	return nil
+}
+
+func copyWorkspaceWithoutGit(srcRoot, dstRoot string) error {
+	srcRootObj, err := os.OpenRoot(filepath.Clean(srcRoot))
+	if err != nil {
+		return security.SymlinkBlockedError("unreadable_verify_entry")
+	}
+	defer func() { _ = srcRootObj.Close() }()
+
+	dstRootObj, err := os.OpenRoot(filepath.Clean(dstRoot))
+	if err != nil {
+		return security.InvalidInputError("cannot open verify destination root")
+	}
+	defer func() { _ = dstRootObj.Close() }()
+
+	return fs.WalkDir(srcRootObj.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return security.SymlinkBlockedError("unreadable_verify_entry")
+		}
+		if rel == "." {
+			return nil
+		}
+		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		info, lerr := srcRootObj.Lstat(rel)
+		if lerr != nil {
+			return security.SymlinkBlockedError("unreadable_verify_entry")
+		}
+		parent := path.Dir(rel)
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkDest, rerr := srcRootObj.Readlink(rel)
+			if rerr != nil {
+				return security.SymlinkBlockedError("invalid_verify_symlink")
+			}
+			if parent != "." {
+				if merr := dstRootObj.MkdirAll(parent, 0o750); merr != nil {
+					return security.InvalidInputError("cannot prepare verify parent directory")
+				}
+			}
+			if serr := dstRootObj.Symlink(linkDest, rel); serr != nil {
+				return security.InvalidInputError("cannot replicate verified symlink")
+			}
+			return nil
+		}
+		if info.IsDir() {
+			return dstRootObj.MkdirAll(rel, 0o750)
+		}
+		if !info.Mode().IsRegular() {
+			return security.PathDeniedError("unsupported non-regular file in verify export")
+		}
+		if parent != "." {
+			if merr := dstRootObj.MkdirAll(parent, 0o750); merr != nil {
+				return security.InvalidInputError("cannot create verify file directory")
+			}
+		}
+		in, err := srcRootObj.Open(rel)
+		if err != nil {
+			return security.InvalidInputError("cannot read verified file for verify export")
+		}
+		defer func() { _ = in.Close() }()
+		out, err := dstRootObj.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm()|0o600)
+		if err != nil {
+			return security.InvalidInputError("cannot write verify file")
+		}
+		_, copyErr := io.Copy(out, in)
+		closeErr := out.Close()
+		if copyErr != nil || closeErr != nil {
+			return security.InvalidInputError("cannot populate verify file")
+		}
+		return nil
+	})
 }

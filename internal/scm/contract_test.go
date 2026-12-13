@@ -303,7 +303,7 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 		t.Fatal("expected GIT_ASKPASS to provide host token on loopback Basic auth challenge")
 	}
 
-	// Refuse 3xx HTTP redirects so Bearer tokens cannot downgrade to plaintext HTTP.
+	// Refuse 3xx HTTP redirects even when caller provides a custom Client with nil CheckRedirect.
 	plainTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatal("redirect downgrade target must never be requested")
 	}))
@@ -316,8 +316,16 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 	if err := pubRedir.postJSON(context.Background(), "/repos/o/r/pulls", map[string]any{}, nil); !errors.Is(err, security.ErrUpstreamFailed) {
 		t.Fatalf("expected 3xx redirect refusal, got %v", err)
 	}
+	pubCustomRedir := &GitHubPublisher{APIBaseURL: redirSrv.URL, Token: tok, DefaultRepo: "mattpjohnston/open-agent-platform", Client: &http.Client{}}
+	if err := pubCustomRedir.postJSON(context.Background(), "/repos/o/r/pulls", map[string]any{}, nil); !errors.Is(err, security.ErrUpstreamFailed) {
+		t.Fatalf("expected 3xx redirect refusal with custom client, got %v", err)
+	}
+	// Git askpass helper refuses 3xx HTTP redirects via http.followRedirects=false.
+	if err := pub.runGitWithHostAskpass(context.Background(), "", redirSrv.URL+"/org/repo.git", "ls-remote", redirSrv.URL+"/org/repo.git"); err == nil {
+		t.Fatal("expected runGitWithHostAskpass to abort on HTTP redirect target")
+	}
 
-	// Case-insensitive scheme checks for GIT_ASKPASS HTTP guard and hostless file:// URLs.
+	// Case-insensitive scheme checks, hostless file:// URLs, SCP userinfo, and <helper>::<arg> refusal.
 	if err := pub.runGitWithHostAskpass(context.Background(), "", "HTTP://git.example.com/org/repo.git", "status"); !errors.Is(err, security.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized on uppercase HTTP:// remote, got %v", err)
 	}
@@ -330,24 +338,51 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 	if err := validateRemoteTarget("git@github.com:org/repo.git"); err != nil {
 		t.Fatalf("expected valid SSH SCP remote without password to pass, got %v", err)
 	}
+	for _, helperRemote := range []string{"ftp::evil.example/repo", "dummyhelper::arg"} {
+		if err := validateRemoteTarget(helperRemote); !errors.Is(err, security.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for remote helper syntax %q, got %v", helperRemote, err)
+		}
+	}
 
-	// Reject PRID traversal in GitLocalPublisher.Comment instead of stripping via filepath.Base.
+	// Reject PRID traversal in GitLocalPublisher.Comment regardless of whether RecordsDir is configured.
 	localPub := &GitLocalPublisher{RecordsDir: filepath.Join(t.TempDir(), "rec")}
 	if err := localPub.Comment(context.Background(), CommentRequest{PRID: "../other", Body: "ok"}); !errors.Is(err, security.ErrPathDenied) {
 		t.Fatalf("expected ErrPathDenied for PRID traversal, got %v", err)
 	}
+	if err := (&GitLocalPublisher{}).Comment(context.Background(), CommentRequest{PRID: "../other", Body: "ok"}); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected ErrPathDenied for PRID traversal even without RecordsDir, got %v", err)
+	}
 
-	// CommandPublisher rejects symlink work_dir and invalid/secret PushBranch remotes.
+	// CommandPublisher rejects symlink work_dir (even with trailing / or /.) and validates remotes/secrets/env.
 	symTarget := t.TempDir()
-	symScript := filepath.Join(t.TempDir(), "sym_plugin.py")
-	symCode := fmt.Sprintf("#!/usr/bin/env python3\nimport json, os, sys\nreq = json.load(sys.stdin)\ndest = req[\"dest_dir\"]\nos.symlink(%q, dest)\nprint(json.dumps({\"protocol\": \"oap.plugin.v1\", \"work_dir\": dest}))\n", symTarget)
-	if err := os.WriteFile(symScript, []byte(symCode), 0o700); err != nil { //nolint:gosec // temp plugin script in test (2026-12-11)
+	for _, suffix := range []string{"", "/", "/."} {
+		symScript := filepath.Join(t.TempDir(), "sym_plugin.py")
+		symCode := fmt.Sprintf("#!/usr/bin/env python3\nimport json, os, sys\nreq = json.load(sys.stdin)\ndest = req[\"dest_dir\"]\nos.symlink(%q, dest)\nprint(json.dumps({\"protocol\": \"oap.plugin.v1\", \"work_dir\": dest + %q}))\n", symTarget, suffix)
+		if err := os.WriteFile(symScript, []byte(symCode), 0o700); err != nil { //nolint:gosec // temp plugin script in test (2026-12-11)
+			t.Fatal(err)
+		}
+		symPub := &CommandPublisher{Command: []string{"python3", symScript}}
+		if _, err := symPub.FetchMirror(context.Background(), FetchMirrorRequest{Repo: "o/r"}); !errors.Is(err, security.ErrSymlinkEscape) {
+			t.Fatalf("expected ErrSymlinkEscape when plugin returns symlink work_dir with suffix %q, got %v", suffix, err)
+		}
+	}
+
+	envScript := filepath.Join(t.TempDir(), "env_plugin.py")
+	envCode := "#!/usr/bin/env python3\nimport json, os, sys\n_ = json.load(sys.stdin)\nif os.environ.get('OAP_TEST_ALLOWED') != 'yes' or os.environ.get('OAP_TEST_EXPLICIT') != 'v1' or 'OAP_TEST_UNRELATED' in os.environ:\n    print(json.dumps({'protocol': 'oap.plugin.v1', 'error': 'unexpected env'}))\nelse:\n    print(json.dumps({'protocol': 'oap.plugin.v1'}))\n"
+	if err := os.WriteFile(envScript, []byte(envCode), 0o700); err != nil { //nolint:gosec // temp plugin env test script (2026-12-13)
 		t.Fatal(err)
 	}
-	symPub := &CommandPublisher{Command: []string{"python3", symScript}}
-	if _, err := symPub.FetchMirror(context.Background(), FetchMirrorRequest{Repo: "o/r"}); !errors.Is(err, security.ErrSymlinkEscape) {
-		t.Fatalf("expected ErrSymlinkEscape when plugin returns symlink work_dir, got %v", err)
+	t.Setenv("OAP_TEST_ALLOWED", "yes")
+	t.Setenv("OAP_TEST_UNRELATED", "secret_val")
+	envPub := &CommandPublisher{
+		Command: []string{"python3", envScript},
+		PassEnv: []string{"OAP_TEST_ALLOWED"},
+		Env:     []string{"OAP_TEST_EXPLICIT=v1"},
 	}
+	if err := envPub.Comment(context.Background(), CommentRequest{PRID: "pr-1", Body: "ok"}); err != nil {
+		t.Fatalf("expected selective PassEnv/Env in CommandPublisher, got %v", err)
+	}
+
 	cmdPub := &CommandPublisher{Command: []string{"true"}}
 	credRemote := "https://user:" + synthTestToken(t, "", 8) + "@github.com/o/r.git"
 	if _, err := cmdPub.PushBranch(context.Background(), PushBranchRequest{
@@ -364,6 +399,11 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 		CommitMessage: "leak " + tok,
 	}); !errors.Is(err, security.ErrSecretDetected) {
 		t.Fatalf("expected CommandPublisher.PushBranch to scan commit message for secrets, got %v", err)
+	}
+	if _, err := cmdPub.FetchMirror(context.Background(), FetchMirrorRequest{
+		Repo: "o/r-" + tok,
+	}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected CommandPublisher.FetchMirror to scan repo for secrets, got %v", err)
 	}
 	_ = bare
 }
