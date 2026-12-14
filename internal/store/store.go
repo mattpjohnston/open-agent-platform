@@ -17,6 +17,26 @@ type GateFilter struct {
 	Limit    int
 }
 
+// MaxDiffBytes caps persisted and transmitted diff patch size at 16 MiB.
+const MaxDiffBytes = 16 << 20
+
+// QueuedJobRecord persists a queued, paused, or leased job spec across restarts.
+type QueuedJobRecord struct {
+	RunID          string
+	Mode           domain.RunMode
+	Repo           string
+	Harness        string
+	Command        []string
+	Prompt         string
+	RequiredLabels map[string]string
+	Env            map[string]string
+	State          string
+	LeaseID        string
+	WorkerID       string
+	EnqueuedAt     time.Time
+	LeasedAt       time.Time
+}
+
 // Store defines the persistence contract for local Craft Mode, worker runs, and governance gates.
 type Store interface {
 	CreateRun(ctx context.Context, run domain.Run) error
@@ -43,5 +63,18 @@ type Store interface {
 	AppendSteer(ctx context.Context, msg domain.SteerMessage) error
 	ListSteer(ctx context.Context, runID string, afterSeq int64) ([]domain.SteerMessage, error)
 	RecordDeliveryIfNew(ctx context.Context, source, deliveryID string, at time.Time) (bool, error)
+	CreateQueuedRuns(ctx context.Context, runs []domain.Run, jobs []QueuedJobRecord) error
+	CreateWebhookRuns(ctx context.Context, source, deliveryKey string, receivedAt time.Time, runs []domain.Run, jobs []QueuedJobRecord) (bool, error)
+	ClaimScheduleRuns(ctx context.Context, scheduleID string, minute time.Time, runs []domain.Run, jobs []QueuedJobRecord) (bool, error)
+	CreateSpawnChild(ctx context.Context, parentRunID string, pol domain.SpawnPolicy, child domain.Run, job QueuedJobRecord, approvalGate *domain.Gate) error
+	ResolveGateAndResumeSpawn(ctx context.Context, gateID string, decision domain.GateDecision, actor, note string, at time.Time) (domain.Gate, *QueuedJobRecord, error)
+	ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecord, error)
+	LeaseQueuedJob(ctx context.Context, runID, workerID, leaseID string, at time.Time) (QueuedJobRecord, bool, error)
+	ReleaseJobLease(ctx context.Context, runID, workerID, leaseID string, at time.Time) (QueuedJobRecord, bool, error)
+	MarkLeasedRunRunning(ctx context.Context, runID, workerID, leaseID string, at time.Time) error
+	VerifyWorkerLease(ctx context.Context, runID, workerID, leaseID string) (bool, error)
+	CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, at time.Time) error
+	CancelRunIfUnleased(ctx context.Context, runID, summary string, at time.Time) (bool, string, string, domain.Run, bool, error)
+	CleanupWorkerLeases(ctx context.Context, workerID string, at time.Time) ([]QueuedJobRecord, error)
 	Close() error
 }

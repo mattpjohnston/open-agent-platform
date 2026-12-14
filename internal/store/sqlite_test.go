@@ -512,3 +512,213 @@ func TestSQLiteStoreM4MigrationSchedulesSteerChildrenAndDeliveries(t *testing.T)
 		t.Fatalf("duplicate RecordDeliveryIfNew should return false: isNew=%v err=%v", isNewDup, err)
 	}
 }
+
+func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
+	// Two concurrent OpenSQLite callers on the same pre-M4 SQLite DB must both migrate cleanly.
+	stateDir := t.TempDir()
+	dbPath := filepath.Join(stateDir, "oap.db")
+	legacyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := legacyDB.ExecContext(ctx, `CREATE TABLE runs (
+		id TEXT PRIMARY KEY,
+		mode TEXT NOT NULL,
+		status TEXT NOT NULL,
+		repo TEXT NOT NULL,
+		harness TEXT NOT NULL,
+		runner TEXT NOT NULL DEFAULT '',
+		exit_code INTEGER NOT NULL DEFAULT 0,
+		summary TEXT NOT NULL DEFAULT '',
+		created_at_ns INTEGER NOT NULL,
+		updated_at_ns INTEGER NOT NULL,
+		labels_json TEXT NOT NULL DEFAULT ''
+	);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	stores := make([]*store.SQLiteStore, 2)
+	startGate := make(chan struct{})
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			stores[idx], errs[idx] = store.OpenSQLite(stateDir, nil)
+		}(i)
+	}
+	close(startGate)
+	wg.Wait()
+	for i := range 2 {
+		if errs[i] != nil {
+			t.Fatalf("concurrent OpenSQLite[%d] failed: %v", i, errs[i])
+		}
+		if stores[i] != nil {
+			defer func(s *store.SQLiteStore) { _ = s.Close() }(stores[i])
+		}
+	}
+
+	st := stores[0]
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Transactional durable queued run + lease lifecycle + diff artifact commit.
+	runA := domain.Run{
+		ID:        "run-lease-a",
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusPending,
+		Repo:      "org/a",
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	jobA := store.QueuedJobRecord{
+		RunID:      runA.ID,
+		Mode:       runA.Mode,
+		Repo:       runA.Repo,
+		Harness:    runA.Harness,
+		Command:    []string{"echo", "ok"},
+		State:      "queued",
+		EnqueuedAt: now,
+	}
+	if err := st.CreateQueuedRuns(ctx, []domain.Run{runA}, []store.QueuedJobRecord{jobA}); err != nil {
+		t.Fatalf("CreateQueuedRuns failed: %v", err)
+	}
+	leased, ok, err := st.LeaseQueuedJob(ctx, runA.ID, "worker-1", "lease-1", now.Add(time.Second))
+	if err != nil || !ok || leased.LeaseID != "lease-1" || leased.WorkerID != "worker-1" {
+		t.Fatalf("LeaseQueuedJob failed: ok=%v leased=%+v err=%v", ok, leased, err)
+	}
+	// Wrong worker/lease cannot mark running or complete!
+	if err := st.MarkLeasedRunRunning(ctx, runA.ID, "worker-2", "lease-1", now.Add(2*time.Second)); !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected impersonating worker MarkLeasedRunRunning to fail with ErrUnauthorized, got %v", err)
+	}
+	if err := st.MarkLeasedRunRunning(ctx, runA.ID, "worker-1", "lease-1", now.Add(2*time.Second)); err != nil {
+		t.Fatalf("MarkLeasedRunRunning failed: %v", err)
+	}
+	// Completion with wrong lease fails without touching run state.
+	if err := st.CompleteLeasedJob(ctx, runA.ID, "worker-1", "wrong-lease", domain.RunStatusSucceeded, 0, "done", []byte("patch"), now.Add(3*time.Second)); !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected stale lease CompleteLeasedJob to fail with ErrUnauthorized, got %v", err)
+	}
+	// Secret in diff rolls back both diff and terminal state atomically!
+	badDiff := []byte("+" + synthToken(t, "ghp_", 28))
+	if err := st.CompleteLeasedJob(ctx, runA.ID, "worker-1", "lease-1", domain.RunStatusSucceeded, 0, "done", badDiff, now.Add(3*time.Second)); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected on diff guard, got %v", err)
+	}
+	gotMid, _, err := st.GetRun(ctx, runA.ID)
+	if err != nil || gotMid.Status != domain.RunStatusRunning {
+		t.Fatalf("expected rolled-back run to stay running, got status=%s err=%v", gotMid.Status, err)
+	}
+	if err := st.CompleteLeasedJob(ctx, runA.ID, "worker-1", "lease-1", domain.RunStatusSucceeded, 0, "done", []byte("diff --git a/f b/f\n"), now.Add(4*time.Second)); err != nil {
+		t.Fatalf("CompleteLeasedJob failed: %v", err)
+	}
+
+	// Concurrent CreateSpawnChild respects MaxChildren atomically across goroutines.
+	pol := domain.SpawnPolicy{MaxDepth: 2, MaxChildren: 1, RequireApproval: true}
+	var spawnMu sync.Mutex
+	var firstGateID string
+	runP := domain.Run{
+		ID:        "run-spawn-parent",
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusRunning,
+		Repo:      "org/a",
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.CreateRun(ctx, runP); err != nil {
+		t.Fatal(err)
+	}
+	spawnGate2 := make(chan struct{})
+	var okCount int
+	var wg2 sync.WaitGroup
+	for i := range 2 {
+		wg2.Add(1)
+		go func(idx int) {
+			defer wg2.Done()
+			<-spawnGate2
+			cid := fmt.Sprintf("run-c-%d", idx)
+			gid := fmt.Sprintf("gate-c-%d", idx)
+			child := domain.Run{
+				ID:          cid,
+				ParentRunID: runP.ID,
+				Depth:       1,
+				Mode:        domain.RunModeCraft,
+				Status:      domain.RunStatusPending,
+				Repo:        "org/a",
+				Harness:     "exec",
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			cjob := store.QueuedJobRecord{
+				RunID:      cid,
+				Mode:       domain.RunModeCraft,
+				Repo:       "org/a",
+				Harness:    "exec",
+				Command:    []string{"echo", "child"},
+				EnqueuedAt: now,
+			}
+			g := domain.Gate{
+				ID:        gid,
+				RunID:     cid,
+				Kind:      domain.GateKindAccountability,
+				Decision:  domain.GateDecisionPending,
+				Assignee:  "matt",
+				Channel:   "control",
+				Reason:    "approve spawn",
+				Metadata:  map[string]string{"action": "spawn", "child_run_id": cid},
+				CreatedAt: now,
+			}
+			if cerr := st.CreateSpawnChild(ctx, runP.ID, pol, child, cjob, &g); cerr == nil {
+				spawnMu.Lock()
+				okCount++
+				firstGateID = gid
+				spawnMu.Unlock()
+			}
+		}(i)
+	}
+	close(spawnGate2)
+	wg2.Wait()
+	if okCount != 1 {
+		t.Fatalf("expected atomic CreateSpawnChild fanout cap=1 to admit 1 child, got %d", okCount)
+	}
+	resolvedGate, resumedJob, err := st.ResolveGateAndResumeSpawn(ctx, firstGateID, domain.GateDecisionApproved, "matt", "ok", now.Add(5*time.Second))
+	if err != nil || resolvedGate.Decision != domain.GateDecisionApproved || resumedJob == nil || resumedJob.State != "queued" {
+		t.Fatalf("ResolveGateAndResumeSpawn failed: gate=%+v job=%+v err=%v", resolvedGate, resumedJob, err)
+	}
+
+	// ClaimScheduleRuns allows only 1 claim per minute across stores, and skips deleted schedules.
+	sched := domain.Schedule{
+		ID:        "sched-atomic",
+		Cron:      "* * * * *",
+		Repos:     []string{"org/a"},
+		Mode:      domain.RunModeChore,
+		Harness:   "exec",
+		Command:   []string{"echo", "cron"},
+		Enabled:   true,
+		CreatedAt: now,
+	}
+	if err := st.UpsertSchedule(ctx, sched); err != nil {
+		t.Fatal(err)
+	}
+	minute := time.Date(2026, 8, 1, 2, 3, 0, 0, time.UTC)
+	mkCron := func(id string) ([]domain.Run, []store.QueuedJobRecord) {
+		r := domain.Run{ID: id, Mode: domain.RunModeChore, Status: domain.RunStatusPending, Repo: "org/a", Harness: "exec", CreatedAt: minute, UpdatedAt: minute}
+		j := store.QueuedJobRecord{RunID: id, Mode: domain.RunModeChore, Repo: "org/a", Harness: "exec", Command: []string{"echo", "cron"}, State: "queued", EnqueuedAt: minute}
+		return []domain.Run{r}, []store.QueuedJobRecord{j}
+	}
+	r1, j1 := mkCron("run-cron-1")
+	r2, j2 := mkCron("run-cron-2")
+	claimed1, err := stores[0].ClaimScheduleRuns(ctx, sched.ID, minute, r1, j1)
+	if err != nil || !claimed1 {
+		t.Fatalf("first ClaimScheduleRuns failed: claimed=%v err=%v", claimed1, err)
+	}
+	claimed2, err := stores[1].ClaimScheduleRuns(ctx, sched.ID, minute.Add(20*time.Second), r2, j2)
+	if err != nil || claimed2 {
+		t.Fatalf("second ClaimScheduleRuns in same UTC minute should return false: claimed=%v err=%v", claimed2, err)
+	}
+}

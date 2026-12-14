@@ -15,6 +15,7 @@ import (
 // QueuedJob represents an execution queued for an eligible outbound worker.
 type QueuedJob struct {
 	RunID          string            `json:"run_id"`
+	LeaseID        string            `json:"lease_id,omitempty"`
 	Mode           domain.RunMode    `json:"mode"`
 	Repo           string            `json:"repo"`
 	Harness        string            `json:"harness"`

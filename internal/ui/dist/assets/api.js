@@ -60,3 +60,60 @@ export function resolveGate(gateId, action, actor, note, token) {
 export function listWorkers(token) {
     return apiFetch("/api/v1/workers", undefined, token);
 }
+export async function streamRunEvents(runId, afterSeq, token, onEvent, signal, baseUrl = "") {
+    const headers = new Headers();
+    headers.set("Accept", "text/event-stream");
+    if (token) {
+        headers.set("Authorization", `Bearer ${token}`);
+    }
+    const url = `${baseUrl}/api/v1/runs/${encodeURIComponent(runId)}/events?stream=1&after_seq=${encodeURIComponent(String(afterSeq))}`;
+    const resp = await fetch(url, { headers, signal });
+    if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+    }
+    if (!resp.body) {
+        throw new Error("missing response body for event stream");
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const processBlock = (rawBlock) => {
+        const lines = rawBlock.split(/\r?\n/);
+        let eventName = "message";
+        const dataLines = [];
+        for (const line of lines) {
+            if (line === "" || line.startsWith(":")) {
+                continue;
+            }
+            if (line.startsWith("event:")) {
+                eventName = line.slice("event:".length).trim();
+            }
+            else if (line.startsWith("data:")) {
+                dataLines.push(line.slice("data:".length).trimStart());
+            }
+        }
+        if (eventName !== "oap-event" || dataLines.length === 0) {
+            return;
+        }
+        const parsed = JSON.parse(dataLines.join("\n"));
+        onEvent(parsed);
+    };
+    let chunk = await reader.read();
+    while (!chunk.done) {
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let splitMatch = /\r?\n\r?\n/.exec(buffer);
+        while (splitMatch !== null) {
+            const block = buffer.slice(0, splitMatch.index);
+            buffer = buffer.slice(splitMatch.index + splitMatch[0].length);
+            if (block.trim() !== "") {
+                processBlock(block);
+            }
+            splitMatch = /\r?\n\r?\n/.exec(buffer);
+        }
+        chunk = await reader.read();
+    }
+    buffer += decoder.decode();
+    if (buffer.trim() !== "") {
+        processBlock(buffer);
+    }
+}

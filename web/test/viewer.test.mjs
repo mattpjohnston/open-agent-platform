@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { streamRunEvents } from "../../internal/ui/dist/assets/api.js";
 import { createFallbackEngine, loadWasmViewer } from "../../internal/ui/dist/assets/wasm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -45,4 +47,71 @@ test("Fallback TS engine preserves semantics parity with WASM", () => {
   assert.equal(diff.added, 1);
   assert.equal(diff.removed, 1);
   assert.equal(diff.hunks, 1);
+});
+
+test("streamRunEvents attaches Authorization bearer token and parses live SSE frames", async () => {
+  const token = "oap-web-stream-token";
+  const server = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end('{"error":{"code":"unauthorized"}}');
+      return;
+    }
+    assert.equal(req.headers.accept, "text/event-stream");
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    const ev1 = JSON.stringify({
+      id: "ev-1",
+      run_id: "run-1",
+      seq: 1,
+      type: "output.stdout",
+      timestamp: "2026-12-14T00:00:00Z",
+      summary: "first chunk",
+    });
+    const ev2 = JSON.stringify({
+      id: "ev-2",
+      run_id: "run-1",
+      seq: 2,
+      type: "steer",
+      timestamp: "2026-12-14T00:00:01Z",
+      summary: "live chunk",
+    });
+    res.write(`id: 1\nevent: oap-event\ndata: ${ev1.slice(0, 20)}`);
+    setTimeout(() => {
+      res.write(`${ev1.slice(20)}\n\nid: 2\nevent: oap-event\ndata: ${ev2}\n\n`);
+      res.end();
+    }, 20);
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    await assert.rejects(
+      () => streamRunEvents("run-1", 0, undefined, () => {}, new AbortController().signal, baseUrl),
+      /HTTP 401/,
+    );
+
+    const received = [];
+    const ctrl = new AbortController();
+    await streamRunEvents(
+      "run-1",
+      0,
+      token,
+      (ev) => {
+        received.push(ev);
+      },
+      ctrl.signal,
+      baseUrl,
+    );
+    assert.equal(received.length, 2);
+    assert.equal(received[0].summary, "first chunk");
+    assert.equal(received[1].summary, "live chunk");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

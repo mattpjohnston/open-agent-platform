@@ -29,8 +29,8 @@ type FanOutRequest struct {
 	TriggerID      string            `json:"trigger_id,omitempty"`
 }
 
-// FanOutRepos validates req, persists one pending Run per target repository, and enqueues each
-// into q while rejecting secrets, duplicate repos, or oversized fleet fan-outs.
+// FanOutRepos validates req, atomically persists one pending Run and durable queued job per target repository,
+// and enqueues each into q (when non-nil) while rejecting secrets, duplicate repos, or oversized fleet fan-outs.
 func FanOutRepos(
 	ctx context.Context,
 	st store.Store,
@@ -42,14 +42,34 @@ func FanOutRepos(
 	if st == nil || q == nil {
 		return "", nil, security.InvalidInputError("control store and priority queue must be initialized")
 	}
+	batchID, runs, jobs, records, err := prepareFanOutBatch(backstop, req, now)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := st.CreateQueuedRuns(ctx, runs, records); err != nil {
+		return "", nil, err
+	}
+	for _, job := range jobs {
+		if err := q.Enqueue(job); err != nil {
+			return "", nil, err
+		}
+	}
+	return batchID, runs, nil
+}
+
+func prepareFanOutBatch(
+	backstop *security.SecretBackstop,
+	req FanOutRequest,
+	now time.Time,
+) (string, []domain.Run, []QueuedJob, []store.QueuedJobRecord, error) {
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
 	}
 	if len(req.Repos) == 0 {
-		return "", nil, security.InvalidInputError("at least one repository must be specified")
+		return "", nil, nil, nil, security.InvalidInputError("at least one repository must be specified")
 	}
 	if len(req.Repos) > MaxFanOutRepos {
-		return "", nil, security.InvalidInputError("repository fan-out exceeds maximum batch size")
+		return "", nil, nil, nil, security.InvalidInputError("repository fan-out exceeds maximum batch size")
 	}
 
 	mode := req.Mode
@@ -57,14 +77,14 @@ func FanOutRepos(
 		mode = domain.RunModeChore
 	}
 	if !mode.Valid() {
-		return "", nil, security.InvalidInputError("invalid run mode for fleet submission")
+		return "", nil, nil, nil, security.InvalidInputError("invalid run mode for fleet submission")
 	}
 	harnessName := strings.TrimSpace(req.Harness)
 	if harnessName == "" {
 		harnessName = "exec"
 	}
 	if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
-		return "", nil, security.InvalidInputError("run command must not be empty")
+		return "", nil, nil, nil, security.InvalidInputError("run command must not be empty")
 	}
 
 	seenRepos := make(map[string]bool, len(req.Repos))
@@ -72,13 +92,13 @@ func FanOutRepos(
 	for _, raw := range req.Repos {
 		repo := strings.TrimSpace(raw)
 		if repo == "" || strings.ContainsAny(repo, "\r\n\x00") {
-			return "", nil, security.InvalidInputError("invalid repository target in fleet request")
+			return "", nil, nil, nil, security.InvalidInputError("invalid repository target in fleet request")
 		}
 		if err := backstop.Check([]byte(repo)); err != nil {
-			return "", nil, err
+			return "", nil, nil, nil, err
 		}
 		if seenRepos[repo] {
-			return "", nil, security.InvalidInputError("duplicate repository target in fleet request")
+			return "", nil, nil, nil, security.InvalidInputError("duplicate repository target in fleet request")
 		}
 		seenRepos[repo] = true
 		cleanRepos = append(cleanRepos, repo)
@@ -86,21 +106,21 @@ func FanOutRepos(
 
 	for _, arg := range req.Command {
 		if err := backstop.Check([]byte(arg)); err != nil {
-			return "", nil, err
+			return "", nil, nil, nil, err
 		}
 	}
 	if err := backstop.Check([]byte(req.Prompt)); err != nil {
-		return "", nil, err
+		return "", nil, nil, nil, err
 	}
 	if err := checkMapSecrets(backstop, req.Labels); err != nil {
-		return "", nil, err
+		return "", nil, nil, nil, err
 	}
 	if err := checkMapSecrets(backstop, req.RequiredLabels); err != nil {
-		return "", nil, err
+		return "", nil, nil, nil, err
 	}
 	if req.TriggerID != "" {
 		if _, err := domain.NewTriggerID(req.TriggerID); err != nil {
-			return "", nil, security.InvalidInputError("invalid trigger id")
+			return "", nil, nil, nil, security.InvalidInputError("invalid trigger id")
 		}
 	}
 
@@ -114,16 +134,18 @@ func FanOutRepos(
 	if len(cleanRepos) > 1 {
 		id, err := randomHexID("batch-")
 		if err != nil {
-			return "", nil, err
+			return "", nil, nil, nil, err
 		}
 		batchID = id
 	}
 
 	runs := make([]domain.Run, 0, len(cleanRepos))
+	jobs := make([]QueuedJob, 0, len(cleanRepos))
+	records := make([]store.QueuedJobRecord, 0, len(cleanRepos))
 	for _, repo := range cleanRepos {
 		runID, err := randomHexID("run-")
 		if err != nil {
-			return "", nil, err
+			return "", nil, nil, nil, err
 		}
 		labels := maps.Clone(req.Labels)
 		if labels == nil {
@@ -149,9 +171,6 @@ func FanOutRepos(
 			UpdatedAt: now,
 			Labels:    labels,
 		}
-		if err := st.CreateRun(ctx, run); err != nil {
-			return "", nil, err
-		}
 		job := QueuedJob{
 			RunID:          run.ID,
 			Mode:           run.Mode,
@@ -162,16 +181,42 @@ func FanOutRepos(
 			RequiredLabels: maps.Clone(req.RequiredLabels),
 			EnqueuedAt:     now,
 		}
-		if err := q.Enqueue(job); err != nil {
-			run.Status = domain.RunStatusFailed
-			run.Summary = "enqueue failed"
-			run.UpdatedAt = now
-			_ = st.UpdateRun(ctx, run)
-			return "", nil, err
-		}
 		runs = append(runs, run)
+		jobs = append(jobs, job)
+		records = append(records, queuedJobToRecord(job, "queued"))
 	}
-	return batchID, runs, nil
+	return batchID, runs, jobs, records, nil
+}
+
+func queuedJobToRecord(job QueuedJob, state string) store.QueuedJobRecord {
+	return store.QueuedJobRecord{
+		RunID:          job.RunID,
+		Mode:           job.Mode,
+		Repo:           job.Repo,
+		Harness:        job.Harness,
+		Command:        append([]string(nil), job.Command...),
+		Prompt:         job.Prompt,
+		RequiredLabels: maps.Clone(job.RequiredLabels),
+		Env:            maps.Clone(job.Env),
+		State:          state,
+		LeaseID:        job.LeaseID,
+		EnqueuedAt:     job.EnqueuedAt,
+	}
+}
+
+func recordToQueuedJob(rec store.QueuedJobRecord) QueuedJob {
+	return QueuedJob{
+		RunID:          rec.RunID,
+		LeaseID:        rec.LeaseID,
+		Mode:           rec.Mode,
+		Repo:           rec.Repo,
+		Harness:        rec.Harness,
+		Command:        append([]string(nil), rec.Command...),
+		Prompt:         rec.Prompt,
+		RequiredLabels: maps.Clone(rec.RequiredLabels),
+		Env:            maps.Clone(rec.Env),
+		EnqueuedAt:     rec.EnqueuedAt,
+	}
 }
 
 func checkMapSecrets(backstop *security.SecretBackstop, m map[string]string) error {

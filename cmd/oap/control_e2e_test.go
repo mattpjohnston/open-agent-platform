@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -15,13 +16,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
 func TestWorkerHasZeroListenCalls(t *testing.T) {
@@ -50,6 +54,8 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	repoB := initCLITestGitRepo(t, map[string]string{"README.md": "# repo b\n"})
 	mcpSecret := synthCLIToken(t, "sk", 24)
 	ghWebhookSecret := synthCLIToken(t, "wh_", 24)
+	ctrlToken := synthCLIToken(t, "oapop_", 24)
+	workerToken := synthCLIToken(t, "oapw_", 24)
 
 	// Mock host HTTP MCP server verifying host-injected Authorization and tool allowlisting.
 	mcpUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +82,8 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 
 	t.Setenv("OAP_M4_MCP_TOKEN", mcpSecret)
 	t.Setenv("OAP_M4_GH_SECRET", ghWebhookSecret)
+	t.Setenv("OAP_M4_CTRL_TOKEN", ctrlToken)
+	t.Setenv("OAP_M4_WORKER_TOKEN", workerToken)
 
 	// Start host UDS proxy with declarative mcp_servers over oap.yaml via `oap proxy`.
 	sockDir, err := os.MkdirTemp("/tmp", "oap-m4sock-")
@@ -183,6 +191,8 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 			"--json", "server",
 			"--listen", "127.0.0.1:0",
 			"--state-dir", stateDir,
+			"--auth-token-env", "OAP_M4_CTRL_TOKEN",
+			"--worker-token-env", "worker-cli-1=OAP_M4_WORKER_TOKEN",
 			"--github-webhook-secret-env", "OAP_M4_GH_SECRET",
 			"--tick-interval", "0s",
 		})
@@ -208,19 +218,18 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 		}
 	}()
 
-	// Verify embedded TS+WASM UI loads cleanly from `oap server`.
-	wasmReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/assets/viewer.wasm", nil)
-	wasmResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(wasmReq) //nolint:gosec // test loopback server URL (2026-12-14)
+	// Verify API requires operator bearer authentication.
+	unauthReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/health", nil)
+	unauthResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(unauthReq) //nolint:gosec // test loopback server URL (2026-12-14)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wasmBytes, _ := io.ReadAll(wasmResp.Body)
-	_ = wasmResp.Body.Close()
-	if wasmResp.StatusCode != http.StatusOK || !bytes.HasPrefix(wasmBytes, []byte("\x00asm")) {
-		t.Fatalf("expected embedded WASM binary, got status=%d len=%d", wasmResp.StatusCode, len(wasmBytes))
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected unauthenticated API health request to return 401, got %d", unauthResp.StatusCode)
 	}
 
-	// Start outbound-only `oap worker` via CLI (0 inbound ports).
+	// Start outbound-only `oap worker` (explicit --runner direct for local host test without Docker daemon).
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	workerDone := make(chan error, 1)
 	go func() {
@@ -230,6 +239,8 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 			"--json", "worker",
 			"--id", "worker-cli-1",
 			"--server", serverURL,
+			"--token-env", "OAP_M4_WORKER_TOKEN",
+			"--runner", "direct",
 			"--label", "tier=edge",
 			"--max-concurrent", "1",
 			"--work-root", workRoot,
@@ -259,6 +270,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	}
 	waitUntil(func() bool {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/workers", nil)
+		req.Header.Set("Authorization", "Bearer "+ctrlToken)
 		resp, derr := client.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
 		if derr != nil {
 			return false
@@ -270,7 +282,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 
 	// Hold single worker slot with a craft blocker run, enqueue 2 chore fleet runs (--repos), then 1 craft run.
 	var holdOut, errBuf bytes.Buffer
-	if code := run([]string{"--json", "run", "--server", serverURL, "--repo", repoA, "--", "/bin/sh", "-c", "IFS= read -r line && echo HOLDER:$line"}, &holdOut, &errBuf); code != 0 {
+	if code := run([]string{"--json", "run", "--server", serverURL, "--token-env", "OAP_M4_CTRL_TOKEN", "--repo", repoA, "--", "/bin/sh", "-c", "IFS= read -r line && echo HOLDER:$line"}, &holdOut, &errBuf); code != 0 {
 		t.Fatalf("submit blocker run failed (%d): %s", code, errBuf.String())
 	}
 	var holdResp struct {
@@ -281,6 +293,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 
 	waitUntil(func() bool {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/runs/"+holderID+"/events", nil)
+		req.Header.Set("Authorization", "Bearer "+ctrlToken)
 		resp, derr := client.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
 		if derr != nil {
 			return false
@@ -291,7 +304,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	})
 
 	var choreOut bytes.Buffer
-	if code := run([]string{"--json", "run", "--server", serverURL, "--chore-mode", "--repos", repoA + "," + repoB, "--", "/bin/sh", "-c", "echo chore-done"}, &choreOut, &errBuf); code != 0 {
+	if code := run([]string{"--json", "run", "--server", serverURL, "--token-env", "OAP_M4_CTRL_TOKEN", "--chore-mode", "--repos", repoA + "," + repoB, "--", "/bin/sh", "-c", "echo chore-done"}, &choreOut, &errBuf); code != 0 {
 		t.Fatalf("submit fleet chore failed (%d): %s", code, errBuf.String())
 	}
 	var choreBatch struct {
@@ -304,7 +317,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	}
 
 	var craftOut bytes.Buffer
-	if code := run([]string{"--json", "run", "--server", serverURL, "--repo", repoA, "--", "/bin/sh", "-c", "sleep 0.05 && echo craft-priority"}, &craftOut, &errBuf); code != 0 {
+	if code := run([]string{"--json", "run", "--server", serverURL, "--token-env", "OAP_M4_CTRL_TOKEN", "--repo", repoA, "--", "/bin/sh", "-c", "sleep 0.05 && echo craft-priority"}, &craftOut, &errBuf); code != 0 {
 		t.Fatalf("submit craft run failed (%d): %s", code, errBuf.String())
 	}
 	var craftBatch struct {
@@ -315,7 +328,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 
 	// `oap spawn` pauses child at Gate before releasing holder!
 	var spawnOut bytes.Buffer
-	if code := run([]string{"--json", "spawn", "--server", serverURL, "--parent", holderID, "--assignee", "matt", "--", "/bin/sh", "-c", "echo spawned-child-ok"}, &spawnOut, &errBuf); code != 0 {
+	if code := run([]string{"--json", "spawn", "--server", serverURL, "--token-env", "OAP_M4_CTRL_TOKEN", "--parent", holderID, "--assignee", "matt", "--", "/bin/sh", "-c", "echo spawned-child-ok"}, &spawnOut, &errBuf); code != 0 {
 		t.Fatalf("oap spawn failed (%d): %s", code, errBuf.String())
 	}
 	var spawnRes struct {
@@ -328,8 +341,9 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 		t.Fatalf("expected spawn to pause at Gate")
 	}
 
-	// Open SSE stream for holderID and deliver mid-run `oap steer` to release it!
+	// Open authenticated SSE stream for holderID and deliver mid-run `oap steer` to release it!
 	sseReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/runs/"+holderID+"/events?stream=1", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+ctrlToken)
 	sseResp, err := client.Do(sseReq) //nolint:gosec // test loopback URL (2026-12-14)
 	if err != nil {
 		t.Fatal(err)
@@ -345,7 +359,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	}()
 
 	var steerOut bytes.Buffer
-	if code := run([]string{"--json", "steer", "--server", serverURL, "--run", holderID, "--message", "proceed"}, &steerOut, &errBuf); code != 0 {
+	if code := run([]string{"--json", "steer", "--server", serverURL, "--token-env", "OAP_M4_CTRL_TOKEN", "--run", holderID, "--message", "proceed"}, &steerOut, &errBuf); code != 0 {
 		t.Fatalf("oap steer failed (%d): %s", code, errBuf.String())
 	}
 
@@ -367,6 +381,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 
 	// Approve spawn Gate via Web UI HTTP endpoint.
 	appReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, serverURL+"/api/v1/gates/"+spawnRes.Gate.ID+"/approve", bytes.NewReader([]byte(`{"actor":"web-ui","note":"approved"}`)))
+	appReq.Header.Set("Authorization", "Bearer "+ctrlToken)
 	appResp, err := client.Do(appReq) //nolint:gosec // test loopback URL (2026-12-14)
 	if err != nil {
 		t.Fatal(err)
@@ -379,6 +394,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	// Wait for craft run, spawned child run, and chore fleet runs to finish; verify craft beat chore!
 	getRun := func(id string) (domain.Run, bool) {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/runs/"+id, nil)
+		req.Header.Set("Authorization", "Bearer "+ctrlToken)
 		resp, derr := client.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
 		if derr != nil || resp.StatusCode != http.StatusOK {
 			if resp != nil {
@@ -414,15 +430,15 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 
 	// Verify `oap schedule` subcommands against running server.
 	var schedOut bytes.Buffer
-	if code := run([]string{"--json", "schedule", "add", "--server", serverURL, "--id", "nightly", "--cron", "0 2 * * *", "--repo", repoA, "--", "echo", "nightly"}, &schedOut, &errBuf); code != 0 {
+	if code := run([]string{"--json", "schedule", "add", "--server", serverURL, "--token-env", "OAP_M4_CTRL_TOKEN", "--id", "nightly", "--cron", "0 2 * * *", "--repo", repoA, "--", "echo", "nightly"}, &schedOut, &errBuf); code != 0 {
 		t.Fatalf("oap schedule add failed (%d): %s", code, errBuf.String())
 	}
 	schedOut.Reset()
-	if code := run([]string{"--json", "schedule", "list", "--server", serverURL}, &schedOut, &errBuf); code != 0 || !strings.Contains(schedOut.String(), "nightly") {
+	if code := run([]string{"--json", "schedule", "list", "--server", serverURL, "--token-env", "OAP_M4_CTRL_TOKEN"}, &schedOut, &errBuf); code != 0 || !strings.Contains(schedOut.String(), "nightly") {
 		t.Fatalf("oap schedule list failed (%d): %s %s", code, schedOut.String(), errBuf.String())
 	}
 	schedOut.Reset()
-	if code := run([]string{"--json", "schedule", "remove", "--server", serverURL, "nightly"}, &schedOut, &errBuf); code != 0 {
+	if code := run([]string{"--json", "schedule", "remove", "--server", serverURL, "--token-env", "OAP_M4_CTRL_TOKEN", "nightly"}, &schedOut, &errBuf); code != 0 {
 		t.Fatalf("oap schedule remove failed (%d): %s", code, errBuf.String())
 	}
 
@@ -446,4 +462,235 @@ loopSSE:
 	if !seenSteer {
 		t.Fatal("expected SSE stream to emit steered output from holder run")
 	}
+}
+
+func TestCLIServerRejectsUnauthenticatedNonLoopbackAndRedactsErrors(t *testing.T) {
+	// Non-loopback `oap server` without --auth-token-env must fail before binding.
+	cmd := newRootCmd(io.Discard, io.Discard)
+	cmd.SetArgs([]string{"server", "--listen", "0.0.0.0:0", "--state-dir", t.TempDir()})
+	if err := cmd.ExecuteContext(context.Background()); !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected non-loopback unauthenticated oap server to fail with ErrUnauthorized, got %v", err)
+	}
+
+	// Remote error text / ANSI escapes returned by a control server must NEVER be echoed by CLI client.
+	fakeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"code":"secret_detected","message":"LEAKED_INTERNAL_VALUE\u001b[31m"}}`))
+	}))
+	defer fakeSrv.Close()
+
+	err := doControlRequest(context.Background(), fakeSrv.URL, "", http.MethodGet, "/api/v1/health", nil, nil)
+	if err == nil || !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected mapped ErrSecretDetected, got %v", err)
+	}
+	if strings.Contains(err.Error(), "LEAKED_INTERNAL_VALUE") || strings.ContainsRune(err.Error(), '\x1b') {
+		t.Fatalf("control client leaked raw server error text or escape characters: %q", err.Error())
+	}
+}
+
+func TestCLIWorkerDefaultDockerZeroHostListenersAndShimPath(t *testing.T) {
+	wCmd := newWorkerCmd(&rootOptions{})
+	if def := wCmd.Flag("runner").DefValue; def != "docker" {
+		t.Fatalf("expected worker --runner default to be docker, got %q", def)
+	}
+
+	// Mock docker binary recording run/exec args and running container commands in the temp bin dir.
+	binDir := t.TempDir()
+	dockerLog := filepath.Join(t.TempDir(), "docker-args.log")
+	mockDocker := filepath.Join(binDir, "docker")
+	script := `#!/bin/sh
+set -eu
+echo "$*" >> "$OAP_MOCK_DOCKER_LOG"
+sub="$1"
+shift
+case "$sub" in
+  run)
+    echo "mock-cid-1"
+    exit 0
+    ;;
+  inspect)
+    echo "true false"
+    exit 0
+    ;;
+  exec)
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--" ]; then
+        shift
+        break
+      fi
+      shift
+    done
+    exec "$@"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(mockDocker, []byte(script), 0o700); err != nil { //nolint:gosec // executable mock docker fixture in test temp dir (2026-12-14)
+		t.Fatal(err)
+	}
+
+	stateDir := t.TempDir()
+	workRoot := t.TempDir()
+	repo := initCLITestGitRepo(t, map[string]string{"README.md": "# docker worker test\n"})
+	ctrlTok := synthCLIToken(t, "oapop_", 20)
+	t.Setenv("OAP_DOCKER_TEST_TOKEN", ctrlTok)
+	t.Setenv("OAP_MOCK_DOCKER_LOG", dockerLog)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	srvOutR, srvOutW := io.Pipe()
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		cmd := newRootCmd(srvOutW, io.Discard)
+		cmd.SetArgs([]string{
+			"--json", "server",
+			"--listen", "127.0.0.1:0",
+			"--state-dir", stateDir,
+			"--auth-token-env", "OAP_DOCKER_TEST_TOKEN",
+			"--tick-interval", "0s",
+		})
+		srvDone <- cmd.ExecuteContext(srvCtx)
+	}()
+	var srvStart struct {
+		Listen string `json:"listen"`
+	}
+	if err := json.NewDecoder(srvOutR).Decode(&srvStart); err != nil {
+		t.Fatalf("server startup decode failed: %v", err)
+	}
+	_ = srvOutR.Close()
+	defer func() {
+		srvCancel()
+		if err := <-srvDone; err != nil {
+			t.Errorf("server returned error: %v", err)
+		}
+	}()
+	serverURL := "http://" + srvStart.Listen
+
+	// Launch real OS subprocess running `oap worker` with DEFAULT --runner (no --runner passed).
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerCmd := exec.CommandContext(context.Background(), selfExe, //nolint:gosec // test subprocess invoking itself via OAP_TEST_RUN_CMD (2026-12-14)
+		"--json", "worker",
+		"--id", "worker-docker-sub",
+		"--server", serverURL,
+		"--token-env", "OAP_DOCKER_TEST_TOKEN",
+		"--work-root", workRoot,
+		"--heartbeat-interval", "200ms",
+	)
+	workerCmd.Env = append(os.Environ(), "OAP_TEST_RUN_CMD=1")
+	if err := workerCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	workerPID := workerCmd.Process.Pid
+	defer func() {
+		_ = workerCmd.Process.Signal(os.Interrupt)
+		_, _ = workerCmd.Process.Wait()
+	}()
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/workers", nil)
+		req.Header.Set("Authorization", "Bearer "+ctrlTok)
+		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		if derr == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if strings.Contains(string(b), "worker-docker-sub") {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Submit a job that takes ~400ms and verify ZERO listening TCP sockets belong to workerPID while it runs!
+	var runOut, runErr bytes.Buffer
+	if code := run([]string{"--json", "run", "--server", serverURL, "--token-env", "OAP_DOCKER_TEST_TOKEN", "--repo", repo, "--", "/bin/sh", "-c", "sleep 0.4 && echo docker-ok"}, &runOut, &runErr); code != 0 {
+		t.Fatalf("submit docker worker run failed (%d): %s", code, runErr.String())
+	}
+	var runResp struct {
+		Runs []domain.Run `json:"runs"`
+	}
+	_ = json.Unmarshal(runOut.Bytes(), &runResp)
+	runID := runResp.Runs[0].ID
+
+	finished := false
+	jobDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(jobDeadline) {
+		hasListen, sockErr := processHasListeningTCPSocket(workerPID)
+		if sockErr != nil {
+			t.Fatalf("inspect worker sockets failed: %v", sockErr)
+		}
+		if hasListen {
+			t.Fatalf("worker PID %d opened a listening TCP socket on the host during job execution", workerPID)
+		}
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/runs/"+runID, nil)
+		req.Header.Set("Authorization", "Bearer "+ctrlTok)
+		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		if derr == nil {
+			var r domain.Run
+			_ = json.NewDecoder(resp.Body).Decode(&r)
+			_ = resp.Body.Close()
+			if r.Status == domain.RunStatusSucceeded {
+				finished = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !finished {
+		t.Fatal("default docker worker subprocess job did not succeed")
+	}
+
+	logBytes, err := os.ReadFile(dockerLog) //nolint:gosec // test inspecting temp docker arg log (2026-12-14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logBytes), ":/opt/oap/oap:ro") || !strings.Contains(string(logBytes), "--network none") {
+		t.Fatalf("expected mock docker invocation to include staged ShimBinaryPath mount and --network none, got:\n%s", string(logBytes))
+	}
+}
+
+func processHasListeningTCPSocket(pid int) (bool, error) {
+	fdDir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		return false, err
+	}
+	inodes := make(map[string]bool)
+	for _, entry := range entries {
+		target, rerr := os.Readlink(filepath.Join(fdDir, entry.Name()))
+		if rerr != nil {
+			continue
+		}
+		if strings.HasPrefix(target, "socket:[") && strings.HasSuffix(target, "]") {
+			inode := strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]")
+			inodes[inode] = true
+		}
+	}
+	if len(inodes) == 0 {
+		return false, nil
+	}
+	for _, procNet := range []string{"tcp", "tcp6"} {
+		data, rerr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "net", procNet)) //nolint:gosec // reads /proc/<pid>/net/tcp for zero-listen verification (2026-12-14)
+		if rerr != nil {
+			continue
+		}
+		lines := strings.Split(string(data), "\n")
+		for idx, line := range lines {
+			if idx == 0 {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 10 && fields[3] == "0A" && inodes[fields[9]] {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }

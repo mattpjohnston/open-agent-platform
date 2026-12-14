@@ -9,6 +9,7 @@ import {
   listWorkers,
   resolveGate,
   sendSteer,
+  streamRunEvents,
   type GateRecord,
   type RunEventRecord,
   type RunRecord,
@@ -18,7 +19,7 @@ import { createFallbackEngine, loadWasmViewer, type WasmViewerEngine } from "./w
 let engine: WasmViewerEngine = createFallbackEngine();
 let selectedRunId = "";
 let events: RunEventRecord[] = [];
-let eventSource: EventSource | null = null;
+let streamAbort: AbortController | null = null;
 let diffText = "";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -217,28 +218,71 @@ function renderGates(gates: GateRecord[]): void {
   }
 }
 
-function connectEventStream(runId: string): void {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
+function closeEventStream(): void {
+  if (streamAbort) {
+    streamAbort.abort();
+    streamAbort = null;
   }
-  if (!runId || typeof EventSource === "undefined") {
+}
+
+function connectEventStream(runId: string): void {
+  closeEventStream();
+  if (!runId) {
     return;
   }
-  const afterSeq = events.length > 0 ? events[events.length - 1].seq : 0;
-  const src = new EventSource(`/api/v1/runs/${encodeURIComponent(runId)}/events?stream=1&after_seq=${afterSeq}`);
-  src.addEventListener("oap-event", (ev) => {
-    try {
-      const parsed = JSON.parse((ev as MessageEvent<string>).data) as RunEventRecord;
-      if (!events.some((existing) => existing.seq === parsed.seq)) {
-        events.push(parsed);
-        renderTranscript();
+  const controller = new AbortController();
+  streamAbort = controller;
+  let afterSeq = events.length > 0 ? events[events.length - 1].seq : 0;
+
+  const runLoop = async (): Promise<void> => {
+    while (!controller.signal.aborted && selectedRunId === runId) {
+      try {
+        await streamRunEvents(
+          runId,
+          afterSeq,
+          getToken(),
+          (parsed) => {
+            if (controller.signal.aborted || selectedRunId !== runId) {
+              return;
+            }
+            if (parsed.seq > afterSeq) {
+              afterSeq = parsed.seq;
+            }
+            if (!events.some((existing) => existing.seq === parsed.seq)) {
+              events.push(parsed);
+              renderTranscript();
+            }
+          },
+          controller.signal,
+        );
+      } catch (err) {
+        if (controller.signal.aborted) {
+          return;
+        }
+        const msg = String(err);
+        if (msg.includes("HTTP 401") || msg.includes("HTTP 403") || msg.includes("HTTP 404")) {
+          setStatusNotice(`Live stream stopped: ${msg}`);
+          return;
+        }
       }
-    } catch {
-      // ignore malformed SSE heartbeat/comment frame
+      if (controller.signal.aborted || selectedRunId !== runId) {
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        controller.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
     }
-  });
-  eventSource = src;
+  };
+
+  void runLoop();
 }
 
 async function selectRun(runId: string): Promise<void> {
@@ -250,6 +294,7 @@ async function selectRun(runId: string): Promise<void> {
     titleEl.textContent = runId ? `Run ${runId}` : "Select a run";
   }
   if (!runId) {
+    closeEventStream();
     events = [];
     renderTranscript();
     renderDiff("");

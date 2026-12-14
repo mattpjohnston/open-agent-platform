@@ -85,12 +85,11 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errEnv struct {
 			Error struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
+				Code string `json:"code"`
 			} `json:"error"`
 		}
 		if json.Unmarshal(rawResp, &errEnv) == nil && errEnv.Error.Code != "" {
-			return fmt.Errorf("control server %s: %s", errEnv.Error.Code, errEnv.Error.Message)
+			return mapControlErrorCode(errEnv.Error.Code, resp.StatusCode)
 		}
 		return fmt.Errorf("control server returned HTTP %d", resp.StatusCode)
 	}
@@ -100,4 +99,31 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 		}
 	}
 	return nil
+}
+
+func mapControlErrorCode(code string, statusCode int) error {
+	switch code {
+	case "unauthorized":
+		return security.AuthDeniedError("authentication required or denied")
+	case "secret_detected":
+		return security.SecretBlockedError("control_plane", "redacted")
+	case "path_denied":
+		return security.PathDeniedError("path denied by control policy")
+	case "spawn_blocked":
+		return security.SpawnBlockedError("spawn denied by policy")
+	case "mcp_denied":
+		return security.MCPDeniedError("mcp request denied by host policy")
+	case "webhook_denied":
+		return security.WebhookDeniedError("webhook rejected")
+	case "gate_blocked":
+		return security.GateBlockedError("gate blocked by pacing policy")
+	case "not_found":
+		return security.InvalidInputError("requested control resource was not found")
+	case "invalid_state":
+		return security.InvalidInputError("control resource is in an incompatible state")
+	case "invalid_input":
+		return security.InvalidInputError("control request was rejected")
+	default:
+		return fmt.Errorf("control server returned HTTP %d", statusCode)
+	}
 }

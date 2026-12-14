@@ -24,6 +24,7 @@ import (
 const (
 	defaultMCPTimeout      = 15 * time.Second
 	defaultMCPMaxBodyBytes = 1 << 20
+	maxMCPJSONDepth        = 64
 )
 
 type mcpAuthContextKey struct{}
@@ -47,8 +48,16 @@ func CheckRepoMCPBlocked(repoDir string) error {
 	if err != nil {
 		return security.InvalidInputError("cannot resolve repository path")
 	}
+	canonicalDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return security.InvalidInputError("cannot resolve repository path")
+	}
+	info, err := os.Stat(canonicalDir)
+	if err != nil || !info.IsDir() {
+		return security.InvalidInputError("repository path is not a directory")
+	}
 	var blocked bool
-	walkErr := filepath.WalkDir(absDir, func(p string, d fs.DirEntry, werr error) error {
+	walkErr := filepath.WalkDir(canonicalDir, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
@@ -103,17 +112,6 @@ type MCPProxy struct {
 	backstop         *security.SecretBackstop
 	canary           *security.Canary
 	client           *http.Client
-}
-
-type mcpRPCRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
-
-type mcpToolCallParams struct {
-	Name string `json:"name"`
 }
 
 // NewMCPProxy validates cfg and constructs a fail-closed host MCP proxy handler.
@@ -241,9 +239,9 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var rpcReq mcpRPCRequest
-	if err := json.Unmarshal(bytes.TrimSpace(rawReq), &rpcReq); err != nil || rpcReq.JSONRPC != "2.0" {
-		p.writeDeniedAudit(w, http.StatusBadRequest, "invalid_input", "mcp request must be valid JSON-RPC 2.0", serverName, "")
+	rpcReq, canonicalReqBytes, err := decodeStrictMCPRequest(rawReq)
+	if err != nil {
+		p.writeDeniedAudit(w, http.StatusBadRequest, "invalid_input", "mcp request must be unambiguous JSON-RPC 2.0", serverName, "")
 		return
 	}
 	if !isAllowedMCPMethod(rpcReq.Method) {
@@ -252,8 +250,7 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if rpcReq.Method == "tools/call" {
-		var callParams mcpToolCallParams
-		if err := json.Unmarshal(rpcReq.Params, &callParams); err != nil || !entry.allowedTools[callParams.Name] {
+		if !rpcReq.HasToolName || !entry.allowedTools[rpcReq.ToolName] {
 			p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp tool is not allowlisted", serverName, rpcReq.Method)
 			return
 		}
@@ -265,9 +262,9 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var respBytes []byte
 	switch entry.spec.Transport {
 	case "stdio":
-		respBytes, err = p.invokeStdio(ctx, entry.spec, bytes.TrimSpace(rawReq))
+		respBytes, err = p.invokeStdio(ctx, entry.spec, canonicalReqBytes)
 	case "http":
-		respBytes, err = p.invokeHTTP(ctx, entry.spec, bytes.TrimSpace(rawReq))
+		respBytes, err = p.invokeHTTP(ctx, entry.spec, canonicalReqBytes)
 	default:
 		err = security.MCPDeniedError("unsupported mcp server transport")
 	}
@@ -284,19 +281,16 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if containsAnySecretBytes(respBytes, p.collectKnownSecrets()) {
-		p.writeDeniedAudit(w, http.StatusBadGateway, "secret_detected", "mcp response blocked because it contains host secret", serverName, rpcReq.Method)
-		return
-	}
-	if berr := p.backstop.Check(respBytes); berr != nil {
-		p.writeDeniedAudit(w, http.StatusBadGateway, "secret_detected", "mcp response blocked by host secret guard", serverName, rpcReq.Method)
-		return
-	}
-	if p.canary != nil {
-		if cerr := p.canary.Scan(respBytes); cerr != nil {
-			p.writeDeniedAudit(w, http.StatusBadGateway, "canary_leak", "mcp response blocked by canary guard", serverName, rpcReq.Method)
-			return
+	knownSecrets := p.collectKnownSecrets(entry)
+	if err := p.checkOutboundResponse(respBytes, knownSecrets); err != nil {
+		code := "secret_detected"
+		msg := "mcp response blocked by host secret guard"
+		if errors.Is(err, security.ErrCanaryLeak) {
+			code = "canary_leak"
+			msg = "mcp response blocked by canary guard"
 		}
+		p.writeDeniedAudit(w, http.StatusBadGateway, code, msg, serverName, rpcReq.Method)
+		return
 	}
 
 	if rpcReq.Method == "tools/list" {
@@ -306,6 +300,16 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respBytes = filtered
+		if err := p.checkOutboundResponse(respBytes, knownSecrets); err != nil {
+			code := "secret_detected"
+			msg := "mcp response blocked by host secret guard"
+			if errors.Is(err, security.ErrCanaryLeak) {
+				code = "canary_leak"
+				msg = "mcp response blocked by canary guard"
+			}
+			p.writeDeniedAudit(w, http.StatusBadGateway, code, msg, serverName, rpcReq.Method)
+			return
+		}
 	}
 
 	p.recordAudit(serverName, rpcReq.Method, http.StatusOK, "allow", "ok")
@@ -475,28 +479,226 @@ func (p *MCPProxy) invokeHTTP(ctx context.Context, spec domain.MCPServerSpec, re
 	return trimmed, nil
 }
 
-func (p *MCPProxy) collectKnownSecrets() [][]byte {
-	seen := make(map[string]struct{})
-	add := func(val string) {
-		val = strings.TrimSpace(val)
-		if len(val) < 8 {
-			return
-		}
-		seen[val] = struct{}{}
+type parsedMCPRequest struct {
+	Method      string
+	ToolName    string
+	HasToolName bool
+}
+
+func decodeStrictMCPRequest(raw []byte) (parsedMCPRequest, []byte, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return parsedMCPRequest{}, nil, errors.New("empty json-rpc body")
 	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+
+	val, err := decodeStrictJSONValue(dec, 0)
+	if err != nil {
+		return parsedMCPRequest{}, nil, err
+	}
+	if tok, err := dec.Token(); !errors.Is(err, io.EOF) {
+		_ = tok
+		return parsedMCPRequest{}, nil, errors.New("trailing tokens after json-rpc body")
+	}
+
+	rootObj, ok := val.(map[string]any)
+	if !ok {
+		return parsedMCPRequest{}, nil, errors.New("json-rpc request must be object")
+	}
+	ver, ok := rootObj["jsonrpc"].(string)
+	if !ok || ver != "2.0" {
+		return parsedMCPRequest{}, nil, errors.New("jsonrpc version must be 2.0")
+	}
+	method, ok := rootObj["method"].(string)
+	if !ok || strings.TrimSpace(method) == "" {
+		return parsedMCPRequest{}, nil, errors.New("json-rpc method must be string")
+	}
+
+	out := parsedMCPRequest{Method: method}
+	canon := map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+	}
+	if idVal, hasID := rootObj["id"]; hasID {
+		switch idVal.(type) {
+		case string, json.Number, nil:
+			canon["id"] = idVal
+		default:
+			return parsedMCPRequest{}, nil, errors.New("invalid json-rpc id type")
+		}
+	}
+	if paramsVal, hasParams := rootObj["params"]; hasParams {
+		if method == "tools/call" {
+			paramsMap, isObj := paramsVal.(map[string]any)
+			if !isObj {
+				return parsedMCPRequest{}, nil, errors.New("tools/call params must be object")
+			}
+			if toolName, hasName := paramsMap["name"].(string); hasName && toolName != "" {
+				out.ToolName = toolName
+				out.HasToolName = true
+			}
+		}
+		canon["params"] = paramsVal
+	}
+
+	canonBytes, err := json.Marshal(canon)
+	if err != nil {
+		return parsedMCPRequest{}, nil, err
+	}
+	return out, canonBytes, nil
+}
+
+func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > maxMCPJSONDepth {
+		return nil, errors.New("json nesting limit exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := make(map[string]any)
+		folded := make(map[string]struct{})
+		for dec.More() {
+			kTok, kErr := dec.Token()
+			if kErr != nil {
+				return nil, kErr
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return nil, errors.New("expected json object string key")
+			}
+			low := strings.ToLower(key)
+			if _, dup := obj[key]; dup {
+				return nil, errors.New("duplicate json key")
+			}
+			if _, dupFold := folded[low]; dupFold {
+				return nil, errors.New("ambiguous case-variant json key")
+			}
+			folded[low] = struct{}{}
+			val, vErr := decodeStrictJSONValue(dec, depth+1)
+			if vErr != nil {
+				return nil, vErr
+			}
+			obj[key] = val
+		}
+		endTok, err := dec.Token()
+		if err != nil || endTok != json.Delim('}') {
+			return nil, errors.New("expected closing brace")
+		}
+		return obj, nil
+	case '[':
+		var arr []any
+		for dec.More() {
+			elem, vErr := decodeStrictJSONValue(dec, depth+1)
+			if vErr != nil {
+				return nil, vErr
+			}
+			arr = append(arr, elem)
+		}
+		endTok, err := dec.Token()
+		if err != nil || endTok != json.Delim(']') {
+			return nil, errors.New("expected closing bracket")
+		}
+		return arr, nil
+	default:
+		return nil, errors.New("unexpected json delimiter")
+	}
+}
+
+func (p *MCPProxy) collectKnownSecrets(active mcpServerEntry) [][]byte {
+	seen := make(map[string]struct{})
+	addCred := func(raw string, minLen int) {
+		for _, cand := range []string{raw, strings.TrimSpace(raw)} {
+			if cand == "" || len(cand) < minLen {
+				continue
+			}
+			seen[cand] = struct{}{}
+		}
+	}
+	addServer := func(spec domain.MCPServerSpec) {
+		if spec.APIKeyEnv != "" {
+			addCred(p.lookupEnv(spec.APIKeyEnv), 1)
+		}
+		for _, k := range spec.EnvAllowlist {
+			if k == "PATH" {
+				continue
+			}
+			addCred(p.lookupEnv(k), 8)
+		}
+	}
+	addServer(active.spec)
 	for _, entry := range p.servers {
-		if entry.spec.APIKeyEnv != "" {
-			add(p.lookupEnv(entry.spec.APIKeyEnv))
-		}
-		for _, k := range entry.spec.EnvAllowlist {
-			add(p.lookupEnv(k))
-		}
+		addServer(entry.spec)
 	}
 	out := make([][]byte, 0, len(seen))
 	for s := range seen {
 		out = append(out, []byte(s))
 	}
 	return out
+}
+
+func (p *MCPProxy) checkOutboundResponse(raw []byte, secrets [][]byte) error {
+	if err := p.checkByteSliceSecrets(raw, secrets); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err == nil {
+		return p.walkJSONValueSecrets(parsed, secrets, 0)
+	}
+	return nil
+}
+
+func (p *MCPProxy) checkByteSliceSecrets(data []byte, secrets [][]byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if containsAnySecretBytes(data, secrets) {
+		return security.SecretBlockedError("configured_mcp_secret", "raw")
+	}
+	if err := p.backstop.Check(data); err != nil {
+		return err
+	}
+	if p.canary != nil {
+		if err := p.canary.Scan(data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *MCPProxy) walkJSONValueSecrets(v any, secrets [][]byte, depth int) error {
+	if depth > maxMCPJSONDepth {
+		return nil
+	}
+	switch typed := v.(type) {
+	case string:
+		return p.checkByteSliceSecrets([]byte(typed), secrets)
+	case []any:
+		for _, elem := range typed {
+			if err := p.walkJSONValueSecrets(elem, secrets, depth+1); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for k, val := range typed {
+			if err := p.checkByteSliceSecrets([]byte(k), secrets); err != nil {
+				return err
+			}
+			if err := p.walkJSONValueSecrets(val, secrets, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func filterMCPToolsResponse(raw []byte, allowed map[string]bool) ([]byte, error) {

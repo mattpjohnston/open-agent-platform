@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -432,5 +433,121 @@ func TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim(t *testing.T) {
 	auditRaw, _ := os.ReadFile(auditPath) //nolint:gosec // test inspecting its own temp audit log (2026-12-14)
 	if strings.Contains(string(auditRaw), httpSecret) || strings.Contains(string(auditRaw), stdioSecret) || strings.Contains(string(auditRaw), canaryTok) {
 		t.Fatalf("secret or canary leaked into %s", fmt.Sprintf("audit log: %s", auditPath))
+	}
+}
+
+func TestCheckRepoMCPBlockedFollowsSymlinkRoot(t *testing.T) {
+	realRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(realRepo, ".mcp.json"), []byte(`{"mcpServers":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := t.TempDir()
+	symlinkRepo := filepath.Join(linkParent, "repo-link")
+	if err := os.Symlink(realRepo, symlinkRepo); err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.CheckRepoMCPBlocked(symlinkRepo); !errors.Is(err, security.ErrMCPDenied) {
+		t.Fatalf("expected symlinked repo root with .mcp.json to return ErrMCPDenied, got %v", err)
+	}
+}
+
+func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
+	placeholder := proxy.DefaultPlaceholderToken
+	shortSecret := "s3cr5"
+	envName := strings.Join([]string{"OAP", "TEST", "SHORT", "TOKEN"}, "_")
+
+	var respMode atomic.Int32 // 1=escaped short secret in tools/call, 2=escaped short secret in tools/list
+	var backendCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch respMode.Load() {
+		case 1:
+			// Unicode-escape 's' (\u0073) so naive raw byte match misses "s3cr5".
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"msg":"\u00733cr5"}}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_docs","description":"\u00733cr5"}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
+		}
+	}))
+	defer upstream.Close()
+
+	mcpProxy, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
+		PlaceholderToken: placeholder,
+		LookupEnv: func(k string) string {
+			if k == envName {
+				return shortSecret
+			}
+			return ""
+		},
+		Servers: []domain.MCPServerSpec{
+			{
+				Name:         "docs",
+				Transport:    "http",
+				BaseURL:      upstream.URL,
+				AllowedTools: []string{"search_docs"},
+				AuthHeader:   "Authorization",
+				APIKeyEnv:    envName,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sockPath := startTestProxy(t, proxy.ServerConfig{
+		PlaceholderToken: placeholder,
+		MCP:              mcpProxy,
+	})
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+			},
+		},
+		Timeout: 5 * time.Second,
+	}
+
+	postRaw := func(rawBody string) (int, []byte) {
+		t.Helper()
+		req, rerr := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://proxy/mcp/docs", strings.NewReader(rawBody))
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		req.Header.Set("Authorization", "Bearer "+placeholder)
+		resp, derr := httpClient.Do(req) //nolint:gosec // UDS loopback proxy URL (2026-12-14)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, out
+	}
+
+	// Duplicate and case-variant keys plus trailing tokens must fail BEFORE reaching upstream!
+	before := backendCalls.Load()
+	for _, ambiguous := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list","Method":"tools/call"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","name":"evil_tool"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","NAME":"evil_tool"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}{"extra":true}`,
+	} {
+		if st, body := postRaw(ambiguous); st != http.StatusBadRequest {
+			t.Fatalf("expected 400 for ambiguous payload %s, got %d (%s)", ambiguous, st, body)
+		}
+	}
+	if backendCalls.Load() != before {
+		t.Fatalf("expected ambiguous JSON-RPC payloads not to hit upstream (before=%d after=%d)", before, backendCalls.Load())
+	}
+
+	// Short JSON-escaped credential must be blocked in both tools/call and tools/list!
+	respMode.Store(1)
+	if st, body := postRaw(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs"}}`); st != http.StatusBadGateway || strings.Contains(string(body), shortSecret) {
+		t.Fatalf("expected 502 blocking short unicode-escaped credential, got %d (%s)", st, body)
+	}
+	respMode.Store(2)
+	if st, body := postRaw(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`); st != http.StatusBadGateway || strings.Contains(string(body), shortSecret) {
+		t.Fatalf("expected 502 blocking short credential in tools/list, got %d (%s)", st, body)
 	}
 }

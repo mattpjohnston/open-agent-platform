@@ -180,7 +180,12 @@ var (
 		"FetchMirror":  true, "PushBranch": true, "OpenPR": true, "Comment": true,
 		"ListChildRuns": true, "UpsertSchedule": true, "GetSchedule": true, "ListSchedules": true,
 		"DeleteSchedule": true, "AppendSteer": true, "ListSteer": true, "RecordDeliveryIfNew": true,
-		"StartJob": true, "SendSteer": true, "Wait": true,
+		"CreateQueuedRuns": true, "CreateWebhookRuns": true, "ClaimScheduleRuns": true,
+		"CreateSpawnChild": true, "ResolveGateAndResumeSpawn": true, "ListRecoverableJobs": true,
+		"LeaseQueuedJob": true, "ReleaseJobLease": true, "MarkLeasedRunRunning": true,
+		"VerifyWorkerLease": true, "CompleteLeasedJob": true, "CancelRunIfUnleased": true,
+		"CleanupWorkerLeases": true,
+		"StartJob":            true, "SendSteer": true, "Wait": true,
 		"ServeHTTP": true,
 	}
 

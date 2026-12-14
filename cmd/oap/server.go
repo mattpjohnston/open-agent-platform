@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +21,8 @@ type serverOptions struct {
 	listenAddr           string
 	stateDir             string
 	authTokenEnv         string
+	workerAuthTokenEnv   string
+	workerTokenEnvs      []string
 	githubSecretEnv      string
 	genericSecretEnv     string
 	maxSpawnDepth        int
@@ -42,7 +45,9 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 
 	cmd.Flags().StringVar(&opts.listenAddr, "listen", "127.0.0.1:8080", "HTTP listen address")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and artifact directory")
-	cmd.Flags().StringVar(&opts.authTokenEnv, "auth-token-env", "", "optional host env var holding control API bearer token")
+	cmd.Flags().StringVar(&opts.authTokenEnv, "auth-token-env", "", "host env var holding operator control API bearer token")
+	cmd.Flags().StringVar(&opts.workerAuthTokenEnv, "worker-auth-token-env", "", "optional shared worker WebSocket bearer token env var")
+	cmd.Flags().StringSliceVar(&opts.workerTokenEnvs, "worker-token-env", nil, "per-worker WebSocket token mapping in workerID=ENV_VAR format")
 	cmd.Flags().StringVar(&opts.githubSecretEnv, "github-webhook-secret-env", "", "optional host env var holding GitHub webhook HMAC secret")
 	cmd.Flags().StringVar(&opts.genericSecretEnv, "generic-webhook-secret-env", "", "optional host env var holding generic webhook HMAC secret")
 	cmd.Flags().IntVar(&opts.maxSpawnDepth, "max-spawn-depth", 2, "maximum parent/child spawn nesting depth")
@@ -54,7 +59,47 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	return cmd
 }
 
+func isLoopbackListenSpec(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions) error {
+	authToken, err := readOptionalEnvToken(opts.authTokenEnv)
+	if err != nil {
+		return err
+	}
+	if !isLoopbackListenSpec(opts.listenAddr) && strings.TrimSpace(authToken) == "" {
+		return security.AuthDeniedError("non-loopback server listen requires --auth-token-env")
+	}
+
+	workerAuthToken, err := readOptionalEnvToken(opts.workerAuthTokenEnv)
+	if err != nil {
+		return err
+	}
+	workerEnvPairs, err := parseKeyValuePairs(opts.workerTokenEnvs)
+	if err != nil {
+		return err
+	}
+	var workerTokens map[string]string
+	if len(workerEnvPairs) > 0 {
+		workerTokens = make(map[string]string, len(workerEnvPairs))
+		for workerID, envName := range workerEnvPairs {
+			tok, terr := readOptionalEnvToken(envName)
+			if terr != nil || strings.TrimSpace(tok) == "" {
+				return security.AuthDeniedError("worker token env var is unset")
+			}
+			workerTokens[workerID] = tok
+		}
+	}
+
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(opts.stateDir, backstop)
 	if err != nil {
@@ -62,10 +107,6 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	}
 	defer func() { _ = st.Close() }()
 
-	authToken, err := readOptionalEnvToken(opts.authTokenEnv)
-	if err != nil {
-		return err
-	}
 	ghSecret, err := readOptionalEnvToken(opts.githubSecretEnv)
 	if err != nil {
 		return err
@@ -91,6 +132,8 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	srv, err := control.NewServer(control.ServerConfig{
 		Store:                st,
 		AuthToken:            authToken,
+		WorkerAuthToken:      workerAuthToken,
+		WorkerTokens:         workerTokens,
 		GitHubWebhookSecret:  ghSecret,
 		GenericWebhookSecret: genSecret,
 		SpawnPolicy:          &spawnPol,

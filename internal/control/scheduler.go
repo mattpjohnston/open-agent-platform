@@ -3,7 +3,6 @@ package control
 import (
 	"context"
 	"maps"
-	"sync"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -18,9 +17,6 @@ type CronScheduler struct {
 	backstop   *security.SecretBackstop
 	now        func() time.Time
 	onEnqueued func()
-
-	mu         sync.Mutex
-	firedSlots map[string]map[int64]bool
 }
 
 // NewCronScheduler constructs a CronScheduler using an optional clock and dispatch callback.
@@ -37,21 +33,19 @@ func NewCronScheduler(st store.Store, q *PriorityQueue, backstop *security.Secre
 		backstop:   backstop,
 		now:        nowFn,
 		onEnqueued: onEnqueued,
-		firedSlots: make(map[string]map[int64]bool),
 	}
 }
 
-// Tick evaluates all enabled schedules at now (truncated to UTC minute) and enqueues due
-// multi-repo chore runs once per matching minute.
+// Tick evaluates all enabled schedules at now (truncated to UTC minute) and atomically claims
+// and persists due multi-repo chore runs once per matching minute.
 func (cs *CronScheduler) Tick(ctx context.Context, now time.Time) ([]domain.Run, error) {
-	if cs == nil || cs.st == nil || cs.queue == nil {
+	if cs == nil || cs.st == nil {
 		return nil, security.InvalidInputError("scheduler is not initialized")
 	}
 	if now.IsZero() {
 		now = cs.now()
 	}
 	minSlot := now.UTC().Truncate(time.Minute)
-	minUnix := minSlot.Unix()
 
 	schedules, err := cs.st.ListSchedules(ctx)
 	if err != nil {
@@ -71,21 +65,6 @@ func (cs *CronScheduler) Tick(ctx context.Context, now time.Time) ([]domain.Run,
 			continue
 		}
 
-		cs.mu.Lock()
-		slots := cs.firedSlots[sched.ID]
-		alreadyFired := slots != nil && slots[minUnix]
-		if !alreadyFired {
-			if slots == nil {
-				slots = make(map[int64]bool)
-				cs.firedSlots[sched.ID] = slots
-			}
-			slots[minUnix] = true
-		}
-		cs.mu.Unlock()
-		if alreadyFired {
-			continue
-		}
-
 		req := FanOutRequest{
 			Repos:         sched.Repos,
 			Mode:          domain.RunModeChore,
@@ -95,16 +74,21 @@ func (cs *CronScheduler) Tick(ctx context.Context, now time.Time) ([]domain.Run,
 			TriggerSource: "cron",
 			TriggerID:     sched.ID,
 		}
-		_, runs, ferr := FanOutRepos(ctx, cs.st, cs.queue, cs.backstop, req, now.UTC())
-		if ferr != nil {
-			cs.mu.Lock()
-			delete(cs.firedSlots[sched.ID], minUnix)
-			cs.mu.Unlock()
-			return triggered, ferr
+		_, runs, jobs, records, berr := prepareFanOutBatch(cs.backstop, req, minSlot)
+		if berr != nil {
+			return triggered, berr
 		}
-		sched.LastRunAt = minSlot
-		if uerr := cs.st.UpsertSchedule(ctx, sched); uerr != nil {
-			return triggered, uerr
+		claimed, cerr := cs.st.ClaimScheduleRuns(ctx, sched.ID, minSlot, runs, records)
+		if cerr != nil {
+			return triggered, cerr
+		}
+		if !claimed {
+			continue
+		}
+		if cs.queue != nil {
+			for _, job := range jobs {
+				_ = cs.queue.Enqueue(job)
+			}
 		}
 		triggered = append(triggered, runs...)
 	}

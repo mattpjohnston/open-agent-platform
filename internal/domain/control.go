@@ -248,8 +248,12 @@ func parseCronField(raw string, minVal, maxVal int, allowSundaySeven bool) ([]bo
 			}
 		}
 
-		for v := rangeStart; v <= rangeEnd; v += step {
+		for v := rangeStart; v <= rangeEnd; {
 			out[v-minVal] = true
+			if step > rangeEnd-v {
+				break
+			}
+			v += step
 		}
 	}
 	return out, nil

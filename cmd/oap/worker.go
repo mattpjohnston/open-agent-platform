@@ -53,7 +53,7 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	cmd.Flags().StringSliceVar(&opts.labels, "label", nil, "worker capability label in key=value format")
 	cmd.Flags().IntVar(&opts.maxConcurrent, "max-concurrent", 1, "maximum concurrent jobs executed by this worker")
-	cmd.Flags().StringVar(&opts.runnerName, "runner", "direct", "sandbox runner backend for worker jobs (direct|docker)")
+	cmd.Flags().StringVar(&opts.runnerName, "runner", "docker", "sandbox runner backend for worker jobs (docker|direct)")
 	cmd.Flags().StringVar(&opts.repoRoot, "repo-root", "", "optional base directory for resolving relative repository slugs")
 	cmd.Flags().StringVar(&opts.workRoot, "work-root", filepath.Join(defaultStateDir(), "worker-sandboxes"), "host snapshot workspace root")
 	cmd.Flags().StringVar(&opts.proxySock, "proxy-sock", "", "optional host inference/MCP UDS proxy socket")
@@ -73,14 +73,24 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 		return err
 	}
 
-	var runner sandbox.Runner
+	var (
+		runner  sandbox.Runner
+		shimBin string
+	)
 	switch strings.TrimSpace(opts.runnerName) {
-	case "direct", "":
-		runner = &sandbox.DirectRunner{}
-	case "docker":
+	case "docker", "":
 		runner = &sandbox.DockerRunner{DefaultImage: "alpine:latest"}
+		shimBin, err = proxy.ResolveCurrentContainerShimPath()
+		if err != nil {
+			return err
+		}
+		if _, serr := os.Stat(shimBin); serr != nil {
+			return security.InvalidInputError("container shim binary not found on host")
+		}
+	case "direct":
+		runner = &sandbox.DirectRunner{}
 	default:
-		return security.InvalidInputError("worker --runner must be direct or docker")
+		return security.InvalidInputError("worker --runner must be docker or direct")
 	}
 
 	worker, err := control.NewWorker(control.WorkerConfig{
@@ -94,6 +104,7 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 			WorkRoot:         opts.workRoot,
 			RepoRoot:         opts.repoRoot,
 			ProxySocketPath:  opts.proxySock,
+			ShimBinaryPath:   shimBin,
 			PlaceholderToken: opts.placeholderToken,
 			Runner:           runner,
 		},

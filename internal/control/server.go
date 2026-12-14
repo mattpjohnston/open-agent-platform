@@ -26,15 +26,29 @@ import (
 )
 
 const (
-	maxControlBodyBytes = 1 << 20
-	maxWSDiffBytes      = 16 << 20
-	spawnJobLabelKey    = "_spawn_job"
+	maxControlBodyBytes  = 1 << 20
+	webhookMaxClockSkew  = 5 * time.Minute
+	cancelAckWaitTimeout = 5 * time.Second
 )
+
+type workerAuthContextKey struct{}
+
+func withBoundWorkerID(ctx context.Context, workerID string) context.Context {
+	return context.WithValue(ctx, workerAuthContextKey{}, workerID)
+}
+
+func boundWorkerIDFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(workerAuthContextKey{}).(string)
+	return v
+}
 
 // ServerConfig configures the self-hosted oap control-plane server.
 type ServerConfig struct {
 	Store                store.Store
 	AuthToken            string
+	WorkerAuthToken      string
+	WorkerTokens         map[string]string
+	WorkerLabels         map[string]map[string]string
 	GitHubWebhookSecret  string
 	GenericWebhookSecret string
 	SpawnPolicy          *domain.SpawnPolicy
@@ -51,7 +65,7 @@ type workerConn struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	writeMu      sync.Mutex
-	assignedRuns map[string]bool
+	assignedRuns map[string]string // runID -> leaseID
 }
 
 func (wc *workerConn) send(ctx context.Context, msg WSMessage) error {
@@ -95,8 +109,8 @@ type Server struct {
 	mu            sync.Mutex
 	workers       map[string]*workerConn
 	runWorker     map[string]string
-	pendingSpawns map[string]QueuedJob
-	sseSubs       map[string]map[chan domain.Event]struct{}
+	sseWake       map[string]map[chan struct{}]struct{}
+	cancelWaiters map[string]map[chan struct{}]struct{}
 	eventSeq      map[string]int64
 	steerMu       sync.Mutex
 	httpServer    *http.Server
@@ -133,6 +147,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	q := NewPriorityQueue()
+	recoverable, err := cfg.Store.ListRecoverableJobs(baseCtx)
+	if err != nil {
+		baseCancel()
+		return nil, err
+	}
+	for _, rec := range recoverable {
+		_ = q.Enqueue(recordToQueuedJob(rec))
+	}
+
 	srv := &Server{
 		cfg:           cfg,
 		store:         cfg.Store,
@@ -146,8 +169,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		baseCancel:    baseCancel,
 		workers:       make(map[string]*workerConn),
 		runWorker:     make(map[string]string),
-		pendingSpawns: make(map[string]QueuedJob),
-		sseSubs:       make(map[string]map[chan domain.Event]struct{}),
+		sseWake:       make(map[string]map[chan struct{}]struct{}),
+		cancelWaiters: make(map[string]map[chan struct{}]struct{}),
 		eventSeq:      make(map[string]int64),
 	}
 	srv.scheduler = NewCronScheduler(cfg.Store, q, backstop, nowFn, srv.tryDispatch)
@@ -167,10 +190,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
 }
 
+func isLoopbackNetAddr(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	if tcp, ok := addr.(*net.TCPAddr); ok {
+		return tcp.IP != nil && tcp.IP.IsLoopback()
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // Start binds ln, starts periodic cron ticks until ctx cancels, and drains connections cleanly.
 func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.Duration) error {
 	if ln == nil {
 		return security.InvalidInputError("server listener must not be nil")
+	}
+	if !isLoopbackNetAddr(ln.Addr()) && strings.TrimSpace(s.cfg.AuthToken) == "" {
+		_ = ln.Close()
+		return security.AuthDeniedError("non-loopback control server requires authentication token")
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -214,7 +256,7 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 	}
 }
 
-// Shutdown closes active worker WebSockets, SSE streams, and the HTTP listener cleanly.
+// Shutdown closes active worker WebSockets and the HTTP listener cleanly.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() {
 		s.baseCancel()
@@ -223,15 +265,25 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		for _, wc := range s.workers {
 			workers = append(workers, wc)
 		}
-		for runID, subs := range s.sseSubs {
-			for ch := range subs {
-				close(ch)
-			}
-			delete(s.sseSubs, runID)
-		}
 		s.mu.Unlock()
-		for _, wc := range workers {
-			wc.close(websocket.StatusGoingAway, "server shutting down")
+		if len(workers) > 0 {
+			var closeWG sync.WaitGroup
+			for _, wc := range workers {
+				closeWG.Add(1)
+				go func(c *workerConn) {
+					defer closeWG.Done()
+					c.close(websocket.StatusGoingAway, "server shutting down")
+				}(wc)
+			}
+			closed := make(chan struct{})
+			go func() {
+				closeWG.Wait()
+				close(closed)
+			}()
+			select {
+			case <-closed:
+			case <-ctx.Done():
+			}
 		}
 	})
 	var err error
@@ -266,7 +318,7 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/schedules/{id}", s.withAPIAuth(s.handleDeleteSchedule))
 	mux.HandleFunc("POST /api/v1/webhooks/github", s.handleGitHubWebhook)
 	mux.HandleFunc("POST /api/v1/webhooks/generic", s.handleGenericWebhook)
-	mux.HandleFunc("GET /ws/worker", s.withAPIAuth(s.handleWorkerWS))
+	mux.HandleFunc("GET /ws/worker", s.withWorkerAuth(s.handleWorkerWS))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
 			writeControlError(w, http.StatusNotFound, "not_found", "unknown control endpoint")
@@ -279,11 +331,41 @@ func (s *Server) buildMux() http.Handler {
 
 func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if expected := s.cfg.AuthToken; expected != "" {
-			if !validBearerToken(r.Header.Get("Authorization"), expected) {
-				writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing control token")
+		expected := strings.TrimSpace(s.cfg.AuthToken)
+		if expected == "" || !validBearerToken(r.Header.Get("Authorization"), expected) {
+			writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing control token")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) withWorkerAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		hdr := r.Header.Get("Authorization")
+		if len(s.cfg.WorkerTokens) > 0 {
+			matchedWorker := ""
+			matched := false
+			for workerID, tok := range s.cfg.WorkerTokens {
+				if strings.TrimSpace(tok) != "" && validBearerToken(hdr, tok) {
+					matchedWorker = workerID
+					matched = true
+				}
+			}
+			if !matched {
+				writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing worker token")
 				return
 			}
+			next(w, r.WithContext(withBoundWorkerID(r.Context(), matchedWorker)))
+			return
+		}
+		expected := strings.TrimSpace(s.cfg.WorkerAuthToken)
+		if expected == "" {
+			expected = strings.TrimSpace(s.cfg.AuthToken)
+		}
+		if expected == "" || !validBearerToken(hdr, expected) {
+			writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing worker token")
+			return
 		}
 		next(w, r)
 	}
@@ -291,7 +373,7 @@ func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func validBearerToken(header, expected string) bool {
 	if expected == "" {
-		return true
+		return false
 	}
 	trimmed := strings.TrimSpace(header)
 	if !strings.HasPrefix(strings.ToLower(trimmed), "bearer ") {
@@ -385,6 +467,10 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		afterSeq = parsed
+	} else if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
+		if parsed, err := strconv.ParseInt(lastID, 10, 64); err == nil && parsed > 0 {
+			afterSeq = parsed
+		}
 	}
 
 	wantsStream := r.URL.Query().Get("stream") == "1" || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
@@ -407,8 +493,8 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subCh := s.subscribeSSE(runID)
-	defer s.unsubscribeSSE(runID, subCh)
+	wakeCh := s.subscribeSSEWake(runID)
+	defer s.unsubscribeSSEWake(runID, wakeCh)
 
 	backlog, err := s.store.ListEvents(r.Context(), runID, afterSeq)
 	if err != nil {
@@ -451,12 +537,15 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.baseCtx.Done():
 			return
-		case ev, open := <-subCh:
-			if !open {
+		case <-wakeCh:
+			pending, lerr := s.store.ListEvents(r.Context(), runID, lastSent)
+			if lerr != nil {
 				return
 			}
-			if !writeSSE(ev) {
-				return
+			for _, ev := range pending {
+				if !writeSSE(ev) {
+					return
+				}
 			}
 		}
 	}
@@ -553,7 +642,7 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		writeBoundaryError(w, err)
 		return
 	}
-	ev, evErr := s.appendSequentialEventLocked(r.Context(), domain.Event{
+	evErr := s.appendSequentialEventLocked(r.Context(), domain.Event{
 		ID:        evID,
 		RunID:     runID,
 		Type:      "steer",
@@ -563,15 +652,19 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 	})
 	s.steerMu.Unlock()
 	if evErr == nil {
-		s.publishSSE(ev)
+		s.notifySSE(runID)
 	}
 
 	s.mu.Lock()
 	workerID := s.runWorker[runID]
 	wc := s.workers[workerID]
-	s.mu.Unlock()
+	leaseID := ""
 	if wc != nil {
-		_ = wc.send(r.Context(), WSMessage{Type: wsMsgJobSteer, Steer: &msg})
+		leaseID = wc.assignedRuns[runID]
+	}
+	s.mu.Unlock()
+	if wc != nil && leaseID != "" {
+		_ = wc.send(r.Context(), WSMessage{Type: wsMsgJobSteer, LeaseID: leaseID, Steer: &msg})
 	}
 	s.recordAudit(runID, author, "control.run.steer", "allow", "delivered")
 	writeControlJSON(w, http.StatusOK, msg)
@@ -604,18 +697,6 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if parent.Status.IsTerminal() {
 		writeControlError(w, http.StatusConflict, "spawn_blocked", "cannot spawn child under finished parent run")
-		return
-	}
-
-	children, err := s.store.ListChildRuns(r.Context(), parentID)
-	if err != nil {
-		writeBoundaryError(w, err)
-		return
-	}
-	boundCheck := s.spawnPolicy
-	boundCheck.RequireApproval = false
-	if err := boundCheck.CanSpawn(parent.Depth, len(children), true); err != nil {
-		writeControlError(w, http.StatusForbidden, "spawn_blocked", "spawn depth or fanout limit exceeded")
 		return
 	}
 
@@ -685,21 +766,34 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	labels := make(map[string]string)
-	var gateID string
+	var gateObj *domain.Gate
 	if s.spawnPolicy.RequireApproval {
-		gateID, err = randomHexID("gate-")
-		if err != nil {
-			writeBoundaryError(w, err)
+		gateID, gerr := randomHexID("gate-")
+		if gerr != nil {
+			writeBoundaryError(w, gerr)
 			return
 		}
-		jobRaw, jerr := json.Marshal(job)
-		if jerr != nil {
-			writeControlError(w, http.StatusInternalServerError, "internal_error", "cannot prepare spawn job")
-			return
+		assignee := strings.TrimSpace(req.Assignee)
+		if assignee == "" {
+			assignee = "operator"
 		}
 		labels["spawn_paused"] = "true"
 		labels["spawn_gate_id"] = gateID
-		labels[spawnJobLabelKey] = string(jobRaw)
+		gateObj = &domain.Gate{
+			ID:       gateID,
+			RunID:    childID,
+			Kind:     domain.GateKindAccountability,
+			Decision: domain.GateDecisionPending,
+			Assignee: assignee,
+			Channel:  "control",
+			Reason:   "approve spawned child run execution",
+			Metadata: map[string]string{
+				"action":        "spawn",
+				"parent_run_id": parentID,
+				"child_run_id":  childID,
+			},
+			CreatedAt: now,
+		}
 	}
 
 	child := domain.Run{
@@ -714,45 +808,21 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:   now,
 		Labels:      labels,
 	}
-	if err := s.store.CreateRun(r.Context(), child); err != nil {
+	jobState := "queued"
+	if gateObj != nil {
+		jobState = "paused"
+	}
+	jobRec := queuedJobToRecord(job, jobState)
+	if err := s.store.CreateSpawnChild(r.Context(), parentID, s.spawnPolicy, child, jobRec, gateObj); err != nil {
 		writeBoundaryError(w, err)
 		return
 	}
 
-	if s.spawnPolicy.RequireApproval {
-		s.mu.Lock()
-		s.pendingSpawns[childID] = job
-		s.mu.Unlock()
-
-		g, gerr := s.gates.Enqueue(r.Context(), gate.EnqueueRequest{
-			ID:       gateID,
-			RunID:    child.ID,
-			Kind:     domain.GateKindAccountability,
-			Assignee: req.Assignee,
-			Channel:  "control",
-			Reason:   "approve spawned child run execution",
-			Metadata: map[string]string{
-				"action":        "spawn",
-				"parent_run_id": parentID,
-				"child_run_id":  child.ID,
-			},
-			Mode: mode,
-		})
-		if gerr != nil {
-			child.Status = domain.RunStatusCancelled
-			child.Summary = "spawn gate enqueue failed"
-			child.UpdatedAt = s.now()
-			_ = s.store.UpdateRun(r.Context(), child)
-			s.mu.Lock()
-			delete(s.pendingSpawns, childID)
-			s.mu.Unlock()
-			writeBoundaryError(w, gerr)
-			return
-		}
+	if gateObj != nil {
 		s.recordAudit(child.ID, "control", "control.run.spawn", "pause", "awaiting_gate")
 		writeControlJSON(w, http.StatusAccepted, map[string]any{
 			"run":    child,
-			"gate":   g,
+			"gate":   *gateObj,
 			"paused": true,
 		})
 		return
@@ -772,7 +842,7 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
-	run, found, err := s.store.GetRun(r.Context(), runID)
+	cancelled, activeWorkerID, activeLeaseID, run, found, err := s.store.CancelRunIfUnleased(r.Context(), runID, "cancelled by operator", s.now())
 	if err != nil {
 		writeBoundaryError(w, err)
 		return
@@ -781,29 +851,41 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
 		return
 	}
-	if run.Status.IsTerminal() {
+	if cancelled || run.Status.IsTerminal() {
+		_ = s.queue.Cancel(runID)
 		writeControlJSON(w, http.StatusOK, run)
 		return
 	}
-	_ = s.queue.Cancel(runID)
+
+	waitCh := s.registerCancelWaiter(runID)
+	defer s.unregisterCancelWaiter(runID, waitCh)
 
 	s.mu.Lock()
-	delete(s.pendingSpawns, runID)
-	workerID := s.runWorker[runID]
-	wc := s.workers[workerID]
+	wc := s.workers[activeWorkerID]
 	s.mu.Unlock()
-	if wc != nil {
-		_ = wc.send(r.Context(), WSMessage{Type: wsMsgJobCancel, RunID: runID})
+	if wc != nil && activeLeaseID != "" {
+		_ = wc.send(r.Context(), WSMessage{Type: wsMsgJobCancel, RunID: runID, LeaseID: activeLeaseID})
 	}
 
-	run.Status = domain.RunStatusCancelled
-	run.Summary = "cancelled by operator"
-	run.UpdatedAt = s.now()
-	if err := s.store.UpdateRun(r.Context(), run); err != nil {
-		writeBoundaryError(w, err)
+	timer := time.NewTimer(cancelAckWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-waitCh:
+	case <-timer.C:
+	case <-r.Context().Done():
+	case <-s.baseCtx.Done():
+	}
+
+	cur, curFound, gerr := s.store.GetRun(context.Background(), runID)
+	if gerr != nil || !curFound {
+		writeControlJSON(w, http.StatusAccepted, run)
 		return
 	}
-	writeControlJSON(w, http.StatusOK, run)
+	if cur.Status.IsTerminal() {
+		writeControlJSON(w, http.StatusOK, cur)
+		return
+	}
+	writeControlJSON(w, http.StatusAccepted, cur)
 }
 
 func (s *Server) handleListGates(w http.ResponseWriter, r *http.Request) {
@@ -856,77 +938,23 @@ func (s *Server) handleGateResolve(w http.ResponseWriter, r *http.Request, appro
 	if actor == "" {
 		actor = "operator"
 	}
-
-	var (
-		resolved domain.Gate
-		err      error
-	)
-	if approve {
-		resolved, err = s.gates.Approve(r.Context(), gateID, actor, req.Note)
-	} else {
-		resolved, err = s.gates.Reject(r.Context(), gateID, actor, req.Note)
+	decision := domain.GateDecisionApproved
+	if !approve {
+		decision = domain.GateDecisionRejected
 	}
+
+	resolved, resumedRec, err := s.store.ResolveGateAndResumeSpawn(r.Context(), gateID, decision, actor, req.Note, s.now())
 	if err != nil {
 		writeBoundaryError(w, err)
 		return
 	}
-
-	if resolved.Metadata["action"] == "spawn" {
-		childID := resolved.Metadata["child_run_id"]
-		if childID == "" {
-			childID = resolved.RunID
-		}
-		if err := s.applySpawnGateDecision(r.Context(), childID, approve); err != nil {
-			writeBoundaryError(w, err)
-			return
+	if resumedRec != nil {
+		if serr := s.queue.Enqueue(recordToQueuedJob(*resumedRec)); serr == nil {
+			s.tryDispatch()
 		}
 	}
+	s.notifySSE(resolved.RunID)
 	writeControlJSON(w, http.StatusOK, resolved)
-}
-
-func (s *Server) applySpawnGateDecision(ctx context.Context, childID string, approve bool) error {
-	s.mu.Lock()
-	job, hasCached := s.pendingSpawns[childID]
-	delete(s.pendingSpawns, childID)
-	s.mu.Unlock()
-
-	child, found, err := s.store.GetRun(ctx, childID)
-	if err != nil {
-		return err
-	}
-	if !found || child.Status.IsTerminal() {
-		return nil
-	}
-	if !approve {
-		child.Status = domain.RunStatusCancelled
-		child.Summary = "spawn rejected at gate"
-		child.UpdatedAt = s.now()
-		return s.store.UpdateRun(ctx, child)
-	}
-
-	if !hasCached {
-		if raw := child.Labels[spawnJobLabelKey]; raw != "" {
-			if err := json.Unmarshal([]byte(raw), &job); err != nil {
-				return security.InvalidInputError("corrupt paused spawn job")
-			}
-		} else {
-			return security.InvalidInputError("paused spawn job specification missing")
-		}
-	}
-	if err := s.spawnPolicy.CanSpawn(child.Depth-1, 0, true); err != nil {
-		return security.SpawnBlockedError("spawn policy blocked approval resume")
-	}
-	delete(child.Labels, "spawn_paused")
-	delete(child.Labels, spawnJobLabelKey)
-	child.UpdatedAt = s.now()
-	if err := s.store.UpdateRun(ctx, child); err != nil {
-		return err
-	}
-	if err := s.queue.Enqueue(job); err != nil {
-		return err
-	}
-	s.tryDispatch()
-	return nil
 }
 
 func (s *Server) handleListWorkers(w http.ResponseWriter, _ *http.Request) {
@@ -1035,32 +1063,40 @@ func (s *Server) handleSignedWebhook(
 		writeControlError(w, http.StatusBadRequest, "webhook_denied", "cannot read webhook payload")
 		return
 	}
-	if isGitHub {
-		err = VerifyGitHubSignature([]byte(secret), r.Header.Get(sigHeaderName), rawBody)
-	} else {
-		err = VerifyGenericSignature([]byte(secret), r.Header.Get(sigHeaderName), rawBody)
-	}
-	if err != nil {
-		writeControlError(w, http.StatusUnauthorized, "webhook_denied", "webhook signature rejected")
-		return
-	}
-	if serr := s.backstop.Check(rawBody); serr != nil {
-		writeControlError(w, http.StatusForbidden, "secret_detected", "webhook payload blocked by secret guard")
-		return
-	}
 
 	deliveryID := strings.TrimSpace(r.Header.Get(deliveryHeaderName))
-	if _, err := domain.NewTriggerID(deliveryID); err != nil {
-		writeControlError(w, http.StatusBadRequest, "webhook_denied", "missing or invalid webhook delivery id")
-		return
+	var replayKey string
+	if isGitHub {
+		if verr := VerifyGitHubSignature([]byte(secret), r.Header.Get(sigHeaderName), rawBody); verr != nil {
+			writeControlError(w, http.StatusUnauthorized, "webhook_denied", "webhook signature rejected")
+			return
+		}
+		if deliveryID != "" {
+			if _, derr := domain.NewTriggerID(deliveryID); derr != nil {
+				writeControlError(w, http.StatusBadRequest, "webhook_denied", "invalid webhook delivery id")
+				return
+			}
+		}
+		replayKey = GitHubReplayKey(rawBody)
+	} else {
+		var verr error
+		replayKey, verr = VerifyGenericSignedEnvelope(
+			[]byte(secret),
+			r.Header.Get(sigHeaderName),
+			r.Header.Get("X-OAP-Timestamp"),
+			deliveryID,
+			rawBody,
+			s.now(),
+			webhookMaxClockSkew,
+		)
+		if verr != nil {
+			writeControlError(w, http.StatusUnauthorized, "webhook_denied", "webhook signature rejected")
+			return
+		}
 	}
-	isNew, err := s.store.RecordDeliveryIfNew(r.Context(), source, deliveryID, s.now())
-	if err != nil {
-		writeBoundaryError(w, err)
-		return
-	}
-	if !isNew {
-		writeControlError(w, http.StatusConflict, "webhook_denied", "duplicate webhook delivery rejected")
+
+	if serr := s.backstop.Check(rawBody); serr != nil {
+		writeControlError(w, http.StatusForbidden, "secret_detected", "webhook payload blocked by secret guard")
 		return
 	}
 
@@ -1092,7 +1128,12 @@ func (s *Server) handleSignedWebhook(
 	if len(cmd) == 0 {
 		cmd = []string{"true"}
 	}
-	_, runs, err := FanOutRepos(r.Context(), s.store, s.queue, s.backstop, FanOutRequest{
+	triggerID := deliveryID
+	if triggerID == "" {
+		triggerID = replayKey
+	}
+	now := s.now()
+	_, runs, jobs, records, err := prepareFanOutBatch(s.backstop, FanOutRequest{
 		Repos:          repos,
 		Mode:           domain.RunModeChore,
 		Harness:        payload.Harness,
@@ -1100,15 +1141,38 @@ func (s *Server) handleSignedWebhook(
 		Prompt:         payload.Prompt,
 		RequiredLabels: payload.RequiredLabels,
 		TriggerSource:  "webhook-" + source,
-		TriggerID:      deliveryID,
-	}, s.now())
+		TriggerID:      triggerID,
+	}, now)
 	if err != nil {
 		writeBoundaryError(w, err)
 		return
 	}
+
+	accepted, err := s.store.CreateWebhookRuns(r.Context(), source, replayKey, now, runs, records)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !accepted {
+		writeControlError(w, http.StatusConflict, "webhook_denied", "duplicate webhook delivery rejected")
+		return
+	}
+	for _, job := range jobs {
+		_ = s.queue.Enqueue(job)
+	}
 	s.tryDispatch()
 	s.recordAudit(runs[0].ID, "webhook-"+source, "control.webhook.trigger", "allow", "enqueued")
-	writeControlJSON(w, http.StatusAccepted, map[string]any{"delivery_id": deliveryID, "runs": runs})
+	writeControlJSON(w, http.StatusAccepted, map[string]any{"delivery_id": triggerID, "runs": runs})
+}
+
+func (s *Server) resolvedWorkerLabels(workerID string, advertised map[string]string) map[string]string {
+	if len(s.cfg.WorkerLabels) > 0 {
+		if policyLabels, ok := s.cfg.WorkerLabels[workerID]; ok {
+			return maps.Clone(policyLabels)
+		}
+		return nil
+	}
+	return maps.Clone(advertised)
 }
 
 func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
@@ -1116,7 +1180,7 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	conn.SetReadLimit(maxWSDiffBytes + (1 << 20))
+	conn.SetReadLimit(MaxWSFrameBytes)
 
 	connCtx, connCancel := context.WithCancel(s.baseCtx)
 	defer connCancel()
@@ -1136,6 +1200,11 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info := *regMsg.Worker
+	if boundID := boundWorkerIDFromContext(r.Context()); boundID != "" && info.ID != boundID {
+		_ = conn.Close(websocket.StatusPolicyViolation, "worker identity does not match credential")
+		return
+	}
+	info.Labels = s.resolvedWorkerLabels(info.ID, info.Labels)
 	if info.MaxConcurrent <= 0 {
 		info.MaxConcurrent = 1
 	}
@@ -1154,13 +1223,14 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		conn:         conn,
 		ctx:          connCtx,
 		cancel:       connCancel,
-		assignedRuns: make(map[string]bool),
+		assignedRuns: make(map[string]string),
 	}
 
 	s.mu.Lock()
-	if prev, exists := s.workers[info.ID]; exists {
-		prev.close(websocket.StatusNormalClosure, "worker reconnected")
-		delete(s.workers, info.ID)
+	if _, exists := s.workers[info.ID]; exists {
+		s.mu.Unlock()
+		_ = conn.Close(websocket.StatusPolicyViolation, "duplicate active worker id")
+		return
 	}
 	s.workers[info.ID] = wc
 	s.mu.Unlock()
@@ -1195,7 +1265,9 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		}
 		s.mu.Lock()
 		wc.info.LastHeartbeatAt = s.now()
-		if msg.Worker.Labels != nil {
+		if len(s.cfg.WorkerLabels) > 0 {
+			wc.info.Labels = s.resolvedWorkerLabels(wc.info.ID, nil)
+		} else if msg.Worker.Labels != nil {
 			wc.info.Labels = maps.Clone(msg.Worker.Labels)
 		}
 		if msg.Worker.MaxConcurrent > 0 {
@@ -1204,16 +1276,43 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		s.mu.Unlock()
 		s.tryDispatch()
 
+	case wsMsgJobStart:
+		if strings.TrimSpace(msg.RunID) == "" || strings.TrimSpace(msg.LeaseID) == "" {
+			return
+		}
+		s.mu.Lock()
+		heldLease := wc.assignedRuns[msg.RunID]
+		s.mu.Unlock()
+		if heldLease == "" || heldLease != msg.LeaseID {
+			return
+		}
+		if err := s.store.MarkLeasedRunRunning(ctx, msg.RunID, wc.info.ID, msg.LeaseID, s.now()); err != nil {
+			_ = wc.send(ctx, WSMessage{Type: wsMsgJobCancel, RunID: msg.RunID, LeaseID: msg.LeaseID})
+			return
+		}
+		s.notifySSE(msg.RunID)
+
 	case wsMsgJobEvent:
 		if msg.Event == nil {
 			return
 		}
 		ev := *msg.Event
+		leaseID := strings.TrimSpace(msg.LeaseID)
+		s.mu.Lock()
+		heldLease := wc.assignedRuns[ev.RunID]
+		s.mu.Unlock()
+		if leaseID == "" || heldLease != leaseID {
+			return
+		}
+		ok, lerr := s.store.VerifyWorkerLease(ctx, ev.RunID, wc.info.ID, leaseID)
+		if lerr != nil || !ok {
+			return
+		}
 		s.steerMu.Lock()
-		saved, err := s.appendSequentialEventLocked(ctx, ev)
+		err := s.appendSequentialEventLocked(ctx, ev)
 		s.steerMu.Unlock()
 		if err == nil {
-			s.publishSSE(saved)
+			s.notifySSE(ev.RunID)
 		}
 
 	case wsMsgJobResult:
@@ -1221,32 +1320,44 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			return
 		}
 		res := *msg.Result
+		leaseID := strings.TrimSpace(res.LeaseID)
+		if leaseID == "" {
+			leaseID = strings.TrimSpace(msg.LeaseID)
+		}
 		s.mu.Lock()
+		heldLease, assigned := wc.assignedRuns[res.RunID]
+		if !assigned || leaseID == "" || heldLease != leaseID {
+			s.mu.Unlock()
+			return
+		}
 		delete(wc.assignedRuns, res.RunID)
 		wc.info.ActiveRuns = len(wc.assignedRuns)
 		delete(s.runWorker, res.RunID)
 		s.mu.Unlock()
 
-		if len(res.DiffPatch) > 0 {
-			_ = s.store.SaveDiff(ctx, res.RunID, res.DiffPatch)
+		finishedAt := res.FinishedAt
+		if finishedAt.IsZero() {
+			finishedAt = s.now()
+		} else {
+			finishedAt = finishedAt.UTC()
 		}
-		run, found, gerr := s.store.GetRun(ctx, res.RunID)
-		if gerr == nil && found && !run.Status.IsTerminal() {
-			if res.Status.IsTerminal() && run.Status.CanTransitionTo(res.Status) {
-				run.Status = res.Status
-			} else {
-				run.Status = domain.RunStatusFailed
-			}
-			run.ExitCode = res.ExitCode
-			run.Summary = res.Summary
-			run.WorkerID = wc.info.ID
-			if res.FinishedAt.IsZero() {
-				run.UpdatedAt = s.now()
-			} else {
-				run.UpdatedAt = res.FinishedAt.UTC()
-			}
-			_ = s.store.UpdateRun(ctx, run)
+		finalStatus := res.Status
+		if !finalStatus.IsTerminal() {
+			finalStatus = domain.RunStatusFailed
 		}
+		summary := res.Summary
+		diff := res.DiffPatch
+		if len(diff) > store.MaxDiffBytes {
+			finalStatus = domain.RunStatusFailed
+			res.ExitCode = 1
+			summary = "diff patch exceeds size limit"
+			diff = nil
+		}
+		if cerr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, finalStatus, res.ExitCode, summary, diff, finishedAt); cerr != nil {
+			_ = s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, domain.RunStatusFailed, 1, "artifact persistence failed or blocked", nil, finishedAt)
+		}
+		s.notifySSE(res.RunID)
+		s.notifyCancelWaiters(res.RunID)
 		s.tryDispatch()
 	}
 }
@@ -1263,23 +1374,27 @@ func (s *Server) cleanupDisconnectedWorker(workerID string, wc *workerConn) {
 	}
 	s.mu.Unlock()
 
-	for _, runID := range orphaned {
-		run, found, err := s.store.GetRun(context.Background(), runID)
-		if err == nil && found && !run.Status.IsTerminal() {
-			run.Status = domain.RunStatusFailed
-			run.Summary = "assigned worker disconnected"
-			run.UpdatedAt = s.now()
-			_ = s.store.UpdateRun(context.Background(), run)
+	requeued, err := s.store.CleanupWorkerLeases(context.Background(), workerID, s.now())
+	if err == nil {
+		for _, rec := range requeued {
+			_ = s.queue.Enqueue(recordToQueuedJob(rec))
 		}
+	}
+	for _, runID := range orphaned {
+		s.notifySSE(runID)
+		s.notifyCancelWaiters(runID)
+	}
+	if len(requeued) > 0 {
+		s.tryDispatch()
 	}
 }
 
 func (s *Server) tryDispatch() {
-	type dispatchAssignment struct {
+	type dispatchCandidate struct {
 		wc  *workerConn
 		job QueuedJob
 	}
-	var assigned []dispatchAssignment
+	var candidates []dispatchCandidate
 
 	s.mu.Lock()
 	workerIDs := make([]string, 0, len(s.workers))
@@ -1290,44 +1405,86 @@ func (s *Server) tryDispatch() {
 
 	for _, id := range workerIDs {
 		wc := s.workers[id]
-		for wc.info.ActiveRuns < wc.info.MaxConcurrent {
+		for len(wc.assignedRuns) < wc.info.MaxConcurrent {
 			job, ok := s.queue.DequeueFor(wc.info)
 			if !ok {
 				break
 			}
-			wc.assignedRuns[job.RunID] = true
+			wc.assignedRuns[job.RunID] = "reserving"
 			wc.info.ActiveRuns = len(wc.assignedRuns)
-			s.runWorker[job.RunID] = wc.info.ID
-			assigned = append(assigned, dispatchAssignment{wc: wc, job: job})
+			candidates = append(candidates, dispatchCandidate{wc: wc, job: job})
 		}
 	}
 	s.mu.Unlock()
 
-	for _, a := range assigned {
-		run, found, err := s.store.GetRun(s.baseCtx, a.job.RunID)
-		if err == nil && found && run.Status == domain.RunStatusPending {
-			run.Status = domain.RunStatusRunning
-			run.WorkerID = a.wc.info.ID
-			run.UpdatedAt = s.now()
-			_ = s.store.UpdateRun(s.baseCtx, run)
-		}
-		if err := a.wc.send(a.wc.ctx, WSMessage{Type: wsMsgJobAssign, Job: &a.job}); err != nil {
+	for _, cand := range candidates {
+		unreserve := func(requeue bool) {
 			s.mu.Lock()
-			delete(a.wc.assignedRuns, a.job.RunID)
-			a.wc.info.ActiveRuns = len(a.wc.assignedRuns)
-			delete(s.runWorker, a.job.RunID)
+			if cur, ok := cand.wc.assignedRuns[cand.job.RunID]; ok && cur == "reserving" {
+				delete(cand.wc.assignedRuns, cand.job.RunID)
+				cand.wc.info.ActiveRuns = len(cand.wc.assignedRuns)
+			}
 			s.mu.Unlock()
-			_ = s.queue.Enqueue(a.job)
+			if requeue {
+				_ = s.queue.Enqueue(cand.job)
+			}
+		}
+
+		leaseID, err := randomHexID("lease-")
+		if err != nil {
+			unreserve(true)
+			continue
+		}
+		_, ok, lerr := s.store.LeaseQueuedJob(s.baseCtx, cand.job.RunID, cand.wc.info.ID, leaseID, s.now())
+		if lerr != nil {
+			unreserve(true)
+			continue
+		}
+		if !ok {
+			unreserve(false)
+			continue
+		}
+
+		s.mu.Lock()
+		curWC := s.workers[cand.wc.info.ID]
+		if curWC != cand.wc {
+			delete(cand.wc.assignedRuns, cand.job.RunID)
+			cand.wc.info.ActiveRuns = len(cand.wc.assignedRuns)
+			s.mu.Unlock()
+			if released, rok, _ := s.store.ReleaseJobLease(context.Background(), cand.job.RunID, cand.wc.info.ID, leaseID, s.now()); rok {
+				_ = s.queue.Enqueue(recordToQueuedJob(released))
+			}
+			continue
+		}
+		cand.wc.assignedRuns[cand.job.RunID] = leaseID
+		cand.wc.info.ActiveRuns = len(cand.wc.assignedRuns)
+		s.runWorker[cand.job.RunID] = cand.wc.info.ID
+		s.mu.Unlock()
+
+		cand.job.LeaseID = leaseID
+		if err := cand.wc.send(cand.wc.ctx, WSMessage{Type: wsMsgJobAssign, LeaseID: leaseID, Job: &cand.job}); err != nil {
+			s.mu.Lock()
+			if cur, exists := cand.wc.assignedRuns[cand.job.RunID]; exists && cur == leaseID {
+				delete(cand.wc.assignedRuns, cand.job.RunID)
+				cand.wc.info.ActiveRuns = len(cand.wc.assignedRuns)
+			}
+			if s.runWorker[cand.job.RunID] == cand.wc.info.ID {
+				delete(s.runWorker, cand.job.RunID)
+			}
+			s.mu.Unlock()
+			if released, rok, _ := s.store.ReleaseJobLease(context.Background(), cand.job.RunID, cand.wc.info.ID, leaseID, s.now()); rok {
+				_ = s.queue.Enqueue(recordToQueuedJob(released))
+			}
 		}
 	}
 }
 
-func (s *Server) appendSequentialEventLocked(ctx context.Context, ev domain.Event) (domain.Event, error) {
+func (s *Server) appendSequentialEventLocked(ctx context.Context, ev domain.Event) error {
 	maxSeq, ok := s.eventSeq[ev.RunID]
 	if !ok {
 		evs, err := s.store.ListEvents(ctx, ev.RunID, 0)
 		if err != nil {
-			return domain.Event{}, err
+			return err
 		}
 		for _, existing := range evs {
 			if existing.Seq > maxSeq {
@@ -1339,7 +1496,7 @@ func (s *Server) appendSequentialEventLocked(ctx context.Context, ev domain.Even
 	if strings.TrimSpace(ev.ID) == "" {
 		id, err := randomHexID("ev-")
 		if err != nil {
-			return domain.Event{}, err
+			return err
 		}
 		ev.ID = id
 	}
@@ -1347,47 +1504,76 @@ func (s *Server) appendSequentialEventLocked(ctx context.Context, ev domain.Even
 		ev.Timestamp = s.now()
 	}
 	if err := s.store.AppendEvent(ctx, ev); err != nil {
-		return domain.Event{}, err
+		return err
 	}
 	s.eventSeq[ev.RunID] = ev.Seq
-	return ev, nil
+	return nil
 }
 
-func (s *Server) subscribeSSE(runID string) chan domain.Event {
-	ch := make(chan domain.Event, 64)
+func (s *Server) subscribeSSEWake(runID string) chan struct{} {
+	ch := make(chan struct{}, 1)
 	s.mu.Lock()
-	if s.sseSubs[runID] == nil {
-		s.sseSubs[runID] = make(map[chan domain.Event]struct{})
+	if s.sseWake[runID] == nil {
+		s.sseWake[runID] = make(map[chan struct{}]struct{})
 	}
-	s.sseSubs[runID][ch] = struct{}{}
+	s.sseWake[runID][ch] = struct{}{}
 	s.mu.Unlock()
 	return ch
 }
 
-func (s *Server) unsubscribeSSE(runID string, ch chan domain.Event) {
+func (s *Server) unsubscribeSSEWake(runID string, ch chan struct{}) {
 	s.mu.Lock()
-	if subs, ok := s.sseSubs[runID]; ok {
+	if subs, ok := s.sseWake[runID]; ok {
 		delete(subs, ch)
 		if len(subs) == 0 {
-			delete(s.sseSubs, runID)
+			delete(s.sseWake, runID)
 		}
 	}
 	s.mu.Unlock()
 }
 
-func (s *Server) publishSSE(ev domain.Event) {
+func (s *Server) notifySSE(runID string) {
 	s.mu.Lock()
-	subs := make([]chan domain.Event, 0, len(s.sseSubs[ev.RunID]))
-	for ch := range s.sseSubs[ev.RunID] {
-		subs = append(subs, ch)
-	}
-	s.mu.Unlock()
-	for _, ch := range subs {
+	for ch := range s.sseWake[runID] {
 		select {
-		case ch <- ev:
+		case ch <- struct{}{}:
 		default:
 		}
 	}
+	s.mu.Unlock()
+}
+
+func (s *Server) registerCancelWaiter(runID string) chan struct{} {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	if s.cancelWaiters[runID] == nil {
+		s.cancelWaiters[runID] = make(map[chan struct{}]struct{})
+	}
+	s.cancelWaiters[runID][ch] = struct{}{}
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *Server) unregisterCancelWaiter(runID string, ch chan struct{}) {
+	s.mu.Lock()
+	if waiters, ok := s.cancelWaiters[runID]; ok {
+		delete(waiters, ch)
+		if len(waiters) == 0 {
+			delete(s.cancelWaiters, runID)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) notifyCancelWaiters(runID string) {
+	s.mu.Lock()
+	for ch := range s.cancelWaiters[runID] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) recordAudit(runID, actor, action, outcome, detail string) {

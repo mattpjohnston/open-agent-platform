@@ -259,7 +259,7 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 	}
 
 	auditPath := filepath.Join(resolved.stateDir, "runs", runID, "audit.jsonl")
-	sockPath, stopProxy, err := startRunProxy(opts, resolved, auditPath, backstop)
+	sockPath, stopProxy, err := startRunProxy(opts, resolved, auditPath, backstop, canary)
 	if err != nil {
 		recordEvent(domain.Event{Type: "run.failed", Summary: "proxy startup failed"})
 		return finalizeFailure(domain.RunStatusFailed, "proxy startup failed", err)
@@ -621,7 +621,7 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	}, nil
 }
 
-func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop) (string, func(), error) {
+func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop, canary *security.Canary) (string, func(), error) {
 	sockDir, err := os.MkdirTemp("/tmp", "oap-run-*")
 	if err != nil {
 		return "", nil, security.InvalidInputError("cannot create proxy socket directory")
@@ -629,7 +629,7 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 	sockPath := filepath.Join(sockDir, "proxy.sock")
 
 	if setup.runner.Name() == "docker" && needsSELinuxSPCProxy() {
-		return startSELinuxProxySubprocess(opts, sockDir, sockPath, auditPath)
+		return startSELinuxProxySubprocess(opts, sockDir, sockPath, auditPath, canary)
 	}
 
 	auditLog, err := security.OpenAuditLog(auditPath, backstop)
@@ -638,7 +638,7 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 		return "", nil, err
 	}
 
-	reg, mcpProxy, _, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop)
+	reg, mcpProxy, _, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
 		return "", nil, err
@@ -673,7 +673,7 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 	return sockPath, cleanup, nil
 }
 
-func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath string) (string, func(), error) {
+func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath string, canary *security.Canary) (string, func(), error) {
 	selfExe, err := os.Executable()
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
@@ -691,6 +691,9 @@ func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath s
 		"--sock", sockPath,
 		"--audit-log", auditPath,
 		"--placeholder-token", opts.placeholderToken,
+	}
+	if canary != nil {
+		proxyArgs = append(proxyArgs, "--canary-env", "OAP_INTERNAL_CANARY")
 	}
 	if strings.TrimSpace(opts.configPath) != "" {
 		proxyArgs = append(proxyArgs, "--config", opts.configPath)
@@ -710,6 +713,9 @@ func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath s
 
 	proxyCtx, cancelProxy := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(proxyCtx, "runcon", proxyArgs...) //nolint:gosec // transitions host proxy process into spc_t on SELinux-enforcing Fedora hosts (2026-12-09)
+	if entry := canary.EnvEntry("OAP_INTERNAL_CANARY"); entry != "" {
+		cmd.Env = append(os.Environ(), entry)
+	}
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {

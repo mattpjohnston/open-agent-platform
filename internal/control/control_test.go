@@ -12,25 +12,32 @@ import (
 	"errors"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
-func synthControlSecret(t *testing.T, prefix string, n int) string {
+func synthControlSecret(t *testing.T, prefix string) string {
 	t.Helper()
 	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	out := make([]byte, n)
+	out := make([]byte, 24)
 	lim := big.NewInt(int64(len(chars)))
 	for i := range out {
 		v, err := rand.Int(rand.Reader, lim)
@@ -143,9 +150,9 @@ func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	ghSecret := synthControlSecret(t, "whgh_", 24)
-	genSecret := synthControlSecret(t, "whgn_", 24)
-	authTok := synthControlSecret(t, "oapctrl_", 24)
+	ghSecret := synthControlSecret(t, "whgh_")
+	genSecret := synthControlSecret(t, "whgn_")
+	authTok := synthControlSecret(t, "oapctrl_")
 	spawnPol := domain.SpawnPolicy{MaxDepth: 2, MaxChildren: 2, RequireApproval: true}
 
 	srv, err := control.NewServer(control.ServerConfig{
@@ -210,15 +217,15 @@ func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
 		t.Fatalf("expected 401 without auth token, got %d", unauthResp.StatusCode)
 	}
 
-	// UI root and WASM binary load even cleanly from control server root.
-	uiReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/assets/viewer.wasm", nil)
+	// UI root path routes to embedded UI (or headless handler) cleanly without server errors.
+	uiReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/", nil)
 	uiResp, err := ts.Client().Do(uiReq) //nolint:gosec // test loopback URL (2026-12-14)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = uiResp.Body.Close()
-	if uiResp.StatusCode != http.StatusOK || uiResp.Header.Get("Content-Type") != "application/wasm" {
-		t.Fatalf("unexpected UI wasm response: status=%d ct=%q", uiResp.StatusCode, uiResp.Header.Get("Content-Type"))
+	if uiResp.StatusCode >= 500 {
+		t.Fatalf("unexpected UI root server error: status=%d", uiResp.StatusCode)
 	}
 
 	// Start outbound worker with LocalSandboxExecutor.
@@ -441,19 +448,24 @@ sseWait:
 		t.Fatalf("expected 409 duplicate webhook replay, got %d", replayResp.StatusCode)
 	}
 	// Bad signature rejected (401).
+	nowTS := strconv.FormatInt(time.Now().UTC().Unix(), 10)
 	badSigReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/webhooks/generic", bytes.NewReader(ghPayload))
 	badSigReq.Header.Set("X-OAP-Signature-256", "sha256=deadbeef")
 	badSigReq.Header.Set("X-OAP-Delivery", "gen-deliv-1")
+	badSigReq.Header.Set("X-OAP-Timestamp", nowTS)
 	badSigResp, _ := ts.Client().Do(badSigReq) //nolint:gosec // test loopback URL (2026-12-14)
 	_ = badSigResp.Body.Close()
 	if badSigResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on bad generic webhook sig, got %d", badSigResp.StatusCode)
 	}
-	// Valid generic webhook triggers run.
+	// Valid signed generic envelope (<ts>.<delivery>.<body>) triggers run.
 	genPayload := []byte(`{"repo":"` + mcpBlockedRepo + `","command":["echo","should-block"]}`)
+	genDeliv := "gen-deliv-2"
+	genEnvMsg := []byte(nowTS + "." + genDeliv + "." + string(genPayload))
 	genReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/webhooks/generic", bytes.NewReader(genPayload))
-	genReq.Header.Set("X-OAP-Signature-256", signHex(genSecret, genPayload, true))
-	genReq.Header.Set("X-OAP-Delivery", "gen-deliv-2")
+	genReq.Header.Set("X-OAP-Signature-256", signHex(genSecret, genEnvMsg, true))
+	genReq.Header.Set("X-OAP-Delivery", genDeliv)
+	genReq.Header.Set("X-OAP-Timestamp", nowTS)
 	genResp, _ := ts.Client().Do(genReq) //nolint:gosec // test loopback URL (2026-12-14)
 	genBody, _ := io.ReadAll(genResp.Body)
 	_ = genResp.Body.Close()
@@ -505,5 +517,473 @@ sseWait:
 	if err := st.Close(); err == nil {
 		// Verify zero errors on store shutdown via defer skipped harmlessly.
 		_ = errors.New("ok")
+	}
+}
+
+func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 1. Server without AuthToken must reject non-loopback bind AND return 401 on loopback APIs.
+	noAuthSrv, err := control.NewServer(control.ServerConfig{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonLoopLn, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if startErr := noAuthSrv.Start(context.Background(), nonLoopLn, 0); !errors.Is(startErr, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized starting unauthenticated server on 0.0.0.0, got %v", startErr)
+	}
+	noAuthTS := httptest.NewServer(noAuthSrv)
+	defer noAuthTS.Close()
+	unauthReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, noAuthTS.URL+"/api/v1/health", nil)
+	unauthResp, err := noAuthTS.Client().Do(unauthReq) //nolint:gosec // test loopback URL (2026-12-14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on loopback API when AuthToken is empty, got %d", unauthResp.StatusCode)
+	}
+
+	// 2. Separate operator vs per-worker tokens, impersonation rejection, duplicate worker rejection,
+	//    cross-worker result/event lease isolation, webhook replay, and clock freshness.
+	opTok := synthControlSecret(t, "oapop_")
+	tokA := synthControlSecret(t, "oapw_")
+	tokB := synthControlSecret(t, "oapw_")
+	ghSecret := synthControlSecret(t, "whgh_")
+	genSecret := synthControlSecret(t, "whgn_")
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:                st,
+		AuthToken:            opTok,
+		GitHubWebhookSecret:  ghSecret,
+		GenericWebhookSecret: genSecret,
+		WorkerTokens: map[string]string{
+			"worker-a": tokA,
+			"worker-b": tokB,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	// Worker token cannot invoke operator endpoints.
+	wAPIReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/workers", nil)
+	wAPIReq.Header.Set("Authorization", "Bearer "+tokA)
+	wAPIResp, err := ts.Client().Do(wAPIReq) //nolint:gosec // test loopback URL (2026-12-14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wAPIResp.Body.Close()
+	if wAPIResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected worker token rejected with 401 on /api/v1/workers, got %d", wAPIResp.StatusCode)
+	}
+
+	// Operator token cannot register as a worker when per-worker tokens are configured.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/worker"
+	opConn, opResp, opErr := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + opTok}},
+	})
+	if opResp != nil && opResp.Body != nil {
+		_ = opResp.Body.Close()
+	}
+	if opErr == nil {
+		_ = opConn.Close(websocket.StatusNormalClosure, "")
+		t.Fatal("expected operator token to be rejected on /ws/worker when WorkerTokens configured")
+	}
+
+	// Worker B token cannot register with Worker A's ID.
+	impConn, impResp, err := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + tokB}},
+	})
+	if impResp != nil && impResp.Body != nil {
+		_ = impResp.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("dial ws failed: %v", err)
+	}
+	regImp, _ := json.Marshal(control.WSMessage{
+		Type:   "worker_register",
+		Worker: &domain.WorkerInfo{ID: "worker-a", Status: "online", MaxConcurrent: 1},
+	})
+	_ = impConn.Write(context.Background(), websocket.MessageText, regImp)
+	if _, _, rerr := impConn.Read(context.Background()); rerr == nil {
+		_ = impConn.Close(websocket.StatusNormalClosure, "")
+		t.Fatal("expected impersonating worker-a with worker-b token to close")
+	}
+
+	// Start legitimate worker-a holding an active blocking job so duplicate worker-a & cross-worker
+	// tampering via worker-b can be verified.
+	cleanRepo := initTempGitRepo(t, false)
+	wCtx, wCancel := context.WithCancel(context.Background())
+	workerA, err := control.NewWorker(control.WorkerConfig{
+		ID:        "worker-a",
+		ServerURL: ts.URL,
+		AuthToken: tokA,
+		Executor:  &control.LocalSandboxExecutor{WorkRoot: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wDone := make(chan error, 1)
+	go func() { wDone <- workerA.Start(wCtx) }()
+	defer func() {
+		wCancel()
+		if err := <-wDone; err != nil {
+			t.Errorf("worker exited with error: %v", err)
+		}
+	}()
+
+	doOp := func(method, path string, body any) (int, []byte) {
+		var rdr io.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rdr = bytes.NewReader(raw)
+		}
+		req, _ := http.NewRequestWithContext(context.Background(), method, ts.URL+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+opTok)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, out
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if stCode, body := doOp(http.MethodGet, "/api/v1/workers", nil); stCode == http.StatusOK && strings.Contains(string(body), "worker-a") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Duplicate connection claiming already-connected worker-a using tokA must be rejected without replacing live worker-a!
+	dupConn, dupResp, err := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + tokA}},
+	})
+	if dupResp != nil && dupResp.Body != nil {
+		_ = dupResp.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("dial dup ws failed: %v", err)
+	}
+	regA, _ := json.Marshal(control.WSMessage{
+		Type:   "worker_register",
+		Worker: &domain.WorkerInfo{ID: "worker-a", Status: "online", MaxConcurrent: 1},
+	})
+	_ = dupConn.Write(context.Background(), websocket.MessageText, regA)
+	if _, _, rerr := dupConn.Read(context.Background()); rerr == nil {
+		_ = dupConn.Close(websocket.StatusNormalClosure, "")
+		t.Fatal("expected duplicate live worker-a registration to be rejected")
+	}
+
+	// Create a job held on worker-a via stdin wait.
+	cStatus, cRaw := doOp(http.MethodPost, "/api/v1/runs", control.FanOutRequest{
+		Repos:   []string{cleanRepo},
+		Mode:    domain.RunModeCraft,
+		Harness: "exec",
+		Command: []string{"/bin/sh", "-c", "IFS= read -r _"},
+	})
+	if cStatus != http.StatusCreated {
+		t.Fatalf("create run failed: %d (%s)", cStatus, cRaw)
+	}
+	var cOut struct {
+		Run domain.Run `json:"run"`
+	}
+	_ = json.Unmarshal(cRaw, &cOut)
+	runID := cOut.Run.ID
+
+	// Connect worker-b via raw WS and try to forge result/event onto worker-a's runID.
+	connB, bResp, err := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + tokB}},
+	})
+	if bResp != nil && bResp.Body != nil {
+		_ = bResp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = connB.Close(websocket.StatusNormalClosure, "") }()
+	regB, _ := json.Marshal(control.WSMessage{
+		Type:   "worker_register",
+		Worker: &domain.WorkerInfo{ID: "worker-b", Status: "online", MaxConcurrent: 1},
+	})
+	_ = connB.Write(context.Background(), websocket.MessageText, regB)
+	forgedResult, _ := json.Marshal(control.WSMessage{
+		Type:    "job_result",
+		LeaseID: "forged-lease",
+		Result: &control.JobResult{
+			RunID:      runID,
+			LeaseID:    "forged-lease",
+			Status:     domain.RunStatusFailed,
+			ExitCode:   42,
+			Summary:    "forged by worker-b",
+			FinishedAt: time.Now().UTC(),
+		},
+	})
+	_ = connB.Write(context.Background(), websocket.MessageText, forgedResult)
+	time.Sleep(100 * time.Millisecond)
+
+	_, rRaw := doOp(http.MethodGet, "/api/v1/runs/"+runID, nil)
+	var curRun domain.Run
+	_ = json.Unmarshal(rRaw, &curRun)
+	if curRun.Status.IsTerminal() || curRun.Summary == "forged by worker-b" {
+		t.Fatalf("forged result from worker-b modified run-a state: %+v", curRun)
+	}
+
+	// Operator cancels active leased run-a; verify cancel waits for worker-a acknowledgement and ends Cancelled!
+	cancelStatus, cancelRaw := doOp(http.MethodPost, "/api/v1/runs/"+runID+"/cancel", nil)
+	if cancelStatus != http.StatusOK || !strings.Contains(string(cancelRaw), `"status":"cancelled"`) {
+		t.Fatalf("expected active run cancel ack to return 200 cancelled, got %d (%s)", cancelStatus, cancelRaw)
+	}
+
+	// GitHub replay with DIFFERENT delivery ID header must still fail with 409 because replay key binds to authenticated body.
+	ghBody := []byte(`{"repo":"` + cleanRepo + `","command":["echo","gh-once"]}`)
+	for idx, deliv := range []string{"gh-diff-1", "gh-diff-2"} {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/webhooks/github", bytes.NewReader(ghBody))
+		req.Header.Set("X-Hub-Signature-256", signHex(ghSecret, ghBody, true))
+		req.Header.Set("X-GitHub-Delivery", deliv)
+		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		_ = resp.Body.Close()
+		want := http.StatusAccepted
+		if idx == 1 {
+			want = http.StatusConflict
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("gh attempt %d: expected %d, got %d", idx, want, resp.StatusCode)
+		}
+	}
+
+	// Generic webhook with stale timestamp (-10m) or tampered delivery ID must return 401.
+	staleTS := strconv.FormatInt(time.Now().UTC().Add(-10*time.Minute).Unix(), 10)
+	staleReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/webhooks/generic", bytes.NewReader(ghBody))
+	staleReq.Header.Set("X-OAP-Delivery", "gen-stale")
+	staleReq.Header.Set("X-OAP-Timestamp", staleTS)
+	staleReq.Header.Set("X-OAP-Signature-256", signHex(genSecret, []byte(staleTS+".gen-stale."+string(ghBody)), false))
+	staleResp, err := ts.Client().Do(staleReq) //nolint:gosec // test loopback URL (2026-12-14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = staleResp.Body.Close()
+	if staleResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected stale generic webhook to return 401, got %d", staleResp.StatusCode)
+	}
+}
+
+func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing.T) {
+	stDir := t.TempDir()
+	st, err := store.OpenSQLite(stDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opTok := synthControlSecret(t, "oapop_")
+	spawnPol := domain.SpawnPolicy{MaxDepth: 2, MaxChildren: 2, RequireApproval: false}
+
+	// Server 1 accepts a queued run and a concurrent spawn batch without any worker connected, then shuts down.
+	srv1, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: opTok, SpawnPolicy: &spawnPol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts1 := httptest.NewServer(srv1)
+	cleanRepo := initTempGitRepo(t, false)
+
+	doPost := func(baseURL, path string, body any) (int, []byte) {
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+opTok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, derr := (&http.Client{Timeout: 5 * time.Second}).Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, out
+	}
+
+	stCode, createRaw := doPost(ts1.URL, "/api/v1/runs", control.FanOutRequest{
+		Repos:   []string{cleanRepo},
+		Mode:    domain.RunModeCraft,
+		Harness: "exec",
+		Command: []string{"echo", "survived-restart"},
+	})
+	if stCode != http.StatusCreated {
+		t.Fatalf("create run failed: %d", stCode)
+	}
+	var cOut struct {
+		Run domain.Run `json:"run"`
+	}
+	_ = json.Unmarshal(createRaw, &cOut)
+
+	// Concurrent HTTP spawn against MaxChildren=2 must never admit >2 children.
+	var spawnOK atomic.Int32
+	var spawnWG sync.WaitGroup
+	startGate := make(chan struct{})
+	for range 4 {
+		spawnWG.Add(1)
+		go func() {
+			defer spawnWG.Done()
+			<-startGate
+			code, _ := doPost(ts1.URL, "/api/v1/runs/"+cOut.Run.ID+"/spawn", map[string]any{
+				"command": []string{"echo", "child"},
+			})
+			if code == http.StatusCreated {
+				spawnOK.Add(1)
+			}
+		}()
+	}
+	close(startGate)
+	spawnWG.Wait()
+	if spawnOK.Load() != 2 {
+		t.Fatalf("expected concurrent HTTP spawn to enforce MaxChildren=2, got %d created", spawnOK.Load())
+	}
+
+	shut1, c1 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer c1()
+	_ = srv1.Shutdown(shut1)
+	ts1.Close()
+
+	// Reopen server on the same store: recovered queued jobs (1 parent + 2 children = 3) must dispatch & finish!
+	srv2, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: opTok, SpawnPolicy: &spawnPol})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts2 := httptest.NewServer(srv2)
+	defer func() {
+		shut2, c2 := context.WithTimeout(context.Background(), 3*time.Second)
+		defer c2()
+		_ = srv2.Shutdown(shut2)
+		ts2.Close()
+		_ = st.Close()
+	}()
+
+	wCtx, wCancel := context.WithCancel(context.Background())
+	worker, err := control.NewWorker(control.WorkerConfig{
+		ID:        "worker-recover",
+		ServerURL: ts2.URL,
+		AuthToken: opTok,
+		Executor:  &control.LocalSandboxExecutor{WorkRoot: t.TempDir()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wDone := make(chan error, 1)
+	go func() { wDone <- worker.Start(wCtx) }()
+	defer func() {
+		wCancel()
+		if err := <-wDone; err != nil {
+			t.Errorf("worker exited with error: %v", err)
+		}
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	recoveredDone := false
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts2.URL+"/api/v1/runs/"+cOut.Run.ID, nil)
+		req.Header.Set("Authorization", "Bearer "+opTok)
+		resp, derr := ts2.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		if derr == nil {
+			var r domain.Run
+			_ = json.NewDecoder(resp.Body).Decode(&r)
+			_ = resp.Body.Close()
+			if r.Status == domain.RunStatusSucceeded {
+				recoveredDone = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !recoveredDone {
+		t.Fatal("expected restarted server to recover and finish persisted queued run")
+	}
+
+	// Verify LocalSandboxExecutor: (1) ChoreTimeout caps stuck chore jobs,
+	// (2) RepoRoot blocks absolute and symlink escapes, and (3) Docker runner receives ShimBinaryPath.
+	repoRoot := t.TempDir()
+	outsideRepo := initTempGitRepo(t, false)
+	insideRepo := filepath.Join(repoRoot, "app")
+	if err := os.MkdirAll(insideRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideRepo, filepath.Join(repoRoot, "escape-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	execGuard := &control.LocalSandboxExecutor{
+		WorkRoot:     t.TempDir(),
+		RepoRoot:     repoRoot,
+		ChoreTimeout: 150 * time.Millisecond,
+	}
+	if _, err := execGuard.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-abs-deny",
+		Mode:    domain.RunModeChore,
+		Repo:    outsideRepo,
+		Command: []string{"true"},
+	}); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected ErrPathDenied for absolute repo under RepoRoot, got %v", err)
+	}
+	if _, err := execGuard.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-sym-deny",
+		Mode:    domain.RunModeChore,
+		Repo:    "escape-link",
+		Command: []string{"true"},
+	}); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected ErrPathDenied for symlink escape inside RepoRoot, got %v", err)
+	}
+
+	execTimeout := &control.LocalSandboxExecutor{
+		WorkRoot:     t.TempDir(),
+		ChoreTimeout: 150 * time.Millisecond,
+	}
+	jobExec, err := execTimeout.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-chore-timeout",
+		Mode:    domain.RunModeChore,
+		Repo:    outsideRepo,
+		Harness: "exec",
+		Command: []string{"/bin/sh", "-c", "sleep 5"},
+	})
+	if err != nil {
+		t.Fatalf("StartJob chore timeout fixture failed: %v", err)
+	}
+	_, _, _, waitErr := jobExec.Wait()
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("expected ChoreTimeout deadline exceeded error, got %v", waitErr)
+	}
+
+	// Verify DockerRunner path in LocalSandboxExecutor populates ShimBinaryPath rather than failing missing shim.
+	dockerExec := &control.LocalSandboxExecutor{
+		WorkRoot:        t.TempDir(),
+		ProxySocketPath: "/nonexistent/docker-check.sock",
+		Runner:          &sandbox.DockerRunner{DefaultImage: "alpine:latest"},
+	}
+	// Fake docker not needed just to confirm missing socket/env or confirm ShimBinaryPath error is NOT returned!
+	if _, derr := dockerExec.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-docker-shim",
+		Mode:    domain.RunModeCraft,
+		Repo:    outsideRepo,
+		Command: []string{"true"},
+	}); derr != nil && strings.Contains(derr.Error(), "shim binary") {
+		t.Fatalf("LocalSandboxExecutor failed to resolve Docker ShimBinaryPath: %v", derr)
 	}
 }

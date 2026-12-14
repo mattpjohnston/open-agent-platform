@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,6 +26,7 @@ type proxyOptions struct {
 	maxSpendUSD           float64
 	responseHeaderTimeout time.Duration
 	placeholderToken      string
+	canaryEnv             string
 }
 
 type proxyStartupInfo struct {
@@ -56,6 +58,7 @@ func newProxyCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().Float64Var(&opts.maxSpendUSD, "max-spend-usd", 0, "chore-mode estimated USD spend cap")
 	cmd.Flags().DurationVar(&opts.responseHeaderTimeout, "response-header-timeout", 0, "optional upstream response header timeout (0 = unlimited)")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder bearer/key token")
+	cmd.Flags().StringVar(&opts.canaryEnv, "canary-env", "", "optional host env var holding per-run canary token for MCP egress inspection")
 
 	return cmd
 }
@@ -85,7 +88,16 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 		}
 	}
 
-	reg, mcpProxy, mcpNames, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop)
+	var canary *security.Canary
+	if envName := strings.TrimSpace(opts.canaryEnv); envName != "" {
+		var cerr error
+		canary, cerr = security.CanaryFromToken(os.Getenv(envName))
+		if cerr != nil {
+			return cerr
+		}
+	}
+
+	reg, mcpProxy, mcpNames, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
 	if err != nil {
 		return err
 	}
@@ -144,7 +156,7 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 	}
 }
 
-func buildProxyComponents(configPath, placeholderToken string, auditLog *security.AuditLog, backstop *security.SecretBackstop) (*proxy.Registry, *proxy.MCPProxy, []string, error) {
+func buildProxyComponents(configPath, placeholderToken string, auditLog *security.AuditLog, backstop *security.SecretBackstop, canary *security.Canary) (*proxy.Registry, *proxy.MCPProxy, []string, error) {
 	if configPath == "" {
 		reg, err := proxy.BuildDefaultRegistry(os.Getenv)
 		return reg, nil, nil, err
@@ -178,6 +190,7 @@ func buildProxyComponents(configPath, placeholderToken string, auditLog *securit
 		PlaceholderToken: placeholderToken,
 		AuditLog:         auditLog,
 		Backstop:         backstop,
+		Canary:           canary,
 	})
 	if err != nil {
 		return nil, nil, nil, err

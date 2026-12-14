@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -167,6 +169,15 @@ func TestCronSpecAndSchedule(t *testing.T) {
 		if _, err := ParseCron(bad); err == nil {
 			t.Fatalf("expected malformed cron %q to fail", bad)
 		}
+	}
+
+	maxStepExpr := "*/" + strconv.Itoa(math.MaxInt) + " * * * *"
+	maxStepCron, err := ParseCron(maxStepExpr)
+	if err != nil {
+		t.Fatalf("expected huge cron step %q to parse without overflow: %v", maxStepExpr, err)
+	}
+	if !maxStepCron.Matches(time.Date(2026, 6, 7, 12, 0, 0, 0, time.UTC)) || maxStepCron.Matches(time.Date(2026, 6, 7, 12, 1, 0, 0, time.UTC)) {
+		t.Fatalf("expected */MaxInt minute cron to match minute 0 only")
 	}
 
 	sched := Schedule{
