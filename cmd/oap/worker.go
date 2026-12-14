@@ -25,6 +25,7 @@ type workerOptions struct {
 	maxConcurrent     int
 	runnerName        string
 	repoRoot          string
+	allowAnyRepo      bool
 	workRoot          string
 	proxySock         string
 	placeholderToken  string
@@ -54,7 +55,8 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringSliceVar(&opts.labels, "label", nil, "worker capability label in key=value format")
 	cmd.Flags().IntVar(&opts.maxConcurrent, "max-concurrent", 1, "maximum concurrent jobs executed by this worker")
 	cmd.Flags().StringVar(&opts.runnerName, "runner", "docker", "sandbox runner backend for worker jobs (docker|direct)")
-	cmd.Flags().StringVar(&opts.repoRoot, "repo-root", "", "optional base directory for resolving relative repository slugs")
+	cmd.Flags().StringVar(&opts.repoRoot, "repo-root", "", "base directory for resolving relative repository slugs")
+	cmd.Flags().BoolVar(&opts.allowAnyRepo, "allow-any-repo", false, "allow absolute repository paths without a configured --repo-root")
 	cmd.Flags().StringVar(&opts.workRoot, "work-root", filepath.Join(defaultStateDir(), "worker-sandboxes"), "host snapshot workspace root")
 	cmd.Flags().StringVar(&opts.proxySock, "proxy-sock", "", "optional host inference/MCP UDS proxy socket")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder token")
@@ -67,6 +69,9 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	token, err := readOptionalEnvToken(opts.tokenEnv)
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(opts.repoRoot) == "" && !opts.allowAnyRepo {
+		return security.PathDeniedError("worker requires --repo-root unless --allow-any-repo is set")
 	}
 	labelMap, err := parseKeyValuePairs(opts.labels)
 	if err != nil {
@@ -103,6 +108,7 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 		Executor: &control.LocalSandboxExecutor{
 			WorkRoot:         opts.workRoot,
 			RepoRoot:         opts.repoRoot,
+			AllowAnyRepo:     opts.allowAnyRepo,
 			ProxySocketPath:  opts.proxySock,
 			ShimBinaryPath:   shimBin,
 			PlaceholderToken: opts.placeholderToken,

@@ -116,7 +116,8 @@ CREATE TABLE IF NOT EXISTS queued_jobs (
 	lease_id TEXT NOT NULL DEFAULT '',
 	worker_id TEXT NOT NULL DEFAULT '',
 	enqueued_at_ns INTEGER NOT NULL,
-	leased_at_ns INTEGER NOT NULL DEFAULT 0
+	leased_at_ns INTEGER NOT NULL DEFAULT 0,
+	cancel_requested INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_queued_jobs_state ON queued_jobs(state, enqueued_at_ns ASC, run_id ASC);
 CREATE TABLE IF NOT EXISTS schedule_claims (
@@ -290,6 +291,36 @@ func ensureM4SchemaColumnsConn(ctx context.Context, conn *sql.Conn) error {
 	}
 	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_run_id, created_at_ns DESC)`); err != nil {
 		return err
+	}
+
+	jobRows, err := conn.QueryContext(ctx, `PRAGMA table_info(queued_jobs)`)
+	if err != nil {
+		return err
+	}
+	jobCols := make(map[string]bool)
+	for jobRows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := jobRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = jobRows.Close()
+			return scanErr
+		}
+		jobCols[name] = true
+	}
+	if err := jobRows.Err(); err != nil {
+		_ = jobRows.Close()
+		return err
+	}
+	_ = jobRows.Close()
+	if !jobCols["cancel_requested"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE queued_jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
 	}
 	return nil
 }

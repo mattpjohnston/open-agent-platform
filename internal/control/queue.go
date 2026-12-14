@@ -65,6 +65,16 @@ func NewPriorityQueue() *PriorityQueue {
 
 // Enqueue validates job and inserts it into the Craft or Chore priority lane.
 func (q *PriorityQueue) Enqueue(job QueuedJob) error {
+	return q.enqueue(job, false)
+}
+
+// EnqueueIdempotent validates job and inserts it into the priority queue,
+// ignoring duplicate runs that are already queued.
+func (q *PriorityQueue) EnqueueIdempotent(job QueuedJob) error {
+	return q.enqueue(job, true)
+}
+
+func (q *PriorityQueue) enqueue(job QueuedJob, ignoreDuplicate bool) error {
 	if q == nil {
 		return security.InvalidInputError("priority queue is nil")
 	}
@@ -89,6 +99,9 @@ func (q *PriorityQueue) Enqueue(job QueuedJob) error {
 	q.mu.Lock()
 	if _, exists := q.seen[cp.RunID]; exists {
 		q.mu.Unlock()
+		if ignoreDuplicate {
+			return nil
+		}
 		return security.InvalidInputError("run is already queued")
 	}
 	q.seen[cp.RunID] = cp.Mode

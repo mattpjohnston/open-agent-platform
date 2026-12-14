@@ -5,6 +5,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { streamRunEvents } from "../../internal/ui/dist/assets/api.js";
+import { selectRun } from "../../internal/ui/dist/assets/app.js";
 import { createFallbackEngine, loadWasmViewer } from "../../internal/ui/dist/assets/wasm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -113,5 +114,87 @@ test("streamRunEvents attaches Authorization bearer token and parses live SSE fr
     assert.equal(received[1].summary, "live chunk");
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("index.html includes sessionStorage bearer token form without query params", async () => {
+  const htmlPath = path.resolve(__dirname, "../public/index.html");
+  const html = await fs.readFile(htmlPath, "utf8");
+  assert.match(html, /id="auth-form"/);
+  assert.match(html, /id="token-input"[^>]*type="password"/);
+  assert.match(html, /id="token-clear-btn"/);
+});
+
+test("selectRun ignores stale out-of-order responses when user switches runs quickly", async () => {
+  const titleEl = { textContent: "" };
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+
+  const store = new Map([["oap_api_token", "tok-test"]]);
+  globalThis.sessionStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://127.0.0.1" },
+    history: { pushState: () => {} },
+  };
+  globalThis.document = {
+    getElementById: (id) => (id === "active-run-title" ? titleEl : null),
+  };
+
+  let releaseSlowRun;
+  const slowGate = new Promise((resolve) => {
+    releaseSlowRun = resolve;
+  });
+
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("/events/stream")) {
+      return {
+        ok: false,
+        status: 404,
+        text: async () => "no stream",
+        body: null,
+      };
+    }
+    if (s.includes("/runs/run-slow") && !s.includes("/events") && !s.includes("/diff")) {
+      await slowGate;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: "run-slow", mode: "craft", status: "succeeded", repo: "slow-repo" }),
+      };
+    }
+    if (s.includes("/runs/run-fast") && !s.includes("/events") && !s.includes("/diff")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: "run-fast", mode: "chore", status: "running", repo: "fast-repo" }),
+      };
+    }
+    if (s.includes("/diff")) {
+      return { ok: true, status: 200, text: async () => "" };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  try {
+    const pSlow = selectRun("run-slow");
+    const pFast = selectRun("run-fast");
+    await pFast;
+    assert.equal(titleEl.textContent, "run-fast · chore · running (fast-repo)");
+    releaseSlowRun();
+    await pSlow;
+    assert.equal(titleEl.textContent, "run-fast · chore · running (fast-repo)");
+  } finally {
+    await selectRun("");
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
   }
 });

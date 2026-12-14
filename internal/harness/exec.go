@@ -37,13 +37,11 @@ func (a *ExecAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, err
 	stderrR, stderrW := io.Pipe()
 
 	var (
-		stdinR  *os.File
-		stdinW  *os.File
-		writeMu sync.Mutex
+		stdinR      *os.File
+		stdinWriter *pipeStdinWriter
 	)
 	if cfg.Interactive {
-		var perr error
-		stdinR, stdinW, perr = os.Pipe()
+		r, w, perr := os.Pipe()
 		if perr != nil {
 			cancel()
 			_ = stdoutR.Close()
@@ -52,33 +50,26 @@ func (a *ExecAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, err
 			_ = stderrW.Close()
 			return nil, security.InvalidInputError("cannot create stdin pipe for exec session")
 		}
+		stdinR = r
+		stdinWriter = newPipeStdinWriter(w)
 	}
 
 	closeInput := func() error {
-		writeMu.Lock()
-		w := stdinW
-		stdinW = nil
-		writeMu.Unlock()
-		if w != nil {
-			return w.Close()
-		}
-		return nil
+		return stdinWriter.close()
 	}
 
-	sess.sendFn = func(_ context.Context, input string) error {
-		writeMu.Lock()
-		w := stdinW
-		if w == nil {
-			writeMu.Unlock()
+	sess.sendFn = func(sendCtx context.Context, input string) error {
+		if stdinWriter == nil {
 			return security.InvalidInputError("exec session input is not interactive or already closed")
 		}
 		msg := input
 		if !strings.HasSuffix(msg, "\n") {
 			msg += "\n"
 		}
-		_, werr := io.WriteString(w, msg)
-		writeMu.Unlock()
-		if werr != nil {
+		if werr := stdinWriter.writeContext(sendCtx, []byte(msg)); werr != nil {
+			if errors.Is(werr, context.Canceled) || errors.Is(werr, context.DeadlineExceeded) {
+				return werr
+			}
 			return security.PluginFailedError("failed writing stdin to sandbox command")
 		}
 		return nil
@@ -136,6 +127,7 @@ func (a *ExecAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, err
 			_ = stdinR.Close()
 		}
 		_ = closeInput()
+		stdinWriter.wait()
 		readersWG.Wait()
 		cancel()
 		sess.finish(code, execErr)

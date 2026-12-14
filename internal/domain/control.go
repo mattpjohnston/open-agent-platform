@@ -199,6 +199,10 @@ func ParseCron(expr string) (CronSpec, error) {
 func parseCronField(raw string, minVal, maxVal int, allowSundaySeven bool) ([]bool, error) {
 	span := maxVal - minVal + 1
 	out := make([]bool, span)
+	effMax := maxVal
+	if allowSundaySeven {
+		effMax = 7
+	}
 	parts := strings.Split(raw, ",")
 	for _, part := range parts {
 		if part == "" {
@@ -228,28 +232,35 @@ func parseCronField(raw string, minVal, maxVal int, allowSundaySeven bool) ([]bo
 			if !ok || loStr == "" || hiStr == "" || strings.ContainsRune(hiStr, '-') {
 				return nil, errors.New("invalid cron range syntax")
 			}
-			lo, err1 := parseCronValue(loStr, minVal, maxVal, allowSundaySeven)
-			hi, err2 := parseCronValue(hiStr, minVal, maxVal, allowSundaySeven)
+			lo, err1 := parseCronValue(loStr, minVal, effMax)
+			hi, err2 := parseCronValue(hiStr, minVal, effMax)
 			if err1 != nil || err2 != nil || lo > hi {
 				return nil, errors.New("invalid cron range bounds")
 			}
 			rangeStart = lo
 			rangeEnd = hi
 		default:
-			val, err := parseCronValue(base, minVal, maxVal, allowSundaySeven)
+			val, err := parseCronValue(base, minVal, effMax)
 			if err != nil {
 				return nil, err
 			}
 			rangeStart = val
 			if strings.ContainsRune(part, '/') {
 				rangeEnd = maxVal
+				if val == 7 {
+					rangeEnd = 7
+				}
 			} else {
 				rangeEnd = val
 			}
 		}
 
 		for v := rangeStart; v <= rangeEnd; {
-			out[v-minVal] = true
+			idx := v - minVal
+			if allowSundaySeven && v == 7 {
+				idx = 0
+			}
+			out[idx] = true
 			if step > rangeEnd-v {
 				break
 			}
@@ -259,13 +270,10 @@ func parseCronField(raw string, minVal, maxVal int, allowSundaySeven bool) ([]bo
 	return out, nil
 }
 
-func parseCronValue(raw string, minVal, maxVal int, allowSundaySeven bool) (int, error) {
+func parseCronValue(raw string, minVal, maxVal int) (int, error) {
 	v, err := strconv.Atoi(raw)
 	if err != nil {
 		return 0, err
-	}
-	if allowSundaySeven && v == 7 {
-		return 0, nil
 	}
 	if v < minVal || v > maxVal {
 		return 0, errors.New("cron value out of bounds")
@@ -304,6 +312,9 @@ func (c CronSpec) Next(after time.Time) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// MaxScheduleRepos bounds the repositories targeted by a single recurring schedule or fanout batch.
+const MaxScheduleRepos = 64
+
 // Schedule defines an opt-in recurring unattended chore schedule.
 type Schedule struct {
 	ID        string            `json:"id" yaml:"id"`
@@ -328,6 +339,9 @@ func (s Schedule) Validate() error {
 	}
 	if len(s.Repos) == 0 {
 		return errors.New("schedule repos must not be empty")
+	}
+	if len(s.Repos) > MaxScheduleRepos {
+		return errors.New("schedule repos exceeds maximum batch size")
 	}
 	seenRepos := make(map[string]bool, len(s.Repos))
 	for _, repo := range s.Repos {

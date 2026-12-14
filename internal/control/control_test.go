@@ -29,6 +29,7 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
@@ -153,11 +154,13 @@ func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
 	ghSecret := synthControlSecret(t, "whgh_")
 	genSecret := synthControlSecret(t, "whgn_")
 	authTok := synthControlSecret(t, "oapctrl_")
+	workerTok := synthControlSecret(t, "oapwrk_")
 	spawnPol := domain.SpawnPolicy{MaxDepth: 2, MaxChildren: 2, RequireApproval: true}
 
 	srv, err := control.NewServer(control.ServerConfig{
 		Store:                st,
 		AuthToken:            authTok,
+		WorkerAuthToken:      workerTok,
 		GitHubWebhookSecret:  ghSecret,
 		GenericWebhookSecret: genSecret,
 		SpawnPolicy:          &spawnPol,
@@ -233,11 +236,11 @@ func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
 	worker, err := control.NewWorker(control.WorkerConfig{
 		ID:                "worker-e2e-1",
 		ServerURL:         ts.URL,
-		AuthToken:         authTok,
+		AuthToken:         workerTok,
 		Labels:            map[string]string{"os": "linux"},
 		MaxConcurrent:     1,
 		HeartbeatInterval: 200 * time.Millisecond,
-		Executor:          &control.LocalSandboxExecutor{WorkRoot: t.TempDir()},
+		Executor:          &control.LocalSandboxExecutor{WorkRoot: t.TempDir(), AllowAnyRepo: true, Runner: &sandbox.DirectRunner{}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -527,7 +530,7 @@ func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	// 1. Server without AuthToken must reject non-loopback bind AND return 401 on loopback APIs.
+	// 1. Server without AuthToken+worker creds must reject non-loopback bind AND return 401 on loopback APIs/worker WS.
 	noAuthSrv, err := control.NewServer(control.ServerConfig{Store: st})
 	if err != nil {
 		t.Fatal(err)
@@ -538,6 +541,36 @@ func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
 	}
 	if startErr := noAuthSrv.Start(context.Background(), nonLoopLn, 0); !errors.Is(startErr, security.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized starting unauthenticated server on 0.0.0.0, got %v", startErr)
+	}
+	onlyOpTok := synthControlSecret(t, "oaponce_")
+	onlyOpSrv, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: onlyOpTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonLoopOpLn, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if startErr := onlyOpSrv.Start(context.Background(), nonLoopOpLn, 0); !errors.Is(startErr, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized starting 0.0.0.0 without worker token, got %v", startErr)
+	}
+	onlyOpTS := httptest.NewServer(onlyOpSrv)
+	defer onlyOpTS.Close()
+	onlyOpWSURL := "ws" + strings.TrimPrefix(onlyOpTS.URL, "http") + "/ws/worker"
+	if c, r, werr := websocket.Dial(context.Background(), onlyOpWSURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + onlyOpTok}},
+	}); werr == nil {
+		_ = c.Close(websocket.StatusNormalClosure, "")
+		t.Fatal("expected operator AuthToken to be rejected on /ws/worker even when worker creds are unset")
+	} else if r != nil && r.Body != nil {
+		_ = r.Body.Close()
+	}
+
+	if _, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: onlyOpTok, WorkerAuthToken: onlyOpTok}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when AuthToken == WorkerAuthToken, got %v", err)
+	}
+	if _, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: onlyOpTok, WorkerTokens: map[string]string{"w1": onlyOpTok}}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when WorkerTokens matches AuthToken, got %v", err)
 	}
 	noAuthTS := httptest.NewServer(noAuthSrv)
 	defer noAuthTS.Close()
@@ -633,7 +666,7 @@ func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
 		ID:        "worker-a",
 		ServerURL: ts.URL,
 		AuthToken: tokA,
-		Executor:  &control.LocalSandboxExecutor{WorkRoot: t.TempDir()},
+		Executor:  &control.LocalSandboxExecutor{WorkRoot: t.TempDir(), AllowAnyRepo: true, Runner: &sandbox.DirectRunner{}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -798,10 +831,11 @@ func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing
 		t.Fatal(err)
 	}
 	opTok := synthControlSecret(t, "oapop_")
+	workerTok := synthControlSecret(t, "oapwrk_")
 	spawnPol := domain.SpawnPolicy{MaxDepth: 2, MaxChildren: 2, RequireApproval: false}
 
 	// Server 1 accepts a queued run and a concurrent spawn batch without any worker connected, then shuts down.
-	srv1, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: opTok, SpawnPolicy: &spawnPol})
+	srv1, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: opTok, WorkerAuthToken: workerTok, SpawnPolicy: &spawnPol})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -865,7 +899,7 @@ func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing
 	ts1.Close()
 
 	// Reopen server on the same store: recovered queued jobs (1 parent + 2 children = 3) must dispatch & finish!
-	srv2, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: opTok, SpawnPolicy: &spawnPol})
+	srv2, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: opTok, WorkerAuthToken: workerTok, SpawnPolicy: &spawnPol})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -882,8 +916,8 @@ func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing
 	worker, err := control.NewWorker(control.WorkerConfig{
 		ID:        "worker-recover",
 		ServerURL: ts2.URL,
-		AuthToken: opTok,
-		Executor:  &control.LocalSandboxExecutor{WorkRoot: t.TempDir()},
+		AuthToken: workerTok,
+		Executor:  &control.LocalSandboxExecutor{WorkRoot: t.TempDir(), AllowAnyRepo: true, Runner: &sandbox.DirectRunner{}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -952,8 +986,23 @@ func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing
 		t.Fatalf("expected ErrPathDenied for symlink escape inside RepoRoot, got %v", err)
 	}
 
+	execNoRoot := &control.LocalSandboxExecutor{
+		WorkRoot: t.TempDir(),
+		Runner:   &sandbox.DirectRunner{},
+	}
+	if _, err := execNoRoot.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-noroot-deny",
+		Mode:    domain.RunModeCraft,
+		Repo:    outsideRepo,
+		Command: []string{"true"},
+	}); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected ErrPathDenied when RepoRoot empty and AllowAnyRepo false, got %v", err)
+	}
+
 	execTimeout := &control.LocalSandboxExecutor{
 		WorkRoot:     t.TempDir(),
+		AllowAnyRepo: true,
+		Runner:       &sandbox.DirectRunner{},
 		ChoreTimeout: 150 * time.Millisecond,
 	}
 	jobExec, err := execTimeout.StartJob(context.Background(), control.QueuedJob{
@@ -971,13 +1020,96 @@ func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing
 		t.Fatalf("expected ChoreTimeout deadline exceeded error, got %v", waitErr)
 	}
 
-	// Verify DockerRunner path in LocalSandboxExecutor populates ShimBinaryPath rather than failing missing shim.
+	// Verify LocalSandboxExecutor wraps external ProxySocketPath behind guarded per-job proxy enforcing Chore MaxRequests & Canary.
+	extUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer extUpstream.Close()
+	extProv, _ := proxy.NewOpenAIProvider(proxy.BuiltinConfig{BaseURL: extUpstream.URL, APIKey: synthControlSecret(t, "sk-")})
+	extReg := proxy.NewRegistry()
+	_ = extReg.Register(extProv)
+	extSockDir, err := os.MkdirTemp("", "oapext-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(extSockDir) }()
+	extSock := filepath.Join(extSockDir, "ext.sock")
+	extProxy, err := proxy.NewServer(proxy.ServerConfig{SocketPath: extSock, Registry: extReg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extWait, err := extProxy.ListenAndServeInBackground()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = extProxy.Shutdown(context.Background())
+		_ = extWait()
+	}()
+
+	guardedExec := &control.LocalSandboxExecutor{
+		WorkRoot:         t.TempDir(),
+		AllowAnyRepo:     true,
+		ProxySocketPath:  extSock,
+		Runner:           &sandbox.DirectRunner{},
+		ChoreMaxRequests: 1,
+	}
+	guardedJob, err := guardedExec.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-guarded-ext",
+		Mode:    domain.RunModeChore,
+		Repo:    outsideRepo,
+		Harness: "exec",
+		Command: []string{"python3", "-c", `
+import os, http.client, sys, urllib.parse
+u = urllib.parse.urlparse(os.environ["OPENAI_BASE_URL"])
+conn = http.client.HTTPConnection(u.netloc, timeout=5)
+headers = {"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"], "Content-Type": "application/json"}
+conn.request("POST", u.path + "/chat/completions", "{}", headers)
+r1 = conn.getresponse(); r1.read()
+conn.request("POST", u.path + "/chat/completions", "{}", headers)
+r2 = conn.getresponse(); r2.read()
+sys.exit(0 if r1.status == 200 and r2.status == 429 else 1)
+`},
+	})
+	if err != nil {
+		t.Fatalf("guarded external proxy StartJob failed: %v", err)
+	}
+	code, summary, _, gerr := guardedJob.Wait()
+	if gerr != nil || code != 0 {
+		t.Fatalf("expected external proxy Chore MaxRequests=1 enforcement (200 then 429), got code=%d summary=%s err=%v", code, summary, gerr)
+	}
+
+	// Verify Runner == nil defaults to DockerRunner (not DirectRunner) and resolves ShimBinaryPath.
+	t.Run("nil runner defaults to DockerRunner", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		dockerDefaultExec := &control.LocalSandboxExecutor{
+			WorkRoot:        t.TempDir(),
+			AllowAnyRepo:    true,
+			ProxySocketPath: "/nonexistent/docker-check.sock",
+		}
+		_, derr := dockerDefaultExec.StartJob(context.Background(), control.QueuedJob{
+			RunID:   "run-docker-default",
+			Mode:    domain.RunModeCraft,
+			Repo:    outsideRepo,
+			Command: []string{"/bin/true"},
+		})
+		if derr == nil {
+			t.Fatal("expected nil Runner to invoke DockerRunner and fail without docker binary on PATH")
+		}
+		if strings.Contains(derr.Error(), "shim binary") {
+			t.Fatalf("LocalSandboxExecutor failed ShimBinaryPath on default DockerRunner: %v", derr)
+		}
+	})
+
+	// Verify Runner explicit DockerRunner populates ShimBinaryPath rather than failing missing shim.
 	dockerExec := &control.LocalSandboxExecutor{
 		WorkRoot:        t.TempDir(),
+		AllowAnyRepo:    true,
 		ProxySocketPath: "/nonexistent/docker-check.sock",
 		Runner:          &sandbox.DockerRunner{DefaultImage: "alpine:latest"},
 	}
-	// Fake docker not needed just to confirm missing socket/env or confirm ShimBinaryPath error is NOT returned!
 	if _, derr := dockerExec.StartJob(context.Background(), control.QueuedJob{
 		RunID:   "run-docker-shim",
 		Mode:    domain.RunModeCraft,
@@ -985,5 +1117,210 @@ func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing
 		Command: []string{"true"},
 	}); derr != nil && strings.Contains(derr.Error(), "shim binary") {
 		t.Fatalf("LocalSandboxExecutor failed to resolve Docker ShimBinaryPath: %v", derr)
+	}
+}
+
+type blockingSteerJobExec struct {
+	events       chan domain.Event
+	steerStarted chan struct{}
+	release      chan struct{}
+	startOnce    sync.Once
+	closeOnce    sync.Once
+}
+
+func (b *blockingSteerJobExec) Events() <-chan domain.Event { return b.events }
+func (b *blockingSteerJobExec) SendSteer(ctx context.Context, _ domain.SteerMessage) error {
+	b.startOnce.Do(func() { close(b.steerStarted) })
+	select {
+	case <-b.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (b *blockingSteerJobExec) Wait() (int, string, []byte, error) {
+	<-b.release
+	return 0, "done", nil, nil
+}
+
+type spyPreCancelExecutor struct {
+	preCancelStarted atomic.Bool
+	steerJob         *blockingSteerJobExec
+}
+
+func (s *spyPreCancelExecutor) StartJob(_ context.Context, job control.QueuedJob) (control.JobExecution, error) {
+	if job.RunID == "run-precancel" {
+		s.preCancelStarted.Store(true)
+		return nil, security.InvalidInputError("pre-cancelled job should not start")
+	}
+	return s.steerJob, nil
+}
+
+func TestWorkerPreAssignCancelAndFullSteerQueue(t *testing.T) {
+	wTok := synthControlSecret(t, "oapwrk_")
+	steerExec := &blockingSteerJobExec{
+		events:       make(chan domain.Event),
+		steerStarted: make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	spyExec := &spyPreCancelExecutor{steerJob: steerExec}
+
+	var (
+		preCancelRes   = make(chan control.JobResult, 1)
+		steerFailedEvt = make(chan domain.Event, 1)
+	)
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ws/worker" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+wTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
+
+		ctx := r.Context()
+		_, _, err = conn.Read(ctx) // worker_register
+		if err != nil {
+			return
+		}
+		sendWS := func(msg control.WSMessage) {
+			raw, _ := json.Marshal(msg)
+			_ = conn.Write(ctx, websocket.MessageText, raw)
+		}
+
+		// 1. Send cancel BEFORE assign for run-precancel.
+		sendWS(control.WSMessage{Type: "job_cancel", RunID: "run-precancel", LeaseID: "lease-pc"})
+		sendWS(control.WSMessage{
+			Type:    "job_assign",
+			LeaseID: "lease-pc",
+			Job: &control.QueuedJob{
+				RunID:   "run-precancel",
+				LeaseID: "lease-pc",
+				Mode:    domain.RunModeCraft,
+				Repo:    "/tmp/repo",
+				Command: []string{"echo", "never"},
+			},
+		})
+		// 2. Assign run-steer whose SendSteer blocks so steerCh overflows -> must emit steer.failed.
+		sendWS(control.WSMessage{
+			Type:    "job_assign",
+			LeaseID: "lease-st",
+			Job: &control.QueuedJob{
+				RunID:   "run-steer",
+				LeaseID: "lease-st",
+				Mode:    domain.RunModeCraft,
+				Repo:    "/tmp/repo",
+				Command: []string{"echo", "steer"},
+			},
+		})
+
+		go func() {
+			<-steerExec.steerStarted
+			for range 18 {
+				sendWS(control.WSMessage{
+					Type:    "job_steer",
+					LeaseID: "lease-st",
+					Steer: &domain.SteerMessage{
+						ID:        "s1",
+						RunID:     "run-steer",
+						Author:    "op",
+						Content:   "hi",
+						CreatedAt: time.Now().UTC(),
+					},
+				})
+			}
+		}()
+
+		// Trigger first steer as soon as job_start arrives for run-steer.
+		for {
+			_, raw, rerr := conn.Read(ctx)
+			if rerr != nil {
+				return
+			}
+			var msg control.WSMessage
+			if json.Unmarshal(raw, &msg) != nil {
+				continue
+			}
+			switch msg.Type {
+			case "job_start":
+				if msg.RunID == "run-steer" {
+					sendWS(control.WSMessage{
+						Type:    "job_steer",
+						LeaseID: "lease-st",
+						Steer: &domain.SteerMessage{
+							ID:        "s0",
+							RunID:     "run-steer",
+							Author:    "op",
+							Content:   "block",
+							CreatedAt: time.Now().UTC(),
+						},
+					})
+				}
+			case "job_result":
+				if msg.Result != nil && msg.Result.RunID == "run-precancel" {
+					select {
+					case preCancelRes <- *msg.Result:
+					default:
+					}
+				}
+			case "job_event":
+				if msg.Event != nil && msg.Event.Type == "steer.failed" {
+					select {
+					case steerFailedEvt <- *msg.Event:
+					default:
+					}
+					steerExec.closeOnce.Do(func() {
+						close(steerExec.events)
+						close(steerExec.release)
+					})
+				}
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	wCtx, wCancel := context.WithCancel(context.Background())
+	wrk, err := control.NewWorker(control.WorkerConfig{
+		ID:        "worker-precancel",
+		ServerURL: wsSrv.URL,
+		AuthToken: wTok,
+		Executor:  spyExec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wDone := make(chan error, 1)
+	go func() { wDone <- wrk.Start(wCtx) }()
+
+	select {
+	case res := <-preCancelRes:
+		if res.Status != domain.RunStatusCancelled || res.ExitCode != 130 {
+			t.Fatalf("unexpected pre-cancel result: %+v", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pre-assigned cancel job_result")
+	}
+	if spyExec.preCancelStarted.Load() {
+		t.Fatal("pre-cancelled job should never invoke StartJob")
+	}
+
+	select {
+	case ev := <-steerFailedEvt:
+		if ev.Summary != "steer input queue full" {
+			t.Fatalf("unexpected steer.failed event: %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for steer.failed event on full steer queue")
+	}
+
+	wCancel()
+	if err := <-wDone; err != nil {
+		t.Fatalf("worker exited with error: %v", err)
 	}
 }

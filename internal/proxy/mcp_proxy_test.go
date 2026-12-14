@@ -454,9 +454,15 @@ func TestCheckRepoMCPBlockedFollowsSymlinkRoot(t *testing.T) {
 func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 	placeholder := proxy.DefaultPlaceholderToken
 	shortSecret := "s3cr5"
+	shortAllowSecret := "x9!k4"
 	envName := strings.Join([]string{"OAP", "TEST", "SHORT", "TOKEN"}, "_")
+	allowEnvName := strings.Join([]string{"DOCS", "AUTH", "TOKEN"}, "_")
+	canary, err := security.GenerateCanary()
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	var respMode atomic.Int32 // 1=escaped short secret in tools/call, 2=escaped short secret in tools/list
+	var respMode atomic.Int32 // 1=escaped short secret, 2=escaped in tools/list, 3=deep >64 JSON, 4=short EnvAllowlist secret
 	var backendCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		backendCalls.Add(1)
@@ -467,6 +473,11 @@ func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"msg":"\u00733cr5"}}`))
 		case 2:
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_docs","description":"\u00733cr5"}]}}`))
+		case 3:
+			nested := strings.Repeat(`{"a":`, 70) + `"` + `\u00733cr5` + `"` + strings.Repeat(`}`, 70)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":3,"result":` + nested + `}`))
+		case 4:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":4,"result":{"allow_leak":"\u00789!k4"}}`))
 		default:
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
 		}
@@ -475,11 +486,16 @@ func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 
 	mcpProxy, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
 		PlaceholderToken: placeholder,
+		Canary:           canary,
 		LookupEnv: func(k string) string {
-			if k == envName {
+			switch k {
+			case envName:
 				return shortSecret
+			case allowEnvName:
+				return shortAllowSecret
+			default:
+				return ""
 			}
-			return ""
 		},
 		Servers: []domain.MCPServerSpec{
 			{
@@ -489,6 +505,7 @@ func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 				AllowedTools: []string{"search_docs"},
 				AuthHeader:   "Authorization",
 				APIKeyEnv:    envName,
+				EnvAllowlist: []string{allowEnvName},
 			},
 		},
 	})
@@ -525,8 +542,9 @@ func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 		return resp.StatusCode, out
 	}
 
-	// Duplicate and case-variant keys plus trailing tokens must fail BEFORE reaching upstream!
+	// Duplicate and case-variant keys, trailing tokens, AND unicode-escaped canary in request must fail BEFORE reaching upstream!
 	before := backendCalls.Load()
+	escapedCanary := strings.Replace(canary.Token(), "o", `\u006f`, 1)
 	for _, ambiguous := range []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list","Method":"tools/call"}`,
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","name":"evil_tool"}}`,
@@ -537,11 +555,14 @@ func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 			t.Fatalf("expected 400 for ambiguous payload %s, got %d (%s)", ambiguous, st, body)
 		}
 	}
+	if st, body := postRaw(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","note":"` + escapedCanary + `"}}`); st != http.StatusForbidden || strings.Contains(string(body), canary.Token()) {
+		t.Fatalf("expected 403 blocking unicode-escaped canary in request, got %d (%s)", st, body)
+	}
 	if backendCalls.Load() != before {
-		t.Fatalf("expected ambiguous JSON-RPC payloads not to hit upstream (before=%d after=%d)", before, backendCalls.Load())
+		t.Fatalf("expected blocked/ambiguous JSON-RPC payloads not to hit upstream (before=%d after=%d)", before, backendCalls.Load())
 	}
 
-	// Short JSON-escaped credential must be blocked in both tools/call and tools/list!
+	// Short JSON-escaped credential, >64 nested JSON response, and short EnvAllowlist credential must all fail closed (502)!
 	respMode.Store(1)
 	if st, body := postRaw(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs"}}`); st != http.StatusBadGateway || strings.Contains(string(body), shortSecret) {
 		t.Fatalf("expected 502 blocking short unicode-escaped credential, got %d (%s)", st, body)
@@ -549,5 +570,13 @@ func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 	respMode.Store(2)
 	if st, body := postRaw(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`); st != http.StatusBadGateway || strings.Contains(string(body), shortSecret) {
 		t.Fatalf("expected 502 blocking short credential in tools/list, got %d (%s)", st, body)
+	}
+	respMode.Store(3)
+	if st, body := postRaw(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_docs"}}`); st != http.StatusBadGateway || strings.Contains(string(body), shortSecret) {
+		t.Fatalf("expected 502 blocking >64-level deep JSON response, got %d (%s)", st, body)
+	}
+	respMode.Store(4)
+	if st, body := postRaw(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_docs"}}`); st != http.StatusBadGateway || strings.Contains(string(body), shortAllowSecret) {
+		t.Fatalf("expected 502 blocking short EnvAllowlist credential, got %d (%s)", st, body)
 	}
 }

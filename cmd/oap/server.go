@@ -23,6 +23,7 @@ type serverOptions struct {
 	authTokenEnv         string
 	workerAuthTokenEnv   string
 	workerTokenEnvs      []string
+	workerLabels         []string
 	githubSecretEnv      string
 	genericSecretEnv     string
 	maxSpawnDepth        int
@@ -48,6 +49,7 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.authTokenEnv, "auth-token-env", "", "host env var holding operator control API bearer token")
 	cmd.Flags().StringVar(&opts.workerAuthTokenEnv, "worker-auth-token-env", "", "optional shared worker WebSocket bearer token env var")
 	cmd.Flags().StringSliceVar(&opts.workerTokenEnvs, "worker-token-env", nil, "per-worker WebSocket token mapping in workerID=ENV_VAR format")
+	cmd.Flags().StringArrayVar(&opts.workerLabels, "worker-label", nil, "trusted server-enforced worker capability label in workerID=key=value format")
 	cmd.Flags().StringVar(&opts.githubSecretEnv, "github-webhook-secret-env", "", "optional host env var holding GitHub webhook HMAC secret")
 	cmd.Flags().StringVar(&opts.genericSecretEnv, "generic-webhook-secret-env", "", "optional host env var holding generic webhook HMAC secret")
 	cmd.Flags().IntVar(&opts.maxSpawnDepth, "max-spawn-depth", 2, "maximum parent/child spawn nesting depth")
@@ -99,6 +101,14 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 			workerTokens[workerID] = tok
 		}
 	}
+	if !isLoopbackListenSpec(opts.listenAddr) && strings.TrimSpace(workerAuthToken) == "" && len(workerTokens) == 0 {
+		return security.AuthDeniedError("non-loopback server listen requires --worker-auth-token-env or --worker-token-env")
+	}
+
+	workerLabels, err := parseWorkerLabels(opts.workerLabels)
+	if err != nil {
+		return err
+	}
 
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(opts.stateDir, backstop)
@@ -134,6 +144,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		AuthToken:            authToken,
 		WorkerAuthToken:      workerAuthToken,
 		WorkerTokens:         workerTokens,
+		WorkerLabels:         workerLabels,
 		GitHubWebhookSecret:  ghSecret,
 		GenericWebhookSecret: genSecret,
 		SpawnPolicy:          &spawnPol,

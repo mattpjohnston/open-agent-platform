@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -486,6 +487,116 @@ func tailOverlapBytes(b []byte) []byte {
 	cp := make([]byte, overlapScanBytes)
 	copy(cp, b[len(b)-overlapScanBytes:])
 	return cp
+}
+
+type stdinWriteReq struct {
+	data []byte
+	done chan error
+}
+
+// pipeStdinWriter serializes pipe writes in a single worker goroutine so
+// caller contexts can cancel/time out without holding a mutex across blocked
+// OS writes and teardown can close without deadlocking.
+type pipeStdinWriter struct {
+	w        *os.File
+	pending  chan stdinWriteReq
+	closedCh chan struct{}
+	exitedCh chan struct{}
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func newPipeStdinWriter(w *os.File) *pipeStdinWriter {
+	if w == nil {
+		return nil
+	}
+	pw := &pipeStdinWriter{
+		w:        w,
+		pending:  make(chan stdinWriteReq),
+		closedCh: make(chan struct{}),
+		exitedCh: make(chan struct{}),
+	}
+	go pw.run()
+	return pw
+}
+
+func (pw *pipeStdinWriter) run() {
+	defer func() {
+		_ = pw.w.Close()
+		close(pw.exitedCh)
+	}()
+	for {
+		select {
+		case <-pw.closedCh:
+			return
+		default:
+		}
+		select {
+		case <-pw.closedCh:
+			return
+		case req := <-pw.pending:
+			_, err := pw.w.Write(req.data)
+			req.done <- err
+		}
+	}
+}
+
+func (pw *pipeStdinWriter) writeContext(ctx context.Context, data []byte) error {
+	if pw == nil {
+		return security.InvalidInputError("session input is not interactive or already closed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-pw.closedCh:
+		return security.InvalidInputError("session input is closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
+	req := stdinWriteReq{
+		data: data,
+		done: make(chan error, 1),
+	}
+	select {
+	case <-pw.closedCh:
+		return security.InvalidInputError("session input is closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	case pw.pending <- req:
+	}
+
+	select {
+	case err := <-req.done:
+		return err
+	case <-pw.closedCh:
+		return security.InvalidInputError("session input is closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (pw *pipeStdinWriter) close() error {
+	if pw == nil {
+		return nil
+	}
+	pw.mu.Lock()
+	if !pw.closed {
+		pw.closed = true
+		close(pw.closedCh)
+	}
+	pw.mu.Unlock()
+	return nil
+}
+
+func (pw *pipeStdinWriter) wait() {
+	if pw == nil {
+		return
+	}
+	<-pw.exitedCh
 }
 
 // Registry maps harness names ("exec", "acp", etc.) to Adapter implementations.

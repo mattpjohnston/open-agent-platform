@@ -24,10 +24,11 @@ import (
 )
 
 const (
-	defaultWorkerHeartbeat  = 10 * time.Second
-	defaultWorkerReconnect  = 200 * time.Millisecond
-	defaultChoreTimeout     = 10 * time.Minute
-	defaultChoreMaxRequests = 200
+	defaultWorkerHeartbeat    = 10 * time.Second
+	defaultWorkerReconnect    = 200 * time.Millisecond
+	defaultChoreTimeout       = 10 * time.Minute
+	defaultChoreMaxRequests   = 200
+	maxCancelledLeaseCacheLen = 256
 )
 
 // JobExecution represents a single running job managed on an outbound worker.
@@ -71,8 +72,9 @@ type Worker struct {
 	backstop *security.SecretBackstop
 	sem      chan struct{}
 
-	mu         sync.Mutex
-	activeJobs map[string]activeWorkerJob
+	mu              sync.Mutex
+	activeJobs      map[string]activeWorkerJob
+	cancelledLeases map[string]time.Time
 }
 
 // NewWorker validates cfg and constructs an outbound-only Worker (never listens on any port).
@@ -102,12 +104,55 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	}
 
 	return &Worker{
-		cfg:        cfg,
-		wsURL:      wsURL,
-		backstop:   backstop,
-		sem:        make(chan struct{}, cfg.MaxConcurrent),
-		activeJobs: make(map[string]activeWorkerJob),
+		cfg:             cfg,
+		wsURL:           wsURL,
+		backstop:        backstop,
+		sem:             make(chan struct{}, cfg.MaxConcurrent),
+		activeJobs:      make(map[string]activeWorkerJob),
+		cancelledLeases: make(map[string]time.Time),
 	}, nil
+}
+
+func cancelledLeaseKey(runID, leaseID string) string {
+	return runID + "\x00" + leaseID
+}
+
+func (w *Worker) recordPreCancelled(runID, leaseID string) {
+	if runID == "" {
+		return
+	}
+	if len(w.cancelledLeases) >= maxCancelledLeaseCacheLen {
+		var (
+			oldestKey string
+			oldestAt  time.Time
+		)
+		for k, ts := range w.cancelledLeases {
+			if oldestKey == "" || ts.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = ts
+			}
+		}
+		if oldestKey != "" {
+			delete(w.cancelledLeases, oldestKey)
+		}
+	}
+	w.cancelledLeases[cancelledLeaseKey(runID, leaseID)] = time.Now().UTC()
+}
+
+func (w *Worker) consumePreCancelled(runID, leaseID string) bool {
+	if leaseID != "" {
+		k := cancelledLeaseKey(runID, leaseID)
+		if _, ok := w.cancelledLeases[k]; ok {
+			delete(w.cancelledLeases, k)
+			return true
+		}
+	}
+	anyKey := cancelledLeaseKey(runID, "")
+	if _, ok := w.cancelledLeases[anyKey]; ok {
+		delete(w.cancelledLeases, anyKey)
+		return true
+	}
+	return false
 }
 
 func normalizeWorkerWSURL(raw string) (string, error) {
@@ -265,6 +310,27 @@ func (w *Worker) runSession(ctx context.Context) error {
 			jobCtx, jobCancel := context.WithCancel(sessCtx)
 			steerCh := make(chan domain.SteerMessage, 16)
 			w.mu.Lock()
+			if w.consumePreCancelled(job.RunID, job.LeaseID) {
+				w.mu.Unlock()
+				jobCancel()
+				wg.Add(1)
+				go func(j QueuedJob) {
+					defer wg.Done()
+					_ = sendMsg(WSMessage{
+						Type:    wsMsgJobResult,
+						LeaseID: j.LeaseID,
+						Result: &JobResult{
+							RunID:      j.RunID,
+							LeaseID:    j.LeaseID,
+							Status:     domain.RunStatusCancelled,
+							ExitCode:   130,
+							Summary:    "cancelled",
+							FinishedAt: time.Now().UTC(),
+						},
+					})
+				}(job)
+				continue
+			}
 			if _, exists := w.activeJobs[job.RunID]; exists {
 				w.mu.Unlock()
 				jobCancel()
@@ -292,11 +358,29 @@ func (w *Worker) runSession(ctx context.Context) error {
 				select {
 				case active.steerCh <- *msg.Steer:
 				default:
+					runID := msg.Steer.RunID
+					leaseID := msg.LeaseID
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						_ = sendMsg(WSMessage{
+							Type:    wsMsgJobEvent,
+							LeaseID: leaseID,
+							Event: &domain.Event{
+								RunID:   runID,
+								Type:    "steer.failed",
+								Summary: "steer input queue full",
+							},
+						})
+					}()
 				}
 			}
 		case wsMsgJobCancel:
 			w.mu.Lock()
 			active, exists := w.activeJobs[msg.RunID]
+			if !exists {
+				w.recordPreCancelled(msg.RunID, msg.LeaseID)
+			}
 			w.mu.Unlock()
 			if exists && (msg.LeaseID == "" || active.leaseID == "" || msg.LeaseID == active.leaseID) {
 				active.cancel()
@@ -495,6 +579,7 @@ func classifyJobFailure(exitCode int, ctxErr, err error, fallbackSummary string)
 type LocalSandboxExecutor struct {
 	WorkRoot         string
 	RepoRoot         string
+	AllowAnyRepo     bool
 	ProxySocketPath  string
 	ShimBinaryPath   string
 	PlaceholderToken string
@@ -525,7 +610,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 	}
 	runner := e.Runner
 	if runner == nil {
-		runner = &sandbox.DirectRunner{}
+		runner = &sandbox.DockerRunner{DefaultImage: "alpine:latest"}
 	}
 
 	repoDir, err := e.resolveRepoDir(job.Repo)
@@ -600,44 +685,48 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		}
 	}
 
-	sockPath := strings.TrimSpace(e.ProxySocketPath)
-	if sockPath == "" {
-		sockDir, merr := os.MkdirTemp("", "oapw-")
-		if merr != nil {
-			runCleanup()
-			return nil, security.InvalidInputError("cannot create worker proxy socket directory")
-		}
-		cleanupFns = append(cleanupFns, func() { _ = os.RemoveAll(sockDir) })
-		sockPath = filepath.Join(sockDir, "p.sock")
+	extSock := strings.TrimSpace(e.ProxySocketPath)
+	sockDir, merr := os.MkdirTemp("", "oapw-")
+	if merr != nil {
+		runCleanup()
+		return nil, security.InvalidInputError("cannot create worker proxy socket directory")
+	}
+	cleanupFns = append(cleanupFns, func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "p.sock")
 
+	proxyCfg := proxy.ServerConfig{
+		SocketPath:       sockPath,
+		PlaceholderToken: placeholder,
+		Breaker:          breaker,
+		Backstop:         backstop,
+		Canary:           canary,
+	}
+	if extSock != "" {
+		proxyCfg.UpstreamSocketPath = extSock
+	} else {
 		reg, rerr := proxy.BuildDefaultRegistry(os.Getenv)
 		if rerr != nil {
 			runCleanup()
 			return nil, rerr
 		}
-		psrv, perr := proxy.NewServer(proxy.ServerConfig{
-			SocketPath:       sockPath,
-			Registry:         reg,
-			PlaceholderToken: placeholder,
-			Breaker:          breaker,
-			Backstop:         backstop,
-		})
-		if perr != nil {
-			runCleanup()
-			return nil, perr
-		}
-		waitProxy, lerr := psrv.ListenAndServeInBackground()
-		if lerr != nil {
-			runCleanup()
-			return nil, lerr
-		}
-		cleanupFns = append(cleanupFns, func() {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = psrv.Shutdown(shutCtx)
-			_ = waitProxy()
-		})
+		proxyCfg.Registry = reg
 	}
+	psrv, perr := proxy.NewServer(proxyCfg)
+	if perr != nil {
+		runCleanup()
+		return nil, perr
+	}
+	waitProxy, lerr := psrv.ListenAndServeInBackground()
+	if lerr != nil {
+		runCleanup()
+		return nil, lerr
+	}
+	cleanupFns = append(cleanupFns, func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = psrv.Shutdown(shutCtx)
+		_ = waitProxy()
+	})
 
 	prep, err := runner.Prepare(jobRunCtx, sandbox.SandboxSpec{
 		RunID:            job.RunID,
@@ -744,6 +833,8 @@ func (e *LocalSandboxExecutor) resolveRepoDir(repo string) (string, error) {
 			return "", security.PathDeniedError("repository path escapes worker repo root")
 		}
 		cleaned = canonicalTarget
+	} else if !e.AllowAnyRepo {
+		return "", security.PathDeniedError("worker requires configured repo root unless allow-any-repo is enabled")
 	}
 	info, err := os.Stat(cleaned)
 	if err != nil || !info.IsDir() {

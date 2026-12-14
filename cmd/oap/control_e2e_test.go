@@ -193,6 +193,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 			"--state-dir", stateDir,
 			"--auth-token-env", "OAP_M4_CTRL_TOKEN",
 			"--worker-token-env", "worker-cli-1=OAP_M4_WORKER_TOKEN",
+			"--worker-label", "worker-cli-1=trusted_zone=west",
 			"--github-webhook-secret-env", "OAP_M4_GH_SECRET",
 			"--tick-interval", "0s",
 		})
@@ -241,6 +242,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 			"--server", serverURL,
 			"--token-env", "OAP_M4_WORKER_TOKEN",
 			"--runner", "direct",
+			"--allow-any-repo",
 			"--label", "tier=edge",
 			"--max-concurrent", "1",
 			"--work-root", workRoot,
@@ -277,7 +279,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 		}
 		defer func() { _ = resp.Body.Close() }()
 		raw, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode == http.StatusOK && strings.Contains(string(raw), "worker-cli-1")
+		return resp.StatusCode == http.StatusOK && strings.Contains(string(raw), "worker-cli-1") && strings.Contains(string(raw), `"trusted_zone":"west"`)
 	})
 
 	// Hold single worker slot with a craft blocker run, enqueue 2 chore fleet runs (--repos), then 1 craft run.
@@ -465,11 +467,39 @@ loopSSE:
 }
 
 func TestCLIServerRejectsUnauthenticatedNonLoopbackAndRedactsErrors(t *testing.T) {
-	// Non-loopback `oap server` without --auth-token-env must fail before binding.
+	// Non-loopback `oap server` without --auth-token-env OR without worker token flags must fail before binding.
 	cmd := newRootCmd(io.Discard, io.Discard)
 	cmd.SetArgs([]string{"server", "--listen", "0.0.0.0:0", "--state-dir", t.TempDir()})
 	if err := cmd.ExecuteContext(context.Background()); !errors.Is(err, security.ErrUnauthorized) {
 		t.Fatalf("expected non-loopback unauthenticated oap server to fail with ErrUnauthorized, got %v", err)
+	}
+	t.Setenv("OAP_ONLY_OP_TOK", synthCLIToken(t, "oapop_", 20))
+	cmdNoWorker := newRootCmd(io.Discard, io.Discard)
+	cmdNoWorker.SetArgs([]string{"server", "--listen", "0.0.0.0:0", "--state-dir", t.TempDir(), "--auth-token-env", "OAP_ONLY_OP_TOK"})
+	if err := cmdNoWorker.ExecuteContext(context.Background()); !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected non-loopback server without worker creds to fail with ErrUnauthorized, got %v", err)
+	}
+
+	// `oap worker` without --repo-root and without --allow-any-repo must fail closed.
+	cmdNoRoot := newRootCmd(io.Discard, io.Discard)
+	cmdNoRoot.SetArgs([]string{"worker", "--runner", "direct", "--server", "http://127.0.0.1:8080"})
+	if err := cmdNoRoot.ExecuteContext(context.Background()); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected oap worker without --repo-root or --allow-any-repo to fail with ErrPathDenied, got %v", err)
+	}
+
+	// doControlRequest must refuse HTTP 3xx redirects rather than leaking Authorization headers.
+	redirTargetHit := false
+	redirTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirTargetHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirTarget.Close()
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirTarget.URL+"/steal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	if rerr := doControlRequest(context.Background(), redirSrv.URL, synthCLIToken(t, "oapop_", 16), http.MethodGet, "/api/v1/health", nil, nil); rerr == nil || redirTargetHit {
+		t.Fatalf("expected control client to refuse 3xx redirect without hitting target, err=%v hit=%v", rerr, redirTargetHit)
 	}
 
 	// Remote error text / ANSI escapes returned by a control server must NEVER be echoed by CLI client.
@@ -536,7 +566,9 @@ esac
 	workRoot := t.TempDir()
 	repo := initCLITestGitRepo(t, map[string]string{"README.md": "# docker worker test\n"})
 	ctrlTok := synthCLIToken(t, "oapop_", 20)
+	wrkTok := synthCLIToken(t, "oapwrk_", 20)
 	t.Setenv("OAP_DOCKER_TEST_TOKEN", ctrlTok)
+	t.Setenv("OAP_DOCKER_WORKER_TOKEN", wrkTok)
 	t.Setenv("OAP_MOCK_DOCKER_LOG", dockerLog)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
@@ -550,6 +582,7 @@ esac
 			"--listen", "127.0.0.1:0",
 			"--state-dir", stateDir,
 			"--auth-token-env", "OAP_DOCKER_TEST_TOKEN",
+			"--worker-auth-token-env", "OAP_DOCKER_WORKER_TOKEN",
 			"--tick-interval", "0s",
 		})
 		srvDone <- cmd.ExecuteContext(srvCtx)
@@ -578,7 +611,8 @@ esac
 		"--json", "worker",
 		"--id", "worker-docker-sub",
 		"--server", serverURL,
-		"--token-env", "OAP_DOCKER_TEST_TOKEN",
+		"--token-env", "OAP_DOCKER_WORKER_TOKEN",
+		"--allow-any-repo",
 		"--work-root", workRoot,
 		"--heartbeat-interval", "200ms",
 	)

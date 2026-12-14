@@ -204,6 +204,10 @@ func runMockACPAgent(behavior string) int {
 				"id":      req.ID,
 				"result":  map[string]any{"sessionId": "sess-123"},
 			})
+			if behavior == "ignore-stdin" {
+				time.Sleep(15 * time.Second)
+				return 0
+			}
 		case "session/prompt":
 			turn++
 			fmt.Fprintf(os.Stderr, "acp-stderr-turn-%d\n", turn)
@@ -1160,4 +1164,101 @@ func TestRalphLoopExampleOverDirectRunnerProxy(t *testing.T) {
 	if !strings.Contains(string(patch), "calc.py") || !strings.Contains(string(patch), "+    return a + b") {
 		t.Fatalf("expected calc.py diff, got:\n%s", string(patch))
 	}
+}
+
+func TestSendInputCancelOnFullPipe(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Repeat("a", 256*1024)
+
+	t.Run("exec adapter cancels full stdin write and stops without deadlock", func(t *testing.T) {
+		baseG := runtime.NumGoroutine()
+		runner, inst := setupDirectSandbox(t)
+		adapter := &harness.ExecAdapter{}
+		sess, err := adapter.Start(context.Background(), harness.StartConfig{
+			RunID:       "exec-full-pipe",
+			Runner:      runner,
+			Instance:    inst,
+			Command:     []string{exe},
+			Interactive: true,
+			Env:         []string{"OAP_TEST_HARNESS_HELPER=exec-sleep"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Ensure process has started and opened stdin before saturating pipe.
+		for ev := range sess.Events() {
+			if ev.Summary == "sleeping" {
+				break
+			}
+		}
+
+		sendCtx, sendCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		start := time.Now()
+		err1 := adapter.SendInput(sendCtx, sess, payload)
+		sendCancel()
+		if !errors.Is(err1, context.DeadlineExceeded) || time.Since(start) > time.Second {
+			t.Fatalf("expected fast DeadlineExceeded on first SendInput, got err=%v elapsed=%v", err1, time.Since(start))
+		}
+
+		sendCtx2, sendCancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		err2 := adapter.SendInput(sendCtx2, sess, "follow-up")
+		sendCancel2()
+		if !errors.Is(err2, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded on queued second SendInput, got %v", err2)
+		}
+
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stopErr := adapter.Stop(stopCtx, sess)
+		stopCancel()
+		if stopErr != nil {
+			t.Fatalf("Stop deadlocked or failed: %v", stopErr)
+		}
+		for range sess.Events() {
+		}
+		_, _ = sess.Wait()
+		waitBaselineGoroutines(t, baseG)
+	})
+
+	t.Run("acp adapter cancels full stdin write and stops cleanly", func(t *testing.T) {
+		baseG := runtime.NumGoroutine()
+		runner, inst := setupDirectSandbox(t)
+		adapter := &harness.ACPAdapter{}
+		sess, err := adapter.Start(context.Background(), harness.StartConfig{
+			RunID:       "acp-full-pipe",
+			Runner:      runner,
+			Instance:    inst,
+			Command:     []string{exe},
+			Interactive: true,
+			Env: []string{
+				"OAP_TEST_HARNESS_HELPER=acp-agent",
+				"OAP_ACP_MODE=ignore-stdin",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sendCtx, sendCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		start := time.Now()
+		err1 := adapter.SendInput(sendCtx, sess, payload)
+		sendCancel()
+		if !errors.Is(err1, context.DeadlineExceeded) || time.Since(start) > time.Second {
+			t.Fatalf("expected fast DeadlineExceeded on ACP SendInput, got err=%v elapsed=%v", err1, time.Since(start))
+		}
+
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		stopErr := adapter.Stop(stopCtx, sess)
+		stopCancel()
+		if stopErr != nil {
+			t.Fatalf("ACP Stop deadlocked or failed: %v", stopErr)
+		}
+		for range sess.Events() {
+		}
+		_, _ = sess.Wait()
+		waitBaselineGoroutines(t, baseG)
+	})
 }

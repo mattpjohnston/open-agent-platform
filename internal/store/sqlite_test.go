@@ -721,4 +721,98 @@ func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
 	if err != nil || claimed2 {
 		t.Fatalf("second ClaimScheduleRuns in same UTC minute should return false: claimed=%v err=%v", claimed2, err)
 	}
+
+	// UpsertSchedule must preserve execution bookkeeping LastRunAt rather than resetting to caller input.
+	sched.Command = []string{"echo", "updated-cmd"}
+	sched.LastRunAt = time.Time{}
+	if err := st.UpsertSchedule(ctx, sched); err != nil {
+		t.Fatalf("UpsertSchedule update failed: %v", err)
+	}
+	reloadedSched, found, err := st.GetSchedule(ctx, sched.ID)
+	if err != nil || !found || reloadedSched.LastRunAt.Unix() != minute.Unix() {
+		t.Fatalf("expected UpsertSchedule to preserve LastRunAt=%s, got %+v err=%v", minute, reloadedSched, err)
+	}
+
+	// Cancelling a paused spawn run also rejects its pending gate atomically.
+	childPause := domain.Run{
+		ID:          "run-c-pause",
+		ParentRunID: runP.ID,
+		Depth:       1,
+		Mode:        domain.RunModeCraft,
+		Status:      domain.RunStatusPending,
+		Repo:        "org/a",
+		Harness:     "exec",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	cjobPause := store.QueuedJobRecord{
+		RunID:      childPause.ID,
+		Mode:       domain.RunModeCraft,
+		Repo:       "org/a",
+		Harness:    "exec",
+		Command:    []string{"echo", "paused"},
+		EnqueuedAt: now,
+	}
+	gatePause := domain.Gate{
+		ID:        "gate-c-pause",
+		RunID:     childPause.ID,
+		Kind:      domain.GateKindAccountability,
+		Decision:  domain.GateDecisionPending,
+		Assignee:  "matt",
+		Channel:   "control",
+		Reason:    "approve",
+		Metadata:  map[string]string{"action": "spawn", "child_run_id": childPause.ID},
+		CreatedAt: now,
+	}
+	polUnlimited := domain.SpawnPolicy{MaxDepth: 2, MaxChildren: 4, RequireApproval: true}
+	if err := st.CreateSpawnChild(ctx, runP.ID, polUnlimited, childPause, cjobPause, &gatePause); err != nil {
+		t.Fatalf("CreateSpawnChild paused failed: %v", err)
+	}
+	cancelledNow, _, _, _, found, err := st.CancelRunIfUnleased(ctx, childPause.ID, "abort paused", now.Add(time.Second))
+	if err != nil || !found || !cancelledNow {
+		t.Fatalf("CancelRunIfUnleased on paused child failed: cancelled=%v found=%v err=%v", cancelledNow, found, err)
+	}
+	afterGate, gFound, gErr := st.GetGate(ctx, gatePause.ID)
+	if gErr != nil || !gFound || afterGate.Decision != domain.GateDecisionRejected {
+		t.Fatalf("expected gate on cancelled paused child to become rejected, got %+v err=%v", afterGate, gErr)
+	}
+
+	// Lease-scoped CleanupWorkerLeases must leave newer leases on the same worker ID intact,
+	// and CancelRunIfUnleased on a leased run blocks ReleaseJobLease & MarkLeasedRunRunning.
+	runOld := domain.Run{ID: "run-old-lease", Mode: domain.RunModeCraft, Status: domain.RunStatusPending, Repo: "org/a", Harness: "exec", CreatedAt: now, UpdatedAt: now}
+	jobOld := store.QueuedJobRecord{RunID: runOld.ID, Mode: domain.RunModeCraft, Repo: "org/a", Harness: "exec", Command: []string{"true"}, State: "queued", EnqueuedAt: now}
+	runNew := domain.Run{ID: "run-new-lease", Mode: domain.RunModeCraft, Status: domain.RunStatusPending, Repo: "org/a", Harness: "exec", CreatedAt: now, UpdatedAt: now}
+	jobNew := store.QueuedJobRecord{RunID: runNew.ID, Mode: domain.RunModeCraft, Repo: "org/a", Harness: "exec", Command: []string{"true"}, State: "queued", EnqueuedAt: now}
+	if err := st.CreateQueuedRuns(ctx, []domain.Run{runOld, runNew}, []store.QueuedJobRecord{jobOld, jobNew}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.LeaseQueuedJob(ctx, runOld.ID, "worker-reconn", "lease-old", now); err != nil || !ok {
+		t.Fatalf("lease old failed: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := st.LeaseQueuedJob(ctx, runNew.ID, "worker-reconn", "lease-new", now); err != nil || !ok {
+		t.Fatalf("lease new failed: ok=%v err=%v", ok, err)
+	}
+	requeued, err := st.CleanupWorkerLeases(ctx, "worker-reconn", []string{"lease-old"}, now.Add(time.Second))
+	if err != nil || len(requeued) != 1 || requeued[0].RunID != runOld.ID {
+		t.Fatalf("expected CleanupWorkerLeases scoped to lease-old only, got %+v err=%v", requeued, err)
+	}
+	stillHeld, verr := st.VerifyWorkerLease(ctx, runNew.ID, "worker-reconn", "lease-new")
+	if verr != nil || !stillHeld {
+		t.Fatalf("expected lease-new to remain valid after lease-old cleanup, stillHeld=%v err=%v", stillHeld, verr)
+	}
+	// Cancel intent on lease-new blocks MarkLeasedRunRunning AND ReleaseJobLease re-queueing!
+	cancImm, wID, lID, _, fnd, cerr := st.CancelRunIfUnleased(ctx, runNew.ID, "abort in dispatch", now.Add(2*time.Second))
+	if cerr != nil || !fnd || cancImm || wID != "worker-reconn" || lID != "lease-new" {
+		t.Fatalf("expected CancelRunIfUnleased to return active lease & record intent: canc=%v w=%q l=%q err=%v", cancImm, wID, lID, cerr)
+	}
+	if err := st.MarkLeasedRunRunning(ctx, runNew.ID, "worker-reconn", "lease-new", now.Add(3*time.Second)); err == nil {
+		t.Fatal("expected MarkLeasedRunRunning to fail when cancel_requested=1")
+	}
+	if _, relOK, rerr := st.ReleaseJobLease(ctx, runNew.ID, "worker-reconn", "lease-new", now.Add(3*time.Second)); rerr != nil || relOK {
+		t.Fatalf("expected ReleaseJobLease not to requeue cancelled job: relOK=%v err=%v", relOK, rerr)
+	}
+	postCanc, _, _ := st.GetRun(ctx, runNew.ID)
+	if postCanc.Status != domain.RunStatusCancelled {
+		t.Fatalf("expected released job with cancel_requested=1 to be cancelled, got %s", postCanc.Status)
+	}
 }

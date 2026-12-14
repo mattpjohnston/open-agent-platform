@@ -147,6 +147,23 @@ func TestCronSpecAndSchedule(t *testing.T) {
 	if !bothRestricted.Matches(sunNoon) || !sunSpec.Matches(sunNoon) {
 		t.Fatalf("expected Sunday match on %s", sunNoon)
 	}
+	range17, err := ParseCron("0 12 * * 1-7")
+	if err != nil {
+		t.Fatalf("expected 1-7 dow cron to parse: %v", err)
+	}
+	range07, err := ParseCron("0 12 * * 0-7")
+	if err != nil {
+		t.Fatalf("expected 0-7 dow cron to parse: %v", err)
+	}
+	range57, err := ParseCron("0 12 * * 5-7")
+	if err != nil {
+		t.Fatalf("expected 5-7 dow cron to parse: %v", err)
+	}
+	monNoon := time.Date(2026, 6, 8, 12, 0, 0, 0, time.UTC)
+	friNoon := time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC)
+	if !range17.Matches(sunNoon) || !range17.Matches(monNoon) || !range07.Matches(sunNoon) || !range07.Matches(monNoon) || !range57.Matches(friNoon) || !range57.Matches(sunNoon) || range57.Matches(monNoon) {
+		t.Fatal("Sunday range matching failed for 1-7 / 0-7 / 5-7")
+	}
 
 	// Leap day schedule succeeds via Next, impossible Feb 31 returns false.
 	leapCron, err := ParseCron("0 0 29 2 *")
@@ -202,6 +219,14 @@ func TestCronSpecAndSchedule(t *testing.T) {
 	dupRepos.Repos = []string{"org/repo-a", "org/repo-a"}
 	if dupRepos.Validate() == nil {
 		t.Fatal("expected Schedule with duplicate repos to fail")
+	}
+	tooManyRepos := sched
+	tooManyRepos.Repos = make([]string, MaxScheduleRepos+1)
+	for i := range tooManyRepos.Repos {
+		tooManyRepos.Repos[i] = "org/repo-" + strconv.Itoa(i)
+	}
+	if tooManyRepos.Validate() == nil {
+		t.Fatal("expected Schedule exceeding MaxScheduleRepos to fail")
 	}
 }
 

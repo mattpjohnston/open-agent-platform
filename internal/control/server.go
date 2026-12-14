@@ -116,10 +116,33 @@ type Server struct {
 	httpServer    *http.Server
 }
 
+func hasDistinctWorkerCreds(cfg ServerConfig) (bool, error) {
+	opTok := strings.TrimSpace(cfg.AuthToken)
+	workerTok := strings.TrimSpace(cfg.WorkerAuthToken)
+	if opTok != "" && workerTok != "" && opTok == workerTok {
+		return false, security.InvalidInputError("worker credentials must differ from operator token")
+	}
+	hasWorker := workerTok != ""
+	for _, tok := range cfg.WorkerTokens {
+		t := strings.TrimSpace(tok)
+		if t == "" {
+			continue
+		}
+		if opTok != "" && t == opTok {
+			return false, security.InvalidInputError("worker credentials must differ from operator token")
+		}
+		hasWorker = true
+	}
+	return hasWorker, nil
+}
+
 // NewServer validates cfg and constructs a Server ready to serve HTTP, SSE, and WebSockets.
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Store == nil {
 		return nil, security.InvalidInputError("control server requires non-nil store")
+	}
+	if _, err := hasDistinctWorkerCreds(cfg); err != nil {
+		return nil, err
 	}
 	backstop := cfg.Backstop
 	if backstop == nil {
@@ -210,9 +233,12 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 	if ln == nil {
 		return security.InvalidInputError("server listener must not be nil")
 	}
-	if !isLoopbackNetAddr(ln.Addr()) && strings.TrimSpace(s.cfg.AuthToken) == "" {
-		_ = ln.Close()
-		return security.AuthDeniedError("non-loopback control server requires authentication token")
+	if !isLoopbackNetAddr(ln.Addr()) {
+		hasWorker, _ := hasDistinctWorkerCreds(s.cfg)
+		if strings.TrimSpace(s.cfg.AuthToken) == "" || !hasWorker {
+			_ = ln.Close()
+			return security.AuthDeniedError("non-loopback control server requires operator and worker authentication tokens")
+		}
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -360,9 +386,6 @@ func (s *Server) withWorkerAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		expected := strings.TrimSpace(s.cfg.WorkerAuthToken)
-		if expected == "" {
-			expected = strings.TrimSpace(s.cfg.AuthToken)
-		}
 		if expected == "" || !validBearerToken(hdr, expected) {
 			writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing worker token")
 			return
@@ -949,9 +972,11 @@ func (s *Server) handleGateResolve(w http.ResponseWriter, r *http.Request, appro
 		return
 	}
 	if resumedRec != nil {
-		if serr := s.queue.Enqueue(recordToQueuedJob(*resumedRec)); serr == nil {
-			s.tryDispatch()
+		if qerr := s.queue.EnqueueIdempotent(recordToQueuedJob(*resumedRec)); qerr != nil {
+			writeBoundaryError(w, qerr)
+			return
 		}
+		s.tryDispatch()
 	}
 	s.notifySSE(resolved.RunID)
 	writeControlJSON(w, http.StatusOK, resolved)
@@ -1368,13 +1393,17 @@ func (s *Server) cleanupDisconnectedWorker(workerID string, wc *workerConn) {
 		delete(s.workers, workerID)
 	}
 	orphaned := make([]string, 0, len(wc.assignedRuns))
-	for runID := range wc.assignedRuns {
+	leaseIDs := make([]string, 0, len(wc.assignedRuns))
+	for runID, leaseID := range wc.assignedRuns {
 		orphaned = append(orphaned, runID)
+		if leaseID != "" && leaseID != "reserving" {
+			leaseIDs = append(leaseIDs, leaseID)
+		}
 		delete(s.runWorker, runID)
 	}
 	s.mu.Unlock()
 
-	requeued, err := s.store.CleanupWorkerLeases(context.Background(), workerID, s.now())
+	requeued, err := s.store.CleanupWorkerLeases(context.Background(), workerID, leaseIDs, s.now())
 	if err == nil {
 		for _, rec := range requeued {
 			_ = s.queue.Enqueue(recordToQueuedJob(rec))

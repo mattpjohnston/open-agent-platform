@@ -44,6 +44,28 @@ func parseKeyValuePairs(items []string) (map[string]string, error) {
 	return out, nil
 }
 
+func parseWorkerLabels(items []string) (map[string]map[string]string, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]map[string]string)
+	for _, raw := range items {
+		workerID, kv, ok := strings.Cut(raw, "=")
+		k, v, ok2 := strings.Cut(kv, "=")
+		workerID = strings.TrimSpace(workerID)
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if !ok || !ok2 || workerID == "" || k == "" || v == "" {
+			return nil, security.InvalidInputError("worker label entries must use workerID=key=value format")
+		}
+		if out[workerID] == nil {
+			out[workerID] = make(map[string]string)
+		}
+		out[workerID][k] = v
+	}
+	return out, nil
+}
+
 func doControlRequest(ctx context.Context, serverURL, token, method, apiPath string, reqBody, outDest any) error {
 	base, err := url.Parse(strings.TrimSpace(serverURL))
 	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
@@ -71,7 +93,12 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req) //nolint:gosec // user-configured control plane HTTP URL (2026-12-14)
 	if err != nil {
 		return security.UpstreamFailedError("cannot connect to control server")

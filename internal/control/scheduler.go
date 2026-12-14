@@ -61,9 +61,6 @@ func (cs *CronScheduler) Tick(ctx context.Context, now time.Time) ([]domain.Run,
 		if perr != nil || !spec.Matches(minSlot) {
 			continue
 		}
-		if !sched.LastRunAt.IsZero() && sched.LastRunAt.UTC().Truncate(time.Minute).Equal(minSlot) {
-			continue
-		}
 
 		req := FanOutRequest{
 			Repos:         sched.Repos,

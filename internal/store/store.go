@@ -75,6 +75,6 @@ type Store interface {
 	VerifyWorkerLease(ctx context.Context, runID, workerID, leaseID string) (bool, error)
 	CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, at time.Time) error
 	CancelRunIfUnleased(ctx context.Context, runID, summary string, at time.Time) (bool, string, string, domain.Run, bool, error)
-	CleanupWorkerLeases(ctx context.Context, workerID string, at time.Time) ([]QueuedJobRecord, error)
+	CleanupWorkerLeases(ctx context.Context, workerID string, leaseIDs []string, at time.Time) ([]QueuedJobRecord, error)
 	Close() error
 }

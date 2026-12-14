@@ -85,9 +85,10 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 	stdoutR, stdoutW := io.Pipe()
 	stderrR, stderrW := io.Pipe()
 
+	stdinWriter := newPipeStdinWriter(stdinW)
+
 	var (
-		writeMu sync.Mutex
-		nextID  atomic.Int64
+		nextID atomic.Int64
 
 		pendingMu sync.Mutex
 		pending   = make(map[int64]chan acpRPCEnvelope)
@@ -117,28 +118,19 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 	}
 
 	closeInput := func() error {
-		writeMu.Lock()
-		w := stdinW
-		stdinW = nil
-		writeMu.Unlock()
-		if w != nil {
-			return w.Close()
-		}
-		return nil
+		return stdinWriter.close()
 	}
 
-	writeJSONLine := func(payload any) error {
+	writeJSONLine := func(writeCtx context.Context, payload any) error {
 		encoded, merr := json.Marshal(payload)
 		if merr != nil {
 			return security.InvalidInputError("cannot encode acp json-rpc payload")
 		}
 		encoded = append(encoded, '\n')
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		if stdinW == nil {
-			return security.PluginFailedError("acp input pipe is closed")
-		}
-		if _, werr := stdinW.Write(encoded); werr != nil {
+		if werr := stdinWriter.writeContext(writeCtx, encoded); werr != nil {
+			if errors.Is(werr, context.Canceled) || errors.Is(werr, context.DeadlineExceeded) {
+				return werr
+			}
 			return security.PluginFailedError("cannot write acp json-rpc payload")
 		}
 		return nil
@@ -154,7 +146,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		pendingMu.Unlock()
 	}
 
-	startRPC := func(method string, params any) (int64, chan acpRPCEnvelope, error) {
+	startRPC := func(callCtx context.Context, method string, params any) (int64, chan acpRPCEnvelope, error) {
 		id := nextID.Add(1)
 		respCh := make(chan acpRPCEnvelope, 1)
 
@@ -174,7 +166,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			"method":  method,
 			"params":  params,
 		}
-		if werr := writeJSONLine(req); werr != nil {
+		if werr := writeJSONLine(callCtx, req); werr != nil {
 			pendingMu.Lock()
 			delete(pending, id)
 			pendingMu.Unlock()
@@ -242,7 +234,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 	}
 
 	callRPC := func(callCtx context.Context, method string, params any) (acpRPCEnvelope, error) {
-		id, respCh, rerr := startRPC(method, params)
+		id, respCh, rerr := startRPC(callCtx, method, params)
 		if rerr != nil {
 			return acpRPCEnvelope{}, rerr
 		}
@@ -282,8 +274,9 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		errMu.Unlock()
 		_ = stdoutW.Close()
 		_ = stderrW.Close()
-		_ = closeInput()
 		_ = stdinR.Close()
+		_ = closeInput()
+		stdinWriter.wait()
 	}()
 
 	readersWG.Add(1)
@@ -303,7 +296,8 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		}()
 		readACPLines(stdoutR, sess, pendingMuLock{mu: &pendingMu, pending: pending},
 			func(reqID json.RawMessage) {
-				_ = writeJSONLine(map[string]any{
+				wctx, wcancel := context.WithTimeout(procCtx, acpCancelGrace)
+				_ = writeJSONLine(wctx, map[string]any{
 					"jsonrpc": "2.0",
 					"id":      reqID,
 					"error": map[string]any{
@@ -311,6 +305,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 						"message": "method not found",
 					},
 				})
+				wcancel()
 			},
 			func(perr error) {
 				recordProtocolErr(perr)
@@ -402,14 +397,27 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 	sess.closeInputFn = closeInput
 	sess.stopFn = func(stopCtx context.Context) error {
 		sess.beginStopping()
-		_ = writeJSONLine(map[string]any{
+		cancelWriteCtx, cancelWriteCancel := context.WithTimeout(stopCtx, acpCancelGrace)
+		werr := writeJSONLine(cancelWriteCtx, map[string]any{
 			"jsonrpc": "2.0",
 			"method":  "session/cancel",
 			"params": map[string]string{
 				"sessionId": sessionID,
 			},
 		})
+		cancelWriteCancel()
 		_ = closeInput()
+
+		if werr != nil {
+			cancel()
+			select {
+			case <-sess.done:
+				return nil
+			case <-stopCtx.Done():
+				sess.abortWaiters()
+				return stopCtx.Err()
+			}
+		}
 
 		graceTimer := time.NewTimer(acpCancelGrace)
 		defer graceTimer.Stop()
@@ -442,7 +450,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		// Dispatch initial prompt synchronously before Start returns so immediate
 		// SendInput / CloseInput calls cannot overtake it on slow runners.
 		var serr error
-		initID, initRespCh, serr = startRPC("session/prompt", map[string]any{
+		initID, initRespCh, serr = startRPC(procCtx, "session/prompt", map[string]any{
 			"sessionId": sessionID,
 			"prompt": []map[string]string{
 				{"type": "text", "text": cfg.Prompt},

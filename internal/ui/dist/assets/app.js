@@ -4,6 +4,7 @@ let engine = createFallbackEngine();
 let selectedRunId = "";
 let events = [];
 let streamAbort = null;
+let selectGeneration = 0;
 let diffText = "";
 function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -242,7 +243,8 @@ function connectEventStream(runId) {
     };
     void runLoop();
 }
-async function selectRun(runId) {
+export async function selectRun(runId) {
+    const gen = ++selectGeneration;
     selectedRunId = runId;
     setRunRoute(runId);
     const token = getToken();
@@ -250,8 +252,8 @@ async function selectRun(runId) {
     if (titleEl) {
         titleEl.textContent = runId ? `Run ${runId}` : "Select a run";
     }
+    closeEventStream();
     if (!runId) {
-        closeEventStream();
         events = [];
         renderTranscript();
         renderDiff("");
@@ -264,6 +266,9 @@ async function selectRun(runId) {
             getRunDiff(runId, token),
             listGates(runId, token),
         ]);
+        if (gen !== selectGeneration || selectedRunId !== runId) {
+            return;
+        }
         if (titleEl) {
             titleEl.textContent = `${run.id} · ${run.mode} · ${run.status} (${run.repo})`;
         }
@@ -274,6 +279,9 @@ async function selectRun(runId) {
         connectEventStream(runId);
     }
     catch (err) {
+        if (gen !== selectGeneration || selectedRunId !== runId) {
+            return;
+        }
         setStatusNotice(`Failed to load run ${runId}: ${String(err)}`);
     }
 }
@@ -326,6 +334,37 @@ async function init() {
         wasmPill.textContent = engine.isWasmBacked ? "WASM Accelerated" : "JS Fallback";
     }
     selectedRunId = parseRunRoute();
+    const tokenInput = document.getElementById("token-input");
+    if (tokenInput && getToken()) {
+        tokenInput.value = getToken();
+    }
+    const authForm = document.getElementById("auth-form");
+    authForm?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const tok = tokenInput?.value.trim() ?? "";
+        if (tok) {
+            sessionStorage.setItem("oap_api_token", tok);
+            setStatusNotice("API token saved for session");
+        }
+        else {
+            sessionStorage.removeItem("oap_api_token");
+            setStatusNotice("API token cleared");
+        }
+        const hadSelected = Boolean(selectedRunId);
+        await refreshAll();
+        if (hadSelected && selectedRunId) {
+            await selectRun(selectedRunId);
+        }
+    });
+    const tokenClearBtn = document.getElementById("token-clear-btn");
+    tokenClearBtn?.addEventListener("click", async () => {
+        sessionStorage.removeItem("oap_api_token");
+        if (tokenInput) {
+            tokenInput.value = "";
+        }
+        setStatusNotice("API token cleared");
+        await refreshAll();
+    });
     const searchInput = document.getElementById("search-input");
     searchInput?.addEventListener("input", () => renderTranscript());
     const shareBtn = document.getElementById("copy-link-btn");

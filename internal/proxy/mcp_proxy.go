@@ -239,9 +239,29 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rpcReq, canonicalReqBytes, err := decodeStrictMCPRequest(rawReq)
+	rpcReq, rootObj, canonicalReqBytes, err := decodeStrictMCPRequest(rawReq)
 	if err != nil {
 		p.writeDeniedAudit(w, http.StatusBadRequest, "invalid_input", "mcp request must be unambiguous JSON-RPC 2.0", serverName, "")
+		return
+	}
+	if err := p.checkByteSliceSecrets(canonicalReqBytes, nil); err != nil {
+		code := "secret_detected"
+		msg := "mcp request blocked by host secret guard"
+		if errors.Is(err, security.ErrCanaryLeak) {
+			code = "canary_leak"
+			msg = "mcp request blocked by canary guard"
+		}
+		p.writeDeniedAudit(w, http.StatusForbidden, code, msg, serverName, "")
+		return
+	}
+	if err := p.walkJSONValueSecrets(rootObj, nil, 0); err != nil {
+		code := "secret_detected"
+		msg := "mcp request blocked by host secret guard"
+		if errors.Is(err, security.ErrCanaryLeak) {
+			code = "canary_leak"
+			msg = "mcp request blocked by canary guard"
+		}
+		p.writeDeniedAudit(w, http.StatusForbidden, code, msg, serverName, "")
 		return
 	}
 	if !isAllowedMCPMethod(rpcReq.Method) {
@@ -285,9 +305,13 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := p.checkOutboundResponse(respBytes, knownSecrets); err != nil {
 		code := "secret_detected"
 		msg := "mcp response blocked by host secret guard"
-		if errors.Is(err, security.ErrCanaryLeak) {
+		switch {
+		case errors.Is(err, security.ErrCanaryLeak):
 			code = "canary_leak"
 			msg = "mcp response blocked by canary guard"
+		case errors.Is(err, security.ErrInvalidInput):
+			code = "invalid_input"
+			msg = "mcp response rejected by depth or encoding policy"
 		}
 		p.writeDeniedAudit(w, http.StatusBadGateway, code, msg, serverName, rpcReq.Method)
 		return
@@ -303,9 +327,13 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := p.checkOutboundResponse(respBytes, knownSecrets); err != nil {
 			code := "secret_detected"
 			msg := "mcp response blocked by host secret guard"
-			if errors.Is(err, security.ErrCanaryLeak) {
+			switch {
+			case errors.Is(err, security.ErrCanaryLeak):
 				code = "canary_leak"
 				msg = "mcp response blocked by canary guard"
+			case errors.Is(err, security.ErrInvalidInput):
+				code = "invalid_input"
+				msg = "mcp response rejected by depth or encoding policy"
 			}
 			p.writeDeniedAudit(w, http.StatusBadGateway, code, msg, serverName, rpcReq.Method)
 			return
@@ -485,34 +513,34 @@ type parsedMCPRequest struct {
 	HasToolName bool
 }
 
-func decodeStrictMCPRequest(raw []byte) (parsedMCPRequest, []byte, error) {
+func decodeStrictMCPRequest(raw []byte) (parsedMCPRequest, map[string]any, []byte, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return parsedMCPRequest{}, nil, errors.New("empty json-rpc body")
+		return parsedMCPRequest{}, nil, nil, errors.New("empty json-rpc body")
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 
 	val, err := decodeStrictJSONValue(dec, 0)
 	if err != nil {
-		return parsedMCPRequest{}, nil, err
+		return parsedMCPRequest{}, nil, nil, err
 	}
 	if tok, err := dec.Token(); !errors.Is(err, io.EOF) {
 		_ = tok
-		return parsedMCPRequest{}, nil, errors.New("trailing tokens after json-rpc body")
+		return parsedMCPRequest{}, nil, nil, errors.New("trailing tokens after json-rpc body")
 	}
 
 	rootObj, ok := val.(map[string]any)
 	if !ok {
-		return parsedMCPRequest{}, nil, errors.New("json-rpc request must be object")
+		return parsedMCPRequest{}, nil, nil, errors.New("json-rpc request must be object")
 	}
 	ver, ok := rootObj["jsonrpc"].(string)
 	if !ok || ver != "2.0" {
-		return parsedMCPRequest{}, nil, errors.New("jsonrpc version must be 2.0")
+		return parsedMCPRequest{}, nil, nil, errors.New("jsonrpc version must be 2.0")
 	}
 	method, ok := rootObj["method"].(string)
 	if !ok || strings.TrimSpace(method) == "" {
-		return parsedMCPRequest{}, nil, errors.New("json-rpc method must be string")
+		return parsedMCPRequest{}, nil, nil, errors.New("json-rpc method must be string")
 	}
 
 	out := parsedMCPRequest{Method: method}
@@ -525,14 +553,14 @@ func decodeStrictMCPRequest(raw []byte) (parsedMCPRequest, []byte, error) {
 		case string, json.Number, nil:
 			canon["id"] = idVal
 		default:
-			return parsedMCPRequest{}, nil, errors.New("invalid json-rpc id type")
+			return parsedMCPRequest{}, nil, nil, errors.New("invalid json-rpc id type")
 		}
 	}
 	if paramsVal, hasParams := rootObj["params"]; hasParams {
 		if method == "tools/call" {
 			paramsMap, isObj := paramsVal.(map[string]any)
 			if !isObj {
-				return parsedMCPRequest{}, nil, errors.New("tools/call params must be object")
+				return parsedMCPRequest{}, nil, nil, errors.New("tools/call params must be object")
 			}
 			if toolName, hasName := paramsMap["name"].(string); hasName && toolName != "" {
 				out.ToolName = toolName
@@ -544,9 +572,9 @@ func decodeStrictMCPRequest(raw []byte) (parsedMCPRequest, []byte, error) {
 
 	canonBytes, err := json.Marshal(canon)
 	if err != nil {
-		return parsedMCPRequest{}, nil, err
+		return parsedMCPRequest{}, nil, nil, err
 	}
-	return out, canonBytes, nil
+	return out, rootObj, canonBytes, nil
 }
 
 func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
@@ -612,6 +640,16 @@ func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 	}
 }
 
+func isCredentialAllowlistEnvName(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	for _, needle := range []string{"TOKEN", "SECRET", "KEY", "PASS", "AUTH", "CRED", "COOKIE", "BEARER"} {
+		if strings.Contains(upper, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *MCPProxy) collectKnownSecrets(active mcpServerEntry) [][]byte {
 	seen := make(map[string]struct{})
 	addCred := func(raw string, minLen int) {
@@ -630,7 +668,11 @@ func (p *MCPProxy) collectKnownSecrets(active mcpServerEntry) [][]byte {
 			if k == "PATH" {
 				continue
 			}
-			addCred(p.lookupEnv(k), 8)
+			minLen := 8
+			if isCredentialAllowlistEnvName(k) {
+				minLen = 1
+			}
+			addCred(p.lookupEnv(k), minLen)
 		}
 	}
 	addServer(active.spec)
@@ -651,10 +693,10 @@ func (p *MCPProxy) checkOutboundResponse(raw []byte, secrets [][]byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var parsed any
-	if err := dec.Decode(&parsed); err == nil {
-		return p.walkJSONValueSecrets(parsed, secrets, 0)
+	if err := dec.Decode(&parsed); err != nil {
+		return security.InvalidInputError("malformed json in mcp response")
 	}
-	return nil
+	return p.walkJSONValueSecrets(parsed, secrets, 0)
 }
 
 func (p *MCPProxy) checkByteSliceSecrets(data []byte, secrets [][]byte) error {
@@ -677,7 +719,7 @@ func (p *MCPProxy) checkByteSliceSecrets(data []byte, secrets [][]byte) error {
 
 func (p *MCPProxy) walkJSONValueSecrets(v any, secrets [][]byte, depth int) error {
 	if depth > maxMCPJSONDepth {
-		return nil
+		return security.InvalidInputError("json nesting depth exceeded")
 	}
 	switch typed := v.(type) {
 	case string:
