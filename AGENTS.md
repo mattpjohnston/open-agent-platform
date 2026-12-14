@@ -4,13 +4,15 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 
 ## Layout
 
-- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `--json`).
-- `internal/domain`: Pure zero-I/O value types, lifecycle state machine, and refinement types (`RunID`, `SafeRelPath`, `ValidPolicy`).
+- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `--json`).
+- `internal/domain`: Pure zero-I/O value types, lifecycle state machines, and refinement types (`RunID`, `GateID`, `SafeRelPath`, `ValidPolicy`).
 - `internal/security`: Linear-time RE2 `SecretBackstop`, egress symlink/canary checks, value-free errors, runtime `CheckInvariant`, JSONL `AuditLog`.
 - `internal/proxy`: Host UDS proxy, provider registry, YAML config, `oap.plugin.v1` signer hook, chore circuit breaker, `oap shim`.
-- `internal/store`: Pure-Go SQLite WAL store (`modernc.org/sqlite`) + JSONL transcripts and verified diffs.
+- `internal/store`: Pure-Go SQLite WAL store (`modernc.org/sqlite`), JSONL transcripts, verified diffs, and typed governance gates.
 - `internal/sandbox`: Host-trusted snapshot worktrees, `.oap.yaml`, `docker`/`direct`/`command` runners.
 - `internal/harness`: Streaming `exec` and ACP (`acp`) adapters with redaction and canary abort.
+- `internal/gate`: Diff path-scope guard, `PacingBudget` backpressure, `publish_window` evaluator, typed human-attention queue.
+- `internal/scm`: Pluggable publishers (`git-local`, `github` with host `GIT_ASKPASS`, `oap.plugin.v1` `command`) and split-credential publish pipeline.
 - `tools/`: Zero-external-dep Go AST tools (`archcheck`, `codemod`, `mutate`).
 - `formal/smt/`: Z3 SMT-LIB2 proofs (`./scripts/verify-formal`).
 - `evals/`: Deterministic and agent-comparison evaluation suite (`./scripts/eval`).

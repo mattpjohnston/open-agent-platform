@@ -74,6 +74,18 @@ var (
 			"internal/security": true,
 			"internal/sandbox":  true,
 		},
+		"internal/gate": {
+			"internal/domain":   true,
+			"internal/security": true,
+			"internal/store":    true,
+		},
+		"internal/scm": {
+			"internal/domain":   true,
+			"internal/security": true,
+			"internal/store":    true,
+			"internal/sandbox":  true,
+			"internal/gate":     true,
+		},
 		"cmd/oap": {
 			"internal/domain":   true,
 			"internal/security": true,
@@ -81,6 +93,8 @@ var (
 			"internal/proxy":    true,
 			"internal/sandbox":  true,
 			"internal/harness":  true,
+			"internal/gate":     true,
+			"internal/scm":      true,
 		},
 		"tools/archcheck": {},
 		"tools/codemod":   {},
@@ -100,6 +114,8 @@ var (
 			"gopkg.in/yaml.v3": true,
 		},
 		"internal/harness": {},
+		"internal/gate":    {},
+		"internal/scm":     {},
 		"cmd/oap": {
 			"github.com/spf13/cobra": true,
 		},
@@ -117,6 +133,8 @@ var (
 		"UpstreamFailedError": 0,
 		"PluginFailedError":   0,
 		"SymlinkBlockedError": 0,
+		"GateBlockedError":    0,
+		"VerifyFailedError":   0,
 		"CheckInvariant":      1,
 	}
 
@@ -135,6 +153,10 @@ var (
 		"Stop": true, "Rewrite": true, "AllowedPath": true, "ParseUsage": true,
 		"CreateRun": true, "UpdateRun": true, "GetRun": true, "ListRuns": true,
 		"AppendEvent": true, "ListEvents": true, "SaveDiff": true, "GetDiff": true,
+		"CreateGate": true, "GetGate": true, "ListGates": true, "ResolveGate": true,
+		"CountPendingGates": true, "RecordOutboundEvent": true, "CountOutboundEventsSince": true,
+		"GetGateStats": true,
+		"FetchMirror":  true, "PushBranch": true, "OpenPR": true, "Comment": true,
 		"ServeHTTP": true,
 	}
 

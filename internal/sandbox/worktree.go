@@ -104,10 +104,10 @@ func CreateSnapshot(ctx context.Context, runID, repoDir, workRoot string) (*Snap
 	if err != nil {
 		return nil, security.InvalidInputError("cannot archive repository HEAD commit")
 	}
-	if err := extractTarArchiveSafe(archiveBytes, snap.BaseDir); err != nil {
+	if err := ExtractTarArchiveSafe(archiveBytes, snap.BaseDir); err != nil {
 		return nil, err
 	}
-	if err := extractTarArchiveSafe(archiveBytes, snap.WorkDir); err != nil {
+	if err := ExtractTarArchiveSafe(archiveBytes, snap.WorkDir); err != nil {
 		return nil, err
 	}
 
@@ -156,7 +156,9 @@ func (s *Snapshot) Cleanup() error {
 	return os.RemoveAll(s.RootDir)
 }
 
-func extractTarArchiveSafe(archive []byte, dstRoot string) error {
+// ExtractTarArchiveSafe unpacks a trusted tar stream into dstRoot while rejecting
+// traversal paths and oversized regular file entries.
+func ExtractTarArchiveSafe(archive []byte, dstRoot string) error {
 	tr := tar.NewReader(bytes.NewReader(archive))
 	for {
 		hdr, err := tr.Next()
@@ -217,6 +219,14 @@ func extractTarArchiveSafe(archive []byte, dstRoot string) error {
 // VerifyCleanWorkspaceTree verifies tree has no banned .mcp.json files,
 // no nested .git files/directories, and no escaping/looping/broken symlinks outside top-level .git.
 func VerifyCleanWorkspaceTree(root string) error {
+	root = filepath.Clean(root)
+	info, err := os.Lstat(root)
+	if err != nil {
+		return security.SymlinkBlockedError("unreadable_workspace")
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return security.SymlinkBlockedError("workspace_root_symlink")
+	}
 	return walkNonGitTree(root, func(_ string, d fs.DirEntry, fullPath string) error {
 		if strings.EqualFold(d.Name(), ".mcp.json") {
 			return security.PathDeniedError("workspace contains banned .mcp.json")

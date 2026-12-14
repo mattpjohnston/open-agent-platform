@@ -546,7 +546,12 @@ func TestShimZeroGoroutineCountLeak(t *testing.T) {
 	}
 	reg := proxy.NewRegistry()
 	_ = reg.Register(prov)
-	sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg})
+	// Disable upstream keep-alives on the proxy transport so DefaultMaxIdleConnsPerHost=2
+	// pool growth between warmup and subsequent runs does not mask RunShim goroutine counts.
+	sockPath := startTestProxy(t, proxy.ServerConfig{
+		Registry:  reg,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	})
 
 	exePath, err := os.Executable()
 	if err != nil {

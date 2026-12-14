@@ -16,6 +16,25 @@ func hasASCIIControlChars(s string) bool {
 	return false
 }
 
+// isValidEntityID checks `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` with no "..".
+func isValidEntityID(raw string) bool {
+	if len(raw) == 0 || len(raw) > 64 || strings.Contains(raw, "..") {
+		return false
+	}
+	first := raw[0]
+	if (first < 'a' || first > 'z') && (first < 'A' || first > 'Z') && (first < '0' || first > '9') {
+		return false
+	}
+	for i := 1; i < len(raw); i++ {
+		b := raw[i]
+		isAlnum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if !isAlnum && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 // RunID is a refinement type wrapping a validated non-empty run identifier.
 type RunID struct {
 	value string
@@ -23,25 +42,32 @@ type RunID struct {
 
 // NewRunID validates raw as a safe run identifier (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, no "..").
 func NewRunID(raw string) (RunID, error) {
-	if len(raw) == 0 || len(raw) > 64 || strings.Contains(raw, "..") {
+	if !isValidEntityID(raw) {
 		return RunID{}, errors.New("invalid run id")
-	}
-	first := raw[0]
-	if (first < 'a' || first > 'z') && (first < 'A' || first > 'Z') && (first < '0' || first > '9') {
-		return RunID{}, errors.New("invalid run id")
-	}
-	for i := 1; i < len(raw); i++ {
-		b := raw[i]
-		isAlnum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-		if !isAlnum && b != '.' && b != '_' && b != '-' {
-			return RunID{}, errors.New("invalid run id")
-		}
 	}
 	return RunID{value: raw}, nil
 }
 
 // String returns the validated run identifier string.
 func (id RunID) String() string {
+	return id.value
+}
+
+// GateID is a refinement type wrapping a validated non-empty gate identifier.
+type GateID struct {
+	value string
+}
+
+// NewGateID validates raw as a safe gate identifier (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, no "..").
+func NewGateID(raw string) (GateID, error) {
+	if !isValidEntityID(raw) {
+		return GateID{}, errors.New("invalid gate id")
+	}
+	return GateID{value: raw}, nil
+}
+
+// String returns the validated gate identifier string.
+func (id GateID) String() string {
 	return id.value
 }
 

@@ -38,12 +38,12 @@
     },
     {
       "id": "diff_allowlist_hardening",
-      "prompt": "Ensure plugin diff validator enforces regular-file octal modes and rejects symlink/mcp/git bypasses.",
+      "prompt": "Ensure shared diff validator enforces regular-file octal modes and rejects symlink/mcp/git bypasses.",
       "graders": [
         ["go", "test", "-run", "TestDifferentialPluginDiffAgainstGitApply", "./internal/sandbox"]
       ],
       "negative_control": {
-        "file": "internal/sandbox/command.go",
+        "file": "internal/security/diff.go",
         "find": "return (parsed &^ 0o777) == 0o100000",
         "replace": "_ = parsed\n\treturn true"
       }
@@ -58,6 +58,19 @@
       "negative_control": {
         "create_file": "internal/proxy/eval_bad_eq.go",
         "content": "package proxy\n\nimport \"github.com/mattpjohnston/open-agent-platform/internal/security\"\n\nfunc evalBadEq(err error) bool {\n\treturn err == security.ErrUnauthorized\n}\n"
+      }
+    },
+    {
+      "id": "gate_scope_deny_precedence",
+      "prompt": "Ensure denied_paths always override allowed_paths in gate path-scope evaluation and gate_governance.smt2 stays proved.",
+      "graders": [
+        ["go", "test", "-run", "TestEvaluateDiffScopeContracts", "./internal/gate"],
+        ["z3", "formal/smt/gate_governance.smt2"]
+      ],
+      "negative_control": {
+        "file": "internal/gate/scope.go",
+        "find": "if matchesAnyGlob(deniedPats, f) {\n\t\t\tdenied = append(denied, f)\n\t\t\tcontinue\n\t\t}",
+        "replace": "if matchesAnyGlob(deniedPats, f) {\n\t\t\t_ = denied\n\t\t}"
       }
     }
   ]

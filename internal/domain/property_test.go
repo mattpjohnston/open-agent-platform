@@ -103,5 +103,18 @@ func TestPropertyDomainPolicyAndStateMachine(t *testing.T) {
 		if _, err := NewSafeRelPath(picked); err == nil {
 			t.Fatalf("seed=%d iter=%d: expected SafeRelPath rejection for %q", seed, i, picked)
 		}
+
+		// GateDecision transitions are strictly monotonic from pending to terminal states.
+		decisions := []GateDecision{GateDecisionPending, GateDecisionApproved, GateDecisionRejected}
+		dFrom := decisions[rng.IntN(len(decisions))]
+		dTo := decisions[rng.IntN(len(decisions))]
+		if dFrom.IsTerminal() && dFrom.CanTransitionTo(dTo) {
+			t.Fatalf("seed=%d iter=%d: terminal gate %q permitted transition to %q", seed, i, dFrom, dTo)
+		}
+		if !dFrom.CanTransitionTo(GateDecisionPending) {
+			// always true
+		} else {
+			t.Fatalf("seed=%d iter=%d: gate must never transition back to pending", seed, i)
+		}
 	}
 }

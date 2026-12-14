@@ -1,0 +1,13 @@
+{
+  "total": 2,
+  "pending": 1,
+  "approved": 1,
+  "rejected": 0,
+  "by_kind": {
+    "accountability": 0,
+    "meat_proxy": 1,
+    "taste": 1
+  },
+  "meat_proxy_count": 1,
+  "meat_proxy_ratio": 0.5
+}

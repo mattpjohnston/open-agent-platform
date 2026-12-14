@@ -53,6 +53,8 @@ func TestBoundaryErrorAndInvariants(t *testing.T) {
 		{InvalidInputError("bad arg"), ErrInvalidInput, "bad arg"},
 		{UpstreamFailedError("bad gateway"), ErrUpstreamFailed, "bad gateway"},
 		{PluginFailedError("plugin died"), ErrPluginFailed, "plugin died"},
+		{GateBlockedError("pacing saturated"), ErrGateBlocked, "pacing saturated"},
+		{VerifyFailedError("repo tests failed"), ErrVerifyFailed, "repo tests failed"},
 	}
 	for _, tc := range cases {
 		if !errors.Is(tc.err, tc.sentinel) {

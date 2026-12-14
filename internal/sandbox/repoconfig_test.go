@@ -45,6 +45,18 @@ verify: ./scripts/test
 harness: acp
 allowed_paths:
   - internal/**
+denied_paths:
+  - .github/**
+pacing_budget:
+  max_pending_per_human: 3
+  max_outbound_per_channel_hour: 5
+publish_window:
+  timezone: America/Los_Angeles
+  days:
+    - mon
+    - tue
+  start: "09:00"
+  end: "17:00"
 `
 		if err := os.WriteFile(filepath.Join(dir, ".oap.yaml"), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -55,6 +67,9 @@ allowed_paths:
 		}
 		if cfg.Image != "alpine:latest" || cfg.Harness != "acp" || cfg.Verify != "./scripts/test" || len(cfg.Setup) != 1 {
 			t.Fatalf("unexpected decoded config: %+v", cfg)
+		}
+		if cfg.PacingBudget == nil || cfg.PacingBudget.MaxPendingPerHuman != 3 || cfg.PublishWindow == nil || cfg.PublishWindow.Timezone != "America/Los_Angeles" {
+			t.Fatalf("unexpected decoded governance fields: %+v", cfg)
 		}
 	})
 
