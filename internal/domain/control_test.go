@@ -133,10 +133,30 @@ func TestCronSpecAndSchedule(t *testing.T) {
 		t.Fatalf("unexpected next fire time: ok=%v next=%s", ok, next)
 	}
 
-	// Standard cron OR semantics when both DOM and DOW are explicitly restricted.
+	// Standard cron OR semantics when both DOM and DOW are explicitly restricted,
+	// while */N wildcards retain AND semantics (matching Vixie cron / cronie).
 	bothRestricted, err := ParseCron("0 12 15 * 0")
 	if err != nil {
 		t.Fatal(err)
+	}
+	stepWildDow, err := ParseCron("0 9 */2 * 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepWildDom, err := ParseCron("0 9 15 * */2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	monOdd := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)  // Monday June 1 (odd day)
+	wedOdd := time.Date(2026, 6, 3, 9, 0, 0, 0, time.UTC)  // Wednesday June 3 (odd day, not Monday)
+	monEven := time.Date(2026, 6, 8, 9, 0, 0, 0, time.UTC) // Monday June 8 (even day)
+	if !stepWildDow.Matches(monOdd) || stepWildDow.Matches(wedOdd) || stepWildDow.Matches(monEven) {
+		t.Fatalf("expected 0 9 */2 * 1 to use AND wildcard semantics (only Monday on odd days)")
+	}
+	satFifteenth := time.Date(2026, 8, 15, 9, 0, 0, 0, time.UTC) // Saturday Aug 15 (DOW=6, matches */2 & day 15)
+	friFifteenth := time.Date(2026, 5, 15, 9, 0, 0, 0, time.UTC) // Friday May 15 (DOW=5, skips */2 despite day 15)
+	if !stepWildDom.Matches(satFifteenth) || stepWildDom.Matches(friFifteenth) {
+		t.Fatalf("expected 0 9 15 * */2 to use AND wildcard semantics")
 	}
 	// Sunday not the 15th should match via DOW=7->0.
 	sunSpec, err := ParseCron("0 12 * * 7")

@@ -1324,3 +1324,266 @@ func TestWorkerPreAssignCancelAndFullSteerQueue(t *testing.T) {
 		t.Fatalf("worker exited with error: %v", err)
 	}
 }
+
+type inspectCtxSteerExec struct {
+	events       chan domain.Event
+	seenDeadline atomic.Bool
+	delivered    chan struct{}
+	closeOnce    sync.Once
+}
+
+func (s *inspectCtxSteerExec) Events() <-chan domain.Event { return s.events }
+func (s *inspectCtxSteerExec) SendSteer(ctx context.Context, _ domain.SteerMessage) error {
+	if _, ok := ctx.Deadline(); ok {
+		s.seenDeadline.Store(true)
+	}
+	close(s.delivered)
+	return nil
+}
+func (s *inspectCtxSteerExec) Wait() (int, string, []byte, error) {
+	<-s.delivered
+	s.closeOnce.Do(func() { close(s.events) })
+	return 0, "ok", nil, nil
+}
+
+type inspectCtxExecutor struct {
+	exec *inspectCtxSteerExec
+}
+
+func (e *inspectCtxExecutor) StartJob(context.Context, control.QueuedJob) (control.JobExecution, error) {
+	return e.exec, nil
+}
+
+func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T) {
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	opTok := synthControlSecret(t, "oapop_")
+	wrkTok := synthControlSecret(t, "oapwrk_")
+
+	if _, err := control.NewServer(control.ServerConfig{
+		Store:                  st,
+		WorkerHeartbeatTimeout: -time.Second,
+	}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for negative WorkerHeartbeatTimeout, got %v", err)
+	}
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:                  st,
+		AuthToken:              opTok,
+		WorkerAuthToken:        wrkTok,
+		WorkerHeartbeatTimeout: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	// 1. Verify SendSteer receives job lifecycle context with no hardcoded 2s deadline.
+	t.Run("steer context has no artificial deadline", func(t *testing.T) {
+		steerExec := &inspectCtxSteerExec{
+			events:    make(chan domain.Event),
+			delivered: make(chan struct{}),
+		}
+		defer func() { steerExec.closeOnce.Do(func() { close(steerExec.events) }) }()
+		var sawDelivered atomic.Bool
+		wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, aerr := websocket.Accept(w, r, nil)
+			if aerr != nil {
+				return
+			}
+			defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
+			ctx := r.Context()
+			_, _, _ = conn.Read(ctx) // register
+			assignRaw, _ := json.Marshal(control.WSMessage{
+				Type:    "job_assign",
+				LeaseID: "lease-nodl",
+				Job: &control.QueuedJob{
+					RunID:   "run-nodl",
+					LeaseID: "lease-nodl",
+					Mode:    domain.RunModeCraft,
+					Repo:    "/tmp/r",
+					Command: []string{"echo", "ok"},
+				},
+			})
+			_ = conn.Write(ctx, websocket.MessageText, assignRaw)
+			for {
+				_, raw, rerr := conn.Read(ctx)
+				if rerr != nil {
+					return
+				}
+				var msg control.WSMessage
+				if json.Unmarshal(raw, &msg) != nil {
+					continue
+				}
+				if msg.Type == "job_start" {
+					steerRaw, _ := json.Marshal(control.WSMessage{
+						Type:    "job_steer",
+						LeaseID: "lease-nodl",
+						Steer: &domain.SteerMessage{
+							ID:        "s-nodl",
+							RunID:     "run-nodl",
+							Author:    "op",
+							Content:   "continue",
+							CreatedAt: time.Now().UTC(),
+						},
+					})
+					_ = conn.Write(ctx, websocket.MessageText, steerRaw)
+				} else if msg.Type == "job_event" && msg.Event != nil && msg.Event.Type == "steer.delivered" {
+					sawDelivered.Store(true)
+					return
+				}
+			}
+		}))
+		defer wsSrv.Close()
+
+		wCtx, wCancel := context.WithCancel(context.Background())
+		wrk, werr := control.NewWorker(control.WorkerConfig{
+			ID:        "worker-nodl",
+			ServerURL: wsSrv.URL,
+			AuthToken: wrkTok,
+			Executor:  &inspectCtxExecutor{exec: steerExec},
+		})
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		doneCh := make(chan error, 1)
+		go func() { doneCh <- wrk.Start(wCtx) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && !sawDelivered.Load() {
+			time.Sleep(15 * time.Millisecond)
+		}
+		wCancel()
+		if err := <-doneCh; err != nil {
+			t.Fatal(err)
+		}
+		if !sawDelivered.Load() {
+			t.Fatal("expected steer.delivered event")
+		}
+		if steerExec.seenDeadline.Load() {
+			t.Fatal("SendSteer context unexpectedly carried a deadline in craft mode")
+		}
+	})
+
+	// 2. Connect a silent stalled WebSocket worker holding a leased job; server must evict on
+	//    heartbeat timeout, release the lease, and allow reconnect with the same worker ID.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/worker"
+	stallConn, stallResp, err := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + wrkTok}},
+	})
+	if stallResp != nil && stallResp.Body != nil {
+		_ = stallResp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stallConn.Close(websocket.StatusNormalClosure, "") }()
+
+	regMsg, _ := json.Marshal(control.WSMessage{
+		Type:   "worker_register",
+		Worker: &domain.WorkerInfo{ID: "worker-stall", Status: "online", MaxConcurrent: 1},
+	})
+	if werr := stallConn.Write(context.Background(), websocket.MessageText, regMsg); werr != nil {
+		t.Fatal(werr)
+	}
+
+	repo := initTempGitRepo(t, false)
+	createBody, _ := json.Marshal(control.FanOutRequest{
+		Repos:   []string{repo},
+		Mode:    domain.RunModeCraft,
+		Harness: "exec",
+		Command: []string{"echo", "recovered-from-stall"},
+	})
+	createReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs", bytes.NewReader(createBody))
+	createReq.Header.Set("Authorization", "Bearer "+opTok)
+	createReq.Header.Set("Content-Type", "application/json")
+	createResp, err := ts.Client().Do(createReq) //nolint:gosec // test loopback URL (2026-12-14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var createOut struct {
+		Run domain.Run `json:"run"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&createOut)
+	_ = createResp.Body.Close()
+
+	// Drain initial job_assign so stallConn received the lease, then stop reading/sending heartbeats.
+	readCtx, readCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_, assignRaw, err := stallConn.Read(readCtx)
+	readCancel()
+	if err != nil || !strings.Contains(string(assignRaw), "job_assign") {
+		t.Fatalf("expected job_assign on silent worker, err=%v raw=%s", err, string(assignRaw))
+	}
+
+	// Wait for heartbeat timeout (~150ms) to evict worker-stall from /api/v1/workers.
+	evicted := false
+	evictDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(evictDeadline) {
+		wReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/workers", nil)
+		wReq.Header.Set("Authorization", "Bearer "+opTok)
+		wResp, werr := ts.Client().Do(wReq) //nolint:gosec // test loopback URL (2026-12-14)
+		if werr == nil {
+			raw, _ := io.ReadAll(wResp.Body)
+			_ = wResp.Body.Close()
+			if !strings.Contains(string(raw), `"worker-stall"`) {
+				evicted = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !evicted {
+		t.Fatal("stalled worker was not evicted after WorkerHeartbeatTimeout")
+	}
+
+	// Reconnect healthy worker with the SAME ID; duplicate restriction must be cleared and requeued job must run.
+	wCtx, wCancel := context.WithCancel(context.Background())
+	healthyWorker, err := control.NewWorker(control.WorkerConfig{
+		ID:                "worker-stall",
+		ServerURL:         ts.URL,
+		AuthToken:         wrkTok,
+		HeartbeatInterval: 40 * time.Millisecond,
+		Executor:          &control.LocalSandboxExecutor{WorkRoot: t.TempDir(), AllowAnyRepo: true, Runner: &sandbox.DirectRunner{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hwDone := make(chan error, 1)
+	go func() { hwDone <- healthyWorker.Start(wCtx) }()
+	defer func() {
+		wCancel()
+		if err := <-hwDone; err != nil {
+			t.Errorf("healthy worker exited with error: %v", err)
+		}
+	}()
+
+	succeeded := false
+	runDeadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(runDeadline) {
+		rReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/runs/"+createOut.Run.ID, nil)
+		rReq.Header.Set("Authorization", "Bearer "+opTok)
+		rResp, rerr := ts.Client().Do(rReq) //nolint:gosec // test loopback URL (2026-12-14)
+		if rerr == nil {
+			var run domain.Run
+			_ = json.NewDecoder(rResp.Body).Decode(&run)
+			_ = rResp.Body.Close()
+			if run.Status == domain.RunStatusSucceeded {
+				succeeded = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !succeeded {
+		t.Fatal("expected reconnected worker-stall to run requeued job to completion")
+	}
+}

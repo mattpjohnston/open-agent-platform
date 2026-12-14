@@ -450,7 +450,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		// Dispatch initial prompt synchronously before Start returns so immediate
 		// SendInput / CloseInput calls cannot overtake it on slow runners.
 		var serr error
-		initID, initRespCh, serr = startRPC(procCtx, "session/prompt", map[string]any{
+		initID, initRespCh, serr = startRPC(hsCtx, "session/prompt", map[string]any{
 			"sessionId": sessionID,
 			"prompt": []map[string]string{
 				{"type": "text", "text": cfg.Prompt},

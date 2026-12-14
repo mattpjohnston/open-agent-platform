@@ -157,8 +157,8 @@ func ParseCron(expr string) (CronSpec, error) {
 		return CronSpec{}, errors.New("cron expression must have exactly 5 fields")
 	}
 	var spec CronSpec
-	spec.domWildcard = fields[2] == "*"
-	spec.dowWildcard = fields[4] == "*"
+	spec.domWildcard = strings.HasPrefix(fields[2], "*")
+	spec.dowWildcard = strings.HasPrefix(fields[4], "*")
 
 	minSet, err := parseCronField(fields[0], 0, 59, false)
 	if err != nil {

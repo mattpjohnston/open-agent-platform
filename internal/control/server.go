@@ -26,9 +26,10 @@ import (
 )
 
 const (
-	maxControlBodyBytes  = 1 << 20
-	webhookMaxClockSkew  = 5 * time.Minute
-	cancelAckWaitTimeout = 5 * time.Second
+	maxControlBodyBytes         = 1 << 20
+	webhookMaxClockSkew         = 5 * time.Minute
+	cancelAckWaitTimeout        = 5 * time.Second
+	defaultWorkerHeartbeatGrace = 35 * time.Second
 )
 
 type workerAuthContextKey struct{}
@@ -44,19 +45,20 @@ func boundWorkerIDFromContext(ctx context.Context) string {
 
 // ServerConfig configures the self-hosted oap control-plane server.
 type ServerConfig struct {
-	Store                store.Store
-	AuthToken            string
-	WorkerAuthToken      string
-	WorkerTokens         map[string]string
-	WorkerLabels         map[string]map[string]string
-	GitHubWebhookSecret  string
-	GenericWebhookSecret string
-	SpawnPolicy          *domain.SpawnPolicy
-	GateQueue            *gate.Queue
-	UIHandler            http.Handler
-	Backstop             *security.SecretBackstop
-	AuditLog             *security.AuditLog
-	Now                  func() time.Time
+	Store                  store.Store
+	AuthToken              string
+	WorkerAuthToken        string
+	WorkerTokens           map[string]string
+	WorkerLabels           map[string]map[string]string
+	GitHubWebhookSecret    string
+	GenericWebhookSecret   string
+	SpawnPolicy            *domain.SpawnPolicy
+	GateQueue              *gate.Queue
+	UIHandler              http.Handler
+	Backstop               *security.SecretBackstop
+	AuditLog               *security.AuditLog
+	WorkerHeartbeatTimeout time.Duration
+	Now                    func() time.Time
 }
 
 type workerConn struct {
@@ -140,6 +142,9 @@ func hasDistinctWorkerCreds(cfg ServerConfig) (bool, error) {
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Store == nil {
 		return nil, security.InvalidInputError("control server requires non-nil store")
+	}
+	if cfg.WorkerHeartbeatTimeout < 0 {
+		return nil, security.InvalidInputError("worker heartbeat timeout must be non-negative")
 	}
 	if _, err := hasDistinctWorkerCreds(cfg); err != nil {
 		return nil, err
@@ -320,6 +325,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.wg.Wait()
 	return err
+}
+
+func (s *Server) workerHeartbeatTimeout() time.Duration {
+	if s != nil && s.cfg.WorkerHeartbeatTimeout > 0 {
+		return s.cfg.WorkerHeartbeatTimeout
+	}
+	return defaultWorkerHeartbeatGrace
 }
 
 func (s *Server) buildMux() http.Handler {
@@ -1210,7 +1222,10 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	connCtx, connCancel := context.WithCancel(s.baseCtx)
 	defer connCancel()
 
-	regRaw, err := readWSText(connCtx, conn)
+	hbTimeout := s.workerHeartbeatTimeout()
+	regCtx, regCancel := context.WithTimeout(connCtx, hbTimeout)
+	regRaw, err := readWSText(regCtx, conn)
+	regCancel()
 	if err != nil {
 		_ = conn.Close(websocket.StatusPolicyViolation, "missing registration")
 		return
@@ -1267,8 +1282,13 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	s.tryDispatch()
 
 	for {
-		raw, rerr := readWSText(connCtx, conn)
+		readCtx, readCancel := context.WithTimeout(connCtx, hbTimeout)
+		raw, rerr := readWSText(readCtx, conn)
+		readCancel()
 		if rerr != nil {
+			if errors.Is(rerr, context.DeadlineExceeded) && connCtx.Err() == nil {
+				_ = conn.Close(websocket.StatusGoingAway, "worker heartbeat timeout")
+			}
 			return
 		}
 		if berr := s.backstop.Check(raw); berr != nil {

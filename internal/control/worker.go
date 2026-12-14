@@ -455,6 +455,7 @@ func (w *Worker) executeAssignedJob(
 		return
 	}
 
+	steerCtx, steerCancel := context.WithCancel(jobCtx)
 	steerStop := make(chan struct{})
 	var steerWG sync.WaitGroup
 	steerWG.Add(1)
@@ -463,19 +464,19 @@ func (w *Worker) executeAssignedJob(
 		for {
 			select {
 			case msg := <-steerCh:
-				steerCtx, steerCancel := context.WithTimeout(jobCtx, 2*time.Second)
 				serr := exec.SendSteer(steerCtx, msg)
-				steerCancel()
 				if serr != nil {
-					_ = sendMsg(WSMessage{
-						Type:    wsMsgJobEvent,
-						LeaseID: job.LeaseID,
-						Event: &domain.Event{
-							RunID:   job.RunID,
-							Type:    "steer.failed",
-							Summary: "failed delivering steer input",
-						},
-					})
+					if steerCtx.Err() == nil {
+						_ = sendMsg(WSMessage{
+							Type:    wsMsgJobEvent,
+							LeaseID: job.LeaseID,
+							Event: &domain.Event{
+								RunID:   job.RunID,
+								Type:    "steer.failed",
+								Summary: "failed delivering steer input",
+							},
+						})
+					}
 				} else {
 					_ = sendMsg(WSMessage{
 						Type:    wsMsgJobEvent,
@@ -487,7 +488,7 @@ func (w *Worker) executeAssignedJob(
 						},
 					})
 				}
-			case <-jobCtx.Done():
+			case <-steerCtx.Done():
 				return
 			case <-steerStop:
 				return
@@ -508,6 +509,7 @@ func (w *Worker) executeAssignedJob(
 	}
 
 	exitCode, summary, patch, waitErr := exec.Wait()
+	steerCancel()
 	close(steerStop)
 	steerWG.Wait()
 	forwardWG.Wait()

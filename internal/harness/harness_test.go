@@ -1261,4 +1261,28 @@ func TestSendInputCancelOnFullPipe(t *testing.T) {
 		_, _ = sess.Wait()
 		waitBaselineGoroutines(t, baseG)
 	})
+
+	t.Run("acp adapter cancels initial prompt write on full pipe without deadlock", func(t *testing.T) {
+		baseG := runtime.NumGoroutine()
+		runner, inst := setupDirectSandbox(t)
+		adapter := &harness.ACPAdapter{}
+		startCtx, startCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer startCancel()
+		start := time.Now()
+		_, err := adapter.Start(startCtx, harness.StartConfig{
+			RunID:    "acp-full-initial-prompt",
+			Runner:   runner,
+			Instance: inst,
+			Command:  []string{exe},
+			Prompt:   payload,
+			Env: []string{
+				"OAP_TEST_HARNESS_HELPER=acp-agent",
+				"OAP_ACP_MODE=ignore-stdin",
+			},
+		})
+		if err == nil || time.Since(start) > time.Second {
+			t.Fatalf("expected fast cancellation on blocked initial ACP prompt write, got err=%v elapsed=%v", err, time.Since(start))
+		}
+		waitBaselineGoroutines(t, baseG)
+	})
 }
