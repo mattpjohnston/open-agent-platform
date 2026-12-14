@@ -375,3 +375,140 @@ func TestSQLiteStoreGatesAndPacing(t *testing.T) {
 		t.Fatalf("expected ListGates to block tampered secret, got %v", err)
 	}
 }
+
+func TestSQLiteStoreM4MigrationSchedulesSteerChildrenAndDeliveries(t *testing.T) {
+	// Create a pre-M4 SQLite runs table lacking parent_run_id/depth/worker_id columns,
+	// then reopen with OpenSQLite to verify idempotent ALTER TABLE migration.
+	stateDir := t.TempDir()
+	dbPath := filepath.Join(stateDir, "oap.db")
+	legacyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := legacyDB.ExecContext(ctx, `CREATE TABLE runs (
+		id TEXT PRIMARY KEY,
+		mode TEXT NOT NULL,
+		status TEXT NOT NULL,
+		repo TEXT NOT NULL,
+		harness TEXT NOT NULL,
+		runner TEXT NOT NULL DEFAULT '',
+		exit_code INTEGER NOT NULL DEFAULT 0,
+		summary TEXT NOT NULL DEFAULT '',
+		created_at_ns INTEGER NOT NULL,
+		updated_at_ns INTEGER NOT NULL,
+		labels_json TEXT NOT NULL DEFAULT ''
+	);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.OpenSQLite(stateDir, nil)
+	if err != nil {
+		t.Fatalf("OpenSQLite migration failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	parent := domain.Run{
+		ID:        "run-parent",
+		WorkerID:  "worker-1",
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusRunning,
+		Repo:      "org/repo",
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.CreateRun(ctx, parent); err != nil {
+		t.Fatalf("CreateRun parent failed: %v", err)
+	}
+	child := domain.Run{
+		ID:          "run-child-1",
+		ParentRunID: "run-parent",
+		Depth:       1,
+		WorkerID:    "worker-1",
+		Mode:        domain.RunModeChore,
+		Status:      domain.RunStatusPending,
+		Repo:        "org/repo",
+		Harness:     "exec",
+		CreatedAt:   now.Add(time.Second),
+		UpdatedAt:   now.Add(time.Second),
+	}
+	if err := st.CreateRun(ctx, child); err != nil {
+		t.Fatalf("CreateRun child failed: %v", err)
+	}
+	children, err := st.ListChildRuns(ctx, "run-parent")
+	if err != nil || len(children) != 1 || children[0].Depth != 1 || children[0].ParentRunID != "run-parent" || children[0].WorkerID != "worker-1" {
+		t.Fatalf("unexpected ListChildRuns result: %+v err=%v", children, err)
+	}
+
+	// Schedules CRUD + SecretBackstop.
+	sched := domain.Schedule{
+		ID:        "sched-1",
+		Cron:      "0 * * * *",
+		Repos:     []string{"org/a", "org/b"},
+		Mode:      domain.RunModeChore,
+		Harness:   "exec",
+		Command:   []string{"echo", "sync"},
+		Labels:    map[string]string{"os": "linux"},
+		Enabled:   true,
+		CreatedAt: now,
+	}
+	if err := st.UpsertSchedule(ctx, sched); err != nil {
+		t.Fatalf("UpsertSchedule failed: %v", err)
+	}
+	gotSched, found, err := st.GetSchedule(ctx, "sched-1")
+	if err != nil || !found || len(gotSched.Repos) != 2 || gotSched.Labels["os"] != "linux" {
+		t.Fatalf("GetSchedule failed: got=%+v found=%v err=%v", gotSched, found, err)
+	}
+	allScheds, err := st.ListSchedules(ctx)
+	if err != nil || len(allScheds) != 1 {
+		t.Fatalf("ListSchedules failed: len=%d err=%v", len(allScheds), err)
+	}
+	badSched := sched
+	badSched.ID = "sched-sec"
+	badSched.Command = []string{"echo", synthToken(t, "ghp_", 28)}
+	if err := st.UpsertSchedule(ctx, badSched); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected in UpsertSchedule, got %v", err)
+	}
+	if err := st.DeleteSchedule(ctx, "sched-1"); err != nil {
+		t.Fatalf("DeleteSchedule failed: %v", err)
+	}
+
+	// Steer messages + SecretBackstop.
+	steer := domain.SteerMessage{
+		ID:        "steer-1",
+		RunID:     "run-parent",
+		Seq:       1,
+		Author:    "matt",
+		Content:   "check nil pointers",
+		CreatedAt: now,
+	}
+	if err := st.AppendSteer(ctx, steer); err != nil {
+		t.Fatalf("AppendSteer failed: %v", err)
+	}
+	badSteer := steer
+	badSteer.Seq = 2
+	badSteer.ID = "steer-2"
+	badSteer.Content = synthToken(t, "sk_live_", 24)
+	if err := st.AppendSteer(ctx, badSteer); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected in AppendSteer, got %v", err)
+	}
+	steers, err := st.ListSteer(ctx, "run-parent", 0)
+	if err != nil || len(steers) != 1 || steers[0].Content != "check nil pointers" {
+		t.Fatalf("ListSteer failed: %+v err=%v", steers, err)
+	}
+
+	// Webhook delivery deduplication.
+	isNew, err := st.RecordDeliveryIfNew(ctx, "github", "deliv-uuid-1", now)
+	if err != nil || !isNew {
+		t.Fatalf("first RecordDeliveryIfNew failed: isNew=%v err=%v", isNew, err)
+	}
+	isNewDup, err := st.RecordDeliveryIfNew(ctx, "github", "deliv-uuid-1", now.Add(time.Second))
+	if err != nil || isNewDup {
+		t.Fatalf("duplicate RecordDeliveryIfNew should return false: isNew=%v err=%v", isNewDup, err)
+	}
+}

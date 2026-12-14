@@ -60,6 +60,7 @@ type ServerConfig struct {
 	ResponseHeaderTimeout time.Duration
 	Transport             http.RoundTripper
 	CostEstimator         CostEstimator
+	MCP                   *MCPProxy
 }
 
 // Server listens on a host Unix domain socket, validates container placeholder tokens
@@ -85,8 +86,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if strings.TrimSpace(cfg.SocketPath) == "" {
 		return nil, security.InvalidInputError("proxy socket path must not be empty")
 	}
-	if cfg.Registry == nil {
+	if cfg.Registry == nil && cfg.MCP == nil {
 		return nil, security.InvalidInputError("proxy provider registry must not be nil")
+	}
+	if cfg.Registry == nil {
+		cfg.Registry = NewRegistry()
 	}
 	if strings.TrimSpace(cfg.PlaceholderToken) == "" {
 		cfg.PlaceholderToken = DefaultPlaceholderToken
@@ -289,6 +293,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	routePath := r.URL.Path
 	if routePath == "" {
 		routePath = rawPath
+	}
+	if routePath == "/mcp" || strings.HasPrefix(routePath, "/mcp/") {
+		if s.cfg.MCP == nil {
+			s.writeErrorAndAudit(w, http.StatusNotFound, "mcp_not_configured", "mcp proxy is not configured", "mcp", routePath, "deny")
+			return
+		}
+		if !s.validPlaceholder(r, nil) {
+			s.writeErrorAndAudit(w, http.StatusUnauthorized, "unauthorized", "invalid or missing placeholder token", "mcp", routePath, "deny")
+			return
+		}
+		if err := s.breaker.Allow(); err != nil {
+			s.writeErrorAndAudit(w, http.StatusTooManyRequests, "circuit_tripped", "chore mode circuit breaker tripped", "mcp", routePath, "deny")
+			return
+		}
+		s.cfg.MCP.ServeHTTP(w, r.WithContext(withMCPPlaceholderValidated(r.Context())))
+		return
 	}
 	providerName, upstreamPath, ok := splitProviderPath(routePath)
 	if !ok {

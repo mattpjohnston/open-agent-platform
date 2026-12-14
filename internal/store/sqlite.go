@@ -23,6 +23,9 @@ const (
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
 	id TEXT PRIMARY KEY,
+	parent_run_id TEXT NOT NULL DEFAULT '',
+	depth INTEGER NOT NULL DEFAULT 0,
+	worker_id TEXT NOT NULL DEFAULT '',
 	mode TEXT NOT NULL,
 	status TEXT NOT NULL,
 	repo TEXT NOT NULL,
@@ -74,6 +77,33 @@ CREATE TABLE IF NOT EXISTS outbound_events (
 	ts_ns INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_outbound_channel_ts ON outbound_events(channel, ts_ns DESC);
+CREATE TABLE IF NOT EXISTS schedules (
+	id TEXT PRIMARY KEY,
+	cron TEXT NOT NULL,
+	repos_json TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	harness TEXT NOT NULL,
+	command_json TEXT NOT NULL,
+	labels_json TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_run_at_ns INTEGER NOT NULL DEFAULT 0,
+	created_at_ns INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS steer_messages (
+	id TEXT NOT NULL,
+	run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	seq INTEGER NOT NULL,
+	author TEXT NOT NULL,
+	content TEXT NOT NULL,
+	created_at_ns INTEGER NOT NULL,
+	PRIMARY KEY (run_id, seq)
+);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+	source TEXT NOT NULL,
+	delivery_id TEXT NOT NULL,
+	received_at_ns INTEGER NOT NULL,
+	PRIMARY KEY (source, delivery_id)
+);
 `
 )
 
@@ -136,12 +166,60 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 		_ = db.Close()
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot initialize sqlite schema")
 	}
+	if err := ensureM4SchemaColumns(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot migrate sqlite schema")
+	}
 
 	return &SQLiteStore{
 		db:       db,
 		runsDir:  runsDir,
 		backstop: backstop,
 	}, nil
+}
+
+func ensureM4SchemaColumns(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(runs)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	migrations := []struct {
+		col  string
+		stmt string
+	}{
+		{"parent_run_id", `ALTER TABLE runs ADD COLUMN parent_run_id TEXT NOT NULL DEFAULT ''`},
+		{"depth", `ALTER TABLE runs ADD COLUMN depth INTEGER NOT NULL DEFAULT 0`},
+		{"worker_id", `ALTER TABLE runs ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, m := range migrations {
+		if !cols[m.col] {
+			if err := execSQLiteWithBusyRetry(ctx, db, m.stmt); err != nil {
+				return err
+			}
+		}
+	}
+	return execSQLiteWithBusyRetry(ctx, db, `CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_run_id, created_at_ns DESC)`)
 }
 
 func execSQLiteWithBusyRetry(ctx context.Context, db *sql.DB, stmt string) error {
@@ -219,7 +297,7 @@ func (s *SQLiteStore) checkFieldsAndMapSecrets(fields []string, m map[string]str
 }
 
 func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, error) {
-	return s.checkFieldsAndMapSecrets([]string{run.ID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
+	return s.checkFieldsAndMapSecrets([]string{run.ID, run.ParentRunID, run.WorkerID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
 }
 
 func (s *SQLiteStore) checkEventSecrets(ev domain.Event) (string, error) {
@@ -264,10 +342,13 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run domain.Run) error {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare run artifact directory")
 	}
 
-	const q = `INSERT INTO runs (id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	const q = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err = s.db.ExecContext(ctx, q,
 		run.ID,
+		run.ParentRunID,
+		run.Depth,
+		run.WorkerID,
 		string(run.Mode),
 		string(run.Status),
 		run.Repo,
@@ -328,8 +409,11 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 		return err
 	}
 
-	const q = `UPDATE runs SET mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=? WHERE id=?`
+	const q = `UPDATE runs SET parent_run_id=?, depth=?, worker_id=?, mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=? WHERE id=?`
 	res, err := tx.ExecContext(ctx, q,
+		run.ParentRunID,
+		run.Depth,
+		run.WorkerID,
 		string(run.Mode),
 		string(run.Status),
 		run.Repo,
@@ -364,7 +448,7 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 		return domain.Run{}, false, err
 	}
 
-	const q = `SELECT id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs WHERE id=?`
+	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs WHERE id=?`
 	row := s.db.QueryRowContext(ctx, q, runID)
 	run, err := scanRun(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -391,9 +475,9 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, er
 	var rows *sql.Rows
 	var err error
 	if limit > 0 {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
+		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC`)
+		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC`)
 	}
 	if err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query runs")
@@ -637,6 +721,9 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 	)
 	if err := rs.Scan(
 		&r.ID,
+		&r.ParentRunID,
+		&r.Depth,
+		&r.WorkerID,
 		&modeStr,
 		&statusStr,
 		&r.Repo,

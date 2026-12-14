@@ -35,5 +35,13 @@ type Store interface {
 	RecordOutboundEvent(ctx context.Context, channel, kind, runID string, at time.Time) error
 	CountOutboundEventsSince(ctx context.Context, channel string, since time.Time) (int, error)
 	GetGateStats(ctx context.Context, runID string) (domain.GateStats, error)
+	ListChildRuns(ctx context.Context, parentRunID string) ([]domain.Run, error)
+	UpsertSchedule(ctx context.Context, sched domain.Schedule) error
+	GetSchedule(ctx context.Context, scheduleID string) (domain.Schedule, bool, error)
+	ListSchedules(ctx context.Context) ([]domain.Schedule, error)
+	DeleteSchedule(ctx context.Context, scheduleID string) error
+	AppendSteer(ctx context.Context, msg domain.SteerMessage) error
+	ListSteer(ctx context.Context, runID string, afterSeq int64) ([]domain.SteerMessage, error)
+	RecordDeliveryIfNew(ctx context.Context, source, deliveryID string, at time.Time) (bool, error)
 	Close() error
 }

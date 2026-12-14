@@ -72,6 +72,32 @@
         "find": "if matchesAnyGlob(deniedPats, f) {\n\t\t\tdenied = append(denied, f)\n\t\t\tcontinue\n\t\t}",
         "replace": "if matchesAnyGlob(deniedPats, f) {\n\t\t\t_ = denied\n\t\t}"
       }
+    },
+    {
+      "id": "craft_preempts_chore_priority",
+      "prompt": "Ensure Craft Mode always preempts Chore Mode in PriorityQueue and control_plane.smt2 stays proved.",
+      "graders": [
+        ["go", "test", "-run", "TestPriorityQueueCraftPreemptsChoreAndLabels|TestDeterministicSimulationControlReplay", "./internal/control"],
+        ["z3", "formal/smt/control_plane.smt2"]
+      ],
+      "negative_control": {
+        "file": "internal/control/queue.go",
+        "find": "if idx := firstMatchingJob(q.craft, worker); idx >= 0 {\n\t\tjob := q.craft[idx]\n\t\tq.craft = append(q.craft[:idx], q.craft[idx+1:]...)\n\t\tdelete(q.seen, job.RunID)\n\t\treturn cloneJob(job), true\n\t}\n\tif idx := firstMatchingJob(q.chore, worker); idx >= 0 {\n\t\tjob := q.chore[idx]\n\t\tq.chore = append(q.chore[:idx], q.chore[idx+1:]...)\n\t\tdelete(q.seen, job.RunID)\n\t\treturn cloneJob(job), true\n\t}",
+        "replace": "if idx := firstMatchingJob(q.chore, worker); idx >= 0 {\n\t\tjob := q.chore[idx]\n\t\tq.chore = append(q.chore[:idx], q.chore[idx+1:]...)\n\t\tdelete(q.seen, job.RunID)\n\t\treturn cloneJob(job), true\n\t}\n\tif idx := firstMatchingJob(q.craft, worker); idx >= 0 {\n\t\tjob := q.craft[idx]\n\t\tq.craft = append(q.craft[:idx], q.craft[idx+1:]...)\n\t\tdelete(q.seen, job.RunID)\n\t\treturn cloneJob(job), true\n\t}"
+      }
+    },
+    {
+      "id": "mcp_repo_config_blocked",
+      "prompt": "Ensure repository .mcp.json files fail closed by host policy and control_plane.smt2 stays proved.",
+      "graders": [
+        ["go", "test", "-run", "TestCheckRepoMCPBlockedAndYAMLConfig", "./internal/proxy"],
+        ["z3", "formal/smt/control_plane.smt2"]
+      ],
+      "negative_control": {
+        "file": "internal/proxy/mcp_proxy.go",
+        "find": "if blocked {\n\t\treturn security.MCPDeniedError(\"repository .mcp.json configuration is blocked by host policy\")\n\t}",
+        "replace": "_ = blocked"
+      }
     }
   ]
 }

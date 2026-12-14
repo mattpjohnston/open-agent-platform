@@ -5,17 +5,45 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
 // Config represents host proxy configuration loaded from oap.yaml.
 type Config struct {
-	Providers map[string]ProviderConfig `yaml:"providers"`
+	Providers  map[string]ProviderConfig  `yaml:"providers,omitempty"`
+	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
+}
+
+// MCPServerConfig declaratively describes a host-mediated MCP backend in oap.yaml.
+type MCPServerConfig struct {
+	Transport    string   `yaml:"transport"`
+	Command      []string `yaml:"command,omitempty"`
+	BaseURL      string   `yaml:"base_url,omitempty"`
+	AllowedTools []string `yaml:"allowed_tools"`
+	AuthHeader   string   `yaml:"auth_header,omitempty"`
+	APIKeyEnv    string   `yaml:"api_key_env,omitempty"`
+	EnvAllowlist []string `yaml:"env_allowlist,omitempty"`
+}
+
+// ToSpec converts c into a named domain.MCPServerSpec.
+func (c MCPServerConfig) ToSpec(name string) domain.MCPServerSpec {
+	return domain.MCPServerSpec{
+		Name:         name,
+		Transport:    c.Transport,
+		Command:      append([]string(nil), c.Command...),
+		BaseURL:      c.BaseURL,
+		AllowedTools: append([]string(nil), c.AllowedTools...),
+		AuthHeader:   c.AuthHeader,
+		APIKeyEnv:    c.APIKeyEnv,
+		EnvAllowlist: append([]string(nil), c.EnvAllowlist...),
+	}
 }
 
 // ProviderConfig describes a built-in override or declarative custom provider in oap.yaml.
@@ -176,10 +204,34 @@ func ParseConfig(raw []byte) (*Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, security.InvalidInputError("invalid proxy yaml config")
 	}
-	if len(cfg.Providers) == 0 {
+	if len(cfg.Providers) == 0 && len(cfg.MCPServers) == 0 {
 		return nil, security.InvalidInputError("proxy config defines no providers")
 	}
 	return &cfg, nil
+}
+
+// BuildMCPSpecs validates and converts configured YAML mcp_servers into sorted domain specs.
+func BuildMCPSpecs(cfg *Config) ([]domain.MCPServerSpec, error) {
+	if cfg == nil {
+		return nil, security.InvalidInputError("config must not be nil")
+	}
+	if len(cfg.MCPServers) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(cfg.MCPServers))
+	for name := range cfg.MCPServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	specs := make([]domain.MCPServerSpec, 0, len(names))
+	for _, name := range names {
+		spec := cfg.MCPServers[name].ToSpec(name)
+		if err := spec.Validate(); err != nil {
+			return nil, security.MCPDeniedError("invalid mcp server configuration")
+		}
+		specs = append(specs, spec)
+	}
+	return specs, nil
 }
 
 // BuildRegistry builds a validated provider registry from cfg using host os.Getenv.

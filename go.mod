@@ -3,6 +3,7 @@ module github.com/mattpjohnston/open-agent-platform
 go 1.27.4
 
 require (
+	github.com/coder/websocket v1.8.16
 	github.com/spf13/cobra v1.10.2
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.64.0

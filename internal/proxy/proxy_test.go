@@ -98,6 +98,8 @@ func TestMain(m *testing.M) {
 		os.Exit(runMockSignerHelper())
 	case os.Getenv("OAP_TEST_E2E_CHILD") == "1":
 		os.Exit(runE2EChildHelper())
+	case os.Getenv("OAP_TEST_MCP_SERVER") == "1":
+		os.Exit(runMockMCPServerHelper())
 	}
 	os.Exit(m.Run())
 }

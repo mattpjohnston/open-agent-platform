@@ -1,30 +1,30 @@
 # Agent instructions for open-agent-platform
 
-Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED=0` binary from `cmd/oap`.
+Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED=0` binary from `cmd/oap` with embedded `web/` TS+WASM assets (`internal/ui`).
 
 ## Layout
 
-- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `--json`).
-- `internal/domain`: Pure zero-I/O value types, lifecycle state machines, and refinement types (`RunID`, `GateID`, `SafeRelPath`, `ValidPolicy`).
+- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `schedule`, `spawn`, `steer`, `--json`).
+- `internal/domain`: Pure zero-I/O value types, lifecycle state machines, and refinement types (`RunID`, `GateID`, `WorkerID`, `ScheduleID`, `TriggerID`, `SafeRelPath`, `ValidPolicy`).
 - `internal/security`: Linear-time RE2 `SecretBackstop`, egress symlink/canary checks, value-free errors, runtime `CheckInvariant`, JSONL `AuditLog`.
-- `internal/proxy`: Host UDS proxy, provider registry, YAML config, `oap.plugin.v1` signer hook, chore circuit breaker, `oap shim`.
-- `internal/store`: Pure-Go SQLite WAL store (`modernc.org/sqlite`), JSONL transcripts, verified diffs, and typed governance gates.
+- `internal/proxy`: Host UDS proxy, provider registry, YAML `oap.yaml`, `oap.plugin.v1` signer hook, chore circuit breaker, `mcp_proxy.go` UDS MCP mediator, `oap shim`.
+- `internal/store`: Pure-Go SQLite WAL store (`modernc.org/sqlite`), JSONL transcripts, verified diffs, gates, schedules, steer messages, and webhook deliveries.
 - `internal/sandbox`: Host-trusted snapshot worktrees, `.oap.yaml`, `docker`/`direct`/`command` runners.
 - `internal/harness`: Streaming `exec` and ACP (`acp`) adapters with redaction and canary abort.
 - `internal/gate`: Diff path-scope guard, `PacingBudget` backpressure, `publish_window` evaluator, typed human-attention queue.
 - `internal/scm`: Pluggable publishers (`git-local`, `github` with host `GIT_ASKPASS`, `oap.plugin.v1` `command`) and split-credential publish pipeline.
-- `tools/`: Zero-external-dep Go AST tools (`archcheck`, `codemod`, `mutate`).
-- `formal/smt/`: Z3 SMT-LIB2 proofs (`./scripts/verify-formal`).
-- `evals/`: Deterministic and agent-comparison evaluation suite (`./scripts/eval`).
+- `internal/control`: Self-hosted `oap server` (HTTP/SSE/WebSocket), outbound-only `oap worker`, `craft > chore` `PriorityQueue`, HMAC webhooks, `CronScheduler`, `--repos` fan-out, and `spawn`/`steer`.
+- `internal/ui` & `web/`: Rust `wasm32-unknown-unknown` (`web/wasm`) + strict TypeScript session viewer built via `./scripts/build-web` and embedded with `//go:embed`.
+- `tools/`, `formal/smt/`, `evals/`: AST checks (`archcheck`, `codemod`, `mutate`), Z3 SMT-LIB2 proofs (`./scripts/verify-formal`), and eval suite (`./scripts/eval`).
 
 ## Hard invariants (enforced in code & CI)
 
 - Never edit `scripts/retired-names.txt`, weaken `scripts/names-guard`, or commit `.mcp.json` or real secrets.
 - Enforced automatically by `tools/archcheck`, `.golangci.yml`, `formal/smt/`, and `tools/mutate --gate`:
   - Layer DAG & zero-I/O purity of `internal/domain`.
-  - Direct deps in `go.mod` limited to stdlib, `cobra`, `yaml.v3`, `modernc.org/sqlite`; zero CGO; zero `math/rand` in prod.
+  - Direct deps in `go.mod` limited to stdlib, `cobra`, `yaml.v3`, `modernc.org/sqlite`, `coder/websocket`; zero CGO; zero `math/rand` in prod.
   - Value-free boundary errors, zero dead `internal/` exports, dated `//nolint`, `AGENTS.md` < 100 lines.
-  - Craft Mode strictly unlimited (circuit breakers only with `--chore-mode`); host-owned diff extraction only.
+  - Craft Mode strictly unlimited and preempts Chore (`craft > chore`); outbound workers bind zero inbound ports; host owns diffs & `.mcp.json` fails closed.
 
 ## Agent judgment (beyond mechanical tools)
 
@@ -36,6 +36,7 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 
 ```bash
 ./scripts/install-hooks   # one-time local hook install (.githooks)
+./scripts/build-web       # rebuild TS + WASM assets into internal/ui/dist
 ./scripts/test-fast       # pre-commit fast check (<10s)
 ./scripts/test            # authoritative 12-gate pre-push / CI suite
 ./scripts/test-deep       # fuzzing + 200-seed DST + extended mutation sweep

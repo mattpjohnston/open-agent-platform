@@ -1,0 +1,122 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/control"
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
+)
+
+type serverOptions struct {
+	listenAddr           string
+	stateDir             string
+	authTokenEnv         string
+	githubSecretEnv      string
+	genericSecretEnv     string
+	maxSpawnDepth        int
+	maxSpawnChildren     int
+	spawnRequireApproval bool
+	tickInterval         time.Duration
+	auditLogPath         string
+}
+
+func newServerCmd(rootOpts *rootOptions) *cobra.Command {
+	var opts serverOptions
+	cmd := &cobra.Command{
+		Use:   "server",
+		Short: "Start the self-hosted oap control plane server and UI",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runServerCmd(cmd, rootOpts, opts)
+		},
+	}
+
+	cmd.Flags().StringVar(&opts.listenAddr, "listen", "127.0.0.1:8080", "HTTP listen address")
+	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and artifact directory")
+	cmd.Flags().StringVar(&opts.authTokenEnv, "auth-token-env", "", "optional host env var holding control API bearer token")
+	cmd.Flags().StringVar(&opts.githubSecretEnv, "github-webhook-secret-env", "", "optional host env var holding GitHub webhook HMAC secret")
+	cmd.Flags().StringVar(&opts.genericSecretEnv, "generic-webhook-secret-env", "", "optional host env var holding generic webhook HMAC secret")
+	cmd.Flags().IntVar(&opts.maxSpawnDepth, "max-spawn-depth", 2, "maximum parent/child spawn nesting depth")
+	cmd.Flags().IntVar(&opts.maxSpawnChildren, "max-spawn-children", 4, "maximum child runs per parent run")
+	cmd.Flags().BoolVar(&opts.spawnRequireApproval, "spawn-require-approval", true, "require human Gate approval before running spawned child runs")
+	cmd.Flags().DurationVar(&opts.tickInterval, "tick-interval", 30*time.Second, "cron scheduler evaluation interval")
+	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
+
+	return cmd
+}
+
+func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions) error {
+	backstop := security.NewSecretBackstop()
+	st, err := store.OpenSQLite(opts.stateDir, backstop)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	authToken, err := readOptionalEnvToken(opts.authTokenEnv)
+	if err != nil {
+		return err
+	}
+	ghSecret, err := readOptionalEnvToken(opts.githubSecretEnv)
+	if err != nil {
+		return err
+	}
+	genSecret, err := readOptionalEnvToken(opts.genericSecretEnv)
+	if err != nil {
+		return err
+	}
+
+	var auditLog *security.AuditLog
+	if opts.auditLogPath != "" {
+		auditLog, err = security.OpenAuditLog(opts.auditLogPath, backstop)
+		if err != nil {
+			return err
+		}
+	}
+
+	spawnPol := domain.SpawnPolicy{
+		MaxDepth:        opts.maxSpawnDepth,
+		MaxChildren:     opts.maxSpawnChildren,
+		RequireApproval: opts.spawnRequireApproval,
+	}
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:                st,
+		AuthToken:            authToken,
+		GitHubWebhookSecret:  ghSecret,
+		GenericWebhookSecret: genSecret,
+		SpawnPolicy:          &spawnPol,
+		Backstop:             backstop,
+		AuditLog:             auditLog,
+	})
+	if err != nil {
+		return err
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(cmd.Context(), "tcp", opts.listenAddr)
+	if err != nil {
+		return security.InvalidInputError("cannot bind control server address")
+	}
+
+	if rootOpts.jsonOutput {
+		_ = writeJSON(cmd.OutOrStdout(), map[string]any{
+			"listen":    ln.Addr().String(),
+			"state_dir": opts.stateDir,
+			"ui":        true,
+		})
+	} else {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "oap server listening on http://%s\n", ln.Addr().String())
+	}
+
+	sigCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return srv.Start(sigCtx, ln, opts.tickInterval)
+}

@@ -1,0 +1,581 @@
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/harness"
+	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+const (
+	defaultWorkerHeartbeat = 10 * time.Second
+	defaultWorkerReconnect = 200 * time.Millisecond
+)
+
+// JobExecution represents a single running job managed on an outbound worker.
+type JobExecution interface {
+	Events() <-chan domain.Event
+	SendSteer(ctx context.Context, msg domain.SteerMessage) error
+	Wait() (exitCode int, summary string, patch []byte, err error)
+}
+
+// JobExecutor launches execution of assigned control-plane jobs on a worker.
+type JobExecutor interface {
+	StartJob(ctx context.Context, job QueuedJob) (JobExecution, error)
+}
+
+// WorkerConfig configures an outbound-only oap worker that connects outward via HTTPS/WebSocket
+// without binding any inbound network listening port.
+type WorkerConfig struct {
+	ID                string
+	ServerURL         string
+	AuthToken         string
+	Labels            map[string]string
+	MaxConcurrent     int
+	HeartbeatInterval time.Duration
+	ReconnectDelay    time.Duration
+	Executor          JobExecutor
+	Backstop          *security.SecretBackstop
+	HTTPClient        *http.Client
+}
+
+type activeWorkerJob struct {
+	cancel context.CancelFunc
+	exec   JobExecution
+}
+
+// Worker connects outbound over WebSocket to ServerURL, executes jobs concurrently,
+// streams events & verified diffs back to the server, and relays incoming steer commands.
+type Worker struct {
+	cfg      WorkerConfig
+	wsURL    string
+	backstop *security.SecretBackstop
+	sem      chan struct{}
+
+	mu         sync.Mutex
+	activeJobs map[string]activeWorkerJob
+}
+
+// NewWorker validates cfg and constructs an outbound-only Worker (never listens on any port).
+func NewWorker(cfg WorkerConfig) (*Worker, error) {
+	if _, err := domain.NewWorkerID(cfg.ID); err != nil {
+		return nil, security.InvalidInputError("invalid worker id")
+	}
+	wsURL, err := normalizeWorkerWSURL(cfg.ServerURL)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.MaxConcurrent <= 0 {
+		cfg.MaxConcurrent = 1
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = defaultWorkerHeartbeat
+	}
+	if cfg.ReconnectDelay <= 0 {
+		cfg.ReconnectDelay = defaultWorkerReconnect
+	}
+	if cfg.Executor == nil {
+		return nil, security.InvalidInputError("worker job executor must not be nil")
+	}
+	backstop := cfg.Backstop
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+
+	return &Worker{
+		cfg:        cfg,
+		wsURL:      wsURL,
+		backstop:   backstop,
+		sem:        make(chan struct{}, cfg.MaxConcurrent),
+		activeJobs: make(map[string]activeWorkerJob),
+	}, nil
+}
+
+func normalizeWorkerWSURL(raw string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return "", security.InvalidInputError("worker server URL must include scheme and host")
+	}
+	if parsed.User != nil {
+		return "", security.InvalidInputError("worker server URL must not contain userinfo")
+	}
+	switch parsed.Scheme {
+	case "http":
+		parsed.Scheme = "ws"
+	case "https":
+		parsed.Scheme = "wss"
+	case "ws", "wss":
+	default:
+		return "", security.InvalidInputError("worker server URL must use http, https, ws, or wss")
+	}
+	if parsed.Path == "" || parsed.Path == "/" {
+		parsed.Path = "/ws/worker"
+	} else if !strings.HasSuffix(parsed.Path, "/ws/worker") {
+		parsed.Path = strings.TrimRight(parsed.Path, "/") + "/ws/worker"
+	}
+	return parsed.String(), nil
+}
+
+// Start maintains an outbound WebSocket session with the control server until ctx cancels.
+func (w *Worker) Start(ctx context.Context) error {
+	delay := w.cfg.ReconnectDelay
+	for ctx.Err() == nil {
+		if sessionErr := w.runSession(ctx); sessionErr == nil {
+			delay = w.cfg.ReconnectDelay
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		if delay < 3*time.Second {
+			delay *= 2
+			if delay > 3*time.Second {
+				delay = 3 * time.Second
+			}
+		}
+	}
+	return nil
+}
+
+func (w *Worker) runSession(ctx context.Context) error {
+	dialOpts := &websocket.DialOptions{
+		HTTPClient: w.cfg.HTTPClient,
+	}
+	if w.cfg.AuthToken != "" {
+		dialOpts.HTTPHeader = http.Header{
+			"Authorization": {"Bearer " + w.cfg.AuthToken},
+		}
+	}
+
+	conn, resp, err := websocket.Dial(ctx, w.wsURL, dialOpts)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		return err
+	}
+	conn.SetReadLimit(maxWSDiffBytes + (1 << 20))
+	defer func() {
+		_ = conn.Close(websocket.StatusNormalClosure, "worker stopping")
+	}()
+
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
+
+	var writeMu sync.Mutex
+	sendMsg := func(msg WSMessage) error {
+		raw, merr := json.Marshal(msg)
+		if merr != nil {
+			return merr
+		}
+		writeCtx, cancel := context.WithTimeout(sessCtx, 10*time.Second)
+		defer cancel()
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return conn.Write(writeCtx, websocket.MessageText, raw)
+	}
+
+	info := domain.WorkerInfo{
+		ID:            w.cfg.ID,
+		Labels:        maps.Clone(w.cfg.Labels),
+		Status:        "online",
+		MaxConcurrent: w.cfg.MaxConcurrent,
+		ConnectedAt:   time.Now().UTC(),
+	}
+	if err := sendMsg(WSMessage{Type: wsMsgWorkerRegister, Worker: &info}); err != nil {
+		return err
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(w.cfg.HeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case now := <-ticker.C:
+				w.mu.Lock()
+				activeCount := len(w.activeJobs)
+				w.mu.Unlock()
+				hb := domain.WorkerInfo{
+					ID:              w.cfg.ID,
+					Labels:          maps.Clone(w.cfg.Labels),
+					Status:          "online",
+					ActiveRuns:      activeCount,
+					MaxConcurrent:   w.cfg.MaxConcurrent,
+					LastHeartbeatAt: now.UTC(),
+				}
+				if err := sendMsg(WSMessage{Type: wsMsgHeartbeat, Worker: &hb}); err != nil {
+					sessCancel()
+					return
+				}
+			}
+		}
+	}()
+
+	defer wg.Wait()
+
+	for {
+		raw, rerr := readWSText(sessCtx, conn)
+		if rerr != nil {
+			sessCancel()
+			return rerr
+		}
+		if berr := w.backstop.Check(raw); berr != nil {
+			continue
+		}
+		var msg WSMessage
+		if uerr := json.Unmarshal(raw, &msg); uerr != nil {
+			continue
+		}
+		switch msg.Type {
+		case wsMsgJobAssign:
+			if msg.Job == nil {
+				continue
+			}
+			job := cloneJob(*msg.Job)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				w.executeAssignedJob(sessCtx, job, sendMsg)
+			}()
+		case wsMsgJobSteer:
+			if msg.Steer == nil {
+				continue
+			}
+			w.mu.Lock()
+			active, exists := w.activeJobs[msg.Steer.RunID]
+			w.mu.Unlock()
+			if exists {
+				_ = active.exec.SendSteer(sessCtx, *msg.Steer)
+			}
+		case wsMsgJobCancel:
+			w.mu.Lock()
+			active, exists := w.activeJobs[msg.RunID]
+			w.mu.Unlock()
+			if exists {
+				active.cancel()
+			}
+		}
+	}
+}
+
+func (w *Worker) executeAssignedJob(ctx context.Context, job QueuedJob, sendMsg func(WSMessage) error) {
+	select {
+	case w.sem <- struct{}{}:
+		defer func() { <-w.sem }()
+	case <-ctx.Done():
+		return
+	}
+
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	defer jobCancel()
+
+	exec, err := w.cfg.Executor.StartJob(jobCtx, job)
+	if err != nil {
+		status, summary := classifyJobFailure(0, jobCtx.Err(), err, "worker failed to start job")
+		_ = sendMsg(WSMessage{
+			Type: wsMsgJobResult,
+			Result: &JobResult{
+				RunID:      job.RunID,
+				Status:     status,
+				ExitCode:   1,
+				Summary:    summary,
+				FinishedAt: time.Now().UTC(),
+			},
+		})
+		return
+	}
+
+	w.mu.Lock()
+	w.activeJobs[job.RunID] = activeWorkerJob{cancel: jobCancel, exec: exec}
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		delete(w.activeJobs, job.RunID)
+		w.mu.Unlock()
+	}()
+
+	var forwardWG sync.WaitGroup
+	if evCh := exec.Events(); evCh != nil {
+		forwardWG.Add(1)
+		go func() {
+			defer forwardWG.Done()
+			for ev := range evCh {
+				evCopy := ev
+				_ = sendMsg(WSMessage{Type: wsMsgJobEvent, Event: &evCopy})
+			}
+		}()
+	}
+
+	exitCode, summary, patch, waitErr := exec.Wait()
+	forwardWG.Wait()
+
+	finalStatus := domain.RunStatusSucceeded
+	if waitErr != nil || exitCode != 0 || errors.Is(jobCtx.Err(), context.Canceled) {
+		finalStatus, summary = classifyJobFailure(exitCode, jobCtx.Err(), waitErr, summary)
+		if exitCode == 0 {
+			exitCode = 1
+		}
+		if finalStatus == domain.RunStatusBlocked {
+			patch = nil
+		}
+		if finalStatus == domain.RunStatusCancelled && errors.Is(jobCtx.Err(), context.Canceled) {
+			exitCode = 130
+		}
+	}
+
+	if len(patch) > 0 {
+		if berr := w.backstop.Check(patch); berr != nil {
+			finalStatus = domain.RunStatusBlocked
+			summary = berr.Error()
+			patch = nil
+		}
+	}
+
+	_ = sendMsg(WSMessage{
+		Type: wsMsgJobResult,
+		Result: &JobResult{
+			RunID:      job.RunID,
+			Status:     finalStatus,
+			ExitCode:   exitCode,
+			Summary:    summary,
+			DiffPatch:  patch,
+			FinishedAt: time.Now().UTC(),
+		},
+	})
+}
+
+func classifyJobFailure(exitCode int, ctxErr, err error, fallbackSummary string) (domain.RunStatus, string) {
+	switch {
+	case errors.Is(err, security.ErrCanaryLeak) || errors.Is(err, security.ErrSecretDetected) || errors.Is(err, security.ErrMCPDenied) || errors.Is(err, security.ErrSymlinkEscape):
+		return domain.RunStatusBlocked, err.Error()
+	case errors.Is(ctxErr, context.Canceled) || errors.Is(err, context.Canceled):
+		return domain.RunStatusCancelled, "cancelled"
+	default:
+		if fallbackSummary != "" {
+			return domain.RunStatusFailed, fallbackSummary
+		}
+		if err != nil {
+			return domain.RunStatusFailed, "execution failed"
+		}
+		_ = exitCode
+		return domain.RunStatusFailed, "non-zero exit code"
+	}
+}
+
+// LocalSandboxExecutor executes control-plane jobs through internal/sandbox + internal/harness
+// with strict .mcp.json blocklist enforcement.
+type LocalSandboxExecutor struct {
+	WorkRoot         string
+	RepoRoot         string
+	ProxySocketPath  string
+	PlaceholderToken string
+	Runner           sandbox.Runner
+	Backstop         *security.SecretBackstop
+}
+
+type localJobExec struct {
+	runner      sandbox.Runner
+	inst        *sandbox.Instance
+	adapter     harness.Adapter
+	sess        *harness.Session
+	backstop    *security.SecretBackstop
+	cleanupFunc func()
+}
+
+// StartJob resolves the repo path safely, refuses any .mcp.json file, prepares the sandbox,
+// and starts the configured exec or acp harness session.
+func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (JobExecution, error) {
+	backstop := e.Backstop
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	runner := e.Runner
+	if runner == nil {
+		runner = &sandbox.DirectRunner{}
+	}
+
+	repoDir, err := e.resolveRepoDir(job.Repo)
+	if err != nil {
+		return nil, err
+	}
+	if err := proxy.CheckRepoMCPBlocked(repoDir); err != nil {
+		return nil, err
+	}
+
+	placeholder := strings.TrimSpace(e.PlaceholderToken)
+	if placeholder == "" {
+		placeholder = proxy.DefaultPlaceholderToken
+	}
+
+	sockPath := strings.TrimSpace(e.ProxySocketPath)
+	cleanupFns := make([]func(), 0, 2)
+	runCleanup := func() {
+		for i := len(cleanupFns) - 1; i >= 0; i-- {
+			cleanupFns[i]()
+		}
+	}
+	if sockPath == "" {
+		sockDir, merr := os.MkdirTemp("", "oapw-")
+		if merr != nil {
+			return nil, security.InvalidInputError("cannot create worker proxy socket directory")
+		}
+		cleanupFns = append(cleanupFns, func() { _ = os.RemoveAll(sockDir) })
+		sockPath = filepath.Join(sockDir, "p.sock")
+
+		reg, rerr := proxy.BuildDefaultRegistry(os.Getenv)
+		if rerr != nil {
+			runCleanup()
+			return nil, rerr
+		}
+		psrv, perr := proxy.NewServer(proxy.ServerConfig{
+			SocketPath:       sockPath,
+			Registry:         reg,
+			PlaceholderToken: placeholder,
+			Backstop:         backstop,
+		})
+		if perr != nil {
+			runCleanup()
+			return nil, perr
+		}
+		waitProxy, lerr := psrv.ListenAndServeInBackground()
+		if lerr != nil {
+			runCleanup()
+			return nil, lerr
+		}
+		cleanupFns = append(cleanupFns, func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = psrv.Shutdown(shutCtx)
+			_ = waitProxy()
+		})
+	}
+
+	prep, err := runner.Prepare(ctx, sandbox.SandboxSpec{
+		RunID:            job.RunID,
+		RepoDir:          repoDir,
+		WorkRoot:         e.WorkRoot,
+		ProxySocketPath:  sockPath,
+		PlaceholderToken: placeholder,
+		Backstop:         backstop,
+	})
+	if err != nil {
+		runCleanup()
+		return nil, err
+	}
+	inst, err := runner.Start(ctx, prep)
+	if err != nil {
+		runCleanup()
+		return nil, err
+	}
+
+	hName := job.Harness
+	if hName == "" {
+		hName = "exec"
+	}
+	adapter, ok := harness.DefaultRegistry().Get(hName)
+	if !ok {
+		adapter = &harness.ExecAdapter{}
+	}
+
+	var env []string
+	for k, v := range job.Env {
+		env = append(env, k+"="+v)
+	}
+	sess, err := adapter.Start(ctx, harness.StartConfig{
+		RunID:       job.RunID,
+		Runner:      runner,
+		Instance:    inst,
+		Command:     job.Command,
+		Prompt:      job.Prompt,
+		Env:         env,
+		Interactive: true,
+		Backstop:    backstop,
+	})
+	if err != nil {
+		_ = runner.Destroy(context.Background(), inst)
+		runCleanup()
+		return nil, err
+	}
+	return &localJobExec{
+		runner:      runner,
+		inst:        inst,
+		adapter:     adapter,
+		sess:        sess,
+		backstop:    backstop,
+		cleanupFunc: runCleanup,
+	}, nil
+}
+
+func (e *LocalSandboxExecutor) resolveRepoDir(repo string) (string, error) {
+	cleaned := strings.TrimSpace(repo)
+	if cleaned == "" || strings.ContainsRune(cleaned, '\x00') {
+		return "", security.InvalidInputError("invalid repository target")
+	}
+	if strings.TrimSpace(e.RepoRoot) != "" && !filepath.IsAbs(cleaned) {
+		joined := filepath.Join(e.RepoRoot, filepath.FromSlash(cleaned))
+		absRoot, err := filepath.Abs(e.RepoRoot)
+		if err != nil {
+			return "", security.PathDeniedError("cannot resolve repo root")
+		}
+		absTarget, err := filepath.Abs(joined)
+		if err != nil {
+			return "", security.PathDeniedError("cannot resolve repository path")
+		}
+		rel, err := filepath.Rel(absRoot, absTarget)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			return "", security.PathDeniedError("repository path escapes worker repo root")
+		}
+		cleaned = absTarget
+	}
+	info, err := os.Stat(cleaned)
+	if err != nil || !info.IsDir() {
+		return "", security.InvalidInputError("repository directory does not exist on worker")
+	}
+	return cleaned, nil
+}
+
+func (l *localJobExec) Events() <-chan domain.Event {
+	return l.adapter.Events(l.sess)
+}
+
+func (l *localJobExec) SendSteer(ctx context.Context, msg domain.SteerMessage) error {
+	return l.adapter.SendInput(ctx, l.sess, msg.Content)
+}
+
+func (l *localJobExec) Wait() (int, string, []byte, error) {
+	defer func() {
+		_ = l.runner.Destroy(context.Background(), l.inst)
+		if l.cleanupFunc != nil {
+			l.cleanupFunc()
+		}
+	}()
+	exitCode, waitErr := l.sess.Wait()
+	patch, diffErr := l.runner.ExtractDiff(context.Background(), l.inst)
+	if diffErr != nil {
+		return exitCode, "", nil, diffErr
+	}
+	return exitCode, "completed", patch, waitErr
+}

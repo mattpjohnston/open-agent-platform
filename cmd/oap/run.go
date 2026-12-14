@@ -20,6 +20,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
@@ -30,6 +31,11 @@ import (
 
 type runOptions struct {
 	repoDir          string
+	repos            []string
+	serverURL        string
+	tokenEnv         string
+	labels           []string
+	requiredLabels   []string
 	runnerName       string
 	runnerCmd        []string
 	harnessName      string
@@ -71,6 +77,11 @@ func newRunCmd(rootOpts *rootOptions) *cobra.Command {
 
 	cmd.Flags().SetInterspersed(false)
 	cmd.Flags().StringVar(&opts.repoDir, "repo", ".", "target git repository path")
+	cmd.Flags().StringSliceVar(&opts.repos, "repos", nil, "multiple target repositories for fleet fan-out")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional control plane server URL to enqueue remote runs")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional env var holding control API bearer token")
+	cmd.Flags().StringSliceVar(&opts.labels, "label", nil, "run metadata label in key=value format")
+	cmd.Flags().StringSliceVar(&opts.requiredLabels, "required-label", nil, "required worker label in key=value format")
 	cmd.Flags().StringVar(&opts.runnerName, "runner", "docker", "sandbox runner backend (docker|direct|command)")
 	cmd.Flags().StringArrayVar(&opts.runnerCmd, "runner-cmd", nil, "plugin command argv when --runner=command")
 	cmd.Flags().StringVar(&opts.harnessName, "harness", "", "harness adapter (exec|acp; overrides .oap.yaml)")
@@ -91,6 +102,84 @@ func newRunCmd(rootOpts *rootOptions) *cobra.Command {
 }
 
 func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, args []string) error {
+	if strings.TrimSpace(opts.serverURL) != "" {
+		return runRemoteFleetCmd(cmd, rootOpts, opts, args)
+	}
+	if len(opts.repos) > 0 {
+		if len(opts.repos) > control.MaxFanOutRepos {
+			return security.InvalidInputError("fleet --repos exceeds maximum batch size")
+		}
+		for _, repo := range opts.repos {
+			perRepoOpts := opts
+			perRepoOpts.repos = nil
+			perRepoOpts.repoDir = repo
+			if err := runSingleRepoCmd(cmd, rootOpts, perRepoOpts, args); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return runSingleRepoCmd(cmd, rootOpts, opts, args)
+}
+
+func runRemoteFleetCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, args []string) error {
+	token, err := readOptionalEnvToken(opts.tokenEnv)
+	if err != nil {
+		return err
+	}
+	labelMap, err := parseKeyValuePairs(opts.labels)
+	if err != nil {
+		return err
+	}
+	reqLabelMap, err := parseKeyValuePairs(opts.requiredLabels)
+	if err != nil {
+		return err
+	}
+
+	targets := opts.repos
+	if len(targets) == 0 {
+		targets = []string{opts.repoDir}
+	}
+	mode := domain.RunModeCraft
+	if opts.choreMode {
+		mode = domain.RunModeChore
+	}
+	harnessName := strings.TrimSpace(opts.harnessName)
+	if harnessName == "" {
+		harnessName = "exec"
+	}
+
+	payload := control.FanOutRequest{
+		Repos:          targets,
+		Mode:           mode,
+		Harness:        harnessName,
+		Command:        args,
+		Prompt:         opts.prompt,
+		RequiredLabels: reqLabelMap,
+		Labels:         labelMap,
+		TriggerSource:  "cli",
+	}
+	var out struct {
+		BatchID string       `json:"batch_id,omitempty"`
+		Runs    []domain.Run `json:"runs"`
+	}
+	if err := doControlRequest(cmd.Context(), opts.serverURL, token, "POST", "/api/v1/runs", payload, &out); err != nil {
+		return err
+	}
+	if rootOpts.jsonOutput {
+		return writeJSON(cmd.OutOrStdout(), out)
+	}
+	if out.BatchID != "" {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "submitted fleet batch %s (%d runs)\n", out.BatchID, len(out.Runs))
+		return nil
+	}
+	if len(out.Runs) > 0 {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "submitted run %s\n", out.Runs[0].ID)
+	}
+	return nil
+}
+
+func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, args []string) error {
 	backstop := security.NewSecretBackstop()
 	canary, err := security.GenerateCanary()
 	if err != nil {
@@ -409,6 +498,9 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	if err != nil || !info.IsDir() {
 		return resolvedRunSetup{}, security.InvalidInputError("repo path must be an existing directory")
 	}
+	if err := proxy.CheckRepoMCPBlocked(absRepo); err != nil {
+		return resolvedRunSetup{}, err
+	}
 
 	mode := domain.RunModeCraft
 	if opts.choreMode {
@@ -540,27 +632,13 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 		return startSELinuxProxySubprocess(opts, sockDir, sockPath, auditPath)
 	}
 
-	var reg *proxy.Registry
-	if opts.configPath != "" {
-		cfg, loadErr := proxy.LoadConfig(opts.configPath)
-		if loadErr != nil {
-			_ = os.RemoveAll(sockDir)
-			return "", nil, loadErr
-		}
-		reg, err = proxy.BuildRegistry(cfg)
-		if err != nil {
-			_ = os.RemoveAll(sockDir)
-			return "", nil, err
-		}
-	} else {
-		reg, err = proxy.BuildDefaultRegistry(os.Getenv)
-		if err != nil {
-			_ = os.RemoveAll(sockDir)
-			return "", nil, err
-		}
+	auditLog, err := security.OpenAuditLog(auditPath, backstop)
+	if err != nil {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, err
 	}
 
-	auditLog, err := security.OpenAuditLog(auditPath, backstop)
+	reg, mcpProxy, _, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop)
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
 		return "", nil, err
@@ -573,6 +651,7 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 		Breaker:          setup.breaker,
 		AuditLog:         auditLog,
 		Backstop:         backstop,
+		MCP:              mcpProxy,
 	})
 	if err != nil {
 		_ = os.RemoveAll(sockDir)

@@ -30,9 +30,10 @@ var (
 	versionSuffixRe  = regexp.MustCompile(`^v[0-9]+$`)
 	bannedDepPrefix  = []string{"github.com/aws/", "cloud.google.com/", "github.com/Azure/"}
 	allowedDirectDep = map[string]bool{
-		"github.com/spf13/cobra": true,
-		"gopkg.in/yaml.v3":       true,
-		"modernc.org/sqlite":     true,
+		"github.com/coder/websocket": true,
+		"github.com/spf13/cobra":     true,
+		"gopkg.in/yaml.v3":           true,
+		"modernc.org/sqlite":         true,
 	}
 
 	// Fail-closed allowlist of pure stdlib packages permitted inside internal/domain.
@@ -86,6 +87,17 @@ var (
 			"internal/sandbox":  true,
 			"internal/gate":     true,
 		},
+		"internal/ui": {},
+		"internal/control": {
+			"internal/domain":   true,
+			"internal/security": true,
+			"internal/store":    true,
+			"internal/proxy":    true,
+			"internal/sandbox":  true,
+			"internal/harness":  true,
+			"internal/gate":     true,
+			"internal/ui":       true,
+		},
 		"cmd/oap": {
 			"internal/domain":   true,
 			"internal/security": true,
@@ -95,6 +107,8 @@ var (
 			"internal/harness":  true,
 			"internal/gate":     true,
 			"internal/scm":      true,
+			"internal/ui":       true,
+			"internal/control":  true,
 		},
 		"tools/archcheck": {},
 		"tools/codemod":   {},
@@ -116,6 +130,10 @@ var (
 		"internal/harness": {},
 		"internal/gate":    {},
 		"internal/scm":     {},
+		"internal/ui":      {},
+		"internal/control": {
+			"github.com/coder/websocket": true,
+		},
 		"cmd/oap": {
 			"github.com/spf13/cobra": true,
 		},
@@ -135,6 +153,9 @@ var (
 		"SymlinkBlockedError": 0,
 		"GateBlockedError":    0,
 		"VerifyFailedError":   0,
+		"SpawnBlockedError":   0,
+		"MCPDeniedError":      0,
+		"WebhookDeniedError":  0,
 		"CheckInvariant":      1,
 	}
 
@@ -157,6 +178,9 @@ var (
 		"CountPendingGates": true, "RecordOutboundEvent": true, "CountOutboundEventsSince": true,
 		"GetGateStats": true,
 		"FetchMirror":  true, "PushBranch": true, "OpenPR": true, "Comment": true,
+		"ListChildRuns": true, "UpsertSchedule": true, "GetSchedule": true, "ListSchedules": true,
+		"DeleteSchedule": true, "AppendSteer": true, "ListSteer": true, "RecordDeliveryIfNew": true,
+		"StartJob": true, "SendSteer": true, "Wait": true,
 		"ServeHTTP": true,
 	}
 
@@ -363,7 +387,7 @@ func parseGoFiles(absRoot string) (*token.FileSet, []parsedFile, []string, error
 		}
 		if d.IsDir() {
 			base := d.Name()
-			if base == ".git" || base == "vendor" || base == "testdata" {
+			if base == ".git" || base == "vendor" || base == "testdata" || base == "node_modules" || base == "target" {
 				return filepath.SkipDir
 			}
 			return nil

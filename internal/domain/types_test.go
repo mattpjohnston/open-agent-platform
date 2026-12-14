@@ -45,6 +45,45 @@ func TestRunValidate(t *testing.T) {
 	if err := emptyID.Validate(); err == nil {
 		t.Fatal("expected error for blank run id")
 	}
+
+	child := valid
+	child.ID = "child-1"
+	child.ParentRunID = "run-1"
+	child.Depth = 1
+	child.WorkerID = "worker-a"
+	if err := child.Validate(); err != nil {
+		t.Fatalf("valid child run rejected: %v", err)
+	}
+
+	negDepth := valid
+	negDepth.Depth = -1
+	if err := negDepth.Validate(); err == nil {
+		t.Fatal("expected error for negative depth")
+	}
+
+	badParent := child
+	badParent.ParentRunID = "../evil"
+	if err := badParent.Validate(); err == nil {
+		t.Fatal("expected error for invalid parent_run_id")
+	}
+
+	selfParent := child
+	selfParent.ParentRunID = child.ID
+	if err := selfParent.Validate(); err == nil {
+		t.Fatal("expected error for self-parenting run")
+	}
+
+	zeroChildDepth := child
+	zeroChildDepth.Depth = 0
+	if err := zeroChildDepth.Validate(); err == nil {
+		t.Fatal("expected error for child run with zero depth")
+	}
+
+	badWorker := valid
+	badWorker.WorkerID = "../bad"
+	if err := badWorker.Validate(); err == nil {
+		t.Fatal("expected error for invalid worker_id")
+	}
 }
 
 func TestPolicyCraftModeRejectsLimits(t *testing.T) {

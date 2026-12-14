@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+dist_dir="${repo_root}/internal/ui/dist"
+assets_dir="${dist_dir}/assets"
+
+mkdir -p "${assets_dir}"
+rm -f "${assets_dir}"/*.js "${assets_dir}"/*.css "${assets_dir}"/*.wasm "${dist_dir}/index.html"
+
+(
+  cd "${repo_root}/web/wasm"
+  cargo build --release --target wasm32-unknown-unknown
+)
+
+cp "${repo_root}/web/wasm/target/wasm32-unknown-unknown/release/oap_viewer_wasm.wasm" "${assets_dir}/viewer.wasm"
+cp "${repo_root}/web/public/index.html" "${dist_dir}/index.html"
+cp "${repo_root}/web/public/styles.css" "${assets_dir}/styles.css"
+
+tsc -p "${repo_root}/web/tsconfig.json"
+
+echo "Built web + WASM assets into ${dist_dir}"

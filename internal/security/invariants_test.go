@@ -55,6 +55,9 @@ func TestBoundaryErrorAndInvariants(t *testing.T) {
 		{PluginFailedError("plugin died"), ErrPluginFailed, "plugin died"},
 		{GateBlockedError("pacing saturated"), ErrGateBlocked, "pacing saturated"},
 		{VerifyFailedError("repo tests failed"), ErrVerifyFailed, "repo tests failed"},
+		{SpawnBlockedError("depth limit"), ErrSpawnBlocked, "depth limit"},
+		{MCPDeniedError("tool blocked"), ErrMCPDenied, "tool blocked"},
+		{WebhookDeniedError("bad sig"), ErrWebhookDenied, "bad sig"},
 	}
 	for _, tc := range cases {
 		if !errors.Is(tc.err, tc.sentinel) {
