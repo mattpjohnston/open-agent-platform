@@ -69,6 +69,7 @@ func BuildChildEnv(baseEnv []string, boundAddr, placeholderToken string) []strin
 		"GOOGLE_GEMINI_BASE_URL": baseURL + "/gemini",
 		"OPENAI_COMPAT_BASE_URL": baseURL + "/openai-compat/v1",
 		"OAP_PROXY_URL":          baseURL,
+		"OAP_MCP_BASE_URL":       baseURL + "/mcp",
 		"ANTHROPIC_API_KEY":      placeholderToken,
 		"OPENAI_API_KEY":         placeholderToken,
 		"GEMINI_API_KEY":         placeholderToken,

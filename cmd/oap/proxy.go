@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,13 +26,15 @@ type proxyOptions struct {
 	maxSpendUSD           float64
 	responseHeaderTimeout time.Duration
 	placeholderToken      string
+	canaryEnv             string
 }
 
 type proxyStartupInfo struct {
-	Socket    string            `json:"socket"`
-	Mode      domain.RunMode    `json:"mode"`
-	Providers []string          `json:"providers"`
-	SELinux   proxy.SELinuxInfo `json:"selinux"`
+	Socket     string            `json:"socket"`
+	Mode       domain.RunMode    `json:"mode"`
+	Providers  []string          `json:"providers"`
+	MCPServers []string          `json:"mcp_servers,omitempty"`
+	SELinux    proxy.SELinuxInfo `json:"selinux"`
 }
 
 func newProxyCmd(rootOpts *rootOptions) *cobra.Command {
@@ -55,6 +58,7 @@ func newProxyCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().Float64Var(&opts.maxSpendUSD, "max-spend-usd", 0, "chore-mode estimated USD spend cap")
 	cmd.Flags().DurationVar(&opts.responseHeaderTimeout, "response-header-timeout", 0, "optional upstream response header timeout (0 = unlimited)")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder bearer/key token")
+	cmd.Flags().StringVar(&opts.canaryEnv, "canary-env", "", "optional host env var holding per-run canary token for MCP egress inspection")
 
 	return cmd
 }
@@ -74,30 +78,28 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 		return err
 	}
 
-	var reg *proxy.Registry
-	if opts.configPath != "" {
-		cfg, loadErr := proxy.LoadConfig(opts.configPath)
-		if loadErr != nil {
-			return loadErr
-		}
-		reg, err = proxy.BuildRegistry(cfg)
-		if err != nil {
-			return err
-		}
-	} else {
-		reg, err = proxy.BuildDefaultRegistry(os.Getenv)
-		if err != nil {
-			return err
-		}
-	}
-
 	var auditLog *security.AuditLog
 	backstop := security.NewSecretBackstop()
 	if opts.auditLogPath != "" {
-		auditLog, err = security.OpenAuditLog(opts.auditLogPath, backstop)
-		if err != nil {
-			return err
+		var aerr error
+		auditLog, aerr = security.OpenAuditLog(opts.auditLogPath, backstop)
+		if aerr != nil {
+			return aerr
 		}
+	}
+
+	var canary *security.Canary
+	if envName := strings.TrimSpace(opts.canaryEnv); envName != "" {
+		var cerr error
+		canary, cerr = security.CanaryFromToken(os.Getenv(envName))
+		if cerr != nil {
+			return cerr
+		}
+	}
+
+	reg, mcpProxy, mcpNames, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
+	if err != nil {
+		return err
 	}
 
 	srv, err := proxy.NewServer(proxy.ServerConfig{
@@ -108,6 +110,7 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 		AuditLog:              auditLog,
 		Backstop:              backstop,
 		ResponseHeaderTimeout: opts.responseHeaderTimeout,
+		MCP:                   mcpProxy,
 	})
 	if err != nil {
 		return err
@@ -119,10 +122,11 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 	}
 
 	info := proxyStartupInfo{
-		Socket:    srv.Addr(),
-		Mode:      mode,
-		Providers: reg.Names(),
-		SELinux:   proxy.InspectSELinux(),
+		Socket:     srv.Addr(),
+		Mode:       mode,
+		Providers:  reg.Names(),
+		MCPServers: mcpNames,
+		SELinux:    proxy.InspectSELinux(),
 	}
 	if rootOpts.jsonOutput {
 		if err := writeJSON(cmd.OutOrStdout(), info); err != nil {
@@ -150,4 +154,46 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 	case err := <-serveErrCh:
 		return err
 	}
+}
+
+func buildProxyComponents(configPath, placeholderToken string, auditLog *security.AuditLog, backstop *security.SecretBackstop, canary *security.Canary) (*proxy.Registry, *proxy.MCPProxy, []string, error) {
+	if configPath == "" {
+		reg, err := proxy.BuildDefaultRegistry(os.Getenv)
+		return reg, nil, nil, err
+	}
+	cfg, err := proxy.LoadConfig(configPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var reg *proxy.Registry
+	if len(cfg.Providers) > 0 {
+		reg, err = proxy.BuildRegistry(cfg)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	} else {
+		reg = proxy.NewRegistry()
+	}
+	mcpSpecs, err := proxy.BuildMCPSpecs(cfg)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(mcpSpecs) == 0 {
+		return reg, nil, nil, nil
+	}
+	mcpNames := make([]string, 0, len(mcpSpecs))
+	for _, sp := range mcpSpecs {
+		mcpNames = append(mcpNames, sp.Name)
+	}
+	mcpProxy, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
+		Servers:          mcpSpecs,
+		PlaceholderToken: placeholderToken,
+		AuditLog:         auditLog,
+		Backstop:         backstop,
+		Canary:           canary,
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return reg, mcpProxy, mcpNames, nil
 }

@@ -1,0 +1,180 @@
+:root {
+  color-scheme: dark;
+  --bg: #0c0f14;
+  --surface: #141922;
+  --border: #273142;
+  --ink: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+  --craft: #3fb950;
+  --chore: #f0883e;
+  --danger: #f85149;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  line-height: 1.45;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.brand { display: flex; align-items: center; gap: 0.6rem; font-weight: 700; }
+.brand-mark {
+  background: var(--accent);
+  color: #09111a;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+  font-family: ui-monospace, monospace;
+}
+
+.pills { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.pill {
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.pill-accent { border-color: var(--accent); color: var(--accent); }
+
+.notice { padding: 0.25rem 1.25rem; font-size: 0.85rem; color: var(--accent); min-height: 1.5rem; }
+
+.workspace {
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  gap: 1rem;
+  padding: 0.5rem 1.25rem 1.5rem;
+}
+
+@media (max-width: 900px) {
+  .workspace { grid-template-columns: 1fr; }
+}
+
+.sidebar, .panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.85rem;
+}
+
+.main-grid { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
+
+.panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.65rem;
+}
+
+h1, h2 { margin: 0; font-size: 1rem; }
+
+.run-list { display: flex; flex-direction: column; gap: 0.5rem; }
+.run-item {
+  width: 100%;
+  text-align: left;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.55rem;
+  cursor: pointer;
+}
+.run-item.active { border-color: var(--accent); }
+.run-item-top, .run-item-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.8rem;
+}
+.run-id { font-family: ui-monospace, monospace; font-weight: 600; }
+.muted { color: var(--muted); font-size: 0.85rem; }
+
+.badge {
+  font-size: 0.72rem;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  text-transform: uppercase;
+  font-family: ui-monospace, monospace;
+}
+.badge-craft { background: rgba(63, 185, 80, 0.18); color: var(--craft); }
+.badge-chore { background: rgba(240, 136, 62, 0.18); color: var(--chore); }
+
+.steer-bar, .search-wrap, .auth-bar { display: flex; gap: 0.5rem; align-items: center; }
+.steer-bar input, .search-wrap input, .gate-note-input, .auth-bar input {
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.88rem;
+}
+.auth-bar input { padding: 0.35rem 0.55rem; font-size: 0.82rem; min-width: 190px; }
+.steer-bar input { flex: 1; }
+
+.btn {
+  background: #212836;
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.4rem 0.75rem;
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+.btn-accent { border-color: var(--accent); color: var(--accent); }
+.btn-approve { border-color: var(--craft); color: var(--craft); }
+.btn-reject { border-color: var(--danger); color: var(--danger); }
+
+.code-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.65rem;
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diff-hdr { color: var(--accent); font-weight: 600; }
+.diff-hunk { color: #d2a8ff; }
+.diff-add { background: rgba(63, 185, 80, 0.14); color: #aff5b4; }
+.diff-del { background: rgba(248, 81, 73, 0.14); color: #ffdcd7; }
+
+.gates-list { display: grid; gap: 0.65rem; }
+.gate-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.gate-header { display: flex; justify-content: space-between; align-items: center; }
+.gate-actions { display: flex; gap: 0.5rem; }

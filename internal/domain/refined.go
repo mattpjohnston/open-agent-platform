@@ -71,6 +71,60 @@ func (id GateID) String() string {
 	return id.value
 }
 
+// WorkerID is a refinement type wrapping a validated non-empty outbound worker identifier.
+type WorkerID struct {
+	value string
+}
+
+// NewWorkerID validates raw as a safe worker identifier (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, no "..").
+func NewWorkerID(raw string) (WorkerID, error) {
+	if !isValidEntityID(raw) {
+		return WorkerID{}, errors.New("invalid worker id")
+	}
+	return WorkerID{value: raw}, nil
+}
+
+// String returns the validated worker identifier string.
+func (id WorkerID) String() string {
+	return id.value
+}
+
+// ScheduleID is a refinement type wrapping a validated non-empty cron schedule identifier.
+type ScheduleID struct {
+	value string
+}
+
+// NewScheduleID validates raw as a safe schedule identifier (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, no "..").
+func NewScheduleID(raw string) (ScheduleID, error) {
+	if !isValidEntityID(raw) {
+		return ScheduleID{}, errors.New("invalid schedule id")
+	}
+	return ScheduleID{value: raw}, nil
+}
+
+// String returns the validated schedule identifier string.
+func (id ScheduleID) String() string {
+	return id.value
+}
+
+// TriggerID is a refinement type wrapping a validated non-empty trigger or delivery identifier.
+type TriggerID struct {
+	value string
+}
+
+// NewTriggerID validates raw as a safe trigger identifier (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, no "..").
+func NewTriggerID(raw string) (TriggerID, error) {
+	if !isValidEntityID(raw) {
+		return TriggerID{}, errors.New("invalid trigger id")
+	}
+	return TriggerID{value: raw}, nil
+}
+
+// String returns the validated trigger identifier string.
+func (id TriggerID) String() string {
+	return id.value
+}
+
 // SafeRelPath is a refinement type wrapping a repo-relative path that excludes
 // traversal, control characters, backslashes, and restricted `.git`/`.mcp.json` segments.
 type SafeRelPath struct {

@@ -16,3 +16,9 @@ func configureSignerProcessGroup(cmd *exec.Cmd) {
 		return cmd.Process.Kill()
 	}
 }
+
+func killSignerProcessGroup(cmd *exec.Cmd) {
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}

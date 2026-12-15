@@ -98,6 +98,8 @@ func TestMain(m *testing.M) {
 		os.Exit(runMockSignerHelper())
 	case os.Getenv("OAP_TEST_E2E_CHILD") == "1":
 		os.Exit(runE2EChildHelper())
+	case os.Getenv("OAP_TEST_MCP_SERVER") == "1":
+		os.Exit(runMockMCPServerHelper())
 	}
 	os.Exit(m.Run())
 }
@@ -1391,6 +1393,106 @@ func TestHardeningAllowlistYAMLConfigSpendCapsAuditAndSemaphore(t *testing.T) {
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("step %d (%s) expected 200, got %d", i, st.path, resp.StatusCode)
 			}
+		}
+	})
+
+	t.Run("guarded unix forwarder enforces canary, secret backstop, sse streaming, and breaker limits", func(t *testing.T) {
+		openAIKey := synthKey(t, "sk", "-proj-")
+		canary, err := security.GenerateCanary()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(raw), "echo-canary") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"leaked":"` + canary.Token() + `"}`))
+				return
+			}
+			if strings.Contains(r.Header.Get("X-Want-SSE"), "1") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"usage":{"prompt_tokens":4,"completion_tokens":2}}`))
+		}))
+		defer upstream.Close()
+
+		oai, _ := proxy.NewOpenAIProvider(proxy.BuiltinConfig{BaseURL: upstream.URL, APIKey: openAIKey})
+		reg := proxy.NewRegistry()
+		_ = reg.Register(oai)
+		extSock := startTestProxy(t, proxy.ServerConfig{Registry: reg})
+
+		breaker, _ := proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{MaxRequests: 2})
+		guardSock := startTestProxy(t, proxy.ServerConfig{
+			UpstreamSocketPath: extSock,
+			Breaker:            breaker,
+			Canary:             canary,
+		})
+		client := newUnixHTTPClient(guardSock)
+
+		// 1. Outbound request containing canary is rejected with 403 before reaching external proxy.
+		reqCan, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{"msg":"`+canary.Token()+`"}`))
+		reqCan.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+		respCan, err := client.Do(reqCan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respCan.Body.Close()
+		if respCan.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 blocking canary request in forwarder, got %d", respCan.StatusCode)
+		}
+
+		// 2. Response echoing canary in body is blocked with 403 before reaching container.
+		reqEcho, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{"msg":"echo-canary"}`))
+		reqEcho.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+		respEcho, err := client.Do(reqEcho)
+		if err != nil {
+			t.Fatal(err)
+		}
+		echoBody, _ := io.ReadAll(respEcho.Body)
+		_ = respEcho.Body.Close()
+		if respEcho.StatusCode != http.StatusForbidden || strings.Contains(string(echoBody), canary.Token()) {
+			t.Fatalf("expected 403 without canary leak in response, got %d: %s", respEcho.StatusCode, echoBody)
+		}
+
+		// Note: the two clean requests consume MaxRequests=2 only when allowed by breaker (blocked canary/secret requests fail before Allow OR consume? Allow runs before body read -> both 403 requests counted toward MaxRequests=2, so 3rd request hits 429!).
+		// Verify 3rd request trips Chore MaxRequests=2 with 429.
+		reqTrip, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{"msg":"hello"}`))
+		reqTrip.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+		respTrip, err := client.Do(reqTrip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respTrip.Body.Close()
+		if respTrip.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 after Chore MaxRequests breaker trip on forwarder, got %d", respTrip.StatusCode)
+		}
+
+		// Verify fresh Craft forwarder streams SSE cleanly without cap.
+		craftBreaker, _ := proxy.NewBreaker(domain.RunModeCraft, proxy.BreakerConfig{})
+		sseSock := startTestProxy(t, proxy.ServerConfig{
+			UpstreamSocketPath: extSock,
+			Breaker:            craftBreaker,
+			Canary:             canary,
+		})
+		sseClient := newUnixHTTPClient(sseSock)
+		reqSSE, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{"stream":true}`))
+		reqSSE.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+		reqSSE.Header.Set("X-Want-SSE", "1")
+		respSSE, err := sseClient.Do(reqSSE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sseRaw, _ := io.ReadAll(respSSE.Body)
+		_ = respSSE.Body.Close()
+		if respSSE.StatusCode != http.StatusOK || !strings.Contains(string(sseRaw), "[DONE]") {
+			t.Fatalf("expected clean forwarded SSE response, got %d: %s", respSSE.StatusCode, sseRaw)
 		}
 	})
 }

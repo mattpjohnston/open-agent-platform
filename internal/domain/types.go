@@ -95,23 +95,45 @@ func (s RunStatus) Valid() bool {
 
 // Run captures top-level metadata for an agent execution.
 type Run struct {
-	ID        string            `json:"id"`
-	Mode      RunMode           `json:"mode"`
-	Status    RunStatus         `json:"status"`
-	Repo      string            `json:"repo"`
-	Harness   string            `json:"harness"`
-	Runner    string            `json:"runner,omitempty"`
-	ExitCode  int               `json:"exit_code,omitempty"`
-	Summary   string            `json:"summary,omitempty"`
-	CreatedAt time.Time         `json:"created_at"`
-	UpdatedAt time.Time         `json:"updated_at"`
-	Labels    map[string]string `json:"labels,omitempty"`
+	ID          string            `json:"id"`
+	ParentRunID string            `json:"parent_run_id,omitempty"`
+	Depth       int               `json:"depth,omitempty"`
+	WorkerID    string            `json:"worker_id,omitempty"`
+	Mode        RunMode           `json:"mode"`
+	Status      RunStatus         `json:"status"`
+	Repo        string            `json:"repo"`
+	Harness     string            `json:"harness"`
+	Runner      string            `json:"runner,omitempty"`
+	ExitCode    int               `json:"exit_code,omitempty"`
+	Summary     string            `json:"summary,omitempty"`
+	CreatedAt   time.Time         `json:"created_at"`
+	UpdatedAt   time.Time         `json:"updated_at"`
+	Labels      map[string]string `json:"labels,omitempty"`
 }
 
 // Validate checks structural invariants for a Run value.
 func (r Run) Validate() error {
 	if strings.TrimSpace(r.ID) == "" {
 		return errors.New("run id must not be empty")
+	}
+	if r.Depth < 0 {
+		return errors.New("run depth must be non-negative")
+	}
+	if r.ParentRunID != "" {
+		if _, err := NewRunID(r.ParentRunID); err != nil {
+			return errors.New("invalid parent_run_id")
+		}
+		if r.ParentRunID == r.ID {
+			return errors.New("run cannot be its own parent")
+		}
+		if r.Depth <= 0 {
+			return errors.New("child run must have positive depth")
+		}
+	}
+	if r.WorkerID != "" {
+		if _, err := NewWorkerID(r.WorkerID); err != nil {
+			return errors.New("invalid worker_id")
+		}
 	}
 	if !r.Mode.Valid() {
 		return errors.New("invalid run mode")

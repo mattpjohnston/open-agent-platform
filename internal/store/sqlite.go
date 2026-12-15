@@ -19,10 +19,12 @@ import (
 )
 
 const (
-	maxDiffBytes = 16 << 20
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
 	id TEXT PRIMARY KEY,
+	parent_run_id TEXT NOT NULL DEFAULT '',
+	depth INTEGER NOT NULL DEFAULT 0,
+	worker_id TEXT NOT NULL DEFAULT '',
 	mode TEXT NOT NULL,
 	status TEXT NOT NULL,
 	repo TEXT NOT NULL,
@@ -74,6 +76,56 @@ CREATE TABLE IF NOT EXISTS outbound_events (
 	ts_ns INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_outbound_channel_ts ON outbound_events(channel, ts_ns DESC);
+CREATE TABLE IF NOT EXISTS schedules (
+	id TEXT PRIMARY KEY,
+	cron TEXT NOT NULL,
+	repos_json TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	harness TEXT NOT NULL,
+	command_json TEXT NOT NULL,
+	labels_json TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	last_run_at_ns INTEGER NOT NULL DEFAULT 0,
+	created_at_ns INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS steer_messages (
+	id TEXT NOT NULL,
+	run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	seq INTEGER NOT NULL,
+	author TEXT NOT NULL,
+	content TEXT NOT NULL,
+	created_at_ns INTEGER NOT NULL,
+	PRIMARY KEY (run_id, seq)
+);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+	source TEXT NOT NULL,
+	delivery_id TEXT NOT NULL,
+	received_at_ns INTEGER NOT NULL,
+	PRIMARY KEY (source, delivery_id)
+);
+CREATE TABLE IF NOT EXISTS queued_jobs (
+	run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+	mode TEXT NOT NULL,
+	repo TEXT NOT NULL,
+	harness TEXT NOT NULL,
+	command_json TEXT NOT NULL,
+	prompt TEXT NOT NULL DEFAULT '',
+	required_labels_json TEXT NOT NULL DEFAULT '',
+	env_json TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL,
+	lease_id TEXT NOT NULL DEFAULT '',
+	worker_id TEXT NOT NULL DEFAULT '',
+	enqueued_at_ns INTEGER NOT NULL,
+	leased_at_ns INTEGER NOT NULL DEFAULT 0,
+	cancel_requested INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_queued_jobs_state ON queued_jobs(state, enqueued_at_ns ASC, run_id ASC);
+CREATE TABLE IF NOT EXISTS schedule_claims (
+	schedule_id TEXT NOT NULL,
+	minute_unix INTEGER NOT NULL,
+	claimed_at_ns INTEGER NOT NULL,
+	PRIMARY KEY (schedule_id, minute_unix)
+);
 `
 )
 
@@ -121,7 +173,7 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	dsn := (&url.URL{
 		Scheme:   "file",
 		Path:     filepath.ToSlash(dbPath),
-		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_txlock=immediate",
 	}).String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -129,10 +181,10 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	}
 	db.SetMaxOpenConns(1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := execSQLiteWithBusyRetry(ctx, db, sqliteSchema); err != nil {
+	if err := execSchemaInitTxWithRetry(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot initialize sqlite schema")
 	}
@@ -144,20 +196,163 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	}, nil
 }
 
-func execSQLiteWithBusyRetry(ctx context.Context, db *sql.DB, stmt string) error {
+func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB) error {
 	for {
-		_, err := db.ExecContext(ctx, stmt)
-		if err == nil {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			if isSQLiteBusyErr(err) {
+				if waitErr := sleepBusyContext(ctx); waitErr != nil {
+					return err
+				}
+				continue
+			}
+			return err
+		}
+
+		retry, initErr := runSchemaInitOnConn(ctx, conn)
+		_ = conn.Close()
+		if initErr == nil {
 			return nil
 		}
-		lower := strings.ToLower(err.Error())
-		if !strings.Contains(lower, "busy") && !strings.Contains(lower, "locked") {
+		if retry && isSQLiteBusyErr(initErr) {
+			if waitErr := sleepBusyContext(ctx); waitErr != nil {
+				return initErr
+			}
+			continue
+		}
+		return initErr
+	}
+}
+
+func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return true, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	if _, err := conn.ExecContext(ctx, sqliteSchema); err != nil {
+		return true, err
+	}
+	if err := ensureM4SchemaColumnsConn(ctx, conn); err != nil {
+		return true, err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return true, err
+	}
+	committed = true
+	return false, nil
+}
+
+func ensureM4SchemaColumnsConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(runs)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	migrations := []struct {
+		col  string
+		stmt string
+	}{
+		{"parent_run_id", `ALTER TABLE runs ADD COLUMN parent_run_id TEXT NOT NULL DEFAULT ''`},
+		{"depth", `ALTER TABLE runs ADD COLUMN depth INTEGER NOT NULL DEFAULT 0`},
+		{"worker_id", `ALTER TABLE runs ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, m := range migrations {
+		if !cols[m.col] {
+			if _, err := conn.ExecContext(ctx, m.stmt); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_run_id, created_at_ns DESC)`); err != nil {
+		return err
+	}
+
+	jobRows, err := conn.QueryContext(ctx, `PRAGMA table_info(queued_jobs)`)
+	if err != nil {
+		return err
+	}
+	jobCols := make(map[string]bool)
+	for jobRows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := jobRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = jobRows.Close()
+			return scanErr
+		}
+		jobCols[name] = true
+	}
+	if err := jobRows.Err(); err != nil {
+		_ = jobRows.Close()
+		return err
+	}
+	_ = jobRows.Close()
+	if !jobCols["cancel_requested"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE queued_jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(15 * time.Millisecond):
+	}
+	return nil
+}
+
+func isSQLiteBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "busy") || strings.Contains(lower, "locked")
+}
+
+func sleepBusyContext(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(15 * time.Millisecond):
+		return nil
+	}
+}
+
+func (s *SQLiteStore) beginImmediateTx(ctx context.Context) (*sql.Tx, error) {
+	for {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err == nil {
+			return tx, nil
+		}
+		if !isSQLiteBusyErr(err) {
+			return nil, err
+		}
+		if waitErr := sleepBusyContext(ctx); waitErr != nil {
+			return nil, err
 		}
 	}
 }
@@ -219,7 +414,7 @@ func (s *SQLiteStore) checkFieldsAndMapSecrets(fields []string, m map[string]str
 }
 
 func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, error) {
-	return s.checkFieldsAndMapSecrets([]string{run.ID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
+	return s.checkFieldsAndMapSecrets([]string{run.ID, run.ParentRunID, run.WorkerID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
 }
 
 func (s *SQLiteStore) checkEventSecrets(ev domain.Event) (string, error) {
@@ -264,10 +459,13 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run domain.Run) error {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare run artifact directory")
 	}
 
-	const q = `INSERT INTO runs (id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	const q = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err = s.db.ExecContext(ctx, q,
 		run.ID,
+		run.ParentRunID,
+		run.Depth,
+		run.WorkerID,
 		string(run.Mode),
 		string(run.Status),
 		run.Repo,
@@ -328,8 +526,11 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 		return err
 	}
 
-	const q = `UPDATE runs SET mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=? WHERE id=?`
+	const q = `UPDATE runs SET parent_run_id=?, depth=?, worker_id=?, mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=? WHERE id=?`
 	res, err := tx.ExecContext(ctx, q,
+		run.ParentRunID,
+		run.Depth,
+		run.WorkerID,
 		string(run.Mode),
 		string(run.Status),
 		run.Repo,
@@ -364,7 +565,7 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 		return domain.Run{}, false, err
 	}
 
-	const q = `SELECT id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs WHERE id=?`
+	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs WHERE id=?`
 	row := s.db.QueryRowContext(ctx, q, runID)
 	run, err := scanRun(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -391,9 +592,9 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, er
 	var rows *sql.Rows
 	var err error
 	if limit > 0 {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
+		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC`)
+		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC`)
 	}
 	if err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query runs")
@@ -536,7 +737,7 @@ func (s *SQLiteStore) SaveDiff(ctx context.Context, runID string, patch []byte) 
 	if err := validateRunID(runID); err != nil {
 		return err
 	}
-	if len(patch) > maxDiffBytes {
+	if len(patch) > MaxDiffBytes {
 		return security.InvalidInputError("diff patch exceeds size limit")
 	}
 	if err := s.backstop.Check(patch); err != nil {
@@ -546,15 +747,25 @@ func (s *SQLiteStore) SaveDiff(ctx context.Context, runID string, patch []byte) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediateTx(ctx)
 	if err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin diff transaction")
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := s.saveDiffArtifactTx(ctx, tx, runID, patch, time.Now().UTC()); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit diff record")
+	}
+	return nil
+}
+
+func (s *SQLiteStore) saveDiffArtifactTx(ctx context.Context, tx *sql.Tx, runID string, patch []byte, at time.Time) error {
 	const q = `INSERT INTO diffs (run_id, patch, updated_at_ns) VALUES (?, ?, ?)
 ON CONFLICT(run_id) DO UPDATE SET patch=excluded.patch, updated_at_ns=excluded.updated_at_ns`
-	if _, err := tx.ExecContext(ctx, q, runID, patch, time.Now().UTC().UnixNano()); err != nil {
+	if _, err := tx.ExecContext(ctx, q, runID, patch, at.UTC().UnixNano()); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run diff")
 	}
 
@@ -593,9 +804,6 @@ ON CONFLICT(run_id) DO UPDATE SET patch=excluded.patch, updated_at_ns=excluded.u
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize diff artifact")
 	}
 	cleanupTmp = false
-	if err := tx.Commit(); err != nil {
-		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit diff record")
-	}
 	return nil
 }
 
@@ -637,6 +845,9 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 	)
 	if err := rs.Scan(
 		&r.ID,
+		&r.ParentRunID,
+		&r.Depth,
+		&r.WorkerID,
 		&modeStr,
 		&statusStr,
 		&r.Repo,

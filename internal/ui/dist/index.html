@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open Agent Platform — Session Viewer</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">OAP</span>
+      <span class="brand-name">Open Agent Platform</span>
+    </div>
+    <form id="auth-form" class="auth-bar" autocomplete="off">
+      <label for="token-input" class="sr-only">Control API bearer token</label>
+      <input id="token-input" type="password" placeholder="API token (sessionStorage)…">
+      <button type="submit" class="btn btn-accent">Connect</button>
+      <button id="token-clear-btn" type="button" class="btn">Clear</button>
+    </form>
+    <div class="pills" aria-live="polite">
+      <span id="queue-pill" class="pill">Craft: 0 · Chore: 0 · Workers: 0</span>
+      <span id="meat-proxy-pill" class="pill">Pending Gates: 0</span>
+      <span id="wasm-pill" class="pill pill-accent">WASM Loading…</span>
+    </div>
+  </header>
+
+  <div id="status-notice" class="notice" role="status" aria-live="polite"></div>
+
+  <div class="workspace">
+    <aside class="sidebar" aria-label="Runs">
+      <div class="panel-header">
+        <h2>Runs</h2>
+      </div>
+      <div id="run-list" class="run-list"></div>
+    </aside>
+
+    <main class="main-grid">
+      <section class="panel run-summary">
+        <div class="panel-header">
+          <h1 id="active-run-title">Select a run</h1>
+          <button id="copy-link-btn" type="button" class="btn">Copy Run URL</button>
+        </div>
+
+        <form id="steer-form" class="steer-bar">
+          <label for="steer-input" class="sr-only">Steer active run</label>
+          <input id="steer-input" type="text" placeholder="Send mid-run checkpoint guidance (steer)…">
+          <button type="submit" class="btn btn-accent">Send Steer</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Live Transcript</h2>
+          <div class="search-wrap">
+            <label for="search-input" class="sr-only">Filter transcript</label>
+            <input id="search-input" type="search" placeholder="Filter events (WASM)…">
+            <span id="search-matches" class="muted">0 events</span>
+          </div>
+        </div>
+        <div id="transcript-view" class="code-box" tabindex="0"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Verified Diff</h2>
+          <span id="diff-stats" class="muted">No diff captured</span>
+        </div>
+        <div id="diff-view" class="code-box" tabindex="0"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Governance Gates</h2>
+        </div>
+        <div id="gates-list" class="gates-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

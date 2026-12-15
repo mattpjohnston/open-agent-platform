@@ -78,6 +78,11 @@ func newRootCmd(out, errOut io.Writer) *cobra.Command {
 		newDiffCmd(opts),
 		newGateCmd(opts),
 		newPublishCmd(opts),
+		newServerCmd(opts),
+		newWorkerCmd(opts),
+		newScheduleCmd(opts),
+		newSpawnCmd(opts),
+		newSteerCmd(opts),
 	)
 	return cmd
 }

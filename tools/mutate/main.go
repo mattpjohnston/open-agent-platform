@@ -95,6 +95,16 @@ func deepTargets() []mutTarget {
 			Pkg:      "./internal/gate",
 			RunRegex: "TestEvaluateDiffScopeContracts|TestPropertyGateScopeDominanceAndWindowNextOpen",
 		},
+		mutTarget{
+			File:     "internal/control/queue.go",
+			Pkg:      "./internal/control",
+			RunRegex: "TestPriorityQueueCraftPreemptsChoreAndLabels|TestDeterministicSimulationControlReplay",
+		},
+		mutTarget{
+			File:     "internal/proxy/mcp_proxy.go",
+			Pkg:      "./internal/proxy",
+			RunRegex: "TestCheckRepoMCPBlockedAndYAMLConfig|TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim",
+		},
 	)
 }
 

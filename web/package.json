@@ -1,0 +1,10 @@
+{
+  "name": "oap-web-viewer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "../scripts/build-web",
+    "test": "node --test test/viewer.test.mjs"
+  }
+}

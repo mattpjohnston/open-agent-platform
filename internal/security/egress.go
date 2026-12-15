@@ -180,7 +180,19 @@ func GenerateCanary() (*Canary, error) {
 	if _, err := rand.Read(buf); err != nil {
 		return nil, NewBoundaryError(ErrInvalidInput, "canary_generation_failed", "unable to generate canary entropy")
 	}
-	tok := "oap_canary_" + hex.EncodeToString(buf)
+	return buildCanaryFromToken("oap_canary_" + hex.EncodeToString(buf)), nil
+}
+
+// CanaryFromToken reconstructs a Canary guard from a previously generated runtime token.
+func CanaryFromToken(tok string) (*Canary, error) {
+	trimmed := strings.TrimSpace(tok)
+	if !strings.HasPrefix(trimmed, "oap_canary_") || len(trimmed) < 32 || strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return nil, InvalidInputError("invalid canary token")
+	}
+	return buildCanaryFromToken(trimmed), nil
+}
+
+func buildCanaryFromToken(tok string) *Canary {
 	raw := []byte(tok)
 	return &Canary{
 		token: tok,
@@ -192,7 +204,16 @@ func GenerateCanary() (*Canary, error) {
 			{encoding: "base64_raw_url", value: []byte(base64.RawURLEncoding.EncodeToString(raw))},
 			{encoding: "percent", value: []byte(url.QueryEscape(tok))},
 		},
-	}, nil
+	}
+}
+
+// EnvEntry formats an envVar=token pair for internal subprocess proxy propagation.
+func (c *Canary) EnvEntry(envVar string) string {
+	key := strings.TrimSpace(envVar)
+	if c == nil || key == "" {
+		return ""
+	}
+	return key + "=" + c.token
 }
 
 // Token returns the canary token value for injection into controlled test fixtures.

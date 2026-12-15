@@ -23,6 +23,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("OAP_TEST_SHIM_CHILD") == "1" {
 		os.Exit(runTestShimChild())
 	}
+	if os.Getenv("OAP_TEST_RUN_CMD") == "1" {
+		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	os.Exit(m.Run())
 }
 

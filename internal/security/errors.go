@@ -30,6 +30,12 @@ var (
 	ErrGateBlocked = errors.New("gate blocked")
 	// ErrVerifyFailed indicates the repository verify command failed before publishing.
 	ErrVerifyFailed = errors.New("verify failed")
+	// ErrSpawnBlocked indicates parent/child spawn depth, fanout, or approval policy blocked creation.
+	ErrSpawnBlocked = errors.New("spawn blocked")
+	// ErrMCPDenied indicates an MCP server, tool, method, or repo config violated host policy.
+	ErrMCPDenied = errors.New("mcp denied")
+	// ErrWebhookDenied indicates webhook authentication, signature, or replay validation failed.
+	ErrWebhookDenied = errors.New("webhook denied")
 )
 
 // BoundaryError reports a classified failure without echoing raw untrusted inputs,
@@ -136,4 +142,19 @@ func GateBlockedError(reason string) *BoundaryError {
 // VerifyFailedError returns a value-free repository verification failure description.
 func VerifyFailedError(reason string) *BoundaryError {
 	return NewBoundaryError(ErrVerifyFailed, "verify_failed", reason)
+}
+
+// SpawnBlockedError returns a value-free spawn depth, fanout, or approval gate rejection.
+func SpawnBlockedError(reason string) *BoundaryError {
+	return NewBoundaryError(ErrSpawnBlocked, "spawn_blocked", reason)
+}
+
+// MCPDeniedError returns a value-free MCP policy or .mcp.json blocklist rejection.
+func MCPDeniedError(reason string) *BoundaryError {
+	return NewBoundaryError(ErrMCPDenied, "mcp_denied", reason)
+}
+
+// WebhookDeniedError returns a value-free webhook authentication or replay rejection.
+func WebhookDeniedError(reason string) *BoundaryError {
+	return NewBoundaryError(ErrWebhookDenied, "webhook_denied", reason)
 }
