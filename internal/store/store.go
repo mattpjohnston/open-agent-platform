@@ -80,6 +80,6 @@ type Store interface {
 	GetSnapshot(ctx context.Context, runID string) (domain.RunSnapshot, bool, error)
 	SaveBenchReport(ctx context.Context, report domain.BenchReport) error
 	GetBenchReport(ctx context.Context, benchID string) (domain.BenchReport, bool, error)
-	ListBenchReports(ctx context.Context, limit int) ([]domain.BenchReport, error)
+	ListBenchReports(ctx context.Context, sourceRunID string, limit int) ([]domain.BenchReport, error)
 	Close() error
 }

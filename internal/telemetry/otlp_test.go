@@ -190,4 +190,11 @@ func TestOTLPExporterRefusesRedirectsAndDropsCleanlyOnFailure(t *testing.T) {
 	if hitTarget || exp.DropCount() == 0 {
 		t.Fatalf("expected OTLP exporter to refuse redirect without hitting target and count drop: hit=%v drops=%d", hitTarget, exp.DropCount())
 	}
+
+	beforeClosed := exp.DropCount()
+	_ = exp.Shutdown(context.Background())
+	exp.RecordSpan(telemetry.Span{Name: "after-shutdown", Kind: 1})
+	if exp.DropCount() <= beforeClosed {
+		t.Fatalf("expected DropCount to increment for spans recorded after Shutdown (%d -> %d)", beforeClosed, exp.DropCount())
+	}
 }

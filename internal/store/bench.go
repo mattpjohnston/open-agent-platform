@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -181,19 +182,40 @@ func (s *SQLiteStore) GetBenchReport(ctx context.Context, benchID string) (domai
 	if err := json.Unmarshal([]byte(reportJSON), &report); err != nil {
 		return domain.BenchReport{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode bench report")
 	}
+	if err := report.Validate(); err != nil {
+		return domain.BenchReport{}, false, security.InvalidInputError("stored bench report failed validation")
+	}
 	return report, true, nil
 }
 
-// ListBenchReports returns up to limit recent BenchReports newest-first.
-func (s *SQLiteStore) ListBenchReports(ctx context.Context, limit int) ([]domain.BenchReport, error) {
+// ListBenchReports returns up to limit recent BenchReports newest-first, optionally filtered in SQL by sourceRunID.
+func (s *SQLiteStore) ListBenchReports(ctx context.Context, sourceRunID string, limit int) ([]domain.BenchReport, error) {
 	if s == nil || s.db == nil {
 		return nil, security.InvalidInputError("store is not initialized")
 	}
-	if limit <= 0 || limit > 1000 {
+	trimmedRun := strings.TrimSpace(sourceRunID)
+	if trimmedRun != "" {
+		if _, err := domain.NewRunID(trimmedRun); err != nil {
+			return nil, security.InvalidInputError("invalid source run_id filter")
+		}
+	}
+	if limit < 0 || limit > 1000 {
+		return nil, security.InvalidInputError("bench list limit must be between 0 and 1000")
+	}
+	if limit == 0 {
 		limit = 50
 	}
 
-	rows, err := s.db.QueryContext(ctx, `SELECT report_json FROM bench_reports ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
+	query := `SELECT report_json FROM bench_reports`
+	var args []any
+	if trimmedRun != "" {
+		query += ` WHERE source_run_id=?`
+		args = append(args, trimmedRun)
+	}
+	query += ` ORDER BY created_at_ns DESC, id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot list bench reports")
 	}
@@ -211,6 +233,9 @@ func (s *SQLiteStore) ListBenchReports(ctx context.Context, limit int) ([]domain
 		var rep domain.BenchReport
 		if uerr := json.Unmarshal([]byte(reportJSON), &rep); uerr != nil {
 			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode bench report")
+		}
+		if verr := rep.Validate(); verr != nil {
+			return nil, security.InvalidInputError("stored bench report failed validation")
 		}
 		out = append(out, rep)
 	}

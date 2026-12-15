@@ -1916,8 +1916,18 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 		t.Fatal("expected OIDC-created run to finish on worker")
 	}
 
-	if ferr := exporter.Flush(context.Background()); ferr != nil {
-		t.Fatalf("exporter.Flush: %v", ferr)
+	otlpDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(otlpDeadline) {
+		if ferr := exporter.Flush(context.Background()); ferr != nil {
+			t.Fatalf("exporter.Flush: %v", ferr)
+		}
+		otlpMu.Lock()
+		n := len(otlpPayloads)
+		otlpMu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	otlpMu.Lock()
 	defer otlpMu.Unlock()

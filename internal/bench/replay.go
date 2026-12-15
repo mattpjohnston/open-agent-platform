@@ -413,6 +413,8 @@ func (r *Replayer) replayVariant(
 			BenchID:   benchID,
 			Variant:   variant,
 			Snapshot:  snap,
+			Runner:    r.runner,
+			Instance:  inst,
 			WorkDir:   inst.WorkDir,
 			DiffPatch: diffPatch,
 			ExitCode:  exitCode,
@@ -585,7 +587,11 @@ func startVariantProxy(configPath, placeholderToken string, backstop *security.S
 			}
 		}
 	}
-	sockDir, err := os.MkdirTemp("/tmp", "oap-bench-proxy-")
+	sockDir, err := os.MkdirTemp("", "oap-bench-proxy-")
+	if err == nil && len(filepath.Join(sockDir, "proxy.sock")) > 96 {
+		_ = os.RemoveAll(sockDir)
+		sockDir, err = os.MkdirTemp("/tmp", "oap-bench-proxy-")
+	}
 	if err != nil {
 		return "", nil, security.InvalidInputError("cannot create bench proxy socket dir")
 	}

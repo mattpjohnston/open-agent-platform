@@ -290,8 +290,11 @@ func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
 		}
 	}
 
-	if _, nerr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: "http://oidc.example.com", Audience: "a"}); !errors.Is(nerr, security.ErrOIDCDenied) {
+	if _, nerr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: "http://oidc.example.com", Audience: "a", AllowAnyAuthenticated: true}); !errors.Is(nerr, security.ErrOIDCDenied) {
 		t.Fatalf("expected ErrOIDCDenied for non-loopback HTTP OIDC issuer, got %v", nerr)
+	}
+	if _, zerr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: srvURL, Audience: "oap-control"}); !errors.Is(zerr, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when AllowedGroups, AllowedSubjects, and AllowAnyAuthenticated are all unset, got %v", zerr)
 	}
 
 	// Constructor validation boundaries, subjects allowlist, JWKS TTL expiry, discovery errors, and JWK bounds.
@@ -395,17 +398,17 @@ func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
 	}
 
 	// Discovery failure modes: HTTP non-200, malformed JSON, wrong issuer, bad jwks_uri, and trailing slash issuer match.
-	if _, herr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: "http://192.0.2.10/issuer", Audience: "a"}); !errors.Is(herr, security.ErrOIDCDenied) {
+	if _, herr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: "http://192.0.2.10/issuer", Audience: "a", AllowAnyAuthenticated: true}); !errors.Is(herr, security.ErrOIDCDenied) {
 		t.Fatalf("expected ErrOIDCDenied for non-loopback literal IP issuer, got %v", herr)
 	}
-	noGroupV, err := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: srvURL, Audience: "oap-control", Now: func() time.Time { return curNow }})
+	noGroupV, err := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: srvURL, Audience: "oap-control", AllowAnyAuthenticated: true, Now: func() time.Time { return curNow }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	noGroupClaims := validClaims()
 	delete(noGroupClaims, "groups")
 	if pr, verr := noGroupV.VerifyToken(ctx, signJWTWithAlg(t, "RS256", "k-rsa", noGroupClaims, rsaKey)); verr != nil || pr.Subject != "alice@example.com" {
-		t.Fatalf("expected verifier with empty AllowedGroups to accept token without groups claim, pr=%+v err=%v", pr, verr)
+		t.Fatalf("expected verifier with AllowAnyAuthenticated to accept token without groups claim, pr=%+v err=%v", pr, verr)
 	}
 
 	// Trailing-slash discovery issuer normalization + JWK alg mismatch rejection + exact TTL boundary.
@@ -424,7 +427,7 @@ func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
 		}
 	}))
 	tsSrvURL = tsSrv.URL
-	tsV, terr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: tsSrvURL, Audience: "oap-control", Now: func() time.Time { return curNow }})
+	tsV, terr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: tsSrvURL, Audience: "oap-control", AllowAnyAuthenticated: true, Now: func() time.Time { return curNow }})
 	if terr != nil {
 		tsSrv.Close()
 		t.Fatal(terr)
@@ -476,7 +479,7 @@ func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
 			}
 		}))
 		mURL = mSrv.URL
-		badV, verr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: mURL, Audience: "oap", Now: func() time.Time { return fixedNow }})
+		badV, verr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: mURL, Audience: "oap", AllowAnyAuthenticated: true, Now: func() time.Time { return fixedNow }})
 		if verr == nil {
 			tok := signJWTWithAlg(t, "RS256", "bad-rsa-e", validClaims(), rsaKey)
 			if _, verifyErr := badV.VerifyToken(ctx, tok); verifyErr == nil {
@@ -487,8 +490,38 @@ func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
 		mSrv.Close()
 	}
 
+	// Failing JWKS refresh triggers 10s cooldown so outage does not flood upstream IdP.
+	var outageHits atomic.Int32
+	outageClock := fixedNow
+	outageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outageHits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer outageSrv.Close()
+	outageV, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:             outageSrv.URL,
+		Audience:              "oap",
+		JWKSURL:               outageSrv.URL + "/keys",
+		AllowAnyAuthenticated: true,
+		Now:                   func() time.Time { return outageClock },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		_, _ = outageV.VerifyToken(ctx, signJWTWithAlg(t, "RS256", "k-outage", validClaims(), rsaKey))
+	}
+	if outageHits.Load() != 1 {
+		t.Fatalf("expected failed JWKS refresh to trigger cooldown and limit hits to 1, got %d", outageHits.Load())
+	}
+	outageClock = outageClock.Add(11 * time.Second)
+	_, _ = outageV.VerifyToken(ctx, signJWTWithAlg(t, "RS256", "k-outage", validClaims(), rsaKey))
+	if outageHits.Load() != 2 {
+		t.Fatalf("expected JWKS retry after 10s cooldown elapsed, got %d hits", outageHits.Load())
+	}
+
 	// Localhost case-insensitive HTTP issuer allowed cleanly.
-	if _, err := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: "http://LOCALHOST:8080/", Audience: "a"}); err != nil {
+	if _, err := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: "http://LOCALHOST:8080/", Audience: "a", AllowAnyAuthenticated: true}); err != nil {
 		t.Fatalf("expected loopback LOCALHOST HTTP issuer to be allowed, got %v", err)
 	}
 }
@@ -601,9 +634,10 @@ func FuzzOIDCVerifyToken(f *testing.F) {
 	f.Add("eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.sig")
 	f.Fuzz(func(_ *testing.T, tok string) {
 		v, err := auth.NewOIDCVerifier(auth.OIDCConfig{
-			IssuerURL: "https://issuer.example.com",
-			Audience:  "oap",
-			JWKSURL:   "https://127.0.0.1:0/jwks",
+			IssuerURL:             "https://issuer.example.com",
+			Audience:              "oap",
+			JWKSURL:               "https://127.0.0.1:0/jwks",
+			AllowAnyAuthenticated: true,
 		})
 		if err != nil {
 			return

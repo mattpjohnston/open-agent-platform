@@ -195,27 +195,9 @@ func runBenchListCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchListOp
 	}
 	defer func() { _ = st.Close() }()
 
-	fetchLimit := opts.limit
-	runFilter := strings.TrimSpace(opts.runID)
-	if runFilter != "" && fetchLimit > 0 && fetchLimit < 200 {
-		fetchLimit = 200
-	}
-	allReports, err := st.ListBenchReports(cmd.Context(), fetchLimit)
+	reports, err := st.ListBenchReports(cmd.Context(), opts.runID, opts.limit)
 	if err != nil {
 		return err
-	}
-	reports := allReports
-	if runFilter != "" {
-		reports = make([]domain.BenchReport, 0, len(allReports))
-		for _, r := range allReports {
-			if r.SourceRunID != runFilter {
-				continue
-			}
-			reports = append(reports, r)
-			if opts.limit > 0 && len(reports) >= opts.limit {
-				break
-			}
-		}
 	}
 	if reports == nil {
 		reports = []domain.BenchReport{}

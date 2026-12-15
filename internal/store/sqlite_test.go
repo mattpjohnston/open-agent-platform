@@ -874,14 +874,37 @@ func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
 	if err != nil || !found || loadedRep.OverallVerdict != domain.VerdictAmbiguous || len(loadedRep.Variants) != 2 {
 		t.Fatalf("GetBenchReport mismatch: found=%v rep=%+v err=%v", found, loadedRep, err)
 	}
-	reports, err := st.ListBenchReports(ctx, 10)
+	reports, err := st.ListBenchReports(ctx, "", 10)
 	if err != nil || len(reports) != 1 || reports[0].ID != rep.ID {
 		t.Fatalf("ListBenchReports mismatch: %+v err=%v", reports, err)
+	}
+	filteredNone, err := st.ListBenchReports(ctx, "run-does-not-exist", 10)
+	if err != nil || len(filteredNone) != 0 {
+		t.Fatalf("expected SQL source_run_id filter to return 0 rows, got %+v err=%v", filteredNone, err)
+	}
+	if _, lerr := st.ListBenchReports(ctx, "", 1001); !errors.Is(lerr, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for limit > 1000, got %v", lerr)
 	}
 	badRep := rep
 	badRep.ID = "bench-secret"
 	badRep.Summary = "token=" + synthToken(t, "gh"+"p_", 36)
 	if err := st.SaveBenchReport(ctx, badRep); !errors.Is(err, security.ErrSecretDetected) {
 		t.Fatalf("expected ErrSecretDetected for secret in BenchReport, got %v", err)
+	}
+
+	// Verify corrupted stored report fails domain validation on read paths.
+	db, dberr := sql.Open("sqlite", dbPath)
+	if dberr != nil {
+		t.Fatal(dberr)
+	}
+	defer func() { _ = db.Close() }()
+	if _, uerr := db.ExecContext(ctx, `UPDATE bench_reports SET report_json=? WHERE id=?`, `{"id":"bench-1","source_run_id":"run-1","repo":"/r","base_commit":"bad","created_at":"2026-12-15T00:00:00Z","variants":[],"overall_verdict":"PASS"}`, rep.ID); uerr != nil {
+		t.Fatal(uerr)
+	}
+	if _, _, gerr := st.GetBenchReport(ctx, rep.ID); !errors.Is(gerr, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when corrupted stored report fails validation on GetBenchReport, got %v", gerr)
+	}
+	if _, lerr := st.ListBenchReports(ctx, "", 10); !errors.Is(lerr, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when corrupted stored report fails validation on ListBenchReports, got %v", lerr)
 	}
 }

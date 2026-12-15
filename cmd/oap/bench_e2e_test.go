@@ -177,6 +177,11 @@ else:
 		t.Fatalf("expected accountability gate in gate list output, got %s", gOut)
 	}
 
+	// 6b. Verify oap bench list --limit 1001 fails closed rather than silently truncating to 50.
+	if _, _, badLimCode, _ := runCLI(ctx, bin, "--json", "bench", "list", "--limit", "1001", "--state-dir", stateDir); badLimCode == 0 {
+		t.Fatal("expected oap bench list --limit 1001 to fail closed")
+	}
+
 	// 7. Verify both oap-cli and oap-bench spans arrived over OTLP/HTTP.
 	otlpMu.Lock()
 	joinedOTLP := strings.Join(otlpBodies, "\n")
@@ -415,11 +420,44 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	}
 
 	ghMu.Lock()
-	defer ghMu.Unlock()
 	if len(prBearerTokens) != 2 || prBearerTokens[0] != "Bearer "+appInstallTok || prBearerTokens[1] != "Bearer "+oauthAccessTok {
+		ghMu.Unlock()
 		t.Fatalf("unexpected delegated PR tokens: got %v, want [%q, %q]", prBearerTokens, appInstallTok, oauthAccessTok)
 	}
+	ghMu.Unlock()
 	if strings.Contains(string(p1Out)+string(p2Out), appInstallTok) || strings.Contains(string(p1Out)+string(p2Out), oauthAccessTok) {
 		t.Fatal("delegated GitHub tokens must never appear in publish output")
+	}
+
+	// Publish #3: GitHub App via OAP_GITHUB_APP_* env vars alone (including OAP_GITHUB_APP_KEY_FILE without flags).
+	t.Setenv("OAP_GITHUB_APP_ID", "42")
+	t.Setenv("OAP_GITHUB_APP_INSTALLATION_ID", "77")
+	t.Setenv("OAP_GITHUB_APP_KEY_FILE", appPEMPath)
+	p3Out, p3Err, p3Code, err := runCLI(ctxPub, bin,
+		"--json", "publish",
+		"--run", pubRun.RunID,
+		"--state-dir", pubState,
+		"--publisher", "github",
+		"--github-api", ghMock.URL,
+		"--github-repo", "org/repo",
+		"--remote", bareRemote,
+		"--branch", "ws/app-env-branch",
+		"--title", "App Env PR",
+	)
+	if err != nil || p3Code != 0 {
+		t.Fatalf("oap publish (OAP_GITHUB_APP_KEY_FILE) failed: code=%d err=%v out=%s stderr=%s", p3Code, err, p3Out, p3Err)
+	}
+	ghMu.Lock()
+	defer ghMu.Unlock()
+	if len(prBearerTokens) != 3 || prBearerTokens[2] != "Bearer "+appInstallTok {
+		t.Fatalf("unexpected third delegated PR token via OAP_GITHUB_APP_KEY_FILE: %v", prBearerTokens)
+	}
+
+	// Verify oap server --oidc-issuer fails closed unless groups, subjects, or --oidc-allow-any-authenticated is specified.
+	if _, _, oidcFailCode, _ := runCLI(ctxPub, bin,
+		"server", "--listen", "127.0.0.1:0", "--state-dir", stateDir,
+		"--oidc-issuer", idpURL, "--oidc-audience", "oap-cli-test",
+	); oidcFailCode == 0 {
+		t.Fatal("expected oap server with --oidc-issuer without group/subject/allow-any to fail closed")
 	}
 }

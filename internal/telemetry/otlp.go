@@ -269,7 +269,9 @@ func (e *OTLPExporter) RecordSpan(span Span) {
 
 	e.mu.Lock()
 	closed := e.stopped
-	if !closed {
+	if closed {
+		e.drops.Add(1)
+	} else {
 		select {
 		case e.queue <- clean:
 		default:

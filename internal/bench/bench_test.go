@@ -18,6 +18,8 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/bench"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/gate"
+	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
@@ -426,6 +428,14 @@ else:
 	if err != nil || !ambRes.NeedsHumanGate || ambRes.Scorer != "python3" {
 		t.Fatalf("expected AMBIGUOUS plugin result to set NeedsHumanGate=true and default Scorer, got res=%+v err=%v", ambRes, err)
 	}
+
+	// 7. Oversized diff > 4 MiB degrades fail-closed to AMBIGUOUS + NeedsHumanGate rather than silent truncation.
+	bigDiffIn := baseInput
+	bigDiffIn.DiffPatch = bytes.Repeat([]byte("a"), 4*1024*1024+1)
+	truncRes, err := (&bench.CommandScorer{ScorerName: "big-diff", Command: []string{"true"}}).Score(context.Background(), bigDiffIn)
+	if err != nil || truncRes.Verdict != domain.VerdictAmbiguous || !truncRes.NeedsHumanGate || truncRes.Metadata["diff_truncated"] != "true" {
+		t.Fatalf("expected oversized diff to degrade to AMBIGUOUS + NeedsHumanGate, got res=%+v err=%v", truncRes, err)
+	}
 	_ = json.Marshal
 }
 
@@ -435,11 +445,59 @@ func strconvQuote(s string) string {
 }
 
 func TestVerifyScorerContracts(t *testing.T) {
-	workDir := t.TempDir()
+	workDir, baseSHA := initTestRepoWithTwoCommits(t)
+
+	// Start an isolated proxy + DirectRunner sandbox instance so VerifyScorer executes through runner.Exec/RunShim.
+	reg, err := proxy.BuildDefaultRegistry(func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("/tmp", "oap-vtest-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(sockDir) }()
+	sockPath := filepath.Join(sockDir, "proxy.sock")
+	psrv, err := proxy.NewServer(proxy.ServerConfig{
+		SocketPath:       sockPath,
+		Registry:         reg,
+		PlaceholderToken: "oap-verify-placeholder",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitProxy, err := psrv.ListenAndServeInBackground()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		sCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = psrv.Shutdown(sCtx)
+		_ = waitProxy()
+	}()
+
+	runner := &sandbox.DirectRunner{}
+	prep, err := runner.Prepare(context.Background(), sandbox.SandboxSpec{
+		RunID:            "run-v-1",
+		RepoDir:          workDir,
+		ProxySocketPath:  sockPath,
+		PlaceholderToken: "oap-verify-placeholder",
+		WorkRoot:         t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := runner.Start(context.Background(), prep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = runner.Destroy(context.Background(), inst) }()
+
 	baseSnap := domain.RunSnapshot{
 		RunID:      "run-v-1",
 		Repo:       workDir,
-		BaseCommit: "0123456789abcdef0123456789abcdef01234567",
+		BaseCommit: baseSHA,
 		Mode:       domain.RunModeCraft,
 		Harness:    "exec",
 		Command:    []string{"true"},
@@ -451,22 +509,25 @@ func TestVerifyScorerContracts(t *testing.T) {
 	if vs.Name() != "verify" {
 		t.Fatalf("expected verify scorer name 'verify', got %q", vs.Name())
 	}
-	emptyRes, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: baseSnap, WorkDir: workDir})
+	emptyRes, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: baseSnap, Runner: runner, Instance: inst, WorkDir: inst.WorkDir})
 	if err != nil || emptyRes.Verdict != domain.VerdictAmbiguous || !emptyRes.NeedsHumanGate {
 		t.Fatalf("expected AMBIGUOUS + NeedsHumanGate for empty verify_cmd, got res=%+v err=%v", emptyRes, err)
 	}
 
-	// Missing WorkDir -> ErrInvalidInput.
+	// Missing WorkDir or Runner/Instance -> ErrInvalidInput (never bypasses sandbox to run on host).
 	withCmd := baseSnap
 	withCmd.VerifyCmd = "true"
-	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: withCmd, WorkDir: ""}); !errors.Is(err, security.ErrInvalidInput) {
+	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: withCmd, WorkDir: workDir}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when Runner/Instance missing, got %v", err)
+	}
+	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: withCmd, Runner: runner, Instance: &sandbox.Instance{}, WorkDir: ""}); !errors.Is(err, security.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for empty workdir, got %v", err)
 	}
 
 	// Secret in verify_cmd -> ErrSecretDetected.
 	secCmd := baseSnap
 	secCmd.VerifyCmd = "echo ghp_" + strings.Repeat("A", 36)
-	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: secCmd, WorkDir: workDir}); !errors.Is(err, security.ErrSecretDetected) {
+	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: secCmd, Runner: runner, Instance: inst, WorkDir: inst.WorkDir}); !errors.Is(err, security.ErrSecretDetected) {
 		t.Fatalf("expected ErrSecretDetected for verify_cmd secret, got %v", err)
 	}
 
@@ -475,7 +536,7 @@ func TestVerifyScorerContracts(t *testing.T) {
 	if err := os.Symlink(t.TempDir(), filepath.Join(symWork, "esc")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: withCmd, WorkDir: symWork}); !errors.Is(err, security.ErrSymlinkEscape) {
+	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: withCmd, Runner: runner, Instance: inst, WorkDir: symWork}); !errors.Is(err, security.ErrSymlinkEscape) {
 		t.Fatalf("expected ErrSymlinkEscape for escaping symlink, got %v", err)
 	}
 
@@ -486,24 +547,28 @@ func TestVerifyScorerContracts(t *testing.T) {
 	}
 	canCmd := baseSnap
 	canCmd.VerifyCmd = "printf '%s' " + canary.Token()
-	if _, err := (bench.VerifyScorer{Canary: canary}).Score(context.Background(), bench.ScoreInput{Snapshot: canCmd, WorkDir: workDir}); !errors.Is(err, security.ErrCanaryLeak) {
+	if _, err := (bench.VerifyScorer{Canary: canary}).Score(context.Background(), bench.ScoreInput{Snapshot: canCmd, Runner: runner, Instance: inst, WorkDir: inst.WorkDir}); !errors.Is(err, security.ErrCanaryLeak) {
 		t.Fatalf("expected ErrCanaryLeak for canary output, got %v", err)
 	}
 
-	// Passing, failing, and timing-out verify commands.
-	passRes, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: withCmd, WorkDir: workDir})
+	// Passing (verifies sandboxed env via proxy.RunShim: placeholder replaces real key & host secrets stripped), failing, and timing-out verify commands.
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-"+strings.Repeat("Z", 44))
+	t.Setenv("OAP_HOST_SECRET_CHECK", "must-not-leak-to-sandbox")
+	envIsolatedCmd := baseSnap
+	envIsolatedCmd.VerifyCmd = `test "${ANTHROPIC_API_KEY:-}" = "oap-verify-placeholder" && test -z "${OAP_HOST_SECRET_CHECK:-}"`
+	passRes, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: envIsolatedCmd, Runner: runner, Instance: inst, WorkDir: inst.WorkDir})
 	if err != nil || passRes.Verdict != domain.VerdictPass || passRes.Score != 1.0 {
-		t.Fatalf("expected VerifyScorer PASS, got res=%+v err=%v", passRes, err)
+		t.Fatalf("expected sandboxed VerifyScorer PASS with shim placeholder and stripped host secret env, got res=%+v err=%v", passRes, err)
 	}
 	failCmd := baseSnap
 	failCmd.VerifyCmd = "exit 3"
-	failRes, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: failCmd, WorkDir: workDir})
+	failRes, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: failCmd, Runner: runner, Instance: inst, WorkDir: inst.WorkDir})
 	if err != nil || failRes.Verdict != domain.VerdictFail || failRes.Score != 0.0 {
 		t.Fatalf("expected VerifyScorer FAIL, got res=%+v err=%v", failRes, err)
 	}
 	toCmd := baseSnap
 	toCmd.VerifyCmd = "sleep 2"
-	toRes, err := (bench.VerifyScorer{Timeout: 40 * time.Millisecond}).Score(context.Background(), bench.ScoreInput{Snapshot: toCmd, WorkDir: workDir})
+	toRes, err := (bench.VerifyScorer{Timeout: 40 * time.Millisecond}).Score(context.Background(), bench.ScoreInput{Snapshot: toCmd, Runner: runner, Instance: inst, WorkDir: inst.WorkDir})
 	if err != nil || toRes.Verdict != domain.VerdictFail || !strings.Contains(toRes.Summary, "timed out") {
 		t.Fatalf("expected VerifyScorer timeout FAIL, got res=%+v err=%v", toRes, err)
 	}

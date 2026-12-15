@@ -255,18 +255,18 @@ func buildGitHubTokenProvider(opts publishOptions, apiURL string) (func(context.
 	if oauthClientID == "" {
 		oauthClientID = strings.TrimSpace(os.Getenv("OAP_GITHUB_OAUTH_CLIENT_ID"))
 	}
+	keyPath := strings.TrimSpace(opts.githubAppKeyFile)
+	if keyPath == "" {
+		keyPath = strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_KEY_FILE"))
+	}
 
-	hasApp := appID > 0 || installID > 0 || strings.TrimSpace(opts.githubAppKeyFile) != "" || strings.TrimSpace(opts.githubAppKeyEnv) != ""
+	hasApp := appID > 0 || installID > 0 || keyPath != "" || strings.TrimSpace(opts.githubAppKeyEnv) != ""
 	hasOAuth := oauthClientID != "" || strings.TrimSpace(opts.githubOAuthRefreshTokenEnv) != "" || strings.TrimSpace(opts.githubOAuthTokenEnv) != ""
 	if hasApp && hasOAuth {
 		return nil, security.InvalidInputError("cannot combine --github-app-* and --github-oauth-* token sources")
 	}
 
 	if hasApp {
-		keyPath := strings.TrimSpace(opts.githubAppKeyFile)
-		if keyPath == "" {
-			keyPath = strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_KEY_FILE"))
-		}
 		var pemBytes []byte
 		if keyPath != "" {
 			absKey, err := filepath.Abs(keyPath)

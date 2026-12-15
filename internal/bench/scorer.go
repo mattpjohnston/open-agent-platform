@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
@@ -30,6 +31,8 @@ type ScoreInput struct {
 	BenchID   string
 	Variant   domain.BenchVariant
 	Snapshot  domain.RunSnapshot
+	Runner    sandbox.Runner
+	Instance  *sandbox.Instance
 	WorkDir   string
 	DiffPatch []byte
 	ExitCode  int
@@ -67,10 +70,17 @@ func (v VerifyScorer) Score(ctx context.Context, input ScoreInput) (domain.Score
 			NeedsHumanGate: true,
 		}, nil
 	}
-	if strings.TrimSpace(input.WorkDir) == "" {
+	workDir := strings.TrimSpace(input.WorkDir)
+	if workDir == "" && input.Instance != nil {
+		workDir = strings.TrimSpace(input.Instance.WorkDir)
+	}
+	if workDir == "" {
 		return domain.ScorerResult{}, security.InvalidInputError("verify scorer requires non-empty work_dir")
 	}
-	if err := security.VerifyWorkspaceNoSymlinkEscape(input.WorkDir); err != nil {
+	if input.Runner == nil || input.Instance == nil {
+		return domain.ScorerResult{}, security.InvalidInputError("verify scorer requires active sandbox runner and instance")
+	}
+	if err := security.VerifyWorkspaceNoSymlinkEscape(workDir); err != nil {
 		return domain.ScorerResult{}, err
 	}
 	backstop := v.Backstop
@@ -88,16 +98,13 @@ func (v VerifyScorer) Score(ctx context.Context, input ScoreInput) (domain.Score
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "sh", "-c", verifyCmd) //nolint:gosec // replay host-trusted snapshot verify_cmd inside isolated workspace (2026-12-15)
-	cmd.Dir = input.WorkDir
-	cmd.Env = sanitizedSubprocessEnv(input.WorkDir, nil, nil, backstop)
-
 	var combined limitedBuffer
 	combined.limit = maxVerifyCmdOutputLen
-	cmd.Stdout = &combined
-	cmd.Stderr = &combined
-
-	err := cmd.Run()
+	code, err := input.Runner.Exec(runCtx, input.Instance, sandbox.ExecRequest{
+		Argv:   []string{"sh", "-c", verifyCmd},
+		Stdout: &combined,
+		Stderr: &combined,
+	})
 	rawOut := combined.buf.Bytes()
 	if berr := backstop.Check(rawOut); berr != nil {
 		return domain.ScorerResult{}, berr
@@ -108,7 +115,7 @@ func (v VerifyScorer) Score(ctx context.Context, input ScoreInput) (domain.Score
 		}
 	}
 
-	if err == nil {
+	if err == nil && code == 0 {
 		return domain.ScorerResult{
 			Scorer:  v.Name(),
 			Verdict: domain.VerdictPass,
@@ -189,9 +196,6 @@ func (c *CommandScorer) Score(ctx context.Context, input ScoreInput) (domain.Sco
 	}
 
 	diffBytes := input.DiffPatch
-	if len(diffBytes) > maxScorerInputDiffLen {
-		diffBytes = diffBytes[:maxScorerInputDiffLen]
-	}
 	if err := backstop.Check(diffBytes); err != nil {
 		return domain.ScorerResult{}, err
 	}
@@ -199,6 +203,16 @@ func (c *CommandScorer) Score(ctx context.Context, input ScoreInput) (domain.Sco
 		if err := c.Canary.Scan(diffBytes); err != nil {
 			return domain.ScorerResult{}, err
 		}
+	}
+	if len(diffBytes) > maxScorerInputDiffLen {
+		return domain.ScorerResult{
+			Scorer:         c.Name(),
+			Verdict:        domain.VerdictAmbiguous,
+			Score:          0.5,
+			Summary:        "diff exceeded scorer input limit; human review required",
+			NeedsHumanGate: true,
+			Metadata:       map[string]string{"diff_truncated": "true"},
+		}, nil
 	}
 
 	reqPayload := scorerPluginRequest{

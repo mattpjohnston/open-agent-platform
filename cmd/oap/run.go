@@ -260,6 +260,8 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		if snapErr := st.SaveSnapshot(context.Background(), snap); snapErr != nil {
 			return snapErr
 		}
+	} else if !rootOpts.jsonOutput {
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "[snapshot] skipped: source repo has no HEAD commit")
 	}
 
 	var (

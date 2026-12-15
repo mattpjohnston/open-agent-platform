@@ -39,15 +39,16 @@ const (
 
 // OIDCConfig configures strict RS256/ES256/EdDSA OpenID Connect JWT validation.
 type OIDCConfig struct {
-	IssuerURL       string
-	Audience        string
-	JWKSURL         string
-	AllowedGroups   []string
-	AllowedSubjects []string
-	ClockSkew       time.Duration
-	JWKSTTL         time.Duration
-	Client          *http.Client
-	Now             func() time.Time
+	IssuerURL             string
+	Audience              string
+	JWKSURL               string
+	AllowedGroups         []string
+	AllowedSubjects       []string
+	AllowAnyAuthenticated bool
+	ClockSkew             time.Duration
+	JWKSTTL               time.Duration
+	Client                *http.Client
+	Now                   func() time.Time
 }
 
 type jwkVerifyKey struct {
@@ -71,11 +72,11 @@ type OIDCVerifier struct {
 	client          *http.Client
 	now             func() time.Time
 
-	refreshMu sync.Mutex
-	mu        sync.RWMutex
-	keys      map[string]jwkVerifyKey
-	fetchedAt time.Time
-	lastMiss  time.Time
+	refreshMu          sync.Mutex
+	mu                 sync.RWMutex
+	keys               map[string]jwkVerifyKey
+	fetchedAt          time.Time
+	lastRefreshAttempt time.Time
 }
 
 // NewOIDCVerifier validates cfg and constructs a fail-closed OIDC JWT verifier.
@@ -127,6 +128,9 @@ func NewOIDCVerifier(cfg OIDCConfig) (*OIDCVerifier, error) {
 		if t := strings.TrimSpace(s); t != "" {
 			subjects[t] = struct{}{}
 		}
+	}
+	if len(groups) == 0 && len(subjects) == 0 && !cfg.AllowAnyAuthenticated {
+		return nil, security.InvalidInputError("oidc verifier requires allowed_groups, allowed_subjects, or AllowAnyAuthenticated")
 	}
 
 	return &OIDCVerifier{
@@ -319,16 +323,18 @@ func (v *OIDCVerifier) lookupKey(ctx context.Context, kid string) (jwkVerifyKey,
 	v.mu.RLock()
 	expired = v.fetchedAt.IsZero() || now.Sub(v.fetchedAt) > v.jwksTTL
 	key, found = v.keys[kid]
-	sinceMiss := now.Sub(v.lastMiss)
-	hasFetched := !v.fetchedAt.IsZero()
+	lastAttempt := v.lastRefreshAttempt
 	v.mu.RUnlock()
 	if found && !expired {
 		return key, nil
 	}
-	if !expired && hasFetched && sinceMiss < jwksRefreshCooldown {
-		return jwkVerifyKey{}, security.OIDCDeniedError("unknown jwt signing key id")
+	if !lastAttempt.IsZero() && now.Sub(lastAttempt) < jwksRefreshCooldown {
+		return jwkVerifyKey{}, security.OIDCDeniedError("jwks refresh cooldown active")
 	}
 
+	v.mu.Lock()
+	v.lastRefreshAttempt = now
+	v.mu.Unlock()
 	if err := v.refreshJWKS(ctx, now); err != nil {
 		return jwkVerifyKey{}, err
 	}
@@ -430,7 +436,6 @@ func (v *OIDCVerifier) refreshJWKS(ctx context.Context, now time.Time) error {
 	v.mu.Lock()
 	v.keys = parsedKeys
 	v.fetchedAt = now
-	v.lastMiss = now
 	v.mu.Unlock()
 	return nil
 }

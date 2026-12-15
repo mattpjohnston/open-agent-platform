@@ -29,6 +29,7 @@ type serverOptions struct {
 	oidcJWKSURL            string
 	oidcAllowedGroups      []string
 	oidcAllowedSubjects    []string
+	oidcAllowAny           bool
 	otlpEndpoint           string
 	workerAuthTokenEnv     string
 	workerTokenEnvs        []string
@@ -59,9 +60,10 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.authTokenEnv, "auth-token-env", "", "host env var holding operator control API bearer token")
 	cmd.Flags().StringVar(&opts.oidcIssuer, "oidc-issuer", "", "optional OpenID Connect issuer URL for bearer JWT operator auth (defaults to OAP_OIDC_ISSUER)")
 	cmd.Flags().StringVar(&opts.oidcAudience, "oidc-audience", "", "required OIDC audience claim when --oidc-issuer is enabled (defaults to OAP_OIDC_AUDIENCE)")
-	cmd.Flags().StringVar(&opts.oidcJWKSURL, "oidc-jwks-url", "", "optional explicit OIDC JWKS URL overriding discovery")
+	cmd.Flags().StringVar(&opts.oidcJWKSURL, "oidc-jwks-url", "", "optional explicit OIDC JWKS URL overriding discovery (defaults to OAP_OIDC_JWKS_URL)")
 	cmd.Flags().StringSliceVar(&opts.oidcAllowedGroups, "oidc-allowed-group", nil, "allowed OIDC groups claim value (repeatable)")
 	cmd.Flags().StringSliceVar(&opts.oidcAllowedSubjects, "oidc-allowed-subject", nil, "allowed OIDC subject claim value (repeatable)")
+	cmd.Flags().BoolVar(&opts.oidcAllowAny, "oidc-allow-any-authenticated", false, "allow any verified token matching issuer and audience without group/subject restrictions")
 	cmd.Flags().StringVar(&opts.otlpEndpoint, "otlp-endpoint", "", "optional OpenTelemetry OTLP/HTTP trace endpoint (defaults to OAP_OTLP_ENDPOINT)")
 	cmd.Flags().StringVar(&opts.workerAuthTokenEnv, "worker-auth-token-env", "", "optional shared worker WebSocket bearer token env var")
 	cmd.Flags().StringSliceVar(&opts.workerTokenEnvs, "worker-token-env", nil, "per-worker WebSocket token mapping in workerID=ENV_VAR format")
@@ -115,11 +117,12 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	var oidcVerifier control.TokenVerifier
 	if oidcIssuer != "" {
 		v, verr := auth.NewOIDCVerifier(auth.OIDCConfig{
-			IssuerURL:       oidcIssuer,
-			Audience:        oidcAudience,
-			JWKSURL:         oidcJWKSURL,
-			AllowedGroups:   opts.oidcAllowedGroups,
-			AllowedSubjects: opts.oidcAllowedSubjects,
+			IssuerURL:             oidcIssuer,
+			Audience:              oidcAudience,
+			JWKSURL:               oidcJWKSURL,
+			AllowedGroups:         opts.oidcAllowedGroups,
+			AllowedSubjects:       opts.oidcAllowedSubjects,
+			AllowAnyAuthenticated: opts.oidcAllowAny,
 		})
 		if verr != nil {
 			return verr
