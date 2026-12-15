@@ -5,7 +5,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
-import { resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
+import { refreshAll, resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
 import { createFallbackEngine, loadWasmViewer } from "../../internal/ui/dist/assets/wasm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -368,6 +368,144 @@ test("resolveGate and logoutSession attach X-OAP-CSRF header with same-origin cr
     assert.equal(calls[1].init.credentials, "same-origin");
     assert.equal(calls[1].init.headers.get("X-OAP-CSRF"), "csrf-abc-123");
   } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("refreshAll drops stale pre-logout responses and stale 401 rejections after sign-in", async () => {
+  const makeNode = (tag) => ({
+    tagName: tag,
+    className: "",
+    textContent: "",
+    type: "",
+    hidden: false,
+    children: [],
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    replaceChildren() {
+      this.children = [];
+    },
+    addEventListener() {},
+    setAttribute() {},
+  });
+
+  const elements = new Map([
+    ["run-list", makeNode("div")],
+    ["bench-list", makeNode("div")],
+    ["queue-pill", makeNode("span")],
+    ["meat-proxy-pill", makeNode("span")],
+    ["active-run-title", makeNode("h1")],
+    ["status-notice", makeNode("div")],
+    ["oidc-auth-bar", makeNode("div")],
+    ["oidc-user-pill", makeNode("span")],
+    ["oidc-login-link", makeNode("a")],
+    ["oidc-logout-btn", makeNode("button")],
+    ["auth-form", makeNode("form")],
+  ]);
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+
+  const store = new Map([["oap_api_token", "tok-initial"]]);
+  globalThis.sessionStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+  let pushedPaths = [];
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://127.0.0.1" },
+    history: {
+      pushState: (_s, _t, p) => {
+        pushedPaths.push(p);
+        globalThis.window.location.pathname = p;
+      },
+    },
+  };
+  globalThis.document = {
+    getElementById: (id) => elements.get(id) ?? null,
+    createElement: (tag) => makeNode(tag),
+  };
+
+  let releaseStaleRuns;
+  const staleRunsGate = new Promise((resolve) => {
+    releaseStaleRuns = resolve;
+  });
+  let releaseStale401;
+  const stale401Gate = new Promise((resolve) => {
+    releaseStale401 = resolve;
+  });
+  let mode = "slow-authed";
+
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("stream=1")) {
+      return { ok: false, status: 404, text: async () => "no stream", body: null };
+    }
+    if (s.includes("/api/v1/auth/me")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ authenticated: mode !== "slow-401", auth_method: mode === "slow-401" ? "none" : "bearer", oidc_login_enabled: false }),
+      };
+    }
+    if (mode === "slow-authed" && s.includes("/api/v1/runs?")) {
+      await staleRunsGate;
+      return { ok: true, status: 200, json: async () => [{ id: "run-stale", mode: "craft", status: "succeeded", repo: "r" }] };
+    }
+    if (mode === "slow-401" && s.includes("/api/v1/health")) {
+      await stale401Gate;
+      return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+    }
+    if (s.includes("/api/v1/health")) {
+      return { ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 1, chore_queued: 0 }, workers_online: 1 }) };
+    }
+    if (s.includes("/api/v1/gates/stats")) {
+      return { ok: true, status: 200, json: async () => ({ total: 0, pending: 0, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
+    }
+    if (s.includes("/api/v1/runs?")) {
+      return { ok: true, status: 200, json: async () => [{ id: "run-fresh", mode: "craft", status: "succeeded", repo: "fresh-repo" }] };
+    }
+    if (s.includes("/api/v1/runs/run-fresh") && !s.includes("/events") && !s.includes("/diff")) {
+      return { ok: true, status: 200, json: async () => ({ id: "run-fresh", mode: "craft", status: "succeeded", repo: "fresh-repo" }) };
+    }
+    if (s.includes("/diff")) {
+      return { ok: true, status: 200, text: async () => "" };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  try {
+    // 1. In-flight refreshAll resolving after resetDashboardState must NOT repopulate DOM or push /runs/...
+    const pStale = refreshAll(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    resetDashboardState();
+    pushedPaths = [];
+    releaseStaleRuns();
+    await pStale;
+    assert.equal(elements.get("run-list").children.length, 0);
+    assert.equal(elements.get("active-run-title").textContent, "Select a run");
+    assert.equal(pushedPaths.length, 0);
+
+    // 2. Stale 401 refreshAll rejecting after a newer authenticated refreshAll succeeds must NOT wipe the dashboard.
+    mode = "slow-401";
+    const pSlow401 = refreshAll(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    mode = "fast-authed";
+    await refreshAll(true);
+    assert.equal(elements.get("active-run-title").textContent, "run-fresh · craft · succeeded (fresh-repo)");
+    releaseStale401();
+    await pSlow401;
+    assert.equal(elements.get("active-run-title").textContent, "run-fresh · craft · succeeded (fresh-repo)");
+  } finally {
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
     globalThis.fetch = origFetch;
   }
 });

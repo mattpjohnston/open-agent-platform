@@ -106,6 +106,9 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	backstop := security.NewSecretBackstop()
 	upstreamSock := strings.TrimSpace(opts.proxySock)
 	cfgPath := strings.TrimSpace(opts.configPath)
+	if upstreamSock != "" && cfgPath != "" {
+		return security.InvalidInputError("worker --proxy-sock and --config are mutually exclusive")
+	}
 	useSELinux := runner.Name() == "docker" && needsSELinuxSPCProxy()
 	var proxyStarter func(context.Context, control.WorkerProxySpec) (string, func(), error)
 	effectiveProxySock := upstreamSock
@@ -204,7 +207,7 @@ func startWorkerJobProxy(
 		reg      *proxy.Registry
 		mcpProxy *proxy.MCPProxy
 	)
-	if upstreamSock == "" || configPath != "" {
+	if upstreamSock == "" {
 		reg, mcpProxy, _, err = buildProxyComponents(configPath, spec.PlaceholderToken, nil, backstop, spec.Canary)
 		if err != nil {
 			_ = os.RemoveAll(sockDir)

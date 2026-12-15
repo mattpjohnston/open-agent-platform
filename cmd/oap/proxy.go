@@ -100,12 +100,15 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 	}
 
 	upstreamSock := strings.TrimSpace(opts.upstreamSock)
+	if upstreamSock != "" && strings.TrimSpace(opts.configPath) != "" {
+		return security.InvalidInputError("proxy --upstream-sock and --config are mutually exclusive")
+	}
 	var (
 		reg      *proxy.Registry
 		mcpProxy *proxy.MCPProxy
 		mcpNames []string
 	)
-	if upstreamSock == "" || strings.TrimSpace(opts.configPath) != "" {
+	if upstreamSock == "" {
 		reg, mcpProxy, mcpNames, err = buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
 		if err != nil {
 			return err

@@ -8,6 +8,8 @@ let events = [];
 let streamAbort = null;
 let selectGeneration = 0;
 let benchGeneration = 0;
+let refreshGeneration = 0;
+let authGeneration = 0;
 let diffText = "";
 function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -439,6 +441,8 @@ export function resetDashboardState() {
     closeEventStream();
     selectGeneration++;
     benchGeneration++;
+    refreshGeneration++;
+    authGeneration++;
     selectedRunId = "";
     selectedBenchId = "";
     sessionCSRFToken = "";
@@ -548,6 +552,7 @@ export async function selectRun(runId, updateRoute = true) {
     }
 }
 async function syncAuthState() {
+    const gen = ++authGeneration;
     const oidcBar = document.getElementById("oidc-auth-bar");
     const userPill = document.getElementById("oidc-user-pill");
     const loginLink = document.getElementById("oidc-login-link");
@@ -555,6 +560,9 @@ async function syncAuthState() {
     const authForm = document.getElementById("auth-form");
     try {
         const me = await getAuthMe(getToken());
+        if (gen !== authGeneration) {
+            return;
+        }
         sessionCSRFToken = me.auth_method === "session" ? (me.csrf_token ?? "") : "";
         if (oidcBar) {
             oidcBar.hidden = !me.oidc_login_enabled && me.auth_method !== "session";
@@ -575,11 +583,18 @@ async function syncAuthState() {
         }
     }
     catch {
+        if (gen !== authGeneration) {
+            return;
+        }
         sessionCSRFToken = "";
     }
 }
-async function refreshAll(autoSelect = true) {
+export async function refreshAll(autoSelect = true) {
+    const rGen = ++refreshGeneration;
     await syncAuthState();
+    if (rGen !== refreshGeneration) {
+        return;
+    }
     const token = getToken();
     const startRunGen = selectGeneration;
     const startRunId = selectedRunId;
@@ -592,6 +607,9 @@ async function refreshAll(autoSelect = true) {
             listGates(startRunId || undefined, token),
             listBenchmarks(undefined, 25, token),
         ]);
+        if (rGen !== refreshGeneration) {
+            return;
+        }
         const queueBadge = document.getElementById("queue-pill");
         if (queueBadge) {
             queueBadge.textContent = `Craft: ${health.queue.craft_queued} · Chore: ${health.queue.chore_queued} · Workers: ${workers.length}`;
@@ -603,6 +621,9 @@ async function refreshAll(autoSelect = true) {
         }
         if (autoSelect && !selectedRunId && !selectedBenchId && runs.length > 0) {
             await selectRun(runs[0].id);
+            if (rGen !== refreshGeneration) {
+                return;
+            }
         }
         else if (startRunGen === selectGeneration && selectedRunId === startRunId) {
             renderGates(allGates);
@@ -619,6 +640,9 @@ async function refreshAll(autoSelect = true) {
         }
     }
     catch (err) {
+        if (rGen !== refreshGeneration) {
+            return;
+        }
         const msg = String(err);
         if (msg.includes("HTTP 401")) {
             resetDashboardState();

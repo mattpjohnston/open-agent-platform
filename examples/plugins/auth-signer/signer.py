@@ -44,8 +44,8 @@ def main() -> int:
 
     ts_override = os.environ.get("OAP_SIGNER_TIMESTAMP", "").strip()
     if ts_override:
-        if not ts_override.isdigit():
-            return emit_error("OAP_SIGNER_TIMESTAMP must be a non-negative integer")
+        if not (ts_override.isascii() and ts_override.isdigit()):
+            return emit_error("OAP_SIGNER_TIMESTAMP must be a non-negative ASCII integer")
         timestamp = ts_override
     else:
         timestamp = str(int(time.time()))
@@ -53,10 +53,10 @@ def main() -> int:
     raw_method = req.get("method", "POST")
     if raw_method is None:
         raw_method = "POST"
-    if not isinstance(raw_method, str):
-        return emit_error("method must be a string")
+    if not isinstance(raw_method, str) or has_control_or_newline(raw_method):
+        return emit_error("invalid method")
     method = raw_method.strip().upper()
-    if not method or has_control_or_newline(method):
+    if not method or any(ch.isspace() for ch in method):
         return emit_error("invalid method")
 
     raw_url = req.get("url")

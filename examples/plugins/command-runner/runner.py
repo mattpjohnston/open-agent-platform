@@ -101,7 +101,7 @@ def main() -> int:
     if op == "prepare":
         try:
             validate_host_dir(req.get("repo_dir"))
-        except ValueError as err:
+        except (ValueError, OSError) as err:
             return emit_error(f"invalid repo_dir: {err}")
         state_dir = tempfile.mkdtemp(prefix=STATE_PREFIX)
         return emit({
@@ -112,7 +112,7 @@ def main() -> int:
     if op == "start":
         try:
             validate_host_dir(req.get("work_dir"))
-        except ValueError:
+        except (ValueError, OSError):
             return emit_error("work_dir missing")
         return emit({"protocol": PROTOCOL, "work_dir": req["work_dir"]})
 
@@ -158,8 +158,9 @@ def main() -> int:
             )
         except subprocess.TimeoutExpired:
             return emit_error("command execution timed out")
-        except OSError as err:
-            return emit_error(f"command execution failed: {err.strerror or 'os error'}")
+        except (OSError, ValueError) as err:
+            msg = getattr(err, "strerror", None) or str(err) or "execution error"
+            return emit_error(f"command execution failed: {msg}")
 
         return emit({
             "protocol": PROTOCOL,
@@ -171,7 +172,7 @@ def main() -> int:
     if op == "extract_diff":
         try:
             validate_host_dir(req.get("work_dir"))
-        except ValueError:
+        except (ValueError, OSError):
             return emit_error("work_dir missing")
         # Return an empty diff so host CommandRunner.ExtractDiff falls back to
         # ExtractSnapshotDiff against HostGitDir instead of running git on the

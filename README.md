@@ -61,7 +61,7 @@ Install the repository git hooks once, then use the tiered verification commands
 ./scripts/install-hooks   # configures git core.hooksPath=.githooks
 ./scripts/build-web       # compiles web/wasm + web/src TypeScript into internal/ui/dist
 ./scripts/test-fast       # fast inner loop: archcheck, Z3, vet, -short tests (<10s)
-./scripts/test            # full 12-gate pre-push & CI check (race, lint, mutate >=85%, reproducible build, evals)
+./scripts/test            # full 13-gate pre-push & CI check (race, lint, web/WASM JS tests, mutate >=85%, reproducible build, evals)
 ./scripts/test-deep       # native fuzzers, 200-seed DST replay, extended mutation sweep
 ./scripts/eval --deterministic   # verify agent-judgment graders and negative controls
 CGO_ENABLED=0 go build ./cmd/oap

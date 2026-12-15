@@ -29,6 +29,8 @@ let events: RunEventRecord[] = [];
 let streamAbort: AbortController | null = null;
 let selectGeneration = 0;
 let benchGeneration = 0;
+let refreshGeneration = 0;
+let authGeneration = 0;
 let diffText = "";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -502,6 +504,8 @@ export function resetDashboardState(): void {
   closeEventStream();
   selectGeneration++;
   benchGeneration++;
+  refreshGeneration++;
+  authGeneration++;
   selectedRunId = "";
   selectedBenchId = "";
   sessionCSRFToken = "";
@@ -613,6 +617,7 @@ export async function selectRun(runId: string, updateRoute = true): Promise<void
 }
 
 async function syncAuthState(): Promise<void> {
+  const gen = ++authGeneration;
   const oidcBar = document.getElementById("oidc-auth-bar") as HTMLElement | null;
   const userPill = document.getElementById("oidc-user-pill") as HTMLElement | null;
   const loginLink = document.getElementById("oidc-login-link") as HTMLElement | null;
@@ -620,6 +625,9 @@ async function syncAuthState(): Promise<void> {
   const authForm = document.getElementById("auth-form") as HTMLElement | null;
   try {
     const me = await getAuthMe(getToken());
+    if (gen !== authGeneration) {
+      return;
+    }
     sessionCSRFToken = me.auth_method === "session" ? (me.csrf_token ?? "") : "";
     if (oidcBar) {
       oidcBar.hidden = !me.oidc_login_enabled && me.auth_method !== "session";
@@ -639,12 +647,19 @@ async function syncAuthState(): Promise<void> {
       authForm.hidden = me.auth_method === "session";
     }
   } catch {
+    if (gen !== authGeneration) {
+      return;
+    }
     sessionCSRFToken = "";
   }
 }
 
-async function refreshAll(autoSelect = true): Promise<void> {
+export async function refreshAll(autoSelect = true): Promise<void> {
+  const rGen = ++refreshGeneration;
   await syncAuthState();
+  if (rGen !== refreshGeneration) {
+    return;
+  }
   const token = getToken();
   const startRunGen = selectGeneration;
   const startRunId = selectedRunId;
@@ -657,6 +672,9 @@ async function refreshAll(autoSelect = true): Promise<void> {
       listGates(startRunId || undefined, token),
       listBenchmarks(undefined, 25, token),
     ]);
+    if (rGen !== refreshGeneration) {
+      return;
+    }
 
     const queueBadge = document.getElementById("queue-pill");
     if (queueBadge) {
@@ -670,6 +688,9 @@ async function refreshAll(autoSelect = true): Promise<void> {
 
     if (autoSelect && !selectedRunId && !selectedBenchId && runs.length > 0) {
       await selectRun(runs[0].id);
+      if (rGen !== refreshGeneration) {
+        return;
+      }
     } else if (startRunGen === selectGeneration && selectedRunId === startRunId) {
       renderGates(allGates);
     }
@@ -685,6 +706,9 @@ async function refreshAll(autoSelect = true): Promise<void> {
       await selectBenchmark(selectedBenchId, false);
     }
   } catch (err) {
+    if (rGen !== refreshGeneration) {
+      return;
+    }
     const msg = String(err);
     if (msg.includes("HTTP 401")) {
       resetDashboardState();

@@ -1052,12 +1052,14 @@ func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
 	)
 
 	var (
-		mu          sync.Mutex
-		curTime     = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
-		nonces      = make(map[string]string)
-		audOverride any
-		azpOverride string
-		downgrade   atomic.Bool
+		mu            sync.Mutex
+		curTime       = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+		nonces        = make(map[string]string)
+		audOverride   any
+		azpOverride   string
+		downgrade     atomic.Bool
+		blockExchange chan struct{}
+		exchangeHit   chan struct{}
 	)
 	nowFn := func() time.Time {
 		mu.Lock()
@@ -1100,10 +1102,24 @@ func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
 				form, _ := url.ParseQuery(string(bodyBytes))
 				code := form.Get("code")
 				mu.Lock()
-				nonce := nonces[code]
+				nonce, knownCode := nonces[code]
 				aud := audOverride
 				azp := azpOverride
+				blk := blockExchange
+				hit := exchangeHit
 				mu.Unlock()
+				if !knownCode {
+					return jsonHTTPResponse(http.StatusBadRequest, map[string]string{"error": "invalid_grant"}), nil
+				}
+				if blk != nil {
+					if hit != nil {
+						select {
+						case hit <- struct{}{}:
+						default:
+						}
+					}
+					<-blk
+				}
 				if aud == nil {
 					aud = "oap-browser-client"
 				}
@@ -1272,7 +1288,8 @@ func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
 		t.Fatal("expected AuthenticateSession to reject sealed cookie whose subject is no longer allowlisted")
 	}
 
-	// 4. RevokeSession capacity eviction advances minValidExp watermark so evicted revoked sessions stay denied.
+	// 4. RevokeSession capacity eviction advances minValidExp watermark so evicted revoked sessions stay denied,
+	// while re-revoking an already-revoked/below-watermark session at capacity does NOT evict newer active sessions.
 	flow.RevokeSession(earlySess)
 	mu.Lock()
 	curTime = curTime.Add(time.Minute)
@@ -1301,7 +1318,69 @@ func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post-watermark login failed: %v", err)
 	}
+	// Re-revoking already-below-watermark earlySess must be a no-op and must not advance minValidExp.
+	for range 16 {
+		flow.RevokeSession(earlySess)
+	}
 	if _, _, ok := flow.AuthenticateSession(freshSess); !ok {
 		t.Fatal("expected newer session above minValidExp watermark to authenticate")
+	}
+
+	// 5. Unauthenticated bogus-code floods (IdP HTTP 400) must NOT advance minFlowExp or deny legitimate logins.
+	legitAuthURL, legitFlowCookie, err := flow.StartLogin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legitParsed, _ := url.Parse(legitAuthURL)
+	legitQ := legitParsed.Query()
+	mu.Lock()
+	nonces["c-legit-after-flood"] = legitQ.Get("nonce")
+	curTime = curTime.Add(time.Minute)
+	mu.Unlock()
+	for range 4150 {
+		bogusURL, bogusFC, serr := flow.StartLogin(ctx)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		bq, _ := url.Parse(bogusURL)
+		if _, _, _, cerr := flow.CompleteLogin(ctx, "bogus-unauth-code", bq.Query().Get("state"), bogusFC); !errors.Is(cerr, security.ErrOIDCDenied) {
+			t.Fatalf("expected ErrOIDCDenied on bogus code, got %v", cerr)
+		}
+	}
+	if _, _, _, err := flow.CompleteLogin(ctx, "c-legit-after-flood", legitQ.Get("state"), legitFlowCookie); err != nil {
+		t.Fatalf("expected legitimate in-flight OIDC login to survive bogus-code flood, got %v", err)
+	}
+
+	// 6. Concurrent duplicate callbacks on the same flow cookie must be rejected while first exchange is in flight.
+	concAuthURL, concFC, err := flow.StartLogin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	concParsed, _ := url.Parse(concAuthURL)
+	concQ := concParsed.Query()
+	blk := make(chan struct{})
+	hit := make(chan struct{}, 1)
+	mu.Lock()
+	nonces["c-conc"] = concQ.Get("nonce")
+	blockExchange = blk
+	exchangeHit = hit
+	mu.Unlock()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, _, _, cerr := flow.CompleteLogin(ctx, "c-conc", concQ.Get("state"), concFC)
+		firstDone <- cerr
+	}()
+	<-hit
+	if _, _, _, cerr := flow.CompleteLogin(ctx, "c-conc", concQ.Get("state"), concFC); !errors.Is(cerr, security.ErrOIDCDenied) {
+		close(blk)
+		t.Fatalf("expected concurrent duplicate callback to fail with ErrOIDCDenied, got %v", cerr)
+	}
+	close(blk)
+	mu.Lock()
+	blockExchange = nil
+	exchangeHit = nil
+	mu.Unlock()
+	if cerr := <-firstDone; cerr != nil {
+		t.Fatalf("expected primary callback to succeed, got %v", cerr)
 	}
 }

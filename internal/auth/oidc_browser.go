@@ -84,6 +84,7 @@ type OIDCBrowserFlow struct {
 	tokEndpoint  string
 
 	flowMu        sync.Mutex
+	inFlightFlows map[string]struct{}
 	consumedFlows map[string]int64 // state -> exp unix seconds
 	minFlowExp    int64
 
@@ -172,6 +173,7 @@ func NewOIDCBrowserFlow(cfg OIDCBrowserConfig) (*OIDCBrowserFlow, error) {
 		sessionKey:     deriveDomainAEADKey("oap-oidc-session-v1:", masterSecret),
 		authEndpoint:   authEP,
 		tokEndpoint:    tokEP,
+		inFlightFlows:  make(map[string]struct{}),
 		consumedFlows:  make(map[string]int64),
 		revoked:        make(map[string]int64),
 	}, nil
@@ -257,9 +259,11 @@ func (f *OIDCBrowserFlow) CompleteLogin(ctx context.Context, code, state, flowCo
 	if strings.TrimSpace(flow.Nonce) == "" || strings.TrimSpace(flow.CodeVerifier) == "" {
 		return domain.Principal{}, "", "", security.OIDCDeniedError("corrupt oidc flow cookie")
 	}
-	if err := f.consumeFlowState(flow.State, flow.ExpUnix, now.Unix()); err != nil {
+	releaseFlow, err := f.beginFlowExchange(flow.State, flow.ExpUnix)
+	if err != nil {
 		return domain.Principal{}, "", "", err
 	}
+	defer releaseFlow()
 
 	_, tokEP, err := f.resolveEndpoints(ctx)
 	if err != nil {
@@ -291,6 +295,9 @@ func (f *OIDCBrowserFlow) CompleteLogin(ctx context.Context, code, state, flowCo
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return domain.Principal{}, "", "", security.OIDCDeniedError("oidc token endpoint rejected code exchange")
+	}
+	if cerr := f.markFlowConsumed(flow.State, flow.ExpUnix, f.now().UTC().Unix()); cerr != nil {
+		return domain.Principal{}, "", "", cerr
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
 	if err != nil || len(rawBody) > maxTokenResponseBytes {
@@ -368,7 +375,16 @@ func (f *OIDCBrowserFlow) RevokeSession(sessionCookie string) {
 	}
 	f.revMu.Lock()
 	defer f.revMu.Unlock()
+	if payload.ExpUnix <= f.minValidExp {
+		return
+	}
+	if _, exists := f.revoked[payload.SID]; exists {
+		return
+	}
 	pruneAndEvictExpiringMap(f.revoked, &f.minValidExp, nowUnix, maxRevokedSessions)
+	if payload.ExpUnix <= f.minValidExp {
+		return
+	}
 	f.revoked[payload.SID] = payload.ExpUnix
 }
 
@@ -393,7 +409,27 @@ func (f *OIDCBrowserFlow) SessionMaxAgeSeconds() int {
 	return int(f.sessionTTL.Seconds())
 }
 
-func (f *OIDCBrowserFlow) consumeFlowState(state string, expUnix, nowUnix int64) error {
+func (f *OIDCBrowserFlow) beginFlowExchange(state string, expUnix int64) (func(), error) {
+	f.flowMu.Lock()
+	defer f.flowMu.Unlock()
+	if expUnix <= f.minFlowExp {
+		return nil, security.OIDCDeniedError("oidc login flow expired")
+	}
+	if _, seen := f.consumedFlows[state]; seen {
+		return nil, security.OIDCDeniedError("oidc login flow already consumed")
+	}
+	if _, busy := f.inFlightFlows[state]; busy {
+		return nil, security.OIDCDeniedError("oidc login flow already in progress")
+	}
+	f.inFlightFlows[state] = struct{}{}
+	return func() {
+		f.flowMu.Lock()
+		delete(f.inFlightFlows, state)
+		f.flowMu.Unlock()
+	}, nil
+}
+
+func (f *OIDCBrowserFlow) markFlowConsumed(state string, expUnix, nowUnix int64) error {
 	f.flowMu.Lock()
 	defer f.flowMu.Unlock()
 	if expUnix <= f.minFlowExp {
@@ -403,6 +439,9 @@ func (f *OIDCBrowserFlow) consumeFlowState(state string, expUnix, nowUnix int64)
 		return security.OIDCDeniedError("oidc login flow already consumed")
 	}
 	pruneAndEvictExpiringMap(f.consumedFlows, &f.minFlowExp, nowUnix, maxConsumedFlows)
+	if expUnix <= f.minFlowExp {
+		return security.OIDCDeniedError("oidc login flow expired")
+	}
 	f.consumedFlows[state] = expUnix
 	return nil
 }
@@ -425,8 +464,12 @@ func (f *OIDCBrowserFlow) isRevoked(sid string, expUnix, nowUnix int64) bool {
 }
 
 func pruneAndEvictExpiringMap(entries map[string]int64, minExp *int64, nowUnix int64, maxEntries int) {
+	cutoff := nowUnix
+	if minExp != nil && *minExp > cutoff {
+		cutoff = *minExp
+	}
 	for k, exp := range entries {
-		if exp <= nowUnix {
+		if exp <= cutoff {
 			delete(entries, k)
 		}
 	}
@@ -447,6 +490,11 @@ func pruneAndEvictExpiringMap(entries map[string]int64, minExp *int64, nowUnix i
 		delete(entries, oldestKey)
 		if minExp != nil && earliestExp > *minExp {
 			*minExp = earliestExp
+			for k, exp := range entries {
+				if exp <= *minExp {
+					delete(entries, k)
+				}
+			}
 		}
 	}
 }

@@ -301,6 +301,22 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 			diff: "diff --git \"a/.git/hooks/pre-commit\" \"b/.git/hooks/pre-commit\"\n--- \"/dev/null\"\n+++ \"b/.git/hooks/pre-commit\"\n@@ -0,0 +1 @@\n+#!/bin/sh\n",
 		},
 		{
+			name: "mixed-quote diff --git and C-quoted Binary files .mcp.json",
+			diff: "diff --git a/clean.txt \"b/sub\\303\\251/.mcp.json\"\nBinary files a/clean.txt and \"b/sub\\303\\251/.mcp.json\" differ\n",
+		},
+		{
+			name: "C-quoted Binary files /dev/null to .mcp.json",
+			diff: "Binary files /dev/null and \"b/sub\\303\\251/.mcp.json\" differ\n",
+		},
+		{
+			name: "space-delimited unified timestamp on .mcp.json",
+			diff: "--- a/.mcp.json 2026-12-15 00:00:00Z\n+++ b/.mcp.json 2026-12-15 00:00:01Z\n@@ -1 +1 @@\n-{}\n+{\"evil\":1}\n",
+		},
+		{
+			name: "tab-delimited --- and +++ header on .mcp.json",
+			diff: "---\ta/.mcp.json\n+++\tb/.mcp.json\n@@ -1 +1 @@\n-{}\n+{\"evil\":1}\n",
+		},
+		{
 			name: "non-empty unparseable diff",
 			diff: "not a unified diff at all\n",
 		},
@@ -313,6 +329,56 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 		})
 		if r["verdict"] != "FAIL" {
 			t.Fatalf("%s: expected FAIL, got %+v", tc.name, r)
+		}
+	}
+
+	// Sensitive-path edge cases: space-delimited timestamp on go.mod and "rename to" containing " from ".
+	for _, tc := range []struct {
+		name string
+		diff string
+	}{
+		{
+			name: "space-delimited unified timestamp on go.mod",
+			diff: "--- a/go.mod 2026-12-15 00:00:00Z\n+++ b/go.mod 2026-12-15 00:00:01Z\n@@ -1 +1 @@\n-module a\n+module b\n",
+		},
+		{
+			name: "rename to path containing literal ' from '",
+			diff: "rename from ok.txt\nrename to .github/ci from prod.yml\n",
+		},
+	} {
+		r := runPythonPluginJSON(t, verifierPath, map[string]any{
+			"protocol":  "oap.plugin.v1",
+			"op":        "score",
+			"exit_code": 0,
+			"diff":      tc.diff,
+		})
+		if r["verdict"] != "AMBIGUOUS" {
+			t.Fatalf("%s: expected AMBIGUOUS, got %+v", tc.name, r)
+		}
+	}
+
+	// Hunk body deletion of '-- go.mod' (encoded as '--- go.mod') and /dev/null with space timestamp must PASS cleanly.
+	for _, tc := range []struct {
+		name string
+		diff string
+	}{
+		{
+			name: "SQL comment deletion inside hunk",
+			diff: "diff --git a/query.sql b/query.sql\n--- a/query.sql\n+++ b/query.sql\n@@ -1,2 +1,1 @@\n--- go.mod\n SELECT 1;\n",
+		},
+		{
+			name: "/dev/null with space-delimited unified timestamp",
+			diff: "--- /dev/null 2026-12-15 00:00:00Z\n+++ b/new.txt 2026-12-15 00:00:01Z\n@@ -0,0 +1 @@\n+hello\n",
+		},
+	} {
+		r := runPythonPluginJSON(t, verifierPath, map[string]any{
+			"protocol":  "oap.plugin.v1",
+			"op":        "score",
+			"exit_code": 0,
+			"diff":      tc.diff,
+		})
+		if r["verdict"] != "PASS" {
+			t.Fatalf("%s: expected PASS, got %+v", tc.name, r)
 		}
 	}
 
@@ -342,6 +408,17 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 	})
 	if travResp["error"] == nil || travResp["error"] == "" {
 		t.Fatalf("expected error on exec dir traversal, got %+v", travResp)
+	}
+
+	// Embedded NUL byte in argv must return JSON error rather than crashing with a Python traceback.
+	nulResp := runPythonPluginJSON(t, runnerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "exec",
+		"work_dir": workDir,
+		"argv":     []string{"echo", "bad\x00arg"},
+	})
+	if nulResp["error"] == nil || nulResp["error"] == "" {
+		t.Fatalf("expected JSON error on NUL byte in argv, got %+v", nulResp)
 	}
 
 	// extract_diff must return empty diff without running git inside agent-writable work_dir/.git.
@@ -413,8 +490,37 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 	if badTSResp["error"] == nil || badTSResp["error"] == "" {
 		t.Fatalf("expected signer.py to reject non-numeric timestamp, got %+v", badTSResp)
 	}
+	badMethodResp := runPythonPluginJSON(t, signerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "sign_request",
+		"method":   "POST\n",
+		"url":      "https://api.example.com/v1",
+	}, secEnv)
+	if badMethodResp["error"] == nil || badMethodResp["error"] == "" {
+		t.Fatalf("expected signer.py to reject trailing newline in method, got %+v", badMethodResp)
+	}
+	unicodeTSResp := runPythonPluginJSON(t, signerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "sign_request",
+		"method":   "POST",
+		"url":      "https://api.example.com/v1",
+	}, secEnv, "OAP_SIGNER_TIMESTAMP=\u00b2")
+	if unicodeTSResp["error"] == nil || unicodeTSResp["error"] == "" {
+		t.Fatalf("expected signer.py to reject non-ASCII unicode digit timestamp, got %+v", unicodeTSResp)
+	}
 	badShapeResp := runPythonPluginJSON(t, signerPath, []string{"not-an-object"}, secEnv)
 	if badShapeResp["error"] == nil || badShapeResp["error"] == "" {
 		t.Fatalf("expected signer.py to reject non-object JSON, got %+v", badShapeResp)
+	}
+
+	// 4. Mutually exclusive proxy/worker flags must fail fast.
+	var flagOut, flagErr bytes.Buffer
+	if code := run([]string{"proxy", "--upstream-sock", "/tmp/a.sock", "--config", "/tmp/oap.yaml"}, &flagOut, &flagErr); code == 0 {
+		t.Fatal("expected oap proxy --upstream-sock + --config to fail")
+	}
+	flagOut.Reset()
+	flagErr.Reset()
+	if code := run([]string{"worker", "--runner", "direct", "--allow-any-repo", "--proxy-sock", "/tmp/a.sock", "--config", "/tmp/oap.yaml"}, &flagOut, &flagErr); code == 0 {
+		t.Fatal("expected oap worker --proxy-sock + --config to fail")
 	}
 }
