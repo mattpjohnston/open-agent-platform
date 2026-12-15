@@ -17,7 +17,7 @@ oap bench replay \
 
 ## 2. External sandbox runner (`command-runner/runner.py`)
 
-Template for MicroVM or remote job schedulers implementing `prepare`, `start`, `exec`, `extract_diff`, and `destroy`:
+Template for MicroVM or remote job schedulers implementing `prepare`, `start`, `exec`, `extract_diff`, and `destroy`. `extract_diff` validates `work_dir` and intentionally returns `""` so the host `CommandRunner` extracts diffs from host-owned `.git` metadata instead of trusting agent-writable `.git` files inside `work_dir`:
 
 ```bash
 oap run \

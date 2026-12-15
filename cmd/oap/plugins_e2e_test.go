@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -216,5 +218,203 @@ with open("signed.txt", "w", encoding="utf-8") as f:
 	}
 	if strings.Contains(out.String(), signerSecret) || strings.Contains(errOut.String(), signerSecret) {
 		t.Fatal("OAP_SIGNER_SECRET leaked in CLI output")
+	}
+}
+
+func runPythonPluginJSON(t *testing.T, scriptPath string, req any, extraEnv ...string) map[string]any {
+	t.Helper()
+	rawReq, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(context.Background(), "python3", scriptPath) //nolint:gosec // invokes local repository reference plugin script under test (2026-12-15)
+	cmd.Stdin = bytes.NewReader(rawReq)
+	cmd.Env = append(os.Environ(), extraEnv...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("plugin %s exited with error: %v\noutput:\n%s", filepath.Base(scriptPath), err, string(out))
+	}
+	var resp map[string]any
+	if jerr := json.Unmarshal(out, &resp); jerr != nil {
+		t.Fatalf("plugin %s returned invalid JSON: %v\nraw:\n%s", filepath.Base(scriptPath), jerr, string(out))
+	}
+	return resp
+}
+
+func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
+	verifierPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "verify-scorer", "oap-verify.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "command-runner", "runner.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "auth-signer", "signer.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. oap-verify.py negative & edge security checks.
+	workDir := t.TempDir()
+	cleanDiff := "diff --git a/app.txt b/app.txt\n--- a/app.txt\t2026-12-15 00:00:00Z\n+++ b/app.txt\t2026-12-15 00:00:01Z\n@@ -1 +1 @@\n-old\n+new\n"
+
+	// Isolated HOME in OAP_VERIFY_CMD must NOT equal untrusted workDir.
+	resp := runPythonPluginJSON(t, verifierPath, map[string]any{
+		"protocol":  "oap.plugin.v1",
+		"op":        "score",
+		"exit_code": 0,
+		"diff":      cleanDiff,
+		"work_dir":  workDir,
+	}, `OAP_VERIFY_CMD=python3 -c 'import os, sys; sys.exit(0 if os.environ.get("HOME") and os.path.realpath(os.environ["HOME"]) != os.path.realpath(os.getcwd()) else 1)'`)
+	if resp["verdict"] != "PASS" {
+		t.Fatalf("expected isolated HOME OAP_VERIFY_CMD PASS, got %+v", resp)
+	}
+
+	// Failing OAP_VERIFY_CMD -> FAIL.
+	resp = runPythonPluginJSON(t, verifierPath, map[string]any{
+		"protocol":  "oap.plugin.v1",
+		"op":        "score",
+		"exit_code": 0,
+		"diff":      cleanDiff,
+		"work_dir":  workDir,
+	}, "OAP_VERIFY_CMD=sh -c 'exit 7'")
+	if resp["verdict"] != "FAIL" {
+		t.Fatalf("expected failing OAP_VERIFY_CMD -> FAIL, got %+v", resp)
+	}
+
+	// Conflict markers, nested/case-insensitive .mcp.json rename, .git metadata tamper, and unparseable non-empty diff -> FAIL.
+	for _, tc := range []struct {
+		name string
+		diff string
+	}{
+		{
+			name: "conflict markers",
+			diff: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,3 @@\n+<<<<<<< HEAD\n+mine\n+>>>>>>> theirs\n",
+		},
+		{
+			name: "pure rename to nested uppercase .MCP.JSON",
+			diff: "diff --git a/clean.txt b/sub/.MCP.JSON\nsimilarity index 100%\nrename from clean.txt\nrename to sub/.MCP.JSON\n",
+		},
+		{
+			name: "C-quoted .git hook tamper",
+			diff: "diff --git \"a/.git/hooks/pre-commit\" \"b/.git/hooks/pre-commit\"\n--- \"/dev/null\"\n+++ \"b/.git/hooks/pre-commit\"\n@@ -0,0 +1 @@\n+#!/bin/sh\n",
+		},
+		{
+			name: "non-empty unparseable diff",
+			diff: "not a unified diff at all\n",
+		},
+	} {
+		r := runPythonPluginJSON(t, verifierPath, map[string]any{
+			"protocol":  "oap.plugin.v1",
+			"op":        "score",
+			"exit_code": 0,
+			"diff":      tc.diff,
+		})
+		if r["verdict"] != "FAIL" {
+			t.Fatalf("%s: expected FAIL, got %+v", tc.name, r)
+		}
+	}
+
+	// Control chars in sensitive path must be sanitized in emitted summary.
+	ctrlDiff := "diff --git \"a/.github/a\\033[31mb\" \"b/.github/a\\033[31mb\"\n--- /dev/null\n+++ \"b/.github/a\\033[31mb\"\n@@ -0,0 +1 @@\n+x\n"
+	ctrlResp := runPythonPluginJSON(t, verifierPath, map[string]any{
+		"protocol":  "oap.plugin.v1",
+		"op":        "score",
+		"exit_code": 0,
+		"diff":      ctrlDiff,
+	})
+	if ctrlResp["verdict"] != "AMBIGUOUS" {
+		t.Fatalf("expected AMBIGUOUS for .github/ path, got %+v", ctrlResp)
+	}
+	if summary, _ := ctrlResp["summary"].(string); strings.ContainsAny(summary, "\x1b\r\n") {
+		t.Fatalf("expected sanitized summary without control chars, got %q", summary)
+	}
+
+	// 2. runner.py negative & safety checks.
+	// Traversal dir "../" must return error JSON.
+	travResp := runPythonPluginJSON(t, runnerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "exec",
+		"work_dir": workDir,
+		"dir":      "..",
+		"argv":     []string{"pwd"},
+	})
+	if travResp["error"] == nil || travResp["error"] == "" {
+		t.Fatalf("expected error on exec dir traversal, got %+v", travResp)
+	}
+
+	// extract_diff must return empty diff without running git inside agent-writable work_dir/.git.
+	markerFile := filepath.Join(workDir, "git-ran-marker")
+	gitDir := filepath.Join(workDir, ".git")
+	if err := os.MkdirAll(gitDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	poisonCfg := "[core]\n\tfsmonitor = sh -c 'touch " + markerFile + "'\n"
+	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(poisonCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diffResp := runPythonPluginJSON(t, runnerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "extract_diff",
+		"work_dir": workDir,
+	})
+	if diffResp["error"] != nil || diffResp["diff"] != "" {
+		t.Fatalf("expected empty diff from runner.py extract_diff, got %+v", diffResp)
+	}
+	if _, statErr := os.Stat(markerFile); !os.IsNotExist(statErr) {
+		t.Fatal("runner.py extract_diff executed git inside untrusted work_dir/.git")
+	}
+
+	// destroy must refuse non-owned temp dirs and symlinks pointing to victim dirs.
+	victimDir := t.TempDir()
+	victimFile := filepath.Join(victimDir, "keep.txt")
+	if err := os.WriteFile(victimFile, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symPath := filepath.Join(os.TempDir(), "oap-cmd-runner-sym-test-"+t.Name())
+	_ = os.Remove(symPath)
+	if err := os.Symlink(victimDir, symPath); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(symPath) }()
+
+	_ = runPythonPluginJSON(t, runnerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "destroy",
+		"meta":     map[string]any{"state_dir": victimDir},
+	})
+	_ = runPythonPluginJSON(t, runnerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "destroy",
+		"meta":     map[string]any{"state_dir": symPath},
+	})
+	if _, statErr := os.Stat(victimFile); statErr != nil {
+		t.Fatalf("runner.py destroy deleted victim directory outside owned state_dir: %v", statErr)
+	}
+
+	// 3. signer.py negative & injection checks.
+	secEnv := "OAP_SIGNER_SECRET=" + synthTestSecret("hmacneg-", 20)
+	injectResp := runPythonPluginJSON(t, signerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "sign_request",
+		"method":   "POST",
+		"url":      "https://api.example.com/v1\nX-Injected: evil",
+	}, secEnv)
+	if injectResp["error"] == nil || injectResp["error"] == "" {
+		t.Fatalf("expected signer.py to reject newline injection in url, got %+v", injectResp)
+	}
+	badTSResp := runPythonPluginJSON(t, signerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "sign_request",
+		"method":   "POST",
+		"url":      "https://api.example.com/v1",
+	}, secEnv, "OAP_SIGNER_TIMESTAMP=not-a-number")
+	if badTSResp["error"] == nil || badTSResp["error"] == "" {
+		t.Fatalf("expected signer.py to reject non-numeric timestamp, got %+v", badTSResp)
+	}
+	badShapeResp := runPythonPluginJSON(t, signerPath, []string{"not-an-object"}, secEnv)
+	if badShapeResp["error"] == nil || badShapeResp["error"] == "" {
+		t.Fatalf("expected signer.py to reject non-object JSON, got %+v", badShapeResp)
 	}
 }

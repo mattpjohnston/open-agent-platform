@@ -10,35 +10,72 @@ import os
 import sys
 import time
 
+PROTOCOL = "oap.plugin.v1"
+
 
 def emit(payload: dict[str, object]) -> int:
     sys.stdout.write(json.dumps(payload) + "\n")
     return 0
 
 
+def emit_error(msg: str) -> int:
+    return emit({"protocol": PROTOCOL, "error": msg})
+
+
+def has_control_or_newline(val: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val)
+
+
 def main() -> int:
     try:
         req = json.load(sys.stdin)
     except Exception:
-        return emit({"protocol": "oap.plugin.v1", "error": "invalid JSON request"})
+        return emit_error("invalid JSON request")
 
-    if req.get("protocol") != "oap.plugin.v1" or req.get("op") != "sign_request":
-        return emit({"protocol": "oap.plugin.v1", "error": "unsupported protocol or op"})
+    if not isinstance(req, dict):
+        return emit_error("request must be a JSON object")
+
+    if req.get("protocol") != PROTOCOL or req.get("op") != "sign_request":
+        return emit_error("unsupported protocol or op")
 
     secret = os.environ.get("OAP_SIGNER_SECRET", "").strip()
     if not secret:
-        return emit({"protocol": "oap.plugin.v1", "error": "OAP_SIGNER_SECRET is unset"})
+        return emit_error("OAP_SIGNER_SECRET is unset")
 
-    timestamp = os.environ.get("OAP_SIGNER_TIMESTAMP", "").strip() or str(int(time.time()))
-    method = str(req.get("method") or "POST").upper()
-    url = str(req.get("url") or "")
-    body_sha256 = str(req.get("body_sha256") or "")
+    ts_override = os.environ.get("OAP_SIGNER_TIMESTAMP", "").strip()
+    if ts_override:
+        if not ts_override.isdigit():
+            return emit_error("OAP_SIGNER_TIMESTAMP must be a non-negative integer")
+        timestamp = ts_override
+    else:
+        timestamp = str(int(time.time()))
+
+    raw_method = req.get("method", "POST")
+    if raw_method is None:
+        raw_method = "POST"
+    if not isinstance(raw_method, str):
+        return emit_error("method must be a string")
+    method = raw_method.strip().upper()
+    if not method or has_control_or_newline(method):
+        return emit_error("invalid method")
+
+    raw_url = req.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip() or has_control_or_newline(raw_url):
+        return emit_error("invalid url")
+    url = raw_url.strip()
+
+    raw_body_sha = req.get("body_sha256", "")
+    if raw_body_sha is None:
+        raw_body_sha = ""
+    if not isinstance(raw_body_sha, str) or has_control_or_newline(raw_body_sha):
+        return emit_error("invalid body_sha256")
+    body_sha256 = raw_body_sha.strip()
 
     canonical = f"{method}\n{url}\n{body_sha256}\n{timestamp}".encode("utf-8")
     sig_hex = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
 
     return emit({
-        "protocol": "oap.plugin.v1",
+        "protocol": PROTOCOL,
         "headers": {
             "Authorization": "Bearer hmac-v1",
             "X-OAP-Signature": sig_hex,

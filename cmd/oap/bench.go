@@ -201,7 +201,7 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 				return "", nil, security.InvalidInputError("cannot create bench proxy socket dir")
 			}
 			sockPath := filepath.Join(sockDir, "proxy.sock")
-			return startSELinuxProxySubprocess(selinuxProxySpec{
+			return startSELinuxProxySubprocess(sigCtx, selinuxProxySpec{
 				configPath:       spec.ConfigPath,
 				placeholderToken: spec.PlaceholderToken,
 				choreMode:        spec.Mode == domain.RunModeChore,

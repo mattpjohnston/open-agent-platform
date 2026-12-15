@@ -2612,11 +2612,41 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 		t.Fatalf("expected 403 on cross-site mutation, got %d", crossSiteResp.StatusCode)
 	}
 
+	sameSiteReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createPayload))
+	sameSiteReq.AddCookie(sessCookie)
+	sameSiteReq.Header.Set("Content-Type", "application/json")
+	sameSiteReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	sameSiteReq.Header.Set("Sec-Fetch-Site", "same-site")
+	sameSiteResp, err := noRedirClient.Do(sameSiteReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sameSiteResp.Body.Close()
+	if sameSiteResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on same-site (subdomain) mutation, got %d", sameSiteResp.StatusCode)
+	}
+
+	badOriginReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createPayload))
+	badOriginReq.AddCookie(sessCookie)
+	badOriginReq.Header.Set("Content-Type", "application/json")
+	badOriginReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	badOriginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	badOriginReq.Header.Set("Origin", "https://evil.example")
+	badOriginResp, err := noRedirClient.Do(badOriginReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badOriginResp.Body.Close()
+	if badOriginResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on mismatched Origin mutation, got %d", badOriginResp.StatusCode)
+	}
+
 	validMutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createPayload))
 	validMutReq.AddCookie(sessCookie)
 	validMutReq.Header.Set("Content-Type", "application/json")
 	validMutReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
 	validMutReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	validMutReq.Header.Set("Origin", baseURL)
 	validMutResp, err := noRedirClient.Do(validMutReq) //nolint:gosec // test loopback control URL (2026-12-15)
 	if err != nil {
 		t.Fatal(err)
@@ -2641,6 +2671,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	logoutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth/logout", nil)
 	logoutReq.AddCookie(sessCookie)
 	logoutReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	logoutReq.Header.Set("Origin", baseURL)
 	logoutResp, err := noRedirClient.Do(logoutReq) //nolint:gosec // test loopback control URL (2026-12-15)
 	if err != nil {
 		t.Fatal(err)
@@ -2659,5 +2690,63 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	_ = replayResp.Body.Close()
 	if replayResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when replaying revoked session cookie, got %d", replayResp.StatusCode)
+	}
+}
+
+type stubNonLoopbackListener struct {
+	addr   net.Addr
+	closed atomic.Bool
+}
+
+func (l *stubNonLoopbackListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (l *stubNonLoopbackListener) Close() error {
+	l.closed.Store(true)
+	return nil
+}
+func (l *stubNonLoopbackListener) Addr() net.Addr { return l.addr }
+
+func TestControlServerNonLoopbackBrowserOIDCRequiresHTTPSRedirect(t *testing.T) {
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	verifier, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:             "https://idp.example.com",
+		Audience:              "oap-api",
+		AllowAnyAuthenticated: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insecureFlow, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+		IssuerURL:   "https://idp.example.com",
+		ClientID:    "oap-ui",
+		RedirectURL: "http://127.0.0.1:8080/auth/callback",
+		Verifier:    verifier,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:           st,
+		AuthToken:       synthControlSecret(t, "oapop_"),
+		WorkerAuthToken: synthControlSecret(t, "oapwk_"),
+		OIDCVerifier:    verifier,
+		BrowserAuth:     insecureFlow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln := &stubNonLoopbackListener{addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 8080}}
+	err = srv.Start(context.Background(), ln, 0)
+	if !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-loopback server with HTTP browser OIDC redirect, got %v", err)
+	}
+	if !ln.closed.Load() {
+		t.Fatal("expected listener to be closed on non-loopback browser OIDC rejection")
 	}
 }

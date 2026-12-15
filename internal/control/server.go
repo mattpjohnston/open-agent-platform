@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,6 +55,7 @@ type BrowserAuthenticator interface {
 	AuthenticateSession(sessionCookie string) (principal domain.Principal, csrfToken string, ok bool)
 	RevokeSession(sessionCookie string)
 	SecureCookies() bool
+	RedirectOrigin() string
 	SessionMaxAgeSeconds() int
 }
 
@@ -282,6 +284,10 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 			_ = ln.Close()
 			return security.AuthDeniedError("non-loopback control server requires operator and worker authentication tokens")
 		}
+		if s.cfg.BrowserAuth != nil && !s.cfg.BrowserAuth.SecureCookies() {
+			_ = ln.Close()
+			return security.AuthDeniedError("non-loopback control server browser oidc login requires https --oidc-redirect-url")
+		}
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -457,9 +463,17 @@ func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if authMethod == "session" && isMutatingHTTPMethod(r.Method) {
-			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-				writeControlError(w, http.StatusForbidden, "csrf_denied", "cross-site mutation request rejected")
-				return
+			if secSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); secSite != "" {
+				if !strings.EqualFold(secSite, "same-origin") && !strings.EqualFold(secSite, "none") {
+					writeControlError(w, http.StatusForbidden, "csrf_denied", "cross-site mutation request rejected")
+					return
+				}
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				if !s.isTrustedMutationOrigin(r, origin) {
+					writeControlError(w, http.StatusForbidden, "csrf_denied", "untrusted origin on session mutation request")
+					return
+				}
 			}
 			gotCSRF := r.Header.Get(oapCSRFHeaderName)
 			if len(gotCSRF) != len(csrfToken) || subtle.ConstantTimeCompare([]byte(gotCSRF), []byte(csrfToken)) != 1 {
@@ -469,6 +483,33 @@ func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r.WithContext(withAPIPrincipal(r.Context(), principal)))
 	}
+}
+
+func (s *Server) isTrustedMutationOrigin(r *http.Request, rawOrigin string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawOrigin))
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	canon := scheme + "://" + strings.ToLower(u.Host)
+	if s.cfg.BrowserAuth != nil {
+		if redirOrigin := strings.TrimSpace(s.cfg.BrowserAuth.RedirectOrigin()); redirOrigin != "" && strings.EqualFold(canon, redirOrigin) {
+			return true
+		}
+	}
+	if host := strings.TrimSpace(r.Host); host != "" {
+		reqScheme := "http"
+		if r.TLS != nil || (s.cfg.BrowserAuth != nil && s.cfg.BrowserAuth.SecureCookies()) {
+			reqScheme = "https"
+		}
+		if strings.EqualFold(canon, reqScheme+"://"+host) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) cookieSecure(r *http.Request) bool {

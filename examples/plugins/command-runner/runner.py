@@ -11,16 +11,42 @@ import sys
 import tempfile
 from pathlib import Path
 
+PROTOCOL = "oap.plugin.v1"
+STATE_PREFIX = "oap-cmd-runner-"
+EXEC_TIMEOUT_SECS = 300
+
 
 def emit(payload: dict[str, object]) -> int:
     sys.stdout.write(json.dumps(payload) + "\n")
     return 0
 
 
-def safe_exec_dir(work_dir: str, rel_dir: str) -> Path:
-    root = Path(work_dir).resolve(strict=True)
-    target = (root / rel_dir).resolve() if rel_dir and not Path(rel_dir).is_absolute() else Path(rel_dir or str(root)).resolve()
-    if not target.is_relative_to(root):
+def emit_error(msg: str) -> int:
+    return emit({"protocol": PROTOCOL, "error": msg})
+
+
+def validate_host_dir(raw: object) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("directory must be a non-empty string")
+    candidate = Path(raw)
+    if candidate.is_symlink():
+        raise ValueError("directory symlink rejected")
+    if not candidate.is_dir():
+        raise ValueError("directory missing")
+    return candidate.resolve(strict=True)
+
+
+def safe_exec_dir(work_dir: object, rel_dir: object) -> Path:
+    root = validate_host_dir(work_dir)
+    if rel_dir is None or rel_dir == "":
+        return root
+    if not isinstance(rel_dir, str):
+        raise ValueError("exec dir must be a string")
+    rel_path = Path(rel_dir)
+    if rel_path.is_absolute():
+        raise ValueError("absolute exec dir rejected")
+    target = (root / rel_path).resolve(strict=True)
+    if not target.is_dir() or not target.is_relative_to(root):
         raise ValueError("exec directory escapes sandbox work_dir")
     return target
 
@@ -36,78 +62,133 @@ def build_clean_env(raw_pairs: list[str]) -> dict[str, str]:
     return env
 
 
-def git_diff(work_dir: str) -> str:
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
-    subprocess.run(["git", "-C", work_dir, "add", "-N", "."], env=env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    res = subprocess.run(["git", "-C", work_dir, "diff", "--no-ext-diff", "HEAD"], env=env, check=True, capture_output=True, text=True)
-    return res.stdout
+def is_owned_state_dir(raw_path: object) -> Path | None:
+    if not isinstance(raw_path, str) or not raw_path:
+        return None
+    candidate = Path(raw_path)
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    if not candidate.name.startswith(STATE_PREFIX) or candidate.is_symlink():
+        return None
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    try:
+        parent_resolved = candidate.parent.resolve(strict=True)
+    except OSError:
+        return None
+    if parent_resolved != temp_root:
+        return None
+    if candidate.exists() and not candidate.is_symlink() and candidate.is_dir():
+        return candidate
+    return None
 
 
 def main() -> int:
     try:
         req = json.load(sys.stdin)
     except Exception:
-        return emit({"protocol": "oap.plugin.v1", "error": "invalid JSON request"})
+        return emit_error("invalid JSON request")
 
-    if req.get("protocol") != "oap.plugin.v1":
-        return emit({"protocol": "oap.plugin.v1", "error": "unsupported plugin protocol"})
+    if not isinstance(req, dict):
+        return emit_error("request must be a JSON object")
+
+    if req.get("protocol") != PROTOCOL:
+        return emit_error("unsupported plugin protocol")
 
     op = req.get("op")
+    if not isinstance(op, str):
+        return emit_error("missing operation")
+
     if op == "prepare":
-        repo_dir = str(req.get("repo_dir") or "")
-        if not repo_dir or not Path(repo_dir).is_dir():
-            return emit({"protocol": "oap.plugin.v1", "error": "repo_dir missing"})
-        state_dir = tempfile.mkdtemp(prefix="oap-cmd-runner-")
+        try:
+            validate_host_dir(req.get("repo_dir"))
+        except ValueError as err:
+            return emit_error(f"invalid repo_dir: {err}")
+        state_dir = tempfile.mkdtemp(prefix=STATE_PREFIX)
         return emit({
-            "protocol": "oap.plugin.v1",
+            "protocol": PROTOCOL,
             "meta": {"runner": "reference-command", "state_dir": state_dir},
         })
 
     if op == "start":
-        work_dir = str(req.get("work_dir") or "")
-        if not work_dir or not Path(work_dir).is_dir():
-            return emit({"protocol": "oap.plugin.v1", "error": "work_dir missing"})
-        return emit({"protocol": "oap.plugin.v1", "work_dir": work_dir})
+        try:
+            validate_host_dir(req.get("work_dir"))
+        except ValueError:
+            return emit_error("work_dir missing")
+        return emit({"protocol": PROTOCOL, "work_dir": req["work_dir"]})
 
     if op == "exec":
-        work_dir = str(req.get("work_dir") or "")
-        argv = [str(a) for a in (req.get("argv") or [])]
-        if not argv:
-            return emit({"protocol": "oap.plugin.v1", "error": "empty argv"})
+        raw_argv = req.get("argv")
+        if (
+            not isinstance(raw_argv, list)
+            or not raw_argv
+            or not all(isinstance(a, str) for a in raw_argv)
+            or not raw_argv[0].strip()
+        ):
+            return emit_error("invalid or empty argv")
+
+        raw_env = req.get("env")
+        if raw_env is None:
+            raw_env = []
+        if not isinstance(raw_env, list) or not all(isinstance(x, str) for x in raw_env):
+            return emit_error("env must be a list of strings")
+
+        stdin_val = req.get("stdin")
+        if stdin_val is None:
+            stdin_str = ""
+        elif isinstance(stdin_val, str):
+            stdin_str = stdin_val
+        else:
+            return emit_error("stdin must be a string")
+
         try:
-            cwd = safe_exec_dir(work_dir, str(req.get("dir") or ""))
-        except Exception:
-            return emit({"protocol": "oap.plugin.v1", "error": "invalid exec dir"})
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            env=build_clean_env([str(x) for x in (req.get("env") or [])]),
-            input=str(req.get("stdin") or ""),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+            cwd = safe_exec_dir(req.get("work_dir"), req.get("dir"))
+        except (ValueError, OSError):
+            return emit_error("invalid exec dir")
+
+        try:
+            proc = subprocess.run(
+                raw_argv,
+                cwd=str(cwd),
+                env=build_clean_env(raw_env),
+                input=stdin_str,
+                capture_output=True,
+                text=True,
+                timeout=EXEC_TIMEOUT_SECS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return emit_error("command execution timed out")
+        except OSError as err:
+            return emit_error(f"command execution failed: {err.strerror or 'os error'}")
+
         return emit({
-            "protocol": "oap.plugin.v1",
+            "protocol": PROTOCOL,
             "exit_code": proc.returncode,
             "stdout": proc.stdout,
             "stderr": proc.stderr,
         })
 
     if op == "extract_diff":
-        work_dir = str(req.get("work_dir") or "")
-        if not work_dir or not Path(work_dir).is_dir():
-            return emit({"protocol": "oap.plugin.v1", "error": "work_dir missing"})
-        return emit({"protocol": "oap.plugin.v1", "diff": git_diff(work_dir)})
+        try:
+            validate_host_dir(req.get("work_dir"))
+        except ValueError:
+            return emit_error("work_dir missing")
+        # Return an empty diff so host CommandRunner.ExtractDiff falls back to
+        # ExtractSnapshotDiff against HostGitDir instead of running git on the
+        # agent-writable work_dir.
+        return emit({"protocol": PROTOCOL, "diff": ""})
 
     if op == "destroy":
-        meta = req.get("meta") or {}
-        state_dir = str(meta.get("state_dir") or "")
-        if state_dir.startswith(tempfile.gettempdir()):
-            shutil.rmtree(state_dir, ignore_errors=True)
-        return emit({"protocol": "oap.plugin.v1"})
+        meta = req.get("meta")
+        if meta is not None and not isinstance(meta, dict):
+            return emit_error("meta must be an object")
+        if isinstance(meta, dict):
+            target = is_owned_state_dir(meta.get("state_dir"))
+            if target is not None:
+                shutil.rmtree(target, ignore_errors=True)
+        return emit({"protocol": PROTOCOL})
 
-    return emit({"protocol": "oap.plugin.v1", "error": f"unsupported op: {op}"})
+    return emit_error(f"unsupported op: {op}")
 
 
 if __name__ == "__main__":

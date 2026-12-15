@@ -131,8 +131,10 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	if oidcClientID != "" && oidcIssuer == "" {
 		return security.InvalidInputError("server --oidc-client-id requires --oidc-issuer")
 	}
-	if oidcClientID != "" && !isLoopbackListenSpec(opts.listenAddr) && oidcRedirectURL == "" {
-		return security.InvalidInputError("non-loopback browser OIDC login requires --oidc-redirect-url")
+	if oidcClientID != "" && !isLoopbackListenSpec(opts.listenAddr) {
+		if oidcRedirectURL == "" || !strings.HasPrefix(strings.ToLower(oidcRedirectURL), "https://") {
+			return security.InvalidInputError("non-loopback browser OIDC login requires https --oidc-redirect-url")
+		}
 	}
 	oidcClientSecret, err := readOptionalEnvToken(opts.oidcClientSecretEnv)
 	if err != nil {

@@ -276,10 +276,10 @@ function renderBenchmarkComparison(rep, variantDiffs, gatesByID) {
         }
         card.appendChild(diffBox);
         const actions = el("div", "gate-actions");
-        const inspectBtn = el("button", "btn", `Inspect ${v.run_id}`);
+        const inspectBtn = el("button", "btn", `Inspect Source (${rep.source_run_id})`);
         inspectBtn.type = "button";
         inspectBtn.addEventListener("click", () => {
-            void selectRun(v.run_id);
+            void selectRun(rep.source_run_id);
         });
         actions.appendChild(inspectBtn);
         const linkedGate = v.gate_id ? gatesByID.get(v.gate_id) : undefined;
@@ -290,7 +290,7 @@ function renderBenchmarkComparison(rep, variantDiffs, gatesByID) {
                 try {
                     await resolveGate(linkedGate.id, "approve", "web-reviewer", `benchmark ${rep.id} (${v.variant})`, getToken(), sessionCSRFToken);
                     setStatusNotice(`Approved benchmark gate ${linkedGate.id}`);
-                    await refreshAll();
+                    await refreshAll(false);
                     await selectBenchmark(rep.id, false);
                 }
                 catch (err) {
@@ -303,7 +303,7 @@ function renderBenchmarkComparison(rep, variantDiffs, gatesByID) {
                 try {
                     await resolveGate(linkedGate.id, "reject", "web-reviewer", `benchmark ${rep.id} (${v.variant})`, getToken(), sessionCSRFToken);
                     setStatusNotice(`Rejected benchmark gate ${linkedGate.id}`);
-                    await refreshAll();
+                    await refreshAll(false);
                     await selectBenchmark(rep.id, false);
                 }
                 catch (err) {
@@ -369,6 +369,15 @@ export async function selectBenchmark(benchId, updateRoute = true) {
         if (gen !== benchGeneration || selectedBenchId !== benchId) {
             return;
         }
+        if (titleEl) {
+            titleEl.textContent = `A/B Benchmark ${benchId}`;
+        }
+        if (summaryEl) {
+            summaryEl.textContent = "Failed to load benchmark";
+        }
+        if (container) {
+            container.replaceChildren();
+        }
         setStatusNotice(`Failed to load benchmark ${benchId}: ${String(err)}`);
     }
 }
@@ -426,10 +435,75 @@ function connectEventStream(runId) {
     };
     void runLoop();
 }
-export async function selectRun(runId) {
+export function resetDashboardState() {
+    closeEventStream();
+    selectGeneration++;
+    benchGeneration++;
+    selectedRunId = "";
+    selectedBenchId = "";
+    sessionCSRFToken = "";
+    events = [];
+    diffText = "";
+    setRunRoute("");
+    const runList = document.getElementById("run-list");
+    if (runList) {
+        runList.replaceChildren();
+    }
+    const benchList = document.getElementById("bench-list");
+    if (benchList) {
+        benchList.replaceChildren();
+    }
+    const titleEl = document.getElementById("active-run-title");
+    if (titleEl) {
+        titleEl.textContent = "Select a run";
+    }
+    const logEl = document.getElementById("transcript-view");
+    if (logEl) {
+        logEl.replaceChildren();
+    }
+    const matchBadge = document.getElementById("search-matches");
+    if (matchBadge) {
+        matchBadge.textContent = "0 events";
+    }
+    const diffEl = document.getElementById("diff-view");
+    if (diffEl) {
+        diffEl.replaceChildren();
+    }
+    const diffStats = document.getElementById("diff-stats");
+    if (diffStats) {
+        diffStats.textContent = "No diff captured";
+    }
+    const gatesEl = document.getElementById("gates-list");
+    if (gatesEl) {
+        gatesEl.replaceChildren();
+    }
+    const benchTitle = document.getElementById("bench-title");
+    if (benchTitle) {
+        benchTitle.textContent = "A/B Benchmarks";
+    }
+    const benchSummary = document.getElementById("bench-summary");
+    if (benchSummary) {
+        benchSummary.textContent = "Select a benchmark to compare variants";
+    }
+    const benchCompare = document.getElementById("bench-compare");
+    if (benchCompare) {
+        benchCompare.replaceChildren();
+    }
+    const queueBadge = document.getElementById("queue-pill");
+    if (queueBadge) {
+        queueBadge.textContent = "Craft: 0 · Chore: 0 · Workers: 0";
+    }
+    const meatBadge = document.getElementById("meat-proxy-pill");
+    if (meatBadge) {
+        meatBadge.textContent = "Pending Gates: 0";
+    }
+}
+export async function selectRun(runId, updateRoute = true) {
     const gen = ++selectGeneration;
     selectedRunId = runId;
-    setRunRoute(runId);
+    if (updateRoute) {
+        setRunRoute(runId);
+    }
     const token = getToken();
     const titleEl = document.getElementById("active-run-title");
     if (titleEl) {
@@ -440,6 +514,7 @@ export async function selectRun(runId) {
         events = [];
         renderTranscript();
         renderDiff("");
+        renderGates([]);
         return;
     }
     try {
@@ -465,6 +540,10 @@ export async function selectRun(runId) {
         if (gen !== selectGeneration || selectedRunId !== runId) {
             return;
         }
+        events = [];
+        renderTranscript();
+        renderDiff("");
+        renderGates([]);
         setStatusNotice(`Failed to load run ${runId}: ${String(err)}`);
     }
 }
@@ -499,16 +578,18 @@ async function syncAuthState() {
         sessionCSRFToken = "";
     }
 }
-async function refreshAll() {
+async function refreshAll(autoSelect = true) {
     await syncAuthState();
     const token = getToken();
+    const startRunGen = selectGeneration;
+    const startRunId = selectedRunId;
     try {
         const [health, runs, workers, gateStats, allGates, benchmarks] = await Promise.all([
             fetchHealth(token),
             listRuns(50, token),
             listWorkers(token),
             getGateStats(token),
-            listGates(selectedRunId || undefined, token),
+            listGates(startRunId || undefined, token),
             listBenchmarks(undefined, 25, token),
         ]);
         const queueBadge = document.getElementById("queue-pill");
@@ -520,25 +601,31 @@ async function refreshAll() {
             const pct = Math.round(gateStats.meat_proxy_ratio * 100);
             meatBadge.textContent = `Pending Gates: ${gateStats.pending} · meat_proxy: ${gateStats.meat_proxy_count}/${gateStats.total} (${pct}%)`;
         }
-        if (!selectedRunId && !selectedBenchId && runs.length > 0) {
-            selectedRunId = runs[0].id;
-            setRunRoute(selectedRunId);
-            await selectRun(selectedRunId);
+        if (autoSelect && !selectedRunId && !selectedBenchId && runs.length > 0) {
+            await selectRun(runs[0].id);
         }
-        else if (selectedRunId) {
+        else if (startRunGen === selectGeneration && selectedRunId === startRunId) {
             renderGates(allGates);
         }
         renderRunList(runs);
-        if (!selectedBenchId && benchmarks.length > 0) {
+        let autoPickedBench = false;
+        if (autoSelect && !selectedBenchId && benchmarks.length > 0) {
             selectedBenchId = benchmarks[0].id;
+            autoPickedBench = true;
         }
         renderBenchList(benchmarks);
-        if (selectedBenchId) {
+        if (autoPickedBench && selectedBenchId) {
             await selectBenchmark(selectedBenchId, false);
         }
     }
     catch (err) {
-        setStatusNotice(`Control plane sync warning: ${String(err)}`);
+        const msg = String(err);
+        if (msg.includes("HTTP 401")) {
+            resetDashboardState();
+            setStatusNotice("Authentication required — sign in or enter a control API token");
+            return;
+        }
+        setStatusNotice(`Control plane sync warning: ${msg}`);
     }
 }
 async function init() {
@@ -556,8 +643,10 @@ async function init() {
     if (wasmPill) {
         wasmPill.textContent = engine.isWasmBacked ? "WASM Accelerated" : "JS Fallback";
     }
-    selectedRunId = parseRunRoute();
-    selectedBenchId = parseBenchRoute();
+    const initialRunId = parseRunRoute();
+    const initialBenchId = parseBenchRoute();
+    selectedRunId = initialRunId;
+    selectedBenchId = initialBenchId;
     const tokenInput = document.getElementById("token-input");
     if (tokenInput && getToken()) {
         tokenInput.value = getToken();
@@ -569,15 +658,21 @@ async function init() {
         if (tok) {
             sessionStorage.setItem("oap_api_token", tok);
             setStatusNotice("API token saved for session");
+            const currentRun = selectedRunId;
+            const currentBench = selectedBenchId;
+            await refreshAll(!currentRun && !currentBench);
+            if (currentRun && selectedRunId === currentRun) {
+                await selectRun(currentRun, false);
+            }
+            else if (currentBench && selectedBenchId === currentBench) {
+                await selectBenchmark(currentBench, false);
+            }
         }
         else {
             sessionStorage.removeItem("oap_api_token");
+            resetDashboardState();
             setStatusNotice("API token cleared");
-        }
-        const hadSelected = Boolean(selectedRunId);
-        await refreshAll();
-        if (hadSelected && selectedRunId) {
-            await selectRun(selectedRunId);
+            await refreshAll(true);
         }
     });
     const tokenClearBtn = document.getElementById("token-clear-btn");
@@ -586,20 +681,21 @@ async function init() {
         if (tokenInput) {
             tokenInput.value = "";
         }
+        resetDashboardState();
         setStatusNotice("API token cleared");
-        await refreshAll();
+        await refreshAll(true);
     });
     const oidcLogoutBtn = document.getElementById("oidc-logout-btn");
     oidcLogoutBtn?.addEventListener("click", async () => {
         try {
             await logoutSession(sessionCSRFToken, getToken());
-            sessionCSRFToken = "";
+            resetDashboardState();
             setStatusNotice("Signed out cleanly");
         }
         catch (err) {
             setStatusNotice(`Sign out failed: ${String(err)}`);
         }
-        await refreshAll();
+        await refreshAll(true);
     });
     const searchInput = document.getElementById("search-input");
     searchInput?.addEventListener("input", () => renderTranscript());
@@ -636,18 +732,20 @@ async function init() {
         const benchRoute = parseBenchRoute();
         const runRoute = parseRunRoute();
         if (benchRoute) {
+            closeEventStream();
+            selectedRunId = "";
             void selectBenchmark(benchRoute, false);
         }
         else {
-            void selectRun(runRoute);
+            void selectRun(runRoute, false);
         }
     });
-    await refreshAll();
-    if (selectedRunId) {
-        await selectRun(selectedRunId);
+    await refreshAll(true);
+    if (initialRunId && selectedRunId === initialRunId) {
+        await selectRun(initialRunId, false);
     }
-    else if (selectedBenchId) {
-        await selectBenchmark(selectedBenchId, false);
+    else if (initialBenchId && selectedBenchId === initialBenchId) {
+        await selectBenchmark(initialBenchId, false);
     }
     else if (diffText) {
         renderDiff(diffText);

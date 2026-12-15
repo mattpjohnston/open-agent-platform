@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -151,12 +152,18 @@ func NewOIDCVerifier(cfg OIDCConfig) (*OIDCVerifier, error) {
 
 // VerifyToken cryptographically validates rawToken (compact JWS) and returns the authenticated Principal.
 func (v *OIDCVerifier) VerifyToken(ctx context.Context, rawToken string) (domain.Principal, error) {
-	return v.verifyToken(ctx, rawToken, "")
-}
-
-func (v *OIDCVerifier) verifyToken(ctx context.Context, rawToken, expectedNonce string) (domain.Principal, error) {
 	if v == nil {
 		return domain.Principal{}, security.OIDCDeniedError("oidc verifier is not initialized")
+	}
+	return v.verifyTokenForAudience(ctx, rawToken, v.audience, "", false)
+}
+
+func (v *OIDCVerifier) verifyTokenForAudience(ctx context.Context, rawToken, expectedAud, expectedNonce string, enforceAZP bool) (domain.Principal, error) {
+	if v == nil {
+		return domain.Principal{}, security.OIDCDeniedError("oidc verifier is not initialized")
+	}
+	if strings.TrimSpace(expectedAud) == "" {
+		return domain.Principal{}, security.OIDCDeniedError("oidc expected audience must not be empty")
 	}
 	if len(rawToken) == 0 || len(rawToken) > maxOIDCTokenBytes {
 		return domain.Principal{}, security.OIDCDeniedError("oidc token length invalid")
@@ -217,6 +224,7 @@ func (v *OIDCVerifier) verifyToken(ctx context.Context, rawToken, expectedNonce 
 		Iss    string          `json:"iss"`
 		Sub    string          `json:"sub"`
 		Aud    json.RawMessage `json:"aud"`
+		Azp    string          `json:"azp"`
 		Nonce  string          `json:"nonce"`
 		Exp    json.RawMessage `json:"exp"`
 		Nbf    json.RawMessage `json:"nbf"`
@@ -230,8 +238,17 @@ func (v *OIDCVerifier) verifyToken(ctx context.Context, rawToken, expectedNonce 
 	if claims.Iss != v.issuer {
 		return domain.Principal{}, security.OIDCDeniedError("jwt issuer mismatch")
 	}
-	if !matchesAudienceClaim(claims.Aud, v.audience) {
+	audiences, ok := parseAudienceClaim(claims.Aud)
+	if !ok || !slices.Contains(audiences, expectedAud) {
 		return domain.Principal{}, security.OIDCDeniedError("jwt audience mismatch")
+	}
+	if enforceAZP {
+		if len(audiences) > 1 && strings.TrimSpace(claims.Azp) == "" {
+			return domain.Principal{}, security.OIDCDeniedError("jwt missing azp for multi-audience id_token")
+		}
+		if strings.TrimSpace(claims.Azp) != "" && claims.Azp != expectedAud {
+			return domain.Principal{}, security.OIDCDeniedError("jwt azp mismatch")
+		}
 	}
 	if expectedNonce != "" {
 		if len(claims.Nonce) != len(expectedNonce) || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
@@ -269,12 +286,25 @@ func (v *OIDCVerifier) verifyToken(ctx context.Context, rawToken, expectedNonce 
 		Groups:  append([]string(nil), claims.Groups...),
 		Issuer:  claims.Iss,
 	}
+	if err := v.authorizePrincipal(principal); err != nil {
+		return domain.Principal{}, err
+	}
+	return principal, nil
+}
+
+func (v *OIDCVerifier) authorizePrincipal(principal domain.Principal) error {
+	if v == nil {
+		return security.OIDCDeniedError("oidc verifier is not initialized")
+	}
 	if err := principal.Validate(); err != nil {
-		return domain.Principal{}, security.OIDCDeniedError("jwt principal claims invalid")
+		return security.OIDCDeniedError("jwt principal claims invalid")
+	}
+	if principal.Issuer != v.issuer {
+		return security.OIDCDeniedError("jwt issuer mismatch")
 	}
 	if len(v.allowedSubjects) > 0 {
 		if _, ok := v.allowedSubjects[principal.Subject]; !ok {
-			return domain.Principal{}, security.OIDCDeniedError("jwt subject not allowlisted")
+			return security.OIDCDeniedError("jwt subject not allowlisted")
 		}
 	}
 	if len(v.allowedGroups) > 0 {
@@ -286,10 +316,10 @@ func (v *OIDCVerifier) verifyToken(ctx context.Context, rawToken, expectedNonce 
 			}
 		}
 		if !matchedGroup {
-			return domain.Principal{}, security.OIDCDeniedError("jwt groups not allowlisted")
+			return security.OIDCDeniedError("jwt groups not allowlisted")
 		}
 	}
-	return principal, nil
+	return nil
 }
 
 func verifyJWSSignature(alg string, key jwkVerifyKey, signingInput string, sig []byte) bool {
@@ -398,7 +428,7 @@ func (v *OIDCVerifier) refreshJWKS(ctx context.Context, now time.Time) error {
 		if err != nil || normDocIss != strings.TrimRight(v.issuer, "/") {
 			return security.OIDCDeniedError("oidc discovery issuer mismatch")
 		}
-		jwksEndpoint, err = normalizeOIDCURL(doc.JWKSURI, false)
+		jwksEndpoint, err = normalizeDiscoveredOIDCURL(v.issuer, doc.JWKSURI, false)
 		if err != nil {
 			return security.OIDCDeniedError("invalid oidc discovery jwks_uri")
 		}
@@ -541,23 +571,19 @@ func parseP256JWK(xB64, yB64 string) (*ecdsa.PublicKey, bool) {
 	return pub, true
 }
 
-func matchesAudienceClaim(raw json.RawMessage, want string) bool {
+func parseAudienceClaim(raw json.RawMessage) ([]string, bool) {
 	if len(raw) == 0 {
-		return false
+		return nil, false
 	}
 	var single string
 	if json.Unmarshal(raw, &single) == nil {
-		return single == want
+		return []string{single}, true
 	}
 	var many []string
 	if json.Unmarshal(raw, &many) == nil {
-		for _, a := range many {
-			if a == want {
-				return true
-			}
-		}
+		return many, true
 	}
-	return false
+	return nil, false
 }
 
 func parseJWTNumericTime(raw json.RawMessage) (val int64, present bool, err error) {
@@ -573,6 +599,17 @@ func parseJWTNumericTime(raw json.RawMessage) (val int64, present bool, err erro
 		return 0, false, security.OIDCDeniedError("invalid jwt numeric date")
 	}
 	return int64(f), true, nil
+}
+
+func normalizeDiscoveredOIDCURL(issuer, raw string, trimTrailingSlash bool) (string, error) {
+	u, err := normalizeOIDCURL(raw, trimTrailingSlash)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(issuer)), "https://") && !strings.HasPrefix(strings.ToLower(u), "https://") {
+		return "", security.OIDCDeniedError("https issuer discovery endpoint must use https")
+	}
+	return u, nil
 }
 
 func normalizeOIDCURL(raw string, trimTrailingSlash bool) (string, error) {

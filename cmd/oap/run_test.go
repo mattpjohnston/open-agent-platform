@@ -22,10 +22,12 @@ import (
 )
 
 var (
-	cachedOAPBinOnce sync.Once
-	cachedOAPBinDir  string
-	cachedOAPBinPath string
-	errCachedOAPBin  error
+	initialTestTempDir = os.TempDir()
+	initialTestEnv     = append([]string(nil), os.Environ()...)
+	cachedOAPBinOnce   sync.Once
+	cachedOAPBinDir    string
+	cachedOAPBinPath   string
+	errCachedOAPBin    error
 )
 
 func cleanupCachedTestOAPBinary() {
@@ -37,7 +39,7 @@ func cleanupCachedTestOAPBinary() {
 func buildTestOAPBinary(t *testing.T) string {
 	t.Helper()
 	cachedOAPBinOnce.Do(func() {
-		dir, derr := os.MkdirTemp("", "oap-testbin-")
+		dir, derr := os.MkdirTemp(initialTestTempDir, "oap-testbin-")
 		if derr != nil {
 			errCachedOAPBin = derr
 			return
@@ -45,7 +47,7 @@ func buildTestOAPBinary(t *testing.T) string {
 		cachedOAPBinDir = dir
 		binPath := filepath.Join(dir, "oap")
 		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, ".") //nolint:gosec // builds static oap binary under test (2026-12-09)
-		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		cmd.Env = append(append([]string(nil), initialTestEnv...), "CGO_ENABLED=0")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			errCachedOAPBin = fmt.Errorf("failed building oap binary: %w\n%s", err, string(out))

@@ -316,8 +316,11 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "[snapshot] skipped: source repo has no HEAD commit")
 	}
 
+	sigCtx, stopSig := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+
 	auditPath := filepath.Join(resolved.stateDir, "runs", runID, "audit.jsonl")
-	sockPath, stopProxy, err := startRunProxy(opts, resolved, auditPath, backstop, canary)
+	sockPath, stopProxy, err := startRunProxy(sigCtx, opts, resolved, auditPath, backstop, canary)
 	if err != nil {
 		recordEvent(domain.Event{Type: "run.failed", Summary: "proxy startup failed"})
 		return finalizeFailure(domain.RunStatusFailed, "proxy startup failed", err)
@@ -325,9 +328,6 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 	var stopProxyOnce sync.Once
 	closeProxy := func() { stopProxyOnce.Do(stopProxy) }
 	defer closeProxy()
-
-	sigCtx, stopSig := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
-	defer stopSig()
 
 	runCtx := sigCtx
 	cancelRun := func() {}
@@ -654,7 +654,7 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	}, nil
 }
 
-func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop, canary *security.Canary) (string, func(), error) {
+func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop, canary *security.Canary) (string, func(), error) {
 	sockDir, err := os.MkdirTemp("/tmp", "oap-run-*")
 	if err != nil {
 		return "", nil, security.InvalidInputError("cannot create proxy socket directory")
@@ -662,7 +662,7 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 	sockPath := filepath.Join(sockDir, "proxy.sock")
 
 	if setup.runner.Name() == "docker" && needsSELinuxSPCProxy() {
-		return startSELinuxProxySubprocess(selinuxProxySpec{
+		return startSELinuxProxySubprocess(ctx, selinuxProxySpec{
 			configPath:       opts.configPath,
 			placeholderToken: opts.placeholderToken,
 			auditLogPath:     auditPath,
@@ -717,6 +717,7 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 
 type selinuxProxySpec struct {
 	configPath       string
+	upstreamSock     string
 	placeholderToken string
 	auditLogPath     string
 	choreMode        bool
@@ -726,7 +727,14 @@ type selinuxProxySpec struct {
 	canary           *security.Canary
 }
 
-func startSELinuxProxySubprocess(spec selinuxProxySpec, sockDir, sockPath string) (string, func(), error) {
+func startSELinuxProxySubprocess(ctx context.Context, spec selinuxProxySpec, sockDir, sockPath string) (string, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(sockPath) > 104 {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, security.InvalidInputError("proxy socket path exceeds unix socket limit")
+	}
 	selfExe, err := os.Executable()
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
@@ -743,6 +751,9 @@ func startSELinuxProxySubprocess(spec selinuxProxySpec, sockDir, sockPath string
 		selfExe, "proxy",
 		"--sock", sockPath,
 		"--placeholder-token", spec.placeholderToken,
+	}
+	if strings.TrimSpace(spec.upstreamSock) != "" {
+		proxyArgs = append(proxyArgs, "--upstream-sock", spec.upstreamSock)
 	}
 	if strings.TrimSpace(spec.auditLogPath) != "" {
 		proxyArgs = append(proxyArgs, "--audit-log", spec.auditLogPath)
@@ -784,33 +795,43 @@ func startSELinuxProxySubprocess(spec selinuxProxySpec, sockDir, sockPath string
 		waitCh <- cmd.Wait()
 	}()
 
+	var stopOnce sync.Once
 	stopChild := func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-		}
-		select {
-		case waitErr := <-waitCh:
-			_ = waitErr
-		case <-time.After(3 * time.Second):
-			cancelProxy()
+		stopOnce.Do(func() {
 			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
+				_ = cmd.Process.Signal(syscall.SIGTERM)
 			}
-			waitErr := <-waitCh
-			_ = waitErr
-		}
-		cancelProxy()
-		_ = os.RemoveAll(sockDir)
+			select {
+			case waitErr := <-waitCh:
+				_ = waitErr
+			case <-time.After(3 * time.Second):
+				cancelProxy()
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				waitErr := <-waitCh
+				_ = waitErr
+			}
+			cancelProxy()
+			_ = os.RemoveAll(sockDir)
+		})
 	}
 
 	dialer := &net.Dialer{Timeout: 100 * time.Millisecond}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if conn, derr := dialer.DialContext(proxyCtx, "unix", sockPath); derr == nil {
+		if ctx.Err() != nil {
+			stopChild()
+			return "", nil, ctx.Err()
+		}
+		if conn, derr := dialer.DialContext(ctx, "unix", sockPath); derr == nil {
 			_ = conn.Close()
 			return sockPath, stopChild, nil
 		}
 		select {
+		case <-ctx.Done():
+			stopChild()
+			return "", nil, ctx.Err()
 		case waitErr := <-waitCh:
 			_ = waitErr
 			cancelProxy()

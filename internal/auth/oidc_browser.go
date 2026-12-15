@@ -25,6 +25,7 @@ const (
 	maxBrowserSessionTTL     = 24 * time.Hour
 	browserFlowTTL           = 10 * time.Minute
 	maxRevokedSessions       = 4096
+	maxConsumedFlows         = 4096
 	maxTokenResponseBytes    = 1 << 20
 	maxSealedCookieBytes     = 8192
 	minSessionSecretBytes    = 32
@@ -63,16 +64,17 @@ type oidcSessionCookie struct {
 
 // OIDCBrowserFlow manages OIDC PKCE login state and sealed HttpOnly session cookies.
 type OIDCBrowserFlow struct {
-	issuer        string
-	clientID      string
-	clientSecret  string
-	redirectURL   string
-	secureCookies bool
-	scopes        string
-	sessionTTL    time.Duration
-	verifier      *OIDCVerifier
-	client        *http.Client
-	now           func() time.Time
+	issuer         string
+	clientID       string
+	clientSecret   string
+	redirectURL    string
+	redirectOrigin string
+	secureCookies  bool
+	scopes         string
+	sessionTTL     time.Duration
+	verifier       *OIDCVerifier
+	client         *http.Client
+	now            func() time.Time
 
 	flowKey    [32]byte
 	sessionKey [32]byte
@@ -81,8 +83,13 @@ type OIDCBrowserFlow struct {
 	authEndpoint string
 	tokEndpoint  string
 
-	revMu   sync.Mutex
-	revoked map[string]int64 // sid -> exp unix seconds
+	flowMu        sync.Mutex
+	consumedFlows map[string]int64 // state -> exp unix seconds
+	minFlowExp    int64
+
+	revMu       sync.Mutex
+	revoked     map[string]int64 // sid -> exp unix seconds
+	minValidExp int64
 }
 
 // NewOIDCBrowserFlow validates cfg and initializes a browser OIDC PKCE authenticator.
@@ -150,21 +157,23 @@ func NewOIDCBrowserFlow(cfg OIDCBrowserConfig) (*OIDCBrowserFlow, error) {
 	scopes := normalizeOIDCScopes(cfg.Scopes)
 
 	return &OIDCBrowserFlow{
-		issuer:        issuer,
-		clientID:      clientID,
-		clientSecret:  cfg.ClientSecret,
-		redirectURL:   redirectURL,
-		secureCookies: strings.EqualFold(parsedRedirect.Scheme, "https"),
-		scopes:        scopes,
-		sessionTTL:    ttl,
-		verifier:      cfg.Verifier,
-		client:        secureNoRedirectClient(cfg.Client),
-		now:           nowFn,
-		flowKey:       deriveDomainAEADKey("oap-oidc-flow-v1:", masterSecret),
-		sessionKey:    deriveDomainAEADKey("oap-oidc-session-v1:", masterSecret),
-		authEndpoint:  authEP,
-		tokEndpoint:   tokEP,
-		revoked:       make(map[string]int64),
+		issuer:         issuer,
+		clientID:       clientID,
+		clientSecret:   cfg.ClientSecret,
+		redirectURL:    redirectURL,
+		redirectOrigin: strings.ToLower(parsedRedirect.Scheme) + "://" + strings.ToLower(parsedRedirect.Host),
+		secureCookies:  strings.EqualFold(parsedRedirect.Scheme, "https"),
+		scopes:         scopes,
+		sessionTTL:     ttl,
+		verifier:       cfg.Verifier,
+		client:         secureNoRedirectClient(cfg.Client),
+		now:            nowFn,
+		flowKey:        deriveDomainAEADKey("oap-oidc-flow-v1:", masterSecret),
+		sessionKey:     deriveDomainAEADKey("oap-oidc-session-v1:", masterSecret),
+		authEndpoint:   authEP,
+		tokEndpoint:    tokEP,
+		consumedFlows:  make(map[string]int64),
+		revoked:        make(map[string]int64),
 	}, nil
 }
 
@@ -248,6 +257,9 @@ func (f *OIDCBrowserFlow) CompleteLogin(ctx context.Context, code, state, flowCo
 	if strings.TrimSpace(flow.Nonce) == "" || strings.TrimSpace(flow.CodeVerifier) == "" {
 		return domain.Principal{}, "", "", security.OIDCDeniedError("corrupt oidc flow cookie")
 	}
+	if err := f.consumeFlowState(flow.State, flow.ExpUnix, now.Unix()); err != nil {
+		return domain.Principal{}, "", "", err
+	}
 
 	_, tokEP, err := f.resolveEndpoints(ctx)
 	if err != nil {
@@ -292,7 +304,7 @@ func (f *OIDCBrowserFlow) CompleteLogin(ctx context.Context, code, state, flowCo
 		return domain.Principal{}, "", "", security.OIDCDeniedError("oidc token response missing id_token")
 	}
 
-	principal, err := f.verifier.verifyToken(ctx, tokResp.IDToken, flow.Nonce)
+	principal, err := f.verifier.verifyTokenForAudience(ctx, tokResp.IDToken, f.clientID, flow.Nonce, true)
 	if err != nil {
 		return domain.Principal{}, "", "", err
 	}
@@ -332,10 +344,10 @@ func (f *OIDCBrowserFlow) AuthenticateSession(sessionCookie string) (domain.Prin
 	if payload.SID == "" || payload.CSRFToken == "" || nowUnix >= payload.ExpUnix {
 		return domain.Principal{}, "", false
 	}
-	if payload.Principal.Validate() != nil {
+	if f.verifier == nil || f.verifier.authorizePrincipal(payload.Principal) != nil {
 		return domain.Principal{}, "", false
 	}
-	if f.isRevoked(payload.SID, nowUnix) {
+	if f.isRevoked(payload.SID, payload.ExpUnix, nowUnix) {
 		return domain.Principal{}, "", false
 	}
 	return payload.Principal, payload.CSRFToken, true
@@ -356,34 +368,21 @@ func (f *OIDCBrowserFlow) RevokeSession(sessionCookie string) {
 	}
 	f.revMu.Lock()
 	defer f.revMu.Unlock()
-	for sid, exp := range f.revoked {
-		if exp <= nowUnix {
-			delete(f.revoked, sid)
-		}
-	}
-	for len(f.revoked) >= maxRevokedSessions {
-		var oldestSID string
-		var earliestExp int64
-		first := true
-		for sid, exp := range f.revoked {
-			if first || exp < earliestExp {
-				oldestSID = sid
-				earliestExp = exp
-				first = false
-			}
-		}
-		if oldestSID != "" {
-			delete(f.revoked, oldestSID)
-		} else {
-			break
-		}
-	}
+	pruneAndEvictExpiringMap(f.revoked, &f.minValidExp, nowUnix, maxRevokedSessions)
 	f.revoked[payload.SID] = payload.ExpUnix
 }
 
 // SecureCookies reports whether cookies must carry the Secure attribute.
 func (f *OIDCBrowserFlow) SecureCookies() bool {
 	return f != nil && f.secureCookies
+}
+
+// RedirectOrigin returns the canonical scheme://host origin of the configured redirect URL.
+func (f *OIDCBrowserFlow) RedirectOrigin() string {
+	if f == nil {
+		return ""
+	}
+	return f.redirectOrigin
 }
 
 // SessionMaxAgeSeconds returns the browser session cookie Max-Age in seconds.
@@ -394,9 +393,26 @@ func (f *OIDCBrowserFlow) SessionMaxAgeSeconds() int {
 	return int(f.sessionTTL.Seconds())
 }
 
-func (f *OIDCBrowserFlow) isRevoked(sid string, nowUnix int64) bool {
+func (f *OIDCBrowserFlow) consumeFlowState(state string, expUnix, nowUnix int64) error {
+	f.flowMu.Lock()
+	defer f.flowMu.Unlock()
+	if expUnix <= f.minFlowExp {
+		return security.OIDCDeniedError("oidc login flow expired")
+	}
+	if _, seen := f.consumedFlows[state]; seen {
+		return security.OIDCDeniedError("oidc login flow already consumed")
+	}
+	pruneAndEvictExpiringMap(f.consumedFlows, &f.minFlowExp, nowUnix, maxConsumedFlows)
+	f.consumedFlows[state] = expUnix
+	return nil
+}
+
+func (f *OIDCBrowserFlow) isRevoked(sid string, expUnix, nowUnix int64) bool {
 	f.revMu.Lock()
 	defer f.revMu.Unlock()
+	if expUnix <= f.minValidExp {
+		return true
+	}
 	exp, exists := f.revoked[sid]
 	if !exists {
 		return false
@@ -406,6 +422,33 @@ func (f *OIDCBrowserFlow) isRevoked(sid string, nowUnix int64) bool {
 		return false
 	}
 	return true
+}
+
+func pruneAndEvictExpiringMap(entries map[string]int64, minExp *int64, nowUnix int64, maxEntries int) {
+	for k, exp := range entries {
+		if exp <= nowUnix {
+			delete(entries, k)
+		}
+	}
+	for len(entries) >= maxEntries {
+		var oldestKey string
+		var earliestExp int64
+		first := true
+		for k, exp := range entries {
+			if first || exp < earliestExp {
+				oldestKey = k
+				earliestExp = exp
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(entries, oldestKey)
+		if minExp != nil && earliestExp > *minExp {
+			*minExp = earliestExp
+		}
+	}
 }
 
 func (f *OIDCBrowserFlow) resolveEndpoints(ctx context.Context) (string, string, error) {
@@ -434,13 +477,13 @@ func (f *OIDCBrowserFlow) resolveEndpoints(ctx context.Context) (string, string,
 		return "", "", security.OIDCDeniedError("oidc discovery issuer mismatch")
 	}
 	if authEP == "" {
-		authEP, err = normalizeOIDCURL(doc.AuthorizationEndpoint, false)
+		authEP, err = normalizeDiscoveredOIDCURL(f.issuer, doc.AuthorizationEndpoint, false)
 		if err != nil {
 			return "", "", security.OIDCDeniedError("invalid oidc discovery authorization_endpoint")
 		}
 	}
 	if tokEP == "" {
-		tokEP, err = normalizeOIDCURL(doc.TokenEndpoint, false)
+		tokEP, err = normalizeDiscoveredOIDCURL(f.issuer, doc.TokenEndpoint, false)
 		if err != nil {
 			return "", "", security.OIDCDeniedError("invalid oidc discovery token_endpoint")
 		}
