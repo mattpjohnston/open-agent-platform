@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 func TestM5BenchReplayCLIEndToEnd(t *testing.T) {
@@ -124,12 +126,11 @@ else:
 		t.Fatal(err)
 	}
 
-	// 4. Execute oap --json bench replay.
+	// 4. Execute oap --json bench replay without --runner so it honors recorded snap.Runner ("direct").
 	bOut, bErr, bCode, err := runCLI(ctx, bin,
 		"--json", "bench", "replay",
 		"--run", runOut.RunID,
 		"--variants", variantsFile,
-		"--runner", "direct",
 		"--scorer-cmd", "python3",
 		"--scorer-cmd", scorerScript,
 		"--otlp-endpoint", otlpSrv.URL+"/v1/traces",
@@ -137,6 +138,56 @@ else:
 	)
 	if err != nil || bCode != 0 {
 		t.Fatalf("oap bench replay failed (code=%d err=%v)\nstdout:\n%s\nstderr:\n%s", bCode, err, bOut, bErr)
+	}
+
+	// 4b. Seed a docker-runner snapshot and verify --runner direct fails closed unless --allow-host-downgrade is set.
+	stCheck, err := store.OpenSQLite(stateDir, security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowSnap := time.Now().UTC()
+	dockerRun := domain.Run{
+		ID:        "run-docker-guard",
+		Repo:      repo,
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusSucceeded,
+		Harness:   "exec",
+		Runner:    "docker",
+		CreatedAt: nowSnap,
+		UpdatedAt: nowSnap,
+	}
+	if err := stCheck.CreateRun(ctx, dockerRun); err != nil {
+		t.Fatal(err)
+	}
+	srcSnap, ok, err := stCheck.GetSnapshot(ctx, runOut.RunID)
+	if err != nil || !ok {
+		t.Fatalf("GetSnapshot(%s): ok=%v err=%v", runOut.RunID, ok, err)
+	}
+	srcSnap.RunID = dockerRun.ID
+	srcSnap.Runner = "docker"
+	if err := stCheck.SaveSnapshot(ctx, srcSnap); err != nil {
+		t.Fatal(err)
+	}
+	_ = stCheck.Close()
+
+	if _, _, dgDenyCode, _ := runCLI(ctx, bin,
+		"--json", "bench", "replay",
+		"--run", dockerRun.ID,
+		"--variants", variantsFile,
+		"--runner", "direct",
+		"--state-dir", stateDir,
+	); dgDenyCode == 0 {
+		t.Fatal("expected docker -> direct downgrade without --allow-host-downgrade to fail closed")
+	}
+	if _, dgErr, dgAllowCode, err := runCLI(ctx, bin,
+		"--json", "bench", "replay",
+		"--run", dockerRun.ID,
+		"--variants", variantsFile,
+		"--runner", "direct",
+		"--allow-host-downgrade",
+		"--state-dir", stateDir,
+	); err != nil || dgAllowCode != 0 {
+		t.Fatalf("expected docker -> direct with --allow-host-downgrade to succeed, code=%d err=%v stderr=%s", dgAllowCode, err, dgErr)
 	}
 	var report domain.BenchReport
 	if jerr := json.Unmarshal(bOut, &report); jerr != nil {
@@ -397,7 +448,9 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		t.Fatalf("oap publish (github-app) failed: code=%d err=%v out=%s stderr=%s", p1Code, err, p1Out, p1Err)
 	}
 
-	// Publish #2: Delegated GitHub OAuth refresh token exchange via env vars.
+	// Publish #2: Delegated GitHub OAuth refresh token exchange via env vars,
+	// even when ambient OAP_GITHUB_APP_KEY_FILE points to a bad path.
+	t.Setenv("OAP_GITHUB_APP_KEY_FILE", filepath.Join(t.TempDir(), "nonexistent.pem"))
 	t.Setenv("OAP_TEST_GH_CLIENT_SECRET", "oauth-client-secret")
 	t.Setenv("OAP_TEST_GH_REFRESH_TOKEN", "oauth-refresh-tok")
 	p2Out, p2Err, p2Code, err := runCLI(ctxPub, bin,
@@ -419,10 +472,33 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		t.Fatalf("oap publish (github-oauth) failed: code=%d err=%v out=%s stderr=%s", p2Code, err, p2Out, p2Err)
 	}
 
+	// Publish #2b: Explicit --github-app-key-env must override ambient OAP_GITHUB_APP_KEY_FILE.
+	appPEMBytes, err := os.ReadFile(appPEMPath) //nolint:gosec // read test RSA PEM for env var test (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OAP_TEST_GH_APP_PEM", string(appPEMBytes))
+	if p2bOut, p2bErr, p2bCode, err := runCLI(ctxPub, bin,
+		"--json", "publish",
+		"--run", pubRun.RunID,
+		"--state-dir", pubState,
+		"--publisher", "github",
+		"--github-api", ghMock.URL,
+		"--github-repo", "org/repo",
+		"--remote", bareRemote,
+		"--branch", "ws/app-key-env-branch",
+		"--title", "App Env Override PR",
+		"--github-app-id", "42",
+		"--github-app-installation-id", "77",
+		"--github-app-key-env", "OAP_TEST_GH_APP_PEM",
+	); err != nil || p2bCode != 0 {
+		t.Fatalf("oap publish (--github-app-key-env override) failed: code=%d err=%v out=%s stderr=%s", p2bCode, err, p2bOut, p2bErr)
+	}
+
 	ghMu.Lock()
-	if len(prBearerTokens) != 2 || prBearerTokens[0] != "Bearer "+appInstallTok || prBearerTokens[1] != "Bearer "+oauthAccessTok {
+	if len(prBearerTokens) != 3 || prBearerTokens[0] != "Bearer "+appInstallTok || prBearerTokens[1] != "Bearer "+oauthAccessTok || prBearerTokens[2] != "Bearer "+appInstallTok {
 		ghMu.Unlock()
-		t.Fatalf("unexpected delegated PR tokens: got %v, want [%q, %q]", prBearerTokens, appInstallTok, oauthAccessTok)
+		t.Fatalf("unexpected delegated PR tokens: got %v, want [%q, %q, %q]", prBearerTokens, appInstallTok, oauthAccessTok, appInstallTok)
 	}
 	ghMu.Unlock()
 	if strings.Contains(string(p1Out)+string(p2Out), appInstallTok) || strings.Contains(string(p1Out)+string(p2Out), oauthAccessTok) {
@@ -449,8 +525,8 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	}
 	ghMu.Lock()
 	defer ghMu.Unlock()
-	if len(prBearerTokens) != 3 || prBearerTokens[2] != "Bearer "+appInstallTok {
-		t.Fatalf("unexpected third delegated PR token via OAP_GITHUB_APP_KEY_FILE: %v", prBearerTokens)
+	if len(prBearerTokens) != 4 || prBearerTokens[3] != "Bearer "+appInstallTok {
+		t.Fatalf("unexpected fourth delegated PR token via OAP_GITHUB_APP_KEY_FILE: %v", prBearerTokens)
 	}
 
 	// Verify oap server --oidc-issuer fails closed unless groups, subjects, or --oidc-allow-any-authenticated is specified.

@@ -193,6 +193,12 @@ func TestOTLPExporterRefusesRedirectsAndDropsCleanlyOnFailure(t *testing.T) {
 
 	beforeClosed := exp.DropCount()
 	_ = exp.Shutdown(context.Background())
+	// Calling Flush repeatedly after Shutdown must return cleanly without deadlocking.
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer flushCancel()
+	if ferr := exp.Flush(flushCtx); ferr != nil {
+		t.Fatalf("Flush after Shutdown must return nil immediately, got %v", ferr)
+	}
 	exp.RecordSpan(telemetry.Span{Name: "after-shutdown", Kind: 1})
 	if exp.DropCount() <= beforeClosed {
 		t.Fatalf("expected DropCount to increment for spans recorded after Shutdown (%d -> %d)", beforeClosed, exp.DropCount())

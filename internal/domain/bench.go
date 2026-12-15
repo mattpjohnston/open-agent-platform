@@ -95,18 +95,19 @@ func hasUnsafeMultilineControlChars(s string) bool {
 }
 
 // RunSnapshot records the exact reproducible baseline configuration of a historical run
-// so clean-room A/B replay can reconstruct an identical starting tree at BaseCommit.
+// so clean-room A/B replay can reconstruct an identical starting tree and container environment at BaseCommit.
 type RunSnapshot struct {
-	RunID      string    `json:"run_id"`
-	Repo       string    `json:"repo"`
-	BaseCommit string    `json:"base_commit"`
-	Mode       RunMode   `json:"mode"`
-	Harness    string    `json:"harness"`
-	Runner     string    `json:"runner,omitempty"`
-	Command    []string  `json:"command"`
-	Prompt     string    `json:"prompt,omitempty"`
-	VerifyCmd  string    `json:"verify_cmd,omitempty"`
-	RecordedAt time.Time `json:"recorded_at"`
+	RunID      string     `json:"run_id"`
+	Repo       string     `json:"repo"`
+	BaseCommit string     `json:"base_commit"`
+	Mode       RunMode    `json:"mode"`
+	Harness    string     `json:"harness"`
+	Runner     string     `json:"runner,omitempty"`
+	Command    []string   `json:"command"`
+	Prompt     string     `json:"prompt,omitempty"`
+	VerifyCmd  string     `json:"verify_cmd,omitempty"`
+	RepoConfig RepoConfig `json:"repo_config,omitempty"`
+	RecordedAt time.Time  `json:"recorded_at"`
 }
 
 // Validate checks structural invariants for a RunSnapshot.
@@ -136,6 +137,9 @@ func (s RunSnapshot) Validate() error {
 		if hasUnsafeMultilineControlChars(arg) {
 			return errors.New("snapshot command argument contains control characters")
 		}
+	}
+	if err := s.RepoConfig.Validate(); err != nil {
+		return err
 	}
 	if s.RecordedAt.IsZero() {
 		return errors.New("snapshot recorded_at must not be zero")

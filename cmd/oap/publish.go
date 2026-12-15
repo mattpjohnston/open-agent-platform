@@ -232,35 +232,50 @@ func buildPublisher(opts publishOptions, backstop *security.SecretBackstop) (scm
 
 func buildGitHubTokenProvider(opts publishOptions, apiURL string) (func(context.Context) (string, error), error) {
 	appID := opts.githubAppID
-	if appID == 0 {
-		if raw := strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_ID")); raw != "" {
-			parsed, err := strconv.ParseInt(raw, 10, 64)
-			if err != nil {
-				return nil, security.InvalidInputError("invalid OAP_GITHUB_APP_ID")
-			}
-			appID = parsed
-		}
-	}
 	installID := opts.githubAppInstallID
-	if installID == 0 {
-		if raw := strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_INSTALLATION_ID")); raw != "" {
-			parsed, err := strconv.ParseInt(raw, 10, 64)
-			if err != nil {
-				return nil, security.InvalidInputError("invalid OAP_GITHUB_APP_INSTALLATION_ID")
-			}
-			installID = parsed
-		}
-	}
-	oauthClientID := strings.TrimSpace(opts.githubOAuthClientID)
-	if oauthClientID == "" {
-		oauthClientID = strings.TrimSpace(os.Getenv("OAP_GITHUB_OAUTH_CLIENT_ID"))
-	}
 	keyPath := strings.TrimSpace(opts.githubAppKeyFile)
-	if keyPath == "" {
-		keyPath = strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_KEY_FILE"))
+	keyEnv := strings.TrimSpace(opts.githubAppKeyEnv)
+	oauthClientID := strings.TrimSpace(opts.githubOAuthClientID)
+
+	hasExplicitApp := appID > 0 || installID > 0 || keyPath != "" || keyEnv != ""
+	hasExplicitOAuth := oauthClientID != "" ||
+		strings.TrimSpace(opts.githubOAuthRefreshTokenEnv) != "" ||
+		strings.TrimSpace(opts.githubOAuthTokenEnv) != ""
+	if hasExplicitApp && hasExplicitOAuth {
+		return nil, security.InvalidInputError("cannot combine --github-app-* and --github-oauth-* token sources")
 	}
 
-	hasApp := appID > 0 || installID > 0 || keyPath != "" || strings.TrimSpace(opts.githubAppKeyEnv) != ""
+	// Only consult ambient OAP_GITHUB_APP_* environment defaults when explicit OAuth flags
+	// are absent, and only consult OAP_GITHUB_APP_KEY_FILE when neither --github-app-key-file
+	// nor --github-app-key-env was supplied on the command line.
+	if !hasExplicitOAuth {
+		if appID == 0 {
+			if raw := strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_ID")); raw != "" {
+				parsed, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil {
+					return nil, security.InvalidInputError("invalid OAP_GITHUB_APP_ID")
+				}
+				appID = parsed
+			}
+		}
+		if installID == 0 {
+			if raw := strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_INSTALLATION_ID")); raw != "" {
+				parsed, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil {
+					return nil, security.InvalidInputError("invalid OAP_GITHUB_APP_INSTALLATION_ID")
+				}
+				installID = parsed
+			}
+		}
+		if keyPath == "" && keyEnv == "" {
+			keyPath = strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_KEY_FILE"))
+		}
+	}
+	if !hasExplicitApp && oauthClientID == "" {
+		oauthClientID = strings.TrimSpace(os.Getenv("OAP_GITHUB_OAUTH_CLIENT_ID"))
+	}
+
+	hasApp := appID > 0 || installID > 0 || keyPath != "" || keyEnv != ""
 	hasOAuth := oauthClientID != "" || strings.TrimSpace(opts.githubOAuthRefreshTokenEnv) != "" || strings.TrimSpace(opts.githubOAuthTokenEnv) != ""
 	if hasApp && hasOAuth {
 		return nil, security.InvalidInputError("cannot combine --github-app-* and --github-oauth-* token sources")

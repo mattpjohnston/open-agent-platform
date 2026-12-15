@@ -297,6 +297,12 @@ func (e *OTLPExporter) Flush(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	e.mu.Lock()
+	stopped := e.stopped
+	e.mu.Unlock()
+	if stopped {
+		return nil
+	}
 	sig := otlpFlushSignal{done: make(chan error, 1)}
 	select {
 	case e.flushCh <- sig:
@@ -308,6 +314,8 @@ func (e *OTLPExporter) Flush(ctx context.Context) error {
 	select {
 	case err := <-sig.done:
 		return err
+	case <-e.stopCh:
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}

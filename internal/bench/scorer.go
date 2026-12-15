@@ -247,9 +247,19 @@ func (c *CommandScorer) Score(ctx context.Context, input ScoreInput) (domain.Sco
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Isolate scorer HOME, TMPDIR, and working directory away from the untrusted
+	// agent workspace so files like .gitconfig or scripts in WorkDir are never read implicitly.
+	scorerTmp, err := os.MkdirTemp("", "oap-scorer-home-")
+	if err != nil {
+		return domain.ScorerResult{}, security.InvalidInputError("cannot create isolated scorer home directory")
+	}
+	defer func() { _ = os.RemoveAll(scorerTmp) }()
+
 	cmd := exec.CommandContext(runCtx, c.Command[0], c.Command[1:]...) //nolint:gosec // host-configured external scorer plugin (2026-12-15)
+	cmd.Dir = scorerTmp
 	cmd.Stdin = bytes.NewReader(reqJSON)
-	cmd.Env = sanitizedSubprocessEnv(input.WorkDir, c.PassEnv, c.Env, backstop)
+	cmd.Env = sanitizedSubprocessEnv(scorerTmp, c.PassEnv, c.Env, backstop)
+	configureScorerProcessGroup(cmd)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -265,15 +275,13 @@ func (c *CommandScorer) Score(ctx context.Context, input ScoreInput) (domain.Sco
 
 	outBytes, readErr := io.ReadAll(io.LimitReader(stdoutPipe, maxScorerPluginOutLen+1))
 	waitErr := cmd.Wait()
+	killScorerProcessGroup(cmd)
 
 	if err := scanOutputSecurity(stderrBuf.buf.Bytes(), backstop, c.Canary); err != nil {
 		return domain.ScorerResult{}, err
 	}
 	if err := scanOutputSecurity(outBytes, backstop, c.Canary); err != nil {
 		return domain.ScorerResult{}, err
-	}
-	if readErr != nil {
-		return domain.ScorerResult{}, security.ScorerFailedError("failed reading scorer plugin stdout")
 	}
 	if len(outBytes) > maxScorerPluginOutLen {
 		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin output exceeded size limit")
@@ -283,6 +291,9 @@ func (c *CommandScorer) Score(ctx context.Context, input ScoreInput) (domain.Sco
 			return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin timed out")
 		}
 		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin process failed")
+	}
+	if readErr != nil {
+		return domain.ScorerResult{}, security.ScorerFailedError("failed reading scorer plugin stdout")
 	}
 
 	return parseScorerPluginResponse(outBytes, c.Name(), backstop, c.Canary)
@@ -351,11 +362,11 @@ func parseScorerPluginResponse(raw []byte, defaultName string, backstop *securit
 	return res, nil
 }
 
-func sanitizedSubprocessEnv(workDir string, passEnv, explicit []string, backstop *security.SecretBackstop) []string {
+func sanitizedSubprocessEnv(isolatedHome string, passEnv, explicit []string, backstop *security.SecretBackstop) []string {
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + workDir,
-		"TMPDIR=" + workDir,
+		"HOME=" + isolatedHome,
+		"TMPDIR=" + isolatedHome,
 		"LC_ALL=C.UTF-8",
 		"LANG=C.UTF-8",
 	}

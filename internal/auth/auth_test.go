@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -625,6 +626,85 @@ func TestGitHubUserAndAppTokenProviders(t *testing.T) {
 	itok2, err := appProv.Token(context.Background())
 	if err != nil || itok2 != itok1 || appCalls.Load() != 1 {
 		t.Fatalf("expected cached installation token with 1 HTTP call, got tok=%q calls=%d err=%v", itok2, appCalls.Load(), err)
+	}
+}
+
+func TestOIDCCanceledCallerDoesNotPoisonJWKSCooldown(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksStarted := make(chan struct{})
+	releaseJWKS := make(chan struct{})
+	var jwksOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jwks.json":
+			jwksOnce.Do(func() { close(jwksStarted) })
+			<-releaseJWKS
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA",
+					"use": "sig",
+					"alg": "RS256",
+					"kid": "k-live",
+					"n":   b64u(rsaKey.N.Bytes()),
+					"e":   b64u(big.NewInt(int64(rsaKey.E)).Bytes()),
+				}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 15, 4, 30, 0, 0, time.UTC)
+	v, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:             srv.URL,
+		Audience:              "oap-control",
+		JWKSURL:               srv.URL + "/jwks.json",
+		AllowAnyAuthenticated: true,
+		Now:                   func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	malCtx, malCancel := context.WithCancel(context.Background())
+	badTok := signJWTWithAlg(t, "RS256", "k-rogue", map[string]any{
+		"iss": srv.URL,
+		"aud": "oap-control",
+		"sub": "rogue",
+		"iat": now.Unix() - 10,
+		"exp": now.Unix() + 60,
+	}, rsaKey)
+
+	malDone := make(chan error, 1)
+	go func() {
+		_, verr := v.VerifyToken(malCtx, badTok)
+		malDone <- verr
+	}()
+	<-jwksStarted
+	malCancel()
+	close(releaseJWKS)
+
+	if err := <-malDone; !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied for rogue kid, got %v", err)
+	}
+
+	// Legitimate caller with valid kid right after (without waiting cooldown) must succeed cleanly.
+	goodTok := signJWTWithAlg(t, "RS256", "k-live", map[string]any{
+		"iss": srv.URL,
+		"aud": "oap-control",
+		"sub": "alice@example.com",
+		"iat": now.Unix() - 10,
+		"exp": now.Unix() + 60,
+	}, rsaKey)
+	princ, err := v.VerifyToken(context.Background(), goodTok)
+	if err != nil || princ.Subject != "alice@example.com" {
+		t.Fatalf("legitimate OIDC verification failed after caller cancel: princ=%+v err=%v", princ, err)
 	}
 }
 

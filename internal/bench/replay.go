@@ -26,6 +26,15 @@ import (
 
 var validGitSHA = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 
+// VariantProxySpec configures a per-variant host UDS proxy started during replay.
+type VariantProxySpec struct {
+	ConfigPath       string
+	PlaceholderToken string
+	Mode             domain.RunMode
+	Backstop         *security.SecretBackstop
+	Canary           *security.Canary
+}
+
 // ReplayerConfig configures clean-room A/B snapshot replay, three-way scoring, and gate escalation.
 type ReplayerConfig struct {
 	Store          store.Store
@@ -37,6 +46,7 @@ type ReplayerConfig struct {
 	Canary         *security.Canary
 	WorkRoot       string
 	ShimBinaryPath string
+	ProxyLauncher  func(VariantProxySpec) (string, func(), error)
 	DefaultScorers []Scorer
 	Now            func() time.Time
 }
@@ -62,6 +72,7 @@ type Replayer struct {
 	canary         *security.Canary
 	workRoot       string
 	shimBinaryPath string
+	proxyLauncher  func(VariantProxySpec) (string, func(), error)
 	defaultScorers []Scorer
 	now            func() time.Time
 }
@@ -101,6 +112,7 @@ func NewReplayer(cfg ReplayerConfig) (*Replayer, error) {
 		canary:         cfg.Canary,
 		workRoot:       strings.TrimSpace(cfg.WorkRoot),
 		shimBinaryPath: strings.TrimSpace(cfg.ShimBinaryPath),
+		proxyLauncher:  cfg.ProxyLauncher,
 		defaultScorers: append([]Scorer(nil), cfg.DefaultScorers...),
 		now:            nowFn,
 	}, nil
@@ -175,20 +187,44 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 
 	traceID := telemetry.NewTraceID()
 	results := make([]domain.BenchVariantResult, 0, len(req.Variants))
+	needsGateFlags := make([]bool, len(req.Variants))
 	overallInputs := make([]domain.ScorerResult, 0, len(req.Variants))
 
 	for idx, variant := range req.Variants {
-		res, err := r.replayVariant(ctx, benchID, idx, snap, variant, scorers, workRoot, req.VariantTimeout, traceID)
+		res, needsGate, err := r.replayVariant(ctx, benchID, idx, snap, variant, scorers, workRoot, req.VariantTimeout, traceID)
 		if err != nil {
 			return domain.BenchReport{}, err
 		}
 		results = append(results, res)
+		needsGateFlags[idx] = needsGate
 		overallInputs = append(overallInputs, domain.ScorerResult{
 			Scorer:         variant.Name,
 			Verdict:        res.Verdict,
 			Score:          verdictScore(res.Verdict),
 			NeedsHumanGate: res.Verdict == domain.VerdictAmbiguous,
 		})
+	}
+
+	// Enqueue accountability gates only after all variants finish without fatal error
+	// so failed multi-variant replays do not leave orphaned gates in SQLite.
+	if r.gates != nil {
+		for i := range results {
+			if !needsGateFlags[i] {
+				continue
+			}
+			vName := req.Variants[i].Name
+			g, gErr := r.gates.Enqueue(ctx, gate.EnqueueRequest{
+				RunID:    snap.RunID,
+				Kind:     domain.GateKindAccountability,
+				Reason:   fmt.Sprintf("bench %s variant %s returned AMBIGUOUS verdict requiring human adjudication", benchID, vName),
+				Metadata: map[string]string{"bench_id": benchID, "variant": vName},
+				Mode:     snap.Mode,
+			})
+			if gErr != nil {
+				return domain.BenchReport{}, gErr
+			}
+			results[i].GateID = g.ID
+		}
 	}
 
 	overallVerdict, _ := domain.AggregateVerdicts(overallInputs)
@@ -239,7 +275,7 @@ func (r *Replayer) resolveSnapshot(ctx context.Context, req ReplayRequest) (doma
 			return domain.RunSnapshot{}, err
 		}
 	}
-	if err := security.VerifyWorkspaceNoSymlinkEscape(snap.Repo); err != nil {
+	if err := security.VerifyPathWithinRoot(filepath.Dir(snap.Repo), filepath.Base(snap.Repo)); err != nil {
 		return domain.RunSnapshot{}, err
 	}
 	if !validGitSHA.MatchString(snap.BaseCommit) {
@@ -261,7 +297,7 @@ func (r *Replayer) replayVariant(
 	workRoot string,
 	timeout time.Duration,
 	traceID string,
-) (domain.BenchVariantResult, error) {
+) (domain.BenchVariantResult, bool, error) {
 	variantRunID := fmt.Sprintf("%s-v%d", benchID, idx)
 	harnessName := strings.TrimSpace(variant.Harness)
 	if harnessName == "" {
@@ -269,7 +305,7 @@ func (r *Replayer) replayVariant(
 	}
 	adapter, ok := r.harnesses.Get(harnessName)
 	if !ok {
-		return domain.BenchVariantResult{}, security.InvalidInputError("unknown harness adapter for bench variant")
+		return domain.BenchVariantResult{}, false, security.InvalidInputError("unknown harness adapter for bench variant")
 	}
 
 	cmdArgv := append([]string(nil), variant.Command...)
@@ -277,25 +313,41 @@ func (r *Replayer) replayVariant(
 		cmdArgv = append([]string(nil), snap.Command...)
 	}
 	if len(cmdArgv) == 0 || strings.TrimSpace(cmdArgv[0]) == "" {
-		return domain.BenchVariantResult{}, security.InvalidInputError("variant command must not be empty")
+		return domain.BenchVariantResult{}, false, security.InvalidInputError("variant command must not be empty")
 	}
 
 	cleanRepoDir, cleanCheckout, err := materializePinnedCheckout(ctx, snap, variant.RepoPatch, workRoot, variantRunID)
 	if err != nil {
-		return domain.BenchVariantResult{}, err
+		return domain.BenchVariantResult{}, false, err
 	}
 	defer cleanCheckout()
 
 	placeholderTok := "oap-bench-placeholder-" + variantRunID
-	proxySock, stopProxy, err := startVariantProxy(variant.ConfigPath, placeholderTok, r.backstop, r.canary)
+	proxySpec := VariantProxySpec{
+		ConfigPath:       variant.ConfigPath,
+		PlaceholderToken: placeholderTok,
+		Mode:             snap.Mode,
+		Backstop:         r.backstop,
+		Canary:           r.canary,
+	}
+	var (
+		proxySock string
+		stopProxy func()
+	)
+	if r.proxyLauncher != nil {
+		proxySock, stopProxy, err = r.proxyLauncher(proxySpec)
+	} else {
+		proxySock, stopProxy, err = startVariantProxy(proxySpec)
+	}
 	if err != nil {
-		return domain.BenchVariantResult{}, err
+		return domain.BenchVariantResult{}, false, err
 	}
 	defer stopProxy()
 
 	spec := sandbox.SandboxSpec{
 		RunID:            variantRunID,
 		RepoDir:          cleanRepoDir,
+		RepoConfig:       snap.RepoConfig,
 		ProxySocketPath:  proxySock,
 		ShimBinaryPath:   r.shimBinaryPath,
 		PlaceholderToken: placeholderTok,
@@ -305,11 +357,11 @@ func (r *Replayer) replayVariant(
 	}
 	prepared, err := r.runner.Prepare(ctx, spec)
 	if err != nil {
-		return domain.BenchVariantResult{}, err
+		return domain.BenchVariantResult{}, false, err
 	}
 	inst, err := r.runner.Start(ctx, prepared)
 	if err != nil {
-		return domain.BenchVariantResult{}, err
+		return domain.BenchVariantResult{}, false, err
 	}
 	defer func() {
 		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -348,7 +400,7 @@ func (r *Replayer) replayVariant(
 		Canary:   r.canary,
 	})
 	if err != nil {
-		return domain.BenchVariantResult{}, err
+		return domain.BenchVariantResult{}, false, err
 	}
 
 	var events []domain.Event
@@ -425,7 +477,7 @@ func (r *Replayer) replayVariant(
 			res, scErr := sc.Score(ctx, scoreInput)
 			if scErr != nil {
 				if isSecurityBlockErr(scErr) {
-					return domain.BenchVariantResult{}, scErr
+					return domain.BenchVariantResult{}, false, scErr
 				}
 				scorerResults = append(scorerResults, domain.ScorerResult{
 					Scorer:         sc.Name(),
@@ -439,21 +491,6 @@ func (r *Replayer) replayVariant(
 			scorerResults = append(scorerResults, res)
 		}
 		variantVerdict, needsGate = domain.AggregateVerdicts(scorerResults)
-	}
-
-	var gateID string
-	if needsGate && r.gates != nil {
-		g, gErr := r.gates.Enqueue(ctx, gate.EnqueueRequest{
-			RunID:    snap.RunID,
-			Kind:     domain.GateKindAccountability,
-			Reason:   fmt.Sprintf("bench %s variant %s returned AMBIGUOUS verdict requiring human adjudication", benchID, variant.Name),
-			Metadata: map[string]string{"bench_id": benchID, "variant": variant.Name},
-			Mode:     snap.Mode,
-		})
-		if gErr != nil {
-			return domain.BenchVariantResult{}, gErr
-		}
-		gateID = g.ID
 	}
 
 	if r.telemetry != nil {
@@ -485,10 +522,9 @@ func (r *Replayer) replayVariant(
 		DurationMS: duration.Milliseconds(),
 		DiffBytes:  len(diffPatch),
 		Verdict:    variantVerdict,
-		GateID:     gateID,
 		Scorers:    scorerResults,
 		Summary:    summary,
-	}, nil
+	}, needsGate, nil
 }
 
 func materializePinnedCheckout(ctx context.Context, snap domain.RunSnapshot, repoPatch, workRoot, variantRunID string) (string, func(), error) {
@@ -508,8 +544,29 @@ func materializePinnedCheckout(ctx context.Context, snap domain.RunSnapshot, rep
 		}
 	}()
 
+	topRaw, err := runBenchGit(ctx, "", "-C", snap.Repo, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", nil, security.UpstreamFailedError("failed resolving source git repository root")
+	}
+	cloneSrc := strings.TrimSpace(string(topRaw))
+	if cloneSrc == "" {
+		return "", nil, security.UpstreamFailedError("source git repository root is empty")
+	}
+	absTop, err := filepath.EvalSymlinks(cloneSrc)
+	if err != nil {
+		absTop = cloneSrc
+	}
+	absSnap, err := filepath.EvalSymlinks(snap.Repo)
+	if err != nil {
+		absSnap = snap.Repo
+	}
+	relSubdir, relErr := filepath.Rel(absTop, absSnap)
+	if relErr != nil || relSubdir == ".." || strings.HasPrefix(relSubdir, "../") {
+		return "", nil, security.InvalidInputError("snapshot repo escapes git repository root")
+	}
+
 	checkoutDir := filepath.Join(checkoutRoot, "repo")
-	if _, err := runBenchGit(ctx, "", "clone", "--no-hardlinks", "--quiet", "--no-checkout", snap.Repo, checkoutDir); err != nil {
+	if _, err := runBenchGit(ctx, "", "clone", "--no-hardlinks", "--quiet", "--no-checkout", cloneSrc, checkoutDir); err != nil {
 		return "", nil, security.UpstreamFailedError("failed cloning source repository for bench replay")
 	}
 	if _, err := runBenchGit(ctx, checkoutDir, "checkout", "--quiet", "--detach", snap.BaseCommit); err != nil {
@@ -517,14 +574,11 @@ func materializePinnedCheckout(ctx context.Context, snap domain.RunSnapshot, rep
 	}
 
 	if strings.TrimSpace(repoPatch) != "" {
-		if _, err := runBenchGitWithStdin(ctx, checkoutDir, []byte(repoPatch), "apply", "--check", "-"); err != nil {
+		if _, err := runBenchGitWithStdin(ctx, checkoutDir, []byte(repoPatch), "apply", "--index", "--check", "-"); err != nil {
 			return "", nil, security.InvalidInputError("variant repo_patch failed git apply verification")
 		}
-		if _, err := runBenchGitWithStdin(ctx, checkoutDir, []byte(repoPatch), "apply", "-"); err != nil {
+		if _, err := runBenchGitWithStdin(ctx, checkoutDir, []byte(repoPatch), "apply", "--index", "-"); err != nil {
 			return "", nil, security.InvalidInputError("variant repo_patch failed to apply")
-		}
-		if _, err := runBenchGit(ctx, checkoutDir, "add", "-A"); err != nil {
-			return "", nil, security.InvalidInputError("failed staging variant repo_patch")
 		}
 		if _, err := runBenchGit(ctx, checkoutDir,
 			"-c", "user.name=oap-bench",
@@ -537,14 +591,22 @@ func materializePinnedCheckout(ctx context.Context, snap domain.RunSnapshot, rep
 	if err := security.VerifyWorkspaceNoSymlinkEscape(checkoutDir); err != nil {
 		return "", nil, err
 	}
+	workCheckout := checkoutDir
+	if relSubdir != "" && relSubdir != "." {
+		workCheckout = filepath.Join(checkoutDir, relSubdir)
+		info, serr := os.Stat(workCheckout)
+		if serr != nil || !info.IsDir() {
+			return "", nil, security.InvalidInputError("snapshot repo subdirectory not found at base commit")
+		}
+	}
 	cleanupOnErr = false
-	return checkoutDir, cleanup, nil
+	return workCheckout, cleanup, nil
 }
 
-func startVariantProxy(configPath, placeholderToken string, backstop *security.SecretBackstop, canary *security.Canary) (string, func(), error) {
+func startVariantProxy(spec VariantProxySpec) (string, func(), error) {
 	var reg *proxy.Registry
 	var mcpProxy *proxy.MCPProxy
-	trimmedCfg := strings.TrimSpace(configPath)
+	trimmedCfg := strings.TrimSpace(spec.ConfigPath)
 	if trimmedCfg == "" {
 		var err error
 		reg, err = proxy.BuildDefaultRegistry(os.Getenv)
@@ -578,15 +640,25 @@ func startVariantProxy(configPath, placeholderToken string, backstop *security.S
 		if len(mcpSpecs) > 0 {
 			mcpProxy, err = proxy.NewMCPProxy(proxy.MCPProxyConfig{
 				Servers:          mcpSpecs,
-				PlaceholderToken: placeholderToken,
-				Backstop:         backstop,
-				Canary:           canary,
+				PlaceholderToken: spec.PlaceholderToken,
+				Backstop:         spec.Backstop,
+				Canary:           spec.Canary,
 			})
 			if err != nil {
 				return "", nil, err
 			}
 		}
 	}
+
+	mode := spec.Mode
+	if !mode.Valid() {
+		mode = domain.RunModeCraft
+	}
+	breaker, err := proxy.NewBreaker(mode, proxy.BreakerConfig{})
+	if err != nil {
+		return "", nil, err
+	}
+
 	sockDir, err := os.MkdirTemp("", "oap-bench-proxy-")
 	if err == nil && len(filepath.Join(sockDir, "proxy.sock")) > 96 {
 		_ = os.RemoveAll(sockDir)
@@ -599,8 +671,9 @@ func startVariantProxy(configPath, placeholderToken string, backstop *security.S
 	srv, err := proxy.NewServer(proxy.ServerConfig{
 		SocketPath:       sockPath,
 		Registry:         reg,
-		PlaceholderToken: placeholderToken,
-		Backstop:         backstop,
+		PlaceholderToken: spec.PlaceholderToken,
+		Breaker:          breaker,
+		Backstop:         spec.Backstop,
 		MCP:              mcpProxy,
 	})
 	if err != nil {

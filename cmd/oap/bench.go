@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -18,15 +21,16 @@ import (
 )
 
 type benchReplayOptions struct {
-	runID          string
-	variantsPath   string
-	runnerName     string
-	runnerCmd      []string
-	scorerCmd      []string
-	scorerPassEnv  []string
-	variantTimeout time.Duration
-	otlpEndpoint   string
-	stateDir       string
+	runID              string
+	variantsPath       string
+	runnerName         string
+	runnerCmd          []string
+	allowHostDowngrade bool
+	scorerCmd          []string
+	scorerPassEnv      []string
+	variantTimeout     time.Duration
+	otlpEndpoint       string
+	stateDir           string
 }
 
 type benchListOptions struct {
@@ -66,8 +70,9 @@ func newBenchReplayCmd(rootOpts *rootOptions) *cobra.Command {
 	_ = cmd.MarkFlagRequired("run")
 	cmd.Flags().StringVar(&opts.variantsPath, "variants", "", "path to YAML/JSON variants file")
 	_ = cmd.MarkFlagRequired("variants")
-	cmd.Flags().StringVar(&opts.runnerName, "runner", "direct", "sandbox runner backend (direct|docker|command)")
+	cmd.Flags().StringVar(&opts.runnerName, "runner", "", "sandbox runner backend (defaults to recorded snapshot runner: docker|direct|command)")
 	cmd.Flags().StringArrayVar(&opts.runnerCmd, "runner-cmd", nil, "plugin command argv when --runner=command")
+	cmd.Flags().BoolVar(&opts.allowHostDowngrade, "allow-host-downgrade", false, "allow replaying a docker snapshot using host direct runner")
 	cmd.Flags().StringArrayVar(&opts.scorerCmd, "scorer-cmd", nil, "optional external oap.plugin.v1 scorer command argv")
 	cmd.Flags().StringSliceVar(&opts.scorerPassEnv, "scorer-pass-env", nil, "optional host env vars forwarded to external scorer plugin")
 	cmd.Flags().DurationVar(&opts.variantTimeout, "variant-timeout", 0, "optional per-variant replay timeout")
@@ -113,11 +118,6 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 		return err
 	}
 
-	runner, shimBin, err := resolveSandboxRunner(opts.runnerName, opts.runnerCmd)
-	if err != nil {
-		return err
-	}
-
 	otlpEndpoint := strings.TrimSpace(opts.otlpEndpoint)
 	if otlpEndpoint == "" {
 		otlpEndpoint = strings.TrimSpace(os.Getenv("OAP_OTLP_ENDPOINT"))
@@ -148,6 +148,35 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 	}
 	defer func() { _ = st.Close() }()
 
+	sigCtx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
+	sourceRunID := strings.TrimSpace(opts.runID)
+	snap, snapFound, snapErr := st.GetSnapshot(sigCtx, sourceRunID)
+	if snapErr != nil {
+		return snapErr
+	}
+	if !snapFound {
+		return security.InvalidInputError("no snapshot recorded for source run")
+	}
+
+	snapRunner := strings.TrimSpace(snap.Runner)
+	effectiveRunner := strings.TrimSpace(opts.runnerName)
+	if effectiveRunner == "" {
+		effectiveRunner = snapRunner
+	}
+	if effectiveRunner == "" {
+		effectiveRunner = "direct"
+	}
+	if snapRunner != "" && snapRunner != "direct" && effectiveRunner == "direct" && !opts.allowHostDowngrade {
+		return security.InvalidInputError("refusing host downgrade from isolated snapshot runner to direct without --allow-host-downgrade")
+	}
+
+	runner, shimBin, err := resolveSandboxRunner(effectiveRunner, opts.runnerCmd)
+	if err != nil {
+		return err
+	}
+
 	var scorers []bench.Scorer
 	if len(opts.scorerCmd) > 0 && strings.TrimSpace(opts.scorerCmd[0]) != "" {
 		scorers = append(scorers, &bench.CommandScorer{
@@ -157,10 +186,28 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 		})
 	}
 
+	var proxyLauncher func(bench.VariantProxySpec) (string, func(), error)
+	if runner.Name() == "docker" && needsSELinuxSPCProxy() {
+		proxyLauncher = func(spec bench.VariantProxySpec) (string, func(), error) {
+			sockDir, mkErr := os.MkdirTemp("/tmp", "oap-bench-proxy-*")
+			if mkErr != nil {
+				return "", nil, security.InvalidInputError("cannot create bench proxy socket dir")
+			}
+			sockPath := filepath.Join(sockDir, "proxy.sock")
+			return startSELinuxProxySubprocess(selinuxProxySpec{
+				configPath:       spec.ConfigPath,
+				placeholderToken: spec.PlaceholderToken,
+				choreMode:        spec.Mode == domain.RunModeChore,
+				canary:           spec.Canary,
+			}, sockDir, sockPath)
+		}
+	}
+
 	replayer, err := bench.NewReplayer(bench.ReplayerConfig{
 		Store:          st,
 		Runner:         runner,
 		ShimBinaryPath: shimBin,
+		ProxyLauncher:  proxyLauncher,
 		Telemetry:      otlpExp,
 		Backstop:       backstop,
 	})
@@ -168,8 +215,9 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 		return err
 	}
 
-	report, err := replayer.Replay(cmd.Context(), bench.ReplayRequest{
-		SourceRunID:    strings.TrimSpace(opts.runID),
+	report, err := replayer.Replay(sigCtx, bench.ReplayRequest{
+		SourceRunID:    sourceRunID,
+		Snapshot:       &snap,
 		Variants:       variants,
 		Scorers:        scorers,
 		VariantTimeout: opts.variantTimeout,

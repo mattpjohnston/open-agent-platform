@@ -406,6 +406,38 @@ else:
 		t.Fatalf("expected ErrScorerFailed on scorer timeout, got %v", err)
 	}
 
+	// Grandchildren inheriting stdout/stderr in the same process group must be killed on timeout without hanging.
+	grandchildPlugin := filepath.Join(t.TempDir(), "grandchild_hang.py")
+	grandchildBody := "#!/usr/bin/env python3\nimport subprocess, sys, time\nsubprocess.Popen(['sleep', '10'], stdout=sys.stdout, stderr=sys.stderr)\ntime.sleep(10)\n"
+	if err := os.WriteFile(grandchildPlugin, []byte(grandchildBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	gcStart := time.Now()
+	if _, err := (&bench.CommandScorer{Command: []string{"python3", grandchildPlugin}, Timeout: 50 * time.Millisecond}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
+		t.Fatalf("expected ErrScorerFailed on grandchild hang timeout, got %v", err)
+	}
+	if elapsed := time.Since(gcStart); elapsed > 2*time.Second {
+		t.Fatalf("scorer timeout with grandchild pipe took too long (%v)", elapsed)
+	}
+
+	// CommandScorer must isolate HOME, TMPDIR, and working directory away from untrusted agent WorkDir.
+	isoPlugin := filepath.Join(t.TempDir(), "iso_check.py")
+	isoBody := `#!/usr/bin/env python3
+import json, os, sys
+req = json.load(sys.stdin)
+wd = os.path.realpath(req["work_dir"])
+if wd in (os.path.realpath(os.environ.get("HOME", "")), os.path.realpath(os.environ.get("TMPDIR", "")), os.path.realpath(os.getcwd())):
+    print(json.dumps({"protocol": "oap.plugin.v1", "error": "scorer shared agent work_dir"}))
+else:
+    print(json.dumps({"protocol": "oap.plugin.v1", "verdict": "PASS", "score": 1.0}))
+`
+	if err := os.WriteFile(isoPlugin, []byte(isoBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	if res, err := (&bench.CommandScorer{Command: []string{"python3", isoPlugin}}).Score(context.Background(), baseInput); err != nil || res.Verdict != domain.VerdictPass {
+		t.Fatalf("expected isolated HOME/TMPDIR/Dir to PASS, got res=%+v err=%v", res, err)
+	}
+
 	// 6. Empty output, malformed JSON, invalid verdict, and ambiguous plugin result defaulting.
 	for _, badOut := range []string{
 		"sys.stdout.write('')",
@@ -571,5 +603,104 @@ func TestVerifyScorerContracts(t *testing.T) {
 	toRes, err := (bench.VerifyScorer{Timeout: 40 * time.Millisecond}).Score(context.Background(), bench.ScoreInput{Snapshot: toCmd, Runner: runner, Instance: inst, WorkDir: inst.WorkDir})
 	if err != nil || toRes.Verdict != domain.VerdictFail || !strings.Contains(toRes.Summary, "timed out") {
 		t.Fatalf("expected VerifyScorer timeout FAIL, got res=%+v err=%v", toRes, err)
+	}
+}
+
+func TestReplaySubdirUntrackedSymlinkAndDeferredGates(t *testing.T) {
+	rootRepo, _ := initTestRepoWithTwoCommits(t)
+	// Add a subdirectory commit as baseSHA plus an untracked escaping symlink in live root.
+	subdir := filepath.Join(rootRepo, "services", "api")
+	if err := os.MkdirAll(subdir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subdir, "svc.txt"), []byte("svc-v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_AUTHOR_NAME=OAP Bench",
+		"GIT_AUTHOR_EMAIL=bench@example.com",
+		"GIT_COMMITTER_NAME=OAP Bench",
+		"GIT_COMMITTER_EMAIL=bench@example.com",
+	}
+	for _, args := range [][]string{{"add", "services/api/svc.txt"}, {"commit", "--no-gpg-sign", "-m", "add subdir"}} {
+		gc := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture subdir commit (2026-12-15)
+		gc.Dir = rootRepo
+		gc.Env = gitEnv
+		if out, err := gc.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	revCmd := exec.CommandContext(context.Background(), "git", "-C", rootRepo, "rev-parse", "HEAD") //nolint:gosec // test fixture HEAD read (2026-12-15)
+	revOut, err := revCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("rev-parse HEAD: %v", err)
+	}
+	subBaseSHA := strings.TrimSpace(string(revOut))
+
+	// Simulate untracked live .venv escaping symlink outside repo root: clean detached checkout must still succeed.
+	if err := os.Symlink(t.TempDir(), filepath.Join(rootRepo, ".venv-host")); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 15, 4, 45, 0, 0, time.UTC)
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "sub.db"), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	snap := domain.RunSnapshot{
+		RunID:      "run-subdir-1",
+		Repo:       subdir,
+		BaseCommit: subBaseSHA,
+		Mode:       domain.RunModeChore,
+		Harness:    "exec",
+		Runner:     "direct",
+		Command:    []string{"grep", "-qx", "svc-v1", "svc.txt"},
+		VerifyCmd:  "grep -qx svc-v1 svc.txt",
+		RecordedAt: now,
+	}
+	seedRunAndSnapshot(t, st, snap)
+
+	replayer, err := bench.NewReplayer(bench.ReplayerConfig{
+		Store: st,
+		Gates: gate.NewQueue(st, nil, func() time.Time { return now }),
+		Now:   func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subdirectory checkout with PASS + AMBIGUOUS succeeds even with untracked host symlink in live repo root.
+	rep, err := replayer.Replay(context.Background(), bench.ReplayRequest{
+		SourceRunID: "run-subdir-1",
+		Variants: []domain.BenchVariant{
+			{Name: "sub-ok", Harness: "exec", Command: []string{"grep", "-qx", "svc-v1", "svc.txt"}},
+		},
+	})
+	if err != nil || rep.OverallVerdict != domain.VerdictPass {
+		t.Fatalf("expected subdir replay PASS despite untracked live symlink, got rep=%+v err=%v", rep, err)
+	}
+
+	// If variant 2 fails via secret block AFTER variant 1 had AMBIGUOUS verdict, zero gates may be persisted.
+	ambigScorer := &bench.CommandScorer{
+		ScorerName: "amb",
+		Command:    []string{"python3", "-c", `import json, sys; _ = json.load(sys.stdin); print(json.dumps({"protocol":"oap.plugin.v1","verdict":"AMBIGUOUS","score":0.5,"needs_human_gate":True}))`},
+	}
+	_, failErr := replayer.Replay(context.Background(), bench.ReplayRequest{
+		SourceRunID: "run-subdir-1",
+		Scorers:     []bench.Scorer{ambigScorer},
+		Variants: []domain.BenchVariant{
+			{Name: "arm-1", Harness: "exec", Command: []string{"grep", "-qx", "svc-v1", "svc.txt"}},
+			{Name: "arm-2", Harness: "exec", Command: []string{"sh", "-c", "printf 'ghp_" + strings.Repeat("Q", 36) + "'"}},
+		},
+	})
+	if failErr == nil {
+		t.Fatal("expected variant 2 security block to abort Replay")
+	}
+	gates, gerr := st.ListGates(context.Background(), store.GateFilter{Limit: 20})
+	if gerr != nil || len(gates) != 0 {
+		t.Fatalf("expected zero orphaned gates after failed replay, got len=%d err=%v", len(gates), gerr)
 	}
 }

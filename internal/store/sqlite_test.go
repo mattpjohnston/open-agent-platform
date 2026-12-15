@@ -827,14 +827,20 @@ func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
 		Command:    []string{"./scripts/test"},
 		Prompt:     "verify snapshot persistence",
 		VerifyCmd:  "go test ./...",
+		RepoConfig: domain.RepoConfig{Image: "golang:1.24-alpine", Setup: []string{"echo warm"}},
 		RecordedAt: now,
 	}
 	if err := st.SaveSnapshot(ctx, snap); err != nil {
 		t.Fatalf("SaveSnapshot failed: %v", err)
 	}
 	loadedSnap, found, err := st.GetSnapshot(ctx, runNew.ID)
-	if err != nil || !found || loadedSnap.BaseCommit != snap.BaseCommit {
+	if err != nil || !found || loadedSnap.BaseCommit != snap.BaseCommit || loadedSnap.RepoConfig.Image != "golang:1.24-alpine" || len(loadedSnap.RepoConfig.Setup) != 1 {
 		t.Fatalf("GetSnapshot failed: found=%v snap=%+v err=%v", found, loadedSnap, err)
+	}
+	badCfgSnap := snap
+	badCfgSnap.RepoConfig = domain.RepoConfig{Image: "golang:1.24", Setup: []string{"echo " + synthToken(t, "gh"+"p_", 36)}}
+	if err := st.SaveSnapshot(ctx, badCfgSnap); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in RunSnapshot.RepoConfig, got %v", err)
 	}
 	badSnap := snap
 	badSnap.Prompt = "leak " + synthToken(t, "gh"+"p_", 36)

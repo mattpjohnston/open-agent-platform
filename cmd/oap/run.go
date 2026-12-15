@@ -244,25 +244,6 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 	if err := st.CreateRun(context.Background(), runRec); err != nil {
 		return err
 	}
-	if baseCommit, ok := detectHeadCommit(cmd.Context(), resolved.absRepo); ok {
-		snap := domain.RunSnapshot{
-			RunID:      runID,
-			Repo:       resolved.absRepo,
-			BaseCommit: baseCommit,
-			Mode:       resolved.mode,
-			Harness:    resolved.adapter.Name(),
-			Runner:     resolved.runner.Name(),
-			Command:    append([]string(nil), args...),
-			Prompt:     opts.prompt,
-			VerifyCmd:  resolved.verifyCmd,
-			RecordedAt: now,
-		}
-		if snapErr := st.SaveSnapshot(context.Background(), snap); snapErr != nil {
-			return snapErr
-		}
-	} else if !rootOpts.jsonOutput {
-		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "[snapshot] skipped: source repo has no HEAD commit")
-	}
 
 	var (
 		seqMu                sync.Mutex
@@ -307,6 +288,28 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 			_ = otlpExp.Flush(context.Background())
 		}
 		return finishRunOutput(cmd, rootOpts, runRec, 0, retErr)
+	}
+
+	if baseCommit, ok := detectHeadCommit(cmd.Context(), resolved.absRepo); ok {
+		snap := domain.RunSnapshot{
+			RunID:      runID,
+			Repo:       resolved.absRepo,
+			BaseCommit: baseCommit,
+			Mode:       resolved.mode,
+			Harness:    resolved.adapter.Name(),
+			Runner:     resolved.runner.Name(),
+			Command:    append([]string(nil), args...),
+			Prompt:     opts.prompt,
+			VerifyCmd:  resolved.verifyCmd,
+			RepoConfig: resolved.repoCfg,
+			RecordedAt: now,
+		}
+		if snapErr := st.SaveSnapshot(context.Background(), snap); snapErr != nil {
+			recordEvent(domain.Event{Type: "run.failed", Summary: "snapshot persistence failed"})
+			return finalizeFailure(domain.RunStatusFailed, "snapshot persistence failed", snapErr)
+		}
+	} else if !rootOpts.jsonOutput {
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "[snapshot] skipped: source repo has no HEAD commit")
 	}
 
 	auditPath := filepath.Join(resolved.stateDir, "runs", runID, "audit.jsonl")
@@ -655,7 +658,16 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 	sockPath := filepath.Join(sockDir, "proxy.sock")
 
 	if setup.runner.Name() == "docker" && needsSELinuxSPCProxy() {
-		return startSELinuxProxySubprocess(opts, sockDir, sockPath, auditPath, canary)
+		return startSELinuxProxySubprocess(selinuxProxySpec{
+			configPath:       opts.configPath,
+			placeholderToken: opts.placeholderToken,
+			auditLogPath:     auditPath,
+			choreMode:        opts.choreMode,
+			maxDuration:      opts.maxDuration,
+			maxRequests:      opts.maxRequests,
+			maxSpendUSD:      opts.maxSpendUSD,
+			canary:           canary,
+		}, sockDir, sockPath)
 	}
 
 	auditLog, err := security.OpenAuditLog(auditPath, backstop)
@@ -699,7 +711,18 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 	return sockPath, cleanup, nil
 }
 
-func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath string, canary *security.Canary) (string, func(), error) {
+type selinuxProxySpec struct {
+	configPath       string
+	placeholderToken string
+	auditLogPath     string
+	choreMode        bool
+	maxDuration      time.Duration
+	maxRequests      int
+	maxSpendUSD      float64
+	canary           *security.Canary
+}
+
+func startSELinuxProxySubprocess(spec selinuxProxySpec, sockDir, sockPath string) (string, func(), error) {
 	selfExe, err := os.Executable()
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
@@ -715,31 +738,33 @@ func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath s
 		"/bin/sh", "-c", `exec "$@"`, "_",
 		selfExe, "proxy",
 		"--sock", sockPath,
-		"--audit-log", auditPath,
-		"--placeholder-token", opts.placeholderToken,
+		"--placeholder-token", spec.placeholderToken,
 	}
-	if canary != nil {
+	if strings.TrimSpace(spec.auditLogPath) != "" {
+		proxyArgs = append(proxyArgs, "--audit-log", spec.auditLogPath)
+	}
+	if spec.canary != nil {
 		proxyArgs = append(proxyArgs, "--canary-env", "OAP_INTERNAL_CANARY")
 	}
-	if strings.TrimSpace(opts.configPath) != "" {
-		proxyArgs = append(proxyArgs, "--config", opts.configPath)
+	if strings.TrimSpace(spec.configPath) != "" {
+		proxyArgs = append(proxyArgs, "--config", spec.configPath)
 	}
-	if opts.choreMode {
+	if spec.choreMode {
 		proxyArgs = append(proxyArgs, "--chore-mode")
-		if opts.maxDuration > 0 {
-			proxyArgs = append(proxyArgs, "--max-duration", opts.maxDuration.String())
+		if spec.maxDuration > 0 {
+			proxyArgs = append(proxyArgs, "--max-duration", spec.maxDuration.String())
 		}
-		if opts.maxRequests > 0 {
-			proxyArgs = append(proxyArgs, "--max-requests", strconv.Itoa(opts.maxRequests))
+		if spec.maxRequests > 0 {
+			proxyArgs = append(proxyArgs, "--max-requests", strconv.Itoa(spec.maxRequests))
 		}
-		if opts.maxSpendUSD > 0 {
-			proxyArgs = append(proxyArgs, "--max-spend-usd", strconv.FormatFloat(opts.maxSpendUSD, 'f', -1, 64))
+		if spec.maxSpendUSD > 0 {
+			proxyArgs = append(proxyArgs, "--max-spend-usd", strconv.FormatFloat(spec.maxSpendUSD, 'f', -1, 64))
 		}
 	}
 
 	proxyCtx, cancelProxy := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(proxyCtx, "runcon", proxyArgs...) //nolint:gosec // transitions host proxy process into spc_t on SELinux-enforcing Fedora hosts (2026-12-09)
-	if entry := canary.EnvEntry("OAP_INTERNAL_CANARY"); entry != "" {
+	if entry := spec.canary.EnvEntry("OAP_INTERNAL_CANARY"); entry != "" {
 		cmd.Env = append(os.Environ(), entry)
 	}
 	cmd.Stdout = io.Discard

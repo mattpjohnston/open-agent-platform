@@ -661,7 +661,10 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	author := strings.TrimSpace(req.Author)
-	if author == "" {
+	if principal, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
+		// Always bind authenticated OIDC steers to the verified token subject.
+		author = strings.TrimSpace(principal.Subject)
+	} else if author == "" {
 		author = "operator"
 	}
 	if err := s.backstop.Check([]byte(author)); err != nil {
@@ -1018,12 +1021,11 @@ func (s *Server) handleGateResolve(w http.ResponseWriter, r *http.Request, appro
 		return
 	}
 	actor := strings.TrimSpace(req.Actor)
-	if actor == "" {
-		if principal, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
-			actor = strings.TrimSpace(principal.Subject)
-		} else {
-			actor = "operator"
-		}
+	if principal, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
+		// Always bind authenticated OIDC gate resolutions to the verified token subject.
+		actor = strings.TrimSpace(principal.Subject)
+	} else if actor == "" {
+		actor = "operator"
 	}
 	decision := domain.GateDecisionApproved
 	if !approve {

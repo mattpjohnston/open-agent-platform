@@ -12,18 +12,25 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
-func (s *SQLiteStore) checkSnapshotSecrets(snap domain.RunSnapshot) (string, error) {
+func (s *SQLiteStore) checkSnapshotSecrets(snap domain.RunSnapshot) (string, string, error) {
 	fields := make([]string, 0, 7+len(snap.Command))
 	fields = append(fields, snap.RunID, snap.Repo, snap.BaseCommit, snap.Harness, snap.Runner, snap.Prompt, snap.VerifyCmd)
 	fields = append(fields, snap.Command...)
 	if _, err := s.checkFieldsAndMapSecrets(fields, nil); err != nil {
-		return "", err
+		return "", "", err
 	}
 	cmdRaw, err := json.Marshal(snap.Command)
 	if err != nil {
-		return "", security.InvalidInputError("cannot encode snapshot command")
+		return "", "", security.InvalidInputError("cannot encode snapshot command")
 	}
-	return string(cmdRaw), nil
+	cfgRaw, err := json.Marshal(snap.RepoConfig)
+	if err != nil {
+		return "", "", security.InvalidInputError("cannot encode snapshot repo config")
+	}
+	if err := s.backstop.Check(cfgRaw); err != nil {
+		return "", "", err
+	}
+	return string(cmdRaw), string(cfgRaw), nil
 }
 
 // SaveSnapshot persists or replaces a validated, secret-checked historical RunSnapshot.
@@ -34,7 +41,7 @@ func (s *SQLiteStore) SaveSnapshot(ctx context.Context, snap domain.RunSnapshot)
 	if err := snap.Validate(); err != nil {
 		return security.InvalidInputError("invalid run snapshot")
 	}
-	cmdJSON, err := s.checkSnapshotSecrets(snap)
+	cmdJSON, repoCfgJSON, err := s.checkSnapshotSecrets(snap)
 	if err != nil {
 		return err
 	}
@@ -42,8 +49,8 @@ func (s *SQLiteStore) SaveSnapshot(ctx context.Context, snap domain.RunSnapshot)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	const q = `INSERT INTO run_snapshots (run_id, repo, base_commit, mode, harness, runner, command_json, prompt, verify_cmd, recorded_at_ns)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	const q = `INSERT INTO run_snapshots (run_id, repo, base_commit, mode, harness, runner, command_json, prompt, verify_cmd, repo_config_json, recorded_at_ns)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(run_id) DO UPDATE SET
 	repo=excluded.repo,
 	base_commit=excluded.base_commit,
@@ -53,6 +60,7 @@ ON CONFLICT(run_id) DO UPDATE SET
 	command_json=excluded.command_json,
 	prompt=excluded.prompt,
 	verify_cmd=excluded.verify_cmd,
+	repo_config_json=excluded.repo_config_json,
 	recorded_at_ns=excluded.recorded_at_ns`
 	if _, err := s.db.ExecContext(ctx, q,
 		snap.RunID,
@@ -64,6 +72,7 @@ ON CONFLICT(run_id) DO UPDATE SET
 		cmdJSON,
 		snap.Prompt,
 		snap.VerifyCmd,
+		repoCfgJSON,
 		snap.RecordedAt.UTC().UnixNano(),
 	); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run snapshot")
@@ -80,12 +89,13 @@ func (s *SQLiteStore) GetSnapshot(ctx context.Context, runID string) (domain.Run
 		return domain.RunSnapshot{}, false, err
 	}
 
-	const q = `SELECT run_id, repo, base_commit, mode, harness, runner, command_json, prompt, verify_cmd, recorded_at_ns FROM run_snapshots WHERE run_id=?`
+	const q = `SELECT run_id, repo, base_commit, mode, harness, runner, command_json, prompt, verify_cmd, repo_config_json, recorded_at_ns FROM run_snapshots WHERE run_id=?`
 	var (
-		snap       domain.RunSnapshot
-		modeStr    string
-		cmdJSON    string
-		recordedNs int64
+		snap        domain.RunSnapshot
+		modeStr     string
+		cmdJSON     string
+		repoCfgJSON string
+		recordedNs  int64
 	)
 	err := s.db.QueryRowContext(ctx, q, runID).Scan(
 		&snap.RunID,
@@ -97,6 +107,7 @@ func (s *SQLiteStore) GetSnapshot(ctx context.Context, runID string) (domain.Run
 		&cmdJSON,
 		&snap.Prompt,
 		&snap.VerifyCmd,
+		&repoCfgJSON,
 		&recordedNs,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -110,8 +121,16 @@ func (s *SQLiteStore) GetSnapshot(ctx context.Context, runID string) (domain.Run
 	if err := json.Unmarshal([]byte(cmdJSON), &snap.Command); err != nil {
 		return domain.RunSnapshot{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode snapshot command")
 	}
-	if _, serr := s.checkSnapshotSecrets(snap); serr != nil {
+	if strings.TrimSpace(repoCfgJSON) != "" {
+		if err := json.Unmarshal([]byte(repoCfgJSON), &snap.RepoConfig); err != nil {
+			return domain.RunSnapshot{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode snapshot repo config")
+		}
+	}
+	if _, _, serr := s.checkSnapshotSecrets(snap); serr != nil {
 		return domain.RunSnapshot{}, false, serr
+	}
+	if verr := snap.Validate(); verr != nil {
+		return domain.RunSnapshot{}, false, security.InvalidInputError("stored run snapshot failed validation")
 	}
 	return snap, true, nil
 }

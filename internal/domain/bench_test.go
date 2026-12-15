@@ -44,10 +44,16 @@ func TestBenchRefinementsAndVerdictAggregation(t *testing.T) {
 		Harness:    "exec",
 		Command:    []string{"echo", "ok"},
 		Prompt:     "fix\nnewlines ok",
+		RepoConfig: RepoConfig{Image: "golang:1.24", Setup: []string{"echo setup"}},
 		RecordedAt: now,
 	}
 	if err := snap.Validate(); err != nil {
 		t.Fatalf("valid snapshot failed: %v", err)
+	}
+	badCfgSnap := snap
+	badCfgSnap.RepoConfig = RepoConfig{Image: "golang:1.24", Dockerfile: "Dockerfile"}
+	if err := badCfgSnap.Validate(); err == nil {
+		t.Fatal("expected snapshot with conflicting RepoConfig image+dockerfile to fail")
 	}
 	for _, badCommit := range []string{"", "abc", "--upload-pack=x", "zzzzzzz", "012345\n67"} {
 		bad := snap

@@ -1850,7 +1850,7 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 		t.Fatalf("expected 201 creating run via OIDC, got %d", cResp.StatusCode)
 	}
 
-	// Test gate approval actor defaults to authenticated OIDC Principal.Subject.
+	// Gate approval and run steer must bind actor/author strictly to verified OIDC Principal.Subject even if JSON body tries to spoof another name.
 	if gerr := st.CreateGate(context.Background(), domain.Gate{
 		ID:        "gate-oidc-1",
 		RunID:     createOut.Run.ID,
@@ -1861,7 +1861,7 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 	}); gerr != nil {
 		t.Fatal(gerr)
 	}
-	gReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/gates/gate-oidc-1/approve", strings.NewReader(`{}`))
+	gReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/gates/gate-oidc-1/approve", strings.NewReader(`{"actor":"spoofed-admin"}`))
 	gReq.Header.Set("Authorization", "Bearer "+validJWT)
 	gResp, err := ts.Client().Do(gReq) //nolint:gosec // test loopback URL (2026-12-15)
 	if err != nil {
@@ -1872,6 +1872,18 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 	_ = gResp.Body.Close()
 	if gResp.StatusCode != http.StatusOK || resolvedGate.ResolvedBy != "alice@example.com" {
 		t.Fatalf("expected 200 and ResolvedBy=alice@example.com, got status=%d gate=%+v", gResp.StatusCode, resolvedGate)
+	}
+	sReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs/"+createOut.Run.ID+"/steer", strings.NewReader(`{"author":"spoofed-author","content":"keep tests deterministic"}`))
+	sReq.Header.Set("Authorization", "Bearer "+validJWT)
+	sResp, err := ts.Client().Do(sReq) //nolint:gosec // test loopback URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steerMsg domain.SteerMessage
+	_ = json.NewDecoder(sResp.Body).Decode(&steerMsg)
+	_ = sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK || steerMsg.Author != "alice@example.com" {
+		t.Fatalf("expected 200 and steer Author=alice@example.com, got status=%d steer=%+v", sResp.StatusCode, steerMsg)
 	}
 
 	// Connect real worker with WorkerAuthToken to complete run and trigger OTLP span export.

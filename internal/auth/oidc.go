@@ -34,6 +34,7 @@ const (
 	maxOIDCSkew         = 5 * time.Minute
 	defaultJWKSTTL      = 10 * time.Minute
 	jwksRefreshCooldown = 10 * time.Second
+	jwksRefreshTimeout  = 15 * time.Second
 	minRSAModulusBits   = 2048
 )
 
@@ -307,6 +308,9 @@ func verifyJWSSignature(alg string, key jwkVerifyKey, signingInput string, sig [
 }
 
 func (v *OIDCVerifier) lookupKey(ctx context.Context, kid string) (jwkVerifyKey, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return jwkVerifyKey{}, security.OIDCDeniedError("oidc verification canceled")
+	}
 	now := v.now()
 	v.mu.RLock()
 	expired := v.fetchedAt.IsZero() || now.Sub(v.fetchedAt) > v.jwksTTL
@@ -328,6 +332,9 @@ func (v *OIDCVerifier) lookupKey(ctx context.Context, kid string) (jwkVerifyKey,
 	if found && !expired {
 		return key, nil
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return jwkVerifyKey{}, security.OIDCDeniedError("oidc verification canceled")
+	}
 	if !lastAttempt.IsZero() && now.Sub(lastAttempt) < jwksRefreshCooldown {
 		return jwkVerifyKey{}, security.OIDCDeniedError("jwks refresh cooldown active")
 	}
@@ -335,7 +342,12 @@ func (v *OIDCVerifier) lookupKey(ctx context.Context, kid string) (jwkVerifyKey,
 	v.mu.Lock()
 	v.lastRefreshAttempt = now
 	v.mu.Unlock()
-	if err := v.refreshJWKS(ctx, now); err != nil {
+	// Run JWKS discovery/fetch on an independent bounded background context so an
+	// unauthenticated caller aborting mid-handshake cannot cancel the shared refresh
+	// and trigger cooldown denial for legitimate callers.
+	fetchCtx, cancel := context.WithTimeout(context.Background(), jwksRefreshTimeout)
+	defer cancel()
+	if err := v.refreshJWKS(fetchCtx, now); err != nil {
 		return jwkVerifyKey{}, err
 	}
 	v.mu.RLock()
