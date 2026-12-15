@@ -299,15 +299,19 @@ func TestCommandScorerFailClosedContracts(t *testing.T) {
 		t.Fatalf("expected ErrSecretDetected for secret in plugin output, got %v", err)
 	}
 
-	// 2. Oversized output > 2 MiB fails closed with ErrScorerFailed.
+	// Oversized output > 2 MiB fails closed quickly with ErrScorerFailed without stalling pipe write.
 	bigScript := filepath.Join(t.TempDir(), "big.py")
-	bigBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nsys.stdout.write('x' * (2*1024*1024 + 32))\n"
+	bigBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nsys.stdout.write('x' * (3*1024*1024 + 32))\n"
 	if err := os.WriteFile(bigScript, []byte(bigBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
 		t.Fatal(err)
 	}
-	scBig := &bench.CommandScorer{Command: []string{"python3", bigScript}}
+	scBig := &bench.CommandScorer{Command: []string{"python3", bigScript}, Timeout: 10 * time.Second}
+	bigStart := time.Now()
 	if _, err := scBig.Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
 		t.Fatalf("expected ErrScorerFailed for oversized plugin output, got %v", err)
+	}
+	if time.Since(bigStart) > 3*time.Second {
+		t.Fatalf("oversized scorer output blocked instead of draining quickly")
 	}
 
 	// 3. Wrong protocol fails closed with ErrScorerFailed.
@@ -418,6 +422,27 @@ else:
 	}
 	if elapsed := time.Since(gcStart); elapsed > 2*time.Second {
 		t.Fatalf("scorer timeout with grandchild pipe took too long (%v)", elapsed)
+	}
+
+	// Plugin exiting 0 cleanly while a lingering child holds stdout open must succeed quickly (WaitDelay reap) instead of timing out.
+	exitZeroChildPlugin := filepath.Join(t.TempDir(), "exit0_child.py")
+	exitZeroBody := "#!/usr/bin/env python3\nimport json, subprocess, sys\n_ = json.load(sys.stdin)\nsubprocess.Popen(['sleep', '10'], stdout=sys.stdout, stderr=sys.stderr)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'PASS', 'score': 1.0}))\n"
+	if err := os.WriteFile(exitZeroChildPlugin, []byte(exitZeroBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	zStart := time.Now()
+	zRes, err := (&bench.CommandScorer{Command: []string{"python3", exitZeroChildPlugin}, Timeout: 10 * time.Second}).Score(context.Background(), baseInput)
+	if err != nil || zRes.Verdict != domain.VerdictPass || time.Since(zStart) > 3*time.Second {
+		t.Fatalf("expected exit-0 scorer with lingering stdout child to PASS promptly, res=%+v err=%v elapsed=%v", zRes, err, time.Since(zStart))
+	}
+
+	// LoadVariantsFile must reject misspelled/unknown YAML keys cleanly.
+	typoVariants := filepath.Join(t.TempDir(), "typo.yaml")
+	if err := os.WriteFile(typoVariants, []byte("variants:\n  - name: a\n    repo_pach: nope\n    command: ['true']\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, lerr := bench.LoadVariantsFile(typoVariants, nil); !errors.Is(lerr, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for misspelled repo_pach field, got %v", lerr)
 	}
 
 	// CommandScorer must isolate HOME, TMPDIR, and working directory away from untrusted agent WorkDir.
@@ -683,7 +708,24 @@ func TestReplaySubdirUntrackedSymlinkAndDeferredGates(t *testing.T) {
 		t.Fatalf("expected subdir replay PASS despite untracked live symlink, got rep=%+v err=%v", rep, err)
 	}
 
-	// If variant 2 fails via secret block AFTER variant 1 had AMBIGUOUS verdict, zero gates may be persisted.
+	// If a variant fails post-prep runtime/scorer security check, sibling variants still complete,
+	// whereas a fatal variant error (unapplicable patch) aborts Replay and persists zero gates.
+	secScorer := &bench.CommandScorer{
+		ScorerName: "sec",
+		Command:    []string{"python3", "-c", `import json, sys; r = json.load(sys.stdin); print(json.dumps({"protocol":"oap.plugin.v1","verdict":"PASS","score":1.0,"summary":("ghp_" + "Q"*36) if r["variant"]["name"] == "arm-leak" else "ok"}))`},
+	}
+	secRep, secErr := replayer.Replay(context.Background(), bench.ReplayRequest{
+		SourceRunID: "run-subdir-1",
+		Scorers:     []bench.Scorer{secScorer},
+		Variants: []domain.BenchVariant{
+			{Name: "arm-ok", Harness: "exec", Command: []string{"grep", "-qx", "svc-v1", "svc.txt"}},
+			{Name: "arm-leak", Harness: "exec", Command: []string{"grep", "-qx", "svc-v1", "svc.txt"}},
+		},
+	})
+	if secErr != nil || len(secRep.Variants) != 2 || secRep.Variants[0].Verdict != domain.VerdictPass || secRep.Variants[1].Status != domain.RunStatusBlocked || secRep.Variants[1].Verdict != domain.VerdictFail {
+		t.Fatalf("expected sibling PASS and leaked scorer variant Blocked/FAIL, got rep=%+v err=%v", secRep, secErr)
+	}
+
 	ambigScorer := &bench.CommandScorer{
 		ScorerName: "amb",
 		Command:    []string{"python3", "-c", `import json, sys; _ = json.load(sys.stdin); print(json.dumps({"protocol":"oap.plugin.v1","verdict":"AMBIGUOUS","score":0.5,"needs_human_gate":True}))`},
@@ -693,11 +735,11 @@ func TestReplaySubdirUntrackedSymlinkAndDeferredGates(t *testing.T) {
 		Scorers:     []bench.Scorer{ambigScorer},
 		Variants: []domain.BenchVariant{
 			{Name: "arm-1", Harness: "exec", Command: []string{"grep", "-qx", "svc-v1", "svc.txt"}},
-			{Name: "arm-2", Harness: "exec", Command: []string{"sh", "-c", "printf 'ghp_" + strings.Repeat("Q", 36) + "'"}},
+			{Name: "arm-2", Harness: "exec", Command: []string{"true"}, RepoPatch: "diff --git a/no-such.txt b/no-such.txt\n--- a/no-such.txt\n+++ b/no-such.txt\n@@ -1 +1 @@\n-x\n+y\n"},
 		},
 	})
 	if failErr == nil {
-		t.Fatal("expected variant 2 security block to abort Replay")
+		t.Fatal("expected variant 2 unapplicable repo_patch to abort Replay")
 	}
 	gates, gerr := st.ListGates(context.Background(), store.GateFilter{Limit: 20})
 	if gerr != nil || len(gates) != 0 {

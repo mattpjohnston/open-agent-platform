@@ -127,14 +127,14 @@ func (s RunSnapshot) Validate() error {
 	if strings.TrimSpace(s.Harness) == "" || hasASCIIControlChars(s.Harness) {
 		return errors.New("snapshot harness must not be empty or contain control characters")
 	}
-	if hasASCIIControlChars(s.Runner) || hasASCIIControlChars(s.VerifyCmd) || hasUnsafeMultilineControlChars(s.Prompt) {
+	if hasASCIIControlChars(s.Runner) || hasControlBytes(s.VerifyCmd) || strings.ContainsRune(s.Prompt, '\x00') {
 		return errors.New("snapshot metadata contains control characters")
 	}
 	if len(s.Command) == 0 || strings.TrimSpace(s.Command[0]) == "" {
 		return errors.New("snapshot command must not be empty")
 	}
 	for _, arg := range s.Command {
-		if hasUnsafeMultilineControlChars(arg) {
+		if strings.ContainsRune(arg, '\x00') {
 			return errors.New("snapshot command argument contains control characters")
 		}
 	}

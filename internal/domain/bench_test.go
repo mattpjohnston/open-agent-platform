@@ -42,9 +42,10 @@ func TestBenchRefinementsAndVerdictAggregation(t *testing.T) {
 		BaseCommit: "0123456789abcdef0123456789abcdef01234567",
 		Mode:       RunModeCraft,
 		Harness:    "exec",
-		Command:    []string{"echo", "ok"},
-		Prompt:     "fix\nnewlines ok",
+		Prompt:     "fix\nnewlines\x1b[32mok\x1b[0m",
 		RepoConfig: RepoConfig{Image: "golang:1.24", Setup: []string{"echo setup"}},
+		VerifyCmd:  "grep\t-q ok file.txt",
+		Command:    []string{"sh", "-c", "printf '\x1b[1mok\x1b[0m'"},
 		RecordedAt: now,
 	}
 	if err := snap.Validate(); err != nil {
@@ -182,8 +183,8 @@ func TestBenchRefinementsAndVerdictAggregation(t *testing.T) {
 		func(s *RunSnapshot) { s.Harness = "" },
 		func(s *RunSnapshot) { s.Harness = "exec\n" },
 		func(s *RunSnapshot) { s.Runner = "dir\t" },
-		func(s *RunSnapshot) { s.VerifyCmd = "v\x1f" },
-		func(s *RunSnapshot) { s.Prompt = "p\x7f" },
+		func(s *RunSnapshot) { s.VerifyCmd = "v\n" },
+		func(s *RunSnapshot) { s.Prompt = "p\x00" },
 		func(s *RunSnapshot) { s.Command = nil },
 		func(s *RunSnapshot) { s.Command = []string{" "} },
 		func(s *RunSnapshot) { s.Command = []string{"echo", "ok\x00"} },

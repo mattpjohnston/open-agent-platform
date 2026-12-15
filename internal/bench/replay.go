@@ -400,7 +400,19 @@ func (r *Replayer) replayVariant(
 		Canary:   r.canary,
 	})
 	if err != nil {
-		return domain.BenchVariantResult{}, false, err
+		if ctx.Err() != nil {
+			return domain.BenchVariantResult{}, false, ctx.Err()
+		}
+		startStatus := domain.RunStatusFailed
+		startSummary := "variant harness startup failed"
+		if isSecurityBlockErr(err) {
+			startStatus = domain.RunStatusBlocked
+			startSummary = "variant blocked by host security guard"
+		}
+		return r.buildFailedVariantResult(
+			benchID, variantRunID, snap, variant, harnessName, r.runner.Name(),
+			traceID, startedAt, max(time.Since(wallStart), 0), startStatus, 1, startSummary, "execution",
+		), false, nil
 	}
 
 	var events []domain.Event
@@ -453,45 +465,52 @@ func (r *Replayer) replayVariant(
 		} else if diffErr != nil {
 			reason = "variant diff extraction failed"
 		}
-		scorerResults = []domain.ScorerResult{{
-			Scorer:  "execution",
-			Verdict: domain.VerdictFail,
-			Score:   0.0,
-			Summary: reason,
-		}}
-		variantVerdict = domain.VerdictFail
-	} else {
-		scoreInput := ScoreInput{
-			BenchID:   benchID,
-			Variant:   variant,
-			Snapshot:  snap,
-			Runner:    r.runner,
-			Instance:  inst,
-			WorkDir:   inst.WorkDir,
-			DiffPatch: diffPatch,
-			ExitCode:  exitCode,
-			Duration:  duration,
-			Events:    events,
-		}
-		for _, sc := range scorers {
-			res, scErr := sc.Score(ctx, scoreInput)
-			if scErr != nil {
-				if isSecurityBlockErr(scErr) {
-					return domain.BenchVariantResult{}, false, scErr
-				}
+		return r.buildFailedVariantResult(
+			benchID, variantRunID, snap, variant, harnessName, r.runner.Name(),
+			traceID, startedAt, duration, runStatus, exitCode, reason, "execution",
+		), false, nil
+	}
+
+	scoreInput := ScoreInput{
+		BenchID:   benchID,
+		Variant:   variant,
+		Snapshot:  snap,
+		Runner:    r.runner,
+		Instance:  inst,
+		WorkDir:   inst.WorkDir,
+		DiffPatch: diffPatch,
+		ExitCode:  exitCode,
+		Duration:  duration,
+		Events:    events,
+	}
+	for _, sc := range scorers {
+		res, scErr := sc.Score(ctx, scoreInput)
+		if scErr != nil {
+			if ctx.Err() != nil {
+				return domain.BenchVariantResult{}, false, ctx.Err()
+			}
+			if isSecurityBlockErr(scErr) {
+				runStatus = domain.RunStatusBlocked
 				scorerResults = append(scorerResults, domain.ScorerResult{
-					Scorer:         sc.Name(),
-					Verdict:        domain.VerdictAmbiguous,
-					Score:          0.0,
-					Summary:        "scorer execution failed",
-					NeedsHumanGate: true,
+					Scorer:  sc.Name(),
+					Verdict: domain.VerdictFail,
+					Score:   0.0,
+					Summary: "scorer blocked by host security guard",
 				})
 				continue
 			}
-			scorerResults = append(scorerResults, res)
+			scorerResults = append(scorerResults, domain.ScorerResult{
+				Scorer:         sc.Name(),
+				Verdict:        domain.VerdictAmbiguous,
+				Score:          0.0,
+				Summary:        "scorer execution failed",
+				NeedsHumanGate: true,
+			})
+			continue
 		}
-		variantVerdict, needsGate = domain.AggregateVerdicts(scorerResults)
+		scorerResults = append(scorerResults, res)
 	}
+	variantVerdict, needsGate = domain.AggregateVerdicts(scorerResults)
 
 	if r.telemetry != nil {
 		pseudoRun := domain.Run{
@@ -525,6 +544,54 @@ func (r *Replayer) replayVariant(
 		Scorers:    scorerResults,
 		Summary:    summary,
 	}, needsGate, nil
+}
+
+func (r *Replayer) buildFailedVariantResult(
+	benchID, variantRunID string,
+	snap domain.RunSnapshot,
+	variant domain.BenchVariant,
+	harnessName, runnerName, traceID string,
+	startedAt time.Time,
+	duration time.Duration,
+	runStatus domain.RunStatus,
+	exitCode int,
+	reason, scorerName string,
+) domain.BenchVariantResult {
+	scorerResults := []domain.ScorerResult{{
+		Scorer:  scorerName,
+		Verdict: domain.VerdictFail,
+		Score:   0.0,
+		Summary: reason,
+	}}
+	if r.telemetry != nil {
+		pseudoRun := domain.Run{
+			ID:        variantRunID,
+			Repo:      snap.Repo,
+			Mode:      snap.Mode,
+			Status:    runStatus,
+			Harness:   harnessName,
+			Runner:    runnerName,
+			ExitCode:  exitCode,
+			CreatedAt: startedAt,
+			UpdatedAt: r.now().UTC(),
+		}
+		r.telemetry.RecordSpan(telemetry.GenAIRunSpan(
+			pseudoRun, traceID, "", variant.Provider, variant.Model, 0, 0, benchID, variant.Name, domain.VerdictFail, nil,
+		))
+	}
+	return domain.BenchVariantResult{
+		Variant:    variant.Name,
+		RunID:      variantRunID,
+		Harness:    harnessName,
+		Provider:   variant.Provider,
+		Model:      variant.Model,
+		Status:     runStatus,
+		ExitCode:   exitCode,
+		DurationMS: duration.Milliseconds(),
+		Verdict:    domain.VerdictFail,
+		Scorers:    scorerResults,
+		Summary:    fmt.Sprintf("variant %s: %s (exit=%d)", variant.Name, domain.VerdictFail, exitCode),
+	}
 }
 
 func materializePinnedCheckout(ctx context.Context, snap domain.RunSnapshot, repoPatch, workRoot, variantRunID string) (string, func(), error) {

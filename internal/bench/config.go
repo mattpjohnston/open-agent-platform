@@ -1,6 +1,8 @@
 package bench
 
 import (
+	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -52,8 +54,10 @@ func LoadVariantsFile(path string, backstop *security.SecretBackstop) ([]domain.
 	}
 
 	var doc variantsFileDoc
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return nil, security.InvalidInputError("cannot parse variants config file")
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+		return nil, security.InvalidInputError("invalid variants config syntax or unknown field")
 	}
 	if len(doc.Variants) == 0 {
 		return nil, security.InvalidInputError("variants config must define at least one variant")

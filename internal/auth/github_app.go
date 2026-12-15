@@ -33,24 +33,26 @@ const (
 
 // GitHubUserTokenConfig configures delegated GitHub App / OAuth user-to-server token refresh.
 type GitHubUserTokenConfig struct {
-	ClientID     string
-	ClientSecret string
-	InitialToken string
-	RefreshToken string
-	OAuthBaseURL string
-	TokenTTL     time.Duration
-	Client       *http.Client
-	Now          func() time.Time
+	ClientID       string
+	ClientSecret   string
+	InitialToken   string
+	RefreshToken   string
+	OAuthBaseURL   string
+	TokenTTL       time.Duration
+	Client         *http.Client
+	Now            func() time.Time
+	OnTokenRefresh func(accessToken, refreshToken string, expiresAt time.Time) error
 }
 
 // GitHubUserTokenProvider manages and refreshes delegated user-to-server GitHub tokens.
 type GitHubUserTokenProvider struct {
-	clientID     string
-	clientSecret string
-	oauthBaseURL string
-	defaultTTL   time.Duration
-	client       *http.Client
-	now          func() time.Time
+	clientID       string
+	clientSecret   string
+	oauthBaseURL   string
+	defaultTTL     time.Duration
+	client         *http.Client
+	now            func() time.Time
+	onTokenRefresh func(accessToken, refreshToken string, expiresAt time.Time) error
 
 	mu           sync.Mutex
 	accessToken  string
@@ -91,15 +93,16 @@ func NewGitHubUserTokenProvider(cfg GitHubUserTokenConfig) (*GitHubUserTokenProv
 		expAt = nowFn().Add(ttl)
 	}
 	return &GitHubUserTokenProvider{
-		clientID:     cid,
-		clientSecret: csec,
-		oauthBaseURL: oauthBase,
-		defaultTTL:   ttl,
-		client:       secureNoRedirectClient(cfg.Client),
-		now:          nowFn,
-		accessToken:  initTok,
-		refreshToken: refTok,
-		expiresAt:    expAt,
+		clientID:       cid,
+		clientSecret:   csec,
+		oauthBaseURL:   oauthBase,
+		defaultTTL:     ttl,
+		client:         secureNoRedirectClient(cfg.Client),
+		now:            nowFn,
+		onTokenRefresh: cfg.OnTokenRefresh,
+		accessToken:    initTok,
+		refreshToken:   refTok,
+		expiresAt:      expAt,
 	}, nil
 }
 
@@ -163,11 +166,20 @@ func (p *GitHubUserTokenProvider) Token(ctx context.Context) (string, error) {
 	if out.ExpiresIn > 0 {
 		ttl = time.Duration(out.ExpiresIn) * time.Second
 	}
-	p.accessToken = strings.TrimSpace(out.AccessToken)
+	newAccess := strings.TrimSpace(out.AccessToken)
+	newRefresh := p.refreshToken
 	if strings.TrimSpace(out.RefreshToken) != "" {
-		p.refreshToken = strings.TrimSpace(out.RefreshToken)
+		newRefresh = strings.TrimSpace(out.RefreshToken)
 	}
-	p.expiresAt = now.Add(ttl)
+	newExp := now.Add(ttl)
+	if p.onTokenRefresh != nil {
+		if err := p.onTokenRefresh(newAccess, newRefresh, newExp); err != nil {
+			return "", err
+		}
+	}
+	p.accessToken = newAccess
+	p.refreshToken = newRefresh
+	p.expiresAt = newExp
 	return p.accessToken, nil
 }
 

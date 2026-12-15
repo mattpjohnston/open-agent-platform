@@ -473,6 +473,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func auditActorForRequest(r *http.Request) string {
+	if principal, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
+		return strings.TrimSpace(principal.Subject)
+	}
+	return "control"
+}
+
 func (s *Server) handleCreateRuns(w http.ResponseWriter, r *http.Request) {
 	var body FanOutRequest
 	if err := readJSONBody(w, r, &body); err != nil {
@@ -484,11 +491,7 @@ func (s *Server) handleCreateRuns(w http.ResponseWriter, r *http.Request) {
 		writeBoundaryError(w, err)
 		return
 	}
-	actor := "control"
-	if principal, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
-		actor = strings.TrimSpace(principal.Subject)
-	}
-	s.recordAudit(runs[0].ID, actor, "control.runs.create", "allow", "enqueued")
+	s.recordAudit(runs[0].ID, auditActorForRequest(r), "control.runs.create", "allow", "enqueued")
 	s.tryDispatch()
 	if len(runs) == 1 && batchID == "" {
 		writeControlJSON(w, http.StatusCreated, map[string]any{"run": runs[0], "runs": runs})
@@ -904,8 +907,9 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	actor := auditActorForRequest(r)
 	if gateObj != nil {
-		s.recordAudit(child.ID, "control", "control.run.spawn", "pause", "awaiting_gate")
+		s.recordAudit(child.ID, actor, "control.run.spawn", "pause", "awaiting_gate")
 		writeControlJSON(w, http.StatusAccepted, map[string]any{
 			"run":    child,
 			"gate":   *gateObj,
@@ -919,7 +923,7 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.tryDispatch()
-	s.recordAudit(child.ID, "control", "control.run.spawn", "allow", "enqueued")
+	s.recordAudit(child.ID, actor, "control.run.spawn", "allow", "enqueued")
 	writeControlJSON(w, http.StatusCreated, map[string]any{
 		"run":    child,
 		"paused": false,

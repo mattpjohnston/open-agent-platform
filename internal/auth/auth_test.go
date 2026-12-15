@@ -708,6 +708,98 @@ func TestOIDCCanceledCallerDoesNotPoisonJWKSCooldown(t *testing.T) {
 	}
 }
 
+func TestGitHubUserTokenOnRefreshAndHangingIdPCooldown(t *testing.T) {
+	// 1. OnTokenRefresh receives rotated refresh token before returning access token, and error fails closed.
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "gho_access_1",
+			"refresh_token": "rft_rotated_1",
+			"expires_in":    3600,
+		})
+	}))
+	defer ghSrv.Close()
+
+	var savedRefresh string
+	failProv, err := auth.NewGitHubUserTokenProvider(auth.GitHubUserTokenConfig{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RefreshToken: "rft_init",
+		OAuthBaseURL: ghSrv.URL,
+		OnTokenRefresh: func(_, refresh string, _ time.Time) error {
+			return errors.New("disk full")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := failProv.Token(context.Background()); err == nil {
+		t.Fatal("expected OnTokenRefresh error to fail closed before returning access token")
+	}
+
+	okProv, err := auth.NewGitHubUserTokenProvider(auth.GitHubUserTokenConfig{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RefreshToken: "rft_init",
+		OAuthBaseURL: ghSrv.URL,
+		OnTokenRefresh: func(_, refresh string, _ time.Time) error {
+			savedRefresh = refresh
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := okProv.Token(context.Background())
+	if err != nil || tok != "gho_access_1" || savedRefresh != "rft_rotated_1" {
+		t.Fatalf("expected rotated refresh callback persistence, got tok=%q saved=%q err=%v", tok, savedRefresh, err)
+	}
+
+	// 2. Hanging IdP fetch advancing mock clock >10s refreshes cooldown upon completion so next request hits cooldown immediately.
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
+	var jwksCalls atomic.Int32
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		jwksCalls.Add(1)
+		// Simulate a 15s hang > 10s cooldown before returning HTTP 500.
+		now = now.Add(15 * time.Second)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer slowSrv.Close()
+
+	v, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:             slowSrv.URL,
+		Audience:              "oap",
+		JWKSURL:               slowSrv.URL + "/jwks.json",
+		AllowAnyAuthenticated: true,
+		Now:                   func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwtTok := signJWTWithAlg(t, "RS256", "k1", map[string]any{
+		"iss": slowSrv.URL,
+		"aud": "oap",
+		"sub": "alice",
+		"iat": now.Unix() - 5,
+		"exp": now.Unix() + 120,
+	}, rsaKey)
+
+	if _, verr := v.VerifyToken(context.Background(), jwtTok); !errors.Is(verr, security.ErrOIDCDenied) {
+		t.Fatalf("expected first failing IdP call to return ErrOIDCDenied, got %v", verr)
+	}
+	now = now.Add(2 * time.Second)
+	if _, verr := v.VerifyToken(context.Background(), jwtTok); !errors.Is(verr, security.ErrOIDCDenied) {
+		t.Fatalf("expected immediate second call within post-finish cooldown to fail denied, got %v", verr)
+	}
+	if jwksCalls.Load() != 1 {
+		t.Fatalf("expected post-finish cooldown to prevent second IdP fetch, got %d calls", jwksCalls.Load())
+	}
+}
+
 func FuzzOIDCVerifyToken(f *testing.F) {
 	f.Add("")
 	f.Add("a.b.c")

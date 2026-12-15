@@ -39,7 +39,7 @@ type publishOptions struct {
 	githubAppKeyEnv            string
 	githubOAuthClientID        string
 	githubOAuthClientSecretEnv string
-	githubOAuthRefreshTokenEnv string
+	githubOAuthRefreshFile     string
 	githubOAuthTokenEnv        string
 	githubOAuthBaseURL         string
 	verifyCmd                  string
@@ -84,7 +84,7 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.githubAppKeyEnv, "github-app-key-env", "", "host env var holding GitHub App RSA private key PEM")
 	cmd.Flags().StringVar(&opts.githubOAuthClientID, "github-oauth-client-id", "", "optional delegated GitHub OAuth / App client ID for user-to-server refresh")
 	cmd.Flags().StringVar(&opts.githubOAuthClientSecretEnv, "github-oauth-client-secret-env", "", "host env var holding GitHub OAuth client secret")
-	cmd.Flags().StringVar(&opts.githubOAuthRefreshTokenEnv, "github-oauth-refresh-token-env", "", "host env var holding GitHub OAuth refresh token")
+	cmd.Flags().StringVar(&opts.githubOAuthRefreshFile, "github-oauth-refresh-token-file", "", "owner-only (0600) host file holding single-use GitHub OAuth refresh token (atomically updated on rotation)")
 	cmd.Flags().StringVar(&opts.githubOAuthTokenEnv, "github-oauth-token-env", "", "optional host env var holding initial delegated user-to-server token")
 	cmd.Flags().StringVar(&opts.githubOAuthBaseURL, "github-oauth-base-url", "", "GitHub OAuth base URL (defaults to https://github.com)")
 	cmd.Flags().StringVar(&opts.verifyCmd, "verify", "", "override repo verification command executed without SCM credentials")
@@ -142,7 +142,7 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		}
 	}
 
-	pub, targetRepo, err := buildPublisher(opts, backstop)
+	pub, targetRepo, err := buildPublisher(cmd, opts, backstop)
 	if err != nil {
 		return err
 	}
@@ -182,7 +182,7 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 	return nil
 }
 
-func buildPublisher(opts publishOptions, backstop *security.SecretBackstop) (scm.Publisher, string, error) {
+func buildPublisher(cmd *cobra.Command, opts publishOptions, backstop *security.SecretBackstop) (scm.Publisher, string, error) {
 	switch strings.ToLower(strings.TrimSpace(opts.publisherName)) {
 	case "", "git-local":
 		return &scm.GitLocalPublisher{
@@ -207,7 +207,8 @@ func buildPublisher(opts publishOptions, backstop *security.SecretBackstop) (scm
 			DefaultRepo: targetRepo,
 			Backstop:    backstop,
 		}
-		tokProvider, perr := buildGitHubTokenProvider(opts, apiURL)
+		explicitTokenEnv := cmd != nil && cmd.Flags().Changed("github-token-env")
+		tokProvider, perr := buildGitHubTokenProvider(opts, apiURL, explicitTokenEnv)
 		if perr != nil {
 			return nil, "", perr
 		}
@@ -230,17 +231,25 @@ func buildPublisher(opts publishOptions, backstop *security.SecretBackstop) (scm
 	}
 }
 
-func buildGitHubTokenProvider(opts publishOptions, apiURL string) (func(context.Context) (string, error), error) {
+func buildGitHubTokenProvider(opts publishOptions, apiURL string, explicitTokenEnv bool) (func(context.Context) (string, error), error) {
 	appID := opts.githubAppID
 	installID := opts.githubAppInstallID
 	keyPath := strings.TrimSpace(opts.githubAppKeyFile)
 	keyEnv := strings.TrimSpace(opts.githubAppKeyEnv)
 	oauthClientID := strings.TrimSpace(opts.githubOAuthClientID)
+	refreshFile := strings.TrimSpace(opts.githubOAuthRefreshFile)
 
 	hasExplicitApp := appID > 0 || installID > 0 || keyPath != "" || keyEnv != ""
 	hasExplicitOAuth := oauthClientID != "" ||
-		strings.TrimSpace(opts.githubOAuthRefreshTokenEnv) != "" ||
+		refreshFile != "" ||
 		strings.TrimSpace(opts.githubOAuthTokenEnv) != ""
+	if explicitTokenEnv && (hasExplicitApp || hasExplicitOAuth) {
+		return nil, security.InvalidInputError("cannot combine --github-token-env with --github-app-* or --github-oauth-* token sources")
+	}
+	if explicitTokenEnv {
+		// Explicit --github-token-env must never be silently overridden by ambient App/OAuth env vars.
+		return nil, nil
+	}
 	if hasExplicitApp && hasExplicitOAuth {
 		return nil, security.InvalidInputError("cannot combine --github-app-* and --github-oauth-* token sources")
 	}
@@ -276,7 +285,7 @@ func buildGitHubTokenProvider(opts publishOptions, apiURL string) (func(context.
 	}
 
 	hasApp := appID > 0 || installID > 0 || keyPath != "" || keyEnv != ""
-	hasOAuth := oauthClientID != "" || strings.TrimSpace(opts.githubOAuthRefreshTokenEnv) != "" || strings.TrimSpace(opts.githubOAuthTokenEnv) != ""
+	hasOAuth := oauthClientID != "" || refreshFile != "" || strings.TrimSpace(opts.githubOAuthTokenEnv) != ""
 	if hasApp && hasOAuth {
 		return nil, security.InvalidInputError("cannot combine --github-app-* and --github-oauth-* token sources")
 	}
@@ -316,9 +325,22 @@ func buildGitHubTokenProvider(opts publishOptions, apiURL string) (func(context.
 		if err != nil {
 			return nil, err
 		}
-		refreshTok, err := readOptionalEnvToken(opts.githubOAuthRefreshTokenEnv)
-		if err != nil {
-			return nil, err
+		var (
+			refreshTok string
+			onRefresh  func(string, string, time.Time) error
+		)
+		if refreshFile != "" {
+			absRefresh, rerr := filepath.Abs(refreshFile)
+			if rerr != nil {
+				return nil, security.InvalidInputError("cannot resolve github oauth refresh token file path")
+			}
+			refreshTok, rerr = readOwnerOnlyTokenFile(absRefresh)
+			if rerr != nil {
+				return nil, rerr
+			}
+			onRefresh = func(_, rotatedRefresh string, _ time.Time) error {
+				return writeOwnerOnlyTokenFileAtomic(absRefresh, rotatedRefresh)
+			}
 		}
 		initTok, err := readOptionalEnvToken(opts.githubOAuthTokenEnv)
 		if err != nil {
@@ -329,11 +351,12 @@ func buildGitHubTokenProvider(opts publishOptions, apiURL string) (func(context.
 			baseURL = strings.TrimSpace(os.Getenv("GITHUB_OAUTH_BASE_URL"))
 		}
 		prov, err := auth.NewGitHubUserTokenProvider(auth.GitHubUserTokenConfig{
-			ClientID:     oauthClientID,
-			ClientSecret: secret,
-			InitialToken: initTok,
-			RefreshToken: refreshTok,
-			OAuthBaseURL: baseURL,
+			ClientID:       oauthClientID,
+			ClientSecret:   secret,
+			InitialToken:   initTok,
+			RefreshToken:   refreshTok,
+			OAuthBaseURL:   baseURL,
+			OnTokenRefresh: onRefresh,
 		})
 		if err != nil {
 			return nil, err
@@ -341,4 +364,72 @@ func buildGitHubTokenProvider(opts publishOptions, apiURL string) (func(context.
 		return prov.Token, nil
 	}
 	return nil, nil
+}
+
+func readOwnerOnlyTokenFile(absPath string) (string, error) {
+	if err := security.VerifyPathWithinRoot(filepath.Dir(absPath), filepath.Base(absPath)); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(absPath)
+	if err != nil {
+		return "", security.InvalidInputError("cannot inspect github oauth refresh token file")
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return "", security.InvalidInputError("github oauth refresh token file must be regular and owner-only (0600)")
+	}
+	raw, err := os.ReadFile(absPath) //nolint:gosec // symlink- and permission-verified host refresh token file (2026-12-15)
+	if err != nil {
+		return "", security.InvalidInputError("cannot read github oauth refresh token file")
+	}
+	tok := strings.TrimRight(string(raw), "\r\n")
+	if strings.ContainsAny(tok, "\r\n\x00") {
+		return "", security.InvalidInputError("github oauth refresh token file contains control characters")
+	}
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return "", security.InvalidInputError("github oauth refresh token file is empty")
+	}
+	return tok, nil
+}
+
+func writeOwnerOnlyTokenFileAtomic(absPath, token string) error {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return security.InvalidInputError("refusing to persist malformed github oauth refresh token")
+	}
+	dir := filepath.Dir(absPath)
+	if err := security.VerifyPathWithinRoot(dir, filepath.Base(absPath)); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".oap-rft-*")
+	if err != nil {
+		return security.InvalidInputError("cannot persist rotated github oauth refresh token")
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot set permissions on rotated github oauth refresh token file")
+	}
+	if _, err := tmp.WriteString(trimmed + "\n"); err != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot write rotated github oauth refresh token file")
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot sync rotated github oauth refresh token file")
+	}
+	if err := tmp.Close(); err != nil {
+		return security.InvalidInputError("cannot close rotated github oauth refresh token file")
+	}
+	if err := os.Rename(tmpName, absPath); err != nil {
+		return security.InvalidInputError("cannot commit rotated github oauth refresh token file")
+	}
+	cleanupTmp = false
+	return nil
 }

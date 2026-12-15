@@ -113,6 +113,10 @@ func newBenchShowCmd(rootOpts *rootOptions) *cobra.Command {
 
 func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchReplayOptions) error {
 	backstop := security.NewSecretBackstop()
+	canary, err := security.GenerateCanary()
+	if err != nil {
+		return err
+	}
 	variants, err := bench.LoadVariantsFile(opts.variantsPath, backstop)
 	if err != nil {
 		return err
@@ -128,6 +132,7 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 			Endpoint:    otlpEndpoint,
 			ServiceName: "oap-bench",
 			Backstop:    backstop,
+			Canary:      canary,
 		})
 		if err != nil {
 			return err
@@ -179,10 +184,12 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 
 	var scorers []bench.Scorer
 	if len(opts.scorerCmd) > 0 && strings.TrimSpace(opts.scorerCmd[0]) != "" {
+		resolvedScorerCmd := resolveRelativeScorerArgs(opts.scorerCmd)
 		scorers = append(scorers, &bench.CommandScorer{
-			Command:  append([]string(nil), opts.scorerCmd...),
+			Command:  resolvedScorerCmd,
 			PassEnv:  append([]string(nil), opts.scorerPassEnv...),
 			Backstop: backstop,
+			Canary:   canary,
 		})
 	}
 
@@ -210,6 +217,7 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 		ProxyLauncher:  proxyLauncher,
 		Telemetry:      otlpExp,
 		Backstop:       backstop,
+		Canary:         canary,
 	})
 	if err != nil {
 		return err
@@ -234,6 +242,33 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 	}
 	printBenchReportHuman(cmd, report)
 	return nil
+}
+
+func resolveRelativeScorerArgs(argv []string) []string {
+	out := append([]string(nil), argv...)
+	for i, arg := range out {
+		trimmed := strings.TrimSpace(arg)
+		if trimmed == "" || filepath.IsAbs(trimmed) {
+			continue
+		}
+		if i == 0 {
+			if strings.ContainsRune(trimmed, filepath.Separator) || strings.ContainsRune(trimmed, '/') {
+				if abs, err := filepath.Abs(trimmed); err == nil {
+					out[i] = abs
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "-") {
+			continue
+		}
+		if st, err := os.Stat(trimmed); err == nil && !st.IsDir() {
+			if abs, err := filepath.Abs(trimmed); err == nil {
+				out[i] = abs
+			}
+		}
+	}
+	return out
 }
 
 func runBenchListCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchListOptions) error {

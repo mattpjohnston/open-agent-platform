@@ -1758,12 +1758,17 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 		t.Fatalf("expected OIDC-authenticated non-loopback server to start and shut down cleanly, got %v", serr)
 	}
 
-	// Re-open live HTTP test server backed by the OIDC + OTLP ServerConfig.
+	// Re-open live HTTP test server backed by the OIDC + OTLP + AuditLog ServerConfig.
+	auditLog, err := security.OpenAuditLog(filepath.Join(t.TempDir(), "oidc-audit.jsonl"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	liveSrv, err := control.NewServer(control.ServerConfig{
 		Store:           st,
 		OIDCVerifier:    verifier,
 		WorkerAuthToken: wrkTok,
 		Telemetry:       exporter,
+		AuditLog:        auditLog,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1884,6 +1889,32 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 	_ = sResp.Body.Close()
 	if sResp.StatusCode != http.StatusOK || steerMsg.Author != "alice@example.com" {
 		t.Fatalf("expected 200 and steer Author=alice@example.com, got status=%d steer=%+v", sResp.StatusCode, steerMsg)
+	}
+	spReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs/"+createOut.Run.ID+"/spawn", strings.NewReader(`{"command":["echo","spawned"]}`))
+	spReq.Header.Set("Authorization", "Bearer "+validJWT)
+	spResp, err := ts.Client().Do(spReq) //nolint:gosec // test loopback URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = spResp.Body.Close()
+	if spResp.StatusCode != http.StatusCreated && spResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 201 or 202 on OIDC spawn, got %d", spResp.StatusCode)
+	}
+	auditEntries, err := auditLog.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawCreateActor, sawSpawnActor bool
+	for _, ae := range auditEntries {
+		if ae.Action == "control.runs.create" && ae.Actor == "alice@example.com" {
+			sawCreateActor = true
+		}
+		if ae.Action == "control.run.spawn" && ae.Actor == "alice@example.com" {
+			sawSpawnActor = true
+		}
+	}
+	if !sawCreateActor || !sawSpawnActor {
+		t.Fatalf("expected OIDC subject alice@example.com in create/spawn audit entries, got %+v", auditEntries)
 	}
 
 	// Connect real worker with WorkerAuthToken to complete run and trigger OTLP span export.

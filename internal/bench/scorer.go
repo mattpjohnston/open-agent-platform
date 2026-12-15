@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -261,21 +260,22 @@ func (c *CommandScorer) Score(ctx context.Context, input ScoreInput) (domain.Sco
 	cmd.Env = sanitizedSubprocessEnv(scorerTmp, c.PassEnv, c.Env, backstop)
 	configureScorerProcessGroup(cmd)
 
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return domain.ScorerResult{}, security.ScorerFailedError("cannot open scorer plugin stdout pipe")
-	}
+	var stdoutBuf limitedBuffer
+	stdoutBuf.limit = maxScorerPluginOutLen + 1
+	cmd.Stdout = &stdoutBuf
 	var stderrBuf limitedBuffer
 	stderrBuf.limit = 64 << 10
 	cmd.Stderr = &stderrBuf
 
-	if err := cmd.Start(); err != nil {
-		return domain.ScorerResult{}, security.ScorerFailedError("failed to start scorer plugin process")
-	}
-
-	outBytes, readErr := io.ReadAll(io.LimitReader(stdoutPipe, maxScorerPluginOutLen+1))
-	waitErr := cmd.Wait()
+	waitErr := cmd.Run()
 	killScorerProcessGroup(cmd)
+	outBytes := stdoutBuf.buf.Bytes()
+
+	// If the plugin exited 0 cleanly while a lingering child held stdout open past WaitDelay,
+	// do not fail the scorer after reaping the process group.
+	if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 && errors.Is(waitErr, exec.ErrWaitDelay) {
+		waitErr = nil
+	}
 
 	if err := scanOutputSecurity(stderrBuf.buf.Bytes(), backstop, c.Canary); err != nil {
 		return domain.ScorerResult{}, err
@@ -291,9 +291,6 @@ func (c *CommandScorer) Score(ctx context.Context, input ScoreInput) (domain.Sco
 			return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin timed out")
 		}
 		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin process failed")
-	}
-	if readErr != nil {
-		return domain.ScorerResult{}, security.ScorerFailedError("failed reading scorer plugin stdout")
 	}
 
 	return parseScorerPluginResponse(outBytes, c.Name(), backstop, c.Canary)

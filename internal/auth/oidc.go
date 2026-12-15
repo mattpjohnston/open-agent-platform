@@ -347,7 +347,13 @@ func (v *OIDCVerifier) lookupKey(ctx context.Context, kid string) (jwkVerifyKey,
 	// and trigger cooldown denial for legitimate callers.
 	fetchCtx, cancel := context.WithTimeout(context.Background(), jwksRefreshTimeout)
 	defer cancel()
-	if err := v.refreshJWKS(fetchCtx, now); err != nil {
+	err := v.refreshJWKS(fetchCtx, now)
+	// Refresh timestamp on completion too so a hanging IdP (15s fetch > 10s cooldown)
+	// cannot leave waiting requests immediately re-triggering fetches without cooldown.
+	v.mu.Lock()
+	v.lastRefreshAttempt = v.now()
+	v.mu.Unlock()
+	if err != nil {
 		return jwkVerifyKey{}, err
 	}
 	v.mu.RLock()

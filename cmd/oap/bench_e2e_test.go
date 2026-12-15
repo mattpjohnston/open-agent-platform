@@ -126,13 +126,25 @@ else:
 		t.Fatal(err)
 	}
 
-	// 4. Execute oap --json bench replay without --runner so it honors recorded snap.Runner ("direct").
+	// 4. Execute oap --json bench replay without --runner so it honors recorded snap.Runner ("direct"),
+	// and verify a relative scorer script path resolves cleanly from the caller's working directory.
+	relScorerDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relScorerBase := "tmp-rel-scorer-" + runOut.RunID + ".py"
+	relScorerFull := filepath.Join(relScorerDir, relScorerBase)
+	if err := os.WriteFile(relScorerFull, []byte(scorerBody), 0o700); err != nil { //nolint:gosec // temp relative scorer fixture (2026-12-15)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(relScorerFull) })
+
 	bOut, bErr, bCode, err := runCLI(ctx, bin,
 		"--json", "bench", "replay",
 		"--run", runOut.RunID,
 		"--variants", variantsFile,
 		"--scorer-cmd", "python3",
-		"--scorer-cmd", scorerScript,
+		"--scorer-cmd", relScorerBase,
 		"--otlp-endpoint", otlpSrv.URL+"/v1/traces",
 		"--state-dir", stateDir,
 	)
@@ -371,6 +383,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	oauthAccessTok := synthCLIToken(t, "gho_", 28)
 	var ghMu sync.Mutex
 	var prBearerTokens []string
+	var oauthRefreshTokensSeen []string
 	ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -381,10 +394,19 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 				"expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/login/oauth/access_token":
+			rawBody, _ := io.ReadAll(r.Body)
+			ghMu.Lock()
+			oauthRefreshTokensSeen = append(oauthRefreshTokensSeen, string(rawBody))
+			callNum := len(oauthRefreshTokensSeen)
+			ghMu.Unlock()
+			nextRefresh := "rft-next"
+			if callNum > 1 {
+				nextRefresh = "rft-next-2"
+			}
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token":  oauthAccessTok,
-				"refresh_token": "rft-next",
+				"refresh_token": nextRefresh,
 				"expires_in":    28800,
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/org/repo/pulls":
@@ -448,11 +470,14 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		t.Fatalf("oap publish (github-app) failed: code=%d err=%v out=%s stderr=%s", p1Code, err, p1Out, p1Err)
 	}
 
-	// Publish #2: Delegated GitHub OAuth refresh token exchange via env vars,
-	// even when ambient OAP_GITHUB_APP_KEY_FILE points to a bad path.
+	// Publish #2: Delegated GitHub OAuth refresh token exchange via 0600 host file
+	// even when ambient OAP_GITHUB_APP_KEY_FILE points to a bad path; verify atomic rotation.
 	t.Setenv("OAP_GITHUB_APP_KEY_FILE", filepath.Join(t.TempDir(), "nonexistent.pem"))
 	t.Setenv("OAP_TEST_GH_CLIENT_SECRET", "oauth-client-secret")
-	t.Setenv("OAP_TEST_GH_REFRESH_TOKEN", "oauth-refresh-tok")
+	refreshFile := filepath.Join(t.TempDir(), "gh-refresh.tok")
+	if err := os.WriteFile(refreshFile, []byte("oauth-refresh-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	p2Out, p2Err, p2Code, err := runCLI(ctxPub, bin,
 		"--json", "publish",
 		"--run", pubRun.RunID,
@@ -465,11 +490,37 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		"--title", "OAuth PR",
 		"--github-oauth-client-id", "oauth-client-id",
 		"--github-oauth-client-secret-env", "OAP_TEST_GH_CLIENT_SECRET",
-		"--github-oauth-refresh-token-env", "OAP_TEST_GH_REFRESH_TOKEN",
+		"--github-oauth-refresh-token-file", refreshFile,
 		"--github-oauth-base-url", ghMock.URL,
 	)
 	if err != nil || p2Code != 0 {
 		t.Fatalf("oap publish (github-oauth) failed: code=%d err=%v out=%s stderr=%s", p2Code, err, p2Out, p2Err)
+	}
+	rotatedRaw, err := os.ReadFile(refreshFile) //nolint:gosec // test check for rotated refresh token file (2026-12-15)
+	if err != nil || strings.TrimSpace(string(rotatedRaw)) != "rft-next" {
+		t.Fatalf("expected rotated refresh token 'rft-next' persisted on disk, got %q err=%v", string(rotatedRaw), err)
+	}
+	if rinfo, serr := os.Stat(refreshFile); serr != nil || rinfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected rotated refresh token file mode 0600, info=%v err=%v", rinfo, serr)
+	}
+
+	// Second publish with the same file must automatically use the persisted rotated token 'rft-next'.
+	if p2cOut, p2cErr, p2cCode, err := runCLI(ctxPub, bin,
+		"--json", "publish",
+		"--run", pubRun.RunID,
+		"--state-dir", pubState,
+		"--publisher", "github",
+		"--github-api", ghMock.URL,
+		"--github-repo", "org/repo",
+		"--remote", bareRemote,
+		"--branch", "ws/oauth-branch-2",
+		"--title", "OAuth PR 2",
+		"--github-oauth-client-id", "oauth-client-id",
+		"--github-oauth-client-secret-env", "OAP_TEST_GH_CLIENT_SECRET",
+		"--github-oauth-refresh-token-file", refreshFile,
+		"--github-oauth-base-url", ghMock.URL,
+	); err != nil || p2cCode != 0 {
+		t.Fatalf("second oap publish (rotated refresh file) failed: code=%d err=%v out=%s stderr=%s", p2cCode, err, p2cOut, p2cErr)
 	}
 
 	// Publish #2b: Explicit --github-app-key-env must override ambient OAP_GITHUB_APP_KEY_FILE.
@@ -496,9 +547,13 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	}
 
 	ghMu.Lock()
-	if len(prBearerTokens) != 3 || prBearerTokens[0] != "Bearer "+appInstallTok || prBearerTokens[1] != "Bearer "+oauthAccessTok || prBearerTokens[2] != "Bearer "+appInstallTok {
+	if len(oauthRefreshTokensSeen) != 2 || !strings.Contains(oauthRefreshTokensSeen[0], "refresh_token=oauth-refresh-tok") || !strings.Contains(oauthRefreshTokensSeen[1], "refresh_token=rft-next") {
 		ghMu.Unlock()
-		t.Fatalf("unexpected delegated PR tokens: got %v, want [%q, %q, %q]", prBearerTokens, appInstallTok, oauthAccessTok, appInstallTok)
+		t.Fatalf("unexpected OAuth refresh token rotation sequence: %v", oauthRefreshTokensSeen)
+	}
+	if len(prBearerTokens) != 4 || prBearerTokens[0] != "Bearer "+appInstallTok || prBearerTokens[1] != "Bearer "+oauthAccessTok || prBearerTokens[2] != "Bearer "+oauthAccessTok || prBearerTokens[3] != "Bearer "+appInstallTok {
+		ghMu.Unlock()
+		t.Fatalf("unexpected delegated PR tokens: got %v", prBearerTokens)
 	}
 	ghMu.Unlock()
 	if strings.Contains(string(p1Out)+string(p2Out), appInstallTok) || strings.Contains(string(p1Out)+string(p2Out), oauthAccessTok) {
@@ -523,10 +578,30 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	if err != nil || p3Code != 0 {
 		t.Fatalf("oap publish (OAP_GITHUB_APP_KEY_FILE) failed: code=%d err=%v out=%s stderr=%s", p3Code, err, p3Out, p3Err)
 	}
+
+	// Publish #4: Explicit --github-token-env must override ambient OAP_GITHUB_APP_* / OAP_GITHUB_OAUTH_CLIENT_ID env vars.
+	explicitPAT := synthCLIToken(t, "ghp_", 36)
+	t.Setenv("OAP_TEST_EXPLICIT_PAT", explicitPAT)
+	t.Setenv("OAP_GITHUB_OAUTH_CLIENT_ID", "ambient-oauth-client")
+	p4Out, p4Err, p4Code, err := runCLI(ctxPub, bin,
+		"--json", "publish",
+		"--run", pubRun.RunID,
+		"--state-dir", pubState,
+		"--publisher", "github",
+		"--github-api", ghMock.URL,
+		"--github-repo", "org/repo",
+		"--remote", bareRemote,
+		"--branch", "ws/explicit-pat-branch",
+		"--title", "Explicit PAT PR",
+		"--github-token-env", "OAP_TEST_EXPLICIT_PAT",
+	)
+	if err != nil || p4Code != 0 {
+		t.Fatalf("oap publish (--github-token-env precedence) failed: code=%d err=%v out=%s stderr=%s", p4Code, err, p4Out, p4Err)
+	}
 	ghMu.Lock()
 	defer ghMu.Unlock()
-	if len(prBearerTokens) != 4 || prBearerTokens[3] != "Bearer "+appInstallTok {
-		t.Fatalf("unexpected fourth delegated PR token via OAP_GITHUB_APP_KEY_FILE: %v", prBearerTokens)
+	if len(prBearerTokens) != 6 || prBearerTokens[4] != "Bearer "+appInstallTok || prBearerTokens[5] != "Bearer "+explicitPAT {
+		t.Fatalf("unexpected final delegated/explicit PR tokens: %v", prBearerTokens)
 	}
 
 	// Verify oap server --oidc-issuer fails closed unless groups, subjects, or --oidc-allow-any-authenticated is specified.
