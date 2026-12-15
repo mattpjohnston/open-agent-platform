@@ -611,4 +611,44 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	); oidcFailCode == 0 {
 		t.Fatal("expected oap server with --oidc-issuer without group/subject/allow-any to fail closed")
 	}
+
+	// Loop 4 P2-1 regression: secret in --prompt caught during SaveSnapshot must mark RunStatusBlocked + security.blocked event.
+	blkOut, blkErr, blkCode, _ := runCLI(ctxPub, bin,
+		"--json", "run",
+		"--repo", pubRepo,
+		"--runner", "direct",
+		"--harness", "exec",
+		"--state-dir", pubState,
+		"--prompt", "leak "+synthCLIToken(t, "ghp_", 36),
+		"--", "true",
+	)
+	if blkCode == 0 {
+		t.Fatalf("expected non-zero exit for secret-bearing --prompt, out=%s err=%s", blkOut, blkErr)
+	}
+	var blkRun runResultInfo
+	if jerr := json.Unmarshal(blkOut, &blkRun); jerr != nil {
+		t.Fatalf("decode blocked run JSON: %v\nstdout:\n%s\nstderr:\n%s", jerr, blkOut, blkErr)
+	}
+	if blkRun.Status != domain.RunStatusBlocked || blkRun.Summary == "" {
+		t.Fatalf("expected RunStatusBlocked with diagnostic summary in JSON output, got %+v", blkRun)
+	}
+	stBlk, err := store.OpenSQLite(pubState, security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stBlk.Close() }()
+	evs, err := stBlk.ListEvents(ctxPub, blkRun.RunID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasSecBlocked := false
+	for _, ev := range evs {
+		if ev.Type == "security.blocked" {
+			hasSecBlocked = true
+			break
+		}
+	}
+	if !hasSecBlocked {
+		t.Fatalf("expected security.blocked event persisted for %s, got %+v", blkRun.RunID, evs)
+	}
 }

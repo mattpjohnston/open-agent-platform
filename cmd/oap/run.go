@@ -305,6 +305,10 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 			RecordedAt: now,
 		}
 		if snapErr := st.SaveSnapshot(context.Background(), snap); snapErr != nil {
+			if isSecurityFailure(snapErr) {
+				recordEvent(domain.Event{Type: "security.blocked", Summary: "run configuration blocked by host security policy"})
+				return finalizeFailure(domain.RunStatusBlocked, "run configuration blocked by host security policy", snapErr)
+			}
 			recordEvent(domain.Event{Type: "run.failed", Summary: "snapshot persistence failed"})
 			return finalizeFailure(domain.RunStatusFailed, "snapshot persistence failed", snapErr)
 		}

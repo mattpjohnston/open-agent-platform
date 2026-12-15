@@ -1481,6 +1481,7 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 
 	// 2. Connect a silent stalled WebSocket worker holding a leased job; server must evict on
 	//    heartbeat timeout, release the lease, and allow reconnect with the same worker ID.
+	repo := initTempGitRepo(t, false)
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/worker"
 	stallConn, stallResp, err := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": {"Bearer " + wrkTok}},
@@ -1501,7 +1502,6 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 		t.Fatal(werr)
 	}
 
-	repo := initTempGitRepo(t, false)
 	createBody, _ := json.Marshal(control.FanOutRequest{
 		Repos:   []string{repo},
 		Mode:    domain.RunModeCraft,

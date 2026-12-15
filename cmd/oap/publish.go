@@ -431,5 +431,14 @@ func writeOwnerOnlyTokenFileAtomic(absPath, token string) error {
 		return security.InvalidInputError("cannot commit rotated github oauth refresh token file")
 	}
 	cleanupTmp = false
+	dirHandle, err := os.Open(dir) //nolint:gosec // symlink-verified parent directory opened read-only for rename durability sync (2026-12-15)
+	if err != nil {
+		return security.InvalidInputError("cannot open directory to sync rotated github oauth refresh token file")
+	}
+	syncErr := dirHandle.Sync()
+	closeErr := dirHandle.Close()
+	if syncErr != nil || closeErr != nil {
+		return security.InvalidInputError("cannot sync rotated github oauth refresh token directory")
+	}
 	return nil
 }
