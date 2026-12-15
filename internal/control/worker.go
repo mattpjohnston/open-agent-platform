@@ -693,6 +693,10 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 
 	extSock := strings.TrimSpace(e.ProxySocketPath)
 	sockDir, merr := os.MkdirTemp("", "oapw-")
+	if merr == nil && len(filepath.Join(sockDir, "p.sock")) > 96 {
+		_ = os.RemoveAll(sockDir)
+		sockDir, merr = os.MkdirTemp("/tmp", "oapw-")
+	}
 	if merr != nil {
 		runCleanup()
 		return nil, security.InvalidInputError("cannot create worker proxy socket directory")
