@@ -1982,3 +1982,49 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 		t.Fatalf("unexpected OTLP payload content: %s", joined)
 	}
 }
+
+func TestLocalSandboxExecutorLongTMPDIR(t *testing.T) {
+	longTmp := filepath.Join(t.TempDir(), strings.Repeat("a", 95))
+	if err := os.MkdirAll(longTmp, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", longTmp)
+
+	repoDir := initTempGitRepo(t, false)
+	exec := &control.LocalSandboxExecutor{
+		WorkRoot:     t.TempDir(),
+		AllowAnyRepo: true,
+		Runner:       &sandbox.DirectRunner{},
+	}
+	jobExec, err := exec.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-long-tmpdir",
+		Repo:    repoDir,
+		Mode:    domain.RunModeCraft,
+		Harness: "exec",
+		Command: []string{"echo", "long-tmpdir-ok"},
+	})
+	if err != nil {
+		t.Fatalf("StartJob with >100-char TMPDIR failed: %v", err)
+	}
+
+	var sawOutput bool
+	for ev := range jobExec.Events() {
+		if strings.Contains(ev.Summary, "long-tmpdir-ok") {
+			sawOutput = true
+		}
+	}
+	exitCode, _, _, waitErr := jobExec.Wait()
+	if waitErr != nil || exitCode != 0 {
+		t.Fatalf("Wait failed: exit=%d err=%v", exitCode, waitErr)
+	}
+	if !sawOutput {
+		t.Fatal("expected job events to include command output")
+	}
+	leftovers, gerr := filepath.Glob(filepath.Join(longTmp, "oapw-*"))
+	if gerr != nil {
+		t.Fatalf("glob longTmp failed: %v", gerr)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("expected rejected long TMPDIR socket directories to be cleaned up, found %v", leftovers)
+	}
+}

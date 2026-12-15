@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version for dry-run verification (e.g. v0.1.0-rc1)"
+        required: false
+        type: string
+        default: "v0.0.0-dryrun"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+          install-only: true
+
+      - name: Pull offline sandbox test container images
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull alpine:latest
+          docker pull python:3.13-slim
+
+      - name: Install Z3 theorem prover
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends z3
+
+      - name: Run repository verification gates
+        shell: bash
+        run: ./scripts/test
+
+      - name: Verify reproducible release build
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            version="${INPUT_VERSION:-v0.0.0-dryrun}"
+          else
+            version="${REF_NAME}"
+          fi
+          if [[ ! "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.+-]+)?$ || "${version}" == *".."* ]]; then
+            echo "ERROR: invalid release tag/version: ${version}" >&2
+            exit 1
+          fi
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+
+          commit="${COMMIT_SHA:0:12}"
+          OAP_COMMIT="${commit}" GOCACHE="${work}/cache-a" ./scripts/build-release "${version}" "${work}/dist-a"
+          OAP_COMMIT="${commit}" GOCACHE="${work}/cache-b" ./scripts/build-release "${version}" "${work}/dist-b"
+          diff -u "${work}/dist-a/SHA256SUMS.txt" "${work}/dist-b/SHA256SUMS.txt"
+          (cd "${work}/dist-a" && sha256sum -c SHA256SUMS.txt)
+
+          mkdir -p "${work}/extract"
+          tar -xzf "${work}/dist-a/oap_${version}_linux_amd64.tar.gz" -C "${work}/extract"
+          EXPECTED_VERSION="${version}" python3 - <<'PY' "${work}/extract/oap_${version}_linux_amd64/oap"
+          import json, os, subprocess, sys
+
+          out = subprocess.check_output([sys.argv[1], "--json", "version"], text=True)
+          info = json.loads(out)
+          expected = os.environ["EXPECTED_VERSION"]
+          if info.get("version") != expected:
+              raise SystemExit(f"expected version {expected}, got {info}")
+          print(f"Verified binary version payload: {info}")
+          PY
+
+  publish:
+    name: publish
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build and verify reproducible release artifacts
+        shell: bash
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.+-]+)?$ || "${VERSION}" == *".."* ]]; then
+            echo "ERROR: invalid release tag: ${VERSION}" >&2
+            exit 1
+          fi
+
+          work="${RUNNER_TEMP}/oap-release-dist"
+          rm -rf "${work}"
+          mkdir -p "${work}"
+
+          commit="${COMMIT_SHA:0:12}"
+          OAP_COMMIT="${commit}" GOCACHE="${work}/cache-a" ./scripts/build-release "${VERSION}" "${work}/dist-a"
+          OAP_COMMIT="${commit}" GOCACHE="${work}/cache-b" ./scripts/build-release "${VERSION}" "${work}/dist-b"
+          diff -u "${work}/dist-a/SHA256SUMS.txt" "${work}/dist-b/SHA256SUMS.txt"
+          (cd "${work}/dist-a" && sha256sum -c SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/oap-release-dist"
+          prerelease_flag=()
+          if [[ "${VERSION}" == *-* ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+
+          gh release create "${VERSION}" \
+            --verify-tag \
+            --title "oap ${VERSION}" \
+            --generate-notes \
+            "${prerelease_flag[@]}" \
+            "${work}/dist-a"/oap_*.tar.gz \
+            "${work}/dist-a"/oap-linux-* \
+            "${work}/dist-a/SHA256SUMS.txt"
