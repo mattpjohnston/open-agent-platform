@@ -4,25 +4,28 @@ Open Agent Platform runs coding agent harnesses inside credential-free sandboxes
 
 ## Install
 
-Download a release archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mattpjohnston/open-agent-platform/releases), verify checksums, and install:
+Download the platform release tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mattpjohnston/open-agent-platform/releases), then verify checksums before installing.
+
+On Linux (`ARCH=amd64` or `ARCH=arm64`):
 
 ```bash
-VERSION=v0.1.0
-ARCH=amd64 # or arm64
+VERSION=v0.1.0 ARCH=amd64 && \
+  sha256sum -c --ignore-missing SHA256SUMS.txt && \
+  tar -xzf "oap_${VERSION}_linux_${ARCH}.tar.gz" && \
+  sudo mkdir -p /usr/local/bin && \
+  sudo install -m 0755 "oap_${VERSION}_linux_${ARCH}/oap" /usr/local/bin/oap
+```
 
-# Linux
-sha256sum -c --ignore-missing SHA256SUMS.txt
-tar -xzf "oap_${VERSION}_linux_${ARCH}.tar.gz"
-sudo mkdir -p /usr/local/bin
-sudo install -m 0755 "oap_${VERSION}_linux_${ARCH}/oap" /usr/local/bin/oap
+On macOS (`ARCH=arm64` for Apple Silicon or `ARCH=amd64` for Intel; bundles the static Linux container shim expected by Docker Desktop):
 
-# macOS (bundles the static Linux container shim expected by Docker Desktop)
-shasum -a 256 -c --ignore-missing SHA256SUMS.txt
-tar -xzf "oap_${VERSION}_darwin_${ARCH}.tar.gz"
-sudo mkdir -p /usr/local/bin
-sudo install -m 0755 "oap_${VERSION}_darwin_${ARCH}/oap" /usr/local/bin/oap
-mkdir -p "${HOME}/.oap/shims"
-install -m 0755 "oap_${VERSION}_darwin_${ARCH}/oap-linux-${ARCH}" "${HOME}/.oap/shims/oap-linux-${ARCH}"
+```bash
+VERSION=v0.1.0 ARCH=arm64 && \
+  shasum -a 256 -c --ignore-missing SHA256SUMS.txt && \
+  tar -xzf "oap_${VERSION}_darwin_${ARCH}.tar.gz" && \
+  sudo mkdir -p /usr/local/bin && \
+  sudo install -m 0755 "oap_${VERSION}_darwin_${ARCH}/oap" /usr/local/bin/oap && \
+  mkdir -p "${HOME}/.oap/shims" && \
+  install -m 0755 "oap_${VERSION}_darwin_${ARCH}/oap-linux-${ARCH}" "${HOME}/.oap/shims/oap-linux-${ARCH}"
 ```
 
 Or build a static binary from source (or build deterministic multi-arch release tarballs on Linux with GNU `tar` and `sha256sum` using `./scripts/build-release <version>`):
