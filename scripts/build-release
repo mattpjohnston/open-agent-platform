@@ -25,13 +25,23 @@ fi
 stage_dir="$(mktemp -d)"
 trap 'rm -rf "${stage_dir}"' EXIT
 
+if ! tar --version 2>/dev/null | grep -q "GNU tar"; then
+  echo "ERROR: GNU tar is required for reproducible archives (macOS: brew install gnu-tar)" >&2
+  exit 1
+fi
+if ! command -v sha256sum >/dev/null 2>&1; then
+  echo "ERROR: sha256sum is required" >&2
+  exit 1
+fi
+
 build_target() {
   local goos="$1"
   local goarch="$2"
   local out_bin="$3"
-  local ldflags="-s -w -buildid= -X main.version=${version} -X main.commit=${commit}"
+  local ldflags="-s -w -X main.version=${version} -X main.commit=${commit}"
 
   CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+    GOFLAGS="" GOEXPERIMENT="" GOAMD64=v1 GOARM64=v8.0 \
     go build -C "${repo_root}" -trimpath -buildvcs=false -ldflags "${ldflags}" -o "${out_bin}" ./cmd/oap
   chmod 0755 "${out_bin}"
 }
@@ -65,7 +75,7 @@ for target in "linux/amd64" "linux/arm64" "darwin/amd64" "darwin/arm64"; do
   install -m 0644 "${repo_root}/README.md" "${pkg_dir}/README.md"
 
   archive_name="${pkg_name}.tar.gz"
-  tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+  tar --format=ustar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
     -cf - -C "${stage_dir}/pkg" "${pkg_name}" | gzip -n > "${output_dir}/${archive_name}"
   artifacts+=("${archive_name}")
 done

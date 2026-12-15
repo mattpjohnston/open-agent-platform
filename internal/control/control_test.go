@@ -2020,4 +2020,11 @@ func TestLocalSandboxExecutorLongTMPDIR(t *testing.T) {
 	if !sawOutput {
 		t.Fatal("expected job events to include command output")
 	}
+	leftovers, gerr := filepath.Glob(filepath.Join(longTmp, "oapw-*"))
+	if gerr != nil {
+		t.Fatalf("glob longTmp failed: %v", gerr)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("expected rejected long TMPDIR socket directories to be cleaned up, found %v", leftovers)
+	}
 }

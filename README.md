@@ -7,21 +7,25 @@ Open Agent Platform runs coding agent harnesses inside credential-free sandboxes
 Download a release archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mattpjohnston/open-agent-platform/releases), verify checksums, and install:
 
 ```bash
-# Verify archive checksum (use `shasum -a 256 -c` on macOS)
-sha256sum -c --ignore-missing SHA256SUMS.txt
+VERSION=v0.1.0
+ARCH=amd64 # or arm64
 
-# Linux (amd64 or arm64)
+# Linux
+sha256sum -c --ignore-missing SHA256SUMS.txt
 tar -xzf "oap_${VERSION}_linux_${ARCH}.tar.gz"
-install -m 0755 "oap_${VERSION}_linux_${ARCH}/oap" /usr/local/bin/oap
+sudo mkdir -p /usr/local/bin
+sudo install -m 0755 "oap_${VERSION}_linux_${ARCH}/oap" /usr/local/bin/oap
 
 # macOS (bundles the static Linux container shim expected by Docker Desktop)
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 tar -xzf "oap_${VERSION}_darwin_${ARCH}.tar.gz"
-install -m 0755 "oap_${VERSION}_darwin_${ARCH}/oap" /usr/local/bin/oap
+sudo mkdir -p /usr/local/bin
+sudo install -m 0755 "oap_${VERSION}_darwin_${ARCH}/oap" /usr/local/bin/oap
 mkdir -p "${HOME}/.oap/shims"
 install -m 0755 "oap_${VERSION}_darwin_${ARCH}/oap-linux-${ARCH}" "${HOME}/.oap/shims/oap-linux-${ARCH}"
 ```
 
-Or build a static binary from source (or build deterministic multi-arch release tarballs with `./scripts/build-release <version>`):
+Or build a static binary from source (or build deterministic multi-arch release tarballs on Linux with GNU `tar` and `sha256sum` using `./scripts/build-release <version>`):
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -buildvcs=false ./cmd/oap
