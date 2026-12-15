@@ -425,7 +425,7 @@ func (s *Server) authenticateAPIRequest(r *http.Request) (principal domain.Princ
 	if strings.TrimSpace(hdr) != "" {
 		expected := strings.TrimSpace(s.cfg.AuthToken)
 		if expected != "" && validBearerToken(hdr, expected) {
-			return domain.Principal{Subject: "control"}, "bearer", "", true
+			return domain.Principal{}, "bearer", "", true
 		}
 		if s.cfg.OIDCVerifier != nil {
 			if rawTok, hasTok := extractBearerToken(hdr); hasTok {
@@ -481,7 +481,10 @@ func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 		}
-		next(w, r.WithContext(withAPIPrincipal(r.Context(), principal)))
+		if principal.Subject != "" {
+			r = r.WithContext(withAPIPrincipal(r.Context(), principal))
+		}
+		next(w, r)
 	}
 }
 
@@ -528,11 +531,15 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	subject := principal.Subject
+	if subject == "" {
+		subject = "control"
+	}
 	resp := map[string]any{
 		"authenticated":      true,
 		"auth_method":        authMethod,
 		"oidc_login_enabled": oidcEnabled,
-		"subject":            principal.Subject,
+		"subject":            subject,
 		"groups":             principal.Groups,
 	}
 	if authMethod == "session" {

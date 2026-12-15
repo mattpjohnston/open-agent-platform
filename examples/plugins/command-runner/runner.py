@@ -63,22 +63,22 @@ def build_clean_env(raw_pairs: list[str]) -> dict[str, str]:
 
 
 def is_owned_state_dir(raw_path: object) -> Path | None:
-    if not isinstance(raw_path, str) or not raw_path:
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
         return None
-    candidate = Path(raw_path)
-    if not candidate.is_absolute() or ".." in candidate.parts:
-        return None
-    if not candidate.name.startswith(STATE_PREFIX) or candidate.is_symlink():
-        return None
-    temp_root = Path(tempfile.gettempdir()).resolve()
     try:
+        candidate = Path(raw_path)
+        if not candidate.is_absolute() or ".." in candidate.parts:
+            return None
+        if not candidate.name.startswith(STATE_PREFIX) or candidate.is_symlink():
+            return None
+        temp_root = Path(tempfile.gettempdir()).resolve()
         parent_resolved = candidate.parent.resolve(strict=True)
-    except OSError:
+        if parent_resolved != temp_root:
+            return None
+        if candidate.exists() and not candidate.is_symlink() and candidate.is_dir():
+            return candidate
+    except (OSError, ValueError):
         return None
-    if parent_resolved != temp_root:
-        return None
-    if candidate.exists() and not candidate.is_symlink() and candidate.is_dir():
-        return candidate
     return None
 
 

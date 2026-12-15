@@ -17,7 +17,6 @@ PROTOCOL = "oap.plugin.v1"
 SENSITIVE_PREFIXES = (".github/", "formal/")
 SENSITIVE_FILES = {"go.mod", "go.sum", "dockerfile", ".oap.yaml"}
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-BINARY_DIFF_RE = re.compile(r"^Binary files (.+) and (.+) differ$")
 HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 RENAME_COPY_PREFIXES = ("rename from ", "rename to ", "copy from ", "copy to ")
 
@@ -106,13 +105,16 @@ def decode_single_token(raw: str) -> str:
     return stripped
 
 
-def parse_unified_header_candidates(rest: str, active_git_paths: set[str]) -> list[str]:
-    trimmed = rest.lstrip(" \t").rstrip("\r\n")
+def parse_unified_header_candidates(rest: str, active_git_paths: set[str]) -> tuple[list[str], list[str]]:
+    """Returns (primary_paths, extra_prefix_paths_to_validate)."""
+    trimmed = rest.lstrip(" \t")
+    if trimmed.endswith("\r"):
+        trimmed = trimmed[:-1]
     if not trimmed:
-        return []
+        return [], []
     if trimmed.startswith('"'):
         tok, _ = parse_quoted_token(trimmed)
-        return [tok] if tok else []
+        return ([tok] if tok else []), []
 
     has_tab = "\t" in trimmed
     if has_tab:
@@ -121,18 +123,22 @@ def parse_unified_header_candidates(rest: str, active_git_paths: set[str]) -> li
         trimmed = trimmed.strip()
 
     if not trimmed or trimmed == "/dev/null" or (not has_tab and trimmed.startswith("/dev/null ")):
-        return []
+        return [], []
 
-    candidates = [trimmed]
-    if not has_tab and " " in trimmed and trimmed not in active_git_paths:
-        # Traditional unified diff headers use space-delimited timestamps accepted by
-        # git apply / patch; inspect every space-delimited prefix as well.
+    extra_prefixes: list[str] = []
+    if not has_tab and " " in trimmed:
+        # Traditional unified headers allow space-delimited timestamps accepted by
+        # git apply / patch; always validate every space-delimited prefix regardless
+        # of prior diff --git headers.
         for idx, ch in enumerate(trimmed):
             if ch == " ":
                 prefix = trimmed[:idx].strip()
-                if prefix and prefix not in candidates:
-                    candidates.append(prefix)
-    return candidates
+                if prefix and prefix != trimmed and prefix not in extra_prefixes:
+                    extra_prefixes.append(prefix)
+
+    if trimmed in active_git_paths:
+        return [trimmed], extra_prefixes
+    return [trimmed] + extra_prefixes, []
 
 
 def parse_diff_git_line(rest: str) -> list[str]:
@@ -162,10 +168,70 @@ def parse_diff_git_line(rest: str) -> list[str]:
     return [decode_single_token(tok) for tok in cur.split()]
 
 
+def parse_binary_diff_line(line: str) -> list[str] | None:
+    if not line.startswith("Binary files ") or not line.endswith(" differ"):
+        return None
+    body = line[len("Binary files ") : -len(" differ")]
+    if not body:
+        return None
+
+    # Quoted first path: "p1" and <p2>
+    if body.startswith('"'):
+        first, rem = parse_quoted_token(body)
+        if not rem.startswith(" and "):
+            return None
+        second_raw = rem[len(" and ") :]
+        return [first, decode_single_token(second_raw)]
+
+    # Unquoted first path + quoted second path: p1 and "p2"
+    if body.endswith('"'):
+        sep = ' and "'
+        start = 0
+        while True:
+            idx = body.find(sep, start)
+            if idx == -1:
+                break
+            second, trailing = parse_quoted_token(body[idx + len(" and ") :])
+            if trailing == "":
+                return [body[:idx], second]
+            start = idx + 1
+
+    # Unquoted paths: validate every " and " split candidate to avoid greedy splitting
+    # when either filename contains literal " and ".
+    out: list[str] = []
+    start = 0
+    found = False
+    while True:
+        idx = body.find(" and ", start)
+        if idx == -1:
+            break
+        found = True
+        left = body[:idx].strip()
+        right = body[idx + len(" and ") :].strip()
+        if left and left not in out:
+            out.append(left)
+        if right and right not in out:
+            out.append(right)
+        start = idx + 1
+    return out if found else None
+
+
 def strip_ab_prefix(raw: str) -> str:
     if raw.startswith("a/") or raw.startswith("b/"):
         return raw[2:]
     return raw
+
+
+def normalize_rel_path(path_str: str) -> str:
+    norm = posixpath.normpath(path_str)
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return "" if norm == "." else norm
+
+
+def is_sensitive_rel(rel: str) -> bool:
+    lower_rel = rel.lower()
+    return lower_rel in SENSITIVE_FILES or lower_rel.startswith(SENSITIVE_PREFIXES)
 
 
 def check_and_record_path(
@@ -173,12 +239,21 @@ def check_and_record_path(
     files: list[str],
     seen: set[str],
     flags: dict[str, bool],
+    sensitive_hits: list[str],
+    *,
+    record_file: bool = True,
 ) -> None:
     if not raw_path or raw_path == "/dev/null":
         return
-    unprefixed = strip_ab_prefix(raw_path).replace("\\", "/")
+    if "\x00" in raw_path:
+        flags["git_tamper"] = True
+        return
+
+    slashed = raw_path.replace("\\", "/")
+    unprefixed = strip_ab_prefix(slashed)
     if unprefixed.startswith("/"):
         flags["git_tamper"] = True
+
     parts = [p for p in unprefixed.split("/") if p not in ("", ".")]
     lower_parts = [p.lower() for p in parts]
     if ".." in parts or ".git" in lower_parts:
@@ -186,34 +261,47 @@ def check_and_record_path(
     if ".mcp.json" in lower_parts:
         flags["mcp"] = True
 
-    norm = posixpath.normpath(unprefixed)
-    while norm.startswith("./"):
-        norm = norm[2:]
-    if norm and norm != "." and norm not in seen:
+    norm = normalize_rel_path(unprefixed)
+    if norm and is_sensitive_rel(norm) and norm not in sensitive_hits:
+        sensitive_hits.append(norm)
+
+    # git apply / patch -p1 strips ANY first path component (e.g. orig/go.mod or
+    # diff.mnemonicPrefix i/.github/ci.yml), so also inspect the -p1-stripped path.
+    if "/" in slashed and not slashed.startswith("/"):
+        p1_norm = normalize_rel_path(slashed.split("/", 1)[1])
+        if p1_norm and is_sensitive_rel(p1_norm) and p1_norm not in sensitive_hits:
+            sensitive_hits.append(p1_norm)
+
+    if record_file and norm and norm not in seen:
         seen.add(norm)
         files.append(norm)
 
 
-def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool]:
+def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[str]]:
     files: list[str] = []
     seen: set[str] = set()
+    sensitive_hits: list[str] = []
     active_git_paths: set[str] = set()
     changed_lines = 0
     old_rem = 0
     new_rem = 0
-    flags = {"conflict": False, "mcp": False, "git_tamper": False}
+    flags = {"conflict": False, "mcp": False, "git_tamper": "\x00" in diff_text}
 
-    for raw_line in diff_text.splitlines():
-        line = raw_line.rstrip("\r")
+    # Split strictly on LF (matching git/patch) so \f, \v, \u2028, or bare \r inside
+    # hunk lines cannot prematurely terminate hunk line counting.
+    for raw_line in diff_text.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
 
         if old_rem > 0 or new_rem > 0:
-            if line.startswith("diff --git ") or line.startswith("@@ ") or BINARY_DIFF_RE.match(line):
+            if line.startswith("diff --git ") or line.startswith("@@ ") or parse_binary_diff_line(line) is not None:
                 old_rem = 0
                 new_rem = 0
                 active_git_paths = set()
             elif line.startswith("-") and old_rem > 0:
                 old_rem -= 1
                 changed_lines += 1
+                if old_rem == 0 and new_rem == 0:
+                    active_git_paths = set()
                 continue
             elif line.startswith("+") and new_rem > 0:
                 new_rem -= 1
@@ -221,10 +309,14 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool]:
                 added = line[1:]
                 if added.startswith("<<<<<<< ") or added.rstrip() == "=======" or added.startswith(">>>>>>> "):
                     flags["conflict"] = True
+                if old_rem == 0 and new_rem == 0:
+                    active_git_paths = set()
                 continue
             elif (line == "" or line.startswith(" ")) and old_rem > 0 and new_rem > 0:
                 old_rem -= 1
                 new_rem -= 1
+                if old_rem == 0 and new_rem == 0:
+                    active_git_paths = set()
                 continue
             elif line.startswith("\\ "):
                 continue
@@ -233,32 +325,42 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool]:
                 new_rem = 0
                 active_git_paths = set()
 
+        if line == "":
+            active_git_paths = set()
+            continue
+
         if line.startswith("diff --git "):
             active_git_paths = set()
             for tok in parse_diff_git_line(line[len("diff --git ") :]):
                 active_git_paths.add(tok)
-                check_and_record_path(tok, files, seen, flags)
+                check_and_record_path(tok, files, seen, flags, sensitive_hits)
             continue
 
         if line.startswith(("--- ", "---\t", "+++ ", "+++\t")):
-            for cand in parse_unified_header_candidates(line[4:], active_git_paths):
-                check_and_record_path(cand, files, seen, flags)
+            primary, extra = parse_unified_header_candidates(line[4:], active_git_paths)
+            for cand in primary:
+                check_and_record_path(cand, files, seen, flags, sensitive_hits)
+            for cand in extra:
+                check_and_record_path(cand, files, seen, flags, sensitive_hits, record_file=False)
+            if line.startswith(("+++ ", "+++\t")):
+                active_git_paths = set()
             continue
 
         matched_rc = False
         for prefix in RENAME_COPY_PREFIXES:
             if line.startswith(prefix):
                 tok = decode_single_token(line[len(prefix) :])
-                check_and_record_path(tok, files, seen, flags)
+                check_and_record_path(tok, files, seen, flags, sensitive_hits)
                 matched_rc = True
                 break
         if matched_rc:
             continue
 
-        m_bin = BINARY_DIFF_RE.match(line)
-        if m_bin:
-            check_and_record_path(decode_single_token(m_bin.group(1)), files, seen, flags)
-            check_and_record_path(decode_single_token(m_bin.group(2)), files, seen, flags)
+        bin_paths = parse_binary_diff_line(line)
+        if bin_paths is not None:
+            active_git_paths = set()
+            for tok in bin_paths:
+                check_and_record_path(tok, files, seen, flags, sensitive_hits)
             continue
 
         m_hunk = HUNK_HDR_RE.match(line)
@@ -274,7 +376,7 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool]:
                 if added.startswith("<<<<<<< ") or added.rstrip() == "=======" or added.startswith(">>>>>>> "):
                     flags["conflict"] = True
 
-    return files, changed_lines, flags["conflict"], flags["mcp"], flags["git_tamper"]
+    return files, changed_lines, flags["conflict"], flags["mcp"], flags["git_tamper"], sensitive_hits
 
 
 def run_verify_cmd(work_dir: str, verify_cmd: str) -> int:
@@ -359,7 +461,7 @@ def main() -> int:
     else:
         return emit_error("work_dir must be a string")
 
-    files, changed_lines, has_conflict, has_mcp, has_git_tamper = parse_diff(diff_text)
+    files, changed_lines, has_conflict, has_mcp, has_git_tamper, sensitive_hits = parse_diff(diff_text)
     if has_mcp:
         return verdict("FAIL", 0.0, "diff introduces forbidden .mcp.json file")
     if has_git_tamper:
@@ -378,10 +480,8 @@ def main() -> int:
     if not diff_text.strip():
         return verdict("AMBIGUOUS", 0.5, "empty diff requires operator confirmation", needs_human_gate=True)
 
-    for rel in files:
-        lower_rel = rel.lower()
-        if lower_rel in SENSITIVE_FILES or lower_rel.startswith(SENSITIVE_PREFIXES):
-            return verdict("AMBIGUOUS", 0.5, f"sensitive path modified ({rel})", needs_human_gate=True)
+    if sensitive_hits:
+        return verdict("AMBIGUOUS", 0.5, f"sensitive path modified ({sensitive_hits[0]})", needs_human_gate=True)
 
     max_lines_raw = os.environ.get("OAP_VERIFY_MAX_DIFF_LINES", "400").strip()
     try:

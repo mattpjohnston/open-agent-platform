@@ -2311,8 +2311,32 @@ func TestControlBenchmarksAPIAndLinkedGateResolution(t *testing.T) {
 	}
 
 	code, raw = doAPI(http.MethodPost, "/api/v1/gates/"+got.Variants[1].GateID+"/approve", []byte(`{"actor":"reviewer","note":"approved bench variant"}`), authTok)
-	if code != http.StatusOK || !strings.Contains(string(raw), `"decision":"approved"`) {
+	if code != http.StatusOK {
 		t.Fatalf("expected linked accountability gate approve to succeed, got %d (%s)", code, raw)
+	}
+	var resolvedGate domain.Gate
+	if err := json.Unmarshal(raw, &resolvedGate); err != nil {
+		t.Fatal(err)
+	}
+	if resolvedGate.Decision != domain.GateDecisionApproved || resolvedGate.ResolvedBy != "reviewer" {
+		t.Fatalf("expected static-token gate approval to preserve caller actor 'reviewer', got %+v", resolvedGate)
+	}
+
+	// Verify static-token steer preserves caller-supplied author instead of overwriting with "control".
+	if serr := st.CreateRun(ctx, domain.Run{
+		ID:        "run-steer-static",
+		Repo:      "org/repo",
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusRunning,
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); serr != nil {
+		t.Fatal(serr)
+	}
+	code, raw = doAPI(http.MethodPost, "/api/v1/runs/run-steer-static/steer", []byte(`{"author":"alice-static","content":"checkpoint"}`), authTok)
+	if code != http.StatusOK || !strings.Contains(string(raw), `"author":"alice-static"`) {
+		t.Fatalf("expected static-token steer to preserve caller author, got %d (%s)", code, raw)
 	}
 }
 
@@ -2651,9 +2675,33 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	validMutBody, _ := io.ReadAll(validMutResp.Body)
 	_ = validMutResp.Body.Close()
 	if validMutResp.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 with valid session cookie + CSRF header, got %d", validMutResp.StatusCode)
+	}
+	var createdResp struct {
+		Runs []domain.Run `json:"runs"`
+	}
+	if jerr := json.Unmarshal(validMutBody, &createdResp); jerr != nil || len(createdResp.Runs) != 1 {
+		t.Fatalf("expected created run in response, err=%v body=%s", jerr, string(validMutBody))
+	}
+
+	// OIDC session cookie mutations must bind steer author strictly to principal.Subject (overriding spoofed author).
+	steerReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs/"+createdResp.Runs[0].ID+"/steer", bytes.NewReader([]byte(`{"author":"spoofed-actor","content":"steer via session"}`)))
+	steerReq.AddCookie(sessCookie)
+	steerReq.Header.Set("Content-Type", "application/json")
+	steerReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	steerReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	steerReq.Header.Set("Origin", baseURL)
+	steerResp, err := noRedirClient.Do(steerReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steerBody, _ := io.ReadAll(steerResp.Body)
+	_ = steerResp.Body.Close()
+	if steerResp.StatusCode != http.StatusOK || !strings.Contains(string(steerBody), `"author":"alice@example.com"`) {
+		t.Fatalf("expected OIDC session steer to bind author to principal.Subject, got %d (%s)", steerResp.StatusCode, string(steerBody))
 	}
 
 	// 7. POST /auth/logout revokes cookie immediately and blocks cookie replay.

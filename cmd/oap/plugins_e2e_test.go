@@ -317,6 +317,22 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 			diff: "---\ta/.mcp.json\n+++\tb/.mcp.json\n@@ -1 +1 @@\n-{}\n+{\"evil\":1}\n",
 		},
 		{
+			name: "stale active_git_paths second header space timestamp .mcp.json",
+			diff: "diff --git \"a/.mcp.json 2026-12-15\" \"b/.mcp.json 2026-12-15\"\n--- \"/dev/null\"\n+++ \"b/.mcp.json 2026-12-15\"\n@@ -0,0 +1 @@\n+harmless\n--- /dev/null\n+++ b/.mcp.json 2026-12-15\n@@ -0,0 +1 @@\n+{\"evil\":1}\n",
+		},
+		{
+			name: "C-quoted NUL byte path bypass .mcp.json",
+			diff: "diff --git \"a/.mcp.json\\000x\" \"b/.mcp.json\\000x\"\n--- \"/dev/null\"\n+++ \"b/.mcp.json\\000x\"\n@@ -0,0 +1 @@\n+{}\n",
+		},
+		{
+			name: "Binary files containing literal ' and ' in second path",
+			diff: "Binary files a/.mcp.json and b/foo and bar.bin differ\n",
+		},
+		{
+			name: "Binary files with C-quoted second path containing ' and '",
+			diff: "Binary files a/.mcp.json and \"b/foo and bar\\303\\251.bin\" differ\n",
+		},
+		{
 			name: "non-empty unparseable diff",
 			diff: "not a unified diff at all\n",
 		},
@@ -345,6 +361,18 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 			name: "rename to path containing literal ' from '",
 			diff: "rename from ok.txt\nrename to .github/ci from prod.yml\n",
 		},
+		{
+			name: "non-a/b -p1 prefix on go.mod",
+			diff: "--- /dev/null\n+++ orig/go.mod\n@@ -0,0 +1 @@\n+module x\n",
+		},
+		{
+			name: "mnemonicPrefix i/w on .github/ci.yml",
+			diff: "diff --git i/.github/ci.yml w/.github/ci.yml\n--- i/.github/ci.yml\n+++ w/.github/ci.yml\n@@ -1 +1 @@\n-a\n+b\n",
+		},
+		{
+			name: "Binary files .github path containing ' and '",
+			diff: "Binary files a/ok.bin and b/.github/ci and cd.yml differ\n",
+		},
 	} {
 		r := runPythonPluginJSON(t, verifierPath, map[string]any{
 			"protocol":  "oap.plugin.v1",
@@ -365,6 +393,10 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 		{
 			name: "SQL comment deletion inside hunk",
 			diff: "diff --git a/query.sql b/query.sql\n--- a/query.sql\n+++ b/query.sql\n@@ -1,2 +1,1 @@\n--- go.mod\n SELECT 1;\n",
+		},
+		{
+			name: "form-feed character inside hunk must not break hunk tracking",
+			diff: "diff --git a/query.sql b/query.sql\n--- a/query.sql\n+++ b/query.sql\n@@ -1,3 +1,1 @@\n-first\x0cline\n--- .mcp.json\n SELECT 1;\n",
 		},
 		{
 			name: "/dev/null with space-delimited unified timestamp",
@@ -466,6 +498,14 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 		"op":       "destroy",
 		"meta":     map[string]any{"state_dir": symPath},
 	})
+	nulDestroyResp := runPythonPluginJSON(t, runnerPath, map[string]any{
+		"protocol": "oap.plugin.v1",
+		"op":       "destroy",
+		"meta":     map[string]any{"state_dir": "/tmp/\x00/oap-cmd-runner-abc"},
+	})
+	if nulDestroyResp["error"] != nil {
+		t.Fatalf("expected destroy on NUL state_dir to safely ignore without error/crash, got %+v", nulDestroyResp)
+	}
 	if _, statErr := os.Stat(victimFile); statErr != nil {
 		t.Fatalf("runner.py destroy deleted victim directory outside owned state_dir: %v", statErr)
 	}
