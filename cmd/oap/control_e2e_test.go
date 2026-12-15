@@ -487,6 +487,18 @@ func TestCLIServerRejectsUnauthenticatedNonLoopbackAndRedactsErrors(t *testing.T
 		t.Fatalf("expected oap worker without --repo-root or --allow-any-repo to fail with ErrPathDenied, got %v", err)
 	}
 
+	// `oap worker` rejects --heartbeat-interval > 10s and `oap server` rejects --worker-heartbeat-timeout < 30s.
+	cmdBadHB := newRootCmd(io.Discard, io.Discard)
+	cmdBadHB.SetArgs([]string{"worker", "--runner", "direct", "--allow-any-repo", "--heartbeat-interval", "60s", "--server", "http://127.0.0.1:8080"})
+	if err := cmdBadHB.ExecuteContext(context.Background()); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected oap worker --heartbeat-interval 60s to fail with ErrInvalidInput, got %v", err)
+	}
+	cmdBadSrvHB := newRootCmd(io.Discard, io.Discard)
+	cmdBadSrvHB.SetArgs([]string{"server", "--listen", "127.0.0.1:0", "--state-dir", t.TempDir(), "--worker-heartbeat-timeout", "10s"})
+	if err := cmdBadSrvHB.ExecuteContext(context.Background()); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected oap server --worker-heartbeat-timeout 10s to fail with ErrInvalidInput, got %v", err)
+	}
+
 	// doControlRequest must refuse HTTP 3xx redirects rather than leaking Authorization headers.
 	redirTargetHit := false
 	redirTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

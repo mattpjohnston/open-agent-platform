@@ -18,19 +18,20 @@ import (
 )
 
 type serverOptions struct {
-	listenAddr           string
-	stateDir             string
-	authTokenEnv         string
-	workerAuthTokenEnv   string
-	workerTokenEnvs      []string
-	workerLabels         []string
-	githubSecretEnv      string
-	genericSecretEnv     string
-	maxSpawnDepth        int
-	maxSpawnChildren     int
-	spawnRequireApproval bool
-	tickInterval         time.Duration
-	auditLogPath         string
+	listenAddr             string
+	stateDir               string
+	authTokenEnv           string
+	workerAuthTokenEnv     string
+	workerTokenEnvs        []string
+	workerLabels           []string
+	githubSecretEnv        string
+	genericSecretEnv       string
+	maxSpawnDepth          int
+	maxSpawnChildren       int
+	spawnRequireApproval   bool
+	tickInterval           time.Duration
+	workerHeartbeatTimeout time.Duration
+	auditLogPath           string
 }
 
 func newServerCmd(rootOpts *rootOptions) *cobra.Command {
@@ -56,6 +57,7 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().IntVar(&opts.maxSpawnChildren, "max-spawn-children", 4, "maximum child runs per parent run")
 	cmd.Flags().BoolVar(&opts.spawnRequireApproval, "spawn-require-approval", true, "require human Gate approval before running spawned child runs")
 	cmd.Flags().DurationVar(&opts.tickInterval, "tick-interval", 30*time.Second, "cron scheduler evaluation interval")
+	cmd.Flags().DurationVar(&opts.workerHeartbeatTimeout, "worker-heartbeat-timeout", 35*time.Second, "worker liveness timeout before evicting stalled workers (>=30s)")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
 
 	return cmd
@@ -80,6 +82,9 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	}
 	if !isLoopbackListenSpec(opts.listenAddr) && strings.TrimSpace(authToken) == "" {
 		return security.AuthDeniedError("non-loopback server listen requires --auth-token-env")
+	}
+	if opts.workerHeartbeatTimeout < 30*time.Second {
+		return security.InvalidInputError("server --worker-heartbeat-timeout must be at least 30s")
 	}
 
 	workerAuthToken, err := readOptionalEnvToken(opts.workerAuthTokenEnv)
@@ -140,16 +145,17 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		RequireApproval: opts.spawnRequireApproval,
 	}
 	srv, err := control.NewServer(control.ServerConfig{
-		Store:                st,
-		AuthToken:            authToken,
-		WorkerAuthToken:      workerAuthToken,
-		WorkerTokens:         workerTokens,
-		WorkerLabels:         workerLabels,
-		GitHubWebhookSecret:  ghSecret,
-		GenericWebhookSecret: genSecret,
-		SpawnPolicy:          &spawnPol,
-		Backstop:             backstop,
-		AuditLog:             auditLog,
+		Store:                  st,
+		AuthToken:              authToken,
+		WorkerAuthToken:        workerAuthToken,
+		WorkerTokens:           workerTokens,
+		WorkerLabels:           workerLabels,
+		GitHubWebhookSecret:    ghSecret,
+		GenericWebhookSecret:   genSecret,
+		SpawnPolicy:            &spawnPol,
+		Backstop:               backstop,
+		AuditLog:               auditLog,
+		WorkerHeartbeatTimeout: opts.workerHeartbeatTimeout,
 	})
 	if err != nil {
 		return err

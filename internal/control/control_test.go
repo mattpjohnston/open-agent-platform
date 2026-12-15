@@ -1586,4 +1586,27 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 	if !succeeded {
 		t.Fatal("expected reconnected worker-stall to run requeued job to completion")
 	}
+
+	// Verify NewWorker enforces HeartbeatInterval <= 10s so workers cannot exceed server eviction grace.
+	for _, badInterval := range []time.Duration{11 * time.Second, 60 * time.Second} {
+		if _, werr := control.NewWorker(control.WorkerConfig{
+			ID:                "worker-bad-hb",
+			ServerURL:         ts.URL,
+			AuthToken:         wrkTok,
+			HeartbeatInterval: badInterval,
+			Executor:          &control.LocalSandboxExecutor{WorkRoot: t.TempDir(), AllowAnyRepo: true, Runner: &sandbox.DirectRunner{}},
+		}); !errors.Is(werr, security.ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for HeartbeatInterval=%s, got %v", badInterval, werr)
+		}
+	}
+	okWrk, werr := control.NewWorker(control.WorkerConfig{
+		ID:                "worker-max-hb",
+		ServerURL:         ts.URL,
+		AuthToken:         wrkTok,
+		HeartbeatInterval: 10 * time.Second,
+		Executor:          &control.LocalSandboxExecutor{WorkRoot: t.TempDir(), AllowAnyRepo: true, Runner: &sandbox.DirectRunner{}},
+	})
+	if werr != nil || okWrk == nil {
+		t.Fatalf("expected HeartbeatInterval=10s to succeed, got %v", werr)
+	}
 }

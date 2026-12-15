@@ -25,6 +25,7 @@ import (
 
 const (
 	defaultWorkerHeartbeat    = 10 * time.Second
+	maxWorkerHeartbeat        = 10 * time.Second
 	defaultWorkerReconnect    = 200 * time.Millisecond
 	defaultChoreTimeout       = 10 * time.Minute
 	defaultChoreMaxRequests   = 200
@@ -91,6 +92,9 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	}
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = defaultWorkerHeartbeat
+	}
+	if cfg.HeartbeatInterval > maxWorkerHeartbeat {
+		return nil, security.InvalidInputError("worker heartbeat interval must not exceed 10s")
 	}
 	if cfg.ReconnectDelay <= 0 {
 		cfg.ReconnectDelay = defaultWorkerReconnect
