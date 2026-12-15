@@ -1,0 +1,221 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+func (s *SQLiteStore) checkSnapshotSecrets(snap domain.RunSnapshot) (string, error) {
+	fields := make([]string, 0, 7+len(snap.Command))
+	fields = append(fields, snap.RunID, snap.Repo, snap.BaseCommit, snap.Harness, snap.Runner, snap.Prompt, snap.VerifyCmd)
+	fields = append(fields, snap.Command...)
+	if _, err := s.checkFieldsAndMapSecrets(fields, nil); err != nil {
+		return "", err
+	}
+	cmdRaw, err := json.Marshal(snap.Command)
+	if err != nil {
+		return "", security.InvalidInputError("cannot encode snapshot command")
+	}
+	return string(cmdRaw), nil
+}
+
+// SaveSnapshot persists or replaces a validated, secret-checked historical RunSnapshot.
+func (s *SQLiteStore) SaveSnapshot(ctx context.Context, snap domain.RunSnapshot) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if err := snap.Validate(); err != nil {
+		return security.InvalidInputError("invalid run snapshot")
+	}
+	cmdJSON, err := s.checkSnapshotSecrets(snap)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	const q = `INSERT INTO run_snapshots (run_id, repo, base_commit, mode, harness, runner, command_json, prompt, verify_cmd, recorded_at_ns)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(run_id) DO UPDATE SET
+	repo=excluded.repo,
+	base_commit=excluded.base_commit,
+	mode=excluded.mode,
+	harness=excluded.harness,
+	runner=excluded.runner,
+	command_json=excluded.command_json,
+	prompt=excluded.prompt,
+	verify_cmd=excluded.verify_cmd,
+	recorded_at_ns=excluded.recorded_at_ns`
+	if _, err := s.db.ExecContext(ctx, q,
+		snap.RunID,
+		snap.Repo,
+		snap.BaseCommit,
+		string(snap.Mode),
+		snap.Harness,
+		snap.Runner,
+		cmdJSON,
+		snap.Prompt,
+		snap.VerifyCmd,
+		snap.RecordedAt.UTC().UnixNano(),
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run snapshot")
+	}
+	return nil
+}
+
+// GetSnapshot loads a RunSnapshot by runID after scanning fields with SecretBackstop.
+func (s *SQLiteStore) GetSnapshot(ctx context.Context, runID string) (domain.RunSnapshot, bool, error) {
+	if s == nil || s.db == nil {
+		return domain.RunSnapshot{}, false, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return domain.RunSnapshot{}, false, err
+	}
+
+	const q = `SELECT run_id, repo, base_commit, mode, harness, runner, command_json, prompt, verify_cmd, recorded_at_ns FROM run_snapshots WHERE run_id=?`
+	var (
+		snap       domain.RunSnapshot
+		modeStr    string
+		cmdJSON    string
+		recordedNs int64
+	)
+	err := s.db.QueryRowContext(ctx, q, runID).Scan(
+		&snap.RunID,
+		&snap.Repo,
+		&snap.BaseCommit,
+		&modeStr,
+		&snap.Harness,
+		&snap.Runner,
+		&cmdJSON,
+		&snap.Prompt,
+		&snap.VerifyCmd,
+		&recordedNs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.RunSnapshot{}, false, nil
+	}
+	if err != nil {
+		return domain.RunSnapshot{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run snapshot")
+	}
+	snap.Mode = domain.RunMode(modeStr)
+	snap.RecordedAt = time.Unix(0, recordedNs).UTC()
+	if err := json.Unmarshal([]byte(cmdJSON), &snap.Command); err != nil {
+		return domain.RunSnapshot{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode snapshot command")
+	}
+	if _, serr := s.checkSnapshotSecrets(snap); serr != nil {
+		return domain.RunSnapshot{}, false, serr
+	}
+	return snap, true, nil
+}
+
+// SaveBenchReport persists a validated, secret-checked A/B BenchReport.
+func (s *SQLiteStore) SaveBenchReport(ctx context.Context, report domain.BenchReport) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if err := report.Validate(); err != nil {
+		return security.InvalidInputError("invalid bench report")
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return security.InvalidInputError("cannot encode bench report")
+	}
+	if err := s.backstop.Check(raw); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	const q = `INSERT INTO bench_reports (id, source_run_id, repo, base_commit, overall_verdict, report_json, created_at_ns)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	source_run_id=excluded.source_run_id,
+	repo=excluded.repo,
+	base_commit=excluded.base_commit,
+	overall_verdict=excluded.overall_verdict,
+	report_json=excluded.report_json,
+	created_at_ns=excluded.created_at_ns`
+	if _, err := s.db.ExecContext(ctx, q,
+		report.ID,
+		report.SourceRunID,
+		report.Repo,
+		report.BaseCommit,
+		string(report.OverallVerdict),
+		string(raw),
+		report.CreatedAt.UTC().UnixNano(),
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save bench report")
+	}
+	return nil
+}
+
+// GetBenchReport loads one BenchReport by benchID after SecretBackstop verification.
+func (s *SQLiteStore) GetBenchReport(ctx context.Context, benchID string) (domain.BenchReport, bool, error) {
+	if s == nil || s.db == nil {
+		return domain.BenchReport{}, false, security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewBenchID(benchID); err != nil {
+		return domain.BenchReport{}, false, security.InvalidInputError("invalid bench id")
+	}
+
+	var reportJSON string
+	err := s.db.QueryRowContext(ctx, `SELECT report_json FROM bench_reports WHERE id=?`, benchID).Scan(&reportJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.BenchReport{}, false, nil
+	}
+	if err != nil {
+		return domain.BenchReport{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read bench report")
+	}
+	if err := s.backstop.Check([]byte(reportJSON)); err != nil {
+		return domain.BenchReport{}, false, err
+	}
+	var report domain.BenchReport
+	if err := json.Unmarshal([]byte(reportJSON), &report); err != nil {
+		return domain.BenchReport{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode bench report")
+	}
+	return report, true, nil
+}
+
+// ListBenchReports returns up to limit recent BenchReports newest-first.
+func (s *SQLiteStore) ListBenchReports(ctx context.Context, limit int) ([]domain.BenchReport, error) {
+	if s == nil || s.db == nil {
+		return nil, security.InvalidInputError("store is not initialized")
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 50
+	}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT report_json FROM bench_reports ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot list bench reports")
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []domain.BenchReport
+	for rows.Next() {
+		var reportJSON string
+		if scanErr := rows.Scan(&reportJSON); scanErr != nil {
+			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode bench report row")
+		}
+		if serr := s.backstop.Check([]byte(reportJSON)); serr != nil {
+			return nil, serr
+		}
+		var rep domain.BenchReport
+		if uerr := json.Unmarshal([]byte(reportJSON), &rep); uerr != nil {
+			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode bench report")
+		}
+		out = append(out, rep)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate bench reports")
+	}
+	return out, nil
+}

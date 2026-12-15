@@ -1,0 +1,613 @@
+package auth_test
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/auth"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+func b64u(b []byte) string {
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func synthAuthToken(t *testing.T, prefix string) string {
+	t.Helper()
+	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	out := make([]byte, 24)
+	lim := big.NewInt(int64(len(chars)))
+	for i := range out {
+		n, err := rand.Int(rand.Reader, lim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[i] = chars[n.Int64()]
+	}
+	return prefix + string(out)
+}
+
+func signJWTWithAlg(t *testing.T, alg, kid string, claims map[string]any, key any) string {
+	t.Helper()
+	hdrRaw, _ := json.Marshal(map[string]any{"alg": alg, "typ": "JWT", "kid": kid})
+	claimsRaw, _ := json.Marshal(claims)
+	input := b64u(hdrRaw) + "." + b64u(claimsRaw)
+
+	var sig []byte
+	switch alg {
+	case "RS256":
+		priv := key.(*rsa.PrivateKey)
+		h := sha256.Sum256([]byte(input))
+		var err error
+		sig, err = rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, h[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+	case "ES256":
+		priv := key.(*ecdsa.PrivateKey)
+		h := sha256.Sum256([]byte(input))
+		r, s, err := ecdsa.Sign(rand.Reader, priv, h[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig = make([]byte, 64)
+		rb := r.Bytes()
+		sb := s.Bytes()
+		copy(sig[32-len(rb):32], rb)
+		copy(sig[64-len(sb):64], sb)
+	case "EdDSA":
+		priv := key.(ed25519.PrivateKey)
+		sig = ed25519.Sign(priv, []byte(input))
+	case "none":
+		sig = []byte("unsigned")
+	default:
+		sig = []byte("bad")
+	}
+	return input + "." + b64u(sig)
+}
+
+func pad32(b []byte) []byte {
+	if len(b) >= 32 {
+		return b[len(b)-32:]
+	}
+	out := make([]byte, 32)
+	copy(out[32-len(b):], b)
+	return out
+}
+
+func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // intentionally weak 1024-bit RSA key testing verifier rejection (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		jwksHits atomic.Int32
+		srvURL   string
+	)
+	oidcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":   srvURL,
+				"jwks_uri": srvURL + "/jwks.json",
+			})
+		case "/jwks.json":
+			jwksHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []any{
+					map[string]any{
+						"kty": "RSA",
+						"use": "sig",
+						"alg": "RS256",
+						"kid": "k-rsa",
+						"n":   b64u(rsaKey.N.Bytes()),
+						"e":   b64u(big.NewInt(int64(rsaKey.E)).Bytes()),
+					},
+					map[string]any{
+						"kty": "RSA",
+						"use": "sig",
+						"alg": "RS256",
+						"kid": "k-weak",
+						"n":   b64u(weakRSA.N.Bytes()),
+						"e":   b64u(big.NewInt(int64(weakRSA.E)).Bytes()),
+					},
+					map[string]any{
+						"kty": "EC",
+						"use": "sig",
+						"alg": "ES256",
+						"kid": "k-ec",
+						"crv": "P-256",
+						"x":   b64u(pad32(ecKey.X.Bytes())),
+						"y":   b64u(pad32(ecKey.Y.Bytes())),
+					},
+					map[string]any{
+						"kty": "OKP",
+						"use": "sig",
+						"alg": "EdDSA",
+						"kid": "k-ed",
+						"crv": "Ed25519",
+						"x":   b64u(edPub),
+					},
+					map[string]any{
+						"kty": "RSA",
+						"use": "enc",
+						"alg": "RS256",
+						"kid": "k-enc",
+						"n":   b64u(rsaKey.N.Bytes()),
+						"e":   b64u(big.NewInt(int64(rsaKey.E)).Bytes()),
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer oidcSrv.Close()
+	srvURL = oidcSrv.URL
+
+	fixedNow := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	verifier, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:     srvURL,
+		Audience:      "oap-control",
+		AllowedGroups: []string{"platform-eng"},
+		Now:           func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validClaims := func() map[string]any {
+		return map[string]any{
+			"iss":    srvURL,
+			"aud":    []string{"other", "oap-control"},
+			"sub":    "alice@example.com",
+			"email":  "alice@example.com",
+			"groups": []string{"platform-eng"},
+			"iat":    fixedNow.Unix() - 10,
+			"exp":    fixedNow.Unix() + 300,
+		}
+	}
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		alg string
+		kid string
+		key any
+	}{
+		{"RS256", "k-rsa", rsaKey},
+		{"ES256", "k-ec", ecKey},
+		{"EdDSA", "k-ed", edPriv},
+	} {
+		tok := signJWTWithAlg(t, tc.alg, tc.kid, validClaims(), tc.key)
+		pr, verr := verifier.VerifyToken(ctx, tok)
+		if verr != nil || pr.Subject != "alice@example.com" || pr.Issuer != srvURL {
+			t.Fatalf("%s valid JWT failed: principal=%+v err=%v", tc.alg, pr, verr)
+		}
+	}
+
+	// Verify JWKS caching + unknown-kid cooldown prevented repeated JWKS hits on valid checks & unknown kid spam.
+	if hits := jwksHits.Load(); hits != 1 {
+		t.Fatalf("expected 1 cached JWKS fetch across 3 algorithms, got %d", hits)
+	}
+	for range 5 {
+		tokUnknown := signJWTWithAlg(t, "RS256", "k-missing", validClaims(), rsaKey)
+		if _, verr := verifier.VerifyToken(ctx, tokUnknown); !errors.Is(verr, security.ErrOIDCDenied) {
+			t.Fatalf("expected ErrOIDCDenied for missing kid, got %v", verr)
+		}
+	}
+	if hits := jwksHits.Load(); hits != 1 {
+		t.Fatalf("expected cooldown to prevent JWKS spam on unknown kid, got %d fetches", hits)
+	}
+
+	// Exhaustive negative security checks.
+	tampered := signJWTWithAlg(t, "RS256", "k-rsa", validClaims(), rsaKey)
+	tampered = tampered[:len(tampered)-4] + "AAAA"
+	cases := []struct {
+		name string
+		tok  string
+	}{
+		{"alg_none", signJWTWithAlg(t, "none", "k-rsa", validClaims(), nil)},
+		{"tampered_sig", tampered},
+		{"weak_rsa_1024", signJWTWithAlg(t, "RS256", "k-weak", validClaims(), weakRSA)},
+		{"enc_key_use", signJWTWithAlg(t, "RS256", "k-enc", validClaims(), rsaKey)},
+		{"alg_confusion", signJWTWithAlg(t, "ES256", "k-rsa", validClaims(), ecKey)},
+		{"expired", func() string {
+			c := validClaims()
+			c["exp"] = fixedNow.Unix() - 120
+			return signJWTWithAlg(t, "RS256", "k-rsa", c, rsaKey)
+		}()},
+		{"not_before_future", func() string {
+			c := validClaims()
+			c["nbf"] = fixedNow.Unix() + 180
+			return signJWTWithAlg(t, "RS256", "k-rsa", c, rsaKey)
+		}()},
+		{"wrong_issuer", func() string {
+			c := validClaims()
+			c["iss"] = "https://evil.example.com"
+			return signJWTWithAlg(t, "RS256", "k-rsa", c, rsaKey)
+		}()},
+		{"wrong_audience", func() string {
+			c := validClaims()
+			c["aud"] = "wrong-aud"
+			return signJWTWithAlg(t, "RS256", "k-rsa", c, rsaKey)
+		}()},
+		{"wrong_audience_array", func() string {
+			c := validClaims()
+			c["aud"] = []string{"wrong-aud"}
+			return signJWTWithAlg(t, "RS256", "k-rsa", c, rsaKey)
+		}()},
+		{"null_exp", func() string {
+			c := validClaims()
+			c["exp"] = nil
+			return signJWTWithAlg(t, "RS256", "k-rsa", c, rsaKey)
+		}()},
+		{"disallowed_group", func() string {
+			c := validClaims()
+			c["groups"] = []string{"guests"}
+			return signJWTWithAlg(t, "RS256", "k-rsa", c, rsaKey)
+		}()},
+		{"missing_exp", func() string {
+			c := validClaims()
+			delete(c, "exp")
+			return signJWTWithAlg(t, "RS256", "k-rsa", c, rsaKey)
+		}()},
+	}
+	for _, tc := range cases {
+		if _, verr := verifier.VerifyToken(ctx, tc.tok); !errors.Is(verr, security.ErrOIDCDenied) {
+			t.Fatalf("%s expected ErrOIDCDenied, got %v", tc.name, verr)
+		}
+	}
+
+	if _, nerr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: "http://oidc.example.com", Audience: "a"}); !errors.Is(nerr, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied for non-loopback HTTP OIDC issuer, got %v", nerr)
+	}
+
+	// Constructor validation boundaries, subjects allowlist, JWKS TTL expiry, discovery errors, and JWK bounds.
+	for _, badCfg := range []auth.OIDCConfig{
+		{IssuerURL: "", Audience: "a"},
+		{IssuerURL: "ftp://issuer.example.com", Audience: "a"},
+		{IssuerURL: "https://" + synthAuthToken(t, "u_") + "@issuer.example.com", Audience: "a"},
+		{IssuerURL: srvURL, Audience: ""},
+		{IssuerURL: srvURL, Audience: "a", JWKSURL: "http://evil.example.com/keys"},
+		{IssuerURL: srvURL, Audience: "a", ClockSkew: -time.Second},
+		{IssuerURL: srvURL, Audience: "a", ClockSkew: 5*time.Minute + time.Second},
+		{IssuerURL: srvURL, Audience: "a", JWKSTTL: -time.Second},
+	} {
+		if _, cerr := auth.NewOIDCVerifier(badCfg); cerr == nil {
+			t.Fatalf("expected invalid OIDCConfig %+v to fail", badCfg)
+		}
+	}
+
+	// Exact boundary ClockSkew=5m, explicit JWKSURL, AllowedSubjects, and TTL expiry refresh.
+	curNow := fixedNow
+	strictSubV, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:       srvURL,
+		Audience:        "oap-control",
+		JWKSURL:         srvURL + "/jwks.json",
+		AllowedSubjects: []string{"alice@example.com"},
+		AllowedGroups:   []string{"platform-eng"},
+		ClockSkew:       5 * time.Minute,
+		JWKSTTL:         2 * time.Minute,
+		Now:             func() time.Time { return curNow },
+	})
+	if err != nil {
+		t.Fatalf("NewOIDCVerifier with explicit JWKSURL and 5m skew failed: %v", err)
+	}
+	// Exact exp + skew equality accepted; exp + skew + 1 rejected.
+	skewClaims := validClaims()
+	skewClaims["aud"] = "oap-control"
+	skewClaims["exp"] = curNow.Unix() - 300
+	skewClaims["nbf"] = curNow.Unix() + 300
+	skewClaims["iat"] = curNow.Unix() + 300
+	if _, verr := strictSubV.VerifyToken(ctx, signJWTWithAlg(t, "RS256", "k-rsa", skewClaims, rsaKey)); verr != nil {
+		t.Fatalf("expected exact skew boundary claims to succeed, got %v", verr)
+	}
+	for _, tweak := range []func(map[string]any){
+		func(c map[string]any) { c["exp"] = curNow.Unix() - 301 },
+		func(c map[string]any) { c["nbf"] = curNow.Unix() + 301 },
+		func(c map[string]any) { c["iat"] = curNow.Unix() + 301 },
+		func(c map[string]any) { c["exp"] = -1 },
+		func(c map[string]any) { c["exp"] = "not-a-num" },
+		func(c map[string]any) { c["nbf"] = "bad" },
+		func(c map[string]any) { c["iat"] = "bad" },
+		func(c map[string]any) { c["sub"] = "bob@example.com" },
+		func(c map[string]any) { c["sub"] = "bob\n" },
+		func(c map[string]any) { delete(c, "aud") },
+	} {
+		c := validClaims()
+		tweak(c)
+		if _, verr := strictSubV.VerifyToken(ctx, signJWTWithAlg(t, "RS256", "k-rsa", c, rsaKey)); !errors.Is(verr, security.ErrOIDCDenied) {
+			t.Fatalf("expected ErrOIDCDenied for tweaked claims, got %v", verr)
+		}
+	}
+
+	// Advancing clock past JWKSTTL + cooldown refreshes JWKS again.
+	beforeHits := jwksHits.Load()
+	curNow = curNow.Add(3 * time.Minute)
+	if _, verr := strictSubV.VerifyToken(ctx, signJWTWithAlg(t, "RS256", "k-rsa", validClaims(), rsaKey)); verr != nil {
+		t.Fatalf("expected token verification after TTL refresh to pass, got %v", verr)
+	}
+	if jwksHits.Load() <= beforeHits {
+		t.Fatalf("expected JWKS refresh after JWKSTTL expiry")
+	}
+
+	// Malformed tokens, nil receiver, crit header, and mismatched sig shapes.
+	var nilVerifier *auth.OIDCVerifier
+	if _, verr := nilVerifier.VerifyToken(ctx, "a.b.c"); !errors.Is(verr, security.ErrOIDCDenied) {
+		t.Fatalf("nil verifier must fail with ErrOIDCDenied, got %v", verr)
+	}
+	critHdr := b64u([]byte(`{"alg":"RS256","kid":"k-rsa","crit":["exp"]}`))
+	critPay := b64u([]byte(`{"iss":"x"}`))
+	for _, badTok := range []string{
+		"",
+		strings.Repeat("a", 16*1024+1),
+		"bad token.b.c",
+		"a.b",
+		".b.c",
+		"a..c",
+		"a.b.",
+		"???.bbb.ccc",
+		b64u([]byte(`{"alg":"RS256"}`)) + ".???.ccc",
+		b64u([]byte(`{"alg":"RS256","kid":"k-rsa"}`)) + "." + critPay + ".???",
+		b64u([]byte(`not-json`)) + "." + critPay + "." + b64u([]byte("sig")),
+		critHdr + "." + critPay + "." + b64u([]byte("sig")),
+		b64u([]byte(`{"alg":"RS256"}`)) + "." + critPay + "." + b64u([]byte("sig")),
+		b64u([]byte(`{"alg":"EdDSA","kid":"k-ed"}`)) + "." + critPay + "." + b64u([]byte("short")),
+		b64u([]byte(`{"alg":"ES256","kid":"k-ec"}`)) + "." + critPay + "." + b64u([]byte("short")),
+		b64u([]byte(`{"alg":"ES256","kid":"k-rsa"}`)) + "." + critPay + "." + b64u(make([]byte, 64)),
+		b64u([]byte(`{"alg":"RS256","kid":"k-ed"}`)) + "." + critPay + "." + b64u([]byte("sig")),
+	} {
+		if _, verr := strictSubV.VerifyToken(ctx, badTok); !errors.Is(verr, security.ErrOIDCDenied) {
+			t.Fatalf("expected ErrOIDCDenied for malformed token %q, got %v", badTok, verr)
+		}
+	}
+
+	// Discovery failure modes: HTTP non-200, malformed JSON, wrong issuer, bad jwks_uri, and trailing slash issuer match.
+	if _, herr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: "http://192.0.2.10/issuer", Audience: "a"}); !errors.Is(herr, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied for non-loopback literal IP issuer, got %v", herr)
+	}
+	noGroupV, err := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: srvURL, Audience: "oap-control", Now: func() time.Time { return curNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noGroupClaims := validClaims()
+	delete(noGroupClaims, "groups")
+	if pr, verr := noGroupV.VerifyToken(ctx, signJWTWithAlg(t, "RS256", "k-rsa", noGroupClaims, rsaKey)); verr != nil || pr.Subject != "alice@example.com" {
+		t.Fatalf("expected verifier with empty AllowedGroups to accept token without groups claim, pr=%+v err=%v", pr, verr)
+	}
+
+	// Trailing-slash discovery issuer normalization + JWK alg mismatch rejection + exact TTL boundary.
+	var tsSrvURL string
+	tsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{"issuer": tsSrvURL + "/", "jwks_uri": tsSrvURL + "/keys"})
+		case "/keys":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []any{
+					map[string]any{"kty": "RSA", "use": "sig", "alg": "PS256", "kid": "k-ps256", "n": b64u(rsaKey.N.Bytes()), "e": b64u(big.NewInt(int64(rsaKey.E)).Bytes())},
+					map[string]any{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "k-rs-ok", "n": b64u(rsaKey.N.Bytes()), "e": b64u(big.NewInt(int64(rsaKey.E)).Bytes())},
+				},
+			})
+		}
+	}))
+	tsSrvURL = tsSrv.URL
+	tsV, terr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: tsSrvURL, Audience: "oap-control", Now: func() time.Time { return curNow }})
+	if terr != nil {
+		tsSrv.Close()
+		t.Fatal(terr)
+	}
+	slashClaims := validClaims()
+	slashClaims["iss"] = tsSrvURL
+	if _, verr := tsV.VerifyToken(ctx, signJWTWithAlg(t, "RS256", "k-rs-ok", slashClaims, rsaKey)); verr != nil {
+		tsSrv.Close()
+		t.Fatalf("expected discovery issuer with trailing slash to normalize and accept token: %v", verr)
+	}
+	if _, verr := tsV.VerifyToken(ctx, signJWTWithAlg(t, "RS256", "k-ps256", slashClaims, rsaKey)); !errors.Is(verr, security.ErrOIDCDenied) {
+		tsSrv.Close()
+		t.Fatalf("expected ErrOIDCDenied for JWK alg mismatch, got %v", verr)
+	}
+	tsSrv.Close()
+
+	for _, discMode := range []string{"http_500", "bad_json", "iss_mismatch", "bad_jwks_uri", "bad_jwks_keys"} {
+		var mURL string
+		mSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if discMode == "http_500" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			switch r.URL.Path {
+			case "/.well-known/openid-configuration":
+				switch discMode {
+				case "bad_json":
+					_, _ = w.Write([]byte("{bad"))
+				case "iss_mismatch":
+					_ = json.NewEncoder(w).Encode(map[string]any{"issuer": "https://wrong.example.com", "jwks_uri": mURL + "/keys"})
+				case "bad_jwks_uri":
+					_ = json.NewEncoder(w).Encode(map[string]any{"issuer": mURL, "jwks_uri": "http://remote.example.com/keys"})
+				case "bad_jwks_keys":
+					_ = json.NewEncoder(w).Encode(map[string]any{"issuer": mURL, "jwks_uri": mURL + "/keys"})
+				}
+			case "/keys":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"keys": []any{
+						map[string]any{"kty": "RSA", "use": "sig", "kid": ""},
+						map[string]any{"kty": "RSA", "use": "sig", "kid": "bad-rsa-e", "n": b64u(rsaKey.N.Bytes()), "e": b64u([]byte{2})},
+						map[string]any{"kty": "RSA", "use": "sig", "kid": "bad-rsa-e5", "n": b64u(rsaKey.N.Bytes()), "e": b64u([]byte{1, 0, 0, 0, 1})},
+						map[string]any{"kty": "EC", "use": "sig", "kid": "bad-ec-crv", "crv": "P-384"},
+						map[string]any{"kty": "EC", "use": "sig", "kid": "bad-ec-pt", "crv": "P-256", "x": b64u(make([]byte, 32)), "y": b64u(make([]byte, 32))},
+						map[string]any{"kty": "EC", "use": "sig", "kid": "bad-ec-len", "crv": "P-256", "x": b64u([]byte{1}), "y": b64u([]byte{2})},
+						map[string]any{"kty": "OKP", "use": "sig", "kid": "bad-okp-crv", "crv": "Ed448"},
+						map[string]any{"kty": "OKP", "use": "sig", "kid": "bad-okp-len", "crv": "Ed25519", "x": b64u([]byte{1, 2, 3})},
+					},
+				})
+			}
+		}))
+		mURL = mSrv.URL
+		badV, verr := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: mURL, Audience: "oap", Now: func() time.Time { return fixedNow }})
+		if verr == nil {
+			tok := signJWTWithAlg(t, "RS256", "bad-rsa-e", validClaims(), rsaKey)
+			if _, verifyErr := badV.VerifyToken(ctx, tok); verifyErr == nil {
+				mSrv.Close()
+				t.Fatalf("expected discovery mode %s to fail", discMode)
+			}
+		}
+		mSrv.Close()
+	}
+
+	// Localhost case-insensitive HTTP issuer allowed cleanly.
+	if _, err := auth.NewOIDCVerifier(auth.OIDCConfig{IssuerURL: "http://LOCALHOST:8080/", Audience: "a"}); err != nil {
+		t.Fatalf("expected loopback LOCALHOST HTTP issuer to be allowed, got %v", err)
+	}
+}
+
+func TestGitHubUserAndAppTokenProviders(t *testing.T) {
+	appPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(appPriv),
+	})
+
+	now := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	var oauthCalls atomic.Int32
+	var appCalls atomic.Int32
+	initRefresh := synthAuthToken(t, "ghr_")
+	rotatedAccess := synthAuthToken(t, "ghu_")
+	rotatedRefresh := synthAuthToken(t, "ghr_")
+	clientSec := synthAuthToken(t, "csec_")
+	instTok := synthAuthToken(t, "ghs_")
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/login/oauth/access_token":
+			oauthCalls.Add(1)
+			if !strings.Contains(string(body), "refresh_token="+initRefresh) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  rotatedAccess,
+				"refresh_token": rotatedRefresh,
+				"expires_in":    3600,
+			})
+		case "/app/installations/77/access_tokens":
+			appCalls.Add(1)
+			authHdr := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			parts := strings.Split(authHdr, ".")
+			if len(parts) != 3 {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			h := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+			sig, _ := base64.RawURLEncoding.DecodeString(parts[2])
+			if rsa.VerifyPKCS1v15(&appPriv.PublicKey, crypto.SHA256, h[:], sig) != nil {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      instTok,
+				"expires_at": now.Add(30 * time.Minute).Format(time.RFC3339),
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	// 1. Delegated user-to-server token refreshes via OAuth refresh_token and caches until expiry.
+	userProv, err := auth.NewGitHubUserTokenProvider(auth.GitHubUserTokenConfig{
+		ClientID:     "Iv1.client",
+		ClientSecret: clientSec,
+		RefreshToken: initRefresh,
+		OAuthBaseURL: ghSrv.URL,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok1, err := userProv.Token(context.Background())
+	if err != nil || tok1 != rotatedAccess {
+		t.Fatalf("expected rotated ghu token, got %q err=%v", tok1, err)
+	}
+	tok2, err := userProv.Token(context.Background())
+	if err != nil || tok2 != tok1 || oauthCalls.Load() != 1 {
+		t.Fatalf("expected cached user token with 1 HTTP call, got tok=%q calls=%d err=%v", tok2, oauthCalls.Load(), err)
+	}
+
+	// 2. GitHub App signs RS256 JWT and mints cached installation token.
+	appProv, err := auth.NewGitHubAppTokenProvider(auth.GitHubAppConfig{
+		AppID:          42,
+		InstallationID: 77,
+		PrivateKeyPEM:  pemBytes,
+		APIBaseURL:     ghSrv.URL,
+		Repositories:   []string{"open-agent-platform"},
+		Permissions:    map[string]string{"pull_requests": "write"},
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	itok1, err := appProv.Token(context.Background())
+	if err != nil || itok1 != instTok {
+		t.Fatalf("expected installation token, got %q err=%v", itok1, err)
+	}
+	itok2, err := appProv.Token(context.Background())
+	if err != nil || itok2 != itok1 || appCalls.Load() != 1 {
+		t.Fatalf("expected cached installation token with 1 HTTP call, got tok=%q calls=%d err=%v", itok2, appCalls.Load(), err)
+	}
+}
+
+func FuzzOIDCVerifyToken(f *testing.F) {
+	f.Add("")
+	f.Add("a.b.c")
+	f.Add("eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.sig")
+	f.Fuzz(func(_ *testing.T, tok string) {
+		v, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+			IssuerURL: "https://issuer.example.com",
+			Audience:  "oap",
+			JWKSURL:   "https://127.0.0.1:0/jwks",
+		})
+		if err != nil {
+			return
+		}
+		_, _ = v.VerifyToken(context.Background(), tok)
+	})
+}

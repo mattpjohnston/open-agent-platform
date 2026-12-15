@@ -1,0 +1,391 @@
+// Package bench implements clean-room A/B replay and three-way verification scorers.
+package bench
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+)
+
+const (
+	defaultScorerTimeout   = 2 * time.Minute
+	maxScorerInputDiffLen  = 4 << 20
+	maxScorerPluginOutLen  = 2 << 20
+	maxVerifyCmdOutputLen  = 256 << 10
+	defaultVerifyScorerCmd = "verify"
+)
+
+// ScoreInput supplies clean-room replay artifacts to a three-way Scorer.
+type ScoreInput struct {
+	BenchID   string
+	Variant   domain.BenchVariant
+	Snapshot  domain.RunSnapshot
+	WorkDir   string
+	DiffPatch []byte
+	ExitCode  int
+	Duration  time.Duration
+	Events    []domain.Event
+}
+
+// Scorer evaluates one replay variant and returns a FAIL, AMBIGUOUS, or PASS verdict.
+type Scorer interface {
+	Name() string
+	Score(ctx context.Context, input ScoreInput) (domain.ScorerResult, error)
+}
+
+// VerifyScorer executes the recorded snapshot verify command inside the isolated variant workspace.
+type VerifyScorer struct {
+	Timeout  time.Duration
+	Backstop *security.SecretBackstop
+	Canary   *security.Canary
+}
+
+// Name returns "verify".
+func (v VerifyScorer) Name() string {
+	return defaultVerifyScorerCmd
+}
+
+// Score executes input.Snapshot.VerifyCmd inside input.WorkDir and converts exit 0 -> PASS, non-zero -> FAIL.
+func (v VerifyScorer) Score(ctx context.Context, input ScoreInput) (domain.ScorerResult, error) {
+	verifyCmd := strings.TrimSpace(input.Snapshot.VerifyCmd)
+	if verifyCmd == "" {
+		return domain.ScorerResult{
+			Scorer:         v.Name(),
+			Verdict:        domain.VerdictAmbiguous,
+			Score:          0.5,
+			Summary:        "no verify command recorded in snapshot",
+			NeedsHumanGate: true,
+		}, nil
+	}
+	if strings.TrimSpace(input.WorkDir) == "" {
+		return domain.ScorerResult{}, security.InvalidInputError("verify scorer requires non-empty work_dir")
+	}
+	if err := security.VerifyWorkspaceNoSymlinkEscape(input.WorkDir); err != nil {
+		return domain.ScorerResult{}, err
+	}
+	backstop := v.Backstop
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	if err := backstop.Check([]byte(verifyCmd)); err != nil {
+		return domain.ScorerResult{}, err
+	}
+
+	timeout := v.Timeout
+	if timeout <= 0 {
+		timeout = defaultScorerTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, "sh", "-c", verifyCmd) //nolint:gosec // replay host-trusted snapshot verify_cmd inside isolated workspace (2026-12-15)
+	cmd.Dir = input.WorkDir
+	cmd.Env = sanitizedSubprocessEnv(input.WorkDir, nil, nil, backstop)
+
+	var combined limitedBuffer
+	combined.limit = maxVerifyCmdOutputLen
+	cmd.Stdout = &combined
+	cmd.Stderr = &combined
+
+	err := cmd.Run()
+	rawOut := combined.buf.Bytes()
+	if berr := backstop.Check(rawOut); berr != nil {
+		return domain.ScorerResult{}, berr
+	}
+	if v.Canary != nil {
+		if cerr := v.Canary.Scan(rawOut); cerr != nil {
+			return domain.ScorerResult{}, cerr
+		}
+	}
+
+	if err == nil {
+		return domain.ScorerResult{
+			Scorer:  v.Name(),
+			Verdict: domain.VerdictPass,
+			Score:   1.0,
+			Summary: "verify command succeeded",
+		}, nil
+	}
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return domain.ScorerResult{
+			Scorer:  v.Name(),
+			Verdict: domain.VerdictFail,
+			Score:   0.0,
+			Summary: "verify command timed out",
+		}, nil
+	}
+	return domain.ScorerResult{
+		Scorer:  v.Name(),
+		Verdict: domain.VerdictFail,
+		Score:   0.0,
+		Summary: "verify command failed",
+	}, nil
+}
+
+// CommandScorer delegates variant scoring to an out-of-process oap.plugin.v1 JSON-over-stdio executable.
+type CommandScorer struct {
+	ScorerName string
+	Command    []string
+	PassEnv    []string
+	Env        []string
+	Timeout    time.Duration
+	Backstop   *security.SecretBackstop
+	Canary     *security.Canary
+}
+
+type scorerPluginRequest struct {
+	Protocol   string              `json:"protocol"`
+	Op         string              `json:"op"`
+	BenchID    string              `json:"bench_id"`
+	Variant    domain.BenchVariant `json:"variant"`
+	Snapshot   domain.RunSnapshot  `json:"snapshot"`
+	WorkDir    string              `json:"work_dir,omitempty"`
+	Diff       string              `json:"diff,omitempty"`
+	ExitCode   int                 `json:"exit_code"`
+	DurationMS int64               `json:"duration_ms"`
+	Events     []domain.Event      `json:"events,omitempty"`
+}
+
+type scorerPluginResponse struct {
+	Protocol       string            `json:"protocol"`
+	Scorer         string            `json:"scorer,omitempty"`
+	Verdict        domain.Verdict    `json:"verdict"`
+	Score          float64           `json:"score"`
+	Summary        string            `json:"summary,omitempty"`
+	NeedsHumanGate bool              `json:"needs_human_gate,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	Error          string            `json:"error,omitempty"`
+}
+
+// Name returns the configured scorer plugin name or "command".
+func (c *CommandScorer) Name() string {
+	if c != nil && strings.TrimSpace(c.ScorerName) != "" {
+		return strings.TrimSpace(c.ScorerName)
+	}
+	if c != nil && len(c.Command) > 0 && strings.TrimSpace(c.Command[0]) != "" {
+		return filepath.Base(strings.TrimSpace(c.Command[0]))
+	}
+	return "command"
+}
+
+// Score invokes the external scorer plugin and validates its oap.plugin.v1 three-way response fail-closed.
+func (c *CommandScorer) Score(ctx context.Context, input ScoreInput) (domain.ScorerResult, error) {
+	if c == nil || len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
+		return domain.ScorerResult{}, security.InvalidInputError("scorer plugin command must not be empty")
+	}
+	backstop := c.Backstop
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+
+	diffBytes := input.DiffPatch
+	if len(diffBytes) > maxScorerInputDiffLen {
+		diffBytes = diffBytes[:maxScorerInputDiffLen]
+	}
+	if err := backstop.Check(diffBytes); err != nil {
+		return domain.ScorerResult{}, err
+	}
+	if c.Canary != nil {
+		if err := c.Canary.Scan(diffBytes); err != nil {
+			return domain.ScorerResult{}, err
+		}
+	}
+
+	reqPayload := scorerPluginRequest{
+		Protocol:   domain.PluginProtocol,
+		Op:         "score",
+		BenchID:    input.BenchID,
+		Variant:    input.Variant,
+		Snapshot:   input.Snapshot,
+		WorkDir:    input.WorkDir,
+		Diff:       string(diffBytes),
+		ExitCode:   input.ExitCode,
+		DurationMS: input.Duration.Milliseconds(),
+		Events:     input.Events,
+	}
+	reqJSON, err := json.Marshal(reqPayload)
+	if err != nil {
+		return domain.ScorerResult{}, security.InvalidInputError("cannot serialize scorer plugin request")
+	}
+	if err := backstop.Check(reqJSON); err != nil {
+		return domain.ScorerResult{}, err
+	}
+	if c.Canary != nil {
+		if err := c.Canary.Scan(reqJSON); err != nil {
+			return domain.ScorerResult{}, err
+		}
+	}
+
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = defaultScorerTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, c.Command[0], c.Command[1:]...) //nolint:gosec // host-configured external scorer plugin (2026-12-15)
+	cmd.Stdin = bytes.NewReader(reqJSON)
+	cmd.Env = sanitizedSubprocessEnv(input.WorkDir, c.PassEnv, c.Env, backstop)
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return domain.ScorerResult{}, security.ScorerFailedError("cannot open scorer plugin stdout pipe")
+	}
+	var stderrBuf limitedBuffer
+	stderrBuf.limit = 64 << 10
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return domain.ScorerResult{}, security.ScorerFailedError("failed to start scorer plugin process")
+	}
+
+	outBytes, readErr := io.ReadAll(io.LimitReader(stdoutPipe, maxScorerPluginOutLen+1))
+	waitErr := cmd.Wait()
+
+	if err := scanOutputSecurity(stderrBuf.buf.Bytes(), backstop, c.Canary); err != nil {
+		return domain.ScorerResult{}, err
+	}
+	if err := scanOutputSecurity(outBytes, backstop, c.Canary); err != nil {
+		return domain.ScorerResult{}, err
+	}
+	if readErr != nil {
+		return domain.ScorerResult{}, security.ScorerFailedError("failed reading scorer plugin stdout")
+	}
+	if len(outBytes) > maxScorerPluginOutLen {
+		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin output exceeded size limit")
+	}
+	if waitErr != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin timed out")
+		}
+		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin process failed")
+	}
+
+	return parseScorerPluginResponse(outBytes, c.Name(), backstop, c.Canary)
+}
+
+func scanOutputSecurity(raw []byte, backstop *security.SecretBackstop, canary *security.Canary) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	if backstop != nil {
+		if err := backstop.Check(raw); err != nil {
+			return err
+		}
+	}
+	if canary != nil {
+		if err := canary.Scan(raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseScorerPluginResponse(raw []byte, defaultName string, backstop *security.SecretBackstop, canary *security.Canary) (domain.ScorerResult, error) {
+	if err := scanOutputSecurity(raw, backstop, canary); err != nil {
+		return domain.ScorerResult{}, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin returned empty output")
+	}
+	if len(raw) > maxScorerPluginOutLen {
+		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin output exceeded size limit")
+	}
+
+	var resp scorerPluginResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return domain.ScorerResult{}, security.ScorerFailedError("malformed scorer plugin response")
+	}
+	if resp.Protocol != domain.PluginProtocol {
+		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin protocol mismatch")
+	}
+	if strings.TrimSpace(resp.Error) != "" {
+		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin reported failure")
+	}
+	if !resp.Verdict.Valid() {
+		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin returned invalid verdict")
+	}
+	scorerName := strings.TrimSpace(resp.Scorer)
+	if scorerName == "" {
+		scorerName = strings.TrimSpace(defaultName)
+	}
+	if scorerName == "" {
+		scorerName = "command"
+	}
+
+	res := domain.ScorerResult{
+		Scorer:         scorerName,
+		Verdict:        resp.Verdict,
+		Score:          resp.Score,
+		Summary:        resp.Summary,
+		NeedsHumanGate: resp.NeedsHumanGate || resp.Verdict == domain.VerdictAmbiguous,
+		Metadata:       resp.Metadata,
+	}
+	if err := res.Validate(); err != nil {
+		return domain.ScorerResult{}, security.ScorerFailedError("scorer plugin returned invalid result")
+	}
+	return res, nil
+}
+
+func sanitizedSubprocessEnv(workDir string, passEnv, explicit []string, backstop *security.SecretBackstop) []string {
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + workDir,
+		"TMPDIR=" + workDir,
+		"LC_ALL=C.UTF-8",
+		"LANG=C.UTF-8",
+	}
+	for _, key := range passEnv {
+		k := strings.TrimSpace(key)
+		if k == "" {
+			continue
+		}
+		if val, ok := os.LookupEnv(k); ok {
+			if backstop != nil && backstop.Check([]byte(val)) != nil {
+				continue
+			}
+			env = append(env, k+"="+val)
+		}
+	}
+	for _, entry := range explicit {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			continue
+		}
+		if backstop != nil && backstop.Check([]byte(entry)) != nil {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return env
+}
+
+type limitedBuffer struct {
+	limit int
+	buf   bytes.Buffer
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}

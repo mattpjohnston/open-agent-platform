@@ -36,6 +36,10 @@ var (
 	ErrMCPDenied = errors.New("mcp denied")
 	// ErrWebhookDenied indicates webhook authentication, signature, or replay validation failed.
 	ErrWebhookDenied = errors.New("webhook denied")
+	// ErrScorerFailed indicates a benchmark scorer failed, timed out, or emitted invalid output.
+	ErrScorerFailed = errors.New("scorer failed")
+	// ErrOIDCDenied indicates enterprise OIDC/JWT or delegated token validation failed.
+	ErrOIDCDenied = errors.New("oidc authentication denied")
 )
 
 // BoundaryError reports a classified failure without echoing raw untrusted inputs,
@@ -157,4 +161,14 @@ func MCPDeniedError(reason string) *BoundaryError {
 // WebhookDeniedError returns a value-free webhook authentication or replay rejection.
 func WebhookDeniedError(reason string) *BoundaryError {
 	return NewBoundaryError(ErrWebhookDenied, "webhook_denied", reason)
+}
+
+// ScorerFailedError returns a value-free benchmark scorer failure description.
+func ScorerFailedError(reason string) *BoundaryError {
+	return NewBoundaryError(ErrScorerFailed, "scorer_failed", reason)
+}
+
+// OIDCDeniedError returns a value-free OIDC JWT/JWKS or delegated token rejection.
+func OIDCDeniedError(reason string) *BoundaryError {
+	return NewBoundaryError(ErrOIDCDenied, "oidc_denied", reason)
 }

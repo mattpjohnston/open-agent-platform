@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/auth"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/scm"
@@ -16,28 +20,37 @@ import (
 )
 
 type publishOptions struct {
-	runID          string
-	repo           string
-	remote         string
-	branch         string
-	baseBranch     string
-	title          string
-	body           string
-	draft          bool
-	publisherName  string
-	publisherCmd   []string
-	githubAPI      string
-	githubRepo     string
-	githubTokenEnv string
-	verifyCmd      string
-	mode           string
-	assignee       string
-	channel        string
-	gateKind       string
-	gateReason     string
-	recordsDir     string
-	auditLogPath   string
-	stateDir       string
+	runID                      string
+	repo                       string
+	remote                     string
+	branch                     string
+	baseBranch                 string
+	title                      string
+	body                       string
+	draft                      bool
+	publisherName              string
+	publisherCmd               []string
+	githubAPI                  string
+	githubRepo                 string
+	githubTokenEnv             string
+	githubAppID                int64
+	githubAppInstallID         int64
+	githubAppKeyFile           string
+	githubAppKeyEnv            string
+	githubOAuthClientID        string
+	githubOAuthClientSecretEnv string
+	githubOAuthRefreshTokenEnv string
+	githubOAuthTokenEnv        string
+	githubOAuthBaseURL         string
+	verifyCmd                  string
+	mode                       string
+	assignee                   string
+	channel                    string
+	gateKind                   string
+	gateReason                 string
+	recordsDir                 string
+	auditLogPath               string
+	stateDir                   string
 }
 
 func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
@@ -65,6 +78,15 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.githubAPI, "github-api", "", "GitHub or GHES API base URL")
 	cmd.Flags().StringVar(&opts.githubRepo, "github-repo", "", "GitHub owner/repo slug")
 	cmd.Flags().StringVar(&opts.githubTokenEnv, "github-token-env", "GITHUB_TOKEN", "host env var name holding GitHub token")
+	cmd.Flags().Int64Var(&opts.githubAppID, "github-app-id", 0, "optional GitHub App ID for installation token minting")
+	cmd.Flags().Int64Var(&opts.githubAppInstallID, "github-app-installation-id", 0, "GitHub App installation ID")
+	cmd.Flags().StringVar(&opts.githubAppKeyFile, "github-app-key-file", "", "path to GitHub App RSA private key PEM file")
+	cmd.Flags().StringVar(&opts.githubAppKeyEnv, "github-app-key-env", "", "host env var holding GitHub App RSA private key PEM")
+	cmd.Flags().StringVar(&opts.githubOAuthClientID, "github-oauth-client-id", "", "optional delegated GitHub OAuth / App client ID for user-to-server refresh")
+	cmd.Flags().StringVar(&opts.githubOAuthClientSecretEnv, "github-oauth-client-secret-env", "", "host env var holding GitHub OAuth client secret")
+	cmd.Flags().StringVar(&opts.githubOAuthRefreshTokenEnv, "github-oauth-refresh-token-env", "", "host env var holding GitHub OAuth refresh token")
+	cmd.Flags().StringVar(&opts.githubOAuthTokenEnv, "github-oauth-token-env", "", "optional host env var holding initial delegated user-to-server token")
+	cmd.Flags().StringVar(&opts.githubOAuthBaseURL, "github-oauth-base-url", "", "GitHub OAuth base URL (defaults to https://github.com)")
 	cmd.Flags().StringVar(&opts.verifyCmd, "verify", "", "override repo verification command executed without SCM credentials")
 	cmd.Flags().StringVar(&opts.mode, "mode", "", "override governance mode (craft|chore)")
 	cmd.Flags().StringVar(&opts.assignee, "assignee", "", "human assignee used for PacingBudget checks")
@@ -180,12 +202,21 @@ func buildPublisher(opts publishOptions, backstop *security.SecretBackstop) (scm
 		if targetRepo == "" {
 			targetRepo = strings.TrimSpace(opts.repo)
 		}
-		return &scm.GitHubPublisher{
+		pub := &scm.GitHubPublisher{
 			APIBaseURL:  apiURL,
-			Token:       strings.TrimSpace(os.Getenv(tokEnv)),
 			DefaultRepo: targetRepo,
 			Backstop:    backstop,
-		}, targetRepo, nil
+		}
+		tokProvider, perr := buildGitHubTokenProvider(opts, apiURL)
+		if perr != nil {
+			return nil, "", perr
+		}
+		if tokProvider != nil {
+			pub.TokenProvider = tokProvider
+		} else {
+			pub.Token = strings.TrimSpace(os.Getenv(tokEnv))
+		}
+		return pub, targetRepo, nil
 	case "command":
 		if len(opts.publisherCmd) == 0 {
 			return nil, "", security.InvalidInputError("--publisher=command requires --publisher-cmd")
@@ -197,4 +228,102 @@ func buildPublisher(opts publishOptions, backstop *security.SecretBackstop) (scm
 	default:
 		return nil, "", security.InvalidInputError("unsupported --publisher backend")
 	}
+}
+
+func buildGitHubTokenProvider(opts publishOptions, apiURL string) (func(context.Context) (string, error), error) {
+	appID := opts.githubAppID
+	if appID == 0 {
+		if raw := strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_ID")); raw != "" {
+			parsed, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return nil, security.InvalidInputError("invalid OAP_GITHUB_APP_ID")
+			}
+			appID = parsed
+		}
+	}
+	installID := opts.githubAppInstallID
+	if installID == 0 {
+		if raw := strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_INSTALLATION_ID")); raw != "" {
+			parsed, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return nil, security.InvalidInputError("invalid OAP_GITHUB_APP_INSTALLATION_ID")
+			}
+			installID = parsed
+		}
+	}
+	oauthClientID := strings.TrimSpace(opts.githubOAuthClientID)
+	if oauthClientID == "" {
+		oauthClientID = strings.TrimSpace(os.Getenv("OAP_GITHUB_OAUTH_CLIENT_ID"))
+	}
+
+	hasApp := appID > 0 || installID > 0 || strings.TrimSpace(opts.githubAppKeyFile) != "" || strings.TrimSpace(opts.githubAppKeyEnv) != ""
+	hasOAuth := oauthClientID != "" || strings.TrimSpace(opts.githubOAuthRefreshTokenEnv) != "" || strings.TrimSpace(opts.githubOAuthTokenEnv) != ""
+	if hasApp && hasOAuth {
+		return nil, security.InvalidInputError("cannot combine --github-app-* and --github-oauth-* token sources")
+	}
+
+	if hasApp {
+		keyPath := strings.TrimSpace(opts.githubAppKeyFile)
+		if keyPath == "" {
+			keyPath = strings.TrimSpace(os.Getenv("OAP_GITHUB_APP_KEY_FILE"))
+		}
+		var pemBytes []byte
+		if keyPath != "" {
+			absKey, err := filepath.Abs(keyPath)
+			if err != nil {
+				return nil, security.InvalidInputError("cannot resolve github app private key path")
+			}
+			if err := security.VerifyPathWithinRoot(filepath.Dir(absKey), filepath.Base(absKey)); err != nil {
+				return nil, err
+			}
+			raw, err := os.ReadFile(absKey) //nolint:gosec // symlink-verified host GitHub App PEM key file (2026-12-15)
+			if err != nil {
+				return nil, security.InvalidInputError("cannot read github app private key file")
+			}
+			pemBytes = raw
+		} else if keyEnv := strings.TrimSpace(opts.githubAppKeyEnv); keyEnv != "" {
+			pemBytes = []byte(os.Getenv(keyEnv))
+		}
+		prov, err := auth.NewGitHubAppTokenProvider(auth.GitHubAppConfig{
+			AppID:          appID,
+			InstallationID: installID,
+			PrivateKeyPEM:  pemBytes,
+			APIBaseURL:     apiURL,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return prov.Token, nil
+	}
+
+	if hasOAuth {
+		secret, err := readOptionalEnvToken(opts.githubOAuthClientSecretEnv)
+		if err != nil {
+			return nil, err
+		}
+		refreshTok, err := readOptionalEnvToken(opts.githubOAuthRefreshTokenEnv)
+		if err != nil {
+			return nil, err
+		}
+		initTok, err := readOptionalEnvToken(opts.githubOAuthTokenEnv)
+		if err != nil {
+			return nil, err
+		}
+		baseURL := strings.TrimSpace(opts.githubOAuthBaseURL)
+		if baseURL == "" {
+			baseURL = strings.TrimSpace(os.Getenv("GITHUB_OAUTH_BASE_URL"))
+		}
+		prov, err := auth.NewGitHubUserTokenProvider(auth.GitHubUserTokenConfig{
+			ClientID:     oauthClientID,
+			ClientSecret: secret,
+			InitialToken: initTok,
+			RefreshToken: refreshTok,
+			OAuthBaseURL: baseURL,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return prov.Token, nil
+	}
+	return nil, nil
 }

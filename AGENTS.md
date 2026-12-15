@@ -4,8 +4,8 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 
 ## Layout
 
-- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `schedule`, `spawn`, `steer`, `--json`).
-- `internal/domain`: Pure zero-I/O value types, lifecycle state machines, and refinement types (`RunID`, `GateID`, `WorkerID`, `ScheduleID`, `TriggerID`, `SafeRelPath`, `ValidPolicy`).
+- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `schedule`, `spawn`, `steer`, `bench`, `--json`).
+- `internal/domain`: Pure zero-I/O value types, lifecycle state machines, and refinement types (`RunID`, `GateID`, `WorkerID`, `ScheduleID`, `TriggerID`, `BenchID`, `SafeRelPath`, `ValidPolicy`, `RunSnapshot`, `ScorerResult`, `BenchReport`).
 - `internal/security`: Linear-time RE2 `SecretBackstop`, egress symlink/canary checks, value-free errors, runtime `CheckInvariant`, JSONL `AuditLog`.
 - `internal/proxy`: Host UDS proxy, provider registry, YAML `oap.yaml`, `oap.plugin.v1` signer hook, chore circuit breaker, `mcp_proxy.go` UDS MCP mediator, `oap shim`.
 - `internal/store`: Pure-Go SQLite WAL store (`modernc.org/sqlite`), JSONL transcripts, verified diffs, gates, schedules, steer messages, and webhook deliveries.
@@ -14,6 +14,9 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 - `internal/gate`: Diff path-scope guard, `PacingBudget` backpressure, `publish_window` evaluator, typed human-attention queue.
 - `internal/scm`: Pluggable publishers (`git-local`, `github` with host `GIT_ASKPASS`, `oap.plugin.v1` `command`) and split-credential publish pipeline.
 - `internal/control`: Self-hosted `oap server` (HTTP/SSE/WebSocket), outbound-only `oap worker`, `craft > chore` `PriorityQueue`, HMAC webhooks, `CronScheduler`, `--repos` fan-out, and `spawn`/`steer`.
+- `internal/auth`: Zero-dep OIDC RS256/ES256/EdDSA JWT/JWKS verifier and delegated GitHub App / OAuth token exchange providers.
+- `internal/telemetry`: Pure stdlib OTLP/HTTP GenAI trace span exporter with SecretBackstop and Canary scrubbing.
+- `internal/bench`: Clean-room `BaseCommit` detached A/B replay engine and three-way (`PASS`/`AMBIGUOUS`/`FAIL`) `verify` + `oap.plugin.v1` scorers.
 - `internal/ui` & `web/`: Rust `wasm32-unknown-unknown` (`web/wasm`) + strict TypeScript session viewer built via `./scripts/build-web` and embedded with `//go:embed`.
 - `tools/`, `formal/smt/`, `evals/`: AST checks (`archcheck`, `codemod`, `mutate`), Z3 SMT-LIB2 proofs (`./scripts/verify-formal`), and eval suite (`./scripts/eval`).
 

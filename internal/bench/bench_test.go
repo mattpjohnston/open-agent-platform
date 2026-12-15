@@ -1,0 +1,510 @@
+package bench_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/bench"
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/gate"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
+	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
+)
+
+func initTestRepoWithTwoCommits(t *testing.T) (repo string, baseSHA string) {
+	t.Helper()
+	repo = t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git repo init (2026-12-15)
+		cmd.Dir = repo
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"GIT_AUTHOR_NAME=OAP Bench",
+			"GIT_AUTHOR_EMAIL=bench@example.com",
+			"GIT_COMMITTER_NAME=OAP Bench",
+			"GIT_COMMITTER_EMAIL=bench@example.com",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "version.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "version.txt")
+	runGit("commit", "--no-gpg-sign", "-m", "base v1")
+	baseSHA = runGit("rev-parse", "HEAD")
+
+	// Advance HEAD beyond baseSHA to verify replay checks out pinned BaseCommit, not live main HEAD.
+	if err := os.WriteFile(filepath.Join(repo, "version.txt"), []byte("v2-moved-head\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "version.txt")
+	runGit("commit", "--no-gpg-sign", "-m", "newer v2")
+	_ = runGit("rev-parse", "HEAD")
+	return repo, baseSHA
+}
+
+func seedRunAndSnapshot(t *testing.T, st store.Store, snap domain.RunSnapshot) {
+	t.Helper()
+	now := snap.RecordedAt
+	if err := st.CreateRun(context.Background(), domain.Run{
+		ID:        snap.RunID,
+		Repo:      snap.Repo,
+		Mode:      snap.Mode,
+		Status:    domain.RunStatusSucceeded,
+		Harness:   snap.Harness,
+		Runner:    snap.Runner,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSnapshot(context.Background(), snap); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplayABIsolationThreeWayScorersAndGates(t *testing.T) {
+	repo, baseSHA := initTestRepoWithTwoCommits(t)
+	now := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "bench.db"), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	snap := domain.RunSnapshot{
+		RunID:      "run-src-1",
+		Repo:       repo,
+		BaseCommit: baseSHA,
+		Mode:       domain.RunModeCraft,
+		Harness:    "exec",
+		Runner:     "direct",
+		Command:    []string{"cat", "version.txt"},
+		Prompt:     "verify pinned v1 checkout",
+		VerifyCmd:  "grep -qx v1 version.txt",
+		RecordedAt: now,
+	}
+	seedRunAndSnapshot(t, st, snap)
+
+	var otlpMu sync.Mutex
+	var otlpBodies [][]byte
+	otlpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := new(bytes.Buffer)
+		_, _ = b.ReadFrom(r.Body)
+		otlpMu.Lock()
+		otlpBodies = append(otlpBodies, b.Bytes())
+		otlpMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otlpSrv.Close()
+
+	exp, err := telemetry.NewOTLPExporter(telemetry.OTLPConfig{
+		Endpoint:      otlpSrv.URL + "/v1/traces",
+		ServiceName:   "oap-bench-test",
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = exp.Shutdown(shutCtx)
+	}()
+
+	// External oap.plugin.v1 scorer returning PASS, AMBIGUOUS, or FAIL by variant name.
+	scorerScript := filepath.Join(t.TempDir(), "scorer.py")
+	scriptBody := `#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+vname = req["variant"]["name"]
+if vname == "arm-pass":
+    print(json.dumps({"protocol": "oap.plugin.v1", "scorer": "ext", "verdict": "PASS", "score": 1.0, "summary": "clean"}))
+elif vname == "arm-ambig":
+    print(json.dumps({"protocol": "oap.plugin.v1", "scorer": "ext", "verdict": "AMBIGUOUS", "score": 0.5, "summary": "needs human", "needs_human_gate": True}))
+else:
+    print(json.dumps({"protocol": "oap.plugin.v1", "scorer": "ext", "verdict": "FAIL", "score": 0.0, "summary": "rejected"}))
+`
+	if err := os.WriteFile(scorerScript, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // test fixture external scorer script (2026-12-15)
+		t.Fatal(err)
+	}
+
+	// Config YAML for variants testing LoadVariantsFile, env, and unified repo_patch.
+	variantsYAML := filepath.Join(t.TempDir(), "variants.yaml")
+	yamlContent := `variants:
+  - name: arm-pass
+    harness: exec
+    provider: openai
+    model: test-model-a
+    command: ["sh", "-c", "grep -qx v1 version.txt && echo arm-a > marker.txt"]
+  - name: arm-ambig
+    harness: exec
+    provider: anthropic
+    model: test-model-b
+    command: ["sh", "-c", "grep -qx v1 version.txt && echo arm-b > marker.txt"]
+  - name: arm-patched-fail
+    harness: exec
+    command: ["sh", "-c", "grep -qx v1-patched version.txt"]
+    repo_patch: |
+      diff --git a/version.txt b/version.txt
+      --- a/version.txt
+      +++ b/version.txt
+      @@ -1 +1 @@
+      -v1
+      +v1-patched
+`
+	if err := os.WriteFile(variantsYAML, []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	variants, err := bench.LoadVariantsFile(variantsYAML, nil)
+	if err != nil {
+		t.Fatalf("LoadVariantsFile: %v", err)
+	}
+
+	gq := gate.NewQueue(st, nil, func() time.Time { return now })
+	replayer, err := bench.NewReplayer(bench.ReplayerConfig{
+		Store:     st,
+		Gates:     gq,
+		Telemetry: exp,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := replayer.Replay(context.Background(), bench.ReplayRequest{
+		SourceRunID: "run-src-1",
+		Variants:    variants,
+		Scorers: []bench.Scorer{
+			&bench.CommandScorer{
+				ScorerName: "ext",
+				Command:    []string{"python3", scorerScript},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	if len(report.Variants) != 3 {
+		t.Fatalf("expected 3 variants in report, got %d", len(report.Variants))
+	}
+	if report.BaseCommit != baseSHA {
+		t.Fatalf("expected report BaseCommit %s, got %s", baseSHA, report.BaseCommit)
+	}
+	if report.Variants[0].Verdict != domain.VerdictPass {
+		t.Fatalf("expected arm-pass PASS, got %+v", report.Variants[0])
+	}
+	if report.Variants[1].Verdict != domain.VerdictAmbiguous || report.Variants[1].GateID == "" {
+		t.Fatalf("expected arm-ambig AMBIGUOUS with accountability gate, got %+v", report.Variants[1])
+	}
+	// arm-patched-fail modified version.txt via RepoPatch from v1 -> v1-patched so VerifyScorer (expects v1) FAILs.
+	if report.Variants[2].Verdict != domain.VerdictFail {
+		t.Fatalf("expected arm-patched-fail FAIL, got %+v", report.Variants[2])
+	}
+	if report.OverallVerdict != domain.VerdictFail {
+		t.Fatalf("expected OverallVerdict FAIL because one variant failed, got %s", report.OverallVerdict)
+	}
+
+	// Verify accountability gate persisted as pending Kind=accountability.
+	g, found, err := st.GetGate(context.Background(), report.Variants[1].GateID)
+	if err != nil || !found || g.Kind != domain.GateKindAccountability || g.Decision != domain.GateDecisionPending {
+		t.Fatalf("expected persisted pending accountability gate, found=%v err=%v gate=%+v", found, err, g)
+	}
+
+	// Verify report round-trips from store.
+	loaded, found, err := st.GetBenchReport(context.Background(), report.ID)
+	if err != nil || !found || loaded.ID != report.ID {
+		t.Fatalf("GetBenchReport mismatch: found=%v err=%v", found, err)
+	}
+
+	// Verify OTLP GenAI spans include bench attributes.
+	if err := exp.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	otlpMu.Lock()
+	defer otlpMu.Unlock()
+	if len(otlpBodies) == 0 {
+		t.Fatal("expected OTLP GenAI spans recorded for replay variants")
+	}
+	joined := string(bytes.Join(otlpBodies, []byte("\n")))
+	if !strings.Contains(joined, report.ID) || !strings.Contains(joined, "arm-pass") || !strings.Contains(joined, "test-model-a") {
+		t.Fatalf("expected OTLP payload to include bench ID and variant attrs, got %s", joined)
+	}
+
+	// Also verify AMBIGUOUS overall verdict when only PASS and AMBIGUOUS arms run.
+	ambigReport, err := replayer.Replay(context.Background(), bench.ReplayRequest{
+		SourceRunID: "run-src-1",
+		Variants:    variants[:2],
+		Scorers: []bench.Scorer{
+			&bench.CommandScorer{
+				ScorerName: "ext",
+				Command:    []string{"python3", scorerScript},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Replay PASS+AMBIGUOUS: %v", err)
+	}
+	if ambigReport.OverallVerdict != domain.VerdictAmbiguous {
+		t.Fatalf("expected OverallVerdict AMBIGUOUS, got %s", ambigReport.OverallVerdict)
+	}
+}
+
+func TestCommandScorerFailClosedContracts(t *testing.T) {
+	workDir := t.TempDir()
+	baseInput := bench.ScoreInput{
+		BenchID: "bench-err",
+		Variant: domain.BenchVariant{Name: "v1"},
+		Snapshot: domain.RunSnapshot{
+			RunID:      "run-err",
+			Repo:       workDir,
+			BaseCommit: "0123456789abcdef0123456789abcdef01234567",
+			Mode:       domain.RunModeCraft,
+			Harness:    "exec",
+			Command:    []string{"true"},
+			RecordedAt: time.Now().UTC(),
+		},
+		WorkDir: workDir,
+	}
+
+	// 1. Secret leak in plugin stdout fails closed with ErrSecretDetected.
+	leakScript := filepath.Join(t.TempDir(), "leak.py")
+	leakBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'PASS', 'score': 1.0, 'summary': 'ghp_' + 'A'*36}))\n"
+	if err := os.WriteFile(leakScript, []byte(leakBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	scLeak := &bench.CommandScorer{Command: []string{"python3", leakScript}}
+	if _, err := scLeak.Score(context.Background(), baseInput); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in plugin output, got %v", err)
+	}
+
+	// 2. Oversized output > 2 MiB fails closed with ErrScorerFailed.
+	bigScript := filepath.Join(t.TempDir(), "big.py")
+	bigBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nsys.stdout.write('x' * (2*1024*1024 + 32))\n"
+	if err := os.WriteFile(bigScript, []byte(bigBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	scBig := &bench.CommandScorer{Command: []string{"python3", bigScript}}
+	if _, err := scBig.Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
+		t.Fatalf("expected ErrScorerFailed for oversized plugin output, got %v", err)
+	}
+
+	// 3. Wrong protocol fails closed with ErrScorerFailed.
+	badProto := filepath.Join(t.TempDir(), "proto.py")
+	badProtoBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v0', 'verdict': 'PASS', 'score': 1.0}))\n"
+	if err := os.WriteFile(badProto, []byte(badProtoBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	scProto := &bench.CommandScorer{Command: []string{"python3", badProto}}
+	if _, err := scProto.Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
+		t.Fatalf("expected ErrScorerFailed for protocol mismatch, got %v", err)
+	}
+
+	// 4. Environment scrubbing removes host secrets from external scorer child env.
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	envScript := filepath.Join(t.TempDir(), "envcheck.py")
+	envBody := `#!/usr/bin/env python3
+import json, os, sys
+_ = json.load(sys.stdin)
+if 'ANTHROPIC_API_KEY' in os.environ or 'OAP_SECRET_PASS' in os.environ:
+    print(json.dumps({'protocol': 'oap.plugin.v1', 'error': 'host secret leaked to scorer'}))
+elif os.environ.get('OAP_SAFE_PASS') != 'safe-val' or os.environ.get('OAP_EXPLICIT') != 'ok':
+    print(json.dumps({'protocol': 'oap.plugin.v1', 'error': 'expected safe PassEnv/Env missing'}))
+else:
+    print(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'PASS', 'score': 1.0}))
+`
+	if err := os.WriteFile(envScript, []byte(envBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	scEnv := &bench.CommandScorer{
+		Command: []string{"python3", envScript},
+		PassEnv: []string{" ", "OAP_SAFE_PASS", "OAP_SECRET_PASS", "OAP_UNSET"},
+		Env:     []string{"NOEQUALS", "=bad", "OAP_EXPLICIT=ok"},
+	}
+	t.Setenv("OAP_SAFE_PASS", "safe-val")
+	t.Setenv("OAP_SECRET_PASS", "ghp_"+strings.Repeat("B", 36))
+	res, err := scEnv.Score(context.Background(), baseInput)
+	if err != nil || res.Verdict != domain.VerdictPass {
+		t.Fatalf("expected env-scrubbed scorer to PASS cleanly, res=%+v err=%v", res, err)
+	}
+
+	// 5. Additional fail-closed checks: empty command, Name(), canary leak in diff/output, error field, non-zero exit, invalid verdict, timeout.
+	var nilScorer *bench.CommandScorer
+	if nilScorer.Name() != "command" {
+		t.Fatalf("expected nil CommandScorer Name 'command', got %q", nilScorer.Name())
+	}
+	if _, err := nilScorer.Score(context.Background(), baseInput); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for nil CommandScorer, got %v", err)
+	}
+	unnamed := &bench.CommandScorer{Command: []string{"python3", envScript}}
+	if unnamed.Name() != "python3" {
+		t.Fatalf("expected executable basename as default scorer name, got %q", unnamed.Name())
+	}
+
+	canary, cerr := security.GenerateCanary()
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	scCanary := &bench.CommandScorer{Command: []string{"python3", envScript}, Canary: canary}
+	canaryDiffIn := baseInput
+	canaryDiffIn.DiffPatch = []byte("diff leak " + canary.Token())
+	if _, err := scCanary.Score(context.Background(), canaryDiffIn); !errors.Is(err, security.ErrCanaryLeak) {
+		t.Fatalf("expected ErrCanaryLeak for canary in diff input, got %v", err)
+	}
+
+	canaryOutScript := filepath.Join(t.TempDir(), "canary_out.py")
+	canaryOutBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'PASS', 'score': 1.0, 'summary': " + strconvQuote(canary.Token()) + "}))\n"
+	if err := os.WriteFile(canaryOutScript, []byte(canaryOutBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	if _, err := (&bench.CommandScorer{Command: []string{"python3", canaryOutScript}, Canary: canary}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrCanaryLeak) {
+		t.Fatalf("expected ErrCanaryLeak for canary in scorer stdout, got %v", err)
+	}
+
+	errPlugin := filepath.Join(t.TempDir(), "err_field.py")
+	if err := os.WriteFile(errPlugin, []byte("#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'error': 'boom'}))\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	if _, err := (&bench.CommandScorer{Command: []string{"python3", errPlugin}}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
+		t.Fatalf("expected ErrScorerFailed for error field, got %v", err)
+	}
+
+	exitFailPlugin := filepath.Join(t.TempDir(), "exit_fail.py")
+	if err := os.WriteFile(exitFailPlugin, []byte("#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	if _, err := (&bench.CommandScorer{Command: []string{"python3", exitFailPlugin}}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
+		t.Fatalf("expected ErrScorerFailed on non-zero exit, got %v", err)
+	}
+
+	timeoutPlugin := filepath.Join(t.TempDir(), "slow.py")
+	if err := os.WriteFile(timeoutPlugin, []byte("#!/usr/bin/env python3\nimport time\ntime.sleep(2)\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	if _, err := (&bench.CommandScorer{Command: []string{"python3", timeoutPlugin}, Timeout: 50 * time.Millisecond}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
+		t.Fatalf("expected ErrScorerFailed on scorer timeout, got %v", err)
+	}
+
+	// 6. Empty output, malformed JSON, invalid verdict, and ambiguous plugin result defaulting.
+	for _, badOut := range []string{
+		"sys.stdout.write('')",
+		"sys.stdout.write('{malformed')",
+		"print(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'NOPE', 'score': 1.0}))",
+	} {
+		badScript := filepath.Join(t.TempDir(), "bad_out.py")
+		if err := os.WriteFile(badScript, []byte("#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\n"+badOut+"\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+			t.Fatal(err)
+		}
+		if _, err := (&bench.CommandScorer{Command: []string{"python3", badScript}}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
+			t.Fatalf("expected ErrScorerFailed for %s, got %v", badOut, err)
+		}
+	}
+	ambScript := filepath.Join(t.TempDir(), "amb.py")
+	if err := os.WriteFile(ambScript, []byte("#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'AMBIGUOUS', 'score': 0.5}))\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		t.Fatal(err)
+	}
+	ambRes, err := (&bench.CommandScorer{Command: []string{"python3", ambScript}}).Score(context.Background(), baseInput)
+	if err != nil || !ambRes.NeedsHumanGate || ambRes.Scorer != "python3" {
+		t.Fatalf("expected AMBIGUOUS plugin result to set NeedsHumanGate=true and default Scorer, got res=%+v err=%v", ambRes, err)
+	}
+	_ = json.Marshal
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestVerifyScorerContracts(t *testing.T) {
+	workDir := t.TempDir()
+	baseSnap := domain.RunSnapshot{
+		RunID:      "run-v-1",
+		Repo:       workDir,
+		BaseCommit: "0123456789abcdef0123456789abcdef01234567",
+		Mode:       domain.RunModeCraft,
+		Harness:    "exec",
+		Command:    []string{"true"},
+		RecordedAt: time.Now().UTC(),
+	}
+
+	// Empty verify_cmd returns AMBIGUOUS + NeedsHumanGate=true.
+	vs := bench.VerifyScorer{}
+	if vs.Name() != "verify" {
+		t.Fatalf("expected verify scorer name 'verify', got %q", vs.Name())
+	}
+	emptyRes, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: baseSnap, WorkDir: workDir})
+	if err != nil || emptyRes.Verdict != domain.VerdictAmbiguous || !emptyRes.NeedsHumanGate {
+		t.Fatalf("expected AMBIGUOUS + NeedsHumanGate for empty verify_cmd, got res=%+v err=%v", emptyRes, err)
+	}
+
+	// Missing WorkDir -> ErrInvalidInput.
+	withCmd := baseSnap
+	withCmd.VerifyCmd = "true"
+	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: withCmd, WorkDir: ""}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for empty workdir, got %v", err)
+	}
+
+	// Secret in verify_cmd -> ErrSecretDetected.
+	secCmd := baseSnap
+	secCmd.VerifyCmd = "echo ghp_" + strings.Repeat("A", 36)
+	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: secCmd, WorkDir: workDir}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for verify_cmd secret, got %v", err)
+	}
+
+	// Escaping symlink in WorkDir -> ErrSymlinkEscape.
+	symWork := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(symWork, "esc")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: withCmd, WorkDir: symWork}); !errors.Is(err, security.ErrSymlinkEscape) {
+		t.Fatalf("expected ErrSymlinkEscape for escaping symlink, got %v", err)
+	}
+
+	// Canary printed to verify output -> ErrCanaryLeak.
+	canary, err := security.GenerateCanary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	canCmd := baseSnap
+	canCmd.VerifyCmd = "printf '%s' " + canary.Token()
+	if _, err := (bench.VerifyScorer{Canary: canary}).Score(context.Background(), bench.ScoreInput{Snapshot: canCmd, WorkDir: workDir}); !errors.Is(err, security.ErrCanaryLeak) {
+		t.Fatalf("expected ErrCanaryLeak for canary output, got %v", err)
+	}
+
+	// Passing, failing, and timing-out verify commands.
+	passRes, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: withCmd, WorkDir: workDir})
+	if err != nil || passRes.Verdict != domain.VerdictPass || passRes.Score != 1.0 {
+		t.Fatalf("expected VerifyScorer PASS, got res=%+v err=%v", passRes, err)
+	}
+	failCmd := baseSnap
+	failCmd.VerifyCmd = "exit 3"
+	failRes, err := vs.Score(context.Background(), bench.ScoreInput{Snapshot: failCmd, WorkDir: workDir})
+	if err != nil || failRes.Verdict != domain.VerdictFail || failRes.Score != 0.0 {
+		t.Fatalf("expected VerifyScorer FAIL, got res=%+v err=%v", failRes, err)
+	}
+	toCmd := baseSnap
+	toCmd.VerifyCmd = "sleep 2"
+	toRes, err := (bench.VerifyScorer{Timeout: 40 * time.Millisecond}).Score(context.Background(), bench.ScoreInput{Snapshot: toCmd, WorkDir: workDir})
+	if err != nil || toRes.Verdict != domain.VerdictFail || !strings.Contains(toRes.Summary, "timed out") {
+		t.Fatalf("expected VerifyScorer timeout FAIL, got res=%+v err=%v", toRes, err)
+	}
+}

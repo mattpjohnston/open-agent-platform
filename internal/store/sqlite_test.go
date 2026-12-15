@@ -815,4 +815,73 @@ func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
 	if postCanc.Status != domain.RunStatusCancelled {
 		t.Fatalf("expected released job with cancel_requested=1 to be cancelled, got %s", postCanc.Status)
 	}
+
+	// Snapshot & BenchReport persistence + SecretBackstop checks.
+	snap := domain.RunSnapshot{
+		RunID:      runNew.ID,
+		Repo:       "/workspace/app",
+		BaseCommit: "0123456789abcdef0123456789abcdef01234567",
+		Mode:       domain.RunModeCraft,
+		Harness:    "exec",
+		Runner:     "docker",
+		Command:    []string{"./scripts/test"},
+		Prompt:     "verify snapshot persistence",
+		VerifyCmd:  "go test ./...",
+		RecordedAt: now,
+	}
+	if err := st.SaveSnapshot(ctx, snap); err != nil {
+		t.Fatalf("SaveSnapshot failed: %v", err)
+	}
+	loadedSnap, found, err := st.GetSnapshot(ctx, runNew.ID)
+	if err != nil || !found || loadedSnap.BaseCommit != snap.BaseCommit {
+		t.Fatalf("GetSnapshot failed: found=%v snap=%+v err=%v", found, loadedSnap, err)
+	}
+	badSnap := snap
+	badSnap.Prompt = "leak " + synthToken(t, "gh"+"p_", 36)
+	if err := st.SaveSnapshot(ctx, badSnap); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in RunSnapshot, got %v", err)
+	}
+
+	rep := domain.BenchReport{
+		ID:             "bench-store-1",
+		SourceRunID:    runNew.ID,
+		Repo:           snap.Repo,
+		BaseCommit:     snap.BaseCommit,
+		CreatedAt:      now,
+		OverallVerdict: domain.VerdictAmbiguous,
+		Variants: []domain.BenchVariantResult{
+			{
+				Variant: "arm-a",
+				RunID:   "run-1-arm-a",
+				Harness: "exec",
+				Status:  domain.RunStatusSucceeded,
+				Verdict: domain.VerdictPass,
+			},
+			{
+				Variant: "arm-b",
+				RunID:   "run-1-arm-b",
+				Harness: "acp",
+				Status:  domain.RunStatusSucceeded,
+				Verdict: domain.VerdictAmbiguous,
+				GateID:  "gate-ambig-1",
+			},
+		},
+	}
+	if err := st.SaveBenchReport(ctx, rep); err != nil {
+		t.Fatalf("SaveBenchReport failed: %v", err)
+	}
+	loadedRep, found, err := st.GetBenchReport(ctx, rep.ID)
+	if err != nil || !found || loadedRep.OverallVerdict != domain.VerdictAmbiguous || len(loadedRep.Variants) != 2 {
+		t.Fatalf("GetBenchReport mismatch: found=%v rep=%+v err=%v", found, loadedRep, err)
+	}
+	reports, err := st.ListBenchReports(ctx, 10)
+	if err != nil || len(reports) != 1 || reports[0].ID != rep.ID {
+		t.Fatalf("ListBenchReports mismatch: %+v err=%v", reports, err)
+	}
+	badRep := rep
+	badRep.ID = "bench-secret"
+	badRep.Summary = "token=" + synthToken(t, "gh"+"p_", 36)
+	if err := st.SaveBenchReport(ctx, badRep); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in BenchReport, got %v", err)
+	}
 }

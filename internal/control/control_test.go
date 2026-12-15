@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,12 +30,14 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/auth"
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
+	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
 )
 
 func synthControlSecret(t *testing.T, prefix string) string {
@@ -1608,5 +1613,319 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 	})
 	if werr != nil || okWrk == nil {
 		t.Fatalf("expected HeartbeatInterval=10s to succeed, got %v", werr)
+	}
+}
+
+type nonLoopbackTestListener struct {
+	net.Listener
+	addr net.Addr
+}
+
+func (l *nonLoopbackTestListener) Addr() net.Addr {
+	return l.addr
+}
+
+func signTestRS256JWT(t *testing.T, key *rsa.PrivateKey, kid string, claims map[string]any) string {
+	t.Helper()
+	hdrJSON, err := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": kid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clJSON, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(clJSON)
+	sum := sha256.Sum256([]byte(signingInput))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestControlServerOIDCAndOTLP(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "k-ctrl-1"
+	var issuerURL string
+	oidcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":   issuerURL,
+				"jwks_uri": issuerURL + "/keys",
+			})
+		case "/keys":
+			eBytes := big.NewInt(int64(priv.E)).Bytes()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA",
+					"use": "sig",
+					"alg": "RS256",
+					"kid": kid,
+					"n":   base64.RawURLEncoding.EncodeToString(priv.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString(eBytes),
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer oidcSrv.Close()
+	issuerURL = oidcSrv.URL
+
+	verifier, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:     issuerURL,
+		Audience:      "oap-control",
+		AllowedGroups: []string{"eng-platform"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var otlpMu sync.Mutex
+	var otlpPayloads [][]byte
+	otlpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		otlpMu.Lock()
+		otlpPayloads = append(otlpPayloads, body)
+		otlpMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otlpSrv.Close()
+
+	exporter, err := telemetry.NewOTLPExporter(telemetry.OTLPConfig{
+		Endpoint:      otlpSrv.URL + "/v1/traces",
+		ServiceName:   "oap-control-test",
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = exporter.Shutdown(shutCtx)
+	}()
+
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "oap.db"), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	wrkTok := synthControlSecret(t, "wrk_")
+
+	// Non-loopback Start refuses server without static AuthToken or OIDCVerifier.
+	srvNoOp, err := control.NewServer(control.ServerConfig{Store: st, WorkerAuthToken: wrkTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawLn1, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonLoopLn1 := &nonLoopbackTestListener{Listener: rawLn1, addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 8443}}
+	if serr := srvNoOp.Start(context.Background(), nonLoopLn1, 0); !errors.Is(serr, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-loopback server without operator auth, got %v", serr)
+	}
+
+	// Non-loopback Start accepts OIDCVerifier even with empty static AuthToken.
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:           st,
+		OIDCVerifier:    verifier,
+		WorkerAuthToken: wrkTok,
+		Telemetry:       exporter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawLn2, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonLoopLn2 := &nonLoopbackTestListener{Listener: rawLn2, addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.11"), Port: 8443}}
+	startCtx, startCancel := context.WithCancel(context.Background())
+	startDone := make(chan error, 1)
+	go func() { startDone <- srv.Start(startCtx, nonLoopLn2, 0) }()
+	time.Sleep(50 * time.Millisecond)
+	startCancel()
+	if serr := <-startDone; serr != nil {
+		t.Fatalf("expected OIDC-authenticated non-loopback server to start and shut down cleanly, got %v", serr)
+	}
+
+	// Re-open live HTTP test server backed by the OIDC + OTLP ServerConfig.
+	liveSrv, err := control.NewServer(control.ServerConfig{
+		Store:           st,
+		OIDCVerifier:    verifier,
+		WorkerAuthToken: wrkTok,
+		Telemetry:       exporter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(liveSrv)
+	defer ts.Close()
+
+	now := time.Now().UTC()
+	validJWT := signTestRS256JWT(t, priv, kid, map[string]any{
+		"iss":    issuerURL,
+		"aud":    "oap-control",
+		"sub":    "alice@example.com",
+		"email":  "alice@example.com",
+		"groups": []string{"eng-platform"},
+		"iat":    now.Add(-time.Minute).Unix(),
+		"exp":    now.Add(5 * time.Minute).Unix(),
+	})
+	wrongAudJWT := signTestRS256JWT(t, priv, kid, map[string]any{
+		"iss":    issuerURL,
+		"aud":    "wrong-aud",
+		"sub":    "alice@example.com",
+		"groups": []string{"eng-platform"},
+		"iat":    now.Add(-time.Minute).Unix(),
+		"exp":    now.Add(5 * time.Minute).Unix(),
+	})
+	wrongGroupJWT := signTestRS256JWT(t, priv, kid, map[string]any{
+		"iss":    issuerURL,
+		"aud":    "oap-control",
+		"sub":    "bob@example.com",
+		"groups": []string{"viewer"},
+		"iat":    now.Add(-time.Minute).Unix(),
+		"exp":    now.Add(5 * time.Minute).Unix(),
+	})
+
+	repo := initTempGitRepo(t, false)
+	createBodyBytes, _ := json.Marshal(control.FanOutRequest{
+		Repos:   []string{repo},
+		Mode:    domain.RunModeCraft,
+		Harness: "exec",
+		Command: []string{"echo", "oidc-otlp-ok"},
+	})
+	createBody := string(createBodyBytes)
+
+	for _, badJWT := range []string{wrongAudJWT, wrongGroupJWT, "not.a.jwt"} {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs", strings.NewReader(createBody))
+		req.Header.Set("Authorization", "Bearer "+badJWT)
+		resp, doErr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-15)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for rejected OIDC token, got %d", resp.StatusCode)
+		}
+	}
+
+	// OIDC JWT must never grant access to /ws/worker.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/worker"
+	wsDialCtx, wsDialCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer wsDialCancel()
+	_, wsResp, wsErr := websocket.Dial(wsDialCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + validJWT}},
+	})
+	if wsResp != nil && wsResp.Body != nil {
+		_ = wsResp.Body.Close()
+	}
+	if wsErr == nil || (wsResp != nil && wsResp.StatusCode != http.StatusUnauthorized) {
+		t.Fatalf("expected /ws/worker to reject OIDC JWT with 401, err=%v resp=%v", wsErr, wsResp)
+	}
+
+	// Valid OIDC JWT creates a run, worker executes it, and OTLP span emits.
+	cReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs", strings.NewReader(createBody))
+	cReq.Header.Set("Authorization", "Bearer "+validJWT)
+	cResp, err := ts.Client().Do(cReq) //nolint:gosec // test loopback URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var createOut struct {
+		Run domain.Run `json:"run"`
+	}
+	_ = json.NewDecoder(cResp.Body).Decode(&createOut)
+	_ = cResp.Body.Close()
+	if cResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating run via OIDC, got %d", cResp.StatusCode)
+	}
+
+	// Test gate approval actor defaults to authenticated OIDC Principal.Subject.
+	if gerr := st.CreateGate(context.Background(), domain.Gate{
+		ID:        "gate-oidc-1",
+		RunID:     createOut.Run.ID,
+		Kind:      domain.GateKindAccountability,
+		Decision:  domain.GateDecisionPending,
+		Reason:    "approve oidc action?",
+		CreatedAt: now,
+	}); gerr != nil {
+		t.Fatal(gerr)
+	}
+	gReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/gates/gate-oidc-1/approve", strings.NewReader(`{}`))
+	gReq.Header.Set("Authorization", "Bearer "+validJWT)
+	gResp, err := ts.Client().Do(gReq) //nolint:gosec // test loopback URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resolvedGate domain.Gate
+	_ = json.NewDecoder(gResp.Body).Decode(&resolvedGate)
+	_ = gResp.Body.Close()
+	if gResp.StatusCode != http.StatusOK || resolvedGate.ResolvedBy != "alice@example.com" {
+		t.Fatalf("expected 200 and ResolvedBy=alice@example.com, got status=%d gate=%+v", gResp.StatusCode, resolvedGate)
+	}
+
+	// Connect real worker with WorkerAuthToken to complete run and trigger OTLP span export.
+	wrkCtx, wrkCancel := context.WithCancel(context.Background())
+	worker, err := control.NewWorker(control.WorkerConfig{
+		ID:                "worker-oidc-otlp",
+		ServerURL:         ts.URL,
+		AuthToken:         wrkTok,
+		HeartbeatInterval: 40 * time.Millisecond,
+		Executor:          &control.LocalSandboxExecutor{WorkRoot: t.TempDir(), AllowAnyRepo: true, Runner: &sandbox.DirectRunner{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrkDone := make(chan error, 1)
+	go func() { wrkDone <- worker.Start(wrkCtx) }()
+	defer func() {
+		wrkCancel()
+		if werr := <-wrkDone; werr != nil {
+			t.Errorf("worker exited with error: %v", werr)
+		}
+	}()
+
+	doneDeadline := time.Now().Add(8 * time.Second)
+	finished := false
+	for time.Now().Before(doneDeadline) {
+		gRunReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/runs/"+createOut.Run.ID, nil)
+		gRunReq.Header.Set("Authorization", "Bearer "+validJWT)
+		gRunResp, rerr := ts.Client().Do(gRunReq) //nolint:gosec // test loopback URL (2026-12-15)
+		if rerr == nil {
+			var got domain.Run
+			_ = json.NewDecoder(gRunResp.Body).Decode(&got)
+			_ = gRunResp.Body.Close()
+			if got.Status == domain.RunStatusSucceeded {
+				finished = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !finished {
+		t.Fatal("expected OIDC-created run to finish on worker")
+	}
+
+	if ferr := exporter.Flush(context.Background()); ferr != nil {
+		t.Fatalf("exporter.Flush: %v", ferr)
+	}
+	otlpMu.Lock()
+	defer otlpMu.Unlock()
+	if len(otlpPayloads) == 0 {
+		t.Fatal("expected OTLP span payload after completed run")
+	}
+	joined := string(bytes.Join(otlpPayloads, []byte("\n")))
+	if !strings.Contains(joined, "oap-control-test") || !strings.Contains(joined, createOut.Run.ID) || strings.Contains(joined, wrkTok) {
+		t.Fatalf("unexpected OTLP payload content: %s", joined)
 	}
 }

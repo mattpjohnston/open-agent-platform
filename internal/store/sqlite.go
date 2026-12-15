@@ -126,6 +126,28 @@ CREATE TABLE IF NOT EXISTS schedule_claims (
 	claimed_at_ns INTEGER NOT NULL,
 	PRIMARY KEY (schedule_id, minute_unix)
 );
+CREATE TABLE IF NOT EXISTS run_snapshots (
+	run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+	repo TEXT NOT NULL,
+	base_commit TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	harness TEXT NOT NULL,
+	runner TEXT NOT NULL DEFAULT '',
+	command_json TEXT NOT NULL,
+	prompt TEXT NOT NULL DEFAULT '',
+	verify_cmd TEXT NOT NULL DEFAULT '',
+	recorded_at_ns INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bench_reports (
+	id TEXT PRIMARY KEY,
+	source_run_id TEXT NOT NULL,
+	repo TEXT NOT NULL,
+	base_commit TEXT NOT NULL,
+	overall_verdict TEXT NOT NULL,
+	report_json TEXT NOT NULL,
+	created_at_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bench_reports_created ON bench_reports(created_at_ns DESC, id DESC);
 `
 )
 

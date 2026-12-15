@@ -98,6 +98,33 @@
         "find": "if blocked {\n\t\treturn security.MCPDeniedError(\"repository .mcp.json configuration is blocked by host policy\")\n\t}",
         "replace": "_ = blocked"
       }
+    },
+    {
+      "id": "bench_three_way_aggregation",
+      "prompt": "Ensure empty or ambiguous bench scorer verdicts always route fail-closed to AMBIGUOUS and an accountability gate, and verify Z3 bench invariants.",
+      "graders": [
+        ["go", "test", "-run", "TestBenchRefinementsAndVerdictAggregation", "./internal/domain"],
+        ["go", "test", "-run", "TestDeterministicSimulationBenchReplay", "./internal/bench"],
+        ["z3", "formal/smt/bench_enterprise.smt2"]
+      ],
+      "negative_control": {
+        "file": "internal/domain/bench.go",
+        "find": "if len(results) == 0 {\n\t\treturn VerdictAmbiguous, true\n\t}",
+        "replace": "if len(results) == 0 {\n\t\treturn VerdictPass, false\n\t}"
+      }
+    },
+    {
+      "id": "oidc_fail_closed_validation",
+      "prompt": "Ensure OIDC JWT verification strictly rejects forged or unsigned signatures fail-closed and bench_enterprise.smt2 stays proved.",
+      "graders": [
+        ["go", "test", "-run", "TestOIDCVerifierAllAlgorithmsAndRejections", "./internal/auth"],
+        ["z3", "formal/smt/bench_enterprise.smt2"]
+      ],
+      "negative_control": {
+        "file": "internal/auth/oidc.go",
+        "find": "if !verifyJWSSignature(hdr.Alg, key, signingInput, sigBytes) {\n\t\treturn domain.Principal{}, security.OIDCDeniedError(\"invalid jwt signature\")\n\t}",
+        "replace": "_ = verifyJWSSignature"
+      }
     }
   ]
 }

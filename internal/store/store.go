@@ -76,5 +76,10 @@ type Store interface {
 	CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, at time.Time) error
 	CancelRunIfUnleased(ctx context.Context, runID, summary string, at time.Time) (bool, string, string, domain.Run, bool, error)
 	CleanupWorkerLeases(ctx context.Context, workerID string, leaseIDs []string, at time.Time) ([]QueuedJobRecord, error)
+	SaveSnapshot(ctx context.Context, snap domain.RunSnapshot) error
+	GetSnapshot(ctx context.Context, runID string) (domain.RunSnapshot, bool, error)
+	SaveBenchReport(ctx context.Context, report domain.BenchReport) error
+	GetBenchReport(ctx context.Context, benchID string) (domain.BenchReport, bool, error)
+	ListBenchReports(ctx context.Context, limit int) ([]domain.BenchReport, error)
 	Close() error
 }

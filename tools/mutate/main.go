@@ -50,6 +50,11 @@ func gateTargets() []mutTarget {
 			RunRegex: "TestRunLifecycle|TestPropertyDomain|TestRepoConfig",
 		},
 		{
+			File:     "internal/domain/bench.go",
+			Pkg:      "./internal/domain",
+			RunRegex: "TestBenchRefinementsAndVerdictAggregation",
+		},
+		{
 			File:     "internal/proxy/breaker.go",
 			Pkg:      "./internal/proxy",
 			RunRegex: "TestCraftModeUnlimitedVsChoreModeBreakers|TestPropertyBreaker|TestDeterministicSimulationBreakerReplay",
@@ -104,6 +109,16 @@ func deepTargets() []mutTarget {
 			File:     "internal/proxy/mcp_proxy.go",
 			Pkg:      "./internal/proxy",
 			RunRegex: "TestCheckRepoMCPBlockedAndYAMLConfig|TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim",
+		},
+		mutTarget{
+			File:     "internal/auth/oidc.go",
+			Pkg:      "./internal/auth",
+			RunRegex: "TestOIDCVerifierAllAlgorithmsAndRejections",
+		},
+		mutTarget{
+			File:     "internal/bench/scorer.go",
+			Pkg:      "./internal/bench",
+			RunRegex: "TestCommandScorerFailClosedContracts|TestVerifyScorerContracts",
 		},
 	)
 }
@@ -462,7 +477,7 @@ func resolveGoCache() string {
 }
 
 func runGoTest(dir string, tgt mutTarget, cacheDir string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	args := []string{"test", "-count=1"}
