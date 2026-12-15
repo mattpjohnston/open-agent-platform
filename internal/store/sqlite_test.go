@@ -815,4 +815,102 @@ func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
 	if postCanc.Status != domain.RunStatusCancelled {
 		t.Fatalf("expected released job with cancel_requested=1 to be cancelled, got %s", postCanc.Status)
 	}
+
+	// Snapshot & BenchReport persistence + SecretBackstop checks.
+	snap := domain.RunSnapshot{
+		RunID:      runNew.ID,
+		Repo:       "/workspace/app",
+		BaseCommit: "0123456789abcdef0123456789abcdef01234567",
+		Mode:       domain.RunModeCraft,
+		Harness:    "exec",
+		Runner:     "docker",
+		Command:    []string{"./scripts/test"},
+		Prompt:     "verify snapshot persistence",
+		VerifyCmd:  "go test ./...",
+		RepoConfig: domain.RepoConfig{Image: "golang:1.24-alpine", Setup: []string{"echo warm"}},
+		RecordedAt: now,
+	}
+	if err := st.SaveSnapshot(ctx, snap); err != nil {
+		t.Fatalf("SaveSnapshot failed: %v", err)
+	}
+	loadedSnap, found, err := st.GetSnapshot(ctx, runNew.ID)
+	if err != nil || !found || loadedSnap.BaseCommit != snap.BaseCommit || loadedSnap.RepoConfig.Image != "golang:1.24-alpine" || len(loadedSnap.RepoConfig.Setup) != 1 {
+		t.Fatalf("GetSnapshot failed: found=%v snap=%+v err=%v", found, loadedSnap, err)
+	}
+	badCfgSnap := snap
+	badCfgSnap.RepoConfig = domain.RepoConfig{Image: "golang:1.24", Setup: []string{"echo " + synthToken(t, "gh"+"p_", 36)}}
+	if err := st.SaveSnapshot(ctx, badCfgSnap); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in RunSnapshot.RepoConfig, got %v", err)
+	}
+	badSnap := snap
+	badSnap.Prompt = "leak " + synthToken(t, "gh"+"p_", 36)
+	if err := st.SaveSnapshot(ctx, badSnap); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in RunSnapshot, got %v", err)
+	}
+
+	rep := domain.BenchReport{
+		ID:             "bench-store-1",
+		SourceRunID:    runNew.ID,
+		Repo:           snap.Repo,
+		BaseCommit:     snap.BaseCommit,
+		CreatedAt:      now,
+		OverallVerdict: domain.VerdictAmbiguous,
+		Variants: []domain.BenchVariantResult{
+			{
+				Variant: "arm-a",
+				RunID:   "run-1-arm-a",
+				Harness: "exec",
+				Status:  domain.RunStatusSucceeded,
+				Verdict: domain.VerdictPass,
+			},
+			{
+				Variant: "arm-b",
+				RunID:   "run-1-arm-b",
+				Harness: "acp",
+				Status:  domain.RunStatusSucceeded,
+				Verdict: domain.VerdictAmbiguous,
+				GateID:  "gate-ambig-1",
+			},
+		},
+	}
+	if err := st.SaveBenchReport(ctx, rep); err != nil {
+		t.Fatalf("SaveBenchReport failed: %v", err)
+	}
+	loadedRep, found, err := st.GetBenchReport(ctx, rep.ID)
+	if err != nil || !found || loadedRep.OverallVerdict != domain.VerdictAmbiguous || len(loadedRep.Variants) != 2 {
+		t.Fatalf("GetBenchReport mismatch: found=%v rep=%+v err=%v", found, loadedRep, err)
+	}
+	reports, err := st.ListBenchReports(ctx, "", 10)
+	if err != nil || len(reports) != 1 || reports[0].ID != rep.ID {
+		t.Fatalf("ListBenchReports mismatch: %+v err=%v", reports, err)
+	}
+	filteredNone, err := st.ListBenchReports(ctx, "run-does-not-exist", 10)
+	if err != nil || len(filteredNone) != 0 {
+		t.Fatalf("expected SQL source_run_id filter to return 0 rows, got %+v err=%v", filteredNone, err)
+	}
+	if _, lerr := st.ListBenchReports(ctx, "", 1001); !errors.Is(lerr, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for limit > 1000, got %v", lerr)
+	}
+	badRep := rep
+	badRep.ID = "bench-secret"
+	badRep.Summary = "token=" + synthToken(t, "gh"+"p_", 36)
+	if err := st.SaveBenchReport(ctx, badRep); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret in BenchReport, got %v", err)
+	}
+
+	// Verify corrupted stored report fails domain validation on read paths.
+	db, dberr := sql.Open("sqlite", dbPath)
+	if dberr != nil {
+		t.Fatal(dberr)
+	}
+	defer func() { _ = db.Close() }()
+	if _, uerr := db.ExecContext(ctx, `UPDATE bench_reports SET report_json=? WHERE id=?`, `{"id":"bench-1","source_run_id":"run-1","repo":"/r","base_commit":"bad","created_at":"2026-12-15T00:00:00Z","variants":[],"overall_verdict":"PASS"}`, rep.ID); uerr != nil {
+		t.Fatal(uerr)
+	}
+	if _, _, gerr := st.GetBenchReport(ctx, rep.ID); !errors.Is(gerr, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when corrupted stored report fails validation on GetBenchReport, got %v", gerr)
+	}
+	if _, lerr := st.ListBenchReports(ctx, "", 10); !errors.Is(lerr, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when corrupted stored report fails validation on ListBenchReports, got %v", lerr)
+	}
 }

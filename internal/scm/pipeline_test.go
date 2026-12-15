@@ -469,4 +469,64 @@ else:
 	}); !errors.Is(err, security.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for plugin base_branch=-bad, got %v", err)
 	}
+
+	// 20. Round 3 P1-1: Approved or pending bench accountability gates (Metadata["bench_id"] != "")
+	// must NEVER bypass or hijack publish gate checks for the same source run.
+	seedRunAndDiff(t, st, "run-bench-pub", domain.RunModeCraft, domain.RunStatusSucceeded, bare, goodPatch)
+	benchPipe := &PublishPipeline{
+		Store: st,
+		Publisher: &GitLocalPublisher{
+			RecordsDir: t.TempDir(),
+			Backstop:   security.NewSecretBackstop(),
+		},
+		Now: func() time.Time { return openNow },
+	}
+	if err := st.CreateGate(ctx, domain.Gate{
+		ID:         "gate-bench-approved",
+		RunID:      "run-bench-pub",
+		Kind:       domain.GateKindAccountability,
+		Decision:   domain.GateDecisionApproved,
+		Reason:     "bench replay tie-breaker",
+		Metadata:   map[string]string{"bench_id": "bench-xyz", "variant": "arm-a"},
+		CreatedAt:  openNow,
+		ResolvedAt: openNow,
+		ResolvedBy: "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateGate(ctx, domain.Gate{
+		ID:        "gate-bench-pending",
+		RunID:     "run-bench-pub",
+		Kind:      domain.GateKindAccountability,
+		Decision:  domain.GateDecisionPending,
+		Reason:    "bench replay tie-breaker 2",
+		Metadata:  map[string]string{"bench_id": "bench-xyz2", "variant": "arm-b"},
+		CreatedAt: openNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, benchGateErr := benchPipe.Execute(ctx, PublishRequest{
+		RunID:        "run-bench-pub",
+		Remote:       bare,
+		Branch:       "oap/bench-isolation",
+		AllowedPaths: []string{"internal/**"},
+		GateKind:     domain.GateKindAccountability,
+		GateReason:   "approve publish to main",
+	})
+	if !errors.Is(benchGateErr, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked even when bench accountability gates exist, got %v", benchGateErr)
+	}
+	allGates, gerr := st.ListGates(ctx, store.GateFilter{RunID: "run-bench-pub", Kind: domain.GateKindAccountability, Decision: domain.GateDecisionPending})
+	if gerr != nil || len(allGates) != 2 {
+		t.Fatalf("expected fresh pending publish gate enqueued alongside bench gate (total 2), got len=%d err=%v", len(allGates), gerr)
+	}
+	foundPublishGate := false
+	for _, g := range allGates {
+		if g.Metadata["bench_id"] == "" && g.Reason == "approve publish to main" {
+			foundPublishGate = true
+		}
+	}
+	if !foundPublishGate {
+		t.Fatalf("expected dedicated publish accountability gate without reusing bench gate: %+v", allGates)
+	}
 }

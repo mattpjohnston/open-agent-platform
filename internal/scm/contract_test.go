@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
@@ -414,4 +415,111 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 		t.Fatalf("expected CommandPublisher.OpenPR to scan HeadBranch for secrets, got %v", err)
 	}
 	_ = bare
+}
+
+func TestGitHubPublisherDynamicTokenProvider(t *testing.T) {
+	var rotCounter atomic.Int32
+	tok1 := synthTestToken(t, "ghs_", 24)
+	tok2 := synthTestToken(t, "ghs_", 24)
+	tok3 := synthTestToken(t, "ghs_", 24)
+	tokens := []string{tok1, tok2, tok3}
+
+	var mu sync.Mutex
+	var gotAuths []string
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuths = append(gotAuths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		switch r.URL.Path {
+		case "/repos/org/repo/pulls":
+			_, _ = w.Write([]byte(`{"id":101,"number":7,"html_url":"https://github.com/org/repo/pull/7","draft":true}`))
+		case "/repos/org/repo/issues/7/comments":
+			_, _ = w.Write([]byte(`{"id":202}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	pub := &GitHubPublisher{
+		APIBaseURL:  apiSrv.URL,
+		DefaultRepo: "org/repo",
+		Token:       "stale-static-token-must-not-be-used",
+		TokenProvider: func(context.Context) (string, error) {
+			idx := int(rotCounter.Add(1) - 1)
+			if idx >= len(tokens) {
+				idx = len(tokens) - 1
+			}
+			return tokens[idx], nil
+		},
+	}
+
+	pr, err := pub.OpenPR(context.Background(), OpenPRRequest{
+		Repo:       "org/repo",
+		HeadBranch: "ws/test",
+		BaseBranch: "main",
+		Title:      "Test Draft PR",
+		Draft:      true,
+	})
+	if err != nil {
+		t.Fatalf("OpenPR: %v", err)
+	}
+	if err := pub.Comment(context.Background(), CommentRequest{Repo: "org/repo", PRID: pr.ID, PRNumber: pr.Number, Body: "verified"}); err != nil {
+		t.Fatalf("Comment: %v", err)
+	}
+
+	mu.Lock()
+	if len(gotAuths) != 2 || gotAuths[0] != "Bearer "+tok1 || gotAuths[1] != "Bearer "+tok2 {
+		mu.Unlock()
+		t.Fatalf("expected rotated Bearer tokens [%q, %q], got %v", tok1, tok2, gotAuths)
+	}
+	mu.Unlock()
+
+	var askMu sync.Mutex
+	var sawRotatedAskpass bool
+	chalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if user == "x-access-token" && pass == tok3 {
+			askMu.Lock()
+			sawRotatedAskpass = true
+			askMu.Unlock()
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer chalSrv.Close()
+
+	_ = pub.runGitWithHostAskpass(context.Background(), "", chalSrv.URL+"/org/repo.git", "ls-remote", chalSrv.URL+"/org/repo.git")
+	askMu.Lock()
+	if !sawRotatedAskpass {
+		askMu.Unlock()
+		t.Fatal("expected GIT_ASKPASS to use dynamic third token on HTTP challenge")
+	}
+	askMu.Unlock()
+
+	// Verify failing TokenProvider fails closed without falling back to static Token.
+	failPub := &GitHubPublisher{
+		APIBaseURL: apiSrv.URL,
+		Token:      "stale-fallback",
+		TokenProvider: func(context.Context) (string, error) {
+			return "", security.AuthDeniedError("delegated token refresh failed")
+		},
+	}
+	if err := failPub.Comment(context.Background(), CommentRequest{Repo: "org/repo", PRID: "7", PRNumber: 7, Body: "x"}); !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on failing TokenProvider, got %v", err)
+	}
+	emptyPub := &GitHubPublisher{
+		APIBaseURL:    apiSrv.URL,
+		Token:         "stale-fallback",
+		TokenProvider: func(context.Context) (string, error) { return "   ", nil },
+	}
+	if err := emptyPub.Comment(context.Background(), CommentRequest{Repo: "org/repo", PRID: "7", PRNumber: 7, Body: "x"}); !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized on empty dynamic token, got %v", err)
+	}
 }

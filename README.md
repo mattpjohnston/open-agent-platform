@@ -4,8 +4,8 @@ Open Agent Platform runs coding agent harnesses inside credential-free sandboxes
 
 ## Architecture overview
 
-- `cmd/oap`: Cobra CLI entrypoint with `version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `schedule`, `spawn`, `steer`, and global `--json`.
-- `internal/domain`: Zero-I/O value types (`Run`, `RepoConfig`, `PacingBudget`, `PublishWindow`, `SpawnPolicy`, `WorkerInfo`, `SteerMessage`, `CronSpec`, `Schedule`, `MCPServerSpec`, `Gate`, `AuditEntry`, `ProviderSpec`), lifecycle state machines, and refinement types.
+- `cmd/oap`: Cobra CLI entrypoint with `version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `schedule`, `spawn`, `steer`, `bench`, and global `--json`.
+- `internal/domain`: Zero-I/O value types (`Run`, `RepoConfig`, `PacingBudget`, `PublishWindow`, `SpawnPolicy`, `WorkerInfo`, `SteerMessage`, `CronSpec`, `Schedule`, `MCPServerSpec`, `Gate`, `AuditEntry`, `ProviderSpec`, `RunSnapshot`, `ScorerResult`, `BenchVariant`, `BenchReport`, `Principal`), lifecycle state machines, and refinement types.
 - `internal/security`: Pure-Go RE2 `SecretBackstop`, symlink-escape and honey-token canary egress checks, value-free boundary errors, runtime invariant checks (`CheckInvariant`), and append-only JSONL `AuditLog`.
 - `internal/proxy`: Host UDS HTTP/SSE proxy (`anthropic`, `openai`, `gemini`, `openai-compat`), declarative YAML providers + `mcp_servers` via `oap.yaml`, host-mediated UDS MCP proxy (`.mcp.json` blocked by default), `oap.plugin.v1` external auth-signer plugins, unattended `--chore-mode` circuit breakers, and `oap shim`.
 - `internal/store`: Pure-Go SQLite WAL persistence (`modernc.org/sqlite`), transactional lifecycle enforcement, per-run `transcript.jsonl`, atomic `diff.patch`, governance gate/pacing tables, schedules, steer messages, and webhook delivery deduplication.
@@ -13,7 +13,10 @@ Open Agent Platform runs coding agent harnesses inside credential-free sandboxes
 - `internal/harness`: Streaming `exec` adapter and JSON-RPC 2.0 ACP (`acp`) adapter with host backstop redaction and canary abort.
 - `internal/gate`: Deterministic diff path-scope guard (`allowed_paths`/`denied_paths`), `PacingBudget` backpressure, `publish_window` evaluator, and typed gate queue (`taste`, `accountability`, `meat_proxy`).
 - `internal/scm`: `Publisher` interface (`git-local`, `github` for GitHub.com/GHES via host `GIT_ASKPASS`, `oap.plugin.v1` `command`) and split-credential host publish pipeline.
-- `internal/control`: Self-hosted `oap server` (HTTP/SSE/WebSocket control plane), outbound-only `oap worker` (zero inbound ports), two-lane `craft > chore` `PriorityQueue`, HMAC-SHA256 webhooks, `CronScheduler`, `--repos` fan-out, and policy-gated `spawn`/`steer`.
+- `internal/control`: Self-hosted `oap server` (HTTP/SSE/WebSocket control plane, optional OIDC bearer JWT verification and OTLP GenAI spans), outbound-only `oap worker` (zero inbound ports), two-lane `craft > chore` `PriorityQueue`, HMAC-SHA256 webhooks, `CronScheduler`, `--repos` fan-out, and policy-gated `spawn`/`steer`.
+- `internal/auth`: Pure stdlib OIDC JWT/JWKS authentication (`RS256`/`ES256`/`EdDSA`) and delegated GitHub App installation / OAuth refresh token exchange providers.
+- `internal/telemetry`: Pure stdlib OpenTelemetry OTLP/HTTP `/v1/traces` GenAI run/bench span exporter scrubbed by `SecretBackstop` and `Canary`.
+- `internal/bench`: Clean-room `BaseCommit`-pinned detached A/B replay engine and three-way (`PASS`/`AMBIGUOUS`/`FAIL`) `verify` and `oap.plugin.v1` external scorers with `accountability` gate routing.
 - `internal/ui` & `web/`: Zero-dependency Rust `wasm32-unknown-unknown` module (`web/wasm`) + strict TypeScript session viewer compiled into `internal/ui/dist/` and embedded via `//go:embed` (plus `-tags headless` fallback).
 - `tools/`, `formal/smt/`, `evals/`: Embedded AST architecture/invariant checks (`archcheck`), AST refactors (`codemod`), AST mutation testing (`mutate`), Z3 SMT-LIB2 proofs (`verify-formal`), deterministic simulation replay (DST), native Go fuzzing, differential `git apply` tests, golden snapshots, and deterministic eval graders.
 - `examples/ralph-loop`: Stdlib-only Python 3 loop client proving zero-SDK execution over `oap shim`.
@@ -41,8 +44,9 @@ Available developer tools:
 
 ## CLI commands
 
-- `oap run`: Launch a sandboxed run (`--repo`, `--repos`, `--server`, `--runner docker|direct|command`, `--harness exec|acp`, `--image`, `--verify`, `--prompt`, `--chore-mode`) against a host UDS proxy or fleet control server.
-- `oap server`: Start the self-hosted HTTP/SSE/WebSocket control plane and embedded TS+WASM session viewer UI (`--listen`, `--state-dir`, `--auth-token-env`, webhook secret envs, spawn bounds).
+- `oap run`: Launch a sandboxed run (`--repo`, `--repos`, `--server`, `--runner docker|direct|command`, `--harness exec|acp`, `--image`, `--verify`, `--prompt`, `--chore-mode`, `--otlp-endpoint`) against a host UDS proxy or fleet control server, recording a reproducible git `BaseCommit` snapshot.
+- `oap bench`: Clean-room A/B replay across variants pinned to a snapshot `BaseCommit` (`replay`, `list`, `show` with three-way `PASS`/`AMBIGUOUS`/`FAIL` scoring and accountability gates).
+- `oap server`: Start the self-hosted HTTP/SSE/WebSocket control plane and embedded TS+WASM session viewer UI (`--listen`, `--state-dir`, `--auth-token-env`, `--oidc-issuer`/`--oidc-audience`, `--otlp-endpoint`, webhook secret envs, spawn bounds).
 - `oap worker`: Connect outbound over WebSocket to `oap server` with zero inbound listening ports (`--server`, `--id`, `--label`, `--max-concurrent`, `--runner`, `--proxy-sock`).
 - `oap schedule`: Manage and run recurring chore cron schedules (`add`, `list`, `remove`, `run-due`).
 - `oap spawn`: Spawn a depth/fanout-bounded child run (pausing at an `accountability` Gate by default) under a parent run.
@@ -51,7 +55,7 @@ Available developer tools:
 - `oap logs`: Print or follow (`-f`) host-filtered event transcripts for a run (`--json` emits array or NDJSON when following).
 - `oap diff`: Output the host-verified git patch produced by a run (fails closed for blocked runs).
 - `oap gate`: Inspect and resolve human-attention governance gates (`list`, `approve`, `reject`, `stats` tracking `meat_proxy` infrastructure gaps).
-- `oap publish`: Verify diff scope, chore pacing/window contracts, and stripped-env repo `verify`, then push branch and open Draft PR via host-only credentials (`--publisher git-local|github|command`).
+- `oap publish`: Verify diff scope, chore pacing/window contracts, and stripped-env repo `verify`, then push branch and open Draft PR via host-only credentials (`--publisher git-local|github|command`, plus `--github-app-*` or `--github-oauth-*` delegated tokens).
 - `oap version`: Print build version and target platform (`--json` supported).
 - `oap proxy`: Start the host UDS inference & MCP proxy (`--sock`, `--config`, `--audit-log`, `--chore-mode`).
 - `oap shim`: Bridge loopback HTTP/SSE (`--listen 127.0.0.1:<port>`) to the mounted UDS socket (`--sock`) and exec `-- <command...>`. Container deployments that run `oap shim` as PID 1 should launch with `--init` (or an equivalent init reaper) so terminated grandchild processes do not remain zombies.

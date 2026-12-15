@@ -22,6 +22,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/gate"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
+	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
 	"github.com/mattpjohnston/open-agent-platform/internal/ui"
 )
 
@@ -33,6 +34,21 @@ const (
 )
 
 type workerAuthContextKey struct{}
+type apiPrincipalContextKey struct{}
+
+// TokenVerifier validates an inbound operator bearer JWT and returns the authenticated principal.
+type TokenVerifier interface {
+	VerifyToken(ctx context.Context, rawToken string) (domain.Principal, error)
+}
+
+func withAPIPrincipal(ctx context.Context, p domain.Principal) context.Context {
+	return context.WithValue(ctx, apiPrincipalContextKey{}, p)
+}
+
+func apiPrincipalFromContext(ctx context.Context) (domain.Principal, bool) {
+	v, ok := ctx.Value(apiPrincipalContextKey{}).(domain.Principal)
+	return v, ok
+}
 
 func withBoundWorkerID(ctx context.Context, workerID string) context.Context {
 	return context.WithValue(ctx, workerAuthContextKey{}, workerID)
@@ -47,6 +63,7 @@ func boundWorkerIDFromContext(ctx context.Context) string {
 type ServerConfig struct {
 	Store                  store.Store
 	AuthToken              string
+	OIDCVerifier           TokenVerifier
 	WorkerAuthToken        string
 	WorkerTokens           map[string]string
 	WorkerLabels           map[string]map[string]string
@@ -57,6 +74,7 @@ type ServerConfig struct {
 	UIHandler              http.Handler
 	Backstop               *security.SecretBackstop
 	AuditLog               *security.AuditLog
+	Telemetry              *telemetry.OTLPExporter
 	WorkerHeartbeatTimeout time.Duration
 	Now                    func() time.Time
 }
@@ -102,6 +120,7 @@ type Server struct {
 	now         func() time.Time
 	uiHandler   http.Handler
 	handler     http.Handler
+	telemetry   *telemetry.OTLPExporter
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -191,6 +210,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		gates:         gateQueue,
 		spawnPolicy:   spawnPol,
 		backstop:      backstop,
+		telemetry:     cfg.Telemetry,
 		now:           nowFn,
 		uiHandler:     uiHandler,
 		baseCtx:       baseCtx,
@@ -240,7 +260,8 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 	}
 	if !isLoopbackNetAddr(ln.Addr()) {
 		hasWorker, _ := hasDistinctWorkerCreds(s.cfg)
-		if strings.TrimSpace(s.cfg.AuthToken) == "" || !hasWorker {
+		hasOperatorAuth := strings.TrimSpace(s.cfg.AuthToken) != "" || s.cfg.OIDCVerifier != nil
+		if !hasOperatorAuth || !hasWorker {
 			_ = ln.Close()
 			return security.AuthDeniedError("non-loopback control server requires operator and worker authentication tokens")
 		}
@@ -324,6 +345,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 	}
 	s.wg.Wait()
+	if s.telemetry != nil {
+		_ = s.telemetry.Flush(ctx)
+	}
 	return err
 }
 
@@ -369,12 +393,21 @@ func (s *Server) buildMux() http.Handler {
 
 func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		hdr := r.Header.Get("Authorization")
 		expected := strings.TrimSpace(s.cfg.AuthToken)
-		if expected == "" || !validBearerToken(r.Header.Get("Authorization"), expected) {
-			writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing control token")
+		if expected != "" && validBearerToken(hdr, expected) {
+			next(w, r)
 			return
 		}
-		next(w, r)
+		if s.cfg.OIDCVerifier != nil {
+			if rawTok, ok := extractBearerToken(hdr); ok {
+				if principal, err := s.cfg.OIDCVerifier.VerifyToken(r.Context(), rawTok); err == nil {
+					next(w, r.WithContext(withAPIPrincipal(r.Context(), principal)))
+					return
+				}
+			}
+		}
+		writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing control token")
 	}
 }
 
@@ -406,15 +439,26 @@ func (s *Server) withWorkerAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func extractBearerToken(header string) (string, bool) {
+	trimmed := strings.TrimSpace(header)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "bearer ") {
+		return "", false
+	}
+	tok := strings.TrimSpace(trimmed[len("bearer "):])
+	if tok == "" {
+		return "", false
+	}
+	return tok, true
+}
+
 func validBearerToken(header, expected string) bool {
 	if expected == "" {
 		return false
 	}
-	trimmed := strings.TrimSpace(header)
-	if !strings.HasPrefix(strings.ToLower(trimmed), "bearer ") {
+	tok, ok := extractBearerToken(header)
+	if !ok {
 		return false
 	}
-	tok := strings.TrimSpace(trimmed[len("bearer "):])
 	return len(tok) == len(expected) && subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1
 }
 
@@ -429,6 +473,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func auditActorForRequest(r *http.Request) string {
+	if principal, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
+		return strings.TrimSpace(principal.Subject)
+	}
+	return "control"
+}
+
 func (s *Server) handleCreateRuns(w http.ResponseWriter, r *http.Request) {
 	var body FanOutRequest
 	if err := readJSONBody(w, r, &body); err != nil {
@@ -440,7 +491,7 @@ func (s *Server) handleCreateRuns(w http.ResponseWriter, r *http.Request) {
 		writeBoundaryError(w, err)
 		return
 	}
-	s.recordAudit(runs[0].ID, "control", "control.runs.create", "allow", "enqueued")
+	s.recordAudit(runs[0].ID, auditActorForRequest(r), "control.runs.create", "allow", "enqueued")
 	s.tryDispatch()
 	if len(runs) == 1 && batchID == "" {
 		writeControlJSON(w, http.StatusCreated, map[string]any{"run": runs[0], "runs": runs})
@@ -613,7 +664,10 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	author := strings.TrimSpace(req.Author)
-	if author == "" {
+	if principal, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
+		// Always bind authenticated OIDC steers to the verified token subject.
+		author = strings.TrimSpace(principal.Subject)
+	} else if author == "" {
 		author = "operator"
 	}
 	if err := s.backstop.Check([]byte(author)); err != nil {
@@ -853,8 +907,9 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	actor := auditActorForRequest(r)
 	if gateObj != nil {
-		s.recordAudit(child.ID, "control", "control.run.spawn", "pause", "awaiting_gate")
+		s.recordAudit(child.ID, actor, "control.run.spawn", "pause", "awaiting_gate")
 		writeControlJSON(w, http.StatusAccepted, map[string]any{
 			"run":    child,
 			"gate":   *gateObj,
@@ -868,7 +923,7 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.tryDispatch()
-	s.recordAudit(child.ID, "control", "control.run.spawn", "allow", "enqueued")
+	s.recordAudit(child.ID, actor, "control.run.spawn", "allow", "enqueued")
 	writeControlJSON(w, http.StatusCreated, map[string]any{
 		"run":    child,
 		"paused": false,
@@ -970,7 +1025,10 @@ func (s *Server) handleGateResolve(w http.ResponseWriter, r *http.Request, appro
 		return
 	}
 	actor := strings.TrimSpace(req.Actor)
-	if actor == "" {
+	if principal, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(principal.Subject) != "" {
+		// Always bind authenticated OIDC gate resolutions to the verified token subject.
+		actor = strings.TrimSpace(principal.Subject)
+	} else if actor == "" {
 		actor = "operator"
 	}
 	decision := domain.GateDecisionApproved
@@ -1400,6 +1458,15 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		}
 		if cerr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, finalStatus, res.ExitCode, summary, diff, finishedAt); cerr != nil {
 			_ = s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, domain.RunStatusFailed, 1, "artifact persistence failed or blocked", nil, finishedAt)
+		}
+		if s.telemetry != nil {
+			if completedRun, found, gerr := s.store.GetRun(ctx, res.RunID); gerr == nil && found {
+				verdict := domain.VerdictFail
+				if completedRun.Status == domain.RunStatusSucceeded {
+					verdict = domain.VerdictPass
+				}
+				s.telemetry.RecordSpan(telemetry.GenAIRunSpan(completedRun, telemetry.NewTraceID(), "", "", "", 0, 0, "", "", verdict, nil))
+			}
 		}
 		s.notifySSE(res.RunID)
 		s.notifyCancelWaiters(res.RunID)

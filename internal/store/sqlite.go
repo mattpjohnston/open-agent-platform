@@ -126,6 +126,29 @@ CREATE TABLE IF NOT EXISTS schedule_claims (
 	claimed_at_ns INTEGER NOT NULL,
 	PRIMARY KEY (schedule_id, minute_unix)
 );
+CREATE TABLE IF NOT EXISTS run_snapshots (
+	run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+	repo TEXT NOT NULL,
+	base_commit TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	harness TEXT NOT NULL,
+	runner TEXT NOT NULL DEFAULT '',
+	command_json TEXT NOT NULL,
+	prompt TEXT NOT NULL DEFAULT '',
+	verify_cmd TEXT NOT NULL DEFAULT '',
+	repo_config_json TEXT NOT NULL DEFAULT '',
+	recorded_at_ns INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bench_reports (
+	id TEXT PRIMARY KEY,
+	source_run_id TEXT NOT NULL,
+	repo TEXT NOT NULL,
+	base_commit TEXT NOT NULL,
+	overall_verdict TEXT NOT NULL,
+	report_json TEXT NOT NULL,
+	created_at_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bench_reports_created ON bench_reports(created_at_ns DESC, id DESC);
 `
 )
 
@@ -319,6 +342,36 @@ func ensureM4SchemaColumnsConn(ctx context.Context, conn *sql.Conn) error {
 	_ = jobRows.Close()
 	if !jobCols["cancel_requested"] {
 		if _, err := conn.ExecContext(ctx, `ALTER TABLE queued_jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+
+	snapRows, err := conn.QueryContext(ctx, `PRAGMA table_info(run_snapshots)`)
+	if err != nil {
+		return err
+	}
+	snapCols := make(map[string]bool)
+	for snapRows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := snapRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = snapRows.Close()
+			return scanErr
+		}
+		snapCols[name] = true
+	}
+	if err := snapRows.Err(); err != nil {
+		_ = snapRows.Close()
+		return err
+	}
+	_ = snapRows.Close()
+	if !snapCols["repo_config_json"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE run_snapshots ADD COLUMN repo_config_json TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}

@@ -12,6 +12,7 @@ OAP_SIM_SEEDS=200 go test -race -count=1 ./internal/proxy -run TestDeterministic
 OAP_SIM_SEEDS=200 go test -race -count=1 ./internal/harness -run TestDeterministicSimulationHarnessReplay
 OAP_SIM_SEEDS=200 go test -race -count=1 ./internal/gate -run TestDeterministicSimulationGateReplay
 OAP_SIM_SEEDS=200 go test -race -count=1 ./internal/control -run TestDeterministicSimulationControlReplay
+OAP_SIM_SEEDS=200 go test -race -count=1 ./internal/bench -run TestDeterministicSimulationBenchReplay
 
 echo "[3/5] Running native Go fuzzers (5s each)..."
 go test -run='^$' ./internal/security -fuzz='^FuzzSecretBackstop$' -fuzztime=5s
@@ -19,6 +20,8 @@ go test -run='^$' ./internal/proxy -fuzz='^FuzzProxyPathAllowlist$' -fuzztime=5s
 go test -run='^$' ./internal/sandbox -fuzz='^FuzzValidatePluginDiffSafe$' -fuzztime=5s
 go test -run='^$' ./internal/gate -fuzz='^FuzzEvaluateDiffScope$' -fuzztime=5s
 go test -run='^$' ./internal/control -fuzz='^FuzzCronAndWebhookParser$' -fuzztime=5s
+go test -run='^$' ./internal/auth -fuzz='^FuzzOIDCVerifyToken$' -fuzztime=5s
+go test -run='^$' ./internal/bench -fuzz='^FuzzScorerPluginResponse$' -fuzztime=5s
 
 echo "[4/5] Running extended AST mutation sweep (--all >=80%)..."
 go run ./tools/mutate --all --min-score 80

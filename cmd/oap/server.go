@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -11,16 +12,25 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/auth"
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
+	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
 )
 
 type serverOptions struct {
 	listenAddr             string
 	stateDir               string
 	authTokenEnv           string
+	oidcIssuer             string
+	oidcAudience           string
+	oidcJWKSURL            string
+	oidcAllowedGroups      []string
+	oidcAllowedSubjects    []string
+	oidcAllowAny           bool
+	otlpEndpoint           string
 	workerAuthTokenEnv     string
 	workerTokenEnvs        []string
 	workerLabels           []string
@@ -48,6 +58,13 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.listenAddr, "listen", "127.0.0.1:8080", "HTTP listen address")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and artifact directory")
 	cmd.Flags().StringVar(&opts.authTokenEnv, "auth-token-env", "", "host env var holding operator control API bearer token")
+	cmd.Flags().StringVar(&opts.oidcIssuer, "oidc-issuer", "", "optional OpenID Connect issuer URL for bearer JWT operator auth (defaults to OAP_OIDC_ISSUER)")
+	cmd.Flags().StringVar(&opts.oidcAudience, "oidc-audience", "", "required OIDC audience claim when --oidc-issuer is enabled (defaults to OAP_OIDC_AUDIENCE)")
+	cmd.Flags().StringVar(&opts.oidcJWKSURL, "oidc-jwks-url", "", "optional explicit OIDC JWKS URL overriding discovery (defaults to OAP_OIDC_JWKS_URL)")
+	cmd.Flags().StringSliceVar(&opts.oidcAllowedGroups, "oidc-allowed-group", nil, "allowed OIDC groups claim value (repeatable)")
+	cmd.Flags().StringSliceVar(&opts.oidcAllowedSubjects, "oidc-allowed-subject", nil, "allowed OIDC subject claim value (repeatable)")
+	cmd.Flags().BoolVar(&opts.oidcAllowAny, "oidc-allow-any-authenticated", false, "allow any verified token matching issuer and audience without group/subject restrictions")
+	cmd.Flags().StringVar(&opts.otlpEndpoint, "otlp-endpoint", "", "optional OpenTelemetry OTLP/HTTP trace endpoint (defaults to OAP_OTLP_ENDPOINT)")
 	cmd.Flags().StringVar(&opts.workerAuthTokenEnv, "worker-auth-token-env", "", "optional shared worker WebSocket bearer token env var")
 	cmd.Flags().StringSliceVar(&opts.workerTokenEnvs, "worker-token-env", nil, "per-worker WebSocket token mapping in workerID=ENV_VAR format")
 	cmd.Flags().StringArrayVar(&opts.workerLabels, "worker-label", nil, "trusted server-enforced worker capability label in workerID=key=value format")
@@ -80,8 +97,37 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	if err != nil {
 		return err
 	}
-	if !isLoopbackListenSpec(opts.listenAddr) && strings.TrimSpace(authToken) == "" {
-		return security.AuthDeniedError("non-loopback server listen requires --auth-token-env")
+	oidcIssuer := strings.TrimSpace(opts.oidcIssuer)
+	if oidcIssuer == "" {
+		oidcIssuer = strings.TrimSpace(os.Getenv("OAP_OIDC_ISSUER"))
+	}
+	oidcAudience := strings.TrimSpace(opts.oidcAudience)
+	if oidcAudience == "" {
+		oidcAudience = strings.TrimSpace(os.Getenv("OAP_OIDC_AUDIENCE"))
+	}
+	oidcJWKSURL := strings.TrimSpace(opts.oidcJWKSURL)
+	if oidcJWKSURL == "" {
+		oidcJWKSURL = strings.TrimSpace(os.Getenv("OAP_OIDC_JWKS_URL"))
+	}
+
+	if !isLoopbackListenSpec(opts.listenAddr) && strings.TrimSpace(authToken) == "" && oidcIssuer == "" {
+		return security.AuthDeniedError("non-loopback server listen requires --auth-token-env or --oidc-issuer")
+	}
+
+	var oidcVerifier control.TokenVerifier
+	if oidcIssuer != "" {
+		v, verr := auth.NewOIDCVerifier(auth.OIDCConfig{
+			IssuerURL:             oidcIssuer,
+			Audience:              oidcAudience,
+			JWKSURL:               oidcJWKSURL,
+			AllowedGroups:         opts.oidcAllowedGroups,
+			AllowedSubjects:       opts.oidcAllowedSubjects,
+			AllowAnyAuthenticated: opts.oidcAllowAny,
+		})
+		if verr != nil {
+			return verr
+		}
+		oidcVerifier = v
 	}
 	if opts.workerHeartbeatTimeout < 30*time.Second {
 		return security.InvalidInputError("server --worker-heartbeat-timeout must be at least 30s")
@@ -116,6 +162,30 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	}
 
 	backstop := security.NewSecretBackstop()
+	otlpEndpoint := strings.TrimSpace(opts.otlpEndpoint)
+	if otlpEndpoint == "" {
+		otlpEndpoint = strings.TrimSpace(os.Getenv("OAP_OTLP_ENDPOINT"))
+	}
+	var otlpExp *telemetry.OTLPExporter
+	if otlpEndpoint != "" {
+		otlpExp, err = telemetry.NewOTLPExporter(telemetry.OTLPConfig{
+			Endpoint:    otlpEndpoint,
+			ServiceName: "oap-server",
+			Backstop:    backstop,
+		})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = otlpExp.Shutdown(shutCtx)
+			if dropped := otlpExp.DropCount(); dropped > 0 {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[telemetry] dropped %d OTLP spans\n", dropped)
+			}
+		}()
+	}
+
 	st, err := store.OpenSQLite(opts.stateDir, backstop)
 	if err != nil {
 		return err
@@ -147,6 +217,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	srv, err := control.NewServer(control.ServerConfig{
 		Store:                  st,
 		AuthToken:              authToken,
+		OIDCVerifier:           oidcVerifier,
 		WorkerAuthToken:        workerAuthToken,
 		WorkerTokens:           workerTokens,
 		WorkerLabels:           workerLabels,
@@ -155,6 +226,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		SpawnPolicy:            &spawnPol,
 		Backstop:               backstop,
 		AuditLog:               auditLog,
+		Telemetry:              otlpExp,
 		WorkerHeartbeatTimeout: opts.workerHeartbeatTimeout,
 	})
 	if err != nil {

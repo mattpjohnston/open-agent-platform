@@ -448,17 +448,27 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	}, nil
 }
 
+func nonBenchGates(gates []domain.Gate) []domain.Gate {
+	out := make([]domain.Gate, 0, len(gates))
+	for _, g := range gates {
+		if strings.TrimSpace(g.Metadata["bench_id"]) != "" {
+			continue
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
 func (p *PublishPipeline) hasApprovedGate(ctx context.Context, runID string, gateKind domain.GateKind) (bool, error) {
 	gates, err := p.Store.ListGates(ctx, store.GateFilter{
 		RunID:    runID,
 		Kind:     gateKind,
 		Decision: domain.GateDecisionApproved,
-		Limit:    1,
 	})
 	if err != nil {
 		return false, err
 	}
-	return len(gates) > 0, nil
+	return len(nonBenchGates(gates)) > 0, nil
 }
 
 func (p *PublishPipeline) enqueuePublishGate(
@@ -474,13 +484,12 @@ func (p *PublishPipeline) enqueuePublishGate(
 		RunID:    runID,
 		Kind:     req.GateKind,
 		Decision: domain.GateDecisionPending,
-		Limit:    1,
 	})
 	if err != nil {
 		return domain.Gate{}, err
 	}
-	if len(existing) > 0 {
-		return existing[0], nil
+	if nonBench := nonBenchGates(existing); len(nonBench) > 0 {
+		return nonBench[0], nil
 	}
 	reason := strings.TrimSpace(req.GateReason)
 	if reason == "" {

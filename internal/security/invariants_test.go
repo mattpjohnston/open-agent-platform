@@ -58,6 +58,8 @@ func TestBoundaryErrorAndInvariants(t *testing.T) {
 		{SpawnBlockedError("depth limit"), ErrSpawnBlocked, "depth limit"},
 		{MCPDeniedError("tool blocked"), ErrMCPDenied, "tool blocked"},
 		{WebhookDeniedError("bad sig"), ErrWebhookDenied, "bad sig"},
+		{ScorerFailedError("malformed scorer"), ErrScorerFailed, "malformed scorer"},
+		{OIDCDeniedError("expired token"), ErrOIDCDenied, "expired token"},
 	}
 	for _, tc := range cases {
 		if !errors.Is(tc.err, tc.sentinel) {

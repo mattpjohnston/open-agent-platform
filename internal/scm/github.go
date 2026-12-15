@@ -27,10 +27,29 @@ const (
 type GitHubPublisher struct {
 	APIBaseURL    string
 	Token         string
+	TokenProvider func(ctx context.Context) (string, error)
 	DefaultRepo   string
 	GitRemoteBase string
 	Client        *http.Client
 	Backstop      *security.SecretBackstop
+}
+
+func (g *GitHubPublisher) resolveToken(ctx context.Context) (string, error) {
+	if g == nil {
+		return "", nil
+	}
+	if g.TokenProvider != nil {
+		tok, err := g.TokenProvider(ctx)
+		if err != nil {
+			return "", err
+		}
+		trimmed := strings.TrimSpace(tok)
+		if trimmed == "" {
+			return "", security.AuthDeniedError("github token provider returned empty token")
+		}
+		return trimmed, nil
+	}
+	return strings.TrimSpace(g.Token), nil
 }
 
 var _ Publisher = (*GitHubPublisher)(nil)
@@ -247,30 +266,32 @@ func (g *GitHubPublisher) resolveRemote(repo, remote string) (string, error) {
 
 func (g *GitHubPublisher) runGitWithHostAskpass(ctx context.Context, dir, remote string, args ...string) error {
 	var extraEnv []string
-	token := ""
-	if g != nil {
-		token = strings.TrimSpace(g.Token)
-	}
 	gitArgs := append([]string{"-c", "http.followRedirects=false"}, args...)
 	lowerRemote := strings.ToLower(remote)
-	if token != "" && (strings.HasPrefix(lowerRemote, "https://") || strings.HasPrefix(lowerRemote, "http://")) {
-		if strings.HasPrefix(lowerRemote, "http://") && !isLoopbackHTTPURL(remote) {
-			return security.AuthDeniedError("refusing credential injection over non-loopback http remote")
-		}
-		askDir, err := os.MkdirTemp("", "oap-askpass-")
+	if strings.HasPrefix(lowerRemote, "https://") || strings.HasPrefix(lowerRemote, "http://") {
+		token, err := g.resolveToken(ctx)
 		if err != nil {
-			return security.InvalidInputError("cannot create askpass helper directory")
+			return err
 		}
-		defer func() { _ = os.RemoveAll(askDir) }()
-		scriptPath := filepath.Join(askDir, "askpass.sh")
-		const scriptBody = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"x-access-token\" ;;\n  *) printf '%s\\n' \"$OAP_GIT_ASKPASS_TOKEN\" ;;\nesac\n"
-		if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // owner-only temporary GIT_ASKPASS helper script (2026-12-11)
-			return security.InvalidInputError("cannot write askpass helper")
-		}
-		extraEnv = []string{
-			"GIT_ASKPASS=" + scriptPath,
-			"GIT_ASKPASS_REQUIRE=force",
-			"OAP_GIT_ASKPASS_TOKEN=" + token,
+		if token != "" {
+			if strings.HasPrefix(lowerRemote, "http://") && !isLoopbackHTTPURL(remote) {
+				return security.AuthDeniedError("refusing credential injection over non-loopback http remote")
+			}
+			askDir, err := os.MkdirTemp("", "oap-askpass-")
+			if err != nil {
+				return security.InvalidInputError("cannot create askpass helper directory")
+			}
+			defer func() { _ = os.RemoveAll(askDir) }()
+			scriptPath := filepath.Join(askDir, "askpass.sh")
+			const scriptBody = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"x-access-token\" ;;\n  *) printf '%s\\n' \"$OAP_GIT_ASKPASS_TOKEN\" ;;\nesac\n"
+			if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // owner-only temporary GIT_ASKPASS helper script (2026-12-11)
+				return security.InvalidInputError("cannot write askpass helper")
+			}
+			extraEnv = []string{
+				"GIT_ASKPASS=" + scriptPath,
+				"GIT_ASKPASS_REQUIRE=force",
+				"OAP_GIT_ASKPASS_TOKEN=" + token,
+			}
 		}
 	}
 	_, err := runIsolatedGitCmd(ctx, dir, extraEnv, gitArgs...)
@@ -306,8 +327,12 @@ func (g *GitHubPublisher) postJSON(ctx context.Context, relPath string, reqBody,
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("User-Agent", "oap-scm")
-	if g != nil && strings.TrimSpace(g.Token) != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(g.Token))
+	tok, err := g.resolveToken(ctx)
+	if err != nil {
+		return err
+	}
+	if tok != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+tok)
 	}
 
 	refuseRedirect := func(*http.Request, []*http.Request) error {

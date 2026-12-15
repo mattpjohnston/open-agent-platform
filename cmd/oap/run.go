@@ -27,6 +27,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
+	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
 )
 
 type runOptions struct {
@@ -51,6 +52,7 @@ type runOptions struct {
 	maxSpendUSD      float64
 	placeholderToken string
 	keepSandbox      bool
+	otlpEndpoint     string
 }
 
 type runResultInfo struct {
@@ -97,6 +99,7 @@ func newRunCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().Float64Var(&opts.maxSpendUSD, "max-spend-usd", 0, "chore-mode estimated USD spend cap")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder bearer/key token")
 	cmd.Flags().BoolVar(&opts.keepSandbox, "keep-sandbox", false, "keep sandbox container/workspace after run completes")
+	cmd.Flags().StringVar(&opts.otlpEndpoint, "otlp-endpoint", "", "optional OpenTelemetry OTLP/HTTP trace endpoint (defaults to OAP_OTLP_ENDPOINT)")
 
 	return cmd
 }
@@ -191,6 +194,31 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		return err
 	}
 
+	otlpEndpoint := strings.TrimSpace(opts.otlpEndpoint)
+	if otlpEndpoint == "" {
+		otlpEndpoint = strings.TrimSpace(os.Getenv("OAP_OTLP_ENDPOINT"))
+	}
+	var otlpExp *telemetry.OTLPExporter
+	if otlpEndpoint != "" {
+		otlpExp, err = telemetry.NewOTLPExporter(telemetry.OTLPConfig{
+			Endpoint:    otlpEndpoint,
+			ServiceName: "oap-cli",
+			Backstop:    backstop,
+			Canary:      canary,
+		})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = otlpExp.Shutdown(shutCtx)
+			if dropped := otlpExp.DropCount(); dropped > 0 {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[telemetry] dropped %d OTLP spans\n", dropped)
+			}
+		}()
+	}
+
 	st, err := store.OpenSQLite(resolved.stateDir, backstop)
 	if err != nil {
 		return err
@@ -255,7 +283,37 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		runRec.ExitCode = 1
 		runRec.Summary = summary
 		_ = st.UpdateRun(context.Background(), runRec)
+		if otlpExp != nil {
+			otlpExp.RecordSpan(telemetry.GenAIRunSpan(runRec, telemetry.NewTraceID(), "", "", "", 0, 0, "", "", domain.VerdictFail, nil))
+			_ = otlpExp.Flush(context.Background())
+		}
 		return finishRunOutput(cmd, rootOpts, runRec, 0, retErr)
+	}
+
+	if baseCommit, ok := detectHeadCommit(cmd.Context(), resolved.absRepo); ok {
+		snap := domain.RunSnapshot{
+			RunID:      runID,
+			Repo:       resolved.absRepo,
+			BaseCommit: baseCommit,
+			Mode:       resolved.mode,
+			Harness:    resolved.adapter.Name(),
+			Runner:     resolved.runner.Name(),
+			Command:    append([]string(nil), args...),
+			Prompt:     opts.prompt,
+			VerifyCmd:  resolved.verifyCmd,
+			RepoConfig: resolved.repoCfg,
+			RecordedAt: now,
+		}
+		if snapErr := st.SaveSnapshot(context.Background(), snap); snapErr != nil {
+			if isSecurityFailure(snapErr) {
+				recordEvent(domain.Event{Type: "security.blocked", Summary: "run configuration blocked by host security policy"})
+				return finalizeFailure(domain.RunStatusBlocked, "run configuration blocked by host security policy", snapErr)
+			}
+			recordEvent(domain.Event{Type: "run.failed", Summary: "snapshot persistence failed"})
+			return finalizeFailure(domain.RunStatusFailed, "snapshot persistence failed", snapErr)
+		}
+	} else if !rootOpts.jsonOutput {
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "[snapshot] skipped: source repo has no HEAD commit")
 	}
 
 	auditPath := filepath.Join(resolved.stateDir, "runs", runID, "audit.jsonl")
@@ -464,6 +522,14 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 	if err := st.UpdateRun(context.Background(), runRec); err != nil {
 		return err
 	}
+	if otlpExp != nil {
+		verdict := domain.VerdictFail
+		if runRec.Status == domain.RunStatusSucceeded {
+			verdict = domain.VerdictPass
+		}
+		otlpExp.RecordSpan(telemetry.GenAIRunSpan(runRec, telemetry.NewTraceID(), "", "", "", 0, 0, "", "", verdict, nil))
+		_ = otlpExp.Flush(context.Background())
+	}
 
 	return finishRunOutput(cmd, rootOpts, runRec, diffBytes, finalErr)
 }
@@ -557,45 +623,12 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	if !ok {
 		return resolvedRunSetup{}, security.InvalidInputError("unknown harness adapter")
 	}
-	if strings.TrimSpace(opts.runnerName) == "command" && adapter.Name() == "acp" {
+	runner, shimBin, err := resolveSandboxRunner(opts.runnerName, opts.runnerCmd)
+	if err != nil {
+		return resolvedRunSetup{}, err
+	}
+	if runner.Name() == "command" && adapter.Name() == "acp" {
 		return resolvedRunSetup{}, security.InvalidInputError("--runner command does not support interactive --harness acp")
-	}
-
-	sReg := sandbox.NewRegistry()
-	if err := sReg.Register(&sandbox.DockerRunner{DefaultImage: "alpine:latest"}); err != nil {
-		return resolvedRunSetup{}, err
-	}
-	if err := sReg.Register(&sandbox.DirectRunner{}); err != nil {
-		return resolvedRunSetup{}, err
-	}
-	if len(opts.runnerCmd) > 0 && strings.TrimSpace(opts.runnerCmd[0]) != "" {
-		if err := sReg.Register(&sandbox.CommandRunner{RunnerName: "command", Command: opts.runnerCmd}); err != nil {
-			return resolvedRunSetup{}, err
-		}
-	}
-
-	runnerName := strings.TrimSpace(opts.runnerName)
-	var shimBin string
-	switch runnerName {
-	case "docker":
-		shimBin, err = proxy.ResolveCurrentContainerShimPath()
-		if err != nil {
-			return resolvedRunSetup{}, err
-		}
-		if _, serr := os.Stat(shimBin); serr != nil {
-			return resolvedRunSetup{}, security.InvalidInputError("container shim binary not found on host")
-		}
-	case "direct":
-	case "command":
-		if len(opts.runnerCmd) == 0 || strings.TrimSpace(opts.runnerCmd[0]) == "" {
-			return resolvedRunSetup{}, security.InvalidInputError("--runner command requires --runner-cmd")
-		}
-	default:
-		return resolvedRunSetup{}, security.InvalidInputError("unsupported runner; expected docker, direct, or command")
-	}
-	runner, ok := sReg.Get(runnerName)
-	if !ok {
-		return resolvedRunSetup{}, security.InvalidInputError("unsupported runner; expected docker, direct, or command")
 	}
 
 	stateDir := opts.stateDir
@@ -629,7 +662,16 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 	sockPath := filepath.Join(sockDir, "proxy.sock")
 
 	if setup.runner.Name() == "docker" && needsSELinuxSPCProxy() {
-		return startSELinuxProxySubprocess(opts, sockDir, sockPath, auditPath, canary)
+		return startSELinuxProxySubprocess(selinuxProxySpec{
+			configPath:       opts.configPath,
+			placeholderToken: opts.placeholderToken,
+			auditLogPath:     auditPath,
+			choreMode:        opts.choreMode,
+			maxDuration:      opts.maxDuration,
+			maxRequests:      opts.maxRequests,
+			maxSpendUSD:      opts.maxSpendUSD,
+			canary:           canary,
+		}, sockDir, sockPath)
 	}
 
 	auditLog, err := security.OpenAuditLog(auditPath, backstop)
@@ -673,7 +715,18 @@ func startRunProxy(opts runOptions, setup resolvedRunSetup, auditPath string, ba
 	return sockPath, cleanup, nil
 }
 
-func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath string, canary *security.Canary) (string, func(), error) {
+type selinuxProxySpec struct {
+	configPath       string
+	placeholderToken string
+	auditLogPath     string
+	choreMode        bool
+	maxDuration      time.Duration
+	maxRequests      int
+	maxSpendUSD      float64
+	canary           *security.Canary
+}
+
+func startSELinuxProxySubprocess(spec selinuxProxySpec, sockDir, sockPath string) (string, func(), error) {
 	selfExe, err := os.Executable()
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
@@ -689,31 +742,33 @@ func startSELinuxProxySubprocess(opts runOptions, sockDir, sockPath, auditPath s
 		"/bin/sh", "-c", `exec "$@"`, "_",
 		selfExe, "proxy",
 		"--sock", sockPath,
-		"--audit-log", auditPath,
-		"--placeholder-token", opts.placeholderToken,
+		"--placeholder-token", spec.placeholderToken,
 	}
-	if canary != nil {
+	if strings.TrimSpace(spec.auditLogPath) != "" {
+		proxyArgs = append(proxyArgs, "--audit-log", spec.auditLogPath)
+	}
+	if spec.canary != nil {
 		proxyArgs = append(proxyArgs, "--canary-env", "OAP_INTERNAL_CANARY")
 	}
-	if strings.TrimSpace(opts.configPath) != "" {
-		proxyArgs = append(proxyArgs, "--config", opts.configPath)
+	if strings.TrimSpace(spec.configPath) != "" {
+		proxyArgs = append(proxyArgs, "--config", spec.configPath)
 	}
-	if opts.choreMode {
+	if spec.choreMode {
 		proxyArgs = append(proxyArgs, "--chore-mode")
-		if opts.maxDuration > 0 {
-			proxyArgs = append(proxyArgs, "--max-duration", opts.maxDuration.String())
+		if spec.maxDuration > 0 {
+			proxyArgs = append(proxyArgs, "--max-duration", spec.maxDuration.String())
 		}
-		if opts.maxRequests > 0 {
-			proxyArgs = append(proxyArgs, "--max-requests", strconv.Itoa(opts.maxRequests))
+		if spec.maxRequests > 0 {
+			proxyArgs = append(proxyArgs, "--max-requests", strconv.Itoa(spec.maxRequests))
 		}
-		if opts.maxSpendUSD > 0 {
-			proxyArgs = append(proxyArgs, "--max-spend-usd", strconv.FormatFloat(opts.maxSpendUSD, 'f', -1, 64))
+		if spec.maxSpendUSD > 0 {
+			proxyArgs = append(proxyArgs, "--max-spend-usd", strconv.FormatFloat(spec.maxSpendUSD, 'f', -1, 64))
 		}
 	}
 
 	proxyCtx, cancelProxy := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(proxyCtx, "runcon", proxyArgs...) //nolint:gosec // transitions host proxy process into spc_t on SELinux-enforcing Fedora hosts (2026-12-09)
-	if entry := canary.EnvEntry("OAP_INTERNAL_CANARY"); entry != "" {
+	if entry := spec.canary.EnvEntry("OAP_INTERNAL_CANARY"); entry != "" {
 		cmd.Env = append(os.Environ(), entry)
 	}
 	cmd.Stdout = io.Discard
@@ -870,6 +925,69 @@ func generateRunID() (string, error) {
 		return "", security.InvalidInputError("cannot generate run identifier")
 	}
 	return "run-" + hex.EncodeToString(buf), nil
+}
+
+func resolveSandboxRunner(runnerName string, runnerCmd []string) (sandbox.Runner, string, error) {
+	sReg := sandbox.NewRegistry()
+	if err := sReg.Register(&sandbox.DockerRunner{DefaultImage: "alpine:latest"}); err != nil {
+		return nil, "", err
+	}
+	if err := sReg.Register(&sandbox.DirectRunner{}); err != nil {
+		return nil, "", err
+	}
+	if len(runnerCmd) > 0 && strings.TrimSpace(runnerCmd[0]) != "" {
+		if err := sReg.Register(&sandbox.CommandRunner{RunnerName: "command", Command: runnerCmd}); err != nil {
+			return nil, "", err
+		}
+	}
+
+	name := strings.TrimSpace(runnerName)
+	var shimBin string
+	var err error
+	switch name {
+	case "docker":
+		shimBin, err = proxy.ResolveCurrentContainerShimPath()
+		if err != nil {
+			return nil, "", err
+		}
+		if _, serr := os.Stat(shimBin); serr != nil {
+			return nil, "", security.InvalidInputError("container shim binary not found on host")
+		}
+	case "direct":
+	case "command":
+		if len(runnerCmd) == 0 || strings.TrimSpace(runnerCmd[0]) == "" {
+			return nil, "", security.InvalidInputError("--runner command requires --runner-cmd")
+		}
+	default:
+		return nil, "", security.InvalidInputError("unsupported runner; expected docker, direct, or command")
+	}
+	runner, ok := sReg.Get(name)
+	if !ok {
+		return nil, "", security.InvalidInputError("unsupported runner; expected docker, direct, or command")
+	}
+	return runner, shimBin, nil
+}
+
+func detectHeadCommit(ctx context.Context, repoDir string) (string, bool) {
+	if strings.TrimSpace(repoDir) == "" {
+		return "", false
+	}
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-C", repoDir, "rev-parse", "--verify", "HEAD") //nolint:gosec // read-only git HEAD SHA capture for snapshot persistence (2026-12-15)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "" {
+		return "", false
+	}
+	return sha, true
 }
 
 func isSecurityFailure(err error) bool {
