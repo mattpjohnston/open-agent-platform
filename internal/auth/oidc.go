@@ -11,6 +11,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -150,6 +151,10 @@ func NewOIDCVerifier(cfg OIDCConfig) (*OIDCVerifier, error) {
 
 // VerifyToken cryptographically validates rawToken (compact JWS) and returns the authenticated Principal.
 func (v *OIDCVerifier) VerifyToken(ctx context.Context, rawToken string) (domain.Principal, error) {
+	return v.verifyToken(ctx, rawToken, "")
+}
+
+func (v *OIDCVerifier) verifyToken(ctx context.Context, rawToken, expectedNonce string) (domain.Principal, error) {
 	if v == nil {
 		return domain.Principal{}, security.OIDCDeniedError("oidc verifier is not initialized")
 	}
@@ -212,6 +217,7 @@ func (v *OIDCVerifier) VerifyToken(ctx context.Context, rawToken string) (domain
 		Iss    string          `json:"iss"`
 		Sub    string          `json:"sub"`
 		Aud    json.RawMessage `json:"aud"`
+		Nonce  string          `json:"nonce"`
 		Exp    json.RawMessage `json:"exp"`
 		Nbf    json.RawMessage `json:"nbf"`
 		Iat    json.RawMessage `json:"iat"`
@@ -226,6 +232,11 @@ func (v *OIDCVerifier) VerifyToken(ctx context.Context, rawToken string) (domain
 	}
 	if !matchesAudienceClaim(claims.Aud, v.audience) {
 		return domain.Principal{}, security.OIDCDeniedError("jwt audience mismatch")
+	}
+	if expectedNonce != "" {
+		if len(claims.Nonce) != len(expectedNonce) || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
+			return domain.Principal{}, security.OIDCDeniedError("jwt nonce mismatch")
+		}
 	}
 
 	nowSec := v.now().UTC().Unix()

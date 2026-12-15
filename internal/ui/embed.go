@@ -41,6 +41,13 @@ func NewHandler() http.Handler {
 				return
 			}
 			serveEmbeddedFile(w, r, "dist/index.html", "text/html; charset=utf-8")
+		case strings.HasPrefix(reqPath, "/benchmarks/"):
+			benchID := strings.TrimPrefix(reqPath, "/benchmarks/")
+			if !isSafeSingleSegment(benchID) {
+				http.NotFound(w, r)
+				return
+			}
+			serveEmbeddedFile(w, r, "dist/index.html", "text/html; charset=utf-8")
 		case strings.HasPrefix(reqPath, "/assets/"):
 			rel := strings.TrimPrefix(reqPath, "/")
 			cleaned := path.Clean(rel)

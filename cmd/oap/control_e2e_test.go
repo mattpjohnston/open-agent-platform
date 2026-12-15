@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -699,6 +700,197 @@ esac
 	}
 	if !strings.Contains(string(logBytes), ":/opt/oap/oap:ro") || !strings.Contains(string(logBytes), "--network none") {
 		t.Fatalf("expected mock docker invocation to include staged ShimBinaryPath mount and --network none, got:\n%s", string(logBytes))
+	}
+}
+
+func TestControlWorkerDockerProxyAndZeroInboundPorts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real docker worker E2E test in -short mode")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	if !dockerImagesAvailable(ctx, "python:3.13-slim", "alpine:latest") {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("docker daemon or cached python:3.13-slim/alpine:latest images unavailable in CI")
+		}
+		t.Skip("docker daemon or cached python:3.13-slim/alpine:latest images unavailable")
+	}
+
+	oapBin := buildTestOAPBinary(t)
+	secretKey := synthTestSecret("sk-proj-wrke2e-", 32)
+	ctrlTok := synthCLIToken(t, "oapop_", 20)
+	wrkTok := synthCLIToken(t, "oapwrk_", 20)
+
+	var (
+		mu       sync.Mutex
+		authSeen string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		mu.Lock()
+		authSeen = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-wrk-1","choices":[{"message":{"role":"assistant","content":"ok-from-upstream"}}]}`)
+	}))
+	defer upstream.Close()
+
+	tmpDir := t.TempDir()
+	proxyCfgPath := filepath.Join(tmpDir, "oap.yaml")
+	proxyCfg := "providers:\n  openai:\n    kind: openai\n    base_url: " + upstream.URL + "\n    api_key_env: OPENAI_API_KEY\n"
+	if err := os.WriteFile(proxyCfgPath, []byte(proxyCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pyClient := `import json, os, urllib.request
+assert os.environ["OPENAI_API_KEY"] == "oap-placeholder-token", "real secret leaked into container"
+req = urllib.request.Request(
+    os.environ["OPENAI_BASE_URL"].rstrip("/") + "/chat/completions",
+    data=json.dumps({"model": "mock", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"], "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=10) as resp:
+    data = json.load(resp)
+with open("out.txt", "w", encoding="utf-8") as f:
+    f.write(data["choices"][0]["message"]["content"] + "\n")
+`
+	repo := initCLITestGitRepo(t, map[string]string{
+		".oap.yaml":     "image: python:3.13-slim\nallowed_paths:\n  - out.txt\n",
+		"call_proxy.py": pyClient,
+	})
+
+	stateDir := filepath.Join(tmpDir, "state")
+	workRoot := filepath.Join(tmpDir, "work")
+	t.Setenv("OAP_LIVE_CTRL_TOKEN", ctrlTok)
+	t.Setenv("OAP_LIVE_WRK_TOKEN", wrkTok)
+
+	srvOutR, srvOutW := io.Pipe()
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		cmd := newRootCmd(srvOutW, io.Discard)
+		cmd.SetArgs([]string{
+			"--json", "server",
+			"--listen", "127.0.0.1:0",
+			"--state-dir", stateDir,
+			"--auth-token-env", "OAP_LIVE_CTRL_TOKEN",
+			"--worker-auth-token-env", "OAP_LIVE_WRK_TOKEN",
+			"--tick-interval", "0s",
+		})
+		srvDone <- cmd.ExecuteContext(srvCtx)
+	}()
+	var srvStart struct {
+		Listen string `json:"listen"`
+	}
+	if err := json.NewDecoder(srvOutR).Decode(&srvStart); err != nil {
+		t.Fatalf("server startup decode failed: %v", err)
+	}
+	_ = srvOutR.Close()
+	defer func() {
+		srvCancel()
+		if err := <-srvDone; err != nil {
+			t.Errorf("server returned error: %v", err)
+		}
+	}()
+	serverURL := "http://" + srvStart.Listen
+
+	workerCmd := exec.CommandContext(ctx, oapBin, //nolint:gosec // real built static oap worker under test (2026-12-15)
+		"--json", "worker",
+		"--id", "worker-live-docker",
+		"--server", serverURL,
+		"--token-env", "OAP_LIVE_WRK_TOKEN",
+		"--runner", "docker",
+		"--config", proxyCfgPath,
+		"--allow-any-repo",
+		"--work-root", workRoot,
+		"--heartbeat-interval", "200ms",
+	)
+	workerCmd.Env = append(os.Environ(), "OPENAI_API_KEY="+secretKey)
+	if err := workerCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	workerPID := workerCmd.Process.Pid
+	defer func() {
+		_ = workerCmd.Process.Signal(os.Interrupt)
+		_, _ = workerCmd.Process.Wait()
+	}()
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	regDeadline := time.Now().Add(10 * time.Second)
+	workerReady := false
+	for time.Now().Before(regDeadline) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/api/v1/workers", nil)
+		req.Header.Set("Authorization", "Bearer "+ctrlTok)
+		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-15)
+		if derr == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if strings.Contains(string(b), "worker-live-docker") {
+				workerReady = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !workerReady {
+		t.Fatal("real docker worker failed to register")
+	}
+
+	var runOut, runErr bytes.Buffer
+	if code := run([]string{"--json", "run", "--server", serverURL, "--token-env", "OAP_LIVE_CTRL_TOKEN", "--repo", repo, "--", "python3", "call_proxy.py"}, &runOut, &runErr); code != 0 {
+		t.Fatalf("submit docker worker run failed (%d): %s", code, runErr.String())
+	}
+	var runResp struct {
+		Runs []domain.Run `json:"runs"`
+	}
+	_ = json.Unmarshal(runOut.Bytes(), &runResp)
+	runID := runResp.Runs[0].ID
+
+	finished := false
+	var finalStatus domain.RunStatus
+	jobDeadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(jobDeadline) {
+		hasListen, sockErr := processHasListeningTCPSocket(workerPID)
+		if sockErr != nil {
+			t.Fatalf("inspect worker sockets failed: %v", sockErr)
+		}
+		if hasListen {
+			t.Fatalf("worker PID %d opened a listening TCP socket on the host during job execution", workerPID)
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/api/v1/runs/"+runID, nil)
+		req.Header.Set("Authorization", "Bearer "+ctrlTok)
+		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-15)
+		if derr == nil {
+			var r domain.Run
+			_ = json.NewDecoder(resp.Body).Decode(&r)
+			_ = resp.Body.Close()
+			if r.Status.IsTerminal() {
+				finished = true
+				finalStatus = r.Status
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !finished || finalStatus != domain.RunStatusSucceeded {
+		t.Fatalf("expected live docker worker run to succeed, finished=%v status=%s", finished, finalStatus)
+	}
+
+	mu.Lock()
+	gotAuth := authSeen
+	mu.Unlock()
+	if gotAuth != "Bearer "+secretKey {
+		t.Fatalf("expected host proxy to inject real secret key strictly on host, got %q", gotAuth)
+	}
+
+	var diffOut, diffErr bytes.Buffer
+	if code := run([]string{"diff", runID, "--state-dir", stateDir}, &diffOut, &diffErr); code != 0 {
+		t.Fatalf("oap diff failed (%d): %s", code, diffErr.String())
+	}
+	if !strings.Contains(diffOut.String(), "ok-from-upstream") || strings.Contains(diffOut.String(), secretKey) {
+		t.Fatalf("unexpected diff output: %s", diffOut.String())
 	}
 }
 

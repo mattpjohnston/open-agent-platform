@@ -45,13 +45,13 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false ./cmd/oap
 - `internal/harness`: Streaming `exec` adapter and JSON-RPC 2.0 ACP (`acp`) adapter with host backstop redaction and canary abort.
 - `internal/gate`: Deterministic diff path-scope guard (`allowed_paths`/`denied_paths`), `PacingBudget` backpressure, `publish_window` evaluator, and typed gate queue (`taste`, `accountability`, `meat_proxy`).
 - `internal/scm`: `Publisher` interface (`git-local`, `github` for GitHub.com/GHES via host `GIT_ASKPASS`, `oap.plugin.v1` `command`) and split-credential host publish pipeline.
-- `internal/control`: Self-hosted `oap server` (HTTP/SSE/WebSocket control plane, optional OIDC bearer JWT verification and OTLP GenAI spans), outbound-only `oap worker` (zero inbound ports), two-lane `craft > chore` `PriorityQueue`, HMAC-SHA256 webhooks, `CronScheduler`, `--repos` fan-out, and policy-gated `spawn`/`steer`.
-- `internal/auth`: Pure stdlib OIDC JWT/JWKS authentication (`RS256`/`ES256`/`EdDSA`) and delegated GitHub App installation / OAuth refresh token exchange providers.
+- `internal/control`: Self-hosted `oap server` (HTTP/SSE/WebSocket control plane, `/api/v1/benchmarks` reporting, optional OIDC bearer JWT + browser PKCE `HttpOnly` session auth, and OTLP GenAI spans), outbound-only `oap worker` (zero inbound ports, automatic SELinux `spc_t` Docker proxy parity), two-lane `craft > chore` `PriorityQueue`, HMAC-SHA256 webhooks, `CronScheduler`, `--repos` fan-out, and policy-gated `spawn`/`steer`.
+- `internal/auth`: Pure stdlib OIDC JWT/JWKS authentication (`RS256`/`ES256`/`EdDSA`), browser OIDC Authorization Code + PKCE (`S256`) session cookie flow, and delegated GitHub App installation / OAuth refresh token exchange providers.
 - `internal/telemetry`: Pure stdlib OpenTelemetry OTLP/HTTP `/v1/traces` GenAI run/bench span exporter scrubbed by `SecretBackstop` and `Canary`.
 - `internal/bench`: Clean-room `BaseCommit`-pinned detached A/B replay engine and three-way (`PASS`/`AMBIGUOUS`/`FAIL`) `verify` and `oap.plugin.v1` external scorers with `accountability` gate routing.
-- `internal/ui` & `web/`: Zero-dependency Rust `wasm32-unknown-unknown` module (`web/wasm`) + strict TypeScript session viewer compiled into `internal/ui/dist/` and embedded via `//go:embed` (plus `-tags headless` fallback).
+- `internal/ui` & `web/`: Zero-dependency Rust `wasm32-unknown-unknown` module (`web/wasm`) + strict TypeScript session & A/B benchmark comparison viewer compiled into `internal/ui/dist/` and embedded via `//go:embed` (plus `-tags headless` fallback).
 - `tools/`, `formal/smt/`, `evals/`: Embedded AST architecture/invariant checks (`archcheck`), AST refactors (`codemod`), AST mutation testing (`mutate`), Z3 SMT-LIB2 proofs (`verify-formal`), deterministic simulation replay (DST), native Go fuzzing, differential `git apply` tests, golden snapshots, and deterministic eval graders.
-- `examples/ralph-loop`: Stdlib-only Python 3 loop client proving zero-SDK execution over `oap shim`.
+- `examples/ralph-loop` & `examples/plugins`: Stdlib-only Python 3 loop client over `oap shim` plus reference `oap.plugin.v1` external verifier (`oap-verify.py`), runner (`runner.py`), and HMAC auth-signer (`signer.py`) plugins.
 
 ## Deterministic Engineering Harness & Quick Start
 
@@ -78,8 +78,8 @@ Available developer tools:
 
 - `oap run`: Launch a sandboxed run (`--repo`, `--repos`, `--server`, `--runner docker|direct|command`, `--harness exec|acp`, `--image`, `--verify`, `--prompt`, `--chore-mode`, `--otlp-endpoint`) against a host UDS proxy or fleet control server, recording a reproducible git `BaseCommit` snapshot.
 - `oap bench`: Clean-room A/B replay across variants pinned to a snapshot `BaseCommit` (`replay`, `list`, `show` with three-way `PASS`/`AMBIGUOUS`/`FAIL` scoring and accountability gates).
-- `oap server`: Start the self-hosted HTTP/SSE/WebSocket control plane and embedded TS+WASM session viewer UI (`--listen`, `--state-dir`, `--auth-token-env`, `--oidc-issuer`/`--oidc-audience`, `--otlp-endpoint`, webhook secret envs, spawn bounds).
-- `oap worker`: Connect outbound over WebSocket to `oap server` with zero inbound listening ports (`--server`, `--id`, `--label`, `--max-concurrent`, `--runner`, `--proxy-sock`).
+- `oap server`: Start the self-hosted HTTP/SSE/WebSocket control plane and embedded TS+WASM session & A/B benchmark viewer UI (`--listen`, `--state-dir`, `--auth-token-env`, `--oidc-issuer`/`--oidc-audience`/`--oidc-client-id`, `--otlp-endpoint`, webhook secret envs, spawn bounds).
+- `oap worker`: Connect outbound over WebSocket to `oap server` with zero inbound listening ports (`--server`, `--id`, `--label`, `--max-concurrent`, `--runner`, `--config`, `--proxy-sock`).
 - `oap schedule`: Manage and run recurring chore cron schedules (`add`, `list`, `remove`, `run-due`).
 - `oap spawn`: Spawn a depth/fanout-bounded child run (pausing at an `accountability` Gate by default) under a parent run.
 - `oap steer`: Deliver mid-run checkpoint guidance to an active control-plane run.

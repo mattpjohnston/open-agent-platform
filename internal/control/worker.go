@@ -580,6 +580,17 @@ func classifyJobFailure(exitCode int, ctxErr, err error, fallbackSummary string)
 	}
 }
 
+// WorkerProxySpec configures a lazily launched host UDS proxy for an individual worker job.
+type WorkerProxySpec struct {
+	RunID            string
+	Mode             domain.RunMode
+	PlaceholderToken string
+	ChoreTimeout     time.Duration
+	ChoreMaxRequests int
+	ChoreMaxSpendUSD float64
+	Canary           *security.Canary
+}
+
 // LocalSandboxExecutor executes control-plane jobs through internal/sandbox + internal/harness
 // with strict .mcp.json blocklist enforcement, repo-root containment, canary propagation, and Chore limits.
 type LocalSandboxExecutor struct {
@@ -587,6 +598,7 @@ type LocalSandboxExecutor struct {
 	RepoRoot         string
 	AllowAnyRepo     bool
 	ProxySocketPath  string
+	ProxyStarter     func(ctx context.Context, spec WorkerProxySpec) (sockPath string, cleanup func(), err error)
 	ShimBinaryPath   string
 	PlaceholderToken string
 	Runner           sandbox.Runner
@@ -692,51 +704,79 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 	}
 
 	extSock := strings.TrimSpace(e.ProxySocketPath)
-	sockDir, merr := os.MkdirTemp("", "oapw-")
-	if merr == nil && len(filepath.Join(sockDir, "p.sock")) > 96 {
-		_ = os.RemoveAll(sockDir)
-		sockDir, merr = os.MkdirTemp("/tmp", "oapw-")
-	}
-	if merr != nil {
-		runCleanup()
-		return nil, security.InvalidInputError("cannot create worker proxy socket directory")
-	}
-	cleanupFns = append(cleanupFns, func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "p.sock")
-
-	proxyCfg := proxy.ServerConfig{
-		SocketPath:       sockPath,
-		PlaceholderToken: placeholder,
-		Breaker:          breaker,
-		Backstop:         backstop,
-		Canary:           canary,
-	}
-	if extSock != "" {
-		proxyCfg.UpstreamSocketPath = extSock
-	} else {
-		reg, rerr := proxy.BuildDefaultRegistry(os.Getenv)
-		if rerr != nil {
+	var sockPath string
+	if extSock == "" && e.ProxyStarter != nil {
+		startedSock, stopProxy, serr := e.ProxyStarter(jobRunCtx, WorkerProxySpec{
+			RunID:            job.RunID,
+			Mode:             job.Mode,
+			PlaceholderToken: placeholder,
+			ChoreTimeout:     choreTimeout,
+			ChoreMaxRequests: choreMaxReqs,
+			ChoreMaxSpendUSD: e.ChoreMaxSpendUSD,
+			Canary:           canary,
+		})
+		if serr != nil {
 			runCleanup()
-			return nil, rerr
+			return nil, serr
 		}
-		proxyCfg.Registry = reg
+		if strings.TrimSpace(startedSock) == "" {
+			if stopProxy != nil {
+				stopProxy()
+			}
+			runCleanup()
+			return nil, security.InvalidInputError("worker proxy starter returned empty socket path")
+		}
+		if stopProxy != nil {
+			cleanupFns = append(cleanupFns, stopProxy)
+		}
+		sockPath = startedSock
+	} else {
+		sockDir, merr := os.MkdirTemp("", "oapw-")
+		if merr == nil && len(filepath.Join(sockDir, "p.sock")) > 96 {
+			_ = os.RemoveAll(sockDir)
+			sockDir, merr = os.MkdirTemp("/tmp", "oapw-")
+		}
+		if merr != nil {
+			runCleanup()
+			return nil, security.InvalidInputError("cannot create worker proxy socket directory")
+		}
+		cleanupFns = append(cleanupFns, func() { _ = os.RemoveAll(sockDir) })
+		sockPath = filepath.Join(sockDir, "p.sock")
+
+		proxyCfg := proxy.ServerConfig{
+			SocketPath:       sockPath,
+			PlaceholderToken: placeholder,
+			Breaker:          breaker,
+			Backstop:         backstop,
+			Canary:           canary,
+		}
+		if extSock != "" {
+			proxyCfg.UpstreamSocketPath = extSock
+		} else {
+			reg, rerr := proxy.BuildDefaultRegistry(os.Getenv)
+			if rerr != nil {
+				runCleanup()
+				return nil, rerr
+			}
+			proxyCfg.Registry = reg
+		}
+		psrv, perr := proxy.NewServer(proxyCfg)
+		if perr != nil {
+			runCleanup()
+			return nil, perr
+		}
+		waitProxy, lerr := psrv.ListenAndServeInBackground()
+		if lerr != nil {
+			runCleanup()
+			return nil, lerr
+		}
+		cleanupFns = append(cleanupFns, func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = psrv.Shutdown(shutCtx)
+			_ = waitProxy()
+		})
 	}
-	psrv, perr := proxy.NewServer(proxyCfg)
-	if perr != nil {
-		runCleanup()
-		return nil, perr
-	}
-	waitProxy, lerr := psrv.ListenAndServeInBackground()
-	if lerr != nil {
-		runCleanup()
-		return nil, lerr
-	}
-	cleanupFns = append(cleanupFns, func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = psrv.Shutdown(shutCtx)
-		_ = waitProxy()
-	})
 
 	prep, err := runner.Prepare(jobRunCtx, sandbox.SandboxSpec{
 		RunID:            job.RunID,

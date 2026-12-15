@@ -1,16 +1,27 @@
-async function apiFetch(path, init, authToken) {
+async function apiFetch(path, init, authToken, csrfToken) {
     const headers = new Headers(init?.headers ?? {});
     if (authToken) {
         headers.set("Authorization", `Bearer ${authToken}`);
     }
+    if (csrfToken) {
+        headers.set("X-OAP-CSRF", csrfToken);
+    }
     if (init?.body && !headers.has("Content-Type")) {
         headers.set("Content-Type", "application/json");
     }
-    const resp = await fetch(path, { ...init, headers });
+    const resp = await fetch(path, { ...init, credentials: "same-origin", headers });
     if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
     }
     return (await resp.json());
+}
+export function getAuthMe(token) {
+    return apiFetch("/api/v1/auth/me", undefined, token);
+}
+export function logoutSession(csrfToken, token) {
+    return apiFetch("/auth/logout", {
+        method: "POST",
+    }, token, csrfToken);
 }
 export function fetchHealth(token) {
     return apiFetch("/api/v1/health", undefined, token);
@@ -29,7 +40,7 @@ export async function getRunDiff(runId, token) {
     if (token) {
         headers.set("Authorization", `Bearer ${token}`);
     }
-    const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/diff`, { headers });
+    const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/diff`, { credentials: "same-origin", headers });
     if (resp.status === 404) {
         return "";
     }
@@ -38,11 +49,11 @@ export async function getRunDiff(runId, token) {
     }
     return resp.text();
 }
-export function sendSteer(runId, author, content, token) {
+export function sendSteer(runId, author, content, token, csrfToken) {
     return apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}/steer`, {
         method: "POST",
         body: JSON.stringify({ author, content }),
-    }, token);
+    }, token, csrfToken);
 }
 export function listGates(runId, token) {
     const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
@@ -51,14 +62,25 @@ export function listGates(runId, token) {
 export function getGateStats(token) {
     return apiFetch("/api/v1/gates/stats", undefined, token);
 }
-export function resolveGate(gateId, action, actor, note, token) {
+export function resolveGate(gateId, action, actor, note, token, csrfToken) {
     return apiFetch(`/api/v1/gates/${encodeURIComponent(gateId)}/${action}`, {
         method: "POST",
         body: JSON.stringify({ actor, note }),
-    }, token);
+    }, token, csrfToken);
 }
 export function listWorkers(token) {
     return apiFetch("/api/v1/workers", undefined, token);
+}
+export function listBenchmarks(runId, limit = 50, token) {
+    const params = new URLSearchParams();
+    params.set("limit", String(limit));
+    if (runId) {
+        params.set("run_id", runId);
+    }
+    return apiFetch(`/api/v1/benchmarks?${params.toString()}`, undefined, token);
+}
+export function getBenchmark(benchId, token) {
+    return apiFetch(`/api/v1/benchmarks/${encodeURIComponent(benchId)}`, undefined, token);
 }
 export async function streamRunEvents(runId, afterSeq, token, onEvent, signal, baseUrl = "") {
     const headers = new Headers();
@@ -67,7 +89,7 @@ export async function streamRunEvents(runId, afterSeq, token, onEvent, signal, b
         headers.set("Authorization", `Bearer ${token}`);
     }
     const url = `${baseUrl}/api/v1/runs/${encodeURIComponent(runId)}/events?stream=1&after_seq=${encodeURIComponent(String(afterSeq))}`;
-    const resp = await fetch(url, { headers, signal });
+    const resp = await fetch(url, { credentials: "same-origin", headers, signal });
     if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
     }

@@ -1,15 +1,20 @@
 import {
   fetchHealth,
+  getAuthMe,
+  getBenchmark,
   getGateStats,
   getRun,
   getRunDiff,
+  listBenchmarks,
   listGates,
   listRunEvents,
   listRuns,
   listWorkers,
+  logoutSession,
   resolveGate,
   sendSteer,
   streamRunEvents,
+  type BenchReportRecord,
   type GateRecord,
   type RunEventRecord,
   type RunRecord,
@@ -18,9 +23,12 @@ import { createFallbackEngine, loadWasmViewer, type WasmViewerEngine } from "./w
 
 let engine: WasmViewerEngine = createFallbackEngine();
 let selectedRunId = "";
+let selectedBenchId = "";
+let sessionCSRFToken = "";
 let events: RunEventRecord[] = [];
 let streamAbort: AbortController | null = null;
 let selectGeneration = 0;
+let benchGeneration = 0;
 let diffText = "";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -43,10 +51,22 @@ function parseRunRoute(): string {
   return match ? match[1] : "";
 }
 
+function parseBenchRoute(): string {
+  const match = /^\/benchmarks\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/.exec(window.location.pathname);
+  return match ? match[1] : "";
+}
+
 function setRunRoute(runId: string): void {
   const target = runId ? `/runs/${encodeURIComponent(runId)}` : "/";
   if (window.location.pathname !== target) {
     window.history.pushState({ runId }, "", target);
+  }
+}
+
+function setBenchRoute(benchId: string): void {
+  const target = benchId ? `/benchmarks/${encodeURIComponent(benchId)}` : "/";
+  if (window.location.pathname !== target) {
+    window.history.pushState({ benchId }, "", target);
   }
 }
 
@@ -115,6 +135,27 @@ function renderTranscript(): void {
   }
 }
 
+function appendClassifiedDiffLines(container: HTMLElement, patch: string): void {
+  const classified = engine.classifyDiff(patch);
+  const lines = patch.split("\n");
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < lines.length; i++) {
+    const tag = classified.tags[i] ?? " ";
+    let cls = "diff-ctx";
+    if (tag === "H") {
+      cls = "diff-hdr";
+    } else if (tag === "@") {
+      cls = "diff-hunk";
+    } else if (tag === "+") {
+      cls = "diff-add";
+    } else if (tag === "-") {
+      cls = "diff-del";
+    }
+    frag.appendChild(el("div", `diff-line ${cls}`, lines[i]));
+  }
+  container.appendChild(frag);
+}
+
 function renderDiff(patch: string): void {
   diffText = patch;
   const container = document.getElementById("diff-view");
@@ -136,23 +177,7 @@ function renderDiff(patch: string): void {
     statsEl.textContent = `${classified.files} files · +${classified.added} / -${classified.removed} (${classified.hunks} hunks)`;
   }
 
-  const lines = patch.split("\n");
-  const frag = document.createDocumentFragment();
-  for (let i = 0; i < lines.length; i++) {
-    const tag = classified.tags[i] ?? " ";
-    let cls = "diff-ctx";
-    if (tag === "H") {
-      cls = "diff-hdr";
-    } else if (tag === "@") {
-      cls = "diff-hunk";
-    } else if (tag === "+") {
-      cls = "diff-add";
-    } else if (tag === "-") {
-      cls = "diff-del";
-    }
-    frag.appendChild(el("div", `diff-line ${cls}`, lines[i]));
-  }
-  container.appendChild(frag);
+  appendClassifiedDiffLines(container, patch);
 }
 
 function renderGates(gates: GateRecord[]): void {
@@ -188,7 +213,7 @@ function renderGates(gates: GateRecord[]): void {
       approveBtn.type = "button";
       approveBtn.addEventListener("click", async () => {
         try {
-          await resolveGate(g.id, "approve", "web-reviewer", noteInput.value.trim(), getToken());
+          await resolveGate(g.id, "approve", "web-reviewer", noteInput.value.trim(), getToken(), sessionCSRFToken);
           setStatusNotice(`Approved gate ${g.id}`);
           await refreshAll();
         } catch (err) {
@@ -200,7 +225,7 @@ function renderGates(gates: GateRecord[]): void {
       rejectBtn.type = "button";
       rejectBtn.addEventListener("click", async () => {
         try {
-          await resolveGate(g.id, "reject", "web-reviewer", noteInput.value.trim(), getToken());
+          await resolveGate(g.id, "reject", "web-reviewer", noteInput.value.trim(), getToken(), sessionCSRFToken);
           setStatusNotice(`Rejected gate ${g.id}`);
           await refreshAll();
         } catch (err) {
@@ -216,6 +241,184 @@ function renderGates(gates: GateRecord[]): void {
       card.appendChild(el("div", "gate-meta", `Resolved by ${g.resolved_by ?? "operator"}: ${g.resolution_note ?? ""}`));
     }
     container.appendChild(card);
+  }
+}
+
+function renderBenchList(reports: BenchReportRecord[]): void {
+  const list = document.getElementById("bench-list");
+  if (!list) {
+    return;
+  }
+  list.replaceChildren();
+  if (reports.length === 0) {
+    list.appendChild(el("p", "muted", "No benchmarks recorded yet."));
+    return;
+  }
+  for (const rep of reports) {
+    const btn = el("button", `run-item${rep.id === selectedBenchId ? " active" : ""}`);
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      void selectBenchmark(rep.id);
+    });
+
+    const top = el("div", "run-item-top");
+    top.appendChild(el("span", "run-id", rep.id));
+    top.appendChild(el("span", `badge verdict-${rep.overall_verdict}`, rep.overall_verdict));
+    btn.appendChild(top);
+
+    const meta = el("div", "run-item-meta");
+    meta.appendChild(el("span", "muted", `src: ${rep.source_run_id}`));
+    meta.appendChild(el("span", "muted", `${rep.variants.length} arms`));
+    btn.appendChild(meta);
+    list.appendChild(btn);
+  }
+}
+
+function renderBenchmarkComparison(
+  rep: BenchReportRecord,
+  variantDiffs: Map<string, string>,
+  gatesByID: Map<string, GateRecord>,
+): void {
+  const titleEl = document.getElementById("bench-title");
+  const summaryEl = document.getElementById("bench-summary");
+  const container = document.getElementById("bench-compare");
+  if (!container) {
+    return;
+  }
+  if (titleEl) {
+    titleEl.textContent = `A/B Benchmark ${rep.id}`;
+  }
+  if (summaryEl) {
+    const commitShort = rep.base_commit ? rep.base_commit.slice(0, 12) : "unknown";
+    summaryEl.textContent = `${rep.overall_verdict} · Source: ${rep.source_run_id} @ ${commitShort}${rep.summary ? ` — ${rep.summary}` : ""}`;
+  }
+  container.replaceChildren();
+  for (const v of rep.variants) {
+    const card = el("article", "bench-card");
+    const hdr = el("div", "gate-header");
+    hdr.appendChild(el("strong", undefined, v.variant));
+    hdr.appendChild(el("span", `badge verdict-${v.verdict}`, v.verdict));
+    card.appendChild(hdr);
+
+    const modelLabel = [v.provider, v.model].filter(Boolean).join("/") || v.harness;
+    card.appendChild(el("div", "gate-meta", `${modelLabel} · ${v.status} (exit=${v.exit_code}, ${v.duration_ms}ms, ${v.diff_bytes}B)`));
+    if (v.summary) {
+      card.appendChild(el("div", "gate-reason", v.summary));
+    }
+
+    if (v.scorers && v.scorers.length > 0) {
+      const scorersBox = el("div", "bench-scorers");
+      for (const sc of v.scorers) {
+        scorersBox.appendChild(el("div", "muted", `${sc.scorer}: ${sc.verdict} (${sc.score.toFixed(2)})${sc.summary ? ` — ${sc.summary}` : ""}`));
+      }
+      card.appendChild(scorersBox);
+    }
+
+    const diffBox = el("div", "code-box bench-diff");
+    const patch = variantDiffs.get(v.run_id) ?? "";
+    if (patch) {
+      appendClassifiedDiffLines(diffBox, patch);
+    } else {
+      diffBox.appendChild(el("span", "muted", "No diff recorded for variant."));
+    }
+    card.appendChild(diffBox);
+
+    const actions = el("div", "gate-actions");
+    const inspectBtn = el("button", "btn", `Inspect ${v.run_id}`);
+    inspectBtn.type = "button";
+    inspectBtn.addEventListener("click", () => {
+      void selectRun(v.run_id);
+    });
+    actions.appendChild(inspectBtn);
+
+    const linkedGate = v.gate_id ? gatesByID.get(v.gate_id) : undefined;
+    if (linkedGate && linkedGate.decision === "pending") {
+      const approveBtn = el("button", "btn btn-approve", "Approve Gate");
+      approveBtn.type = "button";
+      approveBtn.addEventListener("click", async () => {
+        try {
+          await resolveGate(linkedGate.id, "approve", "web-reviewer", `benchmark ${rep.id} (${v.variant})`, getToken(), sessionCSRFToken);
+          setStatusNotice(`Approved benchmark gate ${linkedGate.id}`);
+          await refreshAll();
+          await selectBenchmark(rep.id, false);
+        } catch (err) {
+          setStatusNotice(`Gate approval failed: ${String(err)}`);
+        }
+      });
+      const rejectBtn = el("button", "btn btn-reject", "Reject Gate");
+      rejectBtn.type = "button";
+      rejectBtn.addEventListener("click", async () => {
+        try {
+          await resolveGate(linkedGate.id, "reject", "web-reviewer", `benchmark ${rep.id} (${v.variant})`, getToken(), sessionCSRFToken);
+          setStatusNotice(`Rejected benchmark gate ${linkedGate.id}`);
+          await refreshAll();
+          await selectBenchmark(rep.id, false);
+        } catch (err) {
+          setStatusNotice(`Gate rejection failed: ${String(err)}`);
+        }
+      });
+      actions.appendChild(approveBtn);
+      actions.appendChild(rejectBtn);
+    } else if (v.gate_id) {
+      const statusLabel = linkedGate ? `Gate ${linkedGate.id}: ${linkedGate.decision}` : `Gate ${v.gate_id}`;
+      actions.appendChild(el("span", "muted", statusLabel));
+    }
+
+    card.appendChild(actions);
+    container.appendChild(card);
+  }
+}
+
+export async function selectBenchmark(benchId: string, updateRoute = true): Promise<void> {
+  const gen = ++benchGeneration;
+  selectedBenchId = benchId;
+  if (updateRoute) {
+    setBenchRoute(benchId);
+  }
+  const container = document.getElementById("bench-compare");
+  const titleEl = document.getElementById("bench-title");
+  const summaryEl = document.getElementById("bench-summary");
+  if (!benchId) {
+    if (titleEl) {
+      titleEl.textContent = "A/B Benchmarks";
+    }
+    if (summaryEl) {
+      summaryEl.textContent = "Select a benchmark to compare variants";
+    }
+    if (container) {
+      container.replaceChildren();
+    }
+    return;
+  }
+
+  const token = getToken();
+  try {
+    const [rep, gates] = await Promise.all([
+      getBenchmark(benchId, token),
+      listGates(undefined, token),
+    ]);
+    const diffPairs = await Promise.all(
+      rep.variants.map(async (v): Promise<[string, string]> => {
+        try {
+          return [v.run_id, await getRunDiff(v.run_id, token)];
+        } catch {
+          return [v.run_id, ""];
+        }
+      }),
+    );
+    if (gen !== benchGeneration || selectedBenchId !== benchId) {
+      return;
+    }
+    const gatesByID = new Map<string, GateRecord>();
+    for (const g of gates) {
+      gatesByID.set(g.id, g);
+    }
+    renderBenchmarkComparison(rep, new Map(diffPairs), gatesByID);
+  } catch (err) {
+    if (gen !== benchGeneration || selectedBenchId !== benchId) {
+      return;
+    }
+    setStatusNotice(`Failed to load benchmark ${benchId}: ${String(err)}`);
   }
 }
 
@@ -328,15 +531,48 @@ export async function selectRun(runId: string): Promise<void> {
   }
 }
 
+async function syncAuthState(): Promise<void> {
+  const oidcBar = document.getElementById("oidc-auth-bar") as HTMLElement | null;
+  const userPill = document.getElementById("oidc-user-pill") as HTMLElement | null;
+  const loginLink = document.getElementById("oidc-login-link") as HTMLElement | null;
+  const logoutBtn = document.getElementById("oidc-logout-btn") as HTMLElement | null;
+  const authForm = document.getElementById("auth-form") as HTMLElement | null;
+  try {
+    const me = await getAuthMe(getToken());
+    sessionCSRFToken = me.auth_method === "session" ? (me.csrf_token ?? "") : "";
+    if (oidcBar) {
+      oidcBar.hidden = !me.oidc_login_enabled && me.auth_method !== "session";
+    }
+    if (userPill) {
+      const signedIn = me.authenticated && Boolean(me.subject);
+      userPill.hidden = !signedIn;
+      userPill.textContent = signedIn ? `${me.subject} (${me.auth_method})` : "";
+    }
+    if (loginLink) {
+      loginLink.hidden = !me.oidc_login_enabled || me.authenticated;
+    }
+    if (logoutBtn) {
+      logoutBtn.hidden = me.auth_method !== "session";
+    }
+    if (authForm) {
+      authForm.hidden = me.auth_method === "session";
+    }
+  } catch {
+    sessionCSRFToken = "";
+  }
+}
+
 async function refreshAll(): Promise<void> {
+  await syncAuthState();
   const token = getToken();
   try {
-    const [health, runs, workers, gateStats, allGates] = await Promise.all([
+    const [health, runs, workers, gateStats, allGates, benchmarks] = await Promise.all([
       fetchHealth(token),
       listRuns(50, token),
       listWorkers(token),
       getGateStats(token),
       listGates(selectedRunId || undefined, token),
+      listBenchmarks(undefined, 25, token),
     ]);
 
     const queueBadge = document.getElementById("queue-pill");
@@ -349,7 +585,7 @@ async function refreshAll(): Promise<void> {
       meatBadge.textContent = `Pending Gates: ${gateStats.pending} · meat_proxy: ${gateStats.meat_proxy_count}/${gateStats.total} (${pct}%)`;
     }
 
-    if (!selectedRunId && runs.length > 0) {
+    if (!selectedRunId && !selectedBenchId && runs.length > 0) {
       selectedRunId = runs[0].id;
       setRunRoute(selectedRunId);
       await selectRun(selectedRunId);
@@ -357,6 +593,14 @@ async function refreshAll(): Promise<void> {
       renderGates(allGates);
     }
     renderRunList(runs);
+
+    if (!selectedBenchId && benchmarks.length > 0) {
+      selectedBenchId = benchmarks[0].id;
+    }
+    renderBenchList(benchmarks);
+    if (selectedBenchId) {
+      await selectBenchmark(selectedBenchId, false);
+    }
   } catch (err) {
     setStatusNotice(`Control plane sync warning: ${String(err)}`);
   }
@@ -379,6 +623,7 @@ async function init(): Promise<void> {
   }
 
   selectedRunId = parseRunRoute();
+  selectedBenchId = parseBenchRoute();
 
   const tokenInput = document.getElementById("token-input") as HTMLInputElement | null;
   if (tokenInput && getToken()) {
@@ -411,6 +656,18 @@ async function init(): Promise<void> {
     await refreshAll();
   });
 
+  const oidcLogoutBtn = document.getElementById("oidc-logout-btn");
+  oidcLogoutBtn?.addEventListener("click", async () => {
+    try {
+      await logoutSession(sessionCSRFToken, getToken());
+      sessionCSRFToken = "";
+      setStatusNotice("Signed out cleanly");
+    } catch (err) {
+      setStatusNotice(`Sign out failed: ${String(err)}`);
+    }
+    await refreshAll();
+  });
+
   const searchInput = document.getElementById("search-input") as HTMLInputElement | null;
   searchInput?.addEventListener("input", () => renderTranscript());
 
@@ -433,7 +690,7 @@ async function init(): Promise<void> {
       return;
     }
     try {
-      await sendSteer(selectedRunId, "operator", msg, getToken());
+      await sendSteer(selectedRunId, "operator", msg, getToken(), sessionCSRFToken);
       if (input) {
         input.value = "";
       }
@@ -444,12 +701,20 @@ async function init(): Promise<void> {
   });
 
   window.addEventListener("popstate", () => {
-    void selectRun(parseRunRoute());
+    const benchRoute = parseBenchRoute();
+    const runRoute = parseRunRoute();
+    if (benchRoute) {
+      void selectBenchmark(benchRoute, false);
+    } else {
+      void selectRun(runRoute);
+    }
   });
 
   await refreshAll();
   if (selectedRunId) {
     await selectRun(selectedRunId);
+  } else if (selectedBenchId) {
+    await selectBenchmark(selectedBenchId, false);
   } else if (diffText) {
     renderDiff(diffText);
   }

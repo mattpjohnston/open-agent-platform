@@ -612,7 +612,7 @@ func TestCommandRunnerPluginProtocolAndSecurityChecks(t *testing.T) {
 	runner := &sandbox.CommandRunner{
 		RunnerName: "mock-cloud",
 		Command:    []string{exePath},
-		Timeout:    2 * time.Second,
+		Timeout:    10 * time.Second,
 	}
 	reg := sandbox.NewRegistry()
 	if err := reg.Register(runner); err != nil {

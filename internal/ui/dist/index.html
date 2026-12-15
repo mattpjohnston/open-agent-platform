@@ -18,6 +18,11 @@
       <button type="submit" class="btn btn-accent">Connect</button>
       <button id="token-clear-btn" type="button" class="btn">Clear</button>
     </form>
+    <div id="oidc-auth-bar" class="auth-bar" hidden>
+      <span id="oidc-user-pill" class="pill" hidden></span>
+      <a id="oidc-login-link" class="btn btn-accent" href="/auth/login" hidden>Sign in with OIDC</a>
+      <button id="oidc-logout-btn" type="button" class="btn" hidden>Sign out</button>
+    </div>
     <div class="pills" aria-live="polite">
       <span id="queue-pill" class="pill">Craft: 0 · Chore: 0 · Workers: 0</span>
       <span id="meat-proxy-pill" class="pill">Pending Gates: 0</span>
@@ -28,11 +33,15 @@
   <div id="status-notice" class="notice" role="status" aria-live="polite"></div>
 
   <div class="workspace">
-    <aside class="sidebar" aria-label="Runs">
+    <aside class="sidebar" aria-label="Runs and Benchmarks">
       <div class="panel-header">
         <h2>Runs</h2>
       </div>
       <div id="run-list" class="run-list"></div>
+      <div class="panel-header section-divider">
+        <h2>Benchmarks</h2>
+      </div>
+      <div id="bench-list" class="run-list"></div>
     </aside>
 
     <main class="main-grid">
@@ -74,6 +83,14 @@
           <h2>Governance Gates</h2>
         </div>
         <div id="gates-list" class="gates-list"></div>
+      </section>
+
+      <section id="bench-panel" class="panel">
+        <div class="panel-header">
+          <h2 id="bench-title">A/B Benchmarks</h2>
+          <span id="bench-summary" class="muted">Select a benchmark to compare variants</span>
+        </div>
+        <div id="bench-compare" class="bench-grid"></div>
       </section>
     </main>
   </div>
