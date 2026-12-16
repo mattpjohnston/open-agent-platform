@@ -3,12 +3,14 @@ package scm
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,6 +67,7 @@ type PublishResult struct {
 	Mode           domain.RunMode        `json:"mode"`
 	Publisher      string                `json:"publisher"`
 	BaseCommit     string                `json:"base_commit,omitempty"`
+	IntentDigest   string                `json:"intent_digest,omitempty"`
 	Files          []string              `json:"files"`
 	Branch         string                `json:"branch"`
 	CommitSHA      string                `json:"commit_sha"`
@@ -302,23 +305,6 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 	}
 
-	if req.RequireApprovedGate || req.GateKind != "" {
-		approved, gerr := p.hasApprovedGate(ctx, run.ID, req.GateKind)
-		if gerr != nil {
-			return PublishResult{}, gerr
-		}
-		if !approved {
-			if req.GateKind != "" {
-				q := gate.NewQueue(p.Store, backstop, func() time.Time { return now })
-				if _, qerr := p.enqueuePublishGate(ctx, q, req, run.ID, mode, effectiveChannel, budget); qerr != nil {
-					return PublishResult{}, qerr
-				}
-			}
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-			return PublishResult{}, security.GateBlockedError("run lacks an approved governance gate")
-		}
-	}
-
 	baseBranch := strings.TrimSpace(req.BaseBranch)
 	if baseBranch == "" {
 		baseBranch = mirror.BaseBranch
@@ -329,6 +315,76 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	if err := validateRefName(baseBranch); err != nil {
 		return PublishResult{}, err
 	}
+
+	pushRemote := strings.TrimSpace(req.Remote)
+	if pushRemote == "" {
+		pushRemote = mirror.Remote
+	}
+	canonicalTarget := canonicalPublishTarget(effectiveRepo, pushRemote)
+
+	effectiveDenied := domain.MergeDeniedPaths(baseCfg.DeniedPaths, req.RepoConfig.DeniedPaths, req.DeniedPaths)
+	policyCanonical := domain.CanonicalPublishPolicyString(
+		mode,
+		[][]string{baseCfg.AllowedPaths, req.RepoConfig.AllowedPaths, req.AllowedPaths},
+		effectiveDenied,
+		verifyCmds,
+		[]*domain.PublishWindow{baseCfg.PublishWindow, req.RepoConfig.PublishWindow, req.PublishWindow},
+		budget,
+	)
+	policySum := sha256.Sum256([]byte(policyCanonical))
+	policyDigest := hex.EncodeToString(policySum[:])
+
+	intent := domain.PublishIntent{
+		RunID:           run.ID,
+		Action:          domain.GateActionPublish,
+		GateKind:        req.GateKind,
+		PatchSHA256:     patchSHA,
+		BaseCommit:      baseCommit,
+		Publisher:       p.Publisher.Name(),
+		CanonicalTarget: canonicalTarget,
+		HeadBranch:      branch,
+		BaseBranch:      baseBranch,
+		Draft:           req.Draft,
+		PolicyDigest:    policyDigest,
+	}
+	if err := intent.Validate(); err != nil {
+		return PublishResult{}, security.InvalidInputError("invalid publish intent metadata")
+	}
+	intentSum := sha256.Sum256([]byte(intent.CanonicalString()))
+	intentDigest := hex.EncodeToString(intentSum[:])
+
+	if req.RequireApprovedGate || req.GateKind != "" {
+		approved, gerr := p.hasApprovedGate(ctx, run.ID, req.GateKind, intentDigest)
+		if gerr != nil {
+			return PublishResult{}, gerr
+		}
+		if !approved {
+			if req.GateKind != "" {
+				q := gate.NewQueue(p.Store, backstop, func() time.Time { return now })
+				if _, qerr := p.enqueuePublishGate(ctx, q, req, intent, intentDigest, mode, effectiveChannel, budget); qerr != nil {
+					return PublishResult{}, qerr
+				}
+			}
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, security.GateBlockedError("run lacks an approved governance gate matching publish intent")
+		}
+	}
+
+	// Atomically reserve Chore pacing capacity before mutating mirror, running verify, or pushing.
+	reservationID, err := newPublishReservationID()
+	if err != nil {
+		return PublishResult{}, err
+	}
+	if err := p.Store.ReservePublish(ctx, reservationID, run.ID, effectiveChannel, intentDigest, mode, budget, now); err != nil {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, err
+	}
+	publishCommitted := false
+	defer func() {
+		if !publishCommitted {
+			_ = p.Store.FinalizePublishReservation(context.Background(), reservationID, false, nowFn().UTC())
+		}
+	}()
 
 	// Checkout feature branch, apply diff, verify tree, and commit cleanly BEFORE
 	// launching sandboxed verification so broken patches or .gitignore bypasses
@@ -405,10 +461,6 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		return PublishResult{}, err
 	}
 
-	pushRemote := strings.TrimSpace(req.Remote)
-	if pushRemote == "" {
-		pushRemote = mirror.Remote
-	}
 	pushRes, err := p.Publisher.PushBranch(ctx, PushBranchRequest{
 		WorkDir:       mirror.Dir,
 		Remote:        pushRemote,
@@ -439,9 +491,10 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		return PublishResult{}, err
 	}
 
-	if err := p.Store.RecordOutboundEvent(ctx, effectiveChannel, "publish", run.ID, now); err != nil {
+	if err := p.Store.FinalizePublishReservation(ctx, reservationID, true, now); err != nil {
 		return PublishResult{}, err
 	}
+	publishCommitted = true
 	p.recordAudit(now, run.ID, effectiveRepo, branch, "allow", p.Publisher.Name())
 
 	return PublishResult{
@@ -449,6 +502,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		Mode:           mode,
 		Publisher:      p.Publisher.Name(),
 		BaseCommit:     baseCommit,
+		IntentDigest:   intentDigest,
 		Files:          scopeRep.Files,
 		Branch:         pushRes.Branch,
 		CommitSHA:      pushRes.CommitSHA,
@@ -522,18 +576,31 @@ func resolveVerifyRunner(mode domain.RunMode, prepCfg domain.RepoConfig, req Pub
 	return runner, nil
 }
 
-func nonBenchGates(gates []domain.Gate) []domain.Gate {
-	out := make([]domain.Gate, 0, len(gates))
-	for _, g := range gates {
-		if strings.TrimSpace(g.Metadata["bench_id"]) != "" {
-			continue
+func canonicalPublishTarget(repo, remote string) string {
+	r := strings.TrimSpace(remote)
+	if r != "" {
+		if !strings.Contains(r, "://") && !strings.Contains(r, "@") {
+			if abs, err := filepath.Abs(r); err == nil {
+				return filepath.Clean(abs)
+			}
 		}
-		out = append(out, g)
+		return r
 	}
-	return out
+	return strings.TrimSpace(repo)
 }
 
-func (p *PublishPipeline) hasApprovedGate(ctx context.Context, runID string, gateKind domain.GateKind) (bool, error) {
+func newPublishReservationID() (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", security.InvalidInputError("cannot generate publish reservation identifier")
+	}
+	return "pubres-" + hex.EncodeToString(raw[:]), nil
+}
+
+func (p *PublishPipeline) hasApprovedGate(ctx context.Context, runID string, gateKind domain.GateKind, intentDigest string) (bool, error) {
+	if !domain.IsHexSHA256(intentDigest) {
+		return false, nil
+	}
 	gates, err := p.Store.ListGates(ctx, store.GateFilter{
 		RunID:    runID,
 		Kind:     gateKind,
@@ -542,39 +609,49 @@ func (p *PublishPipeline) hasApprovedGate(ctx context.Context, runID string, gat
 	if err != nil {
 		return false, err
 	}
-	return len(nonBenchGates(gates)) > 0, nil
+	for _, g := range gates {
+		if strings.TrimSpace(g.Metadata["action"]) != string(domain.GateActionPublish) {
+			continue
+		}
+		if strings.TrimSpace(g.Metadata["intent_digest"]) == intentDigest {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (p *PublishPipeline) enqueuePublishGate(
 	ctx context.Context,
 	q *gate.Queue,
 	req PublishRequest,
-	runID string,
+	intent domain.PublishIntent,
+	intentDigest string,
 	mode domain.RunMode,
 	channel string,
 	budget *domain.PacingBudget,
 ) (domain.Gate, error) {
-	existing, err := q.List(ctx, store.GateFilter{
-		RunID:    runID,
-		Kind:     req.GateKind,
-		Decision: domain.GateDecisionPending,
-	})
-	if err != nil {
-		return domain.Gate{}, err
-	}
-	if nonBench := nonBenchGates(existing); len(nonBench) > 0 {
-		return nonBench[0], nil
-	}
 	reason := strings.TrimSpace(req.GateReason)
 	if reason == "" {
 		reason = "governance approval required before publish"
 	}
 	return q.Enqueue(ctx, gate.EnqueueRequest{
-		RunID:        runID,
-		Kind:         req.GateKind,
-		Assignee:     req.Assignee,
-		Channel:      channel,
-		Reason:       reason,
+		RunID:    intent.RunID,
+		Kind:     req.GateKind,
+		Assignee: req.Assignee,
+		Channel:  channel,
+		Reason:   reason,
+		Metadata: map[string]string{
+			"action":           string(domain.GateActionPublish),
+			"intent_digest":    intentDigest,
+			"patch_sha256":     intent.PatchSHA256,
+			"base_commit":      intent.BaseCommit,
+			"publisher":        intent.Publisher,
+			"canonical_target": intent.CanonicalTarget,
+			"head_branch":      intent.HeadBranch,
+			"base_branch":      intent.BaseBranch,
+			"draft":            strconv.FormatBool(intent.Draft),
+			"policy_digest":    intent.PolicyDigest,
+		},
 		Mode:         mode,
 		PacingBudget: budget,
 	})

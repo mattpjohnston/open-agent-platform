@@ -48,12 +48,15 @@ type Store interface {
 	SaveDiff(ctx context.Context, runID string, patch []byte) error
 	GetDiff(ctx context.Context, runID string) ([]byte, bool, error)
 	CreateGate(ctx context.Context, gate domain.Gate) error
+	CreateGateIfCapacity(ctx context.Context, gate domain.Gate, mode domain.RunMode, budget *domain.PacingBudget, now time.Time) (domain.Gate, error)
 	GetGate(ctx context.Context, gateID string) (domain.Gate, bool, error)
 	ListGates(ctx context.Context, filter GateFilter) ([]domain.Gate, error)
 	ResolveGate(ctx context.Context, gateID string, decision domain.GateDecision, actor, note string, at time.Time) (domain.Gate, error)
 	CountPendingGates(ctx context.Context, assignee string) (int, error)
 	RecordOutboundEvent(ctx context.Context, channel, kind, runID string, at time.Time) error
 	CountOutboundEventsSince(ctx context.Context, channel string, since time.Time) (int, error)
+	ReservePublish(ctx context.Context, reservationID, runID, channel, intentDigest string, mode domain.RunMode, budget *domain.PacingBudget, now time.Time) error
+	FinalizePublishReservation(ctx context.Context, reservationID string, committed bool, at time.Time) error
 	GetGateStats(ctx context.Context, runID string) (domain.GateStats, error)
 	ListChildRuns(ctx context.Context, parentRunID string) ([]domain.Run, error)
 	UpsertSchedule(ctx context.Context, sched domain.Schedule) error

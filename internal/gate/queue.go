@@ -57,12 +57,6 @@ func (q *Queue) Enqueue(ctx context.Context, req EnqueueRequest) (domain.Gate, e
 	}
 
 	now := q.now().UTC()
-	if req.Mode == domain.RunModeChore && req.PacingBudget != nil {
-		if _, err := CheckPacing(ctx, q.st, *req.PacingBudget, req.Assignee, req.Channel, now); err != nil {
-			return domain.Gate{}, err
-		}
-	}
-
 	gateID := strings.TrimSpace(req.ID)
 	if gateID == "" {
 		generated, err := generateGateID()
@@ -92,26 +86,25 @@ func (q *Queue) Enqueue(ctx context.Context, req EnqueueRequest) (domain.Gate, e
 	if err := security.CheckInvariant(!g.Decision.IsTerminal(), "newly enqueued gate must start pending"); err != nil {
 		return domain.Gate{}, err
 	}
-	if err := q.st.CreateGate(ctx, g); err != nil {
-		return domain.Gate{}, err
-	}
-	return g, nil
+	return q.st.CreateGateIfCapacity(ctx, g, req.Mode, req.PacingBudget, now)
 }
 
-// Approve atomically marks a pending gate approved.
+// Approve atomically marks a pending gate approved and resumes any paused spawned child job.
 func (q *Queue) Approve(ctx context.Context, gateID, actor, note string) (domain.Gate, error) {
 	if q == nil || q.st == nil {
 		return domain.Gate{}, security.InvalidInputError("gate queue store is not initialized")
 	}
-	return q.st.ResolveGate(ctx, gateID, domain.GateDecisionApproved, actor, note, q.now().UTC())
+	g, _, err := q.st.ResolveGateAndResumeSpawn(ctx, gateID, domain.GateDecisionApproved, actor, note, q.now().UTC())
+	return g, err
 }
 
-// Reject atomically marks a pending gate rejected.
+// Reject atomically marks a pending gate rejected and cancels any paused spawned child job.
 func (q *Queue) Reject(ctx context.Context, gateID, actor, note string) (domain.Gate, error) {
 	if q == nil || q.st == nil {
 		return domain.Gate{}, security.InvalidInputError("gate queue store is not initialized")
 	}
-	return q.st.ResolveGate(ctx, gateID, domain.GateDecisionRejected, actor, note, q.now().UTC())
+	g, _, err := q.st.ResolveGateAndResumeSpawn(ctx, gateID, domain.GateDecisionRejected, actor, note, q.now().UTC())
+	return g, err
 }
 
 // List returns filtered gates ordered newest-first.

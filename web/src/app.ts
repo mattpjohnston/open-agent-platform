@@ -195,7 +195,8 @@ function renderGates(gates: GateRecord[]): void {
   for (const g of gates) {
     const card = el("article", `gate-card gate-${g.decision}`);
     const hdr = el("div", "gate-header");
-    hdr.appendChild(el("strong", undefined, `${g.id} · ${g.kind}`));
+    const actionLabel = g.metadata?.action ? ` · ${g.metadata.action}` : "";
+    hdr.appendChild(el("strong", undefined, `${g.id} · ${g.kind}${actionLabel}`));
     hdr.appendChild(el("span", `badge gate-badge-${g.decision}`, g.decision));
     card.appendChild(hdr);
 
@@ -203,6 +204,21 @@ function renderGates(gates: GateRecord[]): void {
       card.appendChild(el("p", "gate-reason", g.reason));
     }
     card.appendChild(el("div", "gate-meta", `Run: ${g.run_id}${g.assignee ? ` · Assignee: ${g.assignee}` : ""}`));
+
+    if (g.metadata?.intent_digest) {
+      const shortDigest = g.metadata.intent_digest.slice(0, 12);
+      const shortBase = (g.metadata.base_commit ?? "").slice(0, 8);
+      const shortPatch = (g.metadata.patch_sha256 ?? "").slice(0, 12);
+      const branchSpec = g.metadata.head_branch
+        ? `${g.metadata.head_branch}${g.metadata.base_branch ? ` -> ${g.metadata.base_branch}` : ""}`
+        : "";
+      const parts = [`Intent: ${shortDigest}`];
+      if (branchSpec) parts.push(`Branch: ${branchSpec}`);
+      if (shortBase) parts.push(`Base: ${shortBase}`);
+      if (shortPatch) parts.push(`Patch: ${shortPatch}`);
+      if (g.metadata.canonical_target) parts.push(`Target: ${g.metadata.canonical_target}`);
+      card.appendChild(el("div", "gate-meta gate-intent", parts.join(" · ")));
+    }
 
     if (g.decision === "pending") {
       const noteInput = el("input", "gate-note-input") as HTMLInputElement;

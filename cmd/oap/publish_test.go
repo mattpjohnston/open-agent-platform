@@ -159,14 +159,24 @@ pacing_budget:
 		t.Fatal("expected slug --repo fallback to storedRun.Repo to load .oap.yaml and block denied path")
 	}
 
-	// 2. Chore publish requiring accountability gate enqueues gate and blocks until approved.
+	// 2. Chore publish requiring accountability gate enqueues intent-bound gate and blocks until approved.
 	out.Reset()
 	errOut.Reset()
 	if code := run([]string{
 		"publish", "--run", "run-cli-chore", "--state-dir", stateDir, "--repo", repoDir,
-		"--remote", bareRemote, "--gate-kind", "accountability", "--assignee", "matt", "--channel", "git-local",
+		"--remote", bareRemote, "--branch", "oap/chore-approved", "--gate-kind", "accountability", "--assignee", "matt", "--channel", "git-local",
 	}, &out, &errOut); code == 0 {
 		t.Fatal("expected publish without approved gate to fail and queue pending gate")
+	}
+
+	// Verify human-readable gate list displays action and bound intent summary.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"gate", "list", "--state-dir", stateDir, "--run", "run-cli-chore", "--decision", "pending"}, &out, &errOut); code != 0 {
+		t.Fatalf("human gate list failed: %s", errOut.String())
+	}
+	if !strings.Contains(out.String(), "publish") || !strings.Contains(out.String(), "sha256:") || !strings.Contains(out.String(), "oap/chore-approved->main") {
+		t.Fatalf("expected human gate list to surface action and publish intent, got:\n%s", out.String())
 	}
 
 	// 3. List pending gates -> approve the newly queued gate -> reject meat_proxy gate -> check stats!

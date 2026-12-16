@@ -509,3 +509,112 @@ test("refreshAll drops stale pre-logout responses and stale 401 rejections after
     globalThis.fetch = origFetch;
   }
 });
+
+test("renderGates surfaces bound publish intent metadata on gate cards", async () => {
+  const makeNode = (tag) => ({
+    tagName: tag,
+    className: "",
+    textContent: "",
+    type: "",
+    value: "",
+    children: [],
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    replaceChildren() {
+      this.children = [];
+    },
+    addEventListener() {},
+    setAttribute() {},
+  });
+
+  const elements = new Map([
+    ["run-list", makeNode("div")],
+    ["gates-list", makeNode("div")],
+    ["active-run-title", makeNode("h1")],
+    ["status-notice", makeNode("div")],
+    ["worker-list", makeNode("div")],
+    ["bench-list", makeNode("div")],
+  ]);
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+
+  const store = new Map([["oap_api_token", "tok-intent"]]);
+  globalThis.sessionStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://127.0.0.1" },
+    history: { pushState: () => {} },
+  };
+  globalThis.document = {
+    getElementById: (id) => elements.get(id) ?? null,
+    createElement: (tag) => makeNode(tag),
+    createDocumentFragment: () => ({ children: [], appendChild(c) { this.children.push(c); } }),
+  };
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("/api/v1/auth/me")) {
+      return { ok: true, status: 200, json: async () => ({ authenticated: true, auth_method: "bearer", oidc_login_enabled: false }) };
+    }
+    if (s.includes("/api/v1/health")) {
+      return { ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 0, chore_queued: 0 }, workers_online: 0 }) };
+    }
+    if (s.includes("/api/v1/gates/stats")) {
+      return { ok: true, status: 200, json: async () => ({ total: 1, pending: 1, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
+    }
+    if (s.includes("/api/v1/gates")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            id: "gate-pub-intent",
+            run_id: "run-pub-1",
+            kind: "accountability",
+            decision: "pending",
+            assignee: "matt",
+            reason: "approve publish",
+            created_at: "2026-12-16T00:00:00Z",
+            metadata: {
+              action: "publish",
+              intent_digest: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+              base_commit: "1234567890abcdef",
+              patch_sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+              head_branch: "oap/run-pub-1",
+              base_branch: "main",
+              canonical_target: "mattpjohnston/open-agent-platform",
+            },
+          },
+        ],
+      };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  try {
+    await refreshAll(true);
+    const gateCards = elements.get("gates-list").children;
+    assert.equal(gateCards.length, 1);
+    const allText = gateCards[0].children
+      .flatMap((c) => [c.textContent, ...(c.children ?? []).map((n) => n.textContent)])
+      .join(" | ");
+    assert.match(allText, /accountability · publish/);
+    assert.match(allText, /Intent: abcdef012345/);
+    assert.match(allText, /Branch: oap\/run-pub-1 -> main/);
+    assert.match(allText, /Base: 12345678/);
+    assert.match(allText, /Target: mattpjohnston\/open-agent-platform/);
+  } finally {
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
+  }
+});

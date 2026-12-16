@@ -19,6 +19,8 @@ import (
 )
 
 const (
+	currentSQLiteSchemaVersion = 2
+
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
 	id TEXT PRIMARY KEY,
@@ -150,6 +152,26 @@ CREATE TABLE IF NOT EXISTS bench_reports (
 );
 CREATE INDEX IF NOT EXISTS idx_bench_reports_created ON bench_reports(created_at_ns DESC, id DESC);
 `
+
+	sqliteMigrationV2 = `
+CREATE TABLE IF NOT EXISTS publish_reservations (
+	id TEXT PRIMARY KEY,
+	run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	channel TEXT NOT NULL,
+	intent_digest TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	created_at_ns INTEGER NOT NULL,
+	updated_at_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_publish_res_channel_status_ts ON publish_reservations(channel, status, created_at_ns DESC);
+CREATE TABLE IF NOT EXISTS auth_revocations (
+	namespace TEXT NOT NULL,
+	token_key TEXT NOT NULL,
+	exp_unix INTEGER NOT NULL,
+	PRIMARY KEY (namespace, token_key)
+);
+CREATE INDEX IF NOT EXISTS idx_auth_revocations_ns_exp ON auth_revocations(namespace, exp_unix);
+`
 )
 
 // SQLiteStore implements Store using pure-Go SQLite WAL plus per-run JSONL
@@ -258,12 +280,35 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 		}
 	}()
 
-	if _, err := conn.ExecContext(ctx, sqliteSchema); err != nil {
+	var userVersion int
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
 		return true, err
 	}
-	if err := ensureM4SchemaColumnsConn(ctx, conn); err != nil {
-		return true, err
+	if userVersion > currentSQLiteSchemaVersion {
+		return false, security.InvalidInputError("sqlite database schema version is newer than this oap binary")
 	}
+
+	if userVersion < 1 {
+		if _, err := conn.ExecContext(ctx, sqliteSchema); err != nil {
+			return true, err
+		}
+		if err := ensureM4SchemaColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
+			return true, err
+		}
+		userVersion = 1
+	}
+	if userVersion < 2 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV2); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+			return true, err
+		}
+	}
+
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return true, err
 	}
@@ -1196,7 +1241,8 @@ func (s *SQLiteStore) RecordOutboundEvent(ctx context.Context, channel, kind, ru
 	return nil
 }
 
-// CountOutboundEventsSince counts recorded outbound events on channel with timestamp >= since.
+// CountOutboundEventsSince counts recorded outbound events plus active in-flight
+// publish reservations on channel with timestamp >= since.
 func (s *SQLiteStore) CountOutboundEventsSince(ctx context.Context, channel string, since time.Time) (int, error) {
 	if s == nil || s.db == nil {
 		return 0, security.InvalidInputError("store is not initialized")
@@ -1205,14 +1251,21 @@ func (s *SQLiteStore) CountOutboundEventsSince(ctx context.Context, channel stri
 	if channel == "" {
 		return 0, security.InvalidInputError("outbound channel must not be empty")
 	}
-	var count int
+	sinceNs := since.UTC().UnixNano()
+	var eventsCount, reservedCount int
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM outbound_events WHERE channel=? AND ts_ns>=?`,
-		channel, since.UTC().UnixNano(),
-	).Scan(&count); err != nil {
+		channel, sinceNs,
+	).Scan(&eventsCount); err != nil {
 		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count outbound events")
 	}
-	return count, nil
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM publish_reservations WHERE channel=? AND status='reserved' AND created_at_ns>=?`,
+		channel, sinceNs,
+	).Scan(&reservedCount); err != nil {
+		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count publish reservations")
+	}
+	return eventsCount + reservedCount, nil
 }
 
 // GetGateStats aggregates gate counts and meat_proxy metrics, optionally filtered by runID.

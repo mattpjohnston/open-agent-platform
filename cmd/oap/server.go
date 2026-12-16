@@ -260,13 +260,14 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 			redirectTarget = "http://" + ln.Addr().String() + "/auth/callback"
 		}
 		flow, ferr := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
-			IssuerURL:     oidcIssuer,
-			ClientID:      oidcClientID,
-			ClientSecret:  oidcClientSecret,
-			RedirectURL:   redirectTarget,
-			SessionTTL:    opts.oidcSessionTTL,
-			SessionSecret: []byte(oidcSessionSecret),
-			Verifier:      concreteVerifier,
+			IssuerURL:       oidcIssuer,
+			ClientID:        oidcClientID,
+			ClientSecret:    oidcClientSecret,
+			RedirectURL:     redirectTarget,
+			SessionTTL:      opts.oidcSessionTTL,
+			SessionSecret:   []byte(oidcSessionSecret),
+			Verifier:        concreteVerifier,
+			RevocationStore: st,
 		})
 		if ferr != nil {
 			_ = ln.Close()

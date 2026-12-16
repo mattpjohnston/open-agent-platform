@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -741,5 +743,212 @@ publish_window:
 		PacingBudget: &domain.PacingBudget{MaxOutboundPerChannelHour: 50},
 	}); !errors.Is(err, security.ErrGateBlocked) {
 		t.Fatalf("expected base-branch pacing_budget=1 to block second chore publish despite caller budget=50, got %v", err)
+	}
+}
+
+func TestPublishIntentBindingAndApprovalInvalidation(t *testing.T) {
+	ctx := context.Background()
+	bare := initSeededOriginRepo(t)
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	patchV1 := []byte("diff --git a/internal/app/app.go b/internal/app/app.go\n--- a/internal/app/app.go\n+++ b/internal/app/app.go\n@@ -1 +1,2 @@\n package app\n+// v1\n")
+	patchV2 := []byte("diff --git a/internal/app/app.go b/internal/app/app.go\n--- a/internal/app/app.go\n+++ b/internal/app/app.go\n@@ -1 +1,2 @@\n package app\n+// v2\n")
+	seedRunAndDiff(t, st, "run-intent-1", domain.RunModeCraft, domain.RunStatusSucceeded, bare, patchV1)
+
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	pipe := &PublishPipeline{
+		Store: st,
+		Publisher: &GitLocalPublisher{
+			RecordsDir: t.TempDir(),
+			Backstop:   security.NewSecretBackstop(),
+		},
+		Verifier: &isolatedTestRunner{},
+		Now:      func() time.Time { return now },
+	}
+
+	// 1. An approved spawn gate (action=spawn) and an unbound legacy gate MUST NOT authorize publish.
+	for _, g := range []domain.Gate{
+		{
+			ID:         "gate-spawn-approved",
+			RunID:      "run-intent-1",
+			Kind:       domain.GateKindAccountability,
+			Decision:   domain.GateDecisionApproved,
+			Assignee:   "matt",
+			Channel:    "control",
+			Reason:     "approve child spawn",
+			Metadata:   map[string]string{"action": "spawn", "child_run_id": "run-intent-1"},
+			CreatedAt:  now,
+			ResolvedAt: now,
+			ResolvedBy: "matt",
+		},
+		{
+			ID:         "gate-unbound-approved",
+			RunID:      "run-intent-1",
+			Kind:       domain.GateKindAccountability,
+			Decision:   domain.GateDecisionApproved,
+			Assignee:   "matt",
+			Channel:    "git-local",
+			Reason:     "legacy unbound approval",
+			CreatedAt:  now,
+			ResolvedAt: now,
+			ResolvedBy: "matt",
+		},
+	} {
+		if err := st.CreateGate(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseReq := PublishRequest{
+		RunID:        "run-intent-1",
+		Remote:       bare,
+		Branch:       "oap/intent-bound",
+		AllowedPaths: []string{"internal/**"},
+		Draft:        true,
+		GateKind:     domain.GateKindAccountability,
+		Assignee:     "matt",
+	}
+	if _, err := pipe.Execute(ctx, baseReq); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected spawn/unbound gates to be rejected for publish, got %v", err)
+	}
+
+	// Re-executing before approval deduplicates the pending publish gate cleanly.
+	if _, err := pipe.Execute(ctx, baseReq); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked on duplicate pre-approval publish, got %v", err)
+	}
+	pending, err := st.ListGates(ctx, store.GateFilter{RunID: "run-intent-1", Kind: domain.GateKindAccountability, Decision: domain.GateDecisionPending})
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated pending publish gate, got len=%d err=%v", len(pending), err)
+	}
+	pubGate := pending[0]
+	if pubGate.Metadata["action"] != string(domain.GateActionPublish) || !domain.IsHexSHA256(pubGate.Metadata["intent_digest"]) {
+		t.Fatalf("expected publish intent metadata on queued gate, got %+v", pubGate.Metadata)
+	}
+
+	// Approve the exact bound publish gate.
+	if _, _, err := st.ResolveGateAndResumeSpawn(ctx, pubGate.ID, domain.GateDecisionApproved, "matt", "reviewed", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Changing head_branch, draft, or policy invalidates the approval.
+	mutatedBranch := baseReq
+	mutatedBranch.Branch = "oap/other-branch"
+	if _, err := pipe.Execute(ctx, mutatedBranch); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("changing head_branch must invalidate publish approval, got %v", err)
+	}
+	mutatedDraft := baseReq
+	mutatedDraft.Draft = false
+	if _, err := pipe.Execute(ctx, mutatedDraft); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("changing draft flag must invalidate publish approval, got %v", err)
+	}
+	mutatedPolicy := baseReq
+	mutatedPolicy.DeniedPaths = []string{"internal/extra/**"}
+	if _, err := pipe.Execute(ctx, mutatedPolicy); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("changing policy must invalidate publish approval, got %v", err)
+	}
+
+	// 3. Changing diff invalidates approval; restoring original diff allows exact match.
+	if err := st.SaveDiff(ctx, "run-intent-1", patchV2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pipe.Execute(ctx, baseReq); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("changing diff after approval must invalidate publish approval, got %v", err)
+	}
+	if err := st.SaveDiff(ctx, "run-intent-1", patchV1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Exact approved intent succeeds cleanly.
+	res, err := pipe.Execute(ctx, baseReq)
+	if err != nil || res.IntentDigest != pubGate.Metadata["intent_digest"] {
+		t.Fatalf("expected approved exact intent to succeed, got res=%+v err=%v", res, err)
+	}
+
+	// 5. Advancing target base_commit after approval invalidates prior approval (Decision 4).
+	workClone := filepath.Join(t.TempDir(), "advance-base")
+	if _, err := runIsolatedGitCmd(ctx, "", nil, "clone", "-q", bare, workClone); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workClone, "README.md"), []byte("# advanced base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(ctx, workClone, nil, "add", "README.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(ctx, workClone, nil, "-c", "user.name=t", "-c", "user.email=t@local", "commit", "-q", "-m", "advance main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(ctx, workClone, nil, "push", "-q", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pipe.Execute(ctx, baseReq); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("advancing base_commit after approval must invalidate approval, got %v", err)
+	}
+}
+
+func TestPublishPipelineConcurrentChorePacingAtomic(t *testing.T) {
+	ctx := context.Background()
+	bare := initSeededOriginRepo(t)
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	goodPatch := []byte("diff --git a/internal/app/app.go b/internal/app/app.go\n--- a/internal/app/app.go\n+++ b/internal/app/app.go\n@@ -1 +1,2 @@\n package app\n+// race-test\n")
+	const racers = 6
+	for i := 0; i < racers; i++ {
+		seedRunAndDiff(t, st, "run-race-"+string(rune('a'+i)), domain.RunModeChore, domain.RunStatusSucceeded, bare, goodPatch)
+	}
+
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	pipe := &PublishPipeline{
+		Store: st,
+		Publisher: &GitLocalPublisher{
+			RecordsDir: t.TempDir(),
+			Backstop:   security.NewSecretBackstop(),
+		},
+		Verifier: &isolatedTestRunner{},
+		Now:      func() time.Time { return now },
+	}
+
+	startCh := make(chan struct{})
+	var succeeded atomic.Int32
+	var blocked atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		runID := "run-race-" + string(rune('a'+i))
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			<-startCh
+			_, execErr := pipe.Execute(ctx, PublishRequest{
+				RunID:        id,
+				Remote:       bare,
+				Branch:       "oap/" + id,
+				Channel:      "shared-chore-channel",
+				AllowedPaths: []string{"internal/**"},
+				PacingBudget: &domain.PacingBudget{MaxOutboundPerChannelHour: 1},
+				Draft:        true,
+			})
+			switch {
+			case execErr == nil:
+				succeeded.Add(1)
+			case errors.Is(execErr, security.ErrGateBlocked):
+				blocked.Add(1)
+			default:
+				t.Errorf("unexpected error for %s: %v", id, execErr)
+			}
+		}(runID)
+	}
+	close(startCh)
+	wg.Wait()
+
+	if succeeded.Load() != 1 || blocked.Load() != racers-1 {
+		t.Fatalf("atomic chore pacing budget=1 must admit exactly 1 of %d racers; succeeded=%d blocked=%d", racers, succeeded.Load(), blocked.Load())
 	}
 }

@@ -76,3 +76,25 @@
 (assert (request_allowed false session_ok is_mutating cross_site origin_ok csrf_match))
 (check-sat)
 (pop)
+
+; Property 4 (M7 Restart-Persistent Revocations & Flow Replay):
+; Even when in-memory caches reset after server restart (mem_revoked=false, mem_flow_replayed=false),
+; persisted SQLite revocations or store read errors MUST reject the session / callback fail-closed.
+(define-fun effective_revoked ((mem_revoked Bool) (db_revoked Bool) (db_err Bool)) Bool
+  (or mem_revoked db_revoked db_err))
+
+(push)
+(declare-const sig_ok Bool)
+(declare-const sid_present Bool)
+(declare-const csrf_present Bool)
+(declare-const now_unix Int)
+(declare-const exp_unix Int)
+(declare-const min_valid_exp Int)
+(declare-const db_revoked Bool)
+(declare-const db_err Bool)
+(declare-const policy_ok Bool)
+(assert (or db_revoked db_err))
+(assert (session_valid sig_ok sid_present csrf_present now_unix exp_unix min_valid_exp
+                       (effective_revoked false db_revoked db_err) policy_ok))
+(check-sat)
+(pop)

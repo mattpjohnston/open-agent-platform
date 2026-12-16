@@ -214,11 +214,15 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 			}
 			vName := req.Variants[i].Name
 			g, gErr := r.gates.Enqueue(ctx, gate.EnqueueRequest{
-				RunID:    snap.RunID,
-				Kind:     domain.GateKindAccountability,
-				Reason:   fmt.Sprintf("bench %s variant %s returned AMBIGUOUS verdict requiring human adjudication", benchID, vName),
-				Metadata: map[string]string{"bench_id": benchID, "variant": vName},
-				Mode:     snap.Mode,
+				RunID:  snap.RunID,
+				Kind:   domain.GateKindAccountability,
+				Reason: fmt.Sprintf("bench %s variant %s returned AMBIGUOUS verdict requiring human adjudication", benchID, vName),
+				Metadata: map[string]string{
+					"action":   string(domain.GateActionBench),
+					"bench_id": benchID,
+					"variant":  vName,
+				},
+				Mode: snap.Mode,
 			})
 			if gErr != nil {
 				return domain.BenchReport{}, gErr

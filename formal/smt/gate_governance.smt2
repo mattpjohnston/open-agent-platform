@@ -155,3 +155,53 @@
                         has_verify runner_isolated explicit_direct secret_free))
 (check-sat)
 (pop)
+
+; Property 6 (M7 Action/Intent-Bound Approvals & Atomic Chore Reservation):
+; Gate actions encoded as Int: 0 = unbound, 1 = spawn, 2 = bench, 3 = publish.
+; Publish approval MUST require action == publish (3), decision == approved (1), and exact intent digest
+; match (base_commit, patch_sha256, target, branch, policy). Concurrent Chore reservations with
+; committed + reserved >= max_outbound can never admit another racer.
+(define-fun publish_approval_valid ((gate_action Int) (gate_decision Int)
+                                    (base_match Bool) (patch_match Bool)
+                                    (target_match Bool) (policy_match Bool)) Bool
+  (and (= gate_action 3)
+       (= gate_decision 1)
+       base_match
+       patch_match
+       target_match
+       policy_match))
+
+(define-fun atomic_reserve_admitted ((is_craft Bool) (max_outbound Int)
+                                     (committed Int) (reserved Int)) Bool
+  (ite is_craft
+       true
+       (=> (> max_outbound 0) (< (+ committed reserved) max_outbound))))
+
+(push)
+(declare-const gate_action Int)
+(declare-const gate_decision Int)
+(declare-const base_match Bool)
+(declare-const patch_match Bool)
+(declare-const target_match Bool)
+(declare-const policy_match Bool)
+(assert (or (not (= gate_action 3))
+            (not (= gate_decision 1))
+            (not base_match)
+            (not patch_match)
+            (not target_match)
+            (not policy_match)))
+(assert (publish_approval_valid gate_action gate_decision base_match patch_match target_match policy_match))
+(check-sat)
+(pop)
+
+(push)
+(declare-const max_outbound Int)
+(declare-const committed Int)
+(declare-const reserved Int)
+(assert (> max_outbound 0))
+(assert (>= committed 0))
+(assert (>= reserved 0))
+(assert (>= (+ committed reserved) max_outbound))
+(assert (atomic_reserve_admitted false max_outbound committed reserved))
+(check-sat)
+(pop)

@@ -459,24 +459,30 @@ func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		principal, authMethod, csrfToken, ok := s.authenticateAPIRequest(r)
 		if !ok {
+			if isMutatingHTTPMethod(r.Method) {
+				s.recordAudit("", "anonymous", "control.auth.deny", "deny", "unauthorized")
+			}
 			writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing control token")
 			return
 		}
 		if authMethod == "session" && isMutatingHTTPMethod(r.Method) {
 			if secSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); secSite != "" {
 				if !strings.EqualFold(secSite, "same-origin") && !strings.EqualFold(secSite, "none") {
+					s.recordAudit("", principal.Subject, "control.auth.deny", "deny", "cross_site_rejected")
 					writeControlError(w, http.StatusForbidden, "csrf_denied", "cross-site mutation request rejected")
 					return
 				}
 			}
 			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 				if !s.isTrustedMutationOrigin(r, origin) {
+					s.recordAudit("", principal.Subject, "control.auth.deny", "deny", "untrusted_origin")
 					writeControlError(w, http.StatusForbidden, "csrf_denied", "untrusted origin on session mutation request")
 					return
 				}
 			}
 			gotCSRF := r.Header.Get(oapCSRFHeaderName)
 			if len(gotCSRF) != len(csrfToken) || subtle.ConstantTimeCompare([]byte(gotCSRF), []byte(csrfToken)) != 1 {
+				s.recordAudit("", principal.Subject, "control.auth.deny", "deny", "csrf_mismatch")
 				writeControlError(w, http.StatusForbidden, "csrf_denied", "missing or invalid csrf token")
 				return
 			}
@@ -1202,17 +1208,21 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
+	actor := auditActorForRequest(r)
 	cancelled, activeWorkerID, activeLeaseID, run, found, err := s.store.CancelRunIfUnleased(r.Context(), runID, "cancelled by operator", s.now())
 	if err != nil {
+		s.recordAudit(runID, actor, "control.run.cancel", "deny", "cancel_failed")
 		writeBoundaryError(w, err)
 		return
 	}
 	if !found {
+		s.recordAudit(runID, actor, "control.run.cancel", "deny", "not_found")
 		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
 		return
 	}
 	if cancelled || run.Status.IsTerminal() {
 		_ = s.queue.Cancel(runID)
+		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(run.Status))
 		writeControlJSON(w, http.StatusOK, run)
 		return
 	}
@@ -1238,13 +1248,16 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 
 	cur, curFound, gerr := s.store.GetRun(context.Background(), runID)
 	if gerr != nil || !curFound {
+		s.recordAudit(runID, actor, "control.run.cancel", "allow", "cancel_requested")
 		writeControlJSON(w, http.StatusAccepted, run)
 		return
 	}
 	if cur.Status.IsTerminal() {
+		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(cur.Status))
 		writeControlJSON(w, http.StatusOK, cur)
 		return
 	}
+	s.recordAudit(runID, actor, "control.run.cancel", "allow", "cancel_pending")
 	writeControlJSON(w, http.StatusAccepted, cur)
 }
 
@@ -1302,23 +1315,32 @@ func (s *Server) handleGateResolve(w http.ResponseWriter, r *http.Request, appro
 		actor = "operator"
 	}
 	decision := domain.GateDecisionApproved
+	auditAction := "control.gate.approve"
 	if !approve {
 		decision = domain.GateDecisionRejected
+		auditAction = "control.gate.reject"
 	}
 
 	resolved, resumedRec, err := s.store.ResolveGateAndResumeSpawn(r.Context(), gateID, decision, actor, req.Note, s.now())
 	if err != nil {
+		s.recordAudit("", actor, auditAction, "deny", "resolve_failed")
 		writeBoundaryError(w, err)
 		return
 	}
 	if resumedRec != nil {
 		if qerr := s.queue.EnqueueIdempotent(recordToQueuedJob(*resumedRec)); qerr != nil {
+			s.recordAudit(resolved.RunID, actor, auditAction, "error", "resume_enqueue_failed")
 			writeBoundaryError(w, qerr)
 			return
 		}
 		s.tryDispatch()
 	}
 	s.notifySSE(resolved.RunID)
+	detail := resolved.ID
+	if digest := strings.TrimSpace(resolved.Metadata["intent_digest"]); len(digest) >= 12 {
+		detail = resolved.ID + ":" + digest[:12]
+	}
+	s.recordAudit(resolved.RunID, actor, auditAction, "allow", detail)
 	writeControlJSON(w, http.StatusOK, resolved)
 }
 
@@ -1350,8 +1372,10 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpsertSchedule(w http.ResponseWriter, r *http.Request) {
+	actor := auditActorForRequest(r)
 	var sched domain.Schedule
 	if err := readJSONBody(w, r, &sched); err != nil {
+		s.recordAudit("", actor, "control.schedule.upsert", "deny", "malformed_body")
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed schedule payload")
 		return
 	}
@@ -1362,33 +1386,41 @@ func (s *Server) handleUpsertSchedule(w http.ResponseWriter, r *http.Request) {
 		sched.CreatedAt = s.now()
 	}
 	if err := s.store.UpsertSchedule(r.Context(), sched); err != nil {
+		s.recordAudit("", actor, "control.schedule.upsert", "deny", "store_rejected")
 		writeBoundaryError(w, err)
 		return
 	}
+	s.recordAudit("", actor, "control.schedule.upsert", "allow", sched.ID)
 	writeControlJSON(w, http.StatusCreated, sched)
 }
 
 func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	actor := auditActorForRequest(r)
 	schedID := r.PathValue("id")
 	if err := s.store.DeleteSchedule(r.Context(), schedID); err != nil {
+		s.recordAudit("", actor, "control.schedule.delete", "deny", "delete_failed")
 		writeBoundaryError(w, err)
 		return
 	}
+	s.recordAudit("", actor, "control.schedule.delete", "allow", schedID)
 	writeControlJSON(w, http.StatusOK, map[string]string{"deleted": schedID})
 }
 
 func (s *Server) handleRunDueSchedules(w http.ResponseWriter, r *http.Request) {
+	actor := auditActorForRequest(r)
 	at := s.now()
 	var req struct {
 		At string `json:"at,omitempty"`
 	}
 	if err := readJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		s.recordAudit("", actor, "control.schedule.run_due", "deny", "malformed_body")
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed schedule trigger body")
 		return
 	}
 	if strings.TrimSpace(req.At) != "" {
 		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(req.At))
 		if err != nil {
+			s.recordAudit("", actor, "control.schedule.run_due", "deny", "invalid_timestamp")
 			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid RFC3339 timestamp")
 			return
 		}
@@ -1396,12 +1428,14 @@ func (s *Server) handleRunDueSchedules(w http.ResponseWriter, r *http.Request) {
 	}
 	runs, err := s.scheduler.Tick(r.Context(), at)
 	if err != nil {
+		s.recordAudit("", actor, "control.schedule.run_due", "error", "tick_failed")
 		writeBoundaryError(w, err)
 		return
 	}
 	if runs == nil {
 		runs = []domain.Run{}
 	}
+	s.recordAudit("", actor, "control.schedule.run_due", "allow", "triggered="+strconv.Itoa(len(runs)))
 	writeControlJSON(w, http.StatusOK, runs)
 }
 
@@ -1433,6 +1467,7 @@ func (s *Server) handleSignedWebhook(
 	var replayKey string
 	if isGitHub {
 		if verr := VerifyGitHubSignature([]byte(secret), r.Header.Get(sigHeaderName), rawBody); verr != nil {
+			s.recordAudit("", "webhook-"+source, "control.webhook.deny", "deny", "signature_rejected")
 			writeControlError(w, http.StatusUnauthorized, "webhook_denied", "webhook signature rejected")
 			return
 		}

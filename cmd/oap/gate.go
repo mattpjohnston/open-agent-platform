@@ -132,12 +132,53 @@ func runGateListCmd(cmd *cobra.Command, rootOpts *rootOptions, opts gateListOpti
 	}
 
 	tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "GATE_ID\tRUN_ID\tKIND\tDECISION\tASSIGNEE\tCREATED\tREASON")
+	_, _ = fmt.Fprintln(tw, "GATE_ID\tRUN_ID\tACTION\tKIND\tDECISION\tASSIGNEE\tINTENT\tCREATED\tREASON")
 	for _, g := range gates {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			g.ID, g.RunID, g.Kind, g.Decision, g.Assignee, g.CreatedAt.UTC().Format(time.RFC3339), g.Reason)
+		action := strings.TrimSpace(g.Metadata["action"])
+		if action == "" {
+			action = "-"
+		}
+		intentSummary := formatGateIntentSummary(g.Metadata)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			g.ID, g.RunID, action, g.Kind, g.Decision, g.Assignee, intentSummary, g.CreatedAt.UTC().Format(time.RFC3339), g.Reason)
 	}
 	return tw.Flush()
+}
+
+func formatGateIntentSummary(meta map[string]string) string {
+	if len(meta) == 0 {
+		return "-"
+	}
+	digest := strings.TrimSpace(meta["intent_digest"])
+	if digest == "" {
+		if child := strings.TrimSpace(meta["child_run_id"]); child != "" {
+			return "child=" + child
+		}
+		if benchID := strings.TrimSpace(meta["bench_id"]); benchID != "" {
+			return "bench=" + benchID
+		}
+		return "-"
+	}
+	shortDigest := digest
+	if len(shortDigest) > 12 {
+		shortDigest = shortDigest[:12]
+	}
+	parts := []string{"sha256:" + shortDigest}
+	if head := strings.TrimSpace(meta["head_branch"]); head != "" {
+		base := strings.TrimSpace(meta["base_branch"])
+		if base != "" {
+			parts = append(parts, head+"->"+base)
+		} else {
+			parts = append(parts, head)
+		}
+	}
+	if baseSHA := strings.TrimSpace(meta["base_commit"]); baseSHA != "" {
+		if len(baseSHA) > 8 {
+			baseSHA = baseSHA[:8]
+		}
+		parts = append(parts, "base="+baseSHA)
+	}
+	return strings.Join(parts, " ")
 }
 
 func runGateResolveCmd(cmd *cobra.Command, rootOpts *rootOptions, opts gateResolveOptions, gateID string, approve bool) error {

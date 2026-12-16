@@ -219,6 +219,8 @@ var (
 		"VerifyToken": true, "Score": true, "Replay": true,
 		"SaveSnapshot": true, "GetSnapshot": true,
 		"SaveBenchReport": true, "GetBenchReport": true, "ListBenchReports": true,
+		"CreateGateIfCapacity": true, "ReservePublish": true, "FinalizePublishReservation": true,
+		"IsAuthRevoked": true, "RecordAuthRevocation": true, "ConsumeAuthOnce": true,
 	}
 
 	// Production code must never extract raw canary tokens; Token() is intentionally scoped to test fixtures.
