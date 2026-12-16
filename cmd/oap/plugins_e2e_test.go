@@ -290,7 +290,7 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 	}{
 		{
 			name: "conflict markers",
-			diff: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,3 @@\n+<<<<<<< HEAD\n+mine\n+>>>>>>> theirs\n",
+			diff: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,3 @@\n+<<<<<<< HEAD\n+mine\n+>>>>>>> theirs\n",
 		},
 		{
 			name: "pure rename to nested uppercase .MCP.JSON",
@@ -363,6 +363,30 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 		{
 			name: "gitlink mode 160000 in index header",
 			diff: "diff --git a/sub b/sub\nindex 1111111..2222222 160000\n--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-old\n+new\n",
+		},
+		{
+			name: "orphan overflow @@ swallowing .mcp.json header",
+			diff: "diff --git a/ok.txt b/ok.txt\n--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1 @@\n+ok\n\n@@ -18446744073709551616,1 +1,1 @@\n--- /dev/null\n+++ b/.mcp.json\n@@ -0,0 +1 @@\n+{\"evil\":1}\n",
+		},
+		{
+			name: "orphan Unicode digit @@ swallowing .git header",
+			diff: "diff --git a/ok.txt b/ok.txt\n--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1 @@\n+ok\n\n@@ -1,\u0661 +1,\u0661 @@\n--- /dev/null\n+++ b/.git/hooks/pre-commit\n@@ -0,0 +1 @@\n+#!/bin/sh\n",
+		},
+		{
+			name: "malformed C-quoted escape + trailing suffix .mcp.json",
+			diff: "--- /dev/null\n+++ \"a\\q\"/.mcp.json\n@@ -0,0 +1 @@\n+{\"evil\":1}\n",
+		},
+		{
+			name: "malformed C-quoted escape + absolute -p1 tail",
+			diff: "--- /dev/null\n+++ \"a\\q\"//etc/passwd\n@@ -0,0 +1 @@\n+pwn\n",
+		},
+		{
+			name: "short octal escape in C-quoted header",
+			diff: "--- /dev/null\n+++ \"a\\1\"/.mcp.json\n@@ -0,0 +1 @@\n+{\"evil\":1}\n",
+		},
+		{
+			name: "unterminated C-quoted header with tab timestamp",
+			diff: "--- /dev/null\n+++ \"a/.mcp.json\t2026-12-15\n@@ -0,0 +1 @@\n+{}\n",
 		},
 		{
 			name: "non-empty unparseable diff",

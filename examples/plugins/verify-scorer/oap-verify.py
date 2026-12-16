@@ -17,9 +17,10 @@ PROTOCOL = "oap.plugin.v1"
 SENSITIVE_PREFIXES = (".github/", "formal/")
 SENSITIVE_FILES = {"go.mod", "go.sum", "dockerfile", ".oap.yaml"}
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-SIMILARITY_HDR_RE = re.compile(r"^(?:similarity|dissimilarity) index \d{1,3}%$")
+HUNK_HDR_RE = re.compile(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: |$)")
+SIMILARITY_HDR_RE = re.compile(r"^(?:similarity|dissimilarity) index ([0-9]{1,3})%$")
 INDEX_HDR_RE = re.compile(r"^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+(?: ([0-7]{6,7}))?$")
+MAX_HUNK_INT = (1 << 31) - 1
 RENAME_COPY_PREFIXES = (
     "rename from ",
     "rename to ",
@@ -79,72 +80,75 @@ def is_regular_file_mode(mode_str: str) -> bool:
     return 0o100000 <= val <= 0o100777
 
 
-def decode_c_quoted(raw: str) -> str:
-    if not raw.startswith('"'):
-        return raw
+def parse_quoted_token(rest: str) -> tuple[str, str] | None:
+    """Strictly parse a git C-quoted path token; return None on any syntax error."""
+    if not rest.startswith('"'):
+        return None
     buf = bytearray()
     i = 1
-    n = len(raw)
+    n = len(rest)
     while i < n:
-        ch = raw[i]
+        ch = rest[i]
         if ch == '"':
-            break
+            return buf.decode("utf-8", errors="replace"), rest[i + 1 :]
         if ch != "\\":
             buf.extend(ch.encode("utf-8", errors="replace"))
             i += 1
             continue
         i += 1
         if i >= n:
-            break
-        esc = raw[i]
+            return None
+        esc = rest[i]
         if esc in SIMPLE_UNESCAPES:
             buf.extend(SIMPLE_UNESCAPES[esc].encode("utf-8"))
             i += 1
-        elif "0" <= esc <= "7":
-            oct_digits = esc
-            j = i + 1
-            while j < n and len(oct_digits) < 3 and "0" <= raw[j] <= "7":
-                oct_digits += raw[j]
-                j += 1
-            buf.append(int(oct_digits, 8) & 0xFF)
-            i = j
+        elif "0" <= esc <= "3":
+            if i + 2 >= n:
+                return None
+            d1, d2 = rest[i + 1], rest[i + 2]
+            if not ("0" <= d1 <= "7" and "0" <= d2 <= "7"):
+                return None
+            val = int(esc + d1 + d2, 8)
+            if val > 0xFF:
+                return None
+            buf.append(val)
+            i += 3
         else:
-            buf.extend(esc.encode("utf-8", errors="replace"))
-            i += 1
-    return buf.decode("utf-8", errors="replace")
+            return None
+    # Unterminated quote fails closed.
+    return None
 
 
-def parse_quoted_token(rest: str) -> tuple[str, str]:
-    i = 1
-    n = len(rest)
-    while i < n:
-        if rest[i] == "\\":
-            i += 2
-            continue
-        if rest[i] == '"':
-            return decode_c_quoted(rest[: i + 1]), rest[i + 1 :]
-        i += 1
-    return decode_c_quoted(rest), ""
-
-
-def decode_single_token(raw: str) -> str:
+def decode_single_token(raw: str) -> str | None:
     stripped = raw.strip()
+    if not stripped:
+        return None
     if stripped.startswith('"'):
-        tok, _ = parse_quoted_token(stripped)
+        parsed = parse_quoted_token(stripped)
+        if parsed is None:
+            return None
+        tok, rem = parsed
+        if rem != "":
+            return None
         return tok
     return stripped
 
 
-def parse_unified_header_candidates(rest: str, active_git_paths: set[str]) -> tuple[list[str], list[str]]:
-    """Returns (primary_paths, extra_prefix_paths_to_validate)."""
+def parse_unified_header_candidates(rest: str, active_git_paths: set[str]) -> tuple[list[str], list[str], bool]:
+    """Returns (primary_paths, extra_prefix_paths_to_validate, ok)."""
     trimmed = rest.lstrip(" \t")
-    if trimmed.endswith("\r"):
-        trimmed = trimmed[:-1]
     if not trimmed:
-        return [], []
+        return [], [], False
     if trimmed.startswith('"'):
-        tok, _ = parse_quoted_token(trimmed)
-        return ([tok] if tok else []), []
+        parsed = parse_quoted_token(trimmed)
+        if parsed is None:
+            return [], [], False
+        tok, rem = parsed
+        if rem != "" and rem[0] not in (" ", "\t"):
+            return [], [], False
+        if not tok or tok == "/dev/null":
+            return [], [], True
+        return [tok], [], True
 
     has_tab = "\t" in trimmed
     if has_tab:
@@ -153,7 +157,7 @@ def parse_unified_header_candidates(rest: str, active_git_paths: set[str]) -> tu
         trimmed = trimmed.strip()
 
     if not trimmed or trimmed == "/dev/null" or (not has_tab and trimmed.startswith("/dev/null ")):
-        return [], []
+        return [], [], True
 
     extra_prefixes: list[str] = []
     if not has_tab and " " in trimmed:
@@ -167,64 +171,87 @@ def parse_unified_header_candidates(rest: str, active_git_paths: set[str]) -> tu
                     extra_prefixes.append(prefix)
 
     if trimmed in active_git_paths:
-        return [trimmed], extra_prefixes
-    return [trimmed] + extra_prefixes, []
+        return [trimmed], extra_prefixes, True
+    return [trimmed] + extra_prefixes, [], True
 
 
-def parse_diff_git_line(rest: str) -> list[str]:
+def parse_diff_git_line(rest: str) -> list[str] | None:
     cur = rest.strip()
     if not cur:
-        return []
+        return None
     if cur.startswith('"'):
-        first, rem = parse_quoted_token(cur)
-        rem = rem.lstrip()
-        out = [first] if first else []
-        if rem:
-            out.append(decode_single_token(rem))
-        return out
+        parsed = parse_quoted_token(cur)
+        if parsed is None:
+            return None
+        first, rem = parsed
+        if not rem.startswith(" "):
+            return None
+        second = decode_single_token(rem)
+        if not first or second is None:
+            return None
+        return [first, second]
 
     # Handle unquoted first path + C-quoted second path (e.g. a/clean.txt "b/sub\303\251/.mcp.json")
     for marker in (' "b/', ' "'):
         idx = cur.find(marker)
         if idx != -1:
             first = cur[:idx].strip()
-            second, _ = parse_quoted_token(cur[idx + 1 :])
-            return [tok for tok in (first, second) if tok]
+            second = decode_single_token(cur[idx + 1 :])
+            if not first or second is None:
+                return None
+            return [first, second]
 
     # Handle two unquoted paths ("a/<path> b/<path>")
     parts = cur.split(" b/", 1)
-    if len(parts) == 2:
+    if len(parts) == 2 and parts[0]:
         return [parts[0], "b/" + parts[1]]
-    return [decode_single_token(tok) for tok in cur.split()]
+    toks = cur.split()
+    if len(toks) != 2:
+        return None
+    out: list[str] = []
+    for tok in toks:
+        dec = decode_single_token(tok)
+        if dec is None:
+            return None
+        out.append(dec)
+    return out
 
 
-def parse_binary_diff_line(line: str) -> list[str] | None:
+def parse_binary_diff_line(line: str) -> tuple[list[str], bool] | None:
     if not line.startswith("Binary files ") or not line.endswith(" differ"):
         return None
     body = line[len("Binary files ") : -len(" differ")]
     if not body:
-        return None
+        return [], False
 
     # Quoted first path: "p1" and <p2>
     if body.startswith('"'):
-        first, rem = parse_quoted_token(body)
+        parsed = parse_quoted_token(body)
+        if parsed is None:
+            return [], False
+        first, rem = parsed
         if not rem.startswith(" and "):
-            return None
-        second_raw = rem[len(" and ") :]
-        return [first, decode_single_token(second_raw)]
+            return [], False
+        second = decode_single_token(rem[len(" and ") :])
+        if second is None:
+            return [], False
+        return [first, second], True
 
     # Unquoted first path + quoted second path: p1 and "p2"
-    if body.endswith('"'):
+    if body.endswith('"') and ' and "' in body:
         sep = ' and "'
         start = 0
         while True:
             idx = body.find(sep, start)
             if idx == -1:
                 break
-            second, trailing = parse_quoted_token(body[idx + len(" and ") :])
-            if trailing == "":
-                return [body[:idx], second]
+            parsed = parse_quoted_token(body[idx + len(" and ") :])
+            if parsed is not None:
+                second, trailing = parsed
+                if trailing == "":
+                    return [body[:idx], second], True
             start = idx + 1
+        return [], False
 
     # Unquoted paths: validate every " and " split candidate to avoid greedy splitting
     # when either filename contains literal " and ".
@@ -243,7 +270,7 @@ def parse_binary_diff_line(line: str) -> list[str] | None:
         if right and right not in out:
             out.append(right)
         start = idx + 1
-    return out if found else None
+    return (out, True) if found else ([], False)
 
 
 def strip_ab_prefix(raw: str) -> str:
@@ -324,6 +351,8 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
     changed_lines = 0
     old_rem = 0
     new_rem = 0
+    saw_old_header = False
+    hunk_allowed = False
     flags = {"conflict": False, "mcp": False, "git_tamper": "\x00" in diff_text}
 
     # Split strictly on LF (matching git/patch) so \f, \v, \u2028, or bare \r inside
@@ -332,17 +361,19 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
 
         if old_rem > 0 or new_rem > 0:
-            if line.startswith("diff --git ") or line.startswith("@@ ") or parse_binary_diff_line(line) is not None:
-                old_rem = 0
-                new_rem = 0
-                active_git_paths = set()
-            elif line.startswith("-") and old_rem > 0:
+            if line.startswith("-"):
+                if old_rem == 0:
+                    flags["git_tamper"] = True
+                    continue
                 old_rem -= 1
                 changed_lines += 1
                 if old_rem == 0 and new_rem == 0:
                     active_git_paths = set()
                 continue
-            elif line.startswith("+") and new_rem > 0:
+            if line.startswith("+"):
+                if new_rem == 0:
+                    flags["git_tamper"] = True
+                    continue
                 new_rem -= 1
                 changed_lines += 1
                 added = line[1:]
@@ -351,34 +382,47 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
                 if old_rem == 0 and new_rem == 0:
                     active_git_paths = set()
                 continue
-            elif (line == "" or line.startswith(" ")) and old_rem > 0 and new_rem > 0:
+            if line == "" or line.startswith(" "):
+                if old_rem == 0 or new_rem == 0:
+                    flags["git_tamper"] = True
+                    continue
                 old_rem -= 1
                 new_rem -= 1
                 if old_rem == 0 and new_rem == 0:
                     active_git_paths = set()
                 continue
-            elif line.startswith("\\ "):
+            if line.startswith("\\ "):
                 continue
-            else:
-                old_rem = 0
-                new_rem = 0
-                active_git_paths = set()
-
-        if line == "":
+            # Interrupted / malformed hunk fails closed.
+            flags["git_tamper"] = True
+            old_rem = 0
+            new_rem = 0
             active_git_paths = set()
             continue
 
-        if line.startswith("\\ "):
+        if line == "":
+            saw_old_header = False
+            hunk_allowed = False
+            active_git_paths = set()
+            continue
+
+        if hunk_allowed and line.startswith("\\ "):
             if has_header_control_chars(line):
                 flags["git_tamper"] = True
             continue
 
         if line.startswith("diff --git "):
+            saw_old_header = False
+            hunk_allowed = False
+            active_git_paths = set()
             if has_header_control_chars(line):
                 flags["git_tamper"] = True
                 continue
-            active_git_paths = set()
-            for tok in parse_diff_git_line(line[len("diff --git ") :]):
+            parsed_git = parse_diff_git_line(line[len("diff --git ") :])
+            if parsed_git is None:
+                flags["git_tamper"] = True
+                continue
+            for tok in parsed_git:
                 active_git_paths.add(tok)
                 check_and_record_path(tok, files, seen, flags, sensitive_hits)
             continue
@@ -387,23 +431,36 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
             if has_header_control_chars(line, allow_tab=True):
                 flags["git_tamper"] = True
                 continue
-            primary, extra = parse_unified_header_candidates(line[4:], active_git_paths)
+            primary, extra, ok = parse_unified_header_candidates(line[4:], active_git_paths)
+            if not ok:
+                flags["git_tamper"] = True
+                continue
             for cand in primary:
                 check_and_record_path(cand, files, seen, flags, sensitive_hits)
             for cand in extra:
                 check_and_record_path(cand, files, seen, flags, sensitive_hits, record_file=False)
-            if line.startswith(("+++ ", "+++\t")):
+            if line.startswith(("--- ", "---\t")):
+                saw_old_header = True
+                hunk_allowed = False
+            else:
+                hunk_allowed = saw_old_header
+                saw_old_header = False
                 active_git_paths = set()
             continue
 
         matched_rc = False
         for prefix in RENAME_COPY_PREFIXES:
             if line.startswith(prefix):
+                saw_old_header = False
+                hunk_allowed = False
                 if has_header_control_chars(line):
                     flags["git_tamper"] = True
                 else:
                     tok = decode_single_token(line[len(prefix) :])
-                    check_and_record_path(tok, files, seen, flags, sensitive_hits, forbid_dev_null=True)
+                    if tok is None:
+                        flags["git_tamper"] = True
+                    else:
+                        check_and_record_path(tok, files, seen, flags, sensitive_hits, forbid_dev_null=True)
                 matched_rc = True
                 break
         if matched_rc:
@@ -412,6 +469,8 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
         matched_mode = False
         for prefix in MODE_PREFIXES:
             if line.startswith(prefix):
+                saw_old_header = False
+                hunk_allowed = False
                 if has_header_control_chars(line) or not is_regular_file_mode(line[len(prefix) :].strip()):
                     flags["git_tamper"] = True
                 matched_mode = True
@@ -420,6 +479,8 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
             continue
 
         if line.startswith("index "):
+            saw_old_header = False
+            hunk_allowed = False
             m_idx = INDEX_HDR_RE.match(line)
             if has_header_control_chars(line) or m_idx is None:
                 flags["git_tamper"] = True
@@ -427,13 +488,21 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
                 flags["git_tamper"] = True
             continue
 
-        if SIMILARITY_HDR_RE.match(line):
+        m_sim = SIMILARITY_HDR_RE.match(line)
+        if m_sim is not None:
+            saw_old_header = False
+            hunk_allowed = False
+            if int(m_sim.group(1)) > 100:
+                flags["git_tamper"] = True
             continue
 
-        bin_paths = parse_binary_diff_line(line)
-        if bin_paths is not None:
+        bin_parsed = parse_binary_diff_line(line)
+        if bin_parsed is not None:
+            saw_old_header = False
+            hunk_allowed = False
             active_git_paths = set()
-            if has_header_control_chars(line):
+            bin_paths, ok = bin_parsed
+            if has_header_control_chars(line) or not ok:
                 flags["git_tamper"] = True
                 continue
             for tok in bin_paths:
@@ -441,16 +510,31 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
             continue
 
         m_hunk = HUNK_HDR_RE.match(line)
-        if m_hunk:
-            if has_header_control_chars(line, allow_tab=True):
+        if m_hunk is not None:
+            if not hunk_allowed or has_header_control_chars(line, allow_tab=True):
                 flags["git_tamper"] = True
                 continue
-            old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
-            new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            old_start = int(m_hunk.group(1))
+            old_count = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+            new_start = int(m_hunk.group(3))
+            new_count = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            if (
+                old_start > MAX_HUNK_INT
+                or old_count > MAX_HUNK_INT
+                or new_start > MAX_HUNK_INT
+                or new_count > MAX_HUNK_INT
+            ):
+                flags["git_tamper"] = True
+                continue
+            old_rem = old_count
+            new_rem = new_count
             continue
 
         # Any other non-empty line outside a hunk (e.g. GIT binary patch, Index:,
-        # context-diff headers, indented headers) fails closed.
+        # orphan/malformed @@, context-diff headers, indented headers) fails closed.
+        flags["git_tamper"] = True
+
+    if old_rem > 0 or new_rem > 0:
         flags["git_tamper"] = True
 
     return files, changed_lines, flags["conflict"], flags["mcp"], flags["git_tamper"], sensitive_hits
