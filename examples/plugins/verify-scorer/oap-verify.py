@@ -18,7 +18,22 @@ SENSITIVE_PREFIXES = (".github/", "formal/")
 SENSITIVE_FILES = {"go.mod", "go.sum", "dockerfile", ".oap.yaml"}
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-RENAME_COPY_PREFIXES = ("rename from ", "rename to ", "copy from ", "copy to ")
+SIMILARITY_HDR_RE = re.compile(r"^(?:similarity|dissimilarity) index \d{1,3}%$")
+INDEX_HDR_RE = re.compile(r"^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+(?: ([0-7]{6,7}))?$")
+RENAME_COPY_PREFIXES = (
+    "rename from ",
+    "rename to ",
+    "rename old ",
+    "rename new ",
+    "copy from ",
+    "copy to ",
+)
+MODE_PREFIXES = (
+    "new file mode ",
+    "deleted file mode ",
+    "old mode ",
+    "new mode ",
+)
 
 SIMPLE_UNESCAPES = {
     "a": "\a",
@@ -47,6 +62,21 @@ def sanitize_summary(text: str) -> str:
     if len(cleaned) > 240:
         return cleaned[:237] + "..."
     return cleaned
+
+
+def has_header_control_chars(line: str, *, allow_tab: bool = False) -> bool:
+    for ch in line:
+        code = ord(ch)
+        if code == 0x7F or (code < 0x20 and not (allow_tab and ch == "\t")):
+            return True
+    return False
+
+
+def is_regular_file_mode(mode_str: str) -> bool:
+    if not (6 <= len(mode_str) <= 7) or not all(ch in "01234567" for ch in mode_str):
+        return False
+    val = int(mode_str, 8)
+    return 0o100000 <= val <= 0o100777
 
 
 def decode_c_quoted(raw: str) -> str:
@@ -242,8 +272,13 @@ def check_and_record_path(
     sensitive_hits: list[str],
     *,
     record_file: bool = True,
+    forbid_dev_null: bool = False,
 ) -> None:
-    if not raw_path or raw_path == "/dev/null":
+    if not raw_path:
+        return
+    if raw_path == "/dev/null":
+        if forbid_dev_null:
+            flags["git_tamper"] = True
         return
     if "\x00" in raw_path:
         flags["git_tamper"] = True
@@ -265,10 +300,14 @@ def check_and_record_path(
     if norm and is_sensitive_rel(norm) and norm not in sensitive_hits:
         sensitive_hits.append(norm)
 
-    # git apply / patch -p1 strips ANY first path component (e.g. orig/go.mod or
-    # diff.mnemonicPrefix i/.github/ci.yml), so also inspect the -p1-stripped path.
+    # git apply / patch -p1 strips ANY first path component (e.g. orig/go.mod,
+    # orig//etc/passwd, or diff.mnemonicPrefix i/.github/ci.yml), so also inspect
+    # the -p1-stripped tail for both absolute escapes and sensitive paths.
     if "/" in slashed and not slashed.startswith("/"):
-        p1_norm = normalize_rel_path(slashed.split("/", 1)[1])
+        p1_tail = slashed.split("/", 1)[1]
+        if p1_tail.startswith("/"):
+            flags["git_tamper"] = True
+        p1_norm = normalize_rel_path(p1_tail)
         if p1_norm and is_sensitive_rel(p1_norm) and p1_norm not in sensitive_hits:
             sensitive_hits.append(p1_norm)
 
@@ -329,7 +368,15 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
             active_git_paths = set()
             continue
 
+        if line.startswith("\\ "):
+            if has_header_control_chars(line):
+                flags["git_tamper"] = True
+            continue
+
         if line.startswith("diff --git "):
+            if has_header_control_chars(line):
+                flags["git_tamper"] = True
+                continue
             active_git_paths = set()
             for tok in parse_diff_git_line(line[len("diff --git ") :]):
                 active_git_paths.add(tok)
@@ -337,6 +384,9 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
             continue
 
         if line.startswith(("--- ", "---\t", "+++ ", "+++\t")):
+            if has_header_control_chars(line, allow_tab=True):
+                flags["git_tamper"] = True
+                continue
             primary, extra = parse_unified_header_candidates(line[4:], active_git_paths)
             for cand in primary:
                 check_and_record_path(cand, files, seen, flags, sensitive_hits)
@@ -349,32 +399,59 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
         matched_rc = False
         for prefix in RENAME_COPY_PREFIXES:
             if line.startswith(prefix):
-                tok = decode_single_token(line[len(prefix) :])
-                check_and_record_path(tok, files, seen, flags, sensitive_hits)
+                if has_header_control_chars(line):
+                    flags["git_tamper"] = True
+                else:
+                    tok = decode_single_token(line[len(prefix) :])
+                    check_and_record_path(tok, files, seen, flags, sensitive_hits, forbid_dev_null=True)
                 matched_rc = True
                 break
         if matched_rc:
             continue
 
+        matched_mode = False
+        for prefix in MODE_PREFIXES:
+            if line.startswith(prefix):
+                if has_header_control_chars(line) or not is_regular_file_mode(line[len(prefix) :].strip()):
+                    flags["git_tamper"] = True
+                matched_mode = True
+                break
+        if matched_mode:
+            continue
+
+        if line.startswith("index "):
+            m_idx = INDEX_HDR_RE.match(line)
+            if has_header_control_chars(line) or m_idx is None:
+                flags["git_tamper"] = True
+            elif m_idx.group(1) is not None and not is_regular_file_mode(m_idx.group(1)):
+                flags["git_tamper"] = True
+            continue
+
+        if SIMILARITY_HDR_RE.match(line):
+            continue
+
         bin_paths = parse_binary_diff_line(line)
         if bin_paths is not None:
             active_git_paths = set()
+            if has_header_control_chars(line):
+                flags["git_tamper"] = True
+                continue
             for tok in bin_paths:
                 check_and_record_path(tok, files, seen, flags, sensitive_hits)
             continue
 
         m_hunk = HUNK_HDR_RE.match(line)
         if m_hunk:
+            if has_header_control_chars(line, allow_tab=True):
+                flags["git_tamper"] = True
+                continue
             old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
             new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
             continue
 
-        if line.startswith("+") or line.startswith("-"):
-            changed_lines += 1
-            if line.startswith("+"):
-                added = line[1:]
-                if added.startswith("<<<<<<< ") or added.rstrip() == "=======" or added.startswith(">>>>>>> "):
-                    flags["conflict"] = True
+        # Any other non-empty line outside a hunk (e.g. GIT binary patch, Index:,
+        # context-diff headers, indented headers) fails closed.
+        flags["git_tamper"] = True
 
     return files, changed_lines, flags["conflict"], flags["mcp"], flags["git_tamper"], sensitive_hits
 

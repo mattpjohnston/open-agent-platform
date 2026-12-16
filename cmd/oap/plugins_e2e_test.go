@@ -333,6 +333,38 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 			diff: "Binary files a/.mcp.json and \"b/foo and bar\\303\\251.bin\" differ\n",
 		},
 		{
+			name: "bare CR inside unified +++ header (.mcp.json)",
+			diff: "--- /dev/null\n+++ b/.mcp.json\r2026\n@@ -0,0 +1 @@\n+{}\n",
+		},
+		{
+			name: "bare CR inside unified +++ header (go.mod)",
+			diff: "--- /dev/null\n+++ b/go.mod\r2026\n@@ -0,0 +1 @@\n+module x\n",
+		},
+		{
+			name: "bare CR inside rename to header",
+			diff: "diff --git a/ok.txt b/ok.txt\nrename from ok.txt\nrename to .mcp.json\rfoo\n",
+		},
+		{
+			name: "legacy rename old/new targeting .mcp.json",
+			diff: "diff --git a/ok.txt b/ok.txt\nrename old ok.txt\nrename new .mcp.json\n",
+		},
+		{
+			name: "legacy rename old/new targeting .git/hooks",
+			diff: "diff --git a/ok.txt b/ok.txt\nrename old ok.txt\nrename new .git/hooks/x\n",
+		},
+		{
+			name: "non-a/b -p1 absolute path escape orig//etc/passwd",
+			diff: "--- /dev/null\n+++ orig//etc/passwd\n@@ -0,0 +1 @@\n+x\n",
+		},
+		{
+			name: "symlink mode 120000 in new file mode",
+			diff: "diff --git a/link b/link\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/etc/passwd\n",
+		},
+		{
+			name: "gitlink mode 160000 in index header",
+			diff: "diff --git a/sub b/sub\nindex 1111111..2222222 160000\n--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-old\n+new\n",
+		},
+		{
 			name: "non-empty unparseable diff",
 			diff: "not a unified diff at all\n",
 		},
@@ -372,6 +404,10 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 		{
 			name: "Binary files .github path containing ' and '",
 			diff: "Binary files a/ok.bin and b/.github/ci and cd.yml differ\n",
+		},
+		{
+			name: "legacy rename old/new targeting go.mod",
+			diff: "diff --git a/ok.txt b/ok.txt\nrename old ok.txt\nrename new go.mod\n",
 		},
 	} {
 		r := runPythonPluginJSON(t, verifierPath, map[string]any{
