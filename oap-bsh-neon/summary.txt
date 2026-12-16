@@ -1,0 +1,117 @@
+=== Per-log summary ===
+test-pinned-r1-after.log           parent PASS=20 FAIL= 0 failed_subtests=- exit=0
+test-pinned-r1-before.log          parent PASS=20 FAIL= 0 failed_subtests=- exit=0
+test-pinned-r2-after.log           parent PASS=20 FAIL= 0 failed_subtests=- exit=0
+test-pinned-r2-before.log          parent PASS=20 FAIL= 0 failed_subtests=- exit=0
+test-unpinned-r1-after.log         parent PASS=20 FAIL= 0 failed_subtests=- exit=0
+test-unpinned-r1-before.log        parent PASS=20 FAIL= 0 failed_subtests=- exit=0
+test-unpinned-r2-after.log         parent PASS=20 FAIL= 0 failed_subtests=- exit=0
+test-unpinned-r2-before.log        parent PASS=20 FAIL= 0 failed_subtests=- exit=0
+
+=== Parent totals ===
+pinned   before executions= 40 pass= 40 fail=  0
+pinned   after  executions= 40 pass= 40 fail=  0
+unpinned before executions= 40 pass= 40 fail=  0
+unpinned after  executions= 40 pass= 40 fail=  0
+
+=== Mode: pinned (ms) ===
+subtest                                                  commit execs fails  med(med)  med(max)  worst_max max>=50
+all_hints_percent_and_plus_separators_with_tail_secret   before    40     0     14.77     14.95      19.28       0
+all_hints_percent_and_plus_separators_with_tail_secret   after     40     0     14.38     14.42      20.71       0
+all_literal_hints_repeated_with_tail_secret              before    40     0      7.56      7.66       9.93       0
+all_literal_hints_repeated_with_tail_secret              after     40     0      7.44      7.46       7.71       0
+api_key_1mb_plus_eq                                      before    40     0     11.66     12.70      17.28       0
+api_key_1mb_plus_eq                                      after     40     0     11.50     11.55      13.55       0
+api_key_plus_eq_secret_tail                              before    40     0     12.27     13.13      16.96       0
+api_key_plus_eq_secret_tail                              after     40     0     12.14     12.23      13.21       0
+continuous_1mb_base64_noise_with_tail_secret             before    40     0      3.76      3.91       5.04       0
+continuous_1mb_base64_noise_with_tail_secret             after     40     0      3.63      3.79       3.88       0
+dense_trigger_noise_with_tail_secret                     before    40     0      6.07      6.13       7.81       0
+dense_trigger_noise_with_tail_secret                     after     40     0      5.90      5.93       6.02       0
+mixed_percent_base64_eyJ_with_tail_secret                before    40     0      7.33      7.99      12.67       0
+mixed_percent_base64_eyJ_with_tail_secret                after     40     0      7.01      7.09       7.22       0
+pct_plus_basic_noise_zero_matches                        before    40     0      3.90      4.07       6.05       0
+pct_plus_basic_noise_zero_matches                        after     40     0      3.92      4.07       4.70       0
+pct_plus_bearer_placeholder_zero_matches                 before    40     0      6.56      7.66       9.10       0
+pct_plus_bearer_placeholder_zero_matches                 after     40     0      5.79      5.91       6.21       0
+pct_plus_dense_bearer_matches                            before    40     0      9.70     12.48      17.14       0
+pct_plus_dense_bearer_matches                            after     40     0      6.22      6.40       7.53       0
+pct_plus_dense_kv_matches                                before    40     0      8.73     11.23      14.94       0
+pct_plus_dense_kv_matches                                after     40     0      5.19      5.26       6.51       0
+pct_plus_dense_pem_matches                               before    40     0      8.99     11.45      22.57       0
+pct_plus_dense_pem_matches                               after     40     0      6.77      7.38       7.76       0
+pct_plus_url_placeholder_zero_matches                    before    40     0      6.20      6.41       9.94       0
+pct_plus_url_placeholder_zero_matches                    after     40     0      4.95      5.11       5.23       0
+pct_two_segment_jwt_zero_matches                         before    40     0      4.05      4.16       6.97       0
+pct_two_segment_jwt_zero_matches                         after     40     0      3.72      3.86       4.58       0
+percent_encoded_noise_with_tail_secret                   before    40     0      6.86      7.21      12.60       0
+percent_encoded_noise_with_tail_secret                   after     40     0      6.80      6.94       7.20       0
+periodic_pct_url_dense_matches                           before    40     0     20.78     27.23      39.41       0
+periodic_pct_url_dense_matches                           after     40     0      7.84      7.96       8.37       0
+periodic_pct_url_forbidden_pass_char                     before    40     0     13.08     14.08      33.70       0
+periodic_pct_url_forbidden_pass_char                     after     40     0     11.39     11.47      13.11       0
+periodic_pct_url_invalid_host_quote                      before    40     0      9.92     10.27      16.57       0
+periodic_pct_url_invalid_host_quote                      after     40     0      8.06      8.19      10.16       0
+periodic_pct_url_invalid_host_space                      before    40     0      9.91     10.23      14.60       0
+periodic_pct_url_invalid_host_space                      after     40     0      8.06      8.21      12.86       0
+pure_plus_1mb                                            before    40     0      2.41      2.89       3.93       0
+pure_plus_1mb                                            after     40     0      2.30      2.46       2.59       0
+repeated_bearer_prefix_with_tail_secret                  before    40     0      4.49      5.54       6.69       0
+repeated_bearer_prefix_with_tail_secret                  after     40     0      4.32      4.35       4.41       0
+repeated_password_single_class_with_tail_secret          before    40     0      7.58      8.35      10.33       0
+repeated_password_single_class_with_tail_secret          after     40     0      6.89      7.00       7.16       0
+repeated_y_colon_key_walk_with_tail_secret               before    40     0      4.63      6.13       7.16       0
+repeated_y_colon_key_walk_with_tail_secret               after     40     0      4.13      4.25       4.56       0
+url_scheme_noise                                         before    40     0      5.20      5.31       7.13       0
+url_scheme_noise                                         after     40     0      5.20      5.35       5.44       0
+
+=== Mode: unpinned (ms) ===
+subtest                                                  commit execs fails  med(med)  med(max)  worst_max max>=50
+all_hints_percent_and_plus_separators_with_tail_secret   before    40     0     14.64     15.13      18.00       0
+all_hints_percent_and_plus_separators_with_tail_secret   after     40     0     14.39     14.46      17.33       0
+all_literal_hints_repeated_with_tail_secret              before    40     0      7.55      7.59      10.14       0
+all_literal_hints_repeated_with_tail_secret              after     40     0      7.45      7.56       9.70       0
+api_key_1mb_plus_eq                                      before    40     0     11.81     12.63      19.47       0
+api_key_1mb_plus_eq                                      after     40     0     11.50     11.60      16.23       0
+api_key_plus_eq_secret_tail                              before    40     0     12.46     13.53      20.15       0
+api_key_plus_eq_secret_tail                              after     40     0     12.13     12.38      18.79       0
+continuous_1mb_base64_noise_with_tail_secret             before    40     0      3.74      4.31       5.56       0
+continuous_1mb_base64_noise_with_tail_secret             after     40     0      3.63      3.82       5.09       0
+dense_trigger_noise_with_tail_secret                     before    40     0      6.06      6.16       9.63       0
+dense_trigger_noise_with_tail_secret                     after     40     0      5.91      5.97       7.61       0
+mixed_percent_base64_eyJ_with_tail_secret                before    40     0      7.08      7.87       9.44       0
+mixed_percent_base64_eyJ_with_tail_secret                after     40     0      7.02      7.15       9.14       0
+pct_plus_basic_noise_zero_matches                        before    40     0      3.90      4.14       6.50       0
+pct_plus_basic_noise_zero_matches                        after     40     0      3.92      4.07       5.08       0
+pct_plus_bearer_placeholder_zero_matches                 before    40     0      6.33      7.00       8.55       0
+pct_plus_bearer_placeholder_zero_matches                 after     40     0      5.80      6.00       7.51       0
+pct_plus_dense_bearer_matches                            before    40     0      8.75     10.62      15.31       0
+pct_plus_dense_bearer_matches                            after     40     0      6.29      6.45       8.00       0
+pct_plus_dense_kv_matches                                before    40     0      7.60     11.25      14.43       0
+pct_plus_dense_kv_matches                                after     40     0      5.28      6.21       7.40       0
+pct_plus_dense_pem_matches                               before    40     0      8.35      9.92      12.90       0
+pct_plus_dense_pem_matches                               after     40     0      6.89      7.60       9.53       0
+pct_plus_url_placeholder_zero_matches                    before    40     0      6.21      6.71      10.35       0
+pct_plus_url_placeholder_zero_matches                    after     40     0      4.99      5.19       6.47       0
+pct_two_segment_jwt_zero_matches                         before    40     0      4.04      4.15       5.85       0
+pct_two_segment_jwt_zero_matches                         after     40     0      3.71      3.81       4.72       0
+percent_encoded_noise_with_tail_secret                   before    40     0      7.02      7.34       9.03       0
+percent_encoded_noise_with_tail_secret                   after     40     0      6.81      7.13      11.75       0
+periodic_pct_url_dense_matches                           before    40     0     18.38     21.72      27.40       0
+periodic_pct_url_dense_matches                           after     40     0      8.03      8.24       9.89       0
+periodic_pct_url_forbidden_pass_char                     before    40     0     12.97     13.27      21.18       0
+periodic_pct_url_forbidden_pass_char                     after     40     0     11.38     11.50      14.22       0
+periodic_pct_url_invalid_host_quote                      before    40     0      9.83     10.15      12.87       0
+periodic_pct_url_invalid_host_quote                      after     40     0      8.05      8.17      10.06       0
+periodic_pct_url_invalid_host_space                      before    40     0      9.81     10.63      12.56       0
+periodic_pct_url_invalid_host_space                      after     40     0      8.06      8.27      10.53       0
+pure_plus_1mb                                            before    40     0      2.56      3.28       4.17       0
+pure_plus_1mb                                            after     40     0      2.32      2.50       3.11       0
+repeated_bearer_prefix_with_tail_secret                  before    40     0      4.49      5.43       6.07       0
+repeated_bearer_prefix_with_tail_secret                  after     40     0      4.38      5.23       7.68       0
+repeated_password_single_class_with_tail_secret          before    40     0      7.48      8.28      10.94       0
+repeated_password_single_class_with_tail_secret          after     40     0      6.99      7.11      11.19       0
+repeated_y_colon_key_walk_with_tail_secret               before    40     0      4.43      5.19       6.44       0
+repeated_y_colon_key_walk_with_tail_secret               after     40     0      4.10      4.21       6.68       0
+url_scheme_noise                                         before    40     0      5.19      5.30       6.19       0
+url_scheme_noise                                         after     40     0      5.19      5.34       7.05       0

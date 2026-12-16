@@ -1,0 +1,15 @@
+goos: linux
+goarch: amd64
+pkg: github.com/mattpjohnston/open-agent-platform/internal/security
+cpu: AMD Ryzen 7 5800X3D 8-Core Processor           
+BenchmarkSecretBackstop1MB-16    	     282	   4242428 ns/op	 248.13 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16    	     282	   4243561 ns/op	 248.07 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16    	     277	   4295310 ns/op	 245.08 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16    	     282	   4253359 ns/op	 247.50 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16    	     280	   4278305 ns/op	 246.05 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16    	     279	   4247741 ns/op	 247.82 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16    	     278	   4275054 ns/op	 246.24 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16    	     282	   4258834 ns/op	 247.18 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16    	     280	   4259866 ns/op	 247.12 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16    	     280	   4256396 ns/op	 247.32 MB/s	       0 B/op	       0 allocs/op
+PASS

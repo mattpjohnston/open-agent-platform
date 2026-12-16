@@ -1,0 +1,1482 @@
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.501186ms min=4.447855ms max=5.20902ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=4.573466ms min=3.659081ms max=5.557321ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.196021ms min=7.171931ms max=8.682499ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.18945ms min=5.17971ms max=5.276229ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.059844ms min=6.044344ms max=6.065774ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.556943ms min=7.522232ms max=7.586143ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.658922ms min=14.575423ms max=16.644824ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.424975ms min=4.064063ms max=5.188849ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.297021ms min=7.246251ms max=7.670214ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=6.952599ms min=6.942029ms max=7.448792ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.304482ms min=6.218955ms max=9.189012ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.444798ms min=7.104191ms max=9.396764ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=7.02565ms min=6.177875ms max=7.931875ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.041833ms min=4.010342ms max=4.141663ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.499928ms min=7.792974ms max=9.913487ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.906232ms min=3.883022ms max=3.977772ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.238846ms min=6.144895ms max=7.14135ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=10.009647ms min=9.790026ms max=10.887371ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.888266ms min=9.823526ms max=12.866393ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=13.002953ms min=12.932403ms max=13.725638ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=18.799327ms min=16.013251ms max=21.677633ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.651594ms min=2.302283ms max=2.921166ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.681106ms min=11.508955ms max=12.173139ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.218909ms min=12.142929ms max=13.316215ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.38s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.11s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.448625ms min=4.444885ms max=4.857628ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.714981ms min=3.633671ms max=3.812991ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.808728ms min=6.766518ms max=7.01744ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.172529ms min=5.171039ms max=5.188229ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.055625ms min=6.047394ms max=6.058834ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.555102ms min=7.546903ms max=7.601493ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.565532ms min=14.556012ms max=14.639933ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.159524ms min=4.041053ms max=4.399645ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.856074ms min=7.164121ms max=8.304107ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.14141ms min=6.929619ms max=7.723244ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=8.73414ms min=6.121034ms max=9.631975ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=9.457323ms min=8.206857ms max=12.692422ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.226145ms min=6.180965ms max=7.413482ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.050273ms min=4.044643ms max=4.173283ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.561159ms min=7.596393ms max=10.120707ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=4.077514ms min=3.883852ms max=5.032568ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.327306ms min=6.145295ms max=6.93686ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.846356ms min=9.750735ms max=10.028417ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.864566ms min=9.825466ms max=10.089767ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.952884ms min=12.921403ms max=13.165904ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=19.635131ms min=15.678929ms max=21.03674ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=3.026517ms min=2.383304ms max=3.756242ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.576996ms min=11.481634ms max=13.105184ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.196599ms min=12.113898ms max=13.187775ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.37s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.457955ms min=4.447205ms max=4.635166ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.70162ms min=3.635191ms max=3.777601ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.034109ms min=6.839059ms max=7.615574ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.18732ms min=5.177479ms max=5.25715ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.329936ms min=6.103965ms max=7.255691ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.710804ms min=7.523692ms max=9.582564ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.599843ms min=14.592992ms max=14.731914ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.555666ms min=4.160144ms max=5.041248ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.354452ms min=7.226511ms max=8.563609ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.05445ms min=6.931849ms max=7.825464ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.02534ms min=6.675568ms max=11.915287ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.214936ms min=7.07945ms max=10.62862ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.242525ms min=6.200265ms max=7.448092ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.139223ms min=4.104964ms max=4.284164ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.403647ms min=7.351312ms max=10.427079ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.884682ms min=3.871532ms max=3.941272ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.185035ms min=6.145515ms max=6.464847ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.977967ms min=9.732875ms max=10.274138ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.800335ms min=9.778865ms max=9.825216ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.929574ms min=12.909923ms max=13.147464ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=16.824785ms min=15.179686ms max=23.361272ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.587505ms min=2.322413ms max=3.339549ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.656176ms min=11.482395ms max=12.3547ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.18847ms min=12.107209ms max=13.571167ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.35s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.12s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=5.087159ms min=4.478255ms max=5.823042ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.841212ms min=3.631511ms max=4.524765ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.787648ms min=6.761078ms max=6.807688ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.190819ms min=5.186509ms max=5.1987ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.046904ms min=6.044435ms max=6.069334ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.542583ms min=7.526082ms max=7.602073ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.583562ms min=14.554832ms max=15.042846ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.149454ms min=4.070603ms max=5.22812ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.821264ms min=7.271862ms max=8.320877ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.00006ms min=6.941349ms max=7.599043ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=8.84219ms min=6.093134ms max=13.703328ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=9.403614ms min=7.375952ms max=11.819787ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.218845ms min=6.175285ms max=6.950129ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.093703ms min=4.017122ms max=4.133814ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.907361ms min=7.638884ms max=9.920646ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.998863ms min=3.879732ms max=4.858527ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.464066ms min=6.250195ms max=7.316412ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=11.275734ms min=9.811176ms max=11.973608ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=10.008257ms min=9.809146ms max=10.878031ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=13.150955ms min=12.957043ms max=13.517446ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=15.889789ms min=13.139115ms max=22.571958ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.492774ms min=2.360224ms max=2.862916ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.697157ms min=11.502905ms max=12.744932ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=13.160115ms min=12.26462ms max=18.627675ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.38s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.12s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.10s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.460405ms min=4.450586ms max=4.781418ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.697571ms min=3.63544ms max=4.018253ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.937199ms min=6.801749ms max=7.264951ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.18965ms min=5.175539ms max=5.24544ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.073705ms min=6.046975ms max=6.134964ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.556043ms min=7.542283ms max=7.587862ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.941845ms min=14.908655ms max=15.070775ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.554746ms min=4.123393ms max=5.716613ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.954435ms min=7.232681ms max=8.996651ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.00933ms min=6.952239ms max=7.232351ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.093381ms min=5.944484ms max=12.746242ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.338587ms min=7.02687ms max=9.701605ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.191215ms min=6.145735ms max=6.691698ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.047273ms min=4.027463ms max=4.145964ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=7.704573ms min=7.277761ms max=9.400763ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.881252ms min=3.878852ms max=4.022373ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.185295ms min=6.123975ms max=6.509707ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.742716ms min=9.714955ms max=9.907396ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.884046ms min=9.792925ms max=10.184488ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.954684ms min=12.909433ms max=14.859454ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=17.481509ms min=14.488412ms max=19.763332ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.380863ms min=2.314583ms max=2.599504ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.824567ms min=11.503736ms max=12.565011ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.572421ms min=12.120899ms max=14.533592ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.34s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.12s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.454635ms min=4.444876ms max=5.661032ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.688801ms min=3.638781ms max=3.896732ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.998419ms min=6.791419ms max=7.303391ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.24526ms min=5.166519ms max=6.192324ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.304816ms min=6.041364ms max=6.833649ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.550962ms min=7.532963ms max=7.655174ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.594132ms min=14.583213ms max=14.616323ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.257564ms min=4.077963ms max=5.2083ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.359802ms min=7.248921ms max=8.194636ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.744884ms min=6.94324ms max=8.72783ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.351332ms min=6.009374ms max=11.857758ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=9.318303ms min=7.697214ms max=10.506279ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.181665ms min=6.162465ms max=7.208451ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.034263ms min=4.008442ms max=4.053533ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=7.973525ms min=7.290541ms max=9.860056ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.911382ms min=3.877262ms max=4.877857ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.217475ms min=6.144755ms max=6.849619ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.755995ms min=9.734235ms max=10.371359ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.804296ms min=9.781505ms max=9.896086ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.923953ms min=12.896573ms max=13.131754ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=18.185433ms min=15.846099ms max=20.910349ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.507274ms min=2.306083ms max=2.984557ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.857257ms min=11.516005ms max=12.311ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=13.199614ms min=12.225769ms max=15.328627ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.36s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.486495ms min=4.446576ms max=5.618572ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.798951ms min=3.625271ms max=4.748567ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.19427ms min=6.748238ms max=7.274181ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.184889ms min=5.173529ms max=5.19827ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.060024ms min=6.036544ms max=6.100005ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.541542ms min=7.524552ms max=7.574063ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.896265ms min=14.875074ms max=15.506278ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.213954ms min=4.122013ms max=4.962178ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.379371ms min=7.224371ms max=8.774659ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.07072ms min=6.93662ms max=7.218681ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.889255ms min=6.715098ms max=10.178747ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.315077ms min=7.227121ms max=9.501494ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.188745ms min=6.166175ms max=6.319196ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.039823ms min=4.031913ms max=4.111933ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=9.215342ms min=7.543123ms max=11.981507ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=4.345285ms min=3.975212ms max=6.495037ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=7.015249ms min=6.464306ms max=7.983786ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=10.432149ms min=9.928806ms max=11.293774ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.830376ms min=9.808645ms max=10.146207ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.986513ms min=12.951573ms max=13.072114ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=19.982013ms min=15.568428ms max=25.144902ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.475944ms min=2.323703ms max=3.280658ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.765586ms min=11.516255ms max=12.157339ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.519421ms min=12.127128ms max=13.725298ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.38s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.11s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.14s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.485516ms min=4.453835ms max=5.860284ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.728221ms min=3.62546ms max=4.740837ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.855239ms min=6.741538ms max=7.275441ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.18428ms min=5.177389ms max=5.2039ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.050825ms min=6.045095ms max=6.065324ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.553813ms min=7.532873ms max=7.582693ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.940264ms min=14.895735ms max=17.860991ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=5.108919ms min=4.794367ms max=6.278135ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.357842ms min=7.289211ms max=8.260766ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=6.9604ms min=6.940819ms max=7.581813ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=6.995249ms min=6.280885ms max=9.795886ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=9.683754ms min=7.358552ms max=12.117749ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.303336ms min=6.178385ms max=7.09929ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.036933ms min=4.034793ms max=4.076083ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.240446ms min=7.262021ms max=9.685015ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.898222ms min=3.878772ms max=4.114644ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.313685ms min=6.171125ms max=6.750239ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.821805ms min=9.728545ms max=10.230458ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.816486ms min=9.789256ms max=11.074933ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.926303ms min=12.904613ms max=13.010784ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=18.937518ms min=17.111997ms max=27.084453ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.562734ms min=2.367423ms max=2.914277ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.566816ms min=11.492815ms max=12.722162ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=13.426636ms min=12.716652ms max=15.169306ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.38s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.11s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.14s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.10s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.484416ms min=4.466746ms max=4.612236ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.791231ms min=3.6391ms max=4.363405ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.855359ms min=6.760368ms max=7.381962ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.186229ms min=5.17382ms max=5.27466ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.048035ms min=6.038454ms max=6.066474ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.548103ms min=7.530003ms max=7.563793ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.595192ms min=14.576112ms max=14.728104ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.455806ms min=4.076372ms max=4.990888ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.318961ms min=7.260101ms max=7.928845ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=6.937149ms min=6.905859ms max=8.293936ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.21251ms min=6.688008ms max=12.226029ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.80792ms min=7.09988ms max=12.882633ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.180875ms min=6.165615ms max=6.472486ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.034962ms min=4.024233ms max=4.081373ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.076236ms min=7.258281ms max=9.407633ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.888021ms min=3.874832ms max=3.946693ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.230765ms min=6.101375ms max=6.786018ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.808176ms min=9.741025ms max=10.160208ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.899206ms min=9.784885ms max=10.408649ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.926243ms min=12.895373ms max=13.050674ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=18.258593ms min=15.040775ms max=24.796931ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.394974ms min=2.308523ms max=2.638615ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.719107ms min=11.500555ms max=12.493841ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.218629ms min=12.157348ms max=14.294471ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.35s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.895808ms min=4.451155ms max=5.659002ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.694952ms min=3.625021ms max=3.750251ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.787149ms min=6.720038ms max=6.95256ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.183819ms min=5.179169ms max=5.32481ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.059485ms min=6.042264ms max=6.084534ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.544153ms min=7.522563ms max=7.596313ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.566583ms min=14.559303ms max=14.625433ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.603286ms min=4.037483ms max=5.182859ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.370172ms min=7.298961ms max=7.941925ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.536213ms min=6.943939ms max=7.854924ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=8.036795ms min=6.044774ms max=12.33988ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=9.202562ms min=8.531058ms max=15.023775ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.271735ms min=6.180385ms max=6.431117ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.189883ms min=4.053093ms max=4.906208ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=9.305882ms min=7.189831ms max=10.59865ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.948213ms min=3.877062ms max=4.447205ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.203335ms min=6.161515ms max=7.12023ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=10.204098ms min=9.770235ms max=11.219324ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.814015ms min=9.792015ms max=9.918206ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=13.134155ms min=12.957124ms max=13.283195ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=21.618243ms min=19.057527ms max=25.503035ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.842626ms min=2.458414ms max=3.096147ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=12.27718ms min=11.719676ms max=12.864123ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.788763ms min=12.30791ms max=14.379741ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.41s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.15s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.463445ms min=4.447735ms max=5.043529ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=4.189114ms min=3.684581ms max=4.562256ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.178251ms min=7.13785ms max=7.760804ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.18672ms min=5.173869ms max=5.524351ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.048744ms min=6.037575ms max=6.081364ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.547293ms min=7.528172ms max=7.573283ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.917164ms min=14.537262ms max=16.225432ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.520325ms min=4.283644ms max=5.424851ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=8.174406ms min=7.315222ms max=8.78821ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=6.96383ms min=6.9378ms max=7.13505ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.13026ms min=6.100505ms max=9.426793ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=7.871135ms min=7.19225ms max=8.713569ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.191375ms min=6.178475ms max=6.564258ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.036032ms min=4.013693ms max=4.082083ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.717189ms min=7.810214ms max=10.57676ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.873923ms min=3.866552ms max=4.930188ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.183154ms min=6.125165ms max=6.330696ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.949097ms min=9.718665ms max=12.562871ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.842175ms min=9.791775ms max=10.983492ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.911233ms min=12.896394ms max=13.926989ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=16.917336ms min=15.93119ms max=23.154011ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.753336ms min=2.424644ms max=3.943612ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=12.734762ms min=12.32594ms max=13.259415ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.569091ms min=12.278789ms max=13.178365ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.36s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.11s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.12s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.473936ms min=4.451165ms max=4.894588ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.721072ms min=3.625271ms max=3.913942ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.18687ms min=6.841249ms max=8.138056ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.34952ms min=5.176969ms max=5.720122ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.069884ms min=6.034574ms max=7.09427ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.544163ms min=7.518712ms max=7.712003ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.588523ms min=14.552363ms max=14.813004ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.217464ms min=4.041872ms max=4.954038ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.455532ms min=7.267291ms max=7.822724ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.007549ms min=6.928819ms max=7.641484ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.412112ms min=6.167345ms max=13.866309ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.408367ms min=7.710204ms max=9.129262ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.208385ms min=6.169654ms max=6.601938ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.037923ms min=4.017403ms max=4.145223ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.154726ms min=7.167801ms max=9.064932ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.934203ms min=3.870972ms max=4.792088ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.572388ms min=6.163465ms max=7.862735ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.737325ms min=9.710415ms max=11.245574ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.792175ms min=9.771165ms max=9.862776ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.916083ms min=12.906663ms max=13.263455ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=18.561725ms min=15.344477ms max=19.534541ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=3.060967ms min=2.488264ms max=3.323089ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.787697ms min=11.562956ms max=12.473211ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.201809ms min=12.110429ms max=13.489996ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.36s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.950978ms min=4.447375ms max=5.638402ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.699831ms min=3.6357ms max=3.937983ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.814319ms min=6.788358ms max=7.19193ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.179509ms min=5.176259ms max=5.18381ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.045764ms min=6.040075ms max=6.127545ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.531153ms min=7.521033ms max=7.564633ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.591503ms min=14.577682ms max=14.953015ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.422265ms min=4.064403ms max=5.625882ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.422712ms min=7.327541ms max=8.480778ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=8.232437ms min=6.938819ms max=9.441204ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.558693ms min=6.655747ms max=10.820542ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.680969ms min=7.926254ms max=12.022368ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.186135ms min=6.178485ms max=6.341096ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.037403ms min=4.020503ms max=4.049803ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.371467ms min=7.369221ms max=10.105737ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.891142ms min=3.860072ms max=4.020393ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=7.252361ms min=6.627007ms max=7.971065ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.793926ms min=9.755815ms max=10.336598ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.831406ms min=9.800755ms max=10.359509ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.909063ms min=12.903443ms max=13.183835ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=18.501315ms min=16.059241ms max=21.582712ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.881637ms min=2.519634ms max=3.297768ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.920317ms min=11.496475ms max=12.572002ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.33595ms min=12.101848ms max=12.786693ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.37s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.497076ms min=4.460765ms max=5.596852ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.716751ms min=3.630391ms max=4.101083ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.858769ms min=6.775568ms max=7.201561ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.181509ms min=5.17843ms max=5.306789ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.090924ms min=6.043644ms max=6.254056ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.550012ms min=7.528283ms max=7.775614ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.561343ms min=14.549633ms max=14.960254ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.675976ms min=4.395615ms max=5.1706ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=8.345067ms min=7.389172ms max=8.93637ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.06915ms min=6.951759ms max=7.322642ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=8.97701ms min=6.478436ms max=10.56979ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.422508ms min=7.371012ms max=9.436273ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.336656ms min=6.178995ms max=7.371682ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.034833ms min=4.027052ms max=4.052803ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=7.812984ms min=7.335332ms max=9.852836ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.886132ms min=3.872642ms max=4.038643ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.217865ms min=6.136015ms max=6.692458ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.792695ms min=9.731895ms max=10.202398ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.835175ms min=9.805266ms max=10.020957ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.956013ms min=12.906853ms max=13.071034ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=18.754476ms min=16.180001ms max=22.886339ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.559925ms min=2.382654ms max=3.308678ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.737237ms min=11.516545ms max=12.32952ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=13.225615ms min=12.696553ms max=13.454406ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.37s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.473865ms min=4.445335ms max=4.559386ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.6378ms min=3.624901ms max=4.160233ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.208161ms min=6.817438ms max=7.410292ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.26389ms min=5.16983ms max=5.41741ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.080644ms min=6.053134ms max=6.103435ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.550973ms min=7.528943ms max=7.606824ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.889884ms min=14.878585ms max=14.989015ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.272283ms min=4.073974ms max=4.924967ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.308022ms min=7.182561ms max=7.922855ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.08253ms min=6.981099ms max=7.749374ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=6.836098ms min=6.135295ms max=8.254857ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=9.023361ms min=7.04857ms max=12.630412ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.275326ms min=6.178695ms max=6.779538ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.055072ms min=4.002433ms max=4.118533ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.600409ms min=7.225481ms max=9.601834ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.883782ms min=3.873772ms max=3.962833ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.289096ms min=6.135015ms max=6.671067ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.751145ms min=9.722715ms max=9.785415ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.925316ms min=9.788035ms max=11.238963ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=13.267095ms min=12.897513ms max=13.966379ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=18.010452ms min=15.985531ms max=19.838352ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.382423ms min=2.357703ms max=3.083137ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.554695ms min=11.492035ms max=12.27851ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.233069ms min=12.106738ms max=13.394136ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.34s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.464575ms min=4.447725ms max=4.569766ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.739731ms min=3.701471ms max=4.474445ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.210511ms min=6.944749ms max=7.238311ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.18488ms min=5.176459ms max=5.26235ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.055254ms min=6.048594ms max=6.073045ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.551142ms min=7.541103ms max=7.583783ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.864884ms min=14.563952ms max=15.216846ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.418705ms min=4.051973ms max=5.226709ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.634823ms min=7.445912ms max=9.014111ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.341291ms min=6.96116ms max=9.181422ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.736994ms min=7.197351ms max=11.774637ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=9.015011ms min=7.676783ms max=11.248583ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.206365ms min=6.179944ms max=6.439666ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.036463ms min=4.026003ms max=4.156484ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=7.637534ms min=7.250522ms max=9.218142ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.885732ms min=3.876132ms max=4.002693ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.208475ms min=6.191615ms max=6.553418ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.762745ms min=9.731665ms max=10.060407ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.957046ms min=9.790426ms max=10.095777ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.905853ms min=12.888442ms max=13.154584ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=18.951987ms min=17.142477ms max=24.412069ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.720105ms min=2.326903ms max=3.953502ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.657256ms min=11.540445ms max=12.189169ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.3933ms min=12.164609ms max=13.643767ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.37s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.14s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.569716ms min=4.463755ms max=4.629996ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=4.534496ms min=3.66003ms max=5.36022ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.207031ms min=7.14258ms max=7.358632ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.179939ms min=5.17213ms max=5.259989ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.055014ms min=6.041474ms max=6.376526ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.535202ms min=7.526493ms max=7.545373ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.622362ms min=14.588212ms max=15.616719ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.736456ms min=4.150523ms max=5.3249ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.573072ms min=7.292741ms max=9.445214ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=6.9759ms min=6.929699ms max=8.079436ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.858534ms min=6.620498ms max=10.962972ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.682249ms min=7.466573ms max=9.978787ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.205495ms min=6.148175ms max=7.09389ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.033603ms min=4.018943ms max=4.043773ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.219487ms min=7.290761ms max=10.163778ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.903662ms min=3.872522ms max=4.562896ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.344056ms min=6.164385ms max=8.166756ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.757485ms min=9.726275ms max=9.890686ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.791775ms min=9.788036ms max=9.839745ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.977744ms min=12.896983ms max=13.811848ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=19.673381ms min=14.905924ms max=21.771474ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.858127ms min=2.518494ms max=3.416139ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=12.36078ms min=11.513545ms max=13.029153ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.185629ms min=12.117088ms max=12.42351ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.37s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=5.075929ms min=4.453075ms max=5.693783ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.782761ms min=3.630111ms max=4.298915ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=6.852739ms min=6.734509ms max=7.285581ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.18751ms min=5.176789ms max=5.197959ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.054644ms min=6.033794ms max=9.625415ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.570223ms min=7.535823ms max=8.68786ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.915605ms min=14.889844ms max=15.227586ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.532295ms min=4.068793ms max=5.165139ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.335461ms min=7.290331ms max=7.871384ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=6.984289ms min=6.92762ms max=8.201046ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=7.591963ms min=7.03836ms max=12.641642ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.999981ms min=7.937955ms max=10.307679ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.184986ms min=6.179625ms max=7.288141ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.033553ms min=4.023953ms max=4.040703ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.179387ms min=7.327841ms max=12.073928ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=4.171903ms min=3.891632ms max=4.896768ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.660228ms min=6.127404ms max=6.988499ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.906006ms min=9.803756ms max=10.787421ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.792626ms min=9.777865ms max=9.826405ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=13.283605ms min=12.897774ms max=13.422846ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=17.62688ms min=15.601748ms max=21.437712ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.459603ms min=2.360624ms max=2.572444ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.667686ms min=11.563186ms max=12.37031ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.521851ms min=12.173339ms max=13.757547ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.38s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.454365ms min=4.444035ms max=5.141269ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=3.846362ms min=3.631081ms max=4.938819ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.16584ms min=6.742838ms max=7.807324ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.180589ms min=5.17255ms max=5.333ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.040044ms min=6.032694ms max=6.069435ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.543383ms min=7.534833ms max=7.556253ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=15.175126ms min=14.893424ms max=16.794955ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.889308ms min=4.202734ms max=6.439826ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.511592ms min=7.142311ms max=8.957861ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.773664ms min=6.9524ms max=8.80235ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=8.684449ms min=6.713897ms max=11.528345ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=10.419289ms min=8.052555ms max=15.305257ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.894029ms min=6.236095ms max=7.939405ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.234014ms min=4.060103ms max=4.636746ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=8.85925ms min=7.284201ms max=11.867417ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.878602ms min=3.867672ms max=4.001623ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.246255ms min=6.164885ms max=8.463838ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=10.369119ms min=9.899496ms max=11.295514ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=9.945847ms min=9.891465ms max=10.461399ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.999974ms min=12.936543ms max=14.395031ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=19.245989ms min=16.416322ms max=20.733217ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.670065ms min=2.394604ms max=4.168224ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=12.501811ms min=11.758957ms max=13.154065ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=12.485031ms min=12.29033ms max=13.168924ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.42s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.11s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.13s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+=== RUN   TestSecretBackstopAdversarial1MBTiming
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret
+    backstop_test.go:448: repeated_bearer_prefix_with_tail_secret (1048613 bytes, race=false): median=4.587906ms min=4.491776ms max=5.826763ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret
+    backstop_test.go:448: continuous_1mb_base64_noise_with_tail_secret (1048617 bytes, race=false): median=4.407735ms min=4.055593ms max=4.840678ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret
+    backstop_test.go:448: percent_encoded_noise_with_tail_secret (1048613 bytes, race=false): median=7.131671ms min=6.813809ms max=7.972385ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/url_scheme_noise
+    backstop_test.go:448: url_scheme_noise (1048572 bytes, race=false): median=5.21847ms min=5.183639ms max=5.33545ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret
+    backstop_test.go:448: dense_trigger_noise_with_tail_secret (1048584 bytes, race=false): median=6.153085ms min=6.058104ms max=6.272725ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret
+    backstop_test.go:448: all_literal_hints_repeated_with_tail_secret (1069161 bytes, race=false): median=7.537223ms min=7.528143ms max=7.710464ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret
+    backstop_test.go:448: all_hints_percent_and_plus_separators_with_tail_secret (1048603 bytes, race=false): median=14.686173ms min=14.595762ms max=15.83344ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret
+    backstop_test.go:448: repeated_y_colon_key_walk_with_tail_secret (1048556 bytes, race=false): median=4.727326ms min=4.147704ms max=5.714043ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret
+    backstop_test.go:448: repeated_password_single_class_with_tail_secret (1048601 bytes, race=false): median=7.779434ms min=7.388762ms max=8.900481ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret
+    backstop_test.go:448: mixed_percent_base64_eyJ_with_tail_secret (1004911 bytes, race=false): median=7.618913ms min=7.06631ms max=9.259673ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches
+    backstop_test.go:448: pct_plus_dense_kv_matches (1048554 bytes, race=false): median=8.958771ms min=6.793218ms max=12.486441ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches
+    backstop_test.go:448: pct_plus_dense_bearer_matches (1048576 bytes, race=false): median=8.73033ms min=7.614923ms max=10.62063ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_url_placeholder_zero_matches (1048573 bytes, race=false): median=6.713617ms min=6.183554ms max=8.378657ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches
+    backstop_test.go:448: pct_two_segment_jwt_zero_matches (1048575 bytes, race=false): median=4.229854ms min=4.027072ms max=5.809403ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches
+    backstop_test.go:448: pct_plus_dense_pem_matches (1048548 bytes, race=false): median=9.075682ms min=7.620863ms max=12.903513ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches
+    backstop_test.go:448: pct_plus_basic_noise_zero_matches (1048576 bytes, race=false): median=3.937653ms min=3.875963ms max=4.295334ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches
+    backstop_test.go:448: pct_plus_bearer_placeholder_zero_matches (1048557 bytes, race=false): median=6.845959ms min=6.345856ms max=8.548179ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space
+    backstop_test.go:448: periodic_pct_url_invalid_host_space (1044450 bytes, race=false): median=9.957596ms min=9.766875ms max=10.325758ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote
+    backstop_test.go:448: periodic_pct_url_invalid_host_quote (1044450 bytes, race=false): median=10.179998ms min=9.810356ms max=11.660706ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char
+    backstop_test.go:448: periodic_pct_url_forbidden_pass_char (1041425 bytes, race=false): median=12.934113ms min=12.923583ms max=13.018604ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches
+    backstop_test.go:448: periodic_pct_url_dense_matches (1043625 bytes, race=false): median=17.262058ms min=14.237321ms max=20.540596ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb
+    backstop_test.go:448: pure_plus_1mb (1048576 bytes, race=false): median=2.501074ms min=2.457483ms max=3.320199ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq
+    backstop_test.go:448: api_key_1mb_plus_eq (1048576 bytes, race=false): median=11.864968ms min=11.554655ms max=12.574351ms
+=== RUN   TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail
+    backstop_test.go:448: api_key_plus_eq_secret_tail (1048561 bytes, race=false): median=13.185655ms min=12.233609ms max=13.487056ms
+--- PASS: TestSecretBackstopAdversarial1MBTiming (1.41s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_bearer_prefix_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/continuous_1mb_base64_noise_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/percent_encoded_noise_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/url_scheme_noise (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/dense_trigger_noise_with_tail_secret (0.04s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_literal_hints_repeated_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/all_hints_percent_and_plus_separators_with_tail_secret (0.10s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_y_colon_key_walk_with_tail_secret (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/repeated_password_single_class_with_tail_secret (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/mixed_percent_base64_eyJ_with_tail_secret (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_kv_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_bearer_matches (0.06s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_url_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_two_segment_jwt_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_dense_pem_matches (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_basic_noise_zero_matches (0.03s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pct_plus_bearer_placeholder_zero_matches (0.05s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_space (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_invalid_host_quote (0.07s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_forbidden_pass_char (0.09s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/periodic_pct_url_dense_matches (0.12s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/pure_plus_1mb (0.02s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_1mb_plus_eq (0.08s)
+    --- PASS: TestSecretBackstopAdversarial1MBTiming/api_key_plus_eq_secret_tail (0.09s)
+PASS
+exit=0

@@ -1,0 +1,31 @@
+goos: linux
+goarch: amd64
+pkg: github.com/mattpjohnston/open-agent-platform/internal/security
+cpu: AMD Ryzen 7 5800X3D 8-Core Processor           
+                                        │ /tmp/oap-backstop-harden/writer-out/bench-dense-before.txt │ /tmp/oap-backstop-harden/writer-out/bench-dense-after.txt │
+                                        │                           sec/op                           │              sec/op                vs base                │
+SecretBackstop1MB-16                                                                     4.256m ± 1%                         4.244m ± 1%        ~ (p=0.190 n=10)
+SecretBackstopPeriodicPctURLDense1MB-16                                                  27.88m ± 7%                         10.21m ± 2%  -63.37% (p=0.000 n=10)
+geomean                                                                                  10.89m                              6.583m       -39.56%
+
+                                        │ /tmp/oap-backstop-harden/writer-out/bench-dense-before.txt │ /tmp/oap-backstop-harden/writer-out/bench-dense-after.txt │
+                                        │                            B/s                             │               B/s                 vs base                 │
+SecretBackstop1MB-16                                                                    235.9Mi ± 1%                       236.6Mi ± 1%         ~ (p=0.190 n=10)
+SecretBackstopPeriodicPctURLDense1MB-16                                                 35.70Mi ± 6%                       97.45Mi ± 2%  +172.97% (p=0.000 n=10)
+geomean                                                                                 91.77Mi                            151.8Mi        +65.45%
+
+                                        │ /tmp/oap-backstop-harden/writer-out/bench-dense-before.txt │ /tmp/oap-backstop-harden/writer-out/bench-dense-after.txt │
+                                        │                            B/op                            │              B/op                vs base                  │
+SecretBackstop1MB-16                                                                    0.000 ± 0%                          0.000 ± 0%        ~ (p=1.000 n=10) ¹
+SecretBackstopPeriodicPctURLDense1MB-16                                               50.49Mi ± 0%                        13.00Mi ± 0%  -74.26% (p=0.000 n=10)
+geomean                                                                                            ²                                    -49.27%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean
+
+                                        │ /tmp/oap-backstop-harden/writer-out/bench-dense-before.txt │ /tmp/oap-backstop-harden/writer-out/bench-dense-after.txt │
+                                        │                         allocs/op                          │            allocs/op             vs base                  │
+SecretBackstop1MB-16                                                                    0.000 ± 0%                          0.000 ± 0%        ~ (p=1.000 n=10) ¹
+SecretBackstopPeriodicPctURLDense1MB-16                                                 60.00 ± 0%                          17.00 ± 0%  -71.67% (p=0.000 n=10)
+geomean                                                                                            ²                                    -46.77%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean

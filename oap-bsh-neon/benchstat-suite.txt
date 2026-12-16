@@ -1,0 +1,31 @@
+goos: linux
+goarch: amd64
+pkg: github.com/mattpjohnston/open-agent-platform/internal/security
+cpu: AMD Ryzen 7 5800X3D 8-Core Processor           
+                                        │ /tmp/oap-backstop-harden/writer-out/bench-before.txt │ /tmp/oap-backstop-harden/writer-out/bench-after.txt │
+                                        │                        sec/op                        │            sec/op             vs base               │
+SecretBackstop1MB-16                                                               4.258m ± 0%                    4.260m ± 1%       ~ (p=0.853 n=10)
+SecretBackstopPeriodicPctURLDense1MB-16                                                                           10.36m ± 2%
+geomean                                                                            4.258m                         6.642m       +0.05%
+
+                                        │ /tmp/oap-backstop-harden/writer-out/bench-before.txt │ /tmp/oap-backstop-harden/writer-out/bench-after.txt │
+                                        │                         B/s                          │             B/s               vs base               │
+SecretBackstop1MB-16                                                              235.8Mi ± 0%                   235.7Mi ± 1%       ~ (p=0.853 n=10)
+SecretBackstopPeriodicPctURLDense1MB-16                                                                          96.09Mi ± 2%
+geomean                                                                           235.8Mi                        150.5Mi       -0.05%
+
+                                        │ /tmp/oap-backstop-harden/writer-out/bench-before.txt │ /tmp/oap-backstop-harden/writer-out/bench-after.txt │
+                                        │                         B/op                         │            B/op             vs base                 │
+SecretBackstop1MB-16                                                              0.000 ± 0%                     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SecretBackstopPeriodicPctURLDense1MB-16                                                                        13.00Mi ± 0%
+geomean                                                                                      ²                               +0.00%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean
+
+                                        │ /tmp/oap-backstop-harden/writer-out/bench-before.txt │ /tmp/oap-backstop-harden/writer-out/bench-after.txt │
+                                        │                      allocs/op                       │         allocs/op           vs base                 │
+SecretBackstop1MB-16                                                              0.000 ± 0%                     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SecretBackstopPeriodicPctURLDense1MB-16                                                                          17.00 ± 0%
+geomean                                                                                      ²                               +0.00%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean

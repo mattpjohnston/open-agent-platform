@@ -1,0 +1,30 @@
+goos: linux
+goarch: amd64
+pkg: github.com/mattpjohnston/open-agent-platform/internal/security
+cpu: AMD Ryzen 7 5800X3D 8-Core Processor           
+BenchmarkSecretBackstop1MB-16                       	     273	   4281976 ns/op	 245.84 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16                       	     282	   4237099 ns/op	 248.45 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16                       	     283	   4229458 ns/op	 248.90 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16                       	     280	   4254306 ns/op	 247.44 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16                       	     282	   4242197 ns/op	 248.15 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     116	  10172844 ns/op	 102.59 MB/s	13628067 B/op	      17 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     117	  10219314 ns/op	 102.12 MB/s	13627792 B/op	      17 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     117	  10241067 ns/op	 101.91 MB/s	13627792 B/op	      17 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     116	  10167265 ns/op	 102.65 MB/s	13627792 B/op	      17 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     116	  10047725 ns/op	 103.87 MB/s	13627792 B/op	      17 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/mattpjohnston/open-agent-platform/internal/security
+cpu: AMD Ryzen 7 5800X3D 8-Core Processor           
+BenchmarkSecretBackstop1MB-16                       	     278	   4270684 ns/op	 246.49 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16                       	     283	   4226717 ns/op	 249.06 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16                       	     282	   4236105 ns/op	 248.51 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16                       	     282	   4266489 ns/op	 246.74 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstop1MB-16                       	     282	   4245396 ns/op	 247.96 MB/s	       0 B/op	       0 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     112	  10274009 ns/op	 101.58 MB/s	13628077 B/op	      17 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     116	  10206654 ns/op	 102.25 MB/s	13627838 B/op	      17 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     112	  10305121 ns/op	 101.27 MB/s	13627792 B/op	      17 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     114	  10320328 ns/op	 101.12 MB/s	13627792 B/op	      17 allocs/op
+BenchmarkSecretBackstopPeriodicPctURLDense1MB-16    	     118	   9972036 ns/op	 104.66 MB/s	13627792 B/op	      17 allocs/op
+PASS
