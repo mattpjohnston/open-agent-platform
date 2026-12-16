@@ -128,9 +128,11 @@ def decode_single_token(raw: str) -> str | None:
         if parsed is None:
             return None
         tok, rem = parsed
-        if rem != "":
+        if rem != "" or not tok:
             return None
         return tok
+    if '"' in stripped:
+        return None
     return stripped
 
 
@@ -144,9 +146,9 @@ def parse_unified_header_candidates(rest: str, active_git_paths: set[str]) -> tu
         if parsed is None:
             return [], [], False
         tok, rem = parsed
-        if rem != "" and rem[0] not in (" ", "\t"):
+        if not tok or (rem != "" and rem[0] not in (" ", "\t")):
             return [], [], False
-        if not tok or tok == "/dev/null":
+        if tok == "/dev/null":
             return [], [], True
         return [tok], [], True
 
@@ -158,6 +160,8 @@ def parse_unified_header_candidates(rest: str, active_git_paths: set[str]) -> tu
 
     if not trimmed or trimmed == "/dev/null" or (not has_tab and trimmed.startswith("/dev/null ")):
         return [], [], True
+    if '"' in trimmed:
+        return [], [], False
 
     extra_prefixes: list[str] = []
     if not has_tab and " " in trimmed:
@@ -184,22 +188,29 @@ def parse_diff_git_line(rest: str) -> list[str] | None:
         if parsed is None:
             return None
         first, rem = parsed
-        if not rem.startswith(" "):
+        if not first or not rem.startswith(" "):
             return None
         second = decode_single_token(rem)
-        if not first or second is None:
+        if second is None:
             return None
         return [first, second]
 
     # Handle unquoted first path + C-quoted second path (e.g. a/clean.txt "b/sub\303\251/.mcp.json")
-    for marker in (' "b/', ' "'):
-        idx = cur.find(marker)
-        if idx != -1:
-            first = cur[:idx].strip()
-            second = decode_single_token(cur[idx + 1 :])
-            if not first or second is None:
-                return None
-            return [first, second]
+    if ' "' in cur:
+        for marker in (' "b/', ' "'):
+            idx = cur.find(marker)
+            if idx != -1:
+                first = cur[:idx].strip()
+                if not first or '"' in first:
+                    return None
+                second = decode_single_token(cur[idx + 1 :])
+                if second is None:
+                    return None
+                return [first, second]
+        return None
+
+    if '"' in cur:
+        return None
 
     # Handle two unquoted paths ("a/<path> b/<path>")
     parts = cur.split(" b/", 1)
@@ -208,13 +219,7 @@ def parse_diff_git_line(rest: str) -> list[str] | None:
     toks = cur.split()
     if len(toks) != 2:
         return None
-    out: list[str] = []
-    for tok in toks:
-        dec = decode_single_token(tok)
-        if dec is None:
-            return None
-        out.append(dec)
-    return out
+    return toks
 
 
 def parse_binary_diff_line(line: str) -> tuple[list[str], bool] | None:
@@ -230,7 +235,7 @@ def parse_binary_diff_line(line: str) -> tuple[list[str], bool] | None:
         if parsed is None:
             return [], False
         first, rem = parsed
-        if not rem.startswith(" and "):
+        if not first or not rem.startswith(" and "):
             return [], False
         second = decode_single_token(rem[len(" and ") :])
         if second is None:
@@ -238,19 +243,22 @@ def parse_binary_diff_line(line: str) -> tuple[list[str], bool] | None:
         return [first, second], True
 
     # Unquoted first path + quoted second path: p1 and "p2"
-    if body.endswith('"') and ' and "' in body:
+    if ' and "' in body:
         sep = ' and "'
         start = 0
         while True:
             idx = body.find(sep, start)
             if idx == -1:
                 break
-            parsed = parse_quoted_token(body[idx + len(" and ") :])
-            if parsed is not None:
-                second, trailing = parsed
-                if trailing == "":
-                    return [body[:idx], second], True
+            left = body[:idx].strip()
+            if left and '"' not in left:
+                second = decode_single_token(body[idx + len(" and ") :])
+                if second is not None:
+                    return [left, second], True
             start = idx + 1
+        return [], False
+
+    if '"' in body:
         return [], False
 
     # Unquoted paths: validate every " and " split candidate to avoid greedy splitting
@@ -356,8 +364,13 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
     flags = {"conflict": False, "mcp": False, "git_tamper": "\x00" in diff_text}
 
     # Split strictly on LF (matching git/patch) so \f, \v, \u2028, or bare \r inside
-    # hunk lines cannot prematurely terminate hunk line counting.
-    for raw_line in diff_text.split("\n"):
+    # hunk lines cannot prematurely terminate hunk line counting, and drop only the
+    # single synthetic empty sentinel produced by a trailing '\n'.
+    raw_lines = diff_text.split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+
+    for raw_line in raw_lines:
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
 
         if old_rem > 0 or new_rem > 0:
@@ -514,10 +527,14 @@ def parse_diff(diff_text: str) -> tuple[list[str], int, bool, bool, bool, list[s
             if not hunk_allowed or has_header_control_chars(line, allow_tab=True):
                 flags["git_tamper"] = True
                 continue
-            old_start = int(m_hunk.group(1))
-            old_count = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
-            new_start = int(m_hunk.group(3))
-            new_count = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            g1, g2, g3, g4 = m_hunk.group(1), m_hunk.group(2), m_hunk.group(3), m_hunk.group(4)
+            if any(len(g) > 10 for g in (g1, g2, g3, g4) if g is not None):
+                flags["git_tamper"] = True
+                continue
+            old_start = int(g1)
+            old_count = int(g2) if g2 is not None else 1
+            new_start = int(g3)
+            new_count = int(g4) if g4 is not None else 1
             if (
                 old_start > MAX_HUNK_INT
                 or old_count > MAX_HUNK_INT

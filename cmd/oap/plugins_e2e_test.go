@@ -389,6 +389,30 @@ func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
 			diff: "--- /dev/null\n+++ \"a/.mcp.json\t2026-12-15\n@@ -0,0 +1 @@\n+{}\n",
 		},
 		{
+			name: "4301-digit hunk integer must fail closed without int_max_str_digits crash",
+			diff: "diff --git a/ok.txt b/ok.txt\n--- a/ok.txt\n+++ b/ok.txt\n@@ -" + strings.Repeat("0", 4300) + "1,1 +1,1 @@\n-a\n+b\n",
+		},
+		{
+			name: "Binary files with unterminated/trailing C-quoted path",
+			diff: "Binary files a/clean.bin and \"b/.mcp.json\" x differ\n",
+		},
+		{
+			name: "Binary files with embedded C-quoted .mcp.json",
+			diff: "Binary files a/clean.bin and \"b/.mcp.json\" and \"b/ok.bin\" differ\n",
+		},
+		{
+			name: "diff --git with embedded quoted token before second path",
+			diff: "diff --git a/foo \"a/.mcp.json\" \"b/ok.txt\"\n",
+		},
+		{
+			name: "truncated final hunk with old_rem==1 new_rem==1",
+			diff: "diff --git a/ok.txt b/ok.txt\n--- a/ok.txt\n+++ b/ok.txt\n@@ -1,2 +1,2 @@\n-old\n+new\n",
+		},
+		{
+			name: "empty C-quoted path in rename and unified header",
+			diff: "diff --git a/ok.txt b/ok.txt\nrename from ok.txt\nrename to \"\"\n",
+		},
+		{
 			name: "non-empty unparseable diff",
 			diff: "not a unified diff at all\n",
 		},
