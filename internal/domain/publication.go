@@ -84,6 +84,8 @@ type Publication struct {
 	PolicyDigest      string           `json:"policy_digest,omitempty"`
 	CanonicalTarget   string           `json:"canonical_target,omitempty"`
 	Publisher         string           `json:"publisher"`
+	APIBaseURL        string           `json:"api_base_url,omitempty"`
+	RecordsDir        string           `json:"records_dir,omitempty"`
 	Channel           string           `json:"channel,omitempty"`
 	Repo              string           `json:"repo,omitempty"`
 	Remote            string           `json:"remote,omitempty"`
@@ -150,6 +152,7 @@ func (p Publication) Validate() error {
 		return errors.New("invalid publication patch_sha256")
 	}
 	if hasASCIIControlChars(p.Channel) || hasASCIIControlChars(p.Repo) || hasASCIIControlChars(p.Remote) ||
+		hasASCIIControlChars(p.APIBaseURL) || hasASCIIControlChars(p.RecordsDir) ||
 		hasASCIIControlChars(p.CanonicalTarget) || hasASCIIControlChars(p.VerifyRunner) ||
 		hasASCIIControlChars(p.ExpectedCommitSHA) || hasASCIIControlChars(p.CommitSHA) ||
 		hasASCIIControlChars(p.CommitTimestamp) || hasASCIIControlChars(p.ReservationID) ||

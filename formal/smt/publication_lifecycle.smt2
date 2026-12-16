@@ -115,19 +115,25 @@
 (check-sat)
 (pop)
 
-; Property 6: A stale/released pacing reservation (res_is_active = false) in Chore Mode
+; Property 6: A stale, released, or aged (>=3600s) pacing reservation in Chore Mode
 ; can NEVER bypass a saturated hourly pacing budget.
-(define-fun reserve_or_reuse_allowed ((is_chore Bool) (res_is_active Bool) (count Int) (limit Int)) Bool
-  (or res_is_active
+(define-fun reservation_fresh ((res_is_active Bool) (res_age_sec Int)) Bool
+  (and res_is_active (>= res_age_sec 0) (< res_age_sec 3600)))
+
+(define-fun reserve_or_reuse_allowed ((is_chore Bool) (res_is_active Bool) (res_age_sec Int) (count Int) (limit Int)) Bool
+  (or (reservation_fresh res_is_active res_age_sec)
       (not is_chore)
       (<= limit 0)
       (< count limit)))
 
 (push)
+(declare-const res_is_active Bool)
+(declare-const res_age_sec Int)
 (declare-const count Int)
 (declare-const limit Int)
 (assert (> limit 0))
 (assert (>= count limit))
-(assert (reserve_or_reuse_allowed true false count limit))
+(assert (or (not res_is_active) (>= res_age_sec 3600)))
+(assert (reserve_or_reuse_allowed true res_is_active res_age_sec count limit))
 (check-sat)
 (pop)

@@ -261,9 +261,18 @@ func (s *SQLiteStore) FinalizePublishReservation(ctx context.Context, reservatio
 	if err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read publish reservation")
 	}
-	if status != publishReservationReserved {
-		// Already finalized idempotently.
+	if status == publishReservationCommitted {
+		// Already committed idempotently.
 		return nil
+	}
+	if status == publishReservationReleased {
+		if committed {
+			return security.GateBlockedError("cannot commit an already released publish reservation")
+		}
+		return nil
+	}
+	if status != publishReservationReserved {
+		return security.InvalidInputError("unknown publish reservation status")
 	}
 
 	nextStatus := publishReservationReleased
@@ -345,7 +354,7 @@ func countOutboundAndReservedSinceTx(ctx context.Context, tx *sql.Tx, channel st
 }
 
 const publicationSelectColumns = `id, run_id, intent_digest, state, mode, gate_kind, policy_digest, canonical_target,
-       publisher, channel, repo, remote, head_branch, base_branch, base_commit, patch_sha256,
+       publisher, api_base_url, records_dir, channel, repo, remote, head_branch, base_branch, base_commit, patch_sha256,
        expected_commit_sha, commit_sha, commit_timestamp, title, body, draft, reservation_id,
        pr_id, pr_number, pr_url, pr_draft, verified, verify_commands_json, verify_runner,
        verify_evidence_json, last_error, created_at_ns, updated_at_ns`
@@ -380,11 +389,20 @@ func finalizeReservationCommittedTx(ctx context.Context, tx *sql.Tx, reservation
 		`SELECT run_id, channel, status FROM publish_reservations WHERE id=?`,
 		reservationID,
 	).Scan(&runID, &channel, &status)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && status != publishReservationReserved) {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if status == publishReservationCommitted {
+		return nil
+	}
+	if status == publishReservationReleased {
+		return security.GateBlockedError("cannot commit an already released publish reservation")
+	}
+	if status != publishReservationReserved {
+		return security.InvalidInputError("unknown publish reservation status")
 	}
 	atNs := at.UTC().UnixNano()
 	if _, err := tx.ExecContext(ctx,
@@ -396,6 +414,17 @@ func finalizeReservationCommittedTx(ctx context.Context, tx *sql.Tx, reservation
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO outbound_events (channel, kind, run_id, ts_ns) VALUES (?, ?, ?, ?)`,
 		channel, "publish", runID, atNs,
+	)
+	return err
+}
+
+func releaseReservationTx(ctx context.Context, tx *sql.Tx, reservationID string, at time.Time) error {
+	if strings.TrimSpace(reservationID) == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx,
+		`UPDATE publish_reservations SET status=?, updated_at_ns=? WHERE id=? AND status=?`,
+		publishReservationReleased, at.UTC().UnixNano(), reservationID, publishReservationReserved,
 	)
 	return err
 }
@@ -481,26 +510,42 @@ func (s *SQLiteStore) BeginPublicationAttempt(
 			return domain.Publication{}, false, security.GateBlockedError("publication is currently locked by another active publish attempt")
 		}
 
-		// Verify whether an active 'reserved' reservation already exists for this intent;
-		// stale, released, or missing reservations must re-check Chore pacing limits.
+		// Verify whether a FRESH (<1h) 'reserved' reservation exists for this intent.
+		// Aged reservations (>1h) no longer count in countOutboundAndReservedSinceTx, so
+		// they MUST be released and re-admitted against Chore pacing_budget before reuse.
+		windowStartNs := now.Add(-time.Hour).UnixNano()
 		activeResID := ""
 		if existing.ReservationID != "" {
-			var status string
-			rerr := tx.QueryRowContext(ctx, `SELECT status FROM publish_reservations WHERE id=?`, existing.ReservationID).Scan(&status)
+			var (
+				status    string
+				createdNs int64
+			)
+			rerr := tx.QueryRowContext(ctx, `SELECT status, created_at_ns FROM publish_reservations WHERE id=?`, existing.ReservationID).Scan(&status, &createdNs)
 			if rerr == nil && status == publishReservationReserved {
-				activeResID = existing.ReservationID
+				if createdNs >= windowStartNs {
+					activeResID = existing.ReservationID
+				} else if uerr := releaseReservationTx(ctx, tx, existing.ReservationID, now); uerr != nil {
+					return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release aged publish reservation")
+				}
 			} else if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
 				return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot verify publish reservation")
 			}
 		}
 		if activeResID == "" {
-			var foundResID string
+			var (
+				foundResID string
+				createdNs  int64
+			)
 			rerr := tx.QueryRowContext(ctx,
-				`SELECT id FROM publish_reservations WHERE intent_digest=? AND status=? LIMIT 1`,
+				`SELECT id, created_at_ns FROM publish_reservations WHERE intent_digest=? AND status=? LIMIT 1`,
 				existing.IntentDigest, publishReservationReserved,
-			).Scan(&foundResID)
+			).Scan(&foundResID, &createdNs)
 			if rerr == nil {
-				activeResID = foundResID
+				if createdNs >= windowStartNs {
+					activeResID = foundResID
+				} else if uerr := releaseReservationTx(ctx, tx, foundResID, now); uerr != nil {
+					return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release aged intent reservation")
+				}
 			} else if !errors.Is(rerr, sql.ErrNoRows) {
 				return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query active intent reservation")
 			}
@@ -538,6 +583,12 @@ func (s *SQLiteStore) BeginPublicationAttempt(
 		if existing.CanonicalTarget == "" && pub.CanonicalTarget != "" {
 			existing.CanonicalTarget = pub.CanonicalTarget
 		}
+		if existing.APIBaseURL == "" && pub.APIBaseURL != "" {
+			existing.APIBaseURL = pub.APIBaseURL
+		}
+		if existing.RecordsDir == "" && pub.RecordsDir != "" {
+			existing.RecordsDir = pub.RecordsDir
+		}
 		if len(existing.VerifyCommands) == 0 && len(pub.VerifyCommands) > 0 {
 			existing.VerifyCommands = append([]string(nil), pub.VerifyCommands...)
 		}
@@ -552,13 +603,14 @@ func (s *SQLiteStore) BeginPublicationAttempt(
 		}
 		const upd = `
 UPDATE publications
-SET state=?, gate_kind=?, policy_digest=?, canonical_target=?, reservation_id=?,
+SET state=?, gate_kind=?, policy_digest=?, canonical_target=?, api_base_url=?, records_dir=?, reservation_id=?,
     verify_commands_json=?, verify_runner=?, verify_evidence_json=?, last_error=?,
     lock_owner=?, lock_expires_at_ns=?, updated_at_ns=?
 WHERE id=?`
 		if _, uerr := tx.ExecContext(ctx, upd,
 			string(existing.State), string(existing.GateKind), existing.PolicyDigest, existing.CanonicalTarget,
-			existing.ReservationID, exCmdsJSON, existing.VerifyRunner, exEvJSON, existing.LastError,
+			existing.APIBaseURL, existing.RecordsDir, existing.ReservationID,
+			exCmdsJSON, existing.VerifyRunner, exEvJSON, existing.LastError,
 			ownerID, lockExpNs, nowNs, existing.ID,
 		); uerr != nil {
 			return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot lock publication record")
@@ -569,15 +621,23 @@ WHERE id=?`
 		return existing, false, nil
 	}
 
-	// Brand-new publication: reserve pacing slot and create publication in one transaction.
+	// Brand-new publication: reserve fresh pacing slot and create publication in one transaction.
+	windowStartNs := now.Add(-time.Hour).UnixNano()
 	activeResID := ""
-	var existingResID string
+	var (
+		existingResID string
+		existingCreNs int64
+	)
 	rerr := tx.QueryRowContext(ctx,
-		`SELECT id FROM publish_reservations WHERE intent_digest=? AND status=? LIMIT 1`,
+		`SELECT id, created_at_ns FROM publish_reservations WHERE intent_digest=? AND status=? LIMIT 1`,
 		pub.IntentDigest, publishReservationReserved,
-	).Scan(&existingResID)
+	).Scan(&existingResID, &existingCreNs)
 	if rerr == nil {
-		activeResID = existingResID
+		if existingCreNs >= windowStartNs {
+			activeResID = existingResID
+		} else if uerr := releaseReservationTx(ctx, tx, existingResID, now); uerr != nil {
+			return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release aged intent reservation")
+		}
 	} else if !errors.Is(rerr, sql.ErrNoRows) {
 		return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot inspect intent reservation")
 	}
@@ -608,15 +668,15 @@ WHERE id=?`
 	const ins = `
 INSERT INTO publications (
 	id, run_id, intent_digest, state, mode, gate_kind, policy_digest, canonical_target,
-	publisher, channel, repo, remote, head_branch, base_branch, base_commit, patch_sha256,
+	publisher, api_base_url, records_dir, channel, repo, remote, head_branch, base_branch, base_commit, patch_sha256,
 	expected_commit_sha, commit_sha, commit_timestamp, title, body, draft, reservation_id,
 	pr_id, pr_number, pr_url, pr_draft, verified, verify_commands_json, verify_runner,
 	verify_evidence_json, last_error, lock_owner, lock_expires_at_ns, created_at_ns, updated_at_ns
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	if _, ierr := tx.ExecContext(ctx, ins,
 		pub.ID, pub.RunID, pub.IntentDigest, string(pub.State), string(pub.Mode),
 		string(pub.GateKind), pub.PolicyDigest, pub.CanonicalTarget,
-		pub.Publisher, pub.Channel, pub.Repo, pub.Remote,
+		pub.Publisher, pub.APIBaseURL, pub.RecordsDir, pub.Channel, pub.Repo, pub.Remote,
 		pub.HeadBranch, pub.BaseBranch, pub.BaseCommit, pub.PatchSHA256,
 		pub.ExpectedCommitSHA, pub.CommitSHA, pub.CommitTimestamp,
 		pub.Title, pub.Body, boolToInt(pub.Draft), pub.ReservationID,
@@ -700,15 +760,41 @@ func (s *SQLiteStore) TransitionPublication(
 
 	nextOwner := ownerID
 	nextExpNs := pub.UpdatedAt.UTC().Add(lockTTL).UnixNano()
-	if pub.State == domain.PublicationStatePublished {
+	switch pub.State {
+	case domain.PublicationStatePublished:
+		if pub.ReservationID != "" {
+			if ferr := finalizeReservationCommittedTx(ctx, tx, pub.ReservationID, pub.UpdatedAt.UTC()); ferr != nil {
+				if errors.Is(ferr, security.ErrGateBlocked) || errors.Is(ferr, security.ErrInvalidInput) {
+					return ferr
+				}
+				return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit publication reservation")
+			}
+		}
 		nextOwner = ""
 		nextExpNs = 0
+	case domain.PublicationStateFailed:
+		// Atomically release the pacing reservation strictly inside the owner-verified
+		// pre-effect failure transaction so an expired owner can never release a successor's slot.
+		if (expectedState == domain.PublicationStatePrepared || expectedState == domain.PublicationStateReserved) && pub.ReservationID != "" {
+			if rerr := releaseReservationTx(ctx, tx, pub.ReservationID, pub.UpdatedAt.UTC()); rerr != nil {
+				return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release failed publication reservation")
+			}
+			pub.ReservationID = ""
+		}
+		nextOwner = ""
+		nextExpNs = 0
+	case domain.PublicationStatePrepared,
+		domain.PublicationStateReserved,
+		domain.PublicationStatePushPending,
+		domain.PublicationStatePushed,
+		domain.PublicationStatePRPending,
+		domain.PublicationStateReconciliationRequired:
 	}
 
 	const upd = `
 UPDATE publications
 SET state=?, mode=?, gate_kind=?, policy_digest=?, canonical_target=?,
-    publisher=?, channel=?, repo=?, remote=?, head_branch=?, base_branch=?,
+    publisher=?, api_base_url=?, records_dir=?, channel=?, repo=?, remote=?, head_branch=?, base_branch=?,
     base_commit=?, patch_sha256=?, expected_commit_sha=?, commit_sha=?, commit_timestamp=?,
     title=?, body=?, draft=?, reservation_id=?, pr_id=?, pr_number=?, pr_url=?, pr_draft=?,
     verified=?, verify_commands_json=?, verify_runner=?, verify_evidence_json=?, last_error=?,
@@ -716,7 +802,7 @@ SET state=?, mode=?, gate_kind=?, policy_digest=?, canonical_target=?,
 WHERE id=? AND lock_owner=? AND state=?`
 	res, uerr := tx.ExecContext(ctx, upd,
 		string(pub.State), string(pub.Mode), string(pub.GateKind), pub.PolicyDigest, pub.CanonicalTarget,
-		pub.Publisher, pub.Channel, pub.Repo, pub.Remote,
+		pub.Publisher, pub.APIBaseURL, pub.RecordsDir, pub.Channel, pub.Repo, pub.Remote,
 		pub.HeadBranch, pub.BaseBranch, pub.BaseCommit, pub.PatchSHA256,
 		pub.ExpectedCommitSHA, pub.CommitSHA, pub.CommitTimestamp,
 		pub.Title, pub.Body, boolToInt(pub.Draft), pub.ReservationID,
@@ -734,6 +820,43 @@ WHERE id=? AND lock_owner=? AND state=?`
 	}
 	if err := tx.Commit(); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit publication transition")
+	}
+	return nil
+}
+
+// RenewPublicationLock extends the exclusive lock expiry for ownerID while a long verify or
+// remote operation is executing, returning ErrGateBlocked if ownership has already been lost.
+func (s *SQLiteStore) RenewPublicationLock(ctx context.Context, pubID, ownerID string, lockTTL time.Duration, now time.Time) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewRunID(pubID); err != nil {
+		return security.InvalidInputError("invalid publication id")
+	}
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return security.InvalidInputError("publication lock owner must not be empty")
+	}
+	if lockTTL <= 0 {
+		lockTTL = 5 * time.Minute
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE publications SET lock_expires_at_ns=? WHERE id=? AND lock_owner=?`,
+		now.UTC().Add(lockTTL).UnixNano(), pubID, ownerID,
+	)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot renew publication lock")
+	}
+	affected, aerr := res.RowsAffected()
+	if aerr != nil || affected != 1 {
+		return security.GateBlockedError("publication lock ownership lost")
 	}
 	return nil
 }
@@ -803,14 +926,14 @@ func (s *SQLiteStore) UpsertPublication(ctx context.Context, pub domain.Publicat
 		const upd = `
 UPDATE publications
 SET state=?, mode=?, gate_kind=?, policy_digest=?, canonical_target=?,
-    publisher=?, channel=?, repo=?, remote=?, head_branch=?, base_branch=?,
+    publisher=?, api_base_url=?, records_dir=?, channel=?, repo=?, remote=?, head_branch=?, base_branch=?,
     base_commit=?, patch_sha256=?, expected_commit_sha=?, commit_sha=?, commit_timestamp=?,
     title=?, body=?, draft=?, reservation_id=?, pr_id=?, pr_number=?, pr_url=?, pr_draft=?,
     verified=?, verify_commands_json=?, verify_runner=?, verify_evidence_json=?, last_error=?, updated_at_ns=?
 WHERE intent_digest=?`
 		if _, uerr := tx.ExecContext(ctx, upd,
 			string(pub.State), string(pub.Mode), string(pub.GateKind), pub.PolicyDigest, pub.CanonicalTarget,
-			pub.Publisher, pub.Channel, pub.Repo, pub.Remote,
+			pub.Publisher, pub.APIBaseURL, pub.RecordsDir, pub.Channel, pub.Repo, pub.Remote,
 			pub.HeadBranch, pub.BaseBranch, pub.BaseCommit, pub.PatchSHA256,
 			pub.ExpectedCommitSHA, pub.CommitSHA, pub.CommitTimestamp,
 			pub.Title, pub.Body, boolToInt(pub.Draft), pub.ReservationID,
@@ -824,15 +947,15 @@ WHERE intent_digest=?`
 		const ins = `
 INSERT INTO publications (
 	id, run_id, intent_digest, state, mode, gate_kind, policy_digest, canonical_target,
-	publisher, channel, repo, remote, head_branch, base_branch, base_commit, patch_sha256,
+	publisher, api_base_url, records_dir, channel, repo, remote, head_branch, base_branch, base_commit, patch_sha256,
 	expected_commit_sha, commit_sha, commit_timestamp, title, body, draft, reservation_id,
 	pr_id, pr_number, pr_url, pr_draft, verified, verify_commands_json, verify_runner,
 	verify_evidence_json, last_error, created_at_ns, updated_at_ns
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		if _, ierr := tx.ExecContext(ctx, ins,
 			pub.ID, pub.RunID, pub.IntentDigest, string(pub.State), string(pub.Mode),
 			string(pub.GateKind), pub.PolicyDigest, pub.CanonicalTarget,
-			pub.Publisher, pub.Channel, pub.Repo, pub.Remote,
+			pub.Publisher, pub.APIBaseURL, pub.RecordsDir, pub.Channel, pub.Repo, pub.Remote,
 			pub.HeadBranch, pub.BaseBranch, pub.BaseCommit, pub.PatchSHA256,
 			pub.ExpectedCommitSHA, pub.CommitSHA, pub.CommitTimestamp,
 			pub.Title, pub.Body, boolToInt(pub.Draft), pub.ReservationID,
@@ -943,7 +1066,7 @@ func (s *SQLiteStore) ListPublications(ctx context.Context, runID string) ([]dom
 func (s *SQLiteStore) checkPublicationSecrets(pub domain.Publication) error {
 	fields := []string{
 		pub.ID, pub.RunID, pub.IntentDigest, string(pub.State), string(pub.GateKind),
-		pub.PolicyDigest, pub.CanonicalTarget, pub.Publisher,
+		pub.PolicyDigest, pub.CanonicalTarget, pub.Publisher, pub.APIBaseURL, pub.RecordsDir,
 		pub.Channel, pub.Repo, pub.Remote, pub.HeadBranch, pub.BaseBranch,
 		pub.BaseCommit, pub.PatchSHA256, pub.ExpectedCommitSHA, pub.CommitSHA,
 		pub.CommitTimestamp, pub.Title, pub.Body, pub.ReservationID,
@@ -979,7 +1102,7 @@ func scanPublication(rs rowScanner) (domain.Publication, error) {
 	if err := rs.Scan(
 		&pub.ID, &pub.RunID, &pub.IntentDigest, &stateStr, &modeStr,
 		&gateKindStr, &pub.PolicyDigest, &pub.CanonicalTarget,
-		&pub.Publisher, &pub.Channel, &pub.Repo, &pub.Remote,
+		&pub.Publisher, &pub.APIBaseURL, &pub.RecordsDir, &pub.Channel, &pub.Repo, &pub.Remote,
 		&pub.HeadBranch, &pub.BaseBranch, &pub.BaseCommit, &pub.PatchSHA256,
 		&pub.ExpectedCommitSHA, &pub.CommitSHA, &pub.CommitTimestamp,
 		&pub.Title, &pub.Body, &draftInt, &pub.ReservationID,
@@ -1029,7 +1152,7 @@ func scanPublicationWithLock(rs rowScanner) (domain.Publication, string, int64, 
 	if err := rs.Scan(
 		&pub.ID, &pub.RunID, &pub.IntentDigest, &stateStr, &modeStr,
 		&gateKindStr, &pub.PolicyDigest, &pub.CanonicalTarget,
-		&pub.Publisher, &pub.Channel, &pub.Repo, &pub.Remote,
+		&pub.Publisher, &pub.APIBaseURL, &pub.RecordsDir, &pub.Channel, &pub.Repo, &pub.Remote,
 		&pub.HeadBranch, &pub.BaseBranch, &pub.BaseCommit, &pub.PatchSHA256,
 		&pub.ExpectedCommitSHA, &pub.CommitSHA, &pub.CommitTimestamp,
 		&pub.Title, &pub.Body, &draftInt, &pub.ReservationID,

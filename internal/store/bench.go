@@ -322,24 +322,95 @@ func (s *SQLiteStore) GetBenchVariantDiff(ctx context.Context, benchID, variant 
 	return patch, true, nil
 }
 
-// DeleteBenchVariantDiff removes any previously stored diff for (benchID, variant),
-// ensuring blocked or empty arms on a reused BenchID never retain stale patches.
-func (s *SQLiteStore) DeleteBenchVariantDiff(ctx context.Context, benchID, variant string) error {
+// SaveBenchReportWithDiffs atomically upserts report and replaces the complete set of
+// variant diffs for report.ID in a single SQLite IMMEDIATE transaction, removing any
+// obsolete variant patches from a prior report with the same BenchID.
+func (s *SQLiteStore) SaveBenchReportWithDiffs(ctx context.Context, report domain.BenchReport, variantDiffs map[string][]byte) error {
 	if s == nil || s.db == nil {
 		return security.InvalidInputError("store is not initialized")
 	}
-	if _, err := domain.NewBenchID(benchID); err != nil {
-		return security.InvalidInputError("invalid bench id")
+	if err := report.Validate(); err != nil {
+		return security.InvalidInputError("invalid bench report")
 	}
-	if err := (domain.BenchVariant{Name: variant}).Validate(); err != nil {
-		return security.InvalidInputError("invalid bench variant name")
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return security.InvalidInputError("cannot encode bench report")
+	}
+	if err := s.backstop.Check(raw); err != nil {
+		return err
+	}
+
+	validVariants := make(map[string]domain.RunStatus, len(report.Variants))
+	for _, v := range report.Variants {
+		validVariants[v.Variant] = v.Status
+	}
+	cleanDiffs := make(map[string][]byte, len(variantDiffs))
+	for variant, patch := range variantDiffs {
+		status, ok := validVariants[variant]
+		if !ok || status == domain.RunStatusBlocked || len(patch) == 0 {
+			continue
+		}
+		if err := (domain.BenchVariant{Name: variant}).Validate(); err != nil {
+			return security.InvalidInputError("invalid bench variant name")
+		}
+		if len(patch) > MaxDiffBytes {
+			return security.InvalidInputError("bench variant diff exceeds size limit")
+		}
+		if err := s.backstop.Check(patch); err != nil {
+			return err
+		}
+		cleanDiffs[variant] = patch
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM bench_variant_diffs WHERE bench_id=? AND variant=?`, benchID, variant); err != nil {
-		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot delete bench variant diff")
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin bench report transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const upsertReport = `INSERT INTO bench_reports (
+	id, source_run_id, repo, base_commit, overall_verdict, report_json, created_at_ns
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	source_run_id=excluded.source_run_id,
+	repo=excluded.repo,
+	base_commit=excluded.base_commit,
+	overall_verdict=excluded.overall_verdict,
+	report_json=excluded.report_json,
+	created_at_ns=excluded.created_at_ns`
+	if _, err := tx.ExecContext(ctx, upsertReport,
+		report.ID,
+		report.SourceRunID,
+		report.Repo,
+		report.BaseCommit,
+		string(report.OverallVerdict),
+		string(raw),
+		report.CreatedAt.UTC().UnixNano(),
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save bench report")
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM bench_variant_diffs WHERE bench_id=?`, report.ID); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot clear prior bench variant diffs")
+	}
+
+	nowNs := time.Now().UTC().UnixNano()
+	const insDiff = `INSERT INTO bench_variant_diffs (bench_id, variant, patch, updated_at_ns) VALUES (?, ?, ?, ?)`
+	for _, v := range report.Variants {
+		patch, ok := cleanDiffs[v.Variant]
+		if !ok {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, insDiff, report.ID, v.Variant, patch, nowNs); err != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save bench variant diff")
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit bench report and diffs")
 	}
 	return nil
 }

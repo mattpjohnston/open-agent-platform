@@ -377,7 +377,9 @@ func TestOIDCBrowserSessionRevocationAndFlowReplayPersistAcrossServerRestart(t *
 }
 
 type failingRevocationBrowserAuth struct {
-	csrf string
+	csrf    string
+	revoked bool
+	failRev bool
 }
 
 func (f *failingRevocationBrowserAuth) StartLogin(context.Context) (string, string, error) {
@@ -389,6 +391,13 @@ func (f *failingRevocationBrowserAuth) CompleteLogin(context.Context, string, st
 }
 
 func (f *failingRevocationBrowserAuth) AuthenticateSession(cookie string) (domain.Principal, string, bool) {
+	if cookie == "valid-sess" && !f.revoked {
+		return domain.Principal{Subject: "alice@example.com"}, f.csrf, true
+	}
+	return domain.Principal{}, "", false
+}
+
+func (f *failingRevocationBrowserAuth) AuthenticateSessionForLogout(cookie string) (domain.Principal, string, bool) {
 	if cookie == "valid-sess" {
 		return domain.Principal{Subject: "alice@example.com"}, f.csrf, true
 	}
@@ -396,7 +405,11 @@ func (f *failingRevocationBrowserAuth) AuthenticateSession(cookie string) (domai
 }
 
 func (f *failingRevocationBrowserAuth) RevokeSession(string) error {
-	return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "simulated revocation persistence error")
+	f.revoked = true
+	if f.failRev {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "simulated revocation persistence error")
+	}
+	return nil
 }
 
 func (f *failingRevocationBrowserAuth) SecureCookies() bool       { return false }
@@ -417,9 +430,10 @@ func TestLogoutFailsClosedWith500WhenRevocationPersistenceFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	bAuth := &failingRevocationBrowserAuth{csrf: "csrf-fail-test", failRev: true}
 	srv, err := control.NewServer(control.ServerConfig{
 		Store:       st,
-		BrowserAuth: &failingRevocationBrowserAuth{csrf: "csrf-fail-test"},
+		BrowserAuth: bAuth,
 		AuditLog:    auditLog,
 	})
 	if err != nil {
@@ -445,18 +459,53 @@ func TestLogoutFailsClosedWith500WhenRevocationPersistenceFails(t *testing.T) {
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("expected HTTP 500 when session revocation persistence fails, got %d", resp.StatusCode)
 	}
+	for _, c := range resp.Cookies() {
+		if c.Name == "oap_session" && c.MaxAge < 0 {
+			t.Fatal("failed logout must retain browser cookie so client can retry durable revocation")
+		}
+	}
+
+	// Ordinary API calls are immediately blocked in memory even after failed persistence.
+	runsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/runs", nil)
+	runsReq.AddCookie(&http.Cookie{Name: "oap_session", Value: "valid-sess", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	runsResp, err := ts.Client().Do(runsReq) //nolint:gosec // test loopback URL (2026-12-16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = runsResp.Body.Close()
+	if runsResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected ordinary API calls to be rejected immediately after failed logout persistence, got %d", runsResp.StatusCode)
+	}
+
+	// Once persistence recovers, retrying POST /auth/logout succeeds and clears the cookie.
+	bAuth.failRev = false
+	retryReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/auth/logout", nil)
+	retryReq.AddCookie(&http.Cookie{Name: "oap_session", Value: "valid-sess", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	retryReq.Header.Set("X-OAP-CSRF", "csrf-fail-test")
+	retryReq.Header.Set("Origin", ts.URL)
+	retryResp, err := ts.Client().Do(retryReq) //nolint:gosec // test loopback URL (2026-12-16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = retryResp.Body.Close()
+	if retryResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected retried logout to succeed once revocation store recovers, got %d", retryResp.StatusCode)
+	}
 
 	entries, err := auditLog.ReadAll()
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundDeny := false
+	foundDeny, foundAllow := false, false
 	for _, e := range entries {
 		if e.Action == "control.auth.logout" && e.Outcome == "deny" {
 			foundDeny = true
 		}
+		if e.Action == "control.auth.logout" && e.Outcome == "allow" {
+			foundAllow = true
+		}
 	}
-	if !foundDeny {
-		t.Fatalf("expected deny audit entry for failed logout revocation, got %+v", entries)
+	if !foundDeny || !foundAllow {
+		t.Fatalf("expected deny then allow audit entries for failed+retried logout, got %+v", entries)
 	}
 }

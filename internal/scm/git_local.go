@@ -2,6 +2,8 @@ package scm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -150,9 +152,19 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 	defer p.mu.Unlock()
 
 	dir := strings.TrimSpace(p.RecordsDir)
+	normRepo := normalizeLocalTarget(req.Repo)
+	normRemote := normalizeLocalTarget(req.Remote)
 	if dir != "" {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return PRResult{}, security.InvalidInputError("cannot prepare local pr records directory")
+		}
+		// Idempotent cross-process intent deduplication: if an intent receipt already exists
+		// for this exact (repo, remote, head, base), return it without allocating a duplicate PR.
+		intentFile := localPRIntentFileName(normRepo, normRemote, req.HeadBranch, req.BaseBranch)
+		if existing, found, rerr := p.readIntentRecord(dir, intentFile, backstop); rerr != nil {
+			return PRResult{}, rerr
+		} else if found {
+			return existing.PRResult, nil
 		}
 		if maxDisk := scanMaxLocalPRNumber(dir); maxDisk > p.nextPRNum {
 			p.nextPRNum = maxDisk
@@ -170,8 +182,8 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 					HeadBranch: req.HeadBranch,
 					BaseBranch: req.BaseBranch,
 				},
-				Repo:   normalizeLocalTarget(req.Repo),
-				Remote: normalizeLocalTarget(req.Remote),
+				Repo:   normRepo,
+				Remote: normRemote,
 			}
 			werr := p.writeRecordExclusive(dir, id+".json", rec, backstop)
 			if errors.Is(werr, os.ErrExist) {
@@ -180,12 +192,31 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 			if werr != nil {
 				return PRResult{}, werr
 			}
+			// Atomically claim the intent receipt file; if a racing process beat us, discard
+			// our provisional numbered file and return the winner's canonical PR receipt.
+			ierr := p.writeRecordExclusive(dir, intentFile, rec, backstop)
+			if errors.Is(ierr, os.ErrExist) {
+				_ = os.Remove(filepath.Join(dir, id+".json"))
+				if existing, found, rerr := p.readIntentRecord(dir, intentFile, backstop); rerr == nil && found {
+					return existing.PRResult, nil
+				}
+				return PRResult{}, security.InvalidInputError("concurrent local pr record conflict")
+			}
+			if ierr != nil {
+				_ = os.Remove(filepath.Join(dir, id+".json"))
+				return PRResult{}, ierr
+			}
 			p.openedPRs = append(p.openedPRs, rec)
 			return rec.PRResult, nil
 		}
 		return PRResult{}, security.InvalidInputError("cannot allocate unique local pr record number")
 	}
 
+	for _, existing := range p.openedPRs {
+		if localPRMatches(existing, req) {
+			return existing.PRResult, nil
+		}
+	}
 	p.nextPRNum++
 	num := p.nextPRNum
 	id := fmt.Sprintf("local-pr-%d", num)
@@ -198,8 +229,8 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 			HeadBranch: req.HeadBranch,
 			BaseBranch: req.BaseBranch,
 		},
-		Repo:   normalizeLocalTarget(req.Repo),
-		Remote: normalizeLocalTarget(req.Remote),
+		Repo:   normRepo,
+		Remote: normRemote,
 	}
 	p.openedPRs = append(p.openedPRs, rec)
 	return rec.PRResult, nil
@@ -283,13 +314,44 @@ func localPRMatches(rec localPRRecord, req OpenPRRequest) bool {
 	wantRepo := normalizeLocalTarget(req.Repo)
 	recRemote := normalizeLocalTarget(rec.Remote)
 	recRepo := normalizeLocalTarget(rec.Repo)
-	if recRemote != "" && wantRemote != "" && recRemote != wantRemote {
+	// Require exact repository/remote target match; never let legacy records with missing
+	// target identity act as wildcards across unrelated repositories.
+	if wantRemote != "" && recRemote != wantRemote {
 		return false
 	}
-	if recRepo != "" && wantRepo != "" && recRepo != wantRepo {
+	if wantRepo != "" && recRepo != wantRepo {
 		return false
 	}
 	return true
+}
+
+func localPRIntentFileName(normRepo, normRemote, headBranch, baseBranch string) string {
+	sum := sha256.Sum256([]byte(normRepo + "\x00" + normRemote + "\x00" + headBranch + "\x00" + baseBranch))
+	return "intent-" + hex.EncodeToString(sum[:12]) + ".json"
+}
+
+func (p *GitLocalPublisher) readIntentRecord(dir, fileName string, backstop *security.SecretBackstop) (localPRRecord, bool, error) {
+	if err := security.VerifyPathWithinRoot(dir, fileName); err != nil {
+		if os.IsNotExist(err) {
+			return localPRRecord{}, false, nil
+		}
+		return localPRRecord{}, false, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, fileName)) //nolint:gosec // symlink-verified local intent PR record (2026-12-16)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return localPRRecord{}, false, nil
+		}
+		return localPRRecord{}, false, security.InvalidInputError("cannot read local pr intent record")
+	}
+	if err := backstop.Check(raw); err != nil {
+		return localPRRecord{}, false, err
+	}
+	var rec localPRRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return localPRRecord{}, false, security.InvalidInputError("corrupt local pr intent record")
+	}
+	return rec, true, nil
 }
 
 func scanMaxLocalPRNumber(dir string) int {

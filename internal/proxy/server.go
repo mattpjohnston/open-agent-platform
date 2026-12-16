@@ -62,6 +62,7 @@ type ServerConfig struct {
 	CostEstimator         CostEstimator
 	MCP                   *MCPProxy
 	UpstreamSocketPath    string
+	ProviderKinds         map[string]string
 	Canary                *security.Canary
 }
 

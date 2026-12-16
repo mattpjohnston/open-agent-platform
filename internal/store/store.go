@@ -61,6 +61,7 @@ type Store interface {
 	UpsertPublication(ctx context.Context, pub domain.Publication) error
 	BeginPublicationAttempt(ctx context.Context, pub domain.Publication, candidateReservationID, ownerID string, lockTTL time.Duration, budget *domain.PacingBudget, now time.Time) (domain.Publication, bool, error)
 	TransitionPublication(ctx context.Context, pub domain.Publication, ownerID string, expectedState domain.PublicationState, lockTTL time.Duration) error
+	RenewPublicationLock(ctx context.Context, pubID, ownerID string, lockTTL time.Duration, now time.Time) error
 	ReleasePublicationLock(ctx context.Context, pubID, ownerID string) error
 	GetPublicationByID(ctx context.Context, pubID string) (domain.Publication, bool, error)
 	GetPublicationByIntent(ctx context.Context, intentDigest string) (domain.Publication, bool, error)
@@ -84,7 +85,9 @@ type Store interface {
 	ReleaseJobLease(ctx context.Context, runID, workerID, leaseID string, at time.Time) (QueuedJobRecord, bool, error)
 	MarkLeasedRunRunning(ctx context.Context, runID, workerID, leaseID string, at time.Time) error
 	VerifyWorkerLease(ctx context.Context, runID, workerID, leaseID string) (bool, error)
-	CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, at time.Time) error
+	CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, usage *domain.UsageSummary, snap *domain.RunSnapshot, at time.Time) error
+	AckWorkerSteer(ctx context.Context, runID, workerID, leaseID string, steerSeq int64) error
+	GetLeasedDeliveredSteerSeq(ctx context.Context, runID, workerID, leaseID string) (int64, error)
 	CancelRunIfUnleased(ctx context.Context, runID, summary string, at time.Time) (bool, string, string, domain.Run, bool, error)
 	CleanupWorkerLeases(ctx context.Context, workerID string, leaseIDs []string, at time.Time) ([]QueuedJobRecord, error)
 	ArmUnboundedLeases(ctx context.Context, expiresAt time.Time) error
@@ -96,10 +99,10 @@ type Store interface {
 	SaveSnapshot(ctx context.Context, snap domain.RunSnapshot) error
 	GetSnapshot(ctx context.Context, runID string) (domain.RunSnapshot, bool, error)
 	SaveBenchReport(ctx context.Context, report domain.BenchReport) error
+	SaveBenchReportWithDiffs(ctx context.Context, report domain.BenchReport, variantDiffs map[string][]byte) error
 	GetBenchReport(ctx context.Context, benchID string) (domain.BenchReport, bool, error)
 	ListBenchReports(ctx context.Context, sourceRunID string, limit int) ([]domain.BenchReport, error)
 	SaveBenchVariantDiff(ctx context.Context, benchID, variant string, patch []byte) error
 	GetBenchVariantDiff(ctx context.Context, benchID, variant string) ([]byte, bool, error)
-	DeleteBenchVariantDiff(ctx context.Context, benchID, variant string) error
 	Close() error
 }

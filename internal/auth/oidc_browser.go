@@ -372,6 +372,27 @@ func (f *OIDCBrowserFlow) AuthenticateSession(sessionCookie string) (domain.Prin
 	return payload.Principal, payload.CSRFToken, true
 }
 
+// AuthenticateSessionForLogout verifies a sealed session cookie's cryptographic integrity,
+// expiry, and principal allowlist without rejecting sessions already marked revoked in memory,
+// enabling idempotent logout retries when durable revocation persistence transiently fails.
+func (f *OIDCBrowserFlow) AuthenticateSessionForLogout(sessionCookie string) (domain.Principal, string, bool) {
+	if f == nil || strings.TrimSpace(sessionCookie) == "" {
+		return domain.Principal{}, "", false
+	}
+	var payload oidcSessionCookie
+	if err := openAESGCMJSON(f.sessionKey, sessionCookie, &payload); err != nil {
+		return domain.Principal{}, "", false
+	}
+	nowUnix := f.now().UTC().Unix()
+	if payload.SID == "" || payload.CSRFToken == "" || nowUnix >= payload.ExpUnix {
+		return domain.Principal{}, "", false
+	}
+	if f.verifier == nil || f.verifier.authorizePrincipal(payload.Principal) != nil {
+		return domain.Principal{}, "", false
+	}
+	return payload.Principal, payload.CSRFToken, true
+}
+
 // RevokeSession invalidates a sealed session cookie ID until its expiration time,
 // persisting the revocation digest to RevocationStore when configured.
 func (f *OIDCBrowserFlow) RevokeSession(sessionCookie string) error {

@@ -54,6 +54,7 @@ type BrowserAuthenticator interface {
 	StartLogin(ctx context.Context) (authURL, flowCookie string, err error)
 	CompleteLogin(ctx context.Context, code, state, flowCookie string) (principal domain.Principal, sessionCookie, csrfToken string, err error)
 	AuthenticateSession(sessionCookie string) (principal domain.Principal, csrfToken string, ok bool)
+	AuthenticateSessionForLogout(sessionCookie string) (principal domain.Principal, csrfToken string, ok bool)
 	RevokeSession(sessionCookie string) error
 	SecureCookies() bool
 	RedirectOrigin() string
@@ -152,17 +153,17 @@ type Server struct {
 	wg         sync.WaitGroup
 	wsWG       sync.WaitGroup
 
-	mu                sync.Mutex
-	wsShuttingDown    bool
-	workers           map[string]*workerConn
-	runWorker         map[string]string
-	leaseTimers       map[string]*time.Timer
-	sseWake           map[string]map[chan struct{}]struct{}
-	cancelWaiters     map[string]map[chan struct{}]struct{}
-	eventSeq          map[string]int64
-	deliveredSteerSeq map[string]int64
-	steerMu           sync.Mutex
-	httpServer        *http.Server
+	mu             sync.Mutex
+	wsShuttingDown bool
+	workers        map[string]*workerConn
+	runWorker      map[string]string
+	leaseTimers    map[string]*time.Timer
+	expiryCancel   map[string]context.CancelFunc
+	sseWake        map[string]map[chan struct{}]struct{}
+	cancelWaiters  map[string]map[chan struct{}]struct{}
+	eventSeq       map[string]int64
+	steerMu        sync.Mutex
+	httpServer     *http.Server
 }
 
 func hasDistinctWorkerCreds(cfg ServerConfig) (bool, error) {
@@ -244,24 +245,24 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	srv := &Server{
-		cfg:               cfg,
-		store:             cfg.Store,
-		queue:             q,
-		gates:             gateQueue,
-		spawnPolicy:       spawnPol,
-		backstop:          backstop,
-		telemetry:         cfg.Telemetry,
-		now:               nowFn,
-		uiHandler:         uiHandler,
-		baseCtx:           baseCtx,
-		baseCancel:        baseCancel,
-		workers:           make(map[string]*workerConn),
-		runWorker:         make(map[string]string),
-		leaseTimers:       make(map[string]*time.Timer),
-		sseWake:           make(map[string]map[chan struct{}]struct{}),
-		cancelWaiters:     make(map[string]map[chan struct{}]struct{}),
-		eventSeq:          make(map[string]int64),
-		deliveredSteerSeq: make(map[string]int64),
+		cfg:           cfg,
+		store:         cfg.Store,
+		queue:         q,
+		gates:         gateQueue,
+		spawnPolicy:   spawnPol,
+		backstop:      backstop,
+		telemetry:     cfg.Telemetry,
+		now:           nowFn,
+		uiHandler:     uiHandler,
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
+		workers:       make(map[string]*workerConn),
+		runWorker:     make(map[string]string),
+		leaseTimers:   make(map[string]*time.Timer),
+		expiryCancel:  make(map[string]context.CancelFunc),
+		sseWake:       make(map[string]map[chan struct{}]struct{}),
+		cancelWaiters: make(map[string]map[chan struct{}]struct{}),
+		eventSeq:      make(map[string]int64),
 	}
 	srv.scheduler = NewCronScheduler(cfg.Store, q, backstop, nowFn, srv.tryDispatch)
 	srv.handler = srv.buildMux()
@@ -388,6 +389,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			t.Stop()
 			delete(s.leaseTimers, wid)
 		}
+		for wid, cancelFn := range s.expiryCancel {
+			cancelFn()
+			delete(s.expiryCancel, wid)
+		}
 		workers := make([]*workerConn, 0, len(s.workers))
 		for _, wc := range s.workers {
 			workers = append(workers, wc)
@@ -456,7 +461,7 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	mux.HandleFunc("GET /auth/login", s.handleAuthLogin)
 	mux.HandleFunc("GET /auth/callback", s.handleAuthCallback)
-	mux.HandleFunc("POST /auth/logout", s.withAPIAuth(s.handleAuthLogout))
+	mux.HandleFunc("POST /auth/logout", s.withLogoutAuth(s.handleAuthLogout))
 	mux.HandleFunc("POST /api/v1/runs", s.withAPIAuth(s.handleCreateRuns))
 	mux.HandleFunc("GET /api/v1/runs", s.withAPIAuth(s.handleListRuns))
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.withAPIAuth(s.handleGetRun))
@@ -491,6 +496,10 @@ func (s *Server) buildMux() http.Handler {
 }
 
 func (s *Server) authenticateAPIRequest(r *http.Request) (principal domain.Principal, authMethod, csrfToken string, ok bool) {
+	return s.authenticateRequest(r, false)
+}
+
+func (s *Server) authenticateRequest(r *http.Request, allowRevokedLogout bool) (principal domain.Principal, authMethod, csrfToken string, ok bool) {
 	hdr := r.Header.Get("Authorization")
 	if strings.TrimSpace(hdr) != "" {
 		expected := strings.TrimSpace(s.cfg.AuthToken)
@@ -508,7 +517,11 @@ func (s *Server) authenticateAPIRequest(r *http.Request) (principal domain.Princ
 	}
 	if s.cfg.BrowserAuth != nil {
 		if c, err := r.Cookie(oapSessionCookieName); err == nil && c.Value != "" {
-			if p, csrf, valid := s.cfg.BrowserAuth.AuthenticateSession(c.Value); valid {
+			if allowRevokedLogout {
+				if p, csrf, valid := s.cfg.BrowserAuth.AuthenticateSessionForLogout(c.Value); valid {
+					return p, "session", csrf, true
+				}
+			} else if p, csrf, valid := s.cfg.BrowserAuth.AuthenticateSession(c.Value); valid {
 				return p, "session", csrf, true
 			}
 		}
@@ -526,8 +539,16 @@ func isMutatingHTTPMethod(method string) bool {
 }
 
 func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.withAuthMiddleware(next, false)
+}
+
+func (s *Server) withLogoutAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.withAuthMiddleware(next, true)
+}
+
+func (s *Server) withAuthMiddleware(next http.HandlerFunc, allowRevokedLogout bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		principal, authMethod, csrfToken, ok := s.authenticateAPIRequest(r)
+		principal, authMethod, csrfToken, ok := s.authenticateRequest(r, allowRevokedLogout)
 		if !ok {
 			if isMutatingHTTPMethod(r.Method) {
 				s.recordAudit("", "anonymous", "control.auth.deny", "deny", "unauthorized")
@@ -685,12 +706,14 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 			revokeErr = s.cfg.BrowserAuth.RevokeSession(c.Value)
 		}
 	}
-	s.setOIDCCookie(w, r, oapSessionCookieName, "", "/", -1)
 	if revokeErr != nil {
+		// Retain the browser cookie on durable persistence failure so the client can retry
+		// /auth/logout idempotently while ordinary API endpoints remain rejected in memory.
 		s.recordAudit("", auditActorForRequest(r), "control.auth.logout", "deny", "browser session revocation failed")
 		writeControlError(w, http.StatusInternalServerError, "revocation_failed", "cannot persist session revocation")
 		return
 	}
+	s.setOIDCCookie(w, r, oapSessionCookieName, "", "/", -1)
 	s.recordAudit("", auditActorForRequest(r), "control.auth.logout", "allow", "browser session revoked")
 	writeControlJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -938,6 +961,15 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 
 	wantsStream := r.URL.Query().Get("stream") == "1" || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 	if !wantsStream {
+		limit := 0
+		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed <= 0 || parsed > 1000 {
+				writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid events limit parameter")
+				return
+			}
+			limit = parsed
+		}
 		events, err := s.store.ListEvents(r.Context(), runID, afterSeq)
 		if err != nil {
 			writeBoundaryError(w, err)
@@ -945,6 +977,9 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		if events == nil {
 			events = []domain.Event{}
+		}
+		if limit > 0 && len(events) > limit {
+			events = events[:limit]
 		}
 		writeControlJSON(w, http.StatusOK, events)
 		return
@@ -1134,6 +1169,7 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		s.notifySSE(runID)
 	}
 
+	s.steerMu.Lock()
 	s.mu.Lock()
 	workerID := s.runWorker[runID]
 	wc := s.workers[workerID]
@@ -1146,13 +1182,9 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 	if wc != nil && leaseID != "" && leaseID != "reserving" {
 		if serr := wc.send(r.Context(), WSMessage{Type: wsMsgJobSteer, LeaseID: leaseID, Steer: &msg}); serr == nil {
 			auditDetail = "delivered"
-			s.steerMu.Lock()
-			if msg.Seq > s.deliveredSteerSeq[runID] {
-				s.deliveredSteerSeq[runID] = msg.Seq
-			}
-			s.steerMu.Unlock()
 		}
 	}
+	s.steerMu.Unlock()
 	s.recordAudit(runID, author, "control.run.steer", "allow", auditDetail)
 	writeControlJSON(w, http.StatusOK, msg)
 }
@@ -1774,6 +1806,10 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		oldTimer.Stop()
 		delete(s.leaseTimers, info.ID)
 	}
+	if oldCancel, ok := s.expiryCancel[info.ID]; ok {
+		oldCancel()
+		delete(s.expiryCancel, info.ID)
+	}
 	s.workers[info.ID] = wc
 	s.mu.Unlock()
 
@@ -1858,26 +1894,27 @@ func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, clai
 			return serr
 		}
 	}
-	// Replay any steers queued while the worker was disconnected.
+	// Replay any steers not yet durably acknowledged by this worker lease.
 	for _, job := range accepted {
 		s.steerMu.Lock()
-		afterSeq := s.deliveredSteerSeq[job.RunID]
-		s.steerMu.Unlock()
+		afterSeq, gerr := s.store.GetLeasedDeliveredSteerSeq(ctx, job.RunID, wc.info.ID, job.LeaseID)
+		if gerr != nil {
+			s.steerMu.Unlock()
+			return gerr
+		}
 		pendingSteers, lerr := s.store.ListSteer(ctx, job.RunID, afterSeq)
 		if lerr != nil {
-			continue
+			s.steerMu.Unlock()
+			return lerr
 		}
 		for i := range pendingSteers {
 			stMsg := pendingSteers[i]
 			if serr := wc.send(ctx, WSMessage{Type: wsMsgJobSteer, LeaseID: job.LeaseID, Steer: &stMsg}); serr != nil {
+				s.steerMu.Unlock()
 				return serr
 			}
-			s.steerMu.Lock()
-			if stMsg.Seq > s.deliveredSteerSeq[job.RunID] {
-				s.deliveredSteerSeq[job.RunID] = stMsg.Seq
-			}
-			s.steerMu.Unlock()
 		}
+		s.steerMu.Unlock()
 	}
 	return nil
 }
@@ -1915,30 +1952,12 @@ func (s *Server) handleSecretBlockedWorkerFrame(ctx context.Context, wc *workerC
 
 	s.mu.Lock()
 	heldLease, assigned := wc.assignedRuns[runID]
+	s.mu.Unlock()
 	if !assigned || heldLease == "" || heldLease == "reserving" || (leaseID != "" && leaseID != heldLease) {
-		s.mu.Unlock()
 		s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", "unowned_lease")
 		return
 	}
-	delete(wc.assignedRuns, runID)
-	wc.info.ActiveRuns = len(wc.assignedRuns)
-	if s.runWorker[runID] == wc.info.ID {
-		delete(s.runWorker, runID)
-	}
-	s.mu.Unlock()
-
-	_ = s.store.BlockLeasedRun(ctx, runID, wc.info.ID, heldLease, "worker output blocked by host secret guard", s.now())
-	s.pruneEventSeq(runID)
-	s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", "secret_detected")
-	_ = wc.send(ctx, WSMessage{Type: wsMsgJobCancel, RunID: runID, LeaseID: heldLease})
-	_ = wc.send(ctx, WSMessage{
-		Type:    wsMsgJobAck,
-		LeaseID: heldLease,
-		Ack:     &JobAck{RunID: runID, LeaseID: heldLease, ResultAcked: true},
-	})
-	s.notifySSE(runID)
-	s.notifyCancelWaiters(runID)
-	s.tryDispatch()
+	s.blockLeasedWorkerRun(ctx, wc, runID, heldLease, "worker output blocked by host secret guard", "secret_detected")
 }
 
 func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WSMessage) {
@@ -1971,10 +1990,35 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			return
 		}
 		if err := s.store.MarkLeasedRunRunning(ctx, msg.RunID, wc.info.ID, msg.LeaseID, s.now()); err != nil {
+			if isTransientStoreError(err) {
+				wc.close(websocket.StatusTryAgainLater, "transient start persistence failure")
+				return
+			}
 			_ = wc.send(ctx, WSMessage{Type: wsMsgJobCancel, RunID: msg.RunID, LeaseID: msg.LeaseID})
 			return
 		}
+		_ = wc.send(ctx, WSMessage{
+			Type:    wsMsgJobAck,
+			LeaseID: msg.LeaseID,
+			Ack:     &JobAck{RunID: msg.RunID, LeaseID: msg.LeaseID, StartAcked: true},
+		})
 		s.notifySSE(msg.RunID)
+
+	case wsMsgJobAck:
+		if msg.Ack == nil || msg.Ack.SteerSeq <= 0 {
+			return
+		}
+		leaseID := strings.TrimSpace(msg.Ack.LeaseID)
+		if leaseID == "" {
+			leaseID = strings.TrimSpace(msg.LeaseID)
+		}
+		s.mu.Lock()
+		heldLease := wc.assignedRuns[msg.Ack.RunID]
+		s.mu.Unlock()
+		if leaseID == "" || heldLease != leaseID {
+			return
+		}
+		_ = s.store.AckWorkerSteer(ctx, msg.Ack.RunID, wc.info.ID, leaseID, msg.Ack.SteerSeq)
 
 	case wsMsgJobEvent:
 		if msg.Event == nil {
@@ -2075,32 +2119,22 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			diff = nil
 		}
 
-		if leaseOK, verr := s.store.VerifyWorkerLease(ctx, res.RunID, wc.info.ID, leaseID); verr == nil && leaseOK {
-			if res.Usage != nil && !res.Usage.IsEmpty() {
-				if uerr := s.store.SaveRunUsage(ctx, res.RunID, *res.Usage); isSecurityRejectionError(uerr) {
-					finalStatus = domain.RunStatusBlocked
-					res.ExitCode = 1
-					summary = "worker usage blocked by host security guard"
-					diff = nil
-				}
-			}
-			if res.Snapshot != nil && res.Snapshot.RunID == res.RunID {
-				if serr := s.store.SaveSnapshot(ctx, *res.Snapshot); isSecurityRejectionError(serr) {
-					finalStatus = domain.RunStatusBlocked
-					res.ExitCode = 1
-					summary = "worker snapshot blocked by host security guard"
-					diff = nil
-				}
-			}
+		var usageArg *domain.UsageSummary
+		if res.Usage != nil && !res.Usage.IsEmpty() {
+			usageArg = res.Usage
+		}
+		var snapArg *domain.RunSnapshot
+		if res.Snapshot != nil && res.Snapshot.RunID == res.RunID {
+			snapArg = res.Snapshot
 		}
 
-		cerr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, finalStatus, res.ExitCode, summary, diff, finishedAt)
+		cerr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, finalStatus, res.ExitCode, summary, diff, usageArg, snapArg, finishedAt)
 		committed := cerr == nil
 		leaseGone := errors.Is(cerr, security.ErrUnauthorized)
 		if cerr != nil && !leaseGone {
 			if isTransientStoreError(cerr) {
 				// Preserve worker assignment and omit ResultAcked so the worker keeps
-				// its buffered result/diff and retries cleanly after reconnecting.
+				// its buffered result/diff/snapshot/usage and retries cleanly after reconnecting.
 				wc.close(websocket.StatusTryAgainLater, "transient result persistence failure")
 				return
 			}
@@ -2108,7 +2142,7 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			if isSecurityRejectionError(cerr) {
 				fallbackStatus = domain.RunStatusBlocked
 			}
-			fbErr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, fallbackStatus, 1, "artifact persistence failed or blocked", nil, finishedAt)
+			fbErr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, fallbackStatus, 1, "artifact persistence failed or blocked", nil, nil, nil, finishedAt)
 			switch {
 			case fbErr == nil:
 				committed = true
@@ -2131,7 +2165,6 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		s.mu.Unlock()
 		s.steerMu.Lock()
 		delete(wc.failedEventRuns, res.RunID)
-		delete(s.deliveredSteerSeq, res.RunID)
 		s.steerMu.Unlock()
 
 		s.pruneEventSeq(res.RunID)
@@ -2206,7 +2239,6 @@ func (s *Server) blockLeasedWorkerRun(ctx context.Context, wc *workerConn, runID
 	s.mu.Unlock()
 	s.steerMu.Lock()
 	delete(wc.failedEventRuns, runID)
-	delete(s.deliveredSteerSeq, runID)
 	s.steerMu.Unlock()
 	s.pruneEventSeq(runID)
 	s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", auditReason)
@@ -2237,9 +2269,10 @@ func (s *Server) cleanupDisconnectedWorker(workerID string, wc *workerConn) {
 	s.mu.Unlock()
 
 	grace := s.workerLeaseGrace()
+	var armErr error
+	expiresAt := s.now().Add(grace)
 	if len(leaseIDs) > 0 {
-		expiresAt := s.now().Add(grace)
-		_ = s.store.SetWorkerLeasesExpiry(context.Background(), workerID, leaseIDs, expiresAt)
+		armErr = s.store.SetWorkerLeasesExpiry(context.Background(), workerID, leaseIDs, expiresAt)
 	}
 
 	s.mu.Lock()
@@ -2252,6 +2285,32 @@ func (s *Server) cleanupDisconnectedWorker(workerID string, wc *workerConn) {
 		}
 	}
 	if len(leaseIDs) > 0 && s.baseCtx.Err() == nil {
+		if armErr != nil {
+			// Retry failed lease-expiry arming asynchronously until durable or superseded by reconnect.
+			if prevCancel, ok := s.expiryCancel[workerID]; ok {
+				prevCancel()
+			}
+			retryCtx, retryCancel := context.WithCancel(s.baseCtx)
+			s.expiryCancel[workerID] = retryCancel
+			leasesCopy := append([]string(nil), leaseIDs...)
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				ticker := time.NewTicker(100 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-retryCtx.Done():
+						return
+					case <-ticker.C:
+						if err := s.store.SetWorkerLeasesExpiry(retryCtx, workerID, leasesCopy, expiresAt); err == nil {
+							s.reapExpiredLeases()
+							return
+						}
+					}
+				}
+			}()
+		}
 		if prev, ok := s.leaseTimers[workerID]; ok {
 			prev.Stop()
 		}

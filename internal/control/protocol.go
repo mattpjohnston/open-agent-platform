@@ -34,11 +34,14 @@ type LeaseResumeAck struct {
 	Rejected []string `json:"rejected,omitempty"`
 }
 
-// JobAck acknowledges durable persistence of worker event sequences or terminal job results.
+// JobAck acknowledges durable persistence of start transitions, worker event sequences,
+// accepted steer sequences, or terminal job results.
 type JobAck struct {
 	RunID       string `json:"run_id"`
 	LeaseID     string `json:"lease_id"`
+	StartAcked  bool   `json:"start_acked,omitempty"`
 	EventSeq    int64  `json:"event_seq,omitempty"`
+	SteerSeq    int64  `json:"steer_seq,omitempty"`
 	ResultAcked bool   `json:"result_acked,omitempty"`
 }
 

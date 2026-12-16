@@ -368,7 +368,12 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	if pushRemote == "" {
 		pushRemote = mirror.Remote
 	}
-	canonicalTarget := canonicalPublishTarget(effectiveRepo, pushRemote)
+	apiBaseURL, recordsDir, pubDefaultRepo := describePublisherTarget(p.Publisher)
+	prRepo := effectiveRepo
+	if prRepo == "" {
+		prRepo = pubDefaultRepo
+	}
+	canonicalTarget := canonicalPublishTarget(prRepo, pushRemote, apiBaseURL)
 
 	effectiveDenied := domain.MergeDeniedPaths(baseCfg.DeniedPaths, req.RepoConfig.DeniedPaths, req.DeniedPaths)
 	policyCanonical := domain.CanonicalPublishPolicyString(
@@ -406,6 +411,10 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	if hasResumePub && intentDigest != resumePub.IntentDigest {
 		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 		return PublishResult{}, security.GateBlockedError("resume parameters or policy do not match recorded publication intent")
+	}
+	if hasResumePub && resumePub.RecordsDir != "" && recordsDir != resumePub.RecordsDir {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.GateBlockedError("resume records_dir does not match recorded publication")
 	}
 
 	// Fast-path idempotent replay for already-published intents before mutating gates or locks.
@@ -474,8 +483,10 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		PolicyDigest:    policyDigest,
 		CanonicalTarget: canonicalTarget,
 		Publisher:       p.Publisher.Name(),
+		APIBaseURL:      apiBaseURL,
+		RecordsDir:      recordsDir,
 		Channel:         effectiveChannel,
-		Repo:            effectiveRepo,
+		Repo:            prRepo,
 		Remote:          pushRemote,
 		HeadBranch:      branch,
 		BaseBranch:      baseBranch,
@@ -499,11 +510,41 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	if alreadyPublished {
 		return publicationToResult(pub, scopeRep.Files), nil
 	}
+
+	// Keep the exclusive publication lock renewed throughout verify/push/PR operations,
+	// cancelling in-flight work if ownership is ever lost.
+	opCtx, cancelOp := context.WithCancel(ctx)
+	renewStop := make(chan struct{})
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		interval := publicationLockTTL / 3
+		if interval <= 0 {
+			interval = time.Minute
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewStop:
+				return
+			case <-opCtx.Done():
+				return
+			case <-ticker.C:
+				if rerr := p.Store.RenewPublicationLock(opCtx, pub.ID, ownerID, publicationLockTTL, nowFn().UTC()); errors.Is(rerr, security.ErrGateBlocked) {
+					cancelOp()
+					return
+				}
+			}
+		}
+	}()
 	defer func() {
+		close(renewStop)
+		<-renewDone
+		cancelOp()
 		_ = p.Store.ReleasePublicationLock(context.Background(), pub.ID, ownerID)
 	}()
 
-	reservationID := pub.ReservationID
 	if pub.CommitTimestamp != "" {
 		commitTimestamp = pub.CommitTimestamp
 	}
@@ -524,15 +565,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		return nil
 	}
 
-	// Only release pacing reservation on pre-side-effect failure; once push_pending is
-	// entered, the reservation stays held until reconciled or published.
 	enteredExternalEffect := isRecovering
-	publishCommitted := false
-	defer func() {
-		if !publishCommitted && !enteredExternalEffect && reservationID != "" {
-			_ = p.Store.FinalizePublishReservation(context.Background(), reservationID, false, nowFn().UTC())
-		}
-	}()
 
 	// Reconcile any prior ambiguous push/PR state before repeating external side effects.
 	needPush := true
@@ -546,7 +579,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 				return PublishResult{}, security.GateBlockedError("publication requires manual reconciliation before retrying")
 			}
-			remoteState, ierr := reconciler.InspectBranch(ctx, PushBranchRequest{
+			remoteState, ierr := reconciler.InspectBranch(opCtx, PushBranchRequest{
 				WorkDir:    mirror.Dir,
 				Remote:     pushRemote,
 				Branch:     branch,
@@ -571,25 +604,28 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 				needPush = true
 			}
 		case domain.PublicationStatePushed:
-			if canReconcile {
-				remoteState, ierr := reconciler.InspectBranch(ctx, PushBranchRequest{
-					WorkDir:    mirror.Dir,
-					Remote:     pushRemote,
-					Branch:     branch,
-					BaseBranch: baseBranch,
-				})
-				if ierr != nil {
-					return PublishResult{}, ierr
-				}
-				expectedTip := strings.TrimSpace(pub.CommitSHA)
-				if expectedTip == "" {
-					expectedTip = strings.TrimSpace(pub.ExpectedCommitSHA)
-				}
-				if !remoteState.Exists || (expectedTip != "" && remoteState.CommitSHA != expectedTip) {
-					_ = transitionPub(domain.PublicationStateReconciliationRequired, "remote branch tip changed after push")
-					p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-					return PublishResult{}, security.GateBlockedError("remote branch diverged from expected commit; manual reconciliation required")
-				}
+			if !canReconcile {
+				_ = transitionPub(domain.PublicationStateReconciliationRequired, "publisher cannot inspect remote branch before resuming PR")
+				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+				return PublishResult{}, security.GateBlockedError("publication requires manual reconciliation before retrying")
+			}
+			remoteState, ierr := reconciler.InspectBranch(opCtx, PushBranchRequest{
+				WorkDir:    mirror.Dir,
+				Remote:     pushRemote,
+				Branch:     branch,
+				BaseBranch: baseBranch,
+			})
+			if ierr != nil {
+				return PublishResult{}, ierr
+			}
+			expectedTip := strings.TrimSpace(pub.CommitSHA)
+			if expectedTip == "" {
+				expectedTip = strings.TrimSpace(pub.ExpectedCommitSHA)
+			}
+			if !remoteState.Exists || (expectedTip != "" && remoteState.CommitSHA != expectedTip) {
+				_ = transitionPub(domain.PublicationStateReconciliationRequired, "remote branch tip changed after push")
+				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+				return PublishResult{}, security.GateBlockedError("remote branch diverged from expected commit; manual reconciliation required")
 			}
 			needPush = false
 		case domain.PublicationStatePRPending:
@@ -598,7 +634,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 				return PublishResult{}, security.GateBlockedError("publication requires manual reconciliation before retrying")
 			}
-			remoteState, ierr := reconciler.InspectBranch(ctx, PushBranchRequest{
+			remoteState, ierr := reconciler.InspectBranch(opCtx, PushBranchRequest{
 				WorkDir:    mirror.Dir,
 				Remote:     pushRemote,
 				Branch:     branch,
@@ -625,8 +661,8 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 
 		if !needPush && canReconcile {
-			if foundPR, ok, ferr := reconciler.FindOpenPR(ctx, OpenPRRequest{
-				Repo:       effectiveRepo,
+			if foundPR, ok, ferr := reconciler.FindOpenPR(opCtx, OpenPRRequest{
+				Repo:       prRepo,
 				Remote:     pushRemote,
 				HeadBranch: branch,
 				BaseBranch: baseBranch,
@@ -643,13 +679,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 				if err := transitionPub(domain.PublicationStatePublished, ""); err != nil {
 					return PublishResult{}, err
 				}
-				if reservationID != "" {
-					if err := p.Store.FinalizePublishReservation(ctx, reservationID, true, nowFn().UTC()); err != nil {
-						return PublishResult{}, err
-					}
-				}
-				publishCommitted = true
-				p.recordAudit(now, run.ID, effectiveRepo, branch, "allow", p.Publisher.Name())
+				p.recordAudit(now, run.ID, prRepo, branch, "allow", p.Publisher.Name())
 				return publicationToResult(pub, scopeRep.Files), nil
 			}
 		}
@@ -675,11 +705,11 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		// Checkout feature branch, apply diff, verify tree, and commit deterministically
 		// using the persisted CommitTimestamp BEFORE running verify or pushing so retries
 		// produce the exact same Git commit SHA for safe remote reconciliation.
-		if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "checkout", "-q", "-B", branch); err != nil {
+		if _, err := runIsolatedGitCmd(opCtx, mirror.Dir, nil, "checkout", "-q", "-B", branch); err != nil {
 			markPreEffectFailed("mirror_checkout_failed")
 			return PublishResult{}, security.UpstreamFailedError("cannot prepare target branch in mirror")
 		}
-		if err := applyPatchClean(ctx, mirror.Dir, patch); err != nil {
+		if err := applyPatchClean(opCtx, mirror.Dir, patch); err != nil {
 			markPreEffectFailed("patch_apply_failed")
 			return PublishResult{}, err
 		}
@@ -691,7 +721,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 			markPreEffectFailed("workspace_unclean")
 			return PublishResult{}, err
 		}
-		if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "add", "-A"); err != nil {
+		if _, err := runIsolatedGitCmd(opCtx, mirror.Dir, nil, "add", "-A"); err != nil {
 			markPreEffectFailed("git_stage_failed")
 			return PublishResult{}, security.UpstreamFailedError("cannot stage patched files in mirror")
 		}
@@ -703,20 +733,20 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 			"GIT_AUTHOR_DATE=" + commitTimestamp,
 			"GIT_COMMITTER_DATE=" + commitTimestamp,
 		}
-		if _, err := runIsolatedGitCmd(ctx, mirror.Dir, commitEnv,
+		if _, err := runIsolatedGitCmd(opCtx, mirror.Dir, commitEnv,
 			"commit", "-q", "--no-verify", "-m", title,
 		); err != nil {
 			markPreEffectFailed("git_commit_failed")
 			return PublishResult{}, security.UpstreamFailedError("cannot commit patched changes in mirror")
 		}
 		// Reject any .gitignore-induced verify-to-commit divergence before running verify or pushing.
-		statusOut, serr := runIsolatedGitCmd(ctx, mirror.Dir, nil, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching")
+		statusOut, serr := runIsolatedGitCmd(opCtx, mirror.Dir, nil, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching")
 		if serr != nil || len(bytes.TrimSpace(statusOut)) > 0 {
 			markPreEffectFailed("gitignore_divergence")
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
 			return PublishResult{}, security.PathDeniedError("mirror working tree contains uncommitted or ignored patch artifacts")
 		}
-		expectedSHA, err = headCommitSHA(ctx, mirror.Dir)
+		expectedSHA, err = headCommitSHA(opCtx, mirror.Dir)
 		if err != nil {
 			markPreEffectFailed("head_sha_failed")
 			return PublishResult{}, err
@@ -728,7 +758,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 
 		if len(verifyCmds) > 0 && !pub.Verified {
-			evidence, err = sandbox.VerifyPatch(ctx, verifyRunner, sandbox.VerifyPatchSpec{
+			evidence, err = sandbox.VerifyPatch(opCtx, verifyRunner, sandbox.VerifyPatchSpec{
 				RunID:       run.ID,
 				BaseRepoDir: mirror.Dir,
 				BaseCommit:  baseCommit,
@@ -740,24 +770,24 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 			})
 			if err != nil {
 				markPreEffectFailed("verify_failed")
-				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+				p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
 				return PublishResult{}, err
 			}
 		}
 
-		postVerifySHA, err := headCommitSHA(ctx, mirror.Dir)
+		postVerifySHA, err := headCommitSHA(opCtx, mirror.Dir)
 		if err != nil {
 			markPreEffectFailed("post_verify_sha_failed")
 			return PublishResult{}, err
 		}
 		if postVerifySHA != expectedSHA {
 			markPreEffectFailed("mirror_head_changed")
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
 			return PublishResult{}, security.GateBlockedError("mirror HEAD commit changed unexpectedly during verify")
 		}
 		if err := verifyMirrorGitConfigUnchanged(mirror.Dir, origGitCfg, origGitCfgPresent); err != nil {
 			markPreEffectFailed("mirror_config_changed")
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
 			return PublishResult{}, err
 		}
 
@@ -770,7 +800,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 		enteredExternalEffect = true
 
-		pushRes, err := p.Publisher.PushBranch(ctx, PushBranchRequest{
+		pushRes, err := p.Publisher.PushBranch(opCtx, PushBranchRequest{
 			WorkDir:       mirror.Dir,
 			Remote:        pushRemote,
 			Branch:        branch,
@@ -779,12 +809,12 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		})
 		if err != nil {
 			_ = transitionPub(domain.PublicationStatePushPending, "push_branch_failed")
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "error", p.Publisher.Name())
+			p.recordAudit(now, run.ID, prRepo, branch, "error", p.Publisher.Name())
 			return PublishResult{}, err
 		}
 		if strings.TrimSpace(pushRes.CommitSHA) != expectedSHA {
 			_ = transitionPub(domain.PublicationStateReconciliationRequired, "pushed_sha_mismatch")
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
 			return PublishResult{}, security.GateBlockedError("pushed commit SHA does not match verified commit")
 		}
 
@@ -801,8 +831,8 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 		enteredExternalEffect = true
 
-		prRes, err = p.Publisher.OpenPR(ctx, OpenPRRequest{
-			Repo:       effectiveRepo,
+		prRes, err = p.Publisher.OpenPR(opCtx, OpenPRRequest{
+			Repo:       prRepo,
 			Remote:     pushRemote,
 			HeadBranch: branch,
 			BaseBranch: baseBranch,
@@ -812,7 +842,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		})
 		if err != nil {
 			_ = transitionPub(domain.PublicationStatePRPending, "open_pr_failed")
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "error", p.Publisher.Name())
+			p.recordAudit(now, run.ID, prRepo, branch, "error", p.Publisher.Name())
 			return PublishResult{}, err
 		}
 
@@ -820,18 +850,13 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		pub.PRNumber = prRes.Number
 		pub.PRURL = prRes.URL
 		pub.PRDraft = prRes.Draft
+		// TransitionPublication(published) atomically commits pub.ReservationID into outbound_events.
 		if err := transitionPub(domain.PublicationStatePublished, ""); err != nil {
 			return PublishResult{}, err
 		}
 	}
 
-	if reservationID != "" {
-		if err := p.Store.FinalizePublishReservation(ctx, reservationID, true, nowFn().UTC()); err != nil {
-			return PublishResult{}, err
-		}
-	}
-	publishCommitted = true
-	p.recordAudit(now, run.ID, effectiveRepo, branch, "allow", p.Publisher.Name())
+	p.recordAudit(now, run.ID, prRepo, branch, "allow", p.Publisher.Name())
 
 	return publicationToResult(pub, scopeRep.Files), nil
 }
@@ -949,17 +974,53 @@ func resolveVerifyRunner(mode domain.RunMode, prepCfg domain.RepoConfig, req Pub
 	return runner, nil
 }
 
-func canonicalPublishTarget(repo, remote string) string {
-	r := strings.TrimSpace(remote)
-	if r != "" {
-		if !strings.Contains(r, "://") && !strings.Contains(r, "@") {
-			if abs, err := filepath.Abs(r); err == nil {
+func describePublisherTarget(pub Publisher) (apiBaseURL, recordsDir, defaultRepo string) {
+	switch p := pub.(type) {
+	case *GitHubPublisher:
+		api := strings.TrimRight(strings.TrimSpace(p.APIBaseURL), "/")
+		if api == "" {
+			api = defaultGitHubAPIURL
+		}
+		return api, "", strings.TrimSpace(p.DefaultRepo)
+	case *GitLocalPublisher:
+		rd := strings.TrimSpace(p.RecordsDir)
+		if rd != "" {
+			if abs, err := filepath.Abs(rd); err == nil {
+				rd = filepath.Clean(abs)
+			} else {
+				rd = filepath.Clean(rd)
+			}
+		}
+		return "", rd, ""
+	default:
+		return "", "", ""
+	}
+}
+
+func canonicalPublishTarget(repo, remote, apiBaseURL string) string {
+	normPathOrURL := func(raw string) string {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return ""
+		}
+		if !strings.Contains(trimmed, "://") && !strings.Contains(trimmed, "@") && (strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, ".")) {
+			if abs, err := filepath.Abs(trimmed); err == nil {
 				return filepath.Clean(abs)
 			}
 		}
-		return r
+		return strings.TrimRight(trimmed, "/")
 	}
-	return strings.TrimSpace(repo)
+	parts := make([]string, 0, 3)
+	if r := normPathOrURL(remote); r != "" {
+		parts = append(parts, "remote="+r)
+	}
+	if rp := normPathOrURL(repo); rp != "" {
+		parts = append(parts, "repo="+rp)
+	}
+	if api := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/"); api != "" {
+		parts = append(parts, "api="+api)
+	}
+	return strings.Join(parts, "|")
 }
 
 func newPublishReservationID() (string, error) {

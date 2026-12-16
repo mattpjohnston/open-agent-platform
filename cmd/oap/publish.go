@@ -232,6 +232,15 @@ func newPublishResumeCmd(rootOpts *rootOptions) *cobra.Command {
 			if !cmd.Flags().Changed("publisher") && target.Publisher != "" {
 				opts.publisherName = target.Publisher
 			}
+			if !cmd.Flags().Changed("github-api") && target.APIBaseURL != "" {
+				opts.githubAPI = target.APIBaseURL
+			}
+			if !cmd.Flags().Changed("github-repo") && target.Publisher == "github" && target.Repo != "" {
+				opts.githubRepo = target.Repo
+			}
+			if !cmd.Flags().Changed("records-dir") && target.RecordsDir != "" {
+				opts.recordsDir = target.RecordsDir
+			}
 			if !cmd.Flags().Changed("channel") && target.Channel != "" {
 				opts.channel = target.Channel
 			}

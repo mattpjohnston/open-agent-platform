@@ -99,6 +99,14 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 			}
 			if startVer < 5 {
 				_, _ = db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_publish_res_active_intent`)
+				if startVer == 4 {
+					// Seed duplicate active reservations for the same intent_digest (legal in v4)
+					// to prove v4 -> v5 migration reconciles duplicates cleanly instead of failing.
+					nowNs := now.UnixNano()
+					_, _ = db.ExecContext(ctx, `INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns) VALUES ('run-dup-v4', 'chore', 'succeeded', 'repo', 'exec', ?, ?)`, nowNs, nowNs)
+					_, _ = db.ExecContext(ctx, `INSERT INTO publish_reservations (id, run_id, channel, intent_digest, status, created_at_ns, updated_at_ns) VALUES ('res-dup-1', 'run-dup-v4', 'ch', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'reserved', ?, ?)`, nowNs, nowNs)
+					_, _ = db.ExecContext(ctx, `INSERT INTO publish_reservations (id, run_id, channel, intent_digest, status, created_at_ns, updated_at_ns) VALUES ('res-dup-2', 'run-dup-v4', 'ch', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'reserved', ?, ?)`, nowNs+1, nowNs+1)
+				}
 			}
 			if startVer < 4 {
 				_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS bench_variant_diffs`)
@@ -340,6 +348,81 @@ func TestBeginPublicationAttemptExclusiveLockAndStaleReservationRevalidation(t *
 	}
 	if _, _, err := st.BeginPublicationAttempt(ctx, winPub, "res-retry-2", "owner-retry", 5*time.Minute, budget, now.Add(4*time.Second)); !errors.Is(err, security.ErrGateBlocked) {
 		t.Fatalf("expected released reservation not to bypass saturated Chore pacing budget, got %v", err)
+	}
+
+	// Aged (>1h) reserved reservation must NOT bypass a saturated hourly Chore pacing budget.
+	later := now.Add(2 * time.Hour)
+	agedPub, _, err := st.BeginPublicationAttempt(ctx, domain.Publication{
+		ID:           "pub-aged-1",
+		RunID:        "run-pub-lock-1",
+		IntentDigest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		State:        domain.PublicationStatePrepared,
+		Mode:         domain.RunModeChore,
+		Publisher:    "git-local",
+		Channel:      "ch-aged",
+		HeadBranch:   "oap/aged-1",
+		BaseBranch:   "main",
+		BaseCommit:   "abc1234",
+		PatchSHA256:  patchSHA,
+		CreatedAt:    later,
+		UpdatedAt:    later,
+	}, "res-aged-1", "owner-aged-1", 5*time.Minute, budget, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReleasePublicationLock(ctx, agedPub.ID, "owner-aged-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Advance >1h so res-aged-1 ages out, then consume the 1/hr channel budget with another publish.
+	afterAge := later.Add(65 * time.Minute)
+	if err := st.RecordOutboundEvent(ctx, "ch-aged", "publish", "run-pub-lock-1", afterAge.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.BeginPublicationAttempt(ctx, agedPub, "res-aged-2", "owner-aged-2", 5*time.Minute, budget, afterAge); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected aged (>1h) reservation to be re-admitted and blocked against saturated pacing budget, got %v", err)
+	}
+
+	// Atomic SaveBenchReportWithDiffs replaces report and removes obsolete prior variant diffs.
+	benchNow := now.Add(4 * time.Hour)
+	rep1 := domain.BenchReport{
+		ID:             "bench-atomic-replace",
+		SourceRunID:    "run-pub-lock-1",
+		Repo:           "repo",
+		BaseCommit:     "abc1234",
+		CreatedAt:      benchNow,
+		OverallVerdict: domain.VerdictPass,
+		Variants: []domain.BenchVariantResult{
+			{Variant: "old-arm", RunID: "bench-atomic-replace-v0", Harness: "exec", Status: domain.RunStatusSucceeded, Verdict: domain.VerdictPass},
+			{Variant: "shared-arm", RunID: "bench-atomic-replace-v1", Harness: "exec", Status: domain.RunStatusSucceeded, Verdict: domain.VerdictPass},
+		},
+	}
+	if err := st.SaveBenchReportWithDiffs(ctx, rep1, map[string][]byte{
+		"old-arm":    []byte("diff --git a/old b/old\n+old\n"),
+		"shared-arm": []byte("diff --git a/s b/s\n+v1\n"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep2 := domain.BenchReport{
+		ID:             "bench-atomic-replace",
+		SourceRunID:    "run-pub-lock-1",
+		Repo:           "repo",
+		BaseCommit:     "abc1234",
+		CreatedAt:      benchNow.Add(time.Minute),
+		OverallVerdict: domain.VerdictFail,
+		Variants: []domain.BenchVariantResult{
+			{Variant: "shared-arm", RunID: "bench-atomic-replace-v0", Harness: "exec", Status: domain.RunStatusBlocked, Verdict: domain.VerdictFail},
+		},
+	}
+	if err := st.SaveBenchReportWithDiffs(ctx, rep2, map[string][]byte{
+		"shared-arm": []byte("diff --git a/s b/s\n+should-not-persist\n"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, foundOld, err := st.GetBenchVariantDiff(ctx, rep2.ID, "old-arm"); err != nil || foundOld {
+		t.Fatalf("expected removed variant diff to be deleted atomically, got found=%v err=%v", foundOld, err)
+	}
+	if _, foundBlocked, err := st.GetBenchVariantDiff(ctx, rep2.ID, "shared-arm"); err != nil || foundBlocked {
+		t.Fatalf("expected blocked replacement variant diff to be cleared atomically, got found=%v err=%v", foundBlocked, err)
 	}
 }
 

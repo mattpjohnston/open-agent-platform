@@ -219,6 +219,29 @@ CREATE TABLE IF NOT EXISTS bench_variant_diffs (
 `
 
 	sqliteMigrationV5 = `
+UPDATE publish_reservations
+SET status='released', updated_at_ns=created_at_ns
+WHERE status='reserved' AND intent_digest != ''
+  AND id NOT IN (
+    SELECT keep_id FROM (
+      SELECT COALESCE(
+        (SELECT p.reservation_id FROM publications p
+         WHERE p.intent_digest = pr.intent_digest
+           AND p.reservation_id != ''
+           AND EXISTS (
+             SELECT 1 FROM publish_reservations pr2
+             WHERE pr2.id = p.reservation_id AND pr2.status = 'reserved'
+           )
+         LIMIT 1),
+        (SELECT pr3.id FROM publish_reservations pr3
+         WHERE pr3.intent_digest = pr.intent_digest AND pr3.status = 'reserved'
+         ORDER BY pr3.created_at_ns DESC, pr3.id DESC LIMIT 1)
+      ) AS keep_id
+      FROM publish_reservations pr
+      WHERE pr.status='reserved' AND pr.intent_digest != ''
+      GROUP BY pr.intent_digest
+    )
+  );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_res_active_intent
 	ON publish_reservations(intent_digest)
 	WHERE status='reserved' AND intent_digest != '';
@@ -618,6 +641,8 @@ func ensureM7V5ColumnsConn(ctx context.Context, conn *sql.Conn) error {
 		{"gate_kind", `ALTER TABLE publications ADD COLUMN gate_kind TEXT NOT NULL DEFAULT ''`},
 		{"policy_digest", `ALTER TABLE publications ADD COLUMN policy_digest TEXT NOT NULL DEFAULT ''`},
 		{"canonical_target", `ALTER TABLE publications ADD COLUMN canonical_target TEXT NOT NULL DEFAULT ''`},
+		{"api_base_url", `ALTER TABLE publications ADD COLUMN api_base_url TEXT NOT NULL DEFAULT ''`},
+		{"records_dir", `ALTER TABLE publications ADD COLUMN records_dir TEXT NOT NULL DEFAULT ''`},
 		{"verify_commands_json", `ALTER TABLE publications ADD COLUMN verify_commands_json TEXT NOT NULL DEFAULT ''`},
 		{"verify_runner", `ALTER TABLE publications ADD COLUMN verify_runner TEXT NOT NULL DEFAULT ''`},
 		{"lock_owner", `ALTER TABLE publications ADD COLUMN lock_owner TEXT NOT NULL DEFAULT ''`},
@@ -627,6 +652,36 @@ func ensureM7V5ColumnsConn(ctx context.Context, conn *sql.Conn) error {
 			if _, err := conn.ExecContext(ctx, m.stmt); err != nil {
 				return err
 			}
+		}
+	}
+
+	jobRows, err := conn.QueryContext(ctx, `PRAGMA table_info(queued_jobs)`)
+	if err != nil {
+		return err
+	}
+	jobCols := make(map[string]bool)
+	for jobRows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := jobRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = jobRows.Close()
+			return scanErr
+		}
+		jobCols[name] = true
+	}
+	if err := jobRows.Err(); err != nil {
+		_ = jobRows.Close()
+		return err
+	}
+	_ = jobRows.Close()
+	if !jobCols["last_delivered_steer_seq"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE queued_jobs ADD COLUMN last_delivered_steer_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
 		}
 	}
 	return nil

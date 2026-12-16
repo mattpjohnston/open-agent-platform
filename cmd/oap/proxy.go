@@ -29,6 +29,7 @@ type proxyOptions struct {
 	placeholderToken      string
 	canaryEnv             string
 	usageOutPath          string
+	providerKinds         map[string]string
 }
 
 type proxyStartupInfo struct {
@@ -63,6 +64,7 @@ func newProxyCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder bearer/key token")
 	cmd.Flags().StringVar(&opts.canaryEnv, "canary-env", "", "optional host env var holding per-run canary token for MCP egress inspection")
 	cmd.Flags().StringVar(&opts.usageOutPath, "usage-out", "", "optional host file path to write JSON inference usage summary on shutdown")
+	cmd.Flags().StringToStringVar(&opts.providerKinds, "provider-kinds", nil, "optional credential-free provider parser mapping (name=anthropic|gemini|openai) when forwarding via --upstream-sock")
 
 	return cmd
 }
@@ -125,6 +127,7 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 	srv, err := proxy.NewServer(proxy.ServerConfig{
 		SocketPath:            opts.sockPath,
 		UpstreamSocketPath:    upstreamSock,
+		ProviderKinds:         opts.providerKinds,
 		Registry:              reg,
 		PlaceholderToken:      opts.placeholderToken,
 		Breaker:               breaker,

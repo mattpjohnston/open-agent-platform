@@ -231,12 +231,9 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 		return err
 	}
 	if !opts.follow || run.Status.IsTerminal() {
-		var events []domain.Event
-		if err := doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, eventsPath+"?after_seq=0", nil, &events); err != nil {
-			return err
-		}
-		if events == nil {
-			events = []domain.Event{}
+		events, perr := fetchAllRemoteEventsPaginated(cmd.Context(), opts.serverURL, token, eventsPath, 0)
+		if perr != nil {
+			return perr
 		}
 		if rootOpts.jsonOutput {
 			if opts.follow {
@@ -345,10 +342,9 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 		return security.UpstreamFailedError("remote log stream disconnected before run completed")
 	}
 
-	// Final catch-up read so events appended right at terminal completion are never missed.
-	var tail []domain.Event
-	if terr := doControlRequest(context.Background(), opts.serverURL, token, http.MethodGet,
-		eventsPath+"?after_seq="+strconv.FormatInt(lastSeq, 10), nil, &tail); terr != nil {
+	// Final paginated catch-up read so arbitrarily large transcripts (>4 MiB) never truncate.
+	tail, terr := fetchAllRemoteEventsPaginated(context.Background(), opts.serverURL, token, eventsPath, lastSeq)
+	if terr != nil {
 		return terr
 	}
 	for _, ev := range tail {
@@ -360,6 +356,33 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 		}
 	}
 	return nil
+}
+
+func fetchAllRemoteEventsPaginated(ctx context.Context, serverURL, token, eventsPath string, afterSeq int64) ([]domain.Event, error) {
+	const pageSize = 250
+	out := make([]domain.Event, 0)
+	cursor := afterSeq
+	for {
+		var page []domain.Event
+		reqPath := fmt.Sprintf("%s?after_seq=%d&limit=%d", eventsPath, cursor, pageSize)
+		if err := doControlRequest(ctx, serverURL, token, http.MethodGet, reqPath, nil, &page); err != nil {
+			return nil, err
+		}
+		if len(page) == 0 {
+			return out, nil
+		}
+		advanced := false
+		for _, ev := range page {
+			if ev.Seq > cursor {
+				out = append(out, ev)
+				cursor = ev.Seq
+				advanced = true
+			}
+		}
+		if len(page) < pageSize || !advanced {
+			return out, nil
+		}
+	}
 }
 
 func newDiffCmd(rootOpts *rootOptions) *cobra.Command {

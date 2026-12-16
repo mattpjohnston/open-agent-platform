@@ -1295,8 +1295,19 @@ func (s *SQLiteStore) VerifyWorkerLease(ctx context.Context, runID, workerID, le
 	return state == "leased" && gotWorker == workerID && gotLease == leaseID && !st.IsTerminal(), nil
 }
 
-// CompleteLeasedJob atomically verifies the active lease, persists diff artifacts, and commits terminal run state.
-func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, at time.Time) error {
+// CompleteLeasedJob atomically verifies the active lease, persists diff, usage, and snapshot
+// artifacts, and commits terminal run state + lease closure in a single SQLite IMMEDIATE transaction.
+func (s *SQLiteStore) CompleteLeasedJob(
+	ctx context.Context,
+	runID, workerID, leaseID string,
+	status domain.RunStatus,
+	exitCode int,
+	summary string,
+	diff []byte,
+	usage *domain.UsageSummary,
+	snap *domain.RunSnapshot,
+	at time.Time,
+) error {
 	if s == nil || s.db == nil {
 		return security.InvalidInputError("store is not initialized")
 	}
@@ -1317,6 +1328,39 @@ func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, le
 	}
 	if _, err := s.checkFieldsAndMapSecrets([]string{workerID, leaseID, summary}, nil); err != nil {
 		return err
+	}
+	var usageJSON string
+	if usage != nil && !usage.IsEmpty() {
+		if err := usage.Validate(); err != nil {
+			return security.InvalidInputError("invalid run usage summary")
+		}
+		raw, merr := json.Marshal(usage)
+		if merr != nil {
+			return security.InvalidInputError("cannot encode run usage summary")
+		}
+		if berr := s.backstop.Check(raw); berr != nil {
+			return berr
+		}
+		usageJSON = string(raw)
+	}
+	var (
+		hasSnap     bool
+		snapCmdJSON string
+		snapCfgJSON string
+	)
+	if snap != nil {
+		if snap.RunID != runID {
+			return security.InvalidInputError("snapshot run_id does not match completed run")
+		}
+		if err := snap.Validate(); err != nil {
+			return security.InvalidInputError("invalid run snapshot")
+		}
+		var serr error
+		snapCmdJSON, snapCfgJSON, serr = s.checkSnapshotSecrets(*snap)
+		if serr != nil {
+			return serr
+		}
+		hasSnap = true
 	}
 	if at.IsZero() {
 		at = time.Now().UTC()
@@ -1361,12 +1405,42 @@ func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, le
 			return err
 		}
 	}
+	if hasSnap {
+		const snapQ = `INSERT INTO run_snapshots (run_id, repo, base_commit, mode, harness, runner, command_json, prompt, verify_cmd, repo_config_json, recorded_at_ns)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(run_id) DO UPDATE SET
+	repo=excluded.repo,
+	base_commit=excluded.base_commit,
+	mode=excluded.mode,
+	harness=excluded.harness,
+	runner=excluded.runner,
+	command_json=excluded.command_json,
+	prompt=excluded.prompt,
+	verify_cmd=excluded.verify_cmd,
+	repo_config_json=excluded.repo_config_json,
+	recorded_at_ns=excluded.recorded_at_ns`
+		if _, err := tx.ExecContext(ctx, snapQ,
+			snap.RunID, snap.Repo, snap.BaseCommit, string(snap.Mode), snap.Harness, snap.Runner,
+			snapCmdJSON, snap.Prompt, snap.VerifyCmd, snapCfgJSON, snap.RecordedAt.UTC().UnixNano(),
+		); err != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run snapshot")
+		}
+	}
 
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE runs SET status=?, exit_code=?, summary=?, worker_id=?, updated_at_ns=? WHERE id=?`,
-		string(status), exitCode, summary, workerID, at.UTC().UnixNano(), runID,
-	); err != nil {
-		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update run completion")
+	if usageJSON != "" {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE runs SET status=?, exit_code=?, summary=?, worker_id=?, usage_json=?, updated_at_ns=? WHERE id=?`,
+			string(status), exitCode, summary, workerID, usageJSON, at.UTC().UnixNano(), runID,
+		); err != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update run completion")
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE runs SET status=?, exit_code=?, summary=?, worker_id=?, updated_at_ns=? WHERE id=?`,
+			string(status), exitCode, summary, workerID, at.UTC().UnixNano(), runID,
+		); err != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update run completion")
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=?`, runID); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close completed job lease")
@@ -1375,6 +1449,54 @@ func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, le
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit job completion")
 	}
 	return nil
+}
+
+// AckWorkerSteer durably advances last_delivered_steer_seq for an active worker lease after
+// the worker confirms acceptance of a steer message.
+func (s *SQLiteStore) AckWorkerSteer(ctx context.Context, runID, workerID, leaseID string, steerSeq int64) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return err
+	}
+	if steerSeq <= 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE queued_jobs SET last_delivered_steer_seq = CASE WHEN last_delivered_steer_seq < ? THEN ? ELSE last_delivered_steer_seq END
+		 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+		steerSeq, steerSeq, runID, workerID, leaseID,
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot record steer delivery watermark")
+	}
+	return nil
+}
+
+// GetLeasedDeliveredSteerSeq returns the durable highest steer sequence acknowledged by workerID/leaseID.
+func (s *SQLiteStore) GetLeasedDeliveredSteerSeq(ctx context.Context, runID, workerID, leaseID string) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return 0, err
+	}
+	var seq int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT last_delivered_steer_seq FROM queued_jobs WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+		runID, workerID, leaseID,
+	).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read steer delivery watermark")
+	}
+	return seq, nil
 }
 
 // CancelRunIfUnleased cancels non-leased runs atomically or returns the active worker/lease holding the run.
@@ -2159,5 +2281,5 @@ func (s *SQLiteStore) ArmUnboundedLeases(ctx context.Context, expiresAt time.Tim
 // BlockLeasedRun transitions an active leased run to blocked without persisting any diff,
 // used when inbound worker frames are rejected by SecretBackstop.
 func (s *SQLiteStore) BlockLeasedRun(ctx context.Context, runID, workerID, leaseID, summary string, at time.Time) error {
-	return s.CompleteLeasedJob(ctx, runID, workerID, leaseID, domain.RunStatusBlocked, 1, summary, nil, at)
+	return s.CompleteLeasedJob(ctx, runID, workerID, leaseID, domain.RunStatusBlocked, 1, summary, nil, nil, nil, at)
 }

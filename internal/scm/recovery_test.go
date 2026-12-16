@@ -710,4 +710,35 @@ func TestPublishConcurrentExclusiveLockResumeAfterBaseAdvanceAndGitLocalIsolatio
 	if err != nil || okGamma {
 		t.Fatalf("expected FindOpenPR for unrelated repo gamma to miss, got ok=%v pr=%+v err=%v", okGamma, foundGamma, err)
 	}
+
+	// Idempotent cross-process OpenPR for identical (repo, remote, head, base) returns existing receipt.
+	prBRetry, err := pubProcA.OpenPR(ctx, scm.OpenPRRequest{
+		Repo:       "/repos/beta",
+		Remote:     "/remotes/beta.git",
+		HeadBranch: "oap/shared-branch",
+		BaseBranch: "main",
+		Title:      "PR for beta retry",
+		Draft:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prBRetry.ID != prB.ID || prBRetry.Number != prB.Number {
+		t.Fatalf("expected idempotent cross-process OpenPR to return %+v, got %+v", prB, prBRetry)
+	}
+
+	// Legacy GitLocal record missing repo/remote MUST NOT match an unrelated repository.
+	if err := os.WriteFile(filepath.Join(sharedDir, "local-pr-999.json"),
+		[]byte(`{"id":"local-pr-999","number":999,"url":"local://pr/999","draft":true,"head_branch":"oap/legacy-branch","base_branch":"main"}`+"\n"),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, okLegacy, err := pubProcA.FindOpenPR(ctx, scm.OpenPRRequest{
+		Repo:       "/repos/unrelated",
+		Remote:     "/remotes/unrelated.git",
+		HeadBranch: "oap/legacy-branch",
+		BaseBranch: "main",
+	}); err != nil || okLegacy {
+		t.Fatalf("legacy GitLocal record without repo/remote must not wildcard-match unrelated repo, got ok=%v err=%v", okLegacy, err)
+	}
 }

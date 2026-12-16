@@ -20,6 +20,7 @@ import (
 const (
 	defaultVerifyPatchTimeout = 5 * time.Minute
 	maxVerifyOutputBytes      = 1 << 20
+	verifyScanOverlapBytes    = 4096
 )
 
 // VerifyPatchSpec configures credential-free offline verification of a verified diff
@@ -37,11 +38,27 @@ type VerifyPatchSpec struct {
 }
 
 type boundedVerifyBuffer struct {
-	buf bytes.Buffer
-	max int
+	buf      bytes.Buffer
+	max      int
+	backstop *security.SecretBackstop
+	overlap  []byte
+	secErr   error
 }
 
 func (b *boundedVerifyBuffer) Write(p []byte) (int, error) {
+	if b.backstop != nil && b.secErr == nil && len(p) > 0 {
+		combined := make([]byte, len(b.overlap)+len(p))
+		copy(combined, b.overlap)
+		copy(combined[len(b.overlap):], p)
+		if err := b.backstop.Check(combined); err != nil {
+			b.secErr = err
+		}
+		if len(combined) > verifyScanOverlapBytes {
+			b.overlap = append(b.overlap[:0], combined[len(combined)-verifyScanOverlapBytes:]...)
+		} else {
+			b.overlap = append(b.overlap[:0], combined...)
+		}
+	}
 	rem := b.max - b.buf.Len()
 	if rem > 0 {
 		if len(p) > rem {
@@ -147,14 +164,20 @@ func VerifyPatch(ctx context.Context, runner Runner, spec VerifyPatchSpec) (doma
 		"TMPDIR=/tmp",
 	}
 	for _, verifyCmd := range cmds {
-		stdout := &boundedVerifyBuffer{max: maxVerifyOutputBytes}
-		stderr := &boundedVerifyBuffer{max: maxVerifyOutputBytes}
+		stdout := &boundedVerifyBuffer{max: maxVerifyOutputBytes, backstop: backstop}
+		stderr := &boundedVerifyBuffer{max: maxVerifyOutputBytes, backstop: backstop}
 		exitCode, execErr := runner.Exec(verifyCtx, inst, ExecRequest{
 			Argv:   []string{"sh", "-c", verifyCmd},
 			Env:    execEnv,
 			Stdout: stdout,
 			Stderr: stderr,
 		})
+		if stdout.secErr != nil {
+			return domain.VerifyEvidence{}, stdout.secErr
+		}
+		if stderr.secErr != nil {
+			return domain.VerifyEvidence{}, stderr.secErr
+		}
 		if serr := backstop.Check(stdout.buf.Bytes()); serr != nil {
 			return domain.VerifyEvidence{}, serr
 		}

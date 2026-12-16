@@ -30,8 +30,8 @@
        (> worker_seq last_seq)))
 
 ; Run statuses: 0=pending, 1=running, 2=succeeded, 3=failed, 4=cancelled, 5=blocked
-(define-fun secret_rejected_frame_outcome ((has_secret Bool) (lease_valid Bool)) Int
-  (ite (and has_secret lease_valid) 5 1))
+(define-fun secret_block_ack_allowed ((has_secret Bool) (lease_valid Bool) (persist_ok Bool) (final_status Int)) Bool
+  (and has_secret lease_valid persist_ok (= final_status 5)))
 
 ; Property 1: While now < lease_expires_at, a disconnected worker's lease is NEVER reapable.
 (push)
@@ -72,10 +72,13 @@
 (check-sat)
 (pop)
 
-; Property 4: A secret-rejected inbound frame for a valid active lease ALWAYS transitions
-; the run to blocked (5), never leaving it running (1).
+; Property 4: A secret-rejected inbound frame for a valid active lease NEVER receives
+; ResultAcked unless durable persistence committed terminal blocked (5) status.
 (push)
-(assert (not (= (secret_rejected_frame_outcome true true) 5)))
+(declare-const persist_ok Bool)
+(declare-const final_status Int)
+(assert (or (not persist_ok) (not (= final_status 5))))
+(assert (secret_block_ack_allowed true true persist_ok final_status))
 (check-sat)
 (pop)
 

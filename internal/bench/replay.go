@@ -249,21 +249,14 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 	if err := report.Validate(); err != nil {
 		return domain.BenchReport{}, security.InvalidInputError("invalid bench report generated")
 	}
-	if err := r.store.SaveBenchReport(ctx, report); err != nil {
-		return domain.BenchReport{}, err
-	}
-	// Persist variant diffs strictly AFTER saving the report and clear stale diffs
-	// for blocked/empty arms so reused BenchIDs never retain obsolete patches.
+	diffMap := make(map[string][]byte, len(results))
 	for i := range results {
 		if results[i].Status != domain.RunStatusBlocked && len(variantDiffs[i]) > 0 {
-			if err := r.store.SaveBenchVariantDiff(ctx, benchID, results[i].Variant, variantDiffs[i]); err != nil {
-				return domain.BenchReport{}, err
-			}
-		} else {
-			if err := r.store.DeleteBenchVariantDiff(ctx, benchID, results[i].Variant); err != nil {
-				return domain.BenchReport{}, err
-			}
+			diffMap[results[i].Variant] = variantDiffs[i]
 		}
+	}
+	if err := r.store.SaveBenchReportWithDiffs(ctx, report, diffMap); err != nil {
+		return domain.BenchReport{}, err
 	}
 	return report, nil
 }

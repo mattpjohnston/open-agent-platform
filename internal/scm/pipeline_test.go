@@ -952,3 +952,37 @@ func TestPublishPipelineConcurrentChorePacingAtomic(t *testing.T) {
 		t.Fatalf("atomic chore pacing budget=1 must admit exactly 1 of %d racers; succeeded=%d blocked=%d", racers, succeeded.Load(), blocked.Load())
 	}
 }
+
+func TestPublishVerifyDetectsSecretBeyond1MiBOutput(t *testing.T) {
+	ctx := context.Background()
+	bare := initSeededOriginRepo(t)
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	patch := []byte("diff --git a/internal/app/app.go b/internal/app/app.go\n--- a/internal/app/app.go\n+++ b/internal/app/app.go\n@@ -1 +1,2 @@\n package app\n+// over-1mb-verify\n")
+	seedRunAndDiff(t, st, "run-verify-big", domain.RunModeCraft, domain.RunStatusSucceeded, bare, patch)
+
+	pipe := &PublishPipeline{
+		Store: st,
+		Publisher: &GitLocalPublisher{
+			RecordsDir: t.TempDir(),
+			Backstop:   security.NewSecretBackstop(),
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC) },
+	}
+	// Synthesize realistic-length GitHub token strictly at runtime AFTER >1 MiB of benign output.
+	verifyCmd := `python3 -c 'import sys; sys.stdout.write("ok\n" * 400000); sys.stdout.write("ghp_" + "Ab12Cd34Ef" * 4 + "\n")'`
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-verify-big",
+		Remote:        bare,
+		Branch:        "oap/verify-big",
+		VerifyRunner:  "direct",
+		VerifyCommand: verifyCmd,
+		Draft:         true,
+	}); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected ErrSecretDetected for secret emitted after 1 MiB of verify output, got %v", err)
+	}
+}

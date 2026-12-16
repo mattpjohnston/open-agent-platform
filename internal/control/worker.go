@@ -77,17 +77,21 @@ type workerLease struct {
 	cancel  context.CancelFunc
 	steerCh chan domain.SteerMessage
 
-	running       bool
-	resumed       bool
-	started       bool
-	sentStart     bool
-	nextEventSeq  int64
-	ackedEventSeq int64
-	sentEventSeq  int64
-	droppedEvents int64
-	pendingEvents []bufferedWorkerEvent
-	pendingResult *JobResult
-	sentResult    bool
+	running              bool
+	resumed              bool
+	started              bool
+	sentStart            bool
+	startAcked           bool
+	startAckedCh         chan struct{}
+	lastAcceptedSteerSeq int64
+	pendingSteerAcks     []int64
+	nextEventSeq         int64
+	ackedEventSeq        int64
+	sentEventSeq         int64
+	droppedEvents        int64
+	pendingEvents        []bufferedWorkerEvent
+	pendingResult        *JobResult
+	sentResult           bool
 }
 
 // Worker connects outbound over WebSocket to ServerURL, executes jobs concurrently,
@@ -301,6 +305,16 @@ func (w *Worker) drainOutboxBatch() []WSMessage {
 				LeaseID: l.leaseID,
 			})
 			l.sentStart = true
+		}
+		if len(l.pendingSteerAcks) > 0 {
+			for _, stSeq := range l.pendingSteerAcks {
+				msgs = append(msgs, WSMessage{
+					Type:    wsMsgJobAck,
+					LeaseID: l.leaseID,
+					Ack:     &JobAck{RunID: l.runID, LeaseID: l.leaseID, SteerSeq: stSeq},
+				})
+			}
+			l.pendingSteerAcks = nil
 		}
 		for i := range l.pendingEvents {
 			be := l.pendingEvents[i]
@@ -626,6 +640,12 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			freedSpace := false
 			w.mu.Lock()
 			if l, ok := w.leases[key]; ok {
+				if msg.Ack.StartAcked && !l.startAcked {
+					l.startAcked = true
+					if l.startAckedCh != nil {
+						close(l.startAckedCh)
+					}
+				}
 				if msg.Ack.EventSeq > l.ackedEventSeq {
 					l.ackedEventSeq = msg.Ack.EventSeq
 					before := len(l.pendingEvents)
@@ -696,12 +716,13 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 				continue
 			}
 			lease := &workerLease{
-				runID:   job.RunID,
-				leaseID: job.LeaseID,
-				cancel:  jobCancel,
-				steerCh: steerCh,
-				running: true,
-				resumed: true,
+				runID:        job.RunID,
+				leaseID:      job.LeaseID,
+				cancel:       jobCancel,
+				steerCh:      steerCh,
+				startAckedCh: make(chan struct{}),
+				running:      true,
+				resumed:      true,
 			}
 			w.leases[key] = lease
 			w.activeByRun[job.RunID] = lease
@@ -716,13 +737,37 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			if msg.Steer == nil {
 				continue
 			}
+			var ackLease *workerLease
+			var ackSeq int64
 			w.mu.Lock()
 			lease, exists := w.activeByRun[msg.Steer.RunID]
 			running := exists && lease.running
+			leaseMatches := running && (msg.LeaseID == "" || lease.leaseID == "" || msg.LeaseID == lease.leaseID)
+			duplicate := leaseMatches && msg.Steer.Seq > 0 && msg.Steer.Seq <= lease.lastAcceptedSteerSeq
+			if duplicate {
+				lease.pendingSteerAcks = append(lease.pendingSteerAcks, msg.Steer.Seq)
+				ackLease = lease
+			}
 			w.mu.Unlock()
-			if running && (msg.LeaseID == "" || lease.leaseID == "" || msg.LeaseID == lease.leaseID) {
+			if duplicate && ackLease != nil {
+				w.signalOutbox()
+				continue
+			}
+			if leaseMatches {
 				select {
 				case lease.steerCh <- *msg.Steer:
+					if msg.Steer.Seq > 0 {
+						w.mu.Lock()
+						if msg.Steer.Seq > lease.lastAcceptedSteerSeq {
+							lease.lastAcceptedSteerSeq = msg.Steer.Seq
+						}
+						lease.pendingSteerAcks = append(lease.pendingSteerAcks, msg.Steer.Seq)
+						ackSeq = msg.Steer.Seq
+						w.mu.Unlock()
+						if ackSeq > 0 {
+							w.signalOutbox()
+						}
+					}
 				default:
 					w.enqueueLeaseEvent(sessCtx, lease, domain.Event{
 						RunID:   msg.Steer.RunID,
@@ -783,7 +828,17 @@ func (w *Worker) executeAssignedJob(
 		return
 	}
 
+	// Require durable server acknowledgment of job_start (pending -> running) before
+	// launching execution so a lost start frame + lease expiry can never cause duplicate execution.
 	w.markLeaseStarted(lease)
+	if lease.startAckedCh != nil {
+		select {
+		case <-lease.startAckedCh:
+		case <-jobCtx.Done():
+			sendCancelled()
+			return
+		}
+	}
 
 	exec, err := w.cfg.Executor.StartJob(jobCtx, job)
 	if err != nil {
@@ -951,28 +1006,29 @@ type LocalSandboxExecutor struct {
 }
 
 type localJobExec struct {
-	runID          string
-	runner         sandbox.Runner
-	inst           *sandbox.Instance
-	adapter        harness.Adapter
-	sess           *harness.Session
-	runCtx         context.Context
-	verifyCmd      string
-	backstop       *security.SecretBackstop
-	canary         *security.Canary
-	eventsCh       chan domain.Event
-	runDone        chan struct{}
-	eventsAttached atomic.Bool
-	runExitCode    int
-	runSummary     string
-	runErr         error
-	stopWatch      chan struct{}
-	watchDone      chan struct{}
-	cleanupFunc    func()
-	readUsage      func() domain.UsageSummary
-	snapshot       *domain.RunSnapshot
-	usageMu        sync.Mutex
-	usage          *domain.UsageSummary
+	runID               string
+	runner              sandbox.Runner
+	inst                *sandbox.Instance
+	adapter             harness.Adapter
+	sess                *harness.Session
+	runCtx              context.Context
+	verifyCmd           string
+	backstop            *security.SecretBackstop
+	canary              *security.Canary
+	eventsCh            chan domain.Event
+	runDone             chan struct{}
+	eventsAttached      atomic.Bool
+	droppedBeforeAttach atomic.Int64
+	runExitCode         int
+	runSummary          string
+	runErr              error
+	stopWatch           chan struct{}
+	watchDone           chan struct{}
+	cleanupFunc         func()
+	readUsage           func() domain.UsageSummary
+	snapshot            *domain.RunSnapshot
+	usageMu             sync.Mutex
+	usage               *domain.UsageSummary
 }
 
 // StartJob resolves the repo path safely, refuses any .mcp.json file, loads repo policy,
@@ -1253,7 +1309,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		}
 	}
 
-	eventsCh := make(chan domain.Event, 256)
+	eventsCh := make(chan domain.Event, 512)
 	runDone := make(chan struct{})
 	keepUsageDir = true
 	execHandle := &localJobExec{
@@ -1362,12 +1418,22 @@ func (e *LocalSandboxExecutor) resolveRepoDir(repo string) (string, error) {
 
 func (l *localJobExec) emitEvent(ev domain.Event) {
 	if l.eventsAttached.Load() {
+		if dropped := l.droppedBeforeAttach.Swap(0); dropped > 0 {
+			l.eventsCh <- domain.Event{
+				RunID:     l.runID,
+				Type:      "events.dropped",
+				Timestamp: time.Now().UTC(),
+				Summary:   fmt.Sprintf("%d events dropped before subscriber attached", dropped),
+				Metadata:  map[string]string{"dropped": strconv.FormatInt(dropped, 10)},
+			}
+		}
 		l.eventsCh <- ev
 		return
 	}
 	select {
 	case l.eventsCh <- ev:
 	default:
+		l.droppedBeforeAttach.Add(1)
 	}
 }
 
@@ -1411,11 +1477,24 @@ func (l *localJobExec) Wait() (int, string, []byte, error) {
 		}
 	}()
 	<-l.runDone
+	if isLocalSecurityBlockErr(l.runErr) {
+		// Never overwrite a definitive security-blocked outcome with diff extraction errors
+		// and never extract a diff for a blocked execution.
+		return l.runExitCode, l.runSummary, nil, l.runErr
+	}
 	patch, diffErr := l.runner.ExtractDiff(context.Background(), l.inst)
 	if diffErr != nil {
-		return l.runExitCode, "", nil, diffErr
+		return l.runExitCode, "", nil, errors.Join(l.runErr, diffErr)
 	}
 	return l.runExitCode, l.runSummary, patch, l.runErr
+}
+
+func isLocalSecurityBlockErr(err error) bool {
+	return errors.Is(err, security.ErrCanaryLeak) ||
+		errors.Is(err, security.ErrSecretDetected) ||
+		errors.Is(err, security.ErrMCPDenied) ||
+		errors.Is(err, security.ErrSymlinkEscape) ||
+		errors.Is(err, security.ErrPathDenied)
 }
 
 func (l *localJobExec) runSandboxedVerify() (int, error) {
@@ -1448,6 +1527,13 @@ func (l *localJobExec) runSandboxedVerify() (int, error) {
 	}
 	var blockErr error
 	for ev := range execAdapter.Events(sess) {
+		if ev.Type == "security.redacted" || strings.HasPrefix(ev.Type, "security.") {
+			if blockErr == nil {
+				blockErr = security.SecretBlockedError("verify_output", "raw")
+			}
+			l.emitEvent(ev)
+			continue
+		}
 		if l.backstop != nil {
 			if err := l.backstop.Check([]byte(ev.Summary)); err != nil && blockErr == nil {
 				blockErr = err

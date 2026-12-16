@@ -220,7 +220,15 @@ func (s *Server) parseUsageForForwardedProvider(providerName string, body []byte
 			return prov.ParseUsage(body)
 		}
 	}
-	switch strings.ToLower(strings.TrimSpace(providerName)) {
+	kind := strings.ToLower(strings.TrimSpace(providerName))
+	if len(s.cfg.ProviderKinds) > 0 {
+		if mapped, ok := s.cfg.ProviderKinds[providerName]; ok && strings.TrimSpace(mapped) != "" {
+			kind = strings.ToLower(strings.TrimSpace(mapped))
+		} else if mapped, ok := s.cfg.ProviderKinds[kind]; ok && strings.TrimSpace(mapped) != "" {
+			kind = strings.ToLower(strings.TrimSpace(mapped))
+		}
+	}
+	switch kind {
 	case "anthropic":
 		return parseAnthropicUsage(body)
 	case "gemini":
