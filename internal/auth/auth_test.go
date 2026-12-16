@@ -18,6 +18,8 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -816,4 +818,569 @@ func FuzzOIDCVerifyToken(f *testing.F) {
 		}
 		_, _ = v.VerifyToken(context.Background(), tok)
 	})
+}
+
+func TestOIDCBrowserFlowPKCESessionsAndRevocation(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "k-browser-1"
+	nowTime := time.Now().UTC().Truncate(time.Second)
+	var mu sync.Mutex
+	curTime := nowTime
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curTime
+	}
+
+	var issuerURL string
+	var codeMeta = make(map[string]struct {
+		challenge string
+		nonce     string
+		redirect  string
+	})
+	var returnBadNonce atomic.Bool
+
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 issuerURL,
+				"jwks_uri":               issuerURL + "/jwks",
+				"authorization_endpoint": issuerURL + "/authorize",
+				"token_endpoint":         issuerURL + "/token",
+			})
+		case "/jwks":
+			w.Header().Set("Content-Type", "application/json")
+			eBytes := big.NewInt(int64(priv.E)).Bytes()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA",
+					"use": "sig",
+					"alg": "RS256",
+					"kid": kid,
+					"n":   b64u(priv.N.Bytes()),
+					"e":   b64u(eBytes),
+				}},
+			})
+		case "/token":
+			_ = r.ParseForm()
+			code := r.FormValue("code")
+			verifierStr := r.FormValue("code_verifier")
+			mu.Lock()
+			entry, ok := codeMeta[code]
+			mu.Unlock()
+			if !ok {
+				http.Error(w, "bad code", http.StatusBadRequest)
+				return
+			}
+			sum := sha256.Sum256([]byte(verifierStr))
+			if b64u(sum[:]) != entry.challenge {
+				http.Error(w, "pkce mismatch", http.StatusBadRequest)
+				return
+			}
+			nonce := entry.nonce
+			if returnBadNonce.Load() {
+				nonce = "wrong-nonce"
+			}
+			idTok := signJWTWithAlg(t, "RS256", kid, map[string]any{
+				"iss":    issuerURL,
+				"aud":    "oap-ui",
+				"sub":    "bob@example.com",
+				"email":  "bob@example.com",
+				"groups": []string{"ops"},
+				"nonce":  nonce,
+				"iat":    nowFn().Unix(),
+				"exp":    nowFn().Add(5 * time.Minute).Unix(),
+			}, priv)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token_type": "Bearer",
+				"id_token":   idTok,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idp.Close()
+	issuerURL = idp.URL
+
+	verifier, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:     issuerURL,
+		Audience:      "oap-ui",
+		AllowedGroups: []string{"ops"},
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{IssuerURL: issuerURL, ClientID: "oap-ui", RedirectURL: "http://127.0.0.1:8080/auth/callback"}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput without verifier, got %v", err)
+	}
+	if _, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{IssuerURL: issuerURL, ClientID: "oap-ui", RedirectURL: "http://127.0.0.1:8080/auth/callback", SessionSecret: []byte("too-short"), Verifier: verifier}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for short session secret, got %v", err)
+	}
+	if _, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{IssuerURL: issuerURL, ClientID: "oap-ui", RedirectURL: "http://example.com/auth/callback", Verifier: verifier}); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied for non-HTTPS non-loopback redirect URL, got %v", err)
+	}
+
+	secretBytes := []byte(synthAuthToken(t, "oap-sess-secret-") + synthAuthToken(t, "pad-"))
+	flow, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+		IssuerURL:     issuerURL,
+		ClientID:      "oap-ui",
+		RedirectURL:   "http://127.0.0.1:9090/auth/callback",
+		SessionTTL:    2 * time.Hour,
+		SessionSecret: secretBytes,
+		Verifier:      verifier,
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flow.SecureCookies() || flow.SessionMaxAgeSeconds() != 7200 || flow.RedirectOrigin() != "http://127.0.0.1:9090" {
+		t.Fatalf("unexpected cookie metadata: secure=%v maxAge=%d origin=%q", flow.SecureCookies(), flow.SessionMaxAgeSeconds(), flow.RedirectOrigin())
+	}
+
+	ctx := context.Background()
+	startFlow := func(code string) (string, string) {
+		t.Helper()
+		authURL, fc, serr := flow.StartLogin(ctx)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if _, _, ok := flow.AuthenticateSession(fc); ok {
+			t.Fatal("flow cookie must not be accepted as a session cookie")
+		}
+		parsedAuth, perr := url.Parse(authURL)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		q := parsedAuth.Query()
+		if q.Get("code_challenge_method") != "S256" || q.Get("state") == "" || q.Get("nonce") == "" {
+			t.Fatalf("unexpected OIDC auth URL parameters: %s", authURL)
+		}
+		mu.Lock()
+		codeMeta[code] = struct {
+			challenge string
+			nonce     string
+			redirect  string
+		}{challenge: q.Get("code_challenge"), nonce: q.Get("nonce"), redirect: q.Get("redirect_uri")}
+		mu.Unlock()
+		return q.Get("state"), fc
+	}
+
+	state1, flowCookie1 := startFlow("code-bad-nonce")
+	if _, _, _, err := flow.CompleteLogin(ctx, "code-bad-nonce", "tampered-state", flowCookie1); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied on state mismatch, got %v", err)
+	}
+
+	returnBadNonce.Store(true)
+	if _, _, _, err := flow.CompleteLogin(ctx, "code-bad-nonce", state1, flowCookie1); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied on nonce mismatch, got %v", err)
+	}
+	returnBadNonce.Store(false)
+
+	// Consumed flow cookie must not be replayable even with valid nonce.
+	if _, _, _, err := flow.CompleteLogin(ctx, "code-bad-nonce", state1, flowCookie1); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied when replaying consumed flow cookie, got %v", err)
+	}
+
+	state2, flowCookie2 := startFlow("code-valid-1")
+	principal, sessCookie, csrfTok, err := flow.CompleteLogin(ctx, "code-valid-1", state2, flowCookie2)
+	if err != nil {
+		t.Fatalf("CompleteLogin failed: %v", err)
+	}
+	if principal.Subject != "bob@example.com" || csrfTok == "" || sessCookie == "" {
+		t.Fatalf("unexpected session result: principal=%+v csrf=%q", principal, csrfTok)
+	}
+	if _, _, _, err := flow.CompleteLogin(ctx, "code-valid-1", state2, flowCookie2); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied when replaying succeeded flow cookie, got %v", err)
+	}
+
+	gotP, gotCSRF, ok := flow.AuthenticateSession(sessCookie)
+	if !ok || gotP.Subject != "bob@example.com" || gotCSRF != csrfTok {
+		t.Fatalf("AuthenticateSession failed: ok=%v p=%+v csrf=%q", ok, gotP, gotCSRF)
+	}
+
+	// Revoking session cookie must invalidate it immediately.
+	flow.RevokeSession(sessCookie)
+	if _, _, ok := flow.AuthenticateSession(sessCookie); ok {
+		t.Fatal("expected revoked session cookie to fail authentication")
+	}
+
+	// Second login becomes invalid once SessionTTL expires.
+	state3, flowCookie3 := startFlow("code-valid-2")
+	_, sess2, _, err := flow.CompleteLogin(ctx, "code-valid-2", state3, flowCookie3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	curTime = curTime.Add(3 * time.Hour)
+	mu.Unlock()
+	if _, _, ok := flow.AuthenticateSession(sess2); ok {
+		t.Fatal("expected expired session cookie to fail authentication")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func jsonHTTPResponse(status int, payload any) *http.Response {
+	raw, _ := json.Marshal(payload)
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(string(raw))),
+	}
+}
+
+func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		issuerHTTPS = "https://idp.example.com"
+		kid         = "k-ed-hardening"
+	)
+
+	var (
+		mu            sync.Mutex
+		curTime       = time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+		nonces        = make(map[string]string)
+		audOverride   any
+		azpOverride   string
+		downgrade     atomic.Bool
+		blockExchange chan struct{}
+		exchangeHit   chan struct{}
+	)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curTime
+	}
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/.well-known/openid-configuration":
+				if downgrade.Load() {
+					httpLoopback := "http://127.0.0.1:8080"
+					return jsonHTTPResponse(http.StatusOK, map[string]any{
+						"issuer":                 issuerHTTPS,
+						"jwks_uri":               httpLoopback + "/jwks",
+						"authorization_endpoint": httpLoopback + "/authorize",
+						"token_endpoint":         httpLoopback + "/token",
+					}), nil
+				}
+				return jsonHTTPResponse(http.StatusOK, map[string]any{
+					"issuer":                 issuerHTTPS,
+					"jwks_uri":               issuerHTTPS + "/jwks",
+					"authorization_endpoint": issuerHTTPS + "/authorize",
+					"token_endpoint":         issuerHTTPS + "/token",
+				}), nil
+			case "/jwks":
+				return jsonHTTPResponse(http.StatusOK, map[string]any{
+					"keys": []map[string]any{{
+						"kty": "OKP",
+						"crv": "Ed25519",
+						"use": "sig",
+						"alg": "EdDSA",
+						"kid": kid,
+						"x":   b64u(edPub),
+					}},
+				}), nil
+			case "/token":
+				bodyBytes, _ := io.ReadAll(r.Body)
+				form, _ := url.ParseQuery(string(bodyBytes))
+				code := form.Get("code")
+				mu.Lock()
+				nonce, knownCode := nonces[code]
+				aud := audOverride
+				azp := azpOverride
+				blk := blockExchange
+				hit := exchangeHit
+				mu.Unlock()
+				if !knownCode {
+					return jsonHTTPResponse(http.StatusBadRequest, map[string]string{"error": "invalid_grant"}), nil
+				}
+				if blk != nil {
+					if hit != nil {
+						select {
+						case hit <- struct{}{}:
+						default:
+						}
+					}
+					<-blk
+				}
+				if aud == nil {
+					aud = "oap-browser-client"
+				}
+				claims := map[string]any{
+					"iss":    issuerHTTPS,
+					"aud":    aud,
+					"sub":    "carol@example.com",
+					"groups": []string{"ops"},
+					"nonce":  nonce,
+					"iat":    nowFn().Unix(),
+					"exp":    nowFn().Add(5 * time.Minute).Unix(),
+				}
+				if azp != "" {
+					claims["azp"] = azp
+				}
+				idTok := signJWTWithAlg(t, "EdDSA", kid, claims, edPriv)
+				return jsonHTTPResponse(http.StatusOK, map[string]any{
+					"token_type": "Bearer",
+					"id_token":   idTok,
+				}), nil
+			default:
+				return jsonHTTPResponse(http.StatusNotFound, map[string]string{"error": "not_found"}), nil
+			}
+		}),
+	}
+
+	// 1. HTTPS issuer must reject HTTP loopback downgrade in discovery endpoints (jwks_uri, authorize, token).
+	downgrade.Store(true)
+	downVerifier, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:     issuerHTTPS,
+		Audience:      "oap-api-audience",
+		AllowedGroups: []string{"ops"},
+		Client:        httpClient,
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeTok := signJWTWithAlg(t, "EdDSA", kid, map[string]any{
+		"iss": issuerHTTPS, "aud": "oap-api-audience", "sub": "carol@example.com",
+		"groups": []string{"ops"}, "iat": nowFn().Unix(), "exp": nowFn().Add(5 * time.Minute).Unix(),
+	}, edPriv)
+	if _, err := downVerifier.VerifyToken(context.Background(), probeTok); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied on HTTP jwks_uri downgrade from HTTPS issuer, got %v", err)
+	}
+	downFlow, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+		IssuerURL:   issuerHTTPS,
+		ClientID:    "oap-browser-client",
+		RedirectURL: "https://oap.example.com/auth/callback",
+		Verifier:    downVerifier,
+		Client:      httpClient,
+		Now:         nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := downFlow.StartLogin(context.Background()); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied on HTTP authorize/token downgrade from HTTPS issuer, got %v", err)
+	}
+	downgrade.Store(false)
+
+	// 2. Decoupled API audience ("oap-api-audience") vs browser client ID ("oap-browser-client") + azp enforcement.
+	verifier, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:     issuerHTTPS,
+		Audience:      "oap-api-audience",
+		AllowedGroups: []string{"ops"},
+		Client:        httpClient,
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedSecret := []byte(synthAuthToken(t, "oap-hard-sec-") + synthAuthToken(t, "pad2-"))
+	flow, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+		IssuerURL:     issuerHTTPS,
+		ClientID:      "oap-browser-client",
+		RedirectURL:   "https://oap.example.com/auth/callback",
+		SessionTTL:    2 * time.Hour,
+		SessionSecret: sharedSecret,
+		Verifier:      verifier,
+		Client:        httpClient,
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !flow.SecureCookies() || flow.RedirectOrigin() != "https://oap.example.com" {
+		t.Fatalf("expected secure HTTPS redirect metadata, got secure=%v origin=%q", flow.SecureCookies(), flow.RedirectOrigin())
+	}
+
+	ctx := context.Background()
+	runLogin := func(code string) (string, error) {
+		authURL, fc, serr := flow.StartLogin(ctx)
+		if serr != nil {
+			return "", serr
+		}
+		parsed, _ := url.Parse(authURL)
+		q := parsed.Query()
+		mu.Lock()
+		nonces[code] = q.Get("nonce")
+		mu.Unlock()
+		_, sess, _, cerr := flow.CompleteLogin(ctx, code, q.Get("state"), fc)
+		return sess, cerr
+	}
+
+	// Token minted for API audience instead of browser client_id must be rejected.
+	mu.Lock()
+	audOverride = "oap-api-audience"
+	azpOverride = ""
+	mu.Unlock()
+	if _, err := runLogin("c-wrong-aud"); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied when id_token aud != client_id, got %v", err)
+	}
+
+	// Multi-audience token missing azp must be rejected (OIDC Core 3.1.3.7).
+	mu.Lock()
+	audOverride = []string{"oap-browser-client", "oap-api-audience"}
+	azpOverride = ""
+	mu.Unlock()
+	if _, err := runLogin("c-multi-no-azp"); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied on multi-aud id_token without azp, got %v", err)
+	}
+
+	// Multi-audience token with wrong azp must be rejected.
+	mu.Lock()
+	azpOverride = "other-client"
+	mu.Unlock()
+	if _, err := runLogin("c-multi-wrong-azp"); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied on wrong azp, got %v", err)
+	}
+
+	// Multi-audience token with matching azp == client_id succeeds.
+	mu.Lock()
+	azpOverride = "oap-browser-client"
+	mu.Unlock()
+	earlySess, err := runLogin("c-multi-ok")
+	if err != nil {
+		t.Fatalf("expected valid multi-aud+azp login to succeed, got %v", err)
+	}
+
+	// 3. AuthenticateSession must re-enforce verifier policy (AllowedSubjects / AllowedGroups) on existing cookies.
+	strictVerifier, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:       issuerHTTPS,
+		Audience:        "oap-api-audience",
+		AllowedSubjects: []string{"admin@example.com"},
+		Client:          httpClient,
+		Now:             nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictFlow, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+		IssuerURL:     issuerHTTPS,
+		ClientID:      "oap-browser-client",
+		RedirectURL:   "https://oap.example.com/auth/callback",
+		SessionTTL:    2 * time.Hour,
+		SessionSecret: sharedSecret,
+		Verifier:      strictVerifier,
+		Client:        httpClient,
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := strictFlow.AuthenticateSession(earlySess); ok {
+		t.Fatal("expected AuthenticateSession to reject sealed cookie whose subject is no longer allowlisted")
+	}
+
+	// 4. RevokeSession capacity eviction advances minValidExp watermark so evicted revoked sessions stay denied,
+	// while re-revoking an already-revoked/below-watermark session at capacity does NOT evict newer active sessions.
+	flow.RevokeSession(earlySess)
+	mu.Lock()
+	curTime = curTime.Add(time.Minute)
+	audOverride = "oap-browser-client"
+	azpOverride = ""
+	mu.Unlock()
+	for i := range 4097 {
+		if i == 4096 {
+			mu.Lock()
+			curTime = curTime.Add(time.Minute)
+			mu.Unlock()
+		}
+		s, lerr := runLogin("c-evict-" + strconv.Itoa(i))
+		if lerr != nil {
+			t.Fatalf("eviction fill login %d failed: %v", i, lerr)
+		}
+		flow.RevokeSession(s)
+	}
+	if _, _, ok := flow.AuthenticateSession(earlySess); ok {
+		t.Fatal("expected evicted revoked session to remain rejected via minValidExp watermark")
+	}
+	mu.Lock()
+	curTime = curTime.Add(5 * time.Minute)
+	mu.Unlock()
+	freshSess, err := runLogin("c-post-watermark")
+	if err != nil {
+		t.Fatalf("post-watermark login failed: %v", err)
+	}
+	// Re-revoking already-below-watermark earlySess must be a no-op and must not advance minValidExp.
+	for range 16 {
+		flow.RevokeSession(earlySess)
+	}
+	if _, _, ok := flow.AuthenticateSession(freshSess); !ok {
+		t.Fatal("expected newer session above minValidExp watermark to authenticate")
+	}
+
+	// 5. Unauthenticated bogus-code floods (IdP HTTP 400) must NOT advance minFlowExp or deny legitimate logins.
+	legitAuthURL, legitFlowCookie, err := flow.StartLogin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legitParsed, _ := url.Parse(legitAuthURL)
+	legitQ := legitParsed.Query()
+	mu.Lock()
+	nonces["c-legit-after-flood"] = legitQ.Get("nonce")
+	curTime = curTime.Add(time.Minute)
+	mu.Unlock()
+	for range 4150 {
+		bogusURL, bogusFC, serr := flow.StartLogin(ctx)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		bq, _ := url.Parse(bogusURL)
+		if _, _, _, cerr := flow.CompleteLogin(ctx, "bogus-unauth-code", bq.Query().Get("state"), bogusFC); !errors.Is(cerr, security.ErrOIDCDenied) {
+			t.Fatalf("expected ErrOIDCDenied on bogus code, got %v", cerr)
+		}
+	}
+	if _, _, _, err := flow.CompleteLogin(ctx, "c-legit-after-flood", legitQ.Get("state"), legitFlowCookie); err != nil {
+		t.Fatalf("expected legitimate in-flight OIDC login to survive bogus-code flood, got %v", err)
+	}
+
+	// 6. Concurrent duplicate callbacks on the same flow cookie must be rejected while first exchange is in flight.
+	concAuthURL, concFC, err := flow.StartLogin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	concParsed, _ := url.Parse(concAuthURL)
+	concQ := concParsed.Query()
+	blk := make(chan struct{})
+	hit := make(chan struct{}, 1)
+	mu.Lock()
+	nonces["c-conc"] = concQ.Get("nonce")
+	blockExchange = blk
+	exchangeHit = hit
+	mu.Unlock()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, _, _, cerr := flow.CompleteLogin(ctx, "c-conc", concQ.Get("state"), concFC)
+		firstDone <- cerr
+	}()
+	<-hit
+	if _, _, _, cerr := flow.CompleteLogin(ctx, "c-conc", concQ.Get("state"), concFC); !errors.Is(cerr, security.ErrOIDCDenied) {
+		close(blk)
+		t.Fatalf("expected concurrent duplicate callback to fail with ErrOIDCDenied, got %v", cerr)
+	}
+	close(blk)
+	mu.Lock()
+	blockExchange = nil
+	exchangeHit = nil
+	mu.Unlock()
+	if cerr := <-firstDone; cerr != nil {
+		t.Fatalf("expected primary callback to succeed, got %v", cerr)
+	}
 }

@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2026,5 +2027,774 @@ func TestLocalSandboxExecutorLongTMPDIR(t *testing.T) {
 	}
 	if len(leftovers) != 0 {
 		t.Fatalf("expected rejected long TMPDIR socket directories to be cleaned up, found %v", leftovers)
+	}
+}
+
+func TestLocalSandboxExecutorProxyStarterLifecycle(t *testing.T) {
+	repoDir := initTempGitRepo(t, false)
+
+	// 1. Propagate ProxyStarter errors directly without starting a job.
+	errExec := &control.LocalSandboxExecutor{
+		WorkRoot:     t.TempDir(),
+		AllowAnyRepo: true,
+		Runner:       &sandbox.DirectRunner{},
+		ProxyStarter: func(context.Context, control.WorkerProxySpec) (string, func(), error) {
+			return "", nil, security.PluginFailedError("proxy starter boom")
+		},
+	}
+	if _, err := errExec.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-ps-err",
+		Repo:    repoDir,
+		Mode:    domain.RunModeCraft,
+		Harness: "exec",
+		Command: []string{"true"},
+	}); !errors.Is(err, security.ErrPluginFailed) {
+		t.Fatalf("expected ErrPluginFailed, got %v", err)
+	}
+
+	// 2. Empty socket path fails closed and still calls returned cleanup.
+	emptyCleanupCalled := false
+	emptyExec := &control.LocalSandboxExecutor{
+		WorkRoot:     t.TempDir(),
+		AllowAnyRepo: true,
+		Runner:       &sandbox.DirectRunner{},
+		ProxyStarter: func(context.Context, control.WorkerProxySpec) (string, func(), error) {
+			return "   ", func() { emptyCleanupCalled = true }, nil
+		},
+	}
+	if _, err := emptyExec.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-ps-empty",
+		Repo:    repoDir,
+		Mode:    domain.RunModeCraft,
+		Harness: "exec",
+		Command: []string{"true"},
+	}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for empty socket, got %v", err)
+	}
+	if !emptyCleanupCalled {
+		t.Fatal("expected cleanup callback to run when ProxyStarter returned empty socket path")
+	}
+
+	// 3. Valid ProxyStarter supplies spec details and cleanup runs after Wait completes.
+	sockDir, err := os.MkdirTemp("/tmp", "oap-ps-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(sockDir) }()
+	sockPath := filepath.Join(sockDir, "p.sock")
+
+	var gotSpec control.WorkerProxySpec
+	var cleanupCount atomic.Int32
+	exec := &control.LocalSandboxExecutor{
+		WorkRoot:         t.TempDir(),
+		AllowAnyRepo:     true,
+		PlaceholderToken: "custom-placeholder",
+		ChoreTimeout:     42 * time.Second,
+		ChoreMaxRequests: 7,
+		Runner:           &sandbox.DirectRunner{},
+		ProxyStarter: func(_ context.Context, spec control.WorkerProxySpec) (string, func(), error) {
+			gotSpec = spec
+			ln, lerr := (&net.ListenConfig{}).Listen(context.Background(), "unix", sockPath)
+			if lerr != nil {
+				return "", nil, lerr
+			}
+			return sockPath, func() {
+				_ = ln.Close()
+				cleanupCount.Add(1)
+			}, nil
+		},
+	}
+	jobExec, err := exec.StartJob(context.Background(), control.QueuedJob{
+		RunID:   "run-ps-ok",
+		Repo:    repoDir,
+		Mode:    domain.RunModeChore,
+		Harness: "exec",
+		Command: []string{"echo", "starter-ok"},
+	})
+	if err != nil {
+		t.Fatalf("StartJob with ProxyStarter failed: %v", err)
+	}
+	for range jobExec.Events() {
+	}
+	exitCode, _, _, waitErr := jobExec.Wait()
+	if waitErr != nil || exitCode != 0 {
+		t.Fatalf("Wait failed: exit=%d err=%v", exitCode, waitErr)
+	}
+	if gotSpec.RunID != "run-ps-ok" || gotSpec.Mode != domain.RunModeChore || gotSpec.PlaceholderToken != "custom-placeholder" || gotSpec.ChoreMaxRequests != 7 || gotSpec.Canary == nil {
+		t.Fatalf("unexpected WorkerProxySpec passed to ProxyStarter: %+v", gotSpec)
+	}
+	if cleanupCount.Load() != 1 {
+		t.Fatalf("expected ProxyStarter cleanup to run once on Wait, got %d", cleanupCount.Load())
+	}
+}
+
+func TestControlBenchmarksAPIAndLinkedGateResolution(t *testing.T) {
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	authTok := synthControlSecret(t, "oapbench_")
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:     st,
+		AuthToken: authTok,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	now := time.Now().UTC()
+	ctx := context.Background()
+	for _, rID := range []string{"run-src-1", "run-src-2", "run-var-a", "run-var-b"} {
+		if cerr := st.CreateRun(ctx, domain.Run{
+			ID:        rID,
+			Mode:      domain.RunModeCraft,
+			Status:    domain.RunStatusSucceeded,
+			Repo:      "org/repo",
+			Harness:   "exec",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}); cerr != nil {
+			t.Fatal(cerr)
+		}
+	}
+	if gerr := st.CreateGate(ctx, domain.Gate{
+		ID:        "gate-bench-amb",
+		RunID:     "run-var-b",
+		Kind:      domain.GateKindAccountability,
+		Decision:  domain.GateDecisionPending,
+		Reason:    "ambiguous variant scorer outcome",
+		CreatedAt: now,
+	}); gerr != nil {
+		t.Fatal(gerr)
+	}
+
+	commitHex := strings.Repeat("a", 40)
+	rep1 := domain.BenchReport{
+		ID:          "bench-1",
+		SourceRunID: "run-src-1",
+		Repo:        "org/repo",
+		BaseCommit:  commitHex,
+		CreatedAt:   now,
+		Variants: []domain.BenchVariantResult{
+			{
+				Variant:    "arm-a",
+				RunID:      "run-var-a",
+				Harness:    "exec",
+				Provider:   "openai",
+				Model:      "gpt-mock",
+				Status:     domain.RunStatusSucceeded,
+				ExitCode:   0,
+				DurationMS: 42,
+				DiffBytes:  18,
+				Verdict:    domain.VerdictPass,
+				Scorers:    []domain.ScorerResult{{Scorer: "oap-verify", Verdict: domain.VerdictPass, Score: 1.0, Summary: "clean"}},
+			},
+			{
+				Variant:    "arm-b",
+				RunID:      "run-var-b",
+				Harness:    "exec",
+				Provider:   "anthropic",
+				Model:      "claude-mock",
+				Status:     domain.RunStatusSucceeded,
+				ExitCode:   0,
+				DurationMS: 65,
+				DiffBytes:  24,
+				Verdict:    domain.VerdictAmbiguous,
+				GateID:     "gate-bench-amb",
+				Scorers:    []domain.ScorerResult{{Scorer: "oap-verify", Verdict: domain.VerdictAmbiguous, Score: 0.5, NeedsHumanGate: true, Summary: "review needed"}},
+			},
+		},
+		OverallVerdict: domain.VerdictAmbiguous,
+		Summary:        "arm-a PASS, arm-b AMBIGUOUS",
+	}
+	rep2 := domain.BenchReport{
+		ID:             "bench-2",
+		SourceRunID:    "run-src-2",
+		Repo:           "org/repo",
+		BaseCommit:     commitHex,
+		CreatedAt:      now.Add(time.Second),
+		Variants:       rep1.Variants[:1],
+		OverallVerdict: domain.VerdictPass,
+		Summary:        "all clean",
+	}
+	for _, rep := range []domain.BenchReport{rep1, rep2} {
+		if serr := st.SaveBenchReport(ctx, rep); serr != nil {
+			t.Fatal(serr)
+		}
+	}
+
+	doAPI := func(method, path string, body []byte, token string) (int, []byte) {
+		t.Helper()
+		var rd io.Reader
+		if body != nil {
+			rd = bytes.NewReader(body)
+		}
+		req, rerr := http.NewRequestWithContext(ctx, method, ts.URL+path, rd)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback control URL (2026-12-15)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	if code, _ := doAPI(http.MethodGet, "/api/v1/benchmarks", nil, ""); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", code)
+	}
+	if code, _ := doAPI(http.MethodGet, "/api/v1/benchmarks?limit=501", nil, authTok); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on oversized limit, got %d", code)
+	}
+	if code, _ := doAPI(http.MethodGet, "/api/v1/benchmarks?run_id=../bad", nil, authTok); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid run_id filter, got %d", code)
+	}
+
+	code, raw := doAPI(http.MethodGet, "/api/v1/benchmarks", nil, authTok)
+	if code != http.StatusOK {
+		t.Fatalf("list benchmarks failed: %d (%s)", code, raw)
+	}
+	var all []domain.BenchReport
+	if err := json.Unmarshal(raw, &all); err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("expected 2 benchmark reports, got %d (%s)", len(all), raw)
+	}
+
+	code, raw = doAPI(http.MethodGet, "/api/v1/benchmarks?run_id=run-src-1&limit=5", nil, authTok)
+	if code != http.StatusOK {
+		t.Fatalf("filtered list benchmarks failed: %d (%s)", code, raw)
+	}
+	var filtered []domain.BenchReport
+	if err := json.Unmarshal(raw, &filtered); err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered) != 1 || filtered[0].ID != "bench-1" {
+		t.Fatalf("unexpected filtered benchmark reports: %+v", filtered)
+	}
+
+	if code, _ := doAPI(http.MethodGet, "/api/v1/benchmarks/missing-bench", nil, authTok); code != http.StatusNotFound {
+		t.Fatalf("expected 404 on missing benchmark, got %d", code)
+	}
+	if code, _ := doAPI(http.MethodGet, "/api/v1/benchmarks/bad$id", nil, authTok); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed benchmark id, got %d", code)
+	}
+
+	code, raw = doAPI(http.MethodGet, "/api/v1/benchmarks/bench-1", nil, authTok)
+	if code != http.StatusOK {
+		t.Fatalf("get benchmark failed: %d (%s)", code, raw)
+	}
+	var got domain.BenchReport
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "bench-1" || got.OverallVerdict != domain.VerdictAmbiguous || len(got.Variants) != 2 || got.Variants[1].GateID != "gate-bench-amb" {
+		t.Fatalf("unexpected get benchmark response: %+v", got)
+	}
+
+	code, raw = doAPI(http.MethodPost, "/api/v1/gates/"+got.Variants[1].GateID+"/approve", []byte(`{"actor":"reviewer","note":"approved bench variant"}`), authTok)
+	if code != http.StatusOK {
+		t.Fatalf("expected linked accountability gate approve to succeed, got %d (%s)", code, raw)
+	}
+	var resolvedGate domain.Gate
+	if err := json.Unmarshal(raw, &resolvedGate); err != nil {
+		t.Fatal(err)
+	}
+	if resolvedGate.Decision != domain.GateDecisionApproved || resolvedGate.ResolvedBy != "reviewer" {
+		t.Fatalf("expected static-token gate approval to preserve caller actor 'reviewer', got %+v", resolvedGate)
+	}
+
+	// Verify static-token steer preserves caller-supplied author instead of overwriting with "control".
+	if serr := st.CreateRun(ctx, domain.Run{
+		ID:        "run-steer-static",
+		Repo:      "org/repo",
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusRunning,
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); serr != nil {
+		t.Fatal(serr)
+	}
+	code, raw = doAPI(http.MethodPost, "/api/v1/runs/run-steer-static/steer", []byte(`{"author":"alice-static","content":"checkpoint"}`), authTok)
+	if code != http.StatusOK || !strings.Contains(string(raw), `"author":"alice-static"`) {
+		t.Fatalf("expected static-token steer to preserve caller author, got %d (%s)", code, raw)
+	}
+}
+
+func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "k-browser-ctrl"
+
+	var (
+		idpMu       sync.Mutex
+		issuerURL   string
+		redirectURL string
+		issuedCodes = make(map[string]struct {
+			challenge string
+			nonce     string
+		})
+	)
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 issuerURL,
+				"jwks_uri":               issuerURL + "/jwks",
+				"authorization_endpoint": issuerURL + "/authorize",
+				"token_endpoint":         issuerURL + "/token",
+			})
+		case "/jwks":
+			w.Header().Set("Content-Type", "application/json")
+			eBytes := big.NewInt(int64(priv.E)).Bytes()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA",
+					"use": "sig",
+					"alg": "RS256",
+					"kid": kid,
+					"n":   base64.RawURLEncoding.EncodeToString(priv.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString(eBytes),
+				}},
+			})
+		case "/token":
+			_ = r.ParseForm()
+			code := r.FormValue("code")
+			verifierStr := r.FormValue("code_verifier")
+			idpMu.Lock()
+			entry, ok := issuedCodes[code]
+			idpMu.Unlock()
+			if !ok {
+				http.Error(w, "invalid code", http.StatusBadRequest)
+				return
+			}
+			sum := sha256.Sum256([]byte(verifierStr))
+			if base64.RawURLEncoding.EncodeToString(sum[:]) != entry.challenge {
+				http.Error(w, "pkce mismatch", http.StatusBadRequest)
+				return
+			}
+			if r.FormValue("redirect_uri") != redirectURL || r.FormValue("client_id") != "oap-web-ui" {
+				http.Error(w, "client mismatch", http.StatusBadRequest)
+				return
+			}
+			nowTS := time.Now().UTC().Unix()
+			idTok := signTestRS256JWT(t, priv, kid, map[string]any{
+				"iss":    issuerURL,
+				"aud":    "oap-web-ui",
+				"sub":    "alice@example.com",
+				"email":  "alice@example.com",
+				"groups": []string{"eng-platform"},
+				"nonce":  entry.nonce,
+				"iat":    nowTS - 5,
+				"exp":    nowTS + 300,
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token_type": "Bearer",
+				"id_token":   idTok,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idp.Close()
+	issuerURL = idp.URL
+
+	verifier, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:     issuerURL,
+		Audience:      "oap-web-ui",
+		AllowedGroups: []string{"eng-platform"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	auditLog, err := security.OpenAuditLog(filepath.Join(t.TempDir(), "audit.jsonl"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	redirectURL = baseURL + "/auth/callback"
+
+	browserFlow, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+		IssuerURL:   issuerURL,
+		ClientID:    "oap-web-ui",
+		RedirectURL: redirectURL,
+		Verifier:    verifier,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:        st,
+		OIDCVerifier: verifier,
+		BrowserAuth:  browserFlow,
+		AuditLog:     auditLog,
+	})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- srv.Start(srvCtx, ln, 0)
+	}()
+	defer func() {
+		srvCancel()
+		if serr := <-srvDone; serr != nil {
+			t.Errorf("server exit error: %v", serr)
+		}
+	}()
+
+	noRedirClient := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	ctx := context.Background()
+
+	// 1. Unauthenticated /api/v1/auth/me advertises browser OIDC login.
+	meReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/auth/me", nil)
+	meResp, err := noRedirClient.Do(meReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unauthMe struct {
+		Authenticated    bool   `json:"authenticated"`
+		AuthMethod       string `json:"auth_method"`
+		OIDCLoginEnabled bool   `json:"oidc_login_enabled"`
+		CSRFToken        string `json:"csrf_token"`
+	}
+	_ = json.NewDecoder(meResp.Body).Decode(&unauthMe)
+	_ = meResp.Body.Close()
+	if meResp.StatusCode != http.StatusOK || unauthMe.Authenticated || !unauthMe.OIDCLoginEnabled || unauthMe.CSRFToken != "" {
+		t.Fatalf("unexpected unauth /api/v1/auth/me payload: %+v", unauthMe)
+	}
+
+	// 2. GET /auth/login issues HttpOnly flow cookie and redirects to IdP authorize URL.
+	loginReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/auth/login", nil)
+	loginResp, err := noRedirClient.Do(loginReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 from /auth/login, got %d", loginResp.StatusCode)
+	}
+	var flowCookie *http.Cookie
+	for _, c := range loginResp.Cookies() {
+		if c.Name == "oap_oidc_flow" {
+			flowCookie = c
+		}
+	}
+	if flowCookie == nil || !flowCookie.HttpOnly || flowCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly SameSite=Lax flow cookie, got %+v", flowCookie)
+	}
+	authDest, err := url.Parse(loginResp.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aq := authDest.Query()
+	authCode := "cb-code-1"
+	idpMu.Lock()
+	issuedCodes[authCode] = struct {
+		challenge string
+		nonce     string
+	}{challenge: aq.Get("code_challenge"), nonce: aq.Get("nonce")}
+	idpMu.Unlock()
+
+	// 3. Callback with tampered state rejects 401 and expires flow cookie.
+	badCBReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/auth/callback?code="+authCode+"&state=wrong", nil)
+	badCBReq.AddCookie(flowCookie)
+	badCBResp, err := noRedirClient.Do(badCBReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badCBResp.Body.Close()
+	if badCBResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on tampered callback state, got %d", badCBResp.StatusCode)
+	}
+
+	// 4. Valid callback establishes HttpOnly oap_session cookie and clears flow cookie.
+	cbReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/auth/callback?code="+url.QueryEscape(authCode)+"&state="+url.QueryEscape(aq.Get("state")), nil)
+	cbReq.AddCookie(flowCookie)
+	cbResp, err := noRedirClient.Do(cbReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusFound || cbResp.Header.Get("Location") != "/" {
+		t.Fatalf("expected 302 -> / from valid callback, got status=%d loc=%q", cbResp.StatusCode, cbResp.Header.Get("Location"))
+	}
+	var sessCookie *http.Cookie
+	var flowCleared bool
+	for _, c := range cbResp.Cookies() {
+		if c.Name == "oap_session" {
+			sessCookie = c
+		}
+		if c.Name == "oap_oidc_flow" && c.MaxAge < 0 {
+			flowCleared = true
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly || sessCookie.SameSite != http.SameSiteLaxMode || !flowCleared {
+		t.Fatalf("expected HttpOnly oap_session + cleared flow cookie, sess=%+v flowCleared=%v", sessCookie, flowCleared)
+	}
+
+	// 5. Cookie authenticates GET /api/v1/auth/me (exposing csrf_token) & GET /api/v1/runs.
+	meAuthReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/auth/me", nil)
+	meAuthReq.AddCookie(sessCookie)
+	meAuthResp, err := noRedirClient.Do(meAuthReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authMe struct {
+		Authenticated bool     `json:"authenticated"`
+		AuthMethod    string   `json:"auth_method"`
+		Subject       string   `json:"subject"`
+		Groups        []string `json:"groups"`
+		CSRFToken     string   `json:"csrf_token"`
+	}
+	_ = json.NewDecoder(meAuthResp.Body).Decode(&authMe)
+	_ = meAuthResp.Body.Close()
+	if !authMe.Authenticated || authMe.AuthMethod != "session" || authMe.Subject != "alice@example.com" || authMe.CSRFToken == "" {
+		t.Fatalf("unexpected authenticated /api/v1/auth/me response: %+v", authMe)
+	}
+
+	runsGetReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/runs", nil)
+	runsGetReq.AddCookie(sessCookie)
+	runsGetResp, err := noRedirClient.Do(runsGetReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = runsGetResp.Body.Close()
+	if runsGetResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on session cookie GET /api/v1/runs, got %d", runsGetResp.StatusCode)
+	}
+
+	// 6. Cookie-authenticated mutating requests require X-OAP-CSRF and non-cross-site Sec-Fetch-Site.
+	cleanRepo := initTempGitRepo(t, false)
+	createPayload := []byte(`{"repos":["` + cleanRepo + `"],"mode":"craft","harness":"exec","command":["echo","csrf-ok"]}`)
+	noCSRFReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createPayload))
+	noCSRFReq.AddCookie(sessCookie)
+	noCSRFReq.Header.Set("Content-Type", "application/json")
+	noCSRFResp, err := noRedirClient.Do(noCSRFReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = noCSRFResp.Body.Close()
+	if noCSRFResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cookie POST without X-OAP-CSRF, got %d", noCSRFResp.StatusCode)
+	}
+
+	crossSiteReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createPayload))
+	crossSiteReq.AddCookie(sessCookie)
+	crossSiteReq.Header.Set("Content-Type", "application/json")
+	crossSiteReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	crossSiteReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossSiteResp, err := noRedirClient.Do(crossSiteReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = crossSiteResp.Body.Close()
+	if crossSiteResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-site mutation, got %d", crossSiteResp.StatusCode)
+	}
+
+	sameSiteReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createPayload))
+	sameSiteReq.AddCookie(sessCookie)
+	sameSiteReq.Header.Set("Content-Type", "application/json")
+	sameSiteReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	sameSiteReq.Header.Set("Sec-Fetch-Site", "same-site")
+	sameSiteResp, err := noRedirClient.Do(sameSiteReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sameSiteResp.Body.Close()
+	if sameSiteResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on same-site (subdomain) mutation, got %d", sameSiteResp.StatusCode)
+	}
+
+	badOriginReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createPayload))
+	badOriginReq.AddCookie(sessCookie)
+	badOriginReq.Header.Set("Content-Type", "application/json")
+	badOriginReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	badOriginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	badOriginReq.Header.Set("Origin", "https://evil.example")
+	badOriginResp, err := noRedirClient.Do(badOriginReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badOriginResp.Body.Close()
+	if badOriginResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on mismatched Origin mutation, got %d", badOriginResp.StatusCode)
+	}
+
+	validMutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createPayload))
+	validMutReq.AddCookie(sessCookie)
+	validMutReq.Header.Set("Content-Type", "application/json")
+	validMutReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	validMutReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	validMutReq.Header.Set("Origin", baseURL)
+	validMutResp, err := noRedirClient.Do(validMutReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validMutBody, _ := io.ReadAll(validMutResp.Body)
+	_ = validMutResp.Body.Close()
+	if validMutResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 with valid session cookie + CSRF header, got %d", validMutResp.StatusCode)
+	}
+	var createdResp struct {
+		Runs []domain.Run `json:"runs"`
+	}
+	if jerr := json.Unmarshal(validMutBody, &createdResp); jerr != nil || len(createdResp.Runs) != 1 {
+		t.Fatalf("expected created run in response, err=%v body=%s", jerr, string(validMutBody))
+	}
+
+	// OIDC session cookie mutations must bind steer author strictly to principal.Subject (overriding spoofed author).
+	steerReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs/"+createdResp.Runs[0].ID+"/steer", bytes.NewReader([]byte(`{"author":"spoofed-actor","content":"steer via session"}`)))
+	steerReq.AddCookie(sessCookie)
+	steerReq.Header.Set("Content-Type", "application/json")
+	steerReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	steerReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	steerReq.Header.Set("Origin", baseURL)
+	steerResp, err := noRedirClient.Do(steerReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steerBody, _ := io.ReadAll(steerResp.Body)
+	_ = steerResp.Body.Close()
+	if steerResp.StatusCode != http.StatusOK || !strings.Contains(string(steerBody), `"author":"alice@example.com"`) {
+		t.Fatalf("expected OIDC session steer to bind author to principal.Subject, got %d (%s)", steerResp.StatusCode, string(steerBody))
+	}
+
+	// 7. POST /auth/logout revokes cookie immediately and blocks cookie replay.
+	badLogoutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth/logout", nil)
+	badLogoutReq.AddCookie(sessCookie)
+	badLogoutResp, err := noRedirClient.Do(badLogoutReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badLogoutResp.Body.Close()
+	if badLogoutResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on /auth/logout without CSRF, got %d", badLogoutResp.StatusCode)
+	}
+
+	logoutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth/logout", nil)
+	logoutReq.AddCookie(sessCookie)
+	logoutReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
+	logoutReq.Header.Set("Origin", baseURL)
+	logoutResp, err := noRedirClient.Do(logoutReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid /auth/logout, got %d", logoutResp.StatusCode)
+	}
+
+	replayReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/runs", nil)
+	replayReq.AddCookie(sessCookie)
+	replayResp, err := noRedirClient.Do(replayReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when replaying revoked session cookie, got %d", replayResp.StatusCode)
+	}
+}
+
+type stubNonLoopbackListener struct {
+	addr   net.Addr
+	closed atomic.Bool
+}
+
+func (l *stubNonLoopbackListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (l *stubNonLoopbackListener) Close() error {
+	l.closed.Store(true)
+	return nil
+}
+func (l *stubNonLoopbackListener) Addr() net.Addr { return l.addr }
+
+func TestControlServerNonLoopbackBrowserOIDCRequiresHTTPSRedirect(t *testing.T) {
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	verifier, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:             "https://idp.example.com",
+		Audience:              "oap-api",
+		AllowAnyAuthenticated: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insecureFlow, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+		IssuerURL:   "https://idp.example.com",
+		ClientID:    "oap-ui",
+		RedirectURL: "http://127.0.0.1:8080/auth/callback",
+		Verifier:    verifier,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:           st,
+		AuthToken:       synthControlSecret(t, "oapop_"),
+		WorkerAuthToken: synthControlSecret(t, "oapwk_"),
+		OIDCVerifier:    verifier,
+		BrowserAuth:     insecureFlow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln := &stubNonLoopbackListener{addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 8080}}
+	err = srv.Start(context.Background(), ln, 0)
+	if !errors.Is(err, security.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-loopback server with HTTP browser OIDC redirect, got %v", err)
+	}
+	if !ln.closed.Load() {
+		t.Fatal("expected listener to be closed on non-loopback browser OIDC rejection")
 	}
 }

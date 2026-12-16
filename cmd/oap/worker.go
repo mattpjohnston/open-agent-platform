@@ -1,17 +1,20 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
@@ -28,6 +31,7 @@ type workerOptions struct {
 	allowAnyRepo      bool
 	workRoot          string
 	proxySock         string
+	configPath        string
 	placeholderToken  string
 	heartbeatInterval time.Duration
 }
@@ -59,6 +63,7 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.allowAnyRepo, "allow-any-repo", false, "allow absolute repository paths without a configured --repo-root")
 	cmd.Flags().StringVar(&opts.workRoot, "work-root", filepath.Join(defaultStateDir(), "worker-sandboxes"), "host snapshot workspace root")
 	cmd.Flags().StringVar(&opts.proxySock, "proxy-sock", "", "optional host inference/MCP UDS proxy socket")
+	cmd.Flags().StringVar(&opts.configPath, "config", "", "optional YAML provider & MCP config file (oap.yaml)")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder token")
 	cmd.Flags().DurationVar(&opts.heartbeatInterval, "heartbeat-interval", 10*time.Second, "worker heartbeat interval (max 10s)")
 
@@ -98,6 +103,22 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 		return security.InvalidInputError("worker --runner must be docker or direct")
 	}
 
+	backstop := security.NewSecretBackstop()
+	upstreamSock := strings.TrimSpace(opts.proxySock)
+	cfgPath := strings.TrimSpace(opts.configPath)
+	if upstreamSock != "" && cfgPath != "" {
+		return security.InvalidInputError("worker --proxy-sock and --config are mutually exclusive")
+	}
+	useSELinux := runner.Name() == "docker" && needsSELinuxSPCProxy()
+	var proxyStarter func(context.Context, control.WorkerProxySpec) (string, func(), error)
+	effectiveProxySock := upstreamSock
+	if useSELinux || (upstreamSock == "" && cfgPath != "") {
+		effectiveProxySock = ""
+		proxyStarter = func(ctx context.Context, spec control.WorkerProxySpec) (string, func(), error) {
+			return startWorkerJobProxy(ctx, useSELinux, cfgPath, upstreamSock, spec, backstop)
+		}
+	}
+
 	worker, err := control.NewWorker(control.WorkerConfig{
 		ID:                opts.id,
 		ServerURL:         opts.serverURL,
@@ -105,14 +126,17 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 		Labels:            labelMap,
 		MaxConcurrent:     opts.maxConcurrent,
 		HeartbeatInterval: opts.heartbeatInterval,
+		Backstop:          backstop,
 		Executor: &control.LocalSandboxExecutor{
 			WorkRoot:         opts.workRoot,
 			RepoRoot:         opts.repoRoot,
 			AllowAnyRepo:     opts.allowAnyRepo,
-			ProxySocketPath:  opts.proxySock,
+			ProxySocketPath:  effectiveProxySock,
+			ProxyStarter:     proxyStarter,
 			ShimBinaryPath:   shimBin,
 			PlaceholderToken: opts.placeholderToken,
 			Runner:           runner,
+			Backstop:         backstop,
 		},
 	})
 	if err != nil {
@@ -134,4 +158,104 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	sigCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return worker.Start(sigCtx)
+}
+
+func startWorkerJobProxy(
+	ctx context.Context,
+	useSELinux bool,
+	configPath string,
+	upstreamSock string,
+	spec control.WorkerProxySpec,
+	backstop *security.SecretBackstop,
+) (string, func(), error) {
+	var (
+		sockDir string
+		err     error
+	)
+	if useSELinux {
+		sockDir, err = os.MkdirTemp("/tmp", "oap-wrk-*")
+	} else {
+		sockDir, err = os.MkdirTemp("", "oap-wrk-*")
+		if err == nil && len(filepath.Join(sockDir, "proxy.sock")) > 96 {
+			_ = os.RemoveAll(sockDir)
+			sockDir, err = os.MkdirTemp("/tmp", "oap-wrk-*")
+		}
+	}
+	if err != nil {
+		return "", nil, security.InvalidInputError("cannot create worker proxy socket directory")
+	}
+	sockPath := filepath.Join(sockDir, "proxy.sock")
+	if len(sockPath) > 104 {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, security.InvalidInputError("worker proxy socket path exceeds unix socket limit")
+	}
+
+	if useSELinux {
+		return startSELinuxProxySubprocess(ctx, selinuxProxySpec{
+			configPath:       configPath,
+			upstreamSock:     upstreamSock,
+			placeholderToken: spec.PlaceholderToken,
+			choreMode:        spec.Mode == domain.RunModeChore,
+			maxDuration:      spec.ChoreTimeout,
+			maxRequests:      spec.ChoreMaxRequests,
+			maxSpendUSD:      spec.ChoreMaxSpendUSD,
+			canary:           spec.Canary,
+		}, sockDir, sockPath)
+	}
+
+	var (
+		reg      *proxy.Registry
+		mcpProxy *proxy.MCPProxy
+	)
+	if upstreamSock == "" {
+		reg, mcpProxy, _, err = buildProxyComponents(configPath, spec.PlaceholderToken, nil, backstop, spec.Canary)
+		if err != nil {
+			_ = os.RemoveAll(sockDir)
+			return "", nil, err
+		}
+	}
+	var breaker *proxy.Breaker
+	if spec.Mode == domain.RunModeChore {
+		breaker, err = proxy.NewBreaker(domain.RunModeChore, proxy.BreakerConfig{
+			MaxDuration: spec.ChoreTimeout,
+			MaxRequests: spec.ChoreMaxRequests,
+			MaxSpendUSD: spec.ChoreMaxSpendUSD,
+		})
+	} else {
+		breaker, err = proxy.NewBreaker(domain.RunModeCraft, proxy.BreakerConfig{})
+	}
+	if err != nil {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, err
+	}
+	srv, err := proxy.NewServer(proxy.ServerConfig{
+		SocketPath:         sockPath,
+		UpstreamSocketPath: upstreamSock,
+		Registry:           reg,
+		PlaceholderToken:   spec.PlaceholderToken,
+		Breaker:            breaker,
+		Backstop:           backstop,
+		Canary:             spec.Canary,
+		MCP:                mcpProxy,
+	})
+	if err != nil {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, err
+	}
+	waitProxy, err := srv.ListenAndServeInBackground()
+	if err != nil {
+		_ = os.RemoveAll(sockDir)
+		return "", nil, err
+	}
+	var stopOnce sync.Once
+	cleanup := func() {
+		stopOnce.Do(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutCtx)
+			_ = waitProxy()
+			_ = os.RemoveAll(sockDir)
+		})
+	}
+	return sockPath, cleanup, nil
 }

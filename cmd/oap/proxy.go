@@ -18,6 +18,7 @@ import (
 
 type proxyOptions struct {
 	sockPath              string
+	upstreamSock          string
 	configPath            string
 	auditLogPath          string
 	choreMode             bool
@@ -50,6 +51,7 @@ func newProxyCmd(rootOpts *rootOptions) *cobra.Command {
 
 	defaultSock := defaultProxySocketPath()
 	cmd.Flags().StringVar(&opts.sockPath, "sock", defaultSock, "host Unix domain socket path")
+	cmd.Flags().StringVar(&opts.upstreamSock, "upstream-sock", "", "optional upstream Unix domain socket to forward validated traffic to")
 	cmd.Flags().StringVar(&opts.configPath, "config", "", "path to oap.yaml provider configuration")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
 	cmd.Flags().BoolVar(&opts.choreMode, "chore-mode", false, "enable unattended chore-mode circuit breakers")
@@ -97,18 +99,36 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 		}
 	}
 
-	reg, mcpProxy, mcpNames, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
-	if err != nil {
-		return err
+	upstreamSock := strings.TrimSpace(opts.upstreamSock)
+	if upstreamSock != "" && strings.TrimSpace(opts.configPath) != "" {
+		return security.InvalidInputError("proxy --upstream-sock and --config are mutually exclusive")
+	}
+	var (
+		reg      *proxy.Registry
+		mcpProxy *proxy.MCPProxy
+		mcpNames []string
+	)
+	if upstreamSock == "" {
+		reg, mcpProxy, mcpNames, err = buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
+		if err != nil {
+			return err
+		}
+	}
+
+	var providerNames []string
+	if reg != nil {
+		providerNames = reg.Names()
 	}
 
 	srv, err := proxy.NewServer(proxy.ServerConfig{
 		SocketPath:            opts.sockPath,
+		UpstreamSocketPath:    upstreamSock,
 		Registry:              reg,
 		PlaceholderToken:      opts.placeholderToken,
 		Breaker:               breaker,
 		AuditLog:              auditLog,
 		Backstop:              backstop,
+		Canary:                canary,
 		ResponseHeaderTimeout: opts.responseHeaderTimeout,
 		MCP:                   mcpProxy,
 	})
@@ -124,7 +144,7 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 	info := proxyStartupInfo{
 		Socket:     srv.Addr(),
 		Mode:       mode,
-		Providers:  reg.Names(),
+		Providers:  providerNames,
 		MCPServers: mcpNames,
 		SELinux:    proxy.InspectSELinux(),
 	}

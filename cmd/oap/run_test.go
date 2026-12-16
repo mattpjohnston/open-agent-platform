@@ -21,16 +21,44 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 )
 
+var (
+	initialTestTempDir = os.TempDir()
+	initialTestEnv     = append([]string(nil), os.Environ()...)
+	cachedOAPBinOnce   sync.Once
+	cachedOAPBinDir    string
+	cachedOAPBinPath   string
+	errCachedOAPBin    error
+)
+
+func cleanupCachedTestOAPBinary() {
+	if cachedOAPBinDir != "" {
+		_ = os.RemoveAll(cachedOAPBinDir)
+	}
+}
+
 func buildTestOAPBinary(t *testing.T) string {
 	t.Helper()
-	binPath := filepath.Join(t.TempDir(), "oap")
-	cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, ".") //nolint:gosec // builds static oap binary under test (2026-12-09)
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("failed building oap binary: %v\n%s", err, string(out))
+	cachedOAPBinOnce.Do(func() {
+		dir, derr := os.MkdirTemp(initialTestTempDir, "oap-testbin-")
+		if derr != nil {
+			errCachedOAPBin = derr
+			return
+		}
+		cachedOAPBinDir = dir
+		binPath := filepath.Join(dir, "oap")
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, ".") //nolint:gosec // builds static oap binary under test (2026-12-09)
+		cmd.Env = append(append([]string(nil), initialTestEnv...), "CGO_ENABLED=0")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			errCachedOAPBin = fmt.Errorf("failed building oap binary: %w\n%s", err, string(out))
+			return
+		}
+		cachedOAPBinPath = binPath
+	})
+	if errCachedOAPBin != nil {
+		t.Fatal(errCachedOAPBin)
 	}
-	return binPath
+	return cachedOAPBinPath
 }
 
 func initCLITestGitRepo(t *testing.T, files map[string]string) string {
@@ -571,10 +599,10 @@ else:
 }
 
 func TestCLIRunChoreModeDurationAndRequestBreakers(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	oapBin := buildTestOAPBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	oapBin := buildTestOAPBinary(t)
 	stateDir := t.TempDir()
 
 	realKey := synthTestSecret("sk-proj-", 28)

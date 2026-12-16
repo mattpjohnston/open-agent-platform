@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,9 +37,26 @@ const (
 type workerAuthContextKey struct{}
 type apiPrincipalContextKey struct{}
 
+const (
+	oapFlowCookieName    = "oap_oidc_flow"
+	oapSessionCookieName = "oap_session"
+	oapCSRFHeaderName    = "X-OAP-CSRF"
+)
+
 // TokenVerifier validates an inbound operator bearer JWT and returns the authenticated principal.
 type TokenVerifier interface {
 	VerifyToken(ctx context.Context, rawToken string) (domain.Principal, error)
+}
+
+// BrowserAuthenticator manages OIDC Authorization Code + PKCE browser logins and HttpOnly sessions.
+type BrowserAuthenticator interface {
+	StartLogin(ctx context.Context) (authURL, flowCookie string, err error)
+	CompleteLogin(ctx context.Context, code, state, flowCookie string) (principal domain.Principal, sessionCookie, csrfToken string, err error)
+	AuthenticateSession(sessionCookie string) (principal domain.Principal, csrfToken string, ok bool)
+	RevokeSession(sessionCookie string)
+	SecureCookies() bool
+	RedirectOrigin() string
+	SessionMaxAgeSeconds() int
 }
 
 func withAPIPrincipal(ctx context.Context, p domain.Principal) context.Context {
@@ -64,6 +82,7 @@ type ServerConfig struct {
 	Store                  store.Store
 	AuthToken              string
 	OIDCVerifier           TokenVerifier
+	BrowserAuth            BrowserAuthenticator
 	WorkerAuthToken        string
 	WorkerTokens           map[string]string
 	WorkerLabels           map[string]map[string]string
@@ -260,10 +279,14 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 	}
 	if !isLoopbackNetAddr(ln.Addr()) {
 		hasWorker, _ := hasDistinctWorkerCreds(s.cfg)
-		hasOperatorAuth := strings.TrimSpace(s.cfg.AuthToken) != "" || s.cfg.OIDCVerifier != nil
+		hasOperatorAuth := strings.TrimSpace(s.cfg.AuthToken) != "" || s.cfg.OIDCVerifier != nil || s.cfg.BrowserAuth != nil
 		if !hasOperatorAuth || !hasWorker {
 			_ = ln.Close()
 			return security.AuthDeniedError("non-loopback control server requires operator and worker authentication tokens")
+		}
+		if s.cfg.BrowserAuth != nil && !s.cfg.BrowserAuth.SecureCookies() {
+			_ = ln.Close()
+			return security.AuthDeniedError("non-loopback control server browser oidc login requires https --oidc-redirect-url")
 		}
 	}
 	errCh := make(chan error, 1)
@@ -361,6 +384,10 @@ func (s *Server) workerHeartbeatTimeout() time.Duration {
 func (s *Server) buildMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.withAPIAuth(s.handleHealth))
+	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
+	mux.HandleFunc("GET /auth/login", s.handleAuthLogin)
+	mux.HandleFunc("GET /auth/callback", s.handleAuthCallback)
+	mux.HandleFunc("POST /auth/logout", s.withAPIAuth(s.handleAuthLogout))
 	mux.HandleFunc("POST /api/v1/runs", s.withAPIAuth(s.handleCreateRuns))
 	mux.HandleFunc("GET /api/v1/runs", s.withAPIAuth(s.handleListRuns))
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.withAPIAuth(s.handleGetRun))
@@ -373,6 +400,8 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("GET /api/v1/gates/stats", s.withAPIAuth(s.handleGateStats))
 	mux.HandleFunc("POST /api/v1/gates/{id}/approve", s.withAPIAuth(s.handleGateApprove))
 	mux.HandleFunc("POST /api/v1/gates/{id}/reject", s.withAPIAuth(s.handleGateReject))
+	mux.HandleFunc("GET /api/v1/benchmarks", s.withAPIAuth(s.handleListBenchmarks))
+	mux.HandleFunc("GET /api/v1/benchmarks/{id}", s.withAPIAuth(s.handleGetBenchmark))
 	mux.HandleFunc("GET /api/v1/workers", s.withAPIAuth(s.handleListWorkers))
 	mux.HandleFunc("GET /api/v1/schedules", s.withAPIAuth(s.handleListSchedules))
 	mux.HandleFunc("POST /api/v1/schedules", s.withAPIAuth(s.handleUpsertSchedule))
@@ -382,7 +411,7 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("POST /api/v1/webhooks/generic", s.handleGenericWebhook)
 	mux.HandleFunc("GET /ws/worker", s.withWorkerAuth(s.handleWorkerWS))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") || strings.HasPrefix(r.URL.Path, "/auth/") {
 			writeControlError(w, http.StatusNotFound, "not_found", "unknown control endpoint")
 			return
 		}
@@ -391,24 +420,197 @@ func (s *Server) buildMux() http.Handler {
 	return mux
 }
 
-func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		hdr := r.Header.Get("Authorization")
+func (s *Server) authenticateAPIRequest(r *http.Request) (principal domain.Principal, authMethod, csrfToken string, ok bool) {
+	hdr := r.Header.Get("Authorization")
+	if strings.TrimSpace(hdr) != "" {
 		expected := strings.TrimSpace(s.cfg.AuthToken)
 		if expected != "" && validBearerToken(hdr, expected) {
-			next(w, r)
-			return
+			return domain.Principal{}, "bearer", "", true
 		}
 		if s.cfg.OIDCVerifier != nil {
-			if rawTok, ok := extractBearerToken(hdr); ok {
-				if principal, err := s.cfg.OIDCVerifier.VerifyToken(r.Context(), rawTok); err == nil {
-					next(w, r.WithContext(withAPIPrincipal(r.Context(), principal)))
-					return
+			if rawTok, hasTok := extractBearerToken(hdr); hasTok {
+				if p, err := s.cfg.OIDCVerifier.VerifyToken(r.Context(), rawTok); err == nil {
+					return p, "bearer", "", true
 				}
 			}
 		}
-		writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing control token")
+		return domain.Principal{}, "", "", false
 	}
+	if s.cfg.BrowserAuth != nil {
+		if c, err := r.Cookie(oapSessionCookieName); err == nil && c.Value != "" {
+			if p, csrf, valid := s.cfg.BrowserAuth.AuthenticateSession(c.Value); valid {
+				return p, "session", csrf, true
+			}
+		}
+	}
+	return domain.Principal{}, "", "", false
+}
+
+func isMutatingHTTPMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		principal, authMethod, csrfToken, ok := s.authenticateAPIRequest(r)
+		if !ok {
+			writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing control token")
+			return
+		}
+		if authMethod == "session" && isMutatingHTTPMethod(r.Method) {
+			if secSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); secSite != "" {
+				if !strings.EqualFold(secSite, "same-origin") && !strings.EqualFold(secSite, "none") {
+					writeControlError(w, http.StatusForbidden, "csrf_denied", "cross-site mutation request rejected")
+					return
+				}
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				if !s.isTrustedMutationOrigin(r, origin) {
+					writeControlError(w, http.StatusForbidden, "csrf_denied", "untrusted origin on session mutation request")
+					return
+				}
+			}
+			gotCSRF := r.Header.Get(oapCSRFHeaderName)
+			if len(gotCSRF) != len(csrfToken) || subtle.ConstantTimeCompare([]byte(gotCSRF), []byte(csrfToken)) != 1 {
+				writeControlError(w, http.StatusForbidden, "csrf_denied", "missing or invalid csrf token")
+				return
+			}
+		}
+		if principal.Subject != "" {
+			r = r.WithContext(withAPIPrincipal(r.Context(), principal))
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) isTrustedMutationOrigin(r *http.Request, rawOrigin string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawOrigin))
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	canon := scheme + "://" + strings.ToLower(u.Host)
+	if s.cfg.BrowserAuth != nil {
+		if redirOrigin := strings.TrimSpace(s.cfg.BrowserAuth.RedirectOrigin()); redirOrigin != "" && strings.EqualFold(canon, redirOrigin) {
+			return true
+		}
+	}
+	if host := strings.TrimSpace(r.Host); host != "" {
+		reqScheme := "http"
+		if r.TLS != nil || (s.cfg.BrowserAuth != nil && s.cfg.BrowserAuth.SecureCookies()) {
+			reqScheme = "https"
+		}
+		if strings.EqualFold(canon, reqScheme+"://"+host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) cookieSecure(r *http.Request) bool {
+	return r.TLS != nil || (s.cfg.BrowserAuth != nil && s.cfg.BrowserAuth.SecureCookies())
+}
+
+func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	oidcEnabled := s.cfg.BrowserAuth != nil
+	principal, authMethod, csrfToken, ok := s.authenticateAPIRequest(r)
+	if !ok {
+		writeControlJSON(w, http.StatusOK, map[string]any{
+			"authenticated":      false,
+			"auth_method":        "none",
+			"oidc_login_enabled": oidcEnabled,
+		})
+		return
+	}
+	subject := principal.Subject
+	if subject == "" {
+		subject = "control"
+	}
+	resp := map[string]any{
+		"authenticated":      true,
+		"auth_method":        authMethod,
+		"oidc_login_enabled": oidcEnabled,
+		"subject":            subject,
+		"groups":             principal.Groups,
+	}
+	if authMethod == "session" {
+		resp["csrf_token"] = csrfToken
+	}
+	writeControlJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) setOIDCCookie(w http.ResponseWriter, r *http.Request, name, value, path string, maxAge int) {
+	cookie := &http.Cookie{ //nolint:gosec // HttpOnly and SameSite=Lax enforced; Secure dynamically enabled for TLS/HTTPS and false only on local HTTP loopback UI sessions (2026-12-15)
+		Name:     name,
+		Value:    value,
+		Path:     path,
+		HttpOnly: true,
+		Secure:   s.cookieSecure(r),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   maxAge,
+	}
+	http.SetCookie(w, cookie)
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.cfg.BrowserAuth == nil {
+		writeControlError(w, http.StatusNotFound, "not_found", "browser oidc login is disabled")
+		return
+	}
+	authURL, flowCookie, err := s.cfg.BrowserAuth.StartLogin(r.Context())
+	if err != nil {
+		writeControlError(w, http.StatusBadGateway, "upstream_failed", "cannot initiate oidc browser login")
+		return
+	}
+	s.setOIDCCookie(w, r, oapFlowCookieName, flowCookie, "/auth/callback", 600)
+	http.Redirect(w, r, authURL, http.StatusFound)
+}
+
+func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.cfg.BrowserAuth == nil {
+		writeControlError(w, http.StatusNotFound, "not_found", "browser oidc login is disabled")
+		return
+	}
+	s.setOIDCCookie(w, r, oapFlowCookieName, "", "/auth/callback", -1)
+
+	flowVal := ""
+	if c, err := r.Cookie(oapFlowCookieName); err == nil {
+		flowVal = c.Value
+	}
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	state := strings.TrimSpace(r.URL.Query().Get("state"))
+	principal, sessCookie, _, err := s.cfg.BrowserAuth.CompleteLogin(r.Context(), code, state, flowVal)
+	if err != nil {
+		s.recordAudit("", "oidc-browser", "control.auth.login", "deny", "oidc login failed")
+		writeControlError(w, http.StatusUnauthorized, "unauthorized", "oidc authentication failed")
+		return
+	}
+	s.setOIDCCookie(w, r, oapSessionCookieName, sessCookie, "/", s.cfg.BrowserAuth.SessionMaxAgeSeconds())
+	s.recordAudit("", principal.Subject, "control.auth.login", "allow", "oidc browser session established")
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.cfg.BrowserAuth != nil {
+		if c, err := r.Cookie(oapSessionCookieName); err == nil && c.Value != "" {
+			s.cfg.BrowserAuth.RevokeSession(c.Value)
+		}
+	}
+	s.setOIDCCookie(w, r, oapSessionCookieName, "", "/", -1)
+	s.recordAudit("", auditActorForRequest(r), "control.auth.logout", "allow", "browser session revoked")
+	writeControlJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) withWorkerAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -533,6 +735,74 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeControlJSON(w, http.StatusOK, run)
+}
+
+func (s *Server) handleListBenchmarks(w http.ResponseWriter, r *http.Request) {
+	sourceRunID := strings.TrimSpace(r.URL.Query().Get("run_id"))
+	if sourceRunID != "" {
+		if _, err := domain.NewRunID(sourceRunID); err != nil {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid source run id")
+			return
+		}
+	}
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 || parsed > 500 {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid benchmarks limit")
+			return
+		}
+		limit = parsed
+	}
+	reports, err := s.store.ListBenchReports(r.Context(), sourceRunID, limit)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if reports == nil {
+		reports = []domain.BenchReport{}
+	}
+	if !s.checkJSONPayloadBackstop(w, reports) {
+		return
+	}
+	writeControlJSON(w, http.StatusOK, reports)
+}
+
+func (s *Server) handleGetBenchmark(w http.ResponseWriter, r *http.Request) {
+	benchID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := domain.NewBenchID(benchID); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid benchmark id")
+		return
+	}
+	report, found, err := s.store.GetBenchReport(r.Context(), benchID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "benchmark not found")
+		return
+	}
+	if !s.checkJSONPayloadBackstop(w, report) {
+		return
+	}
+	writeControlJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) checkJSONPayloadBackstop(w http.ResponseWriter, v any) bool {
+	if s.backstop == nil {
+		return true
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		writeControlError(w, http.StatusInternalServerError, "encode_failed", "cannot encode control response")
+		return false
+	}
+	if err := s.backstop.Check(raw); err != nil {
+		writeBoundaryError(w, err)
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {

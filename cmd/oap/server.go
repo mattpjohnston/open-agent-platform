@@ -30,6 +30,11 @@ type serverOptions struct {
 	oidcAllowedGroups      []string
 	oidcAllowedSubjects    []string
 	oidcAllowAny           bool
+	oidcClientID           string
+	oidcClientSecretEnv    string
+	oidcRedirectURL        string
+	oidcSessionSecretEnv   string
+	oidcSessionTTL         time.Duration
 	otlpEndpoint           string
 	workerAuthTokenEnv     string
 	workerTokenEnvs        []string
@@ -64,6 +69,11 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringSliceVar(&opts.oidcAllowedGroups, "oidc-allowed-group", nil, "allowed OIDC groups claim value (repeatable)")
 	cmd.Flags().StringSliceVar(&opts.oidcAllowedSubjects, "oidc-allowed-subject", nil, "allowed OIDC subject claim value (repeatable)")
 	cmd.Flags().BoolVar(&opts.oidcAllowAny, "oidc-allow-any-authenticated", false, "allow any verified token matching issuer and audience without group/subject restrictions")
+	cmd.Flags().StringVar(&opts.oidcClientID, "oidc-client-id", "", "optional OIDC client ID enabling browser PKCE UI login (defaults to OAP_OIDC_CLIENT_ID)")
+	cmd.Flags().StringVar(&opts.oidcClientSecretEnv, "oidc-client-secret-env", "", "optional host env var holding OIDC client secret for browser login")
+	cmd.Flags().StringVar(&opts.oidcRedirectURL, "oidc-redirect-url", "", "optional OIDC callback redirect URL (defaults to OAP_OIDC_REDIRECT_URL or loopback /auth/callback)")
+	cmd.Flags().StringVar(&opts.oidcSessionSecretEnv, "oidc-session-secret-env", "", "optional host env var holding >=32-byte secret sealing OIDC browser cookies")
+	cmd.Flags().DurationVar(&opts.oidcSessionTTL, "oidc-session-ttl", 8*time.Hour, "browser OIDC session cookie lifetime (max 24h)")
 	cmd.Flags().StringVar(&opts.otlpEndpoint, "otlp-endpoint", "", "optional OpenTelemetry OTLP/HTTP trace endpoint (defaults to OAP_OTLP_ENDPOINT)")
 	cmd.Flags().StringVar(&opts.workerAuthTokenEnv, "worker-auth-token-env", "", "optional shared worker WebSocket bearer token env var")
 	cmd.Flags().StringSliceVar(&opts.workerTokenEnvs, "worker-token-env", nil, "per-worker WebSocket token mapping in workerID=ENV_VAR format")
@@ -110,11 +120,39 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		oidcJWKSURL = strings.TrimSpace(os.Getenv("OAP_OIDC_JWKS_URL"))
 	}
 
+	oidcClientID := strings.TrimSpace(opts.oidcClientID)
+	if oidcClientID == "" {
+		oidcClientID = strings.TrimSpace(os.Getenv("OAP_OIDC_CLIENT_ID"))
+	}
+	oidcRedirectURL := strings.TrimSpace(opts.oidcRedirectURL)
+	if oidcRedirectURL == "" {
+		oidcRedirectURL = strings.TrimSpace(os.Getenv("OAP_OIDC_REDIRECT_URL"))
+	}
+	if oidcClientID != "" && oidcIssuer == "" {
+		return security.InvalidInputError("server --oidc-client-id requires --oidc-issuer")
+	}
+	if oidcClientID != "" && !isLoopbackListenSpec(opts.listenAddr) {
+		if oidcRedirectURL == "" || !strings.HasPrefix(strings.ToLower(oidcRedirectURL), "https://") {
+			return security.InvalidInputError("non-loopback browser OIDC login requires https --oidc-redirect-url")
+		}
+	}
+	oidcClientSecret, err := readOptionalEnvToken(opts.oidcClientSecretEnv)
+	if err != nil {
+		return err
+	}
+	oidcSessionSecret, err := readOptionalEnvToken(opts.oidcSessionSecretEnv)
+	if err != nil {
+		return err
+	}
+
 	if !isLoopbackListenSpec(opts.listenAddr) && strings.TrimSpace(authToken) == "" && oidcIssuer == "" {
 		return security.AuthDeniedError("non-loopback server listen requires --auth-token-env or --oidc-issuer")
 	}
 
-	var oidcVerifier control.TokenVerifier
+	var (
+		concreteVerifier *auth.OIDCVerifier
+		oidcVerifier     control.TokenVerifier
+	)
 	if oidcIssuer != "" {
 		v, verr := auth.NewOIDCVerifier(auth.OIDCConfig{
 			IssuerURL:             oidcIssuer,
@@ -127,6 +165,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		if verr != nil {
 			return verr
 		}
+		concreteVerifier = v
 		oidcVerifier = v
 	}
 	if opts.workerHeartbeatTimeout < 30*time.Second {
@@ -209,6 +248,33 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		}
 	}
 
+	ln, err := (&net.ListenConfig{}).Listen(cmd.Context(), "tcp", opts.listenAddr)
+	if err != nil {
+		return security.InvalidInputError("cannot bind control server address")
+	}
+
+	var browserAuth control.BrowserAuthenticator
+	if oidcClientID != "" {
+		redirectTarget := oidcRedirectURL
+		if redirectTarget == "" {
+			redirectTarget = "http://" + ln.Addr().String() + "/auth/callback"
+		}
+		flow, ferr := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+			IssuerURL:     oidcIssuer,
+			ClientID:      oidcClientID,
+			ClientSecret:  oidcClientSecret,
+			RedirectURL:   redirectTarget,
+			SessionTTL:    opts.oidcSessionTTL,
+			SessionSecret: []byte(oidcSessionSecret),
+			Verifier:      concreteVerifier,
+		})
+		if ferr != nil {
+			_ = ln.Close()
+			return ferr
+		}
+		browserAuth = flow
+	}
+
 	spawnPol := domain.SpawnPolicy{
 		MaxDepth:        opts.maxSpawnDepth,
 		MaxChildren:     opts.maxSpawnChildren,
@@ -218,6 +284,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		Store:                  st,
 		AuthToken:              authToken,
 		OIDCVerifier:           oidcVerifier,
+		BrowserAuth:            browserAuth,
 		WorkerAuthToken:        workerAuthToken,
 		WorkerTokens:           workerTokens,
 		WorkerLabels:           workerLabels,
@@ -230,12 +297,8 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		WorkerHeartbeatTimeout: opts.workerHeartbeatTimeout,
 	})
 	if err != nil {
+		_ = ln.Close()
 		return err
-	}
-
-	ln, err := (&net.ListenConfig{}).Listen(cmd.Context(), "tcp", opts.listenAddr)
-	if err != nil {
-		return security.InvalidInputError("cannot bind control server address")
 	}
 
 	if rootOpts.jsonOutput {

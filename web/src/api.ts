@@ -71,19 +71,82 @@ export interface HealthRecord {
   workers_online: number;
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit, authToken?: string): Promise<T> {
+export interface ScorerResultRecord {
+  scorer: string;
+  verdict: "PASS" | "AMBIGUOUS" | "FAIL";
+  score: number;
+  summary?: string;
+  needs_human_gate?: boolean;
+  metadata?: Record<string, string>;
+}
+
+export interface BenchVariantResultRecord {
+  variant: string;
+  run_id: string;
+  harness: string;
+  provider?: string;
+  model?: string;
+  status: string;
+  exit_code: number;
+  duration_ms: number;
+  diff_bytes: number;
+  verdict: "PASS" | "AMBIGUOUS" | "FAIL";
+  gate_id?: string;
+  scorers?: ScorerResultRecord[];
+  summary?: string;
+}
+
+export interface BenchReportRecord {
+  id: string;
+  source_run_id: string;
+  repo: string;
+  base_commit: string;
+  created_at: string;
+  variants: BenchVariantResultRecord[];
+  overall_verdict: "PASS" | "AMBIGUOUS" | "FAIL";
+  summary?: string;
+}
+
+export interface AuthMeRecord {
+  authenticated: boolean;
+  auth_method: "none" | "bearer" | "session";
+  oidc_login_enabled: boolean;
+  subject?: string;
+  groups?: string[];
+  csrf_token?: string;
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit, authToken?: string, csrfToken?: string): Promise<T> {
   const headers = new Headers(init?.headers ?? {});
   if (authToken) {
     headers.set("Authorization", `Bearer ${authToken}`);
   }
+  if (csrfToken) {
+    headers.set("X-OAP-CSRF", csrfToken);
+  }
   if (init?.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const resp = await fetch(path, { ...init, headers });
+  const resp = await fetch(path, { ...init, credentials: "same-origin", headers });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}`);
   }
   return (await resp.json()) as T;
+}
+
+export function getAuthMe(token?: string): Promise<AuthMeRecord> {
+  return apiFetch<AuthMeRecord>("/api/v1/auth/me", undefined, token);
+}
+
+export function logoutSession(csrfToken?: string, token?: string): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>(
+    "/auth/logout",
+    {
+      method: "POST",
+    },
+    token,
+    csrfToken,
+  );
 }
 
 export function fetchHealth(token?: string): Promise<HealthRecord> {
@@ -111,7 +174,7 @@ export async function getRunDiff(runId: string, token?: string): Promise<string>
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/diff`, { headers });
+  const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/diff`, { credentials: "same-origin", headers });
   if (resp.status === 404) {
     return "";
   }
@@ -121,7 +184,7 @@ export async function getRunDiff(runId: string, token?: string): Promise<string>
   return resp.text();
 }
 
-export function sendSteer(runId: string, author: string, content: string, token?: string): Promise<unknown> {
+export function sendSteer(runId: string, author: string, content: string, token?: string, csrfToken?: string): Promise<unknown> {
   return apiFetch(
     `/api/v1/runs/${encodeURIComponent(runId)}/steer`,
     {
@@ -129,6 +192,7 @@ export function sendSteer(runId: string, author: string, content: string, token?
       body: JSON.stringify({ author, content }),
     },
     token,
+    csrfToken,
   );
 }
 
@@ -147,6 +211,7 @@ export function resolveGate(
   actor: string,
   note: string,
   token?: string,
+  csrfToken?: string,
 ): Promise<GateRecord> {
   return apiFetch<GateRecord>(
     `/api/v1/gates/${encodeURIComponent(gateId)}/${action}`,
@@ -155,11 +220,25 @@ export function resolveGate(
       body: JSON.stringify({ actor, note }),
     },
     token,
+    csrfToken,
   );
 }
 
 export function listWorkers(token?: string): Promise<WorkerRecord[]> {
   return apiFetch<WorkerRecord[]>("/api/v1/workers", undefined, token);
+}
+
+export function listBenchmarks(runId?: string, limit = 50, token?: string): Promise<BenchReportRecord[]> {
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  if (runId) {
+    params.set("run_id", runId);
+  }
+  return apiFetch<BenchReportRecord[]>(`/api/v1/benchmarks?${params.toString()}`, undefined, token);
+}
+
+export function getBenchmark(benchId: string, token?: string): Promise<BenchReportRecord> {
+  return apiFetch<BenchReportRecord>(`/api/v1/benchmarks/${encodeURIComponent(benchId)}`, undefined, token);
 }
 
 export async function streamRunEvents(
@@ -176,7 +255,7 @@ export async function streamRunEvents(
     headers.set("Authorization", `Bearer ${token}`);
   }
   const url = `${baseUrl}/api/v1/runs/${encodeURIComponent(runId)}/events?stream=1&after_seq=${encodeURIComponent(String(afterSeq))}`;
-  const resp = await fetch(url, { headers, signal });
+  const resp = await fetch(url, { credentials: "same-origin", headers, signal });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}`);
   }

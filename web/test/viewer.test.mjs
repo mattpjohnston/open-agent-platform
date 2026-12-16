@@ -4,8 +4,8 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { streamRunEvents } from "../../internal/ui/dist/assets/api.js";
-import { selectRun } from "../../internal/ui/dist/assets/app.js";
+import { logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
+import { refreshAll, resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
 import { createFallbackEngine, loadWasmViewer } from "../../internal/ui/dist/assets/wasm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -153,7 +153,7 @@ test("selectRun ignores stale out-of-order responses when user switches runs qui
 
   globalThis.fetch = async (url) => {
     const s = String(url);
-    if (s.includes("/events/stream")) {
+    if (s.includes("stream=1")) {
       return {
         ok: false,
         status: 404,
@@ -191,7 +191,318 @@ test("selectRun ignores stale out-of-order responses when user switches runs qui
     await pSlow;
     assert.equal(titleEl.textContent, "run-fast · chore · running (fast-repo)");
   } finally {
-    await selectRun("");
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("selectBenchmark ignores stale responses, inspects source_run_id, and clears on reset", async () => {
+  const makeNode = (tag) => {
+    const node = {
+      tagName: tag,
+      className: "",
+      textContent: "",
+      type: "",
+      children: [],
+      listeners: new Map(),
+      appendChild(child) {
+        if (child && child.isFragment) {
+          this.children.push(...child.children);
+        } else {
+          this.children.push(child);
+        }
+        return child;
+      },
+      replaceChildren() {
+        this.children = [];
+      },
+      addEventListener(type, fn) {
+        this.listeners.set(type, fn);
+      },
+      setAttribute() {},
+    };
+    return node;
+  };
+
+  const elements = new Map([
+    ["bench-title", makeNode("h2")],
+    ["bench-summary", makeNode("span")],
+    ["bench-compare", makeNode("div")],
+    ["active-run-title", makeNode("h1")],
+    ["status-notice", makeNode("div")],
+  ]);
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+
+  const store = new Map([["oap_api_token", "tok-bench"]]);
+  globalThis.sessionStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://127.0.0.1" },
+    history: { pushState: () => {} },
+  };
+  globalThis.document = {
+    getElementById: (id) => elements.get(id) ?? null,
+    createElement: (tag) => makeNode(tag),
+    createDocumentFragment: () => ({ isFragment: true, children: [], appendChild(c) { this.children.push(c); } }),
+  };
+
+  let releaseSlowBench;
+  const slowGate = new Promise((resolve) => {
+    releaseSlowBench = resolve;
+  });
+  const requestedURLs = [];
+
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    requestedURLs.push(s);
+    if (s.includes("stream=1")) {
+      return { ok: false, status: 404, text: async () => "no stream", body: null };
+    }
+    if (s.includes("/benchmarks/bench-slow")) {
+      await slowGate;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "bench-slow",
+          source_run_id: "src-slow",
+          repo: "repo-slow",
+          base_commit: "aaaaaaaaaaaa",
+          created_at: "2026-12-15T00:00:00Z",
+          overall_verdict: "FAIL",
+          variants: [{ variant: "slow-a", run_id: "bench-slow-v0", harness: "exec", status: "failed", exit_code: 1, duration_ms: 10, diff_bytes: 0, verdict: "FAIL" }],
+        }),
+      };
+    }
+    if (s.includes("/benchmarks/bench-fast")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "bench-fast",
+          source_run_id: "src-fast",
+          repo: "repo-fast",
+          base_commit: "bbbbbbbbbbbb",
+          created_at: "2026-12-15T00:00:00Z",
+          overall_verdict: "PASS",
+          variants: [{ variant: "fast-a", run_id: "bench-fast-v0", harness: "exec", status: "succeeded", exit_code: 0, duration_ms: 5, diff_bytes: 12, verdict: "PASS" }],
+        }),
+      };
+    }
+    if (s.includes("/runs/src-fast") && !s.includes("/events") && !s.includes("/diff")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: "src-fast", mode: "craft", status: "succeeded", repo: "repo-fast" }),
+      };
+    }
+    if (s.includes("/diff")) {
+      return { ok: true, status: 200, text: async () => "+added\n" };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  try {
+    const pSlow = selectBenchmark("bench-slow");
+    const pFast = selectBenchmark("bench-fast");
+    await pFast;
+    assert.equal(elements.get("bench-title").textContent, "A/B Benchmark bench-fast");
+    releaseSlowBench();
+    await pSlow;
+    assert.equal(elements.get("bench-title").textContent, "A/B Benchmark bench-fast");
+
+    const card = elements.get("bench-compare").children[0];
+    const actions = card.children[card.children.length - 1];
+    const inspectBtn = actions.children[0];
+    assert.equal(inspectBtn.textContent, "Inspect Source (src-fast)");
+    inspectBtn.listeners.get("click")();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(elements.get("active-run-title").textContent, "src-fast · craft · succeeded (repo-fast)");
+    assert.ok(requestedURLs.some((u) => u.includes("/runs/src-fast")));
+    assert.ok(!requestedURLs.some((u) => u.endsWith("/runs/bench-fast-v0")));
+
+    resetDashboardState();
+    assert.equal(elements.get("bench-title").textContent, "A/B Benchmarks");
+    assert.equal(elements.get("bench-compare").children.length, 0);
+    assert.equal(elements.get("active-run-title").textContent, "Select a run");
+  } finally {
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("resolveGate and logoutSession attach X-OAP-CSRF header with same-origin credentials", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return { ok: true, status: 200, json: async () => ({ ok: true, id: "gate-1", decision: "approved" }) };
+  };
+
+  try {
+    await resolveGate("gate-1", "approve", "alice", "looks good", "", "csrf-abc-123");
+    await logoutSession("csrf-abc-123", "");
+    assert.equal(calls.length, 2);
+
+    assert.equal(calls[0].url, "/api/v1/gates/gate-1/approve");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.credentials, "same-origin");
+    assert.equal(calls[0].init.headers.get("X-OAP-CSRF"), "csrf-abc-123");
+    assert.equal(calls[0].init.headers.get("Authorization"), null);
+
+    assert.equal(calls[1].url, "/auth/logout");
+    assert.equal(calls[1].init.method, "POST");
+    assert.equal(calls[1].init.credentials, "same-origin");
+    assert.equal(calls[1].init.headers.get("X-OAP-CSRF"), "csrf-abc-123");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("refreshAll drops stale pre-logout responses and stale 401 rejections after sign-in", async () => {
+  const makeNode = (tag) => ({
+    tagName: tag,
+    className: "",
+    textContent: "",
+    type: "",
+    hidden: false,
+    children: [],
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    replaceChildren() {
+      this.children = [];
+    },
+    addEventListener() {},
+    setAttribute() {},
+  });
+
+  const elements = new Map([
+    ["run-list", makeNode("div")],
+    ["bench-list", makeNode("div")],
+    ["queue-pill", makeNode("span")],
+    ["meat-proxy-pill", makeNode("span")],
+    ["active-run-title", makeNode("h1")],
+    ["status-notice", makeNode("div")],
+    ["oidc-auth-bar", makeNode("div")],
+    ["oidc-user-pill", makeNode("span")],
+    ["oidc-login-link", makeNode("a")],
+    ["oidc-logout-btn", makeNode("button")],
+    ["auth-form", makeNode("form")],
+  ]);
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+
+  const store = new Map([["oap_api_token", "tok-initial"]]);
+  globalThis.sessionStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+  let pushedPaths = [];
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://127.0.0.1" },
+    history: {
+      pushState: (_s, _t, p) => {
+        pushedPaths.push(p);
+        globalThis.window.location.pathname = p;
+      },
+    },
+  };
+  globalThis.document = {
+    getElementById: (id) => elements.get(id) ?? null,
+    createElement: (tag) => makeNode(tag),
+  };
+
+  let releaseStaleRuns;
+  const staleRunsGate = new Promise((resolve) => {
+    releaseStaleRuns = resolve;
+  });
+  let releaseStale401;
+  const stale401Gate = new Promise((resolve) => {
+    releaseStale401 = resolve;
+  });
+  let mode = "slow-authed";
+
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("stream=1")) {
+      return { ok: false, status: 404, text: async () => "no stream", body: null };
+    }
+    if (s.includes("/api/v1/auth/me")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ authenticated: mode !== "slow-401", auth_method: mode === "slow-401" ? "none" : "bearer", oidc_login_enabled: false }),
+      };
+    }
+    if (mode === "slow-authed" && s.includes("/api/v1/runs?")) {
+      await staleRunsGate;
+      return { ok: true, status: 200, json: async () => [{ id: "run-stale", mode: "craft", status: "succeeded", repo: "r" }] };
+    }
+    if (mode === "slow-401" && s.includes("/api/v1/health")) {
+      await stale401Gate;
+      return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+    }
+    if (s.includes("/api/v1/health")) {
+      return { ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 1, chore_queued: 0 }, workers_online: 1 }) };
+    }
+    if (s.includes("/api/v1/gates/stats")) {
+      return { ok: true, status: 200, json: async () => ({ total: 0, pending: 0, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
+    }
+    if (s.includes("/api/v1/runs?")) {
+      return { ok: true, status: 200, json: async () => [{ id: "run-fresh", mode: "craft", status: "succeeded", repo: "fresh-repo" }] };
+    }
+    if (s.includes("/api/v1/runs/run-fresh") && !s.includes("/events") && !s.includes("/diff")) {
+      return { ok: true, status: 200, json: async () => ({ id: "run-fresh", mode: "craft", status: "succeeded", repo: "fresh-repo" }) };
+    }
+    if (s.includes("/diff")) {
+      return { ok: true, status: 200, text: async () => "" };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  try {
+    // 1. In-flight refreshAll resolving after resetDashboardState must NOT repopulate DOM or push /runs/...
+    const pStale = refreshAll(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    resetDashboardState();
+    pushedPaths = [];
+    releaseStaleRuns();
+    await pStale;
+    assert.equal(elements.get("run-list").children.length, 0);
+    assert.equal(elements.get("active-run-title").textContent, "Select a run");
+    assert.equal(pushedPaths.length, 0);
+
+    // 2. Stale 401 refreshAll rejecting after a newer authenticated refreshAll succeeds must NOT wipe the dashboard.
+    mode = "slow-401";
+    const pSlow401 = refreshAll(true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    mode = "fast-authed";
+    await refreshAll(true);
+    assert.equal(elements.get("active-run-title").textContent, "run-fresh · craft · succeeded (fresh-repo)");
+    releaseStale401();
+    await pSlow401;
+    assert.equal(elements.get("active-run-title").textContent, "run-fresh · craft · succeeded (fresh-repo)");
+  } finally {
+    resetDashboardState();
     globalThis.window = origWindow;
     globalThis.document = origDoc;
     globalThis.sessionStorage = origSession;

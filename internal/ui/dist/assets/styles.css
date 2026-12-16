@@ -143,6 +143,8 @@ h1, h2 { margin: 0; font-size: 1rem; }
   padding: 0.4rem 0.75rem;
   cursor: pointer;
   font-size: 0.85rem;
+  text-decoration: none;
+  display: inline-block;
 }
 .btn-accent { border-color: var(--accent); color: var(--accent); }
 .btn-approve { border-color: var(--craft); color: var(--craft); }
@@ -178,3 +180,26 @@ h1, h2 { margin: 0; font-size: 1rem; }
 }
 .gate-header { display: flex; justify-content: space-between; align-items: center; }
 .gate-actions { display: flex; gap: 0.5rem; }
+
+.section-divider { margin-top: 1.15rem; padding-top: 0.75rem; border-top: 1px solid var(--border); }
+
+.verdict-PASS { background: rgba(63, 185, 80, 0.2); color: var(--craft); }
+.verdict-AMBIGUOUS { background: rgba(240, 136, 62, 0.22); color: var(--chore); }
+.verdict-FAIL { background: rgba(248, 81, 73, 0.22); color: var(--danger); }
+
+.bench-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 0.75rem;
+}
+.bench-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.bench-scorers { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.8rem; }
+.bench-diff { max-height: 160px; }
