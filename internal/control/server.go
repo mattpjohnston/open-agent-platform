@@ -456,6 +456,7 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("POST /api/v1/gates/{id}/reject", s.withAPIAuth(s.handleGateReject))
 	mux.HandleFunc("GET /api/v1/benchmarks", s.withAPIAuth(s.handleListBenchmarks))
 	mux.HandleFunc("GET /api/v1/benchmarks/{id}", s.withAPIAuth(s.handleGetBenchmark))
+	mux.HandleFunc("GET /api/v1/benchmarks/{id}/variants/{variant}/diff", s.withAPIAuth(s.handleGetBenchVariantDiff))
 	mux.HandleFunc("GET /api/v1/workers", s.withAPIAuth(s.handleListWorkers))
 	mux.HandleFunc("GET /api/v1/schedules", s.withAPIAuth(s.handleListSchedules))
 	mux.HandleFunc("POST /api/v1/schedules", s.withAPIAuth(s.handleUpsertSchedule))
@@ -847,6 +848,31 @@ func (s *Server) handleGetBenchmark(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeControlJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleGetBenchVariantDiff(w http.ResponseWriter, r *http.Request) {
+	benchID := strings.TrimSpace(r.PathValue("id"))
+	variant := strings.TrimSpace(r.PathValue("variant"))
+	if _, err := domain.NewBenchID(benchID); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid benchmark id")
+		return
+	}
+	if err := (domain.BenchVariant{Name: variant}).Validate(); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid benchmark variant")
+		return
+	}
+	patch, found, err := s.store.GetBenchVariantDiff(r.Context(), benchID, variant)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "benchmark variant diff not found")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(patch)
 }
 
 func (s *Server) checkJSONPayloadBackstop(w http.ResponseWriter, v any) bool {
@@ -1959,6 +1985,14 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			summary = "diff patch exceeds size limit"
 			diff = nil
 		}
+		if leaseOK, verr := s.store.VerifyWorkerLease(ctx, res.RunID, wc.info.ID, leaseID); verr == nil && leaseOK {
+			if res.Usage != nil && !res.Usage.IsEmpty() {
+				_ = s.store.SaveRunUsage(ctx, res.RunID, *res.Usage)
+			}
+			if res.Snapshot != nil && res.Snapshot.RunID == res.RunID {
+				_ = s.store.SaveSnapshot(ctx, *res.Snapshot)
+			}
+		}
 		if cerr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, finalStatus, res.ExitCode, summary, diff, finishedAt); cerr != nil {
 			_ = s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, domain.RunStatusFailed, 1, "artifact persistence failed or blocked", nil, finishedAt)
 		}
@@ -1974,7 +2008,21 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 				if completedRun.Status == domain.RunStatusSucceeded {
 					verdict = domain.VerdictPass
 				}
-				s.telemetry.RecordSpan(telemetry.GenAIRunSpan(completedRun, telemetry.NewTraceID(), "", "", "", 0, 0, "", "", verdict, nil))
+				var (
+					prov   string
+					model  string
+					inTok  int64
+					outTok int64
+				)
+				if completedRun.Usage != nil {
+					if len(completedRun.Usage.Providers) > 0 {
+						prov = completedRun.Usage.Providers[0]
+					}
+					model = completedRun.Usage.LastModel
+					inTok = completedRun.Usage.InputTokens
+					outTok = completedRun.Usage.OutputTokens
+				}
+				s.telemetry.RecordSpan(telemetry.GenAIRunSpan(completedRun, telemetry.NewTraceID(), "", prov, model, inTok, outTok, "", "", verdict, nil))
 			}
 		}
 		s.notifySSE(res.RunID)

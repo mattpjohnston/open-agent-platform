@@ -82,6 +82,20 @@ export function listBenchmarks(runId, limit = 50, token) {
 export function getBenchmark(benchId, token) {
     return apiFetch(`/api/v1/benchmarks/${encodeURIComponent(benchId)}`, undefined, token);
 }
+export async function getBenchVariantDiff(benchId, variant, token) {
+    const headers = new Headers();
+    if (token) {
+        headers.set("Authorization", `Bearer ${token}`);
+    }
+    const resp = await fetch(`/api/v1/benchmarks/${encodeURIComponent(benchId)}/variants/${encodeURIComponent(variant)}/diff`, { credentials: "same-origin", headers });
+    if (resp.status === 404) {
+        return "";
+    }
+    if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+    }
+    return resp.text();
+}
 export async function streamRunEvents(runId, afterSeq, token, onEvent, signal, baseUrl = "") {
     const headers = new Headers();
     headers.set("Accept", "text/event-stream");

@@ -254,6 +254,7 @@ type BenchVariantResult struct {
 	ExitCode   int            `json:"exit_code"`
 	DurationMS int64          `json:"duration_ms"`
 	DiffBytes  int            `json:"diff_bytes"`
+	Usage      *UsageSummary  `json:"usage,omitempty"`
 	Verdict    Verdict        `json:"verdict"`
 	GateID     string         `json:"gate_id,omitempty"`
 	Scorers    []ScorerResult `json:"scorers,omitempty"`
@@ -276,6 +277,11 @@ func (r BenchVariantResult) Validate() error {
 	}
 	if r.DurationMS < 0 || r.DiffBytes < 0 {
 		return errors.New("variant duration and diff bytes must be non-negative")
+	}
+	if r.Usage != nil {
+		if err := r.Usage.Validate(); err != nil {
+			return err
+		}
 	}
 	if !r.Verdict.Valid() {
 		return errors.New("invalid variant verdict")

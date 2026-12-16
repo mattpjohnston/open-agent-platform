@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -33,6 +34,7 @@ type VariantProxySpec struct {
 	Mode             domain.RunMode
 	Backstop         *security.SecretBackstop
 	Canary           *security.Canary
+	UsageOutPath     string
 }
 
 // ReplayerConfig configures clean-room A/B snapshot replay, three-way scoring, and gate escalation.
@@ -326,6 +328,9 @@ func (r *Replayer) replayVariant(
 	}
 	defer cleanCheckout()
 
+	usageOutPath := filepath.Join(workRoot, variantRunID+"-usage.json")
+	defer func() { _ = os.Remove(usageOutPath) }()
+
 	placeholderTok := "oap-bench-placeholder-" + variantRunID
 	proxySpec := VariantProxySpec{
 		ConfigPath:       variant.ConfigPath,
@@ -333,6 +338,7 @@ func (r *Replayer) replayVariant(
 		Mode:             snap.Mode,
 		Backstop:         r.backstop,
 		Canary:           r.canary,
+		UsageOutPath:     usageOutPath,
 	}
 	var (
 		proxySock string
@@ -346,7 +352,20 @@ func (r *Replayer) replayVariant(
 	if err != nil {
 		return domain.BenchVariantResult{}, false, err
 	}
-	defer stopProxy()
+	var stopProxyOnce sync.Once
+	finishProxy := func() *domain.UsageSummary {
+		stopProxyOnce.Do(func() {
+			if stopProxy != nil {
+				stopProxy()
+			}
+		})
+		u, uerr := proxy.ReadUsageSummaryFile(usageOutPath, r.backstop)
+		if uerr != nil || u.IsEmpty() {
+			return nil
+		}
+		return &u
+	}
+	defer func() { _ = finishProxy() }()
 
 	spec := sandbox.SandboxSpec{
 		RunID:            variantRunID,
@@ -415,7 +434,7 @@ func (r *Replayer) replayVariant(
 		}
 		return r.buildFailedVariantResult(
 			benchID, variantRunID, snap, variant, harnessName, r.runner.Name(),
-			traceID, startedAt, max(time.Since(wallStart), 0), startStatus, 1, startSummary, "execution",
+			traceID, startedAt, max(time.Since(wallStart), 0), startStatus, 1, startSummary, "execution", finishProxy(),
 		), false, nil
 	}
 
@@ -471,7 +490,7 @@ func (r *Replayer) replayVariant(
 		}
 		return r.buildFailedVariantResult(
 			benchID, variantRunID, snap, variant, harnessName, r.runner.Name(),
-			traceID, startedAt, duration, runStatus, exitCode, reason, "execution",
+			traceID, startedAt, duration, runStatus, exitCode, reason, "execution", finishProxy(),
 		), false, nil
 	}
 
@@ -515,6 +534,22 @@ func (r *Replayer) replayVariant(
 		scorerResults = append(scorerResults, res)
 	}
 	variantVerdict, needsGate = domain.AggregateVerdicts(scorerResults)
+	usageSummary := finishProxy()
+
+	// Persist non-empty diffs strictly for non-blocked variant arms so the Web UI
+	// can render clean side-by-side diffs without ever persisting secret-blocked output.
+	if runStatus != domain.RunStatusBlocked && len(diffPatch) > 0 {
+		if err := r.store.SaveBenchVariantDiff(ctx, benchID, variant.Name, diffPatch); err != nil {
+			if isSecurityBlockErr(err) {
+				runStatus = domain.RunStatusBlocked
+				variantVerdict = domain.VerdictFail
+				needsGate = false
+				diffPatch = nil
+			} else {
+				return domain.BenchVariantResult{}, false, err
+			}
+		}
+	}
 
 	if r.telemetry != nil {
 		pseudoRun := domain.Run{
@@ -525,11 +560,13 @@ func (r *Replayer) replayVariant(
 			Harness:   harnessName,
 			Runner:    r.runner.Name(),
 			ExitCode:  exitCode,
+			Usage:     usageSummary,
 			CreatedAt: startedAt,
 			UpdatedAt: r.now().UTC(),
 		}
+		prov, model, inTok, outTok := resolveTelemetryUsage(variant.Provider, variant.Model, usageSummary)
 		r.telemetry.RecordSpan(telemetry.GenAIRunSpan(
-			pseudoRun, traceID, "", variant.Provider, variant.Model, 0, 0, benchID, variant.Name, variantVerdict, nil,
+			pseudoRun, traceID, "", prov, model, inTok, outTok, benchID, variant.Name, variantVerdict, nil,
 		))
 	}
 
@@ -544,10 +581,26 @@ func (r *Replayer) replayVariant(
 		ExitCode:   exitCode,
 		DurationMS: duration.Milliseconds(),
 		DiffBytes:  len(diffPatch),
+		Usage:      usageSummary,
 		Verdict:    variantVerdict,
 		Scorers:    scorerResults,
 		Summary:    summary,
 	}, needsGate, nil
+}
+
+func resolveTelemetryUsage(defaultProvider, defaultModel string, u *domain.UsageSummary) (provider, model string, inTok, outTok int64) {
+	provider = strings.TrimSpace(defaultProvider)
+	model = strings.TrimSpace(defaultModel)
+	if u == nil {
+		return provider, model, 0, 0
+	}
+	if provider == "" && len(u.Providers) > 0 {
+		provider = u.Providers[0]
+	}
+	if model == "" && strings.TrimSpace(u.LastModel) != "" {
+		model = strings.TrimSpace(u.LastModel)
+	}
+	return provider, model, u.InputTokens, u.OutputTokens
 }
 
 func (r *Replayer) buildFailedVariantResult(
@@ -560,6 +613,7 @@ func (r *Replayer) buildFailedVariantResult(
 	runStatus domain.RunStatus,
 	exitCode int,
 	reason, scorerName string,
+	usageSummary *domain.UsageSummary,
 ) domain.BenchVariantResult {
 	scorerResults := []domain.ScorerResult{{
 		Scorer:  scorerName,
@@ -576,11 +630,13 @@ func (r *Replayer) buildFailedVariantResult(
 			Harness:   harnessName,
 			Runner:    runnerName,
 			ExitCode:  exitCode,
+			Usage:     usageSummary,
 			CreatedAt: startedAt,
 			UpdatedAt: r.now().UTC(),
 		}
+		prov, model, inTok, outTok := resolveTelemetryUsage(variant.Provider, variant.Model, usageSummary)
 		r.telemetry.RecordSpan(telemetry.GenAIRunSpan(
-			pseudoRun, traceID, "", variant.Provider, variant.Model, 0, 0, benchID, variant.Name, domain.VerdictFail, nil,
+			pseudoRun, traceID, "", prov, model, inTok, outTok, benchID, variant.Name, domain.VerdictFail, nil,
 		))
 	}
 	return domain.BenchVariantResult{
@@ -592,6 +648,7 @@ func (r *Replayer) buildFailedVariantResult(
 		Status:     runStatus,
 		ExitCode:   exitCode,
 		DurationMS: duration.Milliseconds(),
+		Usage:      usageSummary,
 		Verdict:    domain.VerdictFail,
 		Scorers:    scorerResults,
 		Summary:    fmt.Sprintf("variant %s: %s (exit=%d)", variant.Name, domain.VerdictFail, exitCode),
@@ -761,6 +818,9 @@ func startVariantProxy(spec VariantProxySpec) (string, func(), error) {
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		_ = wait()
+		if strings.TrimSpace(spec.UsageOutPath) != "" {
+			_ = proxy.WriteUsageSummaryFile(spec.UsageOutPath, srv.Usage(), spec.Backstop)
+		}
 		_ = os.RemoveAll(sockDir)
 	}
 	return sockPath, cleanup, nil

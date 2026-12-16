@@ -1,4 +1,4 @@
-import { fetchHealth, getAuthMe, getBenchmark, getGateStats, getRun, getRunDiff, listBenchmarks, listGates, listRunEvents, listRuns, listWorkers, logoutSession, resolveGate, sendSteer, streamRunEvents, } from "./api.js";
+import { fetchHealth, getAuthMe, getBenchmark, getBenchVariantDiff, getGateStats, getRun, getRunDiff, listBenchmarks, listGates, listRunEvents, listRuns, listWorkers, logoutSession, resolveGate, sendSteer, streamRunEvents, } from "./api.js";
 import { createFallbackEngine, loadWasmViewer } from "./wasm.js";
 let engine = createFallbackEngine();
 let selectedRunId = "";
@@ -49,6 +49,32 @@ function setStatusNotice(text) {
     if (banner) {
         banner.textContent = text;
     }
+}
+function formatUsageSummary(usage) {
+    if (!usage) {
+        return "";
+    }
+    const inTok = usage.input_tokens ?? 0;
+    const outTok = usage.output_tokens ?? 0;
+    const usd = usage.estimated_usd ?? 0;
+    const reqs = usage.requests ?? 0;
+    if (inTok === 0 && outTok === 0 && usd === 0 && reqs === 0) {
+        return "";
+    }
+    const parts = [];
+    if (inTok > 0 || outTok > 0) {
+        parts.push(`${inTok} in / ${outTok} out tok`);
+    }
+    else if (reqs > 0) {
+        parts.push(`${reqs} req`);
+    }
+    if (usd > 0) {
+        parts.push(`$${usd.toFixed(4)}`);
+    }
+    if (usage.last_model) {
+        parts.push(usage.last_model);
+    }
+    return parts.join(" · ");
 }
 function renderRunList(runs) {
     const list = document.getElementById("run-list");
@@ -276,7 +302,12 @@ function renderBenchmarkComparison(rep, variantDiffs, gatesByID) {
         hdr.appendChild(el("span", `badge verdict-${v.verdict}`, v.verdict));
         card.appendChild(hdr);
         const modelLabel = [v.provider, v.model].filter(Boolean).join("/") || v.harness;
-        card.appendChild(el("div", "gate-meta", `${modelLabel} · ${v.status} (exit=${v.exit_code}, ${v.duration_ms}ms, ${v.diff_bytes}B)`));
+        const usageText = formatUsageSummary(v.usage);
+        const metaParts = [`${modelLabel} · ${v.status} (exit=${v.exit_code}, ${v.duration_ms}ms, ${v.diff_bytes}B)`];
+        if (usageText) {
+            metaParts.push(usageText);
+        }
+        card.appendChild(el("div", "gate-meta", metaParts.join(" · ")));
         if (v.summary) {
             card.appendChild(el("div", "gate-reason", v.summary));
         }
@@ -288,7 +319,7 @@ function renderBenchmarkComparison(rep, variantDiffs, gatesByID) {
             card.appendChild(scorersBox);
         }
         const diffBox = el("div", "code-box bench-diff");
-        const patch = variantDiffs.get(v.run_id) ?? "";
+        const patch = variantDiffs.get(v.variant) ?? "";
         if (patch) {
             appendClassifiedDiffLines(diffBox, patch);
         }
@@ -371,10 +402,10 @@ export async function selectBenchmark(benchId, updateRoute = true) {
         ]);
         const diffPairs = await Promise.all(rep.variants.map(async (v) => {
             try {
-                return [v.run_id, await getRunDiff(v.run_id, token)];
+                return [v.variant, await getBenchVariantDiff(rep.id, v.variant, token)];
             }
             catch {
-                return [v.run_id, ""];
+                return [v.variant, ""];
             }
         }));
         if (gen !== benchGeneration || selectedBenchId !== benchId) {
@@ -551,7 +582,8 @@ export async function selectRun(runId, updateRoute = true) {
             return;
         }
         if (titleEl) {
-            titleEl.textContent = `${run.id} · ${run.mode} · ${run.status} (${run.repo})`;
+            const usageText = formatUsageSummary(run.usage);
+            titleEl.textContent = `${run.id} · ${run.mode} · ${run.status} (${run.repo})${usageText ? ` · ${usageText}` : ""}`;
         }
         events = evs;
         renderTranscript();

@@ -43,15 +43,18 @@ type JobAck struct {
 	ResultAcked bool   `json:"result_acked,omitempty"`
 }
 
-// JobResult carries terminal run status and verified diff artifact from worker to server.
+// JobResult carries terminal run status, verified diff artifact, reproducible snapshot,
+// and read-only proxy usage telemetry from worker to server.
 type JobResult struct {
-	RunID      string           `json:"run_id"`
-	LeaseID    string           `json:"lease_id,omitempty"`
-	Status     domain.RunStatus `json:"status"`
-	ExitCode   int              `json:"exit_code,omitempty"`
-	Summary    string           `json:"summary,omitempty"`
-	DiffPatch  []byte           `json:"diff_patch,omitempty"`
-	FinishedAt time.Time        `json:"finished_at"`
+	RunID      string               `json:"run_id"`
+	LeaseID    string               `json:"lease_id,omitempty"`
+	Status     domain.RunStatus     `json:"status"`
+	ExitCode   int                  `json:"exit_code,omitempty"`
+	Summary    string               `json:"summary,omitempty"`
+	DiffPatch  []byte               `json:"diff_patch,omitempty"`
+	Snapshot   *domain.RunSnapshot  `json:"snapshot,omitempty"`
+	Usage      *domain.UsageSummary `json:"usage,omitempty"`
+	FinishedAt time.Time            `json:"finished_at"`
 }
 
 // WSMessage frames control-plane WebSocket messages over the outbound worker channel.

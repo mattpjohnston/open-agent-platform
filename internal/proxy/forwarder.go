@@ -191,6 +191,9 @@ func (s *Server) recordForwardedBreakerUsage(method, routePath string, statusCod
 	if uerr == nil {
 		usage.EstimatedUSD = s.costEstimator(providerName, usage)
 		s.breaker.RecordUsage(usage)
+		s.recordObservedUsage(providerName, usage)
+	} else {
+		s.recordObservedUsage(providerName, Usage{})
 	}
 	if statusCode >= 200 && statusCode < 300 && s.breaker.HasSpendCap() {
 		switch {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -769,6 +770,14 @@ func (w *Worker) executeAssignedJob(
 		}
 	}
 
+	var (
+		snap  *domain.RunSnapshot
+		usage *domain.UsageSummary
+	)
+	if mp, ok := exec.(jobMetadataProvider); ok {
+		snap, usage = mp.jobMetadata()
+	}
+
 	w.completeLease(lease, JobResult{
 		RunID:      job.RunID,
 		LeaseID:    job.LeaseID,
@@ -776,8 +785,14 @@ func (w *Worker) executeAssignedJob(
 		ExitCode:   exitCode,
 		Summary:    summary,
 		DiffPatch:  patch,
+		Snapshot:   snap,
+		Usage:      usage,
 		FinishedAt: time.Now().UTC(),
 	})
+}
+
+type jobMetadataProvider interface {
+	jobMetadata() (*domain.RunSnapshot, *domain.UsageSummary)
 }
 
 func classifyJobFailure(exitCode int, ctxErr, err error, fallbackSummary string) (domain.RunStatus, string) {
@@ -809,6 +824,7 @@ type WorkerProxySpec struct {
 	ChoreMaxRequests int
 	ChoreMaxSpendUSD float64
 	Canary           *security.Canary
+	UsageOutPath     string
 }
 
 // LocalSandboxExecutor executes control-plane jobs through internal/sandbox + internal/harness
@@ -829,14 +845,22 @@ type LocalSandboxExecutor struct {
 }
 
 type localJobExec struct {
+	runID       string
 	runner      sandbox.Runner
 	inst        *sandbox.Instance
 	adapter     harness.Adapter
 	sess        *harness.Session
 	runCtx      context.Context
+	verifyCmd   string
+	backstop    *security.SecretBackstop
+	canary      *security.Canary
 	stopWatch   chan struct{}
 	watchDone   chan struct{}
 	cleanupFunc func()
+	readUsage   func() domain.UsageSummary
+	snapshot    *domain.RunSnapshot
+	usageMu     sync.Mutex
+	usage       *domain.UsageSummary
 }
 
 // StartJob resolves the repo path safely, refuses any .mcp.json file, loads repo policy,
@@ -924,8 +948,24 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 	}
 
 	extSock := strings.TrimSpace(e.ProxySocketPath)
-	var sockPath string
+	var (
+		sockPath     string
+		readUsage    func() domain.UsageSummary
+		keepUsageDir bool
+	)
 	if extSock == "" && e.ProxyStarter != nil {
+		usageDir, uerr := os.MkdirTemp("", "oapw-usage-")
+		if uerr != nil {
+			runCleanup()
+			return nil, security.InvalidInputError("cannot create worker usage directory")
+		}
+		var usageDirOnce sync.Once
+		cleanUsageDir := func() {
+			usageDirOnce.Do(func() {
+				_ = os.RemoveAll(usageDir)
+			})
+		}
+		usageFile := filepath.Join(usageDir, "usage.json")
 		startedSock, stopProxy, serr := e.ProxyStarter(jobRunCtx, WorkerProxySpec{
 			RunID:            job.RunID,
 			Mode:             job.Mode,
@@ -934,8 +974,10 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 			ChoreMaxRequests: choreMaxReqs,
 			ChoreMaxSpendUSD: e.ChoreMaxSpendUSD,
 			Canary:           canary,
+			UsageOutPath:     usageFile,
 		})
 		if serr != nil {
+			cleanUsageDir()
 			runCleanup()
 			return nil, serr
 		}
@@ -943,11 +985,22 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 			if stopProxy != nil {
 				stopProxy()
 			}
+			cleanUsageDir()
 			runCleanup()
 			return nil, security.InvalidInputError("worker proxy starter returned empty socket path")
 		}
+		defer func() {
+			if !keepUsageDir {
+				cleanUsageDir()
+			}
+		}()
 		if stopProxy != nil {
 			cleanupFns = append(cleanupFns, stopProxy)
+		}
+		readUsage = func() domain.UsageSummary {
+			u, _ := proxy.ReadUsageSummaryFile(usageFile, backstop)
+			cleanUsageDir()
+			return u
 		}
 		sockPath = startedSock
 	} else {
@@ -990,6 +1043,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 			runCleanup()
 			return nil, lerr
 		}
+		readUsage = psrv.Usage
 		cleanupFns = append(cleanupFns, func() {
 			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -1065,16 +1119,58 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		}
 	}()
 
+	var snapshot *domain.RunSnapshot
+	if baseCommit := captureWorkerGitHead(jobRunCtx, repoDir); baseCommit != "" {
+		cand := domain.RunSnapshot{
+			RunID:      job.RunID,
+			Repo:       repoDir,
+			BaseCommit: baseCommit,
+			Mode:       job.Mode,
+			Harness:    hName,
+			Runner:     runner.Name(),
+			Command:    append([]string(nil), job.Command...),
+			Prompt:     job.Prompt,
+			VerifyCmd:  strings.TrimSpace(repoCfg.Verify),
+			RepoConfig: repoCfg,
+			RecordedAt: time.Now().UTC(),
+		}
+		if cand.Validate() == nil {
+			snapshot = &cand
+		}
+	}
+
+	keepUsageDir = true
 	return &localJobExec{
+		runID:       job.RunID,
 		runner:      runner,
 		inst:        inst,
 		adapter:     adapter,
 		sess:        sess,
 		runCtx:      jobRunCtx,
+		verifyCmd:   strings.TrimSpace(repoCfg.Verify),
+		backstop:    backstop,
+		canary:      canary,
 		stopWatch:   stopWatch,
 		watchDone:   watchDone,
 		cleanupFunc: runCleanup,
+		readUsage:   readUsage,
+		snapshot:    snapshot,
 	}, nil
+}
+
+func captureWorkerGitHead(ctx context.Context, repoDir string) string {
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-C", repoDir, "rev-parse", "HEAD") //nolint:gosec // isolated git rev-parse on validated worker repoDir (2026-12-16)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func (e *LocalSandboxExecutor) resolveRepoDir(repo string) (string, error) {
@@ -1121,6 +1217,20 @@ func (l *localJobExec) SendSteer(ctx context.Context, msg domain.SteerMessage) e
 	return l.adapter.SendInput(ctx, l.sess, msg.Content)
 }
 
+func (l *localJobExec) jobMetadata() (*domain.RunSnapshot, *domain.UsageSummary) {
+	l.usageMu.Lock()
+	defer l.usageMu.Unlock()
+	var uCopy *domain.UsageSummary
+	if l.usage != nil {
+		cp := *l.usage
+		if len(cp.Providers) > 0 {
+			cp.Providers = append([]string(nil), cp.Providers...)
+		}
+		uCopy = &cp
+	}
+	return l.snapshot, uCopy
+}
+
 func (l *localJobExec) Wait() (int, string, []byte, error) {
 	defer func() {
 		close(l.stopWatch)
@@ -1129,14 +1239,78 @@ func (l *localJobExec) Wait() (int, string, []byte, error) {
 		if l.cleanupFunc != nil {
 			l.cleanupFunc()
 		}
+		if l.readUsage != nil {
+			if u := l.readUsage(); !u.IsEmpty() {
+				l.usageMu.Lock()
+				l.usage = &u
+				l.usageMu.Unlock()
+			}
+		}
 	}()
 	exitCode, waitErr := l.sess.Wait()
 	if l.runCtx != nil && l.runCtx.Err() != nil {
 		waitErr = errors.Join(waitErr, l.runCtx.Err())
 	}
+
+	summary := "completed"
+	if exitCode == 0 && waitErr == nil && l.verifyCmd != "" {
+		vCode, vErr := l.runSandboxedVerify()
+		if vErr != nil || vCode != 0 {
+			if vCode != 0 {
+				exitCode = vCode
+			} else {
+				exitCode = 1
+			}
+			waitErr = vErr
+			summary = "verification failed"
+		}
+	}
+
 	patch, diffErr := l.runner.ExtractDiff(context.Background(), l.inst)
 	if diffErr != nil {
 		return exitCode, "", nil, diffErr
 	}
-	return exitCode, "completed", patch, waitErr
+	return exitCode, summary, patch, waitErr
+}
+
+func (l *localJobExec) runSandboxedVerify() (int, error) {
+	if l.backstop != nil {
+		if err := l.backstop.Check([]byte(l.verifyCmd)); err != nil {
+			return 1, err
+		}
+	}
+	verifyCtx := l.runCtx
+	if verifyCtx == nil {
+		verifyCtx = context.Background()
+	}
+	execAdapter := &harness.ExecAdapter{}
+	sess, err := execAdapter.Start(verifyCtx, harness.StartConfig{
+		RunID:    l.runID,
+		Runner:   l.runner,
+		Instance: l.inst,
+		Command:  []string{"sh", "-c", l.verifyCmd},
+		Backstop: l.backstop,
+		Canary:   l.canary,
+	})
+	if err != nil {
+		return 1, err
+	}
+	var blockErr error
+	for ev := range execAdapter.Events(sess) {
+		if l.backstop != nil {
+			if err := l.backstop.Check([]byte(ev.Summary)); err != nil && blockErr == nil {
+				blockErr = err
+			}
+		}
+		if l.canary != nil {
+			if err := l.canary.Scan([]byte(ev.Summary)); err != nil && blockErr == nil {
+				blockErr = err
+			}
+		}
+	}
+	code, waitErr := sess.Wait()
+	if blockErr != nil {
+		return 1, blockErr
+	}
+	return code, waitErr
 }

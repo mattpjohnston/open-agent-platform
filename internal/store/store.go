@@ -41,6 +41,7 @@ type QueuedJobRecord struct {
 type Store interface {
 	CreateRun(ctx context.Context, run domain.Run) error
 	UpdateRun(ctx context.Context, run domain.Run) error
+	SaveRunUsage(ctx context.Context, runID string, usage domain.UsageSummary) error
 	GetRun(ctx context.Context, runID string) (domain.Run, bool, error)
 	ListRuns(ctx context.Context, limit int) ([]domain.Run, error)
 	AppendEvent(ctx context.Context, event domain.Event) error
@@ -92,5 +93,7 @@ type Store interface {
 	SaveBenchReport(ctx context.Context, report domain.BenchReport) error
 	GetBenchReport(ctx context.Context, benchID string) (domain.BenchReport, bool, error)
 	ListBenchReports(ctx context.Context, sourceRunID string, limit int) ([]domain.BenchReport, error)
+	SaveBenchVariantDiff(ctx context.Context, benchID, variant string, patch []byte) error
+	GetBenchVariantDiff(ctx context.Context, benchID, variant string) ([]byte, bool, error)
 	Close() error
 }

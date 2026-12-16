@@ -273,7 +273,33 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		seqMu.Unlock()
 	}
 
+	var (
+		usageMu      sync.Mutex
+		cachedUsage  domain.UsageSummary
+		closeProxyFn func() domain.UsageSummary
+	)
+	collectProxyUsage := func() domain.UsageSummary {
+		usageMu.Lock()
+		fn := closeProxyFn
+		usageMu.Unlock()
+		if fn != nil {
+			u := fn()
+			usageMu.Lock()
+			cachedUsage = u
+			usageMu.Unlock()
+			return u
+		}
+		usageMu.Lock()
+		defer usageMu.Unlock()
+		return cachedUsage
+	}
+
 	finalizeFailure := func(status domain.RunStatus, summary string, retErr error) error {
+		usage := collectProxyUsage()
+		if !usage.IsEmpty() {
+			uCopy := usage
+			runRec.Usage = &uCopy
+		}
 		if !runRec.Status.IsTerminal() {
 			if terr := runRec.TransitionTo(status, time.Now().UTC()); terr != nil {
 				runRec.Status = status
@@ -284,7 +310,8 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		runRec.Summary = summary
 		_ = st.UpdateRun(context.Background(), runRec)
 		if otlpExp != nil {
-			otlpExp.RecordSpan(telemetry.GenAIRunSpan(runRec, telemetry.NewTraceID(), "", "", "", 0, 0, "", "", domain.VerdictFail, nil))
+			prov, model, inTok, outTok := usageTelemetryFields(runRec.Usage)
+			otlpExp.RecordSpan(telemetry.GenAIRunSpan(runRec, telemetry.NewTraceID(), "", prov, model, inTok, outTok, "", "", domain.VerdictFail, nil))
 			_ = otlpExp.Flush(context.Background())
 		}
 		return finishRunOutput(cmd, rootOpts, runRec, 0, retErr)
@@ -325,9 +352,20 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		recordEvent(domain.Event{Type: "run.failed", Summary: "proxy startup failed"})
 		return finalizeFailure(domain.RunStatusFailed, "proxy startup failed", err)
 	}
-	var stopProxyOnce sync.Once
-	closeProxy := func() { stopProxyOnce.Do(stopProxy) }
-	defer closeProxy()
+	var (
+		stopProxyOnce sync.Once
+		proxyUsage    domain.UsageSummary
+	)
+	closeProxy := func() domain.UsageSummary {
+		stopProxyOnce.Do(func() {
+			proxyUsage = stopProxy()
+		})
+		return proxyUsage
+	}
+	usageMu.Lock()
+	closeProxyFn = closeProxy
+	usageMu.Unlock()
+	defer func() { _ = closeProxy() }()
 
 	runCtx := sigCtx
 	cancelRun := func() {}
@@ -515,6 +553,11 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		}
 	}
 
+	usage := closeProxy()
+	if !usage.IsEmpty() {
+		uCopy := usage
+		runRec.Usage = &uCopy
+	}
 	if err := runRec.TransitionTo(nextStatus, time.Now().UTC()); err != nil {
 		return err
 	}
@@ -527,11 +570,22 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		if runRec.Status == domain.RunStatusSucceeded {
 			verdict = domain.VerdictPass
 		}
-		otlpExp.RecordSpan(telemetry.GenAIRunSpan(runRec, telemetry.NewTraceID(), "", "", "", 0, 0, "", "", verdict, nil))
+		prov, model, inTok, outTok := usageTelemetryFields(runRec.Usage)
+		otlpExp.RecordSpan(telemetry.GenAIRunSpan(runRec, telemetry.NewTraceID(), "", prov, model, inTok, outTok, "", "", verdict, nil))
 		_ = otlpExp.Flush(context.Background())
 	}
 
 	return finishRunOutput(cmd, rootOpts, runRec, diffBytes, finalErr)
+}
+
+func usageTelemetryFields(u *domain.UsageSummary) (provider, model string, inTok, outTok int64) {
+	if u == nil {
+		return "", "", 0, 0
+	}
+	if len(u.Providers) > 0 {
+		provider = u.Providers[0]
+	}
+	return provider, u.LastModel, u.InputTokens, u.OutputTokens
 }
 
 type resolvedRunSetup struct {
@@ -654,7 +708,7 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	}, nil
 }
 
-func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop, canary *security.Canary) (string, func(), error) {
+func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop, canary *security.Canary) (string, func() domain.UsageSummary, error) {
 	sockDir, err := os.MkdirTemp("/tmp", "oap-run-*")
 	if err != nil {
 		return "", nil, security.InvalidInputError("cannot create proxy socket directory")
@@ -662,16 +716,33 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 	sockPath := filepath.Join(sockDir, "proxy.sock")
 
 	if setup.runner.Name() == "docker" && needsSELinuxSPCProxy() {
-		return startSELinuxProxySubprocess(ctx, selinuxProxySpec{
+		usageDir, uerr := os.MkdirTemp("", "oap-run-usage-")
+		if uerr != nil {
+			_ = os.RemoveAll(sockDir)
+			return "", nil, security.InvalidInputError("cannot create proxy usage directory")
+		}
+		usagePath := filepath.Join(usageDir, "usage.json")
+		sp, stopChild, serr := startSELinuxProxySubprocess(ctx, selinuxProxySpec{
 			configPath:       opts.configPath,
 			placeholderToken: opts.placeholderToken,
 			auditLogPath:     auditPath,
+			usageOutPath:     usagePath,
 			choreMode:        opts.choreMode,
 			maxDuration:      opts.maxDuration,
 			maxRequests:      opts.maxRequests,
 			maxSpendUSD:      opts.maxSpendUSD,
 			canary:           canary,
 		}, sockDir, sockPath)
+		if serr != nil {
+			_ = os.RemoveAll(usageDir)
+			return "", nil, serr
+		}
+		return sp, func() domain.UsageSummary {
+			stopChild()
+			u, _ := proxy.ReadUsageSummaryFile(usagePath, backstop)
+			_ = os.RemoveAll(usageDir)
+			return u
+		}, nil
 	}
 
 	auditLog, err := security.OpenAuditLog(auditPath, backstop)
@@ -705,12 +776,14 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 		return "", nil, err
 	}
 
-	cleanup := func() {
+	cleanup := func() domain.UsageSummary {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		_ = wait()
+		u := srv.Usage()
 		_ = os.RemoveAll(sockDir)
+		return u
 	}
 	return sockPath, cleanup, nil
 }
@@ -720,6 +793,7 @@ type selinuxProxySpec struct {
 	upstreamSock     string
 	placeholderToken string
 	auditLogPath     string
+	usageOutPath     string
 	choreMode        bool
 	maxDuration      time.Duration
 	maxRequests      int
@@ -757,6 +831,9 @@ func startSELinuxProxySubprocess(ctx context.Context, spec selinuxProxySpec, soc
 	}
 	if strings.TrimSpace(spec.auditLogPath) != "" {
 		proxyArgs = append(proxyArgs, "--audit-log", spec.auditLogPath)
+	}
+	if strings.TrimSpace(spec.usageOutPath) != "" {
+		proxyArgs = append(proxyArgs, "--usage-out", spec.usageOutPath)
 	}
 	if spec.canary != nil {
 		proxyArgs = append(proxyArgs, "--canary-env", "OAP_INTERNAL_CANARY")

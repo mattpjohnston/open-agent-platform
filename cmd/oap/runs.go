@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -18,17 +21,23 @@ import (
 )
 
 type runsOptions struct {
-	stateDir string
-	limit    int
+	stateDir  string
+	serverURL string
+	tokenEnv  string
+	limit     int
 }
 
 type logsOptions struct {
-	stateDir string
-	follow   bool
+	stateDir  string
+	serverURL string
+	tokenEnv  string
+	follow    bool
 }
 
 type diffOptions struct {
-	stateDir string
+	stateDir  string
+	serverURL string
+	tokenEnv  string
 }
 
 type diffResultInfo struct {
@@ -49,18 +58,35 @@ func newRunsCmd(rootOpts *rootOptions) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	cmd.Flags().IntVar(&opts.limit, "limit", 20, "maximum number of runs to return")
 	return cmd
 }
 
 func runListRunsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runsOptions) error {
-	st, err := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
-	if err != nil {
-		return err
+	var (
+		runs []domain.Run
+		err  error
+	)
+	if strings.TrimSpace(opts.serverURL) != "" {
+		token, terr := readOptionalEnvToken(opts.tokenEnv)
+		if terr != nil {
+			return terr
+		}
+		apiPath := "/api/v1/runs"
+		if opts.limit > 0 {
+			apiPath += "?limit=" + strconv.Itoa(opts.limit)
+		}
+		err = doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, apiPath, nil, &runs)
+	} else {
+		st, serr := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
+		if serr != nil {
+			return serr
+		}
+		defer func() { _ = st.Close() }()
+		runs, err = st.ListRuns(cmd.Context(), opts.limit)
 	}
-	defer func() { _ = st.Close() }()
-
-	runs, err := st.ListRuns(cmd.Context(), opts.limit)
 	if err != nil {
 		return err
 	}
@@ -92,11 +118,16 @@ func newLogsCmd(rootOpts *rootOptions) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	cmd.Flags().BoolVarP(&opts.follow, "follow", "f", false, "follow events until the run completes")
 	return cmd
 }
 
 func runLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOptions, runID string) error {
+	if strings.TrimSpace(opts.serverURL) != "" {
+		return runRemoteLogsCmd(cmd, rootOpts, opts, runID)
+	}
 	st, err := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
 	if err != nil {
 		return err
@@ -187,6 +218,105 @@ func runLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOptions, run
 	}
 }
 
+func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOptions, runID string) error {
+	token, err := readOptionalEnvToken(opts.tokenEnv)
+	if err != nil {
+		return err
+	}
+	runPath := "/api/v1/runs/" + url.PathEscape(runID)
+	eventsPath := runPath + "/events"
+
+	var run domain.Run
+	if err := doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, runPath, nil, &run); err != nil {
+		return err
+	}
+	if !opts.follow || run.Status.IsTerminal() {
+		var events []domain.Event
+		if err := doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, eventsPath+"?after_seq=0", nil, &events); err != nil {
+			return err
+		}
+		if events == nil {
+			events = []domain.Event{}
+		}
+		if rootOpts.jsonOutput {
+			if opts.follow {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				for _, ev := range events {
+					if err := enc.Encode(ev); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			return writeJSON(cmd.OutOrStdout(), events)
+		}
+		for _, ev := range events {
+			printLogLine(cmd, ev)
+		}
+		return nil
+	}
+
+	followCtx, stopFollow := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopFollow()
+
+	streamCtx, cancelStream := context.WithCancel(followCtx)
+	defer cancelStream()
+
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-streamCtx.Done():
+				return
+			case <-ticker.C:
+				var cur domain.Run
+				if err := doControlRequest(streamCtx, opts.serverURL, token, http.MethodGet, runPath, nil, &cur); err == nil && cur.Status.IsTerminal() {
+					// Give SSE writer a brief window to flush final events before closing stream.
+					select {
+					case <-time.After(120 * time.Millisecond):
+					case <-streamCtx.Done():
+					}
+					cancelStream()
+					return
+				}
+			}
+		}
+	}()
+
+	ndjsonEnc := json.NewEncoder(cmd.OutOrStdout())
+	emit := func(ev domain.Event) error {
+		if rootOpts.jsonOutput {
+			return ndjsonEnc.Encode(ev)
+		}
+		printLogLine(cmd, ev)
+		return nil
+	}
+	lastSeq, err := streamControlEvents(streamCtx, opts.serverURL, token, runID, 0, emit)
+	cancelStream()
+	<-watchDone
+	if err != nil && followCtx.Err() == nil {
+		return err
+	}
+
+	// Final catch-up read so events appended right at terminal completion are never missed.
+	var tail []domain.Event
+	if terr := doControlRequest(context.Background(), opts.serverURL, token, http.MethodGet,
+		eventsPath+"?after_seq="+strconv.FormatInt(lastSeq, 10), nil, &tail); terr == nil {
+		for _, ev := range tail {
+			if ev.Seq > lastSeq {
+				if eerr := emit(ev); eerr != nil {
+					return eerr
+				}
+				lastSeq = ev.Seq
+			}
+		}
+	}
+	return nil
+}
+
 func newDiffCmd(rootOpts *rootOptions) *cobra.Command {
 	var opts diffOptions
 	cmd := &cobra.Command{
@@ -198,30 +328,60 @@ func newDiffCmd(rootOpts *rootOptions) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	return cmd
 }
 
 func runDiffCmd(cmd *cobra.Command, rootOpts *rootOptions, opts diffOptions, runID string) error {
-	st, err := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
+	var (
+		run     domain.Run
+		patch   []byte
+		hasDiff bool
+		err     error
+	)
+	if strings.TrimSpace(opts.serverURL) != "" {
+		token, terr := readOptionalEnvToken(opts.tokenEnv)
+		if terr != nil {
+			return terr
+		}
+		runPath := "/api/v1/runs/" + url.PathEscape(runID)
+		if err = doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, runPath, nil, &run); err != nil {
+			return err
+		}
+		if run.Status == domain.RunStatusBlocked {
+			return security.PathDeniedError("run diff blocked by host security policy")
+		}
+		statusCode, rawPatch, derr := doControlRawRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, runPath+"/diff")
+		if derr != nil {
+			return derr
+		}
+		if statusCode == http.StatusOK && len(rawPatch) > 0 {
+			patch = rawPatch
+			hasDiff = true
+		}
+	} else {
+		st, serr := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
+		if serr != nil {
+			return serr
+		}
+		defer func() { _ = st.Close() }()
 
-	run, found, err := st.GetRun(cmd.Context(), runID)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return security.InvalidInputError("run not found")
-	}
-	if run.Status == domain.RunStatusBlocked {
-		return security.PathDeniedError("run diff blocked by host security policy")
-	}
-
-	patch, hasDiff, err := st.GetDiff(cmd.Context(), runID)
-	if err != nil {
-		return err
+		var found bool
+		run, found, err = st.GetRun(cmd.Context(), runID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return security.InvalidInputError("run not found")
+		}
+		if run.Status == domain.RunStatusBlocked {
+			return security.PathDeniedError("run diff blocked by host security policy")
+		}
+		patch, hasDiff, err = st.GetDiff(cmd.Context(), runID)
+		if err != nil {
+			return err
+		}
 	}
 
 	if rootOpts.jsonOutput {

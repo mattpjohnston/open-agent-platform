@@ -48,7 +48,7 @@ func (s *SQLiteStore) ListChildRuns(ctx context.Context, parentRunID string) ([]
 		return nil, err
 	}
 
-	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json
+	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json
 FROM runs WHERE parent_run_id=? ORDER BY created_at_ns ASC, id ASC`
 	rows, err := s.db.QueryContext(ctx, q, parentRunID)
 	if err != nil {
@@ -62,7 +62,7 @@ FROM runs WHERE parent_run_id=? ORDER BY created_at_ns ASC, id ASC`
 		if scanErr != nil {
 			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode child run")
 		}
-		if _, serr := s.checkRunSecrets(r); serr != nil {
+		if _, _, serr := s.checkRunSecrets(r); serr != nil {
 			return nil, serr
 		}
 		out = append(out, r)
@@ -440,6 +440,7 @@ func scanQueuedJob(rs rowScanner) (QueuedJobRecord, error) {
 type preparedRunJob struct {
 	run           domain.Run
 	labelsJSON    string
+	usageJSON     string
 	job           QueuedJobRecord
 	cmdJSON       string
 	reqLabelsJSON string
@@ -469,7 +470,7 @@ func (s *SQLiteStore) prepareRunsAndJobs(runs []domain.Run, jobs []QueuedJobReco
 		if job.EnqueuedAt.IsZero() {
 			job.EnqueuedAt = run.CreatedAt
 		}
-		labelsJSON, err := s.checkRunSecrets(run)
+		labelsJSON, usageJSON, err := s.checkRunSecrets(run)
 		if err != nil {
 			return nil, err
 		}
@@ -480,6 +481,7 @@ func (s *SQLiteStore) prepareRunsAndJobs(runs []domain.Run, jobs []QueuedJobReco
 		out[i] = preparedRunJob{
 			run:           run,
 			labelsJSON:    labelsJSON,
+			usageJSON:     usageJSON,
 			job:           job,
 			cmdJSON:       cmdJSON,
 			reqLabelsJSON: reqLabelsJSON,
@@ -490,8 +492,8 @@ func (s *SQLiteStore) prepareRunsAndJobs(runs []domain.Run, jobs []QueuedJobReco
 }
 
 func (s *SQLiteStore) insertPreparedRunJobsTx(ctx context.Context, tx *sql.Tx, items []preparedRunJob) error {
-	const insRun = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	const insRun = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	const insJob = `INSERT INTO queued_jobs (run_id, mode, repo, harness, command_json, prompt, required_labels_json, env_json, state, lease_id, worker_id, enqueued_at_ns, leased_at_ns)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
@@ -514,6 +516,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 			item.run.CreatedAt.UTC().UnixNano(),
 			item.run.UpdatedAt.UTC().UnixNano(),
 			item.labelsJSON,
+			item.usageJSON,
 		); err != nil {
 			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert run record")
 		}
@@ -1381,7 +1384,7 @@ func (s *SQLiteStore) CancelRunIfUnleased(ctx context.Context, runID, summary st
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const selRun = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs WHERE id=?`
+	const selRun = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs WHERE id=?`
 	cur, err := scanRun(tx.QueryRowContext(ctx, selRun, runID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, "", "", domain.Run{}, false, nil
@@ -1389,7 +1392,7 @@ func (s *SQLiteStore) CancelRunIfUnleased(ctx context.Context, runID, summary st
 	if err != nil {
 		return false, "", "", domain.Run{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run record")
 	}
-	if _, serr := s.checkRunSecrets(cur); serr != nil {
+	if _, _, serr := s.checkRunSecrets(cur); serr != nil {
 		return false, "", "", domain.Run{}, false, serr
 	}
 	if cur.Status.IsTerminal() {

@@ -268,6 +268,9 @@ test("selectBenchmark ignores stale responses, inspects source_run_id, and clear
     if (s.includes("stream=1")) {
       return { ok: false, status: 404, text: async () => "no stream", body: null };
     }
+    if (s.includes("/diff")) {
+      return { ok: true, status: 200, text: async () => "+added\n" };
+    }
     if (s.includes("/benchmarks/bench-slow")) {
       await slowGate;
       return {
@@ -295,7 +298,19 @@ test("selectBenchmark ignores stale responses, inspects source_run_id, and clear
           base_commit: "bbbbbbbbbbbb",
           created_at: "2026-12-15T00:00:00Z",
           overall_verdict: "PASS",
-          variants: [{ variant: "fast-a", run_id: "bench-fast-v0", harness: "exec", status: "succeeded", exit_code: 0, duration_ms: 5, diff_bytes: 12, verdict: "PASS" }],
+          variants: [
+            {
+              variant: "fast-a",
+              run_id: "bench-fast-v0",
+              harness: "exec",
+              status: "succeeded",
+              exit_code: 0,
+              duration_ms: 5,
+              diff_bytes: 12,
+              usage: { requests: 1, input_tokens: 120, output_tokens: 45, estimated_usd: 0.001, last_model: "mock-model" },
+              verdict: "PASS",
+            },
+          ],
         }),
       };
     }
@@ -305,9 +320,6 @@ test("selectBenchmark ignores stale responses, inspects source_run_id, and clear
         status: 200,
         json: async () => ({ id: "src-fast", mode: "craft", status: "succeeded", repo: "repo-fast" }),
       };
-    }
-    if (s.includes("/diff")) {
-      return { ok: true, status: 200, text: async () => "+added\n" };
     }
     return { ok: true, status: 200, json: async () => [] };
   };
@@ -322,6 +334,13 @@ test("selectBenchmark ignores stale responses, inspects source_run_id, and clear
     assert.equal(elements.get("bench-title").textContent, "A/B Benchmark bench-fast");
 
     const card = elements.get("bench-compare").children[0];
+    const cardText = card.children
+      .flatMap((c) => [c.textContent, ...(c.children ?? []).map((n) => n.textContent)])
+      .join(" | ");
+    assert.match(cardText, /120 in \/ 45 out tok/);
+    assert.match(cardText, /\+added/);
+    assert.ok(requestedURLs.some((u) => u === "/api/v1/benchmarks/bench-fast/variants/fast-a/diff"));
+    assert.ok(!requestedURLs.some((u) => u.includes("/runs/bench-fast-v0/diff")));
     const actions = card.children[card.children.length - 1];
     const inspectBtn = actions.children[0];
     assert.equal(inspectBtn.textContent, "Inspect Source (src-fast)");

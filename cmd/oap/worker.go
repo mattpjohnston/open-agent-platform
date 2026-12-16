@@ -195,6 +195,7 @@ func startWorkerJobProxy(
 			configPath:       configPath,
 			upstreamSock:     upstreamSock,
 			placeholderToken: spec.PlaceholderToken,
+			usageOutPath:     spec.UsageOutPath,
 			choreMode:        spec.Mode == domain.RunModeChore,
 			maxDuration:      spec.ChoreTimeout,
 			maxRequests:      spec.ChoreMaxRequests,
@@ -254,6 +255,9 @@ func startWorkerJobProxy(
 			defer cancel()
 			_ = srv.Shutdown(shutCtx)
 			_ = waitProxy()
+			if strings.TrimSpace(spec.UsageOutPath) != "" {
+				_ = proxy.WriteUsageSummaryFile(spec.UsageOutPath, srv.Usage(), backstop)
+			}
 			_ = os.RemoveAll(sockDir)
 		})
 	}

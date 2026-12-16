@@ -80,6 +80,8 @@ func newRootCmd(out, errOut io.Writer) *cobra.Command {
 		newPublishCmd(opts),
 		newServerCmd(opts),
 		newWorkerCmd(opts),
+		newWorkersCmd(opts),
+		newCancelCmd(opts),
 		newScheduleCmd(opts),
 		newSpawnCmd(opts),
 		newSteerCmd(opts),

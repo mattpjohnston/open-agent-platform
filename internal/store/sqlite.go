@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 3
+	currentSQLiteSchemaVersion = 4
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -207,6 +207,16 @@ CREATE TABLE IF NOT EXISTS publications (
 );
 CREATE INDEX IF NOT EXISTS idx_publications_run ON publications(run_id, updated_at_ns DESC);
 `
+
+	sqliteMigrationV4 = `
+CREATE TABLE IF NOT EXISTS bench_variant_diffs (
+	bench_id TEXT NOT NULL,
+	variant TEXT NOT NULL,
+	patch BLOB NOT NULL,
+	updated_at_ns INTEGER NOT NULL,
+	PRIMARY KEY (bench_id, variant)
+);
+`
 )
 
 // SQLiteStore implements Store using pure-Go SQLite WAL plus per-run JSONL
@@ -352,6 +362,18 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 			return true, err
 		}
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 3`); err != nil {
+			return true, err
+		}
+		userVersion = 3
+	}
+	if userVersion < 4 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV4); err != nil {
+			return true, err
+		}
+		if err := ensureM7V4ColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 4`); err != nil {
 			return true, err
 		}
 	}
@@ -512,6 +534,39 @@ func ensureM7V3ColumnsConn(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
+func ensureM7V4ColumnsConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(runs)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if !cols["usage_json"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE runs ADD COLUMN usage_json TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func isSQLiteBusyErr(err error) bool {
 	if err == nil {
 		return false
@@ -600,8 +655,26 @@ func (s *SQLiteStore) checkFieldsAndMapSecrets(fields []string, m map[string]str
 	return string(raw), nil
 }
 
-func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, error) {
-	return s.checkFieldsAndMapSecrets([]string{run.ID, run.ParentRunID, run.WorkerID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
+func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, string, error) {
+	labelsJSON, err := s.checkFieldsAndMapSecrets([]string{run.ID, run.ParentRunID, run.WorkerID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
+	if err != nil {
+		return "", "", err
+	}
+	var usageJSON string
+	if run.Usage != nil && !run.Usage.IsEmpty() {
+		if err := run.Usage.Validate(); err != nil {
+			return "", "", security.InvalidInputError("invalid run usage summary")
+		}
+		raw, merr := json.Marshal(run.Usage)
+		if merr != nil {
+			return "", "", security.InvalidInputError("cannot encode run usage summary")
+		}
+		if berr := s.backstop.Check(raw); berr != nil {
+			return "", "", berr
+		}
+		usageJSON = string(raw)
+	}
+	return labelsJSON, usageJSON, nil
 }
 
 func (s *SQLiteStore) checkEventSecrets(ev domain.Event) (string, error) {
@@ -634,7 +707,7 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run domain.Run) error {
 	if run.UpdatedAt.IsZero() {
 		run.UpdatedAt = run.CreatedAt
 	}
-	labelsJSON, err := s.checkRunSecrets(run)
+	labelsJSON, usageJSON, err := s.checkRunSecrets(run)
 	if err != nil {
 		return err
 	}
@@ -646,8 +719,8 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run domain.Run) error {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare run artifact directory")
 	}
 
-	const q = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	const q = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err = s.db.ExecContext(ctx, q,
 		run.ID,
 		run.ParentRunID,
@@ -663,6 +736,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		run.CreatedAt.UTC().UnixNano(),
 		run.UpdatedAt.UTC().UnixNano(),
 		labelsJSON,
+		usageJSON,
 	)
 	if err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert run record")
@@ -684,7 +758,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 	if run.UpdatedAt.IsZero() {
 		run.UpdatedAt = time.Now().UTC()
 	}
-	labelsJSON, err := s.checkRunSecrets(run)
+	labelsJSON, usageJSON, err := s.checkRunSecrets(run)
 	if err != nil {
 		return err
 	}
@@ -713,7 +787,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 		return err
 	}
 
-	const q = `UPDATE runs SET parent_run_id=?, depth=?, worker_id=?, mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=? WHERE id=?`
+	const q = `UPDATE runs SET parent_run_id=?, depth=?, worker_id=?, mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=?, usage_json=? WHERE id=?`
 	res, err := tx.ExecContext(ctx, q,
 		run.ParentRunID,
 		run.Depth,
@@ -727,6 +801,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 		run.Summary,
 		run.UpdatedAt.UTC().UnixNano(),
 		labelsJSON,
+		usageJSON,
 		run.ID,
 	)
 	if err != nil {
@@ -752,7 +827,7 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 		return domain.Run{}, false, err
 	}
 
-	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs WHERE id=?`
+	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs WHERE id=?`
 	row := s.db.QueryRowContext(ctx, q, runID)
 	run, err := scanRun(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -761,10 +836,41 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 	if err != nil {
 		return domain.Run{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run record")
 	}
-	if _, serr := s.checkRunSecrets(run); serr != nil {
+	if _, _, serr := s.checkRunSecrets(run); serr != nil {
 		return domain.Run{}, false, serr
 	}
 	return run, true, nil
+}
+
+// SaveRunUsage persists read-only proxy usage telemetry onto an existing Run record.
+func (s *SQLiteStore) SaveRunUsage(ctx context.Context, runID string, usage domain.UsageSummary) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return err
+	}
+	if usage.IsEmpty() {
+		return nil
+	}
+	if err := usage.Validate(); err != nil {
+		return security.InvalidInputError("invalid run usage summary")
+	}
+	raw, err := json.Marshal(usage)
+	if err != nil {
+		return security.InvalidInputError("cannot encode run usage summary")
+	}
+	if err := s.backstop.Check(raw); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.ExecContext(ctx, `UPDATE runs SET usage_json=? WHERE id=?`, string(raw), runID); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run usage summary")
+	}
+	return nil
 }
 
 // ListRuns returns runs ordered newest-first, optionally capped by limit (>0).
@@ -779,9 +885,9 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, er
 	var rows *sql.Rows
 	var err error
 	if limit > 0 {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
+		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC`)
+		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs ORDER BY created_at_ns DESC, id DESC`)
 	}
 	if err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query runs")
@@ -794,7 +900,7 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, er
 		if scanErr != nil {
 			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode run record")
 		}
-		if _, serr := s.checkRunSecrets(r); serr != nil {
+		if _, _, serr := s.checkRunSecrets(r); serr != nil {
 			return nil, serr
 		}
 		out = append(out, r)
@@ -1036,6 +1142,7 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 		createdNs  int64
 		updatedNs  int64
 		labelsJSON string
+		usageJSON  string
 	)
 	if err := rs.Scan(
 		&r.ID,
@@ -1052,6 +1159,7 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 		&createdNs,
 		&updatedNs,
 		&labelsJSON,
+		&usageJSON,
 	); err != nil {
 		return domain.Run{}, err
 	}
@@ -1063,6 +1171,13 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 		if err := json.Unmarshal([]byte(labelsJSON), &r.Labels); err != nil {
 			return domain.Run{}, err
 		}
+	}
+	if strings.TrimSpace(usageJSON) != "" {
+		var u domain.UsageSummary
+		if err := json.Unmarshal([]byte(usageJSON), &u); err != nil {
+			return domain.Run{}, err
+		}
+		r.Usage = &u
 	}
 	return r, nil
 }

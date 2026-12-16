@@ -263,3 +263,61 @@ func (s *SQLiteStore) ListBenchReports(ctx context.Context, sourceRunID string, 
 	}
 	return out, nil
 }
+
+// SaveBenchVariantDiff persists a SecretBackstop-checked patch for a specific A/B benchmark variant arm.
+func (s *SQLiteStore) SaveBenchVariantDiff(ctx context.Context, benchID, variant string, patch []byte) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewBenchID(benchID); err != nil {
+		return security.InvalidInputError("invalid bench id")
+	}
+	if err := (domain.BenchVariant{Name: variant}).Validate(); err != nil {
+		return security.InvalidInputError("invalid bench variant name")
+	}
+	if len(patch) > MaxDiffBytes {
+		return security.InvalidInputError("bench variant diff exceeds size limit")
+	}
+	if err := s.backstop.Check(patch); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	const q = `INSERT INTO bench_variant_diffs (bench_id, variant, patch, updated_at_ns)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(bench_id, variant) DO UPDATE SET
+	patch=excluded.patch,
+	updated_at_ns=excluded.updated_at_ns`
+	if _, err := s.db.ExecContext(ctx, q, benchID, variant, patch, time.Now().UTC().UnixNano()); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save bench variant diff")
+	}
+	return nil
+}
+
+// GetBenchVariantDiff retrieves a persisted A/B benchmark variant patch after SecretBackstop verification.
+func (s *SQLiteStore) GetBenchVariantDiff(ctx context.Context, benchID, variant string) ([]byte, bool, error) {
+	if s == nil || s.db == nil {
+		return nil, false, security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewBenchID(benchID); err != nil {
+		return nil, false, security.InvalidInputError("invalid bench id")
+	}
+	if err := (domain.BenchVariant{Name: variant}).Validate(); err != nil {
+		return nil, false, security.InvalidInputError("invalid bench variant name")
+	}
+
+	var patch []byte
+	err := s.db.QueryRowContext(ctx, `SELECT patch FROM bench_variant_diffs WHERE bench_id=? AND variant=?`, benchID, variant).Scan(&patch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read bench variant diff")
+	}
+	if err := s.backstop.Check(patch); err != nil {
+		return nil, false, err
+	}
+	return patch, true, nil
+}

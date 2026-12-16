@@ -2,6 +2,7 @@ import {
   fetchHealth,
   getAuthMe,
   getBenchmark,
+  getBenchVariantDiff,
   getGateStats,
   getRun,
   getRunDiff,
@@ -18,6 +19,7 @@ import {
   type GateRecord,
   type RunEventRecord,
   type RunRecord,
+  type UsageSummaryRecord,
 } from "./api.js";
 import { createFallbackEngine, loadWasmViewer, type WasmViewerEngine } from "./wasm.js";
 
@@ -77,6 +79,32 @@ function setStatusNotice(text: string): void {
   if (banner) {
     banner.textContent = text;
   }
+}
+
+function formatUsageSummary(usage?: UsageSummaryRecord): string {
+  if (!usage) {
+    return "";
+  }
+  const inTok = usage.input_tokens ?? 0;
+  const outTok = usage.output_tokens ?? 0;
+  const usd = usage.estimated_usd ?? 0;
+  const reqs = usage.requests ?? 0;
+  if (inTok === 0 && outTok === 0 && usd === 0 && reqs === 0) {
+    return "";
+  }
+  const parts: string[] = [];
+  if (inTok > 0 || outTok > 0) {
+    parts.push(`${inTok} in / ${outTok} out tok`);
+  } else if (reqs > 0) {
+    parts.push(`${reqs} req`);
+  }
+  if (usd > 0) {
+    parts.push(`$${usd.toFixed(4)}`);
+  }
+  if (usage.last_model) {
+    parts.push(usage.last_model);
+  }
+  return parts.join(" · ");
 }
 
 function renderRunList(runs: RunRecord[]): void {
@@ -319,7 +347,12 @@ function renderBenchmarkComparison(
     card.appendChild(hdr);
 
     const modelLabel = [v.provider, v.model].filter(Boolean).join("/") || v.harness;
-    card.appendChild(el("div", "gate-meta", `${modelLabel} · ${v.status} (exit=${v.exit_code}, ${v.duration_ms}ms, ${v.diff_bytes}B)`));
+    const usageText = formatUsageSummary(v.usage);
+    const metaParts = [`${modelLabel} · ${v.status} (exit=${v.exit_code}, ${v.duration_ms}ms, ${v.diff_bytes}B)`];
+    if (usageText) {
+      metaParts.push(usageText);
+    }
+    card.appendChild(el("div", "gate-meta", metaParts.join(" · ")));
     if (v.summary) {
       card.appendChild(el("div", "gate-reason", v.summary));
     }
@@ -333,7 +366,7 @@ function renderBenchmarkComparison(
     }
 
     const diffBox = el("div", "code-box bench-diff");
-    const patch = variantDiffs.get(v.run_id) ?? "";
+    const patch = variantDiffs.get(v.variant) ?? "";
     if (patch) {
       appendClassifiedDiffLines(diffBox, patch);
     } else {
@@ -418,9 +451,9 @@ export async function selectBenchmark(benchId: string, updateRoute = true): Prom
     const diffPairs = await Promise.all(
       rep.variants.map(async (v): Promise<[string, string]> => {
         try {
-          return [v.run_id, await getRunDiff(v.run_id, token)];
+          return [v.variant, await getBenchVariantDiff(rep.id, v.variant, token)];
         } catch {
-          return [v.run_id, ""];
+          return [v.variant, ""];
         }
       }),
     );
@@ -613,7 +646,8 @@ export async function selectRun(runId: string, updateRoute = true): Promise<void
       return;
     }
     if (titleEl) {
-      titleEl.textContent = `${run.id} · ${run.mode} · ${run.status} (${run.repo})`;
+      const usageText = formatUsageSummary(run.usage);
+      titleEl.textContent = `${run.id} · ${run.mode} · ${run.status} (${run.repo})${usageText ? ` · ${usageText}` : ""}`;
     }
     events = evs;
     renderTranscript();

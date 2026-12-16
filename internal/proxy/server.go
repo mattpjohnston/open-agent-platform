@@ -81,6 +81,8 @@ type Server struct {
 	mu       sync.Mutex
 	listener net.Listener
 	started  bool
+	usageMu  sync.Mutex
+	usage    domain.UsageSummary
 }
 
 // NewServer validates cfg and constructs a host UDS Server without opening sockets yet.
@@ -439,6 +441,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if uerr == nil {
 		usage.EstimatedUSD = s.costEstimator(providerName, usage)
 		s.breaker.RecordUsage(usage)
+		s.recordObservedUsage(providerName, usage)
+	} else {
+		s.recordObservedUsage(providerName, Usage{})
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.breaker.HasSpendCap() {
 		switch {
@@ -947,9 +952,170 @@ func mergeAnthropicSSEUsage(startEvent, deltaEvent []byte) ([]byte, bool) {
 			"output_tokens": outTok,
 		},
 	}
+	if m := startUsage.Model; m != "" {
+		combined["model"] = m
+	} else if m := deltaUsage.Model; m != "" {
+		combined["model"] = m
+	}
 	raw, err := json.Marshal(combined)
 	if err != nil {
 		return nil, false
 	}
 	return raw, true
+}
+
+func (s *Server) recordObservedUsage(providerName string, u Usage) {
+	if s == nil {
+		return
+	}
+	safeProvider := strings.TrimSpace(providerName)
+	if safeProvider != "" && ((s.backstop != nil && s.backstop.HasSecret([]byte(safeProvider))) || strings.ContainsAny(safeProvider, "\r\n\x00")) {
+		safeProvider = ""
+	}
+	safeModel := strings.TrimSpace(u.Model)
+	if safeModel != "" && ((s.backstop != nil && s.backstop.HasSecret([]byte(safeModel))) || strings.ContainsAny(safeModel, "\r\n\x00")) {
+		safeModel = ""
+	}
+	inTok := max(u.InputTokens, 0)
+	outTok := max(u.OutputTokens, 0)
+	usd := u.EstimatedUSD
+	if usd < 0 {
+		usd = 0
+	}
+	delta := domain.UsageSummary{
+		Requests:     1,
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		EstimatedUSD: usd,
+		LastModel:    safeModel,
+	}
+	if safeProvider != "" {
+		delta.Providers = []string{safeProvider}
+	}
+	s.usageMu.Lock()
+	s.usage.Add(delta)
+	s.usageMu.Unlock()
+}
+
+// Usage returns a defensive snapshot of read-only inference usage observed by the proxy.
+func (s *Server) Usage() domain.UsageSummary {
+	if s == nil {
+		return domain.UsageSummary{}
+	}
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	cp := s.usage
+	if len(s.usage.Providers) > 0 {
+		cp.Providers = append([]string(nil), s.usage.Providers...)
+	}
+	return cp
+}
+
+// WriteUsageSummaryFile atomically writes a secret-checked UsageSummary JSON file (0600).
+func WriteUsageSummaryFile(dstPath string, summary domain.UsageSummary, backstop *security.SecretBackstop) error {
+	trimmed := strings.TrimSpace(dstPath)
+	if trimmed == "" {
+		return security.InvalidInputError("usage output path must not be empty")
+	}
+	if err := summary.Validate(); err != nil {
+		return security.InvalidInputError("invalid usage summary")
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return security.InvalidInputError("cannot resolve usage output path")
+	}
+	dir := filepath.Dir(absPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return security.InvalidInputError("cannot create usage output directory")
+	}
+	if info, lerr := os.Lstat(absPath); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+			return security.SymlinkBlockedError("usage_output_target_invalid")
+		}
+		if err := security.VerifyPathWithinRoot(dir, filepath.Base(absPath)); err != nil {
+			return err
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return security.InvalidInputError("cannot inspect usage output path")
+	}
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		return security.InvalidInputError("cannot encode usage summary")
+	}
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	if err := backstop.Check(raw); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".oap-usage-*")
+	if err != nil {
+		return security.InvalidInputError("cannot create temporary usage file")
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot protect temporary usage file")
+	}
+	if _, err := tmp.Write(append(raw, '\n')); err != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot write usage summary")
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot sync usage summary")
+	}
+	if err := tmp.Close(); err != nil {
+		return security.InvalidInputError("cannot close usage summary")
+	}
+	if err := os.Rename(tmpName, absPath); err != nil {
+		return security.InvalidInputError("cannot commit usage summary file")
+	}
+	cleanupTmp = false
+	return nil
+}
+
+// ReadUsageSummaryFile loads and validates a secret-checked UsageSummary JSON file.
+func ReadUsageSummaryFile(srcPath string, backstop *security.SecretBackstop) (domain.UsageSummary, error) {
+	trimmed := strings.TrimSpace(srcPath)
+	if trimmed == "" {
+		return domain.UsageSummary{}, nil
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return domain.UsageSummary{}, security.InvalidInputError("cannot resolve usage summary path")
+	}
+	if _, lerr := os.Lstat(absPath); errors.Is(lerr, os.ErrNotExist) {
+		return domain.UsageSummary{}, nil
+	}
+	if err := security.VerifyPathWithinRoot(filepath.Dir(absPath), filepath.Base(absPath)); err != nil {
+		return domain.UsageSummary{}, err
+	}
+	raw, err := os.ReadFile(absPath) //nolint:gosec // symlink-verified host usage summary JSON file (2026-12-16)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return domain.UsageSummary{}, nil
+		}
+		return domain.UsageSummary{}, security.InvalidInputError("cannot read usage summary file")
+	}
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	if err := backstop.Check(raw); err != nil {
+		return domain.UsageSummary{}, err
+	}
+	var summary domain.UsageSummary
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &summary); err != nil {
+		return domain.UsageSummary{}, security.InvalidInputError("cannot decode usage summary file")
+	}
+	if err := summary.Validate(); err != nil {
+		return domain.UsageSummary{}, security.InvalidInputError("invalid usage summary file")
+	}
+	return summary, nil
 }

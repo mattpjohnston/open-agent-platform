@@ -219,6 +219,7 @@ var (
 		"VerifyToken": true, "Score": true, "Replay": true,
 		"SaveSnapshot": true, "GetSnapshot": true,
 		"SaveBenchReport": true, "GetBenchReport": true, "ListBenchReports": true,
+		"SaveBenchVariantDiff": true, "GetBenchVariantDiff": true, "SaveRunUsage": true,
 		"CreateGateIfCapacity": true, "ReservePublish": true, "FinalizePublishReservation": true,
 		"UpsertPublication": true, "GetPublicationByIntent": true, "ListPublications": true,
 		"InspectBranch": true, "FindOpenPR": true,

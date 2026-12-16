@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -53,6 +55,8 @@ type publishOptions struct {
 	recordsDir                 string
 	auditLogPath               string
 	stateDir                   string
+	serverURL                  string
+	tokenEnv                   string
 }
 
 func bindPublishFlags(cmd *cobra.Command, opts *publishOptions) {
@@ -90,6 +94,8 @@ func bindPublishFlags(cmd *cobra.Command, opts *publishOptions) {
 	cmd.Flags().StringVar(&opts.recordsDir, "records-dir", "", "optional directory for git-local PR records")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL to pull read-only run/diff/gates for host-side credentialed publish")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token when --server is set")
 }
 
 func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
@@ -214,6 +220,18 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 	}
 	defer func() { _ = st.Close() }()
 
+	// Host-pull remote publish: fetch read-only run/diff/gates from remote oap server
+	// into host SQLite while keeping all SCM push credentials strictly on the host.
+	if strings.TrimSpace(opts.serverURL) != "" {
+		token, terr := readOptionalEnvToken(opts.tokenEnv)
+		if terr != nil {
+			return terr
+		}
+		if serr := syncRemoteRunForHostPublish(cmd.Context(), st, opts.serverURL, token, strings.TrimSpace(opts.runID)); serr != nil {
+			return serr
+		}
+	}
+
 	var auditLog *security.AuditLog
 	if strings.TrimSpace(opts.auditLogPath) != "" {
 		auditLog, err = security.OpenAuditLog(opts.auditLogPath, backstop)
@@ -287,6 +305,73 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "oap publish %s: publisher=%s branch=%s pr=%s draft=%v verified=%v\n",
 		res.RunID, res.Publisher, res.Branch, res.PR.URL, res.PR.Draft, res.Verified)
+	return nil
+}
+
+func syncRemoteRunForHostPublish(ctx context.Context, st store.Store, serverURL, token, runID string) error {
+	if _, err := domain.NewRunID(runID); err != nil {
+		return security.InvalidInputError("invalid run id for remote publish")
+	}
+	runPath := "/api/v1/runs/" + url.PathEscape(runID)
+
+	var remoteRun domain.Run
+	if err := doControlRequest(ctx, serverURL, token, http.MethodGet, runPath, nil, &remoteRun); err != nil {
+		return err
+	}
+	if remoteRun.ID != runID {
+		return security.InvalidInputError("remote run id mismatch")
+	}
+
+	statusCode, patch, err := doControlRawRequest(ctx, serverURL, token, http.MethodGet, runPath+"/diff")
+	if err != nil {
+		return err
+	}
+	if statusCode != http.StatusOK || len(patch) == 0 {
+		return security.InvalidInputError("remote run has no verified diff to publish")
+	}
+
+	var remoteGates []domain.Gate
+	if err := doControlRequest(ctx, serverURL, token, http.MethodGet,
+		"/api/v1/gates?run_id="+url.QueryEscape(runID), nil, &remoteGates); err != nil {
+		return err
+	}
+
+	localRun, found, err := st.GetRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if err := st.CreateRun(ctx, remoteRun); err != nil {
+			return err
+		}
+	} else if !localRun.Status.IsTerminal() && remoteRun.Status != localRun.Status {
+		if err := st.UpdateRun(ctx, remoteRun); err != nil {
+			return err
+		}
+	}
+	if err := st.SaveDiff(ctx, runID, patch); err != nil {
+		return err
+	}
+	for _, g := range remoteGates {
+		if g.RunID != runID {
+			continue
+		}
+		localGate, gFound, gErr := st.GetGate(ctx, g.ID)
+		if gErr != nil {
+			return gErr
+		}
+		if !gFound {
+			if err := st.CreateGate(ctx, g); err != nil {
+				return err
+			}
+			continue
+		}
+		if localGate.Decision == domain.GateDecisionPending && g.Decision.IsTerminal() {
+			if _, err := st.ResolveGate(ctx, g.ID, g.Decision, g.ResolvedBy, g.ResolutionNote, g.ResolvedAt); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

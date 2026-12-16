@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -15,23 +17,29 @@ import (
 )
 
 type gateListOptions struct {
-	stateDir string
-	runID    string
-	kind     string
-	decision string
-	assignee string
-	limit    int
+	stateDir  string
+	serverURL string
+	tokenEnv  string
+	runID     string
+	kind      string
+	decision  string
+	assignee  string
+	limit     int
 }
 
 type gateResolveOptions struct {
-	stateDir string
-	actor    string
-	note     string
+	stateDir  string
+	serverURL string
+	tokenEnv  string
+	actor     string
+	note      string
 }
 
 type gateStatsOptions struct {
-	stateDir string
-	runID    string
+	stateDir  string
+	serverURL string
+	tokenEnv  string
+	runID     string
 }
 
 func newGateCmd(rootOpts *rootOptions) *cobra.Command {
@@ -59,6 +67,8 @@ func newGateListCmd(rootOpts *rootOptions) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	cmd.Flags().StringVar(&opts.runID, "run", "", "filter gates by run ID")
 	cmd.Flags().StringVar(&opts.kind, "kind", "", "filter gates by kind (taste|accountability|meat_proxy)")
 	cmd.Flags().StringVar(&opts.decision, "decision", "", "filter gates by decision (pending|approved|rejected)")
@@ -86,6 +96,8 @@ func newGateResolveCmd(rootOpts *rootOptions, use, short string, approve bool) *
 		},
 	}
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	cmd.Flags().StringVar(&opts.actor, "by", "operator", "human reviewer identifier recording resolution")
 	cmd.Flags().StringVar(&opts.note, "note", "", "optional resolution rationale note")
 	return cmd
@@ -102,25 +114,59 @@ func newGateStatsCmd(rootOpts *rootOptions) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	cmd.Flags().StringVar(&opts.runID, "run", "", "optional run ID scope")
 	return cmd
 }
 
 func runGateListCmd(cmd *cobra.Command, rootOpts *rootOptions, opts gateListOptions) error {
-	st, err := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
+	var (
+		gates []domain.Gate
+		err   error
+	)
+	if strings.TrimSpace(opts.serverURL) != "" {
+		token, terr := readOptionalEnvToken(opts.tokenEnv)
+		if terr != nil {
+			return terr
+		}
+		q := url.Values{}
+		if v := strings.TrimSpace(opts.runID); v != "" {
+			q.Set("run_id", v)
+		}
+		if v := strings.TrimSpace(opts.kind); v != "" {
+			q.Set("kind", v)
+		}
+		if v := strings.TrimSpace(opts.decision); v != "" {
+			q.Set("decision", v)
+		}
+		if v := strings.TrimSpace(opts.assignee); v != "" {
+			q.Set("assignee", v)
+		}
+		apiPath := "/api/v1/gates"
+		if enc := q.Encode(); enc != "" {
+			apiPath += "?" + enc
+		}
+		err = doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, apiPath, nil, &gates)
+		if err == nil && opts.limit > 0 && len(gates) > opts.limit {
+			gates = gates[:opts.limit]
+		}
+	} else {
+		st, serr := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
+		if serr != nil {
+			return serr
+		}
+		defer func() { _ = st.Close() }()
 
-	q := gate.NewQueue(st, nil, nil)
-	gates, err := q.List(cmd.Context(), store.GateFilter{
-		RunID:    strings.TrimSpace(opts.runID),
-		Kind:     domain.GateKind(strings.TrimSpace(opts.kind)),
-		Decision: domain.GateDecision(strings.TrimSpace(opts.decision)),
-		Assignee: strings.TrimSpace(opts.assignee),
-		Limit:    opts.limit,
-	})
+		q := gate.NewQueue(st, nil, nil)
+		gates, err = q.List(cmd.Context(), store.GateFilter{
+			RunID:    strings.TrimSpace(opts.runID),
+			Kind:     domain.GateKind(strings.TrimSpace(opts.kind)),
+			Decision: domain.GateDecision(strings.TrimSpace(opts.decision)),
+			Assignee: strings.TrimSpace(opts.assignee),
+			Limit:    opts.limit,
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -182,18 +228,37 @@ func formatGateIntentSummary(meta map[string]string) string {
 }
 
 func runGateResolveCmd(cmd *cobra.Command, rootOpts *rootOptions, opts gateResolveOptions, gateID string, approve bool) error {
-	st, err := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
-
-	q := gate.NewQueue(st, nil, nil)
-	var updated domain.Gate
-	if approve {
-		updated, err = q.Approve(cmd.Context(), gateID, opts.actor, opts.note)
+	var (
+		updated domain.Gate
+		err     error
+	)
+	if strings.TrimSpace(opts.serverURL) != "" {
+		token, terr := readOptionalEnvToken(opts.tokenEnv)
+		if terr != nil {
+			return terr
+		}
+		action := "approve"
+		if !approve {
+			action = "reject"
+		}
+		err = doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodPost,
+			"/api/v1/gates/"+url.PathEscape(gateID)+"/"+action,
+			map[string]string{"actor": opts.actor, "note": opts.note},
+			&updated,
+		)
 	} else {
-		updated, err = q.Reject(cmd.Context(), gateID, opts.actor, opts.note)
+		st, serr := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
+		if serr != nil {
+			return serr
+		}
+		defer func() { _ = st.Close() }()
+
+		q := gate.NewQueue(st, nil, nil)
+		if approve {
+			updated, err = q.Approve(cmd.Context(), gateID, opts.actor, opts.note)
+		} else {
+			updated, err = q.Reject(cmd.Context(), gateID, opts.actor, opts.note)
+		}
 	}
 	if err != nil {
 		return err
@@ -206,14 +271,30 @@ func runGateResolveCmd(cmd *cobra.Command, rootOpts *rootOptions, opts gateResol
 }
 
 func runGateStatsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts gateStatsOptions) error {
-	st, err := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
+	var (
+		stats domain.GateStats
+		err   error
+	)
+	if strings.TrimSpace(opts.serverURL) != "" {
+		token, terr := readOptionalEnvToken(opts.tokenEnv)
+		if terr != nil {
+			return terr
+		}
+		apiPath := "/api/v1/gates/stats"
+		if v := strings.TrimSpace(opts.runID); v != "" {
+			apiPath += "?run_id=" + url.QueryEscape(v)
+		}
+		err = doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, apiPath, nil, &stats)
+	} else {
+		st, serr := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
+		if serr != nil {
+			return serr
+		}
+		defer func() { _ = st.Close() }()
 
-	q := gate.NewQueue(st, nil, nil)
-	stats, err := q.Stats(cmd.Context(), strings.TrimSpace(opts.runID))
+		q := gate.NewQueue(st, nil, nil)
+		stats, err = q.Stats(cmd.Context(), strings.TrimSpace(opts.runID))
+	}
 	if err != nil {
 		return err
 	}
