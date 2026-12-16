@@ -423,7 +423,7 @@ func (s *SecretBackstop) scan(data []byte, firstOnly bool) []Match {
 	}
 
 	var matches []Match
-	matches = append(matches, s.scanPass(data, "raw", false, firstOnly)...)
+	matches = s.scanPass(matches, data, "raw", false, firstOnly)
 	if firstOnly && len(matches) > 0 {
 		return matches
 	}
@@ -435,11 +435,13 @@ func (s *SecretBackstop) scan(data []byte, firstOnly bool) []Match {
 			if !changed {
 				continue
 			}
-			pctMatches := s.scanPass(decoded, "percent", false, firstOnly)
-			for i := range pctMatches {
-				pctMatches[i].Offset += w.start
+			pctStart := len(matches)
+			matches = s.scanPass(matches, decoded, "percent", false, firstOnly)
+			if w.start != 0 {
+				for i := pctStart; i < len(matches); i++ {
+					matches[i].Offset += w.start
+				}
 			}
-			matches = append(matches, pctMatches...)
 			if firstOnly && len(matches) > 0 {
 				return matches
 			}
@@ -462,11 +464,11 @@ func (s *SecretBackstop) scan(data []byte, firstOnly bool) []Match {
 	}
 
 	if decoded, offsets := decodeBase64RunsLinear(data); len(decoded) > 0 {
-		b64Matches := s.scanPass(decoded, "base64", false, firstOnly)
-		for i := range b64Matches {
-			b64Matches[i].Offset = mapDecodedOffset(offsets, b64Matches[i].Offset)
+		b64Start := len(matches)
+		matches = s.scanPass(matches, decoded, "base64", false, firstOnly)
+		for i := b64Start; i < len(matches); i++ {
+			matches[i].Offset = mapDecodedOffset(offsets, matches[i].Offset)
 		}
-		matches = append(matches, b64Matches...)
 	}
 
 	return matches
@@ -533,7 +535,7 @@ func (s *SecretBackstop) scanFormPlusWindows(buf []byte, baseOffset int, encodin
 			continue
 		}
 		replaced := bytes.ReplaceAll(buf[w.start:w.end], []byte("+"), []byte(" "))
-		winMatches := s.scanPass(replaced, encoding, true, firstOnly)
+		winMatches := s.scanPass(nil, replaced, encoding, true, firstOnly)
 		for i := range winMatches {
 			winMatches[i].Offset += baseOffset + w.start
 		}
@@ -649,8 +651,23 @@ func (s *SecretBackstop) Check(data []byte) error {
 	return SecretBlockedError(matches[0].Rule, matches[0].Encoding)
 }
 
-func (s *SecretBackstop) scanPass(buf []byte, encoding string, spaceSensitiveOnly, firstOnly bool) []Match {
-	var matches []Match
+// appendMatch appends a match while doubling slice capacity once full,
+// avoiding Go's 1.25x large-slice growth thrash on dense multi-match scans.
+func appendMatch(dst []Match, m Match) []Match {
+	if len(dst) == cap(dst) {
+		newCap := cap(dst) * 2
+		if newCap < 8 {
+			newCap = 8
+		}
+		grown := make([]Match, len(dst), newCap)
+		copy(grown, dst)
+		dst = grown
+	}
+	return append(dst, m)
+}
+
+func (s *SecretBackstop) scanPass(dst []Match, buf []byte, encoding string, spaceSensitiveOnly, firstOnly bool) []Match {
+	startLen := len(dst)
 	for _, rule := range s.literalMatchers {
 		if spaceSensitiveOnly && !rule.spaceSensitive {
 			continue
@@ -665,14 +682,14 @@ func (s *SecretBackstop) scanPass(buf []byte, encoding string, spaceSensitiveOnl
 				hit := pos + rel
 				start, length, ok := rule.scanAt(buf, hit, hint)
 				if ok {
-					matches = append(matches, Match{
+					dst = appendMatch(dst, Match{
 						Rule:     rule.name,
 						Encoding: encoding,
 						Offset:   start,
 						Length:   length,
 					})
 					if firstOnly {
-						return matches
+						return dst
 					}
 					pos = start + length
 					continue
@@ -681,22 +698,20 @@ func (s *SecretBackstop) scanPass(buf []byte, encoding string, spaceSensitiveOnl
 			}
 		}
 	}
-	matches = append(matches, s.scanAuthHeaderLinear(buf, encoding, firstOnly)...)
-	if firstOnly && len(matches) > 0 {
-		return matches
+	dst = s.scanAuthHeaderLinear(dst, buf, encoding, firstOnly)
+	if firstOnly && len(dst) > startLen {
+		return dst
 	}
 	if !spaceSensitiveOnly {
-		matches = append(matches, s.scanURLUserinfoLinear(buf, encoding, firstOnly)...)
-		if firstOnly && len(matches) > 0 {
-			return matches
+		dst = s.scanURLUserinfoLinear(dst, buf, encoding, firstOnly)
+		if firstOnly && len(dst) > startLen {
+			return dst
 		}
 	}
-	matches = append(matches, s.scanKVLinear(buf, encoding, firstOnly)...)
-	return matches
+	return s.scanKVLinear(dst, buf, encoding, firstOnly)
 }
 
-func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string, firstOnly bool) []Match {
-	var matches []Match
+func (s *SecretBackstop) scanAuthHeaderLinear(dst []Match, buf []byte, encoding string, firstOnly bool) []Match {
 	n := len(buf)
 	limit := n - 17
 	nextLower := -1
@@ -737,14 +752,14 @@ func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string, first
 				i = tokEnd
 				continue
 			}
-			matches = append(matches, Match{
+			dst = appendMatch(dst, Match{
 				Rule:     "bearer_token",
 				Encoding: encoding,
 				Offset:   i,
 				Length:   tokEnd - i,
 			})
 			if firstOnly {
-				return matches
+				return dst
 			}
 			i = tokEnd
 			continue
@@ -771,14 +786,14 @@ func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string, first
 			}
 			tok := buf[j:tokEnd]
 			if isValidBasicCredential(tok) {
-				matches = append(matches, Match{
+				dst = appendMatch(dst, Match{
 					Rule:     "basic_auth",
 					Encoding: encoding,
 					Offset:   i,
 					Length:   tokEnd - i,
 				})
 				if firstOnly {
-					return matches
+					return dst
 				}
 				i = tokEnd
 				continue
@@ -788,7 +803,7 @@ func (s *SecretBackstop) scanAuthHeaderLinear(buf []byte, encoding string, first
 		}
 		i++
 	}
-	return matches
+	return dst
 }
 
 func isValidBasicCredential(b64 []byte) bool {
@@ -853,18 +868,13 @@ func findNextEitherByte(buf []byte, start, end int, a, b byte, nextA, nextB *int
 	return pos
 }
 
-func (s *SecretBackstop) scanURLUserinfoLinear(buf []byte, encoding string, firstOnly bool) []Match {
-	if !bytes.Contains(buf, []byte("://")) || bytes.IndexByte(buf, '@') < 0 {
-		return nil
+func (s *SecretBackstop) scanURLUserinfoLinear(dst []Match, buf []byte, encoding string, firstOnly bool) []Match {
+	sep := bytes.Index(buf, []byte("://"))
+	if sep < 0 || bytes.IndexByte(buf[sep+3:], '@') < 0 {
+		return dst
 	}
-	var matches []Match
-	offset := 0
-	for offset < len(buf) {
-		rel := bytes.Index(buf[offset:], []byte("://"))
-		if rel < 0 {
-			break
-		}
-		sep := offset + rel
+	for {
+		nextOffset := sep + 3
 		start := sep
 		for start > 0 && sep-start < 16 {
 			if !isSchemeByte(buf[start-1]) {
@@ -876,29 +886,34 @@ func (s *SecretBackstop) scanURLUserinfoLinear(buf []byte, encoding string, firs
 			matchEnd, pass, atPos, ok := parseURLUserinfoAt(buf, sep)
 			if ok {
 				if isKnownPlaceholder(pass) {
-					offset = atPos + 1
-					continue
+					nextOffset = atPos + 1
+				} else {
+					dst = appendMatch(dst, Match{
+						Rule:     "url_userinfo",
+						Encoding: encoding,
+						Offset:   start,
+						Length:   matchEnd - start,
+					})
+					if firstOnly {
+						return dst
+					}
+					nextOffset = matchEnd
 				}
-				matches = append(matches, Match{
-					Rule:     "url_userinfo",
-					Encoding: encoding,
-					Offset:   start,
-					Length:   matchEnd - start,
-				})
-				if firstOnly {
-					return matches
-				}
-				offset = matchEnd
-				continue
 			}
 		}
-		offset = sep + 3
+		if nextOffset >= len(buf) {
+			break
+		}
+		rel := bytes.Index(buf[nextOffset:], []byte("://"))
+		if rel < 0 {
+			break
+		}
+		sep = nextOffset + rel
 	}
-	return matches
+	return dst
 }
 
-func (s *SecretBackstop) scanKVLinear(buf []byte, encoding string, firstOnly bool) []Match {
-	var matches []Match
+func (s *SecretBackstop) scanKVLinear(dst []Match, buf []byte, encoding string, firstOnly bool) []Match {
 	n := len(buf)
 	nextColon := -1
 	nextEq := -1
@@ -982,18 +997,18 @@ func (s *SecretBackstop) scanKVLinear(buf []byte, encoding string, firstOnly boo
 		} else if matchEnd < n && (buf[matchEnd] == '"' || buf[matchEnd] == '\'') {
 			matchEnd++
 		}
-		matches = append(matches, Match{
+		dst = appendMatch(dst, Match{
 			Rule:     "kv_secret",
 			Encoding: encoding,
 			Offset:   keyStart,
 			Length:   matchEnd - keyStart,
 		})
 		if firstOnly {
-			return matches
+			return dst
 		}
 		i = matchEnd
 	}
-	return matches
+	return dst
 }
 
 // hasKVKeySuffix verifies key ends with one of key/secret/token/password/passwd
@@ -1153,7 +1168,7 @@ func hasNBytes(b []byte, minLen int, pred func(byte) bool) bool {
 }
 
 func isAlphaNumByte(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	return charClassTable[b]&charAlphaNum != 0
 }
 
 func isUpperNumByte(b byte) bool {
@@ -1165,63 +1180,51 @@ func isUpperNumSpaceByte(b byte) bool {
 }
 
 func isURLSafeB64Byte(b byte) bool {
-	return isAlphaNumByte(b) || b == '_' || b == '-'
+	return charClassTable[b]&charWord != 0 || b == '-'
 }
 
 func isSlackBodyByte(b byte) bool {
-	return isAlphaNumByte(b) || b == '-'
+	return charClassTable[b]&charAlphaNum != 0 || b == '-'
 }
 
 func isBasicB64Byte(b byte) bool {
-	return isAlphaNumByte(b) || b == '+' || b == '/' || b == '=' || b == '-'
+	return charClassTable[b]&charAlphaNum != 0 || b == '+' || b == '/' || b == '=' || b == '-'
 }
 
 func isTokenByteNoEq(b byte) bool {
-	if isAlphaNumByte(b) {
-		return true
-	}
-	switch b {
-	case '.', '_', '~', '+', '/', '-':
-		return true
-	default:
-		return false
-	}
+	return charClassTable[b]&charTokenNoEq != 0
 }
 
 func isTokenByte(b byte) bool {
-	return isTokenByteNoEq(b) || b == '='
+	return charClassTable[b]&charTokenNoEq != 0 || b == '='
 }
 
 func isWordByte(b byte) bool {
-	return isAlphaNumByte(b) || b == '_'
+	return charClassTable[b]&charWord != 0
 }
 
 func isSchemeByte(b byte) bool {
-	return isAlphaNumByte(b) || b == '+' || b == '.' || b == '-'
+	return charClassTable[b]&charScheme != 0
 }
 
 func isKVKeyByte(b byte) bool {
-	return isWordByte(b) || b == '-'
+	return charClassTable[b]&charWord != 0 || b == '-'
 }
 
 func isAlphaByte(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-}
-
-func isURLSpaceByte(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+	return charClassTable[b]&charAlpha != 0
 }
 
 func isURLHostDelim(b byte) bool {
-	return isURLSpaceByte(b) || b == '"' || b == '\'' || b == '<' || b == '>'
+	return charClassTable[b]&charURLHostDelim != 0
 }
 
 func isURLUserDisallowed(b byte) bool {
-	return b == '/' || b == ':' || b == '@' || isURLHostDelim(b)
+	return charClassTable[b]&charURLUserDisallowed != 0
 }
 
 func isURLPassDisallowed(b byte) bool {
-	return b == '/' || b == '@' || isURLHostDelim(b) || b == '{' || b == '}' || b == '$' || b == '*'
+	return charClassTable[b]&charURLPassDisallowed != 0
 }
 
 func parseURLUserinfoAt(buf []byte, sep int) (matchEnd int, pass []byte, atPos int, ok bool) {
@@ -1370,28 +1373,61 @@ func decodeBase64RunsLinear(src []byte) ([]byte, []decodedSpan) {
 	return out, spans
 }
 
+const (
+	charAlpha uint8 = 1 << iota
+	charAlphaNum
+	charWord
+	charScheme
+	charTokenNoEq
+	charURLHostDelim
+	charURLUserDisallowed
+	charURLPassDisallowed
+)
+
 var (
-	stdB64Table [256]bool
-	urlB64Table [256]bool
+	stdB64Table    [256]bool
+	urlB64Table    [256]bool
+	charClassTable [256]uint8
 )
 
 func init() {
 	for c := byte('A'); c <= 'Z'; c++ {
 		stdB64Table[c] = true
 		urlB64Table[c] = true
+		charClassTable[c] |= charAlpha | charAlphaNum | charWord | charScheme | charTokenNoEq
 	}
 	for c := byte('a'); c <= 'z'; c++ {
 		stdB64Table[c] = true
 		urlB64Table[c] = true
+		charClassTable[c] |= charAlpha | charAlphaNum | charWord | charScheme | charTokenNoEq
 	}
 	for c := byte('0'); c <= '9'; c++ {
 		stdB64Table[c] = true
 		urlB64Table[c] = true
+		charClassTable[c] |= charAlphaNum | charWord | charScheme | charTokenNoEq
 	}
 	stdB64Table['+'] = true
 	stdB64Table['/'] = true
 	urlB64Table['-'] = true
 	urlB64Table['_'] = true
+
+	charClassTable['_'] |= charWord | charTokenNoEq
+	for _, c := range []byte{'+', '.', '-'} {
+		charClassTable[c] |= charScheme | charTokenNoEq
+	}
+	for _, c := range []byte{'~', '/'} {
+		charClassTable[c] |= charTokenNoEq
+	}
+	for _, c := range []byte{' ', '\t', '\n', '\r', '\f', '"', '\'', '<', '>'} {
+		charClassTable[c] |= charURLHostDelim | charURLUserDisallowed | charURLPassDisallowed
+	}
+	for _, c := range []byte{'/', '@'} {
+		charClassTable[c] |= charURLUserDisallowed | charURLPassDisallowed
+	}
+	charClassTable[':'] |= charURLUserDisallowed
+	for _, c := range []byte{'{', '}', '$', '*'} {
+		charClassTable[c] |= charURLPassDisallowed
+	}
 }
 
 func collectRuns(src []byte, urlSafe bool, fn func(run []byte, offset int)) {

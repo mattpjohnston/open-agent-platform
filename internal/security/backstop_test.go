@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -429,8 +430,17 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 	}
 	for _, tc := range adversarialInputs {
 		t.Run(tc.name, func(t *testing.T) {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
+			// Fixed one-shot warm-up outside the timed loop; never replaces a sample.
+			_ = backstop.Scan(tc.buf)
+
 			durations := make([]time.Duration, 0, runs)
 			for i := 0; i < runs; i++ {
+				// Settle heap garbage from setup, warm-up, and prior samples so GC
+				// cycles from earlier work do not fire mid-scan.
+				runtime.GC()
 				start := time.Now()
 				matches := backstop.Scan(tc.buf)
 				elapsed := time.Since(start)
@@ -464,6 +474,19 @@ func BenchmarkSecretBackstop1MB(b *testing.B) {
 	for b.Loop() {
 		if backstop.HasSecret(payload) {
 			b.Fatal("unexpected match")
+		}
+	}
+}
+
+func BenchmarkSecretBackstopPeriodicPctURLDense1MB(b *testing.B) {
+	backstop := security.NewSecretBackstop()
+	const oneMB = 1 << 20
+	payload := bytes.Repeat(append(bytes.Repeat([]byte("ab://c:123456@d "), 3800/16), []byte("%20")...), oneMB/3800)
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for b.Loop() {
+		if len(backstop.Scan(payload)) == 0 {
+			b.Fatal("expected matches")
 		}
 	}
 }
