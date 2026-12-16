@@ -280,7 +280,7 @@ function renderBenchList(reports) {
         list.appendChild(btn);
     }
 }
-function renderBenchmarkComparison(rep, variantDiffs, gatesByID) {
+function renderBenchmarkComparison(rep, variantDiffs, variantDiffErrors, gatesByID) {
     const titleEl = document.getElementById("bench-title");
     const summaryEl = document.getElementById("bench-summary");
     const container = document.getElementById("bench-compare");
@@ -319,8 +319,12 @@ function renderBenchmarkComparison(rep, variantDiffs, gatesByID) {
             card.appendChild(scorersBox);
         }
         const diffBox = el("div", "code-box bench-diff");
+        const diffErr = variantDiffErrors.get(v.variant);
         const patch = variantDiffs.get(v.variant) ?? "";
-        if (patch) {
+        if (diffErr) {
+            diffBox.appendChild(el("span", "muted", `Failed to load variant diff (${diffErr}).`));
+        }
+        else if (patch) {
             appendClassifiedDiffLines(diffBox, patch);
         }
         else {
@@ -400,12 +404,14 @@ export async function selectBenchmark(benchId, updateRoute = true) {
             getBenchmark(benchId, token),
             listGates(undefined, token),
         ]);
-        const diffPairs = await Promise.all(rep.variants.map(async (v) => {
+        const variantDiffs = new Map();
+        const variantDiffErrors = new Map();
+        await Promise.all(rep.variants.map(async (v) => {
             try {
-                return [v.variant, await getBenchVariantDiff(rep.id, v.variant, token)];
+                variantDiffs.set(v.variant, await getBenchVariantDiff(rep.id, v.variant, token));
             }
-            catch {
-                return [v.variant, ""];
+            catch (diffErr) {
+                variantDiffErrors.set(v.variant, diffErr instanceof Error ? diffErr.message : String(diffErr));
             }
         }));
         if (gen !== benchGeneration || selectedBenchId !== benchId) {
@@ -415,7 +421,7 @@ export async function selectBenchmark(benchId, updateRoute = true) {
         for (const g of gates) {
             gatesByID.set(g.id, g);
         }
-        renderBenchmarkComparison(rep, new Map(diffPairs), gatesByID);
+        renderBenchmarkComparison(rep, variantDiffs, variantDiffErrors, gatesByID);
     }
     catch (err) {
         if (gen !== benchGeneration || selectedBenchId !== benchId) {

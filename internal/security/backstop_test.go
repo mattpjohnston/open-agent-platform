@@ -429,6 +429,16 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 			buf:      append(append(append([]byte("api_key"), bytes.Repeat([]byte("+"), oneMB-64)...), '='), []byte("+"+tailToken)...),
 			wantFind: true,
 		},
+		{
+			name:     "repeated_hyphen_eyJ_1mb",
+			buf:      bytes.Repeat([]byte("-eyJ"), oneMB/4),
+			wantFind: false,
+		},
+		{
+			name:     "repeated_dot_eyJ_1mb",
+			buf:      bytes.Repeat([]byte(".eyJ"), oneMB/4),
+			wantFind: false,
+		},
 	}
 
 	const runs = 7
@@ -511,5 +521,28 @@ func BenchmarkSecretBackstopAdversarial1MB(b *testing.B) {
 				_ = backstop.Scan(tc.buf)
 			}
 		})
+	}
+}
+
+func TestSecretBackstopLargeBareJWT(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+	header := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9"
+	largePayload := "eyJ" + strings.Repeat("AbCdEfGh0123456789_-", 300) // >6 KiB bare JWT payload
+	sig := strings.Repeat("SigPart012", 4)
+	largeJWT := header + "." + largePayload + "." + sig
+
+	input := []byte("prefix " + largeJWT + " suffix")
+	if err := backstop.Check(input); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected >4KiB bare JWT to be detected, got %v", err)
+	}
+	matches := backstop.Scan(input)
+	foundJWT := false
+	for _, m := range matches {
+		if m.Rule == "jwt" && m.Length == len(largeJWT) {
+			foundJWT = true
+		}
+	}
+	if !foundJWT {
+		t.Fatalf("expected jwt match covering full %d-byte bare JWT, got %+v", len(largeJWT), matches)
 	}
 }

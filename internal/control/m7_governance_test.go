@@ -375,3 +375,88 @@ func TestOIDCBrowserSessionRevocationAndFlowReplayPersistAcrossServerRestart(t *
 		t.Fatalf("consumed OIDC callback flow must stay 401 across server restart, got %d", replayResp.StatusCode)
 	}
 }
+
+type failingRevocationBrowserAuth struct {
+	csrf string
+}
+
+func (f *failingRevocationBrowserAuth) StartLogin(context.Context) (string, string, error) {
+	return "", "", security.InvalidInputError("unused")
+}
+
+func (f *failingRevocationBrowserAuth) CompleteLogin(context.Context, string, string, string) (domain.Principal, string, string, error) {
+	return domain.Principal{}, "", "", security.InvalidInputError("unused")
+}
+
+func (f *failingRevocationBrowserAuth) AuthenticateSession(cookie string) (domain.Principal, string, bool) {
+	if cookie == "valid-sess" {
+		return domain.Principal{Subject: "alice@example.com"}, f.csrf, true
+	}
+	return domain.Principal{}, "", false
+}
+
+func (f *failingRevocationBrowserAuth) RevokeSession(string) error {
+	return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "simulated revocation persistence error")
+}
+
+func (f *failingRevocationBrowserAuth) SecureCookies() bool       { return false }
+func (f *failingRevocationBrowserAuth) RedirectOrigin() string    { return "" }
+func (f *failingRevocationBrowserAuth) SessionMaxAgeSeconds() int { return 3600 }
+
+func TestLogoutFailsClosedWith500WhenRevocationPersistenceFails(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	auditPath := filepath.Join(t.TempDir(), "logout-audit.jsonl")
+	auditLog, err := security.OpenAuditLog(auditPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:       st,
+		BrowserAuth: &failingRevocationBrowserAuth{csrf: "csrf-fail-test"},
+		AuditLog:    auditLog,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/auth/logout", nil)
+	req.AddCookie(&http.Cookie{Name: "oap_session", Value: "valid-sess", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	req.Header.Set("X-OAP-CSRF", "csrf-fail-test")
+	req.Header.Set("Origin", ts.URL)
+	resp, err := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 when session revocation persistence fails, got %d", resp.StatusCode)
+	}
+
+	entries, err := auditLog.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDeny := false
+	for _, e := range entries {
+		if e.Action == "control.auth.logout" && e.Outcome == "deny" {
+			foundDeny = true
+		}
+	}
+	if !foundDeny {
+		t.Fatalf("expected deny audit entry for failed logout revocation, got %+v", entries)
+	}
+}

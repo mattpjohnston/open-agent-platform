@@ -3,9 +3,11 @@ package scm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -13,13 +15,19 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
+type localPRRecord struct {
+	PRResult
+	Repo   string `json:"repo,omitempty"`
+	Remote string `json:"remote,omitempty"`
+}
+
 // GitLocalPublisher publishes branches and PR metadata to a local git remote without network calls.
 type GitLocalPublisher struct {
 	RecordsDir string
 	Backstop   *security.SecretBackstop
 	mu         sync.Mutex
 	nextPRNum  int
-	openedPRs  []PRResult
+	openedPRs  []localPRRecord
 }
 
 var (
@@ -139,26 +147,62 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 	}
 
 	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	dir := strings.TrimSpace(p.RecordsDir)
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return PRResult{}, security.InvalidInputError("cannot prepare local pr records directory")
+		}
+		if maxDisk := scanMaxLocalPRNumber(dir); maxDisk > p.nextPRNum {
+			p.nextPRNum = maxDisk
+		}
+		for attempt := 0; attempt < 1024; attempt++ {
+			p.nextPRNum++
+			num := p.nextPRNum
+			id := fmt.Sprintf("local-pr-%d", num)
+			rec := localPRRecord{
+				PRResult: PRResult{
+					ID:         id,
+					Number:     num,
+					URL:        fmt.Sprintf("local://pr/%d", num),
+					Draft:      req.Draft,
+					HeadBranch: req.HeadBranch,
+					BaseBranch: req.BaseBranch,
+				},
+				Repo:   normalizeLocalTarget(req.Repo),
+				Remote: normalizeLocalTarget(req.Remote),
+			}
+			werr := p.writeRecordExclusive(dir, id+".json", rec, backstop)
+			if errors.Is(werr, os.ErrExist) {
+				continue
+			}
+			if werr != nil {
+				return PRResult{}, werr
+			}
+			p.openedPRs = append(p.openedPRs, rec)
+			return rec.PRResult, nil
+		}
+		return PRResult{}, security.InvalidInputError("cannot allocate unique local pr record number")
+	}
+
 	p.nextPRNum++
 	num := p.nextPRNum
 	id := fmt.Sprintf("local-pr-%d", num)
-	res := PRResult{
-		ID:         id,
-		Number:     num,
-		URL:        fmt.Sprintf("local://pr/%d", num),
-		Draft:      req.Draft,
-		HeadBranch: req.HeadBranch,
-		BaseBranch: req.BaseBranch,
+	rec := localPRRecord{
+		PRResult: PRResult{
+			ID:         id,
+			Number:     num,
+			URL:        fmt.Sprintf("local://pr/%d", num),
+			Draft:      req.Draft,
+			HeadBranch: req.HeadBranch,
+			BaseBranch: req.BaseBranch,
+		},
+		Repo:   normalizeLocalTarget(req.Repo),
+		Remote: normalizeLocalTarget(req.Remote),
 	}
-	p.openedPRs = append(p.openedPRs, res)
-	p.mu.Unlock()
-
-	if dir := strings.TrimSpace(p.RecordsDir); dir != "" {
-		if err := p.writeRecord(dir, id+".json", res, backstop); err != nil {
-			return PRResult{}, err
-		}
-	}
-	return res, nil
+	p.openedPRs = append(p.openedPRs, rec)
+	return rec.PRResult, nil
 }
 
 // InspectBranch queries refs/heads/<branch> on the local remote via isolated git ls-remote.
@@ -204,20 +248,70 @@ func (p *GitLocalPublisher) FindOpenPR(_ context.Context, req OpenPRRequest) (PR
 			if err := backstop.Check(raw); err != nil {
 				return PRResult{}, false, err
 			}
-			var rec PRResult
-			if json.Unmarshal(raw, &rec) == nil && rec.HeadBranch == req.HeadBranch && rec.BaseBranch == req.BaseBranch {
-				return rec, true, nil
+			var rec localPRRecord
+			if json.Unmarshal(raw, &rec) == nil && localPRMatches(rec, req) {
+				return rec.PRResult, true, nil
 			}
 		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, rec := range p.openedPRs {
-		if rec.HeadBranch == req.HeadBranch && rec.BaseBranch == req.BaseBranch {
-			return rec, true, nil
+		if localPRMatches(rec, req) {
+			return rec.PRResult, true, nil
 		}
 	}
 	return PRResult{}, false, nil
+}
+
+func normalizeLocalTarget(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		return trimmed
+	}
+	return filepath.Clean(trimmed)
+}
+
+func localPRMatches(rec localPRRecord, req OpenPRRequest) bool {
+	if rec.HeadBranch != req.HeadBranch || rec.BaseBranch != req.BaseBranch {
+		return false
+	}
+	wantRemote := normalizeLocalTarget(req.Remote)
+	wantRepo := normalizeLocalTarget(req.Repo)
+	recRemote := normalizeLocalTarget(rec.Remote)
+	recRepo := normalizeLocalTarget(rec.Repo)
+	if recRemote != "" && wantRemote != "" && recRemote != wantRemote {
+		return false
+	}
+	if recRepo != "" && wantRepo != "" && recRepo != wantRepo {
+		return false
+	}
+	return true
+}
+
+func scanMaxLocalPRNumber(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	maxNum := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "local-pr-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		numStr := strings.TrimSuffix(strings.TrimPrefix(name, "local-pr-"), ".json")
+		if n, perr := strconv.Atoi(numStr); perr == nil && n > maxNum {
+			maxNum = n
+		}
+	}
+	return maxNum
 }
 
 func parseLsRemoteBranch(out []byte, branch string) RemoteBranchState {
@@ -279,6 +373,35 @@ func (p *GitLocalPublisher) writeRecord(dir, fileName string, payload any, backs
 		return security.InvalidInputError("cannot prepare local pr records directory")
 	}
 	if err := os.WriteFile(filepath.Join(dir, cleanName), append(raw, '\n'), 0o600); err != nil {
+		return security.InvalidInputError("cannot write local pr record")
+	}
+	return nil
+}
+
+func (p *GitLocalPublisher) writeRecordExclusive(dir, fileName string, payload any, backstop *security.SecretBackstop) error {
+	cleanName := filepath.Base(fileName)
+	if cleanName == "." || cleanName == ".." || strings.Contains(cleanName, "/") || strings.ContainsRune(cleanName, '\\') {
+		return security.PathDeniedError("invalid local pr record filename")
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return security.InvalidInputError("cannot encode local pr record")
+	}
+	if err := backstop.Check(raw); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, cleanName)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // symlink-safe clean basename inside configured local recordsDir (2026-12-16)
+	if err != nil {
+		if os.IsExist(err) {
+			return os.ErrExist
+		}
+		return security.InvalidInputError("cannot create local pr record")
+	}
+	_, werr := f.Write(append(raw, '\n'))
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(path)
 		return security.InvalidInputError("cannot write local pr record")
 	}
 	return nil

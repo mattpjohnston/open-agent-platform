@@ -60,7 +60,7 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 	}
 	_ = st.Close()
 
-	// Verify PRAGMA user_version is >= 2 and test forward-incompatible newer DB fails closed.
+	// Verify PRAGMA user_version is 5 and test forward-incompatible newer DB fails closed.
 	checkDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -69,8 +69,8 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 	if err := checkDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil {
 		t.Fatal(err)
 	}
-	if ver < 2 {
-		t.Fatalf("expected PRAGMA user_version >= 2, got %d", ver)
+	if ver != 5 {
+		t.Fatalf("expected PRAGMA user_version == 5, got %d", ver)
 	}
 	if _, err := checkDB.ExecContext(ctx, `PRAGMA user_version = 999`); err != nil {
 		t.Fatal(err)
@@ -79,6 +79,61 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 
 	if _, err := store.OpenSQLite(stateDir, nil); err == nil {
 		t.Fatal("expected OpenSQLite to fail closed on newer unsupported PRAGMA user_version=999")
+	}
+
+	// Verify incremental upgrades starting from v1, v2, v3, and v4 fixtures all reach v5 cleanly.
+	for _, startVer := range []int{1, 2, 3, 4} {
+		t.Run(fmt.Sprintf("upgrade_from_v%d", startVer), func(t *testing.T) {
+			dir := t.TempDir()
+			stInit, err := store.OpenSQLite(dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = stInit.Close()
+
+			// Reset user_version to startVer and drop newer schema additions to simulate that version.
+			p := filepath.Join(dir, "oap.db")
+			db, err := sql.Open("sqlite", p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if startVer < 5 {
+				_, _ = db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_publish_res_active_intent`)
+			}
+			if startVer < 4 {
+				_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS bench_variant_diffs`)
+			}
+			if startVer < 3 {
+				_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS publications`)
+			}
+			if startVer < 2 {
+				_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS publish_reservations`)
+				_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS auth_revocations`)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, startVer)); err != nil {
+				t.Fatal(err)
+			}
+			_ = db.Close()
+
+			upgraded, err := store.OpenSQLite(dir, nil)
+			if err != nil {
+				t.Fatalf("upgrade from v%d failed: %v", startVer, err)
+			}
+			defer func() { _ = upgraded.Close() }()
+
+			check, err := sql.Open("sqlite", p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = check.Close() }()
+			var gotVer int
+			if err := check.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVer); err != nil {
+				t.Fatal(err)
+			}
+			if gotVer != 5 {
+				t.Fatalf("expected v%d -> v5, got v%d", startVer, gotVer)
+			}
+		})
 	}
 }
 
@@ -185,6 +240,106 @@ func TestAtomicCreateGateIfCapacityAndReservePublishBarriers(t *testing.T) {
 	}
 	if err := st.ReservePublish(ctx, "pubres-after-commit", "run-atomic-1", "ch-1", "", domain.RunModeChore, budget, now.Add(4*time.Second)); !errors.Is(err, security.ErrGateBlocked) {
 		t.Fatalf("expected committed reservation to block subsequent chore publish within 1h, got %v", err)
+	}
+}
+
+func TestBeginPublicationAttemptExclusiveLockAndStaleReservationRevalidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	if err := st.CreateRun(ctx, domain.Run{
+		ID:        "run-pub-lock-1",
+		Mode:      domain.RunModeChore,
+		Status:    domain.RunStatusSucceeded,
+		Repo:      "repo",
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	intentDigest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	patchSHA := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	budget := &domain.PacingBudget{MaxOutboundPerChannelHour: 1}
+
+	const racers = 8
+	start := make(chan struct{})
+	var won, blocked atomic.Int32
+	var winMu sync.Mutex
+	var winPub domain.Publication
+	var winOwner string
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			owner := fmt.Sprintf("owner-%d", idx)
+			pub, already, berr := st.BeginPublicationAttempt(ctx, domain.Publication{
+				ID:           fmt.Sprintf("pub-race-%d", idx),
+				RunID:        "run-pub-lock-1",
+				IntentDigest: intentDigest,
+				State:        domain.PublicationStatePrepared,
+				Mode:         domain.RunModeChore,
+				Publisher:    "git-local",
+				Channel:      "ch-lock",
+				HeadBranch:   "oap/run-pub-lock-1",
+				BaseBranch:   "main",
+				BaseCommit:   "abc1234",
+				PatchSHA256:  patchSHA,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			}, fmt.Sprintf("res-race-%d", idx), owner, 5*time.Minute, budget, now)
+			switch {
+			case berr == nil && !already:
+				won.Add(1)
+				winMu.Lock()
+				winPub = pub
+				winOwner = owner
+				winMu.Unlock()
+			case errors.Is(berr, security.ErrGateBlocked):
+				blocked.Add(1)
+			default:
+				t.Errorf("unexpected BeginPublicationAttempt outcome: already=%v err=%v", already, berr)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if won.Load() != 1 || blocked.Load() != racers-1 {
+		t.Fatalf("expected exactly 1 exclusive publication lock winner out of %d, got won=%d blocked=%d", racers, won.Load(), blocked.Load())
+	}
+
+	// Wrong owner or wrong expectedState must fail closed on TransitionPublication.
+	badTrans := winPub
+	badTrans.State = domain.PublicationStatePushPending
+	badTrans.UpdatedAt = now.Add(time.Second)
+	if err := st.TransitionPublication(ctx, badTrans, "owner-intruder", domain.PublicationStateReserved, 5*time.Minute); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected wrong lock owner to be rejected, got %v", err)
+	}
+	if err := st.TransitionPublication(ctx, badTrans, winOwner, domain.PublicationStatePrepared, 5*time.Minute); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected stale expectedState CAS mismatch to be rejected, got %v", err)
+	}
+
+	// Release lock and release the reservation, then consume the 1/hr channel budget;
+	// retrying must NOT reuse the released reservation and must block on pacing_budget!
+	if err := st.ReleasePublicationLock(ctx, winPub.ID, winOwner); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinalizePublishReservation(ctx, winPub.ReservationID, false, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordOutboundEvent(ctx, "ch-lock", "publish", "run-pub-lock-1", now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.BeginPublicationAttempt(ctx, winPub, "res-retry-2", "owner-retry", 5*time.Minute, budget, now.Add(4*time.Second)); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected released reservation not to bypass saturated Chore pacing budget, got %v", err)
 	}
 }
 

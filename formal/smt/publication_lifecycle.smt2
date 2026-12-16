@@ -97,3 +97,37 @@
 (assert (release_reservation_allowed true committed))
 (check-sat)
 (pop)
+
+; Property 5: Exclusive publication ownership prevents a second distinct owner from
+; acquiring or transitioning an intent while an unexpired lock is held by ownerA.
+(define-fun acquire_pub_lock_allowed ((cur_owner Int) (req_owner Int) (lock_exp Int) (now Int)) Bool
+  (or (= cur_owner 0) (= cur_owner req_owner) (<= lock_exp now)))
+
+(push)
+(declare-const ownerA Int)
+(declare-const ownerB Int)
+(declare-const lock_exp Int)
+(declare-const now Int)
+(assert (not (= ownerA 0)))
+(assert (not (= ownerA ownerB)))
+(assert (> lock_exp now))
+(assert (acquire_pub_lock_allowed ownerA ownerB lock_exp now))
+(check-sat)
+(pop)
+
+; Property 6: A stale/released pacing reservation (res_is_active = false) in Chore Mode
+; can NEVER bypass a saturated hourly pacing budget.
+(define-fun reserve_or_reuse_allowed ((is_chore Bool) (res_is_active Bool) (count Int) (limit Int)) Bool
+  (or res_is_active
+      (not is_chore)
+      (<= limit 0)
+      (< count limit)))
+
+(push)
+(declare-const count Int)
+(declare-const limit Int)
+(assert (> limit 0))
+(assert (>= count limit))
+(assert (reserve_or_reuse_allowed true false count limit))
+(check-sat)
+(pop)

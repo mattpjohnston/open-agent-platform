@@ -321,3 +321,25 @@ func (s *SQLiteStore) GetBenchVariantDiff(ctx context.Context, benchID, variant 
 	}
 	return patch, true, nil
 }
+
+// DeleteBenchVariantDiff removes any previously stored diff for (benchID, variant),
+// ensuring blocked or empty arms on a reused BenchID never retain stale patches.
+func (s *SQLiteStore) DeleteBenchVariantDiff(ctx context.Context, benchID, variant string) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewBenchID(benchID); err != nil {
+		return security.InvalidInputError("invalid bench id")
+	}
+	if err := (domain.BenchVariant{Name: variant}).Validate(); err != nil {
+		return security.InvalidInputError("invalid bench variant name")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM bench_variant_diffs WHERE bench_id=? AND variant=?`, benchID, variant); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot delete bench variant diff")
+	}
+	return nil
+}

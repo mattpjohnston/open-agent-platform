@@ -71,7 +71,6 @@ type SecretBackstop struct {
 	googleAPIRe     *regexp.Regexp
 	googleOAuthRe   *regexp.Regexp
 	slackTokenRe    *regexp.Regexp
-	jwtRe           *regexp.Regexp
 }
 
 // NewSecretBackstop compiles all RE2 detection rules once for repeated linear scans.
@@ -85,7 +84,6 @@ func NewSecretBackstop() *SecretBackstop {
 		googleAPIRe:     regexp.MustCompile(`^AIza[0-9A-Za-z_-]{35}`),
 		googleOAuthRe:   regexp.MustCompile(`^ya29\.[0-9A-Za-z_-]{20,}`),
 		slackTokenRe:    regexp.MustCompile(`^xox[baprs]-[0-9A-Za-z-]{10,}`),
-		jwtRe:           regexp.MustCompile(`^eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
 	}
 	s.literalMatchers = []literalMatcher{
 		{
@@ -257,33 +255,55 @@ func NewSecretBackstop() *SecretBackstop {
 		{
 			name:   "jwt",
 			ruleID: ruleJWT,
-			hints:  [][]byte{[]byte("eyJ")},
+			// Anchor on ".eyJ" between JWT header and payload so backward seg1 and forward
+			// seg2/seg3 scans are strictly disjoint across dots (guaranteed O(n) for arbitrary
+			// JWT lengths with zero fixed-window truncation).
+			hints: [][]byte{[]byte(".eyJ")},
 			scanAt: func(buf []byte, pos int, _ []byte) (int, int, bool) {
-				if pos > 0 && isWordByte(buf[pos-1]) {
+				if pos < 13 || pos+25 > len(buf) {
 					return 0, 0, false
 				}
-				if pos+37 > len(buf) || !hasNClassBytes(buf[pos+3:], 10, ccURLSafeB64) {
+				if !hasNClassBytes(buf[pos+4:], 10, ccURLSafeB64) {
 					return 0, 0, false
 				}
-				win := buf[pos:min(len(buf), pos+4096)]
-				dot1 := bytes.IndexByte(win, '.')
-				if dot1 < 13 || dot1+4 >= len(win) || win[dot1+1] != 'e' || win[dot1+2] != 'y' || win[dot1+3] != 'J' {
+				// Walk backward across segment 1 (disjoint from all other ".eyJ" anchors).
+				seg1Floor := pos
+				for seg1Floor > 0 && isURLSafeB64Byte(buf[seg1Floor-1]) {
+					seg1Floor--
+				}
+				if pos-seg1Floor < 13 {
 					return 0, 0, false
 				}
-				// Verify segment 2 length (>=10 chars after eyJ), second '.', and segment 3 >= 10 chars
-				// before calling RE2 so non-JWT two-part "eyJ...eyJ..." strings fail in O(1).
-				seg2End := dot1 + 4
-				for seg2End < len(win) && isURLSafeB64Byte(win[seg2End]) {
+				seg1Start := -1
+				if buf[seg1Floor] == 'e' && buf[seg1Floor+1] == 'y' && buf[seg1Floor+2] == 'J' {
+					seg1Start = seg1Floor
+				} else if rel := bytes.Index(buf[seg1Floor:pos], []byte("-eyJ")); rel >= 0 {
+					cand := seg1Floor + rel + 1
+					if pos-cand >= 13 {
+						seg1Start = cand
+					}
+				}
+				if seg1Start < 0 {
+					return 0, 0, false
+				}
+				// Walk forward across segment 2 (disjoint across ".eyJ" anchors).
+				seg2End := pos + 4
+				for seg2End < len(buf) && isURLSafeB64Byte(buf[seg2End]) {
 					seg2End++
 				}
-				if seg2End-(dot1+1) < 13 || seg2End+1 >= len(win) || win[seg2End] != '.' || !hasNClassBytes(win[seg2End+1:], 10, ccURLSafeB64) {
+				if seg2End-(pos+1) < 13 || seg2End+11 > len(buf) || buf[seg2End] != '.' {
 					return 0, 0, false
 				}
-				loc := s.jwtRe.FindIndex(win)
-				if loc == nil {
+				// Walk forward across segment 3 (disjoint across dots).
+				seg3Start := seg2End + 1
+				seg3End := seg3Start
+				for seg3End < len(buf) && isURLSafeB64Byte(buf[seg3End]) {
+					seg3End++
+				}
+				if seg3End-seg3Start < 10 {
 					return 0, 0, false
 				}
-				return pos, loc[1], true
+				return seg1Start, seg3End - seg1Start, true
 			},
 		},
 		{

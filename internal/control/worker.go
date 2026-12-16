@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
@@ -11,8 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -32,7 +35,8 @@ const (
 	defaultChoreTimeout       = 10 * time.Minute
 	defaultChoreMaxRequests   = 200
 	maxCancelledLeaseCacheLen = 256
-	maxPendingWorkerEvents    = 512
+	maxPendingWorkerEvents    = 2048
+	connectedBackpressureWait = 500 * time.Millisecond
 )
 
 // JobExecution represents a single running job managed on an outbound worker.
@@ -80,6 +84,7 @@ type workerLease struct {
 	nextEventSeq  int64
 	ackedEventSeq int64
 	sentEventSeq  int64
+	droppedEvents int64
 	pendingEvents []bufferedWorkerEvent
 	pendingResult *JobResult
 	sentResult    bool
@@ -88,14 +93,16 @@ type workerLease struct {
 // Worker connects outbound over WebSocket to ServerURL, executes jobs concurrently,
 // streams events & verified diffs back to the server, and relays incoming steer commands.
 type Worker struct {
-	cfg      WorkerConfig
-	wsURL    string
-	backstop *security.SecretBackstop
-	sem      chan struct{}
-	jobsWG   sync.WaitGroup
-	outboxCh chan struct{}
+	cfg           WorkerConfig
+	wsURL         string
+	backstop      *security.SecretBackstop
+	sem           chan struct{}
+	jobsWG        sync.WaitGroup
+	outboxCh      chan struct{}
+	outboxSpaceCh chan struct{}
 
 	mu              sync.Mutex
+	connected       bool
 	leases          map[string]*workerLease
 	activeByRun     map[string]*workerLease
 	cancelledLeases map[string]time.Time
@@ -136,6 +143,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		backstop:        backstop,
 		sem:             make(chan struct{}, cfg.MaxConcurrent),
 		outboxCh:        make(chan struct{}, 1),
+		outboxSpaceCh:   make(chan struct{}, 1),
 		leases:          make(map[string]*workerLease),
 		activeByRun:     make(map[string]*workerLease),
 		cancelledLeases: make(map[string]time.Time),
@@ -156,20 +164,94 @@ func (w *Worker) signalOutbox() {
 	}
 }
 
-func (w *Worker) enqueueLeaseEvent(lease *workerLease, ev domain.Event) {
-	w.mu.Lock()
-	if lease != nil && w.leases[workerLeaseKey(lease.runID, lease.leaseID)] == lease {
+func (w *Worker) signalOutboxSpace() {
+	select {
+	case w.outboxSpaceCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Worker) enqueueLeaseEvent(ctx context.Context, lease *workerLease, ev domain.Event, allowBackpressure bool) {
+	if lease == nil {
+		return
+	}
+	key := workerLeaseKey(lease.runID, lease.leaseID)
+	deadline := time.Now().Add(connectedBackpressureWait)
+
+	for {
+		w.mu.Lock()
+		if w.leases[key] != lease {
+			w.mu.Unlock()
+			return
+		}
+		realCount := len(lease.pendingEvents)
+		if realCount > 0 && lease.pendingEvents[0].event.Type == "events.dropped" {
+			realCount--
+		}
+		if allowBackpressure && w.connected && ctx.Err() == nil && realCount >= maxPendingWorkerEvents && time.Now().Before(deadline) {
+			w.mu.Unlock()
+			w.signalOutbox()
+			wait := time.Until(deadline)
+			if wait > 25*time.Millisecond {
+				wait = 25 * time.Millisecond
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-w.outboxSpaceCh:
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			timer.Stop()
+			continue
+		}
+
 		lease.nextEventSeq++
-		if len(lease.pendingEvents) >= maxPendingWorkerEvents {
-			lease.pendingEvents = append(lease.pendingEvents[:0], lease.pendingEvents[1:]...)
+		if realCount >= maxPendingWorkerEvents {
+			lease.droppedEvents++
+			var evictedSeq int64
+			if len(lease.pendingEvents) > 0 && lease.pendingEvents[0].event.Type == "events.dropped" {
+				if len(lease.pendingEvents) > 1 {
+					evictedSeq = lease.pendingEvents[1].seq
+					lease.pendingEvents = append(lease.pendingEvents[:1], lease.pendingEvents[2:]...)
+				} else {
+					evictedSeq = lease.pendingEvents[0].seq
+				}
+				lease.pendingEvents[0] = bufferedWorkerEvent{
+					seq: evictedSeq,
+					event: domain.Event{
+						RunID:     lease.runID,
+						Type:      "events.dropped",
+						Timestamp: time.Now().UTC(),
+						Summary:   fmt.Sprintf("%d worker events dropped due to outbox backpressure", lease.droppedEvents),
+						Metadata:  map[string]string{"dropped": strconv.FormatInt(lease.droppedEvents, 10)},
+					},
+				}
+			} else if len(lease.pendingEvents) > 0 {
+				evictedSeq = lease.pendingEvents[0].seq
+				marker := bufferedWorkerEvent{
+					seq: evictedSeq,
+					event: domain.Event{
+						RunID:     lease.runID,
+						Type:      "events.dropped",
+						Timestamp: time.Now().UTC(),
+						Summary:   fmt.Sprintf("%d worker events dropped due to outbox backpressure", lease.droppedEvents),
+						Metadata:  map[string]string{"dropped": strconv.FormatInt(lease.droppedEvents, 10)},
+					},
+				}
+				lease.pendingEvents[0] = marker
+			}
+			if evictedSeq > 0 && lease.sentEventSeq >= evictedSeq && evictedSeq > lease.ackedEventSeq {
+				lease.sentEventSeq = evictedSeq - 1
+			}
 		}
 		lease.pendingEvents = append(lease.pendingEvents, bufferedWorkerEvent{
 			seq:   lease.nextEventSeq,
 			event: ev,
 		})
+		w.mu.Unlock()
+		w.signalOutbox()
+		return
 	}
-	w.mu.Unlock()
-	w.signalOutbox()
 }
 
 func (w *Worker) markLeaseStarted(lease *workerLease) {
@@ -412,6 +494,16 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 		return false, err
 	}
 
+	w.mu.Lock()
+	w.connected = true
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.connected = false
+		w.mu.Unlock()
+		w.signalOutboxSpace()
+	}()
+
 	var sessWG sync.WaitGroup
 	sessWG.Add(1)
 	go func() {
@@ -480,6 +572,9 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 		raw, rerr := readWSText(sessCtx, conn)
 		if rerr != nil {
 			sessCancel()
+			if websocket.CloseStatus(rerr) == websocket.StatusPolicyViolation {
+				return false, rerr
+			}
 			return true, rerr
 		}
 		if berr := w.backstop.Check(raw); berr != nil {
@@ -499,7 +594,7 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			for _, lid := range msg.ResumeAck.Accepted {
 				if l, ok := w.leases[lid]; ok {
 					l.resumed = true
-					if l.started && l.pendingResult == nil {
+					if l.started {
 						l.sentStart = false
 					}
 					l.sentEventSeq = l.ackedEventSeq
@@ -528,26 +623,37 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 				continue
 			}
 			key := workerLeaseKey(msg.Ack.RunID, msg.Ack.LeaseID)
+			freedSpace := false
 			w.mu.Lock()
 			if l, ok := w.leases[key]; ok {
 				if msg.Ack.EventSeq > l.ackedEventSeq {
 					l.ackedEventSeq = msg.Ack.EventSeq
+					before := len(l.pendingEvents)
 					kept := l.pendingEvents[:0]
 					for _, be := range l.pendingEvents {
 						if be.seq > l.ackedEventSeq {
 							kept = append(kept, be)
+						} else if be.event.Type == "events.dropped" {
+							l.droppedEvents = 0
 						}
 					}
 					l.pendingEvents = kept
+					if len(kept) < before {
+						freedSpace = true
+					}
 				}
 				if msg.Ack.ResultAcked {
 					delete(w.leases, key)
 					if w.activeByRun[l.runID] == l {
 						delete(w.activeByRun, l.runID)
 					}
+					freedSpace = true
 				}
 			}
 			w.mu.Unlock()
+			if freedSpace {
+				w.signalOutboxSpace()
+			}
 
 		case wsMsgJobAssign:
 			if msg.Job == nil {
@@ -618,11 +724,11 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 				select {
 				case lease.steerCh <- *msg.Steer:
 				default:
-					w.enqueueLeaseEvent(lease, domain.Event{
+					w.enqueueLeaseEvent(sessCtx, lease, domain.Event{
 						RunID:   msg.Steer.RunID,
 						Type:    "steer.failed",
 						Summary: "steer input queue full",
-					})
+					}, false)
 				}
 			}
 
@@ -705,18 +811,18 @@ func (w *Worker) executeAssignedJob(
 				serr := exec.SendSteer(steerCtx, msg)
 				if serr != nil {
 					if steerCtx.Err() == nil {
-						w.enqueueLeaseEvent(lease, domain.Event{
+						w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
 							RunID:   job.RunID,
 							Type:    "steer.failed",
 							Summary: "failed delivering steer input",
-						})
+						}, true)
 					}
 				} else {
-					w.enqueueLeaseEvent(lease, domain.Event{
+					w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
 						RunID:   job.RunID,
 						Type:    "steer.delivered",
 						Summary: "delivered steer input to stdin",
-					})
+					}, true)
 				}
 			case <-steerCtx.Done():
 				return
@@ -732,7 +838,7 @@ func (w *Worker) executeAssignedJob(
 		go func() {
 			defer forwardWG.Done()
 			for ev := range evCh {
-				w.enqueueLeaseEvent(lease, ev)
+				w.enqueueLeaseEvent(jobCtx, lease, ev, true)
 			}
 		}()
 	}
@@ -797,7 +903,7 @@ type jobMetadataProvider interface {
 
 func classifyJobFailure(exitCode int, ctxErr, err error, fallbackSummary string) (domain.RunStatus, string) {
 	switch {
-	case errors.Is(err, security.ErrCanaryLeak) || errors.Is(err, security.ErrSecretDetected) || errors.Is(err, security.ErrMCPDenied) || errors.Is(err, security.ErrSymlinkEscape):
+	case errors.Is(err, security.ErrCanaryLeak) || errors.Is(err, security.ErrSecretDetected) || errors.Is(err, security.ErrMCPDenied) || errors.Is(err, security.ErrSymlinkEscape) || errors.Is(err, security.ErrPathDenied):
 		return domain.RunStatusBlocked, err.Error()
 	case errors.Is(ctxErr, context.Canceled) || errors.Is(err, context.Canceled):
 		return domain.RunStatusCancelled, "cancelled"
@@ -845,22 +951,28 @@ type LocalSandboxExecutor struct {
 }
 
 type localJobExec struct {
-	runID       string
-	runner      sandbox.Runner
-	inst        *sandbox.Instance
-	adapter     harness.Adapter
-	sess        *harness.Session
-	runCtx      context.Context
-	verifyCmd   string
-	backstop    *security.SecretBackstop
-	canary      *security.Canary
-	stopWatch   chan struct{}
-	watchDone   chan struct{}
-	cleanupFunc func()
-	readUsage   func() domain.UsageSummary
-	snapshot    *domain.RunSnapshot
-	usageMu     sync.Mutex
-	usage       *domain.UsageSummary
+	runID          string
+	runner         sandbox.Runner
+	inst           *sandbox.Instance
+	adapter        harness.Adapter
+	sess           *harness.Session
+	runCtx         context.Context
+	verifyCmd      string
+	backstop       *security.SecretBackstop
+	canary         *security.Canary
+	eventsCh       chan domain.Event
+	runDone        chan struct{}
+	eventsAttached atomic.Bool
+	runExitCode    int
+	runSummary     string
+	runErr         error
+	stopWatch      chan struct{}
+	watchDone      chan struct{}
+	cleanupFunc    func()
+	readUsage      func() domain.UsageSummary
+	snapshot       *domain.RunSnapshot
+	usageMu        sync.Mutex
+	usage          *domain.UsageSummary
 }
 
 // StartJob resolves the repo path safely, refuses any .mcp.json file, loads repo policy,
@@ -1052,9 +1164,11 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		})
 	}
 
+	baseCommit := captureWorkerGitHead(jobRunCtx, repoDir)
 	prep, err := runner.Prepare(jobRunCtx, sandbox.SandboxSpec{
 		RunID:            job.RunID,
 		RepoDir:          repoDir,
+		BaseRef:          baseCommit,
 		RepoConfig:       repoCfg,
 		WorkRoot:         e.WorkRoot,
 		ProxySocketPath:  sockPath,
@@ -1120,7 +1234,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 	}()
 
 	var snapshot *domain.RunSnapshot
-	if baseCommit := captureWorkerGitHead(jobRunCtx, repoDir); baseCommit != "" {
+	if baseCommit != "" {
 		cand := domain.RunSnapshot{
 			RunID:      job.RunID,
 			Repo:       repoDir,
@@ -1139,8 +1253,10 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		}
 	}
 
+	eventsCh := make(chan domain.Event, 256)
+	runDone := make(chan struct{})
 	keepUsageDir = true
-	return &localJobExec{
+	execHandle := &localJobExec{
 		runID:       job.RunID,
 		runner:      runner,
 		inst:        inst,
@@ -1150,12 +1266,47 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		verifyCmd:   strings.TrimSpace(repoCfg.Verify),
 		backstop:    backstop,
 		canary:      canary,
+		eventsCh:    eventsCh,
+		runDone:     runDone,
 		stopWatch:   stopWatch,
 		watchDone:   watchDone,
 		cleanupFunc: runCleanup,
 		readUsage:   readUsage,
 		snapshot:    snapshot,
-	}, nil
+	}
+	go func() {
+		defer close(runDone)
+		defer close(eventsCh)
+		if src := adapter.Events(sess); src != nil {
+			for ev := range src {
+				execHandle.emitEvent(ev)
+			}
+		}
+		exitCode, waitErr := sess.Wait()
+		if jobRunCtx != nil && jobRunCtx.Err() != nil {
+			waitErr = errors.Join(waitErr, jobRunCtx.Err())
+		}
+		summary := ""
+		if exitCode == 0 && waitErr == nil {
+			summary = "completed"
+			if execHandle.verifyCmd != "" {
+				vCode, vErr := execHandle.runSandboxedVerify()
+				if vErr != nil || vCode != 0 {
+					if vCode != 0 {
+						exitCode = vCode
+					} else {
+						exitCode = 1
+					}
+					waitErr = vErr
+					summary = "verification failed"
+				}
+			}
+		}
+		execHandle.runExitCode = exitCode
+		execHandle.runSummary = summary
+		execHandle.runErr = waitErr
+	}()
+	return execHandle, nil
 }
 
 func captureWorkerGitHead(ctx context.Context, repoDir string) string {
@@ -1209,8 +1360,20 @@ func (e *LocalSandboxExecutor) resolveRepoDir(repo string) (string, error) {
 	return cleaned, nil
 }
 
+func (l *localJobExec) emitEvent(ev domain.Event) {
+	if l.eventsAttached.Load() {
+		l.eventsCh <- ev
+		return
+	}
+	select {
+	case l.eventsCh <- ev:
+	default:
+	}
+}
+
 func (l *localJobExec) Events() <-chan domain.Event {
-	return l.adapter.Events(l.sess)
+	l.eventsAttached.Store(true)
+	return l.eventsCh
 }
 
 func (l *localJobExec) SendSteer(ctx context.Context, msg domain.SteerMessage) error {
@@ -1247,30 +1410,12 @@ func (l *localJobExec) Wait() (int, string, []byte, error) {
 			}
 		}
 	}()
-	exitCode, waitErr := l.sess.Wait()
-	if l.runCtx != nil && l.runCtx.Err() != nil {
-		waitErr = errors.Join(waitErr, l.runCtx.Err())
-	}
-
-	summary := "completed"
-	if exitCode == 0 && waitErr == nil && l.verifyCmd != "" {
-		vCode, vErr := l.runSandboxedVerify()
-		if vErr != nil || vCode != 0 {
-			if vCode != 0 {
-				exitCode = vCode
-			} else {
-				exitCode = 1
-			}
-			waitErr = vErr
-			summary = "verification failed"
-		}
-	}
-
+	<-l.runDone
 	patch, diffErr := l.runner.ExtractDiff(context.Background(), l.inst)
 	if diffErr != nil {
-		return exitCode, "", nil, diffErr
+		return l.runExitCode, "", nil, diffErr
 	}
-	return exitCode, summary, patch, waitErr
+	return l.runExitCode, l.runSummary, patch, l.runErr
 }
 
 func (l *localJobExec) runSandboxedVerify() (int, error) {
@@ -1279,6 +1424,12 @@ func (l *localJobExec) runSandboxedVerify() (int, error) {
 			return 1, err
 		}
 	}
+	l.emitEvent(domain.Event{
+		RunID:     l.runID,
+		Type:      "verify.started",
+		Timestamp: time.Now().UTC(),
+		Summary:   "running sandboxed verify",
+	})
 	verifyCtx := l.runCtx
 	if verifyCtx == nil {
 		verifyCtx = context.Background()
@@ -1307,10 +1458,21 @@ func (l *localJobExec) runSandboxedVerify() (int, error) {
 				blockErr = err
 			}
 		}
+		if blockErr == nil {
+			ev.Type = "verify.output"
+			l.emitEvent(ev)
+		}
 	}
 	code, waitErr := sess.Wait()
 	if blockErr != nil {
 		return 1, blockErr
 	}
+	finishSummary := fmt.Sprintf("verify exited with code %d", code)
+	l.emitEvent(domain.Event{
+		RunID:     l.runID,
+		Type:      "verify.finished",
+		Timestamp: time.Now().UTC(),
+		Summary:   finishSummary,
+	})
 	return code, waitErr
 }

@@ -323,6 +323,7 @@ function renderBenchList(reports: BenchReportRecord[]): void {
 function renderBenchmarkComparison(
   rep: BenchReportRecord,
   variantDiffs: Map<string, string>,
+  variantDiffErrors: Map<string, string>,
   gatesByID: Map<string, GateRecord>,
 ): void {
   const titleEl = document.getElementById("bench-title");
@@ -366,8 +367,11 @@ function renderBenchmarkComparison(
     }
 
     const diffBox = el("div", "code-box bench-diff");
+    const diffErr = variantDiffErrors.get(v.variant);
     const patch = variantDiffs.get(v.variant) ?? "";
-    if (patch) {
+    if (diffErr) {
+      diffBox.appendChild(el("span", "muted", `Failed to load variant diff (${diffErr}).`));
+    } else if (patch) {
       appendClassifiedDiffLines(diffBox, patch);
     } else {
       diffBox.appendChild(el("span", "muted", "No diff recorded for variant."));
@@ -448,12 +452,14 @@ export async function selectBenchmark(benchId: string, updateRoute = true): Prom
       getBenchmark(benchId, token),
       listGates(undefined, token),
     ]);
-    const diffPairs = await Promise.all(
-      rep.variants.map(async (v): Promise<[string, string]> => {
+    const variantDiffs = new Map<string, string>();
+    const variantDiffErrors = new Map<string, string>();
+    await Promise.all(
+      rep.variants.map(async (v): Promise<void> => {
         try {
-          return [v.variant, await getBenchVariantDiff(rep.id, v.variant, token)];
-        } catch {
-          return [v.variant, ""];
+          variantDiffs.set(v.variant, await getBenchVariantDiff(rep.id, v.variant, token));
+        } catch (diffErr) {
+          variantDiffErrors.set(v.variant, diffErr instanceof Error ? diffErr.message : String(diffErr));
         }
       }),
     );
@@ -464,7 +470,7 @@ export async function selectBenchmark(benchId: string, updateRoute = true): Prom
     for (const g of gates) {
       gatesByID.set(g.id, g);
     }
-    renderBenchmarkComparison(rep, new Map(diffPairs), gatesByID);
+    renderBenchmarkComparison(rep, variantDiffs, variantDiffErrors, gatesByID);
   } catch (err) {
     if (gen !== benchGeneration || selectedBenchId !== benchId) {
       return;

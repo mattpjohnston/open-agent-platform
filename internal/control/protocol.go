@@ -9,7 +9,6 @@ import (
 const (
 	wsMsgWorkerRegister = "worker_register"
 	wsMsgHeartbeat      = "heartbeat"
-	wsMsgLeaseResume    = "lease_resume"
 	wsMsgLeaseResumeAck = "lease_resume_ack"
 	wsMsgJobAssign      = "job_assign"
 	wsMsgJobStart       = "job_start"

@@ -34,6 +34,8 @@ type PublishIntent struct {
 	CanonicalTarget string     `json:"canonical_target"`
 	HeadBranch      string     `json:"head_branch"`
 	BaseBranch      string     `json:"base_branch"`
+	Title           string     `json:"title,omitempty"`
+	Body            string     `json:"body,omitempty"`
 	Draft           bool       `json:"draft"`
 	PolicyDigest    string     `json:"policy_digest"`
 }
@@ -67,6 +69,9 @@ func (i PublishIntent) Validate() error {
 	if strings.TrimSpace(i.BaseBranch) == "" || hasASCIIControlChars(i.BaseBranch) {
 		return errors.New("publish intent base_branch must be non-empty")
 	}
+	if strings.ContainsRune(i.Title, '\x00') || strings.ContainsRune(i.Body, '\x00') {
+		return errors.New("publish intent title/body contains NUL byte")
+	}
 	if !IsHexSHA256(i.PolicyDigest) {
 		return errors.New("publish intent policy_digest must be a 64-char lowercase hex sha256")
 	}
@@ -87,6 +92,8 @@ func (i PublishIntent) CanonicalString() string {
 	writeQuotedKV(&b, "canonical_target", i.CanonicalTarget)
 	writeQuotedKV(&b, "head_branch", i.HeadBranch)
 	writeQuotedKV(&b, "base_branch", i.BaseBranch)
+	writeQuotedKV(&b, "title", i.Title)
+	writeQuotedKV(&b, "body", i.Body)
 	writeQuotedKV(&b, "draft", strconv.FormatBool(i.Draft))
 	writeQuotedKV(&b, "policy_digest", i.PolicyDigest)
 	return b.String()

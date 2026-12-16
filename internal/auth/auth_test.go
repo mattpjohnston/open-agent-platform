@@ -1007,7 +1007,9 @@ func TestOIDCBrowserFlowPKCESessionsAndRevocation(t *testing.T) {
 	}
 
 	// Revoking session cookie must invalidate it immediately.
-	flow.RevokeSession(sessCookie)
+	if err := flow.RevokeSession(sessCookie); err != nil {
+		t.Fatalf("RevokeSession failed: %v", err)
+	}
 	if _, _, ok := flow.AuthenticateSession(sessCookie); ok {
 		t.Fatal("expected revoked session cookie to fail authentication")
 	}
@@ -1290,7 +1292,9 @@ func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
 
 	// 4. RevokeSession capacity eviction advances minValidExp watermark so evicted revoked sessions stay denied,
 	// while re-revoking an already-revoked/below-watermark session at capacity does NOT evict newer active sessions.
-	flow.RevokeSession(earlySess)
+	if err := flow.RevokeSession(earlySess); err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	curTime = curTime.Add(time.Minute)
 	audOverride = "oap-browser-client"
@@ -1306,7 +1310,9 @@ func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
 		if lerr != nil {
 			t.Fatalf("eviction fill login %d failed: %v", i, lerr)
 		}
-		flow.RevokeSession(s)
+		if rerr := flow.RevokeSession(s); rerr != nil {
+			t.Fatal(rerr)
+		}
 	}
 	if _, _, ok := flow.AuthenticateSession(earlySess); ok {
 		t.Fatal("expected evicted revoked session to remain rejected via minValidExp watermark")
@@ -1320,7 +1326,9 @@ func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
 	}
 	// Re-revoking already-below-watermark earlySess must be a no-op and must not advance minValidExp.
 	for range 16 {
-		flow.RevokeSession(earlySess)
+		if rerr := flow.RevokeSession(earlySess); rerr != nil {
+			t.Fatal(rerr)
+		}
 	}
 	if _, _, ok := flow.AuthenticateSession(freshSess); !ok {
 		t.Fatal("expected newer session above minValidExp watermark to authenticate")

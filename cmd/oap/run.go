@@ -881,7 +881,7 @@ func startSELinuxProxySubprocess(ctx context.Context, spec selinuxProxySpec, soc
 			select {
 			case waitErr := <-waitCh:
 				_ = waitErr
-			case <-time.After(3 * time.Second):
+			case <-time.After(6 * time.Second):
 				cancelProxy()
 				if cmd.Process != nil {
 					_ = cmd.Process.Kill()

@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 4
+	currentSQLiteSchemaVersion = 5
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -217,6 +217,12 @@ CREATE TABLE IF NOT EXISTS bench_variant_diffs (
 	PRIMARY KEY (bench_id, variant)
 );
 `
+
+	sqliteMigrationV5 = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_res_active_intent
+	ON publish_reservations(intent_digest)
+	WHERE status='reserved' AND intent_digest != '';
+`
 )
 
 // SQLiteStore implements Store using pure-Go SQLite WAL plus per-run JSONL
@@ -374,6 +380,18 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 			return true, err
 		}
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 4`); err != nil {
+			return true, err
+		}
+		userVersion = 4
+	}
+	if userVersion < 5 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV5); err != nil {
+			return true, err
+		}
+		if err := ensureM7V5ColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 5`); err != nil {
 			return true, err
 		}
 	}
@@ -562,6 +580,53 @@ func ensureM7V4ColumnsConn(ctx context.Context, conn *sql.Conn) error {
 	if !cols["usage_json"] {
 		if _, err := conn.ExecContext(ctx, `ALTER TABLE runs ADD COLUMN usage_json TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func ensureM7V5ColumnsConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(publications)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, m := range []struct {
+		col  string
+		stmt string
+	}{
+		{"gate_kind", `ALTER TABLE publications ADD COLUMN gate_kind TEXT NOT NULL DEFAULT ''`},
+		{"policy_digest", `ALTER TABLE publications ADD COLUMN policy_digest TEXT NOT NULL DEFAULT ''`},
+		{"canonical_target", `ALTER TABLE publications ADD COLUMN canonical_target TEXT NOT NULL DEFAULT ''`},
+		{"verify_commands_json", `ALTER TABLE publications ADD COLUMN verify_commands_json TEXT NOT NULL DEFAULT ''`},
+		{"verify_runner", `ALTER TABLE publications ADD COLUMN verify_runner TEXT NOT NULL DEFAULT ''`},
+		{"lock_owner", `ALTER TABLE publications ADD COLUMN lock_owner TEXT NOT NULL DEFAULT ''`},
+		{"lock_expires_at_ns", `ALTER TABLE publications ADD COLUMN lock_expires_at_ns INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !cols[m.col] {
+			if _, err := conn.ExecContext(ctx, m.stmt); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -957,12 +1022,12 @@ func (s *SQLiteStore) AppendEvent(ctx context.Context, ev domain.Event) error {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert run event")
 	}
 
-	if err := s.appendTranscriptLine(ev.RunID, line); err != nil {
-		return err
-	}
+	// Commit authoritative SQLite event row before appending JSONL transcript mirror
+	// so a crash or rolled-back transaction never leaves duplicate lines in transcript.jsonl.
 	if err := tx.Commit(); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit run event")
 	}
+	_ = s.appendTranscriptLine(ev.RunID, line)
 	return nil
 }
 

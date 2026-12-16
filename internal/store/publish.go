@@ -344,6 +344,425 @@ func countOutboundAndReservedSinceTx(ctx context.Context, tx *sql.Tx, channel st
 	return eventsCount + reservedCount, nil
 }
 
+const publicationSelectColumns = `id, run_id, intent_digest, state, mode, gate_kind, policy_digest, canonical_target,
+       publisher, channel, repo, remote, head_branch, base_branch, base_commit, patch_sha256,
+       expected_commit_sha, commit_sha, commit_timestamp, title, body, draft, reservation_id,
+       pr_id, pr_number, pr_url, pr_draft, verified, verify_commands_json, verify_runner,
+       verify_evidence_json, last_error, created_at_ns, updated_at_ns`
+
+func (s *SQLiteStore) encodePublicationJSON(pub domain.Publication) (verifyCmdsJSON, evJSON string, err error) {
+	if len(pub.VerifyCommands) > 0 {
+		raw, merr := json.Marshal(pub.VerifyCommands)
+		if merr != nil {
+			return "", "", security.InvalidInputError("cannot encode publication verify commands")
+		}
+		if berr := s.backstop.Check(raw); berr != nil {
+			return "", "", berr
+		}
+		verifyCmdsJSON = string(raw)
+	}
+	evRaw, err := json.Marshal(pub.VerifyEvidence)
+	if err != nil {
+		return "", "", security.InvalidInputError("cannot encode publication verify evidence")
+	}
+	if err := s.backstop.Check(evRaw); err != nil {
+		return "", "", err
+	}
+	return verifyCmdsJSON, string(evRaw), nil
+}
+
+func finalizeReservationCommittedTx(ctx context.Context, tx *sql.Tx, reservationID string, at time.Time) error {
+	if strings.TrimSpace(reservationID) == "" {
+		return nil
+	}
+	var runID, channel, status string
+	err := tx.QueryRowContext(ctx,
+		`SELECT run_id, channel, status FROM publish_reservations WHERE id=?`,
+		reservationID,
+	).Scan(&runID, &channel, &status)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && status != publishReservationReserved) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	atNs := at.UTC().UnixNano()
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE publish_reservations SET status=?, updated_at_ns=? WHERE id=?`,
+		publishReservationCommitted, atNs, reservationID,
+	); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO outbound_events (channel, kind, run_id, ts_ns) VALUES (?, ?, ?, ?)`,
+		channel, "publish", runID, atNs,
+	)
+	return err
+}
+
+// BeginPublicationAttempt atomically acquires an exclusive durable lock on the publication
+// keyed by pub.IntentDigest and ensures an active Chore pacing reservation exists in the
+// same SQLite IMMEDIATE transaction, eliminating duplicate external side effects and
+// reservation/publication crash windows.
+func (s *SQLiteStore) BeginPublicationAttempt(
+	ctx context.Context,
+	pub domain.Publication,
+	candidateReservationID string,
+	ownerID string,
+	lockTTL time.Duration,
+	budget *domain.PacingBudget,
+	now time.Time,
+) (domain.Publication, bool, error) {
+	if s == nil || s.db == nil {
+		return domain.Publication{}, false, security.InvalidInputError("store is not initialized")
+	}
+	if err := pub.Validate(); err != nil {
+		return domain.Publication{}, false, security.InvalidInputError("invalid publication record")
+	}
+	if _, err := domain.NewRunID(candidateReservationID); err != nil {
+		return domain.Publication{}, false, security.InvalidInputError("invalid publish reservation id")
+	}
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return domain.Publication{}, false, security.InvalidInputError("publication lock owner must not be empty")
+	}
+	if err := s.checkPublicationSecrets(pub); err != nil {
+		return domain.Publication{}, false, err
+	}
+	if _, err := s.checkFieldsAndMapSecrets([]string{candidateReservationID, ownerID}, nil); err != nil {
+		return domain.Publication{}, false, err
+	}
+	if lockTTL <= 0 {
+		lockTTL = 5 * time.Minute
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	nowNs := now.UnixNano()
+	lockExpNs := now.Add(lockTTL).UnixNano()
+
+	verifyCmdsJSON, evJSON, err := s.encodePublicationJSON(pub)
+	if err != nil {
+		return domain.Publication{}, false, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin publication attempt")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const sel = `SELECT ` + publicationSelectColumns + `, lock_owner, lock_expires_at_ns FROM publications WHERE intent_digest=?`
+	existing, lockOwner, lockExp, scanErr := scanPublicationWithLock(tx.QueryRowContext(ctx, sel, pub.IntentDigest))
+	if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+		return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot inspect existing publication")
+	}
+
+	if scanErr == nil {
+		if secErr := s.checkPublicationSecrets(existing); secErr != nil {
+			return domain.Publication{}, false, secErr
+		}
+		if existing.State == domain.PublicationStatePublished {
+			if existing.ReservationID != "" {
+				if ferr := finalizeReservationCommittedTx(ctx, tx, existing.ReservationID, now); ferr != nil {
+					return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize published reservation")
+				}
+			}
+			if cerr := tx.Commit(); cerr != nil {
+				return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit published receipt read")
+			}
+			return existing, true, nil
+		}
+		if lockOwner != "" && lockOwner != ownerID && lockExp > nowNs {
+			return domain.Publication{}, false, security.GateBlockedError("publication is currently locked by another active publish attempt")
+		}
+
+		// Verify whether an active 'reserved' reservation already exists for this intent;
+		// stale, released, or missing reservations must re-check Chore pacing limits.
+		activeResID := ""
+		if existing.ReservationID != "" {
+			var status string
+			rerr := tx.QueryRowContext(ctx, `SELECT status FROM publish_reservations WHERE id=?`, existing.ReservationID).Scan(&status)
+			if rerr == nil && status == publishReservationReserved {
+				activeResID = existing.ReservationID
+			} else if rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+				return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot verify publish reservation")
+			}
+		}
+		if activeResID == "" {
+			var foundResID string
+			rerr := tx.QueryRowContext(ctx,
+				`SELECT id FROM publish_reservations WHERE intent_digest=? AND status=? LIMIT 1`,
+				existing.IntentDigest, publishReservationReserved,
+			).Scan(&foundResID)
+			if rerr == nil {
+				activeResID = foundResID
+			} else if !errors.Is(rerr, sql.ErrNoRows) {
+				return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query active intent reservation")
+			}
+		}
+		if activeResID == "" {
+			if existing.Mode == domain.RunModeChore && budget != nil && budget.MaxOutboundPerChannelHour > 0 {
+				count, cerr := countOutboundAndReservedSinceTx(ctx, tx, existing.Channel, now.Add(-time.Hour))
+				if cerr != nil {
+					return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count outbound events")
+				}
+				if count >= budget.MaxOutboundPerChannelHour {
+					return domain.Publication{}, false, security.GateBlockedError("hourly outbound channel rate reached pacing_budget limit")
+				}
+			}
+			if _, ierr := tx.ExecContext(ctx,
+				`INSERT INTO publish_reservations (id, run_id, channel, intent_digest, status, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				candidateReservationID, existing.RunID, existing.Channel, existing.IntentDigest, publishReservationReserved, nowNs, nowNs,
+			); ierr != nil {
+				return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot persist publish reservation")
+			}
+			activeResID = candidateReservationID
+		}
+
+		existing.ReservationID = activeResID
+		if existing.State == domain.PublicationStatePrepared || existing.State == domain.PublicationStateFailed {
+			existing.State = domain.PublicationStateReserved
+			existing.LastError = ""
+		}
+		if existing.GateKind == "" && pub.GateKind != "" {
+			existing.GateKind = pub.GateKind
+		}
+		if existing.PolicyDigest == "" && pub.PolicyDigest != "" {
+			existing.PolicyDigest = pub.PolicyDigest
+		}
+		if existing.CanonicalTarget == "" && pub.CanonicalTarget != "" {
+			existing.CanonicalTarget = pub.CanonicalTarget
+		}
+		if len(existing.VerifyCommands) == 0 && len(pub.VerifyCommands) > 0 {
+			existing.VerifyCommands = append([]string(nil), pub.VerifyCommands...)
+		}
+		if existing.VerifyRunner == "" && pub.VerifyRunner != "" {
+			existing.VerifyRunner = pub.VerifyRunner
+		}
+		existing.UpdatedAt = now
+
+		exCmdsJSON, exEvJSON, eerr := s.encodePublicationJSON(existing)
+		if eerr != nil {
+			return domain.Publication{}, false, eerr
+		}
+		const upd = `
+UPDATE publications
+SET state=?, gate_kind=?, policy_digest=?, canonical_target=?, reservation_id=?,
+    verify_commands_json=?, verify_runner=?, verify_evidence_json=?, last_error=?,
+    lock_owner=?, lock_expires_at_ns=?, updated_at_ns=?
+WHERE id=?`
+		if _, uerr := tx.ExecContext(ctx, upd,
+			string(existing.State), string(existing.GateKind), existing.PolicyDigest, existing.CanonicalTarget,
+			existing.ReservationID, exCmdsJSON, existing.VerifyRunner, exEvJSON, existing.LastError,
+			ownerID, lockExpNs, nowNs, existing.ID,
+		); uerr != nil {
+			return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot lock publication record")
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit publication lock")
+		}
+		return existing, false, nil
+	}
+
+	// Brand-new publication: reserve pacing slot and create publication in one transaction.
+	activeResID := ""
+	var existingResID string
+	rerr := tx.QueryRowContext(ctx,
+		`SELECT id FROM publish_reservations WHERE intent_digest=? AND status=? LIMIT 1`,
+		pub.IntentDigest, publishReservationReserved,
+	).Scan(&existingResID)
+	if rerr == nil {
+		activeResID = existingResID
+	} else if !errors.Is(rerr, sql.ErrNoRows) {
+		return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot inspect intent reservation")
+	}
+	if activeResID == "" {
+		if pub.Mode == domain.RunModeChore && budget != nil && budget.MaxOutboundPerChannelHour > 0 {
+			count, cerr := countOutboundAndReservedSinceTx(ctx, tx, pub.Channel, now.Add(-time.Hour))
+			if cerr != nil {
+				return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count outbound events")
+			}
+			if count >= budget.MaxOutboundPerChannelHour {
+				return domain.Publication{}, false, security.GateBlockedError("hourly outbound channel rate reached pacing_budget limit")
+			}
+		}
+		if _, ierr := tx.ExecContext(ctx,
+			`INSERT INTO publish_reservations (id, run_id, channel, intent_digest, status, created_at_ns, updated_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			candidateReservationID, pub.RunID, pub.Channel, pub.IntentDigest, publishReservationReserved, nowNs, nowNs,
+		); ierr != nil {
+			return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot persist publish reservation")
+		}
+		activeResID = candidateReservationID
+	}
+
+	pub.ReservationID = activeResID
+	pub.State = domain.PublicationStateReserved
+	pub.CreatedAt = now
+	pub.UpdatedAt = now
+
+	const ins = `
+INSERT INTO publications (
+	id, run_id, intent_digest, state, mode, gate_kind, policy_digest, canonical_target,
+	publisher, channel, repo, remote, head_branch, base_branch, base_commit, patch_sha256,
+	expected_commit_sha, commit_sha, commit_timestamp, title, body, draft, reservation_id,
+	pr_id, pr_number, pr_url, pr_draft, verified, verify_commands_json, verify_runner,
+	verify_evidence_json, last_error, lock_owner, lock_expires_at_ns, created_at_ns, updated_at_ns
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	if _, ierr := tx.ExecContext(ctx, ins,
+		pub.ID, pub.RunID, pub.IntentDigest, string(pub.State), string(pub.Mode),
+		string(pub.GateKind), pub.PolicyDigest, pub.CanonicalTarget,
+		pub.Publisher, pub.Channel, pub.Repo, pub.Remote,
+		pub.HeadBranch, pub.BaseBranch, pub.BaseCommit, pub.PatchSHA256,
+		pub.ExpectedCommitSHA, pub.CommitSHA, pub.CommitTimestamp,
+		pub.Title, pub.Body, boolToInt(pub.Draft), pub.ReservationID,
+		pub.PRID, pub.PRNumber, pub.PRURL, boolToInt(pub.PRDraft),
+		boolToInt(pub.Verified), verifyCmdsJSON, pub.VerifyRunner,
+		evJSON, pub.LastError, ownerID, lockExpNs, nowNs, nowNs,
+	); ierr != nil {
+		return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert publication record")
+	}
+
+	if cerr := tx.Commit(); cerr != nil {
+		return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit publication attempt")
+	}
+	return pub, false, nil
+}
+
+// TransitionPublication atomically verifies exclusive lock ownership and expected previous
+// PublicationState (CAS) before advancing a publication record, preventing concurrent pushes
+// or duplicate PR creation across racing processes.
+func (s *SQLiteStore) TransitionPublication(
+	ctx context.Context,
+	pub domain.Publication,
+	ownerID string,
+	expectedState domain.PublicationState,
+	lockTTL time.Duration,
+) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if err := pub.Validate(); err != nil {
+		return security.InvalidInputError("invalid publication record")
+	}
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return security.InvalidInputError("publication lock owner must not be empty")
+	}
+	if !expectedState.Valid() {
+		return security.InvalidInputError("invalid expected publication state")
+	}
+	if err := s.checkPublicationSecrets(pub); err != nil {
+		return err
+	}
+	if _, err := s.checkFieldsAndMapSecrets([]string{ownerID}, nil); err != nil {
+		return err
+	}
+	verifyCmdsJSON, evJSON, err := s.encodePublicationJSON(pub)
+	if err != nil {
+		return err
+	}
+	if lockTTL <= 0 {
+		lockTTL = 5 * time.Minute
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin publication transition")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curIntent, curStateStr, curOwner string
+	err = tx.QueryRowContext(ctx,
+		`SELECT intent_digest, state, lock_owner FROM publications WHERE id=?`,
+		pub.ID,
+	).Scan(&curIntent, &curStateStr, &curOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return security.InvalidInputError("publication record not found")
+	}
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot inspect publication for transition")
+	}
+	if curIntent != pub.IntentDigest || curOwner != ownerID {
+		return security.GateBlockedError("publication lock ownership lost")
+	}
+	curState := domain.PublicationState(curStateStr)
+	if curState != expectedState || !curState.CanTransitionTo(pub.State) {
+		return security.GateBlockedError("illegal or conflicting publication state transition")
+	}
+
+	nextOwner := ownerID
+	nextExpNs := pub.UpdatedAt.UTC().Add(lockTTL).UnixNano()
+	if pub.State == domain.PublicationStatePublished {
+		nextOwner = ""
+		nextExpNs = 0
+	}
+
+	const upd = `
+UPDATE publications
+SET state=?, mode=?, gate_kind=?, policy_digest=?, canonical_target=?,
+    publisher=?, channel=?, repo=?, remote=?, head_branch=?, base_branch=?,
+    base_commit=?, patch_sha256=?, expected_commit_sha=?, commit_sha=?, commit_timestamp=?,
+    title=?, body=?, draft=?, reservation_id=?, pr_id=?, pr_number=?, pr_url=?, pr_draft=?,
+    verified=?, verify_commands_json=?, verify_runner=?, verify_evidence_json=?, last_error=?,
+    lock_owner=?, lock_expires_at_ns=?, updated_at_ns=?
+WHERE id=? AND lock_owner=? AND state=?`
+	res, uerr := tx.ExecContext(ctx, upd,
+		string(pub.State), string(pub.Mode), string(pub.GateKind), pub.PolicyDigest, pub.CanonicalTarget,
+		pub.Publisher, pub.Channel, pub.Repo, pub.Remote,
+		pub.HeadBranch, pub.BaseBranch, pub.BaseCommit, pub.PatchSHA256,
+		pub.ExpectedCommitSHA, pub.CommitSHA, pub.CommitTimestamp,
+		pub.Title, pub.Body, boolToInt(pub.Draft), pub.ReservationID,
+		pub.PRID, pub.PRNumber, pub.PRURL, boolToInt(pub.PRDraft),
+		boolToInt(pub.Verified), verifyCmdsJSON, pub.VerifyRunner, evJSON, pub.LastError,
+		nextOwner, nextExpNs, pub.UpdatedAt.UTC().UnixNano(),
+		pub.ID, ownerID, string(expectedState),
+	)
+	if uerr != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update publication record")
+	}
+	affected, aerr := res.RowsAffected()
+	if aerr != nil || affected != 1 {
+		return security.GateBlockedError("publication transition compare-and-swap failed")
+	}
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit publication transition")
+	}
+	return nil
+}
+
+// ReleasePublicationLock releases an exclusive publication lock held by ownerID.
+func (s *SQLiteStore) ReleasePublicationLock(ctx context.Context, pubID, ownerID string) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewRunID(pubID); err != nil {
+		return security.InvalidInputError("invalid publication id")
+	}
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE publications SET lock_owner='', lock_expires_at_ns=0 WHERE id=? AND lock_owner=?`,
+		pubID, ownerID,
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release publication lock")
+	}
+	return nil
+}
+
 // UpsertPublication persists or transitions a durable Publication record keyed by intent_digest,
 // enforcing monotonic PublicationState transitions and SecretBackstop checks on every field.
 func (s *SQLiteStore) UpsertPublication(ctx context.Context, pub domain.Publication) error {
@@ -356,11 +775,8 @@ func (s *SQLiteStore) UpsertPublication(ctx context.Context, pub domain.Publicat
 	if err := s.checkPublicationSecrets(pub); err != nil {
 		return err
 	}
-	evJSON, err := json.Marshal(pub.VerifyEvidence)
+	verifyCmdsJSON, evJSON, err := s.encodePublicationJSON(pub)
 	if err != nil {
-		return security.InvalidInputError("cannot encode publication verify evidence")
-	}
-	if err := s.backstop.Check(evJSON); err != nil {
 		return err
 	}
 
@@ -386,18 +802,20 @@ func (s *SQLiteStore) UpsertPublication(ctx context.Context, pub domain.Publicat
 		pub.ID = existingID
 		const upd = `
 UPDATE publications
-SET state=?, mode=?, publisher=?, channel=?, repo=?, remote=?, head_branch=?, base_branch=?,
+SET state=?, mode=?, gate_kind=?, policy_digest=?, canonical_target=?,
+    publisher=?, channel=?, repo=?, remote=?, head_branch=?, base_branch=?,
     base_commit=?, patch_sha256=?, expected_commit_sha=?, commit_sha=?, commit_timestamp=?,
     title=?, body=?, draft=?, reservation_id=?, pr_id=?, pr_number=?, pr_url=?, pr_draft=?,
-    verified=?, verify_evidence_json=?, last_error=?, updated_at_ns=?
+    verified=?, verify_commands_json=?, verify_runner=?, verify_evidence_json=?, last_error=?, updated_at_ns=?
 WHERE intent_digest=?`
 		if _, uerr := tx.ExecContext(ctx, upd,
-			string(pub.State), string(pub.Mode), pub.Publisher, pub.Channel, pub.Repo, pub.Remote,
+			string(pub.State), string(pub.Mode), string(pub.GateKind), pub.PolicyDigest, pub.CanonicalTarget,
+			pub.Publisher, pub.Channel, pub.Repo, pub.Remote,
 			pub.HeadBranch, pub.BaseBranch, pub.BaseCommit, pub.PatchSHA256,
 			pub.ExpectedCommitSHA, pub.CommitSHA, pub.CommitTimestamp,
 			pub.Title, pub.Body, boolToInt(pub.Draft), pub.ReservationID,
 			pub.PRID, pub.PRNumber, pub.PRURL, boolToInt(pub.PRDraft),
-			boolToInt(pub.Verified), string(evJSON), pub.LastError,
+			boolToInt(pub.Verified), verifyCmdsJSON, pub.VerifyRunner, evJSON, pub.LastError,
 			pub.UpdatedAt.UTC().UnixNano(), pub.IntentDigest,
 		); uerr != nil {
 			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update publication record")
@@ -405,20 +823,21 @@ WHERE intent_digest=?`
 	} else {
 		const ins = `
 INSERT INTO publications (
-	id, run_id, intent_digest, state, mode, publisher, channel, repo, remote,
-	head_branch, base_branch, base_commit, patch_sha256, expected_commit_sha,
-	commit_sha, commit_timestamp, title, body, draft, reservation_id,
-	pr_id, pr_number, pr_url, pr_draft, verified, verify_evidence_json,
-	last_error, created_at_ns, updated_at_ns
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	id, run_id, intent_digest, state, mode, gate_kind, policy_digest, canonical_target,
+	publisher, channel, repo, remote, head_branch, base_branch, base_commit, patch_sha256,
+	expected_commit_sha, commit_sha, commit_timestamp, title, body, draft, reservation_id,
+	pr_id, pr_number, pr_url, pr_draft, verified, verify_commands_json, verify_runner,
+	verify_evidence_json, last_error, created_at_ns, updated_at_ns
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		if _, ierr := tx.ExecContext(ctx, ins,
 			pub.ID, pub.RunID, pub.IntentDigest, string(pub.State), string(pub.Mode),
+			string(pub.GateKind), pub.PolicyDigest, pub.CanonicalTarget,
 			pub.Publisher, pub.Channel, pub.Repo, pub.Remote,
 			pub.HeadBranch, pub.BaseBranch, pub.BaseCommit, pub.PatchSHA256,
 			pub.ExpectedCommitSHA, pub.CommitSHA, pub.CommitTimestamp,
 			pub.Title, pub.Body, boolToInt(pub.Draft), pub.ReservationID,
 			pub.PRID, pub.PRNumber, pub.PRURL, boolToInt(pub.PRDraft),
-			boolToInt(pub.Verified), string(evJSON), pub.LastError,
+			boolToInt(pub.Verified), verifyCmdsJSON, pub.VerifyRunner, evJSON, pub.LastError,
 			pub.CreatedAt.UTC().UnixNano(), pub.UpdatedAt.UTC().UnixNano(),
 		); ierr != nil {
 			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert publication record")
@@ -431,6 +850,29 @@ INSERT INTO publications (
 	return nil
 }
 
+// GetPublicationByID loads a persisted Publication keyed by its durable ID.
+func (s *SQLiteStore) GetPublicationByID(ctx context.Context, pubID string) (domain.Publication, bool, error) {
+	if s == nil || s.db == nil {
+		return domain.Publication{}, false, security.InvalidInputError("store is not initialized")
+	}
+	pubID = strings.TrimSpace(pubID)
+	if _, err := domain.NewRunID(pubID); err != nil {
+		return domain.Publication{}, false, security.InvalidInputError("invalid publication id")
+	}
+	const q = `SELECT ` + publicationSelectColumns + ` FROM publications WHERE id=?`
+	pub, err := scanPublication(s.db.QueryRowContext(ctx, q, pubID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Publication{}, false, nil
+	}
+	if err != nil {
+		return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read publication record")
+	}
+	if err := s.checkPublicationSecrets(pub); err != nil {
+		return domain.Publication{}, false, err
+	}
+	return pub, true, nil
+}
+
 // GetPublicationByIntent loads a persisted Publication keyed by canonical PublishIntent digest.
 func (s *SQLiteStore) GetPublicationByIntent(ctx context.Context, intentDigest string) (domain.Publication, bool, error) {
 	if s == nil || s.db == nil {
@@ -440,13 +882,7 @@ func (s *SQLiteStore) GetPublicationByIntent(ctx context.Context, intentDigest s
 	if !domain.IsHexSHA256(intentDigest) {
 		return domain.Publication{}, false, security.InvalidInputError("invalid publication intent_digest")
 	}
-	const q = `
-SELECT id, run_id, intent_digest, state, mode, publisher, channel, repo, remote,
-       head_branch, base_branch, base_commit, patch_sha256, expected_commit_sha,
-       commit_sha, commit_timestamp, title, body, draft, reservation_id,
-       pr_id, pr_number, pr_url, pr_draft, verified, verify_evidence_json,
-       last_error, created_at_ns, updated_at_ns
-FROM publications WHERE intent_digest=?`
+	const q = `SELECT ` + publicationSelectColumns + ` FROM publications WHERE intent_digest=?`
 	pub, err := scanPublication(s.db.QueryRowContext(ctx, q, intentDigest))
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Publication{}, false, nil
@@ -472,13 +908,7 @@ func (s *SQLiteStore) ListPublications(ctx context.Context, runID string) ([]dom
 		}
 	}
 
-	const baseSelect = `
-SELECT id, run_id, intent_digest, state, mode, publisher, channel, repo, remote,
-       head_branch, base_branch, base_commit, patch_sha256, expected_commit_sha,
-       commit_sha, commit_timestamp, title, body, draft, reservation_id,
-       pr_id, pr_number, pr_url, pr_draft, verified, verify_evidence_json,
-       last_error, created_at_ns, updated_at_ns
-FROM publications`
+	const baseSelect = `SELECT ` + publicationSelectColumns + ` FROM publications`
 	var (
 		rows *sql.Rows
 		err  error
@@ -511,14 +941,17 @@ FROM publications`
 }
 
 func (s *SQLiteStore) checkPublicationSecrets(pub domain.Publication) error {
-	_, err := s.checkFieldsAndMapSecrets([]string{
-		pub.ID, pub.RunID, pub.IntentDigest, string(pub.State), pub.Publisher,
+	fields := []string{
+		pub.ID, pub.RunID, pub.IntentDigest, string(pub.State), string(pub.GateKind),
+		pub.PolicyDigest, pub.CanonicalTarget, pub.Publisher,
 		pub.Channel, pub.Repo, pub.Remote, pub.HeadBranch, pub.BaseBranch,
 		pub.BaseCommit, pub.PatchSHA256, pub.ExpectedCommitSHA, pub.CommitSHA,
 		pub.CommitTimestamp, pub.Title, pub.Body, pub.ReservationID,
-		pub.PRID, pub.PRURL, pub.LastError,
+		pub.PRID, pub.PRURL, pub.VerifyRunner, pub.LastError,
 		pub.VerifyEvidence.Runner, pub.VerifyEvidence.Command,
-	}, nil)
+	}
+	fields = append(fields, pub.VerifyCommands...)
+	_, err := s.checkFieldsAndMapSecrets(fields, nil)
 	return err
 }
 
@@ -531,38 +964,98 @@ func boolToInt(v bool) int {
 
 func scanPublication(rs rowScanner) (domain.Publication, error) {
 	var (
-		pub         domain.Publication
-		stateStr    string
-		modeStr     string
-		draftInt    int
-		prDraftInt  int
-		verifiedInt int
-		evJSON      string
-		createdNs   int64
-		updatedNs   int64
+		pub            domain.Publication
+		stateStr       string
+		modeStr        string
+		gateKindStr    string
+		draftInt       int
+		prDraftInt     int
+		verifiedInt    int
+		verifyCmdsJSON string
+		evJSON         string
+		createdNs      int64
+		updatedNs      int64
 	)
 	if err := rs.Scan(
 		&pub.ID, &pub.RunID, &pub.IntentDigest, &stateStr, &modeStr,
+		&gateKindStr, &pub.PolicyDigest, &pub.CanonicalTarget,
 		&pub.Publisher, &pub.Channel, &pub.Repo, &pub.Remote,
 		&pub.HeadBranch, &pub.BaseBranch, &pub.BaseCommit, &pub.PatchSHA256,
 		&pub.ExpectedCommitSHA, &pub.CommitSHA, &pub.CommitTimestamp,
 		&pub.Title, &pub.Body, &draftInt, &pub.ReservationID,
 		&pub.PRID, &pub.PRNumber, &pub.PRURL, &prDraftInt,
-		&verifiedInt, &evJSON, &pub.LastError, &createdNs, &updatedNs,
+		&verifiedInt, &verifyCmdsJSON, &pub.VerifyRunner, &evJSON, &pub.LastError,
+		&createdNs, &updatedNs,
 	); err != nil {
 		return domain.Publication{}, err
 	}
 	pub.State = domain.PublicationState(stateStr)
 	pub.Mode = domain.RunMode(modeStr)
+	pub.GateKind = domain.GateKind(gateKindStr)
 	pub.Draft = draftInt != 0
 	pub.PRDraft = prDraftInt != 0
 	pub.Verified = verifiedInt != 0
 	pub.CreatedAt = time.Unix(0, createdNs).UTC()
 	pub.UpdatedAt = time.Unix(0, updatedNs).UTC()
+	if strings.TrimSpace(verifyCmdsJSON) != "" {
+		if err := json.Unmarshal([]byte(verifyCmdsJSON), &pub.VerifyCommands); err != nil {
+			return domain.Publication{}, err
+		}
+	}
 	if strings.TrimSpace(evJSON) != "" {
 		if err := json.Unmarshal([]byte(evJSON), &pub.VerifyEvidence); err != nil {
 			return domain.Publication{}, err
 		}
 	}
 	return pub, nil
+}
+
+func scanPublicationWithLock(rs rowScanner) (domain.Publication, string, int64, error) {
+	var (
+		pub            domain.Publication
+		stateStr       string
+		modeStr        string
+		gateKindStr    string
+		draftInt       int
+		prDraftInt     int
+		verifiedInt    int
+		verifyCmdsJSON string
+		evJSON         string
+		createdNs      int64
+		updatedNs      int64
+		lockOwner      string
+		lockExpNs      int64
+	)
+	if err := rs.Scan(
+		&pub.ID, &pub.RunID, &pub.IntentDigest, &stateStr, &modeStr,
+		&gateKindStr, &pub.PolicyDigest, &pub.CanonicalTarget,
+		&pub.Publisher, &pub.Channel, &pub.Repo, &pub.Remote,
+		&pub.HeadBranch, &pub.BaseBranch, &pub.BaseCommit, &pub.PatchSHA256,
+		&pub.ExpectedCommitSHA, &pub.CommitSHA, &pub.CommitTimestamp,
+		&pub.Title, &pub.Body, &draftInt, &pub.ReservationID,
+		&pub.PRID, &pub.PRNumber, &pub.PRURL, &prDraftInt,
+		&verifiedInt, &verifyCmdsJSON, &pub.VerifyRunner, &evJSON, &pub.LastError,
+		&createdNs, &updatedNs, &lockOwner, &lockExpNs,
+	); err != nil {
+		return domain.Publication{}, "", 0, err
+	}
+	pub.State = domain.PublicationState(stateStr)
+	pub.Mode = domain.RunMode(modeStr)
+	pub.GateKind = domain.GateKind(gateKindStr)
+	pub.Draft = draftInt != 0
+	pub.PRDraft = prDraftInt != 0
+	pub.Verified = verifiedInt != 0
+	pub.CreatedAt = time.Unix(0, createdNs).UTC()
+	pub.UpdatedAt = time.Unix(0, updatedNs).UTC()
+	if strings.TrimSpace(verifyCmdsJSON) != "" {
+		if err := json.Unmarshal([]byte(verifyCmdsJSON), &pub.VerifyCommands); err != nil {
+			return domain.Publication{}, "", 0, err
+		}
+	}
+	if strings.TrimSpace(evJSON) != "" {
+		if err := json.Unmarshal([]byte(evJSON), &pub.VerifyEvidence); err != nil {
+			return domain.Publication{}, "", 0, err
+		}
+	}
+	return pub, lockOwner, lockExpNs, nil
 }

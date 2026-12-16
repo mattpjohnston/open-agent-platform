@@ -59,6 +59,10 @@ type Store interface {
 	ReservePublish(ctx context.Context, reservationID, runID, channel, intentDigest string, mode domain.RunMode, budget *domain.PacingBudget, now time.Time) error
 	FinalizePublishReservation(ctx context.Context, reservationID string, committed bool, at time.Time) error
 	UpsertPublication(ctx context.Context, pub domain.Publication) error
+	BeginPublicationAttempt(ctx context.Context, pub domain.Publication, candidateReservationID, ownerID string, lockTTL time.Duration, budget *domain.PacingBudget, now time.Time) (domain.Publication, bool, error)
+	TransitionPublication(ctx context.Context, pub domain.Publication, ownerID string, expectedState domain.PublicationState, lockTTL time.Duration) error
+	ReleasePublicationLock(ctx context.Context, pubID, ownerID string) error
+	GetPublicationByID(ctx context.Context, pubID string) (domain.Publication, bool, error)
 	GetPublicationByIntent(ctx context.Context, intentDigest string) (domain.Publication, bool, error)
 	ListPublications(ctx context.Context, runID string) ([]domain.Publication, error)
 	GetGateStats(ctx context.Context, runID string) (domain.GateStats, error)
@@ -83,6 +87,7 @@ type Store interface {
 	CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, at time.Time) error
 	CancelRunIfUnleased(ctx context.Context, runID, summary string, at time.Time) (bool, string, string, domain.Run, bool, error)
 	CleanupWorkerLeases(ctx context.Context, workerID string, leaseIDs []string, at time.Time) ([]QueuedJobRecord, error)
+	ArmUnboundedLeases(ctx context.Context, expiresAt time.Time) error
 	SetWorkerLeasesExpiry(ctx context.Context, workerID string, leaseIDs []string, expiresAt time.Time) error
 	ResumeWorkerLeases(ctx context.Context, workerID string, claimedLeaseIDs []string, newExpiresAt, now time.Time) (accepted []QueuedJobRecord, rejected []string, requeued []QueuedJobRecord, err error)
 	ExpireStaleLeases(ctx context.Context, now time.Time) (requeued []QueuedJobRecord, expiredRunIDs []string, err error)
@@ -95,5 +100,6 @@ type Store interface {
 	ListBenchReports(ctx context.Context, sourceRunID string, limit int) ([]domain.BenchReport, error)
 	SaveBenchVariantDiff(ctx context.Context, benchID, variant string, patch []byte) error
 	GetBenchVariantDiff(ctx context.Context, benchID, variant string) ([]byte, bool, error)
+	DeleteBenchVariantDiff(ctx context.Context, benchID, variant string) error
 	Close() error
 }

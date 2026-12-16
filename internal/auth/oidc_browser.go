@@ -374,36 +374,38 @@ func (f *OIDCBrowserFlow) AuthenticateSession(sessionCookie string) (domain.Prin
 
 // RevokeSession invalidates a sealed session cookie ID until its expiration time,
 // persisting the revocation digest to RevocationStore when configured.
-func (f *OIDCBrowserFlow) RevokeSession(sessionCookie string) {
+func (f *OIDCBrowserFlow) RevokeSession(sessionCookie string) error {
 	if f == nil || strings.TrimSpace(sessionCookie) == "" {
-		return
+		return nil
 	}
 	var payload oidcSessionCookie
-	if err := openAESGCMJSON(f.sessionKey, sessionCookie, &payload); err != nil {
-		return
+	if openErr := openAESGCMJSON(f.sessionKey, sessionCookie, &payload); openErr != nil {
+		//nolint:nilerr // unsealing a malformed/wrong-key logout cookie is an idempotent no-op (2026-12-16)
+		return nil
 	}
 	nowUnix := f.now().UTC().Unix()
 	if payload.SID == "" || payload.ExpUnix <= nowUnix {
-		return
-	}
-	if f.revStore != nil {
-		revCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = f.revStore.RecordAuthRevocation(revCtx, "oidc_session", hashRevocationKey(payload.SID), payload.ExpUnix, nowUnix)
-		cancel()
+		return nil
 	}
 	f.revMu.Lock()
-	defer f.revMu.Unlock()
-	if payload.ExpUnix <= f.minValidExp {
-		return
+	if payload.ExpUnix > f.minValidExp {
+		if _, exists := f.revoked[payload.SID]; !exists {
+			pruneAndEvictExpiringMap(f.revoked, &f.minValidExp, nowUnix, maxRevokedSessions)
+			if payload.ExpUnix > f.minValidExp {
+				f.revoked[payload.SID] = payload.ExpUnix
+			}
+		}
 	}
-	if _, exists := f.revoked[payload.SID]; exists {
-		return
+	f.revMu.Unlock()
+	if f.revStore != nil {
+		revCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := f.revStore.RecordAuthRevocation(revCtx, "oidc_session", hashRevocationKey(payload.SID), payload.ExpUnix, nowUnix)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
-	pruneAndEvictExpiringMap(f.revoked, &f.minValidExp, nowUnix, maxRevokedSessions)
-	if payload.ExpUnix <= f.minValidExp {
-		return
-	}
-	f.revoked[payload.SID] = payload.ExpUnix
+	return nil
 }
 
 // SecureCookies reports whether cookies must carry the Secure attribute.

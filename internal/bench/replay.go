@@ -192,12 +192,14 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 	needsGateFlags := make([]bool, len(req.Variants))
 	overallInputs := make([]domain.ScorerResult, 0, len(req.Variants))
 
+	variantDiffs := make([][]byte, len(req.Variants))
 	for idx, variant := range req.Variants {
-		res, needsGate, err := r.replayVariant(ctx, benchID, idx, snap, variant, scorers, workRoot, req.VariantTimeout, traceID)
+		res, diffPatch, needsGate, err := r.replayVariant(ctx, benchID, idx, snap, variant, scorers, workRoot, req.VariantTimeout, traceID)
 		if err != nil {
 			return domain.BenchReport{}, err
 		}
 		results = append(results, res)
+		variantDiffs[idx] = diffPatch
 		needsGateFlags[idx] = needsGate
 		overallInputs = append(overallInputs, domain.ScorerResult{
 			Scorer:         variant.Name,
@@ -249,6 +251,19 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 	}
 	if err := r.store.SaveBenchReport(ctx, report); err != nil {
 		return domain.BenchReport{}, err
+	}
+	// Persist variant diffs strictly AFTER saving the report and clear stale diffs
+	// for blocked/empty arms so reused BenchIDs never retain obsolete patches.
+	for i := range results {
+		if results[i].Status != domain.RunStatusBlocked && len(variantDiffs[i]) > 0 {
+			if err := r.store.SaveBenchVariantDiff(ctx, benchID, results[i].Variant, variantDiffs[i]); err != nil {
+				return domain.BenchReport{}, err
+			}
+		} else {
+			if err := r.store.DeleteBenchVariantDiff(ctx, benchID, results[i].Variant); err != nil {
+				return domain.BenchReport{}, err
+			}
+		}
 	}
 	return report, nil
 }
@@ -303,7 +318,7 @@ func (r *Replayer) replayVariant(
 	workRoot string,
 	timeout time.Duration,
 	traceID string,
-) (domain.BenchVariantResult, bool, error) {
+) (domain.BenchVariantResult, []byte, bool, error) {
 	variantRunID := fmt.Sprintf("%s-v%d", benchID, idx)
 	harnessName := strings.TrimSpace(variant.Harness)
 	if harnessName == "" {
@@ -311,7 +326,7 @@ func (r *Replayer) replayVariant(
 	}
 	adapter, ok := r.harnesses.Get(harnessName)
 	if !ok {
-		return domain.BenchVariantResult{}, false, security.InvalidInputError("unknown harness adapter for bench variant")
+		return domain.BenchVariantResult{}, nil, false, security.InvalidInputError("unknown harness adapter for bench variant")
 	}
 
 	cmdArgv := append([]string(nil), variant.Command...)
@@ -319,12 +334,12 @@ func (r *Replayer) replayVariant(
 		cmdArgv = append([]string(nil), snap.Command...)
 	}
 	if len(cmdArgv) == 0 || strings.TrimSpace(cmdArgv[0]) == "" {
-		return domain.BenchVariantResult{}, false, security.InvalidInputError("variant command must not be empty")
+		return domain.BenchVariantResult{}, nil, false, security.InvalidInputError("variant command must not be empty")
 	}
 
 	cleanRepoDir, cleanCheckout, err := materializePinnedCheckout(ctx, snap, variant.RepoPatch, workRoot, variantRunID)
 	if err != nil {
-		return domain.BenchVariantResult{}, false, err
+		return domain.BenchVariantResult{}, nil, false, err
 	}
 	defer cleanCheckout()
 
@@ -350,7 +365,7 @@ func (r *Replayer) replayVariant(
 		proxySock, stopProxy, err = startVariantProxy(proxySpec)
 	}
 	if err != nil {
-		return domain.BenchVariantResult{}, false, err
+		return domain.BenchVariantResult{}, nil, false, err
 	}
 	var stopProxyOnce sync.Once
 	finishProxy := func() *domain.UsageSummary {
@@ -380,11 +395,11 @@ func (r *Replayer) replayVariant(
 	}
 	prepared, err := r.runner.Prepare(ctx, spec)
 	if err != nil {
-		return domain.BenchVariantResult{}, false, err
+		return domain.BenchVariantResult{}, nil, false, err
 	}
 	inst, err := r.runner.Start(ctx, prepared)
 	if err != nil {
-		return domain.BenchVariantResult{}, false, err
+		return domain.BenchVariantResult{}, nil, false, err
 	}
 	defer func() {
 		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -424,7 +439,7 @@ func (r *Replayer) replayVariant(
 	})
 	if err != nil {
 		if ctx.Err() != nil {
-			return domain.BenchVariantResult{}, false, ctx.Err()
+			return domain.BenchVariantResult{}, nil, false, ctx.Err()
 		}
 		startStatus := domain.RunStatusFailed
 		startSummary := "variant harness startup failed"
@@ -435,7 +450,7 @@ func (r *Replayer) replayVariant(
 		return r.buildFailedVariantResult(
 			benchID, variantRunID, snap, variant, harnessName, r.runner.Name(),
 			traceID, startedAt, max(time.Since(wallStart), 0), startStatus, 1, startSummary, "execution", finishProxy(),
-		), false, nil
+		), nil, false, nil
 	}
 
 	var events []domain.Event
@@ -491,7 +506,7 @@ func (r *Replayer) replayVariant(
 		return r.buildFailedVariantResult(
 			benchID, variantRunID, snap, variant, harnessName, r.runner.Name(),
 			traceID, startedAt, duration, runStatus, exitCode, reason, "execution", finishProxy(),
-		), false, nil
+		), nil, false, nil
 	}
 
 	scoreInput := ScoreInput{
@@ -510,7 +525,7 @@ func (r *Replayer) replayVariant(
 		res, scErr := sc.Score(ctx, scoreInput)
 		if scErr != nil {
 			if ctx.Err() != nil {
-				return domain.BenchVariantResult{}, false, ctx.Err()
+				return domain.BenchVariantResult{}, nil, false, ctx.Err()
 			}
 			if isSecurityBlockErr(scErr) {
 				runStatus = domain.RunStatusBlocked
@@ -536,18 +551,19 @@ func (r *Replayer) replayVariant(
 	variantVerdict, needsGate = domain.AggregateVerdicts(scorerResults)
 	usageSummary := finishProxy()
 
-	// Persist non-empty diffs strictly for non-blocked variant arms so the Web UI
-	// can render clean side-by-side diffs without ever persisting secret-blocked output.
+	// Validate non-empty diffs with SecretBackstop before returning; persistence happens
+	// strictly after SaveBenchReport succeeds so failed replays never leave orphaned diffs.
+	var verifiedDiff []byte
 	if runStatus != domain.RunStatusBlocked && len(diffPatch) > 0 {
-		if err := r.store.SaveBenchVariantDiff(ctx, benchID, variant.Name, diffPatch); err != nil {
-			if isSecurityBlockErr(err) {
-				runStatus = domain.RunStatusBlocked
-				variantVerdict = domain.VerdictFail
-				needsGate = false
-				diffPatch = nil
-			} else {
-				return domain.BenchVariantResult{}, false, err
-			}
+		if len(diffPatch) > store.MaxDiffBytes {
+			return domain.BenchVariantResult{}, nil, false, security.InvalidInputError("bench variant diff exceeds size limit")
+		}
+		if err := r.backstop.Check(diffPatch); err != nil {
+			runStatus = domain.RunStatusBlocked
+			variantVerdict = domain.VerdictFail
+			needsGate = false
+		} else {
+			verifiedDiff = append([]byte(nil), diffPatch...)
 		}
 	}
 
@@ -580,12 +596,12 @@ func (r *Replayer) replayVariant(
 		Status:     runStatus,
 		ExitCode:   exitCode,
 		DurationMS: duration.Milliseconds(),
-		DiffBytes:  len(diffPatch),
+		DiffBytes:  len(verifiedDiff),
 		Usage:      usageSummary,
 		Verdict:    variantVerdict,
 		Scorers:    scorerResults,
 		Summary:    summary,
-	}, needsGate, nil
+	}, verifiedDiff, needsGate, nil
 }
 
 func resolveTelemetryUsage(defaultProvider, defaultModel string, u *domain.UsageSummary) (provider, model string, inTok, outTok int64) {

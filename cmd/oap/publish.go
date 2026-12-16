@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -23,6 +24,8 @@ import (
 
 type publishOptions struct {
 	runID                      string
+	publicationID              string
+	resumeVerifyCommands       []string
 	repo                       string
 	remote                     string
 	branch                     string
@@ -59,9 +62,11 @@ type publishOptions struct {
 	tokenEnv                   string
 }
 
-func bindPublishFlags(cmd *cobra.Command, opts *publishOptions) {
+func bindPublishFlags(cmd *cobra.Command, opts *publishOptions, requireRun bool) {
 	cmd.Flags().StringVar(&opts.runID, "run", "", "run ID whose verified diff should be published")
-	_ = cmd.MarkFlagRequired("run")
+	if requireRun {
+		_ = cmd.MarkFlagRequired("run")
+	}
 	cmd.Flags().StringVar(&opts.repo, "repo", "", "repository path or slug (defaults to recorded run repo)")
 	cmd.Flags().StringVar(&opts.remote, "remote", "", "target git remote URL or local bare path")
 	cmd.Flags().StringVar(&opts.branch, "branch", "", "head branch name (defaults to oap/<run-id>)")
@@ -108,7 +113,7 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 			return runPublishCmd(cmd, rootOpts, opts)
 		},
 	}
-	bindPublishFlags(cmd, &opts)
+	bindPublishFlags(cmd, &opts, true)
 	cmd.AddCommand(newPublishStatusCmd(rootOpts))
 	cmd.AddCommand(newPublishResumeCmd(rootOpts))
 	return cmd
@@ -169,47 +174,100 @@ func newPublishResumeCmd(rootOpts *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			pubs, listErr := st.ListPublications(cmd.Context(), strings.TrimSpace(opts.runID))
-			_ = st.Close()
-			if listErr != nil {
-				return listErr
+			var target domain.Publication
+			pubID := strings.TrimSpace(opts.publicationID)
+			runID := strings.TrimSpace(opts.runID)
+			if pubID != "" {
+				foundPub, ok, gerr := st.GetPublicationByID(cmd.Context(), pubID)
+				_ = st.Close()
+				if gerr != nil {
+					return gerr
+				}
+				if !ok {
+					return security.InvalidInputError("publication not found to resume")
+				}
+				if runID != "" && foundPub.RunID != runID {
+					return security.InvalidInputError("publication run_id does not match --run")
+				}
+				target = foundPub
+			} else {
+				if runID == "" {
+					_ = st.Close()
+					return security.InvalidInputError("publish resume requires --run or --publication")
+				}
+				pubs, listErr := st.ListPublications(cmd.Context(), runID)
+				_ = st.Close()
+				if listErr != nil {
+					return listErr
+				}
+				if len(pubs) == 0 {
+					return security.InvalidInputError("no publication found to resume for run")
+				}
+				target = selectPublicationToResume(pubs)
 			}
-			if len(pubs) == 0 {
-				return security.InvalidInputError("no publication found to resume for run")
+
+			opts.runID = target.RunID
+			opts.publicationID = target.ID
+			if !cmd.Flags().Changed("repo") && target.Repo != "" {
+				opts.repo = target.Repo
 			}
-			latest := pubs[0]
-			if !cmd.Flags().Changed("repo") && latest.Repo != "" {
-				opts.repo = latest.Repo
+			if !cmd.Flags().Changed("remote") && target.Remote != "" {
+				opts.remote = target.Remote
 			}
-			if !cmd.Flags().Changed("remote") && latest.Remote != "" {
-				opts.remote = latest.Remote
+			if !cmd.Flags().Changed("branch") && target.HeadBranch != "" {
+				opts.branch = target.HeadBranch
 			}
-			if !cmd.Flags().Changed("branch") && latest.HeadBranch != "" {
-				opts.branch = latest.HeadBranch
+			if !cmd.Flags().Changed("base") && target.BaseBranch != "" {
+				opts.baseBranch = target.BaseBranch
 			}
-			if !cmd.Flags().Changed("base") && latest.BaseBranch != "" {
-				opts.baseBranch = latest.BaseBranch
+			if !cmd.Flags().Changed("title") && target.Title != "" {
+				opts.title = target.Title
 			}
-			if !cmd.Flags().Changed("title") && latest.Title != "" {
-				opts.title = latest.Title
-			}
-			if !cmd.Flags().Changed("body") && latest.Body != "" {
-				opts.body = latest.Body
+			if !cmd.Flags().Changed("body") && target.Body != "" {
+				opts.body = target.Body
 			}
 			if !cmd.Flags().Changed("draft") {
-				opts.draft = latest.Draft
+				opts.draft = target.Draft
 			}
-			if !cmd.Flags().Changed("publisher") && latest.Publisher != "" {
-				opts.publisherName = latest.Publisher
+			if !cmd.Flags().Changed("publisher") && target.Publisher != "" {
+				opts.publisherName = target.Publisher
 			}
-			if !cmd.Flags().Changed("channel") && latest.Channel != "" {
-				opts.channel = latest.Channel
+			if !cmd.Flags().Changed("channel") && target.Channel != "" {
+				opts.channel = target.Channel
+			}
+			if !cmd.Flags().Changed("gate-kind") && target.GateKind != "" {
+				opts.gateKind = string(target.GateKind)
+			}
+			if !cmd.Flags().Changed("verify-runner") && target.VerifyRunner != "" {
+				opts.verifyRunner = target.VerifyRunner
+			}
+			if !cmd.Flags().Changed("verify") && len(target.VerifyCommands) > 0 {
+				opts.resumeVerifyCommands = append([]string(nil), target.VerifyCommands...)
 			}
 			return runPublishCmd(cmd, rootOpts, opts)
 		},
 	}
-	bindPublishFlags(cmd, &opts)
+	bindPublishFlags(cmd, &opts, false)
+	cmd.Flags().StringVar(&opts.publicationID, "publication", "", "specific durable publication ID to reconcile and resume")
 	return cmd
+}
+
+func selectPublicationToResume(pubs []domain.Publication) domain.Publication {
+	// Prefer the newest non-terminal in-flight publication; fall back to newest recorded receipt.
+	for _, pub := range pubs {
+		if pub.State == domain.PublicationStatePushPending ||
+			pub.State == domain.PublicationStatePushed ||
+			pub.State == domain.PublicationStatePRPending ||
+			pub.State == domain.PublicationStateReconciliationRequired {
+			return pub
+		}
+	}
+	for _, pub := range pubs {
+		if pub.State != domain.PublicationStatePublished {
+			return pub
+		}
+	}
+	return pubs[0]
 }
 
 func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOptions) error {
@@ -279,23 +337,25 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		Now:       func() time.Time { return time.Now().UTC() },
 	}
 	res, err := pipe.Execute(cmd.Context(), scm.PublishRequest{
-		RunID:           strings.TrimSpace(opts.runID),
-		Repo:            targetRepo,
-		Remote:          strings.TrimSpace(opts.remote),
-		Branch:          strings.TrimSpace(opts.branch),
-		BaseBranch:      strings.TrimSpace(opts.baseBranch),
-		Title:           opts.title,
-		Body:            opts.body,
-		Draft:           opts.draft,
-		Mode:            domain.RunMode(strings.TrimSpace(opts.mode)),
-		RepoConfig:      repoCfg,
-		VerifyCommand:   strings.TrimSpace(opts.verifyCmd),
-		VerifyRunner:    strings.TrimSpace(opts.verifyRunner),
-		VerifyRunnerCmd: append([]string(nil), opts.verifyRunnerCmd...),
-		Assignee:        strings.TrimSpace(opts.assignee),
-		Channel:         strings.TrimSpace(opts.channel),
-		GateKind:        domain.GateKind(strings.TrimSpace(opts.gateKind)),
-		GateReason:      opts.gateReason,
+		RunID:               strings.TrimSpace(opts.runID),
+		ResumePublicationID: strings.TrimSpace(opts.publicationID),
+		Repo:                targetRepo,
+		Remote:              strings.TrimSpace(opts.remote),
+		Branch:              strings.TrimSpace(opts.branch),
+		BaseBranch:          strings.TrimSpace(opts.baseBranch),
+		Title:               opts.title,
+		Body:                opts.body,
+		Draft:               opts.draft,
+		Mode:                domain.RunMode(strings.TrimSpace(opts.mode)),
+		RepoConfig:          repoCfg,
+		VerifyCommand:       strings.TrimSpace(opts.verifyCmd),
+		VerifyCommands:      append([]string(nil), opts.resumeVerifyCommands...),
+		VerifyRunner:        strings.TrimSpace(opts.verifyRunner),
+		VerifyRunnerCmd:     append([]string(nil), opts.verifyRunnerCmd...),
+		Assignee:            strings.TrimSpace(opts.assignee),
+		Channel:             strings.TrimSpace(opts.channel),
+		GateKind:            domain.GateKind(strings.TrimSpace(opts.gateKind)),
+		GateReason:          opts.gateReason,
 	})
 	if err != nil {
 		return err
@@ -347,6 +407,15 @@ func syncRemoteRunForHostPublish(ctx context.Context, st store.Store, serverURL,
 	} else if !localRun.Status.IsTerminal() && remoteRun.Status != localRun.Status {
 		if err := st.UpdateRun(ctx, remoteRun); err != nil {
 			return err
+		}
+	}
+	if found {
+		existingDiff, hasLocalDiff, derr := st.GetDiff(ctx, runID)
+		if derr != nil {
+			return derr
+		}
+		if hasLocalDiff && len(existingDiff) > 0 && !bytes.Equal(existingDiff, patch) {
+			return security.GateBlockedError("local run diff conflicts with remote server run diff")
 		}
 	}
 	if err := st.SaveDiff(ctx, runID, patch); err != nil {

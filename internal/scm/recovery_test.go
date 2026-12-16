@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -488,5 +489,225 @@ func TestGitHubPublisherReconciliationInspectAndFindOpenPR(t *testing.T) {
 	}
 	if !sawAuth.Load() {
 		t.Fatal("expected GitHub reconciliation API call to carry host Authorization header")
+	}
+}
+
+func TestPublishConcurrentExclusiveLockResumeAfterBaseAdvanceAndGitLocalIsolation(t *testing.T) {
+	ctx := context.Background()
+	bareDir, patch := setupRecoveryBareRepoAndPatch(t)
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC)
+	runID := "run-m7-conc-resume"
+	if err := st.CreateRun(ctx, domain.Run{
+		ID:        runID,
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusSucceeded,
+		Repo:      bareDir,
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveDiff(ctx, runID, patch); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Concurrent publish attempts on the same intent must never double-push or double-open PR.
+	recDir := t.TempDir()
+	faultPub := &faultInjectPublisher{
+		inner: &scm.GitLocalPublisher{RecordsDir: recDir, Backstop: security.NewSecretBackstop()},
+	}
+	pipe := &scm.PublishPipeline{
+		Store:     st,
+		Publisher: faultPub,
+		Now:       func() time.Time { return now },
+	}
+	baseReq := scm.PublishRequest{
+		RunID:      runID,
+		Remote:     bareDir,
+		Branch:     "oap/conc-lock",
+		BaseBranch: "main",
+		Title:      "Concurrent publish safety",
+		Draft:      true,
+	}
+
+	const racers = 4
+	start := make(chan struct{})
+	var okCount, blockedCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, perr := pipe.Execute(ctx, baseReq)
+			switch {
+			case perr == nil:
+				okCount.Add(1)
+			case errors.Is(perr, security.ErrGateBlocked):
+				blockedCount.Add(1)
+			default:
+				t.Errorf("unexpected concurrent publish error: %v", perr)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if okCount.Load() < 1 || okCount.Load()+blockedCount.Load() != racers {
+		t.Fatalf("unexpected concurrent outcomes: ok=%d blocked=%d", okCount.Load(), blockedCount.Load())
+	}
+	if faultPub.pushCalls.Load() != 1 || faultPub.openPRCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 PushBranch and 1 OpenPR across %d racers, got push=%d pr=%d",
+			racers, faultPub.pushCalls.Load(), faultPub.openPRCalls.Load())
+	}
+
+	// 2. ResumePublicationID survives main advancing AFTER push_pending and fails closed on altered intent.
+	runID2 := "run-m7-resume-base-move"
+	if err := st.CreateRun(ctx, domain.Run{
+		ID:        runID2,
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusSucceeded,
+		Repo:      bareDir,
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveDiff(ctx, runID2, patch); err != nil {
+		t.Fatal(err)
+	}
+	faultPub2 := &faultInjectPublisher{
+		inner: &scm.GitLocalPublisher{RecordsDir: t.TempDir(), Backstop: security.NewSecretBackstop()},
+	}
+	faultPub2.failAfterPush.Store(true)
+	pipe2 := &scm.PublishPipeline{
+		Store:     st,
+		Publisher: faultPub2,
+		Now:       func() time.Time { return now },
+	}
+	req2 := scm.PublishRequest{
+		RunID:      runID2,
+		Remote:     bareDir,
+		Branch:     "oap/base-moved",
+		BaseBranch: "main",
+		Title:      "Original approved title",
+		Draft:      true,
+	}
+	if _, err := pipe2.Execute(ctx, req2); err == nil {
+		t.Fatal("expected simulated crash immediately after PushBranch")
+	}
+	pubs2, err := st.ListPublications(ctx, runID2)
+	if err != nil || len(pubs2) != 1 || pubs2[0].State != domain.PublicationStatePushPending {
+		t.Fatalf("expected 1 push_pending publication, got %+v err=%v", pubs2, err)
+	}
+	origPubID := pubs2[0].ID
+
+	// Advance main on bare remote AFTER the interrupted push!
+	advanceWork := t.TempDir()
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		c := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git command (2026-12-16)
+		c.Dir = dir
+		c.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=tester",
+			"GIT_AUTHOR_EMAIL=tester@local",
+			"GIT_COMMITTER_NAME=tester",
+			"GIT_COMMITTER_EMAIL=tester@local",
+		}
+		if out, gerr := c.CombinedOutput(); gerr != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, gerr, string(out))
+		}
+	}
+	runGit("", "clone", "-q", bareDir, advanceWork)
+	if err := os.WriteFile(filepath.Join(advanceWork, "UNRELATED.txt"), []byte("main moved\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(advanceWork, "add", "UNRELATED.txt")
+	runGit(advanceWork, "commit", "-q", "-m", "advance main")
+	runGit(advanceWork, "push", "-q", "origin", "main")
+
+	// Resuming with mutated Title MUST fail closed rather than creating a second publication.
+	badResume := req2
+	badResume.ResumePublicationID = origPubID
+	badResume.Title = "Tampered title on resume"
+	if _, err := pipe2.Execute(ctx, badResume); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected mutated resume title to fail closed with ErrGateBlocked, got %v", err)
+	}
+
+	// Resuming by original publication ID pins mirror to original BaseCommit, reconciles pushed tip, and opens PR once.
+	goodResume := req2
+	goodResume.ResumePublicationID = origPubID
+	resumedRes, err := pipe2.Execute(ctx, goodResume)
+	if err != nil {
+		t.Fatalf("resume after main advanced failed: %v", err)
+	}
+	if resumedRes.PublicationID != origPubID || resumedRes.State != domain.PublicationStatePublished {
+		t.Fatalf("unexpected resumed result: %+v", resumedRes)
+	}
+	if faultPub2.pushCalls.Load() != 1 || faultPub2.openPRCalls.Load() != 1 {
+		t.Fatalf("expected zero duplicate push on resume after main moved, got push=%d pr=%d",
+			faultPub2.pushCalls.Load(), faultPub2.openPRCalls.Load())
+	}
+	pubsAfter, _ := st.ListPublications(ctx, runID2)
+	if len(pubsAfter) != 1 {
+		t.Fatalf("expected single reconciled publication record (no orphan), got %d", len(pubsAfter))
+	}
+
+	// 3. GitLocalPublisher cross-process non-clobbering PR numbering & repo/remote isolation.
+	sharedDir := t.TempDir()
+	pubProcA := &scm.GitLocalPublisher{RecordsDir: sharedDir, Backstop: security.NewSecretBackstop()}
+	pubProcB := &scm.GitLocalPublisher{RecordsDir: sharedDir, Backstop: security.NewSecretBackstop()}
+	prA, err := pubProcA.OpenPR(ctx, scm.OpenPRRequest{
+		Repo:       "/repos/alpha",
+		Remote:     "/remotes/alpha.git",
+		HeadBranch: "oap/shared-branch",
+		BaseBranch: "main",
+		Title:      "PR for alpha",
+		Draft:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prB, err := pubProcB.OpenPR(ctx, scm.OpenPRRequest{
+		Repo:       "/repos/beta",
+		Remote:     "/remotes/beta.git",
+		HeadBranch: "oap/shared-branch",
+		BaseBranch: "main",
+		Title:      "PR for beta",
+		Draft:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prA.Number == prB.Number || prA.ID == prB.ID {
+		t.Fatalf("separate GitLocalPublisher processes must not clobber PR numbers: A=%+v B=%+v", prA, prB)
+	}
+	foundB, okB, err := pubProcA.FindOpenPR(ctx, scm.OpenPRRequest{
+		Repo:       "/repos/beta",
+		Remote:     "/remotes/beta.git",
+		HeadBranch: "oap/shared-branch",
+		BaseBranch: "main",
+	})
+	if err != nil || !okB || foundB.ID != prB.ID {
+		t.Fatalf("expected FindOpenPR to isolate beta PR (%s), got ok=%v pr=%+v err=%v", prB.ID, okB, foundB, err)
+	}
+	foundGamma, okGamma, err := pubProcA.FindOpenPR(ctx, scm.OpenPRRequest{
+		Repo:       "/repos/gamma",
+		Remote:     "/remotes/gamma.git",
+		HeadBranch: "oap/shared-branch",
+		BaseBranch: "main",
+	})
+	if err != nil || okGamma {
+		t.Fatalf("expected FindOpenPR for unrelated repo gamma to miss, got ok=%v pr=%+v err=%v", okGamma, foundGamma, err)
 	}
 }

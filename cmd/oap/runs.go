@@ -294,24 +294,69 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 		printLogLine(cmd, ev)
 		return nil
 	}
-	lastSeq, err := streamControlEvents(streamCtx, opts.serverURL, token, runID, 0, emit)
+
+	var (
+		lastSeq   int64
+		streamErr error
+		terminal  bool
+	)
+	const maxStreamRetries = 5
+	for attempt := 0; attempt <= maxStreamRetries; attempt++ {
+		nextSeq, serr := streamControlEvents(streamCtx, opts.serverURL, token, runID, lastSeq, emit)
+		if nextSeq > lastSeq {
+			lastSeq = nextSeq
+		}
+		if followCtx.Err() != nil {
+			cancelStream()
+			<-watchDone
+			return nil
+		}
+		var cur domain.Run
+		if rerr := doControlRequest(followCtx, opts.serverURL, token, http.MethodGet, runPath, nil, &cur); rerr == nil && cur.Status.IsTerminal() {
+			terminal = true
+			streamErr = nil
+			break
+		}
+		streamErr = serr
+		if attempt == maxStreamRetries {
+			break
+		}
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-streamCtx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if streamCtx.Err() != nil {
+			var curCheck domain.Run
+			if rerr := doControlRequest(context.Background(), opts.serverURL, token, http.MethodGet, runPath, nil, &curCheck); rerr == nil && curCheck.Status.IsTerminal() {
+				terminal = true
+				streamErr = nil
+			}
+			break
+		}
+	}
 	cancelStream()
 	<-watchDone
-	if err != nil && followCtx.Err() == nil {
-		return err
+	if !terminal && followCtx.Err() == nil {
+		if streamErr != nil {
+			return streamErr
+		}
+		return security.UpstreamFailedError("remote log stream disconnected before run completed")
 	}
 
 	// Final catch-up read so events appended right at terminal completion are never missed.
 	var tail []domain.Event
 	if terr := doControlRequest(context.Background(), opts.serverURL, token, http.MethodGet,
-		eventsPath+"?after_seq="+strconv.FormatInt(lastSeq, 10), nil, &tail); terr == nil {
-		for _, ev := range tail {
-			if ev.Seq > lastSeq {
-				if eerr := emit(ev); eerr != nil {
-					return eerr
-				}
-				lastSeq = ev.Seq
+		eventsPath+"?after_seq="+strconv.FormatInt(lastSeq, 10), nil, &tail); terr != nil {
+		return terr
+	}
+	for _, ev := range tail {
+		if ev.Seq > lastSeq {
+			if eerr := emit(ev); eerr != nil {
+				return eerr
 			}
+			lastSeq = ev.Seq
 		}
 	}
 	return nil

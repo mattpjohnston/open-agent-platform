@@ -80,6 +80,9 @@ type Publication struct {
 	IntentDigest      string           `json:"intent_digest"`
 	State             PublicationState `json:"state"`
 	Mode              RunMode          `json:"mode"`
+	GateKind          GateKind         `json:"gate_kind,omitempty"`
+	PolicyDigest      string           `json:"policy_digest,omitempty"`
+	CanonicalTarget   string           `json:"canonical_target,omitempty"`
 	Publisher         string           `json:"publisher"`
 	Channel           string           `json:"channel,omitempty"`
 	Repo              string           `json:"repo,omitempty"`
@@ -100,6 +103,8 @@ type Publication struct {
 	PRURL             string           `json:"pr_url,omitempty"`
 	PRDraft           bool             `json:"pr_draft,omitempty"`
 	Verified          bool             `json:"verified"`
+	VerifyCommands    []string         `json:"verify_commands,omitempty"`
+	VerifyRunner      string           `json:"verify_runner,omitempty"`
 	VerifyEvidence    VerifyEvidence   `json:"verify_evidence,omitempty"`
 	LastError         string           `json:"last_error,omitempty"`
 	CreatedAt         time.Time        `json:"created_at"`
@@ -123,6 +128,12 @@ func (p Publication) Validate() error {
 	if !p.Mode.Valid() {
 		return errors.New("invalid publication mode")
 	}
+	if p.GateKind != "" && !p.GateKind.Valid() {
+		return errors.New("invalid publication gate_kind")
+	}
+	if p.PolicyDigest != "" && !IsHexSHA256(p.PolicyDigest) {
+		return errors.New("invalid publication policy_digest")
+	}
 	if strings.TrimSpace(p.Publisher) == "" || hasASCIIControlChars(p.Publisher) {
 		return errors.New("invalid publication publisher")
 	}
@@ -139,10 +150,16 @@ func (p Publication) Validate() error {
 		return errors.New("invalid publication patch_sha256")
 	}
 	if hasASCIIControlChars(p.Channel) || hasASCIIControlChars(p.Repo) || hasASCIIControlChars(p.Remote) ||
+		hasASCIIControlChars(p.CanonicalTarget) || hasASCIIControlChars(p.VerifyRunner) ||
 		hasASCIIControlChars(p.ExpectedCommitSHA) || hasASCIIControlChars(p.CommitSHA) ||
 		hasASCIIControlChars(p.CommitTimestamp) || hasASCIIControlChars(p.ReservationID) ||
 		hasASCIIControlChars(p.PRID) || hasASCIIControlChars(p.PRURL) {
 		return errors.New("publication field contains control characters")
+	}
+	for _, cmd := range p.VerifyCommands {
+		if strings.ContainsRune(cmd, '\x00') {
+			return errors.New("publication verify command contains NUL byte")
+		}
 	}
 	if strings.ContainsRune(p.Title, '\x00') || strings.ContainsRune(p.Body, '\x00') || strings.ContainsRune(p.LastError, '\x00') {
 		return errors.New("publication text contains NUL byte")
@@ -154,8 +171,8 @@ func (p Publication) Validate() error {
 		return errors.New("publication timestamps must not be zero")
 	}
 	if p.State == PublicationStatePublished {
-		if strings.TrimSpace(p.CommitSHA) == "" || strings.TrimSpace(p.PRURL) == "" {
-			return errors.New("published publication must record commit_sha and pr_url")
+		if strings.TrimSpace(p.CommitSHA) == "" || (strings.TrimSpace(p.PRURL) == "" && strings.TrimSpace(p.PRID) == "") {
+			return errors.New("published publication must record commit_sha and pr receipt")
 		}
 	}
 	return nil

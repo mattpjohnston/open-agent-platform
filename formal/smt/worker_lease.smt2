@@ -78,3 +78,28 @@
 (assert (not (= (secret_rejected_frame_outcome true true) 5)))
 (check-sat)
 (pop)
+
+; Property 5: Boot arming converts any connected zero-expiry lease (lease_expires_at = 0)
+; to now + grace (grace > 0), which is NEVER immediately reapable on server boot.
+(define-fun boot_armed_expiry ((lease_expires_at Int) (now Int) (grace Int)) Int
+  (ite (= lease_expires_at 0) (+ now grace) lease_expires_at))
+
+(push)
+(declare-const now Int)
+(declare-const grace Int)
+(assert (> grace 0))
+(assert (lease_reapable now (boot_armed_expiry 0 now grace)))
+(check-sat)
+(pop)
+
+; Property 6: Cumulative event ack NEVER advances past a failed event persistence error.
+(define-fun event_ack_allowed ((event_saved Bool) (prior_failed Bool)) Bool
+  (and event_saved (not prior_failed)))
+
+(push)
+(declare-const event_saved Bool)
+(declare-const prior_failed Bool)
+(assert (or (not event_saved) prior_failed))
+(assert (event_ack_allowed event_saved prior_failed))
+(check-sat)
+(pop)

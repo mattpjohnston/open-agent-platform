@@ -540,4 +540,227 @@ func TestWorkerLeaseGraceExpiryAndSecretBlockedFrameAndRejectedResume(t *testing
 	if strings.Contains(string(rawBody), leakedToken) {
 		t.Fatal("API response must never contain leaked secret")
 	}
+
+	// Blocked runs must also return HTTP 403 on GET /api/v1/runs/{id}/diff.
+	diffReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/runs/"+runSecret+"/diff", nil)
+	diffReq.Header.Set("Authorization", "Bearer "+opTok)
+	diffResp, err := ts.Client().Do(diffReq) //nolint:gosec // test loopback URL (2026-12-16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = diffResp.Body.Close()
+	if diffResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected HTTP 403 for blocked run diff, got %d", diffResp.StatusCode)
+	}
+}
+
+func TestAbruptServerCrashZeroExpiryLeaseSurvivesBootAndLostJobStartAndOfflineSteer(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	opTok := "op-abrupt-" + strings.Repeat("m", 8)
+	workerTok := "wk-abrupt-" + strings.Repeat("n", 8)
+	now := time.Now().UTC()
+
+	// 1. Seed a running leased job with lease_expires_at_ns=0 (simulating SIGKILL / abrupt crash
+	// before cleanupDisconnectedWorker ever wrote a grace deadline).
+	runCrash := domain.Run{
+		ID:        "run-abrupt-crash-1",
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusPending,
+		Repo:      "repo-abrupt",
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	jobCrash := store.QueuedJobRecord{
+		RunID:      runCrash.ID,
+		Mode:       domain.RunModeCraft,
+		Repo:       "repo-abrupt",
+		Harness:    "exec",
+		Command:    []string{"true"},
+		State:      "queued",
+		EnqueuedAt: now,
+	}
+	if err := st.CreateQueuedRuns(ctx, []domain.Run{runCrash}, []store.QueuedJobRecord{jobCrash}); err != nil {
+		t.Fatal(err)
+	}
+	if _, leased, err := st.LeaseQueuedJob(ctx, runCrash.ID, "worker-abrupt-1", "lease-abrupt-1", now); err != nil || !leased {
+		t.Fatalf("LeaseQueuedJob failed: leased=%v err=%v", leased, err)
+	}
+	if err := st.MarkLeasedRunRunning(ctx, runCrash.ID, "worker-abrupt-1", "lease-abrupt-1", now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Also seed a pending leased job (simulating lost job_start frame before disconnect).
+	runLostStart := domain.Run{
+		ID:        "run-lost-start-1",
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusPending,
+		Repo:      "repo-abrupt",
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	jobLostStart := store.QueuedJobRecord{
+		RunID:      runLostStart.ID,
+		Mode:       domain.RunModeCraft,
+		Repo:       "repo-abrupt",
+		Harness:    "exec",
+		Command:    []string{"true"},
+		State:      "queued",
+		EnqueuedAt: now,
+	}
+	if err := st.CreateQueuedRuns(ctx, []domain.Run{runLostStart}, []store.QueuedJobRecord{jobLostStart}); err != nil {
+		t.Fatal(err)
+	}
+	if _, leased, err := st.LeaseQueuedJob(ctx, runLostStart.ID, "worker-abrupt-1", "lease-lost-start-1", now); err != nil || !leased {
+		t.Fatalf("LeaseQueuedJob lost-start failed: leased=%v err=%v", leased, err)
+	}
+
+	// Boot a fresh Server on the crashed DB: zero-expiry leases MUST be armed with grace
+	// and MUST NOT be failed or requeued immediately!
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:            st,
+		AuthToken:        opTok,
+		WorkerAuthToken:  workerTok,
+		WorkerLeaseGrace: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	gotCrash, found, err := st.GetRun(ctx, runCrash.ID)
+	if err != nil || !found || gotCrash.Status != domain.RunStatusRunning {
+		t.Fatalf("abrupt crash recovery must keep running zero-expiry lease alive during grace, got %+v err=%v", gotCrash, err)
+	}
+
+	// Queue an offline steer BEFORE worker reconnects; it must replay upon lease resume!
+	steerBody, _ := json.Marshal(map[string]string{"author": "matt", "content": "resume carefully"})
+	steerReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+runCrash.ID+"/steer", bytes.NewReader(steerBody))
+	steerReq.Header.Set("Authorization", "Bearer "+opTok)
+	steerReq.Header.Set("Content-Type", "application/json")
+	steerResp, err := ts.Client().Do(steerReq) //nolint:gosec // test loopback URL (2026-12-16)
+	if err != nil || steerResp.StatusCode != http.StatusOK {
+		t.Fatalf("offline steer failed: err=%v resp=%v", err, steerResp)
+	}
+	_ = steerResp.Body.Close()
+
+	// Reconnect raw worker claiming both active leases; verify both accepted, offline steer replayed,
+	// and completing the pending lost-start run directly succeeds!
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/worker"
+	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + workerTok}},
+	})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+	regPayload, _ := json.Marshal(control.WSMessage{
+		Type: "worker_register",
+		Worker: &domain.WorkerInfo{
+			ID:            "worker-abrupt-1",
+			Status:        "online",
+			MaxConcurrent: 2,
+		},
+		ActiveLeases: []control.ActiveLeaseClaim{
+			{RunID: runCrash.ID, LeaseID: "lease-abrupt-1"},
+			{RunID: runLostStart.ID, LeaseID: "lease-lost-start-1"},
+		},
+	})
+	if err := conn.Write(ctx, websocket.MessageText, regPayload); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawResumeAck, sawReplayedSteer bool
+	for range 4 {
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, raw, rerr := conn.Read(rctx)
+		cancel()
+		if rerr != nil {
+			break
+		}
+		var m control.WSMessage
+		if json.Unmarshal(raw, &m) != nil {
+			continue
+		}
+		if m.Type == "lease_resume_ack" && m.ResumeAck != nil {
+			if len(m.ResumeAck.Accepted) != 2 || len(m.ResumeAck.Rejected) != 0 {
+				t.Fatalf("expected both leases accepted after abrupt crash, got %+v", m.ResumeAck)
+			}
+			sawResumeAck = true
+		}
+		if m.Type == "job_steer" && m.Steer != nil && m.Steer.RunID == runCrash.ID && m.Steer.Content == "resume carefully" {
+			sawReplayedSteer = true
+		}
+		if sawResumeAck && sawReplayedSteer {
+			break
+		}
+	}
+	if !sawResumeAck {
+		t.Fatal("expected lease_resume_ack for both leases after abrupt server crash")
+	}
+	if !sawReplayedSteer {
+		t.Fatal("expected offline steer to replay onto worker on lease resume")
+	}
+
+	// Send terminal succeeded results for both runs (including the pending lost-start run).
+	for _, tc := range []struct {
+		runID, leaseID, diff string
+	}{
+		{runCrash.ID, "lease-abrupt-1", "diff --git a/c.txt b/c.txt\n+crashed-recovered\n"},
+		{runLostStart.ID, "lease-lost-start-1", "diff --git a/l.txt b/l.txt\n+lost-start-ok\n"},
+	} {
+		resRaw, _ := json.Marshal(control.WSMessage{
+			Type:    "job_result",
+			LeaseID: tc.leaseID,
+			Result: &control.JobResult{
+				RunID:      tc.runID,
+				LeaseID:    tc.leaseID,
+				Status:     domain.RunStatusSucceeded,
+				Summary:    "completed",
+				DiffPatch:  []byte(tc.diff),
+				FinishedAt: time.Now().UTC(),
+			},
+		})
+		if err := conn.Write(ctx, websocket.MessageText, resRaw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		r1, _, _ := st.GetRun(ctx, runCrash.ID)
+		r2, _, _ := st.GetRun(ctx, runLostStart.ID)
+		if r1.Status == domain.RunStatusSucceeded && r2.Status == domain.RunStatusSucceeded {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	r1, _, _ := st.GetRun(ctx, runCrash.ID)
+	r2, _, _ := st.GetRun(ctx, runLostStart.ID)
+	if r1.Status != domain.RunStatusSucceeded || r2.Status != domain.RunStatusSucceeded {
+		t.Fatalf("expected both abrupt-crash and lost-start runs to succeed, got r1=%s r2=%s", r1.Status, r2.Status)
+	}
+	if p1, ok, _ := st.GetDiff(ctx, runCrash.ID); !ok || !strings.Contains(string(p1), "crashed-recovered") {
+		t.Fatalf("expected recovered diff for crashed run, got ok=%v diff=%q", ok, string(p1))
+	}
+	if p2, ok, _ := st.GetDiff(ctx, runLostStart.ID); !ok || !strings.Contains(string(p2), "lost-start-ok") {
+		t.Fatalf("expected recovered diff for lost-start run, got ok=%v diff=%q", ok, string(p2))
+	}
 }

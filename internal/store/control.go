@@ -946,7 +946,7 @@ func (s *SQLiteStore) ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecor
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE runs SET status=?, summary=?, updated_at_ns=?
 		 WHERE status=? AND EXISTS (
-			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.cancel_requested=1 AND j.lease_expires_at_ns <= ?
+			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.cancel_requested=1 AND j.lease_expires_at_ns > 0 AND j.lease_expires_at_ns <= ?
 		 )`,
 		string(domain.RunStatusCancelled), "cancelled before server restart", nowNs,
 		string(domain.RunStatusPending), nowNs,
@@ -957,7 +957,18 @@ func (s *SQLiteStore) ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecor
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE runs SET status=?, summary=?, updated_at_ns=?
 		 WHERE status=? AND EXISTS (
-			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.lease_expires_at_ns <= ?
+			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.cancel_requested=1 AND j.lease_expires_at_ns > 0 AND j.lease_expires_at_ns <= ?
+		 )`,
+		string(domain.RunStatusCancelled), "cancelled by operator", nowNs,
+		string(domain.RunStatusRunning), nowNs,
+	); err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize cancelled running jobs")
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE runs SET status=?, summary=?, updated_at_ns=?
+		 WHERE status=? AND EXISTS (
+			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.cancel_requested=0 AND j.lease_expires_at_ns > 0 AND j.lease_expires_at_ns <= ?
 		 )`,
 		string(domain.RunStatusFailed), "server restarted before run completed", nowNs,
 		string(domain.RunStatusRunning), nowNs,
@@ -969,7 +980,7 @@ func (s *SQLiteStore) ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecor
 		`UPDATE queued_jobs SET state='done'
 		 WHERE state='leased' AND EXISTS (
 			SELECT 1 FROM runs r WHERE r.id = queued_jobs.run_id AND r.status != ?
-		 ) AND lease_expires_at_ns <= ?`,
+		 ) AND lease_expires_at_ns > 0 AND lease_expires_at_ns <= ?`,
 		string(domain.RunStatusPending), nowNs,
 	); err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close stale leases")
@@ -977,7 +988,7 @@ func (s *SQLiteStore) ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecor
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE queued_jobs SET state='queued', lease_id='', worker_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0
-		 WHERE state='leased' AND lease_expires_at_ns <= ? AND EXISTS (
+		 WHERE state='leased' AND lease_expires_at_ns > 0 AND lease_expires_at_ns <= ? AND EXISTS (
 			SELECT 1 FROM runs r WHERE r.id = queued_jobs.run_id AND r.status=?
 		 )`,
 		nowNs, string(domain.RunStatusPending),
@@ -988,7 +999,7 @@ func (s *SQLiteStore) ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecor
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE runs SET worker_id=''
 		 WHERE status=? AND worker_id != '' AND NOT EXISTS (
-			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.lease_expires_at_ns > ?
+			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND (j.lease_expires_at_ns = 0 OR j.lease_expires_at_ns > ?)
 		 )`,
 		string(domain.RunStatusPending), nowNs,
 	); err != nil {
@@ -1295,6 +1306,9 @@ func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, le
 	if !status.IsTerminal() {
 		return security.InvalidInputError("job completion status must be terminal")
 	}
+	if status == domain.RunStatusBlocked {
+		diff = nil
+	}
 	if len(diff) > MaxDiffBytes {
 		return security.InvalidInputError("diff patch exceeds size limit")
 	}
@@ -1335,7 +1349,10 @@ func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, le
 	if curStatus.IsTerminal() {
 		return security.InvalidInputError("run is already terminal")
 	}
-	if err := security.CheckInvariant(curStatus.CanTransitionTo(status), "illegal run status transition"); err != nil {
+	// A verified active worker lease may deliver terminal completion directly even if
+	// an earlier job_start frame was dropped during a transient disconnect.
+	allowedTransition := curStatus.CanTransitionTo(status) || (curStatus == domain.RunStatusPending && status == domain.RunStatusSucceeded)
+	if err := security.CheckInvariant(allowedTransition, "illegal run status transition"); err != nil {
 		return err
 	}
 
@@ -2099,13 +2116,44 @@ func (s *SQLiteStore) AppendWorkerEventDedup(ctx context.Context, runID, workerI
 			return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot advance worker event sequence")
 		}
 	}
-	if err := s.appendTranscriptLine(event.RunID, line); err != nil {
-		return false, err
-	}
+	// Commit authoritative SQLite event + worker dedup watermark before appending JSONL
+	// transcript mirror so a crash before commit never duplicates lines on replay.
 	if err := tx.Commit(); err != nil {
 		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit worker event")
 	}
+	_ = s.appendTranscriptLine(event.RunID, line)
 	return true, nil
+}
+
+// ArmUnboundedLeases assigns a bounded grace deadline to any active leased job left with
+// lease_expires_at_ns=0 after an abrupt server crash so workers can reconnect cleanly.
+func (s *SQLiteStore) ArmUnboundedLeases(ctx context.Context, expiresAt time.Time) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if expiresAt.IsZero() {
+		return security.InvalidInputError("lease grace deadline must not be zero")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin boot lease arming transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE queued_jobs SET lease_expires_at_ns=? WHERE state='leased' AND lease_expires_at_ns=0`,
+		expiresAt.UTC().UnixNano(),
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot arm unbounded worker leases")
+	}
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit boot lease arming")
+	}
+	return nil
 }
 
 // BlockLeasedRun transitions an active leased run to blocked without persisting any diff,

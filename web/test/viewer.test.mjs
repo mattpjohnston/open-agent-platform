@@ -354,6 +354,35 @@ test("selectBenchmark ignores stale responses, inspects source_run_id, and clear
     assert.equal(elements.get("bench-title").textContent, "A/B Benchmarks");
     assert.equal(elements.get("bench-compare").children.length, 0);
     assert.equal(elements.get("active-run-title").textContent, "Select a run");
+
+    // Non-404 diff fetch failure must render an explicit error notice instead of "No diff recorded".
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes("/api/v1/benchmarks/bench-err/variants/v-err/diff")) {
+        return { ok: false, status: 500, text: async () => "internal error" };
+      }
+      if (s.includes("/api/v1/benchmarks/bench-err")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: "bench-err",
+            source_run_id: "src-err",
+            base_commit: "1234567890ab",
+            overall_verdict: "PASS",
+            variants: [{ variant: "v-err", run_id: "bench-err-v0", harness: "exec", status: "succeeded", exit_code: 0, duration_ms: 5, diff_bytes: 12, verdict: "PASS" }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    };
+    await selectBenchmark("bench-err");
+    const errCard = elements.get("bench-compare").children[0];
+    const errCardText = errCard.children
+      .flatMap((c) => [c.textContent, ...(c.children ?? []).map((n) => n.textContent)])
+      .join(" | ");
+    assert.match(errCardText, /Failed to load variant diff/);
+    assert.doesNotMatch(errCardText, /No diff recorded/);
   } finally {
     resetDashboardState();
     globalThis.window = origWindow;
