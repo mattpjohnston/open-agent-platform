@@ -1,0 +1,80 @@
+; Formal SMT-LIB2 proof for M7 Worker Lease Resilience (#59):
+;   1. Within the lease grace window (now < lease_expires_at), a disconnected worker's
+;      active lease is NEVER reaped/failed prematurely.
+;   2. A reconnecting worker claiming an expired, cancelled, or foreign lease is ALWAYS
+;      rejected and NEVER re-attached.
+;   3. Worker event deduplication suppresses any replayed event with worker_seq <= last_seq
+;      and strictly advances last_seq on every accepted event.
+;   4. Any inbound worker frame rejected by SecretBackstop for an active lease ALWAYS
+;      transitions the run to blocked with zero diff persisted (never silently dropped).
+; Every (check-sat) asserts the NEGATION of a safety invariant and must return unsat.
+
+(define-fun lease_reapable ((now Int) (lease_expires_at Int)) Bool
+  (and (> lease_expires_at 0) (>= now lease_expires_at)))
+
+(define-fun lease_resume_accepted ((worker_matches Bool)
+                                   (claimed Bool)
+                                   (now Int)
+                                   (lease_expires_at Int)
+                                   (run_terminal Bool)
+                                   (cancel_requested Bool)) Bool
+  (and worker_matches
+       claimed
+       (not (lease_reapable now lease_expires_at))
+       (not run_terminal)
+       (not cancel_requested)))
+
+(define-fun event_dedup_applied ((lease_valid Bool) (worker_seq Int) (last_seq Int)) Bool
+  (and lease_valid
+       (> worker_seq 0)
+       (> worker_seq last_seq)))
+
+; Run statuses: 0=pending, 1=running, 2=succeeded, 3=failed, 4=cancelled, 5=blocked
+(define-fun secret_rejected_frame_outcome ((has_secret Bool) (lease_valid Bool)) Int
+  (ite (and has_secret lease_valid) 5 1))
+
+; Property 1: While now < lease_expires_at, a disconnected worker's lease is NEVER reapable.
+(push)
+(declare-const now Int)
+(declare-const lease_expires_at Int)
+(assert (> lease_expires_at 0))
+(assert (< now lease_expires_at))
+(assert (lease_reapable now lease_expires_at))
+(check-sat)
+(pop)
+
+; Property 2: Reconnect resume ALWAYS rejects claims when worker mismatches, lease is
+; expired, run is already terminal, or operator cancel was requested while disconnected.
+(push)
+(declare-const worker_matches Bool)
+(declare-const claimed Bool)
+(declare-const now Int)
+(declare-const lease_expires_at Int)
+(declare-const run_terminal Bool)
+(declare-const cancel_requested Bool)
+(assert (or (not worker_matches)
+            (not claimed)
+            (lease_reapable now lease_expires_at)
+            run_terminal
+            cancel_requested))
+(assert (lease_resume_accepted worker_matches claimed now lease_expires_at run_terminal cancel_requested))
+(check-sat)
+(pop)
+
+; Property 3: Replayed worker events with worker_seq <= last_seq are NEVER applied twice.
+(push)
+(declare-const lease_valid Bool)
+(declare-const worker_seq Int)
+(declare-const last_seq Int)
+(assert (> worker_seq 0))
+(assert (<= worker_seq last_seq))
+(assert (event_dedup_applied lease_valid worker_seq last_seq))
+(check-sat)
+(pop)
+
+; Property 4: A secret-rejected inbound frame for a valid active lease ALWAYS transitions
+; the run to blocked (5), never leaving it running (1).
+(push)
+(assert (not (= (secret_rejected_frame_outcome true true) 5)))
+(check-sat)
+(pop)

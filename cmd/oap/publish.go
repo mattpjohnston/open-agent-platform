@@ -55,17 +55,7 @@ type publishOptions struct {
 	stateDir                   string
 }
 
-func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
-	var opts publishOptions
-	cmd := &cobra.Command{
-		Use:   "publish",
-		Short: "Verify diff scope/checks and publish branch + Draft PR using host-only credentials",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runPublishCmd(cmd, rootOpts, opts)
-		},
-	}
-
+func bindPublishFlags(cmd *cobra.Command, opts *publishOptions) {
 	cmd.Flags().StringVar(&opts.runID, "run", "", "run ID whose verified diff should be published")
 	_ = cmd.MarkFlagRequired("run")
 	cmd.Flags().StringVar(&opts.repo, "repo", "", "repository path or slug (defaults to recorded run repo)")
@@ -100,7 +90,119 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.recordsDir, "records-dir", "", "optional directory for git-local PR records")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+}
 
+func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
+	var opts publishOptions
+	cmd := &cobra.Command{
+		Use:   "publish",
+		Short: "Verify diff scope/checks and publish branch + Draft PR using host-only credentials",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runPublishCmd(cmd, rootOpts, opts)
+		},
+	}
+	bindPublishFlags(cmd, &opts)
+	cmd.AddCommand(newPublishStatusCmd(rootOpts))
+	cmd.AddCommand(newPublishResumeCmd(rootOpts))
+	return cmd
+}
+
+func newPublishStatusCmd(rootOpts *rootOptions) *cobra.Command {
+	var (
+		runID    string
+		stateDir string
+	)
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Inspect durable publication lifecycle state and receipts",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			backstop := security.NewSecretBackstop()
+			st, err := store.OpenSQLite(stateDir, backstop)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = st.Close() }()
+
+			pubs, err := st.ListPublications(cmd.Context(), strings.TrimSpace(runID))
+			if err != nil {
+				return err
+			}
+			if pubs == nil {
+				pubs = []domain.Publication{}
+			}
+			if rootOpts.jsonOutput {
+				return writeJSON(cmd.OutOrStdout(), pubs)
+			}
+			if len(pubs) == 0 {
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "no publications recorded")
+				return nil
+			}
+			for _, pub := range pubs {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\trun=%s\tstate=%s\tbranch=%s\tcommit=%s\tpr=%s\terr=%s\n",
+					pub.ID, pub.RunID, pub.State, pub.HeadBranch, pub.CommitSHA, pub.PRURL, pub.LastError)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&runID, "run", "", "optional run ID filter")
+	cmd.Flags().StringVar(&stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	return cmd
+}
+
+func newPublishResumeCmd(rootOpts *rootOptions) *cobra.Command {
+	var opts publishOptions
+	cmd := &cobra.Command{
+		Use:   "resume",
+		Short: "Reconcile and resume an interrupted publication from durable state",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			backstop := security.NewSecretBackstop()
+			st, err := store.OpenSQLite(opts.stateDir, backstop)
+			if err != nil {
+				return err
+			}
+			pubs, listErr := st.ListPublications(cmd.Context(), strings.TrimSpace(opts.runID))
+			_ = st.Close()
+			if listErr != nil {
+				return listErr
+			}
+			if len(pubs) == 0 {
+				return security.InvalidInputError("no publication found to resume for run")
+			}
+			latest := pubs[0]
+			if !cmd.Flags().Changed("repo") && latest.Repo != "" {
+				opts.repo = latest.Repo
+			}
+			if !cmd.Flags().Changed("remote") && latest.Remote != "" {
+				opts.remote = latest.Remote
+			}
+			if !cmd.Flags().Changed("branch") && latest.HeadBranch != "" {
+				opts.branch = latest.HeadBranch
+			}
+			if !cmd.Flags().Changed("base") && latest.BaseBranch != "" {
+				opts.baseBranch = latest.BaseBranch
+			}
+			if !cmd.Flags().Changed("title") && latest.Title != "" {
+				opts.title = latest.Title
+			}
+			if !cmd.Flags().Changed("body") && latest.Body != "" {
+				opts.body = latest.Body
+			}
+			if !cmd.Flags().Changed("draft") {
+				opts.draft = latest.Draft
+			}
+			if !cmd.Flags().Changed("publisher") && latest.Publisher != "" {
+				opts.publisherName = latest.Publisher
+			}
+			if !cmd.Flags().Changed("channel") && latest.Channel != "" {
+				opts.channel = latest.Channel
+			}
+			return runPublishCmd(cmd, rootOpts, opts)
+		},
+	}
+	bindPublishFlags(cmd, &opts)
 	return cmd
 }
 

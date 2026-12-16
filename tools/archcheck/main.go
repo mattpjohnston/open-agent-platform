@@ -220,6 +220,10 @@ var (
 		"SaveSnapshot": true, "GetSnapshot": true,
 		"SaveBenchReport": true, "GetBenchReport": true, "ListBenchReports": true,
 		"CreateGateIfCapacity": true, "ReservePublish": true, "FinalizePublishReservation": true,
+		"UpsertPublication": true, "GetPublicationByIntent": true, "ListPublications": true,
+		"InspectBranch": true, "FindOpenPR": true,
+		"SetWorkerLeasesExpiry": true, "ResumeWorkerLeases": true, "ExpireStaleLeases": true,
+		"AppendWorkerEventDedup": true, "BlockLeasedRun": true,
 		"IsAuthRevoked": true, "RecordAuthRevocation": true, "ConsumeAuthOnce": true,
 	}
 

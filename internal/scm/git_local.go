@@ -19,9 +19,13 @@ type GitLocalPublisher struct {
 	Backstop   *security.SecretBackstop
 	mu         sync.Mutex
 	nextPRNum  int
+	openedPRs  []PRResult
 }
 
-var _ Publisher = (*GitLocalPublisher)(nil)
+var (
+	_ Publisher           = (*GitLocalPublisher)(nil)
+	_ PublisherReconciler = (*GitLocalPublisher)(nil)
+)
 
 // Name returns "git-local".
 func (p *GitLocalPublisher) Name() string {
@@ -137,8 +141,6 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 	p.mu.Lock()
 	p.nextPRNum++
 	num := p.nextPRNum
-	p.mu.Unlock()
-
 	id := fmt.Sprintf("local-pr-%d", num)
 	res := PRResult{
 		ID:         id,
@@ -148,6 +150,8 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 		HeadBranch: req.HeadBranch,
 		BaseBranch: req.BaseBranch,
 	}
+	p.openedPRs = append(p.openedPRs, res)
+	p.mu.Unlock()
 
 	if dir := strings.TrimSpace(p.RecordsDir); dir != "" {
 		if err := p.writeRecord(dir, id+".json", res, backstop); err != nil {
@@ -155,6 +159,76 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 		}
 	}
 	return res, nil
+}
+
+// InspectBranch queries refs/heads/<branch> on the local remote via isolated git ls-remote.
+func (p *GitLocalPublisher) InspectBranch(ctx context.Context, req PushBranchRequest) (RemoteBranchState, error) {
+	if err := validateRemoteTarget(req.Remote); err != nil {
+		return RemoteBranchState{}, err
+	}
+	if err := validateRefName(req.Branch); err != nil {
+		return RemoteBranchState{}, err
+	}
+	out, err := runIsolatedGitCmd(ctx, req.WorkDir, nil, "ls-remote", "--heads", req.Remote, "refs/heads/"+req.Branch)
+	if err != nil {
+		return RemoteBranchState{}, security.UpstreamFailedError("failed to inspect remote branch state")
+	}
+	return parseLsRemoteBranch(out, req.Branch), nil
+}
+
+// FindOpenPR inspects persisted local PR records (and in-memory session PRs) for an existing PR matching head/base.
+func (p *GitLocalPublisher) FindOpenPR(_ context.Context, req OpenPRRequest) (PRResult, bool, error) {
+	if err := validateRefName(req.HeadBranch); err != nil {
+		return PRResult{}, false, err
+	}
+	if err := validateRefName(req.BaseBranch); err != nil {
+		return PRResult{}, false, err
+	}
+	if dir := strings.TrimSpace(p.RecordsDir); dir != "" {
+		entries, err := os.ReadDir(dir)
+		if err != nil && !os.IsNotExist(err) {
+			return PRResult{}, false, security.InvalidInputError("cannot inspect local pr records")
+		}
+		backstop := p.effectiveBackstop()
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasPrefix(entry.Name(), "local-pr-") || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			if err := security.VerifyPathWithinRoot(dir, entry.Name()); err != nil {
+				return PRResult{}, false, err
+			}
+			raw, rerr := os.ReadFile(filepath.Join(dir, entry.Name())) //nolint:gosec // symlink-verified local PR record file (2026-12-16)
+			if rerr != nil {
+				continue
+			}
+			if err := backstop.Check(raw); err != nil {
+				return PRResult{}, false, err
+			}
+			var rec PRResult
+			if json.Unmarshal(raw, &rec) == nil && rec.HeadBranch == req.HeadBranch && rec.BaseBranch == req.BaseBranch {
+				return rec, true, nil
+			}
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, rec := range p.openedPRs {
+		if rec.HeadBranch == req.HeadBranch && rec.BaseBranch == req.BaseBranch {
+			return rec, true, nil
+		}
+	}
+	return PRResult{}, false, nil
+}
+
+func parseLsRemoteBranch(out []byte, branch string) RemoteBranchState {
+	wantRef := "refs/heads/" + branch
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == wantRef && len(fields[0]) >= 40 {
+			return RemoteBranchState{Exists: true, CommitSHA: fields[0]}
+		}
+	}
+	return RemoteBranchState{}
 }
 
 // Comment validates the comment body and PRID with SecretBackstop/path rules and stores a local comment record when configured.

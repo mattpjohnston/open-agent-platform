@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 2
+	currentSQLiteSchemaVersion = 3
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -172,6 +172,41 @@ CREATE TABLE IF NOT EXISTS auth_revocations (
 );
 CREATE INDEX IF NOT EXISTS idx_auth_revocations_ns_exp ON auth_revocations(namespace, exp_unix);
 `
+
+	sqliteMigrationV3 = `
+CREATE TABLE IF NOT EXISTS publications (
+	id TEXT PRIMARY KEY,
+	run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	intent_digest TEXT NOT NULL UNIQUE,
+	state TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	publisher TEXT NOT NULL,
+	channel TEXT NOT NULL DEFAULT '',
+	repo TEXT NOT NULL DEFAULT '',
+	remote TEXT NOT NULL DEFAULT '',
+	head_branch TEXT NOT NULL,
+	base_branch TEXT NOT NULL,
+	base_commit TEXT NOT NULL,
+	patch_sha256 TEXT NOT NULL,
+	expected_commit_sha TEXT NOT NULL DEFAULT '',
+	commit_sha TEXT NOT NULL DEFAULT '',
+	commit_timestamp TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL DEFAULT '',
+	draft INTEGER NOT NULL DEFAULT 1,
+	reservation_id TEXT NOT NULL DEFAULT '',
+	pr_id TEXT NOT NULL DEFAULT '',
+	pr_number INTEGER NOT NULL DEFAULT 0,
+	pr_url TEXT NOT NULL DEFAULT '',
+	pr_draft INTEGER NOT NULL DEFAULT 0,
+	verified INTEGER NOT NULL DEFAULT 0,
+	verify_evidence_json TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at_ns INTEGER NOT NULL,
+	updated_at_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_publications_run ON publications(run_id, updated_at_ns DESC);
+`
 )
 
 // SQLiteStore implements Store using pure-Go SQLite WAL plus per-run JSONL
@@ -307,6 +342,18 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
 			return true, err
 		}
+		userVersion = 2
+	}
+	if userVersion < 3 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV3); err != nil {
+			return true, err
+		}
+		if err := ensureM7V3ColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 3`); err != nil {
+			return true, err
+		}
 	}
 
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
@@ -418,6 +465,48 @@ func ensureM4SchemaColumnsConn(ctx context.Context, conn *sql.Conn) error {
 	if !snapCols["repo_config_json"] {
 		if _, err := conn.ExecContext(ctx, `ALTER TABLE run_snapshots ADD COLUMN repo_config_json TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func ensureM7V3ColumnsConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(queued_jobs)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, m := range []struct {
+		col  string
+		stmt string
+	}{
+		{"lease_expires_at_ns", `ALTER TABLE queued_jobs ADD COLUMN lease_expires_at_ns INTEGER NOT NULL DEFAULT 0`},
+		{"last_worker_event_seq", `ALTER TABLE queued_jobs ADD COLUMN last_worker_event_seq INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !cols[m.col] {
+			if _, err := conn.ExecContext(ctx, m.stmt); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -762,7 +851,17 @@ func (s *SQLiteStore) AppendEvent(ctx context.Context, ev domain.Event) error {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert run event")
 	}
 
-	runDir := s.runArtifactDir(ev.RunID)
+	if err := s.appendTranscriptLine(ev.RunID, line); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit run event")
+	}
+	return nil
+}
+
+func (s *SQLiteStore) appendTranscriptLine(runID string, line []byte) error {
+	runDir := s.runArtifactDir(runID)
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare transcript directory")
 	}
@@ -776,9 +875,6 @@ func (s *SQLiteStore) AppendEvent(ctx context.Context, ev domain.Event) error {
 	cerr := f.Close()
 	if werr != nil || serr != nil || cerr != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot append transcript line")
-	}
-	if err := tx.Commit(); err != nil {
-		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit run event")
 	}
 	return nil
 }

@@ -9,9 +9,12 @@ import (
 const (
 	wsMsgWorkerRegister = "worker_register"
 	wsMsgHeartbeat      = "heartbeat"
+	wsMsgLeaseResume    = "lease_resume"
+	wsMsgLeaseResumeAck = "lease_resume_ack"
 	wsMsgJobAssign      = "job_assign"
 	wsMsgJobStart       = "job_start"
 	wsMsgJobEvent       = "job_event"
+	wsMsgJobAck         = "job_ack"
 	wsMsgJobSteer       = "job_steer"
 	wsMsgJobCancel      = "job_cancel"
 	wsMsgJobResult      = "job_result"
@@ -19,6 +22,26 @@ const (
 	// MaxWSFrameBytes accommodates base64-encoded store.MaxDiffBytes (16 MiB) plus envelope overhead.
 	MaxWSFrameBytes = 24 << 20
 )
+
+// ActiveLeaseClaim identifies a running or unacknowledged job lease held by a reconnecting worker.
+type ActiveLeaseClaim struct {
+	RunID   string `json:"run_id"`
+	LeaseID string `json:"lease_id"`
+}
+
+// LeaseResumeAck reports which claimed leases the control server accepted or rejected.
+type LeaseResumeAck struct {
+	Accepted []string `json:"accepted,omitempty"`
+	Rejected []string `json:"rejected,omitempty"`
+}
+
+// JobAck acknowledges durable persistence of worker event sequences or terminal job results.
+type JobAck struct {
+	RunID       string `json:"run_id"`
+	LeaseID     string `json:"lease_id"`
+	EventSeq    int64  `json:"event_seq,omitempty"`
+	ResultAcked bool   `json:"result_acked,omitempty"`
+}
 
 // JobResult carries terminal run status and verified diff artifact from worker to server.
 type JobResult struct {
@@ -33,12 +56,16 @@ type JobResult struct {
 
 // WSMessage frames control-plane WebSocket messages over the outbound worker channel.
 type WSMessage struct {
-	Type    string               `json:"type"`
-	LeaseID string               `json:"lease_id,omitempty"`
-	Worker  *domain.WorkerInfo   `json:"worker,omitempty"`
-	Job     *QueuedJob           `json:"job,omitempty"`
-	Event   *domain.Event        `json:"event,omitempty"`
-	Steer   *domain.SteerMessage `json:"steer,omitempty"`
-	Result  *JobResult           `json:"result,omitempty"`
-	RunID   string               `json:"run_id,omitempty"`
+	Type         string               `json:"type"`
+	LeaseID      string               `json:"lease_id,omitempty"`
+	EventSeq     int64                `json:"event_seq,omitempty"`
+	Worker       *domain.WorkerInfo   `json:"worker,omitempty"`
+	ActiveLeases []ActiveLeaseClaim   `json:"active_leases,omitempty"`
+	ResumeAck    *LeaseResumeAck      `json:"resume_ack,omitempty"`
+	Ack          *JobAck              `json:"ack,omitempty"`
+	Job          *QueuedJob           `json:"job,omitempty"`
+	Event        *domain.Event        `json:"event,omitempty"`
+	Steer        *domain.SteerMessage `json:"steer,omitempty"`
+	Result       *JobResult           `json:"result,omitempty"`
+	RunID        string               `json:"run_id,omitempty"`
 }

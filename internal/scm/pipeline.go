@@ -63,17 +63,19 @@ type PublishRequest struct {
 
 // PublishResult summarizes verified files, pushed branch, PR metadata, and governance status.
 type PublishResult struct {
-	RunID          string                `json:"run_id"`
-	Mode           domain.RunMode        `json:"mode"`
-	Publisher      string                `json:"publisher"`
-	BaseCommit     string                `json:"base_commit,omitempty"`
-	IntentDigest   string                `json:"intent_digest,omitempty"`
-	Files          []string              `json:"files"`
-	Branch         string                `json:"branch"`
-	CommitSHA      string                `json:"commit_sha"`
-	PR             PRResult              `json:"pr"`
-	Verified       bool                  `json:"verified"`
-	VerifyEvidence domain.VerifyEvidence `json:"verify_evidence,omitempty"`
+	PublicationID  string                  `json:"publication_id,omitempty"`
+	State          domain.PublicationState `json:"state,omitempty"`
+	RunID          string                  `json:"run_id"`
+	Mode           domain.RunMode          `json:"mode"`
+	Publisher      string                  `json:"publisher"`
+	BaseCommit     string                  `json:"base_commit,omitempty"`
+	IntentDigest   string                  `json:"intent_digest,omitempty"`
+	Files          []string                `json:"files"`
+	Branch         string                  `json:"branch"`
+	CommitSHA      string                  `json:"commit_sha"`
+	PR             PRResult                `json:"pr"`
+	Verified       bool                    `json:"verified"`
+	VerifyEvidence domain.VerifyEvidence   `json:"verify_evidence,omitempty"`
 }
 
 // Execute runs the full split-credential publish pipeline fail-closed.
@@ -191,18 +193,14 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 
 	budget := domain.TightenPacingBudget(req.RepoConfig.PacingBudget, req.PacingBudget)
 
-	// Enforce Chore Mode governance (publish_window, PacingBudget, isolated verify runner).
+	// Enforce Chore Mode publish_window fast-fail before cloning a mirror.
+	// PacingBudget admission is enforced atomically after checking whether an existing
+	// durable Publication for this exact intent already holds a reservation or receipt.
 	// Craft Mode retains zero caps on window/pacing per platform invariant.
 	if mode == domain.RunModeChore {
 		if werr := evaluatePublishWindows(now, req.RepoConfig.PublishWindow, req.PublishWindow); werr != nil {
 			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 			return PublishResult{}, werr
-		}
-		if budget != nil {
-			if _, perr := gate.CheckPacing(ctx, p.Store, *budget, req.Assignee, effectiveChannel, now); perr != nil {
-				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-				return PublishResult{}, perr
-			}
 		}
 	}
 
@@ -267,12 +265,6 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 				return PublishResult{}, werr
 			}
 			budget = domain.TightenPacingBudget(baseCfg.PacingBudget, budget)
-			if budget != nil {
-				if _, perr := gate.CheckPacing(ctx, p.Store, *budget, req.Assignee, effectiveChannel, now); perr != nil {
-					p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-					return PublishResult{}, perr
-				}
-			}
 		}
 	}
 
@@ -353,6 +345,36 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	intentSum := sha256.Sum256([]byte(intent.CanonicalString()))
 	intentDigest := hex.EncodeToString(intentSum[:])
 
+	// Check for an existing durable Publication record keyed by intentDigest.
+	existingPub, hasExistingPub, err := p.Store.GetPublicationByIntent(ctx, intentDigest)
+	if err != nil {
+		return PublishResult{}, err
+	}
+	if hasExistingPub && existingPub.State == domain.PublicationStatePublished {
+		if existingPub.ReservationID != "" {
+			_ = p.Store.FinalizePublishReservation(ctx, existingPub.ReservationID, true, now)
+		}
+		return publicationToResult(existingPub, scopeRep.Files), nil
+	}
+
+	hasActiveReservation := hasExistingPub && existingPub.ReservationID != "" &&
+		(existingPub.State == domain.PublicationStateReserved ||
+			existingPub.State == domain.PublicationStatePushPending ||
+			existingPub.State == domain.PublicationStatePushed ||
+			existingPub.State == domain.PublicationStatePRPending ||
+			existingPub.State == domain.PublicationStateReconciliationRequired)
+	isRecovering := hasExistingPub && (existingPub.State == domain.PublicationStatePushPending ||
+		existingPub.State == domain.PublicationStatePushed ||
+		existingPub.State == domain.PublicationStatePRPending ||
+		existingPub.State == domain.PublicationStateReconciliationRequired)
+
+	if !hasActiveReservation && mode == domain.RunModeChore && budget != nil {
+		if _, perr := gate.CheckPacing(ctx, p.Store, *budget, req.Assignee, effectiveChannel, now); perr != nil {
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, perr
+		}
+	}
+
 	if req.RequireApprovedGate || req.GateKind != "" {
 		approved, gerr := p.hasApprovedGate(ctx, run.ID, req.GateKind, intentDigest)
 		if gerr != nil {
@@ -370,146 +392,411 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 	}
 
-	// Atomically reserve Chore pacing capacity before mutating mirror, running verify, or pushing.
-	reservationID, err := newPublishReservationID()
-	if err != nil {
-		return PublishResult{}, err
-	}
-	if err := p.Store.ReservePublish(ctx, reservationID, run.ID, effectiveChannel, intentDigest, mode, budget, now); err != nil {
-		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-		return PublishResult{}, err
-	}
-	publishCommitted := false
-	defer func() {
-		if !publishCommitted {
-			_ = p.Store.FinalizePublishReservation(context.Background(), reservationID, false, nowFn().UTC())
+	var pub domain.Publication
+	var reservationID string
+	var commitTimestamp string
+	if hasActiveReservation {
+		pub = existingPub
+		reservationID = pub.ReservationID
+		commitTimestamp = pub.CommitTimestamp
+	} else {
+		pubID, idErr := newPublicationID()
+		if idErr != nil {
+			return PublishResult{}, idErr
 		}
-	}()
+		if hasExistingPub && existingPub.ID != "" {
+			pubID = existingPub.ID
+		}
+		commitTimestamp = now.UTC().Format(time.RFC3339)
+		if hasExistingPub && existingPub.CommitTimestamp != "" {
+			commitTimestamp = existingPub.CommitTimestamp
+		}
+		pub = domain.Publication{
+			ID:              pubID,
+			RunID:           run.ID,
+			IntentDigest:    intentDigest,
+			State:           domain.PublicationStatePrepared,
+			Mode:            mode,
+			Publisher:       p.Publisher.Name(),
+			Channel:         effectiveChannel,
+			Repo:            effectiveRepo,
+			Remote:          pushRemote,
+			HeadBranch:      branch,
+			BaseBranch:      baseBranch,
+			BaseCommit:      baseCommit,
+			PatchSHA256:     patchSHA,
+			CommitTimestamp: commitTimestamp,
+			Title:           title,
+			Body:            req.Body,
+			Draft:           req.Draft,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		if err := p.Store.UpsertPublication(ctx, pub); err != nil {
+			return PublishResult{}, err
+		}
 
-	// Checkout feature branch, apply diff, verify tree, and commit cleanly BEFORE
-	// launching sandboxed verification so broken patches or .gitignore bypasses
-	// fail closed before executing any verify command. VerifyPatch archives strictly
-	// from baseCommit (unpatched) for Phase-1 Prepare.
-	if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "checkout", "-q", "-B", branch); err != nil {
-		return PublishResult{}, security.UpstreamFailedError("cannot prepare target branch in mirror")
-	}
-	if err := applyPatchClean(ctx, mirror.Dir, patch); err != nil {
-		return PublishResult{}, err
-	}
-	if err := security.VerifyWorkspaceNoSymlinkEscape(mirror.Dir); err != nil {
-		return PublishResult{}, err
-	}
-	if err := sandbox.VerifyCleanWorkspaceTree(mirror.Dir); err != nil {
-		return PublishResult{}, err
-	}
-	if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "add", "-A"); err != nil {
-		return PublishResult{}, security.UpstreamFailedError("cannot stage patched files in mirror")
-	}
-	if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil,
-		"-c", "user.name=oap", "-c", "user.email=oap@local",
-		"commit", "-q", "--no-verify", "-m", title,
-	); err != nil {
-		return PublishResult{}, security.UpstreamFailedError("cannot commit patched changes in mirror")
-	}
-	// Reject any .gitignore-induced verify-to-commit divergence before running verify or pushing.
-	statusOut, serr := runIsolatedGitCmd(ctx, mirror.Dir, nil, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching")
-	if serr != nil || len(bytes.TrimSpace(statusOut)) > 0 {
-		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-		return PublishResult{}, security.PathDeniedError("mirror working tree contains uncommitted or ignored patch artifacts")
-	}
-	expectedSHA, err := headCommitSHA(ctx, mirror.Dir)
-	if err != nil {
-		return PublishResult{}, err
-	}
-	origGitCfg, origGitCfgPresent, cfgReadErr := readMirrorGitConfig(mirror.Dir)
-	if cfgReadErr != nil {
-		return PublishResult{}, cfgReadErr
-	}
-
-	evidence := domain.VerifyEvidence{
-		BaseCommit:  baseCommit,
-		PatchSHA256: patchSHA,
-		Verified:    false,
-	}
-	if len(verifyCmds) > 0 {
-		evidence, err = sandbox.VerifyPatch(ctx, verifyRunner, sandbox.VerifyPatchSpec{
-			RunID:       run.ID,
-			BaseRepoDir: mirror.Dir,
-			BaseCommit:  baseCommit,
-			RepoConfig:  verifyPrepCfg,
-			Patch:       patch,
-			Commands:    verifyCmds,
-			Timeout:     req.VerifyTimeout,
-			Backstop:    backstop,
-		})
-		if err != nil {
+		resID, rerr := newPublishReservationID()
+		if rerr != nil {
+			return PublishResult{}, rerr
+		}
+		if err := p.Store.ReservePublish(ctx, resID, run.ID, effectiveChannel, intentDigest, mode, budget, now); err != nil {
+			p.markPublicationFailed(ctx, &pub, "pacing_budget_blocked", nowFn().UTC())
 			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, err
+		}
+		reservationID = resID
+		pub.ReservationID = reservationID
+		pub.State = domain.PublicationStateReserved
+		pub.UpdatedAt = nowFn().UTC()
+		if err := p.Store.UpsertPublication(ctx, pub); err != nil {
+			_ = p.Store.FinalizePublishReservation(context.Background(), reservationID, false, nowFn().UTC())
 			return PublishResult{}, err
 		}
 	}
 
-	postVerifySHA, err := headCommitSHA(ctx, mirror.Dir)
-	if err != nil {
-		return PublishResult{}, err
-	}
-	if postVerifySHA != expectedSHA {
-		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-		return PublishResult{}, security.GateBlockedError("mirror HEAD commit changed unexpectedly during verify")
-	}
-	if err := verifyMirrorGitConfigUnchanged(mirror.Dir, origGitCfg, origGitCfgPresent); err != nil {
-		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-		return PublishResult{}, err
+	// Only release pacing reservation on pre-side-effect failure; once push_pending is
+	// entered, the reservation stays held until reconciled or published.
+	enteredExternalEffect := isRecovering
+	publishCommitted := false
+	defer func() {
+		if !publishCommitted && !enteredExternalEffect && reservationID != "" {
+			_ = p.Store.FinalizePublishReservation(context.Background(), reservationID, false, nowFn().UTC())
+		}
+	}()
+
+	// Reconcile any prior ambiguous push/PR state before repeating external side effects.
+	needPush := true
+	needPR := true
+	if isRecovering {
+		reconciler, canReconcile := p.Publisher.(PublisherReconciler)
+		switch pub.State {
+		case domain.PublicationStatePushPending, domain.PublicationStateReconciliationRequired:
+			if !canReconcile {
+				pub.State = domain.PublicationStateReconciliationRequired
+				pub.LastError = "publisher does not support automated reconciliation"
+				pub.UpdatedAt = nowFn().UTC()
+				_ = p.Store.UpsertPublication(ctx, pub)
+				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+				return PublishResult{}, security.GateBlockedError("publication requires manual reconciliation before retrying")
+			}
+			remoteState, ierr := reconciler.InspectBranch(ctx, PushBranchRequest{
+				WorkDir:    mirror.Dir,
+				Remote:     pushRemote,
+				Branch:     branch,
+				BaseBranch: baseBranch,
+			})
+			if ierr != nil {
+				return PublishResult{}, ierr
+			}
+			switch {
+			case remoteState.Exists && pub.ExpectedCommitSHA != "" && remoteState.CommitSHA == pub.ExpectedCommitSHA:
+				pub.State = domain.PublicationStatePushed
+				pub.CommitSHA = remoteState.CommitSHA
+				pub.LastError = ""
+				pub.UpdatedAt = nowFn().UTC()
+				if err := p.Store.UpsertPublication(ctx, pub); err != nil {
+					return PublishResult{}, err
+				}
+				needPush = false
+			case remoteState.Exists:
+				pub.State = domain.PublicationStateReconciliationRequired
+				pub.LastError = "remote branch tip does not match expected commit"
+				pub.UpdatedAt = nowFn().UTC()
+				_ = p.Store.UpsertPublication(ctx, pub)
+				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+				return PublishResult{}, security.GateBlockedError("remote branch diverged from expected commit; manual reconciliation required")
+			default:
+				// Branch does not exist on remote yet; safe to reconstruct commit and push.
+				needPush = true
+			}
+		case domain.PublicationStatePushed:
+			needPush = false
+		case domain.PublicationStatePRPending:
+			if !canReconcile {
+				pub.State = domain.PublicationStateReconciliationRequired
+				pub.LastError = "publisher does not support automated PR reconciliation"
+				pub.UpdatedAt = nowFn().UTC()
+				_ = p.Store.UpsertPublication(ctx, pub)
+				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+				return PublishResult{}, security.GateBlockedError("publication requires manual reconciliation before retrying")
+			}
+			needPush = false
+		case domain.PublicationStatePrepared,
+			domain.PublicationStateReserved,
+			domain.PublicationStatePublished,
+			domain.PublicationStateFailed:
+			// Pre-effect and terminal states are handled before entering recovery.
+		}
+
+		if !needPush && canReconcile {
+			if foundPR, ok, ferr := reconciler.FindOpenPR(ctx, OpenPRRequest{
+				Repo:       effectiveRepo,
+				Remote:     pushRemote,
+				HeadBranch: branch,
+				BaseBranch: baseBranch,
+				Title:      title,
+				Body:       req.Body,
+				Draft:      req.Draft,
+			}); ferr != nil {
+				return PublishResult{}, ferr
+			} else if ok {
+				pub.State = domain.PublicationStatePublished
+				pub.PRID = foundPR.ID
+				pub.PRNumber = foundPR.Number
+				pub.PRURL = foundPR.URL
+				pub.PRDraft = foundPR.Draft
+				pub.LastError = ""
+				pub.UpdatedAt = nowFn().UTC()
+				if err := p.Store.UpsertPublication(ctx, pub); err != nil {
+					return PublishResult{}, err
+				}
+				if reservationID != "" {
+					if err := p.Store.FinalizePublishReservation(ctx, reservationID, true, nowFn().UTC()); err != nil {
+						return PublishResult{}, err
+					}
+				}
+				publishCommitted = true
+				p.recordAudit(now, run.ID, effectiveRepo, branch, "allow", p.Publisher.Name())
+				return publicationToResult(pub, scopeRep.Files), nil
+			}
+		}
 	}
 
-	pushRes, err := p.Publisher.PushBranch(ctx, PushBranchRequest{
-		WorkDir:       mirror.Dir,
-		Remote:        pushRemote,
-		Branch:        branch,
-		BaseBranch:    baseBranch,
-		CommitMessage: title,
-	})
-	if err != nil {
-		p.recordAudit(now, run.ID, effectiveRepo, branch, "error", p.Publisher.Name())
-		return PublishResult{}, err
+	evidence := pub.VerifyEvidence
+	if evidence.PatchSHA256 == "" {
+		evidence = domain.VerifyEvidence{
+			BaseCommit:  baseCommit,
+			PatchSHA256: patchSHA,
+			Verified:    false,
+		}
 	}
-	if strings.TrimSpace(pushRes.CommitSHA) != expectedSHA {
-		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-		return PublishResult{}, security.GateBlockedError("pushed commit SHA does not match verified commit")
+	if needPush {
+		var expectedSHA string
+		// Checkout feature branch, apply diff, verify tree, and commit deterministically
+		// using the persisted CommitTimestamp BEFORE running verify or pushing so retries
+		// produce the exact same Git commit SHA for safe remote reconciliation.
+		if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "checkout", "-q", "-B", branch); err != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "mirror_checkout_failed", nowFn().UTC())
+			return PublishResult{}, security.UpstreamFailedError("cannot prepare target branch in mirror")
+		}
+		if err := applyPatchClean(ctx, mirror.Dir, patch); err != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "patch_apply_failed", nowFn().UTC())
+			return PublishResult{}, err
+		}
+		if err := security.VerifyWorkspaceNoSymlinkEscape(mirror.Dir); err != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "symlink_blocked", nowFn().UTC())
+			return PublishResult{}, err
+		}
+		if err := sandbox.VerifyCleanWorkspaceTree(mirror.Dir); err != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "workspace_unclean", nowFn().UTC())
+			return PublishResult{}, err
+		}
+		if _, err := runIsolatedGitCmd(ctx, mirror.Dir, nil, "add", "-A"); err != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "git_stage_failed", nowFn().UTC())
+			return PublishResult{}, security.UpstreamFailedError("cannot stage patched files in mirror")
+		}
+		commitEnv := []string{
+			"GIT_AUTHOR_NAME=oap",
+			"GIT_AUTHOR_EMAIL=oap@local",
+			"GIT_COMMITTER_NAME=oap",
+			"GIT_COMMITTER_EMAIL=oap@local",
+			"GIT_AUTHOR_DATE=" + commitTimestamp,
+			"GIT_COMMITTER_DATE=" + commitTimestamp,
+		}
+		if _, err := runIsolatedGitCmd(ctx, mirror.Dir, commitEnv,
+			"commit", "-q", "--no-verify", "-m", title,
+		); err != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "git_commit_failed", nowFn().UTC())
+			return PublishResult{}, security.UpstreamFailedError("cannot commit patched changes in mirror")
+		}
+		// Reject any .gitignore-induced verify-to-commit divergence before running verify or pushing.
+		statusOut, serr := runIsolatedGitCmd(ctx, mirror.Dir, nil, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching")
+		if serr != nil || len(bytes.TrimSpace(statusOut)) > 0 {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "gitignore_divergence", nowFn().UTC())
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, security.PathDeniedError("mirror working tree contains uncommitted or ignored patch artifacts")
+		}
+		expectedSHA, err = headCommitSHA(ctx, mirror.Dir)
+		if err != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "head_sha_failed", nowFn().UTC())
+			return PublishResult{}, err
+		}
+		origGitCfg, origGitCfgPresent, cfgReadErr := readMirrorGitConfig(mirror.Dir)
+		if cfgReadErr != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "git_config_unreadable", nowFn().UTC())
+			return PublishResult{}, cfgReadErr
+		}
+
+		if len(verifyCmds) > 0 && !pub.Verified {
+			evidence, err = sandbox.VerifyPatch(ctx, verifyRunner, sandbox.VerifyPatchSpec{
+				RunID:       run.ID,
+				BaseRepoDir: mirror.Dir,
+				BaseCommit:  baseCommit,
+				RepoConfig:  verifyPrepCfg,
+				Patch:       patch,
+				Commands:    verifyCmds,
+				Timeout:     req.VerifyTimeout,
+				Backstop:    backstop,
+			})
+			if err != nil {
+				p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "verify_failed", nowFn().UTC())
+				p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+				return PublishResult{}, err
+			}
+		}
+
+		postVerifySHA, err := headCommitSHA(ctx, mirror.Dir)
+		if err != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "post_verify_sha_failed", nowFn().UTC())
+			return PublishResult{}, err
+		}
+		if postVerifySHA != expectedSHA {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "mirror_head_changed", nowFn().UTC())
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, security.GateBlockedError("mirror HEAD commit changed unexpectedly during verify")
+		}
+		if err := verifyMirrorGitConfigUnchanged(mirror.Dir, origGitCfg, origGitCfgPresent); err != nil {
+			p.markPublicationFailedIfPreEffect(ctx, &pub, enteredExternalEffect, "mirror_config_changed", nowFn().UTC())
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, err
+		}
+
+		// Persist push_pending with deterministic ExpectedCommitSHA BEFORE issuing PushBranch.
+		pub.ExpectedCommitSHA = expectedSHA
+		pub.Verified = evidence.Verified
+		pub.VerifyEvidence = evidence
+		pub.State = domain.PublicationStatePushPending
+		pub.LastError = ""
+		pub.UpdatedAt = nowFn().UTC()
+		if err := p.Store.UpsertPublication(ctx, pub); err != nil {
+			return PublishResult{}, err
+		}
+		enteredExternalEffect = true
+
+		pushRes, err := p.Publisher.PushBranch(ctx, PushBranchRequest{
+			WorkDir:       mirror.Dir,
+			Remote:        pushRemote,
+			Branch:        branch,
+			BaseBranch:    baseBranch,
+			CommitMessage: title,
+		})
+		if err != nil {
+			pub.LastError = "push_branch_failed"
+			pub.UpdatedAt = nowFn().UTC()
+			_ = p.Store.UpsertPublication(ctx, pub)
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "error", p.Publisher.Name())
+			return PublishResult{}, err
+		}
+		if strings.TrimSpace(pushRes.CommitSHA) != expectedSHA {
+			pub.State = domain.PublicationStateReconciliationRequired
+			pub.LastError = "pushed_sha_mismatch"
+			pub.UpdatedAt = nowFn().UTC()
+			_ = p.Store.UpsertPublication(ctx, pub)
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, security.GateBlockedError("pushed commit SHA does not match verified commit")
+		}
+
+		pub.CommitSHA = pushRes.CommitSHA
+		pub.State = domain.PublicationStatePushed
+		pub.LastError = ""
+		pub.UpdatedAt = nowFn().UTC()
+		if err := p.Store.UpsertPublication(ctx, pub); err != nil {
+			return PublishResult{}, err
+		}
 	}
 
-	prRes, err := p.Publisher.OpenPR(ctx, OpenPRRequest{
-		Repo:       effectiveRepo,
-		Remote:     pushRemote,
-		HeadBranch: branch,
-		BaseBranch: baseBranch,
-		Title:      title,
-		Body:       req.Body,
-		Draft:      req.Draft,
-	})
-	if err != nil {
-		p.recordAudit(now, run.ID, effectiveRepo, branch, "error", p.Publisher.Name())
-		return PublishResult{}, err
+	var prRes PRResult
+	if needPR {
+		pub.State = domain.PublicationStatePRPending
+		pub.LastError = ""
+		pub.UpdatedAt = nowFn().UTC()
+		if err := p.Store.UpsertPublication(ctx, pub); err != nil {
+			return PublishResult{}, err
+		}
+		enteredExternalEffect = true
+
+		prRes, err = p.Publisher.OpenPR(ctx, OpenPRRequest{
+			Repo:       effectiveRepo,
+			Remote:     pushRemote,
+			HeadBranch: branch,
+			BaseBranch: baseBranch,
+			Title:      title,
+			Body:       req.Body,
+			Draft:      req.Draft,
+		})
+		if err != nil {
+			pub.LastError = "open_pr_failed"
+			pub.UpdatedAt = nowFn().UTC()
+			_ = p.Store.UpsertPublication(ctx, pub)
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "error", p.Publisher.Name())
+			return PublishResult{}, err
+		}
+
+		pub.PRID = prRes.ID
+		pub.PRNumber = prRes.Number
+		pub.PRURL = prRes.URL
+		pub.PRDraft = prRes.Draft
+		pub.State = domain.PublicationStatePublished
+		pub.LastError = ""
+		pub.UpdatedAt = nowFn().UTC()
+		if err := p.Store.UpsertPublication(ctx, pub); err != nil {
+			return PublishResult{}, err
+		}
 	}
 
-	if err := p.Store.FinalizePublishReservation(ctx, reservationID, true, now); err != nil {
-		return PublishResult{}, err
+	if reservationID != "" {
+		if err := p.Store.FinalizePublishReservation(ctx, reservationID, true, nowFn().UTC()); err != nil {
+			return PublishResult{}, err
+		}
 	}
 	publishCommitted = true
 	p.recordAudit(now, run.ID, effectiveRepo, branch, "allow", p.Publisher.Name())
 
+	return publicationToResult(pub, scopeRep.Files), nil
+}
+
+func publicationToResult(pub domain.Publication, files []string) PublishResult {
 	return PublishResult{
-		RunID:          run.ID,
-		Mode:           mode,
-		Publisher:      p.Publisher.Name(),
-		BaseCommit:     baseCommit,
-		IntentDigest:   intentDigest,
-		Files:          scopeRep.Files,
-		Branch:         pushRes.Branch,
-		CommitSHA:      pushRes.CommitSHA,
-		PR:             prRes,
-		Verified:       evidence.Verified,
-		VerifyEvidence: evidence,
-	}, nil
+		PublicationID:  pub.ID,
+		State:          pub.State,
+		RunID:          pub.RunID,
+		Mode:           pub.Mode,
+		Publisher:      pub.Publisher,
+		BaseCommit:     pub.BaseCommit,
+		IntentDigest:   pub.IntentDigest,
+		Files:          files,
+		Branch:         pub.HeadBranch,
+		CommitSHA:      pub.CommitSHA,
+		PR:             PRResult{ID: pub.PRID, Number: pub.PRNumber, URL: pub.PRURL, Draft: pub.PRDraft, HeadBranch: pub.HeadBranch, BaseBranch: pub.BaseBranch},
+		Verified:       pub.Verified,
+		VerifyEvidence: pub.VerifyEvidence,
+	}
+}
+
+func (p *PublishPipeline) markPublicationFailed(ctx context.Context, pub *domain.Publication, reason string, at time.Time) {
+	if pub == nil || pub.ID == "" {
+		return
+	}
+	pub.State = domain.PublicationStateFailed
+	pub.LastError = reason
+	pub.UpdatedAt = at
+	_ = p.Store.UpsertPublication(ctx, *pub)
+}
+
+func (p *PublishPipeline) markPublicationFailedIfPreEffect(ctx context.Context, pub *domain.Publication, enteredExternalEffect bool, reason string, at time.Time) {
+	if enteredExternalEffect {
+		return
+	}
+	p.markPublicationFailed(ctx, pub, reason, at)
+}
+
+func newPublicationID() (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", security.InvalidInputError("cannot generate publication identifier")
+	}
+	return "pub-" + hex.EncodeToString(raw[:]), nil
 }
 
 func evaluateMonotonicScope(patch []byte, denied []string, allowLayers ...[]string) (gate.ScopeReport, error) {

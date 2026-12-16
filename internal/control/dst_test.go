@@ -146,3 +146,158 @@ func TestDeterministicSimulationControlReplay(t *testing.T) {
 		_ = st.Close()
 	}
 }
+
+func TestDeterministicSimulationWorkerLeaseLifecycle(t *testing.T) {
+	seeds := simSeeds(t)
+	ctx := context.Background()
+
+	for seed := 1; seed <= seeds; seed++ {
+		rng := rand.New(rand.NewPCG(uint64(seed)^0x9e3779b97f4a7c15, uint64(seed))) //nolint:gosec // deterministic DST seed PRNG (2026-12-16)
+		st, err := store.OpenSQLite(t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+		grace := 30 * time.Second
+		runID := fmt.Sprintf("sim-lease-%d", seed)
+		workerID := fmt.Sprintf("w-sim-%d", seed%3)
+		leaseID := fmt.Sprintf("lease-%d-0", seed)
+
+		run := domain.Run{
+			ID:        runID,
+			Mode:      domain.RunModeCraft,
+			Status:    domain.RunStatusPending,
+			Repo:      "org/sim",
+			Harness:   "exec",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		job := store.QueuedJobRecord{
+			RunID:      runID,
+			Mode:       domain.RunModeCraft,
+			Repo:       "org/sim",
+			Harness:    "exec",
+			Command:    []string{"true"},
+			State:      "queued",
+			EnqueuedAt: now,
+		}
+		if err := st.CreateQueuedRuns(ctx, []domain.Run{run}, []store.QueuedJobRecord{job}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := st.LeaseQueuedJob(ctx, runID, workerID, leaseID, now); err != nil || !ok {
+			t.Fatalf("seed=%d LeaseQueuedJob failed: ok=%v err=%v", seed, ok, err)
+		}
+		if err := st.MarkLeasedRunRunning(ctx, runID, workerID, leaseID, now); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			maxWorkerSeq int64
+			persistedCnt int
+			leaseAlive   = true
+			disconnected = false
+			expiresAt    time.Time
+		)
+
+		for step := 0; step < 25 && leaseAlive; step++ {
+			switch rng.IntN(4) {
+			case 0: // Emit new or replayed event seq.
+				var seq int64
+				if maxWorkerSeq > 0 && rng.IntN(2) == 0 {
+					seq = int64(rng.IntN(int(maxWorkerSeq)) + 1) // replay
+				} else {
+					seq = maxWorkerSeq + 1
+				}
+				applied, aerr := st.AppendWorkerEventDedup(ctx, runID, workerID, leaseID, seq, domain.Event{
+					ID:        fmt.Sprintf("ev-%d-%d-%d", seed, step, seq),
+					RunID:     runID,
+					Type:      "log",
+					Timestamp: now,
+					Summary:   fmt.Sprintf("seq-%d", seq),
+				})
+				if aerr != nil {
+					t.Fatalf("seed=%d step=%d AppendWorkerEventDedup failed: %v", seed, step, aerr)
+				}
+				if seq <= maxWorkerSeq {
+					if applied {
+						t.Fatalf("seed=%d step=%d: replayed seq %d <= %d was applied twice", seed, step, seq, maxWorkerSeq)
+					}
+				} else {
+					if !applied {
+						t.Fatalf("seed=%d step=%d: fresh seq %d was not applied", seed, step, seq)
+					}
+					maxWorkerSeq = seq
+					persistedCnt++
+				}
+
+			case 1: // Transient disconnect within grace.
+				if !disconnected {
+					expiresAt = now.Add(grace)
+					if err := st.SetWorkerLeasesExpiry(ctx, workerID, []string{leaseID}, expiresAt); err != nil {
+						t.Fatal(err)
+					}
+					disconnected = true
+				}
+				// Advance time strictly inside grace and verify ExpireStaleLeases NEVER reaps early.
+				probe := now.Add(5 * time.Second)
+				if probe.Before(expiresAt) {
+					now = probe
+					_, expiredIDs, eerr := st.ExpireStaleLeases(ctx, now)
+					if eerr != nil {
+						t.Fatal(eerr)
+					}
+					if len(expiredIDs) > 0 {
+						t.Fatalf("seed=%d step=%d: lease reaped prematurely at %v < %v", seed, step, now, expiresAt)
+					}
+				}
+
+			case 2: // Reconnect and claim lease.
+				if disconnected {
+					accepted, rejected, _, rerr := st.ResumeWorkerLeases(ctx, workerID, []string{leaseID}, time.Time{}, now)
+					if rerr != nil {
+						t.Fatal(rerr)
+					}
+					if now.Before(expiresAt) {
+						if len(accepted) != 1 || len(rejected) != 0 {
+							t.Fatalf("seed=%d step=%d: expected unexpired lease resume accepted, got acc=%d rej=%d", seed, step, len(accepted), len(rejected))
+						}
+						disconnected = false
+						expiresAt = time.Time{}
+					} else {
+						if len(accepted) != 0 || len(rejected) != 1 {
+							t.Fatalf("seed=%d step=%d: expected expired lease resume rejected, got acc=%d rej=%d", seed, step, len(accepted), len(rejected))
+						}
+						leaseAlive = false
+					}
+				}
+
+			case 3: // Advance clock past expiry if disconnected.
+				if disconnected {
+					now = expiresAt.Add(time.Second)
+					_, expiredIDs, eerr := st.ExpireStaleLeases(ctx, now)
+					if eerr != nil {
+						t.Fatal(eerr)
+					}
+					if len(expiredIDs) != 1 || expiredIDs[0] != runID {
+						t.Fatalf("seed=%d step=%d: expected expired run %s, got %v", seed, step, runID, expiredIDs)
+					}
+					r, _, _ := st.GetRun(ctx, runID)
+					if r.Status != domain.RunStatusFailed {
+						t.Fatalf("seed=%d step=%d: expected expired running lease status=failed, got %q", seed, step, r.Status)
+					}
+					leaseAlive = false
+				}
+			}
+		}
+
+		evs, err := st.ListEvents(ctx, runID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(evs) != persistedCnt {
+			t.Fatalf("seed=%d: expected exactly %d persisted unique events, got %d", seed, persistedCnt, len(evs))
+		}
+		_ = st.Close()
+	}
+}

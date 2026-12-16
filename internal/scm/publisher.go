@@ -85,6 +85,19 @@ type CommentRequest struct {
 	Body     string `json:"body"`
 }
 
+// RemoteBranchState reports the observed remote branch tip commit SHA during crash recovery.
+type RemoteBranchState struct {
+	Exists    bool   `json:"exists"`
+	CommitSHA string `json:"commit_sha,omitempty"`
+}
+
+// PublisherReconciler is optionally implemented by publishers that can inspect observed remote
+// branch and PR state before repeating external side effects after a crash.
+type PublisherReconciler interface {
+	InspectBranch(ctx context.Context, req PushBranchRequest) (RemoteBranchState, error)
+	FindOpenPR(ctx context.Context, req OpenPRRequest) (PRResult, bool, error)
+}
+
 // Publisher abstracts host-only git mirrors, branch pushes, PR creation, and comments.
 type Publisher interface {
 	Name() string

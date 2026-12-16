@@ -57,6 +57,9 @@ type Store interface {
 	CountOutboundEventsSince(ctx context.Context, channel string, since time.Time) (int, error)
 	ReservePublish(ctx context.Context, reservationID, runID, channel, intentDigest string, mode domain.RunMode, budget *domain.PacingBudget, now time.Time) error
 	FinalizePublishReservation(ctx context.Context, reservationID string, committed bool, at time.Time) error
+	UpsertPublication(ctx context.Context, pub domain.Publication) error
+	GetPublicationByIntent(ctx context.Context, intentDigest string) (domain.Publication, bool, error)
+	ListPublications(ctx context.Context, runID string) ([]domain.Publication, error)
 	GetGateStats(ctx context.Context, runID string) (domain.GateStats, error)
 	ListChildRuns(ctx context.Context, parentRunID string) ([]domain.Run, error)
 	UpsertSchedule(ctx context.Context, sched domain.Schedule) error
@@ -79,6 +82,11 @@ type Store interface {
 	CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, at time.Time) error
 	CancelRunIfUnleased(ctx context.Context, runID, summary string, at time.Time) (bool, string, string, domain.Run, bool, error)
 	CleanupWorkerLeases(ctx context.Context, workerID string, leaseIDs []string, at time.Time) ([]QueuedJobRecord, error)
+	SetWorkerLeasesExpiry(ctx context.Context, workerID string, leaseIDs []string, expiresAt time.Time) error
+	ResumeWorkerLeases(ctx context.Context, workerID string, claimedLeaseIDs []string, newExpiresAt, now time.Time) (accepted []QueuedJobRecord, rejected []string, requeued []QueuedJobRecord, err error)
+	ExpireStaleLeases(ctx context.Context, now time.Time) (requeued []QueuedJobRecord, expiredRunIDs []string, err error)
+	AppendWorkerEventDedup(ctx context.Context, runID, workerID, leaseID string, workerSeq int64, event domain.Event) (applied bool, err error)
+	BlockLeasedRun(ctx context.Context, runID, workerID, leaseID, summary string, at time.Time) error
 	SaveSnapshot(ctx context.Context, snap domain.RunSnapshot) error
 	GetSnapshot(ctx context.Context, runID string) (domain.RunSnapshot, bool, error)
 	SaveBenchReport(ctx context.Context, report domain.BenchReport) error

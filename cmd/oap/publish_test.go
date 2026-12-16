@@ -471,3 +471,109 @@ allowed_paths:
 		t.Fatalf("expected 0 host HTTP hits after clean Docker verify, got %d", hostHits)
 	}
 }
+
+func TestPublishStatusAndResumeCLIEndToEnd(t *testing.T) {
+	repoDir, bareRemote := setupTestRepoAndRemote(t, "")
+	stateDir := t.TempDir()
+	recordsDir := filepath.Join(t.TempDir(), "records-readonly")
+	if err := os.MkdirAll(recordsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.OpenSQLite(stateDir, security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	patch := []byte("diff --git a/internal/ok.txt b/internal/ok.txt\n--- a/internal/ok.txt\n+++ b/internal/ok.txt\n@@ -1 +1 @@\n-v1\n+resumed\n")
+	if err := st.CreateRun(context.Background(), domain.Run{
+		ID:        "run-cli-res",
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusSucceeded,
+		Repo:      repoDir,
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveDiff(context.Background(), "run-cli-res", patch); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// Make recordsDir read-only so PushBranch succeeds and OpenPR fails mid-publish (pr_pending).
+	if err := os.Chmod(recordsDir, 0o500); err != nil { //nolint:gosec // test temp directory read-only fault injection (2026-12-16)
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(recordsDir, 0o700) }() //nolint:gosec // restore test temp directory permissions for cleanup (2026-12-16)
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{
+		"--json", "publish",
+		"--run", "run-cli-res",
+		"--state-dir", stateDir,
+		"--repo", repoDir,
+		"--remote", bareRemote,
+		"--branch", "oap/run-cli-res",
+		"--title", "resumable PR",
+		"--records-dir", recordsDir,
+	}, &out, &errOut); code == 0 {
+		t.Fatalf("expected publish to fail at OpenPR with read-only recordsDir, stdout=%s", out.String())
+	}
+
+	// `oap publish status` must expose the persisted pr_pending state and pushed commit SHA.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{
+		"--json", "publish", "status", "--run", "run-cli-res", "--state-dir", stateDir,
+	}, &out, &errOut); code != 0 {
+		t.Fatalf("publish status failed: %s", errOut.String())
+	}
+	var midPubs []domain.Publication
+	if err := json.Unmarshal(out.Bytes(), &midPubs); err != nil {
+		t.Fatalf("decode publish status failed: %v\nout=%s", err, out.String())
+	}
+	if len(midPubs) != 1 || midPubs[0].State != domain.PublicationStatePRPending || midPubs[0].CommitSHA == "" {
+		t.Fatalf("expected 1 pr_pending publication with CommitSHA, got %+v", midPubs)
+	}
+	pushedSHA := midPubs[0].CommitSHA
+
+	// Restore recordsDir and resume WITHOUT repeating --repo/--remote/--branch/--title.
+	if err := os.Chmod(recordsDir, 0o700); err != nil { //nolint:gosec // restore test temp directory permissions before resume (2026-12-16)
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{
+		"--json", "publish", "resume",
+		"--run", "run-cli-res",
+		"--state-dir", stateDir,
+		"--records-dir", recordsDir,
+	}, &out, &errOut); code != 0 {
+		t.Fatalf("publish resume failed: %s", errOut.String())
+	}
+	var resumed scm.PublishResult
+	if err := json.Unmarshal(out.Bytes(), &resumed); err != nil {
+		t.Fatalf("decode publish resume failed: %v\nout=%s", err, out.String())
+	}
+	if resumed.State != domain.PublicationStatePublished || resumed.CommitSHA != pushedSHA || resumed.PR.URL == "" {
+		t.Fatalf("unexpected resumed publish result: %+v (want commit %s)", resumed, pushedSHA)
+	}
+
+	// Confirm `oap publish status` now shows published.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{
+		"--json", "publish", "status", "--run", "run-cli-res", "--state-dir", stateDir,
+	}, &out, &errOut); code != 0 {
+		t.Fatalf("final publish status failed: %s", errOut.String())
+	}
+	var finalPubs []domain.Publication
+	if err := json.Unmarshal(out.Bytes(), &finalPubs); err != nil {
+		t.Fatal(err)
+	}
+	if len(finalPubs) != 1 || finalPubs[0].State != domain.PublicationStatePublished || finalPubs[0].PRURL == "" {
+		t.Fatalf("expected final published record, got %+v", finalPubs)
+	}
+}

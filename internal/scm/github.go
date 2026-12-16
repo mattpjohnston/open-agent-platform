@@ -52,7 +52,10 @@ func (g *GitHubPublisher) resolveToken(ctx context.Context) (string, error) {
 	return strings.TrimSpace(g.Token), nil
 }
 
-var _ Publisher = (*GitHubPublisher)(nil)
+var (
+	_ Publisher           = (*GitHubPublisher)(nil)
+	_ PublisherReconciler = (*GitHubPublisher)(nil)
+)
 
 // Name returns "github".
 func (g *GitHubPublisher) Name() string {
@@ -228,6 +231,65 @@ func (g *GitHubPublisher) Comment(ctx context.Context, req CommentRequest) error
 	return g.postJSON(ctx, endpointPath, payload, nil)
 }
 
+// InspectBranch observes refs/heads/<branch> on the remote via host-only GIT_ASKPASS ls-remote.
+func (g *GitHubPublisher) InspectBranch(ctx context.Context, req PushBranchRequest) (RemoteBranchState, error) {
+	if err := validateRemoteTarget(req.Remote); err != nil {
+		return RemoteBranchState{}, err
+	}
+	if err := validateRefName(req.Branch); err != nil {
+		return RemoteBranchState{}, err
+	}
+	out, err := g.runGitWithHostAskpassOutput(ctx, req.WorkDir, req.Remote, "ls-remote", "--heads", req.Remote, "refs/heads/"+req.Branch)
+	if err != nil {
+		return RemoteBranchState{}, security.UpstreamFailedError("failed to inspect remote branch state")
+	}
+	return parseLsRemoteBranch(out, req.Branch), nil
+}
+
+// FindOpenPR queries GitHub/GHES for an existing open pull request matching head and base branches.
+func (g *GitHubPublisher) FindOpenPR(ctx context.Context, req OpenPRRequest) (PRResult, bool, error) {
+	owner, repoName, err := validateGitHubRepoSlug(g.pickRepo(req.Repo))
+	if err != nil {
+		return PRResult{}, false, err
+	}
+	if err := validateRefName(req.HeadBranch); err != nil {
+		return PRResult{}, false, err
+	}
+	if err := validateRefName(req.BaseBranch); err != nil {
+		return PRResult{}, false, err
+	}
+	q := url.Values{}
+	q.Set("head", owner+":"+req.HeadBranch)
+	q.Set("base", req.BaseBranch)
+	q.Set("state", "open")
+	endpointPath := fmt.Sprintf("/repos/%s/%s/pulls?%s", owner, repoName, q.Encode())
+
+	var apiResp []struct {
+		ID      int64  `json:"id"`
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+		Draft   bool   `json:"draft"`
+	}
+	if err := g.doJSON(ctx, http.MethodGet, endpointPath, nil, &apiResp); err != nil {
+		return PRResult{}, false, err
+	}
+	if len(apiResp) == 0 {
+		return PRResult{}, false, nil
+	}
+	backstop := g.effectiveBackstop()
+	if err := backstop.Check([]byte(apiResp[0].HTMLURL)); err != nil {
+		return PRResult{}, false, err
+	}
+	return PRResult{
+		ID:         fmt.Sprintf("%d", apiResp[0].Number),
+		Number:     apiResp[0].Number,
+		URL:        apiResp[0].HTMLURL,
+		Draft:      apiResp[0].Draft,
+		HeadBranch: req.HeadBranch,
+		BaseBranch: req.BaseBranch,
+	}, true, nil
+}
+
 func (g *GitHubPublisher) pickRepo(repo string) string {
 	if strings.TrimSpace(repo) != "" {
 		return strings.TrimSpace(repo)
@@ -265,27 +327,32 @@ func (g *GitHubPublisher) resolveRemote(repo, remote string) (string, error) {
 }
 
 func (g *GitHubPublisher) runGitWithHostAskpass(ctx context.Context, dir, remote string, args ...string) error {
+	_, err := g.runGitWithHostAskpassOutput(ctx, dir, remote, args...)
+	return err
+}
+
+func (g *GitHubPublisher) runGitWithHostAskpassOutput(ctx context.Context, dir, remote string, args ...string) ([]byte, error) {
 	var extraEnv []string
 	gitArgs := append([]string{"-c", "http.followRedirects=false"}, args...)
 	lowerRemote := strings.ToLower(remote)
 	if strings.HasPrefix(lowerRemote, "https://") || strings.HasPrefix(lowerRemote, "http://") {
 		token, err := g.resolveToken(ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if token != "" {
 			if strings.HasPrefix(lowerRemote, "http://") && !isLoopbackHTTPURL(remote) {
-				return security.AuthDeniedError("refusing credential injection over non-loopback http remote")
+				return nil, security.AuthDeniedError("refusing credential injection over non-loopback http remote")
 			}
 			askDir, err := os.MkdirTemp("", "oap-askpass-")
 			if err != nil {
-				return security.InvalidInputError("cannot create askpass helper directory")
+				return nil, security.InvalidInputError("cannot create askpass helper directory")
 			}
 			defer func() { _ = os.RemoveAll(askDir) }()
 			scriptPath := filepath.Join(askDir, "askpass.sh")
 			const scriptBody = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"x-access-token\" ;;\n  *) printf '%s\\n' \"$OAP_GIT_ASKPASS_TOKEN\" ;;\nesac\n"
 			if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // owner-only temporary GIT_ASKPASS helper script (2026-12-11)
-				return security.InvalidInputError("cannot write askpass helper")
+				return nil, security.InvalidInputError("cannot write askpass helper")
 			}
 			extraEnv = []string{
 				"GIT_ASKPASS=" + scriptPath,
@@ -294,11 +361,14 @@ func (g *GitHubPublisher) runGitWithHostAskpass(ctx context.Context, dir, remote
 			}
 		}
 	}
-	_, err := runIsolatedGitCmd(ctx, dir, extraEnv, gitArgs...)
-	return err
+	return runIsolatedGitCmd(ctx, dir, extraEnv, gitArgs...)
 }
 
 func (g *GitHubPublisher) postJSON(ctx context.Context, relPath string, reqBody, out any) error {
+	return g.doJSON(ctx, http.MethodPost, relPath, reqBody, out)
+}
+
+func (g *GitHubPublisher) doJSON(ctx context.Context, method, relPath string, reqBody, out any) error {
 	rawBase := defaultGitHubAPIURL
 	if g != nil && strings.TrimSpace(g.APIBaseURL) != "" {
 		rawBase = strings.TrimRight(strings.TrimSpace(g.APIBaseURL), "/")
@@ -314,18 +384,24 @@ func (g *GitHubPublisher) postJSON(ctx context.Context, relPath string, reqBody,
 		return security.AuthDeniedError("github api_base_url requires https outside loopback tests")
 	}
 
-	rawJSON, err := json.Marshal(reqBody)
-	if err != nil {
-		return security.InvalidInputError("cannot marshal github api payload")
+	var bodyReader io.Reader
+	if reqBody != nil {
+		rawJSON, merr := json.Marshal(reqBody)
+		if merr != nil {
+			return security.InvalidInputError("cannot marshal github api payload")
+		}
+		bodyReader = bytes.NewReader(rawJSON)
 	}
 
 	targetURL := rawBase + relPath
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(rawJSON))
+	httpReq, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
 	if err != nil {
 		return security.InvalidInputError("cannot construct github api request")
 	}
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
-	httpReq.Header.Set("Content-Type", "application/json")
+	if reqBody != nil {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
 	httpReq.Header.Set("User-Agent", "oap-scm")
 	tok, err := g.resolveToken(ctx)
 	if err != nil {

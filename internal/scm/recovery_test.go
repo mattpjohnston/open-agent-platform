@@ -1,0 +1,492 @@
+package scm_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/scm"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
+)
+
+type faultInjectPublisher struct {
+	inner            *scm.GitLocalPublisher
+	failBeforePush   atomic.Bool
+	failAfterPush    atomic.Bool
+	failBeforeOpenPR atomic.Bool
+	failAfterOpenPR  atomic.Bool
+	pushCalls        atomic.Int32
+	openPRCalls      atomic.Int32
+	inspectCalls     atomic.Int32
+	findPRCalls      atomic.Int32
+}
+
+func (f *faultInjectPublisher) Name() string { return f.inner.Name() }
+
+func (f *faultInjectPublisher) FetchMirror(ctx context.Context, req scm.FetchMirrorRequest) (*scm.MirrorWorkspace, error) {
+	return f.inner.FetchMirror(ctx, req)
+}
+
+func (f *faultInjectPublisher) PushBranch(ctx context.Context, req scm.PushBranchRequest) (scm.PushResult, error) {
+	if f.failBeforePush.Swap(false) {
+		return scm.PushResult{}, security.UpstreamFailedError("simulated crash before PushBranch")
+	}
+	f.pushCalls.Add(1)
+	res, err := f.inner.PushBranch(ctx, req)
+	if err != nil {
+		return res, err
+	}
+	if f.failAfterPush.Swap(false) {
+		return scm.PushResult{}, security.UpstreamFailedError("simulated crash immediately after PushBranch")
+	}
+	return res, nil
+}
+
+func (f *faultInjectPublisher) OpenPR(ctx context.Context, req scm.OpenPRRequest) (scm.PRResult, error) {
+	if f.failBeforeOpenPR.Swap(false) {
+		return scm.PRResult{}, security.UpstreamFailedError("simulated crash before OpenPR")
+	}
+	f.openPRCalls.Add(1)
+	res, err := f.inner.OpenPR(ctx, req)
+	if err != nil {
+		return res, err
+	}
+	if f.failAfterOpenPR.Swap(false) {
+		return scm.PRResult{}, security.UpstreamFailedError("simulated crash immediately after OpenPR")
+	}
+	return res, nil
+}
+
+func (f *faultInjectPublisher) Comment(ctx context.Context, req scm.CommentRequest) error {
+	return f.inner.Comment(ctx, req)
+}
+
+func (f *faultInjectPublisher) InspectBranch(ctx context.Context, req scm.PushBranchRequest) (scm.RemoteBranchState, error) {
+	f.inspectCalls.Add(1)
+	return f.inner.InspectBranch(ctx, req)
+}
+
+func (f *faultInjectPublisher) FindOpenPR(ctx context.Context, req scm.OpenPRRequest) (scm.PRResult, bool, error) {
+	f.findPRCalls.Add(1)
+	return f.inner.FindOpenPR(ctx, req)
+}
+
+// nonReconcilableFaultPublisher deliberately does NOT implement scm.PublisherReconciler.
+type nonReconcilableFaultPublisher struct {
+	inner         *scm.GitLocalPublisher
+	failAfterPush atomic.Bool
+	pushCalls     atomic.Int32
+}
+
+func (n *nonReconcilableFaultPublisher) Name() string { return "command" }
+func (n *nonReconcilableFaultPublisher) FetchMirror(ctx context.Context, req scm.FetchMirrorRequest) (*scm.MirrorWorkspace, error) {
+	return n.inner.FetchMirror(ctx, req)
+}
+func (n *nonReconcilableFaultPublisher) PushBranch(ctx context.Context, req scm.PushBranchRequest) (scm.PushResult, error) {
+	n.pushCalls.Add(1)
+	res, err := n.inner.PushBranch(ctx, req)
+	if err != nil {
+		return res, err
+	}
+	if n.failAfterPush.Swap(false) {
+		return scm.PushResult{}, security.UpstreamFailedError("simulated crash after non-reconcilable push")
+	}
+	return res, nil
+}
+func (n *nonReconcilableFaultPublisher) OpenPR(ctx context.Context, req scm.OpenPRRequest) (scm.PRResult, error) {
+	return n.inner.OpenPR(ctx, req)
+}
+func (n *nonReconcilableFaultPublisher) Comment(ctx context.Context, req scm.CommentRequest) error {
+	return n.inner.Comment(ctx, req)
+}
+
+func setupRecoveryBareRepoAndPatch(t *testing.T) (bareDir string, patch []byte) {
+	t.Helper()
+	bareDir = filepath.Join(t.TempDir(), "origin.git")
+	workDir := filepath.Join(t.TempDir(), "seed")
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		c := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git command (2026-12-16)
+		c.Dir = dir
+		c.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=seed",
+			"GIT_AUTHOR_EMAIL=seed@local",
+			"GIT_COMMITTER_NAME=seed",
+			"GIT_COMMITTER_EMAIL=seed@local",
+		)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	if err := os.MkdirAll(bareDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGit(bareDir, "init", "--bare", "-q", "-b", "main")
+	runGit(workDir, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workDir, "app.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workDir, "add", "app.txt")
+	runGit(workDir, "commit", "-q", "-m", "initial")
+	runGit(workDir, "remote", "add", "origin", bareDir)
+	runGit(workDir, "push", "-q", "origin", "main:main")
+	patch = []byte("diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-v1\n+v2\n")
+	return bareDir, patch
+}
+
+func setupCrashRecoveryPublishFixture(t *testing.T, runID string) (st *store.SQLiteStore, bareDir, recordsDir string, now time.Time) {
+	t.Helper()
+	bareDir, patch := setupRecoveryBareRepoAndPatch(t)
+	now = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.CreateRun(context.Background(), domain.Run{
+		ID:        runID,
+		Mode:      domain.RunModeChore,
+		Status:    domain.RunStatusSucceeded,
+		Repo:      "org/recover-repo",
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveDiff(context.Background(), runID, patch); err != nil {
+		t.Fatal(err)
+	}
+	recordsDir = filepath.Join(t.TempDir(), "pr-records")
+	return st, bareDir, recordsDir, now
+}
+
+func TestPublishCrashRecoveryAllFaultPointsAndIdempotentReplay(t *testing.T) {
+	cases := []struct {
+		name            string
+		configureFault  func(*faultInjectPublisher)
+		wantPushCalls   int32
+		wantOpenPRCalls int32
+		wantInspectMin  int32
+		wantFindPRMin   int32
+		wantMidPubState domain.PublicationState
+	}{
+		{
+			name:            "crash_before_push",
+			configureFault:  func(f *faultInjectPublisher) { f.failBeforePush.Store(true) },
+			wantPushCalls:   1,
+			wantOpenPRCalls: 1,
+			wantInspectMin:  1,
+			wantMidPubState: domain.PublicationStatePushPending,
+		},
+		{
+			name:            "crash_after_push",
+			configureFault:  func(f *faultInjectPublisher) { f.failAfterPush.Store(true) },
+			wantPushCalls:   1,
+			wantOpenPRCalls: 1,
+			wantInspectMin:  1,
+			wantFindPRMin:   1,
+			wantMidPubState: domain.PublicationStatePushPending,
+		},
+		{
+			name:            "crash_before_open_pr",
+			configureFault:  func(f *faultInjectPublisher) { f.failBeforeOpenPR.Store(true) },
+			wantPushCalls:   1,
+			wantOpenPRCalls: 1,
+			wantFindPRMin:   1,
+			wantMidPubState: domain.PublicationStatePRPending,
+		},
+		{
+			name:            "crash_after_open_pr",
+			configureFault:  func(f *faultInjectPublisher) { f.failAfterOpenPR.Store(true) },
+			wantPushCalls:   1,
+			wantOpenPRCalls: 1,
+			wantFindPRMin:   1,
+			wantMidPubState: domain.PublicationStatePRPending,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runID := "run-rec-" + strings.ReplaceAll(tc.name, "_", "-")
+			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
+			backstop := security.NewSecretBackstop()
+
+			fp := &faultInjectPublisher{
+				inner: &scm.GitLocalPublisher{RecordsDir: recordsDir, Backstop: backstop},
+			}
+			tc.configureFault(fp)
+
+			budget := &domain.PacingBudget{MaxOutboundPerChannelHour: 1}
+			pipe := &scm.PublishPipeline{
+				Store:     st,
+				Publisher: fp,
+				Backstop:  backstop,
+				Now:       func() time.Time { return now },
+			}
+			req := scm.PublishRequest{
+				RunID:        runID,
+				Repo:         "org/recover-repo",
+				Remote:       bareDir,
+				Branch:       "oap/" + runID,
+				Title:        "crash recovery PR",
+				Draft:        true,
+				Channel:      "git-local",
+				PacingBudget: budget,
+			}
+
+			// First attempt simulates crash at the injected point.
+			if _, err := pipe.Execute(context.Background(), req); err == nil {
+				t.Fatalf("%s: expected simulated crash error on first attempt", tc.name)
+			}
+			pubs, err := st.ListPublications(context.Background(), runID)
+			if err != nil || len(pubs) != 1 {
+				t.Fatalf("expected 1 persisted publication after crash, got len=%d err=%v", len(pubs), err)
+			}
+			if pubs[0].State != tc.wantMidPubState {
+				t.Fatalf("expected mid-crash state %q, got %q", tc.wantMidPubState, pubs[0].State)
+			}
+
+			// Second attempt reconciles and finishes cleanly without exceeding pacing budget=1.
+			res, err := pipe.Execute(context.Background(), req)
+			if err != nil {
+				t.Fatalf("recovery attempt failed: %v", err)
+			}
+			if res.State != domain.PublicationStatePublished || res.CommitSHA == "" || res.PR.URL == "" {
+				t.Fatalf("unexpected recovered publish result: %+v", res)
+			}
+			if fp.pushCalls.Load() != tc.wantPushCalls {
+				t.Fatalf("expected exactly %d PushBranch call(s), got %d", tc.wantPushCalls, fp.pushCalls.Load())
+			}
+			if fp.openPRCalls.Load() != tc.wantOpenPRCalls {
+				t.Fatalf("expected exactly %d OpenPR call(s), got %d", tc.wantOpenPRCalls, fp.openPRCalls.Load())
+			}
+			if fp.inspectCalls.Load() < tc.wantInspectMin {
+				t.Fatalf("expected InspectBranch >= %d, got %d", tc.wantInspectMin, fp.inspectCalls.Load())
+			}
+			if fp.findPRCalls.Load() < tc.wantFindPRMin {
+				t.Fatalf("expected FindOpenPR >= %d, got %d", tc.wantFindPRMin, fp.findPRCalls.Load())
+			}
+
+			// Third attempt on already-published intent is strictly idempotent with zero side effects.
+			replay, err := pipe.Execute(context.Background(), req)
+			if err != nil {
+				t.Fatalf("idempotent replay failed: %v", err)
+			}
+			if replay.CommitSHA != res.CommitSHA || replay.PR.URL != res.PR.URL {
+				t.Fatalf("replay receipt mismatch: got %+v want %+v", replay, res)
+			}
+			if fp.pushCalls.Load() != tc.wantPushCalls || fp.openPRCalls.Load() != tc.wantOpenPRCalls {
+				t.Fatalf("idempotent replay unexpectedly repeated remote operations: push=%d pr=%d",
+					fp.pushCalls.Load(), fp.openPRCalls.Load())
+			}
+
+			// Exactly 1 outbound pacing event must be recorded for Chore Mode.
+			count, err := st.CountOutboundEventsSince(context.Background(), "git-local", now.Add(-time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if count != 1 {
+				t.Fatalf("expected exactly 1 Chore outbound event, got %d", count)
+			}
+		})
+	}
+}
+
+func TestPublishNonReconcilableAndDivergedBranchFailClosed(t *testing.T) {
+	t.Run("non_reconcilable_stops_in_reconciliation_required", func(t *testing.T) {
+		runID := "run-nonrec-1"
+		st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
+		backstop := security.NewSecretBackstop()
+
+		pub := &nonReconcilableFaultPublisher{
+			inner: &scm.GitLocalPublisher{RecordsDir: recordsDir, Backstop: backstop},
+		}
+		pub.failAfterPush.Store(true)
+
+		pipe := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: pub,
+			Backstop:  backstop,
+			Now:       func() time.Time { return now },
+		}
+		req := scm.PublishRequest{
+			RunID:  runID,
+			Repo:   "org/recover-repo",
+			Remote: bareDir,
+			Branch: "oap/" + runID,
+			Title:  "non-reconcilable push",
+			Draft:  true,
+		}
+		if _, err := pipe.Execute(context.Background(), req); err == nil {
+			t.Fatal("expected first attempt to fail after push")
+		}
+		if _, err := pipe.Execute(context.Background(), req); !errors.Is(err, security.ErrGateBlocked) {
+			t.Fatalf("expected ErrGateBlocked requiring manual reconciliation, got %v", err)
+		}
+		if pub.pushCalls.Load() != 1 {
+			t.Fatalf("non-reconcilable publisher must NEVER repeat PushBranch, got %d calls", pub.pushCalls.Load())
+		}
+		pubs, err := st.ListPublications(context.Background(), runID)
+		if err != nil || len(pubs) != 1 || pubs[0].State != domain.PublicationStateReconciliationRequired {
+			t.Fatalf("expected reconciliation_required state, got %+v err=%v", pubs, err)
+		}
+	})
+
+	t.Run("diverged_remote_branch_stops_fail_closed", func(t *testing.T) {
+		runID := "run-diverge-1"
+		st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
+		backstop := security.NewSecretBackstop()
+
+		fp := &faultInjectPublisher{
+			inner: &scm.GitLocalPublisher{RecordsDir: recordsDir, Backstop: backstop},
+		}
+		fp.failBeforePush.Store(true)
+		pipe := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: fp,
+			Backstop:  backstop,
+			Now:       func() time.Time { return now },
+		}
+		branch := "oap/" + runID
+		req := scm.PublishRequest{
+			RunID:  runID,
+			Repo:   "org/recover-repo",
+			Remote: bareDir,
+			Branch: branch,
+			Title:  "diverged branch check",
+			Draft:  true,
+		}
+		if _, err := pipe.Execute(context.Background(), req); err == nil {
+			t.Fatal("expected initial crash before push")
+		}
+
+		// Independently push a different commit to the same remote branch so tip diverges.
+		tmpClone := t.TempDir()
+		runCmd := func(dir string, args ...string) {
+			t.Helper()
+			c := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git command (2026-12-16)
+			c.Dir = dir
+			c.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=other",
+				"GIT_AUTHOR_EMAIL=other@local",
+				"GIT_COMMITTER_NAME=other",
+				"GIT_COMMITTER_EMAIL=other@local",
+			)
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		runCmd(tmpClone, "clone", bareDir, ".")
+		runCmd(tmpClone, "checkout", "-b", branch)
+		if err := os.WriteFile(filepath.Join(tmpClone, "other.txt"), []byte("diverged\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runCmd(tmpClone, "add", "other.txt")
+		runCmd(tmpClone, "commit", "-m", "competing commit")
+		runCmd(tmpClone, "push", "origin", "HEAD:refs/heads/"+branch)
+
+		if _, err := pipe.Execute(context.Background(), req); !errors.Is(err, security.ErrGateBlocked) {
+			t.Fatalf("expected ErrGateBlocked on diverged remote tip, got %v", err)
+		}
+		if fp.pushCalls.Load() != 0 {
+			t.Fatalf("must not force-push over diverged remote branch, got pushCalls=%d", fp.pushCalls.Load())
+		}
+		pubs, err := st.ListPublications(context.Background(), runID)
+		if err != nil || len(pubs) != 1 || pubs[0].State != domain.PublicationStateReconciliationRequired {
+			t.Fatalf("expected reconciliation_required after divergence, got %+v err=%v", pubs, err)
+		}
+	})
+}
+
+func TestGitHubPublisherReconciliationInspectAndFindOpenPR(t *testing.T) {
+	bareDir, _ := setupRecoveryBareRepoAndPatch(t)
+	var sawAuth atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			sawAuth.Store(true)
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/repos/acme/widget/pulls" {
+			if r.URL.Query().Get("head") != "acme:oap/run-gh-rec" || r.URL.Query().Get("base") != "main" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":       4242,
+					"number":   77,
+					"html_url": "https://github.com/acme/widget/pull/77",
+					"draft":    true,
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	pub := &scm.GitHubPublisher{
+		APIBaseURL:  srv.URL,
+		DefaultRepo: "acme/widget",
+		Token:       strings.Join([]string{"test", "gh", "reconcile", "tok"}, "-"),
+		Client:      srv.Client(),
+		Backstop:    security.NewSecretBackstop(),
+	}
+
+	// InspectBranch against local bare remote (non-existent branch returns Exists=false).
+	stateMissing, err := pub.InspectBranch(context.Background(), scm.PushBranchRequest{
+		WorkDir: bareDir,
+		Remote:  bareDir,
+		Branch:  "oap/nonexistent-branch",
+	})
+	if err != nil {
+		t.Fatalf("InspectBranch missing failed: %v", err)
+	}
+	if stateMissing.Exists {
+		t.Fatalf("expected Exists=false for missing branch, got %+v", stateMissing)
+	}
+
+	// InspectBranch for existing main branch returns Exists=true and non-empty SHA.
+	stateMain, err := pub.InspectBranch(context.Background(), scm.PushBranchRequest{
+		WorkDir: bareDir,
+		Remote:  bareDir,
+		Branch:  "main",
+	})
+	if err != nil {
+		t.Fatalf("InspectBranch main failed: %v", err)
+	}
+	if !stateMain.Exists || len(stateMain.CommitSHA) < 40 {
+		t.Fatalf("expected Exists=true with SHA for main, got %+v", stateMain)
+	}
+
+	// FindOpenPR reconciles existing PR from GitHub API.
+	pr, found, err := pub.FindOpenPR(context.Background(), scm.OpenPRRequest{
+		Repo:       "acme/widget",
+		HeadBranch: "oap/run-gh-rec",
+		BaseBranch: "main",
+	})
+	if err != nil {
+		t.Fatalf("FindOpenPR failed: %v", err)
+	}
+	if !found || pr.Number != 77 || pr.URL != "https://github.com/acme/widget/pull/77" || !pr.Draft {
+		t.Fatalf("unexpected reconciled GitHub PR: found=%v pr=%+v", found, pr)
+	}
+	if !sawAuth.Load() {
+		t.Fatal("expected GitHub reconciliation API call to carry host Authorization header")
+	}
+}

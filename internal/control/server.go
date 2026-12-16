@@ -32,6 +32,7 @@ const (
 	webhookMaxClockSkew         = 5 * time.Minute
 	cancelAckWaitTimeout        = 5 * time.Second
 	defaultWorkerHeartbeatGrace = 35 * time.Second
+	defaultWorkerLeaseGrace     = 2 * time.Minute
 )
 
 type workerAuthContextKey struct{}
@@ -95,6 +96,7 @@ type ServerConfig struct {
 	AuditLog               *security.AuditLog
 	Telemetry              *telemetry.OTLPExporter
 	WorkerHeartbeatTimeout time.Duration
+	WorkerLeaseGrace       time.Duration
 	Now                    func() time.Time
 }
 
@@ -105,6 +107,8 @@ type workerConn struct {
 	cancel       context.CancelFunc
 	writeMu      sync.Mutex
 	assignedRuns map[string]string // runID -> leaseID
+	ready        bool
+	closing      bool
 }
 
 func (wc *workerConn) send(ctx context.Context, msg WSMessage) error {
@@ -149,6 +153,7 @@ type Server struct {
 	mu            sync.Mutex
 	workers       map[string]*workerConn
 	runWorker     map[string]string
+	leaseTimers   map[string]*time.Timer
 	sseWake       map[string]map[chan struct{}]struct{}
 	cancelWaiters map[string]map[chan struct{}]struct{}
 	eventSeq      map[string]int64
@@ -184,6 +189,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.WorkerHeartbeatTimeout < 0 {
 		return nil, security.InvalidInputError("worker heartbeat timeout must be non-negative")
 	}
+	if cfg.WorkerLeaseGrace < 0 {
+		return nil, security.InvalidInputError("worker lease grace must be non-negative")
+	}
 	if _, err := hasDistinctWorkerCreds(cfg); err != nil {
 		return nil, err
 	}
@@ -212,6 +220,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	_, _, _ = cfg.Store.ExpireStaleLeases(baseCtx, nowFn())
 	q := NewPriorityQueue()
 	recoverable, err := cfg.Store.ListRecoverableJobs(baseCtx)
 	if err != nil {
@@ -236,6 +245,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		baseCancel:    baseCancel,
 		workers:       make(map[string]*workerConn),
 		runWorker:     make(map[string]string),
+		leaseTimers:   make(map[string]*time.Timer),
 		sseWake:       make(map[string]map[chan struct{}]struct{}),
 		cancelWaiters: make(map[string]map[chan struct{}]struct{}),
 		eventSeq:      make(map[string]int64),
@@ -313,6 +323,30 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 		}()
 	}
 
+	reapInterval := s.workerLeaseGrace() / 2
+	if reapInterval < 50*time.Millisecond {
+		reapInterval = 50 * time.Millisecond
+	}
+	if reapInterval > 5*time.Second {
+		reapInterval = 5 * time.Second
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(reapInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.baseCtx.Done():
+				return
+			case <-ticker.C:
+				s.reapExpiredLeases()
+			}
+		}
+	}()
+
 	select {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -336,6 +370,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() {
 		s.baseCancel()
 		s.mu.Lock()
+		for wid, t := range s.leaseTimers {
+			t.Stop()
+			delete(s.leaseTimers, wid)
+		}
 		workers := make([]*workerConn, 0, len(s.workers))
 		for _, wc := range s.workers {
 			workers = append(workers, wc)
@@ -379,6 +417,22 @@ func (s *Server) workerHeartbeatTimeout() time.Duration {
 		return s.cfg.WorkerHeartbeatTimeout
 	}
 	return defaultWorkerHeartbeatGrace
+}
+
+func (s *Server) workerLeaseGrace() time.Duration {
+	if s != nil && s.cfg.WorkerLeaseGrace > 0 {
+		return s.cfg.WorkerLeaseGrace
+	}
+	return defaultWorkerLeaseGrace
+}
+
+func (s *Server) pruneEventSeq(runID string) {
+	if runID == "" {
+		return
+	}
+	s.steerMu.Lock()
+	delete(s.eventSeq, runID)
+	s.steerMu.Unlock()
 }
 
 func (s *Server) buildMux() http.Handler {
@@ -1222,6 +1276,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if cancelled || run.Status.IsTerminal() {
 		_ = s.queue.Cancel(runID)
+		s.pruneEventSeq(runID)
 		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(run.Status))
 		writeControlJSON(w, http.StatusOK, run)
 		return
@@ -1253,6 +1308,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cur.Status.IsTerminal() {
+		s.pruneEventSeq(runID)
 		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(cur.Status))
 		writeControlJSON(w, http.StatusOK, cur)
 		return
@@ -1635,6 +1691,10 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close(websocket.StatusPolicyViolation, "duplicate active worker id")
 		return
 	}
+	if oldTimer, ok := s.leaseTimers[info.ID]; ok {
+		oldTimer.Stop()
+		delete(s.leaseTimers, info.ID)
+	}
 	s.workers[info.ID] = wc
 	s.mu.Unlock()
 
@@ -1642,6 +1702,14 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		s.cleanupDisconnectedWorker(info.ID, wc)
 	}()
 
+	claimed := extractClaimedLeaseIDs(regMsg.ActiveLeases)
+	if err := s.reconcileWorkerLeases(connCtx, wc, claimed, len(claimed) > 0); err != nil {
+		return
+	}
+
+	s.mu.Lock()
+	wc.ready = true
+	s.mu.Unlock()
 	s.tryDispatch()
 
 	for {
@@ -1655,6 +1723,7 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if berr := s.backstop.Check(raw); berr != nil {
+			s.handleSecretBlockedWorkerFrame(connCtx, wc, raw)
 			continue
 		}
 		var msg WSMessage
@@ -1663,6 +1732,112 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleWorkerMessage(connCtx, wc, msg)
 	}
+}
+
+func extractClaimedLeaseIDs(claims []ActiveLeaseClaim) []string {
+	if len(claims) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(claims))
+	for _, c := range claims {
+		if lid := strings.TrimSpace(c.LeaseID); lid != "" {
+			out = append(out, lid)
+		}
+	}
+	return out
+}
+
+func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, claimedLeaseIDs []string, sendAck bool) error {
+	accepted, rejected, requeued, err := s.store.ResumeWorkerLeases(ctx, wc.info.ID, claimedLeaseIDs, time.Time{}, s.now())
+	if err != nil {
+		return err
+	}
+
+	acceptedIDs := make([]string, 0, len(accepted))
+	if len(accepted) > 0 {
+		s.mu.Lock()
+		for _, job := range accepted {
+			wc.assignedRuns[job.RunID] = job.LeaseID
+			s.runWorker[job.RunID] = wc.info.ID
+			acceptedIDs = append(acceptedIDs, job.LeaseID)
+		}
+		wc.info.ActiveRuns = len(wc.assignedRuns)
+		s.mu.Unlock()
+	}
+	for _, rec := range requeued {
+		_ = s.queue.EnqueueIdempotent(recordToQueuedJob(rec))
+	}
+	if sendAck {
+		if serr := wc.send(ctx, WSMessage{
+			Type: wsMsgLeaseResumeAck,
+			ResumeAck: &LeaseResumeAck{
+				Accepted: acceptedIDs,
+				Rejected: rejected,
+			},
+		}); serr != nil {
+			return serr
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleSecretBlockedWorkerFrame(ctx context.Context, wc *workerConn, raw []byte) {
+	// Parse strictly structural routing identifiers; never read, log, or echo untrusted payloads.
+	var meta struct {
+		Type    string `json:"type"`
+		RunID   string `json:"run_id"`
+		LeaseID string `json:"lease_id"`
+		Event   *struct {
+			RunID string `json:"run_id"`
+		} `json:"event"`
+		Result *struct {
+			RunID   string `json:"run_id"`
+			LeaseID string `json:"lease_id"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(raw, &meta)
+	runID := strings.TrimSpace(meta.RunID)
+	if runID == "" && meta.Result != nil {
+		runID = strings.TrimSpace(meta.Result.RunID)
+	}
+	if runID == "" && meta.Event != nil {
+		runID = strings.TrimSpace(meta.Event.RunID)
+	}
+	leaseID := strings.TrimSpace(meta.LeaseID)
+	if leaseID == "" && meta.Result != nil {
+		leaseID = strings.TrimSpace(meta.Result.LeaseID)
+	}
+	if _, err := domain.NewRunID(runID); err != nil {
+		s.recordAudit("", wc.info.ID, "control.worker.secret_blocked", "deny", "unattributed_frame")
+		return
+	}
+
+	s.mu.Lock()
+	heldLease, assigned := wc.assignedRuns[runID]
+	if !assigned || heldLease == "" || heldLease == "reserving" || (leaseID != "" && leaseID != heldLease) {
+		s.mu.Unlock()
+		s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", "unowned_lease")
+		return
+	}
+	delete(wc.assignedRuns, runID)
+	wc.info.ActiveRuns = len(wc.assignedRuns)
+	if s.runWorker[runID] == wc.info.ID {
+		delete(s.runWorker, runID)
+	}
+	s.mu.Unlock()
+
+	_ = s.store.BlockLeasedRun(ctx, runID, wc.info.ID, heldLease, "worker output blocked by host secret guard", s.now())
+	s.pruneEventSeq(runID)
+	s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", "secret_detected")
+	_ = wc.send(ctx, WSMessage{Type: wsMsgJobCancel, RunID: runID, LeaseID: heldLease})
+	_ = wc.send(ctx, WSMessage{
+		Type:    wsMsgJobAck,
+		LeaseID: heldLease,
+		Ack:     &JobAck{RunID: runID, LeaseID: heldLease, ResultAcked: true},
+	})
+	s.notifySSE(runID)
+	s.notifyCancelWaiters(runID)
+	s.tryDispatch()
 }
 
 func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WSMessage) {
@@ -1682,6 +1857,11 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			wc.info.MaxConcurrent = msg.Worker.MaxConcurrent
 		}
 		s.mu.Unlock()
+		s.tryDispatch()
+
+	case wsMsgLeaseResume:
+		claimed := extractClaimedLeaseIDs(msg.ActiveLeases)
+		_ = s.reconcileWorkerLeases(ctx, wc, claimed, true)
 		s.tryDispatch()
 
 	case wsMsgJobStart:
@@ -1712,15 +1892,33 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		if leaseID == "" || heldLease != leaseID {
 			return
 		}
-		ok, lerr := s.store.VerifyWorkerLease(ctx, ev.RunID, wc.info.ID, leaseID)
-		if lerr != nil || !ok {
-			return
+		if strings.TrimSpace(ev.ID) == "" {
+			id, err := randomHexID("ev-")
+			if err != nil {
+				return
+			}
+			ev.ID = id
+		}
+		if ev.Timestamp.IsZero() {
+			ev.Timestamp = s.now()
 		}
 		s.steerMu.Lock()
-		err := s.appendSequentialEventLocked(ctx, ev)
+		applied, err := s.store.AppendWorkerEventDedup(ctx, ev.RunID, wc.info.ID, leaseID, msg.EventSeq, ev)
+		if err == nil && applied {
+			delete(s.eventSeq, ev.RunID)
+		}
 		s.steerMu.Unlock()
 		if err == nil {
-			s.notifySSE(ev.RunID)
+			if applied {
+				s.notifySSE(ev.RunID)
+			}
+			if msg.EventSeq > 0 {
+				_ = wc.send(ctx, WSMessage{
+					Type:    wsMsgJobAck,
+					LeaseID: leaseID,
+					Ack:     &JobAck{RunID: ev.RunID, LeaseID: leaseID, EventSeq: msg.EventSeq},
+				})
+			}
 		}
 
 	case wsMsgJobResult:
@@ -1764,6 +1962,12 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		if cerr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, finalStatus, res.ExitCode, summary, diff, finishedAt); cerr != nil {
 			_ = s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, domain.RunStatusFailed, 1, "artifact persistence failed or blocked", nil, finishedAt)
 		}
+		s.pruneEventSeq(res.RunID)
+		_ = wc.send(ctx, WSMessage{
+			Type:    wsMsgJobAck,
+			LeaseID: leaseID,
+			Ack:     &JobAck{RunID: res.RunID, LeaseID: leaseID, ResultAcked: true},
+		})
 		if s.telemetry != nil {
 			if completedRun, found, gerr := s.store.GetRun(ctx, res.RunID); gerr == nil && found {
 				verdict := domain.VerdictFail
@@ -1780,28 +1984,59 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 }
 
 func (s *Server) cleanupDisconnectedWorker(workerID string, wc *workerConn) {
+	// Mark closing while keeping wc registered so SetWorkerLeasesExpiry strictly
+	// happens-before any reconnect registration for the same workerID.
+	s.mu.Lock()
+	wc.closing = true
+	leaseIDs := make([]string, 0, len(wc.assignedRuns))
+	runIDs := make([]string, 0, len(wc.assignedRuns))
+	for runID, leaseID := range wc.assignedRuns {
+		runIDs = append(runIDs, runID)
+		if leaseID != "" && leaseID != "reserving" {
+			leaseIDs = append(leaseIDs, leaseID)
+		}
+	}
+	s.mu.Unlock()
+
+	grace := s.workerLeaseGrace()
+	if len(leaseIDs) > 0 {
+		expiresAt := s.now().Add(grace)
+		_ = s.store.SetWorkerLeasesExpiry(context.Background(), workerID, leaseIDs, expiresAt)
+	}
+
 	s.mu.Lock()
 	if cur, ok := s.workers[workerID]; ok && cur == wc {
 		delete(s.workers, workerID)
 	}
-	orphaned := make([]string, 0, len(wc.assignedRuns))
-	leaseIDs := make([]string, 0, len(wc.assignedRuns))
-	for runID, leaseID := range wc.assignedRuns {
-		orphaned = append(orphaned, runID)
-		if leaseID != "" && leaseID != "reserving" {
-			leaseIDs = append(leaseIDs, leaseID)
+	for _, runID := range runIDs {
+		if s.runWorker[runID] == workerID {
+			delete(s.runWorker, runID)
 		}
-		delete(s.runWorker, runID)
+	}
+	if len(leaseIDs) > 0 && s.baseCtx.Err() == nil {
+		if prev, ok := s.leaseTimers[workerID]; ok {
+			prev.Stop()
+		}
+		s.leaseTimers[workerID] = time.AfterFunc(grace+15*time.Millisecond, func() {
+			if s.baseCtx.Err() != nil {
+				return
+			}
+			s.reapExpiredLeases()
+		})
 	}
 	s.mu.Unlock()
+}
 
-	requeued, err := s.store.CleanupWorkerLeases(context.Background(), workerID, leaseIDs, s.now())
-	if err == nil {
-		for _, rec := range requeued {
-			_ = s.queue.Enqueue(recordToQueuedJob(rec))
-		}
+func (s *Server) reapExpiredLeases() {
+	requeued, expiredRunIDs, err := s.store.ExpireStaleLeases(context.Background(), s.now())
+	if err != nil {
+		return
 	}
-	for _, runID := range orphaned {
+	for _, rec := range requeued {
+		_ = s.queue.EnqueueIdempotent(recordToQueuedJob(rec))
+	}
+	for _, runID := range expiredRunIDs {
+		s.pruneEventSeq(runID)
 		s.notifySSE(runID)
 		s.notifyCancelWaiters(runID)
 	}
@@ -1826,6 +2061,9 @@ func (s *Server) tryDispatch() {
 
 	for _, id := range workerIDs {
 		wc := s.workers[id]
+		if !wc.ready || wc.closing {
+			continue
+		}
 		for len(wc.assignedRuns) < wc.info.MaxConcurrent {
 			job, ok := s.queue.DequeueFor(wc.info)
 			if !ok {
