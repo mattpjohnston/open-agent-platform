@@ -43,6 +43,8 @@ type publishOptions struct {
 	githubOAuthTokenEnv        string
 	githubOAuthBaseURL         string
 	verifyCmd                  string
+	verifyRunner               string
+	verifyRunnerCmd            []string
 	mode                       string
 	assignee                   string
 	channel                    string
@@ -87,8 +89,10 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.githubOAuthRefreshFile, "github-oauth-refresh-token-file", "", "owner-only (0600) host file holding single-use GitHub OAuth refresh token (atomically updated on rotation)")
 	cmd.Flags().StringVar(&opts.githubOAuthTokenEnv, "github-oauth-token-env", "", "optional host env var holding initial delegated user-to-server token")
 	cmd.Flags().StringVar(&opts.githubOAuthBaseURL, "github-oauth-base-url", "", "GitHub OAuth base URL (defaults to https://github.com)")
-	cmd.Flags().StringVar(&opts.verifyCmd, "verify", "", "override repo verification command executed without SCM credentials")
-	cmd.Flags().StringVar(&opts.mode, "mode", "", "override governance mode (craft|chore)")
+	cmd.Flags().StringVar(&opts.verifyCmd, "verify", "", "additional repo verification command executed without SCM credentials (additive on base-branch .oap.yaml)")
+	cmd.Flags().StringVar(&opts.verifyRunner, "verify-runner", "auto", "sandbox runner for publish verify (auto|docker|direct|command; docker mandatory for chore)")
+	cmd.Flags().StringArrayVar(&opts.verifyRunnerCmd, "verify-runner-cmd", nil, "plugin command argv when --verify-runner=command")
+	cmd.Flags().StringVar(&opts.mode, "mode", "", "assert governance mode matches persisted run mode (craft|chore)")
 	cmd.Flags().StringVar(&opts.assignee, "assignee", "", "human assignee used for PacingBudget checks")
 	cmd.Flags().StringVar(&opts.channel, "channel", "", "notification/publish channel name for rate pacing")
 	cmd.Flags().StringVar(&opts.gateKind, "gate-kind", "", "require approved gate of kind (taste|accountability|meat_proxy)")
@@ -155,21 +159,23 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		Now:       func() time.Time { return time.Now().UTC() },
 	}
 	res, err := pipe.Execute(cmd.Context(), scm.PublishRequest{
-		RunID:         strings.TrimSpace(opts.runID),
-		Repo:          targetRepo,
-		Remote:        strings.TrimSpace(opts.remote),
-		Branch:        strings.TrimSpace(opts.branch),
-		BaseBranch:    strings.TrimSpace(opts.baseBranch),
-		Title:         opts.title,
-		Body:          opts.body,
-		Draft:         opts.draft,
-		Mode:          domain.RunMode(strings.TrimSpace(opts.mode)),
-		RepoConfig:    repoCfg,
-		VerifyCommand: strings.TrimSpace(opts.verifyCmd),
-		Assignee:      strings.TrimSpace(opts.assignee),
-		Channel:       strings.TrimSpace(opts.channel),
-		GateKind:      domain.GateKind(strings.TrimSpace(opts.gateKind)),
-		GateReason:    opts.gateReason,
+		RunID:           strings.TrimSpace(opts.runID),
+		Repo:            targetRepo,
+		Remote:          strings.TrimSpace(opts.remote),
+		Branch:          strings.TrimSpace(opts.branch),
+		BaseBranch:      strings.TrimSpace(opts.baseBranch),
+		Title:           opts.title,
+		Body:            opts.body,
+		Draft:           opts.draft,
+		Mode:            domain.RunMode(strings.TrimSpace(opts.mode)),
+		RepoConfig:      repoCfg,
+		VerifyCommand:   strings.TrimSpace(opts.verifyCmd),
+		VerifyRunner:    strings.TrimSpace(opts.verifyRunner),
+		VerifyRunnerCmd: append([]string(nil), opts.verifyRunnerCmd...),
+		Assignee:        strings.TrimSpace(opts.assignee),
+		Channel:         strings.TrimSpace(opts.channel),
+		GateKind:        domain.GateKind(strings.TrimSpace(opts.gateKind)),
+		GateReason:      opts.gateReason,
 	})
 	if err != nil {
 		return err

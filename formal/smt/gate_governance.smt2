@@ -95,3 +95,63 @@
             (can_resolve_gate cur 0)))
 (check-sat)
 (pop)
+
+; M7 Authoritative Mode, Monotonic Base-Branch Policy Composition & Mandatory Chore Verify Isolation.
+; Modes encoded as Int: 0 = craft, 1 = chore.
+(define-fun mode_matches ((persisted_mode Int) (requested_mode Int) (has_req_mode Bool)) Bool
+  (=> has_req_mode (= requested_mode persisted_mode)))
+
+(define-fun monotonic_verify_runner_ok ((persisted_mode Int) (has_verify Bool) (runner_isolated Bool) (explicit_direct Bool)) Bool
+  (and (=> (and (= persisted_mode 1) explicit_direct) false)
+       (=> (and (= persisted_mode 1) has_verify) runner_isolated)))
+
+(define-fun can_publish_m7 ((persisted_mode Int) (requested_mode Int) (has_req_mode Bool)
+                            (base_scope_ok Bool) (caller_scope_ok Bool)
+                            (base_window_ok Bool) (caller_window_ok Bool)
+                            (base_pacing_ok Bool) (caller_pacing_ok Bool)
+                            (base_verify_ok Bool) (caller_verify_ok Bool)
+                            (has_verify Bool) (runner_isolated Bool) (explicit_direct Bool)
+                            (secret_free Bool)) Bool
+  (and (or (= persisted_mode 0) (= persisted_mode 1))
+       (mode_matches persisted_mode requested_mode has_req_mode)
+       base_scope_ok
+       caller_scope_ok
+       (=> (= persisted_mode 1) (and base_window_ok caller_window_ok base_pacing_ok caller_pacing_ok))
+       base_verify_ok
+       caller_verify_ok
+       (monotonic_verify_runner_ok persisted_mode has_verify runner_isolated explicit_direct)
+       secret_free))
+
+; Property 5: Caller flags can NEVER downgrade persisted chore mode to craft, weaken base-branch
+; scope/window/pacing/verify rules, or run chore verification on a non-isolated direct runner.
+(push)
+(declare-const persisted_mode Int)
+(declare-const requested_mode Int)
+(declare-const has_req_mode Bool)
+(declare-const base_scope_ok Bool)
+(declare-const caller_scope_ok Bool)
+(declare-const base_window_ok Bool)
+(declare-const caller_window_ok Bool)
+(declare-const base_pacing_ok Bool)
+(declare-const caller_pacing_ok Bool)
+(declare-const base_verify_ok Bool)
+(declare-const caller_verify_ok Bool)
+(declare-const has_verify Bool)
+(declare-const runner_isolated Bool)
+(declare-const explicit_direct Bool)
+(declare-const secret_free Bool)
+(assert (or (and has_req_mode (not (= requested_mode persisted_mode)))
+            (not base_scope_ok)
+            (and (= persisted_mode 1) (not base_window_ok))
+            (and (= persisted_mode 1) (not base_pacing_ok))
+            (not base_verify_ok)
+            (and (= persisted_mode 1) has_verify (not runner_isolated))
+            (and (= persisted_mode 1) explicit_direct)))
+(assert (can_publish_m7 persisted_mode requested_mode has_req_mode
+                        base_scope_ok caller_scope_ok
+                        base_window_ok caller_window_ok
+                        base_pacing_ok caller_pacing_ok
+                        base_verify_ok caller_verify_ok
+                        has_verify runner_isolated explicit_direct secret_free))
+(check-sat)
+(pop)

@@ -7,15 +7,48 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
+
+// isolatedTestRunner wraps DirectRunner under a non-"direct" runner name solely for
+// fast -short unit/contract tests when Docker is intentionally skipped.
+type isolatedTestRunner struct {
+	inner sandbox.DirectRunner
+}
+
+func (r *isolatedTestRunner) Name() string { return "test-isolated" }
+func (r *isolatedTestRunner) Prepare(ctx context.Context, spec sandbox.SandboxSpec) (*sandbox.PreparedEnv, error) {
+	return r.inner.Prepare(ctx, spec)
+}
+func (r *isolatedTestRunner) Start(ctx context.Context, env *sandbox.PreparedEnv) (*sandbox.Instance, error) {
+	return r.inner.Start(ctx, env)
+}
+func (r *isolatedTestRunner) Exec(ctx context.Context, inst *sandbox.Instance, req sandbox.ExecRequest) (int, error) {
+	return r.inner.Exec(ctx, inst, req)
+}
+func (r *isolatedTestRunner) ExtractDiff(ctx context.Context, inst *sandbox.Instance) ([]byte, error) {
+	return r.inner.ExtractDiff(ctx, inst)
+}
+func (r *isolatedTestRunner) Destroy(ctx context.Context, inst *sandbox.Instance) error {
+	return r.inner.Destroy(ctx, inst)
+}
+
+func hasDockerAlpineForSCMTest(t *testing.T) bool {
+	t.Helper()
+	if err := exec.CommandContext(context.Background(), "docker", "info").Run(); err != nil {
+		return false
+	}
+	return exec.CommandContext(context.Background(), "docker", "image", "inspect", "alpine:latest").Run() == nil
+}
 
 func seedRunAndDiff(t *testing.T, st store.Store, runID string, mode domain.RunMode, status domain.RunStatus, repo string, patch []byte) {
 	t.Helper()
@@ -86,6 +119,10 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 	window := &domain.PublishWindow{Timezone: "UTC", Days: []string{"fri"}, Start: "09:00", End: "17:00"}
 	budget := &domain.PacingBudget{MaxPendingPerHuman: 1, MaxOutboundPerChannelHour: 1}
 
+	var testVerifier sandbox.Runner
+	if testing.Short() || !hasDockerAlpineForSCMTest(t) {
+		testVerifier = &isolatedTestRunner{}
+	}
 	pipe := &PublishPipeline{
 		Store: st,
 		Publisher: &GitHubPublisher{
@@ -93,6 +130,7 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 			Token:       tok,
 			DefaultRepo: "mattpjohnston/open-agent-platform",
 		},
+		Verifier: testVerifier,
 		AuditLog: auditLog,
 		Now:      func() time.Time { return closedNow },
 	}
@@ -143,9 +181,8 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 		t.Fatal("PR API must not be invoked when verify fails")
 	}
 
-	// 5. Verify command executes strictly without host tokens, and host push+PR succeed inside window.
-	envMarker := filepath.Join(t.TempDir(), "verify-env.txt")
-	verifyScript := `test -z "${GITHUB_TOKEN:-}" && test -z "${ANTHROPIC_API_KEY:-}" && test -z "${OAP_GIT_ASKPASS_TOKEN:-}" && test -z "${GIT_ASKPASS:-}" && env > "` + envMarker + `"`
+	// 5. Verify command executes strictly without host tokens or .git inside isolated sandbox, and host push+PR succeed inside window.
+	verifyScript := `test -z "${GITHUB_TOKEN:-}" && test -z "${ANTHROPIC_API_KEY:-}" && test -z "${OAP_GIT_ASKPASS_TOKEN:-}" && test -z "${GIT_ASKPASS:-}" && test ! -e .git && grep -q Published internal/app/app.go`
 	res, err := pipe.Execute(ctx, PublishRequest{
 		RunID:         "run-chore-ok",
 		Remote:        bare,
@@ -159,8 +196,23 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected chore publish to succeed inside open window: %v", err)
 	}
-	if !res.Verified || !res.PR.Draft || res.PR.Number != 12 || res.Branch != "oap/run-chore-ok" {
+	if !res.Verified || !res.VerifyEvidence.Verified || res.BaseCommit == "" || !res.PR.Draft || res.PR.Number != 12 || res.Branch != "oap/run-chore-ok" {
 		t.Fatalf("unexpected PublishResult: %+v", res)
+	}
+	// Also confirm direct Craft verify strips host credentials completely.
+	envMarker := filepath.Join(t.TempDir(), "verify-env.txt")
+	craftEnvRes, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-craft-ok",
+		Remote:        bare,
+		Repo:          "mattpjohnston/open-agent-platform",
+		Branch:        "oap/run-craft-env-check",
+		AllowedPaths:  []string{"internal/**"},
+		VerifyRunner:  "direct",
+		VerifyCommand: `test -z "${GITHUB_TOKEN:-}" && test -z "${ANTHROPIC_API_KEY:-}" && env > "` + envMarker + `"`,
+		Draft:         true,
+	})
+	if err != nil || !craftEnvRes.Verified {
+		t.Fatalf("expected direct craft verify to succeed without host credentials, got res=%+v err=%v", craftEnvRes, err)
 	}
 	envBytes, err := os.ReadFile(envMarker) //nolint:gosec // reading temp verify env output from this test (2026-12-11)
 	if err != nil || strings.Contains(string(envBytes), tok) {
@@ -345,7 +397,7 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 		t.Fatalf("expected copyWorkspaceWithoutGit to preserve .gitattributes export-ignore files, got res=%+v err=%v", attrRes, err)
 	}
 
-	// 15. P1-2: Tampering with mirror .git/config during verify is caught before PushBranch.
+	// 15. P1-2: Tampering with mirror .git/config during direct Craft verify is caught before PushBranch.
 	isoTmp := t.TempDir()
 	t.Setenv("TMPDIR", isoTmp)
 	if _, err := pipe.Execute(ctx, PublishRequest{
@@ -354,6 +406,7 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 		Repo:          "mattpjohnston/open-agent-platform",
 		Branch:        "oap/run-gitconfig-tamper",
 		AllowedPaths:  []string{"internal/**"},
+		VerifyRunner:  "direct",
 		VerifyCommand: "for f in " + isoTmp + "/oap-gh-mirror-*/work/.git/config; do echo '# tampered' >> \"$f\"; done",
 		Draft:         true,
 	}); !errors.Is(err, security.ErrGateBlocked) {
@@ -416,7 +469,7 @@ else:
 		t.Fatalf("expected ErrPathDenied when patch introduces gitignored file omitted from commit, got %v", err)
 	}
 
-	// 18. Round 3 P1-2: Background process spawned by verifyCmd is killed immediately on exit.
+	// 18. Round 3 P1-2: Background process spawned by direct Craft verifyCmd is killed immediately on exit.
 	bgMarker := filepath.Join(t.TempDir(), "bg-survived")
 	bgRes, err := pipe.Execute(ctx, PublishRequest{
 		RunID:         "run-craft-ok",
@@ -424,6 +477,7 @@ else:
 		Repo:          "mattpjohnston/open-agent-platform",
 		Branch:        "oap/run-bg-reap",
 		AllowedPaths:  []string{"internal/**"},
+		VerifyRunner:  "direct",
 		VerifyCommand: `(sleep 0.25; touch "` + bgMarker + `") </dev/null >/dev/null 2>&1 & exit 0`,
 		Draft:         true,
 	})
@@ -528,5 +582,164 @@ else:
 	}
 	if !foundPublishGate {
 		t.Fatalf("expected dedicated publish accountability gate without reusing bench gate: %+v", allGates)
+	}
+}
+
+func TestPublishAuthoritativePolicyAndMonotonicComposition(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed a bare remote whose trusted base branch enforces strict .oap.yaml rules.
+	seedDir := filepath.Join(t.TempDir(), "seed")
+	if _, err := runIsolatedGitCmd(ctx, "", nil, "init", "-q", "-b", "main", seedDir); err != nil {
+		t.Fatal(err)
+	}
+	baseYAML := `allowed_paths:
+  - internal/**
+denied_paths:
+  - internal/secret/**
+verify: "grep -q MUST_EXIST internal/app/app.go"
+pacing_budget:
+  max_pending_per_human: 2
+  max_outbound_per_channel_hour: 1
+publish_window:
+  timezone: UTC
+  days: [fri]
+  start: "09:00"
+  end: "17:00"
+`
+	if err := os.WriteFile(filepath.Join(seedDir, ".oap.yaml"), []byte(baseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(seedDir, "internal", "app"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "internal", "app", "app.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("# seed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(ctx, seedDir, nil, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIsolatedGitCmd(ctx, seedDir, nil, "-c", "user.name=t", "-c", "user.email=t@local", "commit", "-q", "-m", "base"); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	if _, err := runIsolatedGitCmd(ctx, "", nil, "clone", "--bare", "-q", seedDir, bare); err != nil {
+		t.Fatal(err)
+	}
+
+	passingPatch := []byte("diff --git a/internal/app/app.go b/internal/app/app.go\n--- a/internal/app/app.go\n+++ b/internal/app/app.go\n@@ -1 +1,2 @@\n package app\n+// MUST_EXIST\n")
+	failingVerifyPatch := []byte("diff --git a/internal/app/app.go b/internal/app/app.go\n--- a/internal/app/app.go\n+++ b/internal/app/app.go\n@@ -1 +1,2 @@\n package app\n+// missing marker\n")
+	outsideBaseScopePatch := []byte("diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-# seed\n+# changed\n")
+
+	seedRunAndDiff(t, st, "run-m7-chore", domain.RunModeChore, domain.RunStatusSucceeded, bare, passingPatch)
+	seedRunAndDiff(t, st, "run-m7-craft", domain.RunModeCraft, domain.RunStatusSucceeded, bare, passingPatch)
+	seedRunAndDiff(t, st, "run-m7-badverify", domain.RunModeCraft, domain.RunStatusSucceeded, bare, failingVerifyPatch)
+	seedRunAndDiff(t, st, "run-m7-outscope", domain.RunModeCraft, domain.RunStatusSucceeded, bare, outsideBaseScopePatch)
+
+	openNow := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)  // Friday 12:00 UTC
+	closedNow := time.Date(2026, 12, 11, 2, 0, 0, 0, time.UTC) // Friday 02:00 UTC
+
+	pipe := &PublishPipeline{
+		Store: st,
+		Publisher: &GitLocalPublisher{
+			RecordsDir: t.TempDir(),
+			Backstop:   security.NewSecretBackstop(),
+		},
+		Verifier: &isolatedTestRunner{},
+		Now:      func() time.Time { return openNow },
+	}
+
+	// 1. Caller cannot downgrade persisted Chore run to Craft (or vice versa).
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:  "run-m7-chore",
+		Remote: bare,
+		Mode:   domain.RunModeCraft,
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when downgrading chore run to craft, got %v", err)
+	}
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:  "run-m7-craft",
+		Remote: bare,
+		Mode:   domain.RunModeChore,
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when changing craft run to chore, got %v", err)
+	}
+
+	// 2. Caller AllowedPaths:["**"] cannot widen base-branch .oap.yaml allowed_paths:["internal/**"].
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:        "run-m7-outscope",
+		Remote:       bare,
+		AllowedPaths: []string{"**"},
+	}); !errors.Is(err, security.ErrPathDenied) {
+		t.Fatalf("expected base-branch allowed_paths to block README.md despite caller AllowedPaths=**, got %v", err)
+	}
+
+	// 3. Caller VerifyCommand:"true" cannot weaken base-branch .oap.yaml verify.
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-m7-badverify",
+		Remote:        bare,
+		VerifyCommand: "true",
+		VerifyRunner:  "direct",
+	}); !errors.Is(err, security.ErrVerifyFailed) {
+		t.Fatalf("expected base-branch verify to fail despite caller VerifyCommand=true, got %v", err)
+	}
+
+	// 4. Caller open PublishWindow cannot bypass closed base-branch publish_window in Chore Mode.
+	pipe.Now = func() time.Time { return closedNow }
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:         "run-m7-chore",
+		Remote:        bare,
+		PublishWindow: &domain.PublishWindow{Timezone: "UTC", Days: []string{"fri"}, Start: "00:00", End: "23:59"},
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected base-branch publish_window to block chore publish despite caller open window, got %v", err)
+	}
+
+	// 5. Chore Mode strictly rejects direct verify runner (both via flag and injected runner).
+	pipe.Now = func() time.Time { return openNow }
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:        "run-m7-chore",
+		Remote:       bare,
+		VerifyRunner: "direct",
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when requesting --verify-runner=direct for chore run, got %v", err)
+	}
+	directPipe := &PublishPipeline{
+		Store:     st,
+		Publisher: pipe.Publisher,
+		Verifier:  &sandbox.DirectRunner{},
+		Now:       func() time.Time { return openNow },
+	}
+	if _, err := directPipe.Execute(ctx, PublishRequest{
+		RunID:  "run-m7-chore",
+		Remote: bare,
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked when injecting DirectRunner for chore run, got %v", err)
+	}
+
+	// 6. Caller generous PacingBudget cannot weaken base-branch max_outbound_per_channel_hour=1.
+	res1, err := pipe.Execute(ctx, PublishRequest{
+		RunID:        "run-m7-chore",
+		Remote:       bare,
+		Branch:       "oap/m7-chore-1",
+		PacingBudget: &domain.PacingBudget{MaxOutboundPerChannelHour: 50},
+	})
+	if err != nil || !res1.Verified {
+		t.Fatalf("expected first chore publish inside open window to pass, got res=%+v err=%v", res1, err)
+	}
+	if _, err := pipe.Execute(ctx, PublishRequest{
+		RunID:        "run-m7-chore",
+		Remote:       bare,
+		Branch:       "oap/m7-chore-2",
+		PacingBudget: &domain.PacingBudget{MaxOutboundPerChannelHour: 50},
+	}); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected base-branch pacing_budget=1 to block second chore publish despite caller budget=50, got %v", err)
 	}
 }

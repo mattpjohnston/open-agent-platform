@@ -14,10 +14,14 @@ import (
 type SandboxSpec struct {
 	RunID            string
 	RepoDir          string
+	BaseRef          string
 	RepoConfig       domain.RepoConfig
 	ProxySocketPath  string
 	ShimBinaryPath   string
 	PlaceholderToken string
+	NoProxy          bool
+	Patch            []byte
+	StripGit         bool
 	WorkRoot         string
 	Backstop         *security.SecretBackstop
 	Canary           *security.Canary
@@ -30,10 +34,14 @@ type PreparedEnv struct {
 	Image            string
 	EphemeralImage   bool
 	RepoDir          string
+	BaseRef          string
 	WorkRoot         string
 	ProxySocketPath  string
 	ShimBinaryPath   string
 	PlaceholderToken string
+	NoProxy          bool
+	Patch            []byte
+	StripGit         bool
 	SetupDir         string
 	Backstop         *security.SecretBackstop
 	Canary           *security.Canary

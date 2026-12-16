@@ -39,6 +39,8 @@ type runnerPluginRequest struct {
 	Setup            []string          `json:"setup,omitempty"`
 	ProxySocketPath  string            `json:"proxy_socket_path,omitempty"`
 	PlaceholderToken string            `json:"placeholder_token,omitempty"`
+	NoProxy          bool              `json:"no_proxy,omitempty"`
+	StripGit         bool              `json:"strip_git,omitempty"`
 	WorkDir          string            `json:"work_dir,omitempty"`
 	Meta             map[string]string `json:"meta,omitempty"`
 	Argv             []string          `json:"argv,omitempty"`
@@ -89,23 +91,38 @@ func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepare
 		Setup:            append([]string(nil), spec.RepoConfig.Setup...),
 		ProxySocketPath:  spec.ProxySocketPath,
 		PlaceholderToken: spec.PlaceholderToken,
+		NoProxy:          spec.NoProxy,
+		StripGit:         spec.StripGit,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &PreparedEnv{
+	var patchCopy []byte
+	if len(spec.Patch) > 0 {
+		patchCopy = append([]byte(nil), spec.Patch...)
+	}
+	env := &PreparedEnv{
 		RunID:            spec.RunID,
 		Runner:           c.Name(),
 		Image:            resp.Image,
 		RepoDir:          spec.RepoDir,
+		BaseRef:          strings.TrimSpace(spec.BaseRef),
 		WorkRoot:         spec.WorkRoot,
 		ProxySocketPath:  spec.ProxySocketPath,
 		ShimBinaryPath:   spec.ShimBinaryPath,
 		PlaceholderToken: spec.PlaceholderToken,
+		NoProxy:          spec.NoProxy,
+		Patch:            patchCopy,
+		StripGit:         spec.StripGit,
 		Backstop:         backstop,
 		Canary:           spec.Canary,
 		Meta:             cloneStringMap(resp.Meta),
-	}, nil
+	}
+	if env.NoProxy {
+		env.ProxySocketPath = ""
+		env.PlaceholderToken = ""
+	}
+	return env, nil
 }
 
 // Start creates a host workspace snapshot and invokes the plugin "start" op.
@@ -116,7 +133,7 @@ func (c *CommandRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance,
 	if err := validateSandboxID(env.RunID); err != nil {
 		return nil, err
 	}
-	snap, err := CreateSnapshot(ctx, env.RunID, env.RepoDir, env.WorkRoot)
+	snap, err := createSnapshotForRef(ctx, env.RunID, env.RepoDir, env.BaseRef, env.WorkRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -126,6 +143,9 @@ func (c *CommandRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance,
 			_ = snap.Cleanup()
 		}
 	}()
+	if err := applyPatchAndStripGit(ctx, snap.WorkDir, env.Patch, env.StripGit); err != nil {
+		return nil, err
+	}
 
 	resp, err := c.invoke(ctx, runnerPluginRequest{
 		Op:               "start",
@@ -134,6 +154,8 @@ func (c *CommandRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance,
 		Image:            env.Image,
 		ProxySocketPath:  env.ProxySocketPath,
 		PlaceholderToken: env.PlaceholderToken,
+		NoProxy:          env.NoProxy,
+		StripGit:         env.StripGit,
 		WorkDir:          snap.WorkDir,
 		Meta:             cloneStringMap(env.Meta),
 	})
