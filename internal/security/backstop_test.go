@@ -270,6 +270,16 @@ func TestSecretBackstopEdgeCasesAndKVNestedNoBypass(t *testing.T) {
 		{name: "mixed_pct_and_plus_pem_1", input: "pem=-----" + "BEGIN%20RSA+PRIVATE+KEY-----", rule: "pem_private_key"},
 		{name: "mixed_pct_and_plus_pem_2", input: "pem=-----" + "BEGIN+RSA+PRIVATE%20KEY-----", rule: "pem_private_key"},
 		{name: "mixed_space_and_plus_pem", input: "pem=-----" + "BEGIN RSA+PRIVATE+KEY-----", rule: "pem_private_key"},
+		// M7: delimiter-aware percent window edge cases (multi-KB JWTs, spaced/quoted keys, escaped JSON).
+		{name: "pct_3kb_jwt_start_escape", input: "%65yJ" + strings.Repeat("A", 1400) + ".eyJ" + strings.Repeat("B", 1400) + "." + strings.Repeat("C", 40), rule: "jwt"},
+		{name: "pct_3kb_jwt_mid_dot_escape", input: "eyJ" + strings.Repeat("A", 1400) + "%2EeyJ" + strings.Repeat("B", 1400) + "." + strings.Repeat("C", 40), rule: "jwt"},
+		{name: "pct_3kb_jwt_tail_escape", input: "eyJ" + strings.Repeat("A", 1400) + ".eyJ" + strings.Repeat("B", 1400) + "%2E" + strings.Repeat("C", 40), rule: "jwt"},
+		{name: "pct_bearer_prefix_spaced", input: "Be%61rer   " + bearerSec, rule: "bearer_token"},
+		{name: "pct_bearer_value_spaced", input: "Bearer   %41" + bearerSec, rule: "bearer_token"},
+		{name: "pct_kv_key_quoted_json", input: `{"api_%6bey": "` + kvSec + `"}`, rule: "kv_secret"},
+		{name: "pct_kv_val_quoted_json", input: `{"api_key": "%53` + kvSec + `"}`, rule: "kv_secret"},
+		{name: "pct_kv_escaped_json_key", input: `\"api_%6bey\": \"` + kvSec + `\"`, rule: "kv_secret"},
+		{name: "pct_kv_escaped_json_val", input: `\"api_key\": \"%53` + kvSec + `\"`, rule: "kv_secret"},
 	}
 
 	for _, tc := range cases {
@@ -465,5 +475,41 @@ func BenchmarkSecretBackstop1MB(b *testing.B) {
 		if backstop.HasSecret(payload) {
 			b.Fatal("unexpected match")
 		}
+	}
+}
+
+func BenchmarkSecretBackstopAdversarial1MB(b *testing.B) {
+	backstop := security.NewSecretBackstop()
+	const oneMB = 1 << 20
+	cases := []struct {
+		name string
+		buf  []byte
+	}{
+		{
+			name: "periodic_pct_url_dense_matches",
+			buf:  bytes.Repeat(append(bytes.Repeat([]byte("ab://c:123456@d "), 3800/16), []byte("%20")...), oneMB/3800),
+		},
+		{
+			name: "pct_plus_dense_kv_matches",
+			buf:  append([]byte("%20+"), bytes.Repeat([]byte("api_key=AbCdEfGh12345678 "), (oneMB-4)/25)...),
+		},
+		{
+			name: "all_hints_percent_and_plus_separators",
+			buf:  bytes.Repeat([]byte("ghp_%20+sk-%20+AKIA+AIza+ya29.+xoxb-+eyJ+PRIVATE+KEY-----%20"), oneMB/60),
+		},
+		{
+			name: "api_key_1mb_plus_eq",
+			buf:  append(append([]byte("api_key"), bytes.Repeat([]byte("+"), oneMB-8)...), '='),
+		},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.buf)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_ = backstop.Scan(tc.buf)
+			}
+		})
 	}
 }
