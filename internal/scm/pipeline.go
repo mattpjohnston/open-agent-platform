@@ -412,7 +412,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 		return PublishResult{}, security.GateBlockedError("resume parameters or policy do not match recorded publication intent")
 	}
-	if hasResumePub && resumePub.RecordsDir != "" && recordsDir != resumePub.RecordsDir {
+	if hasResumePub && (resumePub.RecordsDir != "" || recordsDir != "") && recordsDir != resumePub.RecordsDir {
 		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 		return PublishResult{}, security.GateBlockedError("resume records_dir does not match recorded publication")
 	}
@@ -427,6 +427,10 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 			_ = p.Store.FinalizePublishReservation(ctx, existingPub.ReservationID, true, now)
 		}
 		return publicationToResult(existingPub, scopeRep.Files), nil
+	}
+	if hasExistingPub && (existingPub.RecordsDir != "" || recordsDir != "") && recordsDir != existingPub.RecordsDir {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.GateBlockedError("publish records_dir does not match existing publication")
 	}
 
 	hasPriorInFlight := hasExistingPub && existingPub.ReservationID != "" &&
@@ -509,6 +513,11 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	}
 	if alreadyPublished {
 		return publicationToResult(pub, scopeRep.Files), nil
+	}
+	if (pub.RecordsDir != "" || recordsDir != "") && recordsDir != pub.RecordsDir {
+		_ = p.Store.ReleasePublicationLock(context.Background(), pub.ID, ownerID)
+		p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.GateBlockedError("publish records_dir does not match existing publication")
 	}
 
 	// Keep the exclusive publication lock renewed throughout verify/push/PR operations,
@@ -685,11 +694,23 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 	}
 
-	markPreEffectFailed := func(reason string) {
+	markPreEffectFailed := func(reason string) error {
 		if enteredExternalEffect {
-			return
+			return nil
 		}
-		_ = transitionPub(domain.PublicationStateFailed, reason)
+		// Use an independent bounded context so a cancelled caller ctx never leaks the
+		// Chore pacing reservation while releasing the publication lock.
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+		prev := pub.State
+		pub.State = domain.PublicationStateFailed
+		pub.LastError = reason
+		pub.UpdatedAt = nowFn().UTC()
+		if terr := p.Store.TransitionPublication(cleanCtx, pub, ownerID, prev, publicationLockTTL); terr != nil {
+			pub.State = prev
+			return terr
+		}
+		return nil
 	}
 
 	evidence := pub.VerifyEvidence
@@ -706,24 +727,19 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		// using the persisted CommitTimestamp BEFORE running verify or pushing so retries
 		// produce the exact same Git commit SHA for safe remote reconciliation.
 		if _, err := runIsolatedGitCmd(opCtx, mirror.Dir, nil, "checkout", "-q", "-B", branch); err != nil {
-			markPreEffectFailed("mirror_checkout_failed")
-			return PublishResult{}, security.UpstreamFailedError("cannot prepare target branch in mirror")
+			return PublishResult{}, errors.Join(security.UpstreamFailedError("cannot prepare target branch in mirror"), markPreEffectFailed("mirror_checkout_failed"))
 		}
 		if err := applyPatchClean(opCtx, mirror.Dir, patch); err != nil {
-			markPreEffectFailed("patch_apply_failed")
-			return PublishResult{}, err
+			return PublishResult{}, errors.Join(err, markPreEffectFailed("patch_apply_failed"))
 		}
 		if err := security.VerifyWorkspaceNoSymlinkEscape(mirror.Dir); err != nil {
-			markPreEffectFailed("symlink_blocked")
-			return PublishResult{}, err
+			return PublishResult{}, errors.Join(err, markPreEffectFailed("symlink_blocked"))
 		}
 		if err := sandbox.VerifyCleanWorkspaceTree(mirror.Dir); err != nil {
-			markPreEffectFailed("workspace_unclean")
-			return PublishResult{}, err
+			return PublishResult{}, errors.Join(err, markPreEffectFailed("workspace_unclean"))
 		}
 		if _, err := runIsolatedGitCmd(opCtx, mirror.Dir, nil, "add", "-A"); err != nil {
-			markPreEffectFailed("git_stage_failed")
-			return PublishResult{}, security.UpstreamFailedError("cannot stage patched files in mirror")
+			return PublishResult{}, errors.Join(security.UpstreamFailedError("cannot stage patched files in mirror"), markPreEffectFailed("git_stage_failed"))
 		}
 		commitEnv := []string{
 			"GIT_AUTHOR_NAME=oap",
@@ -736,25 +752,21 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		if _, err := runIsolatedGitCmd(opCtx, mirror.Dir, commitEnv,
 			"commit", "-q", "--no-verify", "-m", title,
 		); err != nil {
-			markPreEffectFailed("git_commit_failed")
-			return PublishResult{}, security.UpstreamFailedError("cannot commit patched changes in mirror")
+			return PublishResult{}, errors.Join(security.UpstreamFailedError("cannot commit patched changes in mirror"), markPreEffectFailed("git_commit_failed"))
 		}
 		// Reject any .gitignore-induced verify-to-commit divergence before running verify or pushing.
 		statusOut, serr := runIsolatedGitCmd(opCtx, mirror.Dir, nil, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching")
 		if serr != nil || len(bytes.TrimSpace(statusOut)) > 0 {
-			markPreEffectFailed("gitignore_divergence")
 			p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
-			return PublishResult{}, security.PathDeniedError("mirror working tree contains uncommitted or ignored patch artifacts")
+			return PublishResult{}, errors.Join(security.PathDeniedError("mirror working tree contains uncommitted or ignored patch artifacts"), markPreEffectFailed("gitignore_divergence"))
 		}
 		expectedSHA, err = headCommitSHA(opCtx, mirror.Dir)
 		if err != nil {
-			markPreEffectFailed("head_sha_failed")
-			return PublishResult{}, err
+			return PublishResult{}, errors.Join(err, markPreEffectFailed("head_sha_failed"))
 		}
 		origGitCfg, origGitCfgPresent, cfgReadErr := readMirrorGitConfig(mirror.Dir)
 		if cfgReadErr != nil {
-			markPreEffectFailed("git_config_unreadable")
-			return PublishResult{}, cfgReadErr
+			return PublishResult{}, errors.Join(cfgReadErr, markPreEffectFailed("git_config_unreadable"))
 		}
 
 		if len(verifyCmds) > 0 && !pub.Verified {
@@ -769,26 +781,22 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 				Backstop:    backstop,
 			})
 			if err != nil {
-				markPreEffectFailed("verify_failed")
 				p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
-				return PublishResult{}, err
+				return PublishResult{}, errors.Join(err, markPreEffectFailed("verify_failed"))
 			}
 		}
 
 		postVerifySHA, err := headCommitSHA(opCtx, mirror.Dir)
 		if err != nil {
-			markPreEffectFailed("post_verify_sha_failed")
-			return PublishResult{}, err
+			return PublishResult{}, errors.Join(err, markPreEffectFailed("post_verify_sha_failed"))
 		}
 		if postVerifySHA != expectedSHA {
-			markPreEffectFailed("mirror_head_changed")
 			p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
-			return PublishResult{}, security.GateBlockedError("mirror HEAD commit changed unexpectedly during verify")
+			return PublishResult{}, errors.Join(security.GateBlockedError("mirror HEAD commit changed unexpectedly during verify"), markPreEffectFailed("mirror_head_changed"))
 		}
 		if err := verifyMirrorGitConfigUnchanged(mirror.Dir, origGitCfg, origGitCfgPresent); err != nil {
-			markPreEffectFailed("mirror_config_changed")
 			p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
-			return PublishResult{}, err
+			return PublishResult{}, errors.Join(err, markPreEffectFailed("mirror_config_changed"))
 		}
 
 		// Persist push_pending with deterministic ExpectedCommitSHA BEFORE issuing PushBranch.

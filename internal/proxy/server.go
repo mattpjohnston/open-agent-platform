@@ -86,6 +86,32 @@ type Server struct {
 	usage    domain.UsageSummary
 }
 
+// ValidateProviderKinds validates and normalizes credential-free provider parser kinds
+// (anthropic, gemini, or openai) used when forwarding traffic over an upstream proxy socket.
+func ValidateProviderKinds(raw map[string]string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		name := strings.ToLower(strings.TrimSpace(k))
+		if !validProviderNameRe.MatchString(name) {
+			return nil, security.InvalidInputError("invalid provider name in provider-kinds mapping")
+		}
+		kind := strings.ToLower(strings.TrimSpace(v))
+		switch kind {
+		case "anthropic", "gemini", "openai":
+		default:
+			return nil, security.InvalidInputError("provider kind must be anthropic, gemini, or openai")
+		}
+		if prev, exists := out[name]; exists && prev != kind {
+			return nil, security.InvalidInputError("conflicting provider-kinds mapping")
+		}
+		out[name] = kind
+	}
+	return out, nil
+}
+
 // NewServer validates cfg and constructs a host UDS Server without opening sockets yet.
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if strings.TrimSpace(cfg.SocketPath) == "" {
@@ -93,6 +119,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	upstreamSock := strings.TrimSpace(cfg.UpstreamSocketPath)
 	cfg.UpstreamSocketPath = upstreamSock
+	if len(cfg.ProviderKinds) > 0 {
+		normalizedKinds, kerr := ValidateProviderKinds(cfg.ProviderKinds)
+		if kerr != nil {
+			return nil, kerr
+		}
+		cfg.ProviderKinds = normalizedKinds
+	}
 	if cfg.Registry == nil && cfg.MCP == nil && upstreamSock == "" {
 		return nil, security.InvalidInputError("proxy provider registry must not be nil")
 	}

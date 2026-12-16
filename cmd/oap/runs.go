@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -359,13 +360,18 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 }
 
 func fetchAllRemoteEventsPaginated(ctx context.Context, serverURL, token, eventsPath string, afterSeq int64) ([]domain.Event, error) {
-	const pageSize = 250
+	pageSize := 32
 	out := make([]domain.Event, 0)
 	cursor := afterSeq
 	for {
 		var page []domain.Event
 		reqPath := fmt.Sprintf("%s?after_seq=%d&limit=%d", eventsPath, cursor, pageSize)
-		if err := doControlRequest(ctx, serverURL, token, http.MethodGet, reqPath, nil, &page); err != nil {
+		err := doControlRequest(ctx, serverURL, token, http.MethodGet, reqPath, nil, &page)
+		if errors.Is(err, errControlResponseTooLarge) && pageSize > 1 {
+			pageSize /= 2
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
 		if len(page) == 0 {
@@ -379,7 +385,7 @@ func fetchAllRemoteEventsPaginated(ctx context.Context, serverURL, token, events
 				advanced = true
 			}
 		}
-		if len(page) < pageSize || !advanced {
+		if !advanced {
 			return out, nil
 		}
 	}

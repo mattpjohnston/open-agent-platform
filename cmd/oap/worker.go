@@ -31,6 +31,7 @@ type workerOptions struct {
 	allowAnyRepo      bool
 	workRoot          string
 	proxySock         string
+	providerKinds     map[string]string
 	configPath        string
 	placeholderToken  string
 	heartbeatInterval time.Duration
@@ -63,6 +64,7 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.allowAnyRepo, "allow-any-repo", false, "allow absolute repository paths without a configured --repo-root")
 	cmd.Flags().StringVar(&opts.workRoot, "work-root", filepath.Join(defaultStateDir(), "worker-sandboxes"), "host snapshot workspace root")
 	cmd.Flags().StringVar(&opts.proxySock, "proxy-sock", "", "optional host inference/MCP UDS proxy socket")
+	cmd.Flags().StringToStringVar(&opts.providerKinds, "provider-kinds", nil, "optional credential-free provider parser mapping (name=anthropic|gemini|openai) when forwarding via --proxy-sock")
 	cmd.Flags().StringVar(&opts.configPath, "config", "", "optional YAML provider & MCP config file (oap.yaml)")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder token")
 	cmd.Flags().DurationVar(&opts.heartbeatInterval, "heartbeat-interval", 10*time.Second, "worker heartbeat interval (max 10s)")
@@ -109,13 +111,17 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	if upstreamSock != "" && cfgPath != "" {
 		return security.InvalidInputError("worker --proxy-sock and --config are mutually exclusive")
 	}
+	providerKinds, err := proxy.ValidateProviderKinds(opts.providerKinds)
+	if err != nil {
+		return err
+	}
 	useSELinux := runner.Name() == "docker" && needsSELinuxSPCProxy()
 	var proxyStarter func(context.Context, control.WorkerProxySpec) (string, func(), error)
 	effectiveProxySock := upstreamSock
 	if useSELinux || (upstreamSock == "" && cfgPath != "") {
 		effectiveProxySock = ""
 		proxyStarter = func(ctx context.Context, spec control.WorkerProxySpec) (string, func(), error) {
-			return startWorkerJobProxy(ctx, useSELinux, cfgPath, upstreamSock, spec, backstop)
+			return startWorkerJobProxy(ctx, useSELinux, cfgPath, upstreamSock, providerKinds, spec, backstop)
 		}
 	}
 
@@ -132,6 +138,7 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 			RepoRoot:         opts.repoRoot,
 			AllowAnyRepo:     opts.allowAnyRepo,
 			ProxySocketPath:  effectiveProxySock,
+			ProviderKinds:    providerKinds,
 			ProxyStarter:     proxyStarter,
 			ShimBinaryPath:   shimBin,
 			PlaceholderToken: opts.placeholderToken,
@@ -165,6 +172,7 @@ func startWorkerJobProxy(
 	useSELinux bool,
 	configPath string,
 	upstreamSock string,
+	providerKinds map[string]string,
 	spec control.WorkerProxySpec,
 	backstop *security.SecretBackstop,
 ) (string, func(), error) {
@@ -194,6 +202,7 @@ func startWorkerJobProxy(
 		return startSELinuxProxySubprocess(ctx, selinuxProxySpec{
 			configPath:       configPath,
 			upstreamSock:     upstreamSock,
+			providerKinds:    providerKinds,
 			placeholderToken: spec.PlaceholderToken,
 			usageOutPath:     spec.UsageOutPath,
 			choreMode:        spec.Mode == domain.RunModeChore,
@@ -232,6 +241,7 @@ func startWorkerJobProxy(
 	srv, err := proxy.NewServer(proxy.ServerConfig{
 		SocketPath:         sockPath,
 		UpstreamSocketPath: upstreamSock,
+		ProviderKinds:      providerKinds,
 		Registry:           reg,
 		PlaceholderToken:   spec.PlaceholderToken,
 		Breaker:            breaker,

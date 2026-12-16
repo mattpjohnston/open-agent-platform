@@ -1107,15 +1107,33 @@ func (s *SQLiteStore) appendTranscriptLine(runID string, line []byte) error {
 
 // ListEvents returns chronological events for runID strictly after afterSeq.
 func (s *SQLiteStore) ListEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.Event, error) {
+	return s.ListEventsPage(ctx, runID, afterSeq, 0)
+}
+
+// ListEventsPage returns up to limit chronological events (or all when limit==0)
+// for runID strictly after afterSeq, pushing LIMIT directly into SQLite.
+func (s *SQLiteStore) ListEventsPage(ctx context.Context, runID string, afterSeq int64, limit int) ([]domain.Event, error) {
 	if s == nil || s.db == nil {
 		return nil, security.InvalidInputError("store is not initialized")
 	}
 	if err := validateRunID(runID); err != nil {
 		return nil, err
 	}
+	if limit < 0 {
+		return nil, security.InvalidInputError("events limit must be non-negative")
+	}
 
-	const q = `SELECT id, run_id, seq, type, ts_ns, summary, metadata_json FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC`
-	rows, err := s.db.QueryContext(ctx, q, runID, afterSeq)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if limit > 0 {
+		const qLim = `SELECT id, run_id, seq, type, ts_ns, summary, metadata_json FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT ?`
+		rows, err = s.db.QueryContext(ctx, qLim, runID, afterSeq, limit)
+	} else {
+		const q = `SELECT id, run_id, seq, type, ts_ns, summary, metadata_json FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC`
+		rows, err = s.db.QueryContext(ctx, q, runID, afterSeq)
+	}
 	if err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query run events")
 	}
@@ -1173,22 +1191,27 @@ func (s *SQLiteStore) SaveDiff(ctx context.Context, runID string, patch []byte) 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := s.saveDiffArtifactTx(ctx, tx, runID, patch, time.Now().UTC()); err != nil {
+	if err := s.saveDiffRowTx(ctx, tx, runID, patch, time.Now().UTC()); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit diff record")
 	}
-	return nil
+	// Materialize diff.patch strictly AFTER SQLite commit so a rolled-back transaction
+	// never exposes an uncommitted diff artifact on disk.
+	return s.materializeDiffArtifact(runID, patch)
 }
 
-func (s *SQLiteStore) saveDiffArtifactTx(ctx context.Context, tx *sql.Tx, runID string, patch []byte, at time.Time) error {
+func (s *SQLiteStore) saveDiffRowTx(ctx context.Context, tx *sql.Tx, runID string, patch []byte, at time.Time) error {
 	const q = `INSERT INTO diffs (run_id, patch, updated_at_ns) VALUES (?, ?, ?)
 ON CONFLICT(run_id) DO UPDATE SET patch=excluded.patch, updated_at_ns=excluded.updated_at_ns`
 	if _, err := tx.ExecContext(ctx, q, runID, patch, at.UTC().UnixNano()); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run diff")
 	}
+	return nil
+}
 
+func (s *SQLiteStore) materializeDiffArtifact(runID string, patch []byte) error {
 	runDir := s.runArtifactDir(runID)
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare diff directory")

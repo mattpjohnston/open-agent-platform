@@ -39,13 +39,13 @@
                 reconciled
                 (not remote_branch_exists)))))
 
-(define-fun repeat_pr_allowed ((state Int) (reconciled Bool) (can_reconcile Bool) (remote_pr_exists Bool)) Bool
-  (and (or (= state 3)
-           (and (= state 4) can_reconcile reconciled (not remote_pr_exists)))
+(define-fun repeat_pr_allowed ((state Int) (is_recovering Bool) (reconciled Bool) (can_reconcile Bool) (remote_pr_exists Bool)) Bool
+  (and (or (and (= state 3) (not is_recovering))
+           (and (or (= state 3) (= state 4)) is_recovering can_reconcile reconciled (not remote_pr_exists)))
        (not remote_pr_exists)))
 
-(define-fun non_reconcilable_next_state ((state Int) (can_reconcile Bool)) Int
-  (ite (and (not can_reconcile) (or (= state 2) (= state 4) (= state 6)))
+(define-fun non_reconcilable_next_state ((state Int) (is_recovering Bool) (can_reconcile Bool)) Int
+  (ite (and (not can_reconcile) is_recovering (or (= state 2) (= state 3) (= state 4) (= state 6)))
        6
        state))
 
@@ -59,8 +59,8 @@
 (check-sat)
 (pop)
 
-; Property 2: Recovering from push_pending (2) or pr_pending (4) NEVER repeats PushBranch
-; or OpenPR without completing reconciliation and confirming the external effect is absent.
+; Property 2: Recovering from push_pending (2), pushed (3), or pr_pending (4) NEVER repeats
+; PushBranch or OpenPR without completing reconciliation and confirming the external effect is absent.
 (push)
 (declare-const state Int)
 (declare-const reconciled Bool)
@@ -70,23 +70,23 @@
 (assert (or (and (= state 2)
                  (or (not reconciled) remote_branch_exists)
                  (repeat_push_allowed state reconciled can_reconcile remote_branch_exists))
-            (and (= state 4)
-                 (or (not reconciled) remote_pr_exists)
-                 (repeat_pr_allowed state reconciled can_reconcile remote_pr_exists))))
+            (and (or (= state 3) (= state 4))
+                 (or (not reconciled) (not can_reconcile) remote_pr_exists)
+                 (repeat_pr_allowed state true reconciled can_reconcile remote_pr_exists))))
 (check-sat)
 (pop)
 
-; Property 3: A non-reconcilable publisher in push_pending (2) or pr_pending (4) ALWAYS
-; transitions to reconciliation_required (6) and NEVER repeats PushBranch or OpenPR.
+; Property 3: A non-reconcilable publisher recovering from push_pending (2), pushed (3), or
+; pr_pending (4) ALWAYS transitions to reconciliation_required (6) and NEVER repeats PushBranch or OpenPR.
 (push)
 (declare-const state Int)
 (declare-const reconciled Bool)
 (declare-const remote_branch_exists Bool)
 (declare-const remote_pr_exists Bool)
-(assert (or (= state 2) (= state 4)))
-(assert (or (not (= (non_reconcilable_next_state state false) 6))
+(assert (or (= state 2) (= state 3) (= state 4)))
+(assert (or (not (= (non_reconcilable_next_state state true false) 6))
             (repeat_push_allowed state reconciled false remote_branch_exists)
-            (repeat_pr_allowed state reconciled false remote_pr_exists)))
+            (repeat_pr_allowed state true reconciled false remote_pr_exists)))
 (check-sat)
 (pop)
 

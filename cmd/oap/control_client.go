@@ -20,6 +20,10 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
+const maxControlResponseBytes = 4 << 20
+
+var errControlResponseTooLarge = errors.New("control server response exceeds size limit")
+
 func readOptionalEnvToken(envVar string) (string, error) {
 	trimmed := strings.TrimSpace(envVar)
 	if trimmed == "" {
@@ -110,9 +114,12 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseBytes+1))
 	if err != nil {
 		return security.UpstreamFailedError("failed reading control server response")
+	}
+	if len(rawResp) > maxControlResponseBytes {
+		return errControlResponseTooLarge
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errEnv struct {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -762,5 +763,240 @@ func TestAbruptServerCrashZeroExpiryLeaseSurvivesBootAndLostJobStartAndOfflineSt
 	}
 	if p2, ok, _ := st.GetDiff(ctx, runLostStart.ID); !ok || !strings.Contains(string(p2), "lost-start-ok") {
 		t.Fatalf("expected recovered diff for lost-start run, got ok=%v diff=%q", ok, string(p2))
+	}
+}
+
+type steerTrackExec struct {
+	mu           sync.Mutex
+	steers       []domain.SteerMessage
+	failFirstSeq int64
+	failedOnce   bool
+	doneCh       chan struct{}
+	eventsCh     chan domain.Event
+}
+
+func (e *steerTrackExec) Events() <-chan domain.Event { return e.eventsCh }
+func (e *steerTrackExec) SendSteer(_ context.Context, msg domain.SteerMessage) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.failFirstSeq > 0 && msg.Seq == e.failFirstSeq && !e.failedOnce {
+		e.failedOnce = true
+		return errors.New("transient stdin busy")
+	}
+	e.steers = append(e.steers, msg)
+	return nil
+}
+func (e *steerTrackExec) Wait() (int, string, []byte, error) {
+	<-e.doneCh
+	close(e.eventsCh)
+	return 0, "done", nil, nil
+}
+func (e *steerTrackExec) snapshotSteers() []domain.SteerMessage {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]domain.SteerMessage(nil), e.steers...)
+}
+
+type steerTrackExecutor struct {
+	exec *steerTrackExec
+}
+
+func (e *steerTrackExecutor) StartJob(_ context.Context, _ control.QueuedJob) (control.JobExecution, error) {
+	return e.exec, nil
+}
+
+func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	opTok := "op-presteer-" + strings.Repeat("p", 8)
+	workerTok := "wk-presteer-" + strings.Repeat("q", 8)
+
+	srv1, err := control.NewServer(control.ServerConfig{
+		Store:            st,
+		AuthToken:        opTok,
+		WorkerAuthToken:  workerTok,
+		WorkerLeaseGrace: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lc net.ListenConfig
+	ln1, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln1.Addr().String()
+	baseURL := "http://" + addr
+	srv1Ctx, srv1Cancel := context.WithCancel(ctx)
+	srv1Done := make(chan error, 1)
+	go func() { srv1Done <- srv1.Start(srv1Ctx, ln1, time.Hour) }()
+
+	// 1. Submit a Craft run while NO worker is connected yet.
+	createBody, _ := json.Marshal(map[string]any{
+		"mode":    "craft",
+		"repos":   []string{"repo-presteer"},
+		"harness": "exec",
+		"command": []string{"true"},
+	})
+	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createBody))
+	createReq.Header.Set("Authorization", "Bearer "+opTok)
+	createReq.Header.Set("Content-Type", "application/json")
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	createResp, err := httpClient.Do(createReq) //nolint:gosec // test loopback URL (2026-12-16)
+	if err != nil || createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
+	}
+	var createEnv struct {
+		Run domain.Run `json:"run"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&createEnv)
+	_ = createResp.Body.Close()
+	created := createEnv.Run
+	if created.ID == "" {
+		t.Fatal("expected non-empty created run ID")
+	}
+
+	postSteer := func(content string) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]string{"author": "matt", "content": content})
+		r, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs/"+created.ID+"/steer", bytes.NewReader(b))
+		r.Header.Set("Authorization", "Bearer "+opTok)
+		r.Header.Set("Content-Type", "application/json")
+		resp, derr := httpClient.Do(r) //nolint:gosec // test loopback URL (2026-12-16)
+		if derr != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("postSteer(%q) failed: err=%v resp=%v", content, derr, resp)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// 2. Queue Seq=1 steer BEFORE any worker connects (pre-assignment offline steer).
+	postSteer("first pre-assignment steer")
+
+	// 3. Connect worker whose executor fails SendSteer ONCE on Seq=2, proving Seq=2 is NOT
+	// prematurely acked on receipt and is safely replayed on reconnect without duplicating Seq=1.
+	execHandle := &steerTrackExec{
+		failFirstSeq: 2,
+		doneCh:       make(chan struct{}),
+		eventsCh:     make(chan domain.Event, 8),
+	}
+	wrk, err := control.NewWorker(control.WorkerConfig{
+		ID:                "worker-presteer-1",
+		ServerURL:         baseURL,
+		AuthToken:         workerTok,
+		MaxConcurrent:     1,
+		HeartbeatInterval: 100 * time.Millisecond,
+		ReconnectDelay:    40 * time.Millisecond,
+		Executor:          &steerTrackExecutor{exec: execHandle},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCtx, wCancel := context.WithCancel(ctx)
+	wDone := make(chan error, 1)
+	go func() { wDone <- wrk.Start(wCtx) }()
+	defer func() {
+		select {
+		case <-execHandle.doneCh:
+		default:
+			close(execHandle.doneCh)
+		}
+		wCancel()
+		if werr := <-wDone; werr != nil {
+			t.Errorf("worker exit error: %v", werr)
+		}
+	}()
+
+	// Wait until pre-assignment Seq=1 is delivered to the executor and durably acked on server.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		got := execHandle.snapshotSteers()
+		if len(got) == 1 && got[0].Seq == 1 && got[0].Content == "first pre-assignment steer" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := execHandle.snapshotSteers(); len(got) != 1 || got[0].Seq != 1 {
+		t.Fatalf("expected pre-assignment steer Seq=1 to be delivered on initial assign, got %+v", got)
+	}
+
+	// Send live Seq=2 which fails SendSteer once; verify worker emits steer.failed and does NOT ack Seq=2.
+	postSteer("second steer transient failure")
+	deadline = time.Now().Add(3 * time.Second)
+	sawSteerFailed := false
+	for time.Now().Before(deadline) {
+		evs, _ := st.ListEvents(ctx, created.ID, 0)
+		for _, ev := range evs {
+			if ev.Type == "steer.failed" {
+				sawSteerFailed = true
+				break
+			}
+		}
+		if sawSteerFailed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !sawSteerFailed {
+		t.Fatal("expected steer.failed event when executor SendSteer failed on Seq=2")
+	}
+
+	// Restart server on the exact same address: worker reconnects, server replays ONLY unacked
+	// Seq=2 (NOT already-acked Seq=1), and SendSteer now succeeds cleanly!
+	srv1Cancel()
+	if serr := <-srv1Done; serr != nil {
+		t.Fatalf("srv1 shutdown error: %v", serr)
+	}
+
+	srv2, err := control.NewServer(control.ServerConfig{
+		Store:            st,
+		AuthToken:        opTok,
+		WorkerAuthToken:  workerTok,
+		WorkerLeaseGrace: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln2, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2Ctx, srv2Cancel := context.WithCancel(ctx)
+	srv2Done := make(chan error, 1)
+	go func() { srv2Done <- srv2.Start(srv2Ctx, ln2, time.Hour) }()
+	defer func() {
+		srv2Cancel()
+		if serr := <-srv2Done; serr != nil {
+			t.Errorf("srv2 shutdown error: %v", serr)
+		}
+	}()
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got := execHandle.snapshotSteers()
+		if len(got) == 2 && got[0].Seq == 1 && got[1].Seq == 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	got := execHandle.snapshotSteers()
+	if len(got) != 2 || got[0].Seq != 1 || got[1].Seq != 2 || got[1].Content != "second steer transient failure" {
+		t.Fatalf("expected Seq=1 once then replayed Seq=2 on reconnect, got %+v", got)
+	}
+	close(execHandle.doneCh)
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		r, _, _ := st.GetRun(ctx, created.ID)
+		if r.Status == domain.RunStatusSucceeded {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if r, _, _ := st.GetRun(ctx, created.ID); r.Status != domain.RunStatusSucceeded {
+		t.Fatalf("expected run to complete succeeded after steer replay, got %+v", r)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/scm"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
@@ -742,3 +743,198 @@ func TestPublishConcurrentExclusiveLockResumeAfterBaseAdvanceAndGitLocalIsolatio
 		t.Fatalf("legacy GitLocal record without repo/remote must not wildcard-match unrelated repo, got ok=%v err=%v", okLegacy, err)
 	}
 }
+
+func TestLoop3PublishRecordsDirImplicitRetryCancelledPacingAndSymlinkIntent(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Implicit retry (without ResumePublicationID) with mismatched RecordsDir fails closed.
+	t.Run("implicit_retry_records_dir_mismatch_fails_closed", func(t *testing.T) {
+		runID := "run-recdir-mismatch"
+		st, bareDir, _, now := setupCrashRecoveryPublishFixture(t, runID)
+		backstop := security.NewSecretBackstop()
+
+		// Point attempt 1 at a path occupied by a regular file so PushBranch succeeds and
+		// OpenPR fails cleanly in pr_pending using a real *scm.GitLocalPublisher.
+		recordsDirA := filepath.Join(t.TempDir(), "blocked-records-dir")
+		if err := os.WriteFile(recordsDirA, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pipeA := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: &scm.GitLocalPublisher{RecordsDir: recordsDirA, Backstop: backstop},
+			Backstop:  backstop,
+			Now:       func() time.Time { return now },
+		}
+		req := scm.PublishRequest{
+			RunID:  runID,
+			Repo:   "org/recover-repo",
+			Remote: bareDir,
+			Branch: "oap/" + runID,
+			Title:  "records dir mismatch check",
+			Draft:  true,
+		}
+		if _, err := pipeA.Execute(ctx, req); err == nil {
+			t.Fatal("expected initial failure during OpenPR after push")
+		}
+
+		// Retry implicitly (empty ResumePublicationID) pointing at a different RecordsDir.
+		recordsDirB := t.TempDir()
+		pipeB := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: &scm.GitLocalPublisher{RecordsDir: recordsDirB, Backstop: backstop},
+			Backstop:  backstop,
+			Now:       func() time.Time { return now },
+		}
+		if _, err := pipeB.Execute(ctx, req); !errors.Is(err, security.ErrGateBlocked) {
+			t.Fatalf("expected ErrGateBlocked on implicit retry with mismatched records dir, got %v", err)
+		}
+		entries, err := os.ReadDir(recordsDirB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("must not write duplicate PR files in mismatched records dir, got %d entries", len(entries))
+		}
+	})
+
+	// 2. Cancelled context during pre-effect verify releases Chore pacing reservation cleanly.
+	t.Run("cancelled_pre_effect_releases_chore_pacing_slot", func(t *testing.T) {
+		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
+		st, err := store.OpenSQLite(t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+		for _, rid := range []string{"run-cancel-pace-1", "run-cancel-pace-2"} {
+			if err := st.CreateRun(ctx, domain.Run{
+				ID:        rid,
+				Mode:      domain.RunModeChore,
+				Status:    domain.RunStatusSucceeded,
+				Repo:      bareDir,
+				Harness:   "exec",
+				CreatedAt: now,
+				UpdatedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SaveDiff(ctx, rid, patch); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		recordsDir := t.TempDir()
+		pub := &scm.GitLocalPublisher{RecordsDir: recordsDir, Backstop: security.NewSecretBackstop()}
+
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancelPipe := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: pub,
+			Verifier:  &cancellingVerifyRunner{onPrepare: cancel},
+			Now:       func() time.Time { return now },
+		}
+		if _, err := cancelPipe.Execute(cancelCtx, scm.PublishRequest{
+			RunID:         "run-cancel-pace-1",
+			Repo:          bareDir,
+			Remote:        bareDir,
+			Branch:        "oap/cancel-pace-1",
+			Title:         "cancelled before push",
+			Draft:         true,
+			VerifyCommand: "true",
+			PacingBudget:  &domain.PacingBudget{MaxOutboundPerChannelHour: 1},
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from cancelled verify, got %v", err)
+		}
+
+		// Because pre-effect failure transitioned to failed using an independent cleanup context,
+		// the MaxPRsPerHour=1 slot must now be free for run-cancel-pace-2!
+		okPipe := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: pub,
+			Now:       func() time.Time { return now.Add(time.Second) },
+		}
+		res, err := okPipe.Execute(ctx, scm.PublishRequest{
+			RunID:        "run-cancel-pace-2",
+			Repo:         bareDir,
+			Remote:       bareDir,
+			Branch:       "oap/cancel-pace-2",
+			Title:        "succeeds after cancelled reservation released",
+			Draft:        true,
+			PacingBudget: &domain.PacingBudget{MaxOutboundPerChannelHour: 1},
+		})
+		if err != nil {
+			t.Fatalf("expected pacing slot to be released after cancelled pre-effect publish, got %v", err)
+		}
+		if res.PR.Number <= 0 {
+			t.Fatalf("expected valid PR receipt, got %+v", res.PR)
+		}
+	})
+
+	// 3. Symlink planted at intent-*.json escaping RecordsDir fails closed with ErrSymlinkEscape.
+	t.Run("symlink_intent_record_fails_closed", func(t *testing.T) {
+		recordsDir := t.TempDir()
+		outsideFile := filepath.Join(t.TempDir(), "escaped.json")
+		if err := os.WriteFile(outsideFile, []byte(`{"id":"local-pr-1","number":1}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pub := &scm.GitLocalPublisher{RecordsDir: recordsDir, Backstop: security.NewSecretBackstop()}
+		req := scm.OpenPRRequest{
+			Repo:       "/repos/sym-test",
+			Remote:     "/remotes/sym-test.git",
+			HeadBranch: "oap/sym-branch",
+			BaseBranch: "main",
+			Title:      "symlink check",
+			Draft:      true,
+		}
+		// Plant a valid record first to learn the exact canonical intent-*.json filename, then swap it with a symlink.
+		if _, err := pub.OpenPR(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(recordsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		intentPath := ""
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "intent-") && strings.HasSuffix(e.Name(), ".json") {
+				intentPath = filepath.Join(recordsDir, e.Name())
+				break
+			}
+		}
+		if intentPath == "" {
+			t.Fatal("expected canonical intent-*.json record to exist")
+		}
+		if err := os.Remove(intentPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, intentPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := pub.FindOpenPR(ctx, req); !errors.Is(err, security.ErrSymlinkEscape) {
+			t.Fatalf("expected ErrSymlinkEscape when canonical intent record is an escaping symlink, got %v", err)
+		}
+	})
+}
+
+type cancellingVerifyRunner struct {
+	onPrepare func()
+}
+
+func (r *cancellingVerifyRunner) Name() string { return "docker" }
+func (r *cancellingVerifyRunner) Prepare(_ context.Context, _ sandbox.SandboxSpec) (*sandbox.PreparedEnv, error) {
+	if r.onPrepare != nil {
+		r.onPrepare()
+	}
+	return nil, context.Canceled
+}
+func (r *cancellingVerifyRunner) Start(_ context.Context, _ *sandbox.PreparedEnv) (*sandbox.Instance, error) {
+	return nil, context.Canceled
+}
+func (r *cancellingVerifyRunner) Exec(_ context.Context, _ *sandbox.Instance, _ sandbox.ExecRequest) (int, error) {
+	return 1, context.Canceled
+}
+func (r *cancellingVerifyRunner) ExtractDiff(_ context.Context, _ *sandbox.Instance) ([]byte, error) {
+	return nil, context.Canceled
+}
+func (r *cancellingVerifyRunner) Destroy(_ context.Context, _ *sandbox.Instance) error { return nil }

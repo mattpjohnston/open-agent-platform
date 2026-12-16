@@ -345,7 +345,7 @@ func countOutboundAndReservedSinceTx(ctx context.Context, tx *sql.Tx, channel st
 		return 0, err
 	}
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM publish_reservations WHERE channel=? AND status=? AND created_at_ns>=?`,
+		`SELECT COUNT(*) FROM publish_reservations WHERE channel=? AND status=? AND created_at_ns>?`,
 		channel, publishReservationReserved, sinceNs,
 	).Scan(&reservedCount); err != nil {
 		return 0, err
@@ -522,7 +522,7 @@ func (s *SQLiteStore) BeginPublicationAttempt(
 			)
 			rerr := tx.QueryRowContext(ctx, `SELECT status, created_at_ns FROM publish_reservations WHERE id=?`, existing.ReservationID).Scan(&status, &createdNs)
 			if rerr == nil && status == publishReservationReserved {
-				if createdNs >= windowStartNs {
+				if createdNs > windowStartNs {
 					activeResID = existing.ReservationID
 				} else if uerr := releaseReservationTx(ctx, tx, existing.ReservationID, now); uerr != nil {
 					return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release aged publish reservation")
@@ -541,7 +541,7 @@ func (s *SQLiteStore) BeginPublicationAttempt(
 				existing.IntentDigest, publishReservationReserved,
 			).Scan(&foundResID, &createdNs)
 			if rerr == nil {
-				if createdNs >= windowStartNs {
+				if createdNs > windowStartNs {
 					activeResID = foundResID
 				} else if uerr := releaseReservationTx(ctx, tx, foundResID, now); uerr != nil {
 					return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release aged intent reservation")
@@ -633,7 +633,7 @@ WHERE id=?`
 		pub.IntentDigest, publishReservationReserved,
 	).Scan(&existingResID, &existingCreNs)
 	if rerr == nil {
-		if existingCreNs >= windowStartNs {
+		if existingCreNs > windowStartNs {
 			activeResID = existingResID
 		} else if uerr := releaseReservationTx(ctx, tx, existingResID, now); uerr != nil {
 			return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release aged intent reservation")

@@ -159,7 +159,7 @@ func TestM7FleetSnapshotsVariantDiffsTelemetryAndRemoteCLIParity(t *testing.T) {
 			Runner:       &sandbox.DirectRunner{},
 			Backstop:     backstop,
 			ProxyStarter: func(ctx context.Context, spec control.WorkerProxySpec) (string, func(), error) {
-				return startWorkerJobProxy(ctx, false, proxyCfgPath, "", spec, backstop)
+				return startWorkerJobProxy(ctx, false, proxyCfgPath, "", nil, spec, backstop)
 			},
 		},
 	})

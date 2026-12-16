@@ -987,7 +987,7 @@ func (s *SQLiteStore) ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecor
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE queued_jobs SET state='queued', lease_id='', worker_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0
+		`UPDATE queued_jobs SET state='queued', lease_id='', worker_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0
 		 WHERE state='leased' AND lease_expires_at_ns > 0 AND lease_expires_at_ns <= ? AND EXISTS (
 			SELECT 1 FROM runs r WHERE r.id = queued_jobs.run_id AND r.status=?
 		 )`,
@@ -1100,7 +1100,7 @@ func (s *SQLiteStore) LeaseQueuedJob(ctx context.Context, runID, workerID, lease
 	}
 
 	res, err := tx.ExecContext(ctx,
-		`UPDATE queued_jobs SET state='leased', worker_id=?, lease_id=?, leased_at_ns=?, lease_expires_at_ns=0, last_worker_event_seq=0 WHERE run_id=? AND state='queued'`,
+		`UPDATE queued_jobs SET state='leased', worker_id=?, lease_id=?, leased_at_ns=?, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND state='queued'`,
 		workerID, leaseID, at.UTC().UnixNano(), runID,
 	)
 	if err != nil {
@@ -1192,7 +1192,7 @@ func (s *SQLiteStore) ReleaseJobLease(ctx context.Context, runID, workerID, leas
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+		`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
 		runID, workerID, leaseID,
 	); err != nil {
 		return QueuedJobRecord{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release job lease")
@@ -1401,7 +1401,7 @@ func (s *SQLiteStore) CompleteLeasedJob(
 	}
 
 	if len(diff) > 0 {
-		if err := s.saveDiffArtifactTx(ctx, tx, runID, diff, at); err != nil {
+		if err := s.saveDiffRowTx(ctx, tx, runID, diff, at); err != nil {
 			return err
 		}
 	}
@@ -1447,6 +1447,11 @@ ON CONFLICT(run_id) DO UPDATE SET
 	}
 	if err := tx.Commit(); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit job completion")
+	}
+	if len(diff) > 0 {
+		// Materialize filesystem mirror strictly AFTER authoritative SQLite commit so a
+		// rolled-back transaction never exposes an uncommitted diff.patch artifact.
+		_ = s.materializeDiffArtifact(runID, diff)
 	}
 	return nil
 }
@@ -1697,7 +1702,7 @@ WHERE j.worker_id=? AND j.state='leased'`
 				continue
 			}
 			if _, err := tx.ExecContext(ctx,
-				`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+				`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
 				item.job.RunID, workerID, item.job.LeaseID,
 			); err != nil {
 				return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot requeue disconnected pending job")
@@ -1928,7 +1933,7 @@ WHERE j.worker_id=? AND j.state='leased'`
 				}
 			} else {
 				if _, uerr := tx.ExecContext(ctx,
-					`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+					`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
 					item.job.RunID, workerID, item.job.LeaseID,
 				); uerr != nil {
 					return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot requeue unclaimed pending job")
@@ -2089,7 +2094,7 @@ WHERE j.state='leased' AND j.lease_expires_at_ns > 0 AND j.lease_expires_at_ns <
 				}
 			} else {
 				if _, uerr := tx.ExecContext(ctx,
-					`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0 WHERE run_id=? AND lease_id=? AND state='leased'`,
+					`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND lease_id=? AND state='leased'`,
 					item.job.RunID, item.job.LeaseID,
 				); uerr != nil {
 					return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot requeue expired pending lease")

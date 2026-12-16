@@ -46,6 +46,7 @@ type Store interface {
 	ListRuns(ctx context.Context, limit int) ([]domain.Run, error)
 	AppendEvent(ctx context.Context, event domain.Event) error
 	ListEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.Event, error)
+	ListEventsPage(ctx context.Context, runID string, afterSeq int64, limit int) ([]domain.Event, error)
 	SaveDiff(ctx context.Context, runID string, patch []byte) error
 	GetDiff(ctx context.Context, runID string) ([]byte, bool, error)
 	CreateGate(ctx context.Context, gate domain.Gate) error

@@ -77,21 +77,23 @@ type workerLease struct {
 	cancel  context.CancelFunc
 	steerCh chan domain.SteerMessage
 
-	running              bool
-	resumed              bool
-	started              bool
-	sentStart            bool
-	startAcked           bool
-	startAckedCh         chan struct{}
-	lastAcceptedSteerSeq int64
-	pendingSteerAcks     []int64
-	nextEventSeq         int64
-	ackedEventSeq        int64
-	sentEventSeq         int64
-	droppedEvents        int64
-	pendingEvents        []bufferedWorkerEvent
-	pendingResult        *JobResult
-	sentResult           bool
+	running                     bool
+	resumed                     bool
+	started                     bool
+	sentStart                   bool
+	startAcked                  bool
+	startAckedCh                chan struct{}
+	acceptedSteers              map[int64]bool
+	deliveredSteers             map[int64]bool
+	contiguousDeliveredSteerSeq int64
+	pendingSteerAcks            []int64
+	nextEventSeq                int64
+	ackedEventSeq               int64
+	sentEventSeq                int64
+	droppedEvents               int64
+	pendingEvents               []bufferedWorkerEvent
+	pendingResult               *JobResult
+	sentResult                  bool
 }
 
 // Worker connects outbound over WebSocket to ServerURL, executes jobs concurrently,
@@ -611,6 +613,9 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 					if l.started {
 						l.sentStart = false
 					}
+					if l.contiguousDeliveredSteerSeq > 0 {
+						l.pendingSteerAcks = append(l.pendingSteerAcks, l.contiguousDeliveredSteerSeq)
+					}
 					l.sentEventSeq = l.ackedEventSeq
 					l.sentResult = false
 				}
@@ -716,13 +721,15 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 				continue
 			}
 			lease := &workerLease{
-				runID:        job.RunID,
-				leaseID:      job.LeaseID,
-				cancel:       jobCancel,
-				steerCh:      steerCh,
-				startAckedCh: make(chan struct{}),
-				running:      true,
-				resumed:      true,
+				runID:           job.RunID,
+				leaseID:         job.LeaseID,
+				cancel:          jobCancel,
+				steerCh:         steerCh,
+				startAckedCh:    make(chan struct{}),
+				acceptedSteers:  make(map[int64]bool),
+				deliveredSteers: make(map[int64]bool),
+				running:         true,
+				resumed:         true,
 			}
 			w.leases[key] = lease
 			w.activeByRun[job.RunID] = lease
@@ -737,38 +744,43 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			if msg.Steer == nil {
 				continue
 			}
-			var ackLease *workerLease
-			var ackSeq int64
+			var (
+				shouldEnqueue bool
+				reackSeq      int64
+			)
 			w.mu.Lock()
 			lease, exists := w.activeByRun[msg.Steer.RunID]
 			running := exists && lease.running
 			leaseMatches := running && (msg.LeaseID == "" || lease.leaseID == "" || msg.LeaseID == lease.leaseID)
-			duplicate := leaseMatches && msg.Steer.Seq > 0 && msg.Steer.Seq <= lease.lastAcceptedSteerSeq
-			if duplicate {
-				lease.pendingSteerAcks = append(lease.pendingSteerAcks, msg.Steer.Seq)
-				ackLease = lease
+			if leaseMatches {
+				if msg.Steer.Seq > 0 {
+					if lease.deliveredSteers[msg.Steer.Seq] || msg.Steer.Seq <= lease.contiguousDeliveredSteerSeq {
+						reackSeq = lease.contiguousDeliveredSteerSeq
+						if reackSeq > 0 {
+							lease.pendingSteerAcks = append(lease.pendingSteerAcks, reackSeq)
+						}
+					} else if !lease.acceptedSteers[msg.Steer.Seq] {
+						lease.acceptedSteers[msg.Steer.Seq] = true
+						shouldEnqueue = true
+					}
+				} else {
+					shouldEnqueue = true
+				}
 			}
 			w.mu.Unlock()
-			if duplicate && ackLease != nil {
+			if reackSeq > 0 {
 				w.signalOutbox()
 				continue
 			}
-			if leaseMatches {
+			if shouldEnqueue {
 				select {
 				case lease.steerCh <- *msg.Steer:
+				default:
 					if msg.Steer.Seq > 0 {
 						w.mu.Lock()
-						if msg.Steer.Seq > lease.lastAcceptedSteerSeq {
-							lease.lastAcceptedSteerSeq = msg.Steer.Seq
-						}
-						lease.pendingSteerAcks = append(lease.pendingSteerAcks, msg.Steer.Seq)
-						ackSeq = msg.Steer.Seq
+						delete(lease.acceptedSteers, msg.Steer.Seq)
 						w.mu.Unlock()
-						if ackSeq > 0 {
-							w.signalOutbox()
-						}
 					}
-				default:
 					w.enqueueLeaseEvent(sessCtx, lease, domain.Event{
 						RunID:   msg.Steer.RunID,
 						Type:    "steer.failed",
@@ -865,6 +877,11 @@ func (w *Worker) executeAssignedJob(
 			case msg := <-lease.steerCh:
 				serr := exec.SendSteer(steerCtx, msg)
 				if serr != nil {
+					if msg.Seq > 0 {
+						w.mu.Lock()
+						delete(lease.acceptedSteers, msg.Seq)
+						w.mu.Unlock()
+					}
 					if steerCtx.Err() == nil {
 						w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
 							RunID:   job.RunID,
@@ -873,6 +890,26 @@ func (w *Worker) executeAssignedJob(
 						}, true)
 					}
 				} else {
+					var ackWatermark int64
+					if msg.Seq > 0 {
+						w.mu.Lock()
+						delete(lease.acceptedSteers, msg.Seq)
+						if msg.Seq > lease.contiguousDeliveredSteerSeq {
+							lease.deliveredSteers[msg.Seq] = true
+							for lease.deliveredSteers[lease.contiguousDeliveredSteerSeq+1] {
+								lease.contiguousDeliveredSteerSeq++
+								delete(lease.deliveredSteers, lease.contiguousDeliveredSteerSeq)
+							}
+						}
+						if lease.contiguousDeliveredSteerSeq > 0 {
+							ackWatermark = lease.contiguousDeliveredSteerSeq
+							lease.pendingSteerAcks = append(lease.pendingSteerAcks, ackWatermark)
+						}
+						w.mu.Unlock()
+						if ackWatermark > 0 {
+							w.signalOutbox()
+						}
+					}
 					w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
 						RunID:   job.RunID,
 						Type:    "steer.delivered",
@@ -981,6 +1018,7 @@ type WorkerProxySpec struct {
 	RunID            string
 	Mode             domain.RunMode
 	PlaceholderToken string
+	ProviderKinds    map[string]string
 	ChoreTimeout     time.Duration
 	ChoreMaxRequests int
 	ChoreMaxSpendUSD float64
@@ -995,6 +1033,7 @@ type LocalSandboxExecutor struct {
 	RepoRoot         string
 	AllowAnyRepo     bool
 	ProxySocketPath  string
+	ProviderKinds    map[string]string
 	ProxyStarter     func(ctx context.Context, spec WorkerProxySpec) (sockPath string, cleanup func(), err error)
 	ShimBinaryPath   string
 	PlaceholderToken string
@@ -1138,6 +1177,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 			RunID:            job.RunID,
 			Mode:             job.Mode,
 			PlaceholderToken: placeholder,
+			ProviderKinds:    maps.Clone(e.ProviderKinds),
 			ChoreTimeout:     choreTimeout,
 			ChoreMaxRequests: choreMaxReqs,
 			ChoreMaxSpendUSD: e.ChoreMaxSpendUSD,
@@ -1187,6 +1227,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		proxyCfg := proxy.ServerConfig{
 			SocketPath:       sockPath,
 			PlaceholderToken: placeholder,
+			ProviderKinds:    maps.Clone(e.ProviderKinds),
 			Breaker:          breaker,
 			Backstop:         backstop,
 			Canary:           canary,
@@ -1361,6 +1402,32 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		execHandle.runExitCode = exitCode
 		execHandle.runSummary = summary
 		execHandle.runErr = waitErr
+		// Flush any pre-attach drop counter before closing eventsCh so callers that attach
+		// late or after completion still observe an explicit events.dropped marker.
+		if dropped := execHandle.droppedBeforeAttach.Swap(0); dropped > 0 {
+			marker := domain.Event{
+				RunID:     execHandle.runID,
+				Type:      "events.dropped",
+				Timestamp: time.Now().UTC(),
+				Summary:   fmt.Sprintf("%d events dropped before subscriber attached", dropped),
+				Metadata:  map[string]string{"dropped": strconv.FormatInt(dropped, 10)},
+			}
+			select {
+			case eventsCh <- marker:
+			default:
+				select {
+				case <-eventsCh:
+					dropped++
+					marker.Summary = fmt.Sprintf("%d events dropped before subscriber attached", dropped)
+					marker.Metadata["dropped"] = strconv.FormatInt(dropped, 10)
+				default:
+				}
+				select {
+				case eventsCh <- marker:
+				default:
+				}
+			}
+		}
 	}()
 	return execHandle, nil
 }

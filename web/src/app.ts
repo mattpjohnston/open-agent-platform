@@ -775,7 +775,7 @@ export async function refreshAll(autoSelect = true): Promise<void> {
   }
 }
 
-async function init(): Promise<void> {
+export async function init(): Promise<void> {
   try {
     const wasmResp = await fetch("/assets/viewer.wasm");
     if (wasmResp.ok) {
@@ -840,7 +840,9 @@ async function init(): Promise<void> {
       resetDashboardState();
       setStatusNotice("Signed out cleanly");
     } catch (err) {
+      // Preserve CSRF token and Sign Out button so the user can retry durable revocation.
       setStatusNotice(`Sign out failed: ${String(err)}`);
+      return;
     }
     await refreshAll(true);
   });

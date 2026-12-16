@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -791,6 +792,7 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 type selinuxProxySpec struct {
 	configPath       string
 	upstreamSock     string
+	providerKinds    map[string]string
 	placeholderToken string
 	auditLogPath     string
 	usageOutPath     string
@@ -828,6 +830,14 @@ func startSELinuxProxySubprocess(ctx context.Context, spec selinuxProxySpec, soc
 	}
 	if strings.TrimSpace(spec.upstreamSock) != "" {
 		proxyArgs = append(proxyArgs, "--upstream-sock", spec.upstreamSock)
+	}
+	if len(spec.providerKinds) > 0 {
+		pairs := make([]string, 0, len(spec.providerKinds))
+		for k, v := range spec.providerKinds {
+			pairs = append(pairs, strings.TrimSpace(k)+"="+strings.TrimSpace(v))
+		}
+		sort.Strings(pairs)
+		proxyArgs = append(proxyArgs, "--provider-kinds", strings.Join(pairs, ","))
 	}
 	if strings.TrimSpace(spec.auditLogPath) != "" {
 		proxyArgs = append(proxyArgs, "--audit-log", spec.auditLogPath)

@@ -5,7 +5,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
-import { refreshAll, resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
+import { init, refreshAll, resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
 import { createFallbackEngine, loadWasmViewer } from "../../internal/ui/dist/assets/wasm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -658,6 +658,142 @@ test("renderGates surfaces bound publish intent metadata on gate cards", async (
     assert.match(allText, /Branch: oap\/run-pub-1 -> main/);
     assert.match(allText, /Base: 12345678/);
     assert.match(allText, /Target: mattpjohnston\/open-agent-platform/);
+  } finally {
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("OIDC logout button preserves CSRF token and Sign Out button on HTTP 500 for retry", async () => {
+  const makeNode = (tag) => ({
+    tagName: tag,
+    className: "",
+    textContent: "",
+    type: "",
+    value: "",
+    hidden: false,
+    children: [],
+    listeners: new Map(),
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    replaceChildren() {
+      this.children = [];
+    },
+    addEventListener(ev, fn) {
+      this.listeners.set(ev, fn);
+    },
+    setAttribute() {},
+  });
+
+  const elements = new Map([
+    ["run-list", makeNode("div")],
+    ["gates-list", makeNode("div")],
+    ["active-run-title", makeNode("h1")],
+    ["status-notice", makeNode("div")],
+    ["worker-list", makeNode("div")],
+    ["bench-list", makeNode("div")],
+    ["oidc-auth-bar", makeNode("div")],
+    ["oidc-user-pill", makeNode("span")],
+    ["oidc-login-link", makeNode("a")],
+    ["oidc-logout-btn", makeNode("button")],
+    ["auth-form", makeNode("form")],
+    ["wasm-pill", makeNode("span")],
+  ]);
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+
+  const store = new Map();
+  globalThis.sessionStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://127.0.0.1", href: "http://127.0.0.1/" },
+    history: { pushState: () => {} },
+    addEventListener: () => {},
+  };
+  globalThis.document = {
+    getElementById: (id) => elements.get(id) ?? null,
+    createElement: (tag) => makeNode(tag),
+    createDocumentFragment: () => ({ children: [], appendChild(c) { this.children.push(c); } }),
+  };
+
+  let logoutAttempts = 0;
+  const logoutCSRFs = [];
+  let signedOut = false;
+
+  globalThis.fetch = async (url, initOpts) => {
+    const s = String(url);
+    if (s.includes("/assets/viewer.wasm")) {
+      return { ok: false, status: 404 };
+    }
+    if (s.includes("/api/v1/auth/me")) {
+      if (signedOut) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ authenticated: false, oidc_login_enabled: true }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          auth_method: "session",
+          subject: "alice@example.com",
+          csrf_token: "csrf-live-retry-token",
+          oidc_login_enabled: true,
+        }),
+      };
+    }
+    if (s.includes("/auth/logout")) {
+      logoutAttempts++;
+      logoutCSRFs.push(initOpts?.headers?.get?.("X-OAP-CSRF") ?? "");
+      if (logoutAttempts === 1) {
+        return { ok: false, status: 500, text: async () => "store unavailable" };
+      }
+      signedOut = true;
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (s.includes("/api/v1/health")) {
+      return { ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 0, chore_queued: 0 }, workers_online: 0 }) };
+    }
+    if (s.includes("/api/v1/gates/stats")) {
+      return { ok: true, status: 200, json: async () => ({ total: 0, pending: 0, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  try {
+    await init();
+    const logoutBtn = elements.get("oidc-logout-btn");
+    assert.equal(logoutBtn.hidden, false);
+    const clickHandler = logoutBtn.listeners.get("click");
+    assert.equal(typeof clickHandler, "function");
+
+    // First click returns HTTP 500: must preserve CSRF token and keep Sign Out button visible!
+    await clickHandler();
+    assert.equal(logoutAttempts, 1);
+    assert.equal(logoutCSRFs[0], "csrf-live-retry-token");
+    assert.equal(logoutBtn.hidden, false);
+    assert.match(elements.get("status-notice").textContent, /Sign out failed/);
+
+    // Second click retries with the preserved CSRF token and signs out cleanly!
+    await clickHandler();
+    assert.equal(logoutAttempts, 2);
+    assert.equal(logoutCSRFs[1], "csrf-live-retry-token");
+    assert.equal(logoutBtn.hidden, true);
+    assert.equal(elements.get("status-notice").textContent, "Signed out cleanly");
   } finally {
     resetDashboardState();
     globalThis.window = origWindow;

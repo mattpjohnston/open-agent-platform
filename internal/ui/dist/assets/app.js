@@ -709,7 +709,7 @@ export async function refreshAll(autoSelect = true) {
         setStatusNotice(`Control plane sync warning: ${msg}`);
     }
 }
-async function init() {
+export async function init() {
     try {
         const wasmResp = await fetch("/assets/viewer.wasm");
         if (wasmResp.ok) {
@@ -774,7 +774,9 @@ async function init() {
             setStatusNotice("Signed out cleanly");
         }
         catch (err) {
+            // Preserve CSRF token and Sign Out button so the user can retry durable revocation.
             setStatusNotice(`Sign out failed: ${String(err)}`);
+            return;
         }
         await refreshAll(true);
     });

@@ -173,6 +173,16 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 			p.nextPRNum++
 			num := p.nextPRNum
 			id := fmt.Sprintf("local-pr-%d", num)
+			allocName := fmt.Sprintf(".alloc-%d", num)
+			// Reserve unique PR number with a hidden file before publishing any visible receipt,
+			// so concurrent readers never observe provisional numbered records.
+			if aerr := p.writeBytesExclusive(dir, allocName, []byte(id+"\n")); errors.Is(aerr, os.ErrExist) {
+				continue
+			} else if aerr != nil {
+				return PRResult{}, aerr
+			}
+			allocPath := filepath.Join(dir, allocName)
+
 			rec := localPRRecord{
 				PRResult: PRResult{
 					ID:         id,
@@ -185,26 +195,27 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 				Repo:   normRepo,
 				Remote: normRemote,
 			}
-			werr := p.writeRecordExclusive(dir, id+".json", rec, backstop)
-			if errors.Is(werr, os.ErrExist) {
-				continue
-			}
-			if werr != nil {
-				return PRResult{}, werr
-			}
-			// Atomically claim the intent receipt file; if a racing process beat us, discard
-			// our provisional numbered file and return the winner's canonical PR receipt.
+			// Atomically install the fully-written canonical intent receipt via hard-link
+			// before exposing local-pr-<num>.json; losers clean up their hidden .alloc file
+			// and return the winner's completed receipt cleanly.
 			ierr := p.writeRecordExclusive(dir, intentFile, rec, backstop)
 			if errors.Is(ierr, os.ErrExist) {
-				_ = os.Remove(filepath.Join(dir, id+".json"))
+				_ = os.Remove(allocPath)
 				if existing, found, rerr := p.readIntentRecord(dir, intentFile, backstop); rerr == nil && found {
 					return existing.PRResult, nil
+				} else if rerr != nil {
+					return PRResult{}, rerr
 				}
 				return PRResult{}, security.InvalidInputError("concurrent local pr record conflict")
 			}
 			if ierr != nil {
-				_ = os.Remove(filepath.Join(dir, id+".json"))
+				_ = os.Remove(allocPath)
 				return PRResult{}, ierr
+			}
+			werr := p.writeRecordExclusive(dir, id+".json", rec, backstop)
+			_ = os.Remove(allocPath)
+			if werr != nil && !errors.Is(werr, os.ErrExist) {
+				return PRResult{}, werr
 			}
 			p.openedPRs = append(p.openedPRs, rec)
 			return rec.PRResult, nil
@@ -260,11 +271,18 @@ func (p *GitLocalPublisher) FindOpenPR(_ context.Context, req OpenPRRequest) (PR
 		return PRResult{}, false, err
 	}
 	if dir := strings.TrimSpace(p.RecordsDir); dir != "" {
+		backstop := p.effectiveBackstop()
+		// Check canonical intent receipt first (atomically published & authoritative).
+		intentFile := localPRIntentFileName(normalizeLocalTarget(req.Repo), normalizeLocalTarget(req.Remote), req.HeadBranch, req.BaseBranch)
+		if rec, found, ierr := p.readIntentRecord(dir, intentFile, backstop); ierr != nil {
+			return PRResult{}, false, ierr
+		} else if found && localPRMatches(rec, req) {
+			return rec.PRResult, true, nil
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil && !os.IsNotExist(err) {
 			return PRResult{}, false, security.InvalidInputError("cannot inspect local pr records")
 		}
-		backstop := p.effectiveBackstop()
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasPrefix(entry.Name(), "local-pr-") || !strings.HasSuffix(entry.Name(), ".json") {
 				continue
@@ -331,13 +349,17 @@ func localPRIntentFileName(normRepo, normRemote, headBranch, baseBranch string) 
 }
 
 func (p *GitLocalPublisher) readIntentRecord(dir, fileName string, backstop *security.SecretBackstop) (localPRRecord, bool, error) {
-	if err := security.VerifyPathWithinRoot(dir, fileName); err != nil {
-		if os.IsNotExist(err) {
+	fullPath := filepath.Join(dir, fileName)
+	if _, lerr := os.Lstat(fullPath); lerr != nil {
+		if os.IsNotExist(lerr) {
 			return localPRRecord{}, false, nil
 		}
-		return localPRRecord{}, false, nil
+		return localPRRecord{}, false, security.InvalidInputError("cannot inspect local pr intent record")
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, fileName)) //nolint:gosec // symlink-verified local intent PR record (2026-12-16)
+	if err := security.VerifyPathWithinRoot(dir, fileName); err != nil {
+		return localPRRecord{}, false, err
+	}
+	raw, err := os.ReadFile(fullPath) //nolint:gosec // symlink-verified local intent PR record (2026-12-16)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return localPRRecord{}, false, nil
@@ -365,10 +387,15 @@ func scanMaxLocalPRNumber(dir string) int {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasPrefix(name, "local-pr-") || !strings.HasSuffix(name, ".json") {
+		var numStr string
+		switch {
+		case strings.HasPrefix(name, "local-pr-") && strings.HasSuffix(name, ".json"):
+			numStr = strings.TrimSuffix(strings.TrimPrefix(name, "local-pr-"), ".json")
+		case strings.HasPrefix(name, ".alloc-"):
+			numStr = strings.TrimPrefix(name, ".alloc-")
+		default:
 			continue
 		}
-		numStr := strings.TrimSuffix(strings.TrimPrefix(name, "local-pr-"), ".json")
 		if n, perr := strconv.Atoi(numStr); perr == nil && n > maxNum {
 			maxNum = n
 		}
@@ -441,10 +468,6 @@ func (p *GitLocalPublisher) writeRecord(dir, fileName string, payload any, backs
 }
 
 func (p *GitLocalPublisher) writeRecordExclusive(dir, fileName string, payload any, backstop *security.SecretBackstop) error {
-	cleanName := filepath.Base(fileName)
-	if cleanName == "." || cleanName == ".." || strings.Contains(cleanName, "/") || strings.ContainsRune(cleanName, '\\') {
-		return security.PathDeniedError("invalid local pr record filename")
-	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return security.InvalidInputError("cannot encode local pr record")
@@ -452,19 +475,43 @@ func (p *GitLocalPublisher) writeRecordExclusive(dir, fileName string, payload a
 	if err := backstop.Check(raw); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, cleanName)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // symlink-safe clean basename inside configured local recordsDir (2026-12-16)
+	return p.writeBytesExclusive(dir, fileName, append(raw, '\n'))
+}
+
+// writeBytesExclusive writes and syncs a hidden temp file, then atomically installs it at
+// fileName using os.Link so concurrent readers never observe partial or empty files and
+// existing records are never overwritten.
+func (p *GitLocalPublisher) writeBytesExclusive(dir, fileName string, data []byte) error {
+	cleanName := filepath.Base(fileName)
+	if cleanName == "." || cleanName == ".." || strings.Contains(cleanName, "/") || strings.ContainsRune(cleanName, '\\') {
+		return security.PathDeniedError("invalid local pr record filename")
+	}
+	tmp, err := os.CreateTemp(dir, ".oap-pr-*.tmp")
 	if err != nil {
+		return security.InvalidInputError("cannot create temporary local pr record")
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if cerr := tmp.Chmod(0o600); cerr != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot restrict temporary local pr record")
+	}
+	if _, werr := tmp.Write(data); werr != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot write temporary local pr record")
+	}
+	if serr := tmp.Sync(); serr != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot sync temporary local pr record")
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		return security.InvalidInputError("cannot close temporary local pr record")
+	}
+	if err := os.Link(tmpPath, filepath.Join(dir, cleanName)); err != nil {
 		if os.IsExist(err) {
 			return os.ErrExist
 		}
-		return security.InvalidInputError("cannot create local pr record")
-	}
-	_, werr := f.Write(append(raw, '\n'))
-	cerr := f.Close()
-	if werr != nil || cerr != nil {
-		_ = os.Remove(path)
-		return security.InvalidInputError("cannot write local pr record")
+		return security.InvalidInputError("cannot install local pr record")
 	}
 	return nil
 }
