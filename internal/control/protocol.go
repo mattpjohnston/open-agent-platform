@@ -35,14 +35,15 @@ type LeaseResumeAck struct {
 }
 
 // JobAck acknowledges durable persistence of start transitions, worker event sequences,
-// accepted steer sequences, or terminal job results.
+// accepted steer sequences, per-connection settled steer sequences, or terminal job results.
 type JobAck struct {
-	RunID       string `json:"run_id"`
-	LeaseID     string `json:"lease_id"`
-	StartAcked  bool   `json:"start_acked,omitempty"`
-	EventSeq    int64  `json:"event_seq,omitempty"`
-	SteerSeq    int64  `json:"steer_seq,omitempty"`
-	ResultAcked bool   `json:"result_acked,omitempty"`
+	RunID        string `json:"run_id"`
+	LeaseID      string `json:"lease_id"`
+	StartAcked   bool   `json:"start_acked,omitempty"`
+	EventSeq     int64  `json:"event_seq,omitempty"`
+	SteerSeq     int64  `json:"steer_seq,omitempty"`
+	SteerDoneSeq int64  `json:"steer_done_seq,omitempty"`
+	ResultAcked  bool   `json:"result_acked,omitempty"`
 }
 
 // JobResult carries terminal run status, verified diff artifact, reproducible snapshot,

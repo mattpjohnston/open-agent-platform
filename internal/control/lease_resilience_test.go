@@ -771,17 +771,26 @@ type steerTrackExec struct {
 	mu           sync.Mutex
 	steers       []domain.SteerMessage
 	failFirstSeq int64
-	failedOnce   bool
+	failCount    int
+	failedTimes  int
+	delayPerSend time.Duration
 	doneCh       chan struct{}
 	eventsCh     chan domain.Event
 }
 
 func (e *steerTrackExec) Events() <-chan domain.Event { return e.eventsCh }
 func (e *steerTrackExec) SendSteer(_ context.Context, msg domain.SteerMessage) error {
+	if e.delayPerSend > 0 {
+		time.Sleep(e.delayPerSend)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.failFirstSeq > 0 && msg.Seq == e.failFirstSeq && !e.failedOnce {
-		e.failedOnce = true
+	failLimit := e.failCount
+	if e.failFirstSeq > 0 && failLimit == 0 {
+		failLimit = 1
+	}
+	if e.failFirstSeq > 0 && msg.Seq == e.failFirstSeq && e.failedTimes < failLimit {
+		e.failedTimes++
 		return errors.New("transient stdin busy")
 	}
 	e.steers = append(e.steers, msg)
@@ -1291,6 +1300,176 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 	gotAfter := execHandle.snapshotSteers()
 	if len(gotAfter) != totalSteers || gotAfter[totalSteers-1].Seq != 1 {
 		t.Fatalf("expected reconnect to replay ONLY missing Seq 1 without duplicating 2..%d, got %+v", totalSteers, gotAfter)
+	}
+	close(execHandle.doneCh)
+}
+
+func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	opTok := "op-jumpsteer-" + strings.Repeat("v", 8)
+	workerTok := "wk-jumpsteer-" + strings.Repeat("w", 8)
+
+	var lc net.ListenConfig
+	startSrv := func(addr string) (string, func()) {
+		t.Helper()
+		srv, serr := control.NewServer(control.ServerConfig{
+			Store:            st,
+			AuthToken:        opTok,
+			WorkerAuthToken:  workerTok,
+			WorkerLeaseGrace: 10 * time.Second,
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		ln, lerr := lc.Listen(ctx, "tcp", addr)
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		actualAddr := ln.Addr().String()
+		sCtx, sCancel := context.WithCancel(ctx)
+		sDone := make(chan error, 1)
+		go func() { sDone <- srv.Start(sCtx, ln, time.Hour) }()
+		return actualAddr, func() {
+			sCancel()
+			if stopErr := <-sDone; stopErr != nil {
+				t.Errorf("server shutdown error: %v", stopErr)
+			}
+		}
+	}
+
+	addr, stop1 := startSrv("127.0.0.1:0")
+	baseURL := "http://" + addr
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+
+	createBody, _ := json.Marshal(map[string]any{
+		"mode":    "craft",
+		"repos":   []string{"repo-jumpsteer"},
+		"harness": "exec",
+		"command": []string{"true"},
+	})
+	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createBody))
+	createReq.Header.Set("Authorization", "Bearer "+opTok)
+	createReq.Header.Set("Content-Type", "application/json")
+	createResp, err := httpClient.Do(createReq) //nolint:gosec // test loopback URL (2026-12-17)
+	if err != nil || createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
+	}
+	var createEnv struct {
+		Run domain.Run `json:"run"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&createEnv)
+	_ = createResp.Body.Close()
+	runID := createEnv.Run.ID
+
+	postSteers := func(from, to int) {
+		t.Helper()
+		for i := from; i <= to; i++ {
+			b, _ := json.Marshal(map[string]string{"author": "matt", "content": fmt.Sprintf("jump-steer-%d", i)})
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs/"+runID+"/steer", bytes.NewReader(b))
+			req.Header.Set("Authorization", "Bearer "+opTok)
+			req.Header.Set("Content-Type", "application/json")
+			resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-17)
+			if derr != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("post steer %d failed: err=%v resp=%v", i, derr, resp)
+			}
+			_ = resp.Body.Close()
+		}
+	}
+
+	// Conn 1: queue Seqs 1..15; Seq 1 fails TWICE (on Conn 1 and Conn 2), while 2..15 succeed on Conn 1.
+	postSteers(1, 15)
+	execHandle := &steerTrackExec{
+		failFirstSeq: 1,
+		failCount:    2,
+		delayPerSend: 5 * time.Millisecond,
+		doneCh:       make(chan struct{}),
+		eventsCh:     make(chan domain.Event, 8),
+	}
+	wrk, err := control.NewWorker(control.WorkerConfig{
+		ID:                "worker-jumpsteer-1",
+		ServerURL:         baseURL,
+		AuthToken:         workerTok,
+		MaxConcurrent:     1,
+		HeartbeatInterval: 100 * time.Millisecond,
+		ReconnectDelay:    40 * time.Millisecond,
+		Executor:          &steerTrackExecutor{exec: execHandle},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCtx, wCancel := context.WithCancel(ctx)
+	wDone := make(chan error, 1)
+	go func() { wDone <- wrk.Start(wCtx) }()
+	defer func() {
+		select {
+		case <-execHandle.doneCh:
+		default:
+			close(execHandle.doneCh)
+		}
+		wCancel()
+		if werr := <-wDone; werr != nil {
+			t.Errorf("worker exit error: %v", werr)
+		}
+	}()
+
+	waitDelivered := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(execHandle.snapshotSteers()) >= want {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d delivered steers, got %d", want, len(execHandle.snapshotSteers()))
+	}
+
+	// Conn 1 delivers Seqs 2..15 (14 steers).
+	waitDelivered(14)
+
+	// Conn 2: restart server. Seq 1 fails a SECOND time while Seqs 2..15 are deduplicated;
+	// new Seqs 16..22 MUST NOT stall behind deduplicated Seqs 2..9!
+	stop1()
+	_, stop2 := startSrv(addr)
+	postSteers(16, 22)
+	waitDelivered(21) // Seqs 2..22 delivered (Seq 1 still pending)
+
+	// Conn 3: restart server. Seq 1 now SUCCEEDS, jumping contiguous watermark 0 -> 22;
+	// immediately burst 24 new steers (23..46, >16 steerCh cap) — exact inFlight set must
+	// NEVER overcredit the window or emit "steer input queue full"!
+	stop2()
+	_, stop3 := startSrv(addr)
+	defer stop3()
+	postSteers(23, 46)
+	waitDelivered(46)
+
+	got := execHandle.snapshotSteers()
+	if len(got) != 46 {
+		t.Fatalf("expected exactly 46 unique delivered steers, got %d", len(got))
+	}
+	seen := make(map[int64]bool, 46)
+	for _, m := range got {
+		if seen[m.Seq] {
+			t.Fatalf("duplicate delivery of steer seq %d", m.Seq)
+		}
+		seen[m.Seq] = true
+	}
+	for seq := int64(1); seq <= 46; seq++ {
+		if !seen[seq] {
+			t.Fatalf("missing steer seq %d after multi-reconnect replay", seq)
+		}
+	}
+	evs, _ := st.ListEvents(ctx, runID, 0)
+	for _, ev := range evs {
+		if ev.Type == "steer.failed" && strings.Contains(ev.Summary, "queue full") {
+			t.Fatalf("steerCh overflowed during reconnect watermark jump: %+v", ev)
+		}
 	}
 	close(execHandle.doneCh)
 }

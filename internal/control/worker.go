@@ -86,7 +86,7 @@ type workerLease struct {
 	acceptedSteers              map[int64]bool
 	deliveredSteers             map[int64]bool
 	contiguousDeliveredSteerSeq int64
-	pendingSteerAcks            []int64
+	pendingSteerAcks            []JobAck
 	nextEventSeq                int64
 	ackedEventSeq               int64
 	sentEventSeq                int64
@@ -309,11 +309,12 @@ func (w *Worker) drainOutboxBatch() []WSMessage {
 			l.sentStart = true
 		}
 		if len(l.pendingSteerAcks) > 0 {
-			for _, stSeq := range l.pendingSteerAcks {
+			for i := range l.pendingSteerAcks {
+				ackCopy := l.pendingSteerAcks[i]
 				msgs = append(msgs, WSMessage{
 					Type:    wsMsgJobAck,
 					LeaseID: l.leaseID,
-					Ack:     &JobAck{RunID: l.runID, LeaseID: l.leaseID, SteerSeq: stSeq},
+					Ack:     &ackCopy,
 				})
 			}
 			l.pendingSteerAcks = nil
@@ -613,8 +614,15 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 					if l.started {
 						l.sentStart = false
 					}
+					// Drop any stale per-connection SteerDoneSeq acks from a prior socket before
+					// emitting our current contiguous durable watermark on the new connection.
+					l.pendingSteerAcks = nil
 					if l.contiguousDeliveredSteerSeq > 0 {
-						l.pendingSteerAcks = append(l.pendingSteerAcks, l.contiguousDeliveredSteerSeq)
+						l.pendingSteerAcks = append(l.pendingSteerAcks, JobAck{
+							RunID:    l.runID,
+							LeaseID:  l.leaseID,
+							SteerSeq: l.contiguousDeliveredSteerSeq,
+						})
 					}
 					l.sentEventSeq = l.ackedEventSeq
 					l.sentResult = false
@@ -746,7 +754,7 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			}
 			var (
 				shouldEnqueue bool
-				reackSeq      int64
+				sendAck       bool
 			)
 			w.mu.Lock()
 			lease, exists := w.activeByRun[msg.Steer.RunID]
@@ -755,10 +763,13 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			if leaseMatches {
 				if msg.Steer.Seq > 0 {
 					if lease.deliveredSteers[msg.Steer.Seq] || msg.Steer.Seq <= lease.contiguousDeliveredSteerSeq {
-						reackSeq = lease.contiguousDeliveredSteerSeq
-						if reackSeq > 0 {
-							lease.pendingSteerAcks = append(lease.pendingSteerAcks, reackSeq)
-						}
+						lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+							RunID:        lease.runID,
+							LeaseID:      lease.leaseID,
+							SteerSeq:     lease.contiguousDeliveredSteerSeq,
+							SteerDoneSeq: msg.Steer.Seq,
+						})
+						sendAck = true
 					} else if !lease.acceptedSteers[msg.Steer.Seq] {
 						lease.acceptedSteers[msg.Steer.Seq] = true
 						shouldEnqueue = true
@@ -768,7 +779,7 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 				}
 			}
 			w.mu.Unlock()
-			if reackSeq > 0 {
+			if sendAck {
 				w.signalOutbox()
 				continue
 			}
@@ -779,7 +790,14 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 					if msg.Steer.Seq > 0 {
 						w.mu.Lock()
 						delete(lease.acceptedSteers, msg.Steer.Seq)
+						lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+							RunID:        lease.runID,
+							LeaseID:      lease.leaseID,
+							SteerSeq:     lease.contiguousDeliveredSteerSeq,
+							SteerDoneSeq: msg.Steer.Seq,
+						})
 						w.mu.Unlock()
+						w.signalOutbox()
 					}
 					w.enqueueLeaseEvent(sessCtx, lease, domain.Event{
 						RunID:   msg.Steer.RunID,
@@ -880,7 +898,14 @@ func (w *Worker) executeAssignedJob(
 					if msg.Seq > 0 {
 						w.mu.Lock()
 						delete(lease.acceptedSteers, msg.Seq)
+						lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+							RunID:        lease.runID,
+							LeaseID:      lease.leaseID,
+							SteerSeq:     lease.contiguousDeliveredSteerSeq,
+							SteerDoneSeq: msg.Seq,
+						})
 						w.mu.Unlock()
+						w.signalOutbox()
 					}
 					if steerCtx.Err() == nil {
 						w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
@@ -890,7 +915,6 @@ func (w *Worker) executeAssignedJob(
 						}, true)
 					}
 				} else {
-					var ackWatermark int64
 					if msg.Seq > 0 {
 						w.mu.Lock()
 						delete(lease.acceptedSteers, msg.Seq)
@@ -901,14 +925,14 @@ func (w *Worker) executeAssignedJob(
 								delete(lease.deliveredSteers, lease.contiguousDeliveredSteerSeq)
 							}
 						}
-						if lease.contiguousDeliveredSteerSeq > 0 {
-							ackWatermark = lease.contiguousDeliveredSteerSeq
-							lease.pendingSteerAcks = append(lease.pendingSteerAcks, ackWatermark)
-						}
+						lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+							RunID:        lease.runID,
+							LeaseID:      lease.leaseID,
+							SteerSeq:     lease.contiguousDeliveredSteerSeq,
+							SteerDoneSeq: msg.Seq,
+						})
 						w.mu.Unlock()
-						if ackWatermark > 0 {
-							w.signalOutbox()
-						}
+						w.signalOutbox()
 					}
 					w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
 						RunID:   job.RunID,

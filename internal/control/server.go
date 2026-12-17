@@ -103,11 +103,15 @@ type ServerConfig struct {
 }
 
 type workerSteerWindow struct {
-	baseSeq         int64
-	sentSeq         int64
-	ackedSeq        int64
-	sentOnConn      int64
-	processedOnConn int64
+	sentSeq  int64
+	inFlight map[int64]struct{}
+}
+
+func newWorkerSteerWindow(startSeq int64) *workerSteerWindow {
+	return &workerSteerWindow{
+		sentSeq:  startSeq,
+		inFlight: make(map[int64]struct{}),
+	}
 }
 
 type workerConn struct {
@@ -1949,11 +1953,7 @@ func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, clai
 			s.steerMu.Unlock()
 			return gerr
 		}
-		wc.steerWindow[job.RunID] = &workerSteerWindow{
-			baseSeq:  afterSeq,
-			sentSeq:  afterSeq,
-			ackedSeq: afterSeq,
-		}
+		wc.steerWindow[job.RunID] = newWorkerSteerWindow(afterSeq)
 		if perr := s.pumpWorkerSteersLocked(ctx, wc, job.RunID, job.LeaseID); perr != nil {
 			s.steerMu.Unlock()
 			return perr
@@ -1961,6 +1961,8 @@ func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, clai
 		s.mu.Lock()
 		if !wc.closing && s.workers[wc.info.ID] == wc && wc.assignedRuns[job.RunID] == job.LeaseID {
 			s.runWorker[job.RunID] = wc.info.ID
+		} else {
+			delete(wc.steerWindow, job.RunID)
 		}
 		s.mu.Unlock()
 		s.steerMu.Unlock()
@@ -1968,28 +1970,20 @@ func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, clai
 	return nil
 }
 
-// pumpWorkerSteersLocked sends pending steers for (runID, leaseID) in strict Seq order up to
-// maxInFlightSteersPerRun unacknowledged messages so the worker's steerCh never overflows.
+// pumpWorkerSteersLocked sends pending steers for (runID, leaseID) in strict Seq order while
+// bounding exact in-flight unacknowledged sequences to maxInFlightSteersPerRun so the worker's
+// steerCh can never overflow and reconnect watermark jumps never create phantom credit.
 // Caller MUST hold s.steerMu.
 func (s *Server) pumpWorkerSteersLocked(ctx context.Context, wc *workerConn, runID, leaseID string) error {
 	win := wc.steerWindow[runID]
 	if win == nil {
-		win = &workerSteerWindow{}
+		win = newWorkerSteerWindow(0)
 		wc.steerWindow[runID] = win
 	}
-	if win.sentSeq < win.ackedSeq {
-		win.sentSeq = win.ackedSeq
-	}
-	ackedOnConn := max(int64(0), win.ackedSeq-win.baseSeq)
-	settled := max(win.processedOnConn, ackedOnConn)
-	if settled > win.sentOnConn {
-		settled = win.sentOnConn
-	}
-	inFlight := win.sentOnConn - settled
-	if inFlight >= maxInFlightSteersPerRun {
+	if len(win.inFlight) >= maxInFlightSteersPerRun {
 		return nil
 	}
-	budget := int(maxInFlightSteersPerRun - inFlight)
+	budget := maxInFlightSteersPerRun - len(win.inFlight)
 	pending, err := s.store.ListSteer(ctx, runID, win.sentSeq)
 	if err != nil {
 		return err
@@ -2003,7 +1997,7 @@ func (s *Server) pumpWorkerSteersLocked(ctx context.Context, wc *workerConn, run
 			return serr
 		}
 		win.sentSeq = stMsg.Seq
-		win.sentOnConn++
+		win.inFlight[stMsg.Seq] = struct{}{}
 	}
 	return nil
 }
@@ -2094,7 +2088,7 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		s.notifySSE(msg.RunID)
 
 	case wsMsgJobAck:
-		if msg.Ack == nil || msg.Ack.SteerSeq <= 0 {
+		if msg.Ack == nil || (msg.Ack.SteerSeq <= 0 && msg.Ack.SteerDoneSeq <= 0) {
 			return
 		}
 		leaseID := strings.TrimSpace(msg.Ack.LeaseID)
@@ -2107,11 +2101,13 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		if leaseID == "" || heldLease != leaseID {
 			return
 		}
-		if err := s.store.AckWorkerSteer(ctx, msg.Ack.RunID, wc.info.ID, leaseID, msg.Ack.SteerSeq); err != nil {
-			if isTransientStoreError(err) {
-				wc.close(websocket.StatusTryAgainLater, "transient steer ack persistence failure")
+		if msg.Ack.SteerSeq > 0 {
+			if err := s.store.AckWorkerSteer(ctx, msg.Ack.RunID, wc.info.ID, leaseID, msg.Ack.SteerSeq); err != nil {
+				if isTransientStoreError(err) {
+					wc.close(websocket.StatusTryAgainLater, "transient steer ack persistence failure")
+				}
+				return
 			}
-			return
 		}
 		s.steerMu.Lock()
 		s.mu.Lock()
@@ -2121,14 +2117,21 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		if stillAssigned {
 			win := wc.steerWindow[msg.Ack.RunID]
 			if win == nil {
-				win = &workerSteerWindow{}
+				win = newWorkerSteerWindow(0)
 				wc.steerWindow[msg.Ack.RunID] = win
 			}
-			if msg.Ack.SteerSeq > win.ackedSeq {
-				win.ackedSeq = msg.Ack.SteerSeq
+			if msg.Ack.SteerSeq > 0 {
+				for seq := range win.inFlight {
+					if seq <= msg.Ack.SteerSeq {
+						delete(win.inFlight, seq)
+					}
+				}
+				if msg.Ack.SteerSeq > win.sentSeq {
+					win.sentSeq = msg.Ack.SteerSeq
+				}
 			}
-			if msg.Ack.SteerSeq > win.sentSeq {
-				win.sentSeq = msg.Ack.SteerSeq
+			if msg.Ack.SteerDoneSeq > 0 {
+				delete(win.inFlight, msg.Ack.SteerDoneSeq)
 			}
 			perr = s.pumpWorkerSteersLocked(ctx, wc, msg.Ack.RunID, leaseID)
 		}
@@ -2197,26 +2200,6 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 				LeaseID: leaseID,
 				Ack:     &JobAck{RunID: ev.RunID, LeaseID: leaseID, EventSeq: msg.EventSeq},
 			})
-		}
-		if applied && (ev.Type == "steer.delivered" || ev.Type == "steer.failed") {
-			s.steerMu.Lock()
-			s.mu.Lock()
-			stillAssigned := !wc.closing && s.workers[wc.info.ID] == wc && wc.assignedRuns[ev.RunID] == leaseID
-			s.mu.Unlock()
-			var perr error
-			if stillAssigned {
-				win := wc.steerWindow[ev.RunID]
-				if win == nil {
-					win = &workerSteerWindow{}
-					wc.steerWindow[ev.RunID] = win
-				}
-				win.processedOnConn++
-				perr = s.pumpWorkerSteersLocked(ctx, wc, ev.RunID, leaseID)
-			}
-			s.steerMu.Unlock()
-			if perr != nil {
-				wc.close(websocket.StatusTryAgainLater, "steer pump failed")
-			}
 		}
 
 	case wsMsgJobResult:
@@ -2621,7 +2604,7 @@ func (s *Server) tryDispatch() {
 			s.steerMu.Unlock()
 			continue
 		}
-		cand.wc.steerWindow[cand.job.RunID] = &workerSteerWindow{}
+		cand.wc.steerWindow[cand.job.RunID] = newWorkerSteerWindow(0)
 		replayOK := s.pumpWorkerSteersLocked(cand.wc.ctx, cand.wc, cand.job.RunID, leaseID) == nil
 		if replayOK {
 			s.mu.Lock()
