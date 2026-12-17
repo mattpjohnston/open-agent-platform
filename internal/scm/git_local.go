@@ -222,10 +222,12 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 				return PRResult{}, ierr
 			}
 			werr := p.writeRecordExclusive(dir, id+".json", rec, backstop)
-			_ = os.Remove(allocPath)
 			if werr != nil {
+				// Keep .alloc-<num> reserved because intentFile already claimed num;
+				// removing it would let a concurrent publisher reuse the same PR number.
 				return PRResult{}, werr
 			}
+			_ = os.Remove(allocPath)
 			p.openedPRs = append(p.openedPRs, rec)
 			return rec.PRResult, nil
 		}

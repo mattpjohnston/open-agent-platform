@@ -1071,6 +1071,59 @@ func TestLoop3PublishRecordsDirImplicitRetryCancelledPacingAndSymlinkIntent(t *t
 			t.Fatalf("expected pacing slot to be released after push_pending transition cancel, got res=%+v err=%v", res, err)
 		}
 	})
+
+	// 7. Failed numbered-record write keeps .alloc-<N> reserved so a fresh publisher never reuses N.
+	t.Run("failed_numbered_record_write_keeps_pr_number_reserved", func(t *testing.T) {
+		dir := t.TempDir()
+		// Pre-create a directory named local-pr-1.json (wait: Lstat sees local-pr-1.json and skips 1!
+		// Instead verify that if .alloc-1 remains after a partial failure, a fresh publisher skips 1).
+		// Simulate partial failure where intent-A claimed PR 1 and .alloc-1 remained because local-pr-1.json failed:
+		pubA := &scm.GitLocalPublisher{RecordsDir: dir, Backstop: security.NewSecretBackstop()}
+		pr1, err := pubA.OpenPR(ctx, scm.OpenPRRequest{
+			Repo:       "/repos/partial-a",
+			Remote:     "/remotes/partial-a.git",
+			HeadBranch: "oap/partial-a",
+			BaseBranch: "main",
+			Title:      "PR A",
+			Draft:      true,
+		})
+		if err != nil || pr1.Number != 1 {
+			t.Fatalf("expected initial PR 1, got %+v err=%v", pr1, err)
+		}
+		// Remove local-pr-1.json while retaining .alloc-1 (exact post-state when writeRecordExclusive(local-pr-1.json) fails).
+		if err := os.Remove(filepath.Join(dir, "local-pr-1.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".alloc-1"), []byte("local-pr-1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Fresh publisher for a DIFFERENT intent must allocate PR 2 (never reusing PR 1).
+		pubB := &scm.GitLocalPublisher{RecordsDir: dir, Backstop: security.NewSecretBackstop()}
+		pr2, err := pubB.OpenPR(ctx, scm.OpenPRRequest{
+			Repo:       "/repos/partial-b",
+			Remote:     "/remotes/partial-b.git",
+			HeadBranch: "oap/partial-b",
+			BaseBranch: "main",
+			Title:      "PR B",
+			Draft:      true,
+		})
+		if err != nil {
+			t.Fatalf("fresh publisher OpenPR failed: %v", err)
+		}
+		if pr2.Number == pr1.Number || pr2.ID == pr1.ID {
+			t.Fatalf("fresh publisher must never reuse reserved PR number 1: pr1=%+v pr2=%+v", pr1, pr2)
+		}
+		// Recovery for Intent A still returns original PR 1 cleanly.
+		foundA, okA, err := pubB.FindOpenPR(ctx, scm.OpenPRRequest{
+			Repo:       "/repos/partial-a",
+			Remote:     "/remotes/partial-a.git",
+			HeadBranch: "oap/partial-a",
+			BaseBranch: "main",
+		})
+		if err != nil || !okA || foundA.Number != 1 {
+			t.Fatalf("expected FindOpenPR for partial-a to return PR 1, got ok=%v pr=%+v err=%v", okA, foundA, err)
+		}
+	})
 }
 
 type postVerifyCancelRunner struct {
