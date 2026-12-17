@@ -49,8 +49,20 @@
        6
        state))
 
-(define-fun release_reservation_allowed ((entered_external_effect Bool) (committed Bool)) Bool
+(define-fun release_on_failure_allowed ((entered_external_effect Bool) (committed Bool)) Bool
   (and (not entered_external_effect) (not committed)))
+
+; Aged reservations (>=3600s) may only be released during recovery as part of an atomic
+; BeginPublicationAttempt transaction that checks Chore pacing and commits a fresh active
+; replacement reservation in the same SQLite IMMEDIATE transaction.
+(define-fun reservation_fresh ((res_is_active Bool) (res_age_sec Int)) Bool
+  (and res_is_active (>= res_age_sec 0) (< res_age_sec 3600)))
+
+(define-fun atomic_aged_replacement_commits ((is_chore Bool) (committed Bool) (old_age_sec Int) (count Int) (limit Int) (new_res_active Bool) (new_res_age_sec Int)) Bool
+  (and (not committed)
+       (>= old_age_sec 3600)
+       (or (not is_chore) (<= limit 0) (< count limit))
+       (reservation_fresh new_res_active new_res_age_sec)))
 
 ; Property 1: Published (5) is strictly terminal — no state transition ever leaves published.
 (push)
@@ -90,11 +102,29 @@
 (check-sat)
 (pop)
 
-; Property 4: Once push_pending has been entered (entered_external_effect = true),
-; the pacing reservation is NEVER released.
+; Property 4a: Pre-effect failure release (releasing without replacement) is NEVER allowed
+; once push_pending has been entered (entered_external_effect = true) or committed.
 (push)
 (declare-const committed Bool)
-(assert (release_reservation_allowed true committed))
+(assert (release_on_failure_allowed true committed))
+(check-sat)
+(pop)
+
+; Property 4b: Atomic aged-reservation replacement during post-effect recovery NEVER commits
+; an uncovered publication (missing fresh active replacement) and NEVER bypasses saturated
+; Chore pacing.
+(push)
+(declare-const committed Bool)
+(declare-const old_age_sec Int)
+(declare-const count Int)
+(declare-const limit Int)
+(declare-const new_res_active Bool)
+(declare-const new_res_age_sec Int)
+(assert (atomic_aged_replacement_commits true committed old_age_sec count limit new_res_active new_res_age_sec))
+(assert (or (not (reservation_fresh new_res_active new_res_age_sec))
+            (and (> limit 0) (>= count limit))
+            (< old_age_sec 3600)
+            committed))
 (check-sat)
 (pop)
 
@@ -117,9 +147,6 @@
 
 ; Property 6: A stale, released, or aged (>=3600s) pacing reservation in Chore Mode
 ; can NEVER bypass a saturated hourly pacing budget.
-(define-fun reservation_fresh ((res_is_active Bool) (res_age_sec Int)) Bool
-  (and res_is_active (>= res_age_sec 0) (< res_age_sec 3600)))
-
 (define-fun reserve_or_reuse_allowed ((is_chore Bool) (res_is_active Bool) (res_age_sec Int) (count Int) (limit Int)) Bool
   (or (reservation_fresh res_is_active res_age_sec)
       (not is_chore)

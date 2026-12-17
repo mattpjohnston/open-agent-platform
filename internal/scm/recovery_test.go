@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -915,7 +916,184 @@ func TestLoop3PublishRecordsDirImplicitRetryCancelledPacingAndSymlinkIntent(t *t
 			t.Fatalf("expected ErrSymlinkEscape when canonical intent record is an escaping symlink, got %v", err)
 		}
 	})
+
+	// 4. Concurrent separate GitLocalPublisher processes opening distinct intents must allocate strictly unique PR numbers.
+	t.Run("concurrent_distinct_intents_allocate_unique_pr_numbers", func(t *testing.T) {
+		sharedDir := t.TempDir()
+		const workers = 8
+		start := make(chan struct{})
+		results := make([]scm.PRResult, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				pub := &scm.GitLocalPublisher{RecordsDir: sharedDir, Backstop: security.NewSecretBackstop()}
+				<-start
+				results[idx], errs[idx] = pub.OpenPR(ctx, scm.OpenPRRequest{
+					Repo:       fmt.Sprintf("/repos/conc-%d", idx),
+					Remote:     fmt.Sprintf("/remotes/conc-%d.git", idx),
+					HeadBranch: fmt.Sprintf("oap/conc-%d", idx),
+					BaseBranch: "main",
+					Title:      fmt.Sprintf("Concurrent PR %d", idx),
+					Draft:      true,
+				})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		seenNum := make(map[int]int, workers)
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil {
+				t.Fatalf("worker %d OpenPR failed: %v", i, errs[i])
+			}
+			if prev, dup := seenNum[results[i].Number]; dup {
+				t.Fatalf("duplicate PR number %d allocated to both worker %d and worker %d", results[i].Number, prev, i)
+			}
+			seenNum[results[i].Number] = i
+		}
+		if len(seenNum) != workers {
+			t.Fatalf("expected %d distinct PR numbers, got %d", workers, len(seenNum))
+		}
+	})
+
+	// 5. Published fast paths (explicit resume and implicit retry) enforce RecordsDir equality.
+	t.Run("published_fast_paths_enforce_records_dir", func(t *testing.T) {
+		runID := "run-pub-fastpath-recdir"
+		st, bareDir, recordsDirA, now := setupCrashRecoveryPublishFixture(t, runID)
+		backstop := security.NewSecretBackstop()
+
+		pipeA := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: &scm.GitLocalPublisher{RecordsDir: recordsDirA, Backstop: backstop},
+			Backstop:  backstop,
+			Now:       func() time.Time { return now },
+		}
+		req := scm.PublishRequest{
+			RunID:  runID,
+			Repo:   "org/recover-repo",
+			Remote: bareDir,
+			Branch: "oap/" + runID,
+			Title:  "published fast path check",
+			Draft:  true,
+		}
+		pubRes, err := pipeA.Execute(ctx, req)
+		if err != nil || pubRes.PublicationID == "" {
+			t.Fatalf("initial publish failed: res=%+v err=%v", pubRes, err)
+		}
+
+		recordsDirB := t.TempDir()
+		pipeB := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: &scm.GitLocalPublisher{RecordsDir: recordsDirB, Backstop: backstop},
+			Backstop:  backstop,
+			Now:       func() time.Time { return now },
+		}
+		// Implicit retry against mismatched RecordsDir must fail closed.
+		if _, err := pipeB.Execute(ctx, req); !errors.Is(err, security.ErrGateBlocked) {
+			t.Fatalf("expected ErrGateBlocked on implicit published fast path with mismatched records dir, got %v", err)
+		}
+		// Explicit ResumePublicationID against mismatched RecordsDir must fail closed.
+		reqResume := req
+		reqResume.ResumePublicationID = pubRes.PublicationID
+		if _, err := pipeB.Execute(ctx, reqResume); !errors.Is(err, security.ErrGateBlocked) {
+			t.Fatalf("expected ErrGateBlocked on explicit resume published fast path with mismatched records dir, got %v", err)
+		}
+	})
+
+	// 6. Cancellation right after verify completes (at transitionPub(PushPending)) releases Chore pacing slot.
+	t.Run("cancelled_push_pending_transition_releases_chore_pacing_slot", func(t *testing.T) {
+		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
+		st, err := store.OpenSQLite(t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+		for _, rid := range []string{"run-cancel-pp-1", "run-cancel-pp-2"} {
+			if err := st.CreateRun(ctx, domain.Run{
+				ID:        rid,
+				Mode:      domain.RunModeChore,
+				Status:    domain.RunStatusSucceeded,
+				Repo:      bareDir,
+				Harness:   "exec",
+				CreatedAt: now,
+				UpdatedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SaveDiff(ctx, rid, patch); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		recordsDir := t.TempDir()
+		pub := &scm.GitLocalPublisher{RecordsDir: recordsDir, Backstop: security.NewSecretBackstop()}
+
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancelPipe := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: pub,
+			Verifier:  &postVerifyCancelRunner{onExecFinish: cancel},
+			Now:       func() time.Time { return now },
+		}
+		if _, err := cancelPipe.Execute(cancelCtx, scm.PublishRequest{
+			RunID:         "run-cancel-pp-1",
+			Repo:          bareDir,
+			Remote:        bareDir,
+			Branch:        "oap/cancel-pp-1",
+			Title:         "cancelled right before push_pending",
+			Draft:         true,
+			VerifyCommand: "true",
+			PacingBudget:  &domain.PacingBudget{MaxOutboundPerChannelHour: 1},
+		}); err == nil {
+			t.Fatal("expected error when ctx cancelled before push_pending transition")
+		}
+
+		okPipe := &scm.PublishPipeline{
+			Store:     st,
+			Publisher: pub,
+			Now:       func() time.Time { return now.Add(time.Second) },
+		}
+		res, err := okPipe.Execute(ctx, scm.PublishRequest{
+			RunID:        "run-cancel-pp-2",
+			Repo:         bareDir,
+			Remote:       bareDir,
+			Branch:       "oap/cancel-pp-2",
+			Title:        "admitted after push_pending transition cancel cleanup",
+			Draft:        true,
+			PacingBudget: &domain.PacingBudget{MaxOutboundPerChannelHour: 1},
+		})
+		if err != nil || res.PR.Number <= 0 {
+			t.Fatalf("expected pacing slot to be released after push_pending transition cancel, got res=%+v err=%v", res, err)
+		}
+	})
 }
+
+type postVerifyCancelRunner struct {
+	onExecFinish func()
+}
+
+func (r *postVerifyCancelRunner) Name() string { return "docker" }
+func (r *postVerifyCancelRunner) Prepare(_ context.Context, spec sandbox.SandboxSpec) (*sandbox.PreparedEnv, error) {
+	return &sandbox.PreparedEnv{RunID: spec.RunID, Runner: r.Name(), RepoDir: spec.RepoDir}, nil
+}
+func (r *postVerifyCancelRunner) Start(_ context.Context, env *sandbox.PreparedEnv) (*sandbox.Instance, error) {
+	return &sandbox.Instance{RunID: env.RunID, Runner: r.Name(), WorkDir: env.RepoDir, Prepared: env}, nil
+}
+func (r *postVerifyCancelRunner) Exec(_ context.Context, _ *sandbox.Instance, _ sandbox.ExecRequest) (int, error) {
+	if r.onExecFinish != nil {
+		r.onExecFinish()
+	}
+	return 0, nil
+}
+func (r *postVerifyCancelRunner) ExtractDiff(_ context.Context, _ *sandbox.Instance) ([]byte, error) {
+	return nil, nil
+}
+func (r *postVerifyCancelRunner) Destroy(_ context.Context, _ *sandbox.Instance) error { return nil }
 
 type cancellingVerifyRunner struct {
 	onPrepare func()

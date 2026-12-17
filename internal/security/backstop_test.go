@@ -546,3 +546,47 @@ func TestSecretBackstopLargeBareJWT(t *testing.T) {
 		t.Fatalf("expected jwt match covering full %d-byte bare JWT, got %+v", len(largeJWT), matches)
 	}
 }
+
+func TestSecretBackstopScanManyShortBase64RunsLinear(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+	tok := "gh" + "p_" + synthChars(t, charsetAlphaNum, 36)
+	b64Tok := base64.StdEncoding.EncodeToString([]byte(tok))
+
+	// Build ~1 MiB containing thousands of independent short Base64 runs, each decoding to a match.
+	const runCount = 12000
+	var buf bytes.Buffer
+	buf.Grow(runCount * (len(b64Tok) + 1))
+	wantOffsets := make([]int, 0, runCount)
+	for i := 0; i < runCount; i++ {
+		wantOffsets = append(wantOffsets, buf.Len())
+		buf.WriteString(b64Tok)
+		buf.WriteByte(' ')
+	}
+	payload := buf.Bytes()
+
+	start := time.Now()
+	matches := backstop.Scan(payload)
+	elapsed := time.Since(start)
+
+	ghMatches := make([]security.Match, 0, runCount)
+	for _, m := range matches {
+		if m.Encoding == "base64" && m.Rule == "github_pat_classic" {
+			ghMatches = append(ghMatches, m)
+		}
+	}
+	if len(ghMatches) != runCount {
+		t.Fatalf("expected %d base64 github_pat_classic matches, got %d", runCount, len(ghMatches))
+	}
+	for i := range wantOffsets {
+		if ghMatches[i].Offset != wantOffsets[i] {
+			t.Fatalf("match[%d] offset=%d, want %d", i, ghMatches[i].Offset, wantOffsets[i])
+		}
+	}
+	budget := 250 * time.Millisecond
+	if raceEnabled {
+		budget = 1500 * time.Millisecond
+	}
+	if elapsed > budget {
+		t.Fatalf("Scan over %d short Base64 matched runs (%d bytes) took %s > %s", runCount, len(payload), elapsed, budget)
+	}
+}

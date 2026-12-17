@@ -1608,13 +1608,13 @@ func (s *SQLiteStore) CountOutboundEventsSince(ctx context.Context, channel stri
 	sinceNs := since.UTC().UnixNano()
 	var eventsCount, reservedCount int
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM outbound_events WHERE channel=? AND ts_ns>=?`,
+		`SELECT COUNT(*) FROM outbound_events WHERE channel=? AND ts_ns>?`,
 		channel, sinceNs,
 	).Scan(&eventsCount); err != nil {
 		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count outbound events")
 	}
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM publish_reservations WHERE channel=? AND status='reserved' AND created_at_ns>=?`,
+		`SELECT COUNT(*) FROM publish_reservations WHERE channel=? AND status='reserved' AND created_at_ns>?`,
 		channel, sinceNs,
 	).Scan(&reservedCount); err != nil {
 		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count publish reservations")

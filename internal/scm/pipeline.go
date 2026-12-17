@@ -220,6 +220,8 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 	}
 
+	apiBaseURL, recordsDir, pubDefaultRepo := describePublisherTarget(p.Publisher)
+
 	var (
 		resumePub    domain.Publication
 		hasResumePub bool
@@ -234,6 +236,10 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 		if rp.RunID != run.ID {
 			return PublishResult{}, security.InvalidInputError("publication run_id does not match requested run")
+		}
+		if rp.RecordsDir != recordsDir {
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, security.GateBlockedError("resume records_dir does not match recorded publication")
 		}
 		if rp.State == domain.PublicationStatePublished {
 			if rp.ReservationID != "" {
@@ -368,7 +374,6 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	if pushRemote == "" {
 		pushRemote = mirror.Remote
 	}
-	apiBaseURL, recordsDir, pubDefaultRepo := describePublisherTarget(p.Publisher)
 	prRepo := effectiveRepo
 	if prRepo == "" {
 		prRepo = pubDefaultRepo
@@ -422,15 +427,15 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 	if err != nil {
 		return PublishResult{}, err
 	}
+	if hasExistingPub && existingPub.RecordsDir != recordsDir {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.GateBlockedError("publish records_dir does not match existing publication")
+	}
 	if hasExistingPub && existingPub.State == domain.PublicationStatePublished {
 		if existingPub.ReservationID != "" {
 			_ = p.Store.FinalizePublishReservation(ctx, existingPub.ReservationID, true, now)
 		}
 		return publicationToResult(existingPub, scopeRep.Files), nil
-	}
-	if hasExistingPub && (existingPub.RecordsDir != "" || recordsDir != "") && recordsDir != existingPub.RecordsDir {
-		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-		return PublishResult{}, security.GateBlockedError("publish records_dir does not match existing publication")
 	}
 
 	hasPriorInFlight := hasExistingPub && existingPub.ReservationID != "" &&
@@ -804,7 +809,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		pub.Verified = evidence.Verified
 		pub.VerifyEvidence = evidence
 		if err := transitionPub(domain.PublicationStatePushPending, ""); err != nil {
-			return PublishResult{}, err
+			return PublishResult{}, errors.Join(err, markPreEffectFailed("push_pending_transition_failed"))
 		}
 		enteredExternalEffect = true
 

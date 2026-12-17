@@ -182,6 +182,15 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 				return PRResult{}, aerr
 			}
 			allocPath := filepath.Join(dir, allocName)
+			// While exclusively holding .alloc-<num>, verify local-pr-<num>.json does not already
+			// exist from a completed concurrent publisher whose .alloc-<num> was already removed.
+			if _, serr := os.Lstat(filepath.Join(dir, id+".json")); serr == nil {
+				_ = os.Remove(allocPath)
+				continue
+			} else if !errors.Is(serr, os.ErrNotExist) {
+				_ = os.Remove(allocPath)
+				return PRResult{}, security.InvalidInputError("cannot inspect local pr record")
+			}
 
 			rec := localPRRecord{
 				PRResult: PRResult{
@@ -214,7 +223,7 @@ func (p *GitLocalPublisher) OpenPR(_ context.Context, req OpenPRRequest) (PRResu
 			}
 			werr := p.writeRecordExclusive(dir, id+".json", rec, backstop)
 			_ = os.Remove(allocPath)
-			if werr != nil && !errors.Is(werr, os.ErrExist) {
+			if werr != nil {
 				return PRResult{}, werr
 			}
 			p.openedPRs = append(p.openedPRs, rec)

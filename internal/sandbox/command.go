@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -82,10 +83,33 @@ func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepare
 		backstop = security.NewSecretBackstop()
 	}
 
+	baseRef := strings.TrimSpace(spec.BaseRef)
+	prepRepoDir := spec.RepoDir
+	if baseRef != "" {
+		// Pin Phase-1 plugin prepare strictly to the unpatched BaseRef tree so agent-edited
+		// files/scripts/Dockerfiles never enter Phase-1 preparation.
+		prepSnap, perr := createSnapshotForRef(ctx, spec.RunID+"-prep", spec.RepoDir, baseRef, spec.WorkRoot)
+		if perr != nil {
+			return nil, perr
+		}
+		defer func() { _ = prepSnap.Cleanup() }()
+		if spec.StripGit {
+			if rerr := os.RemoveAll(filepath.Join(prepSnap.WorkDir, ".git")); rerr != nil {
+				return nil, security.PathDeniedError("cannot strip git metadata from prepare workspace")
+			}
+		}
+		prepRepoDir = prepSnap.WorkDir
+	}
+	if df := strings.TrimSpace(spec.RepoConfig.Dockerfile); df != "" {
+		if err := security.VerifyPathWithinRoot(prepRepoDir, df); err != nil {
+			return nil, err
+		}
+	}
+
 	resp, err := c.invoke(ctx, runnerPluginRequest{
 		Op:               "prepare",
 		RunID:            spec.RunID,
-		RepoDir:          spec.RepoDir,
+		RepoDir:          prepRepoDir,
 		Image:            spec.RepoConfig.Image,
 		Dockerfile:       spec.RepoConfig.Dockerfile,
 		Setup:            append([]string(nil), spec.RepoConfig.Setup...),
@@ -106,7 +130,7 @@ func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepare
 		Runner:           c.Name(),
 		Image:            resp.Image,
 		RepoDir:          spec.RepoDir,
-		BaseRef:          strings.TrimSpace(spec.BaseRef),
+		BaseRef:          baseRef,
 		WorkRoot:         spec.WorkRoot,
 		ProxySocketPath:  spec.ProxySocketPath,
 		ShimBinaryPath:   spec.ShimBinaryPath,
@@ -147,10 +171,14 @@ func (c *CommandRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance,
 		return nil, err
 	}
 
+	startRepoDir := env.RepoDir
+	if env.StripGit || env.BaseRef != "" {
+		startRepoDir = snap.WorkDir
+	}
 	resp, err := c.invoke(ctx, runnerPluginRequest{
 		Op:               "start",
 		RunID:            env.RunID,
-		RepoDir:          env.RepoDir,
+		RepoDir:          startRepoDir,
 		Image:            env.Image,
 		ProxySocketPath:  env.ProxySocketPath,
 		PlaceholderToken: env.PlaceholderToken,

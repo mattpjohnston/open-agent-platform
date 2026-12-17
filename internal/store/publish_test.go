@@ -462,3 +462,148 @@ func TestDurableAuthRevocationsAndConsumeOnceAcrossReopen(t *testing.T) {
 		t.Fatalf("expected replayed flow to be rejected after DB reopen, got fresh=%v err=%v", fresh2, err)
 	}
 }
+
+func TestBeginPublicationAttemptRecordsDirMismatchAndExactOneHourPacingBoundary(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	for _, rid := range []string{"run-rd-1", "run-rd-2", "run-bound-1", "run-bound-2"} {
+		if err := st.CreateRun(ctx, domain.Run{
+			ID:        rid,
+			Mode:      domain.RunModeChore,
+			Status:    domain.RunStatusSucceeded,
+			Repo:      "repo-test",
+			Harness:   "exec",
+			CreatedAt: t0,
+			UpdatedAt: t0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	patchSHA := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	budget := &domain.PacingBudget{MaxOutboundPerChannelHour: 1}
+
+	// 1. Transactional RecordsDir check rejects empty -> non-empty backfill and non-empty -> different
+	// WITHOUT mutating existing RecordsDir or leaking a Chore pacing reservation.
+	basePub := domain.Publication{
+		ID:           "pub-rd-empty",
+		RunID:        "run-rd-1",
+		IntentDigest: "1111111111111111111111111111111111111111111111111111111111111111",
+		State:        domain.PublicationStatePrepared,
+		Mode:         domain.RunModeChore,
+		Publisher:    "git-local",
+		RecordsDir:   "",
+		Channel:      "ch-rd",
+		HeadBranch:   "oap/rd-1",
+		BaseBranch:   "main",
+		BaseCommit:   "abc1234",
+		PatchSHA256:  patchSHA,
+		CreatedAt:    t0,
+		UpdatedAt:    t0,
+	}
+	created, _, err := st.BeginPublicationAttempt(ctx, basePub, "res-rd-1", "owner-rd-1", 5*time.Minute, budget, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created.State = domain.PublicationStateFailed
+	if err := st.TransitionPublication(ctx, created, "owner-rd-1", domain.PublicationStateReserved, 5*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReleasePublicationLock(ctx, created.ID, "owner-rd-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt to hijack with non-empty RecordsDir must fail with ErrGateBlocked and leave ch-rd pacing count at 0.
+	hijack := basePub
+	hijack.RecordsDir = "/tmp/other-records"
+	if _, _, err := st.BeginPublicationAttempt(ctx, hijack, "res-rd-hijack", "owner-rd-2", 5*time.Minute, budget, t0.Add(time.Second)); !errors.Is(err, security.ErrGateBlocked) {
+		t.Fatalf("expected ErrGateBlocked on empty->non-empty RecordsDir mismatch, got %v", err)
+	}
+	gotPub, found, err := st.GetPublicationByID(ctx, created.ID)
+	if err != nil || !found || gotPub.RecordsDir != "" || gotPub.State != domain.PublicationStateFailed {
+		t.Fatalf("expected mismatched attempt not to mutate publication, got %+v err=%v", gotPub, err)
+	}
+	if cnt, err := st.CountOutboundEventsSince(ctx, "ch-rd", t0.Add(-time.Minute)); err != nil || cnt != 0 {
+		t.Fatalf("expected 0 leaked reservations on RecordsDir mismatch, got cnt=%d err=%v", cnt, err)
+	}
+
+	// 2. Exact 1-hour pacing boundary (ts_ns > cutoff and created_at_ns > cutoff) is consistent
+	// across CountOutboundEventsSince and BeginPublicationAttempt for both committed events and reservations.
+	if err := st.RecordOutboundEvent(ctx, "ch-bound-ev", "publish", "run-bound-1", t0); err != nil {
+		t.Fatal(err)
+	}
+	if cnt, err := st.CountOutboundEventsSince(ctx, "ch-bound-ev", t0.Add(time.Hour-time.Second).Add(-time.Hour)); err != nil || cnt != 1 {
+		t.Fatalf("expected event at T0 to count at T0+59m59s, got cnt=%d err=%v", cnt, err)
+	}
+	if cnt, err := st.CountOutboundEventsSince(ctx, "ch-bound-ev", t0.Add(time.Hour).Add(-time.Hour)); err != nil || cnt != 0 {
+		t.Fatalf("expected event at T0 to expire at exact T0+1h, got cnt=%d err=%v", cnt, err)
+	}
+
+	// Now verify a fresh Chore publish at exact T0+1h succeeds against MaxOutboundPerChannelHour=1.
+	if _, _, err := st.BeginPublicationAttempt(ctx, domain.Publication{
+		ID:           "pub-bound-ev",
+		RunID:        "run-bound-2",
+		IntentDigest: "2222222222222222222222222222222222222222222222222222222222222222",
+		State:        domain.PublicationStatePrepared,
+		Mode:         domain.RunModeChore,
+		Publisher:    "git-local",
+		Channel:      "ch-bound-ev",
+		HeadBranch:   "oap/bound-ev",
+		BaseBranch:   "main",
+		BaseCommit:   "abc1234",
+		PatchSHA256:  patchSHA,
+		CreatedAt:    t0.Add(time.Hour),
+		UpdatedAt:    t0.Add(time.Hour),
+	}, "res-bound-ev", "owner-bound-ev", 5*time.Minute, budget, t0.Add(time.Hour)); err != nil {
+		t.Fatalf("expected Chore publish at exact T0+1h after committed event to succeed, got %v", err)
+	}
+
+	// Same exact 1-hour boundary for active publish_reservations.
+	resPub, _, err := st.BeginPublicationAttempt(ctx, domain.Publication{
+		ID:           "pub-bound-res-1",
+		RunID:        "run-bound-1",
+		IntentDigest: "3333333333333333333333333333333333333333333333333333333333333333",
+		State:        domain.PublicationStatePrepared,
+		Mode:         domain.RunModeChore,
+		Publisher:    "git-local",
+		Channel:      "ch-bound-res",
+		HeadBranch:   "oap/bound-res-1",
+		BaseBranch:   "main",
+		BaseCommit:   "abc1234",
+		PatchSHA256:  patchSHA,
+		CreatedAt:    t0,
+		UpdatedAt:    t0,
+	}, "res-bound-res-1", "owner-bound-res-1", 5*time.Minute, budget, t0)
+	if err != nil || resPub.ReservationID == "" {
+		t.Fatalf("initial reservation failed: pub=%+v err=%v", resPub, err)
+	}
+	if cnt, err := st.CountOutboundEventsSince(ctx, "ch-bound-res", t0.Add(time.Hour-time.Second).Add(-time.Hour)); err != nil || cnt != 1 {
+		t.Fatalf("expected reservation at T0 to count at T0+59m59s, got cnt=%d err=%v", cnt, err)
+	}
+	if cnt, err := st.CountOutboundEventsSince(ctx, "ch-bound-res", t0.Add(time.Hour).Add(-time.Hour)); err != nil || cnt != 0 {
+		t.Fatalf("expected reservation at T0 to expire at exact T0+1h, got cnt=%d err=%v", cnt, err)
+	}
+	if _, _, err := st.BeginPublicationAttempt(ctx, domain.Publication{
+		ID:           "pub-bound-res-2",
+		RunID:        "run-bound-2",
+		IntentDigest: "4444444444444444444444444444444444444444444444444444444444444444",
+		State:        domain.PublicationStatePrepared,
+		Mode:         domain.RunModeChore,
+		Publisher:    "git-local",
+		Channel:      "ch-bound-res",
+		HeadBranch:   "oap/bound-res-2",
+		BaseBranch:   "main",
+		BaseCommit:   "abc1234",
+		PatchSHA256:  patchSHA,
+		CreatedAt:    t0.Add(time.Hour),
+		UpdatedAt:    t0.Add(time.Hour),
+	}, "res-bound-res-2", "owner-bound-res-2", 5*time.Minute, budget, t0.Add(time.Hour)); err != nil {
+		t.Fatalf("expected Chore publish at exact T0+1h after prior reservation to succeed, got %v", err)
+	}
+}

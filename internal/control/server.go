@@ -33,6 +33,7 @@ const (
 	cancelAckWaitTimeout        = 5 * time.Second
 	defaultWorkerHeartbeatGrace = 35 * time.Second
 	defaultWorkerLeaseGrace     = 2 * time.Minute
+	maxInFlightSteersPerRun     = 8
 )
 
 type workerAuthContextKey struct{}
@@ -109,6 +110,8 @@ type workerConn struct {
 	writeMu         sync.Mutex
 	assignedRuns    map[string]string // runID -> leaseID
 	failedEventRuns map[string]bool   // guarded by Server.steerMu
+	steerSentSeq    map[string]int64  // guarded by Server.steerMu
+	steerAckedSeq   map[string]int64  // guarded by Server.steerMu
 	ready           bool
 	closing         bool
 }
@@ -1178,8 +1181,12 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	auditDetail := "queued_offline"
 	if wc != nil && !closing && leaseID != "" && leaseID != "reserving" {
-		if serr := wc.send(r.Context(), WSMessage{Type: wsMsgJobSteer, LeaseID: leaseID, Steer: &msg}); serr == nil {
-			auditDetail = "delivered"
+		if perr := s.pumpWorkerSteersLocked(r.Context(), wc, runID, leaseID); perr == nil {
+			if wc.steerSentSeq[runID] >= msg.Seq {
+				auditDetail = "delivered"
+			} else {
+				auditDetail = "queued_backpressure"
+			}
 		}
 	}
 	s.steerMu.Unlock()
@@ -1795,6 +1802,8 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		cancel:          connCancel,
 		assignedRuns:    make(map[string]string),
 		failedEventRuns: make(map[string]bool),
+		steerSentSeq:    make(map[string]int64),
+		steerAckedSeq:   make(map[string]int64),
 	}
 
 	s.mu.Lock()
@@ -1819,7 +1828,13 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	wc.ready = true
 	s.mu.Unlock()
-	s.tryDispatch()
+	if s.baseCtx.Err() == nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.tryDispatch()
+		}()
+	}
 
 	for {
 		readCtx, readCancel := context.WithTimeout(connCtx, hbTimeout)
@@ -1906,8 +1921,8 @@ func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, clai
 			return serr
 		}
 	}
-	// Replay any steers not yet durably acknowledged by this worker lease before exposing
-	// s.runWorker so live handleSteerRun traffic stays strictly ordered after replayed steers.
+	// Replay unacknowledged steers through the bounded ack-driven window before exposing
+	// s.runWorker so live handleSteerRun traffic stays strictly ordered and never overflows steerCh.
 	for _, job := range accepted {
 		s.steerMu.Lock()
 		afterSeq, gerr := s.store.GetLeasedDeliveredSteerSeq(ctx, job.RunID, wc.info.ID, job.LeaseID)
@@ -1915,17 +1930,11 @@ func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, clai
 			s.steerMu.Unlock()
 			return gerr
 		}
-		pendingSteers, lerr := s.store.ListSteer(ctx, job.RunID, afterSeq)
-		if lerr != nil {
+		wc.steerAckedSeq[job.RunID] = afterSeq
+		wc.steerSentSeq[job.RunID] = afterSeq
+		if perr := s.pumpWorkerSteersLocked(ctx, wc, job.RunID, job.LeaseID); perr != nil {
 			s.steerMu.Unlock()
-			return lerr
-		}
-		for i := range pendingSteers {
-			stMsg := pendingSteers[i]
-			if serr := wc.send(ctx, WSMessage{Type: wsMsgJobSteer, LeaseID: job.LeaseID, Steer: &stMsg}); serr != nil {
-				s.steerMu.Unlock()
-				return serr
-			}
+			return perr
 		}
 		s.mu.Lock()
 		if !wc.closing && s.workers[wc.info.ID] == wc && wc.assignedRuns[job.RunID] == job.LeaseID {
@@ -1933,6 +1942,38 @@ func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, clai
 		}
 		s.mu.Unlock()
 		s.steerMu.Unlock()
+	}
+	return nil
+}
+
+// pumpWorkerSteersLocked sends pending steers for (runID, leaseID) in strict Seq order up to
+// maxInFlightSteersPerRun unacknowledged messages so the worker's steerCh never overflows.
+// Caller MUST hold s.steerMu.
+func (s *Server) pumpWorkerSteersLocked(ctx context.Context, wc *workerConn, runID, leaseID string) error {
+	acked := wc.steerAckedSeq[runID]
+	sent := wc.steerSentSeq[runID]
+	if sent < acked {
+		sent = acked
+		wc.steerSentSeq[runID] = sent
+	}
+	inFlight := sent - acked
+	if inFlight >= maxInFlightSteersPerRun {
+		return nil
+	}
+	budget := int(maxInFlightSteersPerRun - inFlight)
+	pending, err := s.store.ListSteer(ctx, runID, sent)
+	if err != nil {
+		return err
+	}
+	if len(pending) > budget {
+		pending = pending[:budget]
+	}
+	for i := range pending {
+		stMsg := pending[i]
+		if serr := wc.send(ctx, WSMessage{Type: wsMsgJobSteer, LeaseID: leaseID, Steer: &stMsg}); serr != nil {
+			return serr
+		}
+		wc.steerSentSeq[runID] = stMsg.Seq
 	}
 	return nil
 }
@@ -2036,7 +2077,21 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		if leaseID == "" || heldLease != leaseID {
 			return
 		}
-		_ = s.store.AckWorkerSteer(ctx, msg.Ack.RunID, wc.info.ID, leaseID, msg.Ack.SteerSeq)
+		if err := s.store.AckWorkerSteer(ctx, msg.Ack.RunID, wc.info.ID, leaseID, msg.Ack.SteerSeq); err != nil {
+			return
+		}
+		s.steerMu.Lock()
+		if msg.Ack.SteerSeq > wc.steerAckedSeq[msg.Ack.RunID] {
+			wc.steerAckedSeq[msg.Ack.RunID] = msg.Ack.SteerSeq
+		}
+		if msg.Ack.SteerSeq > wc.steerSentSeq[msg.Ack.RunID] {
+			wc.steerSentSeq[msg.Ack.RunID] = msg.Ack.SteerSeq
+		}
+		perr := s.pumpWorkerSteersLocked(ctx, wc, msg.Ack.RunID, leaseID)
+		s.steerMu.Unlock()
+		if perr != nil {
+			wc.close(websocket.StatusTryAgainLater, "steer pump failed")
+		}
 
 	case wsMsgJobEvent:
 		if msg.Event == nil {
@@ -2183,6 +2238,8 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		s.mu.Unlock()
 		s.steerMu.Lock()
 		delete(wc.failedEventRuns, res.RunID)
+		delete(wc.steerSentSeq, res.RunID)
+		delete(wc.steerAckedSeq, res.RunID)
 		s.steerMu.Unlock()
 
 		s.pruneEventSeq(res.RunID)
@@ -2257,6 +2314,8 @@ func (s *Server) blockLeasedWorkerRun(ctx context.Context, wc *workerConn, runID
 	s.mu.Unlock()
 	s.steerMu.Lock()
 	delete(wc.failedEventRuns, runID)
+	delete(wc.steerSentSeq, runID)
+	delete(wc.steerAckedSeq, runID)
 	s.steerMu.Unlock()
 	s.pruneEventSeq(runID)
 	s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", auditReason)
@@ -2491,19 +2550,11 @@ func (s *Server) tryDispatch() {
 			continue
 		}
 
-		// Replay any pre-assignment offline steers queued while pending before exposing s.runWorker.
+		// Replay pre-assignment offline steers through the bounded ack-driven window before exposing s.runWorker.
 		s.steerMu.Lock()
-		pendingSteers, perr := s.store.ListSteer(cand.wc.ctx, cand.job.RunID, 0)
-		replayOK := perr == nil
-		if replayOK {
-			for i := range pendingSteers {
-				stMsg := pendingSteers[i]
-				if serr := cand.wc.send(cand.wc.ctx, WSMessage{Type: wsMsgJobSteer, LeaseID: leaseID, Steer: &stMsg}); serr != nil {
-					replayOK = false
-					break
-				}
-			}
-		}
+		cand.wc.steerAckedSeq[cand.job.RunID] = 0
+		cand.wc.steerSentSeq[cand.job.RunID] = 0
+		replayOK := s.pumpWorkerSteersLocked(cand.wc.ctx, cand.wc, cand.job.RunID, leaseID) == nil
 		if replayOK {
 			s.mu.Lock()
 			if !cand.wc.closing && s.workers[cand.wc.info.ID] == cand.wc && cand.wc.assignedRuns[cand.job.RunID] == leaseID {

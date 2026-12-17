@@ -339,7 +339,7 @@ func countOutboundAndReservedSinceTx(ctx context.Context, tx *sql.Tx, channel st
 	sinceNs := since.UTC().UnixNano()
 	var eventsCount, reservedCount int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM outbound_events WHERE channel=? AND ts_ns>=?`,
+		`SELECT COUNT(*) FROM outbound_events WHERE channel=? AND ts_ns>?`,
 		channel, sinceNs,
 	).Scan(&eventsCount); err != nil {
 		return 0, err
@@ -495,6 +495,9 @@ func (s *SQLiteStore) BeginPublicationAttempt(
 		if secErr := s.checkPublicationSecrets(existing); secErr != nil {
 			return domain.Publication{}, false, secErr
 		}
+		if existing.RecordsDir != pub.RecordsDir {
+			return domain.Publication{}, false, security.GateBlockedError("publish records_dir does not match existing publication")
+		}
 		if existing.State == domain.PublicationStatePublished {
 			if existing.ReservationID != "" {
 				if ferr := finalizeReservationCommittedTx(ctx, tx, existing.ReservationID, now); ferr != nil {
@@ -585,9 +588,6 @@ func (s *SQLiteStore) BeginPublicationAttempt(
 		}
 		if existing.APIBaseURL == "" && pub.APIBaseURL != "" {
 			existing.APIBaseURL = pub.APIBaseURL
-		}
-		if existing.RecordsDir == "" && pub.RecordsDir != "" {
-			existing.RecordsDir = pub.RecordsDir
 		}
 		if len(existing.VerifyCommands) == 0 && len(pub.VerifyCommands) > 0 {
 			existing.VerifyCommands = append([]string(nil), pub.VerifyCommands...)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -998,5 +999,139 @@ func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *t
 	}
 	if r, _, _ := st.GetRun(ctx, created.ID); r.Status != domain.RunStatusSucceeded {
 		t.Fatalf("expected run to complete succeeded after steer replay, got %+v", r)
+	}
+}
+
+func TestPreAssignmentSteerReplayExceedingWorkerChannelCapacity(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	opTok := "op-bulksteer-" + strings.Repeat("r", 8)
+	workerTok := "wk-bulksteer-" + strings.Repeat("s", 8)
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:            st,
+		AuthToken:        opTok,
+		WorkerAuthToken:  workerTok,
+		WorkerLeaseGrace: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	// Submit a Craft run while NO worker is connected yet.
+	createBody, _ := json.Marshal(map[string]any{
+		"mode":    "craft",
+		"repos":   []string{"repo-bulksteer"},
+		"harness": "exec",
+		"command": []string{"true"},
+	})
+	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs", bytes.NewReader(createBody))
+	createReq.Header.Set("Authorization", "Bearer "+opTok)
+	createReq.Header.Set("Content-Type", "application/json")
+	createResp, err := ts.Client().Do(createReq) //nolint:gosec // test loopback URL (2026-12-17)
+	if err != nil || createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
+	}
+	var createEnv struct {
+		Run domain.Run `json:"run"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&createEnv)
+	_ = createResp.Body.Close()
+	runID := createEnv.Run.ID
+
+	// Queue 25 pre-assignment steers (>16 worker steerCh capacity) before connecting the worker.
+	const totalSteers = 25
+	for i := 1; i <= totalSteers; i++ {
+		b, _ := json.Marshal(map[string]string{"author": "matt", "content": fmt.Sprintf("pre-steer-%d", i)})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+runID+"/steer", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+opTok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-17)
+		if derr != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("post steer %d failed: err=%v resp=%v", i, derr, resp)
+		}
+		_ = resp.Body.Close()
+	}
+
+	execHandle := &steerTrackExec{
+		doneCh:   make(chan struct{}),
+		eventsCh: make(chan domain.Event, 8),
+	}
+	wrk, err := control.NewWorker(control.WorkerConfig{
+		ID:                "worker-bulksteer-1",
+		ServerURL:         ts.URL,
+		AuthToken:         workerTok,
+		MaxConcurrent:     1,
+		HeartbeatInterval: 100 * time.Millisecond,
+		ReconnectDelay:    40 * time.Millisecond,
+		Executor:          &steerTrackExecutor{exec: execHandle},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCtx, wCancel := context.WithCancel(ctx)
+	wDone := make(chan error, 1)
+	go func() { wDone <- wrk.Start(wCtx) }()
+	defer func() {
+		select {
+		case <-execHandle.doneCh:
+		default:
+			close(execHandle.doneCh)
+		}
+		wCancel()
+		if werr := <-wDone; werr != nil {
+			t.Errorf("worker exit error: %v", werr)
+		}
+	}()
+
+	// All 25 steers must be delivered in exact Seq 1..25 order without overflowing steerCh or losing messages.
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(execHandle.snapshotSteers()) == totalSteers {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	got := execHandle.snapshotSteers()
+	if len(got) != totalSteers {
+		t.Fatalf("expected all %d pre-assignment steers delivered, got %d", totalSteers, len(got))
+	}
+	for i, m := range got {
+		wantSeq := int64(i + 1)
+		wantContent := fmt.Sprintf("pre-steer-%d", i+1)
+		if m.Seq != wantSeq || m.Content != wantContent {
+			t.Fatalf("steer[%d] mismatch: got seq=%d content=%q, want seq=%d content=%q", i, m.Seq, m.Content, wantSeq, wantContent)
+		}
+	}
+
+	close(execHandle.doneCh)
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		r, _, _ := st.GetRun(ctx, runID)
+		if r.Status == domain.RunStatusSucceeded {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if r, _, _ := st.GetRun(ctx, runID); r.Status != domain.RunStatusSucceeded {
+		t.Fatalf("expected run to complete succeeded, got %+v", r)
+	}
+	evs, _ := st.ListEvents(ctx, runID, 0)
+	for _, ev := range evs {
+		if ev.Type == "steer.failed" {
+			t.Fatalf("unexpected steer.failed event during bulk pre-assignment replay: %+v", ev)
+		}
 	}
 }

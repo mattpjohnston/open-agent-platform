@@ -539,9 +539,7 @@ func (s *SecretBackstop) scan(data []byte, firstOnly bool) []Match {
 	if decoded, offsets := decodeBase64RunsLinear(data); len(decoded) > 0 {
 		startLen := len(matches)
 		matches = s.scanPass(matches, &seen, decoded, "base64", 0, false, false, firstOnly)
-		for i := startLen; i < len(matches); i++ {
-			matches[i].Offset = mapDecodedOffset(offsets, matches[i].Offset)
-		}
+		mapDecodedOffsetsLinear(offsets, matches[startLen:])
 	}
 
 	return matches
@@ -1718,20 +1716,29 @@ func appendDecodedBase64Run(out, run []byte, urlSafe bool) ([]byte, bool) {
 	return out[:start+n], true
 }
 
-func mapDecodedOffset(spans []decodedSpan, decodedOffset int) int {
-	// Binary search keeps offset mapping O(log k) even on large inputs.
-	lo, hi := 0, len(spans)-1
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		sp := spans[mid]
-		switch {
-		case decodedOffset < sp.decodedStart:
-			hi = mid - 1
-		case decodedOffset >= sp.decodedEnd:
-			lo = mid + 1
-		default:
-			return sp.sourceOffset
+// mapDecodedOffsetsLinear translates decoded-buffer match offsets back to source offsets
+// in strictly O(|spans| + |matches|) time per monotonic matcher pass (O(1) passes in scanPass),
+// avoiding Theta(N log N) per-match binary search when an input contains many short Base64 runs.
+func mapDecodedOffsetsLinear(spans []decodedSpan, matches []Match) {
+	if len(spans) == 0 || len(matches) == 0 {
+		return
+	}
+	cursor := 0
+	prevOff := -1
+	for i := range matches {
+		off := matches[i].Offset
+		if off < prevOff {
+			// Transition to the next matcher/hint pass in scanPass (O(1) passes total).
+			cursor = 0
+		}
+		prevOff = off
+		for cursor < len(spans) && off >= spans[cursor].decodedEnd {
+			cursor++
+		}
+		if cursor < len(spans) && off >= spans[cursor].decodedStart && off < spans[cursor].decodedEnd {
+			matches[i].Offset = spans[cursor].sourceOffset
+		} else {
+			matches[i].Offset = 0
 		}
 	}
-	return 0
 }
