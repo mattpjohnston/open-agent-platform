@@ -83,8 +83,9 @@ type workerLease struct {
 	sentStart                   bool
 	startAcked                  bool
 	startAckedCh                chan struct{}
-	acceptedSteers              map[int64]bool
+	acceptedSteerEpoch          map[int64]uint64
 	deliveredSteers             map[int64]bool
+	steerEpoch                  uint64
 	contiguousDeliveredSteerSeq int64
 	pendingSteerAcks            []JobAck
 	nextEventSeq                int64
@@ -614,8 +615,10 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 					if l.started {
 						l.sentStart = false
 					}
-					// Drop any stale per-connection SteerDoneSeq acks from a prior socket before
-					// emitting our current contiguous durable watermark on the new connection.
+					// Advance steerEpoch and drop stale per-connection SteerDoneSeq acks from prior
+					// sockets so an in-flight SendSteer finishing before the new connection's replay
+					// arrives can never prematurely evict the new connection's in-flight window.
+					l.steerEpoch++
 					l.pendingSteerAcks = nil
 					if l.contiguousDeliveredSteerSeq > 0 {
 						l.pendingSteerAcks = append(l.pendingSteerAcks, JobAck{
@@ -729,15 +732,15 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 				continue
 			}
 			lease := &workerLease{
-				runID:           job.RunID,
-				leaseID:         job.LeaseID,
-				cancel:          jobCancel,
-				steerCh:         steerCh,
-				startAckedCh:    make(chan struct{}),
-				acceptedSteers:  make(map[int64]bool),
-				deliveredSteers: make(map[int64]bool),
-				running:         true,
-				resumed:         true,
+				runID:              job.RunID,
+				leaseID:            job.LeaseID,
+				cancel:             jobCancel,
+				steerCh:            steerCh,
+				startAckedCh:       make(chan struct{}),
+				acceptedSteerEpoch: make(map[int64]uint64),
+				deliveredSteers:    make(map[int64]bool),
+				running:            true,
+				resumed:            true,
 			}
 			w.leases[key] = lease
 			w.activeByRun[job.RunID] = lease
@@ -770,8 +773,12 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 							SteerDoneSeq: msg.Steer.Seq,
 						})
 						sendAck = true
-					} else if !lease.acceptedSteers[msg.Steer.Seq] {
-						lease.acceptedSteers[msg.Steer.Seq] = true
+					} else if _, inFlight := lease.acceptedSteerEpoch[msg.Steer.Seq]; inFlight {
+						// Already queued/executing in steerCh from a prior connection; bind its
+						// completion to the current steerEpoch so SteerDoneSeq settles this connection.
+						lease.acceptedSteerEpoch[msg.Steer.Seq] = lease.steerEpoch
+					} else {
+						lease.acceptedSteerEpoch[msg.Steer.Seq] = lease.steerEpoch
 						shouldEnqueue = true
 					}
 				} else {
@@ -789,15 +796,21 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 				default:
 					if msg.Steer.Seq > 0 {
 						w.mu.Lock()
-						delete(lease.acceptedSteers, msg.Steer.Seq)
-						lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
-							RunID:        lease.runID,
-							LeaseID:      lease.leaseID,
-							SteerSeq:     lease.contiguousDeliveredSteerSeq,
-							SteerDoneSeq: msg.Steer.Seq,
-						})
+						ep, tracked := lease.acceptedSteerEpoch[msg.Steer.Seq]
+						delete(lease.acceptedSteerEpoch, msg.Steer.Seq)
+						emitDone := tracked && ep == lease.steerEpoch
+						if emitDone {
+							lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+								RunID:        lease.runID,
+								LeaseID:      lease.leaseID,
+								SteerSeq:     lease.contiguousDeliveredSteerSeq,
+								SteerDoneSeq: msg.Steer.Seq,
+							})
+						}
 						w.mu.Unlock()
-						w.signalOutbox()
+						if emitDone {
+							w.signalOutbox()
+						}
 					}
 					w.enqueueLeaseEvent(sessCtx, lease, domain.Event{
 						RunID:   msg.Steer.RunID,
@@ -897,15 +910,21 @@ func (w *Worker) executeAssignedJob(
 				if serr != nil {
 					if msg.Seq > 0 {
 						w.mu.Lock()
-						delete(lease.acceptedSteers, msg.Seq)
-						lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
-							RunID:        lease.runID,
-							LeaseID:      lease.leaseID,
-							SteerSeq:     lease.contiguousDeliveredSteerSeq,
-							SteerDoneSeq: msg.Seq,
-						})
+						ep, tracked := lease.acceptedSteerEpoch[msg.Seq]
+						delete(lease.acceptedSteerEpoch, msg.Seq)
+						emitDone := tracked && ep == lease.steerEpoch
+						if emitDone {
+							lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+								RunID:        lease.runID,
+								LeaseID:      lease.leaseID,
+								SteerSeq:     lease.contiguousDeliveredSteerSeq,
+								SteerDoneSeq: msg.Seq,
+							})
+						}
 						w.mu.Unlock()
-						w.signalOutbox()
+						if emitDone {
+							w.signalOutbox()
+						}
 					}
 					if steerCtx.Err() == nil {
 						w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
@@ -917,7 +936,9 @@ func (w *Worker) executeAssignedJob(
 				} else {
 					if msg.Seq > 0 {
 						w.mu.Lock()
-						delete(lease.acceptedSteers, msg.Seq)
+						ep, tracked := lease.acceptedSteerEpoch[msg.Seq]
+						delete(lease.acceptedSteerEpoch, msg.Seq)
+						prevWatermark := lease.contiguousDeliveredSteerSeq
 						if msg.Seq > lease.contiguousDeliveredSteerSeq {
 							lease.deliveredSteers[msg.Seq] = true
 							for lease.deliveredSteers[lease.contiguousDeliveredSteerSeq+1] {
@@ -925,14 +946,23 @@ func (w *Worker) executeAssignedJob(
 								delete(lease.deliveredSteers, lease.contiguousDeliveredSteerSeq)
 							}
 						}
-						lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
-							RunID:        lease.runID,
-							LeaseID:      lease.leaseID,
-							SteerSeq:     lease.contiguousDeliveredSteerSeq,
-							SteerDoneSeq: msg.Seq,
-						})
+						var doneSeq int64
+						if tracked && ep == lease.steerEpoch {
+							doneSeq = msg.Seq
+						}
+						shouldSignal := doneSeq > 0 || lease.contiguousDeliveredSteerSeq > prevWatermark
+						if shouldSignal {
+							lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+								RunID:        lease.runID,
+								LeaseID:      lease.leaseID,
+								SteerSeq:     lease.contiguousDeliveredSteerSeq,
+								SteerDoneSeq: doneSeq,
+							})
+						}
 						w.mu.Unlock()
-						w.signalOutbox()
+						if shouldSignal {
+							w.signalOutbox()
+						}
 					}
 					w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
 						RunID:   job.RunID,
