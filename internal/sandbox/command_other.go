@@ -16,3 +16,10 @@ func configureRunnerProcessGroup(cmd *exec.Cmd) {
 		return cmd.Process.Kill()
 	}
 }
+
+func killRunnerProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Kill()
+}

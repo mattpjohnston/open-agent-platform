@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -33,6 +34,7 @@ type VariantProxySpec struct {
 	Mode             domain.RunMode
 	Backstop         *security.SecretBackstop
 	Canary           *security.Canary
+	UsageOutPath     string
 }
 
 // ReplayerConfig configures clean-room A/B snapshot replay, three-way scoring, and gate escalation.
@@ -190,12 +192,14 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 	needsGateFlags := make([]bool, len(req.Variants))
 	overallInputs := make([]domain.ScorerResult, 0, len(req.Variants))
 
+	variantDiffs := make([][]byte, len(req.Variants))
 	for idx, variant := range req.Variants {
-		res, needsGate, err := r.replayVariant(ctx, benchID, idx, snap, variant, scorers, workRoot, req.VariantTimeout, traceID)
+		res, diffPatch, needsGate, err := r.replayVariant(ctx, benchID, idx, snap, variant, scorers, workRoot, req.VariantTimeout, traceID)
 		if err != nil {
 			return domain.BenchReport{}, err
 		}
 		results = append(results, res)
+		variantDiffs[idx] = diffPatch
 		needsGateFlags[idx] = needsGate
 		overallInputs = append(overallInputs, domain.ScorerResult{
 			Scorer:         variant.Name,
@@ -214,11 +218,15 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 			}
 			vName := req.Variants[i].Name
 			g, gErr := r.gates.Enqueue(ctx, gate.EnqueueRequest{
-				RunID:    snap.RunID,
-				Kind:     domain.GateKindAccountability,
-				Reason:   fmt.Sprintf("bench %s variant %s returned AMBIGUOUS verdict requiring human adjudication", benchID, vName),
-				Metadata: map[string]string{"bench_id": benchID, "variant": vName},
-				Mode:     snap.Mode,
+				RunID:  snap.RunID,
+				Kind:   domain.GateKindAccountability,
+				Reason: fmt.Sprintf("bench %s variant %s returned AMBIGUOUS verdict requiring human adjudication", benchID, vName),
+				Metadata: map[string]string{
+					"action":   string(domain.GateActionBench),
+					"bench_id": benchID,
+					"variant":  vName,
+				},
+				Mode: snap.Mode,
 			})
 			if gErr != nil {
 				return domain.BenchReport{}, gErr
@@ -241,7 +249,13 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 	if err := report.Validate(); err != nil {
 		return domain.BenchReport{}, security.InvalidInputError("invalid bench report generated")
 	}
-	if err := r.store.SaveBenchReport(ctx, report); err != nil {
+	diffMap := make(map[string][]byte, len(results))
+	for i := range results {
+		if results[i].Status != domain.RunStatusBlocked && len(variantDiffs[i]) > 0 {
+			diffMap[results[i].Variant] = variantDiffs[i]
+		}
+	}
+	if err := r.store.SaveBenchReportWithDiffs(ctx, report, diffMap); err != nil {
 		return domain.BenchReport{}, err
 	}
 	return report, nil
@@ -297,7 +311,7 @@ func (r *Replayer) replayVariant(
 	workRoot string,
 	timeout time.Duration,
 	traceID string,
-) (domain.BenchVariantResult, bool, error) {
+) (domain.BenchVariantResult, []byte, bool, error) {
 	variantRunID := fmt.Sprintf("%s-v%d", benchID, idx)
 	harnessName := strings.TrimSpace(variant.Harness)
 	if harnessName == "" {
@@ -305,7 +319,7 @@ func (r *Replayer) replayVariant(
 	}
 	adapter, ok := r.harnesses.Get(harnessName)
 	if !ok {
-		return domain.BenchVariantResult{}, false, security.InvalidInputError("unknown harness adapter for bench variant")
+		return domain.BenchVariantResult{}, nil, false, security.InvalidInputError("unknown harness adapter for bench variant")
 	}
 
 	cmdArgv := append([]string(nil), variant.Command...)
@@ -313,14 +327,17 @@ func (r *Replayer) replayVariant(
 		cmdArgv = append([]string(nil), snap.Command...)
 	}
 	if len(cmdArgv) == 0 || strings.TrimSpace(cmdArgv[0]) == "" {
-		return domain.BenchVariantResult{}, false, security.InvalidInputError("variant command must not be empty")
+		return domain.BenchVariantResult{}, nil, false, security.InvalidInputError("variant command must not be empty")
 	}
 
 	cleanRepoDir, cleanCheckout, err := materializePinnedCheckout(ctx, snap, variant.RepoPatch, workRoot, variantRunID)
 	if err != nil {
-		return domain.BenchVariantResult{}, false, err
+		return domain.BenchVariantResult{}, nil, false, err
 	}
 	defer cleanCheckout()
+
+	usageOutPath := filepath.Join(workRoot, variantRunID+"-usage.json")
+	defer func() { _ = os.Remove(usageOutPath) }()
 
 	placeholderTok := "oap-bench-placeholder-" + variantRunID
 	proxySpec := VariantProxySpec{
@@ -329,6 +346,7 @@ func (r *Replayer) replayVariant(
 		Mode:             snap.Mode,
 		Backstop:         r.backstop,
 		Canary:           r.canary,
+		UsageOutPath:     usageOutPath,
 	}
 	var (
 		proxySock string
@@ -340,9 +358,22 @@ func (r *Replayer) replayVariant(
 		proxySock, stopProxy, err = startVariantProxy(proxySpec)
 	}
 	if err != nil {
-		return domain.BenchVariantResult{}, false, err
+		return domain.BenchVariantResult{}, nil, false, err
 	}
-	defer stopProxy()
+	var stopProxyOnce sync.Once
+	finishProxy := func() *domain.UsageSummary {
+		stopProxyOnce.Do(func() {
+			if stopProxy != nil {
+				stopProxy()
+			}
+		})
+		u, uerr := proxy.ReadUsageSummaryFile(usageOutPath, r.backstop)
+		if uerr != nil || u.IsEmpty() {
+			return nil
+		}
+		return &u
+	}
+	defer func() { _ = finishProxy() }()
 
 	spec := sandbox.SandboxSpec{
 		RunID:            variantRunID,
@@ -357,11 +388,11 @@ func (r *Replayer) replayVariant(
 	}
 	prepared, err := r.runner.Prepare(ctx, spec)
 	if err != nil {
-		return domain.BenchVariantResult{}, false, err
+		return domain.BenchVariantResult{}, nil, false, err
 	}
 	inst, err := r.runner.Start(ctx, prepared)
 	if err != nil {
-		return domain.BenchVariantResult{}, false, err
+		return domain.BenchVariantResult{}, nil, false, err
 	}
 	defer func() {
 		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -401,7 +432,7 @@ func (r *Replayer) replayVariant(
 	})
 	if err != nil {
 		if ctx.Err() != nil {
-			return domain.BenchVariantResult{}, false, ctx.Err()
+			return domain.BenchVariantResult{}, nil, false, ctx.Err()
 		}
 		startStatus := domain.RunStatusFailed
 		startSummary := "variant harness startup failed"
@@ -411,8 +442,8 @@ func (r *Replayer) replayVariant(
 		}
 		return r.buildFailedVariantResult(
 			benchID, variantRunID, snap, variant, harnessName, r.runner.Name(),
-			traceID, startedAt, max(time.Since(wallStart), 0), startStatus, 1, startSummary, "execution",
-		), false, nil
+			traceID, startedAt, max(time.Since(wallStart), 0), startStatus, 1, startSummary, "execution", finishProxy(),
+		), nil, false, nil
 	}
 
 	var events []domain.Event
@@ -467,8 +498,8 @@ func (r *Replayer) replayVariant(
 		}
 		return r.buildFailedVariantResult(
 			benchID, variantRunID, snap, variant, harnessName, r.runner.Name(),
-			traceID, startedAt, duration, runStatus, exitCode, reason, "execution",
-		), false, nil
+			traceID, startedAt, duration, runStatus, exitCode, reason, "execution", finishProxy(),
+		), nil, false, nil
 	}
 
 	scoreInput := ScoreInput{
@@ -487,7 +518,7 @@ func (r *Replayer) replayVariant(
 		res, scErr := sc.Score(ctx, scoreInput)
 		if scErr != nil {
 			if ctx.Err() != nil {
-				return domain.BenchVariantResult{}, false, ctx.Err()
+				return domain.BenchVariantResult{}, nil, false, ctx.Err()
 			}
 			if isSecurityBlockErr(scErr) {
 				runStatus = domain.RunStatusBlocked
@@ -511,6 +542,23 @@ func (r *Replayer) replayVariant(
 		scorerResults = append(scorerResults, res)
 	}
 	variantVerdict, needsGate = domain.AggregateVerdicts(scorerResults)
+	usageSummary := finishProxy()
+
+	// Validate non-empty diffs with SecretBackstop before returning; persistence happens
+	// strictly after SaveBenchReport succeeds so failed replays never leave orphaned diffs.
+	var verifiedDiff []byte
+	if runStatus != domain.RunStatusBlocked && len(diffPatch) > 0 {
+		if len(diffPatch) > store.MaxDiffBytes {
+			return domain.BenchVariantResult{}, nil, false, security.InvalidInputError("bench variant diff exceeds size limit")
+		}
+		if err := r.backstop.Check(diffPatch); err != nil {
+			runStatus = domain.RunStatusBlocked
+			variantVerdict = domain.VerdictFail
+			needsGate = false
+		} else {
+			verifiedDiff = append([]byte(nil), diffPatch...)
+		}
+	}
 
 	if r.telemetry != nil {
 		pseudoRun := domain.Run{
@@ -521,11 +569,13 @@ func (r *Replayer) replayVariant(
 			Harness:   harnessName,
 			Runner:    r.runner.Name(),
 			ExitCode:  exitCode,
+			Usage:     usageSummary,
 			CreatedAt: startedAt,
 			UpdatedAt: r.now().UTC(),
 		}
+		prov, model, inTok, outTok := resolveTelemetryUsage(variant.Provider, variant.Model, usageSummary)
 		r.telemetry.RecordSpan(telemetry.GenAIRunSpan(
-			pseudoRun, traceID, "", variant.Provider, variant.Model, 0, 0, benchID, variant.Name, variantVerdict, nil,
+			pseudoRun, traceID, "", prov, model, inTok, outTok, benchID, variant.Name, variantVerdict, nil,
 		))
 	}
 
@@ -539,11 +589,27 @@ func (r *Replayer) replayVariant(
 		Status:     runStatus,
 		ExitCode:   exitCode,
 		DurationMS: duration.Milliseconds(),
-		DiffBytes:  len(diffPatch),
+		DiffBytes:  len(verifiedDiff),
+		Usage:      usageSummary,
 		Verdict:    variantVerdict,
 		Scorers:    scorerResults,
 		Summary:    summary,
-	}, needsGate, nil
+	}, verifiedDiff, needsGate, nil
+}
+
+func resolveTelemetryUsage(defaultProvider, defaultModel string, u *domain.UsageSummary) (provider, model string, inTok, outTok int64) {
+	provider = strings.TrimSpace(defaultProvider)
+	model = strings.TrimSpace(defaultModel)
+	if u == nil {
+		return provider, model, 0, 0
+	}
+	if provider == "" && len(u.Providers) > 0 {
+		provider = u.Providers[0]
+	}
+	if model == "" && strings.TrimSpace(u.LastModel) != "" {
+		model = strings.TrimSpace(u.LastModel)
+	}
+	return provider, model, u.InputTokens, u.OutputTokens
 }
 
 func (r *Replayer) buildFailedVariantResult(
@@ -556,6 +622,7 @@ func (r *Replayer) buildFailedVariantResult(
 	runStatus domain.RunStatus,
 	exitCode int,
 	reason, scorerName string,
+	usageSummary *domain.UsageSummary,
 ) domain.BenchVariantResult {
 	scorerResults := []domain.ScorerResult{{
 		Scorer:  scorerName,
@@ -572,11 +639,13 @@ func (r *Replayer) buildFailedVariantResult(
 			Harness:   harnessName,
 			Runner:    runnerName,
 			ExitCode:  exitCode,
+			Usage:     usageSummary,
 			CreatedAt: startedAt,
 			UpdatedAt: r.now().UTC(),
 		}
+		prov, model, inTok, outTok := resolveTelemetryUsage(variant.Provider, variant.Model, usageSummary)
 		r.telemetry.RecordSpan(telemetry.GenAIRunSpan(
-			pseudoRun, traceID, "", variant.Provider, variant.Model, 0, 0, benchID, variant.Name, domain.VerdictFail, nil,
+			pseudoRun, traceID, "", prov, model, inTok, outTok, benchID, variant.Name, domain.VerdictFail, nil,
 		))
 	}
 	return domain.BenchVariantResult{
@@ -588,6 +657,7 @@ func (r *Replayer) buildFailedVariantResult(
 		Status:     runStatus,
 		ExitCode:   exitCode,
 		DurationMS: duration.Milliseconds(),
+		Usage:      usageSummary,
 		Verdict:    domain.VerdictFail,
 		Scorers:    scorerResults,
 		Summary:    fmt.Sprintf("variant %s: %s (exit=%d)", variant.Name, domain.VerdictFail, exitCode),
@@ -757,6 +827,9 @@ func startVariantProxy(spec VariantProxySpec) (string, func(), error) {
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		_ = wait()
+		if strings.TrimSpace(spec.UsageOutPath) != "" {
+			_ = proxy.WriteUsageSummaryFile(spec.UsageOutPath, srv.Usage(), spec.Backstop)
+		}
 		_ = os.RemoveAll(sockDir)
 	}
 	return sockPath, cleanup, nil

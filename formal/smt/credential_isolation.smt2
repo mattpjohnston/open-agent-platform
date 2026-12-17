@@ -90,3 +90,39 @@
 (assert (output_contains_secret k (proxy_forward_result k req_id auth_ok path_ok upstream_ok)))
 (check-sat)
 (pop)
+
+; Obligation 4 (M7 Credential-Free Offline Publish Verify Isolation):
+; Publish verify runs Phase-1 prepare strictly on the unpatched base tree (phase1_sees_patch=false)
+; and Phase-2 verify without network, without proxy socket, without host SCM credentials, and without .git.
+(define-fun publish_verify_isolated ((phase1_sees_patch Bool)
+                                     (verify_has_network Bool)
+                                     (verify_has_proxy Bool)
+                                     (verify_has_scm_creds Bool)
+                                     (verify_has_git_dir Bool)) Bool
+  (and (not phase1_sees_patch)
+       (not verify_has_network)
+       (not verify_has_proxy)
+       (not verify_has_scm_creds)
+       (not verify_has_git_dir)))
+
+(define-fun untrusted_patch_can_exfiltrate_or_tamper ((phase1_sees_patch Bool)
+                                                      (verify_has_network Bool)
+                                                      (verify_has_proxy Bool)
+                                                      (verify_has_scm_creds Bool)
+                                                      (verify_has_git_dir Bool)) Bool
+  (or phase1_sees_patch
+      verify_has_network
+      verify_has_proxy
+      verify_has_scm_creds
+      verify_has_git_dir))
+
+(push)
+(declare-const phase1_sees_patch Bool)
+(declare-const verify_has_network Bool)
+(declare-const verify_has_proxy Bool)
+(declare-const verify_has_scm_creds Bool)
+(declare-const verify_has_git_dir Bool)
+(assert (publish_verify_isolated phase1_sees_patch verify_has_network verify_has_proxy verify_has_scm_creds verify_has_git_dir))
+(assert (untrusted_patch_can_exfiltrate_or_tamper phase1_sees_patch verify_has_network verify_has_proxy verify_has_scm_creds verify_has_git_dir))
+(check-sat)
+(pop)

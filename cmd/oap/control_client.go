@@ -1,19 +1,28 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
+
+const maxControlResponseBytes = 4 << 20
+
+var errControlResponseTooLarge = errors.New("control server response exceeds size limit")
 
 func readOptionalEnvToken(envVar string) (string, error) {
 	trimmed := strings.TrimSpace(envVar)
@@ -105,9 +114,12 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseBytes+1))
 	if err != nil {
 		return security.UpstreamFailedError("failed reading control server response")
+	}
+	if len(rawResp) > maxControlResponseBytes {
+		return errControlResponseTooLarge
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errEnv struct {
@@ -126,6 +138,155 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 		}
 	}
 	return nil
+}
+
+func doControlRawRequest(ctx context.Context, serverURL, token, method, apiPath string) (statusCode int, body []byte, err error) {
+	base, err := url.Parse(strings.TrimSpace(serverURL))
+	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
+		return 0, nil, security.InvalidInputError("server URL must use http or https with host")
+	}
+	target := strings.TrimRight(base.String(), "/") + apiPath
+
+	req, err := http.NewRequestWithContext(ctx, method, target, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req) //nolint:gosec // user-configured control plane HTTP URL (2026-12-16)
+	if err != nil {
+		return 0, nil, security.UpstreamFailedError("cannot connect to control server")
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, int64(store.MaxDiffBytes)+1))
+	if err != nil {
+		return resp.StatusCode, nil, security.UpstreamFailedError("failed reading control server response")
+	}
+	if len(rawResp) > store.MaxDiffBytes {
+		return resp.StatusCode, nil, security.InvalidInputError("control server response exceeds size limit")
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return resp.StatusCode, nil, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errEnv struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(rawResp, &errEnv) == nil && errEnv.Error.Code != "" {
+			return resp.StatusCode, nil, mapControlErrorCode(errEnv.Error.Code, resp.StatusCode)
+		}
+		return resp.StatusCode, nil, fmt.Errorf("control server returned HTTP %d", resp.StatusCode)
+	}
+	return resp.StatusCode, rawResp, nil
+}
+
+func streamControlEvents(
+	ctx context.Context,
+	serverURL, token, runID string,
+	afterSeq int64,
+	onEvent func(domain.Event) error,
+) (int64, error) {
+	base, err := url.Parse(strings.TrimSpace(serverURL))
+	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
+		return afterSeq, security.InvalidInputError("server URL must use http or https with host")
+	}
+	apiPath := "/api/v1/runs/" + url.PathEscape(runID) + "/events?stream=1&after_seq=" + strconv.FormatInt(afterSeq, 10)
+	target := strings.TrimRight(base.String(), "/") + apiPath
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return afterSeq, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req) //nolint:gosec // user-configured control plane SSE URL (2026-12-16)
+	if err != nil {
+		if ctx.Err() != nil {
+			return afterSeq, nil
+		}
+		return afterSeq, security.UpstreamFailedError("cannot connect to control server event stream")
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		var errEnv struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(rawResp, &errEnv) == nil && errEnv.Error.Code != "" {
+			return afterSeq, mapControlErrorCode(errEnv.Error.Code, resp.StatusCode)
+		}
+		return afterSeq, fmt.Errorf("control server returned HTTP %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 1<<20)
+
+	var (
+		eventName string
+		dataLines []string
+		lastSeq   = afterSeq
+	)
+	flushBlock := func() error {
+		if eventName == "oap-event" && len(dataLines) > 0 {
+			var ev domain.Event
+			if uerr := json.Unmarshal([]byte(strings.Join(dataLines, "\n")), &ev); uerr == nil {
+				if ev.Seq > lastSeq {
+					if cbErr := onEvent(ev); cbErr != nil {
+						return cbErr
+					}
+					lastSeq = ev.Seq
+				}
+			}
+		}
+		eventName = ""
+		dataLines = dataLines[:0]
+		return nil
+	}
+
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			if ferr := flushBlock(); ferr != nil {
+				return lastSeq, ferr
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "event:"); ok {
+			eventName = strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLines = append(dataLines, strings.TrimLeft(after, " "))
+		}
+	}
+	if ferr := flushBlock(); ferr != nil {
+		return lastSeq, ferr
+	}
+	if serr := scanner.Err(); serr != nil && !errors.Is(serr, context.Canceled) && ctx.Err() == nil {
+		return lastSeq, serr
+	}
+	return lastSeq, nil
 }
 
 func mapControlErrorCode(code string, statusCode int) error {

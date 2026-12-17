@@ -48,7 +48,7 @@ func (s *SQLiteStore) ListChildRuns(ctx context.Context, parentRunID string) ([]
 		return nil, err
 	}
 
-	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json
+	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json
 FROM runs WHERE parent_run_id=? ORDER BY created_at_ns ASC, id ASC`
 	rows, err := s.db.QueryContext(ctx, q, parentRunID)
 	if err != nil {
@@ -62,7 +62,7 @@ FROM runs WHERE parent_run_id=? ORDER BY created_at_ns ASC, id ASC`
 		if scanErr != nil {
 			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode child run")
 		}
-		if _, serr := s.checkRunSecrets(r); serr != nil {
+		if _, _, serr := s.checkRunSecrets(r); serr != nil {
 			return nil, serr
 		}
 		out = append(out, r)
@@ -440,6 +440,7 @@ func scanQueuedJob(rs rowScanner) (QueuedJobRecord, error) {
 type preparedRunJob struct {
 	run           domain.Run
 	labelsJSON    string
+	usageJSON     string
 	job           QueuedJobRecord
 	cmdJSON       string
 	reqLabelsJSON string
@@ -469,7 +470,7 @@ func (s *SQLiteStore) prepareRunsAndJobs(runs []domain.Run, jobs []QueuedJobReco
 		if job.EnqueuedAt.IsZero() {
 			job.EnqueuedAt = run.CreatedAt
 		}
-		labelsJSON, err := s.checkRunSecrets(run)
+		labelsJSON, usageJSON, err := s.checkRunSecrets(run)
 		if err != nil {
 			return nil, err
 		}
@@ -480,6 +481,7 @@ func (s *SQLiteStore) prepareRunsAndJobs(runs []domain.Run, jobs []QueuedJobReco
 		out[i] = preparedRunJob{
 			run:           run,
 			labelsJSON:    labelsJSON,
+			usageJSON:     usageJSON,
 			job:           job,
 			cmdJSON:       cmdJSON,
 			reqLabelsJSON: reqLabelsJSON,
@@ -490,8 +492,8 @@ func (s *SQLiteStore) prepareRunsAndJobs(runs []domain.Run, jobs []QueuedJobReco
 }
 
 func (s *SQLiteStore) insertPreparedRunJobsTx(ctx context.Context, tx *sql.Tx, items []preparedRunJob) error {
-	const insRun = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	const insRun = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	const insJob = `INSERT INTO queued_jobs (run_id, mode, repo, harness, command_json, prompt, required_labels_json, env_json, state, lease_id, worker_id, enqueued_at_ns, leased_at_ns)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
@@ -514,6 +516,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 			item.run.CreatedAt.UTC().UnixNano(),
 			item.run.UpdatedAt.UTC().UnixNano(),
 			item.labelsJSON,
+			item.usageJSON,
 		); err != nil {
 			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert run record")
 		}
@@ -943,10 +946,10 @@ func (s *SQLiteStore) ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecor
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE runs SET status=?, summary=?, updated_at_ns=?
 		 WHERE status=? AND EXISTS (
-			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.cancel_requested=1
+			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.cancel_requested=1 AND j.lease_expires_at_ns > 0 AND j.lease_expires_at_ns <= ?
 		 )`,
 		string(domain.RunStatusCancelled), "cancelled before server restart", nowNs,
-		string(domain.RunStatusPending),
+		string(domain.RunStatusPending), nowNs,
 	); err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize cancelled leased jobs")
 	}
@@ -954,10 +957,21 @@ func (s *SQLiteStore) ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecor
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE runs SET status=?, summary=?, updated_at_ns=?
 		 WHERE status=? AND EXISTS (
-			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased'
+			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.cancel_requested=1 AND j.lease_expires_at_ns > 0 AND j.lease_expires_at_ns <= ?
+		 )`,
+		string(domain.RunStatusCancelled), "cancelled by operator", nowNs,
+		string(domain.RunStatusRunning), nowNs,
+	); err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize cancelled running jobs")
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE runs SET status=?, summary=?, updated_at_ns=?
+		 WHERE status=? AND EXISTS (
+			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND j.cancel_requested=0 AND j.lease_expires_at_ns > 0 AND j.lease_expires_at_ns <= ?
 		 )`,
 		string(domain.RunStatusFailed), "server restarted before run completed", nowNs,
-		string(domain.RunStatusRunning),
+		string(domain.RunStatusRunning), nowNs,
 	); err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize interrupted running jobs")
 	}
@@ -966,26 +980,28 @@ func (s *SQLiteStore) ListRecoverableJobs(ctx context.Context) ([]QueuedJobRecor
 		`UPDATE queued_jobs SET state='done'
 		 WHERE state='leased' AND EXISTS (
 			SELECT 1 FROM runs r WHERE r.id = queued_jobs.run_id AND r.status != ?
-		 )`,
-		string(domain.RunStatusPending),
+		 ) AND lease_expires_at_ns > 0 AND lease_expires_at_ns <= ?`,
+		string(domain.RunStatusPending), nowNs,
 	); err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close stale leases")
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE queued_jobs SET state='queued', lease_id='', worker_id='', leased_at_ns=0
-		 WHERE state='leased' AND EXISTS (
+		`UPDATE queued_jobs SET state='queued', lease_id='', worker_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0
+		 WHERE state='leased' AND lease_expires_at_ns > 0 AND lease_expires_at_ns <= ? AND EXISTS (
 			SELECT 1 FROM runs r WHERE r.id = queued_jobs.run_id AND r.status=?
 		 )`,
-		string(domain.RunStatusPending),
+		nowNs, string(domain.RunStatusPending),
 	); err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot reset pending leased jobs")
 	}
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE runs SET worker_id=''
-		 WHERE status=? AND worker_id != ''`,
-		string(domain.RunStatusPending),
+		 WHERE status=? AND worker_id != '' AND NOT EXISTS (
+			SELECT 1 FROM queued_jobs j WHERE j.run_id = runs.id AND j.state='leased' AND (j.lease_expires_at_ns = 0 OR j.lease_expires_at_ns > ?)
+		 )`,
+		string(domain.RunStatusPending), nowNs,
 	); err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot clear stale pending worker assignment")
 	}
@@ -1084,7 +1100,7 @@ func (s *SQLiteStore) LeaseQueuedJob(ctx context.Context, runID, workerID, lease
 	}
 
 	res, err := tx.ExecContext(ctx,
-		`UPDATE queued_jobs SET state='leased', worker_id=?, lease_id=?, leased_at_ns=? WHERE run_id=? AND state='queued'`,
+		`UPDATE queued_jobs SET state='leased', worker_id=?, lease_id=?, leased_at_ns=?, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND state='queued'`,
 		workerID, leaseID, at.UTC().UnixNano(), runID,
 	)
 	if err != nil {
@@ -1166,7 +1182,7 @@ func (s *SQLiteStore) ReleaseJobLease(ctx context.Context, runID, workerID, leas
 		); err != nil {
 			return QueuedJobRecord{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot cancel released run")
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done' WHERE run_id=?`, runID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=?`, runID); err != nil {
 			return QueuedJobRecord{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close cancelled lease")
 		}
 		if err := tx.Commit(); err != nil {
@@ -1176,7 +1192,7 @@ func (s *SQLiteStore) ReleaseJobLease(ctx context.Context, runID, workerID, leas
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+		`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
 		runID, workerID, leaseID,
 	); err != nil {
 		return QueuedJobRecord{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot release job lease")
@@ -1279,8 +1295,19 @@ func (s *SQLiteStore) VerifyWorkerLease(ctx context.Context, runID, workerID, le
 	return state == "leased" && gotWorker == workerID && gotLease == leaseID && !st.IsTerminal(), nil
 }
 
-// CompleteLeasedJob atomically verifies the active lease, persists diff artifacts, and commits terminal run state.
-func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, at time.Time) error {
+// CompleteLeasedJob atomically verifies the active lease, persists diff, usage, and snapshot
+// artifacts, and commits terminal run state + lease closure in a single SQLite IMMEDIATE transaction.
+func (s *SQLiteStore) CompleteLeasedJob(
+	ctx context.Context,
+	runID, workerID, leaseID string,
+	status domain.RunStatus,
+	exitCode int,
+	summary string,
+	diff []byte,
+	usage *domain.UsageSummary,
+	snap *domain.RunSnapshot,
+	at time.Time,
+) error {
 	if s == nil || s.db == nil {
 		return security.InvalidInputError("store is not initialized")
 	}
@@ -1290,6 +1317,9 @@ func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, le
 	if !status.IsTerminal() {
 		return security.InvalidInputError("job completion status must be terminal")
 	}
+	if status == domain.RunStatusBlocked {
+		diff = nil
+	}
 	if len(diff) > MaxDiffBytes {
 		return security.InvalidInputError("diff patch exceeds size limit")
 	}
@@ -1298,6 +1328,39 @@ func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, le
 	}
 	if _, err := s.checkFieldsAndMapSecrets([]string{workerID, leaseID, summary}, nil); err != nil {
 		return err
+	}
+	var usageJSON string
+	if usage != nil && !usage.IsEmpty() {
+		if err := usage.Validate(); err != nil {
+			return security.InvalidInputError("invalid run usage summary")
+		}
+		raw, merr := json.Marshal(usage)
+		if merr != nil {
+			return security.InvalidInputError("cannot encode run usage summary")
+		}
+		if berr := s.backstop.Check(raw); berr != nil {
+			return berr
+		}
+		usageJSON = string(raw)
+	}
+	var (
+		hasSnap     bool
+		snapCmdJSON string
+		snapCfgJSON string
+	)
+	if snap != nil {
+		if snap.RunID != runID {
+			return security.InvalidInputError("snapshot run_id does not match completed run")
+		}
+		if err := snap.Validate(); err != nil {
+			return security.InvalidInputError("invalid run snapshot")
+		}
+		var serr error
+		snapCmdJSON, snapCfgJSON, serr = s.checkSnapshotSecrets(*snap)
+		if serr != nil {
+			return serr
+		}
+		hasSnap = true
 	}
 	if at.IsZero() {
 		at = time.Now().UTC()
@@ -1330,29 +1393,115 @@ func (s *SQLiteStore) CompleteLeasedJob(ctx context.Context, runID, workerID, le
 	if curStatus.IsTerminal() {
 		return security.InvalidInputError("run is already terminal")
 	}
-	if err := security.CheckInvariant(curStatus.CanTransitionTo(status), "illegal run status transition"); err != nil {
+	// A verified active worker lease may deliver terminal completion directly even if
+	// an earlier job_start frame was dropped during a transient disconnect.
+	allowedTransition := curStatus.CanTransitionTo(status) || (curStatus == domain.RunStatusPending && status == domain.RunStatusSucceeded)
+	if err := security.CheckInvariant(allowedTransition, "illegal run status transition"); err != nil {
 		return err
 	}
 
 	if len(diff) > 0 {
-		if err := s.saveDiffArtifactTx(ctx, tx, runID, diff, at); err != nil {
+		if err := s.saveDiffRowTx(ctx, tx, runID, diff, at); err != nil {
 			return err
 		}
 	}
-
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE runs SET status=?, exit_code=?, summary=?, worker_id=?, updated_at_ns=? WHERE id=?`,
-		string(status), exitCode, summary, workerID, at.UTC().UnixNano(), runID,
-	); err != nil {
-		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update run completion")
+	if hasSnap {
+		const snapQ = `INSERT INTO run_snapshots (run_id, repo, base_commit, mode, harness, runner, command_json, prompt, verify_cmd, repo_config_json, recorded_at_ns)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(run_id) DO UPDATE SET
+	repo=excluded.repo,
+	base_commit=excluded.base_commit,
+	mode=excluded.mode,
+	harness=excluded.harness,
+	runner=excluded.runner,
+	command_json=excluded.command_json,
+	prompt=excluded.prompt,
+	verify_cmd=excluded.verify_cmd,
+	repo_config_json=excluded.repo_config_json,
+	recorded_at_ns=excluded.recorded_at_ns`
+		if _, err := tx.ExecContext(ctx, snapQ,
+			snap.RunID, snap.Repo, snap.BaseCommit, string(snap.Mode), snap.Harness, snap.Runner,
+			snapCmdJSON, snap.Prompt, snap.VerifyCmd, snapCfgJSON, snap.RecordedAt.UTC().UnixNano(),
+		); err != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run snapshot")
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done' WHERE run_id=?`, runID); err != nil {
+
+	if usageJSON != "" {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE runs SET status=?, exit_code=?, summary=?, worker_id=?, usage_json=?, updated_at_ns=? WHERE id=?`,
+			string(status), exitCode, summary, workerID, usageJSON, at.UTC().UnixNano(), runID,
+		); err != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update run completion")
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE runs SET status=?, exit_code=?, summary=?, worker_id=?, updated_at_ns=? WHERE id=?`,
+			string(status), exitCode, summary, workerID, at.UTC().UnixNano(), runID,
+		); err != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update run completion")
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=?`, runID); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close completed job lease")
 	}
 	if err := tx.Commit(); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit job completion")
 	}
+	if len(diff) > 0 {
+		// Materialize filesystem mirror strictly AFTER authoritative SQLite commit so a
+		// rolled-back transaction never exposes an uncommitted diff.patch artifact.
+		_ = s.materializeDiffArtifact(runID, diff)
+	}
 	return nil
+}
+
+// AckWorkerSteer durably advances last_delivered_steer_seq for an active worker lease after
+// the worker confirms acceptance of a steer message.
+func (s *SQLiteStore) AckWorkerSteer(ctx context.Context, runID, workerID, leaseID string, steerSeq int64) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return err
+	}
+	if steerSeq <= 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE queued_jobs SET last_delivered_steer_seq = CASE WHEN last_delivered_steer_seq < ? THEN ? ELSE last_delivered_steer_seq END
+		 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+		steerSeq, steerSeq, runID, workerID, leaseID,
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot record steer delivery watermark")
+	}
+	return nil
+}
+
+// GetLeasedDeliveredSteerSeq returns the durable highest steer sequence acknowledged by workerID/leaseID.
+func (s *SQLiteStore) GetLeasedDeliveredSteerSeq(ctx context.Context, runID, workerID, leaseID string) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return 0, err
+	}
+	var seq int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT last_delivered_steer_seq FROM queued_jobs WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+		runID, workerID, leaseID,
+	).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read steer delivery watermark")
+	}
+	return seq, nil
 }
 
 // CancelRunIfUnleased cancels non-leased runs atomically or returns the active worker/lease holding the run.
@@ -1379,7 +1528,7 @@ func (s *SQLiteStore) CancelRunIfUnleased(ctx context.Context, runID, summary st
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const selRun = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs WHERE id=?`
+	const selRun = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs WHERE id=?`
 	cur, err := scanRun(tx.QueryRowContext(ctx, selRun, runID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, "", "", domain.Run{}, false, nil
@@ -1387,7 +1536,7 @@ func (s *SQLiteStore) CancelRunIfUnleased(ctx context.Context, runID, summary st
 	if err != nil {
 		return false, "", "", domain.Run{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run record")
 	}
-	if _, serr := s.checkRunSecrets(cur); serr != nil {
+	if _, _, serr := s.checkRunSecrets(cur); serr != nil {
 		return false, "", "", domain.Run{}, false, serr
 	}
 	if cur.Status.IsTerminal() {
@@ -1553,7 +1702,7 @@ WHERE j.worker_id=? AND j.state='leased'`
 				continue
 			}
 			if _, err := tx.ExecContext(ctx,
-				`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+				`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
 				item.job.RunID, workerID, item.job.LeaseID,
 			); err != nil {
 				return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot requeue disconnected pending job")
@@ -1598,4 +1747,544 @@ WHERE j.worker_id=? AND j.state='leased'`
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit worker lease cleanup")
 	}
 	return requeued, nil
+}
+
+// SetWorkerLeasesExpiry sets lease_expires_at_ns on active leases owned by workerID so
+// transient disconnects and server restarts preserve running work during the grace window.
+func (s *SQLiteStore) SetWorkerLeasesExpiry(ctx context.Context, workerID string, leaseIDs []string, expiresAt time.Time) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewWorkerID(workerID); err != nil {
+		return security.InvalidInputError("invalid worker id")
+	}
+	if len(leaseIDs) == 0 {
+		return nil
+	}
+	expNs := expiresAt.UTC().UnixNano()
+	if expiresAt.IsZero() {
+		expNs = 0
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin lease expiry update")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, lid := range leaseIDs {
+		lid = strings.TrimSpace(lid)
+		if lid == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE queued_jobs SET lease_expires_at_ns=? WHERE worker_id=? AND lease_id=? AND state='leased'`,
+			expNs, workerID, lid,
+		); err != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update worker lease expiry")
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit worker lease expiry")
+	}
+	return nil
+}
+
+// ResumeWorkerLeases reconciles leases claimed by a reconnecting worker against SQLite:
+// valid unexpired leases are renewed and returned in accepted; invalid/expired claims are
+// returned in rejected; unclaimed old leases previously held by workerID are immediately
+// finalized or re-queued.
+func (s *SQLiteStore) ResumeWorkerLeases(
+	ctx context.Context,
+	workerID string,
+	claimedLeaseIDs []string,
+	newExpiresAt, now time.Time,
+) (accepted []QueuedJobRecord, rejected []string, requeued []QueuedJobRecord, err error) {
+	if s == nil || s.db == nil {
+		return nil, nil, nil, security.InvalidInputError("store is not initialized")
+	}
+	if _, verr := domain.NewWorkerID(workerID); verr != nil {
+		return nil, nil, nil, security.InvalidInputError("invalid worker id")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowNs := now.UTC().UnixNano()
+	newExpNs := newExpiresAt.UTC().UnixNano()
+	if newExpiresAt.IsZero() {
+		newExpNs = 0
+	}
+
+	claimedSet := make(map[string]bool, len(claimedLeaseIDs))
+	var orderedClaims []string
+	for _, lid := range claimedLeaseIDs {
+		lid = strings.TrimSpace(lid)
+		if lid == "" || claimedSet[lid] {
+			continue
+		}
+		claimedSet[lid] = true
+		orderedClaims = append(orderedClaims, lid)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin lease resume transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const sel = `SELECT j.run_id, j.mode, j.repo, j.harness, j.command_json, j.prompt, j.required_labels_json, j.env_json, j.state, j.lease_id, j.worker_id, j.enqueued_at_ns, j.leased_at_ns, j.lease_expires_at_ns, j.cancel_requested, r.status
+FROM queued_jobs j
+JOIN runs r ON r.id = j.run_id
+WHERE j.worker_id=? AND j.state='leased'`
+	rows, err := tx.QueryContext(ctx, sel, workerID)
+	if err != nil {
+		return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query worker leases for resume")
+	}
+	type leasedRow struct {
+		job             QueuedJobRecord
+		expiresAtNs     int64
+		cancelRequested bool
+		runStatus       domain.RunStatus
+	}
+	var dbRows []leasedRow
+	for rows.Next() {
+		var (
+			job           QueuedJobRecord
+			modeStr       string
+			cmdJSON       string
+			reqLabelsJSON string
+			envJSON       string
+			enqueuedNs    int64
+			leasedNs      int64
+			expiresAtNs   int64
+			cancelReqInt  int
+			runStatusStr  string
+		)
+		if serr := rows.Scan(
+			&job.RunID, &modeStr, &job.Repo, &job.Harness, &cmdJSON, &job.Prompt,
+			&reqLabelsJSON, &envJSON, &job.State, &job.LeaseID, &job.WorkerID,
+			&enqueuedNs, &leasedNs, &expiresAtNs, &cancelReqInt, &runStatusStr,
+		); serr != nil {
+			_ = rows.Close()
+			return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode leased job for resume")
+		}
+		job.Mode = domain.RunMode(modeStr)
+		job.EnqueuedAt = time.Unix(0, enqueuedNs).UTC()
+		if leasedNs > 0 {
+			job.LeasedAt = time.Unix(0, leasedNs).UTC()
+		}
+		if uerr := json.Unmarshal([]byte(cmdJSON), &job.Command); uerr != nil {
+			_ = rows.Close()
+			return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode leased command for resume")
+		}
+		if reqLabelsJSON != "" {
+			_ = json.Unmarshal([]byte(reqLabelsJSON), &job.RequiredLabels)
+		}
+		if envJSON != "" {
+			_ = json.Unmarshal([]byte(envJSON), &job.Env)
+		}
+		dbRows = append(dbRows, leasedRow{
+			job:             job,
+			expiresAtNs:     expiresAtNs,
+			cancelRequested: cancelReqInt != 0,
+			runStatus:       domain.RunStatus(runStatusStr),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate worker leases for resume")
+	}
+	_ = rows.Close()
+
+	acceptedSet := make(map[string]bool)
+	for _, item := range dbRows {
+		isClaimed := claimedSet[item.job.LeaseID]
+		expired := item.expiresAtNs > 0 && item.expiresAtNs <= nowNs
+		if isClaimed && !expired && !item.runStatus.IsTerminal() && !item.cancelRequested {
+			if _, uerr := tx.ExecContext(ctx,
+				`UPDATE queued_jobs SET lease_expires_at_ns=? WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+				newExpNs, item.job.RunID, workerID, item.job.LeaseID,
+			); uerr != nil {
+				return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot renew resumed worker lease")
+			}
+			acceptedSet[item.job.LeaseID] = true
+			accepted = append(accepted, item.job)
+			continue
+		}
+
+		// Reclaim unclaimed, cancelled, expired, or already-terminal old leases for this worker.
+		switch item.runStatus {
+		case domain.RunStatusPending:
+			if item.cancelRequested {
+				if _, uerr := tx.ExecContext(ctx,
+					`UPDATE runs SET status=?, summary=?, updated_at_ns=? WHERE id=? AND status=?`,
+					string(domain.RunStatusCancelled), "cancelled before worker resumed", nowNs, item.job.RunID, string(domain.RunStatusPending),
+				); uerr != nil {
+					return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot cancel unclaimed pending job")
+				}
+				if _, uerr := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=? AND lease_id=?`, item.job.RunID, item.job.LeaseID); uerr != nil {
+					return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize cancelled lease")
+				}
+			} else {
+				if _, uerr := tx.ExecContext(ctx,
+					`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND worker_id=? AND lease_id=? AND state='leased'`,
+					item.job.RunID, workerID, item.job.LeaseID,
+				); uerr != nil {
+					return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot requeue unclaimed pending job")
+				}
+				if _, uerr := tx.ExecContext(ctx, `UPDATE runs SET worker_id='', updated_at_ns=? WHERE id=? AND status=?`, nowNs, item.job.RunID, string(domain.RunStatusPending)); uerr != nil {
+					return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot clear unclaimed pending run worker")
+				}
+				cp := item.job
+				cp.State = "queued"
+				cp.WorkerID = ""
+				cp.LeaseID = ""
+				cp.LeasedAt = time.Time{}
+				cp.Command = append([]string(nil), item.job.Command...)
+				cp.RequiredLabels = maps.Clone(item.job.RequiredLabels)
+				cp.Env = maps.Clone(item.job.Env)
+				if serr := s.checkQueuedJobSecrets(cp); serr != nil {
+					return nil, nil, nil, serr
+				}
+				requeued = append(requeued, cp)
+			}
+		case domain.RunStatusRunning:
+			reason := "assigned worker restarted without active lease"
+			if item.cancelRequested {
+				reason = "cancelled by operator"
+			} else if expired {
+				reason = "assigned worker lease expired"
+			}
+			nextStatus := domain.RunStatusFailed
+			if item.cancelRequested {
+				nextStatus = domain.RunStatusCancelled
+			}
+			if _, uerr := tx.ExecContext(ctx,
+				`UPDATE runs SET status=?, summary=?, updated_at_ns=? WHERE id=? AND status=?`,
+				string(nextStatus), reason, nowNs, item.job.RunID, string(domain.RunStatusRunning),
+			); uerr != nil {
+				return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize unclaimed running job")
+			}
+			if _, uerr := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=? AND lease_id=?`, item.job.RunID, item.job.LeaseID); uerr != nil {
+				return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close unclaimed running lease")
+			}
+		case domain.RunStatusSucceeded, domain.RunStatusFailed, domain.RunStatusCancelled, domain.RunStatusBlocked:
+			if _, uerr := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=? AND lease_id=?`, item.job.RunID, item.job.LeaseID); uerr != nil {
+				return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close terminal lease")
+			}
+		default:
+			if _, uerr := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=? AND lease_id=?`, item.job.RunID, item.job.LeaseID); uerr != nil {
+				return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close terminal lease")
+			}
+		}
+	}
+
+	for _, lid := range orderedClaims {
+		if !acceptedSet[lid] {
+			rejected = append(rejected, lid)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit worker lease resume")
+	}
+	return accepted, rejected, requeued, nil
+}
+
+// ExpireStaleLeases reaps leased jobs whose grace window (lease_expires_at_ns) has elapsed,
+// re-queuing pending uncancelled jobs and failing expired running jobs.
+func (s *SQLiteStore) ExpireStaleLeases(ctx context.Context, now time.Time) (requeued []QueuedJobRecord, expiredRunIDs []string, err error) {
+	if s == nil || s.db == nil {
+		return nil, nil, security.InvalidInputError("store is not initialized")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowNs := now.UTC().UnixNano()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin stale lease expiry")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const sel = `SELECT j.run_id, j.mode, j.repo, j.harness, j.command_json, j.prompt, j.required_labels_json, j.env_json, j.state, j.lease_id, j.worker_id, j.enqueued_at_ns, j.leased_at_ns, j.cancel_requested, r.status
+FROM queued_jobs j
+JOIN runs r ON r.id = j.run_id
+WHERE j.state='leased' AND j.lease_expires_at_ns > 0 AND j.lease_expires_at_ns <= ?`
+	rows, err := tx.QueryContext(ctx, sel, nowNs)
+	if err != nil {
+		return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query expired worker leases")
+	}
+	type expItem struct {
+		job             QueuedJobRecord
+		cancelRequested bool
+		runStatus       domain.RunStatus
+	}
+	var items []expItem
+	for rows.Next() {
+		var (
+			job           QueuedJobRecord
+			modeStr       string
+			cmdJSON       string
+			reqLabelsJSON string
+			envJSON       string
+			enqueuedNs    int64
+			leasedNs      int64
+			cancelReqInt  int
+			runStatusStr  string
+		)
+		if serr := rows.Scan(
+			&job.RunID, &modeStr, &job.Repo, &job.Harness, &cmdJSON, &job.Prompt,
+			&reqLabelsJSON, &envJSON, &job.State, &job.LeaseID, &job.WorkerID,
+			&enqueuedNs, &leasedNs, &cancelReqInt, &runStatusStr,
+		); serr != nil {
+			_ = rows.Close()
+			return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode expired worker lease")
+		}
+		job.Mode = domain.RunMode(modeStr)
+		job.EnqueuedAt = time.Unix(0, enqueuedNs).UTC()
+		if leasedNs > 0 {
+			job.LeasedAt = time.Unix(0, leasedNs).UTC()
+		}
+		if uerr := json.Unmarshal([]byte(cmdJSON), &job.Command); uerr != nil {
+			_ = rows.Close()
+			return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode expired job command")
+		}
+		if reqLabelsJSON != "" {
+			_ = json.Unmarshal([]byte(reqLabelsJSON), &job.RequiredLabels)
+		}
+		if envJSON != "" {
+			_ = json.Unmarshal([]byte(envJSON), &job.Env)
+		}
+		items = append(items, expItem{
+			job:             job,
+			cancelRequested: cancelReqInt != 0,
+			runStatus:       domain.RunStatus(runStatusStr),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate expired worker leases")
+	}
+	_ = rows.Close()
+
+	for _, item := range items {
+		expiredRunIDs = append(expiredRunIDs, item.job.RunID)
+		switch item.runStatus {
+		case domain.RunStatusPending:
+			if item.cancelRequested {
+				if _, uerr := tx.ExecContext(ctx,
+					`UPDATE runs SET status=?, summary=?, updated_at_ns=? WHERE id=? AND status=?`,
+					string(domain.RunStatusCancelled), "cancelled before disconnected lease expired", nowNs, item.job.RunID, string(domain.RunStatusPending),
+				); uerr != nil {
+					return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot cancel expired pending lease")
+				}
+				if _, uerr := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=? AND lease_id=?`, item.job.RunID, item.job.LeaseID); uerr != nil {
+					return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot finalize cancelled expired lease")
+				}
+			} else {
+				if _, uerr := tx.ExecContext(ctx,
+					`UPDATE queued_jobs SET state='queued', worker_id='', lease_id='', leased_at_ns=0, lease_expires_at_ns=0, last_worker_event_seq=0, last_delivered_steer_seq=0 WHERE run_id=? AND lease_id=? AND state='leased'`,
+					item.job.RunID, item.job.LeaseID,
+				); uerr != nil {
+					return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot requeue expired pending lease")
+				}
+				if _, uerr := tx.ExecContext(ctx, `UPDATE runs SET worker_id='', updated_at_ns=? WHERE id=? AND status=?`, nowNs, item.job.RunID, string(domain.RunStatusPending)); uerr != nil {
+					return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot clear expired pending run worker")
+				}
+				cp := item.job
+				cp.State = "queued"
+				cp.WorkerID = ""
+				cp.LeaseID = ""
+				cp.LeasedAt = time.Time{}
+				cp.Command = append([]string(nil), item.job.Command...)
+				cp.RequiredLabels = maps.Clone(item.job.RequiredLabels)
+				cp.Env = maps.Clone(item.job.Env)
+				if serr := s.checkQueuedJobSecrets(cp); serr != nil {
+					return nil, nil, serr
+				}
+				requeued = append(requeued, cp)
+			}
+		case domain.RunStatusRunning:
+			nextStatus := domain.RunStatusFailed
+			reason := "assigned worker lease expired"
+			if item.cancelRequested {
+				nextStatus = domain.RunStatusCancelled
+				reason = "cancelled by operator"
+			}
+			if _, uerr := tx.ExecContext(ctx,
+				`UPDATE runs SET status=?, summary=?, updated_at_ns=? WHERE id=? AND status=?`,
+				string(nextStatus), reason, nowNs, item.job.RunID, string(domain.RunStatusRunning),
+			); uerr != nil {
+				return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot fail expired running lease")
+			}
+			if _, uerr := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=? AND lease_id=?`, item.job.RunID, item.job.LeaseID); uerr != nil {
+				return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close expired running lease")
+			}
+		case domain.RunStatusSucceeded, domain.RunStatusFailed, domain.RunStatusCancelled, domain.RunStatusBlocked:
+			if _, uerr := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=? AND lease_id=?`, item.job.RunID, item.job.LeaseID); uerr != nil {
+				return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close expired terminal lease")
+			}
+		default:
+			if _, uerr := tx.ExecContext(ctx, `UPDATE queued_jobs SET state='done', lease_expires_at_ns=0 WHERE run_id=? AND lease_id=?`, item.job.RunID, item.job.LeaseID); uerr != nil {
+				return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot close expired terminal lease")
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit stale lease expiry")
+	}
+	return requeued, expiredRunIDs, nil
+}
+
+// AppendWorkerEventDedup atomically verifies the active worker lease, suppresses replayed
+// workerSeq values across reconnects, assigns the next monotonic run event sequence, and persists
+// the secret-checked event.
+func (s *SQLiteStore) AppendWorkerEventDedup(ctx context.Context, runID, workerID, leaseID string, workerSeq int64, event domain.Event) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return false, err
+	}
+	event.RunID = runID
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now().UTC()
+	}
+	if event.Type == "" {
+		event.Type = "worker.event"
+	}
+	if event.ID == "" {
+		event.ID = "ev-" + runID
+	}
+	if _, serr := s.checkFieldsAndMapSecrets([]string{event.ID, event.RunID, event.Type, event.Summary}, event.Metadata); serr != nil {
+		return false, serr
+	}
+
+	var metaJSON string
+	if len(event.Metadata) > 0 {
+		raw, err := json.Marshal(event.Metadata)
+		if err != nil {
+			return false, security.InvalidInputError("cannot encode event metadata")
+		}
+		metaJSON = string(raw)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin worker event transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		state, gotWorker, gotLease, statusStr string
+		lastWorkerSeq                         int64
+	)
+	err = tx.QueryRowContext(ctx,
+		`SELECT j.state, j.worker_id, j.lease_id, j.last_worker_event_seq, r.status FROM queued_jobs j JOIN runs r ON r.id = j.run_id WHERE j.run_id=?`,
+		runID,
+	).Scan(&state, &gotWorker, &gotLease, &lastWorkerSeq, &statusStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, security.InvalidInputError("run lease not found")
+	}
+	if err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot verify worker event lease")
+	}
+	if state != "leased" || gotWorker != workerID || gotLease != leaseID || domain.RunStatus(statusStr).IsTerminal() {
+		return false, security.AuthDeniedError("worker lease does not match active assignment")
+	}
+	if workerSeq > 0 && workerSeq <= lastWorkerSeq {
+		// Exact duplicate re-sent during reconnect; suppress idempotently.
+		return false, nil
+	}
+
+	var maxSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id=?`, runID).Scan(&maxSeq); err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot inspect event sequence")
+	}
+	event.Seq = maxSeq + 1
+	if err := event.Validate(); err != nil {
+		return false, security.InvalidInputError("invalid worker event record")
+	}
+
+	line, merr := json.Marshal(event)
+	if merr != nil {
+		return false, security.InvalidInputError("cannot marshal worker event")
+	}
+	if berr := s.backstop.Check(line); berr != nil {
+		return false, berr
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO events (id, run_id, seq, type, ts_ns, summary, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		event.ID, event.RunID, event.Seq, event.Type, event.Timestamp.UTC().UnixNano(), event.Summary, metaJSON,
+	); err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot persist worker event")
+	}
+	if workerSeq > lastWorkerSeq {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE queued_jobs SET last_worker_event_seq=? WHERE run_id=? AND lease_id=?`,
+			workerSeq, runID, leaseID,
+		); err != nil {
+			return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot advance worker event sequence")
+		}
+	}
+	// Commit authoritative SQLite event + worker dedup watermark before appending JSONL
+	// transcript mirror so a crash before commit never duplicates lines on replay.
+	if err := tx.Commit(); err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit worker event")
+	}
+	_ = s.appendTranscriptLine(event.RunID, line)
+	return true, nil
+}
+
+// ArmUnboundedLeases assigns a bounded grace deadline to any active leased job left with
+// lease_expires_at_ns=0 after an abrupt server crash so workers can reconnect cleanly.
+func (s *SQLiteStore) ArmUnboundedLeases(ctx context.Context, expiresAt time.Time) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if expiresAt.IsZero() {
+		return security.InvalidInputError("lease grace deadline must not be zero")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin boot lease arming transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE queued_jobs SET lease_expires_at_ns=? WHERE state='leased' AND lease_expires_at_ns=0`,
+		expiresAt.UTC().UnixNano(),
+	); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot arm unbounded worker leases")
+	}
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit boot lease arming")
+	}
+	return nil
+}
+
+// BlockLeasedRun transitions an active leased run to blocked without persisting any diff,
+// used when inbound worker frames are rejected by SecretBackstop.
+func (s *SQLiteStore) BlockLeasedRun(ctx context.Context, runID, workerID, leaseID, summary string, at time.Time) error {
+	return s.CompleteLeasedJob(ctx, runID, workerID, leaseID, domain.RunStatusBlocked, 1, summary, nil, nil, nil, at)
 }

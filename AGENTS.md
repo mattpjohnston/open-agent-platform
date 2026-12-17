@@ -4,7 +4,7 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 
 ## Layout
 
-- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `schedule`, `spawn`, `steer`, `bench`, `--json`).
+- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `workers`, `cancel`, `schedule`, `spawn`, `steer`, `bench`, `--json`).
 - `internal/domain`: Pure zero-I/O value types, lifecycle state machines, and refinement types (`RunID`, `GateID`, `WorkerID`, `ScheduleID`, `TriggerID`, `BenchID`, `SafeRelPath`, `ValidPolicy`, `RunSnapshot`, `ScorerResult`, `BenchReport`).
 - `internal/security`: Linear-time RE2 `SecretBackstop`, egress symlink/canary checks, value-free errors, runtime `CheckInvariant`, JSONL `AuditLog`.
 - `internal/proxy`: Host UDS proxy, provider registry, YAML `oap.yaml`, `oap.plugin.v1` signer hook, chore circuit breaker, `mcp_proxy.go` UDS MCP mediator, `oap shim`.
@@ -41,6 +41,6 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 ./scripts/install-hooks   # one-time local hook install (.githooks)
 ./scripts/build-web       # rebuild TS + WASM assets into internal/ui/dist
 ./scripts/test-fast       # pre-commit fast check (<10s)
-./scripts/test            # authoritative 12-gate pre-push / CI suite
+./scripts/test            # authoritative 13-gate pre-push / CI suite
 ./scripts/test-deep       # fuzzing + 200-seed DST + extended mutation sweep
 ```

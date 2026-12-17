@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -34,13 +36,17 @@ type benchReplayOptions struct {
 }
 
 type benchListOptions struct {
-	runID    string
-	limit    int
-	stateDir string
+	runID     string
+	limit     int
+	stateDir  string
+	serverURL string
+	tokenEnv  string
 }
 
 type benchShowOptions struct {
-	stateDir string
+	stateDir  string
+	serverURL string
+	tokenEnv  string
 }
 
 func newBenchCmd(rootOpts *rootOptions) *cobra.Command {
@@ -94,6 +100,8 @@ func newBenchListCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.runID, "run", "", "optional source run ID filter")
 	cmd.Flags().IntVar(&opts.limit, "limit", 20, "maximum number of reports to return")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	return cmd
 }
 
@@ -108,6 +116,8 @@ func newBenchShowCmd(rootOpts *rootOptions) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	return cmd
 }
 
@@ -204,6 +214,7 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 			return startSELinuxProxySubprocess(sigCtx, selinuxProxySpec{
 				configPath:       spec.ConfigPath,
 				placeholderToken: spec.PlaceholderToken,
+				usageOutPath:     spec.UsageOutPath,
 				choreMode:        spec.Mode == domain.RunModeChore,
 				canary:           spec.Canary,
 			}, sockDir, sockPath)
@@ -272,13 +283,35 @@ func resolveRelativeScorerArgs(argv []string) []string {
 }
 
 func runBenchListCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchListOptions) error {
-	st, err := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
-	if err != nil {
-		return err
+	var (
+		reports []domain.BenchReport
+		err     error
+	)
+	if strings.TrimSpace(opts.serverURL) != "" {
+		token, terr := readOptionalEnvToken(opts.tokenEnv)
+		if terr != nil {
+			return terr
+		}
+		q := url.Values{}
+		if opts.limit > 0 {
+			q.Set("limit", strconv.Itoa(opts.limit))
+		}
+		if r := strings.TrimSpace(opts.runID); r != "" {
+			q.Set("run_id", r)
+		}
+		apiPath := "/api/v1/benchmarks"
+		if enc := q.Encode(); enc != "" {
+			apiPath += "?" + enc
+		}
+		err = doControlRequest(cmd.Context(), opts.serverURL, token, "GET", apiPath, nil, &reports)
+	} else {
+		st, serr := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
+		if serr != nil {
+			return serr
+		}
+		defer func() { _ = st.Close() }()
+		reports, err = st.ListBenchReports(cmd.Context(), opts.runID, opts.limit)
 	}
-	defer func() { _ = st.Close() }()
-
-	reports, err := st.ListBenchReports(cmd.Context(), opts.runID, opts.limit)
 	if err != nil {
 		return err
 	}
@@ -298,18 +331,31 @@ func runBenchListCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchListOp
 }
 
 func runBenchShowCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchShowOptions, benchID string) error {
-	st, err := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
+	trimmedID := strings.TrimSpace(benchID)
+	var (
+		report domain.BenchReport
+		err    error
+	)
+	if strings.TrimSpace(opts.serverURL) != "" {
+		token, terr := readOptionalEnvToken(opts.tokenEnv)
+		if terr != nil {
+			return terr
+		}
+		err = doControlRequest(cmd.Context(), opts.serverURL, token, "GET", "/api/v1/benchmarks/"+url.PathEscape(trimmedID), nil, &report)
+	} else {
+		st, serr := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
+		if serr != nil {
+			return serr
+		}
+		defer func() { _ = st.Close() }()
+		var found bool
+		report, found, err = st.GetBenchReport(cmd.Context(), trimmedID)
+		if err == nil && !found {
+			return security.InvalidInputError("bench report not found")
+		}
+	}
 	if err != nil {
 		return err
-	}
-	defer func() { _ = st.Close() }()
-
-	report, found, err := st.GetBenchReport(cmd.Context(), strings.TrimSpace(benchID))
-	if err != nil {
-		return err
-	}
-	if !found {
-		return security.InvalidInputError("bench report not found")
 	}
 	if rootOpts.jsonOutput {
 		return writeJSON(cmd.OutOrStdout(), report)

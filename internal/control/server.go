@@ -32,6 +32,8 @@ const (
 	webhookMaxClockSkew         = 5 * time.Minute
 	cancelAckWaitTimeout        = 5 * time.Second
 	defaultWorkerHeartbeatGrace = 35 * time.Second
+	defaultWorkerLeaseGrace     = 2 * time.Minute
+	maxInFlightSteersPerRun     = 8
 )
 
 type workerAuthContextKey struct{}
@@ -53,7 +55,8 @@ type BrowserAuthenticator interface {
 	StartLogin(ctx context.Context) (authURL, flowCookie string, err error)
 	CompleteLogin(ctx context.Context, code, state, flowCookie string) (principal domain.Principal, sessionCookie, csrfToken string, err error)
 	AuthenticateSession(sessionCookie string) (principal domain.Principal, csrfToken string, ok bool)
-	RevokeSession(sessionCookie string)
+	AuthenticateSessionForLogout(sessionCookie string) (principal domain.Principal, csrfToken string, ok bool)
+	RevokeSession(sessionCookie string) error
 	SecureCookies() bool
 	RedirectOrigin() string
 	SessionMaxAgeSeconds() int
@@ -95,16 +98,33 @@ type ServerConfig struct {
 	AuditLog               *security.AuditLog
 	Telemetry              *telemetry.OTLPExporter
 	WorkerHeartbeatTimeout time.Duration
+	WorkerLeaseGrace       time.Duration
 	Now                    func() time.Time
 }
 
+type workerSteerWindow struct {
+	sentSeq  int64
+	inFlight map[int64]struct{}
+}
+
+func newWorkerSteerWindow(startSeq int64) *workerSteerWindow {
+	return &workerSteerWindow{
+		sentSeq:  startSeq,
+		inFlight: make(map[int64]struct{}),
+	}
+}
+
 type workerConn struct {
-	info         domain.WorkerInfo
-	conn         *websocket.Conn
-	ctx          context.Context
-	cancel       context.CancelFunc
-	writeMu      sync.Mutex
-	assignedRuns map[string]string // runID -> leaseID
+	info            domain.WorkerInfo
+	conn            *websocket.Conn
+	ctx             context.Context
+	cancel          context.CancelFunc
+	writeMu         sync.Mutex
+	assignedRuns    map[string]string             // runID -> leaseID
+	failedEventRuns map[string]bool               // guarded by Server.steerMu
+	steerWindow     map[string]*workerSteerWindow // guarded by Server.steerMu
+	ready           bool
+	closing         bool
 }
 
 func (wc *workerConn) send(ctx context.Context, msg WSMessage) error {
@@ -126,6 +146,10 @@ func (wc *workerConn) close(code websocket.StatusCode, reason string) {
 	}
 }
 
+type workerTimerHandle struct {
+	cancel context.CancelFunc
+}
+
 // Server provides the control-plane REST/SSE API, embedded session UI, priority queue,
 // outbound worker WebSocket hub, signed webhook receivers, and cron scheduler.
 type Server struct {
@@ -145,15 +169,20 @@ type Server struct {
 	baseCancel context.CancelFunc
 	stopOnce   sync.Once
 	wg         sync.WaitGroup
+	wsWG       sync.WaitGroup
 
-	mu            sync.Mutex
-	workers       map[string]*workerConn
-	runWorker     map[string]string
-	sseWake       map[string]map[chan struct{}]struct{}
-	cancelWaiters map[string]map[chan struct{}]struct{}
-	eventSeq      map[string]int64
-	steerMu       sync.Mutex
-	httpServer    *http.Server
+	mu               sync.Mutex
+	wsShuttingDown   bool
+	workers          map[string]*workerConn
+	runWorker        map[string]string
+	leaseTimerCancel map[string]*workerTimerHandle
+	expiryCancel     map[string]*workerTimerHandle
+	sseWake          map[string]map[chan struct{}]struct{}
+	cancelWaiters    map[string]map[chan struct{}]struct{}
+	eventSeq         map[string]int64
+	steerMu          sync.Mutex
+	leaseStoreMu     sync.Mutex
+	httpServer       *http.Server
 }
 
 func hasDistinctWorkerCreds(cfg ServerConfig) (bool, error) {
@@ -184,6 +213,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.WorkerHeartbeatTimeout < 0 {
 		return nil, security.InvalidInputError("worker heartbeat timeout must be non-negative")
 	}
+	if cfg.WorkerLeaseGrace < 0 {
+		return nil, security.InvalidInputError("worker lease grace must be non-negative")
+	}
 	if _, err := hasDistinctWorkerCreds(cfg); err != nil {
 		return nil, err
 	}
@@ -212,6 +244,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	bootGrace := cfg.WorkerLeaseGrace
+	if bootGrace <= 0 {
+		bootGrace = defaultWorkerLeaseGrace
+	}
+	if err := cfg.Store.ArmUnboundedLeases(baseCtx, nowFn().Add(bootGrace)); err != nil {
+		baseCancel()
+		return nil, err
+	}
+	_, _, _ = cfg.Store.ExpireStaleLeases(baseCtx, nowFn())
 	q := NewPriorityQueue()
 	recoverable, err := cfg.Store.ListRecoverableJobs(baseCtx)
 	if err != nil {
@@ -223,22 +264,24 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	srv := &Server{
-		cfg:           cfg,
-		store:         cfg.Store,
-		queue:         q,
-		gates:         gateQueue,
-		spawnPolicy:   spawnPol,
-		backstop:      backstop,
-		telemetry:     cfg.Telemetry,
-		now:           nowFn,
-		uiHandler:     uiHandler,
-		baseCtx:       baseCtx,
-		baseCancel:    baseCancel,
-		workers:       make(map[string]*workerConn),
-		runWorker:     make(map[string]string),
-		sseWake:       make(map[string]map[chan struct{}]struct{}),
-		cancelWaiters: make(map[string]map[chan struct{}]struct{}),
-		eventSeq:      make(map[string]int64),
+		cfg:              cfg,
+		store:            cfg.Store,
+		queue:            q,
+		gates:            gateQueue,
+		spawnPolicy:      spawnPol,
+		backstop:         backstop,
+		telemetry:        cfg.Telemetry,
+		now:              nowFn,
+		uiHandler:        uiHandler,
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
+		workers:          make(map[string]*workerConn),
+		runWorker:        make(map[string]string),
+		leaseTimerCancel: make(map[string]*workerTimerHandle),
+		expiryCancel:     make(map[string]*workerTimerHandle),
+		sseWake:          make(map[string]map[chan struct{}]struct{}),
+		cancelWaiters:    make(map[string]map[chan struct{}]struct{}),
+		eventSeq:         make(map[string]int64),
 	}
 	srv.scheduler = NewCronScheduler(cfg.Store, q, backstop, nowFn, srv.tryDispatch)
 	srv.handler = srv.buildMux()
@@ -313,6 +356,30 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 		}()
 	}
 
+	reapInterval := s.workerLeaseGrace() / 2
+	if reapInterval < 50*time.Millisecond {
+		reapInterval = 50 * time.Millisecond
+	}
+	if reapInterval > 5*time.Second {
+		reapInterval = 5 * time.Second
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(reapInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.baseCtx.Done():
+				return
+			case <-ticker.C:
+				s.reapExpiredLeases()
+			}
+		}
+	}()
+
 	select {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -336,6 +403,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() {
 		s.baseCancel()
 		s.mu.Lock()
+		s.wsShuttingDown = true
+		for wid, h := range s.leaseTimerCancel {
+			h.cancel()
+			delete(s.leaseTimerCancel, wid)
+		}
+		for wid, h := range s.expiryCancel {
+			h.cancel()
+			delete(s.expiryCancel, wid)
+		}
 		workers := make([]*workerConn, 0, len(s.workers))
 		for _, wc := range s.workers {
 			workers = append(workers, wc)
@@ -367,6 +443,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			err = errors.Join(err, serr, s.httpServer.Close())
 		}
 	}
+	s.wsWG.Wait()
 	s.wg.Wait()
 	if s.telemetry != nil {
 		_ = s.telemetry.Flush(ctx)
@@ -381,13 +458,29 @@ func (s *Server) workerHeartbeatTimeout() time.Duration {
 	return defaultWorkerHeartbeatGrace
 }
 
+func (s *Server) workerLeaseGrace() time.Duration {
+	if s != nil && s.cfg.WorkerLeaseGrace > 0 {
+		return s.cfg.WorkerLeaseGrace
+	}
+	return defaultWorkerLeaseGrace
+}
+
+func (s *Server) pruneEventSeq(runID string) {
+	if runID == "" {
+		return
+	}
+	s.steerMu.Lock()
+	delete(s.eventSeq, runID)
+	s.steerMu.Unlock()
+}
+
 func (s *Server) buildMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.withAPIAuth(s.handleHealth))
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	mux.HandleFunc("GET /auth/login", s.handleAuthLogin)
 	mux.HandleFunc("GET /auth/callback", s.handleAuthCallback)
-	mux.HandleFunc("POST /auth/logout", s.withAPIAuth(s.handleAuthLogout))
+	mux.HandleFunc("POST /auth/logout", s.withLogoutAuth(s.handleAuthLogout))
 	mux.HandleFunc("POST /api/v1/runs", s.withAPIAuth(s.handleCreateRuns))
 	mux.HandleFunc("GET /api/v1/runs", s.withAPIAuth(s.handleListRuns))
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.withAPIAuth(s.handleGetRun))
@@ -402,6 +495,7 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("POST /api/v1/gates/{id}/reject", s.withAPIAuth(s.handleGateReject))
 	mux.HandleFunc("GET /api/v1/benchmarks", s.withAPIAuth(s.handleListBenchmarks))
 	mux.HandleFunc("GET /api/v1/benchmarks/{id}", s.withAPIAuth(s.handleGetBenchmark))
+	mux.HandleFunc("GET /api/v1/benchmarks/{id}/variants/{variant}/diff", s.withAPIAuth(s.handleGetBenchVariantDiff))
 	mux.HandleFunc("GET /api/v1/workers", s.withAPIAuth(s.handleListWorkers))
 	mux.HandleFunc("GET /api/v1/schedules", s.withAPIAuth(s.handleListSchedules))
 	mux.HandleFunc("POST /api/v1/schedules", s.withAPIAuth(s.handleUpsertSchedule))
@@ -421,6 +515,10 @@ func (s *Server) buildMux() http.Handler {
 }
 
 func (s *Server) authenticateAPIRequest(r *http.Request) (principal domain.Principal, authMethod, csrfToken string, ok bool) {
+	return s.authenticateRequest(r, false)
+}
+
+func (s *Server) authenticateRequest(r *http.Request, allowRevokedLogout bool) (principal domain.Principal, authMethod, csrfToken string, ok bool) {
 	hdr := r.Header.Get("Authorization")
 	if strings.TrimSpace(hdr) != "" {
 		expected := strings.TrimSpace(s.cfg.AuthToken)
@@ -438,7 +536,11 @@ func (s *Server) authenticateAPIRequest(r *http.Request) (principal domain.Princ
 	}
 	if s.cfg.BrowserAuth != nil {
 		if c, err := r.Cookie(oapSessionCookieName); err == nil && c.Value != "" {
-			if p, csrf, valid := s.cfg.BrowserAuth.AuthenticateSession(c.Value); valid {
+			if allowRevokedLogout {
+				if p, csrf, valid := s.cfg.BrowserAuth.AuthenticateSessionForLogout(c.Value); valid {
+					return p, "session", csrf, true
+				}
+			} else if p, csrf, valid := s.cfg.BrowserAuth.AuthenticateSession(c.Value); valid {
 				return p, "session", csrf, true
 			}
 		}
@@ -456,27 +558,41 @@ func isMutatingHTTPMethod(method string) bool {
 }
 
 func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.withAuthMiddleware(next, false)
+}
+
+func (s *Server) withLogoutAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.withAuthMiddleware(next, true)
+}
+
+func (s *Server) withAuthMiddleware(next http.HandlerFunc, allowRevokedLogout bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		principal, authMethod, csrfToken, ok := s.authenticateAPIRequest(r)
+		principal, authMethod, csrfToken, ok := s.authenticateRequest(r, allowRevokedLogout)
 		if !ok {
+			if isMutatingHTTPMethod(r.Method) {
+				s.recordAudit("", "anonymous", "control.auth.deny", "deny", "unauthorized")
+			}
 			writeControlError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing control token")
 			return
 		}
 		if authMethod == "session" && isMutatingHTTPMethod(r.Method) {
 			if secSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); secSite != "" {
 				if !strings.EqualFold(secSite, "same-origin") && !strings.EqualFold(secSite, "none") {
+					s.recordAudit("", principal.Subject, "control.auth.deny", "deny", "cross_site_rejected")
 					writeControlError(w, http.StatusForbidden, "csrf_denied", "cross-site mutation request rejected")
 					return
 				}
 			}
 			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 				if !s.isTrustedMutationOrigin(r, origin) {
+					s.recordAudit("", principal.Subject, "control.auth.deny", "deny", "untrusted_origin")
 					writeControlError(w, http.StatusForbidden, "csrf_denied", "untrusted origin on session mutation request")
 					return
 				}
 			}
 			gotCSRF := r.Header.Get(oapCSRFHeaderName)
 			if len(gotCSRF) != len(csrfToken) || subtle.ConstantTimeCompare([]byte(gotCSRF), []byte(csrfToken)) != 1 {
+				s.recordAudit("", principal.Subject, "control.auth.deny", "deny", "csrf_mismatch")
 				writeControlError(w, http.StatusForbidden, "csrf_denied", "missing or invalid csrf token")
 				return
 			}
@@ -603,10 +719,18 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	var revokeErr error
 	if s.cfg.BrowserAuth != nil {
 		if c, err := r.Cookie(oapSessionCookieName); err == nil && c.Value != "" {
-			s.cfg.BrowserAuth.RevokeSession(c.Value)
+			revokeErr = s.cfg.BrowserAuth.RevokeSession(c.Value)
 		}
+	}
+	if revokeErr != nil {
+		// Retain the browser cookie on durable persistence failure so the client can retry
+		// /auth/logout idempotently while ordinary API endpoints remain rejected in memory.
+		s.recordAudit("", auditActorForRequest(r), "control.auth.logout", "deny", "browser session revocation failed")
+		writeControlError(w, http.StatusInternalServerError, "revocation_failed", "cannot persist session revocation")
+		return
 	}
 	s.setOIDCCookie(w, r, oapSessionCookieName, "", "/", -1)
 	s.recordAudit("", auditActorForRequest(r), "control.auth.logout", "allow", "browser session revoked")
@@ -789,6 +913,31 @@ func (s *Server) handleGetBenchmark(w http.ResponseWriter, r *http.Request) {
 	writeControlJSON(w, http.StatusOK, report)
 }
 
+func (s *Server) handleGetBenchVariantDiff(w http.ResponseWriter, r *http.Request) {
+	benchID := strings.TrimSpace(r.PathValue("id"))
+	variant := strings.TrimSpace(r.PathValue("variant"))
+	if _, err := domain.NewBenchID(benchID); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid benchmark id")
+		return
+	}
+	if err := (domain.BenchVariant{Name: variant}).Validate(); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid benchmark variant")
+		return
+	}
+	patch, found, err := s.store.GetBenchVariantDiff(r.Context(), benchID, variant)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "benchmark variant diff not found")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(patch)
+}
+
 func (s *Server) checkJSONPayloadBackstop(w http.ResponseWriter, v any) bool {
 	if s.backstop == nil {
 		return true
@@ -831,7 +980,16 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 
 	wantsStream := r.URL.Query().Get("stream") == "1" || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 	if !wantsStream {
-		events, err := s.store.ListEvents(r.Context(), runID, afterSeq)
+		limit := 0
+		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+			parsed, err := strconv.Atoi(rawLimit)
+			if err != nil || parsed <= 0 || parsed > 1000 {
+				writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid events limit parameter")
+				return
+			}
+			limit = parsed
+		}
+		events, err := s.store.ListEventsPage(r.Context(), runID, afterSeq, limit)
 		if err != nil {
 			writeBoundaryError(w, err)
 			return
@@ -909,6 +1067,19 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetDiff(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
+	run, runFound, rerr := s.store.GetRun(r.Context(), runID)
+	if rerr != nil {
+		writeBoundaryError(w, rerr)
+		return
+	}
+	if !runFound {
+		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
+		return
+	}
+	if run.Status == domain.RunStatusBlocked {
+		writeControlError(w, http.StatusForbidden, "path_denied", "diff blocked by host security guard")
+		return
+	}
 	patch, found, err := s.store.GetDiff(r.Context(), runID)
 	if err != nil {
 		writeBoundaryError(w, err)
@@ -1009,23 +1180,37 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		Summary:   author + ": " + req.Content,
 		Metadata:  map[string]string{"steer_id": steerID},
 	})
-	s.steerMu.Unlock()
-	if evErr == nil {
-		s.notifySSE(runID)
-	}
-
 	s.mu.Lock()
 	workerID := s.runWorker[runID]
 	wc := s.workers[workerID]
 	leaseID := ""
+	closing := false
 	if wc != nil {
 		leaseID = wc.assignedRuns[runID]
+		closing = wc.closing
 	}
 	s.mu.Unlock()
-	if wc != nil && leaseID != "" {
-		_ = wc.send(r.Context(), WSMessage{Type: wsMsgJobSteer, LeaseID: leaseID, Steer: &msg})
+	auditDetail := "queued_offline"
+	var closeOnPumpErr *workerConn
+	if wc != nil && !closing && leaseID != "" && leaseID != "reserving" {
+		if perr := s.pumpWorkerSteersLocked(wc.ctx, wc, runID, leaseID); perr == nil {
+			if win := wc.steerWindow[runID]; win != nil && win.sentSeq >= msg.Seq {
+				auditDetail = "delivered"
+			} else {
+				auditDetail = "queued_backpressure"
+			}
+		} else {
+			closeOnPumpErr = wc
+		}
 	}
-	s.recordAudit(runID, author, "control.run.steer", "allow", "delivered")
+	s.steerMu.Unlock()
+	if closeOnPumpErr != nil {
+		closeOnPumpErr.close(websocket.StatusTryAgainLater, "steer pump failed")
+	}
+	if evErr == nil {
+		s.notifySSE(runID)
+	}
+	s.recordAudit(runID, author, "control.run.steer", "allow", auditDetail)
 	writeControlJSON(w, http.StatusOK, msg)
 }
 
@@ -1202,17 +1387,22 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
+	actor := auditActorForRequest(r)
 	cancelled, activeWorkerID, activeLeaseID, run, found, err := s.store.CancelRunIfUnleased(r.Context(), runID, "cancelled by operator", s.now())
 	if err != nil {
+		s.recordAudit(runID, actor, "control.run.cancel", "deny", "cancel_failed")
 		writeBoundaryError(w, err)
 		return
 	}
 	if !found {
+		s.recordAudit(runID, actor, "control.run.cancel", "deny", "not_found")
 		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
 		return
 	}
 	if cancelled || run.Status.IsTerminal() {
 		_ = s.queue.Cancel(runID)
+		s.pruneEventSeq(runID)
+		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(run.Status))
 		writeControlJSON(w, http.StatusOK, run)
 		return
 	}
@@ -1238,13 +1428,17 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 
 	cur, curFound, gerr := s.store.GetRun(context.Background(), runID)
 	if gerr != nil || !curFound {
+		s.recordAudit(runID, actor, "control.run.cancel", "allow", "cancel_requested")
 		writeControlJSON(w, http.StatusAccepted, run)
 		return
 	}
 	if cur.Status.IsTerminal() {
+		s.pruneEventSeq(runID)
+		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(cur.Status))
 		writeControlJSON(w, http.StatusOK, cur)
 		return
 	}
+	s.recordAudit(runID, actor, "control.run.cancel", "allow", "cancel_pending")
 	writeControlJSON(w, http.StatusAccepted, cur)
 }
 
@@ -1302,23 +1496,32 @@ func (s *Server) handleGateResolve(w http.ResponseWriter, r *http.Request, appro
 		actor = "operator"
 	}
 	decision := domain.GateDecisionApproved
+	auditAction := "control.gate.approve"
 	if !approve {
 		decision = domain.GateDecisionRejected
+		auditAction = "control.gate.reject"
 	}
 
 	resolved, resumedRec, err := s.store.ResolveGateAndResumeSpawn(r.Context(), gateID, decision, actor, req.Note, s.now())
 	if err != nil {
+		s.recordAudit("", actor, auditAction, "deny", "resolve_failed")
 		writeBoundaryError(w, err)
 		return
 	}
 	if resumedRec != nil {
 		if qerr := s.queue.EnqueueIdempotent(recordToQueuedJob(*resumedRec)); qerr != nil {
+			s.recordAudit(resolved.RunID, actor, auditAction, "error", "resume_enqueue_failed")
 			writeBoundaryError(w, qerr)
 			return
 		}
 		s.tryDispatch()
 	}
 	s.notifySSE(resolved.RunID)
+	detail := resolved.ID
+	if digest := strings.TrimSpace(resolved.Metadata["intent_digest"]); len(digest) >= 12 {
+		detail = resolved.ID + ":" + digest[:12]
+	}
+	s.recordAudit(resolved.RunID, actor, auditAction, "allow", detail)
 	writeControlJSON(w, http.StatusOK, resolved)
 }
 
@@ -1350,8 +1553,10 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpsertSchedule(w http.ResponseWriter, r *http.Request) {
+	actor := auditActorForRequest(r)
 	var sched domain.Schedule
 	if err := readJSONBody(w, r, &sched); err != nil {
+		s.recordAudit("", actor, "control.schedule.upsert", "deny", "malformed_body")
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed schedule payload")
 		return
 	}
@@ -1362,33 +1567,41 @@ func (s *Server) handleUpsertSchedule(w http.ResponseWriter, r *http.Request) {
 		sched.CreatedAt = s.now()
 	}
 	if err := s.store.UpsertSchedule(r.Context(), sched); err != nil {
+		s.recordAudit("", actor, "control.schedule.upsert", "deny", "store_rejected")
 		writeBoundaryError(w, err)
 		return
 	}
+	s.recordAudit("", actor, "control.schedule.upsert", "allow", sched.ID)
 	writeControlJSON(w, http.StatusCreated, sched)
 }
 
 func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	actor := auditActorForRequest(r)
 	schedID := r.PathValue("id")
 	if err := s.store.DeleteSchedule(r.Context(), schedID); err != nil {
+		s.recordAudit("", actor, "control.schedule.delete", "deny", "delete_failed")
 		writeBoundaryError(w, err)
 		return
 	}
+	s.recordAudit("", actor, "control.schedule.delete", "allow", schedID)
 	writeControlJSON(w, http.StatusOK, map[string]string{"deleted": schedID})
 }
 
 func (s *Server) handleRunDueSchedules(w http.ResponseWriter, r *http.Request) {
+	actor := auditActorForRequest(r)
 	at := s.now()
 	var req struct {
 		At string `json:"at,omitempty"`
 	}
 	if err := readJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		s.recordAudit("", actor, "control.schedule.run_due", "deny", "malformed_body")
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed schedule trigger body")
 		return
 	}
 	if strings.TrimSpace(req.At) != "" {
 		parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(req.At))
 		if err != nil {
+			s.recordAudit("", actor, "control.schedule.run_due", "deny", "invalid_timestamp")
 			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid RFC3339 timestamp")
 			return
 		}
@@ -1396,12 +1609,14 @@ func (s *Server) handleRunDueSchedules(w http.ResponseWriter, r *http.Request) {
 	}
 	runs, err := s.scheduler.Tick(r.Context(), at)
 	if err != nil {
+		s.recordAudit("", actor, "control.schedule.run_due", "error", "tick_failed")
 		writeBoundaryError(w, err)
 		return
 	}
 	if runs == nil {
 		runs = []domain.Run{}
 	}
+	s.recordAudit("", actor, "control.schedule.run_due", "allow", "triggered="+strconv.Itoa(len(runs)))
 	writeControlJSON(w, http.StatusOK, runs)
 }
 
@@ -1433,6 +1648,7 @@ func (s *Server) handleSignedWebhook(
 	var replayKey string
 	if isGitHub {
 		if verr := VerifyGitHubSignature([]byte(secret), r.Header.Get(sigHeaderName), rawBody); verr != nil {
+			s.recordAudit("", "webhook-"+source, "control.webhook.deny", "deny", "signature_rejected")
 			writeControlError(w, http.StatusUnauthorized, "webhook_denied", "webhook signature rejected")
 			return
 		}
@@ -1547,6 +1763,16 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(MaxWSFrameBytes)
 
+	s.mu.Lock()
+	if s.wsShuttingDown {
+		s.mu.Unlock()
+		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
+	s.wsWG.Add(1)
+	s.mu.Unlock()
+	defer s.wsWG.Done()
+
 	connCtx, connCancel := context.WithCancel(s.baseCtx)
 	defer connCancel()
 
@@ -1587,11 +1813,13 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wc := &workerConn{
-		info:         info,
-		conn:         conn,
-		ctx:          connCtx,
-		cancel:       connCancel,
-		assignedRuns: make(map[string]string),
+		info:            info,
+		conn:            conn,
+		ctx:             connCtx,
+		cancel:          connCancel,
+		assignedRuns:    make(map[string]string),
+		failedEventRuns: make(map[string]bool),
+		steerWindow:     make(map[string]*workerSteerWindow),
 	}
 
 	s.mu.Lock()
@@ -1607,7 +1835,22 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		s.cleanupDisconnectedWorker(info.ID, wc)
 	}()
 
-	s.tryDispatch()
+	claimed := extractClaimedLeaseIDs(regMsg.ActiveLeases)
+	if err := s.reconcileWorkerLeases(connCtx, wc, claimed, len(claimed) > 0); err != nil {
+		_ = conn.Close(websocket.StatusInternalError, "lease reconciliation failed")
+		return
+	}
+
+	s.mu.Lock()
+	wc.ready = true
+	s.mu.Unlock()
+	if s.baseCtx.Err() == nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.tryDispatch()
+		}()
+	}
 
 	for {
 		readCtx, readCancel := context.WithTimeout(connCtx, hbTimeout)
@@ -1620,6 +1863,7 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if berr := s.backstop.Check(raw); berr != nil {
+			s.handleSecretBlockedWorkerFrame(connCtx, wc, raw)
 			continue
 		}
 		var msg WSMessage
@@ -1628,6 +1872,175 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleWorkerMessage(connCtx, wc, msg)
 	}
+}
+
+func extractClaimedLeaseIDs(claims []ActiveLeaseClaim) []string {
+	if len(claims) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(claims))
+	for _, c := range claims {
+		if lid := strings.TrimSpace(c.LeaseID); lid != "" {
+			out = append(out, lid)
+		}
+	}
+	return out
+}
+
+func (s *Server) cancelWorkerLeaseTimers(workerID string) {
+	s.mu.Lock()
+	if h, ok := s.leaseTimerCancel[workerID]; ok {
+		h.cancel()
+		delete(s.leaseTimerCancel, workerID)
+	}
+	if h, ok := s.expiryCancel[workerID]; ok {
+		h.cancel()
+		delete(s.expiryCancel, workerID)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, claimedLeaseIDs []string, sendAck bool) error {
+	s.leaseStoreMu.Lock()
+	accepted, rejected, requeued, err := s.store.ResumeWorkerLeases(ctx, wc.info.ID, claimedLeaseIDs, time.Time{}, s.now())
+	if err == nil {
+		// Cancel superseded disconnect expiry retries / reaper timers strictly before releasing
+		// leaseStoreMu so an in-flight retry cannot re-arm freshly resumed leases.
+		s.cancelWorkerLeaseTimers(wc.info.ID)
+	}
+	s.leaseStoreMu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	acceptedIDs := make([]string, 0, len(accepted))
+	if len(accepted) > 0 {
+		s.mu.Lock()
+		for _, job := range accepted {
+			wc.assignedRuns[job.RunID] = job.LeaseID
+			acceptedIDs = append(acceptedIDs, job.LeaseID)
+		}
+		wc.info.ActiveRuns = len(wc.assignedRuns)
+		s.mu.Unlock()
+	}
+	for _, rec := range requeued {
+		_ = s.queue.EnqueueIdempotent(recordToQueuedJob(rec))
+	}
+	if sendAck {
+		if serr := wc.send(ctx, WSMessage{
+			Type: wsMsgLeaseResumeAck,
+			ResumeAck: &LeaseResumeAck{
+				Accepted: acceptedIDs,
+				Rejected: rejected,
+			},
+		}); serr != nil {
+			return serr
+		}
+	}
+	// Replay unacknowledged steers through the bounded ack-driven window before exposing
+	// s.runWorker so live handleSteerRun traffic stays strictly ordered and never overflows steerCh.
+	for _, job := range accepted {
+		s.steerMu.Lock()
+		s.mu.Lock()
+		stillAssigned := !wc.closing && s.workers[wc.info.ID] == wc && wc.assignedRuns[job.RunID] == job.LeaseID
+		s.mu.Unlock()
+		if !stillAssigned {
+			s.steerMu.Unlock()
+			continue
+		}
+		afterSeq, gerr := s.store.GetLeasedDeliveredSteerSeq(ctx, job.RunID, wc.info.ID, job.LeaseID)
+		if gerr != nil {
+			s.steerMu.Unlock()
+			return gerr
+		}
+		wc.steerWindow[job.RunID] = newWorkerSteerWindow(afterSeq)
+		if perr := s.pumpWorkerSteersLocked(ctx, wc, job.RunID, job.LeaseID); perr != nil {
+			s.steerMu.Unlock()
+			return perr
+		}
+		s.mu.Lock()
+		if !wc.closing && s.workers[wc.info.ID] == wc && wc.assignedRuns[job.RunID] == job.LeaseID {
+			s.runWorker[job.RunID] = wc.info.ID
+		} else {
+			delete(wc.steerWindow, job.RunID)
+		}
+		s.mu.Unlock()
+		s.steerMu.Unlock()
+	}
+	return nil
+}
+
+// pumpWorkerSteersLocked sends pending steers for (runID, leaseID) in strict Seq order while
+// bounding exact in-flight unacknowledged sequences to maxInFlightSteersPerRun so the worker's
+// steerCh can never overflow and reconnect watermark jumps never create phantom credit.
+// Caller MUST hold s.steerMu.
+func (s *Server) pumpWorkerSteersLocked(ctx context.Context, wc *workerConn, runID, leaseID string) error {
+	win := wc.steerWindow[runID]
+	if win == nil {
+		win = newWorkerSteerWindow(0)
+		wc.steerWindow[runID] = win
+	}
+	if len(win.inFlight) >= maxInFlightSteersPerRun {
+		return nil
+	}
+	budget := maxInFlightSteersPerRun - len(win.inFlight)
+	pending, err := s.store.ListSteer(ctx, runID, win.sentSeq)
+	if err != nil {
+		return err
+	}
+	if len(pending) > budget {
+		pending = pending[:budget]
+	}
+	for i := range pending {
+		stMsg := pending[i]
+		if serr := wc.send(ctx, WSMessage{Type: wsMsgJobSteer, LeaseID: leaseID, Steer: &stMsg}); serr != nil {
+			return serr
+		}
+		win.sentSeq = stMsg.Seq
+		win.inFlight[stMsg.Seq] = struct{}{}
+	}
+	return nil
+}
+
+func (s *Server) handleSecretBlockedWorkerFrame(ctx context.Context, wc *workerConn, raw []byte) {
+	// Parse strictly structural routing identifiers; never read, log, or echo untrusted payloads.
+	var meta struct {
+		Type    string `json:"type"`
+		RunID   string `json:"run_id"`
+		LeaseID string `json:"lease_id"`
+		Event   *struct {
+			RunID string `json:"run_id"`
+		} `json:"event"`
+		Result *struct {
+			RunID   string `json:"run_id"`
+			LeaseID string `json:"lease_id"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(raw, &meta)
+	runID := strings.TrimSpace(meta.RunID)
+	if runID == "" && meta.Result != nil {
+		runID = strings.TrimSpace(meta.Result.RunID)
+	}
+	if runID == "" && meta.Event != nil {
+		runID = strings.TrimSpace(meta.Event.RunID)
+	}
+	leaseID := strings.TrimSpace(meta.LeaseID)
+	if leaseID == "" && meta.Result != nil {
+		leaseID = strings.TrimSpace(meta.Result.LeaseID)
+	}
+	if _, err := domain.NewRunID(runID); err != nil {
+		s.recordAudit("", wc.info.ID, "control.worker.secret_blocked", "deny", "unattributed_frame")
+		return
+	}
+
+	s.mu.Lock()
+	heldLease, assigned := wc.assignedRuns[runID]
+	s.mu.Unlock()
+	if !assigned || heldLease == "" || heldLease == "reserving" || (leaseID != "" && leaseID != heldLease) {
+		s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", "unowned_lease")
+		return
+	}
+	s.blockLeasedWorkerRun(ctx, wc, runID, heldLease, "worker output blocked by host secret guard", "secret_detected")
 }
 
 func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WSMessage) {
@@ -1660,10 +2073,72 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			return
 		}
 		if err := s.store.MarkLeasedRunRunning(ctx, msg.RunID, wc.info.ID, msg.LeaseID, s.now()); err != nil {
+			if isTransientStoreError(err) {
+				wc.close(websocket.StatusTryAgainLater, "transient start persistence failure")
+				return
+			}
 			_ = wc.send(ctx, WSMessage{Type: wsMsgJobCancel, RunID: msg.RunID, LeaseID: msg.LeaseID})
 			return
 		}
+		_ = wc.send(ctx, WSMessage{
+			Type:    wsMsgJobAck,
+			LeaseID: msg.LeaseID,
+			Ack:     &JobAck{RunID: msg.RunID, LeaseID: msg.LeaseID, StartAcked: true},
+		})
 		s.notifySSE(msg.RunID)
+
+	case wsMsgJobAck:
+		if msg.Ack == nil || (msg.Ack.SteerSeq <= 0 && msg.Ack.SteerDoneSeq <= 0) {
+			return
+		}
+		leaseID := strings.TrimSpace(msg.Ack.LeaseID)
+		if leaseID == "" {
+			leaseID = strings.TrimSpace(msg.LeaseID)
+		}
+		s.mu.Lock()
+		heldLease := wc.assignedRuns[msg.Ack.RunID]
+		s.mu.Unlock()
+		if leaseID == "" || heldLease != leaseID {
+			return
+		}
+		if msg.Ack.SteerSeq > 0 {
+			if err := s.store.AckWorkerSteer(ctx, msg.Ack.RunID, wc.info.ID, leaseID, msg.Ack.SteerSeq); err != nil {
+				if isTransientStoreError(err) {
+					wc.close(websocket.StatusTryAgainLater, "transient steer ack persistence failure")
+				}
+				return
+			}
+		}
+		s.steerMu.Lock()
+		s.mu.Lock()
+		stillAssigned := !wc.closing && s.workers[wc.info.ID] == wc && wc.assignedRuns[msg.Ack.RunID] == leaseID
+		s.mu.Unlock()
+		var perr error
+		if stillAssigned {
+			win := wc.steerWindow[msg.Ack.RunID]
+			if win == nil {
+				win = newWorkerSteerWindow(0)
+				wc.steerWindow[msg.Ack.RunID] = win
+			}
+			if msg.Ack.SteerSeq > 0 {
+				for seq := range win.inFlight {
+					if seq <= msg.Ack.SteerSeq {
+						delete(win.inFlight, seq)
+					}
+				}
+				if msg.Ack.SteerSeq > win.sentSeq {
+					win.sentSeq = msg.Ack.SteerSeq
+				}
+			}
+			if msg.Ack.SteerDoneSeq > 0 {
+				delete(win.inFlight, msg.Ack.SteerDoneSeq)
+			}
+			perr = s.pumpWorkerSteersLocked(ctx, wc, msg.Ack.RunID, leaseID)
+		}
+		s.steerMu.Unlock()
+		if perr != nil {
+			wc.close(websocket.StatusTryAgainLater, "steer pump failed")
+		}
 
 	case wsMsgJobEvent:
 		if msg.Event == nil {
@@ -1677,15 +2152,54 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		if leaseID == "" || heldLease != leaseID {
 			return
 		}
-		ok, lerr := s.store.VerifyWorkerLease(ctx, ev.RunID, wc.info.ID, leaseID)
-		if lerr != nil || !ok {
-			return
+		if strings.TrimSpace(ev.ID) == "" {
+			id, err := randomHexID("ev-")
+			if err != nil {
+				return
+			}
+			ev.ID = id
+		}
+		if ev.Timestamp.IsZero() {
+			ev.Timestamp = s.now()
 		}
 		s.steerMu.Lock()
-		err := s.appendSequentialEventLocked(ctx, ev)
+		priorFailed := wc.failedEventRuns[ev.RunID]
+		var (
+			applied bool
+			err     error
+		)
+		if !priorFailed {
+			applied, err = s.store.AppendWorkerEventDedup(ctx, ev.RunID, wc.info.ID, leaseID, msg.EventSeq, ev)
+			if err == nil && applied {
+				delete(s.eventSeq, ev.RunID)
+			}
+		}
+		if err != nil && !errors.Is(err, security.ErrUnauthorized) && !isSecurityRejectionError(err) {
+			wc.failedEventRuns[ev.RunID] = true
+		}
 		s.steerMu.Unlock()
-		if err == nil {
+		if priorFailed {
+			return
+		}
+		if err != nil {
+			if isSecurityRejectionError(err) {
+				s.blockLeasedWorkerRun(ctx, wc, ev.RunID, leaseID, "worker event blocked by host security guard", "event_security_blocked")
+				return
+			}
+			if !errors.Is(err, security.ErrUnauthorized) {
+				wc.close(websocket.StatusTryAgainLater, "transient event persistence failure")
+			}
+			return
+		}
+		if applied {
 			s.notifySSE(ev.RunID)
+		}
+		if msg.EventSeq > 0 {
+			_ = wc.send(ctx, WSMessage{
+				Type:    wsMsgJobAck,
+				LeaseID: leaseID,
+				Ack:     &JobAck{RunID: ev.RunID, LeaseID: leaseID, EventSeq: msg.EventSeq},
+			})
 		}
 
 	case wsMsgJobResult:
@@ -1699,14 +2213,10 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		}
 		s.mu.Lock()
 		heldLease, assigned := wc.assignedRuns[res.RunID]
+		s.mu.Unlock()
 		if !assigned || leaseID == "" || heldLease != leaseID {
-			s.mu.Unlock()
 			return
 		}
-		delete(wc.assignedRuns, res.RunID)
-		wc.info.ActiveRuns = len(wc.assignedRuns)
-		delete(s.runWorker, res.RunID)
-		s.mu.Unlock()
 
 		finishedAt := res.FinishedAt
 		if finishedAt.IsZero() {
@@ -1720,22 +2230,91 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		}
 		summary := res.Summary
 		diff := res.DiffPatch
-		if len(diff) > store.MaxDiffBytes {
+		if finalStatus == domain.RunStatusBlocked {
+			diff = nil
+		} else if len(diff) > store.MaxDiffBytes {
 			finalStatus = domain.RunStatusFailed
 			res.ExitCode = 1
 			summary = "diff patch exceeds size limit"
 			diff = nil
 		}
-		if cerr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, finalStatus, res.ExitCode, summary, diff, finishedAt); cerr != nil {
-			_ = s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, domain.RunStatusFailed, 1, "artifact persistence failed or blocked", nil, finishedAt)
+
+		var usageArg *domain.UsageSummary
+		if res.Usage != nil && !res.Usage.IsEmpty() {
+			usageArg = res.Usage
 		}
-		if s.telemetry != nil {
+		var snapArg *domain.RunSnapshot
+		if res.Snapshot != nil && res.Snapshot.RunID == res.RunID {
+			snapArg = res.Snapshot
+		}
+
+		cerr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, finalStatus, res.ExitCode, summary, diff, usageArg, snapArg, finishedAt)
+		committed := cerr == nil
+		leaseGone := errors.Is(cerr, security.ErrUnauthorized)
+		if cerr != nil && !leaseGone {
+			if isTransientStoreError(cerr) {
+				// Preserve worker assignment and omit ResultAcked so the worker keeps
+				// its buffered result/diff/snapshot/usage and retries cleanly after reconnecting.
+				wc.close(websocket.StatusTryAgainLater, "transient result persistence failure")
+				return
+			}
+			fallbackStatus := domain.RunStatusFailed
+			if isSecurityRejectionError(cerr) {
+				fallbackStatus = domain.RunStatusBlocked
+			}
+			fbErr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, fallbackStatus, 1, "artifact persistence failed or blocked", nil, nil, nil, finishedAt)
+			switch {
+			case fbErr == nil:
+				committed = true
+			case errors.Is(fbErr, security.ErrUnauthorized):
+				// Lease already closed or expired; still ack so worker stops retrying.
+			default:
+				wc.close(websocket.StatusTryAgainLater, "transient fallback persistence failure")
+				return
+			}
+		}
+
+		s.mu.Lock()
+		if wc.assignedRuns[res.RunID] == leaseID {
+			delete(wc.assignedRuns, res.RunID)
+			wc.info.ActiveRuns = len(wc.assignedRuns)
+		}
+		if s.runWorker[res.RunID] == wc.info.ID {
+			delete(s.runWorker, res.RunID)
+		}
+		s.mu.Unlock()
+		s.steerMu.Lock()
+		delete(wc.failedEventRuns, res.RunID)
+		delete(wc.steerWindow, res.RunID)
+		s.steerMu.Unlock()
+
+		s.pruneEventSeq(res.RunID)
+		_ = wc.send(ctx, WSMessage{
+			Type:    wsMsgJobAck,
+			LeaseID: leaseID,
+			Ack:     &JobAck{RunID: res.RunID, LeaseID: leaseID, ResultAcked: true},
+		})
+		if committed && s.telemetry != nil {
 			if completedRun, found, gerr := s.store.GetRun(ctx, res.RunID); gerr == nil && found {
 				verdict := domain.VerdictFail
 				if completedRun.Status == domain.RunStatusSucceeded {
 					verdict = domain.VerdictPass
 				}
-				s.telemetry.RecordSpan(telemetry.GenAIRunSpan(completedRun, telemetry.NewTraceID(), "", "", "", 0, 0, "", "", verdict, nil))
+				var (
+					prov   string
+					model  string
+					inTok  int64
+					outTok int64
+				)
+				if completedRun.Usage != nil {
+					if len(completedRun.Usage.Providers) > 0 {
+						prov = completedRun.Usage.Providers[0]
+					}
+					model = completedRun.Usage.LastModel
+					inTok = completedRun.Usage.InputTokens
+					outTok = completedRun.Usage.OutputTokens
+				}
+				s.telemetry.RecordSpan(telemetry.GenAIRunSpan(completedRun, telemetry.NewTraceID(), "", prov, model, inTok, outTok, "", "", verdict, nil))
 			}
 		}
 		s.notifySSE(res.RunID)
@@ -1744,29 +2323,179 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 	}
 }
 
+func isSecurityRejectionError(err error) bool {
+	return errors.Is(err, security.ErrSecretDetected) ||
+		errors.Is(err, security.ErrCanaryLeak) ||
+		errors.Is(err, security.ErrPathDenied) ||
+		errors.Is(err, security.ErrSymlinkEscape)
+}
+
+func isTransientStoreError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var be *security.BoundaryError
+	if errors.As(err, &be) {
+		return be.Code() == "store_write_failed" || be.Code() == "store_read_failed"
+	}
+	return false
+}
+
+func (s *Server) blockLeasedWorkerRun(ctx context.Context, wc *workerConn, runID, leaseID, summary, auditReason string) {
+	if err := s.store.BlockLeasedRun(ctx, runID, wc.info.ID, leaseID, summary, s.now()); err != nil && !errors.Is(err, security.ErrUnauthorized) {
+		wc.close(websocket.StatusTryAgainLater, "transient block persistence failure")
+		return
+	}
+	s.mu.Lock()
+	if wc.assignedRuns[runID] == leaseID {
+		delete(wc.assignedRuns, runID)
+		wc.info.ActiveRuns = len(wc.assignedRuns)
+	}
+	if s.runWorker[runID] == wc.info.ID {
+		delete(s.runWorker, runID)
+	}
+	s.mu.Unlock()
+	s.steerMu.Lock()
+	delete(wc.failedEventRuns, runID)
+	delete(wc.steerWindow, runID)
+	s.steerMu.Unlock()
+	s.pruneEventSeq(runID)
+	s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", auditReason)
+	_ = wc.send(ctx, WSMessage{Type: wsMsgJobCancel, RunID: runID, LeaseID: leaseID})
+	_ = wc.send(ctx, WSMessage{
+		Type:    wsMsgJobAck,
+		LeaseID: leaseID,
+		Ack:     &JobAck{RunID: runID, LeaseID: leaseID, ResultAcked: true},
+	})
+	s.notifySSE(runID)
+	s.notifyCancelWaiters(runID)
+	s.tryDispatch()
+}
+
 func (s *Server) cleanupDisconnectedWorker(workerID string, wc *workerConn) {
+	// Mark closing while keeping wc registered so SetWorkerLeasesExpiry strictly
+	// happens-before any reconnect registration for the same workerID.
+	s.mu.Lock()
+	wc.closing = true
+	leaseIDs := make([]string, 0, len(wc.assignedRuns))
+	runIDs := make([]string, 0, len(wc.assignedRuns))
+	for runID, leaseID := range wc.assignedRuns {
+		runIDs = append(runIDs, runID)
+		if leaseID != "" && leaseID != "reserving" {
+			leaseIDs = append(leaseIDs, leaseID)
+		}
+	}
+	s.mu.Unlock()
+	wc.cancel()
+
+	grace := s.workerLeaseGrace()
+	var armErr error
+	expiresAt := s.now().Add(grace)
+	if len(leaseIDs) > 0 {
+		armErr = s.store.SetWorkerLeasesExpiry(context.Background(), workerID, leaseIDs, expiresAt)
+	}
+
 	s.mu.Lock()
 	if cur, ok := s.workers[workerID]; ok && cur == wc {
 		delete(s.workers, workerID)
 	}
-	orphaned := make([]string, 0, len(wc.assignedRuns))
-	leaseIDs := make([]string, 0, len(wc.assignedRuns))
-	for runID, leaseID := range wc.assignedRuns {
-		orphaned = append(orphaned, runID)
-		if leaseID != "" && leaseID != "reserving" {
-			leaseIDs = append(leaseIDs, leaseID)
+	for _, runID := range runIDs {
+		if s.runWorker[runID] == workerID {
+			delete(s.runWorker, runID)
 		}
-		delete(s.runWorker, runID)
+	}
+	if len(leaseIDs) > 0 && s.baseCtx.Err() == nil {
+		if armErr != nil {
+			// Retry failed lease-expiry arming asynchronously until durable or superseded by reconnect.
+			if prev, ok := s.expiryCancel[workerID]; ok {
+				prev.cancel()
+			}
+			retryCtx, retryCancel := context.WithCancel(s.baseCtx)
+			retryHandle := &workerTimerHandle{cancel: retryCancel}
+			s.expiryCancel[workerID] = retryHandle
+			leasesCopy := append([]string(nil), leaseIDs...)
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				defer func() {
+					retryCancel()
+					s.mu.Lock()
+					if s.expiryCancel[workerID] == retryHandle {
+						delete(s.expiryCancel, workerID)
+					}
+					s.mu.Unlock()
+				}()
+				ticker := time.NewTicker(100 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-retryCtx.Done():
+						return
+					case <-ticker.C:
+						s.leaseStoreMu.Lock()
+						if retryCtx.Err() != nil {
+							s.leaseStoreMu.Unlock()
+							return
+						}
+						err := s.store.SetWorkerLeasesExpiry(retryCtx, workerID, leasesCopy, expiresAt)
+						s.leaseStoreMu.Unlock()
+						if err == nil {
+							s.reapExpiredLeases()
+							return
+						}
+					}
+				}
+			}()
+		}
+		if prev, ok := s.leaseTimerCancel[workerID]; ok {
+			prev.cancel()
+		}
+		reapCtx, reapCancel := context.WithCancel(s.baseCtx)
+		reapHandle := &workerTimerHandle{cancel: reapCancel}
+		s.leaseTimerCancel[workerID] = reapHandle
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer func() {
+				reapCancel()
+				s.mu.Lock()
+				if s.leaseTimerCancel[workerID] == reapHandle {
+					delete(s.leaseTimerCancel, workerID)
+				}
+				s.mu.Unlock()
+			}()
+			timer := time.NewTimer(grace + 15*time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-reapCtx.Done():
+				return
+			case <-timer.C:
+				if s.baseCtx.Err() != nil {
+					return
+				}
+				s.reapExpiredLeases()
+			}
+		}()
 	}
 	s.mu.Unlock()
+}
 
-	requeued, err := s.store.CleanupWorkerLeases(context.Background(), workerID, leaseIDs, s.now())
-	if err == nil {
-		for _, rec := range requeued {
-			_ = s.queue.Enqueue(recordToQueuedJob(rec))
-		}
+func (s *Server) reapExpiredLeases() {
+	if s.baseCtx.Err() != nil {
+		return
 	}
-	for _, runID := range orphaned {
+	requeued, expiredRunIDs, err := s.store.ExpireStaleLeases(s.baseCtx, s.now())
+	if err != nil {
+		return
+	}
+	for _, rec := range requeued {
+		_ = s.queue.EnqueueIdempotent(recordToQueuedJob(rec))
+	}
+	for _, runID := range expiredRunIDs {
+		s.pruneEventSeq(runID)
 		s.notifySSE(runID)
 		s.notifyCancelWaiters(runID)
 	}
@@ -1791,6 +2520,9 @@ func (s *Server) tryDispatch() {
 
 	for _, id := range workerIDs {
 		wc := s.workers[id]
+		if !wc.ready || wc.closing {
+			continue
+		}
 		for len(wc.assignedRuns) < wc.info.MaxConcurrent {
 			job, ok := s.queue.DequeueFor(wc.info)
 			if !ok {
@@ -1833,7 +2565,7 @@ func (s *Server) tryDispatch() {
 
 		s.mu.Lock()
 		curWC := s.workers[cand.wc.info.ID]
-		if curWC != cand.wc {
+		if curWC != cand.wc || cand.wc.closing {
 			delete(cand.wc.assignedRuns, cand.job.RunID)
 			cand.wc.info.ActiveRuns = len(cand.wc.assignedRuns)
 			s.mu.Unlock()
@@ -1844,7 +2576,6 @@ func (s *Server) tryDispatch() {
 		}
 		cand.wc.assignedRuns[cand.job.RunID] = leaseID
 		cand.wc.info.ActiveRuns = len(cand.wc.assignedRuns)
-		s.runWorker[cand.job.RunID] = cand.wc.info.ID
 		s.mu.Unlock()
 
 		cand.job.LeaseID = leaseID
@@ -1861,6 +2592,32 @@ func (s *Server) tryDispatch() {
 			if released, rok, _ := s.store.ReleaseJobLease(context.Background(), cand.job.RunID, cand.wc.info.ID, leaseID, s.now()); rok {
 				_ = s.queue.Enqueue(recordToQueuedJob(released))
 			}
+			continue
+		}
+
+		// Replay pre-assignment offline steers through the bounded ack-driven window before exposing s.runWorker.
+		s.steerMu.Lock()
+		s.mu.Lock()
+		stillAssigned := !cand.wc.closing && s.workers[cand.wc.info.ID] == cand.wc && cand.wc.assignedRuns[cand.job.RunID] == leaseID
+		s.mu.Unlock()
+		if !stillAssigned {
+			s.steerMu.Unlock()
+			continue
+		}
+		cand.wc.steerWindow[cand.job.RunID] = newWorkerSteerWindow(0)
+		replayOK := s.pumpWorkerSteersLocked(cand.wc.ctx, cand.wc, cand.job.RunID, leaseID) == nil
+		if replayOK {
+			s.mu.Lock()
+			if !cand.wc.closing && s.workers[cand.wc.info.ID] == cand.wc && cand.wc.assignedRuns[cand.job.RunID] == leaseID {
+				s.runWorker[cand.job.RunID] = cand.wc.info.ID
+			} else {
+				delete(cand.wc.steerWindow, cand.job.RunID)
+			}
+			s.mu.Unlock()
+		}
+		s.steerMu.Unlock()
+		if !replayOK {
+			cand.wc.close(websocket.StatusTryAgainLater, "initial steer replay failed")
 		}
 	}
 }

@@ -41,19 +41,32 @@ type QueuedJobRecord struct {
 type Store interface {
 	CreateRun(ctx context.Context, run domain.Run) error
 	UpdateRun(ctx context.Context, run domain.Run) error
+	SaveRunUsage(ctx context.Context, runID string, usage domain.UsageSummary) error
 	GetRun(ctx context.Context, runID string) (domain.Run, bool, error)
 	ListRuns(ctx context.Context, limit int) ([]domain.Run, error)
 	AppendEvent(ctx context.Context, event domain.Event) error
 	ListEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.Event, error)
+	ListEventsPage(ctx context.Context, runID string, afterSeq int64, limit int) ([]domain.Event, error)
 	SaveDiff(ctx context.Context, runID string, patch []byte) error
 	GetDiff(ctx context.Context, runID string) ([]byte, bool, error)
 	CreateGate(ctx context.Context, gate domain.Gate) error
+	CreateGateIfCapacity(ctx context.Context, gate domain.Gate, mode domain.RunMode, budget *domain.PacingBudget, now time.Time) (domain.Gate, error)
 	GetGate(ctx context.Context, gateID string) (domain.Gate, bool, error)
 	ListGates(ctx context.Context, filter GateFilter) ([]domain.Gate, error)
 	ResolveGate(ctx context.Context, gateID string, decision domain.GateDecision, actor, note string, at time.Time) (domain.Gate, error)
 	CountPendingGates(ctx context.Context, assignee string) (int, error)
 	RecordOutboundEvent(ctx context.Context, channel, kind, runID string, at time.Time) error
 	CountOutboundEventsSince(ctx context.Context, channel string, since time.Time) (int, error)
+	ReservePublish(ctx context.Context, reservationID, runID, channel, intentDigest string, mode domain.RunMode, budget *domain.PacingBudget, now time.Time) error
+	FinalizePublishReservation(ctx context.Context, reservationID string, committed bool, at time.Time) error
+	UpsertPublication(ctx context.Context, pub domain.Publication) error
+	BeginPublicationAttempt(ctx context.Context, pub domain.Publication, candidateReservationID, ownerID string, lockTTL time.Duration, budget *domain.PacingBudget, now time.Time) (domain.Publication, bool, error)
+	TransitionPublication(ctx context.Context, pub domain.Publication, ownerID string, expectedState domain.PublicationState, lockTTL time.Duration) error
+	RenewPublicationLock(ctx context.Context, pubID, ownerID string, lockTTL time.Duration, now time.Time) error
+	ReleasePublicationLock(ctx context.Context, pubID, ownerID string) error
+	GetPublicationByID(ctx context.Context, pubID string) (domain.Publication, bool, error)
+	GetPublicationByIntent(ctx context.Context, intentDigest string) (domain.Publication, bool, error)
+	ListPublications(ctx context.Context, runID string) ([]domain.Publication, error)
 	GetGateStats(ctx context.Context, runID string) (domain.GateStats, error)
 	ListChildRuns(ctx context.Context, parentRunID string) ([]domain.Run, error)
 	UpsertSchedule(ctx context.Context, sched domain.Schedule) error
@@ -73,13 +86,24 @@ type Store interface {
 	ReleaseJobLease(ctx context.Context, runID, workerID, leaseID string, at time.Time) (QueuedJobRecord, bool, error)
 	MarkLeasedRunRunning(ctx context.Context, runID, workerID, leaseID string, at time.Time) error
 	VerifyWorkerLease(ctx context.Context, runID, workerID, leaseID string) (bool, error)
-	CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, at time.Time) error
+	CompleteLeasedJob(ctx context.Context, runID, workerID, leaseID string, status domain.RunStatus, exitCode int, summary string, diff []byte, usage *domain.UsageSummary, snap *domain.RunSnapshot, at time.Time) error
+	AckWorkerSteer(ctx context.Context, runID, workerID, leaseID string, steerSeq int64) error
+	GetLeasedDeliveredSteerSeq(ctx context.Context, runID, workerID, leaseID string) (int64, error)
 	CancelRunIfUnleased(ctx context.Context, runID, summary string, at time.Time) (bool, string, string, domain.Run, bool, error)
 	CleanupWorkerLeases(ctx context.Context, workerID string, leaseIDs []string, at time.Time) ([]QueuedJobRecord, error)
+	ArmUnboundedLeases(ctx context.Context, expiresAt time.Time) error
+	SetWorkerLeasesExpiry(ctx context.Context, workerID string, leaseIDs []string, expiresAt time.Time) error
+	ResumeWorkerLeases(ctx context.Context, workerID string, claimedLeaseIDs []string, newExpiresAt, now time.Time) (accepted []QueuedJobRecord, rejected []string, requeued []QueuedJobRecord, err error)
+	ExpireStaleLeases(ctx context.Context, now time.Time) (requeued []QueuedJobRecord, expiredRunIDs []string, err error)
+	AppendWorkerEventDedup(ctx context.Context, runID, workerID, leaseID string, workerSeq int64, event domain.Event) (applied bool, err error)
+	BlockLeasedRun(ctx context.Context, runID, workerID, leaseID, summary string, at time.Time) error
 	SaveSnapshot(ctx context.Context, snap domain.RunSnapshot) error
 	GetSnapshot(ctx context.Context, runID string) (domain.RunSnapshot, bool, error)
 	SaveBenchReport(ctx context.Context, report domain.BenchReport) error
+	SaveBenchReportWithDiffs(ctx context.Context, report domain.BenchReport, variantDiffs map[string][]byte) error
 	GetBenchReport(ctx context.Context, benchID string) (domain.BenchReport, bool, error)
 	ListBenchReports(ctx context.Context, sourceRunID string, limit int) ([]domain.BenchReport, error)
+	SaveBenchVariantDiff(ctx context.Context, benchID, variant string, patch []byte) error
+	GetBenchVariantDiff(ctx context.Context, benchID, variant string) ([]byte, bool, error)
 	Close() error
 }

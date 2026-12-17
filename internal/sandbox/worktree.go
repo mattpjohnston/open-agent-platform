@@ -54,14 +54,32 @@ func runIsolatedGit(ctx context.Context, extraEnv []string, args ...string) ([]b
 // both a host-owned immutable baseline (BaseDir + HostGitDir) and an isolated
 // agent-writable WorkDir. Host remotes, hooks, and credentials are never copied.
 func CreateSnapshot(ctx context.Context, runID, repoDir, workRoot string) (*Snapshot, error) {
+	return createSnapshotAtRef(ctx, runID, repoDir, "HEAD", workRoot)
+}
+
+func createSnapshotForRef(ctx context.Context, runID, repoDir, ref, workRoot string) (*Snapshot, error) {
+	if strings.TrimSpace(ref) == "" {
+		return CreateSnapshot(ctx, runID, repoDir, workRoot)
+	}
+	return createSnapshotAtRef(ctx, runID, repoDir, ref, workRoot)
+}
+
+func createSnapshotAtRef(ctx context.Context, runID, repoDir, ref, workRoot string) (*Snapshot, error) {
 	if err := validateSandboxID(runID); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(repoDir) == "" {
 		return nil, security.InvalidInputError("repository path must not be empty")
 	}
-	if _, err := runIsolatedGit(ctx, nil, "-C", repoDir, "rev-parse", "--verify", "HEAD"); err != nil {
-		return nil, security.InvalidInputError("repository must be a git repository with a valid HEAD commit")
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	if strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\r\n\x00 \t") {
+		return nil, security.InvalidInputError("invalid snapshot git ref")
+	}
+	if _, err := runIsolatedGit(ctx, nil, "-C", repoDir, "rev-parse", "--verify", ref+"^{commit}"); err != nil {
+		return nil, security.InvalidInputError("repository must be a git repository with a valid target commit")
 	}
 
 	parent := workRoot
@@ -100,9 +118,9 @@ func CreateSnapshot(ctx context.Context, runID, repoDir, workRoot string) (*Snap
 		}
 	}
 
-	archiveBytes, err := runIsolatedGit(ctx, nil, "-C", repoDir, "archive", "--format=tar", "HEAD")
+	archiveBytes, err := runIsolatedGit(ctx, nil, "-C", repoDir, "archive", "--format=tar", ref)
 	if err != nil {
-		return nil, security.InvalidInputError("cannot archive repository HEAD commit")
+		return nil, security.InvalidInputError("cannot archive repository target commit")
 	}
 	if err := ExtractTarArchiveSafe(archiveBytes, snap.BaseDir); err != nil {
 		return nil, err

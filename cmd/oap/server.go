@@ -46,6 +46,7 @@ type serverOptions struct {
 	spawnRequireApproval   bool
 	tickInterval           time.Duration
 	workerHeartbeatTimeout time.Duration
+	workerLeaseGrace       time.Duration
 	auditLogPath           string
 }
 
@@ -85,6 +86,7 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.spawnRequireApproval, "spawn-require-approval", true, "require human Gate approval before running spawned child runs")
 	cmd.Flags().DurationVar(&opts.tickInterval, "tick-interval", 30*time.Second, "cron scheduler evaluation interval")
 	cmd.Flags().DurationVar(&opts.workerHeartbeatTimeout, "worker-heartbeat-timeout", 35*time.Second, "worker liveness timeout before evicting stalled workers (>=30s)")
+	cmd.Flags().DurationVar(&opts.workerLeaseGrace, "worker-lease-grace", 2*time.Minute, "grace period preserving active worker leases across transient disconnects and restarts")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
 
 	return cmd
@@ -170,6 +172,9 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	}
 	if opts.workerHeartbeatTimeout < 30*time.Second {
 		return security.InvalidInputError("server --worker-heartbeat-timeout must be at least 30s")
+	}
+	if opts.workerLeaseGrace < 0 {
+		return security.InvalidInputError("server --worker-lease-grace must be non-negative")
 	}
 
 	workerAuthToken, err := readOptionalEnvToken(opts.workerAuthTokenEnv)
@@ -260,13 +265,14 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 			redirectTarget = "http://" + ln.Addr().String() + "/auth/callback"
 		}
 		flow, ferr := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
-			IssuerURL:     oidcIssuer,
-			ClientID:      oidcClientID,
-			ClientSecret:  oidcClientSecret,
-			RedirectURL:   redirectTarget,
-			SessionTTL:    opts.oidcSessionTTL,
-			SessionSecret: []byte(oidcSessionSecret),
-			Verifier:      concreteVerifier,
+			IssuerURL:       oidcIssuer,
+			ClientID:        oidcClientID,
+			ClientSecret:    oidcClientSecret,
+			RedirectURL:     redirectTarget,
+			SessionTTL:      opts.oidcSessionTTL,
+			SessionSecret:   []byte(oidcSessionSecret),
+			Verifier:        concreteVerifier,
+			RevocationStore: st,
 		})
 		if ferr != nil {
 			_ = ln.Close()
@@ -295,6 +301,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		AuditLog:               auditLog,
 		Telemetry:              otlpExp,
 		WorkerHeartbeatTimeout: opts.workerHeartbeatTimeout,
+		WorkerLeaseGrace:       opts.workerLeaseGrace,
 	})
 	if err != nil {
 		_ = ln.Close()

@@ -763,3 +763,99 @@ func TestCommandRunnerPluginProtocolAndSecurityChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyPatchCommandRunnerPrepareSeesOnlyUnpatchedBaseRef(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTestGitRepo(t, map[string]string{
+		"base.txt": "clean-base\n",
+	})
+
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git command (2026-12-17)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=tester",
+			"GIT_AUTHOR_EMAIL=tester@local",
+			"GIT_COMMITTER_NAME=tester",
+			"GIT_COMMITTER_EMAIL=tester@local",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	baseCommit := runGit("rev-parse", "HEAD")
+
+	// Commit an agent patch onto HEAD (exactly mirroring PublishPipeline committing before VerifyPatch).
+	if err := os.WriteFile(filepath.Join(repoDir, "injected.txt"), []byte("agent-patched-content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "injected.txt")
+	runGit("commit", "-m", "agent patch commit")
+	patch := []byte(runGit("diff", baseCommit, "HEAD") + "\n")
+
+	// Write a tiny oap.plugin.v1 sandbox plugin that fails prepare if injected.txt or .git is present,
+	// and fails start/exec if injected.txt is missing or .git is present.
+	pluginScript := filepath.Join(t.TempDir(), "verify-plugin.sh")
+	scriptBody := `#!/bin/sh
+set -eu
+req=$(cat)
+op=$(printf '%s' "$req" | sed -n 's/.*"op":"\([^"]*\)".*/\1/p')
+repo_dir=$(printf '%s' "$req" | sed -n 's/.*"repo_dir":"\([^"]*\)".*/\1/p')
+work_dir=$(printf '%s' "$req" | sed -n 's/.*"work_dir":"\([^"]*\)".*/\1/p')
+case "$op" in
+  prepare)
+    test -f "$repo_dir/base.txt"
+    test ! -e "$repo_dir/injected.txt"
+    test ! -e "$repo_dir/.git"
+    printf '{"protocol":"oap.plugin.v1","image":"verified-base:1"}\n'
+    ;;
+  start)
+    test -f "$work_dir/base.txt"
+    test -f "$work_dir/injected.txt"
+    test ! -e "$work_dir/.git"
+    test ! -e "$repo_dir/.git"
+    printf '{"protocol":"oap.plugin.v1","work_dir":"%s"}\n' "$work_dir"
+    ;;
+  exec)
+    test -f "$work_dir/injected.txt"
+    test ! -e "$work_dir/.git"
+    printf '{"protocol":"oap.plugin.v1","exit_code":0,"stdout":"verified-ok\\n"}\n'
+    ;;
+  destroy)
+    printf '{"protocol":"oap.plugin.v1"}\n'
+    ;;
+  *)
+    printf '{"protocol":"oap.plugin.v1","error":"unknown op"}\n'
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(pluginScript, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // executable test plugin script (2026-12-17)
+		t.Fatal(err)
+	}
+
+	runner := &sandbox.CommandRunner{
+		RunnerName: "cmd-verify-check",
+		Command:    []string{pluginScript},
+		Timeout:    10 * time.Second,
+	}
+	ev, err := sandbox.VerifyPatch(ctx, runner, sandbox.VerifyPatchSpec{
+		RunID:       "run-cmd-prep-base",
+		BaseRepoDir: repoDir,
+		BaseCommit:  baseCommit,
+		RepoConfig:  domain.RepoConfig{Setup: []string{"echo setup"}},
+		Patch:       patch,
+		Commands:    []string{"true"},
+		WorkRoot:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("VerifyPatch with CommandRunner failed: %v", err)
+	}
+	if !ev.Verified || ev.BaseCommit != baseCommit || ev.Runner != "cmd-verify-check" {
+		t.Fatalf("unexpected verify evidence: %+v", ev)
+	}
+}

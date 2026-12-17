@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -39,6 +40,8 @@ type runnerPluginRequest struct {
 	Setup            []string          `json:"setup,omitempty"`
 	ProxySocketPath  string            `json:"proxy_socket_path,omitempty"`
 	PlaceholderToken string            `json:"placeholder_token,omitempty"`
+	NoProxy          bool              `json:"no_proxy,omitempty"`
+	StripGit         bool              `json:"strip_git,omitempty"`
 	WorkDir          string            `json:"work_dir,omitempty"`
 	Meta             map[string]string `json:"meta,omitempty"`
 	Argv             []string          `json:"argv,omitempty"`
@@ -80,32 +83,70 @@ func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepare
 		backstop = security.NewSecretBackstop()
 	}
 
+	baseRef := strings.TrimSpace(spec.BaseRef)
+	prepRepoDir := spec.RepoDir
+	if baseRef != "" {
+		// Pin Phase-1 plugin prepare strictly to the unpatched BaseRef tree so agent-edited
+		// files/scripts/Dockerfiles never enter Phase-1 preparation.
+		prepSnap, perr := createSnapshotForRef(ctx, spec.RunID+"-prep", spec.RepoDir, baseRef, spec.WorkRoot)
+		if perr != nil {
+			return nil, perr
+		}
+		defer func() { _ = prepSnap.Cleanup() }()
+		if spec.StripGit {
+			if rerr := os.RemoveAll(filepath.Join(prepSnap.WorkDir, ".git")); rerr != nil {
+				return nil, security.PathDeniedError("cannot strip git metadata from prepare workspace")
+			}
+		}
+		prepRepoDir = prepSnap.WorkDir
+	}
+	if df := strings.TrimSpace(spec.RepoConfig.Dockerfile); df != "" {
+		if err := security.VerifyPathWithinRoot(prepRepoDir, df); err != nil {
+			return nil, err
+		}
+	}
+
 	resp, err := c.invoke(ctx, runnerPluginRequest{
 		Op:               "prepare",
 		RunID:            spec.RunID,
-		RepoDir:          spec.RepoDir,
+		RepoDir:          prepRepoDir,
 		Image:            spec.RepoConfig.Image,
 		Dockerfile:       spec.RepoConfig.Dockerfile,
 		Setup:            append([]string(nil), spec.RepoConfig.Setup...),
 		ProxySocketPath:  spec.ProxySocketPath,
 		PlaceholderToken: spec.PlaceholderToken,
+		NoProxy:          spec.NoProxy,
+		StripGit:         spec.StripGit,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &PreparedEnv{
+	var patchCopy []byte
+	if len(spec.Patch) > 0 {
+		patchCopy = append([]byte(nil), spec.Patch...)
+	}
+	env := &PreparedEnv{
 		RunID:            spec.RunID,
 		Runner:           c.Name(),
 		Image:            resp.Image,
 		RepoDir:          spec.RepoDir,
+		BaseRef:          baseRef,
 		WorkRoot:         spec.WorkRoot,
 		ProxySocketPath:  spec.ProxySocketPath,
 		ShimBinaryPath:   spec.ShimBinaryPath,
 		PlaceholderToken: spec.PlaceholderToken,
+		NoProxy:          spec.NoProxy,
+		Patch:            patchCopy,
+		StripGit:         spec.StripGit,
 		Backstop:         backstop,
 		Canary:           spec.Canary,
 		Meta:             cloneStringMap(resp.Meta),
-	}, nil
+	}
+	if env.NoProxy {
+		env.ProxySocketPath = ""
+		env.PlaceholderToken = ""
+	}
+	return env, nil
 }
 
 // Start creates a host workspace snapshot and invokes the plugin "start" op.
@@ -116,7 +157,7 @@ func (c *CommandRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance,
 	if err := validateSandboxID(env.RunID); err != nil {
 		return nil, err
 	}
-	snap, err := CreateSnapshot(ctx, env.RunID, env.RepoDir, env.WorkRoot)
+	snap, err := createSnapshotForRef(ctx, env.RunID, env.RepoDir, env.BaseRef, env.WorkRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -126,14 +167,23 @@ func (c *CommandRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance,
 			_ = snap.Cleanup()
 		}
 	}()
+	if err := applyPatchAndStripGit(ctx, snap.WorkDir, env.Patch, env.StripGit); err != nil {
+		return nil, err
+	}
 
+	startRepoDir := env.RepoDir
+	if env.StripGit || env.BaseRef != "" {
+		startRepoDir = snap.WorkDir
+	}
 	resp, err := c.invoke(ctx, runnerPluginRequest{
 		Op:               "start",
 		RunID:            env.RunID,
-		RepoDir:          env.RepoDir,
+		RepoDir:          startRepoDir,
 		Image:            env.Image,
 		ProxySocketPath:  env.ProxySocketPath,
 		PlaceholderToken: env.PlaceholderToken,
+		NoProxy:          env.NoProxy,
+		StripGit:         env.StripGit,
 		WorkDir:          snap.WorkDir,
 		Meta:             cloneStringMap(env.Meta),
 	})

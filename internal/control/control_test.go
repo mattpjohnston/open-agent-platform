@@ -1255,6 +1255,11 @@ func TestWorkerPreAssignCancelAndFullSteerQueue(t *testing.T) {
 			}
 			switch msg.Type {
 			case "job_start":
+				sendWS(control.WSMessage{
+					Type:    "job_ack",
+					LeaseID: msg.LeaseID,
+					Ack:     &control.JobAck{RunID: msg.RunID, LeaseID: msg.LeaseID, StartAcked: true},
+				})
 				if msg.RunID == "run-steer" {
 					sendWS(control.WSMessage{
 						Type:    "job_steer",
@@ -1432,6 +1437,12 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 					continue
 				}
 				if msg.Type == "job_start" {
+					ackRaw, _ := json.Marshal(control.WSMessage{
+						Type:    "job_ack",
+						LeaseID: msg.LeaseID,
+						Ack:     &control.JobAck{RunID: msg.RunID, LeaseID: msg.LeaseID, StartAcked: true},
+					})
+					_ = conn.Write(ctx, websocket.MessageText, ackRaw)
 					steerRaw, _ := json.Marshal(control.WSMessage{
 						Type:    "job_steer",
 						LeaseID: "lease-nodl",

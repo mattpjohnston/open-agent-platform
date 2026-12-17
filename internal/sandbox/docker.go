@@ -47,17 +47,19 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 	if strings.TrimSpace(spec.RepoDir) == "" {
 		return nil, security.InvalidInputError("repository path must not be empty")
 	}
-	if strings.TrimSpace(spec.ProxySocketPath) == "" {
-		return nil, security.InvalidInputError("docker runner requires proxy socket path")
-	}
-	if err := validateSocketDirSafe(spec.ProxySocketPath); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(spec.ShimBinaryPath) == "" {
-		return nil, security.InvalidInputError("docker runner requires shim binary path")
-	}
-	if _, err := os.Stat(spec.ShimBinaryPath); err != nil {
-		return nil, security.InvalidInputError("shim binary path is unavailable")
+	if !spec.NoProxy {
+		if strings.TrimSpace(spec.ProxySocketPath) == "" {
+			return nil, security.InvalidInputError("docker runner requires proxy socket path")
+		}
+		if err := validateSocketDirSafe(spec.ProxySocketPath); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(spec.ShimBinaryPath) == "" {
+			return nil, security.InvalidInputError("docker runner requires shim binary path")
+		}
+		if _, err := os.Stat(spec.ShimBinaryPath); err != nil {
+			return nil, security.InvalidInputError("shim binary path is unavailable")
+		}
 	}
 	if spec.Backstop == nil {
 		spec.Backstop = security.NewSecretBackstop()
@@ -74,17 +76,30 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 		return nil, security.InvalidInputError("invalid docker image reference")
 	}
 
+	var patchCopy []byte
+	if len(spec.Patch) > 0 {
+		patchCopy = append([]byte(nil), spec.Patch...)
+	}
 	env := &PreparedEnv{
 		RunID:            spec.RunID,
 		Runner:           d.Name(),
 		Image:            baseImg,
 		RepoDir:          spec.RepoDir,
+		BaseRef:          strings.TrimSpace(spec.BaseRef),
 		WorkRoot:         spec.WorkRoot,
 		ProxySocketPath:  spec.ProxySocketPath,
 		ShimBinaryPath:   spec.ShimBinaryPath,
 		PlaceholderToken: spec.PlaceholderToken,
+		NoProxy:          spec.NoProxy,
+		Patch:            patchCopy,
+		StripGit:         spec.StripGit,
 		Backstop:         spec.Backstop,
 		Canary:           spec.Canary,
+	}
+	if env.NoProxy {
+		env.ProxySocketPath = ""
+		env.ShimBinaryPath = ""
+		env.PlaceholderToken = ""
 	}
 
 	prepCtx, cancel := context.WithTimeout(ctx, dockerPrepTimeout)
@@ -104,7 +119,7 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 		if err := (domain.RepoConfig{Dockerfile: df}).Validate(); err != nil {
 			return nil, security.InvalidInputError("invalid dockerfile path")
 		}
-		buildSnap, berr := CreateSnapshot(prepCtx, spec.RunID+"-df", spec.RepoDir, spec.WorkRoot)
+		buildSnap, berr := createSnapshotForRef(prepCtx, spec.RunID+"-df", spec.RepoDir, env.BaseRef, spec.WorkRoot)
 		if berr != nil {
 			return nil, berr
 		}
@@ -131,7 +146,7 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 		if err := env.Backstop.Check([]byte(setupScript)); err != nil {
 			return nil, err
 		}
-		setupSnap, err := CreateSnapshot(prepCtx, spec.RunID+"-prep", spec.RepoDir, spec.WorkRoot)
+		setupSnap, err := createSnapshotForRef(prepCtx, spec.RunID+"-prep", spec.RepoDir, env.BaseRef, spec.WorkRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -220,14 +235,16 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 	if err := (domain.RepoConfig{Image: env.Image}).Validate(); err != nil {
 		return nil, security.InvalidInputError("invalid docker image reference")
 	}
-	if err := validateSocketDirSafe(env.ProxySocketPath); err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(env.ShimBinaryPath); err != nil {
-		return nil, security.InvalidInputError("shim binary path is unavailable")
+	if !env.NoProxy {
+		if err := validateSocketDirSafe(env.ProxySocketPath); err != nil {
+			return nil, err
+		}
+		if _, err := os.Stat(env.ShimBinaryPath); err != nil {
+			return nil, security.InvalidInputError("shim binary path is unavailable")
+		}
 	}
 
-	snap, err := CreateSnapshot(ctx, env.RunID, env.RepoDir, env.WorkRoot)
+	snap, err := createSnapshotForRef(ctx, env.RunID, env.RepoDir, env.BaseRef, env.WorkRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -246,24 +263,17 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 			return nil, err
 		}
 	}
-
-	// Stage a disposable copy of the host shim binary so applying SELinux :ro,z
-	// never mutates security labels on the user's original binary.
-	stagedShim := filepath.Join(snap.RootDir, "oap-shim")
-	if err := copyExecutableFile(env.ShimBinaryPath, stagedShim); err != nil {
-		return nil, security.InvalidInputError("cannot stage container shim binary")
+	if err := applyPatchAndStripGit(ctx, snap.WorkDir, env.Patch, env.StripGit); err != nil {
+		return nil, err
 	}
 
 	selinuxEnforcing := proxy.InspectSELinux().Enforcing
-	shimMount := stagedShim + ":/opt/oap/oap:ro"
-	sockMount := filepath.Dir(env.ProxySocketPath) + ":/run/oap-proxy:ro"
 	workMount := snap.WorkDir + ":/workspace"
 	if selinuxEnforcing {
-		shimMount += ",z"
-		sockMount += ",z"
 		workMount += ":z"
 	}
 
+	var stagedShim string
 	containerName := "oap-run-" + env.RunID
 	uid, gid := os.Getuid(), os.Getgid()
 	if uid == 0 || gid == 0 {
@@ -280,13 +290,28 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 		"--security-opt", "no-new-privileges:true",
 		"--pids-limit", "256",
 		"--user", userSpec,
-		"-v", shimMount,
-		"-v", sockMount,
+	}
+	if !env.NoProxy {
+		// Stage a disposable copy of the host shim binary so applying SELinux :ro,z
+		// never mutates security labels on the user's original binary.
+		stagedShim = filepath.Join(snap.RootDir, "oap-shim")
+		if err := copyExecutableFile(env.ShimBinaryPath, stagedShim); err != nil {
+			return nil, security.InvalidInputError("cannot stage container shim binary")
+		}
+		shimMount := stagedShim + ":/opt/oap/oap:ro"
+		sockMount := filepath.Dir(env.ProxySocketPath) + ":/run/oap-proxy:ro"
+		if selinuxEnforcing {
+			shimMount += ",z"
+			sockMount += ",z"
+		}
+		args = append(args, "-v", shimMount, "-v", sockMount)
+	}
+	args = append(args,
 		"-v", workMount,
 		"-w", "/workspace",
 		"--", env.Image,
 		"sh", "-c", dockerStandbyScript,
-	}
+	)
 
 	out, err := runDockerCommand(ctx, args...)
 	if err != nil {
@@ -332,13 +357,6 @@ func (d *DockerRunner) Exec(ctx context.Context, inst *Instance, req ExecRequest
 		backstop = security.NewSecretBackstop()
 	}
 
-	sockName := filepath.Base(inst.Prepared.ProxySocketPath)
-	containerSock := "/run/oap-proxy/" + sockName
-	token := strings.TrimSpace(inst.Prepared.PlaceholderToken)
-	if token == "" {
-		token = proxy.DefaultPlaceholderToken
-	}
-
 	args := []string{"exec"}
 	if req.Stdin != nil {
 		args = append(args, "-i")
@@ -359,15 +377,26 @@ func (d *DockerRunner) Exec(ctx context.Context, inst *Instance, req ExecRequest
 		args = append(args, "-e", kv)
 	}
 
-	args = append(args,
-		inst.ContainerID,
-		"/opt/oap/oap", "shim",
-		"--sock", containerSock,
-		"--listen", "127.0.0.1:0",
-		"--placeholder-token", token,
-		"--",
-	)
-	args = append(args, req.Argv...)
+	if inst.Prepared != nil && inst.Prepared.NoProxy {
+		args = append(args, inst.ContainerID)
+		args = append(args, req.Argv...)
+	} else {
+		sockName := filepath.Base(inst.Prepared.ProxySocketPath)
+		containerSock := "/run/oap-proxy/" + sockName
+		token := strings.TrimSpace(inst.Prepared.PlaceholderToken)
+		if token == "" {
+			token = proxy.DefaultPlaceholderToken
+		}
+		args = append(args,
+			inst.ContainerID,
+			"/opt/oap/oap", "shim",
+			"--sock", containerSock,
+			"--listen", "127.0.0.1:0",
+			"--placeholder-token", token,
+			"--",
+		)
+		args = append(args, req.Argv...)
+	}
 
 	cmd := exec.CommandContext(ctx, "docker", args...) //nolint:gosec // intentional docker exec wrapping in-container shim (2026-12-09)
 	cmd.Stdin = req.Stdin

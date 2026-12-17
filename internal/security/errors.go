@@ -72,6 +72,14 @@ func (e *BoundaryError) Unwrap() error {
 	return e.sentinel
 }
 
+// Code returns the machine-readable error code for boundary classification.
+func (e *BoundaryError) Code() string {
+	if e == nil {
+		return ""
+	}
+	return e.code
+}
+
 // NewBoundaryError builds a value-free BoundaryError.
 func NewBoundaryError(sentinel error, code, reason string) *BoundaryError {
 	return &BoundaryError{

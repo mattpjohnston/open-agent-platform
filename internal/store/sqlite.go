@@ -19,6 +19,8 @@ import (
 )
 
 const (
+	currentSQLiteSchemaVersion = 5
+
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
 	id TEXT PRIMARY KEY,
@@ -150,6 +152,100 @@ CREATE TABLE IF NOT EXISTS bench_reports (
 );
 CREATE INDEX IF NOT EXISTS idx_bench_reports_created ON bench_reports(created_at_ns DESC, id DESC);
 `
+
+	sqliteMigrationV2 = `
+CREATE TABLE IF NOT EXISTS publish_reservations (
+	id TEXT PRIMARY KEY,
+	run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	channel TEXT NOT NULL,
+	intent_digest TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	created_at_ns INTEGER NOT NULL,
+	updated_at_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_publish_res_channel_status_ts ON publish_reservations(channel, status, created_at_ns DESC);
+CREATE TABLE IF NOT EXISTS auth_revocations (
+	namespace TEXT NOT NULL,
+	token_key TEXT NOT NULL,
+	exp_unix INTEGER NOT NULL,
+	PRIMARY KEY (namespace, token_key)
+);
+CREATE INDEX IF NOT EXISTS idx_auth_revocations_ns_exp ON auth_revocations(namespace, exp_unix);
+`
+
+	sqliteMigrationV3 = `
+CREATE TABLE IF NOT EXISTS publications (
+	id TEXT PRIMARY KEY,
+	run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	intent_digest TEXT NOT NULL UNIQUE,
+	state TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	publisher TEXT NOT NULL,
+	channel TEXT NOT NULL DEFAULT '',
+	repo TEXT NOT NULL DEFAULT '',
+	remote TEXT NOT NULL DEFAULT '',
+	head_branch TEXT NOT NULL,
+	base_branch TEXT NOT NULL,
+	base_commit TEXT NOT NULL,
+	patch_sha256 TEXT NOT NULL,
+	expected_commit_sha TEXT NOT NULL DEFAULT '',
+	commit_sha TEXT NOT NULL DEFAULT '',
+	commit_timestamp TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL DEFAULT '',
+	draft INTEGER NOT NULL DEFAULT 1,
+	reservation_id TEXT NOT NULL DEFAULT '',
+	pr_id TEXT NOT NULL DEFAULT '',
+	pr_number INTEGER NOT NULL DEFAULT 0,
+	pr_url TEXT NOT NULL DEFAULT '',
+	pr_draft INTEGER NOT NULL DEFAULT 0,
+	verified INTEGER NOT NULL DEFAULT 0,
+	verify_evidence_json TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at_ns INTEGER NOT NULL,
+	updated_at_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_publications_run ON publications(run_id, updated_at_ns DESC);
+`
+
+	sqliteMigrationV4 = `
+CREATE TABLE IF NOT EXISTS bench_variant_diffs (
+	bench_id TEXT NOT NULL,
+	variant TEXT NOT NULL,
+	patch BLOB NOT NULL,
+	updated_at_ns INTEGER NOT NULL,
+	PRIMARY KEY (bench_id, variant)
+);
+`
+
+	sqliteMigrationV5 = `
+UPDATE publish_reservations
+SET status='released', updated_at_ns=created_at_ns
+WHERE status='reserved' AND intent_digest != ''
+  AND id NOT IN (
+    SELECT keep_id FROM (
+      SELECT COALESCE(
+        (SELECT p.reservation_id FROM publications p
+         WHERE p.intent_digest = pr.intent_digest
+           AND p.reservation_id != ''
+           AND EXISTS (
+             SELECT 1 FROM publish_reservations pr2
+             WHERE pr2.id = p.reservation_id AND pr2.status = 'reserved'
+           )
+         LIMIT 1),
+        (SELECT pr3.id FROM publish_reservations pr3
+         WHERE pr3.intent_digest = pr.intent_digest AND pr3.status = 'reserved'
+         ORDER BY pr3.created_at_ns DESC, pr3.id DESC LIMIT 1)
+      ) AS keep_id
+      FROM publish_reservations pr
+      WHERE pr.status='reserved' AND pr.intent_digest != ''
+      GROUP BY pr.intent_digest
+    )
+  );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_res_active_intent
+	ON publish_reservations(intent_digest)
+	WHERE status='reserved' AND intent_digest != '';
+`
 )
 
 // SQLiteStore implements Store using pure-Go SQLite WAL plus per-run JSONL
@@ -258,12 +354,71 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 		}
 	}()
 
-	if _, err := conn.ExecContext(ctx, sqliteSchema); err != nil {
+	var userVersion int
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
 		return true, err
 	}
-	if err := ensureM4SchemaColumnsConn(ctx, conn); err != nil {
-		return true, err
+	if userVersion > currentSQLiteSchemaVersion {
+		return false, security.InvalidInputError("sqlite database schema version is newer than this oap binary")
 	}
+
+	if userVersion < 1 {
+		if _, err := conn.ExecContext(ctx, sqliteSchema); err != nil {
+			return true, err
+		}
+		if err := ensureM4SchemaColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
+			return true, err
+		}
+		userVersion = 1
+	}
+	if userVersion < 2 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV2); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+			return true, err
+		}
+		userVersion = 2
+	}
+	if userVersion < 3 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV3); err != nil {
+			return true, err
+		}
+		if err := ensureM7V3ColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 3`); err != nil {
+			return true, err
+		}
+		userVersion = 3
+	}
+	if userVersion < 4 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV4); err != nil {
+			return true, err
+		}
+		if err := ensureM7V4ColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 4`); err != nil {
+			return true, err
+		}
+		userVersion = 4
+	}
+	if userVersion < 5 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV5); err != nil {
+			return true, err
+		}
+		if err := ensureM7V5ColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 5`); err != nil {
+			return true, err
+		}
+	}
+
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return true, err
 	}
@@ -378,6 +533,160 @@ func ensureM4SchemaColumnsConn(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
+func ensureM7V3ColumnsConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(queued_jobs)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, m := range []struct {
+		col  string
+		stmt string
+	}{
+		{"lease_expires_at_ns", `ALTER TABLE queued_jobs ADD COLUMN lease_expires_at_ns INTEGER NOT NULL DEFAULT 0`},
+		{"last_worker_event_seq", `ALTER TABLE queued_jobs ADD COLUMN last_worker_event_seq INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !cols[m.col] {
+			if _, err := conn.ExecContext(ctx, m.stmt); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func ensureM7V4ColumnsConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(runs)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if !cols["usage_json"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE runs ADD COLUMN usage_json TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureM7V5ColumnsConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(publications)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, m := range []struct {
+		col  string
+		stmt string
+	}{
+		{"gate_kind", `ALTER TABLE publications ADD COLUMN gate_kind TEXT NOT NULL DEFAULT ''`},
+		{"policy_digest", `ALTER TABLE publications ADD COLUMN policy_digest TEXT NOT NULL DEFAULT ''`},
+		{"canonical_target", `ALTER TABLE publications ADD COLUMN canonical_target TEXT NOT NULL DEFAULT ''`},
+		{"api_base_url", `ALTER TABLE publications ADD COLUMN api_base_url TEXT NOT NULL DEFAULT ''`},
+		{"records_dir", `ALTER TABLE publications ADD COLUMN records_dir TEXT NOT NULL DEFAULT ''`},
+		{"verify_commands_json", `ALTER TABLE publications ADD COLUMN verify_commands_json TEXT NOT NULL DEFAULT ''`},
+		{"verify_runner", `ALTER TABLE publications ADD COLUMN verify_runner TEXT NOT NULL DEFAULT ''`},
+		{"lock_owner", `ALTER TABLE publications ADD COLUMN lock_owner TEXT NOT NULL DEFAULT ''`},
+		{"lock_expires_at_ns", `ALTER TABLE publications ADD COLUMN lock_expires_at_ns INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !cols[m.col] {
+			if _, err := conn.ExecContext(ctx, m.stmt); err != nil {
+				return err
+			}
+		}
+	}
+
+	jobRows, err := conn.QueryContext(ctx, `PRAGMA table_info(queued_jobs)`)
+	if err != nil {
+		return err
+	}
+	jobCols := make(map[string]bool)
+	for jobRows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := jobRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = jobRows.Close()
+			return scanErr
+		}
+		jobCols[name] = true
+	}
+	if err := jobRows.Err(); err != nil {
+		_ = jobRows.Close()
+		return err
+	}
+	_ = jobRows.Close()
+	if !jobCols["last_delivered_steer_seq"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE queued_jobs ADD COLUMN last_delivered_steer_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func isSQLiteBusyErr(err error) bool {
 	if err == nil {
 		return false
@@ -466,8 +775,26 @@ func (s *SQLiteStore) checkFieldsAndMapSecrets(fields []string, m map[string]str
 	return string(raw), nil
 }
 
-func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, error) {
-	return s.checkFieldsAndMapSecrets([]string{run.ID, run.ParentRunID, run.WorkerID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
+func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, string, error) {
+	labelsJSON, err := s.checkFieldsAndMapSecrets([]string{run.ID, run.ParentRunID, run.WorkerID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
+	if err != nil {
+		return "", "", err
+	}
+	var usageJSON string
+	if run.Usage != nil && !run.Usage.IsEmpty() {
+		if err := run.Usage.Validate(); err != nil {
+			return "", "", security.InvalidInputError("invalid run usage summary")
+		}
+		raw, merr := json.Marshal(run.Usage)
+		if merr != nil {
+			return "", "", security.InvalidInputError("cannot encode run usage summary")
+		}
+		if berr := s.backstop.Check(raw); berr != nil {
+			return "", "", berr
+		}
+		usageJSON = string(raw)
+	}
+	return labelsJSON, usageJSON, nil
 }
 
 func (s *SQLiteStore) checkEventSecrets(ev domain.Event) (string, error) {
@@ -500,7 +827,7 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run domain.Run) error {
 	if run.UpdatedAt.IsZero() {
 		run.UpdatedAt = run.CreatedAt
 	}
-	labelsJSON, err := s.checkRunSecrets(run)
+	labelsJSON, usageJSON, err := s.checkRunSecrets(run)
 	if err != nil {
 		return err
 	}
@@ -512,8 +839,8 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run domain.Run) error {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare run artifact directory")
 	}
 
-	const q = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	const q = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err = s.db.ExecContext(ctx, q,
 		run.ID,
 		run.ParentRunID,
@@ -529,6 +856,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		run.CreatedAt.UTC().UnixNano(),
 		run.UpdatedAt.UTC().UnixNano(),
 		labelsJSON,
+		usageJSON,
 	)
 	if err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert run record")
@@ -550,7 +878,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 	if run.UpdatedAt.IsZero() {
 		run.UpdatedAt = time.Now().UTC()
 	}
-	labelsJSON, err := s.checkRunSecrets(run)
+	labelsJSON, usageJSON, err := s.checkRunSecrets(run)
 	if err != nil {
 		return err
 	}
@@ -579,7 +907,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 		return err
 	}
 
-	const q = `UPDATE runs SET parent_run_id=?, depth=?, worker_id=?, mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=? WHERE id=?`
+	const q = `UPDATE runs SET parent_run_id=?, depth=?, worker_id=?, mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=?, usage_json=? WHERE id=?`
 	res, err := tx.ExecContext(ctx, q,
 		run.ParentRunID,
 		run.Depth,
@@ -593,6 +921,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 		run.Summary,
 		run.UpdatedAt.UTC().UnixNano(),
 		labelsJSON,
+		usageJSON,
 		run.ID,
 	)
 	if err != nil {
@@ -618,7 +947,7 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 		return domain.Run{}, false, err
 	}
 
-	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs WHERE id=?`
+	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs WHERE id=?`
 	row := s.db.QueryRowContext(ctx, q, runID)
 	run, err := scanRun(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -627,10 +956,41 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 	if err != nil {
 		return domain.Run{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run record")
 	}
-	if _, serr := s.checkRunSecrets(run); serr != nil {
+	if _, _, serr := s.checkRunSecrets(run); serr != nil {
 		return domain.Run{}, false, serr
 	}
 	return run, true, nil
+}
+
+// SaveRunUsage persists read-only proxy usage telemetry onto an existing Run record.
+func (s *SQLiteStore) SaveRunUsage(ctx context.Context, runID string, usage domain.UsageSummary) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return err
+	}
+	if usage.IsEmpty() {
+		return nil
+	}
+	if err := usage.Validate(); err != nil {
+		return security.InvalidInputError("invalid run usage summary")
+	}
+	raw, err := json.Marshal(usage)
+	if err != nil {
+		return security.InvalidInputError("cannot encode run usage summary")
+	}
+	if err := s.backstop.Check(raw); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, err := s.db.ExecContext(ctx, `UPDATE runs SET usage_json=? WHERE id=?`, string(raw), runID); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run usage summary")
+	}
+	return nil
 }
 
 // ListRuns returns runs ordered newest-first, optionally capped by limit (>0).
@@ -645,9 +1005,9 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, er
 	var rows *sql.Rows
 	var err error
 	if limit > 0 {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
+		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json FROM runs ORDER BY created_at_ns DESC, id DESC`)
+		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs ORDER BY created_at_ns DESC, id DESC`)
 	}
 	if err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query runs")
@@ -660,7 +1020,7 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, er
 		if scanErr != nil {
 			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode run record")
 		}
-		if _, serr := s.checkRunSecrets(r); serr != nil {
+		if _, _, serr := s.checkRunSecrets(r); serr != nil {
 			return nil, serr
 		}
 		out = append(out, r)
@@ -717,7 +1077,17 @@ func (s *SQLiteStore) AppendEvent(ctx context.Context, ev domain.Event) error {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert run event")
 	}
 
-	runDir := s.runArtifactDir(ev.RunID)
+	// Commit authoritative SQLite event row before appending JSONL transcript mirror
+	// so a crash or rolled-back transaction never leaves duplicate lines in transcript.jsonl.
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit run event")
+	}
+	_ = s.appendTranscriptLine(ev.RunID, line)
+	return nil
+}
+
+func (s *SQLiteStore) appendTranscriptLine(runID string, line []byte) error {
+	runDir := s.runArtifactDir(runID)
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare transcript directory")
 	}
@@ -732,23 +1102,38 @@ func (s *SQLiteStore) AppendEvent(ctx context.Context, ev domain.Event) error {
 	if werr != nil || serr != nil || cerr != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot append transcript line")
 	}
-	if err := tx.Commit(); err != nil {
-		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit run event")
-	}
 	return nil
 }
 
 // ListEvents returns chronological events for runID strictly after afterSeq.
 func (s *SQLiteStore) ListEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.Event, error) {
+	return s.ListEventsPage(ctx, runID, afterSeq, 0)
+}
+
+// ListEventsPage returns up to limit chronological events (or all when limit==0)
+// for runID strictly after afterSeq, pushing LIMIT directly into SQLite.
+func (s *SQLiteStore) ListEventsPage(ctx context.Context, runID string, afterSeq int64, limit int) ([]domain.Event, error) {
 	if s == nil || s.db == nil {
 		return nil, security.InvalidInputError("store is not initialized")
 	}
 	if err := validateRunID(runID); err != nil {
 		return nil, err
 	}
+	if limit < 0 {
+		return nil, security.InvalidInputError("events limit must be non-negative")
+	}
 
-	const q = `SELECT id, run_id, seq, type, ts_ns, summary, metadata_json FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC`
-	rows, err := s.db.QueryContext(ctx, q, runID, afterSeq)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if limit > 0 {
+		const qLim = `SELECT id, run_id, seq, type, ts_ns, summary, metadata_json FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT ?`
+		rows, err = s.db.QueryContext(ctx, qLim, runID, afterSeq, limit)
+	} else {
+		const q = `SELECT id, run_id, seq, type, ts_ns, summary, metadata_json FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC`
+		rows, err = s.db.QueryContext(ctx, q, runID, afterSeq)
+	}
 	if err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query run events")
 	}
@@ -806,22 +1191,27 @@ func (s *SQLiteStore) SaveDiff(ctx context.Context, runID string, patch []byte) 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := s.saveDiffArtifactTx(ctx, tx, runID, patch, time.Now().UTC()); err != nil {
+	if err := s.saveDiffRowTx(ctx, tx, runID, patch, time.Now().UTC()); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit diff record")
 	}
-	return nil
+	// Materialize diff.patch strictly AFTER SQLite commit so a rolled-back transaction
+	// never exposes an uncommitted diff artifact on disk.
+	return s.materializeDiffArtifact(runID, patch)
 }
 
-func (s *SQLiteStore) saveDiffArtifactTx(ctx context.Context, tx *sql.Tx, runID string, patch []byte, at time.Time) error {
+func (s *SQLiteStore) saveDiffRowTx(ctx context.Context, tx *sql.Tx, runID string, patch []byte, at time.Time) error {
 	const q = `INSERT INTO diffs (run_id, patch, updated_at_ns) VALUES (?, ?, ?)
 ON CONFLICT(run_id) DO UPDATE SET patch=excluded.patch, updated_at_ns=excluded.updated_at_ns`
 	if _, err := tx.ExecContext(ctx, q, runID, patch, at.UTC().UnixNano()); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save run diff")
 	}
+	return nil
+}
 
+func (s *SQLiteStore) materializeDiffArtifact(runID string, patch []byte) error {
 	runDir := s.runArtifactDir(runID)
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare diff directory")
@@ -895,6 +1285,7 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 		createdNs  int64
 		updatedNs  int64
 		labelsJSON string
+		usageJSON  string
 	)
 	if err := rs.Scan(
 		&r.ID,
@@ -911,6 +1302,7 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 		&createdNs,
 		&updatedNs,
 		&labelsJSON,
+		&usageJSON,
 	); err != nil {
 		return domain.Run{}, err
 	}
@@ -922,6 +1314,13 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 		if err := json.Unmarshal([]byte(labelsJSON), &r.Labels); err != nil {
 			return domain.Run{}, err
 		}
+	}
+	if strings.TrimSpace(usageJSON) != "" {
+		var u domain.UsageSummary
+		if err := json.Unmarshal([]byte(usageJSON), &u); err != nil {
+			return domain.Run{}, err
+		}
+		r.Usage = &u
 	}
 	return r, nil
 }
@@ -1196,7 +1595,8 @@ func (s *SQLiteStore) RecordOutboundEvent(ctx context.Context, channel, kind, ru
 	return nil
 }
 
-// CountOutboundEventsSince counts recorded outbound events on channel with timestamp >= since.
+// CountOutboundEventsSince counts recorded outbound events plus active in-flight
+// publish reservations on channel with timestamp >= since.
 func (s *SQLiteStore) CountOutboundEventsSince(ctx context.Context, channel string, since time.Time) (int, error) {
 	if s == nil || s.db == nil {
 		return 0, security.InvalidInputError("store is not initialized")
@@ -1205,14 +1605,21 @@ func (s *SQLiteStore) CountOutboundEventsSince(ctx context.Context, channel stri
 	if channel == "" {
 		return 0, security.InvalidInputError("outbound channel must not be empty")
 	}
-	var count int
+	sinceNs := since.UTC().UnixNano()
+	var eventsCount, reservedCount int
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM outbound_events WHERE channel=? AND ts_ns>=?`,
-		channel, since.UTC().UnixNano(),
-	).Scan(&count); err != nil {
+		`SELECT COUNT(*) FROM outbound_events WHERE channel=? AND ts_ns>?`,
+		channel, sinceNs,
+	).Scan(&eventsCount); err != nil {
 		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count outbound events")
 	}
-	return count, nil
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM publish_reservations WHERE channel=? AND status='reserved' AND created_at_ns>?`,
+		channel, sinceNs,
+	).Scan(&reservedCount); err != nil {
+		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot count publish reservations")
+	}
+	return eventsCount + reservedCount, nil
 }
 
 // GetGateStats aggregates gate counts and meat_proxy metrics, optionally filtered by runID.

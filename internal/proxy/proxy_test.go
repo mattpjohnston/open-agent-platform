@@ -1497,6 +1497,40 @@ func TestHardeningAllowlistYAMLConfigSpendCapsAuditAndSemaphore(t *testing.T) {
 	})
 }
 
+func TestNewServerRejectsInvalidProviderKinds(t *testing.T) {
+	baseSock := filepath.Join(t.TempDir(), "u.sock")
+	cases := []struct {
+		name  string
+		kinds map[string]string
+	}{
+		{name: "unknown_kind", kinds: map[string]string{"corp-gw": "typo"}},
+		{name: "empty_key", kinds: map[string]string{"": "openai"}},
+		{name: "invalid_key_chars", kinds: map[string]string{"bad,name": "openai"}},
+		{name: "conflicting_case_keys", kinds: map[string]string{"MyGW": "openai", "mygw": "anthropic"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := proxy.NewServer(proxy.ServerConfig{
+				SocketPath:         filepath.Join(t.TempDir(), "p.sock"),
+				UpstreamSocketPath: baseSock,
+				ProviderKinds:      tc.kinds,
+			})
+			if !errors.Is(err, security.ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput for %s (%v), got %v", tc.name, tc.kinds, err)
+			}
+		})
+	}
+
+	srv, err := proxy.NewServer(proxy.ServerConfig{
+		SocketPath:         filepath.Join(t.TempDir(), "ok.sock"),
+		UpstreamSocketPath: baseSock,
+		ProviderKinds:      map[string]string{"Corp-GW": "Anthropic"},
+	})
+	if err != nil || srv == nil {
+		t.Fatalf("expected normalized valid provider kinds to succeed, got srv=%v err=%v", srv, err)
+	}
+}
+
 func synthCharsProxy(t *testing.T, n int) string {
 	t.Helper()
 	b := make([]byte, n)

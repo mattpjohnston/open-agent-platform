@@ -1,3 +1,12 @@
+export interface UsageSummaryRecord {
+  requests?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  estimated_usd?: number;
+  providers?: string[];
+  last_model?: string;
+}
+
 export interface RunRecord {
   id: string;
   parent_run_id?: string;
@@ -10,6 +19,7 @@ export interface RunRecord {
   runner?: string;
   exit_code?: number;
   summary?: string;
+  usage?: UsageSummaryRecord;
   created_at: string;
   updated_at: string;
   labels?: Record<string, string>;
@@ -90,6 +100,7 @@ export interface BenchVariantResultRecord {
   exit_code: number;
   duration_ms: number;
   diff_bytes: number;
+  usage?: UsageSummaryRecord;
   verdict: "PASS" | "AMBIGUOUS" | "FAIL";
   gate_id?: string;
   scorers?: ScorerResultRecord[];
@@ -239,6 +250,24 @@ export function listBenchmarks(runId?: string, limit = 50, token?: string): Prom
 
 export function getBenchmark(benchId: string, token?: string): Promise<BenchReportRecord> {
   return apiFetch<BenchReportRecord>(`/api/v1/benchmarks/${encodeURIComponent(benchId)}`, undefined, token);
+}
+
+export async function getBenchVariantDiff(benchId: string, variant: string, token?: string): Promise<string> {
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(
+    `/api/v1/benchmarks/${encodeURIComponent(benchId)}/variants/${encodeURIComponent(variant)}/diff`,
+    { credentials: "same-origin", headers },
+  );
+  if (resp.status === 404) {
+    return "";
+  }
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  return resp.text();
 }
 
 export async function streamRunEvents(

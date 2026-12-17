@@ -270,6 +270,16 @@ func TestSecretBackstopEdgeCasesAndKVNestedNoBypass(t *testing.T) {
 		{name: "mixed_pct_and_plus_pem_1", input: "pem=-----" + "BEGIN%20RSA+PRIVATE+KEY-----", rule: "pem_private_key"},
 		{name: "mixed_pct_and_plus_pem_2", input: "pem=-----" + "BEGIN+RSA+PRIVATE%20KEY-----", rule: "pem_private_key"},
 		{name: "mixed_space_and_plus_pem", input: "pem=-----" + "BEGIN RSA+PRIVATE+KEY-----", rule: "pem_private_key"},
+		// M7: delimiter-aware percent window edge cases (multi-KB JWTs, spaced/quoted keys, escaped JSON).
+		{name: "pct_3kb_jwt_start_escape", input: "%65yJ" + strings.Repeat("A", 1400) + ".eyJ" + strings.Repeat("B", 1400) + "." + strings.Repeat("C", 40), rule: "jwt"},
+		{name: "pct_3kb_jwt_mid_dot_escape", input: "eyJ" + strings.Repeat("A", 1400) + "%2EeyJ" + strings.Repeat("B", 1400) + "." + strings.Repeat("C", 40), rule: "jwt"},
+		{name: "pct_3kb_jwt_tail_escape", input: "eyJ" + strings.Repeat("A", 1400) + ".eyJ" + strings.Repeat("B", 1400) + "%2E" + strings.Repeat("C", 40), rule: "jwt"},
+		{name: "pct_bearer_prefix_spaced", input: "Be%61rer   " + bearerSec, rule: "bearer_token"},
+		{name: "pct_bearer_value_spaced", input: "Bearer   %41" + bearerSec, rule: "bearer_token"},
+		{name: "pct_kv_key_quoted_json", input: `{"api_%6bey": "` + kvSec + `"}`, rule: "kv_secret"},
+		{name: "pct_kv_val_quoted_json", input: `{"api_key": "%53` + kvSec + `"}`, rule: "kv_secret"},
+		{name: "pct_kv_escaped_json_key", input: `\"api_%6bey\": \"` + kvSec + `\"`, rule: "kv_secret"},
+		{name: "pct_kv_escaped_json_val", input: `\"api_key\": \"%53` + kvSec + `\"`, rule: "kv_secret"},
 	}
 
 	for _, tc := range cases {
@@ -419,6 +429,16 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 			buf:      append(append(append([]byte("api_key"), bytes.Repeat([]byte("+"), oneMB-64)...), '='), []byte("+"+tailToken)...),
 			wantFind: true,
 		},
+		{
+			name:     "repeated_hyphen_eyJ_1mb",
+			buf:      bytes.Repeat([]byte("-eyJ"), oneMB/4),
+			wantFind: false,
+		},
+		{
+			name:     "repeated_dot_eyJ_1mb",
+			buf:      bytes.Repeat([]byte(".eyJ"), oneMB/4),
+			wantFind: false,
+		},
 	}
 
 	const runs = 7
@@ -465,5 +485,108 @@ func BenchmarkSecretBackstop1MB(b *testing.B) {
 		if backstop.HasSecret(payload) {
 			b.Fatal("unexpected match")
 		}
+	}
+}
+
+func BenchmarkSecretBackstopAdversarial1MB(b *testing.B) {
+	backstop := security.NewSecretBackstop()
+	const oneMB = 1 << 20
+	cases := []struct {
+		name string
+		buf  []byte
+	}{
+		{
+			name: "periodic_pct_url_dense_matches",
+			buf:  bytes.Repeat(append(bytes.Repeat([]byte("ab://c:123456@d "), 3800/16), []byte("%20")...), oneMB/3800),
+		},
+		{
+			name: "pct_plus_dense_kv_matches",
+			buf:  append([]byte("%20+"), bytes.Repeat([]byte("api_key=AbCdEfGh12345678 "), (oneMB-4)/25)...),
+		},
+		{
+			name: "all_hints_percent_and_plus_separators",
+			buf:  bytes.Repeat([]byte("ghp_%20+sk-%20+AKIA+AIza+ya29.+xoxb-+eyJ+PRIVATE+KEY-----%20"), oneMB/60),
+		},
+		{
+			name: "api_key_1mb_plus_eq",
+			buf:  append(append([]byte("api_key"), bytes.Repeat([]byte("+"), oneMB-8)...), '='),
+		},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.buf)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_ = backstop.Scan(tc.buf)
+			}
+		})
+	}
+}
+
+func TestSecretBackstopLargeBareJWT(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+	header := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9"
+	largePayload := "eyJ" + strings.Repeat("AbCdEfGh0123456789_-", 300) // >6 KiB bare JWT payload
+	sig := strings.Repeat("SigPart012", 4)
+	largeJWT := header + "." + largePayload + "." + sig
+
+	input := []byte("prefix " + largeJWT + " suffix")
+	if err := backstop.Check(input); !errors.Is(err, security.ErrSecretDetected) {
+		t.Fatalf("expected >4KiB bare JWT to be detected, got %v", err)
+	}
+	matches := backstop.Scan(input)
+	foundJWT := false
+	for _, m := range matches {
+		if m.Rule == "jwt" && m.Length == len(largeJWT) {
+			foundJWT = true
+		}
+	}
+	if !foundJWT {
+		t.Fatalf("expected jwt match covering full %d-byte bare JWT, got %+v", len(largeJWT), matches)
+	}
+}
+
+func TestSecretBackstopScanManyShortBase64RunsLinear(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+	tok := "gh" + "p_" + synthChars(t, charsetAlphaNum, 36)
+	b64Tok := base64.StdEncoding.EncodeToString([]byte(tok))
+
+	// Build ~1 MiB containing thousands of independent short Base64 runs, each decoding to a match.
+	const runCount = 12000
+	var buf bytes.Buffer
+	buf.Grow(runCount * (len(b64Tok) + 1))
+	wantOffsets := make([]int, 0, runCount)
+	for i := 0; i < runCount; i++ {
+		wantOffsets = append(wantOffsets, buf.Len())
+		buf.WriteString(b64Tok)
+		buf.WriteByte(' ')
+	}
+	payload := buf.Bytes()
+
+	start := time.Now()
+	matches := backstop.Scan(payload)
+	elapsed := time.Since(start)
+
+	ghMatches := make([]security.Match, 0, runCount)
+	for _, m := range matches {
+		if m.Encoding == "base64" && m.Rule == "github_pat_classic" {
+			ghMatches = append(ghMatches, m)
+		}
+	}
+	if len(ghMatches) != runCount {
+		t.Fatalf("expected %d base64 github_pat_classic matches, got %d", runCount, len(ghMatches))
+	}
+	for i := range wantOffsets {
+		if ghMatches[i].Offset != wantOffsets[i] {
+			t.Fatalf("match[%d] offset=%d, want %d", i, ghMatches[i].Offset, wantOffsets[i])
+		}
+	}
+	budget := 250 * time.Millisecond
+	if raceEnabled {
+		budget = 1500 * time.Millisecond
+	}
+	if elapsed > budget {
+		t.Fatalf("Scan over %d short Base64 matched runs (%d bytes) took %s > %s", runCount, len(payload), elapsed, budget)
 	}
 }

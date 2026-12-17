@@ -202,7 +202,7 @@ var (
 		"ExtractDiff": true, "Destroy": true, "SendInput": true, "Events": true,
 		"Stop": true, "Rewrite": true, "AllowedPath": true, "ParseUsage": true,
 		"CreateRun": true, "UpdateRun": true, "GetRun": true, "ListRuns": true,
-		"AppendEvent": true, "ListEvents": true, "SaveDiff": true, "GetDiff": true,
+		"AppendEvent": true, "ListEvents": true, "ListEventsPage": true, "SaveDiff": true, "GetDiff": true,
 		"CreateGate": true, "GetGate": true, "ListGates": true, "ResolveGate": true,
 		"CountPendingGates": true, "RecordOutboundEvent": true, "CountOutboundEventsSince": true,
 		"GetGateStats": true,
@@ -218,7 +218,15 @@ var (
 		"ServeHTTP":   true,
 		"VerifyToken": true, "Score": true, "Replay": true,
 		"SaveSnapshot": true, "GetSnapshot": true,
-		"SaveBenchReport": true, "GetBenchReport": true, "ListBenchReports": true,
+		"SaveBenchReport": true, "SaveBenchReportWithDiffs": true, "GetBenchReport": true, "ListBenchReports": true,
+		"SaveBenchVariantDiff": true, "GetBenchVariantDiff": true, "SaveRunUsage": true,
+		"CreateGateIfCapacity": true, "ReservePublish": true, "FinalizePublishReservation": true,
+		"UpsertPublication": true, "BeginPublicationAttempt": true, "TransitionPublication": true, "RenewPublicationLock": true, "ReleasePublicationLock": true,
+		"GetPublicationByID": true, "GetPublicationByIntent": true, "ListPublications": true,
+		"InspectBranch": true, "FindOpenPR": true,
+		"ArmUnboundedLeases": true, "SetWorkerLeasesExpiry": true, "ResumeWorkerLeases": true, "ExpireStaleLeases": true,
+		"AppendWorkerEventDedup": true, "BlockLeasedRun": true, "AckWorkerSteer": true, "GetLeasedDeliveredSteerSeq": true,
+		"IsAuthRevoked": true, "RecordAuthRevocation": true, "ConsumeAuthOnce": true,
 	}
 
 	// Production code must never extract raw canary tokens; Token() is intentionally scoped to test fixtures.

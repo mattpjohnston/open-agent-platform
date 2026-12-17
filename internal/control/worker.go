@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -30,6 +35,8 @@ const (
 	defaultChoreTimeout       = 10 * time.Minute
 	defaultChoreMaxRequests   = 200
 	maxCancelledLeaseCacheLen = 256
+	maxPendingWorkerEvents    = 2048
+	connectedBackpressureWait = 500 * time.Millisecond
 )
 
 // JobExecution represents a single running job managed on an outbound worker.
@@ -59,22 +66,52 @@ type WorkerConfig struct {
 	HTTPClient        *http.Client
 }
 
-type activeWorkerJob struct {
+type bufferedWorkerEvent struct {
+	seq   int64
+	event domain.Event
+}
+
+type workerLease struct {
+	runID   string
 	leaseID string
 	cancel  context.CancelFunc
 	steerCh chan domain.SteerMessage
+
+	running                     bool
+	resumed                     bool
+	started                     bool
+	sentStart                   bool
+	startAcked                  bool
+	startAckedCh                chan struct{}
+	acceptedSteerEpoch          map[int64]uint64
+	deliveredSteers             map[int64]bool
+	steerEpoch                  uint64
+	contiguousDeliveredSteerSeq int64
+	pendingSteerAcks            []JobAck
+	nextEventSeq                int64
+	ackedEventSeq               int64
+	sentEventSeq                int64
+	droppedEvents               int64
+	pendingEvents               []bufferedWorkerEvent
+	pendingResult               *JobResult
+	sentResult                  bool
 }
 
 // Worker connects outbound over WebSocket to ServerURL, executes jobs concurrently,
 // streams events & verified diffs back to the server, and relays incoming steer commands.
 type Worker struct {
-	cfg      WorkerConfig
-	wsURL    string
-	backstop *security.SecretBackstop
-	sem      chan struct{}
+	cfg           WorkerConfig
+	wsURL         string
+	backstop      *security.SecretBackstop
+	sem           chan struct{}
+	jobsWG        sync.WaitGroup
+	outboxCh      chan struct{}
+	outboxSpaceCh chan struct{}
 
 	mu              sync.Mutex
-	activeJobs      map[string]activeWorkerJob
+	connected       bool
+	leases          map[string]*workerLease
+	activeByRun     map[string]*workerLease
 	cancelledLeases map[string]time.Time
 }
 
@@ -112,9 +149,202 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		wsURL:           wsURL,
 		backstop:        backstop,
 		sem:             make(chan struct{}, cfg.MaxConcurrent),
-		activeJobs:      make(map[string]activeWorkerJob),
+		outboxCh:        make(chan struct{}, 1),
+		outboxSpaceCh:   make(chan struct{}, 1),
+		leases:          make(map[string]*workerLease),
+		activeByRun:     make(map[string]*workerLease),
 		cancelledLeases: make(map[string]time.Time),
 	}, nil
+}
+
+func workerLeaseKey(runID, leaseID string) string {
+	if leaseID != "" {
+		return leaseID
+	}
+	return runID
+}
+
+func (w *Worker) signalOutbox() {
+	select {
+	case w.outboxCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Worker) signalOutboxSpace() {
+	select {
+	case w.outboxSpaceCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Worker) enqueueLeaseEvent(ctx context.Context, lease *workerLease, ev domain.Event, allowBackpressure bool) {
+	if lease == nil {
+		return
+	}
+	key := workerLeaseKey(lease.runID, lease.leaseID)
+	deadline := time.Now().Add(connectedBackpressureWait)
+
+	for {
+		w.mu.Lock()
+		if w.leases[key] != lease {
+			w.mu.Unlock()
+			return
+		}
+		realCount := len(lease.pendingEvents)
+		if realCount > 0 && lease.pendingEvents[0].event.Type == "events.dropped" {
+			realCount--
+		}
+		if allowBackpressure && w.connected && ctx.Err() == nil && realCount >= maxPendingWorkerEvents && time.Now().Before(deadline) {
+			w.mu.Unlock()
+			w.signalOutbox()
+			wait := time.Until(deadline)
+			if wait > 25*time.Millisecond {
+				wait = 25 * time.Millisecond
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-w.outboxSpaceCh:
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			timer.Stop()
+			continue
+		}
+
+		lease.nextEventSeq++
+		if realCount >= maxPendingWorkerEvents {
+			lease.droppedEvents++
+			var evictedSeq int64
+			if len(lease.pendingEvents) > 0 && lease.pendingEvents[0].event.Type == "events.dropped" {
+				if len(lease.pendingEvents) > 1 {
+					evictedSeq = lease.pendingEvents[1].seq
+					lease.pendingEvents = append(lease.pendingEvents[:1], lease.pendingEvents[2:]...)
+				} else {
+					evictedSeq = lease.pendingEvents[0].seq
+				}
+				lease.pendingEvents[0] = bufferedWorkerEvent{
+					seq: evictedSeq,
+					event: domain.Event{
+						RunID:     lease.runID,
+						Type:      "events.dropped",
+						Timestamp: time.Now().UTC(),
+						Summary:   fmt.Sprintf("%d worker events dropped due to outbox backpressure", lease.droppedEvents),
+						Metadata:  map[string]string{"dropped": strconv.FormatInt(lease.droppedEvents, 10)},
+					},
+				}
+			} else if len(lease.pendingEvents) > 0 {
+				evictedSeq = lease.pendingEvents[0].seq
+				marker := bufferedWorkerEvent{
+					seq: evictedSeq,
+					event: domain.Event{
+						RunID:     lease.runID,
+						Type:      "events.dropped",
+						Timestamp: time.Now().UTC(),
+						Summary:   fmt.Sprintf("%d worker events dropped due to outbox backpressure", lease.droppedEvents),
+						Metadata:  map[string]string{"dropped": strconv.FormatInt(lease.droppedEvents, 10)},
+					},
+				}
+				lease.pendingEvents[0] = marker
+			}
+			if evictedSeq > 0 && lease.sentEventSeq >= evictedSeq && evictedSeq > lease.ackedEventSeq {
+				lease.sentEventSeq = evictedSeq - 1
+			}
+		}
+		lease.pendingEvents = append(lease.pendingEvents, bufferedWorkerEvent{
+			seq:   lease.nextEventSeq,
+			event: ev,
+		})
+		w.mu.Unlock()
+		w.signalOutbox()
+		return
+	}
+}
+
+func (w *Worker) markLeaseStarted(lease *workerLease) {
+	w.mu.Lock()
+	if lease != nil && w.leases[workerLeaseKey(lease.runID, lease.leaseID)] == lease {
+		lease.started = true
+	}
+	w.mu.Unlock()
+	w.signalOutbox()
+}
+
+func (w *Worker) completeLease(lease *workerLease, res JobResult) {
+	w.mu.Lock()
+	if lease != nil && w.leases[workerLeaseKey(lease.runID, lease.leaseID)] == lease {
+		resCopy := res
+		lease.running = false
+		lease.pendingResult = &resCopy
+		lease.sentResult = false
+	}
+	w.mu.Unlock()
+	w.signalOutbox()
+}
+
+func (w *Worker) drainOutboxBatch() []WSMessage {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if len(w.leases) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(w.leases))
+	for k := range w.leases {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var msgs []WSMessage
+	for _, k := range keys {
+		l := w.leases[k]
+		if !l.resumed {
+			continue
+		}
+		if l.started && !l.sentStart {
+			msgs = append(msgs, WSMessage{
+				Type:    wsMsgJobStart,
+				RunID:   l.runID,
+				LeaseID: l.leaseID,
+			})
+			l.sentStart = true
+		}
+		if len(l.pendingSteerAcks) > 0 {
+			for i := range l.pendingSteerAcks {
+				ackCopy := l.pendingSteerAcks[i]
+				msgs = append(msgs, WSMessage{
+					Type:    wsMsgJobAck,
+					LeaseID: l.leaseID,
+					Ack:     &ackCopy,
+				})
+			}
+			l.pendingSteerAcks = nil
+		}
+		for i := range l.pendingEvents {
+			be := l.pendingEvents[i]
+			if be.seq <= l.sentEventSeq {
+				continue
+			}
+			evCopy := be.event
+			msgs = append(msgs, WSMessage{
+				Type:     wsMsgJobEvent,
+				LeaseID:  l.leaseID,
+				EventSeq: be.seq,
+				Event:    &evCopy,
+			})
+			l.sentEventSeq = be.seq
+		}
+		if l.pendingResult != nil && !l.sentResult {
+			resCopy := *l.pendingResult
+			msgs = append(msgs, WSMessage{
+				Type:    wsMsgJobResult,
+				LeaseID: l.leaseID,
+				Result:  &resCopy,
+			})
+			l.sentResult = true
+		}
+	}
+	return msgs
 }
 
 func cancelledLeaseKey(runID, leaseID string) string {
@@ -185,10 +415,15 @@ func normalizeWorkerWSURL(raw string) (string, error) {
 }
 
 // Start maintains an outbound WebSocket session with the control server until ctx cancels.
+// In-flight jobs survive transient WebSocket disconnects and server restarts within the
+// server's lease grace window, and drain cleanly when ctx cancels.
 func (w *Worker) Start(ctx context.Context) error {
+	defer w.jobsWG.Wait()
+
 	delay := w.cfg.ReconnectDelay
 	for ctx.Err() == nil {
-		if sessionErr := w.runSession(ctx); sessionErr == nil {
+		connected, sessionErr := w.runSession(ctx)
+		if sessionErr == nil || connected {
 			delay = w.cfg.ReconnectDelay
 		}
 		timer := time.NewTimer(delay)
@@ -208,7 +443,7 @@ func (w *Worker) Start(ctx context.Context) error {
 	return nil
 }
 
-func (w *Worker) runSession(ctx context.Context) error {
+func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 	dialOpts := &websocket.DialOptions{
 		HTTPClient: w.cfg.HTTPClient,
 	}
@@ -218,19 +453,19 @@ func (w *Worker) runSession(ctx context.Context) error {
 		}
 	}
 
-	conn, resp, err := websocket.Dial(ctx, w.wsURL, dialOpts)
+	conn, resp, err := websocket.Dial(workerCtx, w.wsURL, dialOpts)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	conn.SetReadLimit(MaxWSFrameBytes)
 	defer func() {
 		_ = conn.Close(websocket.StatusNormalClosure, "worker stopping")
 	}()
 
-	sessCtx, sessCancel := context.WithCancel(ctx)
+	sessCtx, sessCancel := context.WithCancel(workerCtx)
 	defer sessCancel()
 
 	var writeMu sync.Mutex
@@ -246,21 +481,51 @@ func (w *Worker) runSession(ctx context.Context) error {
 		return conn.Write(writeCtx, websocket.MessageText, raw)
 	}
 
+	w.mu.Lock()
+	claims := make([]ActiveLeaseClaim, 0, len(w.leases))
+	activeRuns := 0
+	for _, l := range w.leases {
+		l.resumed = false
+		if l.leaseID != "" {
+			claims = append(claims, ActiveLeaseClaim{RunID: l.runID, LeaseID: l.leaseID})
+		}
+		if l.running || l.pendingResult != nil {
+			activeRuns++
+		}
+	}
+	w.mu.Unlock()
+	sort.Slice(claims, func(i, j int) bool { return claims[i].LeaseID < claims[j].LeaseID })
+
 	info := domain.WorkerInfo{
 		ID:            w.cfg.ID,
 		Labels:        maps.Clone(w.cfg.Labels),
 		Status:        "online",
+		ActiveRuns:    activeRuns,
 		MaxConcurrent: w.cfg.MaxConcurrent,
 		ConnectedAt:   time.Now().UTC(),
 	}
-	if err := sendMsg(WSMessage{Type: wsMsgWorkerRegister, Worker: &info}); err != nil {
-		return err
+	if err := sendMsg(WSMessage{
+		Type:         wsMsgWorkerRegister,
+		Worker:       &info,
+		ActiveLeases: claims,
+	}); err != nil {
+		return false, err
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(1)
+	w.mu.Lock()
+	w.connected = true
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.connected = false
+		w.mu.Unlock()
+		w.signalOutboxSpace()
+	}()
+
+	var sessWG sync.WaitGroup
+	sessWG.Add(1)
 	go func() {
-		defer wg.Done()
+		defer sessWG.Done()
 		ticker := time.NewTicker(w.cfg.HeartbeatInterval)
 		defer ticker.Stop()
 		for {
@@ -269,7 +534,7 @@ func (w *Worker) runSession(ctx context.Context) error {
 				return
 			case now := <-ticker.C:
 				w.mu.Lock()
-				activeCount := len(w.activeJobs)
+				activeCount := len(w.leases)
 				w.mu.Unlock()
 				hb := domain.WorkerInfo{
 					ID:              w.cfg.ID,
@@ -287,13 +552,48 @@ func (w *Worker) runSession(ctx context.Context) error {
 		}
 	}()
 
-	defer wg.Wait()
+	sessWG.Add(1)
+	go func() {
+		defer sessWG.Done()
+		flush := func() bool {
+			for {
+				batch := w.drainOutboxBatch()
+				if len(batch) == 0 {
+					return true
+				}
+				for _, m := range batch {
+					if serr := sendMsg(m); serr != nil {
+						sessCancel()
+						return false
+					}
+				}
+			}
+		}
+		if !flush() {
+			return
+		}
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-w.outboxCh:
+				if !flush() {
+					return
+				}
+			}
+		}
+	}()
+
+	defer sessWG.Wait()
 
 	for {
 		raw, rerr := readWSText(sessCtx, conn)
 		if rerr != nil {
 			sessCancel()
-			return rerr
+			if websocket.CloseStatus(rerr) == websocket.StatusPolicyViolation {
+				return false, rerr
+			}
+			return true, rerr
 		}
 		if berr := w.backstop.Check(raw); berr != nil {
 			continue
@@ -303,6 +603,94 @@ func (w *Worker) runSession(ctx context.Context) error {
 			continue
 		}
 		switch msg.Type {
+		case wsMsgLeaseResumeAck:
+			if msg.ResumeAck == nil {
+				continue
+			}
+			var toCancel []context.CancelFunc
+			w.mu.Lock()
+			for _, lid := range msg.ResumeAck.Accepted {
+				if l, ok := w.leases[lid]; ok {
+					l.resumed = true
+					if l.started {
+						l.sentStart = false
+					}
+					// Advance steerEpoch and drop stale per-connection SteerDoneSeq acks from prior
+					// sockets so an in-flight SendSteer finishing before the new connection's replay
+					// arrives can never prematurely evict the new connection's in-flight window.
+					l.steerEpoch++
+					l.pendingSteerAcks = nil
+					if l.contiguousDeliveredSteerSeq > 0 {
+						l.pendingSteerAcks = append(l.pendingSteerAcks, JobAck{
+							RunID:    l.runID,
+							LeaseID:  l.leaseID,
+							SteerSeq: l.contiguousDeliveredSteerSeq,
+						})
+					}
+					l.sentEventSeq = l.ackedEventSeq
+					l.sentResult = false
+				}
+			}
+			for _, lid := range msg.ResumeAck.Rejected {
+				if l, ok := w.leases[lid]; ok {
+					if l.cancel != nil {
+						toCancel = append(toCancel, l.cancel)
+					}
+					delete(w.leases, lid)
+					if w.activeByRun[l.runID] == l {
+						delete(w.activeByRun, l.runID)
+					}
+				}
+			}
+			w.mu.Unlock()
+			for _, fn := range toCancel {
+				fn()
+			}
+			w.signalOutbox()
+
+		case wsMsgJobAck:
+			if msg.Ack == nil {
+				continue
+			}
+			key := workerLeaseKey(msg.Ack.RunID, msg.Ack.LeaseID)
+			freedSpace := false
+			w.mu.Lock()
+			if l, ok := w.leases[key]; ok {
+				if msg.Ack.StartAcked && !l.startAcked {
+					l.startAcked = true
+					if l.startAckedCh != nil {
+						close(l.startAckedCh)
+					}
+				}
+				if msg.Ack.EventSeq > l.ackedEventSeq {
+					l.ackedEventSeq = msg.Ack.EventSeq
+					before := len(l.pendingEvents)
+					kept := l.pendingEvents[:0]
+					for _, be := range l.pendingEvents {
+						if be.seq > l.ackedEventSeq {
+							kept = append(kept, be)
+						} else if be.event.Type == "events.dropped" {
+							l.droppedEvents = 0
+						}
+					}
+					l.pendingEvents = kept
+					if len(kept) < before {
+						freedSpace = true
+					}
+				}
+				if msg.Ack.ResultAcked {
+					delete(w.leases, key)
+					if w.activeByRun[l.runID] == l {
+						delete(w.activeByRun, l.runID)
+					}
+					freedSpace = true
+				}
+			}
+			w.mu.Unlock()
+			if freedSpace {
+				w.signalOutboxSpace()
+			}
+
 		case wsMsgJobAssign:
 			if msg.Job == nil {
 				continue
@@ -311,83 +699,138 @@ func (w *Worker) runSession(ctx context.Context) error {
 			if job.LeaseID == "" {
 				job.LeaseID = msg.LeaseID
 			}
-			jobCtx, jobCancel := context.WithCancel(sessCtx)
+			key := workerLeaseKey(job.RunID, job.LeaseID)
+			jobCtx, jobCancel := context.WithCancel(workerCtx)
 			steerCh := make(chan domain.SteerMessage, 16)
 			w.mu.Lock()
 			if w.consumePreCancelled(job.RunID, job.LeaseID) {
+				lease := &workerLease{
+					runID:   job.RunID,
+					leaseID: job.LeaseID,
+					cancel:  jobCancel,
+					steerCh: steerCh,
+					running: false,
+					resumed: true,
+					pendingResult: &JobResult{
+						RunID:      job.RunID,
+						LeaseID:    job.LeaseID,
+						Status:     domain.RunStatusCancelled,
+						ExitCode:   130,
+						Summary:    "cancelled",
+						FinishedAt: time.Now().UTC(),
+					},
+				}
+				w.leases[key] = lease
 				w.mu.Unlock()
 				jobCancel()
-				wg.Add(1)
-				go func(j QueuedJob) {
-					defer wg.Done()
-					_ = sendMsg(WSMessage{
-						Type:    wsMsgJobResult,
-						LeaseID: j.LeaseID,
-						Result: &JobResult{
-							RunID:      j.RunID,
-							LeaseID:    j.LeaseID,
-							Status:     domain.RunStatusCancelled,
-							ExitCode:   130,
-							Summary:    "cancelled",
-							FinishedAt: time.Now().UTC(),
-						},
-					})
-				}(job)
+				w.signalOutbox()
 				continue
 			}
-			if _, exists := w.activeJobs[job.RunID]; exists {
+			if _, exists := w.activeByRun[job.RunID]; exists {
 				w.mu.Unlock()
 				jobCancel()
 				continue
 			}
-			w.activeJobs[job.RunID] = activeWorkerJob{
-				leaseID: job.LeaseID,
-				cancel:  jobCancel,
-				steerCh: steerCh,
+			lease := &workerLease{
+				runID:              job.RunID,
+				leaseID:            job.LeaseID,
+				cancel:             jobCancel,
+				steerCh:            steerCh,
+				startAckedCh:       make(chan struct{}),
+				acceptedSteerEpoch: make(map[int64]uint64),
+				deliveredSteers:    make(map[int64]bool),
+				running:            true,
+				resumed:            true,
 			}
+			w.leases[key] = lease
+			w.activeByRun[job.RunID] = lease
 			w.mu.Unlock()
-			wg.Add(1)
+			w.jobsWG.Add(1)
 			go func() {
-				defer wg.Done()
-				w.executeAssignedJob(jobCtx, jobCancel, job, steerCh, sendMsg)
+				defer w.jobsWG.Done()
+				w.executeAssignedJob(jobCtx, lease, job)
 			}()
+
 		case wsMsgJobSteer:
 			if msg.Steer == nil {
 				continue
 			}
+			var (
+				shouldEnqueue bool
+				sendAck       bool
+			)
 			w.mu.Lock()
-			active, exists := w.activeJobs[msg.Steer.RunID]
-			w.mu.Unlock()
-			if exists && (msg.LeaseID == "" || active.leaseID == "" || msg.LeaseID == active.leaseID) {
-				select {
-				case active.steerCh <- *msg.Steer:
-				default:
-					runID := msg.Steer.RunID
-					leaseID := msg.LeaseID
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						_ = sendMsg(WSMessage{
-							Type:    wsMsgJobEvent,
-							LeaseID: leaseID,
-							Event: &domain.Event{
-								RunID:   runID,
-								Type:    "steer.failed",
-								Summary: "steer input queue full",
-							},
+			lease, exists := w.activeByRun[msg.Steer.RunID]
+			running := exists && lease.running
+			leaseMatches := running && (msg.LeaseID == "" || lease.leaseID == "" || msg.LeaseID == lease.leaseID)
+			if leaseMatches {
+				if msg.Steer.Seq > 0 {
+					if lease.deliveredSteers[msg.Steer.Seq] || msg.Steer.Seq <= lease.contiguousDeliveredSteerSeq {
+						lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+							RunID:        lease.runID,
+							LeaseID:      lease.leaseID,
+							SteerSeq:     lease.contiguousDeliveredSteerSeq,
+							SteerDoneSeq: msg.Steer.Seq,
 						})
-					}()
+						sendAck = true
+					} else if _, inFlight := lease.acceptedSteerEpoch[msg.Steer.Seq]; inFlight {
+						// Already queued/executing in steerCh from a prior connection; bind its
+						// completion to the current steerEpoch so SteerDoneSeq settles this connection.
+						lease.acceptedSteerEpoch[msg.Steer.Seq] = lease.steerEpoch
+					} else {
+						lease.acceptedSteerEpoch[msg.Steer.Seq] = lease.steerEpoch
+						shouldEnqueue = true
+					}
+				} else {
+					shouldEnqueue = true
 				}
 			}
+			w.mu.Unlock()
+			if sendAck {
+				w.signalOutbox()
+				continue
+			}
+			if shouldEnqueue {
+				select {
+				case lease.steerCh <- *msg.Steer:
+				default:
+					if msg.Steer.Seq > 0 {
+						w.mu.Lock()
+						ep, tracked := lease.acceptedSteerEpoch[msg.Steer.Seq]
+						delete(lease.acceptedSteerEpoch, msg.Steer.Seq)
+						emitDone := tracked && ep == lease.steerEpoch
+						if emitDone {
+							lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+								RunID:        lease.runID,
+								LeaseID:      lease.leaseID,
+								SteerSeq:     lease.contiguousDeliveredSteerSeq,
+								SteerDoneSeq: msg.Steer.Seq,
+							})
+						}
+						w.mu.Unlock()
+						if emitDone {
+							w.signalOutbox()
+						}
+					}
+					w.enqueueLeaseEvent(sessCtx, lease, domain.Event{
+						RunID:   msg.Steer.RunID,
+						Type:    "steer.failed",
+						Summary: "steer input queue full",
+					}, false)
+				}
+			}
+
 		case wsMsgJobCancel:
 			w.mu.Lock()
-			active, exists := w.activeJobs[msg.RunID]
+			lease, exists := w.activeByRun[msg.RunID]
 			if !exists {
 				w.recordPreCancelled(msg.RunID, msg.LeaseID)
 			}
 			w.mu.Unlock()
-			if exists && (msg.LeaseID == "" || active.leaseID == "" || msg.LeaseID == active.leaseID) {
-				active.cancel()
+			if exists && (msg.LeaseID == "" || lease.leaseID == "" || msg.LeaseID == lease.leaseID) {
+				if lease.cancel != nil {
+					lease.cancel()
+				}
 			}
 		}
 	}
@@ -395,30 +838,23 @@ func (w *Worker) runSession(ctx context.Context) error {
 
 func (w *Worker) executeAssignedJob(
 	jobCtx context.Context,
-	jobCancel context.CancelFunc,
+	lease *workerLease,
 	job QueuedJob,
-	steerCh <-chan domain.SteerMessage,
-	sendMsg func(WSMessage) error,
 ) {
 	defer func() {
-		jobCancel()
-		w.mu.Lock()
-		delete(w.activeJobs, job.RunID)
-		w.mu.Unlock()
+		if lease.cancel != nil {
+			lease.cancel()
+		}
 	}()
 
 	sendCancelled := func() {
-		_ = sendMsg(WSMessage{
-			Type:    wsMsgJobResult,
-			LeaseID: job.LeaseID,
-			Result: &JobResult{
-				RunID:      job.RunID,
-				LeaseID:    job.LeaseID,
-				Status:     domain.RunStatusCancelled,
-				ExitCode:   130,
-				Summary:    "cancelled",
-				FinishedAt: time.Now().UTC(),
-			},
+		w.completeLease(lease, JobResult{
+			RunID:      job.RunID,
+			LeaseID:    job.LeaseID,
+			Status:     domain.RunStatusCancelled,
+			ExitCode:   130,
+			Summary:    "cancelled",
+			FinishedAt: time.Now().UTC(),
 		})
 	}
 
@@ -435,26 +871,28 @@ func (w *Worker) executeAssignedJob(
 		return
 	}
 
-	_ = sendMsg(WSMessage{
-		Type:    wsMsgJobStart,
-		RunID:   job.RunID,
-		LeaseID: job.LeaseID,
-	})
+	// Require durable server acknowledgment of job_start (pending -> running) before
+	// launching execution so a lost start frame + lease expiry can never cause duplicate execution.
+	w.markLeaseStarted(lease)
+	if lease.startAckedCh != nil {
+		select {
+		case <-lease.startAckedCh:
+		case <-jobCtx.Done():
+			sendCancelled()
+			return
+		}
+	}
 
 	exec, err := w.cfg.Executor.StartJob(jobCtx, job)
 	if err != nil {
 		status, summary := classifyJobFailure(0, jobCtx.Err(), err, "worker failed to start job")
-		_ = sendMsg(WSMessage{
-			Type:    wsMsgJobResult,
-			LeaseID: job.LeaseID,
-			Result: &JobResult{
-				RunID:      job.RunID,
-				LeaseID:    job.LeaseID,
-				Status:     status,
-				ExitCode:   1,
-				Summary:    summary,
-				FinishedAt: time.Now().UTC(),
-			},
+		w.completeLease(lease, JobResult{
+			RunID:      job.RunID,
+			LeaseID:    job.LeaseID,
+			Status:     status,
+			ExitCode:   1,
+			Summary:    summary,
+			FinishedAt: time.Now().UTC(),
 		})
 		return
 	}
@@ -467,30 +905,70 @@ func (w *Worker) executeAssignedJob(
 		defer steerWG.Done()
 		for {
 			select {
-			case msg := <-steerCh:
+			case msg := <-lease.steerCh:
 				serr := exec.SendSteer(steerCtx, msg)
 				if serr != nil {
+					if msg.Seq > 0 {
+						w.mu.Lock()
+						ep, tracked := lease.acceptedSteerEpoch[msg.Seq]
+						delete(lease.acceptedSteerEpoch, msg.Seq)
+						emitDone := tracked && ep == lease.steerEpoch
+						if emitDone {
+							lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+								RunID:        lease.runID,
+								LeaseID:      lease.leaseID,
+								SteerSeq:     lease.contiguousDeliveredSteerSeq,
+								SteerDoneSeq: msg.Seq,
+							})
+						}
+						w.mu.Unlock()
+						if emitDone {
+							w.signalOutbox()
+						}
+					}
 					if steerCtx.Err() == nil {
-						_ = sendMsg(WSMessage{
-							Type:    wsMsgJobEvent,
-							LeaseID: job.LeaseID,
-							Event: &domain.Event{
-								RunID:   job.RunID,
-								Type:    "steer.failed",
-								Summary: "failed delivering steer input",
-							},
-						})
+						w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
+							RunID:   job.RunID,
+							Type:    "steer.failed",
+							Summary: "failed delivering steer input",
+						}, true)
 					}
 				} else {
-					_ = sendMsg(WSMessage{
-						Type:    wsMsgJobEvent,
-						LeaseID: job.LeaseID,
-						Event: &domain.Event{
-							RunID:   job.RunID,
-							Type:    "steer.delivered",
-							Summary: "delivered steer input to stdin",
-						},
-					})
+					if msg.Seq > 0 {
+						w.mu.Lock()
+						ep, tracked := lease.acceptedSteerEpoch[msg.Seq]
+						delete(lease.acceptedSteerEpoch, msg.Seq)
+						prevWatermark := lease.contiguousDeliveredSteerSeq
+						if msg.Seq > lease.contiguousDeliveredSteerSeq {
+							lease.deliveredSteers[msg.Seq] = true
+							for lease.deliveredSteers[lease.contiguousDeliveredSteerSeq+1] {
+								lease.contiguousDeliveredSteerSeq++
+								delete(lease.deliveredSteers, lease.contiguousDeliveredSteerSeq)
+							}
+						}
+						var doneSeq int64
+						if tracked && ep == lease.steerEpoch {
+							doneSeq = msg.Seq
+						}
+						shouldSignal := doneSeq > 0 || lease.contiguousDeliveredSteerSeq > prevWatermark
+						if shouldSignal {
+							lease.pendingSteerAcks = append(lease.pendingSteerAcks, JobAck{
+								RunID:        lease.runID,
+								LeaseID:      lease.leaseID,
+								SteerSeq:     lease.contiguousDeliveredSteerSeq,
+								SteerDoneSeq: doneSeq,
+							})
+						}
+						w.mu.Unlock()
+						if shouldSignal {
+							w.signalOutbox()
+						}
+					}
+					w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
+						RunID:   job.RunID,
+						Type:    "steer.delivered",
+						Summary: "delivered steer input to stdin",
+					}, true)
 				}
 			case <-steerCtx.Done():
 				return
@@ -506,8 +984,7 @@ func (w *Worker) executeAssignedJob(
 		go func() {
 			defer forwardWG.Done()
 			for ev := range evCh {
-				evCopy := ev
-				_ = sendMsg(WSMessage{Type: wsMsgJobEvent, LeaseID: job.LeaseID, Event: &evCopy})
+				w.enqueueLeaseEvent(jobCtx, lease, ev, true)
 			}
 		}()
 	}
@@ -545,24 +1022,34 @@ func (w *Worker) executeAssignedJob(
 		}
 	}
 
-	_ = sendMsg(WSMessage{
-		Type:    wsMsgJobResult,
-		LeaseID: job.LeaseID,
-		Result: &JobResult{
-			RunID:      job.RunID,
-			LeaseID:    job.LeaseID,
-			Status:     finalStatus,
-			ExitCode:   exitCode,
-			Summary:    summary,
-			DiffPatch:  patch,
-			FinishedAt: time.Now().UTC(),
-		},
+	var (
+		snap  *domain.RunSnapshot
+		usage *domain.UsageSummary
+	)
+	if mp, ok := exec.(jobMetadataProvider); ok {
+		snap, usage = mp.jobMetadata()
+	}
+
+	w.completeLease(lease, JobResult{
+		RunID:      job.RunID,
+		LeaseID:    job.LeaseID,
+		Status:     finalStatus,
+		ExitCode:   exitCode,
+		Summary:    summary,
+		DiffPatch:  patch,
+		Snapshot:   snap,
+		Usage:      usage,
+		FinishedAt: time.Now().UTC(),
 	})
+}
+
+type jobMetadataProvider interface {
+	jobMetadata() (*domain.RunSnapshot, *domain.UsageSummary)
 }
 
 func classifyJobFailure(exitCode int, ctxErr, err error, fallbackSummary string) (domain.RunStatus, string) {
 	switch {
-	case errors.Is(err, security.ErrCanaryLeak) || errors.Is(err, security.ErrSecretDetected) || errors.Is(err, security.ErrMCPDenied) || errors.Is(err, security.ErrSymlinkEscape):
+	case errors.Is(err, security.ErrCanaryLeak) || errors.Is(err, security.ErrSecretDetected) || errors.Is(err, security.ErrMCPDenied) || errors.Is(err, security.ErrSymlinkEscape) || errors.Is(err, security.ErrPathDenied):
 		return domain.RunStatusBlocked, err.Error()
 	case errors.Is(ctxErr, context.Canceled) || errors.Is(err, context.Canceled):
 		return domain.RunStatusCancelled, "cancelled"
@@ -585,10 +1072,12 @@ type WorkerProxySpec struct {
 	RunID            string
 	Mode             domain.RunMode
 	PlaceholderToken string
+	ProviderKinds    map[string]string
 	ChoreTimeout     time.Duration
 	ChoreMaxRequests int
 	ChoreMaxSpendUSD float64
 	Canary           *security.Canary
+	UsageOutPath     string
 }
 
 // LocalSandboxExecutor executes control-plane jobs through internal/sandbox + internal/harness
@@ -598,6 +1087,7 @@ type LocalSandboxExecutor struct {
 	RepoRoot         string
 	AllowAnyRepo     bool
 	ProxySocketPath  string
+	ProviderKinds    map[string]string
 	ProxyStarter     func(ctx context.Context, spec WorkerProxySpec) (sockPath string, cleanup func(), err error)
 	ShimBinaryPath   string
 	PlaceholderToken string
@@ -609,14 +1099,29 @@ type LocalSandboxExecutor struct {
 }
 
 type localJobExec struct {
-	runner      sandbox.Runner
-	inst        *sandbox.Instance
-	adapter     harness.Adapter
-	sess        *harness.Session
-	runCtx      context.Context
-	stopWatch   chan struct{}
-	watchDone   chan struct{}
-	cleanupFunc func()
+	runID               string
+	runner              sandbox.Runner
+	inst                *sandbox.Instance
+	adapter             harness.Adapter
+	sess                *harness.Session
+	runCtx              context.Context
+	verifyCmd           string
+	backstop            *security.SecretBackstop
+	canary              *security.Canary
+	eventsCh            chan domain.Event
+	runDone             chan struct{}
+	eventsAttached      atomic.Bool
+	droppedBeforeAttach atomic.Int64
+	runExitCode         int
+	runSummary          string
+	runErr              error
+	stopWatch           chan struct{}
+	watchDone           chan struct{}
+	cleanupFunc         func()
+	readUsage           func() domain.UsageSummary
+	snapshot            *domain.RunSnapshot
+	usageMu             sync.Mutex
+	usage               *domain.UsageSummary
 }
 
 // StartJob resolves the repo path safely, refuses any .mcp.json file, loads repo policy,
@@ -704,18 +1209,37 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 	}
 
 	extSock := strings.TrimSpace(e.ProxySocketPath)
-	var sockPath string
+	var (
+		sockPath     string
+		readUsage    func() domain.UsageSummary
+		keepUsageDir bool
+	)
 	if extSock == "" && e.ProxyStarter != nil {
+		usageDir, uerr := os.MkdirTemp("", "oapw-usage-")
+		if uerr != nil {
+			runCleanup()
+			return nil, security.InvalidInputError("cannot create worker usage directory")
+		}
+		var usageDirOnce sync.Once
+		cleanUsageDir := func() {
+			usageDirOnce.Do(func() {
+				_ = os.RemoveAll(usageDir)
+			})
+		}
+		usageFile := filepath.Join(usageDir, "usage.json")
 		startedSock, stopProxy, serr := e.ProxyStarter(jobRunCtx, WorkerProxySpec{
 			RunID:            job.RunID,
 			Mode:             job.Mode,
 			PlaceholderToken: placeholder,
+			ProviderKinds:    maps.Clone(e.ProviderKinds),
 			ChoreTimeout:     choreTimeout,
 			ChoreMaxRequests: choreMaxReqs,
 			ChoreMaxSpendUSD: e.ChoreMaxSpendUSD,
 			Canary:           canary,
+			UsageOutPath:     usageFile,
 		})
 		if serr != nil {
+			cleanUsageDir()
 			runCleanup()
 			return nil, serr
 		}
@@ -723,11 +1247,22 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 			if stopProxy != nil {
 				stopProxy()
 			}
+			cleanUsageDir()
 			runCleanup()
 			return nil, security.InvalidInputError("worker proxy starter returned empty socket path")
 		}
+		defer func() {
+			if !keepUsageDir {
+				cleanUsageDir()
+			}
+		}()
 		if stopProxy != nil {
 			cleanupFns = append(cleanupFns, stopProxy)
+		}
+		readUsage = func() domain.UsageSummary {
+			u, _ := proxy.ReadUsageSummaryFile(usageFile, backstop)
+			cleanUsageDir()
+			return u
 		}
 		sockPath = startedSock
 	} else {
@@ -746,6 +1281,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		proxyCfg := proxy.ServerConfig{
 			SocketPath:       sockPath,
 			PlaceholderToken: placeholder,
+			ProviderKinds:    maps.Clone(e.ProviderKinds),
 			Breaker:          breaker,
 			Backstop:         backstop,
 			Canary:           canary,
@@ -770,6 +1306,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 			runCleanup()
 			return nil, lerr
 		}
+		readUsage = psrv.Usage
 		cleanupFns = append(cleanupFns, func() {
 			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -778,9 +1315,11 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		})
 	}
 
+	baseCommit := captureWorkerGitHead(jobRunCtx, repoDir)
 	prep, err := runner.Prepare(jobRunCtx, sandbox.SandboxSpec{
 		RunID:            job.RunID,
 		RepoDir:          repoDir,
+		BaseRef:          baseCommit,
 		RepoConfig:       repoCfg,
 		WorkRoot:         e.WorkRoot,
 		ProxySocketPath:  sockPath,
@@ -845,16 +1384,121 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		}
 	}()
 
-	return &localJobExec{
+	var snapshot *domain.RunSnapshot
+	if baseCommit != "" {
+		cand := domain.RunSnapshot{
+			RunID:      job.RunID,
+			Repo:       repoDir,
+			BaseCommit: baseCommit,
+			Mode:       job.Mode,
+			Harness:    hName,
+			Runner:     runner.Name(),
+			Command:    append([]string(nil), job.Command...),
+			Prompt:     job.Prompt,
+			VerifyCmd:  strings.TrimSpace(repoCfg.Verify),
+			RepoConfig: repoCfg,
+			RecordedAt: time.Now().UTC(),
+		}
+		if cand.Validate() == nil {
+			snapshot = &cand
+		}
+	}
+
+	eventsCh := make(chan domain.Event, 512)
+	runDone := make(chan struct{})
+	keepUsageDir = true
+	execHandle := &localJobExec{
+		runID:       job.RunID,
 		runner:      runner,
 		inst:        inst,
 		adapter:     adapter,
 		sess:        sess,
 		runCtx:      jobRunCtx,
+		verifyCmd:   strings.TrimSpace(repoCfg.Verify),
+		backstop:    backstop,
+		canary:      canary,
+		eventsCh:    eventsCh,
+		runDone:     runDone,
 		stopWatch:   stopWatch,
 		watchDone:   watchDone,
 		cleanupFunc: runCleanup,
-	}, nil
+		readUsage:   readUsage,
+		snapshot:    snapshot,
+	}
+	go func() {
+		defer close(runDone)
+		defer close(eventsCh)
+		if src := adapter.Events(sess); src != nil {
+			for ev := range src {
+				execHandle.emitEvent(ev)
+			}
+		}
+		exitCode, waitErr := sess.Wait()
+		if jobRunCtx != nil && jobRunCtx.Err() != nil {
+			waitErr = errors.Join(waitErr, jobRunCtx.Err())
+		}
+		summary := ""
+		if exitCode == 0 && waitErr == nil {
+			summary = "completed"
+			if execHandle.verifyCmd != "" {
+				vCode, vErr := execHandle.runSandboxedVerify()
+				if vErr != nil || vCode != 0 {
+					if vCode != 0 {
+						exitCode = vCode
+					} else {
+						exitCode = 1
+					}
+					waitErr = vErr
+					summary = "verification failed"
+				}
+			}
+		}
+		execHandle.runExitCode = exitCode
+		execHandle.runSummary = summary
+		execHandle.runErr = waitErr
+		// Flush any pre-attach drop counter before closing eventsCh so callers that attach
+		// late or after completion still observe an explicit events.dropped marker.
+		if dropped := execHandle.droppedBeforeAttach.Swap(0); dropped > 0 {
+			marker := domain.Event{
+				RunID:     execHandle.runID,
+				Type:      "events.dropped",
+				Timestamp: time.Now().UTC(),
+				Summary:   fmt.Sprintf("%d events dropped before subscriber attached", dropped),
+				Metadata:  map[string]string{"dropped": strconv.FormatInt(dropped, 10)},
+			}
+			select {
+			case eventsCh <- marker:
+			default:
+				select {
+				case <-eventsCh:
+					dropped++
+					marker.Summary = fmt.Sprintf("%d events dropped before subscriber attached", dropped)
+					marker.Metadata["dropped"] = strconv.FormatInt(dropped, 10)
+				default:
+				}
+				select {
+				case eventsCh <- marker:
+				default:
+				}
+			}
+		}
+	}()
+	return execHandle, nil
+}
+
+func captureWorkerGitHead(ctx context.Context, repoDir string) string {
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-C", repoDir, "rev-parse", "HEAD") //nolint:gosec // isolated git rev-parse on validated worker repoDir (2026-12-16)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func (e *LocalSandboxExecutor) resolveRepoDir(repo string) (string, error) {
@@ -893,12 +1537,48 @@ func (e *LocalSandboxExecutor) resolveRepoDir(repo string) (string, error) {
 	return cleaned, nil
 }
 
+func (l *localJobExec) emitEvent(ev domain.Event) {
+	if l.eventsAttached.Load() {
+		if dropped := l.droppedBeforeAttach.Swap(0); dropped > 0 {
+			l.eventsCh <- domain.Event{
+				RunID:     l.runID,
+				Type:      "events.dropped",
+				Timestamp: time.Now().UTC(),
+				Summary:   fmt.Sprintf("%d events dropped before subscriber attached", dropped),
+				Metadata:  map[string]string{"dropped": strconv.FormatInt(dropped, 10)},
+			}
+		}
+		l.eventsCh <- ev
+		return
+	}
+	select {
+	case l.eventsCh <- ev:
+	default:
+		l.droppedBeforeAttach.Add(1)
+	}
+}
+
 func (l *localJobExec) Events() <-chan domain.Event {
-	return l.adapter.Events(l.sess)
+	l.eventsAttached.Store(true)
+	return l.eventsCh
 }
 
 func (l *localJobExec) SendSteer(ctx context.Context, msg domain.SteerMessage) error {
 	return l.adapter.SendInput(ctx, l.sess, msg.Content)
+}
+
+func (l *localJobExec) jobMetadata() (*domain.RunSnapshot, *domain.UsageSummary) {
+	l.usageMu.Lock()
+	defer l.usageMu.Unlock()
+	var uCopy *domain.UsageSummary
+	if l.usage != nil {
+		cp := *l.usage
+		if len(cp.Providers) > 0 {
+			cp.Providers = append([]string(nil), cp.Providers...)
+		}
+		uCopy = &cp
+	}
+	return l.snapshot, uCopy
 }
 
 func (l *localJobExec) Wait() (int, string, []byte, error) {
@@ -909,14 +1589,97 @@ func (l *localJobExec) Wait() (int, string, []byte, error) {
 		if l.cleanupFunc != nil {
 			l.cleanupFunc()
 		}
+		if l.readUsage != nil {
+			if u := l.readUsage(); !u.IsEmpty() {
+				l.usageMu.Lock()
+				l.usage = &u
+				l.usageMu.Unlock()
+			}
+		}
 	}()
-	exitCode, waitErr := l.sess.Wait()
-	if l.runCtx != nil && l.runCtx.Err() != nil {
-		waitErr = errors.Join(waitErr, l.runCtx.Err())
+	<-l.runDone
+	if isLocalSecurityBlockErr(l.runErr) {
+		// Never overwrite a definitive security-blocked outcome with diff extraction errors
+		// and never extract a diff for a blocked execution.
+		return l.runExitCode, l.runSummary, nil, l.runErr
 	}
 	patch, diffErr := l.runner.ExtractDiff(context.Background(), l.inst)
 	if diffErr != nil {
-		return exitCode, "", nil, diffErr
+		return l.runExitCode, "", nil, errors.Join(l.runErr, diffErr)
 	}
-	return exitCode, "completed", patch, waitErr
+	return l.runExitCode, l.runSummary, patch, l.runErr
+}
+
+func isLocalSecurityBlockErr(err error) bool {
+	return errors.Is(err, security.ErrCanaryLeak) ||
+		errors.Is(err, security.ErrSecretDetected) ||
+		errors.Is(err, security.ErrMCPDenied) ||
+		errors.Is(err, security.ErrSymlinkEscape) ||
+		errors.Is(err, security.ErrPathDenied)
+}
+
+func (l *localJobExec) runSandboxedVerify() (int, error) {
+	if l.backstop != nil {
+		if err := l.backstop.Check([]byte(l.verifyCmd)); err != nil {
+			return 1, err
+		}
+	}
+	l.emitEvent(domain.Event{
+		RunID:     l.runID,
+		Type:      "verify.started",
+		Timestamp: time.Now().UTC(),
+		Summary:   "running sandboxed verify",
+	})
+	verifyCtx := l.runCtx
+	if verifyCtx == nil {
+		verifyCtx = context.Background()
+	}
+	execAdapter := &harness.ExecAdapter{}
+	sess, err := execAdapter.Start(verifyCtx, harness.StartConfig{
+		RunID:    l.runID,
+		Runner:   l.runner,
+		Instance: l.inst,
+		Command:  []string{"sh", "-c", l.verifyCmd},
+		Backstop: l.backstop,
+		Canary:   l.canary,
+	})
+	if err != nil {
+		return 1, err
+	}
+	var blockErr error
+	for ev := range execAdapter.Events(sess) {
+		if ev.Type == "security.redacted" || strings.HasPrefix(ev.Type, "security.") {
+			if blockErr == nil {
+				blockErr = security.SecretBlockedError("verify_output", "raw")
+			}
+			l.emitEvent(ev)
+			continue
+		}
+		if l.backstop != nil {
+			if err := l.backstop.Check([]byte(ev.Summary)); err != nil && blockErr == nil {
+				blockErr = err
+			}
+		}
+		if l.canary != nil {
+			if err := l.canary.Scan([]byte(ev.Summary)); err != nil && blockErr == nil {
+				blockErr = err
+			}
+		}
+		if blockErr == nil {
+			ev.Type = "verify.output"
+			l.emitEvent(ev)
+		}
+	}
+	code, waitErr := sess.Wait()
+	if blockErr != nil {
+		return 1, blockErr
+	}
+	finishSummary := fmt.Sprintf("verify exited with code %d", code)
+	l.emitEvent(domain.Event{
+		RunID:     l.runID,
+		Type:      "verify.finished",
+		Timestamp: time.Now().UTC(),
+		Summary:   finishSummary,
+	})
+	return code, waitErr
 }

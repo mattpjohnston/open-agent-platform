@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -31,6 +32,14 @@ const (
 	minSessionSecretBytes    = 32
 )
 
+// RevocationStore persists OIDC browser session revocations and consumed PKCE flows
+// across server restarts so logged-out cookies and replayed callbacks remain rejected.
+type RevocationStore interface {
+	IsAuthRevoked(ctx context.Context, namespace, tokenKey string, nowUnix int64) (bool, error)
+	RecordAuthRevocation(ctx context.Context, namespace, tokenKey string, expUnix, nowUnix int64) error
+	ConsumeAuthOnce(ctx context.Context, namespace, tokenKey string, expUnix, nowUnix int64) (bool, error)
+}
+
 // OIDCBrowserConfig configures stdlib OAuth2 Authorization Code + PKCE (S256)
 // browser login and authenticated HttpOnly session cookies for oap server.
 type OIDCBrowserConfig struct {
@@ -44,6 +53,7 @@ type OIDCBrowserConfig struct {
 	SessionTTL            time.Duration
 	SessionSecret         []byte
 	Verifier              *OIDCVerifier
+	RevocationStore       RevocationStore
 	Client                *http.Client
 	Now                   func() time.Time
 }
@@ -73,6 +83,7 @@ type OIDCBrowserFlow struct {
 	scopes         string
 	sessionTTL     time.Duration
 	verifier       *OIDCVerifier
+	revStore       RevocationStore
 	client         *http.Client
 	now            func() time.Time
 
@@ -167,6 +178,7 @@ func NewOIDCBrowserFlow(cfg OIDCBrowserConfig) (*OIDCBrowserFlow, error) {
 		scopes:         scopes,
 		sessionTTL:     ttl,
 		verifier:       cfg.Verifier,
+		revStore:       cfg.RevocationStore,
 		client:         secureNoRedirectClient(cfg.Client),
 		now:            nowFn,
 		flowKey:        deriveDomainAEADKey("oap-oidc-flow-v1:", masterSecret),
@@ -259,7 +271,7 @@ func (f *OIDCBrowserFlow) CompleteLogin(ctx context.Context, code, state, flowCo
 	if strings.TrimSpace(flow.Nonce) == "" || strings.TrimSpace(flow.CodeVerifier) == "" {
 		return domain.Principal{}, "", "", security.OIDCDeniedError("corrupt oidc flow cookie")
 	}
-	releaseFlow, err := f.beginFlowExchange(flow.State, flow.ExpUnix)
+	releaseFlow, err := f.beginFlowExchange(ctx, flow.State, flow.ExpUnix, now.Unix())
 	if err != nil {
 		return domain.Principal{}, "", "", err
 	}
@@ -296,7 +308,7 @@ func (f *OIDCBrowserFlow) CompleteLogin(ctx context.Context, code, state, flowCo
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return domain.Principal{}, "", "", security.OIDCDeniedError("oidc token endpoint rejected code exchange")
 	}
-	if cerr := f.markFlowConsumed(flow.State, flow.ExpUnix, f.now().UTC().Unix()); cerr != nil {
+	if cerr := f.markFlowConsumed(ctx, flow.State, flow.ExpUnix, f.now().UTC().Unix()); cerr != nil {
 		return domain.Principal{}, "", "", cerr
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenResponseBytes+1))
@@ -360,32 +372,61 @@ func (f *OIDCBrowserFlow) AuthenticateSession(sessionCookie string) (domain.Prin
 	return payload.Principal, payload.CSRFToken, true
 }
 
-// RevokeSession invalidates a sealed session cookie ID until its expiration time.
-func (f *OIDCBrowserFlow) RevokeSession(sessionCookie string) {
+// AuthenticateSessionForLogout verifies a sealed session cookie's cryptographic integrity,
+// expiry, and principal allowlist without rejecting sessions already marked revoked in memory,
+// enabling idempotent logout retries when durable revocation persistence transiently fails.
+func (f *OIDCBrowserFlow) AuthenticateSessionForLogout(sessionCookie string) (domain.Principal, string, bool) {
 	if f == nil || strings.TrimSpace(sessionCookie) == "" {
-		return
+		return domain.Principal{}, "", false
 	}
 	var payload oidcSessionCookie
 	if err := openAESGCMJSON(f.sessionKey, sessionCookie, &payload); err != nil {
-		return
+		return domain.Principal{}, "", false
+	}
+	nowUnix := f.now().UTC().Unix()
+	if payload.SID == "" || payload.CSRFToken == "" || nowUnix >= payload.ExpUnix {
+		return domain.Principal{}, "", false
+	}
+	if f.verifier == nil || f.verifier.authorizePrincipal(payload.Principal) != nil {
+		return domain.Principal{}, "", false
+	}
+	return payload.Principal, payload.CSRFToken, true
+}
+
+// RevokeSession invalidates a sealed session cookie ID until its expiration time,
+// persisting the revocation digest to RevocationStore when configured.
+func (f *OIDCBrowserFlow) RevokeSession(sessionCookie string) error {
+	if f == nil || strings.TrimSpace(sessionCookie) == "" {
+		return nil
+	}
+	var payload oidcSessionCookie
+	if openErr := openAESGCMJSON(f.sessionKey, sessionCookie, &payload); openErr != nil {
+		//nolint:nilerr // unsealing a malformed/wrong-key logout cookie is an idempotent no-op (2026-12-16)
+		return nil
 	}
 	nowUnix := f.now().UTC().Unix()
 	if payload.SID == "" || payload.ExpUnix <= nowUnix {
-		return
+		return nil
 	}
 	f.revMu.Lock()
-	defer f.revMu.Unlock()
-	if payload.ExpUnix <= f.minValidExp {
-		return
+	if payload.ExpUnix > f.minValidExp {
+		if _, exists := f.revoked[payload.SID]; !exists {
+			pruneAndEvictExpiringMap(f.revoked, &f.minValidExp, nowUnix, maxRevokedSessions)
+			if payload.ExpUnix > f.minValidExp {
+				f.revoked[payload.SID] = payload.ExpUnix
+			}
+		}
 	}
-	if _, exists := f.revoked[payload.SID]; exists {
-		return
+	f.revMu.Unlock()
+	if f.revStore != nil {
+		revCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := f.revStore.RecordAuthRevocation(revCtx, "oidc_session", hashRevocationKey(payload.SID), payload.ExpUnix, nowUnix)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
-	pruneAndEvictExpiringMap(f.revoked, &f.minValidExp, nowUnix, maxRevokedSessions)
-	if payload.ExpUnix <= f.minValidExp {
-		return
-	}
-	f.revoked[payload.SID] = payload.ExpUnix
+	return nil
 }
 
 // SecureCookies reports whether cookies must carry the Secure attribute.
@@ -409,7 +450,16 @@ func (f *OIDCBrowserFlow) SessionMaxAgeSeconds() int {
 	return int(f.sessionTTL.Seconds())
 }
 
-func (f *OIDCBrowserFlow) beginFlowExchange(state string, expUnix int64) (func(), error) {
+func (f *OIDCBrowserFlow) beginFlowExchange(ctx context.Context, state string, expUnix, nowUnix int64) (func(), error) {
+	if f.revStore != nil {
+		replayed, err := f.revStore.IsAuthRevoked(ctx, "oidc_flow", hashRevocationKey(state), nowUnix)
+		if err != nil {
+			return nil, security.OIDCDeniedError("cannot verify oidc flow replay state")
+		}
+		if replayed {
+			return nil, security.OIDCDeniedError("oidc login flow already consumed")
+		}
+	}
 	f.flowMu.Lock()
 	defer f.flowMu.Unlock()
 	if expUnix <= f.minFlowExp {
@@ -429,7 +479,16 @@ func (f *OIDCBrowserFlow) beginFlowExchange(state string, expUnix int64) (func()
 	}, nil
 }
 
-func (f *OIDCBrowserFlow) markFlowConsumed(state string, expUnix, nowUnix int64) error {
+func (f *OIDCBrowserFlow) markFlowConsumed(ctx context.Context, state string, expUnix, nowUnix int64) error {
+	if f.revStore != nil {
+		fresh, err := f.revStore.ConsumeAuthOnce(ctx, "oidc_flow", hashRevocationKey(state), expUnix, nowUnix)
+		if err != nil {
+			return security.OIDCDeniedError("cannot verify oidc flow replay state")
+		}
+		if !fresh {
+			return security.OIDCDeniedError("oidc login flow already consumed")
+		}
+	}
 	f.flowMu.Lock()
 	defer f.flowMu.Unlock()
 	if expUnix <= f.minFlowExp {
@@ -447,6 +506,14 @@ func (f *OIDCBrowserFlow) markFlowConsumed(state string, expUnix, nowUnix int64)
 }
 
 func (f *OIDCBrowserFlow) isRevoked(sid string, expUnix, nowUnix int64) bool {
+	if f.revStore != nil {
+		revCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		revoked, err := f.revStore.IsAuthRevoked(revCtx, "oidc_session", hashRevocationKey(sid), nowUnix)
+		cancel()
+		if err != nil || revoked {
+			return true
+		}
+	}
 	f.revMu.Lock()
 	defer f.revMu.Unlock()
 	if expUnix <= f.minValidExp {
@@ -461,6 +528,11 @@ func (f *OIDCBrowserFlow) isRevoked(sid string, expUnix, nowUnix int64) bool {
 		return false
 	}
 	return true
+}
+
+func hashRevocationKey(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 func pruneAndEvictExpiringMap(entries map[string]int64, minExp *int64, nowUnix int64, maxEntries int) {

@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/url"
 	"path"
+	"sort"
 	"strings"
 	"time"
 )
@@ -93,6 +94,74 @@ func (s RunStatus) Valid() bool {
 	}
 }
 
+// UsageSummary records read-only inference request, token, and estimated spend telemetry
+// observed at the host UDS proxy. Craft Mode remains strictly unlimited.
+type UsageSummary struct {
+	Requests     int      `json:"requests,omitempty"`
+	InputTokens  int64    `json:"input_tokens,omitempty"`
+	OutputTokens int64    `json:"output_tokens,omitempty"`
+	EstimatedUSD float64  `json:"estimated_usd,omitempty"`
+	Providers    []string `json:"providers,omitempty"`
+	LastModel    string   `json:"last_model,omitempty"`
+}
+
+// IsEmpty reports whether no inference usage has been observed.
+func (u UsageSummary) IsEmpty() bool {
+	return u.Requests == 0 && u.InputTokens == 0 && u.OutputTokens == 0 && u.EstimatedUSD == 0 && len(u.Providers) == 0 && u.LastModel == ""
+}
+
+// Validate checks structural invariants for a UsageSummary value.
+func (u UsageSummary) Validate() error {
+	if u.Requests < 0 || u.InputTokens < 0 || u.OutputTokens < 0 {
+		return errors.New("usage counters must be non-negative")
+	}
+	if math.IsNaN(u.EstimatedUSD) || math.IsInf(u.EstimatedUSD, 0) || u.EstimatedUSD < 0 {
+		return errors.New("usage estimated_usd must be finite and non-negative")
+	}
+	if hasASCIIControlChars(u.LastModel) {
+		return errors.New("usage last_model contains control characters")
+	}
+	for _, p := range u.Providers {
+		if strings.TrimSpace(p) == "" || hasASCIIControlChars(p) {
+			return errors.New("usage provider contains invalid characters")
+		}
+	}
+	return nil
+}
+
+// Add merges another UsageSummary into u, deduplicating and sorting provider names.
+func (u *UsageSummary) Add(other UsageSummary) {
+	if u == nil {
+		return
+	}
+	u.Requests += other.Requests
+	u.InputTokens += other.InputTokens
+	u.OutputTokens += other.OutputTokens
+	u.EstimatedUSD += other.EstimatedUSD
+	if len(other.Providers) > 0 {
+		seen := make(map[string]struct{}, len(u.Providers)+len(other.Providers))
+		for _, p := range u.Providers {
+			if t := strings.TrimSpace(p); t != "" {
+				seen[t] = struct{}{}
+			}
+		}
+		for _, p := range other.Providers {
+			if t := strings.TrimSpace(p); t != "" {
+				seen[t] = struct{}{}
+			}
+		}
+		merged := make([]string, 0, len(seen))
+		for p := range seen {
+			merged = append(merged, p)
+		}
+		sort.Strings(merged)
+		u.Providers = merged
+	}
+	if m := strings.TrimSpace(other.LastModel); m != "" {
+		u.LastModel = m
+	}
+}
+
 // Run captures top-level metadata for an agent execution.
 type Run struct {
 	ID          string            `json:"id"`
@@ -106,6 +175,7 @@ type Run struct {
 	Runner      string            `json:"runner,omitempty"`
 	ExitCode    int               `json:"exit_code,omitempty"`
 	Summary     string            `json:"summary,omitempty"`
+	Usage       *UsageSummary     `json:"usage,omitempty"`
 	CreatedAt   time.Time         `json:"created_at"`
 	UpdatedAt   time.Time         `json:"updated_at"`
 	Labels      map[string]string `json:"labels,omitempty"`
@@ -140,6 +210,11 @@ func (r Run) Validate() error {
 	}
 	if !r.Status.Valid() {
 		return errors.New("invalid run status")
+	}
+	if r.Usage != nil {
+		if err := r.Usage.Validate(); err != nil {
+			return err
+		}
 	}
 	if r.CreatedAt.IsZero() {
 		return errors.New("run created_at must not be zero")

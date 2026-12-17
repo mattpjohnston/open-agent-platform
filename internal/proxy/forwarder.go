@@ -116,6 +116,12 @@ func (s *Server) serveUnixForward(w http.ResponseWriter, r *http.Request, routeP
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	flusher, _ := w.(http.Flusher)
 	capture := newUsageCapture(isSSE)
+	auditDecision := "allow"
+	auditReason := ""
+	defer func() {
+		s.recordForwardedBreakerUsage(r.Method, routePath, resp.StatusCode, capture.Bytes())
+		s.recordAudit("forward", routePath, resp.StatusCode, auditDecision, auditReason)
+	}()
 
 	var overlap []byte
 	writeChunk := func(chunk []byte) bool {
@@ -125,12 +131,16 @@ func (s *Server) serveUnixForward(w http.ResponseWriter, r *http.Request, routeP
 		combined := make([]byte, len(overlap)+len(chunk))
 		copy(combined, overlap)
 		copy(combined[len(overlap):], chunk)
-		if _, _, blocked := s.scanSecurityPayload(combined); blocked {
+		if code, _, blocked := s.scanSecurityPayload(combined); blocked {
+			auditDecision = "deny"
+			auditReason = code
 			return false
 		}
 		overlap = updateOverlapTail(combined, forwardScanOverlapByte)
 		capture.Write(chunk)
 		if _, werr := w.Write(chunk); werr != nil {
+			auditDecision = "error"
+			auditReason = "client_write_failed"
 			return false
 		}
 		if flusher != nil {
@@ -143,6 +153,8 @@ func (s *Server) serveUnixForward(w http.ResponseWriter, r *http.Request, routeP
 		overlap = updateOverlapTail(buf[:firstN], forwardScanOverlapByte)
 		capture.Write(buf[:firstN])
 		if _, werr := w.Write(buf[:firstN]); werr != nil {
+			auditDecision = "error"
+			auditReason = "client_write_failed"
 			return
 		}
 		if flusher != nil {
@@ -160,9 +172,6 @@ func (s *Server) serveUnixForward(w http.ResponseWriter, r *http.Request, routeP
 			}
 		}
 	}
-
-	s.recordForwardedBreakerUsage(r.Method, routePath, resp.StatusCode, capture.Bytes())
-	s.recordAudit("forward", routePath, resp.StatusCode, "allow", "")
 }
 
 func (s *Server) scanSecurityPayload(raw []byte) (code, msg string, blocked bool) {
@@ -187,10 +196,13 @@ func (s *Server) recordForwardedBreakerUsage(method, routePath string, statusCod
 	if !ok {
 		return
 	}
-	usage, uerr := parseUsageForForwardedProvider(providerName, captured)
+	usage, uerr := s.parseUsageForForwardedProvider(providerName, captured)
 	if uerr == nil {
 		usage.EstimatedUSD = s.costEstimator(providerName, usage)
 		s.breaker.RecordUsage(usage)
+		s.recordObservedUsage(providerName, usage)
+	} else {
+		s.recordObservedUsage(providerName, Usage{})
 	}
 	if statusCode >= 200 && statusCode < 300 && s.breaker.HasSpendCap() {
 		switch {
@@ -202,8 +214,21 @@ func (s *Server) recordForwardedBreakerUsage(method, routePath string, statusCod
 	}
 }
 
-func parseUsageForForwardedProvider(providerName string, body []byte) (Usage, error) {
-	switch strings.ToLower(strings.TrimSpace(providerName)) {
+func (s *Server) parseUsageForForwardedProvider(providerName string, body []byte) (Usage, error) {
+	if s.cfg.Registry != nil {
+		if prov, ok := s.cfg.Registry.Get(providerName); ok {
+			return prov.ParseUsage(body)
+		}
+	}
+	kind := strings.ToLower(strings.TrimSpace(providerName))
+	if len(s.cfg.ProviderKinds) > 0 {
+		if mapped, ok := s.cfg.ProviderKinds[providerName]; ok && strings.TrimSpace(mapped) != "" {
+			kind = strings.ToLower(strings.TrimSpace(mapped))
+		} else if mapped, ok := s.cfg.ProviderKinds[kind]; ok && strings.TrimSpace(mapped) != "" {
+			kind = strings.ToLower(strings.TrimSpace(mapped))
+		}
+	}
+	switch kind {
 	case "anthropic":
 		return parseAnthropicUsage(body)
 	case "gemini":

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,6 +24,8 @@ import (
 
 type publishOptions struct {
 	runID                      string
+	publicationID              string
+	resumeVerifyCommands       []string
 	repo                       string
 	remote                     string
 	branch                     string
@@ -43,6 +48,8 @@ type publishOptions struct {
 	githubOAuthTokenEnv        string
 	githubOAuthBaseURL         string
 	verifyCmd                  string
+	verifyRunner               string
+	verifyRunnerCmd            []string
 	mode                       string
 	assignee                   string
 	channel                    string
@@ -51,21 +58,15 @@ type publishOptions struct {
 	recordsDir                 string
 	auditLogPath               string
 	stateDir                   string
+	serverURL                  string
+	tokenEnv                   string
 }
 
-func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
-	var opts publishOptions
-	cmd := &cobra.Command{
-		Use:   "publish",
-		Short: "Verify diff scope/checks and publish branch + Draft PR using host-only credentials",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runPublishCmd(cmd, rootOpts, opts)
-		},
-	}
-
+func bindPublishFlags(cmd *cobra.Command, opts *publishOptions, requireRun bool) {
 	cmd.Flags().StringVar(&opts.runID, "run", "", "run ID whose verified diff should be published")
-	_ = cmd.MarkFlagRequired("run")
+	if requireRun {
+		_ = cmd.MarkFlagRequired("run")
+	}
 	cmd.Flags().StringVar(&opts.repo, "repo", "", "repository path or slug (defaults to recorded run repo)")
 	cmd.Flags().StringVar(&opts.remote, "remote", "", "target git remote URL or local bare path")
 	cmd.Flags().StringVar(&opts.branch, "branch", "", "head branch name (defaults to oap/<run-id>)")
@@ -87,8 +88,10 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.githubOAuthRefreshFile, "github-oauth-refresh-token-file", "", "owner-only (0600) host file holding single-use GitHub OAuth refresh token (atomically updated on rotation)")
 	cmd.Flags().StringVar(&opts.githubOAuthTokenEnv, "github-oauth-token-env", "", "optional host env var holding initial delegated user-to-server token")
 	cmd.Flags().StringVar(&opts.githubOAuthBaseURL, "github-oauth-base-url", "", "GitHub OAuth base URL (defaults to https://github.com)")
-	cmd.Flags().StringVar(&opts.verifyCmd, "verify", "", "override repo verification command executed without SCM credentials")
-	cmd.Flags().StringVar(&opts.mode, "mode", "", "override governance mode (craft|chore)")
+	cmd.Flags().StringVar(&opts.verifyCmd, "verify", "", "additional repo verification command executed without SCM credentials (additive on base-branch .oap.yaml)")
+	cmd.Flags().StringVar(&opts.verifyRunner, "verify-runner", "auto", "sandbox runner for publish verify (auto|docker|direct|command; docker mandatory for chore)")
+	cmd.Flags().StringArrayVar(&opts.verifyRunnerCmd, "verify-runner-cmd", nil, "plugin command argv when --verify-runner=command")
+	cmd.Flags().StringVar(&opts.mode, "mode", "", "assert governance mode matches persisted run mode (craft|chore)")
 	cmd.Flags().StringVar(&opts.assignee, "assignee", "", "human assignee used for PacingBudget checks")
 	cmd.Flags().StringVar(&opts.channel, "channel", "", "notification/publish channel name for rate pacing")
 	cmd.Flags().StringVar(&opts.gateKind, "gate-kind", "", "require approved gate of kind (taste|accountability|meat_proxy)")
@@ -96,8 +99,184 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.recordsDir, "records-dir", "", "optional directory for git-local PR records")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL to pull read-only run/diff/gates for host-side credentialed publish")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token when --server is set")
+}
 
+func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
+	var opts publishOptions
+	cmd := &cobra.Command{
+		Use:   "publish",
+		Short: "Verify diff scope/checks and publish branch + Draft PR using host-only credentials",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runPublishCmd(cmd, rootOpts, opts)
+		},
+	}
+	bindPublishFlags(cmd, &opts, true)
+	cmd.AddCommand(newPublishStatusCmd(rootOpts))
+	cmd.AddCommand(newPublishResumeCmd(rootOpts))
 	return cmd
+}
+
+func newPublishStatusCmd(rootOpts *rootOptions) *cobra.Command {
+	var (
+		runID    string
+		stateDir string
+	)
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Inspect durable publication lifecycle state and receipts",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			backstop := security.NewSecretBackstop()
+			st, err := store.OpenSQLite(stateDir, backstop)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = st.Close() }()
+
+			pubs, err := st.ListPublications(cmd.Context(), strings.TrimSpace(runID))
+			if err != nil {
+				return err
+			}
+			if pubs == nil {
+				pubs = []domain.Publication{}
+			}
+			if rootOpts.jsonOutput {
+				return writeJSON(cmd.OutOrStdout(), pubs)
+			}
+			if len(pubs) == 0 {
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "no publications recorded")
+				return nil
+			}
+			for _, pub := range pubs {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\trun=%s\tstate=%s\tbranch=%s\tcommit=%s\tpr=%s\terr=%s\n",
+					pub.ID, pub.RunID, pub.State, pub.HeadBranch, pub.CommitSHA, pub.PRURL, pub.LastError)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&runID, "run", "", "optional run ID filter")
+	cmd.Flags().StringVar(&stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	return cmd
+}
+
+func newPublishResumeCmd(rootOpts *rootOptions) *cobra.Command {
+	var opts publishOptions
+	cmd := &cobra.Command{
+		Use:   "resume",
+		Short: "Reconcile and resume an interrupted publication from durable state",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			backstop := security.NewSecretBackstop()
+			st, err := store.OpenSQLite(opts.stateDir, backstop)
+			if err != nil {
+				return err
+			}
+			var target domain.Publication
+			pubID := strings.TrimSpace(opts.publicationID)
+			runID := strings.TrimSpace(opts.runID)
+			if pubID != "" {
+				foundPub, ok, gerr := st.GetPublicationByID(cmd.Context(), pubID)
+				_ = st.Close()
+				if gerr != nil {
+					return gerr
+				}
+				if !ok {
+					return security.InvalidInputError("publication not found to resume")
+				}
+				if runID != "" && foundPub.RunID != runID {
+					return security.InvalidInputError("publication run_id does not match --run")
+				}
+				target = foundPub
+			} else {
+				if runID == "" {
+					_ = st.Close()
+					return security.InvalidInputError("publish resume requires --run or --publication")
+				}
+				pubs, listErr := st.ListPublications(cmd.Context(), runID)
+				_ = st.Close()
+				if listErr != nil {
+					return listErr
+				}
+				if len(pubs) == 0 {
+					return security.InvalidInputError("no publication found to resume for run")
+				}
+				target = selectPublicationToResume(pubs)
+			}
+
+			opts.runID = target.RunID
+			opts.publicationID = target.ID
+			if !cmd.Flags().Changed("repo") && target.Repo != "" {
+				opts.repo = target.Repo
+			}
+			if !cmd.Flags().Changed("remote") && target.Remote != "" {
+				opts.remote = target.Remote
+			}
+			if !cmd.Flags().Changed("branch") && target.HeadBranch != "" {
+				opts.branch = target.HeadBranch
+			}
+			if !cmd.Flags().Changed("base") && target.BaseBranch != "" {
+				opts.baseBranch = target.BaseBranch
+			}
+			if !cmd.Flags().Changed("title") && target.Title != "" {
+				opts.title = target.Title
+			}
+			if !cmd.Flags().Changed("body") && target.Body != "" {
+				opts.body = target.Body
+			}
+			if !cmd.Flags().Changed("draft") {
+				opts.draft = target.Draft
+			}
+			if !cmd.Flags().Changed("publisher") && target.Publisher != "" {
+				opts.publisherName = target.Publisher
+			}
+			if !cmd.Flags().Changed("github-api") && target.APIBaseURL != "" {
+				opts.githubAPI = target.APIBaseURL
+			}
+			if !cmd.Flags().Changed("github-repo") && target.Publisher == "github" && target.Repo != "" {
+				opts.githubRepo = target.Repo
+			}
+			if !cmd.Flags().Changed("records-dir") && target.RecordsDir != "" {
+				opts.recordsDir = target.RecordsDir
+			}
+			if !cmd.Flags().Changed("channel") && target.Channel != "" {
+				opts.channel = target.Channel
+			}
+			if !cmd.Flags().Changed("gate-kind") && target.GateKind != "" {
+				opts.gateKind = string(target.GateKind)
+			}
+			if !cmd.Flags().Changed("verify-runner") && target.VerifyRunner != "" {
+				opts.verifyRunner = target.VerifyRunner
+			}
+			if !cmd.Flags().Changed("verify") && len(target.VerifyCommands) > 0 {
+				opts.resumeVerifyCommands = append([]string(nil), target.VerifyCommands...)
+			}
+			return runPublishCmd(cmd, rootOpts, opts)
+		},
+	}
+	bindPublishFlags(cmd, &opts, false)
+	cmd.Flags().StringVar(&opts.publicationID, "publication", "", "specific durable publication ID to reconcile and resume")
+	return cmd
+}
+
+func selectPublicationToResume(pubs []domain.Publication) domain.Publication {
+	// Prefer the newest non-terminal in-flight publication; fall back to newest recorded receipt.
+	for _, pub := range pubs {
+		if pub.State == domain.PublicationStatePushPending ||
+			pub.State == domain.PublicationStatePushed ||
+			pub.State == domain.PublicationStatePRPending ||
+			pub.State == domain.PublicationStateReconciliationRequired {
+			return pub
+		}
+	}
+	for _, pub := range pubs {
+		if pub.State != domain.PublicationStatePublished {
+			return pub
+		}
+	}
+	return pubs[0]
 }
 
 func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOptions) error {
@@ -107,6 +286,18 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		return err
 	}
 	defer func() { _ = st.Close() }()
+
+	// Host-pull remote publish: fetch read-only run/diff/gates from remote oap server
+	// into host SQLite while keeping all SCM push credentials strictly on the host.
+	if strings.TrimSpace(opts.serverURL) != "" {
+		token, terr := readOptionalEnvToken(opts.tokenEnv)
+		if terr != nil {
+			return terr
+		}
+		if serr := syncRemoteRunForHostPublish(cmd.Context(), st, opts.serverURL, token, strings.TrimSpace(opts.runID)); serr != nil {
+			return serr
+		}
+	}
 
 	var auditLog *security.AuditLog
 	if strings.TrimSpace(opts.auditLogPath) != "" {
@@ -155,21 +346,25 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		Now:       func() time.Time { return time.Now().UTC() },
 	}
 	res, err := pipe.Execute(cmd.Context(), scm.PublishRequest{
-		RunID:         strings.TrimSpace(opts.runID),
-		Repo:          targetRepo,
-		Remote:        strings.TrimSpace(opts.remote),
-		Branch:        strings.TrimSpace(opts.branch),
-		BaseBranch:    strings.TrimSpace(opts.baseBranch),
-		Title:         opts.title,
-		Body:          opts.body,
-		Draft:         opts.draft,
-		Mode:          domain.RunMode(strings.TrimSpace(opts.mode)),
-		RepoConfig:    repoCfg,
-		VerifyCommand: strings.TrimSpace(opts.verifyCmd),
-		Assignee:      strings.TrimSpace(opts.assignee),
-		Channel:       strings.TrimSpace(opts.channel),
-		GateKind:      domain.GateKind(strings.TrimSpace(opts.gateKind)),
-		GateReason:    opts.gateReason,
+		RunID:               strings.TrimSpace(opts.runID),
+		ResumePublicationID: strings.TrimSpace(opts.publicationID),
+		Repo:                targetRepo,
+		Remote:              strings.TrimSpace(opts.remote),
+		Branch:              strings.TrimSpace(opts.branch),
+		BaseBranch:          strings.TrimSpace(opts.baseBranch),
+		Title:               opts.title,
+		Body:                opts.body,
+		Draft:               opts.draft,
+		Mode:                domain.RunMode(strings.TrimSpace(opts.mode)),
+		RepoConfig:          repoCfg,
+		VerifyCommand:       strings.TrimSpace(opts.verifyCmd),
+		VerifyCommands:      append([]string(nil), opts.resumeVerifyCommands...),
+		VerifyRunner:        strings.TrimSpace(opts.verifyRunner),
+		VerifyRunnerCmd:     append([]string(nil), opts.verifyRunnerCmd...),
+		Assignee:            strings.TrimSpace(opts.assignee),
+		Channel:             strings.TrimSpace(opts.channel),
+		GateKind:            domain.GateKind(strings.TrimSpace(opts.gateKind)),
+		GateReason:          opts.gateReason,
 	})
 	if err != nil {
 		return err
@@ -179,6 +374,82 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "oap publish %s: publisher=%s branch=%s pr=%s draft=%v verified=%v\n",
 		res.RunID, res.Publisher, res.Branch, res.PR.URL, res.PR.Draft, res.Verified)
+	return nil
+}
+
+func syncRemoteRunForHostPublish(ctx context.Context, st store.Store, serverURL, token, runID string) error {
+	if _, err := domain.NewRunID(runID); err != nil {
+		return security.InvalidInputError("invalid run id for remote publish")
+	}
+	runPath := "/api/v1/runs/" + url.PathEscape(runID)
+
+	var remoteRun domain.Run
+	if err := doControlRequest(ctx, serverURL, token, http.MethodGet, runPath, nil, &remoteRun); err != nil {
+		return err
+	}
+	if remoteRun.ID != runID {
+		return security.InvalidInputError("remote run id mismatch")
+	}
+
+	statusCode, patch, err := doControlRawRequest(ctx, serverURL, token, http.MethodGet, runPath+"/diff")
+	if err != nil {
+		return err
+	}
+	if statusCode != http.StatusOK || len(patch) == 0 {
+		return security.InvalidInputError("remote run has no verified diff to publish")
+	}
+
+	var remoteGates []domain.Gate
+	if err := doControlRequest(ctx, serverURL, token, http.MethodGet,
+		"/api/v1/gates?run_id="+url.QueryEscape(runID), nil, &remoteGates); err != nil {
+		return err
+	}
+
+	localRun, found, err := st.GetRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if err := st.CreateRun(ctx, remoteRun); err != nil {
+			return err
+		}
+	} else if !localRun.Status.IsTerminal() && remoteRun.Status != localRun.Status {
+		if err := st.UpdateRun(ctx, remoteRun); err != nil {
+			return err
+		}
+	}
+	if found {
+		existingDiff, hasLocalDiff, derr := st.GetDiff(ctx, runID)
+		if derr != nil {
+			return derr
+		}
+		if hasLocalDiff && len(existingDiff) > 0 && !bytes.Equal(existingDiff, patch) {
+			return security.GateBlockedError("local run diff conflicts with remote server run diff")
+		}
+	}
+	if err := st.SaveDiff(ctx, runID, patch); err != nil {
+		return err
+	}
+	for _, g := range remoteGates {
+		if g.RunID != runID {
+			continue
+		}
+		localGate, gFound, gErr := st.GetGate(ctx, g.ID)
+		if gErr != nil {
+			return gErr
+		}
+		if !gFound {
+			if err := st.CreateGate(ctx, g); err != nil {
+				return err
+			}
+			continue
+		}
+		if localGate.Decision == domain.GateDecisionPending && g.Decision.IsTerminal() {
+			if _, err := st.ResolveGate(ctx, g.ID, g.Decision, g.ResolvedBy, g.ResolutionNote, g.ResolvedAt); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

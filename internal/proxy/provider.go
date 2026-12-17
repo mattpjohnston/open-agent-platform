@@ -15,11 +15,12 @@ import (
 
 var validProviderNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
-// Usage records token and estimated spend metrics extracted from an upstream response.
+// Usage records token, model, and estimated spend metrics extracted from an upstream response.
 type Usage struct {
 	InputTokens  int64
 	OutputTokens int64
 	EstimatedUSD float64
+	Model        string
 }
 
 // Provider defines a pluggable upstream model backend contract.

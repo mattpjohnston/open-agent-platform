@@ -2,6 +2,7 @@ import {
   fetchHealth,
   getAuthMe,
   getBenchmark,
+  getBenchVariantDiff,
   getGateStats,
   getRun,
   getRunDiff,
@@ -18,6 +19,7 @@ import {
   type GateRecord,
   type RunEventRecord,
   type RunRecord,
+  type UsageSummaryRecord,
 } from "./api.js";
 import { createFallbackEngine, loadWasmViewer, type WasmViewerEngine } from "./wasm.js";
 
@@ -77,6 +79,32 @@ function setStatusNotice(text: string): void {
   if (banner) {
     banner.textContent = text;
   }
+}
+
+function formatUsageSummary(usage?: UsageSummaryRecord): string {
+  if (!usage) {
+    return "";
+  }
+  const inTok = usage.input_tokens ?? 0;
+  const outTok = usage.output_tokens ?? 0;
+  const usd = usage.estimated_usd ?? 0;
+  const reqs = usage.requests ?? 0;
+  if (inTok === 0 && outTok === 0 && usd === 0 && reqs === 0) {
+    return "";
+  }
+  const parts: string[] = [];
+  if (inTok > 0 || outTok > 0) {
+    parts.push(`${inTok} in / ${outTok} out tok`);
+  } else if (reqs > 0) {
+    parts.push(`${reqs} req`);
+  }
+  if (usd > 0) {
+    parts.push(`$${usd.toFixed(4)}`);
+  }
+  if (usage.last_model) {
+    parts.push(usage.last_model);
+  }
+  return parts.join(" · ");
 }
 
 function renderRunList(runs: RunRecord[]): void {
@@ -195,7 +223,8 @@ function renderGates(gates: GateRecord[]): void {
   for (const g of gates) {
     const card = el("article", `gate-card gate-${g.decision}`);
     const hdr = el("div", "gate-header");
-    hdr.appendChild(el("strong", undefined, `${g.id} · ${g.kind}`));
+    const actionLabel = g.metadata?.action ? ` · ${g.metadata.action}` : "";
+    hdr.appendChild(el("strong", undefined, `${g.id} · ${g.kind}${actionLabel}`));
     hdr.appendChild(el("span", `badge gate-badge-${g.decision}`, g.decision));
     card.appendChild(hdr);
 
@@ -203,6 +232,21 @@ function renderGates(gates: GateRecord[]): void {
       card.appendChild(el("p", "gate-reason", g.reason));
     }
     card.appendChild(el("div", "gate-meta", `Run: ${g.run_id}${g.assignee ? ` · Assignee: ${g.assignee}` : ""}`));
+
+    if (g.metadata?.intent_digest) {
+      const shortDigest = g.metadata.intent_digest.slice(0, 12);
+      const shortBase = (g.metadata.base_commit ?? "").slice(0, 8);
+      const shortPatch = (g.metadata.patch_sha256 ?? "").slice(0, 12);
+      const branchSpec = g.metadata.head_branch
+        ? `${g.metadata.head_branch}${g.metadata.base_branch ? ` -> ${g.metadata.base_branch}` : ""}`
+        : "";
+      const parts = [`Intent: ${shortDigest}`];
+      if (branchSpec) parts.push(`Branch: ${branchSpec}`);
+      if (shortBase) parts.push(`Base: ${shortBase}`);
+      if (shortPatch) parts.push(`Patch: ${shortPatch}`);
+      if (g.metadata.canonical_target) parts.push(`Target: ${g.metadata.canonical_target}`);
+      card.appendChild(el("div", "gate-meta gate-intent", parts.join(" · ")));
+    }
 
     if (g.decision === "pending") {
       const noteInput = el("input", "gate-note-input") as HTMLInputElement;
@@ -279,6 +323,7 @@ function renderBenchList(reports: BenchReportRecord[]): void {
 function renderBenchmarkComparison(
   rep: BenchReportRecord,
   variantDiffs: Map<string, string>,
+  variantDiffErrors: Map<string, string>,
   gatesByID: Map<string, GateRecord>,
 ): void {
   const titleEl = document.getElementById("bench-title");
@@ -303,7 +348,12 @@ function renderBenchmarkComparison(
     card.appendChild(hdr);
 
     const modelLabel = [v.provider, v.model].filter(Boolean).join("/") || v.harness;
-    card.appendChild(el("div", "gate-meta", `${modelLabel} · ${v.status} (exit=${v.exit_code}, ${v.duration_ms}ms, ${v.diff_bytes}B)`));
+    const usageText = formatUsageSummary(v.usage);
+    const metaParts = [`${modelLabel} · ${v.status} (exit=${v.exit_code}, ${v.duration_ms}ms, ${v.diff_bytes}B)`];
+    if (usageText) {
+      metaParts.push(usageText);
+    }
+    card.appendChild(el("div", "gate-meta", metaParts.join(" · ")));
     if (v.summary) {
       card.appendChild(el("div", "gate-reason", v.summary));
     }
@@ -317,8 +367,11 @@ function renderBenchmarkComparison(
     }
 
     const diffBox = el("div", "code-box bench-diff");
-    const patch = variantDiffs.get(v.run_id) ?? "";
-    if (patch) {
+    const diffErr = variantDiffErrors.get(v.variant);
+    const patch = variantDiffs.get(v.variant) ?? "";
+    if (diffErr) {
+      diffBox.appendChild(el("span", "muted", `Failed to load variant diff (${diffErr}).`));
+    } else if (patch) {
       appendClassifiedDiffLines(diffBox, patch);
     } else {
       diffBox.appendChild(el("span", "muted", "No diff recorded for variant."));
@@ -399,12 +452,14 @@ export async function selectBenchmark(benchId: string, updateRoute = true): Prom
       getBenchmark(benchId, token),
       listGates(undefined, token),
     ]);
-    const diffPairs = await Promise.all(
-      rep.variants.map(async (v): Promise<[string, string]> => {
+    const variantDiffs = new Map<string, string>();
+    const variantDiffErrors = new Map<string, string>();
+    await Promise.all(
+      rep.variants.map(async (v): Promise<void> => {
         try {
-          return [v.run_id, await getRunDiff(v.run_id, token)];
-        } catch {
-          return [v.run_id, ""];
+          variantDiffs.set(v.variant, await getBenchVariantDiff(rep.id, v.variant, token));
+        } catch (diffErr) {
+          variantDiffErrors.set(v.variant, diffErr instanceof Error ? diffErr.message : String(diffErr));
         }
       }),
     );
@@ -415,7 +470,7 @@ export async function selectBenchmark(benchId: string, updateRoute = true): Prom
     for (const g of gates) {
       gatesByID.set(g.id, g);
     }
-    renderBenchmarkComparison(rep, new Map(diffPairs), gatesByID);
+    renderBenchmarkComparison(rep, variantDiffs, variantDiffErrors, gatesByID);
   } catch (err) {
     if (gen !== benchGeneration || selectedBenchId !== benchId) {
       return;
@@ -597,7 +652,8 @@ export async function selectRun(runId: string, updateRoute = true): Promise<void
       return;
     }
     if (titleEl) {
-      titleEl.textContent = `${run.id} · ${run.mode} · ${run.status} (${run.repo})`;
+      const usageText = formatUsageSummary(run.usage);
+      titleEl.textContent = `${run.id} · ${run.mode} · ${run.status} (${run.repo})${usageText ? ` · ${usageText}` : ""}`;
     }
     events = evs;
     renderTranscript();
@@ -719,7 +775,7 @@ export async function refreshAll(autoSelect = true): Promise<void> {
   }
 }
 
-async function init(): Promise<void> {
+export async function init(): Promise<void> {
   try {
     const wasmResp = await fetch("/assets/viewer.wasm");
     if (wasmResp.ok) {
@@ -784,7 +840,9 @@ async function init(): Promise<void> {
       resetDashboardState();
       setStatusNotice("Signed out cleanly");
     } catch (err) {
+      // Preserve CSRF token and Sign Out button so the user can retry durable revocation.
       setStatusNotice(`Sign out failed: ${String(err)}`);
+      return;
     }
     await refreshAll(true);
   });

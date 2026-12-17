@@ -601,19 +601,19 @@ func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
 		t.Fatalf("MarkLeasedRunRunning failed: %v", err)
 	}
 	// Completion with wrong lease fails without touching run state.
-	if err := st.CompleteLeasedJob(ctx, runA.ID, "worker-1", "wrong-lease", domain.RunStatusSucceeded, 0, "done", []byte("patch"), now.Add(3*time.Second)); !errors.Is(err, security.ErrUnauthorized) {
+	if err := st.CompleteLeasedJob(ctx, runA.ID, "worker-1", "wrong-lease", domain.RunStatusSucceeded, 0, "done", []byte("patch"), nil, nil, now.Add(3*time.Second)); !errors.Is(err, security.ErrUnauthorized) {
 		t.Fatalf("expected stale lease CompleteLeasedJob to fail with ErrUnauthorized, got %v", err)
 	}
 	// Secret in diff rolls back both diff and terminal state atomically!
 	badDiff := []byte("+" + synthToken(t, "ghp_", 28))
-	if err := st.CompleteLeasedJob(ctx, runA.ID, "worker-1", "lease-1", domain.RunStatusSucceeded, 0, "done", badDiff, now.Add(3*time.Second)); !errors.Is(err, security.ErrSecretDetected) {
+	if err := st.CompleteLeasedJob(ctx, runA.ID, "worker-1", "lease-1", domain.RunStatusSucceeded, 0, "done", badDiff, nil, nil, now.Add(3*time.Second)); !errors.Is(err, security.ErrSecretDetected) {
 		t.Fatalf("expected ErrSecretDetected on diff guard, got %v", err)
 	}
 	gotMid, _, err := st.GetRun(ctx, runA.ID)
 	if err != nil || gotMid.Status != domain.RunStatusRunning {
 		t.Fatalf("expected rolled-back run to stay running, got status=%s err=%v", gotMid.Status, err)
 	}
-	if err := st.CompleteLeasedJob(ctx, runA.ID, "worker-1", "lease-1", domain.RunStatusSucceeded, 0, "done", []byte("diff --git a/f b/f\n"), now.Add(4*time.Second)); err != nil {
+	if err := st.CompleteLeasedJob(ctx, runA.ID, "worker-1", "lease-1", domain.RunStatusSucceeded, 0, "done", []byte("diff --git a/f b/f\n"), nil, nil, now.Add(4*time.Second)); err != nil {
 		t.Fatalf("CompleteLeasedJob failed: %v", err)
 	}
 

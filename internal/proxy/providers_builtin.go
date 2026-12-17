@@ -424,24 +424,31 @@ func parseAnthropicUsage(body []byte) (Usage, error) {
 		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 	}
 	var payload struct {
+		Model   string                `json:"model"`
 		Usage   *anthropicUsageFields `json:"usage"`
 		Message *struct {
+			Model string                `json:"model"`
 			Usage *anthropicUsageFields `json:"usage"`
 		} `json:"message"`
 	}
 	if err := json.Unmarshal(trimmed, &payload); err != nil {
 		return Usage{}, err
 	}
+	model := strings.TrimSpace(payload.Model)
+	if model == "" && payload.Message != nil {
+		model = strings.TrimSpace(payload.Message.Model)
+	}
 	u := payload.Usage
 	if u == nil && payload.Message != nil {
 		u = payload.Message.Usage
 	}
 	if u == nil {
-		return Usage{}, nil
+		return Usage{Model: model}, nil
 	}
 	return Usage{
 		InputTokens:  u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
 		OutputTokens: u.OutputTokens,
+		Model:        model,
 	}, nil
 }
 
@@ -460,20 +467,26 @@ func parseOpenAIUsage(body []byte) (Usage, error) {
 		OutputTokens     int64 `json:"output_tokens"`
 	}
 	var payload struct {
+		Model    string             `json:"model"`
 		Usage    *openAIUsageFields `json:"usage"`
 		Response *struct {
+			Model string             `json:"model"`
 			Usage *openAIUsageFields `json:"usage"`
 		} `json:"response"`
 	}
 	if err := json.Unmarshal(trimmed, &payload); err != nil {
 		return Usage{}, err
 	}
+	model := strings.TrimSpace(payload.Model)
+	if model == "" && payload.Response != nil {
+		model = strings.TrimSpace(payload.Response.Model)
+	}
 	u := payload.Usage
 	if u == nil && payload.Response != nil {
 		u = payload.Response.Usage
 	}
 	if u == nil {
-		return Usage{}, nil
+		return Usage{Model: model}, nil
 	}
 	inTok := u.PromptTokens
 	if u.InputTokens > 0 {
@@ -486,6 +499,7 @@ func parseOpenAIUsage(body []byte) (Usage, error) {
 	return Usage{
 		InputTokens:  inTok,
 		OutputTokens: outTok,
+		Model:        model,
 	}, nil
 }
 
@@ -498,6 +512,7 @@ func parseGeminiUsage(body []byte) (Usage, error) {
 		return Usage{}, nil
 	}
 	type geminiEntry struct {
+		ModelVersion  string `json:"modelVersion"`
 		UsageMetadata *struct {
 			PromptTokenCount     int64 `json:"promptTokenCount"`
 			CandidatesTokenCount int64 `json:"candidatesTokenCount"`
@@ -509,12 +524,14 @@ func parseGeminiUsage(body []byte) (Usage, error) {
 		if err := json.Unmarshal(trimmed, &payload); err != nil {
 			return Usage{}, err
 		}
+		model := strings.TrimSpace(payload.ModelVersion)
 		if payload.UsageMetadata == nil {
-			return Usage{}, nil
+			return Usage{Model: model}, nil
 		}
 		return Usage{
 			InputTokens:  payload.UsageMetadata.PromptTokenCount,
 			OutputTokens: payload.UsageMetadata.CandidatesTokenCount,
+			Model:        model,
 		}, nil
 	case '[':
 		var entries []geminiEntry
@@ -522,7 +539,11 @@ func parseGeminiUsage(body []byte) (Usage, error) {
 			return Usage{}, err
 		}
 		var maxIn, maxOut int64
+		var model string
 		for _, item := range entries {
+			if m := strings.TrimSpace(item.ModelVersion); m != "" {
+				model = m
+			}
 			if item.UsageMetadata == nil {
 				continue
 			}
@@ -536,6 +557,7 @@ func parseGeminiUsage(body []byte) (Usage, error) {
 		return Usage{
 			InputTokens:  maxIn,
 			OutputTokens: maxOut,
+			Model:        model,
 		}, nil
 	default:
 		return Usage{}, nil
