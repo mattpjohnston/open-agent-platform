@@ -254,7 +254,7 @@ func TestDeterministicSimulationWorkerLeaseLifecycle(t *testing.T) {
 
 			case 2: // Reconnect and claim lease.
 				if disconnected {
-					accepted, rejected, _, rerr := st.ResumeWorkerLeases(ctx, workerID, []string{leaseID}, time.Time{}, now)
+					accepted, rejected, _, _, rerr := st.ResumeWorkerLeases(ctx, workerID, []string{leaseID}, time.Time{}, now)
 					if rerr != nil {
 						t.Fatal(rerr)
 					}

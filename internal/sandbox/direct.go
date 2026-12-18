@@ -184,6 +184,13 @@ func (d *DirectRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte,
 	return ExtractSnapshotDiff(ctx, inst.Workspace, inst.Backstop, inst.Canary)
 }
 
+func (d *DirectRunner) extractDiffAndVerifyState(ctx context.Context, inst *Instance, captureVerifyState bool) ([]byte, *VerifyIntegrityState, error) {
+	if inst == nil || inst.Workspace == nil {
+		return nil, nil, security.InvalidInputError("direct sandbox workspace is unavailable")
+	}
+	return extractSnapshotDiffWithVerifyState(ctx, inst.Workspace, inst.Backstop, inst.Canary, captureVerifyState)
+}
+
 // Destroy removes the temporary workspace snapshot.
 func (d *DirectRunner) Destroy(_ context.Context, inst *Instance) error {
 	if inst == nil || inst.Workspace == nil {

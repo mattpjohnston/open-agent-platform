@@ -202,4 +202,11 @@ h1, h2 { margin: 0; font-size: 1rem; }
   gap: 0.5rem;
 }
 .bench-scorers { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.8rem; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.run-actions { display: flex; gap: 0.5rem; align-items: center; }
+.pub-state-published { background: rgba(63, 185, 80, 0.2); color: var(--craft); }
+.pub-state-reconciliation_required, .pub-state-failed { background: rgba(248, 81, 73, 0.22); color: var(--danger); }
+.pub-state-prepared, .pub-state-reserved, .pub-state-push_pending, .pub-state-pushed, .pub-state-pr_pending { background: rgba(240, 136, 62, 0.22); color: var(--chore); }
+.pub-link { color: var(--accent); text-decoration: none; font-size: 0.82rem; }
+.pub-link:hover { text-decoration: underline; }
 .bench-diff { max-height: 160px; }

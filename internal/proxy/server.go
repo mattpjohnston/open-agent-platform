@@ -114,10 +114,18 @@ func ValidateProviderKinds(raw map[string]string) (map[string]string, error) {
 
 // NewServer validates cfg and constructs a host UDS Server without opening sockets yet.
 func NewServer(cfg ServerConfig) (*Server, error) {
-	if strings.TrimSpace(cfg.SocketPath) == "" {
+	sockPath := strings.TrimSpace(cfg.SocketPath)
+	if sockPath == "" {
 		return nil, security.InvalidInputError("proxy socket path must not be empty")
 	}
+	if len(sockPath) > MaxUnixSocketPathLen {
+		return nil, security.InvalidInputError("proxy socket path exceeds unix socket limit")
+	}
+	cfg.SocketPath = sockPath
 	upstreamSock := strings.TrimSpace(cfg.UpstreamSocketPath)
+	if upstreamSock != "" && len(upstreamSock) > MaxUnixSocketPathLen {
+		return nil, security.InvalidInputError("upstream proxy socket path exceeds unix socket limit")
+	}
 	cfg.UpstreamSocketPath = upstreamSock
 	if len(cfg.ProviderKinds) > 0 {
 		normalizedKinds, kerr := ValidateProviderKinds(cfg.ProviderKinds)

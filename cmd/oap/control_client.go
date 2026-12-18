@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,7 +21,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
-const maxControlResponseBytes = 4 << 20
+const maxControlResponseBytes = 16 << 20
 
 var errControlResponseTooLarge = errors.New("control server response exceeds size limit")
 
@@ -53,6 +54,50 @@ func parseKeyValuePairs(items []string) (map[string]string, error) {
 	return out, nil
 }
 
+func isValidEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func parseWorkerTokenEnvs(items []string) (map[string]string, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(items))
+	for _, raw := range items {
+		workerID, envName, ok := strings.Cut(raw, "=")
+		workerID = strings.TrimSpace(workerID)
+		envName = strings.TrimSpace(envName)
+		if !ok || workerID == "" || envName == "" {
+			return nil, security.InvalidInputError("worker-token-env entries must use workerID=ENV_VAR format")
+		}
+		if _, err := domain.NewWorkerID(workerID); err != nil {
+			return nil, security.InvalidInputError("invalid worker id in worker-token-env")
+		}
+		if !isValidEnvVarName(envName) {
+			return nil, security.InvalidInputError("invalid environment variable name in worker-token-env")
+		}
+		if _, dup := out[workerID]; dup {
+			return nil, security.InvalidInputError("duplicate worker id in worker-token-env")
+		}
+		out[workerID] = envName
+	}
+	return out, nil
+}
+
 func parseWorkerLabels(items []string) (map[string]map[string]string, error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -75,10 +120,30 @@ func parseWorkerLabels(items []string) (map[string]map[string]string, error) {
 	return out, nil
 }
 
-func doControlRequest(ctx context.Context, serverURL, token, method, apiPath string, reqBody, outDest any) error {
+func parseControlServerURL(serverURL, token string) (*url.URL, error) {
 	base, err := url.Parse(strings.TrimSpace(serverURL))
 	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
-		return security.InvalidInputError("server URL must use http or https with host")
+		return nil, security.InvalidInputError("server URL must use http or https with host")
+	}
+	if strings.TrimSpace(token) != "" && base.Scheme == "http" && !isLoopbackHostname(base.Hostname()) {
+		return nil, security.AuthDeniedError("refusing to send bearer token over non-loopback plain http URL")
+	}
+	return base, nil
+}
+
+func isLoopbackHostname(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(trimmed)
+	return ip != nil && ip.IsLoopback()
+}
+
+func doControlRequest(ctx context.Context, serverURL, token, method, apiPath string, reqBody, outDest any) error {
+	base, err := parseControlServerURL(serverURL, token)
+	if err != nil {
+		return err
 	}
 	target := strings.TrimRight(base.String(), "/") + apiPath
 
@@ -141,9 +206,9 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 }
 
 func doControlRawRequest(ctx context.Context, serverURL, token, method, apiPath string) (statusCode int, body []byte, err error) {
-	base, err := url.Parse(strings.TrimSpace(serverURL))
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
-		return 0, nil, security.InvalidInputError("server URL must use http or https with host")
+	base, err := parseControlServerURL(serverURL, token)
+	if err != nil {
+		return 0, nil, err
 	}
 	target := strings.TrimRight(base.String(), "/") + apiPath
 
@@ -196,9 +261,9 @@ func streamControlEvents(
 	afterSeq int64,
 	onEvent func(domain.Event) error,
 ) (int64, error) {
-	base, err := url.Parse(strings.TrimSpace(serverURL))
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
-		return afterSeq, security.InvalidInputError("server URL must use http or https with host")
+	base, err := parseControlServerURL(serverURL, token)
+	if err != nil {
+		return afterSeq, err
 	}
 	apiPath := "/api/v1/runs/" + url.PathEscape(runID) + "/events?stream=1&after_seq=" + strconv.FormatInt(afterSeq, 10)
 	target := strings.TrimRight(base.String(), "/") + apiPath

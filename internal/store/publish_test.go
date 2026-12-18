@@ -2,7 +2,9 @@ package store_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -271,9 +273,14 @@ func TestBeginPublicationAttemptExclusiveLockAndStaleReservationRevalidation(t *
 	}); err != nil {
 		t.Fatal(err)
 	}
+	testPatch := []byte("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n")
+	if err := st.SaveDiff(ctx, "run-pub-lock-1", testPatch); err != nil {
+		t.Fatal(err)
+	}
+	testPatchSum := sha256.Sum256(testPatch)
 
 	intentDigest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	patchSHA := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	patchSHA := hex.EncodeToString(testPatchSum[:])
 	budget := &domain.PacingBudget{MaxOutboundPerChannelHour: 1}
 
 	const racers = 8
@@ -472,6 +479,8 @@ func TestBeginPublicationAttemptRecordsDirMismatchAndExactOneHourPacingBoundary(
 	defer func() { _ = st.Close() }()
 
 	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	rdPatch := []byte("diff --git a/rd.txt b/rd.txt\n--- a/rd.txt\n+++ b/rd.txt\n@@ -1 +1 @@\n-old\n+new\n")
+	rdPatchSum := sha256.Sum256(rdPatch)
 	for _, rid := range []string{"run-rd-1", "run-rd-2", "run-bound-1", "run-bound-2"} {
 		if err := st.CreateRun(ctx, domain.Run{
 			ID:        rid,
@@ -484,9 +493,12 @@ func TestBeginPublicationAttemptRecordsDirMismatchAndExactOneHourPacingBoundary(
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if err := st.SaveDiff(ctx, rid, rdPatch); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	patchSHA := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	patchSHA := hex.EncodeToString(rdPatchSum[:])
 	budget := &domain.PacingBudget{MaxOutboundPerChannelHour: 1}
 
 	// 1. Transactional RecordsDir check rejects empty -> non-empty backfill and non-empty -> different
@@ -605,5 +617,111 @@ func TestBeginPublicationAttemptRecordsDirMismatchAndExactOneHourPacingBoundary(
 		UpdatedAt:    t0.Add(time.Hour),
 	}, "res-bound-res-2", "owner-bound-res-2", 5*time.Minute, budget, t0.Add(time.Hour)); err != nil {
 		t.Fatalf("expected Chore publish at exact T0+1h after prior reservation to succeed, got %v", err)
+	}
+}
+
+func TestBeginPublicationAttemptSerializesAgainstConcurrentPrune(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	stPub, err := store.OpenSQLite(stateDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stPub.Close() }()
+	stPrune, err := store.OpenSQLiteExisting(stateDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stPrune.Close() }()
+
+	oldTS := time.Now().UTC().Add(-60 * 24 * time.Hour)
+	now := time.Now().UTC()
+	patchA := []byte("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-a\n+b\n")
+	sumA := sha256.Sum256(patchA)
+	shaA := hex.EncodeToString(sumA[:])
+
+	// Case 1: Independent connection prunes diff before BeginPublicationAttempt ->
+	// BeginPublicationAttempt fails cleanly with zero orphaned publications.
+	if err := stPub.CreateRun(ctx, domain.Run{
+		ID: "run-race-prune-first", Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
+		Repo: "repo", Harness: "exec", CreatedAt: oldTS, UpdatedAt: oldTS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stPub.SaveDiff(ctx, "run-race-prune-first", patchA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stPrune.Prune(ctx, store.PruneOptions{OlderThan: 30 * 24 * time.Hour}); err != nil {
+		t.Fatalf("prune failed: %v", err)
+	}
+	if _, _, err := stPub.BeginPublicationAttempt(ctx, domain.Publication{
+		ID: "pub-prune-first", RunID: "run-race-prune-first",
+		IntentDigest: "1111111111111111111111111111111111111111111111111111111111111112",
+		State:        domain.PublicationStatePrepared, Mode: domain.RunModeCraft,
+		Publisher: "git-local", Channel: "ch", HeadBranch: "oap/r1", BaseBranch: "main",
+		BaseCommit: "abc1234", PatchSHA256: shaA, CreatedAt: now, UpdatedAt: now,
+	}, "res-prune-first", "owner-1", 5*time.Minute, nil, now); err == nil {
+		t.Fatal("expected BeginPublicationAttempt to fail when diff was concurrently pruned")
+	}
+	if pubs, err := stPub.ListPublications(ctx, "run-race-prune-first"); err != nil || len(pubs) != 0 {
+		t.Fatalf("expected 0 orphaned publications after failed begin, got %d err=%v", len(pubs), err)
+	}
+
+	// Case 2: BeginPublicationAttempt commits first -> independent connection Prune MUST protect
+	// the run and preserve its stored diff for subsequent crash recovery/resume.
+	if err := stPub.CreateRun(ctx, domain.Run{
+		ID: "run-race-pub-first", Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
+		Repo: "repo", Harness: "exec", CreatedAt: oldTS, UpdatedAt: oldTS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stPub.SaveDiff(ctx, "run-race-pub-first", patchA); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stPub.BeginPublicationAttempt(ctx, domain.Publication{
+		ID: "pub-pub-first", RunID: "run-race-pub-first",
+		IntentDigest: "2222222222222222222222222222222222222222222222222222222222222223",
+		State:        domain.PublicationStatePrepared, Mode: domain.RunModeCraft,
+		Publisher: "git-local", Channel: "ch", HeadBranch: "oap/r2", BaseBranch: "main",
+		BaseCommit: "abc1234", PatchSHA256: shaA, CreatedAt: now, UpdatedAt: now,
+	}, "res-pub-first", "owner-2", 5*time.Minute, nil, now); err != nil {
+		t.Fatalf("BeginPublicationAttempt failed: %v", err)
+	}
+	if _, err := stPrune.Prune(ctx, store.PruneOptions{OlderThan: 30 * 24 * time.Hour}); err != nil {
+		t.Fatalf("prune after begin failed: %v", err)
+	}
+	gotPatch, found, err := stPub.GetDiff(ctx, "run-race-pub-first")
+	if err != nil || !found || string(gotPatch) != string(patchA) {
+		t.Fatalf("expected active publication to protect stored diff from prune, found=%v err=%v", found, err)
+	}
+
+	// Case 3: Publish-gate admission (`CreateGateIfCapacity` with action=publish + patch_sha256)
+	// fails cleanly when an independent connection already pruned the run's stored diff.
+	if err := stPub.CreateRun(ctx, domain.Run{
+		ID: "run-race-gate-prune", Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
+		Repo: "repo", Harness: "exec", CreatedAt: oldTS, UpdatedAt: oldTS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stPub.SaveDiff(ctx, "run-race-gate-prune", patchA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stPrune.Prune(ctx, store.PruneOptions{OlderThan: 30 * 24 * time.Hour}); err != nil {
+		t.Fatalf("prune before gate failed: %v", err)
+	}
+	if _, err := stPub.CreateGateIfCapacity(ctx, domain.Gate{
+		ID:       "gate-pruned-diff",
+		RunID:    "run-race-gate-prune",
+		Kind:     domain.GateKindAccountability,
+		Decision: domain.GateDecisionPending,
+		Reason:   "publish approval",
+		Metadata: map[string]string{
+			"action":        string(domain.GateActionPublish),
+			"intent_digest": "3333333333333333333333333333333333333333333333333333333333333334",
+			"patch_sha256":  shaA,
+		},
+		CreatedAt: now,
+	}, domain.RunModeCraft, nil, now); err == nil {
+		t.Fatal("expected publish gate admission to fail when stored diff was concurrently pruned")
 	}
 }

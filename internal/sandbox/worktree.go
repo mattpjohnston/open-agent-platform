@@ -142,7 +142,7 @@ func createSnapshotAtRef(ctx context.Context, runID, repoDir, ref, workRoot stri
 	if _, err := runIsolatedGit(ctx, hostGitEnv, "init", "-q"); err != nil {
 		return nil, security.InvalidInputError("cannot initialize host baseline index")
 	}
-	if _, err := runIsolatedGit(ctx, hostGitEnv, "add", "-A"); err != nil {
+	if _, err := runIsolatedGit(ctx, hostGitEnv, "add", "-A", "-f"); err != nil {
 		return nil, security.InvalidInputError("cannot index host baseline tree")
 	}
 	if _, err := runIsolatedGit(ctx, hostGitEnv,
@@ -155,7 +155,7 @@ func createSnapshotAtRef(ctx context.Context, runID, repoDir, ref, workRoot stri
 	// Create a local credential-free .git inside WorkDir so sandbox tools can run git diff/status.
 	workGitEnv := []string{"GIT_DIR=" + filepath.Join(snap.WorkDir, ".git"), "GIT_WORK_TREE=" + snap.WorkDir}
 	if _, err := runIsolatedGit(ctx, workGitEnv, "init", "-q"); err == nil {
-		_, _ = runIsolatedGit(ctx, workGitEnv, "add", "-A")
+		_, _ = runIsolatedGit(ctx, workGitEnv, "add", "-A", "-f")
 		_, _ = runIsolatedGit(ctx, workGitEnv,
 			"-c", "user.name=oap", "-c", "user.email=oap@local",
 			"commit", "-q", "--allow-empty", "-m", "baseline",
@@ -291,8 +291,19 @@ func walkNonGitTree(root string, fn func(rel string, d fs.DirEntry, fullPath str
 // baseline (never reading WorkDir/.git), and scans changed files and the patch with
 // SecretBackstop and optional Canary.
 func ExtractSnapshotDiff(ctx context.Context, snap *Snapshot, backstop *security.SecretBackstop, canary *security.Canary) ([]byte, error) {
+	patch, _, err := extractSnapshotDiffWithVerifyState(ctx, snap, backstop, canary, false)
+	return patch, err
+}
+
+func extractSnapshotDiffWithVerifyState(
+	ctx context.Context,
+	snap *Snapshot,
+	backstop *security.SecretBackstop,
+	canary *security.Canary,
+	captureVerifyState bool,
+) ([]byte, *VerifyIntegrityState, error) {
 	if snap == nil || snap.WorkDir == "" || snap.HostGitDir == "" {
-		return nil, security.InvalidInputError("sandbox snapshot is not initialized")
+		return nil, nil, security.InvalidInputError("sandbox snapshot is not initialized")
 	}
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
@@ -300,31 +311,32 @@ func ExtractSnapshotDiff(ctx context.Context, snap *Snapshot, backstop *security
 
 	// Stage regular files and verified internal symlinks in a single root-confined pass
 	// using os.OpenRoot so untrusted .git metadata, escaping symlinks, or special files
-	// can never be followed or exposed to host git.
+	// can never be followed or exposed to host git. Both the patch and optional pre-verify
+	// integrity state are derived from this same immutable staged snapshot.
 	stageDir, err := os.MkdirTemp(snap.RootDir, "stage-")
 	if err != nil {
-		return nil, security.InvalidInputError("cannot create diff staging directory")
+		return nil, nil, security.InvalidInputError("cannot create diff staging directory")
 	}
 	defer func() { _ = os.RemoveAll(stageDir) }()
 
 	if err := stageCleanTree(snap.WorkDir, stageDir); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := VerifyCleanWorkspaceTree(stageDir); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := security.VerifyWorkspaceNoSymlinkEscape(stageDir); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Reuse a cloned temporary host git index so ExtractDiff never mutates HostGitDir across calls.
 	indexDir, err := os.MkdirTemp(snap.RootDir, "idx-")
 	if err != nil {
-		return nil, security.InvalidInputError("cannot create host index copy")
+		return nil, nil, security.InvalidInputError("cannot create host index copy")
 	}
 	defer func() { _ = os.RemoveAll(indexDir) }()
 	if err := os.CopyFS(indexDir, os.DirFS(snap.HostGitDir)); err != nil {
-		return nil, security.InvalidInputError("cannot clone host baseline git dir")
+		return nil, nil, security.InvalidInputError("cannot clone host baseline git dir")
 	}
 
 	gitEnv := []string{
@@ -332,12 +344,12 @@ func ExtractSnapshotDiff(ctx context.Context, snap *Snapshot, backstop *security
 		"GIT_WORK_TREE=" + stageDir,
 	}
 	if _, err := runIsolatedGit(ctx, gitEnv, "add", "-A"); err != nil {
-		return nil, security.InvalidInputError("cannot stage workspace diff on host")
+		return nil, nil, security.InvalidInputError("cannot stage workspace diff on host")
 	}
 
 	changedRaw, err := runIsolatedGit(ctx, gitEnv, "diff", "--cached", "--name-only", "-z", "HEAD")
 	if err != nil {
-		return nil, security.InvalidInputError("cannot inspect changed workspace paths")
+		return nil, nil, security.InvalidInputError("cannot inspect changed workspace paths")
 	}
 	for _, relBytes := range bytes.Split(changedRaw, []byte{0}) {
 		if len(relBytes) == 0 {
@@ -351,14 +363,14 @@ func ExtractSnapshotDiff(ctx context.Context, snap *Snapshot, backstop *security
 		}
 		rawFile, rerr := readFileBounded(candidate, maxChangedFileScanLen)
 		if rerr != nil {
-			return nil, security.InvalidInputError("changed workspace file exceeds scan limit")
+			return nil, nil, security.InvalidInputError("changed workspace file exceeds scan limit")
 		}
 		if err := backstop.Check(rawFile); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if canary != nil {
 			if err := canary.Scan(rawFile); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
@@ -370,20 +382,29 @@ func ExtractSnapshotDiff(ctx context.Context, snap *Snapshot, backstop *security
 		"diff", "--cached", "--binary", "--no-ext-diff", "HEAD",
 	)
 	if err != nil {
-		return nil, security.InvalidInputError("cannot extract verified workspace diff")
+		return nil, nil, security.InvalidInputError("cannot extract verified workspace diff")
 	}
 	if len(patch) > maxSnapshotDiffBytes {
-		return nil, security.InvalidInputError("extracted diff exceeds size limit")
+		return nil, nil, security.InvalidInputError("extracted diff exceeds size limit")
 	}
 	if err := backstop.Check(patch); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if canary != nil {
 		if err := canary.Scan(patch); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return patch, nil
+
+	var verifyState *VerifyIntegrityState
+	if captureVerifyState {
+		var serr error
+		verifyState, serr = captureVerifyIntegrityStateFromStagedDir(ctx, snap.BaseDir, stageDir)
+		if serr != nil {
+			return nil, nil, serr
+		}
+	}
+	return patch, verifyState, nil
 }
 
 func stageCleanTree(srcRoot, dstRoot string) error {
@@ -495,7 +516,8 @@ func copyRegularFileWithinRoot(srcObj *os.Root, relSlash, dstPath string, expect
 		return security.InvalidInputError("workspace file exceeds size limit")
 	}
 
-	dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, actualInfo.Mode().Perm()|0o600) //nolint:gosec // dstPath inside host-private stageDir (2026-12-10)
+	wantPerm := actualInfo.Mode().Perm() | 0o600
+	dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, wantPerm) //nolint:gosec // dstPath inside host-private stageDir (2026-12-10)
 	if err != nil {
 		return security.InvalidInputError("cannot create staged workspace file")
 	}
@@ -506,6 +528,11 @@ func copyRegularFileWithinRoot(srcObj *os.Root, relSlash, dstPath string, expect
 	}
 	if written > maxSnapshotFileBytes {
 		return security.InvalidInputError("workspace file exceeds size limit")
+	}
+	// Restore exact permission bits (including execute bits under restrictive umasks like 0077)
+	// so staged-tree fingerprints match post-verify workspace modes accurately.
+	if err := os.Chmod(dstPath, wantPerm); err != nil {
+		return security.InvalidInputError("cannot preserve staged workspace file permissions")
 	}
 	return nil
 }

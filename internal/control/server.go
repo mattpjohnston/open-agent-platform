@@ -175,6 +175,7 @@ type Server struct {
 	wsShuttingDown   bool
 	workers          map[string]*workerConn
 	runWorker        map[string]string
+	finalizingRuns   map[string]int
 	leaseTimerCancel map[string]*workerTimerHandle
 	expiryCancel     map[string]*workerTimerHandle
 	sseWake          map[string]map[chan struct{}]struct{}
@@ -192,14 +193,22 @@ func hasDistinctWorkerCreds(cfg ServerConfig) (bool, error) {
 		return false, security.InvalidInputError("worker credentials must differ from operator token")
 	}
 	hasWorker := workerTok != ""
-	for _, tok := range cfg.WorkerTokens {
+	seenTokens := make(map[string]struct{}, len(cfg.WorkerTokens))
+	for workerID, tok := range cfg.WorkerTokens {
+		if _, err := domain.NewWorkerID(workerID); err != nil {
+			return false, security.InvalidInputError("invalid worker id in worker token configuration")
+		}
 		t := strings.TrimSpace(tok)
 		if t == "" {
-			continue
+			return false, security.InvalidInputError("worker token must not be empty")
 		}
 		if opTok != "" && t == opTok {
 			return false, security.InvalidInputError("worker credentials must differ from operator token")
 		}
+		if _, dup := seenTokens[t]; dup {
+			return false, security.InvalidInputError("worker tokens must be distinct per worker id")
+		}
+		seenTokens[t] = struct{}{}
 		hasWorker = true
 	}
 	return hasWorker, nil
@@ -277,6 +286,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		baseCancel:       baseCancel,
 		workers:          make(map[string]*workerConn),
 		runWorker:        make(map[string]string),
+		finalizingRuns:   make(map[string]int),
 		leaseTimerCancel: make(map[string]*workerTimerHandle),
 		expiryCancel:     make(map[string]*workerTimerHandle),
 		sseWake:          make(map[string]map[chan struct{}]struct{}),
@@ -486,14 +496,18 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.withAPIAuth(s.handleGetRun))
 	mux.HandleFunc("GET /api/v1/runs/{id}/events", s.withAPIAuth(s.handleRunEvents))
 	mux.HandleFunc("GET /api/v1/runs/{id}/diff", s.withAPIAuth(s.handleGetDiff))
+	mux.HandleFunc("GET /api/v1/runs/{id}/snapshot", s.withAPIAuth(s.handleGetRunSnapshot))
+	mux.HandleFunc("GET /api/v1/runs/{id}/publications", s.withAPIAuth(s.handleListRunPublications))
 	mux.HandleFunc("POST /api/v1/runs/{id}/steer", s.withAPIAuth(s.handleSteerRun))
 	mux.HandleFunc("POST /api/v1/runs/{id}/spawn", s.withAPIAuth(s.handleSpawnRun))
 	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.withAPIAuth(s.handleCancelRun))
+	mux.HandleFunc("GET /api/v1/publications", s.withAPIAuth(s.handleListPublications))
 	mux.HandleFunc("GET /api/v1/gates", s.withAPIAuth(s.handleListGates))
 	mux.HandleFunc("GET /api/v1/gates/stats", s.withAPIAuth(s.handleGateStats))
 	mux.HandleFunc("POST /api/v1/gates/{id}/approve", s.withAPIAuth(s.handleGateApprove))
 	mux.HandleFunc("POST /api/v1/gates/{id}/reject", s.withAPIAuth(s.handleGateReject))
 	mux.HandleFunc("GET /api/v1/benchmarks", s.withAPIAuth(s.handleListBenchmarks))
+	mux.HandleFunc("POST /api/v1/benchmarks", s.withAPIAuth(s.handleUploadBenchmark))
 	mux.HandleFunc("GET /api/v1/benchmarks/{id}", s.withAPIAuth(s.handleGetBenchmark))
 	mux.HandleFunc("GET /api/v1/benchmarks/{id}/variants/{variant}/diff", s.withAPIAuth(s.handleGetBenchVariantDiff))
 	mux.HandleFunc("GET /api/v1/workers", s.withAPIAuth(s.handleListWorkers))
@@ -861,6 +875,308 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	writeControlJSON(w, http.StatusOK, run)
 }
 
+// BenchmarkUploadRequest persists a clean-room benchmark report and lossless variant diffs over HTTP.
+type BenchmarkUploadRequest struct {
+	Report       domain.BenchReport `json:"report"`
+	VariantDiffs map[string][]byte  `json:"variant_diffs,omitempty"`
+}
+
+const (
+	maxBenchmarkUploadBytes      = 16 << 20
+	maxBenchmarkVariantDiffBytes = 4 << 20
+	maxBenchmarkUploadVariants   = 32
+)
+
+func (s *Server) handleGetRunSnapshot(w http.ResponseWriter, r *http.Request) {
+	runID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := domain.NewRunID(runID); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid run id")
+		return
+	}
+	snap, found, err := s.store.GetSnapshot(r.Context(), runID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "run snapshot not found")
+		return
+	}
+	if !s.checkJSONPayloadBackstop(w, snap) {
+		return
+	}
+	writeControlJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleListPublications(w http.ResponseWriter, r *http.Request) {
+	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
+	if runID != "" {
+		if _, err := domain.NewRunID(runID); err != nil {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid run id")
+			return
+		}
+	}
+	pubs, err := s.store.ListPublications(r.Context(), runID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if pubs == nil {
+		pubs = []domain.Publication{}
+	}
+	if !s.checkJSONPayloadBackstop(w, pubs) {
+		return
+	}
+	writeControlJSON(w, http.StatusOK, pubs)
+}
+
+func (s *Server) handleListRunPublications(w http.ResponseWriter, r *http.Request) {
+	runID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := domain.NewRunID(runID); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid run id")
+		return
+	}
+	_, found, err := s.store.GetRun(r.Context(), runID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
+		return
+	}
+	pubs, err := s.store.ListPublications(r.Context(), runID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if pubs == nil {
+		pubs = []domain.Publication{}
+	}
+	if !s.checkJSONPayloadBackstop(w, pubs) {
+		return
+	}
+	writeControlJSON(w, http.StatusOK, pubs)
+}
+
+func (s *Server) handleUploadBenchmark(w http.ResponseWriter, r *http.Request) {
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxBenchmarkUploadBytes+1))
+	if err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "cannot read benchmark upload body")
+		return
+	}
+	if len(rawBody) > maxBenchmarkUploadBytes {
+		writeControlError(w, http.StatusRequestEntityTooLarge, "invalid_input", "benchmark upload exceeds size limit")
+		return
+	}
+	if s.backstop != nil {
+		if berr := s.backstop.Check(rawBody); berr != nil {
+			writeBoundaryError(w, berr)
+			return
+		}
+	}
+	var req BenchmarkUploadRequest
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed benchmark upload request")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "unexpected trailing benchmark upload content")
+		return
+	}
+	if req.Report.CreatedAt.IsZero() {
+		req.Report.CreatedAt = s.now().UTC()
+	}
+	if err := req.Report.Validate(); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid benchmark report payload")
+		return
+	}
+	if len(req.Report.Variants) > maxBenchmarkUploadVariants {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "benchmark report exceeds maximum variant count")
+		return
+	}
+	// Re-scan decoded JSON so unicode-escaped secrets (\u0067hp_...) fail before any DB mutation.
+	if s.backstop != nil {
+		decodedJSON, merr := json.Marshal(req.Report)
+		if merr != nil {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "cannot validate benchmark report encoding")
+			return
+		}
+		if berr := s.backstop.Check(decodedJSON); berr != nil {
+			writeBoundaryError(w, berr)
+			return
+		}
+	}
+
+	sourceRun, found, err := s.store.GetRun(r.Context(), req.Report.SourceRunID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "source run not found")
+		return
+	}
+	snap, snapFound, err := s.store.GetSnapshot(r.Context(), sourceRun.ID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !snapFound {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "source run has no recorded snapshot")
+		return
+	}
+	if req.Report.BaseCommit != snap.BaseCommit || req.Report.Repo != snap.Repo {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "benchmark report repo or base_commit does not match recorded snapshot")
+		return
+	}
+
+	variantByName := make(map[string]*domain.BenchVariantResult, len(req.Report.Variants))
+	for i := range req.Report.Variants {
+		v := &req.Report.Variants[i]
+		if _, dup := variantByName[v.Variant]; dup {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "duplicate benchmark variant")
+			return
+		}
+		variantByName[v.Variant] = v
+		// Server owns benchmark gate creation; ignore untrusted client-supplied gate IDs.
+		v.GateID = ""
+	}
+
+	diffMap := make(map[string][]byte, len(req.VariantDiffs))
+	for vName, diffBytes := range req.VariantDiffs {
+		v, ok := variantByName[vName]
+		if !ok {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "variant diff references unknown benchmark variant")
+			return
+		}
+		if v.Status == domain.RunStatusBlocked {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "blocked benchmark variant cannot persist a diff")
+			return
+		}
+		if len(diffBytes) > maxBenchmarkVariantDiffBytes {
+			writeControlError(w, http.StatusRequestEntityTooLarge, "invalid_input", "benchmark variant diff exceeds size limit")
+			return
+		}
+		if len(diffBytes) > 0 {
+			if s.backstop != nil {
+				if berr := s.backstop.Check(diffBytes); berr != nil {
+					writeBoundaryError(w, berr)
+					return
+				}
+			}
+			diffMap[vName] = diffBytes
+		}
+	}
+
+	// Recompute and enforce authoritative verdicts, blocked-variant invariants, and diff_bytes consistency.
+	overallInputs := make([]domain.ScorerResult, 0, len(req.Report.Variants))
+	var pendingGates []domain.Gate
+	now := s.now().UTC()
+	for i := range req.Report.Variants {
+		v := &req.Report.Variants[i]
+		actualDiffLen := len(diffMap[v.Variant])
+		if v.DiffBytes != actualDiffLen {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "variant diff_bytes does not match uploaded diff size")
+			return
+		}
+		if !v.Status.IsTerminal() {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "benchmark variant status must be terminal")
+			return
+		}
+		switch v.Status {
+		case domain.RunStatusPending, domain.RunStatusRunning:
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "benchmark variant status must be terminal")
+			return
+		case domain.RunStatusBlocked:
+			if v.Verdict != domain.VerdictFail || v.DiffBytes != 0 {
+				writeControlError(w, http.StatusBadRequest, "invalid_input", "blocked benchmark variant must have FAIL verdict and zero diff_bytes")
+				return
+			}
+		case domain.RunStatusFailed, domain.RunStatusCancelled:
+			if v.Verdict != domain.VerdictFail {
+				writeControlError(w, http.StatusBadRequest, "invalid_input", "failed or cancelled benchmark variant must have FAIL verdict")
+				return
+			}
+		case domain.RunStatusSucceeded:
+			if v.ExitCode != 0 {
+				writeControlError(w, http.StatusBadRequest, "invalid_input", "succeeded benchmark variant must have exit_code 0")
+				return
+			}
+			expectedVerdict, _ := domain.AggregateVerdicts(v.Scorers)
+			if v.Verdict != expectedVerdict {
+				writeControlError(w, http.StatusBadRequest, "invalid_input", "variant verdict disagrees with scorer results")
+				return
+			}
+		default:
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "unsupported benchmark variant status")
+			return
+		}
+
+		needsGate := v.Verdict == domain.VerdictAmbiguous
+		for _, sc := range v.Scorers {
+			if sc.NeedsHumanGate || sc.Verdict == domain.VerdictAmbiguous {
+				if v.Verdict == domain.VerdictPass {
+					writeControlError(w, http.StatusBadRequest, "invalid_input", "variant with human-gate scorer cannot declare PASS verdict")
+					return
+				}
+			}
+		}
+		overallInputs = append(overallInputs, domain.ScorerResult{
+			Scorer:         v.Variant,
+			Verdict:        v.Verdict,
+			NeedsHumanGate: needsGate,
+		})
+
+		if needsGate && v.Status != domain.RunStatusBlocked {
+			gateID, idErr := randomHexID("gate-")
+			if idErr != nil {
+				writeControlError(w, http.StatusInternalServerError, "internal_error", "cannot generate benchmark gate id")
+				return
+			}
+			v.GateID = gateID
+			pendingGates = append(pendingGates, domain.Gate{
+				ID:       gateID,
+				RunID:    sourceRun.ID,
+				Kind:     domain.GateKindAccountability,
+				Decision: domain.GateDecisionPending,
+				Reason:   "bench " + req.Report.ID + " variant " + v.Variant + " returned AMBIGUOUS verdict requiring human adjudication",
+				Metadata: map[string]string{
+					"action":   string(domain.GateActionBench),
+					"bench_id": req.Report.ID,
+					"variant":  v.Variant,
+				},
+				CreatedAt: now,
+			})
+		}
+	}
+
+	expectedOverall, _ := domain.AggregateVerdicts(overallInputs)
+	if req.Report.OverallVerdict != expectedOverall {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "overall benchmark verdict disagrees with variant verdicts")
+		return
+	}
+
+	created, err := s.store.CreateBenchReportWithDiffsAndGates(r.Context(), req.Report, diffMap, pendingGates)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !created {
+		writeControlError(w, http.StatusConflict, "invalid_state", "benchmark report already exists")
+		return
+	}
+
+	actor := "operator"
+	if p, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(p.Subject) != "" {
+		actor = p.Subject
+	}
+	s.recordAudit(req.Report.SourceRunID, actor, "control.benchmarks.create", "allow", req.Report.ID)
+	writeControlJSON(w, http.StatusCreated, req.Report)
+}
+
 func (s *Server) handleListBenchmarks(w http.ResponseWriter, r *http.Request) {
 	sourceRunID := strings.TrimSpace(r.URL.Query().Get("run_id"))
 	if sourceRunID != "" {
@@ -1045,6 +1361,50 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
+	drainEvents := func() bool {
+		pending, lerr := s.store.ListEvents(r.Context(), runID, lastSent)
+		if lerr != nil {
+			return false
+		}
+		for _, ev := range pending {
+			if !writeSSE(ev) {
+				return false
+			}
+		}
+		return true
+	}
+
+	isRunTerminal := func() (bool, error) {
+		curRun, found, gerr := s.store.GetRun(r.Context(), runID)
+		if gerr != nil {
+			return false, gerr
+		}
+		if !found {
+			return true, nil
+		}
+		if !curRun.Status.IsTerminal() {
+			return false, nil
+		}
+		if s.isRunFinalizing(runID) {
+			return false, nil
+		}
+		// Wait for any in-flight steer/event handler that started before terminal commit
+		// to finish writing its event (and clear any cached eventSeq) before the final
+		// catch-up drain and EOF.
+		s.pruneEventSeq(runID)
+		return true, nil
+	}
+	term, terr := isRunTerminal()
+	if terr != nil {
+		return
+	}
+	if term {
+		// Perform one final catch-up drain after observing terminal status so events
+		// committed while streaming the initial backlog are never omitted before EOF.
+		_ = drainEvents()
+		return
+	}
+
 	for {
 		select {
 		case <-r.Context().Done():
@@ -1052,14 +1412,16 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 		case <-s.baseCtx.Done():
 			return
 		case <-wakeCh:
-			pending, lerr := s.store.ListEvents(r.Context(), runID, lastSent)
-			if lerr != nil {
+			if !drainEvents() {
 				return
 			}
-			for _, ev := range pending {
-				if !writeSSE(ev) {
-					return
-				}
+			term, terr := isRunTerminal()
+			if terr != nil {
+				return
+			}
+			if term {
+				_ = drainEvents()
+				return
 			}
 		}
 	}
@@ -1120,21 +1482,24 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.steerMu.Lock()
 	run, found, err := s.store.GetRun(r.Context(), runID)
 	if err != nil {
+		s.steerMu.Unlock()
 		writeBoundaryError(w, err)
 		return
 	}
 	if !found {
+		s.steerMu.Unlock()
 		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
 		return
 	}
 	if run.Status.IsTerminal() {
+		s.steerMu.Unlock()
 		writeControlError(w, http.StatusConflict, "invalid_state", "cannot steer a finished run")
 		return
 	}
 
-	s.steerMu.Lock()
 	existingSteers, err := s.store.ListSteer(r.Context(), runID, 0)
 	if err != nil {
 		s.steerMu.Unlock()
@@ -1388,7 +1753,13 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
 	actor := auditActorForRequest(r)
+	s.beginRunFinalization(runID)
 	cancelled, activeWorkerID, activeLeaseID, run, found, err := s.store.CancelRunIfUnleased(r.Context(), runID, "cancelled by operator", s.now())
+	if err == nil && found && (cancelled || run.Status.IsTerminal()) {
+		_ = s.queue.Cancel(runID)
+		s.pruneEventSeq(runID)
+	}
+	s.endRunFinalization(runID)
 	if err != nil {
 		s.recordAudit(runID, actor, "control.run.cancel", "deny", "cancel_failed")
 		writeBoundaryError(w, err)
@@ -1400,8 +1771,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cancelled || run.Status.IsTerminal() {
-		_ = s.queue.Cancel(runID)
-		s.pruneEventSeq(runID)
+		s.notifySSE(runID)
 		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(run.Status))
 		writeControlJSON(w, http.StatusOK, run)
 		return
@@ -1434,6 +1804,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if cur.Status.IsTerminal() {
 		s.pruneEventSeq(runID)
+		s.notifySSE(runID)
 		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(cur.Status))
 		writeControlJSON(w, http.StatusOK, cur)
 		return
@@ -1902,7 +2273,7 @@ func (s *Server) cancelWorkerLeaseTimers(workerID string) {
 
 func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, claimedLeaseIDs []string, sendAck bool) error {
 	s.leaseStoreMu.Lock()
-	accepted, rejected, requeued, err := s.store.ResumeWorkerLeases(ctx, wc.info.ID, claimedLeaseIDs, time.Time{}, s.now())
+	accepted, rejected, requeued, finalizedRunIDs, err := s.store.ResumeWorkerLeases(ctx, wc.info.ID, claimedLeaseIDs, time.Time{}, s.now())
 	if err == nil {
 		// Cancel superseded disconnect expiry retries / reaper timers strictly before releasing
 		// leaseStoreMu so an in-flight retry cannot re-arm freshly resumed leases.
@@ -1925,6 +2296,11 @@ func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, clai
 	}
 	for _, rec := range requeued {
 		_ = s.queue.EnqueueIdempotent(recordToQueuedJob(rec))
+	}
+	for _, runID := range finalizedRunIDs {
+		s.pruneEventSeq(runID)
+		s.notifySSE(runID)
+		s.notifyCancelWaiters(runID)
 	}
 	if sendAck {
 		if serr := wc.send(ctx, WSMessage{
@@ -2248,6 +2624,14 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			snapArg = res.Snapshot
 		}
 
+		s.beginRunFinalization(res.RunID)
+		finalizing := true
+		defer func() {
+			if finalizing {
+				s.endRunFinalization(res.RunID)
+			}
+		}()
+
 		cerr := s.store.CompleteLeasedJob(ctx, res.RunID, wc.info.ID, leaseID, finalStatus, res.ExitCode, summary, diff, usageArg, snapArg, finishedAt)
 		committed := cerr == nil
 		leaseGone := errors.Is(cerr, security.ErrUnauthorized)
@@ -2274,26 +2658,6 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			}
 		}
 
-		s.mu.Lock()
-		if wc.assignedRuns[res.RunID] == leaseID {
-			delete(wc.assignedRuns, res.RunID)
-			wc.info.ActiveRuns = len(wc.assignedRuns)
-		}
-		if s.runWorker[res.RunID] == wc.info.ID {
-			delete(s.runWorker, res.RunID)
-		}
-		s.mu.Unlock()
-		s.steerMu.Lock()
-		delete(wc.failedEventRuns, res.RunID)
-		delete(wc.steerWindow, res.RunID)
-		s.steerMu.Unlock()
-
-		s.pruneEventSeq(res.RunID)
-		_ = wc.send(ctx, WSMessage{
-			Type:    wsMsgJobAck,
-			LeaseID: leaseID,
-			Ack:     &JobAck{RunID: res.RunID, LeaseID: leaseID, ResultAcked: true},
-		})
 		if committed && s.telemetry != nil {
 			if completedRun, found, gerr := s.store.GetRun(ctx, res.RunID); gerr == nil && found {
 				verdict := domain.VerdictFail
@@ -2317,6 +2681,32 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 				s.telemetry.RecordSpan(telemetry.GenAIRunSpan(completedRun, telemetry.NewTraceID(), "", prov, model, inTok, outTok, "", "", verdict, nil))
 			}
 		}
+
+		// Acquire steerMu before mu (matching global lock order) so any in-flight steer
+		// or initial tryDispatch replay completes before clearing assignment and lowering
+		// the finalization barrier.
+		s.steerMu.Lock()
+		delete(wc.failedEventRuns, res.RunID)
+		delete(wc.steerWindow, res.RunID)
+		delete(s.eventSeq, res.RunID)
+		s.mu.Lock()
+		if wc.assignedRuns[res.RunID] == leaseID {
+			delete(wc.assignedRuns, res.RunID)
+			wc.info.ActiveRuns = len(wc.assignedRuns)
+		}
+		if s.runWorker[res.RunID] == wc.info.ID {
+			delete(s.runWorker, res.RunID)
+		}
+		s.endRunFinalizationLocked(res.RunID)
+		finalizing = false
+		s.mu.Unlock()
+		s.steerMu.Unlock()
+
+		_ = wc.send(ctx, WSMessage{
+			Type:    wsMsgJobAck,
+			LeaseID: leaseID,
+			Ack:     &JobAck{RunID: res.RunID, LeaseID: leaseID, ResultAcked: true},
+		})
 		s.notifySSE(res.RunID)
 		s.notifyCancelWaiters(res.RunID)
 		s.tryDispatch()
@@ -2345,10 +2735,21 @@ func isTransientStoreError(err error) bool {
 }
 
 func (s *Server) blockLeasedWorkerRun(ctx context.Context, wc *workerConn, runID, leaseID, summary, auditReason string) {
+	s.beginRunFinalization(runID)
+	finalizing := true
+	defer func() {
+		if finalizing {
+			s.endRunFinalization(runID)
+		}
+	}()
 	if err := s.store.BlockLeasedRun(ctx, runID, wc.info.ID, leaseID, summary, s.now()); err != nil && !errors.Is(err, security.ErrUnauthorized) {
 		wc.close(websocket.StatusTryAgainLater, "transient block persistence failure")
 		return
 	}
+	s.steerMu.Lock()
+	delete(wc.failedEventRuns, runID)
+	delete(wc.steerWindow, runID)
+	delete(s.eventSeq, runID)
 	s.mu.Lock()
 	if wc.assignedRuns[runID] == leaseID {
 		delete(wc.assignedRuns, runID)
@@ -2357,12 +2758,10 @@ func (s *Server) blockLeasedWorkerRun(ctx context.Context, wc *workerConn, runID
 	if s.runWorker[runID] == wc.info.ID {
 		delete(s.runWorker, runID)
 	}
+	s.endRunFinalizationLocked(runID)
+	finalizing = false
 	s.mu.Unlock()
-	s.steerMu.Lock()
-	delete(wc.failedEventRuns, runID)
-	delete(wc.steerWindow, runID)
 	s.steerMu.Unlock()
-	s.pruneEventSeq(runID)
 	s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", auditReason)
 	_ = wc.send(ctx, WSMessage{Type: wsMsgJobCancel, RunID: runID, LeaseID: leaseID})
 	_ = wc.send(ctx, WSMessage{
@@ -2504,6 +2903,23 @@ func (s *Server) reapExpiredLeases() {
 	}
 }
 
+func (s *Server) releaseDispatchedLease(runID, workerID, leaseID string) {
+	released, rok, rerr := s.store.ReleaseJobLease(context.Background(), runID, workerID, leaseID, s.now())
+	if rerr != nil {
+		return
+	}
+	if rok {
+		_ = s.queue.Enqueue(recordToQueuedJob(released))
+		return
+	}
+	// ReleaseJobLease returns rok=false without error when cancel_requested finalized the run
+	// as cancelled (or the run already reached a terminal state); wake SSE & cancel waiters
+	// directly without depending on a follow-up GetRun lookup.
+	s.pruneEventSeq(runID)
+	s.notifySSE(runID)
+	s.notifyCancelWaiters(runID)
+}
+
 func (s *Server) tryDispatch() {
 	type dispatchCandidate struct {
 		wc  *workerConn
@@ -2569,9 +2985,7 @@ func (s *Server) tryDispatch() {
 			delete(cand.wc.assignedRuns, cand.job.RunID)
 			cand.wc.info.ActiveRuns = len(cand.wc.assignedRuns)
 			s.mu.Unlock()
-			if released, rok, _ := s.store.ReleaseJobLease(context.Background(), cand.job.RunID, cand.wc.info.ID, leaseID, s.now()); rok {
-				_ = s.queue.Enqueue(recordToQueuedJob(released))
-			}
+			s.releaseDispatchedLease(cand.job.RunID, cand.wc.info.ID, leaseID)
 			continue
 		}
 		cand.wc.assignedRuns[cand.job.RunID] = leaseID
@@ -2589,9 +3003,7 @@ func (s *Server) tryDispatch() {
 				delete(s.runWorker, cand.job.RunID)
 			}
 			s.mu.Unlock()
-			if released, rok, _ := s.store.ReleaseJobLease(context.Background(), cand.job.RunID, cand.wc.info.ID, leaseID, s.now()); rok {
-				_ = s.queue.Enqueue(recordToQueuedJob(released))
-			}
+			s.releaseDispatchedLease(cand.job.RunID, cand.wc.info.ID, leaseID)
 			continue
 		}
 
@@ -2651,6 +3063,37 @@ func (s *Server) appendSequentialEventLocked(ctx context.Context, ev domain.Even
 	}
 	s.eventSeq[ev.RunID] = ev.Seq
 	return nil
+}
+
+func (s *Server) beginRunFinalization(runID string) {
+	s.mu.Lock()
+	s.finalizingRuns[runID]++
+	s.mu.Unlock()
+}
+
+func (s *Server) endRunFinalizationLocked(runID string) bool {
+	if n := s.finalizingRuns[runID]; n <= 1 {
+		delete(s.finalizingRuns, runID)
+		return true
+	}
+	s.finalizingRuns[runID]--
+	return false
+}
+
+func (s *Server) endRunFinalization(runID string) {
+	s.mu.Lock()
+	done := s.endRunFinalizationLocked(runID)
+	s.mu.Unlock()
+	if done {
+		s.notifySSE(runID)
+	}
+}
+
+func (s *Server) isRunFinalizing(runID string) bool {
+	s.mu.Lock()
+	active := s.finalizingRuns[runID] > 0
+	s.mu.Unlock()
+	return active
 }
 
 func (s *Server) subscribeSSEWake(runID string) chan struct{} {

@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
+import { cancelRun, logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
 import { init, refreshAll, resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
 import { createFallbackEngine, loadWasmViewer } from "../../internal/ui/dist/assets/wasm.js";
 
@@ -703,6 +703,10 @@ test("OIDC logout button preserves CSRF token and Sign Out button on HTTP 500 fo
     ["oidc-logout-btn", makeNode("button")],
     ["auth-form", makeNode("form")],
     ["wasm-pill", makeNode("span")],
+    ["diff-stats", makeNode("span")],
+    ["diff-view", makeNode("div")],
+    ["transcript-view", makeNode("div")],
+    ["search-matches", makeNode("span")],
   ]);
 
   const origWindow = globalThis.window;
@@ -794,6 +798,333 @@ test("OIDC logout button preserves CSRF token and Sign Out button on HTTP 500 fo
     assert.equal(logoutCSRFs[1], "csrf-live-retry-token");
     assert.equal(logoutBtn.hidden, true);
     assert.equal(elements.get("status-notice").textContent, "Signed out cleanly");
+  } finally {
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders safe links & reconciliation hints", async () => {
+  const makeNode = (tag) => ({
+    tagName: tag,
+    className: "",
+    textContent: "",
+    type: "",
+    value: "",
+    href: "",
+    target: "",
+    rel: "",
+    hidden: false,
+    disabled: false,
+    attrs: new Map(),
+    children: [],
+    listeners: new Map(),
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    replaceChildren() {
+      this.children = [];
+    },
+    addEventListener(ev, fn) {
+      this.listeners.set(ev, fn);
+    },
+    setAttribute(k, v) {
+      this.attrs.set(k, v);
+    },
+  });
+
+  const elements = new Map([
+    ["run-list", makeNode("div")],
+    ["gates-list", makeNode("div")],
+    ["publications-list", makeNode("div")],
+    ["active-run-title", makeNode("h1")],
+    ["status-notice", makeNode("div")],
+    ["bench-list", makeNode("div")],
+    ["cancel-run-btn", makeNode("button")],
+    ["oidc-auth-bar", makeNode("div")],
+    ["oidc-user-pill", makeNode("span")],
+    ["oidc-login-link", makeNode("a")],
+    ["oidc-logout-btn", makeNode("button")],
+    ["auth-form", makeNode("form")],
+    ["wasm-pill", makeNode("span")],
+    ["diff-stats", makeNode("span")],
+    ["diff-view", makeNode("div")],
+    ["transcript-view", makeNode("div")],
+    ["search-matches", makeNode("span")],
+  ]);
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+
+  const store = new Map();
+  globalThis.sessionStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://127.0.0.1", href: "http://127.0.0.1/" },
+    history: { pushState: () => {} },
+    addEventListener: () => {},
+  };
+  globalThis.document = {
+    getElementById: (id) => elements.get(id) ?? null,
+    createElement: (tag) => makeNode(tag),
+    createDocumentFragment: () => ({ children: [], appendChild(c) { this.children.push(c); } }),
+  };
+
+  let runStatus = "running";
+  const cancelCalls = [];
+
+  globalThis.fetch = async (url, initOpts) => {
+    const s = String(url);
+    if (s.includes("/assets/viewer.wasm") || s.includes("stream=1")) {
+      return { ok: false, status: 404, text: async () => "missing", body: null };
+    }
+    if (s.includes("/api/v1/auth/me")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          auth_method: "session",
+          subject: "matt@local",
+          csrf_token: "csrf-cancel-test",
+          oidc_login_enabled: true,
+        }),
+      };
+    }
+    if (s.includes("/api/v1/health")) {
+      return { ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 0, chore_queued: 0 }, workers_online: 1 }) };
+    }
+    if (s.includes("/api/v1/gates/stats")) {
+      return { ok: true, status: 200, json: async () => ({ total: 0, pending: 0, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
+    }
+    if (s.includes("/api/v1/runs?")) {
+      return { ok: true, status: 200, json: async () => [{ id: "run-live-1", mode: "craft", status: runStatus, repo: "demo" }] };
+    }
+    if (s.endsWith("/api/v1/runs/run-live-1/cancel")) {
+      cancelCalls.push({ method: initOpts?.method, csrf: initOpts?.headers?.get?.("X-OAP-CSRF") ?? "" });
+      runStatus = "cancelled";
+      return { ok: true, status: 200, json: async () => ({ id: "run-live-1", mode: "craft", status: "cancelled", repo: "demo" }) };
+    }
+    if (s.endsWith("/api/v1/runs/run-live-1/publications")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            id: "pub-1",
+            run_id: "run-live-1",
+            mode: "craft",
+            publisher: "github",
+            repo: "org/repo",
+            remote: "https://github.com/org/repo.git",
+            head_branch: "oap/run-live-1",
+            base_branch: "main",
+            base_commit: "11111111aaaa",
+            commit_sha: "22222222bbbb",
+            intent_digest: "abcdef1234567890",
+            state: "published",
+            pr_id: "#42",
+            pr_url: "https://github.com/org/repo/pull/42",
+            pr_draft: true,
+            draft: true,
+            created_at: "2026-12-18T00:00:00Z",
+            updated_at: "2026-12-18T00:00:01Z",
+          },
+          {
+            id: "pub-2",
+            run_id: "run-live-1",
+            mode: "craft",
+            publisher: "git-local",
+            repo: "org/repo",
+            remote: "/tmp/bare.git",
+            head_branch: "oap/run-live-1",
+            base_branch: "main",
+            base_commit: "11111111aaaa",
+            intent_digest: "fedcba0987654321",
+            state: "reconciliation_required",
+            pr_url: "javascript:alert(1)",
+            last_error: "push_ambiguous",
+            created_at: "2026-12-18T00:00:00Z",
+            updated_at: "2026-12-18T00:00:01Z",
+          },
+          {
+            id: "pub-3",
+            run_id: "run-live-1",
+            mode: "craft",
+            publisher: "git-local",
+            repo: "org/repo",
+            remote: "/tmp/bare.git",
+            head_branch: "oap/run-live-1",
+            base_branch: "main",
+            base_commit: "11111111aaaa",
+            intent_digest: "0011223344556677",
+            state: "prepared",
+            created_at: "2026-12-18T00:00:00Z",
+            updated_at: "2026-12-18T00:00:01Z",
+          },
+        ],
+      };
+    }
+    if (s.endsWith("/api/v1/runs/run-live-1")) {
+      return { ok: true, status: 200, json: async () => ({ id: "run-live-1", mode: "craft", status: runStatus, repo: "demo" }) };
+    }
+    if (s.endsWith("/api/v1/runs/run-pub-err/publications")) {
+      return { ok: false, status: 500, text: async () => "db error" };
+    }
+    if (s.endsWith("/api/v1/runs/run-pub-err")) {
+      return { ok: true, status: 200, json: async () => ({ id: "run-pub-err", mode: "craft", status: "succeeded", repo: "demo" }) };
+    }
+    if (s.includes("/diff")) {
+      return { ok: true, status: 200, text: async () => "" };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  try {
+    await init();
+    const cancelBtn = elements.get("cancel-run-btn");
+    assert.equal(cancelBtn.hidden, false);
+    assert.equal(cancelBtn.disabled, false);
+
+    // Publications panel renders safe https anchor for pub-1, last_error & resume hint for pub-2, and resume hint for prepared pub-3.
+    const pubCards = elements.get("publications-list").children;
+    assert.equal(pubCards.length, 3);
+    const anchors1 = pubCards[0].children.filter((c) => c.tagName === "a");
+    assert.equal(anchors1.length, 1);
+    assert.equal(anchors1[0].href, "https://github.com/org/repo/pull/42");
+
+    const anchors2 = pubCards[1].children.filter((c) => c.tagName === "a");
+    assert.equal(anchors2.length, 0, "unsafe javascript: URL must never render as anchor");
+    const pub2Text = pubCards[1].children.map((c) => c.textContent).join(" | ");
+    assert.match(pub2Text, /oap publish resume --publication pub-2/);
+    assert.match(pub2Text, /push_ambiguous/);
+    const pub3Text = pubCards[2].children.map((c) => c.textContent).join(" | ");
+    assert.match(pub3Text, /oap publish resume --publication pub-3/);
+
+    // Switching to another run immediately disables/hides Cancel before responses resolve,
+    // and non-404 publications fetch failure renders an explicit error notice.
+    const switchPromise = selectRun("run-pub-err", false);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    await switchPromise;
+    const errText = elements.get("publications-list").children.map((c) => c.textContent).join(" | ");
+    assert.match(errText, /Failed to load publications/);
+
+    // Switch back to running run-live-1 and click Cancel -> sends POST with X-OAP-CSRF and hides button once cancelled.
+    await selectRun("run-live-1", false);
+    await cancelBtn.listeners.get("click")();
+    assert.equal(cancelCalls.length, 1);
+    assert.equal(cancelCalls[0].method, "POST");
+    assert.equal(cancelCalls[0].csrf, "csrf-cancel-test");
+    assert.equal(cancelBtn.hidden, true);
+    assert.match(elements.get("status-notice").textContent, /Cancelled run run-live-1/);
+
+    // Direct API helper test including 202 Accepted cancellation-requested detection.
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      cancelCalls.push({ method: initOpts?.method, csrf: initOpts?.headers?.get?.("X-OAP-CSRF") ?? "" });
+      return { ok: true, status: 202, json: async () => ({ status: "running", cancel_requested: true }) };
+    };
+    const res202 = await cancelRun("run-live-1", "tok-1", "csrf-direct");
+    globalThis.fetch = prevFetch;
+    assert.equal(cancelCalls.length, 2);
+    assert.equal(cancelCalls[1].csrf, "csrf-direct");
+    assert.equal(res202.cancel_requested, true);
+
+    // Completion-versus-cancellation race: clicking Cancel when run already succeeded (HTTP 200)
+    // must report that the run already finished instead of claiming "Cancellation requested".
+    runStatus = "running";
+    await selectRun("run-live-1", false);
+    assert.equal(cancelBtn.hidden, false);
+    const prevFetchRace = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-live-1/cancel")) {
+        runStatus = "succeeded";
+        return { ok: true, status: 200, json: async () => ({ id: "run-live-1", mode: "craft", status: "succeeded", repo: "demo" }) };
+      }
+      return prevFetchRace(url, initOpts);
+    };
+    await cancelBtn.listeners.get("click")();
+    globalThis.fetch = prevFetchRace;
+    assert.match(elements.get("status-notice").textContent, /already finished \(succeeded\)/);
+    assert.doesNotMatch(elements.get("status-notice").textContent, /Cancellation requested/);
+    assert.equal(cancelBtn.hidden, true);
+
+    // Terminal SSE event updates displayed run status and hides Cancel button automatically.
+    runStatus = "running";
+    const prevFetchSSE = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/events?stream=1")) {
+        runStatus = "succeeded";
+        const enc = new TextEncoder();
+        const chunk = enc.encode(
+          'id: 1\nevent: oap-event\ndata: {"seq":1,"type":"run.succeeded","summary":"done"}\n\n',
+        );
+        let sent = false;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader: () => ({
+              read: async () => {
+                if (!sent) {
+                  sent = true;
+                  return { done: false, value: chunk };
+                }
+                return { done: true, value: undefined };
+              },
+              cancel: async () => {},
+            }),
+          },
+        };
+      }
+      return prevFetchSSE(url, initOpts);
+    };
+    await selectRun("run-live-1", false);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    globalThis.fetch = prevFetchSSE;
+    assert.equal(cancelBtn.hidden, true);
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+
+    // Blocked run with HTTP 403 diff endpoint must still render transcript, title, gates, and blocked-diff notice.
+    const prevFetchBlocked = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-blocked-1")) {
+        return { ok: true, status: 200, json: async () => ({ id: "run-blocked-1", mode: "craft", status: "blocked", repo: "demo" }) };
+      }
+      if (s.includes("/api/v1/runs/run-blocked-1/events")) {
+        return { ok: true, status: 200, json: async () => [{ seq: 1, type: "security.blocked", summary: "blocked by policy" }] };
+      }
+      if (s.endsWith("/api/v1/runs/run-blocked-1/diff")) {
+        return { ok: false, status: 403, text: async () => "diff blocked" };
+      }
+      if (s.endsWith("/api/v1/runs/run-blocked-1/publications")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      return prevFetchBlocked(url, initOpts);
+    };
+    await selectRun("run-blocked-1", false);
+    globalThis.fetch = prevFetchBlocked;
+    assert.match(elements.get("active-run-title").textContent, /run-blocked-1.*blocked/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.match(elements.get("diff-stats").textContent, /Diff blocked by host security guard/);
+    assert.equal(elements.get("search-matches").textContent, "1 events");
+
+    resetDashboardState();
+    assert.equal(elements.get("publications-list").children.length, 0);
+    assert.equal(cancelBtn.hidden, true);
   } finally {
     resetDashboardState();
     globalThis.window = origWindow;

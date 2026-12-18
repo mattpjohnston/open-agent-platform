@@ -1,4 +1,4 @@
-import { fetchHealth, getAuthMe, getBenchmark, getBenchVariantDiff, getGateStats, getRun, getRunDiff, listBenchmarks, listGates, listRunEvents, listRuns, listWorkers, logoutSession, resolveGate, sendSteer, streamRunEvents, } from "./api.js";
+import { cancelRun, fetchHealth, getAuthMe, getBenchmark, getBenchVariantDiff, getGateStats, getRun, getRunDiff, listBenchmarks, listGates, listRunEvents, listRunPublications, listRuns, listWorkers, logoutSession, resolveGate, sendSteer, streamRunEvents, } from "./api.js";
 import { createFallbackEngine, loadWasmViewer } from "./wasm.js";
 let engine = createFallbackEngine();
 let selectedRunId = "";
@@ -253,6 +253,80 @@ function renderGates(gates) {
         container.appendChild(card);
     }
 }
+function isSafeExternalURL(raw) {
+    if (!raw) {
+        return false;
+    }
+    try {
+        const parsed = new URL(raw);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+    }
+    catch {
+        return false;
+    }
+}
+function updateCancelRunButton(run) {
+    const btn = document.getElementById("cancel-run-btn");
+    if (!btn) {
+        return;
+    }
+    const canCancel = Boolean(run && (run.status === "pending" || run.status === "running"));
+    btn.hidden = !canCancel;
+    btn.disabled = !canCancel;
+    if (run && canCancel) {
+        btn.setAttribute("aria-label", `Cancel run ${run.id}`);
+    }
+}
+function renderPublications(pubs, loadError) {
+    const container = document.getElementById("publications-list");
+    if (!container) {
+        return;
+    }
+    container.replaceChildren();
+    if (loadError) {
+        container.appendChild(el("p", "muted", `Failed to load publications: ${loadError}`));
+        return;
+    }
+    if (pubs.length === 0) {
+        container.appendChild(el("p", "muted", "No publications recorded for this run."));
+        return;
+    }
+    for (const pub of pubs) {
+        const card = el("article", `gate-card pub-${pub.state}`);
+        const hdr = el("div", "gate-header");
+        hdr.appendChild(el("strong", undefined, `${pub.id} · ${pub.publisher}`));
+        hdr.appendChild(el("span", `badge pub-state-${pub.state}`, pub.state));
+        card.appendChild(hdr);
+        const branchSpec = `${pub.head_branch} -> ${pub.base_branch}`;
+        const shortCommit = (pub.commit_sha || pub.base_commit || "").slice(0, 8);
+        const shortIntent = (pub.intent_digest || "").slice(0, 12);
+        const metaParts = [`Branch: ${branchSpec}`];
+        if (shortCommit)
+            metaParts.push(`Commit: ${shortCommit}`);
+        if (shortIntent)
+            metaParts.push(`Intent: ${shortIntent}`);
+        if (pub.last_error)
+            metaParts.push(`Last error: ${pub.last_error}`);
+        card.appendChild(el("div", "gate-meta", metaParts.join(" · ")));
+        const isDraftPR = pub.pr_draft ?? pub.draft ?? false;
+        if (pub.pr_url) {
+            if (isSafeExternalURL(pub.pr_url)) {
+                const link = el("a", "pub-link", `PR ${pub.pr_id || pub.pr_url}${isDraftPR ? " (draft)" : ""}`);
+                link.href = pub.pr_url;
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                card.appendChild(link);
+            }
+            else {
+                card.appendChild(el("div", "gate-meta", `PR receipt: ${pub.pr_id || pub.pr_url}${isDraftPR ? " (draft)" : ""}`));
+            }
+        }
+        if (pub.state !== "published" && pub.state !== "failed") {
+            card.appendChild(el("div", "gate-meta", `Resume on host: oap publish resume --publication ${pub.id}`));
+        }
+        container.appendChild(card);
+    }
+}
 function renderBenchList(reports) {
     const list = document.getElementById("bench-list");
     if (!list) {
@@ -445,6 +519,47 @@ function closeEventStream() {
         streamAbort = null;
     }
 }
+function isTerminalRunStatus(status) {
+    return status === "succeeded" || status === "failed" || status === "cancelled" || status === "blocked";
+}
+function isTerminalEventType(evType) {
+    return (evType === "run.succeeded" ||
+        evType === "run.completed" ||
+        evType === "run.failed" ||
+        evType === "run.cancelled" ||
+        evType === "run.blocked" ||
+        evType === "security.blocked" ||
+        evType === "job.completed" ||
+        evType === "job.failed" ||
+        evType === "job.cancelled");
+}
+async function syncSelectedRunStatus(runId, controller) {
+    if (controller.signal.aborted || selectedRunId !== runId) {
+        return true;
+    }
+    try {
+        const run = await getRun(runId, getToken());
+        if (controller.signal.aborted || selectedRunId !== runId) {
+            return true;
+        }
+        if (isTerminalRunStatus(run.status)) {
+            const titleEl = document.getElementById("active-run-title");
+            if (titleEl) {
+                const usageText = formatUsageSummary(run.usage);
+                titleEl.textContent = `${run.id} · ${run.mode} · ${run.status} (${run.repo})${usageText ? ` · ${usageText}` : ""}`;
+            }
+            updateCancelRunButton(run);
+            controller.abort();
+            void refreshAll(false);
+            void selectRun(runId, false);
+            return true;
+        }
+    }
+    catch {
+        // Transient network error while probing live run status; retry on next event/reconnect.
+    }
+    return false;
+}
 function connectEventStream(runId) {
     closeEventStream();
     if (!runId) {
@@ -467,6 +582,9 @@ function connectEventStream(runId) {
                         events.push(parsed);
                         renderTranscript();
                     }
+                    if (isTerminalEventType(parsed.type)) {
+                        void syncSelectedRunStatus(runId, controller);
+                    }
                 }, controller.signal);
             }
             catch (err) {
@@ -478,6 +596,12 @@ function connectEventStream(runId) {
                     setStatusNotice(`Live stream stopped: ${msg}`);
                     return;
                 }
+            }
+            if (controller.signal.aborted || selectedRunId !== runId) {
+                return;
+            }
+            if (await syncSelectedRunStatus(runId, controller)) {
+                return;
             }
             if (controller.signal.aborted || selectedRunId !== runId) {
                 return;
@@ -537,6 +661,11 @@ export function resetDashboardState() {
     if (gatesEl) {
         gatesEl.replaceChildren();
     }
+    const pubsEl = document.getElementById("publications-list");
+    if (pubsEl) {
+        pubsEl.replaceChildren();
+    }
+    updateCancelRunButton(undefined);
     const benchTitle = document.getElementById("bench-title");
     if (benchTitle) {
         benchTitle.textContent = "A/B Benchmarks";
@@ -561,6 +690,9 @@ export function resetDashboardState() {
 export async function selectRun(runId, updateRoute = true) {
     const gen = ++selectGeneration;
     selectedRunId = runId;
+    // Immediately hide/disable Cancel while loading the newly selected run so clicking
+    // mid-transition can never cancel a different run.
+    updateCancelRunButton(undefined);
     if (updateRoute) {
         setRunRoute(runId);
     }
@@ -575,14 +707,28 @@ export async function selectRun(runId, updateRoute = true) {
         renderTranscript();
         renderDiff("");
         renderGates([]);
+        renderPublications([]);
+        updateCancelRunButton(undefined);
         return;
     }
     try {
-        const [run, evs, patch, gates] = await Promise.all([
+        let pubsError = "";
+        let diffBlocked = false;
+        const [run, evs, patch, gates, pubs] = await Promise.all([
             getRun(runId, token),
             listRunEvents(runId, 0, token),
-            getRunDiff(runId, token),
+            getRunDiff(runId, token).catch((derr) => {
+                if (String(derr).includes("HTTP 403")) {
+                    diffBlocked = true;
+                    return "";
+                }
+                throw derr;
+            }),
             listGates(runId, token),
+            listRunPublications(runId, token).catch((perr) => {
+                pubsError = String(perr);
+                return [];
+            }),
         ]);
         if (gen !== selectGeneration || selectedRunId !== runId) {
             return;
@@ -591,11 +737,21 @@ export async function selectRun(runId, updateRoute = true) {
             const usageText = formatUsageSummary(run.usage);
             titleEl.textContent = `${run.id} · ${run.mode} · ${run.status} (${run.repo})${usageText ? ` · ${usageText}` : ""}`;
         }
+        updateCancelRunButton(run);
         events = evs;
         renderTranscript();
         renderDiff(patch);
+        if (diffBlocked || (run.status === "blocked" && !patch)) {
+            const diffStats = document.getElementById("diff-stats");
+            if (diffStats) {
+                diffStats.textContent = "Diff blocked by host security guard";
+            }
+        }
         renderGates(gates);
-        connectEventStream(runId);
+        renderPublications(pubs, pubsError || undefined);
+        if (run.status === "pending" || run.status === "running") {
+            connectEventStream(runId);
+        }
     }
     catch (err) {
         if (gen !== selectGeneration || selectedRunId !== runId) {
@@ -605,6 +761,8 @@ export async function selectRun(runId, updateRoute = true) {
         renderTranscript();
         renderDiff("");
         renderGates([]);
+        renderPublications([]);
+        updateCancelRunButton(undefined);
         setStatusNotice(`Failed to load run ${runId}: ${String(err)}`);
     }
 }
@@ -782,6 +940,44 @@ export async function init() {
     });
     const searchInput = document.getElementById("search-input");
     searchInput?.addEventListener("input", () => renderTranscript());
+    const cancelRunBtn = document.getElementById("cancel-run-btn");
+    cancelRunBtn?.addEventListener("click", async () => {
+        const targetRunId = selectedRunId;
+        const clickGen = selectGeneration;
+        if (!targetRunId) {
+            return;
+        }
+        cancelRunBtn.disabled = true;
+        try {
+            const res = await cancelRun(targetRunId, getToken(), sessionCSRFToken);
+            if (selectGeneration !== clickGen || selectedRunId !== targetRunId) {
+                return;
+            }
+            const finalStatus = res.status ?? res.run?.status ?? "";
+            if (res.cancel_requested || res.http_status === 202) {
+                setStatusNotice(`Cancellation requested for run ${targetRunId}`);
+            }
+            else if (finalStatus === "cancelled") {
+                setStatusNotice(`Cancelled run ${targetRunId}`);
+            }
+            else if (finalStatus) {
+                setStatusNotice(`Run ${targetRunId} already finished (${finalStatus})`);
+            }
+            else {
+                setStatusNotice(`Run ${targetRunId} is already in a terminal state`);
+            }
+            await refreshAll(false);
+            if (selectedRunId === targetRunId) {
+                await selectRun(targetRunId, false);
+            }
+        }
+        catch (err) {
+            if (selectGeneration === clickGen && selectedRunId === targetRunId) {
+                cancelRunBtn.disabled = false;
+                setStatusNotice(`Cancel failed: ${String(err)}`);
+            }
+        }
+    });
     const shareBtn = document.getElementById("copy-link-btn");
     shareBtn?.addEventListener("click", async () => {
         try {

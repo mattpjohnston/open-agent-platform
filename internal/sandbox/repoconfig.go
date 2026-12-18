@@ -53,24 +53,35 @@ func LoadRepoConfig(repoDir string, backstop *security.SecretBackstop) (domain.R
 	if err != nil {
 		return domain.RepoConfig{}, false, security.InvalidInputError("cannot read .oap.yaml")
 	}
-	if len(raw) > maxRepoConfigBytes {
-		return domain.RepoConfig{}, false, security.InvalidInputError(".oap.yaml exceeds size limit")
-	}
-	if err := backstop.Check(raw); err != nil {
+	cfg, err := ParseRepoConfig(raw, backstop)
+	if err != nil {
 		return domain.RepoConfig{}, false, err
 	}
+	return cfg, true, nil
+}
 
+// ParseRepoConfig validates raw .oap.yaml bytes with SecretBackstop and strict unknown-field rejection.
+func ParseRepoConfig(raw []byte, backstop *security.SecretBackstop) (domain.RepoConfig, error) {
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	if len(raw) > maxRepoConfigBytes {
+		return domain.RepoConfig{}, security.InvalidInputError(".oap.yaml exceeds size limit")
+	}
+	if err := backstop.Check(raw); err != nil {
+		return domain.RepoConfig{}, err
+	}
 	var cfg domain.RepoConfig
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return cfg, true, nil
+		return cfg, nil
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-		return domain.RepoConfig{}, false, security.InvalidInputError("invalid .oap.yaml syntax or unknown field")
+		return domain.RepoConfig{}, security.InvalidInputError("invalid .oap.yaml syntax or unknown field")
 	}
 	if err := cfg.Validate(); err != nil {
-		return domain.RepoConfig{}, false, security.InvalidInputError("invalid .oap.yaml configuration")
+		return domain.RepoConfig{}, security.InvalidInputError("invalid .oap.yaml configuration")
 	}
-	return cfg, true, nil
+	return cfg, nil
 }

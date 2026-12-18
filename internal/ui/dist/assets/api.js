@@ -55,6 +55,46 @@ export function sendSteer(runId, author, content, token, csrfToken) {
         body: JSON.stringify({ author, content }),
     }, token, csrfToken);
 }
+export async function cancelRun(runId, token, csrfToken) {
+    const headers = new Headers();
+    if (token) {
+        headers.set("Authorization", `Bearer ${token}`);
+    }
+    if (csrfToken) {
+        headers.set("X-OAP-CSRF", csrfToken);
+    }
+    const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+    });
+    if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+    }
+    const body = (await resp.json());
+    return {
+        ...body,
+        http_status: resp.status,
+        cancel_requested: resp.status === 202,
+    };
+}
+export async function listRunPublications(runId, token) {
+    const headers = new Headers();
+    if (token) {
+        headers.set("Authorization", `Bearer ${token}`);
+    }
+    const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/publications`, {
+        credentials: "same-origin",
+        headers,
+    });
+    if (resp.status === 404) {
+        return [];
+    }
+    if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+    }
+    return (await resp.json());
+}
 export function listGates(runId, token) {
     const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
     return apiFetch(`/api/v1/gates${query}`, undefined, token);

@@ -57,14 +57,15 @@ type runOptions struct {
 }
 
 type runResultInfo struct {
-	RunID     string           `json:"run_id"`
-	Mode      domain.RunMode   `json:"mode"`
-	Status    domain.RunStatus `json:"status"`
-	Runner    string           `json:"runner"`
-	Harness   string           `json:"harness"`
-	ExitCode  int              `json:"exit_code"`
-	DiffBytes int              `json:"diff_bytes"`
-	Summary   string           `json:"summary"`
+	RunID     string               `json:"run_id"`
+	Mode      domain.RunMode       `json:"mode"`
+	Status    domain.RunStatus     `json:"status"`
+	Runner    string               `json:"runner"`
+	Harness   string               `json:"harness"`
+	ExitCode  int                  `json:"exit_code"`
+	DiffBytes int                  `json:"diff_bytes"`
+	Summary   string               `json:"summary"`
+	Usage     *domain.UsageSummary `json:"usage,omitempty"`
 }
 
 func newRunCmd(rootOpts *rootOptions) *cobra.Command {
@@ -164,11 +165,15 @@ func runRemoteFleetCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOption
 		TriggerSource:  "cli",
 	}
 	var out struct {
+		RunID   string       `json:"run_id,omitempty"`
 		BatchID string       `json:"batch_id,omitempty"`
 		Runs    []domain.Run `json:"runs"`
 	}
 	if err := doControlRequest(cmd.Context(), opts.serverURL, token, "POST", "/api/v1/runs", payload, &out); err != nil {
 		return err
+	}
+	if len(out.Runs) == 1 && out.RunID == "" {
+		out.RunID = out.Runs[0].ID
 	}
 	if rootOpts.jsonOutput {
 		return writeJSON(cmd.OutOrStdout(), out)
@@ -448,7 +453,23 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 	close(watchDone)
 	<-stopWatchDone
 
-	if sessErr == nil && exitCode == 0 && runCtx.Err() == nil && strings.TrimSpace(resolved.verifyCmd) != "" {
+	seqMu.Lock()
+	preVerifyBlocked := eventSecurityBlocked
+	seqMu.Unlock()
+
+	// Capture the agent's diff and pre-verification integrity fingerprint inside one quiesced
+	// window before running verify so untracked test/build side effects never pollute the patch,
+	// while failing closed if background processes or verify mutate protected files or violate hygiene.
+	var (
+		patch       []byte
+		verifyState *sandbox.VerifyIntegrityState
+		diffErr     error
+	)
+	willVerify := !preVerifyBlocked && sessErr == nil && exitCode == 0 && runCtx.Err() == nil && strings.TrimSpace(resolved.verifyCmd) != ""
+	if !preVerifyBlocked && !isSecurityFailure(sessErr) {
+		patch, verifyState, diffErr = sandbox.ExtractDiffAndCaptureVerifyIntegrity(context.Background(), resolved.runner, inst, willVerify)
+	}
+	if willVerify && diffErr == nil {
 		vCode, vErr := runSandboxVerify(runCtx, cmd, rootOpts, resolved.runner, inst, runID, resolved.verifyCmd, backstop, canary, recordEvent)
 		if vErr != nil {
 			sessErr = vErr
@@ -456,9 +477,15 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		if vCode != 0 {
 			exitCode = vCode
 		}
+		postErr := sandbox.VerifyPostVerifyWorkspace(context.Background(), resolved.runner, inst, verifyState, sessErr == nil && exitCode == 0)
+		if postErr != nil {
+			if isSecurityFailure(postErr) || sessErr == nil {
+				sessErr = postErr
+			}
+			exitCode = 1
+			recordEvent(domain.Event{Type: "verify.failed", Summary: postErr.Error()})
+		}
 	}
-
-	patch, diffErr := resolved.runner.ExtractDiff(context.Background(), inst)
 	closeProxy()
 	var auditErr error
 	if _, statErr := os.Stat(auditPath); statErr == nil {
@@ -807,7 +834,7 @@ func startSELinuxProxySubprocess(ctx context.Context, spec selinuxProxySpec, soc
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(sockPath) > 104 {
+	if len(sockPath) > proxy.MaxUnixSocketPathLen {
 		_ = os.RemoveAll(sockDir)
 		return "", nil, security.InvalidInputError("proxy socket path exceeds unix socket limit")
 	}
@@ -1008,6 +1035,7 @@ func finishRunOutput(cmd *cobra.Command, rootOpts *rootOptions, run domain.Run, 
 		ExitCode:  run.ExitCode,
 		DiffBytes: diffBytes,
 		Summary:   run.Summary,
+		Usage:     run.Usage,
 	}
 	if rootOpts.jsonOutput {
 		if err := writeJSON(cmd.OutOrStdout(), res); err != nil {

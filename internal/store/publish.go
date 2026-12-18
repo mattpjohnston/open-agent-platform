@@ -1,8 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -60,11 +63,12 @@ func (s *SQLiteStore) CreateGateIfCapacity(
 
 	wantAction := strings.TrimSpace(g.Metadata["action"])
 	wantDigest := strings.TrimSpace(g.Metadata["intent_digest"])
+	wantPatchSHA := strings.TrimSpace(g.Metadata["patch_sha256"])
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginImmediateTx(ctx)
 	if err != nil {
 		return domain.Gate{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin gate admission transaction")
 	}
@@ -73,6 +77,14 @@ func (s *SQLiteStore) CreateGateIfCapacity(
 			_ = tx.Rollback()
 		}
 	}()
+
+	// For publish-intent approval gates, atomically revalidate that the run's stored diff still
+	// exists and matches patch_sha256 inside this IMMEDIATE transaction (closing any prune race).
+	if wantAction == string(domain.GateActionPublish) && wantPatchSHA != "" {
+		if derr := verifyStoredDiffMatchesTx(ctx, tx, g.RunID, wantPatchSHA); derr != nil {
+			return domain.Gate{}, derr
+		}
+	}
 
 	// Idempotently reuse an existing pending gate for the exact same (run, kind, action, intent_digest).
 	if wantAction != "" && wantDigest != "" {
@@ -512,6 +524,9 @@ func (s *SQLiteStore) BeginPublicationAttempt(
 		if lockOwner != "" && lockOwner != ownerID && lockExp > nowNs {
 			return domain.Publication{}, false, security.GateBlockedError("publication is currently locked by another active publish attempt")
 		}
+		if derr := verifyStoredDiffMatchesTx(ctx, tx, existing.RunID, existing.PatchSHA256); derr != nil {
+			return domain.Publication{}, false, derr
+		}
 
 		// Verify whether a FRESH (<1h) 'reserved' reservation exists for this intent.
 		// Aged reservations (>1h) no longer count in countOutboundAndReservedSinceTx, so
@@ -621,7 +636,12 @@ WHERE id=?`
 		return existing, false, nil
 	}
 
-	// Brand-new publication: reserve fresh pacing slot and create publication in one transaction.
+	// Brand-new publication: atomically revalidate that the run's stored diff still exists
+	// and matches pub.PatchSHA256 inside this IMMEDIATE transaction (closing any prune race),
+	// then reserve fresh pacing slot and create publication in one transaction.
+	if derr := verifyStoredDiffMatchesTx(ctx, tx, pub.RunID, pub.PatchSHA256); derr != nil {
+		return domain.Publication{}, false, derr
+	}
 	windowStartNs := now.Add(-time.Hour).UnixNano()
 	activeResID := ""
 	var (
@@ -1181,4 +1201,20 @@ func scanPublicationWithLock(rs rowScanner) (domain.Publication, string, int64, 
 		}
 	}
 	return pub, lockOwner, lockExpNs, nil
+}
+
+func verifyStoredDiffMatchesTx(ctx context.Context, tx *sql.Tx, runID, expectedPatchSHA string) error {
+	var storedPatch []byte
+	err := tx.QueryRowContext(ctx, `SELECT patch FROM diffs WHERE run_id=?`, runID).Scan(&storedPatch)
+	if errors.Is(err, sql.ErrNoRows) || len(bytes.TrimSpace(storedPatch)) == 0 {
+		return security.InvalidInputError("run has no verified diff to publish")
+	}
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot verify stored run diff for publication")
+	}
+	sum := sha256.Sum256(storedPatch)
+	if hex.EncodeToString(sum[:]) != expectedPatchSHA {
+		return security.GateBlockedError("stored run diff digest does not match publication intent")
+	}
+	return nil
 }

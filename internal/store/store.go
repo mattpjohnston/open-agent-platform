@@ -93,7 +93,7 @@ type Store interface {
 	CleanupWorkerLeases(ctx context.Context, workerID string, leaseIDs []string, at time.Time) ([]QueuedJobRecord, error)
 	ArmUnboundedLeases(ctx context.Context, expiresAt time.Time) error
 	SetWorkerLeasesExpiry(ctx context.Context, workerID string, leaseIDs []string, expiresAt time.Time) error
-	ResumeWorkerLeases(ctx context.Context, workerID string, claimedLeaseIDs []string, newExpiresAt, now time.Time) (accepted []QueuedJobRecord, rejected []string, requeued []QueuedJobRecord, err error)
+	ResumeWorkerLeases(ctx context.Context, workerID string, claimedLeaseIDs []string, newExpiresAt, now time.Time) (accepted []QueuedJobRecord, rejected []string, requeued []QueuedJobRecord, finalizedRunIDs []string, err error)
 	ExpireStaleLeases(ctx context.Context, now time.Time) (requeued []QueuedJobRecord, expiredRunIDs []string, err error)
 	AppendWorkerEventDedup(ctx context.Context, runID, workerID, leaseID string, workerSeq int64, event domain.Event) (applied bool, err error)
 	BlockLeasedRun(ctx context.Context, runID, workerID, leaseID, summary string, at time.Time) error
@@ -101,6 +101,7 @@ type Store interface {
 	GetSnapshot(ctx context.Context, runID string) (domain.RunSnapshot, bool, error)
 	SaveBenchReport(ctx context.Context, report domain.BenchReport) error
 	SaveBenchReportWithDiffs(ctx context.Context, report domain.BenchReport, variantDiffs map[string][]byte) error
+	CreateBenchReportWithDiffsAndGates(ctx context.Context, report domain.BenchReport, variantDiffs map[string][]byte, gates []domain.Gate) (created bool, err error)
 	GetBenchReport(ctx context.Context, benchID string) (domain.BenchReport, bool, error)
 	ListBenchReports(ctx context.Context, sourceRunID string, limit int) ([]domain.BenchReport, error)
 	SaveBenchVariantDiff(ctx context.Context, benchID, variant string, patch []byte) error
