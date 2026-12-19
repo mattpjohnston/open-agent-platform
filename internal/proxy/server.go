@@ -434,6 +434,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	defer closeBodyQuietly(outReq.Body)
 	secrets := collectScrubSecrets(prov, preRewriteHeaders, outReq.Header)
 	releaseSignSlot := detachDeferredRelease(outReq.Body)
 
@@ -441,8 +442,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer releaseSignSlot()
 		return s.client.Do(outReq) //nolint:gosec // intentional proxy forwarding to configured provider origin (2026-12-08)
 	}()
-	outReq.GetBody = nil
-	closeBodyQuietly(outReq.Body)
 	if err != nil {
 		if isTimeoutErr(err) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
 			s.writeErrorAndAudit(w, http.StatusGatewayTimeout, "upstream_timeout", "upstream request timed out", providerName, upstreamPath, "error")
@@ -453,31 +452,51 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody {
+		// Prevent net/http chunkWriter.writeHeader from draining/closing r.Body
+		// out from under Transport's writeLoop when upstream replies early.
+		_ = http.NewResponseController(w).EnableFullDuplex()
+	}
+
 	copySafeResponseHeaders(w.Header(), resp.Header, secrets, s.backstop)
 	w.WriteHeader(resp.StatusCode)
 
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	var (
+		streamReadErr  error
+		clientWriteErr error
+	)
 	sw := newScrubbingFlushWriter(w, secrets)
-	if sw.flusher != nil {
-		sw.flusher.Flush()
+	if ferr := sw.Flush(); ferr != nil {
+		clientWriteErr = ferr
 	}
 	capture := newUsageCapture(isSSE)
 
-	buf := make([]byte, 32*1024)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			capture.Write(chunk)
-			if _, werr := sw.Write(chunk); werr != nil {
+	if clientWriteErr == nil {
+		buf := make([]byte, 32*1024)
+		for {
+			n, readErr := resp.Body.Read(buf)
+			if n > 0 {
+				chunk := buf[:n]
+				capture.Write(chunk)
+				if _, werr := sw.Write(chunk); werr != nil {
+					clientWriteErr = werr
+					break
+				}
+			}
+			if readErr != nil {
+				if !errors.Is(readErr, io.EOF) {
+					streamReadErr = readErr
+				}
 				break
 			}
 		}
-		if readErr != nil {
-			break
+	}
+	if streamReadErr == nil && clientWriteErr == nil {
+		if ferr := sw.Flush(); ferr != nil {
+			clientWriteErr = ferr
 		}
 	}
-	_ = sw.Flush()
 
 	usage, uerr := prov.ParseUsage(capture.Bytes())
 	if uerr == nil {
@@ -498,7 +517,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.recordAudit(providerName, upstreamPath, resp.StatusCode, "allow", "")
+	switch {
+	case streamReadErr != nil:
+		s.recordAudit(providerName, upstreamPath, resp.StatusCode, "error", "upstream_stream_failed")
+		if r.Context().Value(http.ServerContextKey) != nil {
+			// Abort downstream chunked framing so clients observe an error rather than
+			// a clean 200 EOF, without flushing held secret-prefix bytes.
+			panic(http.ErrAbortHandler)
+		}
+	case clientWriteErr != nil:
+		s.recordAudit(providerName, upstreamPath, resp.StatusCode, "error", "client_write_failed")
+	default:
+		s.recordAudit(providerName, upstreamPath, resp.StatusCode, "allow", "")
+	}
 }
 
 func isNonBillablePath(upstreamPath string) bool {
@@ -798,18 +829,27 @@ func (s *Server) recordAudit(provider, reqPath string, status int, outcome, deta
 // that match a non-empty prefix of any host secret so split-chunk echoes are redacted.
 type scrubbingFlushWriter struct {
 	w       io.Writer
-	flusher http.Flusher
+	rc      *http.ResponseController
 	secrets [][]byte
 	pending []byte
 }
 
 func newScrubbingFlushWriter(w http.ResponseWriter, secrets [][]byte) *scrubbingFlushWriter {
-	flusher, _ := w.(http.Flusher)
 	return &scrubbingFlushWriter{
 		w:       w,
-		flusher: flusher,
+		rc:      http.NewResponseController(w),
 		secrets: secrets,
 	}
+}
+
+func (sw *scrubbingFlushWriter) flushDownstream() error {
+	if sw.rc == nil {
+		return nil
+	}
+	if err := sw.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
 }
 
 func (sw *scrubbingFlushWriter) Write(p []byte) (int, error) {
@@ -818,10 +858,13 @@ func (sw *scrubbingFlushWriter) Write(p []byte) (int, error) {
 	}
 	if len(sw.secrets) == 0 {
 		n, err := sw.w.Write(p)
-		if sw.flusher != nil {
-			sw.flusher.Flush()
+		if err != nil {
+			return n, err
 		}
-		return n, err
+		if ferr := sw.flushDownstream(); ferr != nil {
+			return n, ferr
+		}
+		return n, nil
 	}
 
 	combined := make([]byte, len(sw.pending)+len(p))
@@ -839,8 +882,8 @@ func (sw *scrubbingFlushWriter) Write(p []byte) (int, error) {
 		if _, err := sw.w.Write(combined[:safeLen]); err != nil {
 			return 0, err
 		}
-		if sw.flusher != nil {
-			sw.flusher.Flush()
+		if ferr := sw.flushDownstream(); ferr != nil {
+			return 0, ferr
 		}
 	}
 	if hold > 0 {
@@ -856,10 +899,7 @@ func (sw *scrubbingFlushWriter) Flush() error {
 		}
 		sw.pending = sw.pending[:0]
 	}
-	if sw.flusher != nil {
-		sw.flusher.Flush()
-	}
-	return nil
+	return sw.flushDownstream()
 }
 
 func longestSecretPrefixOverlap(buf []byte, secrets [][]byte) int {
