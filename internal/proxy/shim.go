@@ -153,7 +153,12 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 
 	srvCtx, srvCancel := context.WithCancel(context.Background())
 	httpSrv := &http.Server{
-		Handler:           rev,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ContentLength != 0 && r.Body != nil && r.Body != http.NoBody {
+				_ = http.NewResponseController(w).EnableFullDuplex()
+			}
+			rev.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 15 * time.Second,
 		BaseContext: func(net.Listener) context.Context {
 			return srvCtx

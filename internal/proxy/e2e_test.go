@@ -246,8 +246,13 @@ func runE2EChildHelper() int {
 				rep.SSEChunks = append(rep.SSEChunks, line)
 			}
 		}
+		if scanErr := scanner.Err(); scanErr != nil {
+			rep.ErrorText = scanErr.Error()
+			rep.Statuses["sse"] = 0
+		} else {
+			rep.Statuses["sse"] = sseResp.StatusCode
+		}
 		_ = sseResp.Body.Close()
-		rep.Statuses["sse"] = sseResp.StatusCode
 	}
 
 	// 8. Craft Mode unlimited bursts.

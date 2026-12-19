@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -501,8 +502,11 @@ func TestProxySecurityGuardsScrubbingAndSSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sseBytes, _ := io.ReadAll(sseResp.Body)
+	sseBytes, err := io.ReadAll(sseResp.Body)
 	_ = sseResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read SSE body: %v", err)
+	}
 	if strings.Contains(sseResp.Header.Get("X-Debug-Leak"), realKey) || sseResp.Header.Get("X-Debug-Leak") != "[REDACTED]" {
 		t.Fatalf("response header leaked or failed to redact secret: %q", sseResp.Header.Get("X-Debug-Leak"))
 	}
@@ -1528,6 +1532,353 @@ func TestNewServerRejectsInvalidProviderKinds(t *testing.T) {
 	})
 	if err != nil || srv == nil {
 		t.Fatalf("expected normalized valid provider kinds to succeed, got srv=%v err=%v", srv, err)
+	}
+}
+
+func TestProxySlowRequestBodyDoesNotAbortEarlySSEResponse(t *testing.T) {
+	realKey := synthKey(t, "sk", "-ant-")
+	splitAt := len(realKey) / 2
+	const prefix = "data: start "
+
+	var (
+		mu             sync.Mutex
+		upstreamAddrs  []string
+		receivedBody   string
+		upstreamReadEr error
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamAddrs = append(upstreamAddrs, r.RemoteAddr)
+		mu.Unlock()
+		if r.Header.Get("Accept") != "text/event-stream" {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte(prefix + realKey[:splitAt]))
+		if flusher != nil {
+			flusher.Flush()
+		}
+
+		bodyBytes, err := io.ReadAll(r.Body)
+		mu.Lock()
+		receivedBody = string(bodyBytes)
+		upstreamReadEr = err
+		mu.Unlock()
+		if err != nil {
+			return
+		}
+		_, _ = w.Write([]byte(realKey[splitAt:] + "\n\ndata: [DONE]\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	prov, err := proxy.NewAnthropicProvider(proxy.BuiltinConfig{
+		BaseURL: upstream.URL,
+		APIKey:  realKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := proxy.NewRegistry()
+	if err := reg.Register(prov); err != nil {
+		t.Fatal(err)
+	}
+
+	sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg})
+	client := newUnixHTTPClient(sockPath)
+
+	pr, pw := io.Pipe()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/anthropic/v1/messages", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 2
+	req.Header.Set("x-api-key", proxy.DefaultPlaceholderToken)
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		_ = pw.Close()
+		t.Fatalf("client.Do failed: %v", err)
+	}
+
+	// Prove downstream received the safe SSE prefix before the slow request body was sent.
+	head := make([]byte, len(prefix))
+	if _, err := io.ReadFull(resp.Body, head); err != nil {
+		_ = pw.Close()
+		_ = resp.Body.Close()
+		t.Fatalf("expected early SSE prefix before request body upload completed: %v", err)
+	}
+	if string(head) != prefix {
+		_ = pw.Close()
+		_ = resp.Body.Close()
+		t.Fatalf("early SSE prefix = %q, want %q", string(head), prefix)
+	}
+
+	if _, err := io.WriteString(pw, "{"); err != nil {
+		_ = pw.Close()
+		_ = resp.Body.Close()
+		t.Fatalf("write first request body byte: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, err := io.WriteString(pw, "}"); err != nil {
+		_ = pw.Close()
+		_ = resp.Body.Close()
+		t.Fatalf("write second request body byte: %v", err)
+	}
+	_ = pw.Close()
+
+	rest, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read remaining SSE body failed: %v", readErr)
+	}
+	got := string(head) + string(rest)
+	if strings.Contains(got, realKey) || strings.Contains(got, realKey[:splitAt]) {
+		t.Fatalf("SSE response leaked real key or prefix: %q", got)
+	}
+	if !strings.Contains(got, "[REDACTED]") || !strings.Contains(got, "data: [DONE]") {
+		t.Fatalf("expected [REDACTED] and data: [DONE] in SSE response, got %q", got)
+	}
+
+	mu.Lock()
+	gotReqBody, gotReqErr := receivedBody, upstreamReadEr
+	mu.Unlock()
+	if gotReqErr != nil || gotReqBody != "{}" {
+		t.Fatalf("upstream received body=%q err=%v, want %q nil", gotReqBody, gotReqErr, "{}")
+	}
+
+	// Verify HTTP/1.1 keep-alive connection reuse on both hops after the full-duplex SSE request.
+	var clientReused bool
+	traceCtx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			clientReused = info.Reused
+		},
+	})
+	reuseReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, "http://oap.proxy/anthropic/v1/messages", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reuseReq.Header.Set("x-api-key", proxy.DefaultPlaceholderToken)
+	reuseResp, err := client.Do(reuseReq)
+	if err != nil {
+		t.Fatalf("follow-up keep-alive request failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, reuseResp.Body)
+	_ = reuseResp.Body.Close()
+	if reuseResp.StatusCode != http.StatusOK {
+		t.Fatalf("follow-up keep-alive status = %d, want 200", reuseResp.StatusCode)
+	}
+	if !clientReused {
+		t.Fatal("expected follow-up request to reuse client->proxy HTTP/1.1 connection")
+	}
+	mu.Lock()
+	addrs := append([]string(nil), upstreamAddrs...)
+	mu.Unlock()
+	if len(addrs) != 2 || addrs[0] == "" || addrs[0] != addrs[1] {
+		t.Fatalf("expected proxy->upstream HTTP/1.1 keep-alive reuse, got remote addrs %v", addrs)
+	}
+}
+
+type stubSigner struct {
+	auth string
+}
+
+func (s stubSigner) Sign(_ context.Context, _ *http.Request, bodySHA256 string) (http.Header, error) {
+	return http.Header{
+		"Authorization": []string{"OAP-SIG " + s.auth},
+		"X-Body-Hash":   []string{bodySHA256},
+	}, nil
+}
+
+func TestProxySignedLongLivedSSEDoesNotExhaustSignBodySem(t *testing.T) {
+	releaseSSE := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Header.Get("Accept") == "text/event-stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: open\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-releaseSSE:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	defer close(releaseSSE)
+
+	prov, err := proxy.NewCustomProvider(proxy.CustomProviderConfig{
+		Name:         "signed-sse",
+		BaseURL:      upstream.URL,
+		AllowedPaths: []string{"POST /v1/invoke"},
+		Signer:       stubSigner{auth: synthKey(t, "sig", "-")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := proxy.NewRegistry()
+	if err := reg.Register(prov); err != nil {
+		t.Fatal(err)
+	}
+	sockPath := startTestProxy(t, proxy.ServerConfig{Registry: reg})
+
+	// Open 8 concurrent signed SSE streams (matching signBodySem capacity) and keep them open.
+	const streamCount = 8
+	resps := make([]*http.Response, streamCount)
+	for i := 0; i < streamCount; i++ {
+		client := newUnixHTTPClient(sockPath)
+		req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/signed-sse/v1/invoke", strings.NewReader(`{"stream":true}`))
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+		req.Header.Set("Accept", "text/event-stream")
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			t.Fatalf("open stream %d failed: %v", i, doErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			t.Fatalf("stream %d status = %d, want 200", i, resp.StatusCode)
+		}
+		resps[i] = resp
+	}
+	defer func() {
+		for _, resp := range resps {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}()
+
+	// A 9th signed request must succeed while all 8 SSE streams stay open.
+	client9 := newUnixHTTPClient(sockPath)
+	ctx9, cancel9 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel9()
+	req9, err := http.NewRequestWithContext(ctx9, http.MethodPost, "http://oap.proxy/signed-sse/v1/invoke", strings.NewReader(`{"stream":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req9.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+	resp9, err := client9.Do(req9)
+	if err != nil {
+		t.Fatalf("9th signed request blocked while 8 SSE streams were open: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp9.Body)
+	_ = resp9.Body.Close()
+	if resp9.StatusCode != http.StatusOK {
+		t.Fatalf("9th signed request status = %d, want 200", resp9.StatusCode)
+	}
+}
+
+func TestProxyAbortedSSEStreamDoesNotFlushHeldSecretPrefix(t *testing.T) {
+	realKey := synthKey(t, "sk", "-ant-")
+	splitAt := len(realKey) / 2
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		chunk := "data: start " + realKey[:splitAt]
+		raw := fmt.Sprintf(
+			"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n",
+			len(chunk), chunk,
+		)
+		_, _ = rw.WriteString(raw)
+		_ = rw.Flush()
+	}))
+	defer upstream.Close()
+
+	prov, err := proxy.NewAnthropicProvider(proxy.BuiltinConfig{
+		BaseURL: upstream.URL,
+		APIKey:  realKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := proxy.NewRegistry()
+	if err := reg.Register(prov); err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	auditLog, err := security.OpenAuditLog(auditPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sockPath := startTestProxy(t, proxy.ServerConfig{
+		Registry: reg,
+		AuditLog: auditLog,
+	})
+	client := newUnixHTTPClient(sockPath)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/anthropic/v1/messages", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("x-api-key", proxy.DefaultPlaceholderToken)
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do failed: %v", err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr == nil {
+		t.Fatalf("expected error reading aborted SSE stream, got clean EOF with body %q", string(body))
+	}
+	got := string(body)
+	if strings.Contains(got, realKey) || strings.Contains(got, realKey[:splitAt]) {
+		t.Fatalf("aborted SSE response leaked real key or held prefix: %q", got)
+	}
+
+	var entries []domain.AuditEntry
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		entries, err = auditLog.ReadAll()
+		if err != nil {
+			t.Fatalf("auditLog.ReadAll failed: %v", err)
+		}
+		if len(entries) > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	found := false
+	for _, entry := range entries {
+		if entry.Outcome == "error" && entry.Detail == "upstream_stream_failed" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected audit entry with outcome=error detail=upstream_stream_failed, got %+v", entries)
 	}
 }
 
