@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -284,8 +285,13 @@ func (c *CommandRunner) Exec(ctx context.Context, inst *Instance, req ExecReques
 // ExtractDiff invokes the plugin "extract_diff" op and enforces workspace symlink,
 // .mcp.json, SecretBackstop, and Canary checks on both local files and returned patches.
 func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte, error) {
+	patch, _, err := c.extractDiffAndVerifyState(ctx, inst, false)
+	return patch, err
+}
+
+func (c *CommandRunner) extractDiffAndVerifyState(ctx context.Context, inst *Instance, captureVerifyState bool) ([]byte, *VerifyIntegrityState, error) {
 	if inst == nil || inst.Workspace == nil {
-		return nil, security.InvalidInputError("command sandbox workspace is unavailable")
+		return nil, nil, security.InvalidInputError("command sandbox workspace is unavailable")
 	}
 	backstop := inst.Backstop
 	if backstop == nil {
@@ -293,7 +299,7 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 	}
 
 	if err := VerifyCleanWorkspaceTree(inst.Workspace.WorkDir); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	resp, err := c.invoke(ctx, runnerPluginRequest{
@@ -303,28 +309,85 @@ func (c *CommandRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte
 		Meta:    cloneStringMap(inst.Meta),
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if resp.Diff != "" {
 		patch := []byte(resp.Diff)
 		if len(patch) > maxSnapshotDiffBytes {
-			return nil, security.InvalidInputError("plugin diff exceeds size limit")
+			return nil, nil, security.InvalidInputError("plugin diff exceeds size limit")
 		}
 		if err := backstop.Check(patch); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if inst.Canary != nil {
 			if err := inst.Canary.Scan(patch); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := validatePluginDiffSafe(resp.Diff); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return patch, nil
+		if !captureVerifyState {
+			return patch, nil, nil
+		}
+		// Atomically validate the host workspace tree & capture the integrity state from one
+		// immutable staged snapshot, then unconditionally verify the plugin-returned patch
+		// reproduces that exact workspace state before accepting.
+		_, hostState, serr := extractSnapshotDiffWithVerifyState(ctx, inst.Workspace, backstop, inst.Canary, true)
+		if serr != nil {
+			return nil, nil, serr
+		}
+		if err := verifyPluginPatchMatchesStagedState(ctx, inst.Workspace, patch, hostState); err != nil {
+			return nil, nil, err
+		}
+		return patch, hostState, nil
 	}
-	return ExtractSnapshotDiff(ctx, inst.Workspace, backstop, inst.Canary)
+	return extractSnapshotDiffWithVerifyState(ctx, inst.Workspace, backstop, inst.Canary, captureVerifyState)
+}
+
+func verifyPluginPatchMatchesStagedState(ctx context.Context, snap *Snapshot, patch []byte, expected *VerifyIntegrityState) error {
+	if snap == nil || expected == nil || strings.TrimSpace(snap.BaseDir) == "" || strings.TrimSpace(snap.RootDir) == "" {
+		return security.VerifyFailedError("cannot verify plugin diff against host baseline")
+	}
+	verifyTree, err := os.MkdirTemp(snap.RootDir, "plugver-")
+	if err != nil {
+		return security.VerifyFailedError("cannot prepare plugin diff verification workspace")
+	}
+	defer func() { _ = os.RemoveAll(verifyTree) }()
+
+	if err := stageCleanTree(snap.BaseDir, verifyTree); err != nil {
+		return security.VerifyFailedError("cannot clone host baseline for plugin diff verification")
+	}
+	// Bind git to an isolated empty host-private GIT_DIR rather than GIT_CEILING_DIRECTORIES
+	// so colon-containing paths on Unix can never fall through to ancestor .git discovery.
+	tmpGitDir, err := os.MkdirTemp(snap.RootDir, "pluggit-")
+	if err != nil {
+		return security.VerifyFailedError("cannot prepare isolated git metadata for plugin diff verification")
+	}
+	defer func() { _ = os.RemoveAll(tmpGitDir) }()
+	applyGitEnv := []string{
+		"GIT_DIR=" + tmpGitDir,
+		"GIT_WORK_TREE=" + verifyTree,
+	}
+	if _, err := runIsolatedGit(ctx, applyGitEnv, "init", "-q"); err != nil {
+		return security.VerifyFailedError("cannot initialize isolated git metadata for plugin diff verification")
+	}
+	applyCmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "apply", "--binary", "--whitespace=nowarn", "-") //nolint:gosec // isolated git apply in host-private temp dir (2026-12-18)
+	applyCmd.Dir = verifyTree
+	applyCmd.Env = append(isolatedGitEnv(), applyGitEnv...)
+	applyCmd.Stdin = bytes.NewReader(patch)
+	if err := applyCmd.Run(); err != nil {
+		return security.VerifyFailedError("plugin diff cannot be applied cleanly to host baseline")
+	}
+	appliedState, err := captureVerifyIntegrityStateFromStagedDir(ctx, snap.BaseDir, verifyTree)
+	if err != nil {
+		return err
+	}
+	if appliedState.digest != expected.digest || !slices.Equal(appliedState.protectedPaths, expected.protectedPaths) {
+		return security.VerifyFailedError("plugin diff disagrees with current workspace state")
+	}
+	return nil
 }
 
 func validatePluginDiffSafe(diffText string) error {

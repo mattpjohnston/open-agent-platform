@@ -1,0 +1,31 @@
+# Reproducible static CGO_ENABLED=0 build for Open Agent Platform (oap).
+# Build: docker build -f deploy/Containerfile -t oap:local .
+ARG GO_IMAGE=docker.io/library/golang:1.27.4-alpine
+ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot
+
+FROM ${GO_IMAGE} AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd ./cmd
+COPY internal ./internal
+
+ARG OAP_VERSION=dev
+RUN mkdir -p /out/state && chmod 0700 /out/state && \
+    CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -buildvcs=false \
+    -ldflags="-s -w -X main.version=${OAP_VERSION}" \
+    -o /out/oap \
+    ./cmd/oap
+
+FROM ${RUNTIME_IMAGE}
+COPY --from=builder /out/oap /usr/local/bin/oap
+COPY --from=builder --chown=65532:65532 /out/state /var/lib/oap
+VOLUME ["/var/lib/oap"]
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/oap"]
+CMD ["server", "--listen", "0.0.0.0:8080", "--state-dir", "/var/lib/oap", "--auth-token-env", "OAP_AUTH_TOKEN", "--worker-auth-token-env", "OAP_WORKER_TOKEN"]

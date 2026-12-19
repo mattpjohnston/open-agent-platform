@@ -412,22 +412,24 @@ func (d *DockerRunner) Exec(ctx context.Context, inst *Instance, req ExecRequest
 	return exitCodeFromExecErr(err)
 }
 
-// ExtractDiff freezes the container before delegating diff extraction and security verification.
-func (d *DockerRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte, error) {
+// WithQuiesced pauses a running Docker container for the duration of fn (idempotently
+// reentrant if already paused) so host-side diff extraction and workspace integrity
+// inspection observe a single frozen filesystem state with zero concurrent writes.
+func (d *DockerRunner) WithQuiesced(ctx context.Context, inst *Instance, fn func() error) error {
 	if inst == nil || inst.Workspace == nil {
-		return nil, security.InvalidInputError("docker sandbox workspace is unavailable")
+		return security.InvalidInputError("docker sandbox workspace is unavailable")
 	}
 	if strings.TrimSpace(inst.ContainerID) != "" {
 		stateOut, ierr := runDockerCommand(ctx, "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", inst.ContainerID)
 		if ierr != nil {
-			return nil, security.UpstreamFailedError("cannot inspect docker container state before diff extraction")
+			return security.UpstreamFailedError("cannot inspect docker container state before quiesce")
 		}
 		fields := strings.Fields(string(stateOut))
 		running := len(fields) >= 1 && fields[0] == "true"
 		paused := len(fields) >= 2 && fields[1] == "true"
 		if running && !paused {
 			if err := runDockerChecked(ctx, "pause", inst.ContainerID); err != nil {
-				return nil, security.UpstreamFailedError("cannot quiesce running container before diff extraction")
+				return security.UpstreamFailedError("cannot quiesce running container")
 			}
 			defer func() {
 				unpauseCtx, ucancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -436,7 +438,26 @@ func (d *DockerRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte,
 			}()
 		}
 	}
-	return ExtractSnapshotDiff(ctx, inst.Workspace, inst.Backstop, inst.Canary)
+	return fn()
+}
+
+// ExtractDiff freezes the container before delegating diff extraction and security verification.
+func (d *DockerRunner) ExtractDiff(ctx context.Context, inst *Instance) ([]byte, error) {
+	patch, _, err := d.extractDiffAndVerifyState(ctx, inst, false)
+	return patch, err
+}
+
+func (d *DockerRunner) extractDiffAndVerifyState(ctx context.Context, inst *Instance, captureVerifyState bool) ([]byte, *VerifyIntegrityState, error) {
+	var (
+		patch []byte
+		state *VerifyIntegrityState
+	)
+	err := d.WithQuiesced(ctx, inst, func() error {
+		var derr error
+		patch, state, derr = extractSnapshotDiffWithVerifyState(ctx, inst.Workspace, inst.Backstop, inst.Canary, captureVerifyState)
+		return derr
+	})
+	return patch, state, err
 }
 
 // Destroy tears down the container, removes ephemeral Phase-1 images, and cleans workspace snapshots.

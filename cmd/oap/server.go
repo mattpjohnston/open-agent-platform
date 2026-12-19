@@ -181,18 +181,23 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	if err != nil {
 		return err
 	}
-	workerEnvPairs, err := parseKeyValuePairs(opts.workerTokenEnvs)
+	workerEnvPairs, err := parseWorkerTokenEnvs(opts.workerTokenEnvs)
 	if err != nil {
 		return err
 	}
 	var workerTokens map[string]string
 	if len(workerEnvPairs) > 0 {
 		workerTokens = make(map[string]string, len(workerEnvPairs))
+		seenTokens := make(map[string]struct{}, len(workerEnvPairs))
 		for workerID, envName := range workerEnvPairs {
 			tok, terr := readOptionalEnvToken(envName)
 			if terr != nil || strings.TrimSpace(tok) == "" {
 				return security.AuthDeniedError("worker token env var is unset")
 			}
+			if _, dup := seenTokens[tok]; dup {
+				return security.InvalidInputError("worker tokens must be distinct per worker id")
+			}
+			seenTokens[tok] = struct{}{}
 			workerTokens[workerID] = tok
 		}
 	}

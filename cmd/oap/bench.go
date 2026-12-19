@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,23 +20,29 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/bench"
+	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
 )
 
 type benchReplayOptions struct {
-	runID              string
-	variantsPath       string
-	runnerName         string
-	runnerCmd          []string
-	allowHostDowngrade bool
-	scorerCmd          []string
-	scorerPassEnv      []string
-	variantTimeout     time.Duration
-	otlpEndpoint       string
-	stateDir           string
+	runID                   string
+	variantsPath            string
+	repoOverride            string
+	runnerName              string
+	runnerCmd               []string
+	allowHostDowngrade      bool
+	allowRemotePrepOverride bool
+	scorerCmd               []string
+	scorerPassEnv           []string
+	variantTimeout          time.Duration
+	otlpEndpoint            string
+	stateDir                string
+	serverURL               string
+	tokenEnv                string
 }
 
 type benchListOptions struct {
@@ -76,14 +86,18 @@ func newBenchReplayCmd(rootOpts *rootOptions) *cobra.Command {
 	_ = cmd.MarkFlagRequired("run")
 	cmd.Flags().StringVar(&opts.variantsPath, "variants", "", "path to YAML/JSON variants file")
 	_ = cmd.MarkFlagRequired("variants")
+	cmd.Flags().StringVar(&opts.repoOverride, "repo", "", "optional local git repository path overriding recorded snapshot repo path")
 	cmd.Flags().StringVar(&opts.runnerName, "runner", "", "sandbox runner backend (defaults to recorded snapshot runner: docker|direct|command)")
 	cmd.Flags().StringArrayVar(&opts.runnerCmd, "runner-cmd", nil, "plugin command argv when --runner=command")
 	cmd.Flags().BoolVar(&opts.allowHostDowngrade, "allow-host-downgrade", false, "allow replaying a docker snapshot using host direct runner")
+	cmd.Flags().BoolVar(&opts.allowRemotePrepOverride, "allow-remote-prep-override", false, "allow remote snapshot Docker preparation/verify config that differs from local repo at base_commit")
 	cmd.Flags().StringArrayVar(&opts.scorerCmd, "scorer-cmd", nil, "optional external oap.plugin.v1 scorer command argv")
 	cmd.Flags().StringSliceVar(&opts.scorerPassEnv, "scorer-pass-env", nil, "optional host env vars forwarded to external scorer plugin")
 	cmd.Flags().DurationVar(&opts.variantTimeout, "variant-timeout", 0, "optional per-variant replay timeout")
 	cmd.Flags().StringVar(&opts.otlpEndpoint, "otlp-endpoint", "", "optional OpenTelemetry OTLP/HTTP trace endpoint (defaults to OAP_OTLP_ENDPOINT)")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL to fetch snapshot and upload benchmark report/diffs")
+	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token when --server is set")
 	return cmd
 }
 
@@ -157,34 +171,119 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 		}()
 	}
 
-	st, err := store.OpenSQLite(opts.stateDir, backstop)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = st.Close() }()
-
 	sigCtx, stopSig := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
 	sourceRunID := strings.TrimSpace(opts.runID)
-	snap, snapFound, snapErr := st.GetSnapshot(sigCtx, sourceRunID)
-	if snapErr != nil {
-		return snapErr
+	if _, err := domain.NewRunID(sourceRunID); err != nil {
+		return security.InvalidInputError("invalid source run id for bench replay")
 	}
-	if !snapFound {
-		return security.InvalidInputError("no snapshot recorded for source run")
+
+	serverURL := strings.TrimSpace(opts.serverURL)
+	var (
+		st             *store.SQLiteStore
+		snap           domain.RunSnapshot
+		remoteToken    string
+		recordedRepo   string
+		scratchDir     string
+		keepScratch    bool
+		scratchCleanup func()
+	)
+	if serverURL != "" {
+		remoteToken, err = readOptionalEnvToken(opts.tokenEnv)
+		if err != nil {
+			return err
+		}
+		if err := doControlRequest(sigCtx, serverURL, remoteToken, http.MethodGet,
+			"/api/v1/runs/"+url.PathEscape(sourceRunID)+"/snapshot", nil, &snap); err != nil {
+			return err
+		}
+		recordedRepo = snap.Repo
+		var mkErr error
+		scratchDir, mkErr = os.MkdirTemp("", "oap-bench-remote-*")
+		if mkErr != nil {
+			return security.InvalidInputError("cannot create scratch directory for remote bench replay")
+		}
+		scratchCleanup = func() {
+			if !keepScratch {
+				_ = os.RemoveAll(scratchDir)
+			}
+		}
+		st, err = store.OpenSQLite(scratchDir, backstop)
+		if err != nil {
+			scratchCleanup()
+			return err
+		}
+	} else {
+		st, err = store.OpenSQLite(opts.stateDir, backstop)
+		if err != nil {
+			return err
+		}
+		var snapFound bool
+		snap, snapFound, err = st.GetSnapshot(sigCtx, sourceRunID)
+		if err != nil {
+			_ = st.Close()
+			return err
+		}
+		if !snapFound {
+			_ = st.Close()
+			return security.InvalidInputError("no snapshot recorded for source run")
+		}
+		recordedRepo = snap.Repo
+	}
+	defer func() {
+		_ = st.Close()
+		if scratchCleanup != nil {
+			scratchCleanup()
+		}
+	}()
+
+	if override := strings.TrimSpace(opts.repoOverride); override != "" {
+		absRepo, aerr := filepath.Abs(override)
+		if aerr != nil {
+			return security.InvalidInputError("cannot resolve --repo path")
+		}
+		info, serr := os.Stat(absRepo)
+		if serr != nil || !info.IsDir() {
+			return security.InvalidInputError("--repo path must be an existing directory")
+		}
+		snap.Repo = absRepo
+	}
+
+	// Never blindly trust worker-supplied Docker preparation or verify commands from a
+	// remote snapshot: derive preparation config strictly from the operator's trusted local
+	// checkout at snap.BaseCommit and fail closed on any discrepancy unless explicitly authorized.
+	if serverURL != "" {
+		if err := reconcileRemoteSnapshotPrepConfig(sigCtx, &snap, opts.allowRemotePrepOverride, backstop); err != nil {
+			return err
+		}
 	}
 
 	snapRunner := strings.TrimSpace(snap.Runner)
 	effectiveRunner := strings.TrimSpace(opts.runnerName)
-	if effectiveRunner == "" {
-		effectiveRunner = snapRunner
-	}
-	if effectiveRunner == "" {
-		effectiveRunner = "direct"
-	}
-	if snapRunner != "" && snapRunner != "direct" && effectiveRunner == "direct" && !opts.allowHostDowngrade {
-		return security.InvalidInputError("refusing host downgrade from isolated snapshot runner to direct without --allow-host-downgrade")
+	if serverURL != "" {
+		// Never trust a worker-supplied snapshot to run on the operator host via `direct`
+		// unless the operator explicitly opts in with `--allow-host-downgrade`.
+		if effectiveRunner == "" {
+			if snapRunner == "docker" || snapRunner == "command" {
+				effectiveRunner = snapRunner
+			} else {
+				effectiveRunner = "docker"
+			}
+		}
+		if effectiveRunner == "direct" && !opts.allowHostDowngrade {
+			return security.InvalidInputError("remote bench replay refuses host direct runner without --allow-host-downgrade")
+		}
+	} else {
+		if effectiveRunner == "" {
+			effectiveRunner = snapRunner
+		}
+		if effectiveRunner == "" {
+			effectiveRunner = "direct"
+		}
+		if snapRunner != "" && snapRunner != "direct" && effectiveRunner == "direct" && !opts.allowHostDowngrade {
+			return security.InvalidInputError("refusing host downgrade from isolated snapshot runner to direct without --allow-host-downgrade")
+		}
 	}
 
 	runner, shimBin, err := resolveSandboxRunner(effectiveRunner, opts.runnerCmd)
@@ -222,13 +321,14 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 	}
 
 	replayer, err := bench.NewReplayer(bench.ReplayerConfig{
-		Store:          st,
-		Runner:         runner,
-		ShimBinaryPath: shimBin,
-		ProxyLauncher:  proxyLauncher,
-		Telemetry:      otlpExp,
-		Backstop:       backstop,
-		Canary:         canary,
+		Store:           st,
+		Runner:          runner,
+		SkipGateEnqueue: serverURL != "",
+		ShimBinaryPath:  shimBin,
+		ProxyLauncher:   proxyLauncher,
+		Telemetry:       otlpExp,
+		Backstop:        backstop,
+		Canary:          canary,
 	})
 	if err != nil {
 		return err
@@ -244,6 +344,49 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 	if err != nil {
 		return err
 	}
+	if serverURL != "" {
+		// Preserve completed local replay scratch store across upload assembly and HTTP submission,
+		// clearing keepScratch only after the server confirms persistence cleanly.
+		keepScratch = true
+		if recordedRepo != "" {
+			report.Repo = recordedRepo
+		}
+		variantDiffs := make(map[string][]byte, len(report.Variants))
+		for _, v := range report.Variants {
+			if v.Status == domain.RunStatusBlocked {
+				continue
+			}
+			patch, found, derr := st.GetBenchVariantDiff(sigCtx, report.ID, v.Variant)
+			if derr != nil {
+				if scratchDir != "" {
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "hint: preserved local replay scratch store at %s (bench_id=%s)\n", scratchDir, report.ID)
+				}
+				return derr
+			}
+			if found && len(patch) > 0 {
+				variantDiffs[v.Variant] = patch
+			}
+		}
+		var persisted domain.BenchReport
+		if err := doControlRequest(sigCtx, serverURL, remoteToken, http.MethodPost, "/api/v1/benchmarks",
+			control.BenchmarkUploadRequest{
+				Report:       report,
+				VariantDiffs: variantDiffs,
+			}, &persisted); err != nil {
+			if scratchDir != "" {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "hint: preserved local replay scratch store at %s (bench_id=%s)\n", scratchDir, report.ID)
+			}
+			return err
+		}
+		if err := persisted.Validate(); err != nil {
+			if scratchDir != "" {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "hint: preserved local replay scratch store at %s (bench_id=%s)\n", scratchDir, report.ID)
+			}
+			return security.UpstreamFailedError("control server returned invalid benchmark report receipt")
+		}
+		keepScratch = false
+		report = persisted
+	}
 	if otlpExp != nil {
 		_ = otlpExp.Flush(context.Background())
 	}
@@ -252,6 +395,73 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 		return writeJSON(cmd.OutOrStdout(), report)
 	}
 	printBenchReportHuman(cmd, report)
+	return nil
+}
+
+func reconcileRemoteSnapshotPrepConfig(ctx context.Context, snap *domain.RunSnapshot, allowOverride bool, backstop *security.SecretBackstop) error {
+	if snap == nil {
+		return security.InvalidInputError("remote snapshot is missing")
+	}
+	repoDir := strings.TrimSpace(snap.Repo)
+	baseCommit := strings.TrimSpace(snap.BaseCommit)
+	if repoDir == "" || baseCommit == "" || strings.HasPrefix(baseCommit, "-") || strings.ContainsAny(baseCommit, "\r\n\x00 \t") {
+		return security.InvalidInputError("remote snapshot repo or base_commit is invalid")
+	}
+	gitEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	checkCommit := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-C", repoDir, "cat-file", "-e", baseCommit+"^{commit}") //nolint:gosec // read-only commit check on operator local repo (2026-12-18)
+	checkCommit.Env = gitEnv
+	if err := checkCommit.Run(); err != nil {
+		return security.InvalidInputError("snapshot base_commit not found in local repository")
+	}
+
+	var localCfg domain.RepoConfig
+	// Resolve .oap.yaml strictly relative to repoDir (supports monorepo subdirectories!) and
+	// distinguish a genuinely absent file (exit 0, empty ls-tree output) from git errors.
+	lsCmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-C", repoDir, "ls-tree", "-z", baseCommit, "--", ".oap.yaml") //nolint:gosec // read-only project-relative .oap.yaml inspection at pinned commit (2026-12-18)
+	lsCmd.Env = gitEnv
+	var lsOut bytes.Buffer
+	lsCmd.Stdout = &lsOut
+	if err := lsCmd.Run(); err != nil {
+		return security.InvalidInputError("cannot inspect local repository config at snapshot base_commit")
+	}
+	if entry := bytes.TrimSpace(lsOut.Bytes()); len(entry) > 0 {
+		fields := strings.Fields(string(entry))
+		if len(fields) < 2 || fields[1] != "blob" || fields[0] == "120000" {
+			return security.SymlinkBlockedError("local .oap.yaml at snapshot base_commit must be a regular file")
+		}
+		showCmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-C", repoDir, "show", baseCommit+":./.oap.yaml") //nolint:gosec // read-only project-relative .oap.yaml load at pinned commit (2026-12-18)
+		showCmd.Env = gitEnv
+		var stdout bytes.Buffer
+		showCmd.Stdout = &stdout
+		if err := showCmd.Run(); err != nil {
+			return security.InvalidInputError("cannot read local .oap.yaml at snapshot base_commit")
+		}
+		parsed, err := sandbox.ParseRepoConfig(stdout.Bytes(), backstop)
+		if err != nil {
+			return err
+		}
+		localCfg = parsed
+	}
+
+	prepMatches := strings.TrimSpace(snap.RepoConfig.Image) == strings.TrimSpace(localCfg.Image) &&
+		strings.TrimSpace(snap.RepoConfig.Dockerfile) == strings.TrimSpace(localCfg.Dockerfile) &&
+		slices.Equal(snap.RepoConfig.Setup, localCfg.Setup) &&
+		strings.TrimSpace(snap.VerifyCmd) == strings.TrimSpace(localCfg.Verify)
+
+	if !prepMatches && !allowOverride {
+		return security.GateBlockedError("remote snapshot preparation or verify config disagrees with local repository at base_commit")
+	}
+	if !allowOverride {
+		snap.RepoConfig.Image = localCfg.Image
+		snap.RepoConfig.Dockerfile = localCfg.Dockerfile
+		snap.RepoConfig.Setup = append([]string(nil), localCfg.Setup...)
+		snap.VerifyCmd = localCfg.Verify
+	}
 	return nil
 }
 

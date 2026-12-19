@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -25,6 +28,7 @@ import (
 type publishOptions struct {
 	runID                      string
 	publicationID              string
+	explicitPublicationID      bool
 	resumeVerifyCommands       []string
 	repo                       string
 	remote                     string
@@ -208,6 +212,7 @@ func newPublishResumeCmd(rootOpts *rootOptions) *cobra.Command {
 
 			opts.runID = target.RunID
 			opts.publicationID = target.ID
+			opts.explicitPublicationID = pubID != ""
 			if !cmd.Flags().Changed("repo") && target.Repo != "" {
 				opts.repo = target.Repo
 			}
@@ -289,12 +294,31 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 
 	// Host-pull remote publish: fetch read-only run/diff/gates from remote oap server
 	// into host SQLite while keeping all SCM push credentials strictly on the host.
-	if strings.TrimSpace(opts.serverURL) != "" {
+	// If resuming a validated, already-published local receipt, skip remote diff sync so
+	// idempotent receipt retrieval still succeeds after server-side retention pruning.
+	// If resuming an interrupted local publication (--publication), allow a verified local
+	// diff matching localPub.PatchSHA256 when the remote server has already pruned its diff.
+	skipRemoteSync := false
+	expectedLocalPatchSHA := ""
+	if pubID := strings.TrimSpace(opts.publicationID); pubID != "" {
+		if localPub, found, perr := st.GetPublicationByID(cmd.Context(), pubID); perr == nil &&
+			found &&
+			localPub.RunID == strings.TrimSpace(opts.runID) {
+			if localPub.State == domain.PublicationStatePublished {
+				if _, runFound, rerr := st.GetRun(cmd.Context(), localPub.RunID); rerr == nil && runFound {
+					skipRemoteSync = true
+				}
+			} else if opts.explicitPublicationID {
+				expectedLocalPatchSHA = strings.TrimSpace(localPub.PatchSHA256)
+			}
+		}
+	}
+	if strings.TrimSpace(opts.serverURL) != "" && !skipRemoteSync {
 		token, terr := readOptionalEnvToken(opts.tokenEnv)
 		if terr != nil {
 			return terr
 		}
-		if serr := syncRemoteRunForHostPublish(cmd.Context(), st, opts.serverURL, token, strings.TrimSpace(opts.runID)); serr != nil {
+		if serr := syncRemoteRunForHostPublish(cmd.Context(), st, opts.serverURL, token, strings.TrimSpace(opts.runID), expectedLocalPatchSHA); serr != nil {
 			return serr
 		}
 	}
@@ -367,6 +391,28 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		GateReason:          opts.gateReason,
 	})
 	if err != nil {
+		if errors.Is(err, security.ErrGateBlocked) && res.BlockedGateID != "" {
+			approveHint := fmt.Sprintf("oap gate approve --state-dir %s %s --by REVIEWER", shellSingleQuote(opts.stateDir), res.BlockedGateID)
+			if rootOpts.jsonOutput {
+				_ = writeJSON(cmd.OutOrStdout(), map[string]any{
+					"error":           err.Error(),
+					"run_id":          res.RunID,
+					"blocked_gate_id": res.BlockedGateID,
+					"intent_digest":   res.IntentDigest,
+					"state_dir":       opts.stateDir,
+					"remote_server":   strings.TrimSpace(opts.serverURL) != "",
+					"approve_command": approveHint,
+				})
+				return exitError{code: 1, err: err}
+			}
+			if strings.TrimSpace(opts.serverURL) != "" {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pending gate %s queued in host state-dir %s (remote --server is read-only); approve with: %s\n",
+					res.BlockedGateID, shellSingleQuote(opts.stateDir), approveHint)
+			} else {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pending gate %s queued; approve with: %s\n",
+					res.BlockedGateID, approveHint)
+			}
+		}
 		return err
 	}
 	if rootOpts.jsonOutput {
@@ -377,7 +423,11 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 	return nil
 }
 
-func syncRemoteRunForHostPublish(ctx context.Context, st store.Store, serverURL, token, runID string) error {
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func syncRemoteRunForHostPublish(ctx context.Context, st store.Store, serverURL, token, runID, expectedLocalPatchSHA string) error {
 	if _, err := domain.NewRunID(runID); err != nil {
 		return security.InvalidInputError("invalid run id for remote publish")
 	}
@@ -390,13 +440,32 @@ func syncRemoteRunForHostPublish(ctx context.Context, st store.Store, serverURL,
 	if remoteRun.ID != runID {
 		return security.InvalidInputError("remote run id mismatch")
 	}
+	if remoteRun.Status != domain.RunStatusSucceeded {
+		return security.GateBlockedError("only succeeded runs may be published")
+	}
 
 	statusCode, patch, err := doControlRawRequest(ctx, serverURL, token, http.MethodGet, runPath+"/diff")
 	if err != nil {
 		return err
 	}
+	useVerifiedLocalDiff := false
 	if statusCode != http.StatusOK || len(patch) == 0 {
-		return security.InvalidInputError("remote run has no verified diff to publish")
+		if statusCode == http.StatusNotFound && expectedLocalPatchSHA != "" {
+			existingDiff, hasLocalDiff, derr := st.GetDiff(ctx, runID)
+			if derr != nil {
+				return derr
+			}
+			if hasLocalDiff && len(bytes.TrimSpace(existingDiff)) > 0 {
+				sum := sha256.Sum256(existingDiff)
+				if hex.EncodeToString(sum[:]) == expectedLocalPatchSHA {
+					patch = existingDiff
+					useVerifiedLocalDiff = true
+				}
+			}
+		}
+		if !useVerifiedLocalDiff {
+			return security.InvalidInputError("remote run has no verified diff to publish")
+		}
 	}
 
 	var remoteGates []domain.Gate
@@ -418,17 +487,19 @@ func syncRemoteRunForHostPublish(ctx context.Context, st store.Store, serverURL,
 			return err
 		}
 	}
-	if found {
-		existingDiff, hasLocalDiff, derr := st.GetDiff(ctx, runID)
-		if derr != nil {
-			return derr
+	if !useVerifiedLocalDiff {
+		if found {
+			existingDiff, hasLocalDiff, derr := st.GetDiff(ctx, runID)
+			if derr != nil {
+				return derr
+			}
+			if hasLocalDiff && len(existingDiff) > 0 && !bytes.Equal(existingDiff, patch) {
+				return security.GateBlockedError("local run diff conflicts with remote server run diff")
+			}
 		}
-		if hasLocalDiff && len(existingDiff) > 0 && !bytes.Equal(existingDiff, patch) {
-			return security.GateBlockedError("local run diff conflicts with remote server run diff")
+		if err := st.SaveDiff(ctx, runID, patch); err != nil {
+			return err
 		}
-	}
-	if err := st.SaveDiff(ctx, runID, patch); err != nil {
-		return err
 	}
 	for _, g := range remoteGates {
 		if g.RunID != runID {

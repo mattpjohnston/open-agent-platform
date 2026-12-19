@@ -36,7 +36,7 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false ./cmd/oap
 
 ## Architecture overview
 
-- `cmd/oap`: Cobra CLI entrypoint with `version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `workers`, `cancel`, `schedule`, `spawn`, `steer`, `bench`, and global `--json`.
+- `cmd/oap`: Cobra CLI entrypoint with `version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `workers`, `cancel`, `schedule`, `spawn`, `steer`, `bench`, `doctor`, `db`, and global `--json`.
 - `internal/domain`: Zero-I/O value types (`Run`, `RepoConfig`, `PacingBudget`, `PublishWindow`, `PublishIntent`, `Publication`, `VerifyEvidence`, `UsageSummary`, `SpawnPolicy`, `WorkerInfo`, `SteerMessage`, `CronSpec`, `Schedule`, `MCPServerSpec`, `Gate`, `AuditEntry`, `ProviderSpec`, `RunSnapshot`, `ScorerResult`, `BenchVariant`, `BenchReport`, `Principal`), lifecycle state machines, and refinement types.
 - `internal/security`: Linear-time pure-Go RE2 `SecretBackstop` (`<50ms` 1 MB adversarial SLA), symlink-escape and honey-token canary egress checks, value-free boundary errors, runtime invariant checks (`CheckInvariant`), and append-only JSONL `AuditLog`.
 - `internal/proxy`: Host UDS HTTP/SSE proxy (`anthropic`, `openai`, `gemini`, `openai-compat`), declarative YAML providers + `mcp_servers` via `oap.yaml`, host-mediated UDS MCP proxy (`.mcp.json` blocked by default), `oap.plugin.v1` external auth-signer plugins, unattended `--chore-mode` circuit breakers, read-only inference usage telemetry (`--provider-kinds`), and `oap shim`.
@@ -52,6 +52,7 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false ./cmd/oap
 - `internal/ui` & `web/`: Zero-dependency Rust `wasm32-unknown-unknown` module (`web/wasm`) + strict TypeScript session & A/B benchmark comparison viewer compiled into `internal/ui/dist/` and embedded via `//go:embed` (plus `-tags headless` fallback).
 - `tools/`, `formal/smt/`, `evals/`: Embedded AST architecture/invariant checks (`archcheck`), AST refactors (`codemod`), AST mutation testing (`mutate`), Z3 SMT-LIB2 proofs (`verify-formal`), deterministic simulation replay (DST), native Go fuzzing, differential `git apply` tests, golden snapshots, and deterministic eval graders.
 - `examples/ralph-loop` & `examples/plugins`: Stdlib-only Python 3 loop client over `oap shim` plus reference `oap.plugin.v1` external verifier (`oap-verify.py`), runner (`runner.py`), and HMAC auth-signer (`signer.py`) plugins.
+- `deploy/`: Hardened non-root systemd unit templates (`oap-server.service`, `oap-worker.service`), reproducible `CGO_ENABLED=0` `Containerfile`, and production operator deployment guide.
 
 ## Deterministic Engineering Harness & Quick Start
 
@@ -77,7 +78,9 @@ Available developer tools:
 ## CLI commands
 
 - `oap run`: Launch a sandboxed run (`--repo`, `--repos`, `--server`, `--runner docker|direct|command`, `--harness exec|acp`, `--image`, `--verify`, `--prompt`, `--chore-mode`, `--otlp-endpoint`) against a host UDS proxy or fleet control server, recording a reproducible git `BaseCommit` snapshot.
-- `oap bench`: Clean-room A/B replay across variants pinned to a snapshot `BaseCommit` (`replay`, `list`, `show` with three-way `PASS`/`AMBIGUOUS`/`FAIL` scoring and accountability gates).
+- `oap bench`: Clean-room A/B replay across variants pinned to a snapshot `BaseCommit` (`replay` locally or against remote `--server`, `list`, `show` with three-way `PASS`/`AMBIGUOUS`/`FAIL` scoring and accountability gates).
+- `oap doctor`: Read-only preflight diagnostics for Docker, SELinux (`runcon`/`spc_t`), Unix socket path budgets, `oap.yaml`/`.oap.yaml` configs, SQLite health, and remote `oap server` connectivity.
+- `oap db`: Safe SQLite WAL maintenance (`status`, online `0600` `backup --to`, and lease/gate/publication-preserving `prune --older-than`).
 - `oap server`: Start the self-hosted HTTP/SSE/WebSocket control plane and embedded TS+WASM session & A/B benchmark viewer UI (`--listen`, `--state-dir`, `--auth-token-env`, `--oidc-issuer`/`--oidc-audience`/`--oidc-client-id`, `--otlp-endpoint`, webhook secret envs, spawn bounds).
 - `oap worker`: Connect outbound over WebSocket to `oap server` with zero inbound listening ports (`--server`, `--id`, `--label`, `--max-concurrent`, `--runner`, `--config`, `--proxy-sock`, `--provider-kinds`).
 - `oap workers`: List online fleet workers, labels, and active run counts (`--server`, `--token-env`, `--json`).

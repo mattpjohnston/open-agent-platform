@@ -39,18 +39,19 @@ type VariantProxySpec struct {
 
 // ReplayerConfig configures clean-room A/B snapshot replay, three-way scoring, and gate escalation.
 type ReplayerConfig struct {
-	Store          store.Store
-	Runner         sandbox.Runner
-	Harnesses      *harness.Registry
-	Gates          *gate.Queue
-	Telemetry      *telemetry.OTLPExporter
-	Backstop       *security.SecretBackstop
-	Canary         *security.Canary
-	WorkRoot       string
-	ShimBinaryPath string
-	ProxyLauncher  func(VariantProxySpec) (string, func(), error)
-	DefaultScorers []Scorer
-	Now            func() time.Time
+	Store           store.Store
+	Runner          sandbox.Runner
+	Harnesses       *harness.Registry
+	Gates           *gate.Queue
+	SkipGateEnqueue bool
+	Telemetry       *telemetry.OTLPExporter
+	Backstop        *security.SecretBackstop
+	Canary          *security.Canary
+	WorkRoot        string
+	ShimBinaryPath  string
+	ProxyLauncher   func(VariantProxySpec) (string, func(), error)
+	DefaultScorers  []Scorer
+	Now             func() time.Time
 }
 
 // ReplayRequest specifies a historical run snapshot and variant arms to compare in clean isolation.
@@ -100,9 +101,12 @@ func NewReplayer(cfg ReplayerConfig) (*Replayer, error) {
 	if harnesses == nil {
 		harnesses = harness.DefaultRegistry()
 	}
-	gates := cfg.Gates
-	if gates == nil {
-		gates = gate.NewQueue(cfg.Store, backstop, nowFn)
+	var gates *gate.Queue
+	if !cfg.SkipGateEnqueue {
+		gates = cfg.Gates
+		if gates == nil {
+			gates = gate.NewQueue(cfg.Store, backstop, nowFn)
+		}
 	}
 	return &Replayer{
 		store:          cfg.Store,
@@ -464,7 +468,7 @@ func (r *Replayer) replayVariant(
 	exitCode, sessErr := sess.Wait()
 	duration := max(time.Since(wallStart), 0)
 
-	diffPatch, diffErr := r.runner.ExtractDiff(ctx, inst)
+	diffPatch, verifyState, diffErr := sandbox.ExtractDiffAndCaptureVerifyIntegrity(ctx, r.runner, inst, true)
 	if isSecurityBlockErr(sessErr) || isSecurityBlockErr(diffErr) {
 		securityBlocked = true
 	}
@@ -503,16 +507,17 @@ func (r *Replayer) replayVariant(
 	}
 
 	scoreInput := ScoreInput{
-		BenchID:   benchID,
-		Variant:   variant,
-		Snapshot:  snap,
-		Runner:    r.runner,
-		Instance:  inst,
-		WorkDir:   inst.WorkDir,
-		DiffPatch: diffPatch,
-		ExitCode:  exitCode,
-		Duration:  duration,
-		Events:    events,
+		BenchID:              benchID,
+		Variant:              variant,
+		Snapshot:             snap,
+		Runner:               r.runner,
+		Instance:             inst,
+		VerifyIntegrityState: verifyState,
+		WorkDir:              inst.WorkDir,
+		DiffPatch:            diffPatch,
+		ExitCode:             exitCode,
+		Duration:             duration,
+		Events:               events,
 	}
 	for _, sc := range scorers {
 		res, scErr := sc.Score(ctx, scoreInput)
@@ -864,6 +869,7 @@ func runBenchGitWithStdin(ctx context.Context, dir string, stdin []byte, args ..
 func isSecurityBlockErr(err error) bool {
 	return errors.Is(err, security.ErrSecretDetected) ||
 		errors.Is(err, security.ErrCanaryLeak) ||
+		errors.Is(err, security.ErrMCPDenied) ||
 		errors.Is(err, security.ErrSymlinkEscape) ||
 		errors.Is(err, security.ErrPathDenied)
 }

@@ -155,6 +155,18 @@ func runMockSandboxPlugin() int {
 			})
 			return 0
 		}
+	case "custom-diff-file":
+		if req.Op == "extract_diff" {
+			rawDiff, rerr := os.ReadFile(os.Getenv("OAP_TEST_PLUGIN_DIFF_FILE")) //nolint:gosec // test helper reads temp diff fixture (2026-12-18)
+			if rerr != nil {
+				return 3
+			}
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"protocol": domain.PluginProtocol,
+				"diff":     string(rawDiff),
+			})
+			return 0
+		}
 	case "diff-octal-symlink":
 		if req.Op == "extract_diff" {
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{

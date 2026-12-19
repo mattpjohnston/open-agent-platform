@@ -1473,3 +1473,378 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 	}
 	close(execHandle.doneCh)
 }
+
+func TestAbandonedLeaseResumeWakesSSEAndRejectsLateSteer(t *testing.T) {
+	ctx := context.Background()
+	backstop := security.NewSecretBackstop()
+	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	opTok := synthControlSecret(t, "oapop_")
+	wrkTok := synthControlSecret(t, "oapwrk_")
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:            st,
+		AuthToken:        opTok,
+		WorkerAuthToken:  wrkTok,
+		WorkerLeaseGrace: 10 * time.Second,
+		Backstop:         backstop,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	createBody, _ := json.Marshal(control.FanOutRequest{
+		Repos:   []string{"org/abandon-sse"},
+		Mode:    domain.RunModeCraft,
+		Harness: "exec",
+		Command: []string{"echo", "abandon"},
+	})
+	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs", bytes.NewReader(createBody))
+	createReq.Header.Set("Authorization", "Bearer "+opTok)
+	createReq.Header.Set("Content-Type", "application/json")
+	createResp, err := ts.Client().Do(createReq) //nolint:gosec // test loopback URL (2026-12-18)
+	if err != nil || createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
+	}
+	var created struct {
+		Run domain.Run `json:"run"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	_ = createResp.Body.Close()
+	runID := created.Run.ID
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/worker"
+	dialWorker := func() *websocket.Conn {
+		t.Helper()
+		c, resp, derr := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + wrkTok}},
+		})
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if derr != nil {
+			t.Fatalf("worker dial failed: %v", derr)
+		}
+		return c
+	}
+
+	c1 := dialWorker()
+	regRaw, _ := json.Marshal(control.WSMessage{
+		Type:   "worker_register",
+		Worker: &domain.WorkerInfo{ID: "worker-abandon-sse", MaxConcurrent: 1},
+	})
+	if err := c1.Write(ctx, websocket.MessageText, regRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	_, assignRaw, err := c1.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var assignMsg control.WSMessage
+	if err := json.Unmarshal(assignRaw, &assignMsg); err != nil || assignMsg.Type != "job_assign" || assignMsg.Job == nil {
+		t.Fatalf("expected job_assign, got %s", string(assignRaw))
+	}
+	leaseID := assignMsg.LeaseID
+
+	startRaw, _ := json.Marshal(control.WSMessage{
+		Type:    "job_start",
+		RunID:   runID,
+		LeaseID: leaseID,
+	})
+	if err := c1.Write(ctx, websocket.MessageText, startRaw); err != nil {
+		t.Fatal(err)
+	}
+	// Wait for job_ack confirming the run is now running.
+	_, _, err = c1.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open an SSE stream while the run is actively running.
+	sseCtx, sseCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+runID+"/events?stream=1", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+opTok)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseResp, err := (&http.Client{}).Do(sseReq) //nolint:gosec // test loopback URL (2026-12-18)
+	if err != nil {
+		t.Fatalf("open SSE failed: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("open SSE unexpected status: %d", sseResp.StatusCode)
+	}
+	sseDone := make(chan error, 1)
+	go func() {
+		_, rerr := io.ReadAll(sseResp.Body)
+		sseDone <- rerr
+	}()
+
+	// Simulate worker crash + reconnect claiming ZERO active leases so ResumeWorkerLeases
+	// immediately abandons and finalizes the running run as failed.
+	_ = c1.CloseNow()
+	var c2 *websocket.Conn
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cTry, resp, derr := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + wrkTok}},
+		})
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if derr != nil {
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		if werr := cTry.Write(ctx, websocket.MessageText, regRaw); werr != nil {
+			_ = cTry.CloseNow()
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		// Give server a moment to complete registration (or reject duplicate before cleanup completes).
+		time.Sleep(40 * time.Millisecond)
+		r, found, _ := st.GetRun(ctx, runID)
+		if found && r.Status.IsTerminal() {
+			c2 = cTry
+			break
+		}
+		_ = cTry.CloseNow()
+	}
+	if c2 == nil {
+		t.Fatal("expected worker reconnect without active lease claims to finalize abandoned running run")
+	}
+	defer func() { _ = c2.CloseNow() }()
+
+	// Open SSE stream MUST wake and close cleanly to EOF (not hang until client timeout!).
+	select {
+	case serr := <-sseDone:
+		if serr != nil {
+			t.Fatalf("expected clean SSE EOF on abandoned lease finalization, got %v", serr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE stream hung after ResumeWorkerLeases finalized abandoned run")
+	}
+
+	finalRun, found, err := st.GetRun(ctx, runID)
+	if err != nil || !found || finalRun.Status != domain.RunStatusFailed {
+		t.Fatalf("expected abandoned run to be finalized as failed, got %+v err=%v", finalRun, err)
+	}
+
+	// Steering the now-terminal run MUST fail with 409 Conflict.
+	steerBody, _ := json.Marshal(map[string]string{"author": "operator", "content": "too late"})
+	steerReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+runID+"/steer", bytes.NewReader(steerBody))
+	steerReq.Header.Set("Authorization", "Bearer "+opTok)
+	steerReq.Header.Set("Content-Type", "application/json")
+	steerResp, err := ts.Client().Do(steerReq) //nolint:gosec // test loopback URL (2026-12-18)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = steerResp.Body.Close()
+	if steerResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict steering finalized run, got %d", steerResp.StatusCode)
+	}
+}
+
+type dispatchFaultStore struct {
+	store.Store
+	onLease        func(ctx context.Context, runID string)
+	failGetRunOnce atomic.Bool
+	getRunCalls    atomic.Int32
+}
+
+func (f *dispatchFaultStore) LeaseQueuedJob(ctx context.Context, runID, workerID, leaseID string, at time.Time) (store.QueuedJobRecord, bool, error) {
+	rec, ok, err := f.Store.LeaseQueuedJob(ctx, runID, workerID, leaseID, at)
+	if err == nil && ok && f.onLease != nil {
+		f.onLease(ctx, runID)
+	}
+	return rec, ok, err
+}
+
+func (f *dispatchFaultStore) GetRun(ctx context.Context, id string) (domain.Run, bool, error) {
+	n := f.getRunCalls.Add(1)
+	if n == 2 && f.failGetRunOnce.CompareAndSwap(true, false) {
+		return domain.Run{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "injected transient get_run failure")
+	}
+	return f.Store.GetRun(ctx, id)
+}
+
+func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testing.T) {
+	ctx := context.Background()
+	backstop := security.NewSecretBackstop()
+	baseStore, err := store.OpenSQLite(t.TempDir(), backstop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = baseStore.Close() }()
+
+	opTok := synthControlSecret(t, "oapop_")
+	wrkTok := synthControlSecret(t, "oapwrk_")
+
+	var (
+		activeConnMu sync.Mutex
+		activeConn   *websocket.Conn
+	)
+	faultStore := &dispatchFaultStore{Store: baseStore}
+	faultStore.onLease = func(lctx context.Context, runID string) {
+		// Record cancel intent while lease is pending, then abruptly sever the worker socket
+		// so tryDispatch fails wc.send and finalizes cancellation via ReleaseJobLease.
+		_, _, _, _, _, _ = baseStore.CancelRunIfUnleased(lctx, runID, "cancelled during dispatch", time.Now().UTC())
+		activeConnMu.Lock()
+		c := activeConn
+		activeConnMu.Unlock()
+		if c != nil {
+			_ = c.CloseNow()
+			// Allow handleWorkerWS's read loop to observe EOF and mark wc.closing=true
+			// deterministically before tryDispatch checks curWC != cand.wc || cand.wc.closing.
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:            faultStore,
+		AuthToken:        opTok,
+		WorkerAuthToken:  wrkTok,
+		WorkerLeaseGrace: 10 * time.Second,
+		Backstop:         backstop,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	// 1. Create a run BEFORE any worker connects and open an SSE stream immediately.
+	createRun := func(repo string) string {
+		t.Helper()
+		body, _ := json.Marshal(control.FanOutRequest{
+			Repos:   []string{repo},
+			Mode:    domain.RunModeCraft,
+			Harness: "exec",
+			Command: []string{"true"},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+opTok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-18)
+		if derr != nil || resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create run failed: err=%v resp=%v", derr, resp)
+		}
+		var out struct {
+			Run domain.Run `json:"run"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		return out.Run.ID
+	}
+
+	runID := createRun("org/cancel-dispatch")
+
+	sseCtx, sseCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+runID+"/events?stream=1", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+opTok)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseResp, err := (&http.Client{}).Do(sseReq) //nolint:gosec // test loopback URL (2026-12-18)
+	if err != nil {
+		t.Fatalf("open SSE failed: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("open SSE unexpected status: %d", sseResp.StatusCode)
+	}
+	sseDone := make(chan error, 1)
+	go func() {
+		_, rerr := io.ReadAll(sseResp.Body)
+		sseDone <- rerr
+	}()
+
+	// Connect worker: tryDispatch leases runID -> onLease records cancel_requested & closes WS
+	// -> wc.send fails -> releaseDispatchedLease commits cancelled & MUST wake/close SSE!
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/worker"
+	c1, resp1, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + wrkTok}},
+	})
+	if resp1 != nil && resp1.Body != nil {
+		_ = resp1.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeConnMu.Lock()
+	activeConn = c1
+	activeConnMu.Unlock()
+	defer func() { _ = c1.CloseNow() }()
+
+	regRaw, _ := json.Marshal(control.WSMessage{
+		Type:   "worker_register",
+		Worker: &domain.WorkerInfo{ID: "worker-cancel-dispatch", MaxConcurrent: 1},
+	})
+	if err := c1.Write(ctx, websocket.MessageText, regRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case serr := <-sseDone:
+		if serr != nil {
+			t.Fatalf("expected clean SSE EOF after dispatch cancellation, got %v", serr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE stream hung after ReleaseJobLease finalized cancellation during failed dispatch")
+	}
+
+	finalRun, found, err := baseStore.GetRun(ctx, runID)
+	if err != nil || !found || finalRun.Status != domain.RunStatusCancelled {
+		t.Fatalf("expected run finalized as cancelled during failed dispatch, got %+v err=%v", finalRun, err)
+	}
+
+	// 2. Transient GetRun lookup error on SSE terminal check MUST terminate the stream cleanly
+	//    instead of hanging indefinitely waiting for another wake.
+	faultStore.onLease = nil
+	runErrID := createRun("org/sse-getrun-err")
+	faultStore.getRunCalls.Store(0)
+	faultStore.failGetRunOnce.Store(true)
+
+	sse2Ctx, sse2Cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer sse2Cancel()
+	sse2Req, _ := http.NewRequestWithContext(sse2Ctx, http.MethodGet, ts.URL+"/api/v1/runs/"+runErrID+"/events?stream=1", nil)
+	sse2Req.Header.Set("Authorization", "Bearer "+opTok)
+	sse2Req.Header.Set("Accept", "text/event-stream")
+	sse2Resp, err := (&http.Client{}).Do(sse2Req) //nolint:gosec // test loopback URL (2026-12-18)
+	if err != nil {
+		t.Fatalf("open SSE #2 failed: %v", err)
+	}
+	defer func() { _ = sse2Resp.Body.Close() }()
+	if sse2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("open SSE #2 unexpected status: %d", sse2Resp.StatusCode)
+	}
+	sse2Done := make(chan error, 1)
+	go func() {
+		_, rerr := io.ReadAll(sse2Resp.Body)
+		sse2Done <- rerr
+	}()
+	select {
+	case serr := <-sse2Done:
+		if serr != nil {
+			t.Fatalf("expected clean SSE closure on transient GetRun error, got %v", serr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE stream hung after transient GetRun error in isRunTerminal")
+	}
+}

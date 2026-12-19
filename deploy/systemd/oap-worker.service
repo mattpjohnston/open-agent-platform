@@ -1,0 +1,47 @@
+[Unit]
+Description=Open Agent Platform Outbound Worker (Zero Inbound Ports)
+Documentation=https://github.com/mattpjohnston/open-agent-platform
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=oap-worker
+Group=oap-worker
+SupplementaryGroups=docker
+StateDirectory=oap-worker
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/oap/worker.env
+ExecStartPre=/usr/local/bin/oap doctor --require-docker --state-dir /var/lib/oap-worker --config /etc/oap/oap.yaml
+ExecStart=/usr/local/bin/oap worker \
+  --server https://oap.example.internal \
+  --token-env OAP_WORKER_TOKEN \
+  --runner docker \
+  --repo-root /srv/oap-repos \
+  --work-root /var/lib/oap-worker/sandboxes \
+  --config /etc/oap/oap.yaml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+
+# Hardening notes:
+# - SELinuxContext with leading '-' transitions the system unit to container_runtime_t
+#   on SELinux-enforcing hosts (Fedora/RHEL) so `runcon -t spc_t` per-job UDS proxies
+#   are permitted, while non-SELinux hosts ignore the directive cleanly.
+# - Omit NoNewPrivileges=yes and seccomp-implying directives (LockPersonality,
+#   RestrictAddressFamilies, ProtectKernelModules, ProtectKernelTunables) so
+#   `NoNewPrivs` remains 0 across both system and unprivileged managers and
+#   `runcon -t spc_t` domain transitions succeed.
+# - Keep PrivateTmp=no so host dockerd can bind-mount per-run UDS proxy sockets
+#   created under /tmp/oap-wrk-*.
+SELinuxContext=-system_u:system_r:container_runtime_t:s0
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=no
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/oap-worker /tmp
+
+[Install]
+WantedBy=multi-user.target

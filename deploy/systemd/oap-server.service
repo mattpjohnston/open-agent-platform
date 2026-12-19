@@ -1,0 +1,39 @@
+[Unit]
+Description=Open Agent Platform Control Plane Server
+Documentation=https://github.com/mattpjohnston/open-agent-platform
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=oap
+Group=oap
+StateDirectory=oap
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/oap/server.env
+ExecStart=/usr/local/bin/oap server \
+  --listen 127.0.0.1:8080 \
+  --state-dir /var/lib/oap \
+  --auth-token-env OAP_AUTH_TOKEN \
+  --worker-auth-token-env OAP_WORKER_TOKEN \
+  --audit-log /var/lib/oap/audit.jsonl
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+
+# Hardening (control server stays strictly Git-push credential-free)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/oap
+
+[Install]
+WantedBy=multi-user.target

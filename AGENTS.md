@@ -4,7 +4,7 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 
 ## Layout
 
-- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `workers`, `cancel`, `schedule`, `spawn`, `steer`, `bench`, `--json`).
+- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `workers`, `cancel`, `schedule`, `spawn`, `steer`, `bench`, `doctor`, `db`, `--json`).
 - `internal/domain`: Pure zero-I/O value types, lifecycle state machines, and refinement types (`RunID`, `GateID`, `WorkerID`, `ScheduleID`, `TriggerID`, `BenchID`, `SafeRelPath`, `ValidPolicy`, `RunSnapshot`, `ScorerResult`, `BenchReport`).
 - `internal/security`: Linear-time RE2 `SecretBackstop`, egress symlink/canary checks, value-free errors, runtime `CheckInvariant`, JSONL `AuditLog`.
 - `internal/proxy`: Host UDS proxy, provider registry, YAML `oap.yaml`, `oap.plugin.v1` signer hook, chore circuit breaker, `mcp_proxy.go` UDS MCP mediator, `oap shim`.

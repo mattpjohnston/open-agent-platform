@@ -218,7 +218,7 @@ var (
 		"ServeHTTP":   true,
 		"VerifyToken": true, "Score": true, "Replay": true,
 		"SaveSnapshot": true, "GetSnapshot": true,
-		"SaveBenchReport": true, "SaveBenchReportWithDiffs": true, "GetBenchReport": true, "ListBenchReports": true,
+		"SaveBenchReport": true, "SaveBenchReportWithDiffs": true, "CreateBenchReportWithDiffsAndGates": true, "GetBenchReport": true, "ListBenchReports": true,
 		"SaveBenchVariantDiff": true, "GetBenchVariantDiff": true, "SaveRunUsage": true,
 		"CreateGateIfCapacity": true, "ReservePublish": true, "FinalizePublishReservation": true,
 		"UpsertPublication": true, "BeginPublicationAttempt": true, "TransitionPublication": true, "RenewPublicationLock": true, "ReleasePublicationLock": true,

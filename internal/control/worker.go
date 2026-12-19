@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -120,7 +121,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if _, err := domain.NewWorkerID(cfg.ID); err != nil {
 		return nil, security.InvalidInputError("invalid worker id")
 	}
-	wsURL, err := normalizeWorkerWSURL(cfg.ServerURL)
+	wsURL, err := normalizeWorkerWSURL(cfg.ServerURL, cfg.AuthToken)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +390,7 @@ func (w *Worker) consumePreCancelled(runID, leaseID string) bool {
 	return false
 }
 
-func normalizeWorkerWSURL(raw string) (string, error) {
+func normalizeWorkerWSURL(raw, authToken string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Host == "" {
 		return "", security.InvalidInputError("worker server URL must include scheme and host")
@@ -406,12 +407,55 @@ func normalizeWorkerWSURL(raw string) (string, error) {
 	default:
 		return "", security.InvalidInputError("worker server URL must use http, https, ws, or wss")
 	}
+	if strings.TrimSpace(authToken) != "" && parsed.Scheme == "ws" && !isLoopbackHostname(parsed.Hostname()) {
+		return "", security.AuthDeniedError("refusing to send worker bearer token over non-loopback plain ws URL")
+	}
 	if parsed.Path == "" || parsed.Path == "/" {
 		parsed.Path = "/ws/worker"
 	} else if !strings.HasSuffix(parsed.Path, "/ws/worker") {
 		parsed.Path = strings.TrimRight(parsed.Path, "/") + "/ws/worker"
 	}
 	return parsed.String(), nil
+}
+
+func isLoopbackHostname(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(trimmed)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (w *Worker) dialHTTPClient() *http.Client {
+	var client http.Client
+	if w.cfg.HTTPClient != nil {
+		client = *w.cfg.HTTPClient
+	}
+	origCheck := client.CheckRedirect
+	hasAuth := strings.TrimSpace(w.cfg.AuthToken) != ""
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if hasAuth {
+			if req.URL == nil {
+				return security.AuthDeniedError("refusing invalid redirect for authenticated worker")
+			}
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "https" && scheme != "wss" && !isLoopbackHostname(req.URL.Hostname()) {
+				return security.AuthDeniedError("refusing insecure redirect for authenticated worker")
+			}
+			if len(via) > 0 && via[0].URL != nil {
+				origScheme := strings.ToLower(via[0].URL.Scheme)
+				if scheme != origScheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+					return security.AuthDeniedError("refusing scheme or origin redirect for authenticated worker")
+				}
+			}
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		return http.ErrUseLastResponse
+	}
+	return &client
 }
 
 // Start maintains an outbound WebSocket session with the control server until ctx cancels.
@@ -445,7 +489,7 @@ func (w *Worker) Start(ctx context.Context) error {
 
 func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 	dialOpts := &websocket.DialOptions{
-		HTTPClient: w.cfg.HTTPClient,
+		HTTPClient: w.dialHTTPClient(),
 	}
 	if w.cfg.AuthToken != "" {
 		dialOpts.HTTPHeader = http.Header{
@@ -1115,6 +1159,8 @@ type localJobExec struct {
 	runExitCode         int
 	runSummary          string
 	runErr              error
+	runPatch            []byte
+	runDiffErr          error
 	stopWatch           chan struct{}
 	watchDone           chan struct{}
 	cleanupFunc         func()
@@ -1425,6 +1471,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		readUsage:   readUsage,
 		snapshot:    snapshot,
 	}
+	diffBaseCtx := context.WithoutCancel(jobRunCtx)
 	go func() {
 		defer close(runDone)
 		defer close(eventsCh)
@@ -1437,10 +1484,24 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		if jobRunCtx != nil && jobRunCtx.Err() != nil {
 			waitErr = errors.Join(waitErr, jobRunCtx.Err())
 		}
+		// Extract the agent's diff and pre-verification integrity fingerprint inside one quiesced
+		// window before running verify so untracked verification side effects never pollute the patch,
+		// while failing closed if concurrent writers or verify mutate protected files or violate hygiene.
+		var (
+			patch       []byte
+			verifyState *sandbox.VerifyIntegrityState
+			diffErr     error
+		)
+		willVerify := exitCode == 0 && waitErr == nil && execHandle.verifyCmd != ""
+		if !isLocalSecurityBlockErr(waitErr) {
+			diffCtx, diffCancel := context.WithTimeout(diffBaseCtx, 30*time.Second)
+			patch, verifyState, diffErr = sandbox.ExtractDiffAndCaptureVerifyIntegrity(diffCtx, execHandle.runner, execHandle.inst, willVerify)
+			diffCancel()
+		}
 		summary := ""
-		if exitCode == 0 && waitErr == nil {
+		if exitCode == 0 && waitErr == nil && diffErr == nil {
 			summary = "completed"
-			if execHandle.verifyCmd != "" {
+			if willVerify {
 				vCode, vErr := execHandle.runSandboxedVerify()
 				if vErr != nil || vCode != 0 {
 					if vCode != 0 {
@@ -1451,11 +1512,27 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 					waitErr = vErr
 					summary = "verification failed"
 				}
+				postCtx, postCancel := context.WithTimeout(diffBaseCtx, 15*time.Second)
+				postErr := sandbox.VerifyPostVerifyWorkspace(postCtx, execHandle.runner, execHandle.inst, verifyState, waitErr == nil && exitCode == 0)
+				postCancel()
+				if postErr != nil {
+					if isLocalSecurityBlockErr(postErr) || waitErr == nil {
+						waitErr = postErr
+					}
+					exitCode = 1
+					if isLocalSecurityBlockErr(postErr) {
+						summary = "verification violated workspace security policy"
+					} else {
+						summary = "verification modified tracked files"
+					}
+				}
 			}
 		}
 		execHandle.runExitCode = exitCode
 		execHandle.runSummary = summary
 		execHandle.runErr = waitErr
+		execHandle.runPatch = patch
+		execHandle.runDiffErr = diffErr
 		// Flush any pre-attach drop counter before closing eventsCh so callers that attach
 		// late or after completion still observe an explicit events.dropped marker.
 		if dropped := execHandle.droppedBeforeAttach.Swap(0); dropped > 0 {
@@ -1603,11 +1680,10 @@ func (l *localJobExec) Wait() (int, string, []byte, error) {
 		// and never extract a diff for a blocked execution.
 		return l.runExitCode, l.runSummary, nil, l.runErr
 	}
-	patch, diffErr := l.runner.ExtractDiff(context.Background(), l.inst)
-	if diffErr != nil {
-		return l.runExitCode, "", nil, errors.Join(l.runErr, diffErr)
+	if l.runDiffErr != nil {
+		return l.runExitCode, "", nil, errors.Join(l.runErr, l.runDiffErr)
 	}
-	return l.runExitCode, l.runSummary, patch, l.runErr
+	return l.runExitCode, l.runSummary, l.runPatch, l.runErr
 }
 
 func isLocalSecurityBlockErr(err error) bool {

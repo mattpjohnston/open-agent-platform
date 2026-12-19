@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -111,6 +112,11 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	if upstreamSock != "" && cfgPath != "" {
 		return security.InvalidInputError("worker --proxy-sock and --config are mutually exclusive")
 	}
+	if upstreamSock != "" {
+		if err := validateReachableUnixSocket(cmd.Context(), upstreamSock); err != nil {
+			return err
+		}
+	}
 	providerKinds, err := proxy.ValidateProviderKinds(opts.providerKinds)
 	if err != nil {
 		return err
@@ -167,6 +173,27 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	return worker.Start(sigCtx)
 }
 
+func validateReachableUnixSocket(ctx context.Context, sockPath string) error {
+	if len(sockPath) > proxy.MaxUnixSocketPathLen {
+		return security.InvalidInputError("worker proxy socket path exceeds unix socket limit")
+	}
+	info, err := os.Stat(sockPath)
+	if err != nil {
+		return security.InvalidInputError("worker proxy socket does not exist")
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return security.InvalidInputError("worker proxy socket path is not a unix socket")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(probeCtx, "unix", sockPath)
+	if err != nil {
+		return security.UpstreamFailedError("worker proxy socket is not accepting connections")
+	}
+	_ = conn.Close()
+	return nil
+}
+
 func startWorkerJobProxy(
 	ctx context.Context,
 	useSELinux bool,
@@ -193,7 +220,7 @@ func startWorkerJobProxy(
 		return "", nil, security.InvalidInputError("cannot create worker proxy socket directory")
 	}
 	sockPath := filepath.Join(sockDir, "proxy.sock")
-	if len(sockPath) > 104 {
+	if len(sockPath) > proxy.MaxUnixSocketPathLen {
 		_ = os.RemoveAll(sockDir)
 		return "", nil, security.InvalidInputError("worker proxy socket path exceeds unix socket limit")
 	}

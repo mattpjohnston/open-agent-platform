@@ -80,6 +80,7 @@ type PublishResult struct {
 	PR             PRResult                `json:"pr"`
 	Verified       bool                    `json:"verified"`
 	VerifyEvidence domain.VerifyEvidence   `json:"verify_evidence,omitempty"`
+	BlockedGateID  string                  `json:"blocked_gate_id,omitempty"`
 }
 
 // Execute runs the full split-credential publish pipeline fail-closed.
@@ -126,6 +127,48 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 			p.recordAudit(now, run.ID, run.Repo, strings.TrimSpace(req.Branch), "deny", p.Publisher.Name())
 			return PublishResult{}, security.GateBlockedError("publish mode must match persisted run mode")
 		}
+	}
+
+	apiBaseURL, recordsDir, pubDefaultRepo := describePublisherTarget(p.Publisher)
+
+	var (
+		resumePub    domain.Publication
+		hasResumePub bool
+	)
+	// Allow validated completed publication receipts to be retrieved idempotently via
+	// ResumePublicationID even after retention pruning has cleaned up the run's stored diff.
+	if resumeID := strings.TrimSpace(req.ResumePublicationID); resumeID != "" {
+		rp, found, rerr := p.Store.GetPublicationByID(ctx, resumeID)
+		if rerr != nil {
+			return PublishResult{}, rerr
+		}
+		if !found {
+			return PublishResult{}, security.InvalidInputError("publication not found for resume")
+		}
+		if rp.RunID != run.ID {
+			return PublishResult{}, security.InvalidInputError("publication run_id does not match requested run")
+		}
+		if rp.RecordsDir != recordsDir {
+			p.recordAudit(now, run.ID, run.Repo, strings.TrimSpace(req.Branch), "deny", p.Publisher.Name())
+			return PublishResult{}, security.GateBlockedError("resume records_dir does not match recorded publication")
+		}
+		if rp.State == domain.PublicationStatePublished {
+			if rp.ReservationID != "" {
+				_ = p.Store.FinalizePublishReservation(ctx, rp.ReservationID, true, now)
+			}
+			var files []string
+			if localPatch, hasLocal, derr := p.Store.GetDiff(ctx, run.ID); derr == nil && hasLocal && len(bytes.TrimSpace(localPatch)) > 0 {
+				localSum := sha256.Sum256(localPatch)
+				if hex.EncodeToString(localSum[:]) == rp.PatchSHA256 {
+					if rep, serr := gate.EvaluateDiffScope(localPatch, nil, nil); serr == nil {
+						files = rep.Files
+					}
+				}
+			}
+			return publicationToResult(rp, files), nil
+		}
+		resumePub = rp
+		hasResumePub = true
 	}
 
 	patch, hasDiff, err := p.Store.GetDiff(ctx, req.RunID)
@@ -220,39 +263,9 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 		}
 	}
 
-	apiBaseURL, recordsDir, pubDefaultRepo := describePublisherTarget(p.Publisher)
-
-	var (
-		resumePub    domain.Publication
-		hasResumePub bool
-	)
-	if resumeID := strings.TrimSpace(req.ResumePublicationID); resumeID != "" {
-		rp, found, rerr := p.Store.GetPublicationByID(ctx, resumeID)
-		if rerr != nil {
-			return PublishResult{}, rerr
-		}
-		if !found {
-			return PublishResult{}, security.InvalidInputError("publication not found for resume")
-		}
-		if rp.RunID != run.ID {
-			return PublishResult{}, security.InvalidInputError("publication run_id does not match requested run")
-		}
-		if rp.RecordsDir != recordsDir {
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-			return PublishResult{}, security.GateBlockedError("resume records_dir does not match recorded publication")
-		}
-		if rp.State == domain.PublicationStatePublished {
-			if rp.ReservationID != "" {
-				_ = p.Store.FinalizePublishReservation(ctx, rp.ReservationID, true, now)
-			}
-			return publicationToResult(rp, scopeRep.Files), nil
-		}
-		if rp.PatchSHA256 != patchSHA {
-			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-			return PublishResult{}, security.GateBlockedError("run diff changed since publication was recorded")
-		}
-		resumePub = rp
-		hasResumePub = true
+	if hasResumePub && resumePub.PatchSHA256 != patchSHA {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.GateBlockedError("run diff changed since publication was recorded")
 	}
 
 	// Fetch clean host mirror BEFORE queueing gates so remote repositories with
@@ -458,14 +471,25 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (Publ
 			return PublishResult{}, gerr
 		}
 		if !approved {
+			var blockedGateID string
 			if req.GateKind != "" {
 				q := gate.NewQueue(p.Store, backstop, func() time.Time { return now })
-				if _, qerr := p.enqueuePublishGate(ctx, q, req, intent, intentDigest, mode, effectiveChannel, budget); qerr != nil {
+				queued, qerr := p.enqueuePublishGate(ctx, q, req, intent, intentDigest, mode, effectiveChannel, budget)
+				if qerr != nil {
 					return PublishResult{}, qerr
 				}
+				blockedGateID = queued.ID
 			}
 			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
-			return PublishResult{}, security.GateBlockedError("run lacks an approved governance gate matching publish intent")
+			return PublishResult{
+				RunID:         run.ID,
+				Mode:          mode,
+				Publisher:     p.Publisher.Name(),
+				BaseCommit:    baseCommit,
+				IntentDigest:  intentDigest,
+				Branch:        branch,
+				BlockedGateID: blockedGateID,
+			}, security.GateBlockedError("run lacks an approved governance gate matching publish intent")
 		}
 	}
 

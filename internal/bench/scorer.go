@@ -27,16 +27,17 @@ const (
 
 // ScoreInput supplies clean-room replay artifacts to a three-way Scorer.
 type ScoreInput struct {
-	BenchID   string
-	Variant   domain.BenchVariant
-	Snapshot  domain.RunSnapshot
-	Runner    sandbox.Runner
-	Instance  *sandbox.Instance
-	WorkDir   string
-	DiffPatch []byte
-	ExitCode  int
-	Duration  time.Duration
-	Events    []domain.Event
+	BenchID              string
+	Variant              domain.BenchVariant
+	Snapshot             domain.RunSnapshot
+	Runner               sandbox.Runner
+	Instance             *sandbox.Instance
+	VerifyIntegrityState *sandbox.VerifyIntegrityState
+	WorkDir              string
+	DiffPatch            []byte
+	ExitCode             int
+	Duration             time.Duration
+	Events               []domain.Event
 }
 
 // Scorer evaluates one replay variant and returns a FAIL, AMBIGUOUS, or PASS verdict.
@@ -90,6 +91,15 @@ func (v VerifyScorer) Score(ctx context.Context, input ScoreInput) (domain.Score
 		return domain.ScorerResult{}, err
 	}
 
+	verifyState := input.VerifyIntegrityState
+	if verifyState == nil {
+		var stateErr error
+		verifyState, stateErr = sandbox.CaptureVerifyIntegrityState(ctx, input.Instance.Workspace)
+		if stateErr != nil {
+			return domain.ScorerResult{}, stateErr
+		}
+	}
+
 	timeout := v.Timeout
 	if timeout <= 0 {
 		timeout = defaultScorerTimeout
@@ -112,6 +122,21 @@ func (v VerifyScorer) Score(ctx context.Context, input ScoreInput) (domain.Score
 		if cerr := v.Canary.Scan(rawOut); cerr != nil {
 			return domain.ScorerResult{}, cerr
 		}
+	}
+
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	postErr := sandbox.VerifyPostVerifyWorkspace(postCtx, input.Runner, input.Instance, verifyState, err == nil && code == 0)
+	postCancel()
+	if postErr != nil {
+		if errors.Is(postErr, security.ErrVerifyFailed) {
+			return domain.ScorerResult{
+				Scorer:  v.Name(),
+				Verdict: domain.VerdictFail,
+				Score:   0.0,
+				Summary: "verification modified tracked or patched files after diff capture",
+			}, nil
+		}
+		return domain.ScorerResult{}, postErr
 	}
 
 	if err == nil && code == 0 {

@@ -118,6 +118,37 @@ export interface BenchReportRecord {
   summary?: string;
 }
 
+export interface PublicationRecord {
+  id: string;
+  run_id: string;
+  mode: "craft" | "chore";
+  publisher: string;
+  repo: string;
+  remote: string;
+  head_branch: string;
+  base_branch: string;
+  base_commit: string;
+  commit_sha?: string;
+  intent_digest: string;
+  state:
+    | "prepared"
+    | "reserved"
+    | "push_pending"
+    | "pushed"
+    | "pr_pending"
+    | "published"
+    | "reconciliation_required"
+    | "failed";
+  pr_id?: string;
+  pr_number?: number;
+  pr_url?: string;
+  pr_draft?: boolean;
+  draft?: boolean;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface AuthMeRecord {
   authenticated: boolean;
   auth_method: "none" | "bearer" | "session";
@@ -205,6 +236,56 @@ export function sendSteer(runId: string, author: string, content: string, token?
     token,
     csrfToken,
   );
+}
+
+export interface CancelRunResponse {
+  status?: string;
+  run?: RunRecord;
+  cancel_requested?: boolean;
+  http_status?: number;
+  id?: string;
+}
+
+export async function cancelRun(runId: string, token?: string, csrfToken?: string): Promise<CancelRunResponse> {
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  if (csrfToken) {
+    headers.set("X-OAP-CSRF", csrfToken);
+  }
+  const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers,
+  });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const body = (await resp.json()) as CancelRunResponse;
+  return {
+    ...body,
+    http_status: resp.status,
+    cancel_requested: resp.status === 202,
+  };
+}
+
+export async function listRunPublications(runId: string, token?: string): Promise<PublicationRecord[]> {
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/publications`, {
+    credentials: "same-origin",
+    headers,
+  });
+  if (resp.status === 404) {
+    return [];
+  }
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as PublicationRecord[];
 }
 
 export function listGates(runId?: string, token?: string): Promise<GateRecord[]> {

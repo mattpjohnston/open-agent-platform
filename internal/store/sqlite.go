@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -252,12 +254,101 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_res_active_intent
 // transcripts and patch artifacts checked by SecretBackstop.
 type SQLiteStore struct {
 	db       *sql.DB
+	stateDir string
+	dbPath   string
 	runsDir  string
+	readOnly bool
 	backstop *security.SecretBackstop
 	mu       sync.Mutex
 }
 
 var _ Store = (*SQLiteStore)(nil)
+
+func validateStateDirNoSymlinks(absState string, requireExistingDB bool) error {
+	root, err := os.OpenRoot(absState)
+	if err != nil {
+		if !requireExistingDB && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if requireExistingDB && errors.Is(err, os.ErrNotExist) {
+			return security.InvalidInputError("sqlite database does not exist in state directory")
+		}
+		return security.SymlinkBlockedError("cannot open state directory")
+	}
+	defer func() { _ = root.Close() }()
+
+	if dbInfo, lerr := root.Lstat("oap.db"); lerr == nil {
+		if dbInfo.Mode()&os.ModeSymlink != 0 || !dbInfo.Mode().IsRegular() {
+			return security.SymlinkBlockedError("sqlite database path must be a regular file")
+		}
+	} else if requireExistingDB {
+		return security.InvalidInputError("sqlite database does not exist in state directory")
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return security.SymlinkBlockedError("cannot inspect sqlite database path")
+	}
+
+	if runsInfo, lerr := root.Lstat("runs"); lerr == nil {
+		if runsInfo.Mode()&os.ModeSymlink != 0 || !runsInfo.IsDir() {
+			return security.SymlinkBlockedError("runs artifact directory must not be a symlink")
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return security.SymlinkBlockedError("cannot inspect runs artifact directory")
+	}
+
+	if _, err := inspectSQLiteSidecars(root); err != nil {
+		return err
+	}
+	return nil
+}
+
+var sqliteSidecarNames = []string{"oap.db-wal", "oap.db-shm", "oap.db-journal"}
+
+// inspectSQLiteSidecars validates every SQLite journal/WAL sidecar entry (never returning early)
+// so a symlinked or special sidecar fails closed even when an earlier sidecar is a regular file.
+func inspectSQLiteSidecars(stateRoot *os.Root) (anyPresent bool, err error) {
+	for _, sidecar := range sqliteSidecarNames {
+		scInfo, lerr := stateRoot.Lstat(sidecar)
+		if lerr == nil {
+			if scInfo.Mode()&os.ModeSymlink != 0 || !scInfo.Mode().IsRegular() {
+				return false, security.SymlinkBlockedError("sqlite sidecar path must not be a symlink")
+			}
+			anyPresent = true
+			continue
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return false, security.SymlinkBlockedError("cannot inspect sqlite sidecar path")
+		}
+	}
+	return anyPresent, nil
+}
+
+// isSQLiteWALFormat returns true strictly when oap.db is a regular SQLite 3 database whose
+// 100-byte header declares WAL file format write/read versions (bytes 18==2 && 19==2).
+// Rollback-journal databases return false so SQLite-coordinated mode=ro reads handle hot
+// journals and active rollback writers safely without bypassing locking or recovery.
+func isSQLiteWALFormat(stateRoot *os.Root, expectedInfo os.FileInfo) (bool, error) {
+	f, err := stateRoot.Open("oap.db")
+	if err != nil {
+		return false, security.SymlinkBlockedError("cannot inspect sqlite database header")
+	}
+	defer func() { _ = f.Close() }()
+	actualInfo, serr := f.Stat()
+	if serr != nil || !actualInfo.Mode().IsRegular() || !os.SameFile(expectedInfo, actualInfo) {
+		return false, security.SymlinkBlockedError("sqlite database path must be a regular file")
+	}
+	var hdr [20]byte
+	n, rerr := io.ReadFull(f, hdr[:])
+	if rerr != nil {
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read sqlite database header")
+	}
+	if n < 20 || !bytes.Equal(hdr[:16], []byte("SQLite format 3\x00")) {
+		return false, nil
+	}
+	return hdr[18] == 2 && hdr[19] == 2, nil
+}
 
 // OpenSQLite initializes or opens a WAL-mode SQLite store and run artifact directory under stateDir.
 func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStore, error) {
@@ -267,20 +358,23 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
 	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	absState, err := filepath.Abs(stateDir)
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot resolve state directory")
+	}
+	if err := validateStateDirNoSymlinks(absState, false); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(absState, 0o700); err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot prepare state directory")
 	}
-	_ = os.Chmod(stateDir, 0o700) //nolint:gosec // owner-only directory requires execute bit 0o700 (2026-12-10)
-	runsDir := filepath.Join(stateDir, "runs")
+	_ = os.Chmod(absState, 0o700) //nolint:gosec // owner-only directory requires execute bit 0o700 (2026-12-10)
+	runsDir := filepath.Join(absState, "runs")
 	if err := os.MkdirAll(runsDir, 0o700); err != nil {
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot prepare state directory")
 	}
 	_ = os.Chmod(runsDir, 0o700) //nolint:gosec // owner-only directory requires execute bit 0o700 (2026-12-10)
 
-	absState, err := filepath.Abs(stateDir)
-	if err != nil {
-		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot resolve state directory")
-	}
 	dbPath := filepath.Join(absState, "oap.db")
 	dbf, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // creates owner-only SQLite database inside validated stateDir (2026-12-09)
 	if err != nil {
@@ -310,9 +404,182 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 
 	return &SQLiteStore{
 		db:       db,
+		stateDir: absState,
+		dbPath:   dbPath,
 		runsDir:  runsDir,
 		backstop: backstop,
 	}, nil
+}
+
+// OpenSQLiteExisting opens an existing SQLite store under stateDir strictly in mode=rw
+// without creating directories or files, changing permissions, or running schema migrations.
+// Fails closed if the database is missing, symlinked, or has an incompatible schema version.
+func OpenSQLiteExisting(stateDir string, backstop *security.SecretBackstop) (*SQLiteStore, error) {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, security.InvalidInputError("state directory must not be empty")
+	}
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	absState, err := filepath.Abs(stateDir)
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot resolve state directory")
+	}
+	if err := validateStateDirNoSymlinks(absState, true); err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(absState, "oap.db")
+
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "mode=rw&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_txlock=immediate",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot open existing sqlite database")
+	}
+	db.SetMaxOpenConns(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot open existing sqlite database")
+	}
+	if err := validateExistingSQLiteSchemaV5(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &SQLiteStore{
+		db:       db,
+		stateDir: absState,
+		dbPath:   dbPath,
+		runsDir:  filepath.Join(absState, "runs"),
+		backstop: backstop,
+	}, nil
+}
+
+// OpenSQLiteReadOnly opens an existing SQLite store strictly read-only without creating directories,
+// modifying permissions, running schema migrations, or creating WAL/SHM sidecars for idle databases.
+func OpenSQLiteReadOnly(stateDir string, backstop *security.SecretBackstop) (*SQLiteStore, error) {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, security.InvalidInputError("state directory must not be empty")
+	}
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	absState, err := filepath.Abs(stateDir)
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot resolve state directory")
+	}
+	if err := validateStateDirNoSymlinks(absState, true); err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(absState, "oap.db")
+
+	st := &SQLiteStore{
+		stateDir: absState,
+		dbPath:   dbPath,
+		runsDir:  filepath.Join(absState, "runs"),
+		readOnly: true,
+		backstop: backstop,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := st.withReadOnlyConn(ctx, false, func(db *sql.DB) error {
+		var schemaVer int
+		return db.QueryRowContext(ctx, `PRAGMA schema_version`).Scan(&schemaVer)
+	}); err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot query sqlite database read-only")
+	}
+	return st, nil
+}
+
+func (s *SQLiteStore) withReadOnlyConn(ctx context.Context, allowVacuum bool, fn func(*sql.DB) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !s.readOnly && s.db != nil {
+		return fn(s.db)
+	}
+	if s.stateDir == "" || s.dbPath == "" {
+		return security.InvalidInputError("sqlite store is not open")
+	}
+	stateRoot, err := os.OpenRoot(s.stateDir)
+	if err != nil {
+		return security.SymlinkBlockedError("cannot open state directory")
+	}
+	defer func() { _ = stateRoot.Close() }()
+
+	queryOnlyParam := "&_pragma=query_only(ON)"
+	if allowVacuum {
+		queryOnlyParam = ""
+	}
+
+	sidecarsBefore, scErr := inspectSQLiteSidecars(stateRoot)
+	if scErr != nil {
+		return scErr
+	}
+	info1, statErr1 := stateRoot.Lstat("oap.db")
+	if statErr1 != nil || info1.Mode()&os.ModeSymlink != 0 || !info1.Mode().IsRegular() {
+		return security.SymlinkBlockedError("sqlite database path must be a regular file")
+	}
+	isWAL, walHdrErr := isSQLiteWALFormat(stateRoot, info1)
+	if walHdrErr != nil {
+		return walHdrErr
+	}
+
+	// Restrict the speculative mode=ro&immutable=1 optimization strictly to cleanly closed
+	// idle WAL databases (bytes 18==2 && 19==2, zero -wal/-shm/-journal sidecars).
+	// Rollback-journal databases always use SQLite-coordinated mode=ro so hot journals and
+	// active rollback writers are handled with full ACID locking and recovery.
+	if isWAL && !sidecarsBefore {
+		immDSN := (&url.URL{
+			Scheme:   "file",
+			Path:     filepath.ToSlash(s.dbPath),
+			RawQuery: "mode=ro&immutable=1" + queryOnlyParam,
+		}).String()
+		db, openErr := sql.Open("sqlite", immDSN)
+		if openErr == nil {
+			db.SetMaxOpenConns(1)
+			fnErr := fn(db)
+			_ = db.Close()
+
+			info2, statErr2 := stateRoot.Lstat("oap.db")
+			if statErr2 != nil || info2.Mode()&os.ModeSymlink != 0 || !info2.Mode().IsRegular() {
+				return security.SymlinkBlockedError("sqlite database path changed or became invalid during read")
+			}
+			sidecarsAfter, scErr2 := inspectSQLiteSidecars(stateRoot)
+			if scErr2 != nil {
+				return scErr2
+			}
+			unchanged := !sidecarsAfter &&
+				os.SameFile(info1, info2) &&
+				info1.Size() == info2.Size() &&
+				info1.ModTime().Equal(info2.ModTime())
+			if unchanged {
+				return fnErr
+			}
+		}
+	}
+
+	// Live / rollback-journal SQLite-coordinated path: revalidate stateDir before fallback.
+	if err := validateStateDirNoSymlinks(s.stateDir, true); err != nil {
+		return err
+	}
+	liveDSN := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(s.dbPath),
+		RawQuery: "mode=ro&_pragma=busy_timeout(5000)" + queryOnlyParam,
+	}).String()
+	db, err := sql.Open("sqlite", liveDSN)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot open sqlite database read-only")
+	}
+	db.SetMaxOpenConns(1)
+	defer func() { _ = db.Close() }()
+	return fn(db)
 }
 
 func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB) error {
