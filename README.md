@@ -9,7 +9,7 @@ Download the platform release tarball and `SHA256SUMS.txt` from [GitHub Releases
 On Linux (`ARCH=amd64` or `ARCH=arm64`):
 
 ```bash
-VERSION=v0.3.0 ARCH=amd64 && \
+VERSION=v0.4.0 ARCH=amd64 && \
   sha256sum -c --ignore-missing SHA256SUMS.txt && \
   tar -xzf "oap_${VERSION}_linux_${ARCH}.tar.gz" && \
   sudo mkdir -p /usr/local/bin && \
@@ -19,7 +19,7 @@ VERSION=v0.3.0 ARCH=amd64 && \
 On macOS (`ARCH=arm64` for Apple Silicon or `ARCH=amd64` for Intel; bundles the static Linux container shim expected by Docker Desktop):
 
 ```bash
-VERSION=v0.3.0 ARCH=arm64 && \
+VERSION=v0.4.0 ARCH=arm64 && \
   shasum -a 256 -c --ignore-missing SHA256SUMS.txt && \
   tar -xzf "oap_${VERSION}_darwin_${ARCH}.tar.gz" && \
   sudo mkdir -p /usr/local/bin && \
@@ -40,16 +40,16 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false ./cmd/oap
 - `internal/domain`: Zero-I/O value types (`Run`, `RepoConfig`, `PacingBudget`, `PublishWindow`, `PublishIntent`, `Publication`, `VerifyEvidence`, `UsageSummary`, `SpawnPolicy`, `WorkerInfo`, `SteerMessage`, `CronSpec`, `Schedule`, `MCPServerSpec`, `Gate`, `AuditEntry`, `ProviderSpec`, `RunSnapshot`, `ScorerResult`, `BenchVariant`, `BenchReport`, `Principal`), lifecycle state machines, and refinement types.
 - `internal/security`: Linear-time pure-Go RE2 `SecretBackstop` (`<50ms` 1 MB adversarial SLA), symlink-escape and honey-token canary egress checks, value-free boundary errors, runtime invariant checks (`CheckInvariant`), and append-only JSONL `AuditLog`.
 - `internal/proxy`: Host UDS HTTP/SSE proxy (`anthropic`, `openai`, `gemini`, `openai-compat`), declarative YAML providers + `mcp_servers` via `oap.yaml`, host-mediated UDS MCP proxy (`.mcp.json` blocked by default), `oap.plugin.v1` external auth-signer plugins, unattended `--chore-mode` circuit breakers, read-only inference usage telemetry (`--provider-kinds`), and `oap shim`.
-- `internal/store`: Pure-Go SQLite WAL persistence (`modernc.org/sqlite`), transactional lifecycle & publication/pacing reservation enforcement, durable OIDC session revocations & PKCE single-use replay protection, per-run `transcript.jsonl`, post-commit `diff.patch`, persisted A/B variant diffs, governance gates, schedules, steer messages, and webhook delivery deduplication.
-- `internal/sandbox`: Host-trusted snapshot worktrees, `.oap.yaml` loader, offline `--network none` Docker runner, `direct` runner, `oap.plugin.v1` `command` runner plugin, and Phase-1 `BaseRef`-pinned `VerifyPatch` sandbox execution.
+- `internal/store`: Pure-Go SQLite WAL persistence (`modernc.org/sqlite`), transactional lifecycle & publication/pacing reservation enforcement, durable OIDC session revocations & PKCE single-use replay protection, per-run `transcript.jsonl`, post-commit `diff.patch`, persisted A/B variant diffs, governance gates, schedules, steer messages, webhook delivery deduplication, online `0600` WAL backups, and safe retention pruning.
+- `internal/sandbox`: Host-trusted snapshot worktrees, `.oap.yaml` loader, offline `--network none` Docker runner, `direct` runner, `oap.plugin.v1` `command` runner plugin, atomic pre-verify diff extraction with post-verify baseline/patch mutation guards, and Phase-1 `BaseRef`-pinned `VerifyPatch` sandbox execution.
 - `internal/harness`: Streaming `exec` adapter and JSON-RPC 2.0 ACP (`acp`) adapter with host backstop redaction and canary abort.
 - `internal/gate`: Deterministic diff path-scope guard (`allowed_paths`/`denied_paths`), `PacingBudget` backpressure, `publish_window` evaluator, and typed gate queue (`taste`, `accountability`, `meat_proxy`).
 - `internal/scm`: `Publisher` interface (`git-local`, `github` for GitHub.com/GHES via host `GIT_ASKPASS`, `oap.plugin.v1` `command`), authoritative base-branch `.oap.yaml` split-credential publish pipeline, intent-bound publish approvals, and crash-safe remote branch/PR reconciliation.
-- `internal/control`: Self-hosted `oap server` (HTTP/SSE/WebSocket control plane, `/api/v1/benchmarks` & variant diffs, optional OIDC bearer JWT + browser PKCE `HttpOnly` session auth with durable revocation, and OTLP GenAI spans), outbound-only `oap worker` (zero inbound ports, disconnect-resilient leases, exact in-flight steer window, `RunSnapshot` & usage reporting, automatic SELinux `spc_t` Docker proxy parity), two-lane `craft > chore` `PriorityQueue`, HMAC-SHA256 webhooks, `CronScheduler`, `--repos` fan-out, and policy-gated `spawn`/`steer`.
+- `internal/control`: Self-hosted `oap server` (HTTP/SSE/WebSocket control plane, `/api/v1/runs/{id}/snapshot`, `POST /api/v1/benchmarks` & variant diffs, `/api/v1/publications`, per-run SSE finalization barriers, optional OIDC bearer JWT + browser PKCE `HttpOnly` session auth with durable revocation, and OTLP GenAI spans), outbound-only `oap worker` (zero inbound ports, disconnect-resilient leases, exact in-flight steer window, `RunSnapshot` & usage reporting, automatic SELinux `spc_t` Docker proxy parity), two-lane `craft > chore` `PriorityQueue`, HMAC-SHA256 webhooks, `CronScheduler`, `--repos` fan-out, policy-gated `spawn`, and authenticated `steer` when API auth is enabled.
 - `internal/auth`: Pure stdlib OIDC JWT/JWKS authentication (`RS256`/`ES256`/`EdDSA`), browser OIDC Authorization Code + PKCE (`S256`) session cookie flow, and delegated GitHub App installation / OAuth refresh token exchange providers.
 - `internal/telemetry`: Pure stdlib OpenTelemetry OTLP/HTTP `/v1/traces` GenAI run/bench span exporter scrubbed by `SecretBackstop` and `Canary`.
 - `internal/bench`: Clean-room `BaseCommit`-pinned detached A/B replay engine and three-way (`PASS`/`AMBIGUOUS`/`FAIL`) `verify` and `oap.plugin.v1` external scorers with `accountability` gate routing.
-- `internal/ui` & `web/`: Zero-dependency Rust `wasm32-unknown-unknown` module (`web/wasm`) + strict TypeScript session & A/B benchmark comparison viewer compiled into `internal/ui/dist/` and embedded via `//go:embed` (plus `-tags headless` fallback).
+- `internal/ui` & `web/`: Zero-dependency Rust `wasm32-unknown-unknown` module (`web/wasm`) + strict TypeScript session, run cancellation, publications audit, & A/B benchmark comparison viewer compiled into `internal/ui/dist/` and embedded via `//go:embed` (plus `-tags headless` fallback).
 - `tools/`, `formal/smt/`, `evals/`: Embedded AST architecture/invariant checks (`archcheck`), AST refactors (`codemod`), AST mutation testing (`mutate`), Z3 SMT-LIB2 proofs (`verify-formal`), deterministic simulation replay (DST), native Go fuzzing, differential `git apply` tests, golden snapshots, and deterministic eval graders.
 - `examples/ralph-loop` & `examples/plugins`: Stdlib-only Python 3 loop client over `oap shim` plus reference `oap.plugin.v1` external verifier (`oap-verify.py`), runner (`runner.py`), and HMAC auth-signer (`signer.py`) plugins.
 - `deploy/`: Hardened non-root systemd unit templates (`oap-server.service`, `oap-worker.service`), reproducible `CGO_ENABLED=0` `Containerfile`, and production operator deployment guide.
@@ -77,10 +77,10 @@ Available developer tools:
 
 ## CLI commands
 
-- `oap run`: Launch a sandboxed run (`--repo`, `--repos`, `--server`, `--runner docker|direct|command`, `--harness exec|acp`, `--image`, `--verify`, `--prompt`, `--chore-mode`, `--otlp-endpoint`) against a host UDS proxy or fleet control server, recording a reproducible git `BaseCommit` snapshot.
-- `oap bench`: Clean-room A/B replay across variants pinned to a snapshot `BaseCommit` (`replay` locally or against remote `--server`, `list`, `show` with three-way `PASS`/`AMBIGUOUS`/`FAIL` scoring and accountability gates).
-- `oap doctor`: Read-only preflight diagnostics for Docker, SELinux (`runcon`/`spc_t`), Unix socket path budgets, `oap.yaml`/`.oap.yaml` configs, SQLite health, and remote `oap server` connectivity.
-- `oap db`: Safe SQLite WAL maintenance (`status`, online `0600` `backup --to`, and lease/gate/publication-preserving `prune --older-than`).
+- `oap run`: Launch a sandboxed run (`--repo`, `--repos`, `--server`, `--runner docker|direct|command`, `--harness exec|acp`, `--image`, `--verify`, `--prompt`, `--chore-mode`, `--otlp-endpoint`) against a host UDS proxy or fleet control server, recording a reproducible git `BaseCommit` snapshot when `HEAD` exists and emitting local inference `usage` in `--json` output when available.
+- `oap bench`: Clean-room A/B replay across variants pinned to a snapshot `BaseCommit` (`replay`, `list`, and `show` support local `--state-dir` or remote `--server`/`--token-env`; `replay` adds `--repo` and `--allow-remote-prep-override`, scoring with three-way `PASS`/`AMBIGUOUS`/`FAIL` verdicts and accountability gates).
+- `oap doctor`: Read-only preflight diagnostics for Docker, SELinux (`runcon`/`spc_t`), Unix socket path budgets, `oap.yaml`/`.oap.yaml` configs, SQLite health, and remote `oap server` `/api/v1/health` connectivity (`--require-docker`, `--config`, `--repo`, `--state-dir`, `--proxy-sock`, `--server`, `--token-env`, `--json`).
+- `oap db`: Safe SQLite WAL maintenance (`status`, online `0600` `backup --to`, and lease/gate/publication-preserving `prune --older-than` with `--dry-run`; all accept `--state-dir` and `--json`).
 - `oap server`: Start the self-hosted HTTP/SSE/WebSocket control plane and embedded TS+WASM session & A/B benchmark viewer UI (`--listen`, `--state-dir`, `--auth-token-env`, `--oidc-issuer`/`--oidc-audience`/`--oidc-client-id`, `--otlp-endpoint`, webhook secret envs, spawn bounds).
 - `oap worker`: Connect outbound over WebSocket to `oap server` with zero inbound listening ports (`--server`, `--id`, `--label`, `--max-concurrent`, `--runner`, `--config`, `--proxy-sock`, `--provider-kinds`).
 - `oap workers`: List online fleet workers, labels, and active run counts (`--server`, `--token-env`, `--json`).
@@ -129,7 +129,9 @@ publish_window:
 - Host proxies run under SELinux `spc_t` when launched for confined Docker sandboxes on enforcing Linux hosts.
 - Craft Mode runs with zero duration, request, or spend limits and strictly preempts queued Chore jobs (`craft > chore`); `--chore-mode` enforces unattended circuit breakers (`max_duration`, `max_requests`, optional spend caps).
 - Boundary errors never echo raw tokens, headers, secrets, or untrusted payloads.
-- Workspace diffs are computed strictly from host-trusted baseline git snapshots, failing closed on escaping symlinks, secrets, canary leaks, or `.mcp.json` files.
+- Workspace diffs and host-trusted integrity state are extracted atomically from host-trusted baseline git snapshots before `verify` runs (never invoking host `git` on untrusted `WorkDir/.git`), failing closed on escaping symlinks, secrets, canary leaks, `.mcp.json` files, or post-verify mutations to baseline-tracked or agent-patched files (ordinary new build/test artifacts remain permitted; mutation comparison runs after successful verification) across `oap run`, `oap worker`, and `oap bench`.
+- Remote `oap bench replay --server` reconciles Docker preparation and verify config against the operator's local `base_commit` `.oap.yaml` and fails closed on discrepancies unless `--allow-remote-prep-override` is explicitly set.
+- On direct provider proxy routes (not `--upstream-sock` forwarding), mid-stream upstream read errors abort downstream chunked framing without flushing held secret-prefix bytes to containers.
 
 ## License
 
