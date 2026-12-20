@@ -120,6 +120,7 @@ export interface BenchReportRecord {
 
 export interface PublicationRecord {
   id: string;
+  origin_publication_id?: string;
   run_id: string;
   mode: "craft" | "chore";
   publisher: string;
@@ -144,15 +145,30 @@ export interface PublicationRecord {
   pr_url?: string;
   pr_draft?: boolean;
   draft?: boolean;
+  verify_runner?: string;
   last_error?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface ScheduleRecord {
+  id: string;
+  cron: string;
+  repos: string[];
+  mode: "chore";
+  harness: string;
+  command: string[];
+  labels?: Record<string, string>;
+  enabled: boolean;
+  last_run_at?: string;
+  created_at: string;
 }
 
 export interface AuthMeRecord {
   authenticated: boolean;
   auth_method: "none" | "bearer" | "session";
   oidc_login_enabled: boolean;
+  role?: "operator" | "viewer";
   subject?: string;
   groups?: string[];
   csrf_token?: string;
@@ -238,13 +254,11 @@ export function sendSteer(runId: string, author: string, content: string, token?
   );
 }
 
-export interface CancelRunResponse {
-  status?: string;
+export type CancelRunResponse = Partial<RunRecord> & {
   run?: RunRecord;
   cancel_requested?: boolean;
   http_status?: number;
-  id?: string;
-}
+};
 
 export async function cancelRun(runId: string, token?: string, csrfToken?: string): Promise<CancelRunResponse> {
   const headers = new Headers();
@@ -314,6 +328,14 @@ export function resolveGate(
     token,
     csrfToken,
   );
+}
+
+export function listAllPublications(token?: string): Promise<PublicationRecord[]> {
+  return apiFetch<PublicationRecord[]>("/api/v1/publications", undefined, token);
+}
+
+export function listSchedules(token?: string): Promise<ScheduleRecord[]> {
+  return apiFetch<ScheduleRecord[]>("/api/v1/schedules", undefined, token);
 }
 
 export function listWorkers(token?: string): Promise<WorkerRecord[]> {

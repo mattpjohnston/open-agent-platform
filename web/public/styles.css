@@ -13,6 +13,8 @@
 
 * { box-sizing: border-box; }
 
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   background: var(--bg);
@@ -210,3 +212,18 @@ h1, h2 { margin: 0; font-size: 1rem; }
 .pub-link { color: var(--accent); text-decoration: none; font-size: 0.82rem; }
 .pub-link:hover { text-decoration: underline; }
 .bench-diff { max-height: 160px; }
+.fleet-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 0.65rem;
+}
+.worker-card, .schedule-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.scope-toggle { font-size: 0.8rem; padding: 0.25rem 0.6rem; }

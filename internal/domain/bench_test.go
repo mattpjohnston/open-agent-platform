@@ -20,9 +20,24 @@ func TestBenchRefinementsAndVerdictAggregation(t *testing.T) {
 		t.Fatal("Verdict.Valid mismatch")
 	}
 
-	// Principal validation
+	// Principal and PrincipalRole validation
+	if !PrincipalRoleOperator.Valid() || !PrincipalRoleViewer.Valid() || PrincipalRole("admin").Valid() {
+		t.Fatal("PrincipalRole.Valid mismatch")
+	}
+	if !PrincipalRoleOperator.CanMutate() || PrincipalRoleViewer.CanMutate() || PrincipalRole("").CanMutate() {
+		t.Fatal("PrincipalRole.CanMutate mismatch")
+	}
 	if err := (Principal{Subject: "alice@example.com", Groups: []string{"eng"}}).Validate(); err != nil {
 		t.Fatalf("valid principal rejected: %v", err)
+	}
+	if err := (Principal{Subject: "alice@example.com", Role: PrincipalRoleOperator}).Validate(); err != nil {
+		t.Fatalf("operator principal rejected: %v", err)
+	}
+	if err := (Principal{Subject: "bob@example.com", Role: PrincipalRoleViewer}).Validate(); err != nil {
+		t.Fatalf("viewer principal rejected: %v", err)
+	}
+	if err := (Principal{Subject: "eve@example.com", Role: PrincipalRole("admin")}).Validate(); err == nil {
+		t.Fatal("invalid principal role should fail")
 	}
 	if err := (Principal{Subject: ""}).Validate(); err == nil {
 		t.Fatal("empty subject should fail")
@@ -299,5 +314,107 @@ func TestBenchRefinementsAndVerdictAggregation(t *testing.T) {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("expected invalid BenchReport %+v to fail", bad)
 		}
+	}
+}
+
+func TestPublicationValidateReceiptTargets(t *testing.T) {
+	now := time.Now().UTC()
+	base := Publication{
+		ID:           "pub-val-1",
+		RunID:        "run-val-1",
+		IntentDigest: strings.Repeat("a", 64),
+		State:        PublicationStatePublished,
+		Mode:         RunModeCraft,
+		Publisher:    "git-local",
+		HeadBranch:   "oap/run-val-1",
+		BaseBranch:   "main",
+		BaseCommit:   "abc1234",
+		PatchSHA256:  strings.Repeat("b", 64),
+		CommitSHA:    "def5678",
+		PRURL:        "https://github.com/org/repo/pull/42",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("expected valid base publication: %v", err)
+	}
+	badOrigin := base
+	badOrigin.OriginPublicationID = "../bad"
+	if err := badOrigin.Validate(); err == nil {
+		t.Fatal("expected invalid OriginPublicationID to fail Validate")
+	}
+	goodOrigin := base
+	goodOrigin.OriginPublicationID = "pub-origin-2"
+	if err := goodOrigin.Validate(); err != nil {
+		t.Fatalf("expected valid OriginPublicationID to pass Validate: %v", err)
+	}
+
+	for _, okCase := range []struct {
+		name string
+		edit func(*Publication)
+	}{
+		{"local-pr", func(p *Publication) { p.PRURL = "local://pr/1" }},
+		{"local-plugin-pr", func(p *Publication) { p.PRURL = "local://plugin-pr/7" }},
+		{"loopback-http-pr", func(p *Publication) { p.PRURL = "http://127.0.0.1:8080/pr/1" }},
+		{"file-remote", func(p *Publication) { p.Remote = "file:///tmp/repo.git" }},
+		{"local-path-hash", func(p *Publication) { p.Remote = "/tmp/repo#1.git"; p.Repo = "/tmp/repo#1.git" }},
+		{"local-path-query", func(p *Publication) { p.Remote = "./repo?1.git" }},
+		{"scp-remote", func(p *Publication) { p.Remote = "git@github.com:org/repo.git" }},
+		{"valid-canon", func(p *Publication) {
+			p.CanonicalTarget = "api=https://api.github.com|remote=https://github.com/org/repo.git|repo=org/repo"
+		}},
+		{"canon-local-path-hash", func(p *Publication) {
+			p.CanonicalTarget = "remote=/tmp/repo#1.git|repo=/tmp/repo#1.git"
+		}},
+	} {
+		p := base
+		okCase.edit(&p)
+		if err := p.ValidateReceiptTargets(); err != nil {
+			t.Fatalf("case %s unexpectedly rejected: %v", okCase.name, err)
+		}
+	}
+
+	for _, badCase := range []struct {
+		name string
+		edit func(*Publication)
+	}{
+		{"local-empty-host", func(p *Publication) { p.PRURL = "local://:123/1" }},
+		{"https-empty-host-pr", func(p *Publication) { p.PRURL = "https://:443/pr/1" }},
+		{"cred-pr-url", func(p *Publication) { p.PRURL = "https://user:abc@host/pr/1" }},
+		{"empty-host-api", func(p *Publication) { p.APIBaseURL = "https://:443/api" }},
+		{"empty-host-ssh", func(p *Publication) { p.Remote = "ssh://:22/repo.git" }},
+		{"empty-host-file", func(p *Publication) { p.Remote = "file://:123/tmp/repo.git" }},
+		{"helper-remote", func(p *Publication) { p.Remote = "ext::sh -c id" }},
+		{"canon-empty-host-api", func(p *Publication) {
+			p.CanonicalTarget = "api=https://:443/api|remote=https://github.com/org/repo.git"
+		}},
+		{"pr-query-sig", func(p *Publication) { p.PRURL = "https://host/pr/1?sig=abc" }},
+		{"pr-force-query", func(p *Publication) { p.PRURL = "https://host/pr/1?" }},
+		{"pr-fragment-token", func(p *Publication) { p.PRURL = "https://host/pr/1#token=abc" }},
+		{"api-query-sig", func(p *Publication) { p.APIBaseURL = "https://api.github.com?sig=abc" }},
+		{"remote-query-token", func(p *Publication) { p.Remote = "https://github.com/org/repo.git?token=abc" }},
+		{"canon-api-frag", func(p *Publication) { p.CanonicalTarget = "api=https://api.github.com#frag" }},
+		{"canon-repo-query", func(p *Publication) { p.CanonicalTarget = "repo=org/repo?sig=abc" }},
+		{"pr-bare-fragment", func(p *Publication) { p.PRURL = "https://host/pr/1#" }},
+		{"api-bare-fragment", func(p *Publication) { p.APIBaseURL = "https://api.github.com#" }},
+		{"remote-bare-fragment", func(p *Publication) { p.Remote = "https://github.com/org/repo.git#" }},
+		{"canon-bare-fragment", func(p *Publication) { p.CanonicalTarget = "api=https://api.github.com#" }},
+	} {
+		p := base
+		badCase.edit(&p)
+		if err := p.ValidateReceiptTargets(); err == nil {
+			t.Fatalf("case %s unexpectedly accepted", badCase.name)
+		}
+	}
+
+	dirty := base
+	dirty.PRURL = "https://user:abc@host/pr/1"
+	dirty.APIBaseURL = "https://api.github.com?sig=xyz"
+	dirty.Remote = "https://github.com/org/repo.git#"
+	dirty.Repo = "org/repo?sig=1"
+	dirty.CanonicalTarget = "api=https://api.github.com#"
+	dirty.RedactUnsafeReceiptTargets()
+	if dirty.PRURL != "" || dirty.APIBaseURL != "" || dirty.Remote != "" || dirty.Repo != "" || dirty.CanonicalTarget != "" {
+		t.Fatalf("expected all unsafe receipt target fields redacted, got %+v", dirty)
 	}
 }

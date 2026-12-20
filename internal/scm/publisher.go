@@ -74,6 +74,8 @@ type PRResult struct {
 	Draft      bool   `json:"draft"`
 	HeadBranch string `json:"head_branch"`
 	BaseBranch string `json:"base_branch"`
+	HeadSHA    string `json:"head_sha,omitempty"`
+	BaseSHA    string `json:"base_sha,omitempty"`
 }
 
 // CommentRequest posts a follow-up comment on an existing pull request.
@@ -89,6 +91,18 @@ type CommentRequest struct {
 type RemoteBranchState struct {
 	Exists    bool   `json:"exists"`
 	CommitSHA string `json:"commit_sha,omitempty"`
+}
+
+// BranchPairState reports both base and head branch tips observed in a single remote ref query.
+type BranchPairState struct {
+	Base RemoteBranchState `json:"base"`
+	Head RemoteBranchState `json:"head"`
+}
+
+// BranchPairInspector is optionally implemented by reconcilers that can inspect both base and
+// head branches in a single remote ref snapshot to avoid races between sequential checks.
+type BranchPairInspector interface {
+	InspectBranches(ctx context.Context, req PushBranchRequest) (BranchPairState, error)
 }
 
 // PublisherReconciler is optionally implemented by publishers that can inspect observed remote
@@ -232,15 +246,15 @@ func runIsolatedGitCmd(ctx context.Context, dir string, extraEnv []string, args 
 }
 
 func detectHeadBranch(ctx context.Context, dir string) string {
-	out, err := runIsolatedGitCmd(ctx, dir, nil, "rev-parse", "--abbrev-ref", "HEAD")
+	out, err := runIsolatedGitCmd(ctx, dir, nil, "symbolic-ref", "-q", "HEAD")
 	if err != nil {
 		return "main"
 	}
-	branch := strings.TrimSpace(string(out))
-	if branch == "" || branch == "HEAD" {
-		return "main"
+	ref := strings.TrimSpace(string(out))
+	if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok && branch != "" {
+		return branch
 	}
-	return branch
+	return "main"
 }
 
 func headCommitSHA(ctx context.Context, dir string) (string, error) {

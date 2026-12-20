@@ -42,12 +42,33 @@ func (id BenchID) String() string {
 	return id.value
 }
 
+// PrincipalRole defines the coarse control-plane authorization tier for an authenticated Principal.
+type PrincipalRole string
+
+const (
+	// PrincipalRoleOperator grants full read and mutating control-plane access.
+	PrincipalRoleOperator PrincipalRole = "operator"
+	// PrincipalRoleViewer grants read-only access to runs, logs, diffs, benchmarks, publications, and metrics.
+	PrincipalRoleViewer PrincipalRole = "viewer"
+)
+
+// Valid reports whether r is a recognized PrincipalRole.
+func (r PrincipalRole) Valid() bool {
+	return r == PrincipalRoleOperator || r == PrincipalRoleViewer
+}
+
+// CanMutate reports whether r permits mutating control-plane operations.
+func (r PrincipalRole) CanMutate() bool {
+	return r == PrincipalRoleOperator
+}
+
 // Principal identifies an authenticated enterprise OIDC caller.
 type Principal struct {
-	Subject string   `json:"subject"`
-	Email   string   `json:"email,omitempty"`
-	Groups  []string `json:"groups,omitempty"`
-	Issuer  string   `json:"issuer,omitempty"`
+	Subject string        `json:"subject"`
+	Email   string        `json:"email,omitempty"`
+	Groups  []string      `json:"groups,omitempty"`
+	Issuer  string        `json:"issuer,omitempty"`
+	Role    PrincipalRole `json:"role,omitempty"`
 }
 
 // Validate checks structural invariants for an authenticated Principal.
@@ -63,6 +84,9 @@ func (p Principal) Validate() error {
 		if strings.TrimSpace(g) == "" || hasASCIIControlChars(g) {
 			return errors.New("principal group contains empty or control characters")
 		}
+	}
+	if p.Role != "" && !p.Role.Valid() {
+		return errors.New("invalid principal role")
 	}
 	return nil
 }

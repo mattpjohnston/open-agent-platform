@@ -363,9 +363,14 @@ func (f *OIDCBrowserFlow) AuthenticateSession(sessionCookie string) (domain.Prin
 	if payload.SID == "" || payload.CSRFToken == "" || nowUnix >= payload.ExpUnix {
 		return domain.Principal{}, "", false
 	}
-	if f.verifier == nil || f.verifier.authorizePrincipal(payload.Principal) != nil {
+	if f.verifier == nil {
 		return domain.Principal{}, "", false
 	}
+	role, rerr := f.verifier.authorizePrincipal(payload.Principal)
+	if rerr != nil {
+		return domain.Principal{}, "", false
+	}
+	payload.Principal.Role = role
 	if f.isRevoked(payload.SID, payload.ExpUnix, nowUnix) {
 		return domain.Principal{}, "", false
 	}
@@ -387,9 +392,14 @@ func (f *OIDCBrowserFlow) AuthenticateSessionForLogout(sessionCookie string) (do
 	if payload.SID == "" || payload.CSRFToken == "" || nowUnix >= payload.ExpUnix {
 		return domain.Principal{}, "", false
 	}
-	if f.verifier == nil || f.verifier.authorizePrincipal(payload.Principal) != nil {
+	if f.verifier == nil {
 		return domain.Principal{}, "", false
 	}
+	role, rerr := f.verifier.authorizePrincipal(payload.Principal)
+	if rerr != nil {
+		return domain.Principal{}, "", false
+	}
+	payload.Principal.Role = role
 	return payload.Principal, payload.CSRFToken, true
 }
 

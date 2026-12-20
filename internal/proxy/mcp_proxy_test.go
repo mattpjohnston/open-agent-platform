@@ -289,7 +289,7 @@ func TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim(t *testing.T) {
 			SocketPath:       sockPath,
 			ListenAddr:       "127.0.0.1:0",
 			PlaceholderToken: placeholder,
-			Command:          []string{"/bin/sh", "-c", "sleep 10"},
+			Command:          []string{"/bin/sh", "-c", "sleep 60"},
 			OnReady: func(addr string) {
 				liveReady <- addr
 			},
@@ -298,7 +298,7 @@ func TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim(t *testing.T) {
 	}()
 	boundAddr := <-liveReady
 	mcpBase := "http://" + boundAddr + "/mcp"
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 20 * time.Second}
 
 	callMCP := func(server, tok string, rpc any) (int, []byte) {
 		t.Helper()

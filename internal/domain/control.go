@@ -453,3 +453,20 @@ func isValidEnvVarName(name string) bool {
 	}
 	return true
 }
+
+// MetricsSnapshot holds lightweight aggregate operational counts for Prometheus /metrics exposition.
+type MetricsSnapshot struct {
+	RunsByModeStatus    map[RunMode]map[RunStatus]int
+	UsageRequests       int64
+	UsageInputTokens    int64
+	UsageOutputTokens   int64
+	UsageEstimatedUSD   float64
+	GateStats           GateStats
+	PublicationsByState map[PublicationState]int
+	SchedulesEnabled    int
+	SchedulesDisabled   int
+	QueuedJobsByState   map[string]int
+	DBBytes             int64
+	WALBytes            int64
+	SchemaVersion       int
+}

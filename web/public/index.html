@@ -54,10 +54,10 @@
           </div>
         </div>
 
-        <form id="steer-form" class="steer-bar">
+        <form id="steer-form" class="steer-bar" hidden>
           <label for="steer-input" class="sr-only">Steer active run</label>
-          <input id="steer-input" type="text" placeholder="Send mid-run checkpoint guidance (steer)…">
-          <button type="submit" class="btn btn-accent">Send Steer</button>
+          <input id="steer-input" type="text" placeholder="Send mid-run checkpoint guidance (steer)…" disabled>
+          <button type="submit" class="btn btn-accent" disabled>Send Steer</button>
         </form>
       </section>
 
@@ -91,8 +91,23 @@
       <section class="panel">
         <div class="panel-header">
           <h2>Publications</h2>
+          <button id="pub-scope-toggle" type="button" class="btn scope-toggle">Scope: Selected Run</button>
         </div>
         <div id="publications-list" class="gates-list"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Fleet Workers</h2>
+        </div>
+        <div id="workers-list" class="fleet-grid"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Recurring Schedules</h2>
+        </div>
+        <div id="schedules-list" class="fleet-grid"></div>
       </section>
 
       <section id="bench-panel" class="panel">

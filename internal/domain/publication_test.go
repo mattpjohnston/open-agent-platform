@@ -1,6 +1,7 @@
 package domain_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -116,7 +117,58 @@ func TestPublicationValidate(t *testing.T) {
 	completePublished := incompletePublished
 	completePublished.CommitSHA = strings.Repeat("c", 40)
 	completePublished.PRURL = "https://github.com/org/repo/pull/7"
+	completePublished.Draft = true
+	completePublished.PRDraft = false
 	if err := completePublished.Validate(); err != nil {
 		t.Fatalf("expected complete published record to validate, got %v", err)
+	}
+	raw, err := json.Marshal(completePublished)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"pr_draft":false`) {
+		t.Fatalf("expected serialized published record to include explicit pr_draft:false, got %s", string(raw))
+	}
+
+	unknownCommit := completePublished
+	unknownCommit.CommitSHA = "unknown"
+	if err := unknownCommit.Validate(); err == nil {
+		t.Fatal("expected non-hex CommitSHA 'unknown' to fail validation")
+	}
+
+	badExpected := completePublished
+	badExpected.ExpectedCommitSHA = "not-hex!"
+	if err := badExpected.Validate(); err == nil {
+		t.Fatal("expected non-hex ExpectedCommitSHA to fail validation")
+	}
+
+	negPR := base
+	negPR.PRNumber = -1
+	if err := negPR.Validate(); err == nil {
+		t.Fatal("expected negative PRNumber to fail validation")
+	}
+
+	badEvPatch := completePublished
+	badEvPatch.VerifyEvidence = domain.VerifyEvidence{
+		Runner:      "docker",
+		BaseCommit:  completePublished.BaseCommit,
+		PatchSHA256: strings.Repeat("9", 64),
+		Command:     "go test ./...",
+		Verified:    true,
+	}
+	if err := badEvPatch.Validate(); err == nil {
+		t.Fatal("expected mismatched VerifyEvidence.PatchSHA256 to fail validation")
+	}
+
+	badEvBase := completePublished
+	badEvBase.VerifyEvidence = domain.VerifyEvidence{
+		Runner:      "docker",
+		BaseCommit:  strings.Repeat("9", 40),
+		PatchSHA256: completePublished.PatchSHA256,
+		Command:     "go test ./...",
+		Verified:    true,
+	}
+	if err := badEvBase.Validate(); err == nil {
+		t.Fatal("expected mismatched VerifyEvidence.BaseCommit to fail validation")
 	}
 }

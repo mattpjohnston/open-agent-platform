@@ -99,10 +99,22 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 	var apiHitCount int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		apiHitCount++
-		var payload map[string]any
+		var payload struct {
+			Head string `json:"head"`
+			Base string `json:"base"`
+		}
 		_ = json.NewDecoder(r.Body).Decode(&payload)
+		headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bare, "rev-parse", "refs/heads/"+payload.Head).Output() //nolint:gosec // test fixture git repo (2026-12-20)
+		baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bare, "rev-parse", "refs/heads/"+payload.Base).Output() //nolint:gosec // test fixture git repo (2026-12-20)
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"id":1,"number":12,"html_url":"https://github.com/mattpjohnston/open-agent-platform/pull/12","draft":true}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":       1,
+			"number":   12,
+			"html_url": "https://github.com/mattpjohnston/open-agent-platform/pull/12",
+			"draft":    true,
+			"head":     map[string]string{"sha": strings.TrimSpace(string(headOut))},
+			"base":     map[string]string{"sha": strings.TrimSpace(string(baseOut))},
+		})
 	}))
 	defer srv.Close()
 

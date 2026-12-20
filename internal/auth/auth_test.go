@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/auth"
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
@@ -1390,5 +1392,183 @@ func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
 	mu.Unlock()
 	if cerr := <-firstDone; cerr != nil {
 		t.Fatalf("expected primary callback to succeed, got %v", cerr)
+	}
+}
+
+func TestOIDCViewerVsOperatorRBACAndSessionDemotion(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubJWK := map[string]any{
+		"kty": "RSA",
+		"kid": "k-rbac",
+		"use": "sig",
+		"alg": "RS256",
+		"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+	}
+	fixedNow := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return fixedNow }
+
+	var (
+		mu      sync.Mutex
+		nonces  = map[string]string{}
+		codeSub = map[string]string{}
+		codeGrp = map[string][]string{}
+	)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 srv.URL,
+				"jwks_uri":               srv.URL + "/jwks",
+				"authorization_endpoint": srv.URL + "/authorize",
+				"token_endpoint":         srv.URL + "/token",
+			})
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{pubJWK}})
+		case "/token":
+			_ = r.ParseForm()
+			code := r.FormValue("code")
+			mu.Lock()
+			nonce := nonces[code]
+			sub := codeSub[code]
+			groups := append([]string(nil), codeGrp[code]...)
+			mu.Unlock()
+			idTok := signJWTWithAlg(t, "RS256", "k-rbac", map[string]any{
+				"iss":    srv.URL,
+				"sub":    sub,
+				"aud":    "oap-ui",
+				"nonce":  nonce,
+				"groups": groups,
+				"iat":    fixedNow.Unix(),
+				"exp":    fixedNow.Add(time.Hour).Unix(),
+			}, key)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id_token": idTok})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// AllowAnyAuthenticated + viewer lists must fail closed.
+	if _, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:             srv.URL,
+		Audience:              "oap-api",
+		ViewerGroups:          []string{"viewers"},
+		AllowAnyAuthenticated: true,
+		Now:                   nowFn,
+	}); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput combining AllowAnyAuthenticated with viewer role lists, got %v", err)
+	}
+
+	// Viewer-only config accepts listed viewer and rejects unlisted user (never grants operator).
+	viewerOnlyV, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:      srv.URL,
+		Audience:       "oap-api",
+		ViewerGroups:   []string{"viewers"},
+		ViewerSubjects: []string{"auditor@example.com"},
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeTok := func(sub string, groups []string) string {
+		return signJWTWithAlg(t, "RS256", "k-rbac", map[string]any{
+			"iss":    srv.URL,
+			"sub":    sub,
+			"aud":    "oap-api",
+			"groups": groups,
+			"iat":    fixedNow.Unix(),
+			"exp":    fixedNow.Add(time.Hour).Unix(),
+		}, key)
+	}
+	ctx := context.Background()
+	p, err := viewerOnlyV.VerifyToken(ctx, makeTok("bob@example.com", []string{"viewers"}))
+	if err != nil || p.Role != domain.PrincipalRoleViewer {
+		t.Fatalf("expected viewer role for viewer group member, got role=%q err=%v", p.Role, err)
+	}
+	p2, err := viewerOnlyV.VerifyToken(ctx, makeTok("auditor@example.com", nil))
+	if err != nil || p2.Role != domain.PrincipalRoleViewer {
+		t.Fatalf("expected viewer role for viewer subject, got role=%q err=%v", p2.Role, err)
+	}
+	if _, err := viewerOnlyV.VerifyToken(ctx, makeTok("stranger@example.com", []string{"other"})); !errors.Is(err, security.ErrOIDCDenied) {
+		t.Fatalf("expected ErrOIDCDenied for unlisted user on viewer-only verifier, got %v", err)
+	}
+
+	// Combined operator + viewer verifier: dual-member gets operator precedence.
+	combinedV, err := auth.NewOIDCVerifier(auth.OIDCConfig{
+		IssuerURL:     srv.URL,
+		Audience:      "oap-api",
+		AllowedGroups: []string{"operators"},
+		ViewerGroups:  []string{"viewers"},
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opP, err := combinedV.VerifyToken(ctx, makeTok("alice@example.com", []string{"operators"}))
+	if err != nil || opP.Role != domain.PrincipalRoleOperator {
+		t.Fatalf("expected operator role, got %q err=%v", opP.Role, err)
+	}
+	dualP, err := combinedV.VerifyToken(ctx, makeTok("lead@example.com", []string{"viewers", "operators"}))
+	if err != nil || dualP.Role != domain.PrincipalRoleOperator {
+		t.Fatalf("expected operator precedence for dual member, got %q err=%v", dualP.Role, err)
+	}
+	vwP, err := combinedV.VerifyToken(ctx, makeTok("bob@example.com", []string{"viewers"}))
+	if err != nil || vwP.Role != domain.PrincipalRoleViewer {
+		t.Fatalf("expected viewer role, got %q err=%v", vwP.Role, err)
+	}
+
+	// Browser cookie minted as operator must demote immediately when verifier policy changes.
+	sharedSecret := bytes.Repeat([]byte{0x5a}, 32)
+	opFlow, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+		IssuerURL:     srv.URL,
+		ClientID:      "oap-ui",
+		RedirectURL:   "http://127.0.0.1:8080/auth/callback",
+		SessionSecret: sharedSecret,
+		Verifier:      combinedV,
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authURL, fc, err := opFlow.StartLogin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, _ := url.Parse(authURL)
+	q := parsed.Query()
+	mu.Lock()
+	nonces["c-demote"] = q.Get("nonce")
+	codeSub["c-demote"] = "lead@example.com"
+	codeGrp["c-demote"] = []string{"operators", "viewers"}
+	mu.Unlock()
+	loginP, sessCookie, _, err := opFlow.CompleteLogin(ctx, "c-demote", q.Get("state"), fc)
+	if err != nil || loginP.Role != domain.PrincipalRoleOperator {
+		t.Fatalf("expected operator login, got role=%q err=%v", loginP.Role, err)
+	}
+
+	demotedFlow, err := auth.NewOIDCBrowserFlow(auth.OIDCBrowserConfig{
+		IssuerURL:     srv.URL,
+		ClientID:      "oap-ui",
+		RedirectURL:   "http://127.0.0.1:8080/auth/callback",
+		SessionSecret: sharedSecret,
+		Verifier:      viewerOnlyV,
+		Now:           nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	demotedP, _, ok := demotedFlow.AuthenticateSession(sessCookie)
+	if !ok || demotedP.Role != domain.PrincipalRoleViewer {
+		t.Fatalf("expected existing cookie to demote immediately to viewer, got ok=%v role=%q", ok, demotedP.Role)
+	}
+	logoutP, _, ok := demotedFlow.AuthenticateSessionForLogout(sessCookie)
+	if !ok || logoutP.Role != domain.PrincipalRoleViewer {
+		t.Fatalf("expected logout auth to reflect demoted viewer role, got ok=%v role=%q", ok, logoutP.Role)
 	}
 }

@@ -162,10 +162,17 @@ pacing_budget:
 	// 2. Chore publish requiring accountability gate enqueues intent-bound gate and blocks until approved.
 	out.Reset()
 	errOut.Reset()
-	if code := run([]string{
+	var shortVerifyArgs []string
+	if testing.Short() {
+		// In -short mode, exercise the pluggable command verify runner without requiring Docker daemon.
+		cmdPlugin := writeShortVerifyRunnerPlugin(t)
+		shortVerifyArgs = []string{"--verify-runner", "command", "--verify-runner-cmd", "python3", "--verify-runner-cmd", cmdPlugin}
+	}
+	queuePubArgs := append([]string{
 		"publish", "--run", "run-cli-chore", "--state-dir", stateDir, "--repo", repoDir,
 		"--remote", bareRemote, "--branch", "oap/chore-approved", "--gate-kind", "accountability", "--assignee", "matt", "--channel", "git-local",
-	}, &out, &errOut); code == 0 {
+	}, shortVerifyArgs...)
+	if code := run(queuePubArgs, &out, &errOut); code == 0 {
 		t.Fatal("expected publish without approved gate to fail and queue pending gate")
 	}
 
@@ -224,16 +231,11 @@ pacing_budget:
 	// 4. Approved Chore publish succeeds via git-local + verifies stripped env inside isolated runner!
 	out.Reset()
 	errOut.Reset()
-	chorePubArgs := []string{
+	chorePubArgs := append([]string{
 		"--json", "publish", "--run", "run-cli-chore", "--state-dir", stateDir, "--repo", repoDir,
 		"--remote", bareRemote, "--branch", "oap/chore-approved", "--gate-kind", "accountability",
 		"--records-dir", recordsDir, "--audit-log", auditPath,
-	}
-	if testing.Short() {
-		// In -short mode, exercise the pluggable command verify runner without requiring Docker daemon.
-		cmdPlugin := writeShortVerifyRunnerPlugin(t)
-		chorePubArgs = append(chorePubArgs, "--verify-runner", "command", "--verify-runner-cmd", "python3", "--verify-runner-cmd", cmdPlugin)
-	}
+	}, shortVerifyArgs...)
 	if code := run(chorePubArgs, &out, &errOut); code != 0 {
 		t.Fatalf("approved publish failed: %s", errOut.String())
 	}
@@ -244,8 +246,22 @@ pacing_budget:
 
 	// 5. Craft publish ignores saturated MaxOutboundPerChannelHour=1 and opens a Draft PR via loopback GitHub mock.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Head string `json:"head"`
+			Base string `json:"base"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output() //nolint:gosec // test fixture git repo (2026-12-20)
+		baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output() //nolint:gosec // test fixture git repo (2026-12-20)
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"id":77,"number":77,"html_url":"https://github.com/mattpjohnston/open-agent-platform/pull/77","draft":true}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":       77,
+			"number":   77,
+			"html_url": "https://github.com/mattpjohnston/open-agent-platform/pull/77",
+			"draft":    true,
+			"head":     map[string]string{"sha": strings.TrimSpace(string(headOut))},
+			"base":     map[string]string{"sha": strings.TrimSpace(string(baseOut))},
+		})
 	}))
 	defer srv.Close()
 

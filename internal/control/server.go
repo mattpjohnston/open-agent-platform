@@ -84,6 +84,7 @@ func boundWorkerIDFromContext(ctx context.Context) string {
 type ServerConfig struct {
 	Store                  store.Store
 	AuthToken              string
+	MetricsAuthToken       string
 	OIDCVerifier           TokenVerifier
 	BrowserAuth            BrowserAuthenticator
 	WorkerAuthToken        string
@@ -161,6 +162,7 @@ type Server struct {
 	spawnPolicy domain.SpawnPolicy
 	backstop    *security.SecretBackstop
 	now         func() time.Time
+	startedAt   time.Time
 	uiHandler   http.Handler
 	handler     http.Handler
 	telemetry   *telemetry.OTLPExporter
@@ -176,6 +178,7 @@ type Server struct {
 	workers          map[string]*workerConn
 	runWorker        map[string]string
 	finalizingRuns   map[string]int
+	eventWriters     map[string]int
 	leaseTimerCancel map[string]*workerTimerHandle
 	expiryCancel     map[string]*workerTimerHandle
 	sseWake          map[string]map[chan struct{}]struct{}
@@ -188,9 +191,22 @@ type Server struct {
 
 func hasDistinctWorkerCreds(cfg ServerConfig) (bool, error) {
 	opTok := strings.TrimSpace(cfg.AuthToken)
+	metricsTok := strings.TrimSpace(cfg.MetricsAuthToken)
 	workerTok := strings.TrimSpace(cfg.WorkerAuthToken)
+	ghWebhookSecret := strings.TrimSpace(cfg.GitHubWebhookSecret)
+	genWebhookSecret := strings.TrimSpace(cfg.GenericWebhookSecret)
 	if opTok != "" && workerTok != "" && opTok == workerTok {
 		return false, security.InvalidInputError("worker credentials must differ from operator token")
+	}
+	if opTok != "" && metricsTok != "" && opTok == metricsTok {
+		return false, security.InvalidInputError("metrics token must differ from operator token")
+	}
+	if metricsTok != "" && workerTok != "" && metricsTok == workerTok {
+		return false, security.InvalidInputError("metrics token must differ from worker credentials")
+	}
+	if (metricsTok != "" && ghWebhookSecret != "" && metricsTok == ghWebhookSecret) ||
+		(metricsTok != "" && genWebhookSecret != "" && metricsTok == genWebhookSecret) {
+		return false, security.InvalidInputError("metrics token must differ from webhook secrets")
 	}
 	hasWorker := workerTok != ""
 	seenTokens := make(map[string]struct{}, len(cfg.WorkerTokens))
@@ -204,6 +220,9 @@ func hasDistinctWorkerCreds(cfg ServerConfig) (bool, error) {
 		}
 		if opTok != "" && t == opTok {
 			return false, security.InvalidInputError("worker credentials must differ from operator token")
+		}
+		if metricsTok != "" && t == metricsTok {
+			return false, security.InvalidInputError("metrics token must differ from worker credentials")
 		}
 		if _, dup := seenTokens[t]; dup {
 			return false, security.InvalidInputError("worker tokens must be distinct per worker id")
@@ -281,12 +300,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		backstop:         backstop,
 		telemetry:        cfg.Telemetry,
 		now:              nowFn,
+		startedAt:        nowFn(),
 		uiHandler:        uiHandler,
 		baseCtx:          baseCtx,
 		baseCancel:       baseCancel,
 		workers:          make(map[string]*workerConn),
 		runWorker:        make(map[string]string),
 		finalizingRuns:   make(map[string]int),
+		eventWriters:     make(map[string]int),
 		leaseTimerCancel: make(map[string]*workerTimerHandle),
 		expiryCancel:     make(map[string]*workerTimerHandle),
 		sseWake:          make(map[string]map[chan struct{}]struct{}),
@@ -486,35 +507,37 @@ func (s *Server) pruneEventSeq(runID string) {
 
 func (s *Server) buildMux() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", s.withMetricsAuth(s.handleMetrics))
 	mux.HandleFunc("GET /api/v1/health", s.withAPIAuth(s.handleHealth))
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	mux.HandleFunc("GET /auth/login", s.handleAuthLogin)
 	mux.HandleFunc("GET /auth/callback", s.handleAuthCallback)
 	mux.HandleFunc("POST /auth/logout", s.withLogoutAuth(s.handleAuthLogout))
-	mux.HandleFunc("POST /api/v1/runs", s.withAPIAuth(s.handleCreateRuns))
+	mux.HandleFunc("POST /api/v1/runs", s.withOperatorAPIAuth(s.handleCreateRuns))
 	mux.HandleFunc("GET /api/v1/runs", s.withAPIAuth(s.handleListRuns))
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.withAPIAuth(s.handleGetRun))
 	mux.HandleFunc("GET /api/v1/runs/{id}/events", s.withAPIAuth(s.handleRunEvents))
 	mux.HandleFunc("GET /api/v1/runs/{id}/diff", s.withAPIAuth(s.handleGetDiff))
 	mux.HandleFunc("GET /api/v1/runs/{id}/snapshot", s.withAPIAuth(s.handleGetRunSnapshot))
 	mux.HandleFunc("GET /api/v1/runs/{id}/publications", s.withAPIAuth(s.handleListRunPublications))
-	mux.HandleFunc("POST /api/v1/runs/{id}/steer", s.withAPIAuth(s.handleSteerRun))
-	mux.HandleFunc("POST /api/v1/runs/{id}/spawn", s.withAPIAuth(s.handleSpawnRun))
-	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.withAPIAuth(s.handleCancelRun))
+	mux.HandleFunc("POST /api/v1/runs/{id}/steer", s.withOperatorAPIAuth(s.handleSteerRun))
+	mux.HandleFunc("POST /api/v1/runs/{id}/spawn", s.withOperatorAPIAuth(s.handleSpawnRun))
+	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.withOperatorAPIAuth(s.handleCancelRun))
 	mux.HandleFunc("GET /api/v1/publications", s.withAPIAuth(s.handleListPublications))
+	mux.HandleFunc("POST /api/v1/publications", s.withOperatorAPIAuth(s.handleRecordPublication))
 	mux.HandleFunc("GET /api/v1/gates", s.withAPIAuth(s.handleListGates))
 	mux.HandleFunc("GET /api/v1/gates/stats", s.withAPIAuth(s.handleGateStats))
-	mux.HandleFunc("POST /api/v1/gates/{id}/approve", s.withAPIAuth(s.handleGateApprove))
-	mux.HandleFunc("POST /api/v1/gates/{id}/reject", s.withAPIAuth(s.handleGateReject))
+	mux.HandleFunc("POST /api/v1/gates/{id}/approve", s.withOperatorAPIAuth(s.handleGateApprove))
+	mux.HandleFunc("POST /api/v1/gates/{id}/reject", s.withOperatorAPIAuth(s.handleGateReject))
 	mux.HandleFunc("GET /api/v1/benchmarks", s.withAPIAuth(s.handleListBenchmarks))
-	mux.HandleFunc("POST /api/v1/benchmarks", s.withAPIAuth(s.handleUploadBenchmark))
+	mux.HandleFunc("POST /api/v1/benchmarks", s.withOperatorAPIAuth(s.handleUploadBenchmark))
 	mux.HandleFunc("GET /api/v1/benchmarks/{id}", s.withAPIAuth(s.handleGetBenchmark))
 	mux.HandleFunc("GET /api/v1/benchmarks/{id}/variants/{variant}/diff", s.withAPIAuth(s.handleGetBenchVariantDiff))
 	mux.HandleFunc("GET /api/v1/workers", s.withAPIAuth(s.handleListWorkers))
 	mux.HandleFunc("GET /api/v1/schedules", s.withAPIAuth(s.handleListSchedules))
-	mux.HandleFunc("POST /api/v1/schedules", s.withAPIAuth(s.handleUpsertSchedule))
-	mux.HandleFunc("POST /api/v1/schedules/run-due", s.withAPIAuth(s.handleRunDueSchedules))
-	mux.HandleFunc("DELETE /api/v1/schedules/{id}", s.withAPIAuth(s.handleDeleteSchedule))
+	mux.HandleFunc("POST /api/v1/schedules", s.withOperatorAPIAuth(s.handleUpsertSchedule))
+	mux.HandleFunc("POST /api/v1/schedules/run-due", s.withOperatorAPIAuth(s.handleRunDueSchedules))
+	mux.HandleFunc("DELETE /api/v1/schedules/{id}", s.withOperatorAPIAuth(s.handleDeleteSchedule))
 	mux.HandleFunc("POST /api/v1/webhooks/github", s.handleGitHubWebhook)
 	mux.HandleFunc("POST /api/v1/webhooks/generic", s.handleGenericWebhook)
 	mux.HandleFunc("GET /ws/worker", s.withWorkerAuth(s.handleWorkerWS))
@@ -535,6 +558,9 @@ func (s *Server) authenticateAPIRequest(r *http.Request) (principal domain.Princ
 func (s *Server) authenticateRequest(r *http.Request, allowRevokedLogout bool) (principal domain.Principal, authMethod, csrfToken string, ok bool) {
 	hdr := r.Header.Get("Authorization")
 	if strings.TrimSpace(hdr) != "" {
+		if metricsTok := strings.TrimSpace(s.cfg.MetricsAuthToken); metricsTok != "" && validBearerToken(hdr, metricsTok) {
+			return domain.Principal{}, "", "", false
+		}
 		expected := strings.TrimSpace(s.cfg.AuthToken)
 		if expected != "" && validBearerToken(hdr, expected) {
 			return domain.Principal{}, "bearer", "", true
@@ -571,15 +597,35 @@ func isMutatingHTTPMethod(method string) bool {
 	}
 }
 
+func effectivePrincipalRole(principal domain.Principal, authMethod string) domain.PrincipalRole {
+	if authMethod == "bearer" && principal.Subject == "" {
+		return domain.PrincipalRoleOperator
+	}
+	switch principal.Role {
+	case domain.PrincipalRoleOperator:
+		return domain.PrincipalRoleOperator
+	case domain.PrincipalRoleViewer:
+		return domain.PrincipalRoleViewer
+	case "":
+		return domain.PrincipalRoleOperator
+	default:
+		return domain.PrincipalRoleViewer
+	}
+}
+
 func (s *Server) withAPIAuth(next http.HandlerFunc) http.HandlerFunc {
-	return s.withAuthMiddleware(next, false)
+	return s.withAuthMiddleware(next, false, false)
+}
+
+func (s *Server) withOperatorAPIAuth(next http.HandlerFunc) http.HandlerFunc {
+	return s.withAuthMiddleware(next, false, true)
 }
 
 func (s *Server) withLogoutAuth(next http.HandlerFunc) http.HandlerFunc {
-	return s.withAuthMiddleware(next, true)
+	return s.withAuthMiddleware(next, true, false)
 }
 
-func (s *Server) withAuthMiddleware(next http.HandlerFunc, allowRevokedLogout bool) http.HandlerFunc {
+func (s *Server) withAuthMiddleware(next http.HandlerFunc, allowRevokedLogout, requireOperator bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		principal, authMethod, csrfToken, ok := s.authenticateRequest(r, allowRevokedLogout)
 		if !ok {
@@ -610,6 +656,15 @@ func (s *Server) withAuthMiddleware(next http.HandlerFunc, allowRevokedLogout bo
 				writeControlError(w, http.StatusForbidden, "csrf_denied", "missing or invalid csrf token")
 				return
 			}
+		}
+		if !allowRevokedLogout && (requireOperator || isMutatingHTTPMethod(r.Method)) && !effectivePrincipalRole(principal, authMethod).CanMutate() {
+			actor := strings.TrimSpace(principal.Subject)
+			if actor == "" {
+				actor = "control"
+			}
+			s.recordAudit("", actor, "control.auth.rbac_deny", "deny", "viewer_mutation_denied")
+			writeControlError(w, http.StatusForbidden, "forbidden", "read-only viewer role cannot perform mutating operations")
+			return
 		}
 		if principal.Subject != "" {
 			r = r.WithContext(withAPIPrincipal(r.Context(), principal))
@@ -671,6 +726,7 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		"oidc_login_enabled": oidcEnabled,
 		"subject":            subject,
 		"groups":             principal.Groups,
+		"role":               string(effectivePrincipalRole(principal, authMethod)),
 	}
 	if authMethod == "session" {
 		resp["csrf_token"] = csrfToken
@@ -908,6 +964,55 @@ func (s *Server) handleGetRunSnapshot(w http.ResponseWriter, r *http.Request) {
 	writeControlJSON(w, http.StatusOK, snap)
 }
 
+func scrubPublicationsForAPI(pubs []domain.Publication) []domain.Publication {
+	if pubs == nil {
+		return []domain.Publication{}
+	}
+	out := make([]domain.Publication, len(pubs))
+	for i, pub := range pubs {
+		pub.ReservationID = ""
+		pub.RecordsDir = ""
+		pub.RedactUnsafeReceiptTargets()
+		out[i] = pub
+	}
+	return out
+}
+
+func parsePublicationPageQuery(r *http.Request) (usePage bool, limit int, hasCursor bool, beforeCreatedAtNs int64, beforeID string, err error) {
+	q := r.URL.Query()
+	rawLimit := strings.TrimSpace(q.Get("limit"))
+	rawBeforeNs := strings.TrimSpace(q.Get("before_created_at_ns"))
+	rawBeforeID := strings.TrimSpace(q.Get("before_id"))
+	if rawLimit == "" && rawBeforeNs == "" && rawBeforeID == "" {
+		return false, 0, false, 0, "", nil
+	}
+	usePage = true
+	limit = 100
+	if rawLimit != "" {
+		parsed, perr := strconv.Atoi(rawLimit)
+		if perr != nil || parsed < 1 || parsed > 100 {
+			return false, 0, false, 0, "", security.InvalidInputError("publication page limit must be between 1 and 100")
+		}
+		limit = parsed
+	}
+	if rawBeforeNs != "" || rawBeforeID != "" {
+		if rawBeforeNs == "" || rawBeforeID == "" {
+			return false, 0, false, 0, "", security.InvalidInputError("publication cursor requires both before_created_at_ns and before_id")
+		}
+		parsedNs, perr := strconv.ParseInt(rawBeforeNs, 10, 64)
+		if perr != nil {
+			return false, 0, false, 0, "", security.InvalidInputError("invalid before_created_at_ns cursor")
+		}
+		if _, rerr := domain.NewRunID(rawBeforeID); rerr != nil {
+			return false, 0, false, 0, "", security.InvalidInputError("invalid before_id cursor")
+		}
+		hasCursor = true
+		beforeCreatedAtNs = parsedNs
+		beforeID = rawBeforeID
+	}
+	return usePage, limit, hasCursor, beforeCreatedAtNs, beforeID, nil
+}
+
 func (s *Server) handleListPublications(w http.ResponseWriter, r *http.Request) {
 	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
 	if runID != "" {
@@ -916,14 +1021,25 @@ func (s *Server) handleListPublications(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
-	pubs, err := s.store.ListPublications(r.Context(), runID)
+	usePage, limit, hasCursor, beforeNs, beforeID, perr := parsePublicationPageQuery(r)
+	if perr != nil {
+		writeBoundaryError(w, perr)
+		return
+	}
+	var (
+		pubs []domain.Publication
+		err  error
+	)
+	if usePage {
+		pubs, err = s.store.ListPublicationsPage(r.Context(), runID, limit, hasCursor, beforeNs, beforeID)
+	} else {
+		pubs, err = s.store.ListPublications(r.Context(), runID)
+	}
 	if err != nil {
 		writeBoundaryError(w, err)
 		return
 	}
-	if pubs == nil {
-		pubs = []domain.Publication{}
-	}
+	pubs = scrubPublicationsForAPI(pubs)
 	if !s.checkJSONPayloadBackstop(w, pubs) {
 		return
 	}
@@ -936,6 +1052,11 @@ func (s *Server) handleListRunPublications(w http.ResponseWriter, r *http.Reques
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid run id")
 		return
 	}
+	usePage, limit, hasCursor, beforeNs, beforeID, perr := parsePublicationPageQuery(r)
+	if perr != nil {
+		writeBoundaryError(w, perr)
+		return
+	}
 	_, found, err := s.store.GetRun(r.Context(), runID)
 	if err != nil {
 		writeBoundaryError(w, err)
@@ -945,18 +1066,87 @@ func (s *Server) handleListRunPublications(w http.ResponseWriter, r *http.Reques
 		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
 		return
 	}
+	if usePage {
+		pubs, lerr := s.store.ListPublicationsPage(r.Context(), runID, limit, hasCursor, beforeNs, beforeID)
+		if lerr != nil {
+			writeBoundaryError(w, lerr)
+			return
+		}
+		pubs = scrubPublicationsForAPI(pubs)
+		if !s.checkJSONPayloadBackstop(w, pubs) {
+			return
+		}
+		writeControlJSON(w, http.StatusOK, pubs)
+		return
+	}
 	pubs, err := s.store.ListPublications(r.Context(), runID)
 	if err != nil {
 		writeBoundaryError(w, err)
 		return
 	}
-	if pubs == nil {
-		pubs = []domain.Publication{}
-	}
+	pubs = scrubPublicationsForAPI(pubs)
 	if !s.checkJSONPayloadBackstop(w, pubs) {
 		return
 	}
 	writeControlJSON(w, http.StatusOK, pubs)
+}
+
+func (s *Server) handleRecordPublication(w http.ResponseWriter, r *http.Request) {
+	var pub domain.Publication
+	if err := readJSONBody(w, r, &pub); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed publication receipt payload")
+		return
+	}
+	if err := pub.Validate(); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid publication receipt")
+		return
+	}
+	if err := pub.ValidateReceiptTargets(); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "publication receipt target or URL is invalid")
+		return
+	}
+
+	run, found, err := s.store.GetRun(r.Context(), pub.RunID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
+		return
+	}
+	if run.Status != domain.RunStatusSucceeded {
+		writeControlError(w, http.StatusConflict, "gate_blocked", "only succeeded runs may record publications")
+		return
+	}
+	if pub.Mode != run.Mode {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "publication mode does not match persisted run mode")
+		return
+	}
+
+	pub.ReservationID = ""
+	pub.RecordsDir = ""
+	stored, created, err := s.store.RecordPublicationReceipt(r.Context(), pub)
+	if err != nil {
+		if errors.Is(err, security.ErrGateBlocked) {
+			writeControlError(w, http.StatusConflict, "invalid_state", "publication receipt conflict or immutable published state")
+			return
+		}
+		writeBoundaryError(w, err)
+		return
+	}
+	stored.ReservationID = ""
+	stored.RecordsDir = ""
+	stored.RedactUnsafeReceiptTargets()
+	if !s.checkJSONPayloadBackstop(w, stored) {
+		return
+	}
+	s.recordAudit(stored.RunID, auditActorForRequest(r), "control.publications.record", "allow", string(stored.State))
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeControlJSON(w, status, stored)
 }
 
 func (s *Server) handleUploadBenchmark(w http.ResponseWriter, r *http.Request) {
@@ -1272,7 +1462,8 @@ func (s *Server) checkJSONPayloadBackstop(w http.ResponseWriter, v any) bool {
 
 func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
-	if _, found, err := s.store.GetRun(r.Context(), runID); err != nil {
+	run, found, err := s.store.GetRun(r.Context(), runID)
+	if err != nil {
 		writeBoundaryError(w, err)
 		return
 	} else if !found {
@@ -1304,6 +1495,14 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			limit = parsed
+		}
+		if run.Status.IsTerminal() {
+			if !s.waitForRunEventsSettled(r.Context(), runID) {
+				if s.baseCtx.Err() != nil && r.Context().Err() == nil {
+					writeControlError(w, http.StatusServiceUnavailable, "server_shutting_down", "control server shutting down")
+				}
+				return
+			}
 		}
 		events, err := s.store.ListEventsPage(r.Context(), runID, afterSeq, limit)
 		if err != nil {
@@ -1385,13 +1584,9 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 		if !curRun.Status.IsTerminal() {
 			return false, nil
 		}
-		if s.isRunFinalizing(runID) {
+		if s.isRunSettling(runID) {
 			return false, nil
 		}
-		// Wait for any in-flight steer/event handler that started before terminal commit
-		// to finish writing its event (and clear any cached eventSeq) before the final
-		// catch-up drain and EOF.
-		s.pruneEventSeq(runID)
 		return true, nil
 	}
 	term, terr := isRunTerminal()
@@ -1483,26 +1678,34 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.steerMu.Lock()
+	s.beginRunEventWrite(runID)
+	unlockSteer := func() {
+		done := s.endRunEventWrite(runID)
+		s.steerMu.Unlock()
+		if done {
+			s.notifySSE(runID)
+		}
+	}
 	run, found, err := s.store.GetRun(r.Context(), runID)
 	if err != nil {
-		s.steerMu.Unlock()
+		unlockSteer()
 		writeBoundaryError(w, err)
 		return
 	}
 	if !found {
-		s.steerMu.Unlock()
+		unlockSteer()
 		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
 		return
 	}
 	if run.Status.IsTerminal() {
-		s.steerMu.Unlock()
+		unlockSteer()
 		writeControlError(w, http.StatusConflict, "invalid_state", "cannot steer a finished run")
 		return
 	}
 
 	existingSteers, err := s.store.ListSteer(r.Context(), runID, 0)
 	if err != nil {
-		s.steerMu.Unlock()
+		unlockSteer()
 		writeBoundaryError(w, err)
 		return
 	}
@@ -1514,7 +1717,7 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 	}
 	steerID, err := randomHexID("steer-")
 	if err != nil {
-		s.steerMu.Unlock()
+		unlockSteer()
 		writeBoundaryError(w, err)
 		return
 	}
@@ -1527,13 +1730,13 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: s.now(),
 	}
 	if err := s.store.AppendSteer(r.Context(), msg); err != nil {
-		s.steerMu.Unlock()
+		unlockSteer()
 		writeBoundaryError(w, err)
 		return
 	}
 	evID, err := randomHexID("ev-")
 	if err != nil {
-		s.steerMu.Unlock()
+		unlockSteer()
 		writeBoundaryError(w, err)
 		return
 	}
@@ -1568,7 +1771,7 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 			closeOnPumpErr = wc
 		}
 	}
-	s.steerMu.Unlock()
+	unlockSteer()
 	if closeOnPumpErr != nil {
 		closeOnPumpErr.close(websocket.StatusTryAgainLater, "steer pump failed")
 	}
@@ -1886,6 +2089,9 @@ func (s *Server) handleGateResolve(w http.ResponseWriter, r *http.Request, appro
 			return
 		}
 		s.tryDispatch()
+	} else if !approve && resolved.RunID != "" {
+		s.pruneEventSeq(resolved.RunID)
+		s.notifyCancelWaiters(resolved.RunID)
 	}
 	s.notifySSE(resolved.RunID)
 	detail := resolved.ID
@@ -2539,6 +2745,7 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			ev.Timestamp = s.now()
 		}
 		s.steerMu.Lock()
+		s.beginRunEventWrite(ev.RunID)
 		priorFailed := wc.failedEventRuns[ev.RunID]
 		var (
 			applied bool
@@ -2553,7 +2760,11 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		if err != nil && !errors.Is(err, security.ErrUnauthorized) && !isSecurityRejectionError(err) {
 			wc.failedEventRuns[ev.RunID] = true
 		}
+		doneWrite := s.endRunEventWrite(ev.RunID)
 		s.steerMu.Unlock()
+		if doneWrite {
+			s.notifySSE(ev.RunID)
+		}
 		if priorFailed {
 			return
 		}
@@ -2701,13 +2912,13 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		finalizing = false
 		s.mu.Unlock()
 		s.steerMu.Unlock()
+		s.notifySSE(res.RunID)
 
 		_ = wc.send(ctx, WSMessage{
 			Type:    wsMsgJobAck,
 			LeaseID: leaseID,
 			Ack:     &JobAck{RunID: res.RunID, LeaseID: leaseID, ResultAcked: true},
 		})
-		s.notifySSE(res.RunID)
 		s.notifyCancelWaiters(res.RunID)
 		s.tryDispatch()
 	}
@@ -2762,6 +2973,7 @@ func (s *Server) blockLeasedWorkerRun(ctx context.Context, wc *workerConn, runID
 	finalizing = false
 	s.mu.Unlock()
 	s.steerMu.Unlock()
+	s.notifySSE(runID)
 	s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", auditReason)
 	_ = wc.send(ctx, WSMessage{Type: wsMsgJobCancel, RunID: runID, LeaseID: leaseID})
 	_ = wc.send(ctx, WSMessage{
@@ -2769,7 +2981,6 @@ func (s *Server) blockLeasedWorkerRun(ctx context.Context, wc *workerConn, runID
 		LeaseID: leaseID,
 		Ack:     &JobAck{RunID: runID, LeaseID: leaseID, ResultAcked: true},
 	})
-	s.notifySSE(runID)
 	s.notifyCancelWaiters(runID)
 	s.tryDispatch()
 }
@@ -3089,11 +3300,46 @@ func (s *Server) endRunFinalization(runID string) {
 	}
 }
 
-func (s *Server) isRunFinalizing(runID string) bool {
+func (s *Server) beginRunEventWrite(runID string) {
 	s.mu.Lock()
-	active := s.finalizingRuns[runID] > 0
+	s.eventWriters[runID]++
+	s.mu.Unlock()
+}
+
+func (s *Server) endRunEventWrite(runID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := s.eventWriters[runID]; n <= 1 {
+		delete(s.eventWriters, runID)
+		return true
+	}
+	s.eventWriters[runID]--
+	return false
+}
+
+func (s *Server) isRunSettling(runID string) bool {
+	s.mu.Lock()
+	active := s.finalizingRuns[runID] > 0 || s.eventWriters[runID] > 0
 	s.mu.Unlock()
 	return active
+}
+
+func (s *Server) waitForRunEventsSettled(ctx context.Context, runID string) bool {
+	if !s.isRunSettling(runID) {
+		return true
+	}
+	wakeCh := s.subscribeSSEWake(runID)
+	defer s.unsubscribeSSEWake(runID, wakeCh)
+	for s.isRunSettling(runID) {
+		select {
+		case <-wakeCh:
+		case <-ctx.Done():
+			return false
+		case <-s.baseCtx.Done():
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) subscribeSSEWake(runID string) chan struct{} {

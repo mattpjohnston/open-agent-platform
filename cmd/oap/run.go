@@ -461,9 +461,10 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 	// window before running verify so untracked test/build side effects never pollute the patch,
 	// while failing closed if background processes or verify mutate protected files or violate hygiene.
 	var (
-		patch       []byte
-		verifyState *sandbox.VerifyIntegrityState
-		diffErr     error
+		patch                []byte
+		verifyState          *sandbox.VerifyIntegrityState
+		diffErr              error
+		verifyFailureSummary string
 	)
 	willVerify := !preVerifyBlocked && sessErr == nil && exitCode == 0 && runCtx.Err() == nil && strings.TrimSpace(resolved.verifyCmd) != ""
 	if !preVerifyBlocked && !isSecurityFailure(sessErr) {
@@ -473,9 +474,11 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		vCode, vErr := runSandboxVerify(runCtx, cmd, rootOpts, resolved.runner, inst, runID, resolved.verifyCmd, backstop, canary, recordEvent)
 		if vErr != nil {
 			sessErr = vErr
+			verifyFailureSummary = "verification failed"
 		}
 		if vCode != 0 {
 			exitCode = vCode
+			verifyFailureSummary = "verification failed"
 		}
 		postErr := sandbox.VerifyPostVerifyWorkspace(context.Background(), resolved.runner, inst, verifyState, sessErr == nil && exitCode == 0)
 		if postErr != nil {
@@ -483,6 +486,14 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 				sessErr = postErr
 			}
 			exitCode = 1
+			if !isSecurityFailure(postErr) {
+				var be *security.BoundaryError
+				if errors.As(postErr, &be) && be.Code() == "verify_mutated_tracked_files" {
+					verifyFailureSummary = "verification modified tracked files"
+				} else {
+					verifyFailureSummary = "verification failed"
+				}
+			}
 			recordEvent(domain.Event{Type: "verify.failed", Summary: postErr.Error()})
 		}
 	}
@@ -576,7 +587,11 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 			if exitCode == 0 {
 				exitCode = 1
 			}
-			runRec.Summary = fmt.Sprintf("run exited with code %d", exitCode)
+			if verifyFailureSummary != "" {
+				runRec.Summary = verifyFailureSummary
+			} else {
+				runRec.Summary = fmt.Sprintf("run exited with code %d", exitCode)
+			}
 			finalErr = sessErr
 		}
 	}

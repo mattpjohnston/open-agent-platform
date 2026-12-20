@@ -55,6 +55,7 @@ func (g *GitHubPublisher) resolveToken(ctx context.Context) (string, error) {
 var (
 	_ Publisher           = (*GitHubPublisher)(nil)
 	_ PublisherReconciler = (*GitHubPublisher)(nil)
+	_ BranchPairInspector = (*GitHubPublisher)(nil)
 )
 
 // Name returns "github".
@@ -100,6 +101,13 @@ func (g *GitHubPublisher) FetchMirror(ctx context.Context, req FetchMirrorReques
 	if err := g.runGitWithHostAskpass(ctx, "", remote, args...); err != nil {
 		return nil, security.UpstreamFailedError("failed to clone repository mirror")
 	}
+	if ref := strings.TrimSpace(req.BaseRef); ref != "" {
+		// git clone --branch accepts tags; require HEAD to stay attached to refs/heads/<ref>.
+		symOut, serr := runIsolatedGitCmd(ctx, destDir, nil, "symbolic-ref", "-q", "HEAD")
+		if serr != nil || strings.TrimSpace(string(symOut)) != "refs/heads/"+ref {
+			return nil, security.GateBlockedError("base ref is not a branch")
+		}
+	}
 	if err := security.VerifyWorkspaceNoSymlinkEscape(destDir); err != nil {
 		return nil, err
 	}
@@ -134,12 +142,17 @@ func (g *GitHubPublisher) PushBranch(ctx context.Context, req PushBranchRequest)
 	if err := validateRefName(req.Branch); err != nil {
 		return PushResult{}, err
 	}
-	if err := g.runGitWithHostAskpass(ctx, req.WorkDir, req.Remote, "push", "--no-verify", "-q", req.Remote, "HEAD:refs/heads/"+req.Branch); err != nil {
-		return PushResult{}, security.UpstreamFailedError("failed to push branch to remote")
+	if base := strings.TrimSpace(req.BaseBranch); base != "" && strings.TrimSpace(req.Branch) == base {
+		return PushResult{}, security.InvalidInputError("head branch must not equal base branch")
 	}
 	sha, err := headCommitSHA(ctx, req.WorkDir)
 	if err != nil {
 		return PushResult{}, err
+	}
+	// Push HEAD (never a raw SHA refspec, which Git resolves against refs/tags/<sha> first)
+	// while capturing the commit SHA before push so post-push rev-parse failures cannot lose it.
+	if err := g.runGitWithHostAskpass(ctx, req.WorkDir, req.Remote, "push", "--no-verify", "-q", req.Remote, "HEAD:refs/heads/"+req.Branch); err != nil {
+		return PushResult{}, security.UpstreamFailedError("failed to push branch to remote")
 	}
 	return PushResult{
 		Remote:    req.Remote,
@@ -189,6 +202,12 @@ func (g *GitHubPublisher) OpenPR(ctx context.Context, req OpenPRRequest) (PRResu
 		Number  int    `json:"number"`
 		HTMLURL string `json:"html_url"`
 		Draft   bool   `json:"draft"`
+		Head    struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			SHA string `json:"sha"`
+		} `json:"base"`
 	}
 	endpointPath := fmt.Sprintf("/repos/%s/%s/pulls", owner, repoName)
 	if err := g.postJSON(ctx, endpointPath, payload, &apiResp); err != nil {
@@ -205,6 +224,8 @@ func (g *GitHubPublisher) OpenPR(ctx context.Context, req OpenPRRequest) (PRResu
 		Draft:      apiResp.Draft,
 		HeadBranch: req.HeadBranch,
 		BaseBranch: req.BaseBranch,
+		HeadSHA:    strings.TrimSpace(apiResp.Head.SHA),
+		BaseSHA:    strings.TrimSpace(apiResp.Base.SHA),
 	}, nil
 }
 
@@ -246,6 +267,27 @@ func (g *GitHubPublisher) InspectBranch(ctx context.Context, req PushBranchReque
 	return parseLsRemoteBranch(out, req.Branch), nil
 }
 
+// InspectBranches observes refs/heads/<base_branch> and refs/heads/<branch> in one host-only GIT_ASKPASS ls-remote call.
+func (g *GitHubPublisher) InspectBranches(ctx context.Context, req PushBranchRequest) (BranchPairState, error) {
+	if err := validateRemoteTarget(req.Remote); err != nil {
+		return BranchPairState{}, err
+	}
+	if err := validateRefName(req.BaseBranch); err != nil {
+		return BranchPairState{}, err
+	}
+	if err := validateRefName(req.Branch); err != nil {
+		return BranchPairState{}, err
+	}
+	out, err := g.runGitWithHostAskpassOutput(ctx, req.WorkDir, req.Remote, "ls-remote", "--heads", req.Remote, "refs/heads/"+req.BaseBranch, "refs/heads/"+req.Branch)
+	if err != nil {
+		return BranchPairState{}, security.UpstreamFailedError("failed to inspect remote branch pair state")
+	}
+	return BranchPairState{
+		Base: parseLsRemoteBranch(out, req.BaseBranch),
+		Head: parseLsRemoteBranch(out, req.Branch),
+	}, nil
+}
+
 // FindOpenPR queries GitHub/GHES for an existing open pull request matching head and base branches.
 func (g *GitHubPublisher) FindOpenPR(ctx context.Context, req OpenPRRequest) (PRResult, bool, error) {
 	owner, repoName, err := validateGitHubRepoSlug(g.pickRepo(req.Repo))
@@ -269,6 +311,12 @@ func (g *GitHubPublisher) FindOpenPR(ctx context.Context, req OpenPRRequest) (PR
 		Number  int    `json:"number"`
 		HTMLURL string `json:"html_url"`
 		Draft   bool   `json:"draft"`
+		Head    struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			SHA string `json:"sha"`
+		} `json:"base"`
 	}
 	if err := g.doJSON(ctx, http.MethodGet, endpointPath, nil, &apiResp); err != nil {
 		return PRResult{}, false, err
@@ -287,6 +335,8 @@ func (g *GitHubPublisher) FindOpenPR(ctx context.Context, req OpenPRRequest) (PR
 		Draft:      apiResp[0].Draft,
 		HeadBranch: req.HeadBranch,
 		BaseBranch: req.BaseBranch,
+		HeadSHA:    strings.TrimSpace(apiResp[0].Head.SHA),
+		BaseSHA:    strings.TrimSpace(apiResp[0].Base.SHA),
 	}, true, nil
 }
 

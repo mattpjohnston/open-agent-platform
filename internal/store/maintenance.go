@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
@@ -38,7 +40,7 @@ var requiredSQLiteTablesV5 = []string{
 	"webhook_deliveries",
 }
 
-var requiredSQLiteColumnsV5 = map[string][]string{
+var requiredSQLiteColumnsV6 = map[string][]string{
 	"auth_revocations": {
 		"namespace", "token_key", "exp_unix",
 	},
@@ -68,7 +70,7 @@ var requiredSQLiteColumnsV5 = map[string][]string{
 		"draft", "reservation_id", "pr_id", "pr_number", "pr_url", "pr_draft",
 		"verified", "verify_evidence_json", "last_error", "created_at_ns", "updated_at_ns",
 		"gate_kind", "policy_digest", "canonical_target", "api_base_url", "records_dir",
-		"verify_commands_json", "verify_runner", "lock_owner", "lock_expires_at_ns",
+		"verify_commands_json", "verify_runner", "lock_owner", "lock_expires_at_ns", "origin_publication_id",
 	},
 	"publish_reservations": {
 		"id", "run_id", "channel", "intent_digest", "status", "created_at_ns", "updated_at_ns",
@@ -189,8 +191,8 @@ func validateExistingSQLiteSchemaV5(ctx context.Context, db *sql.DB) error {
 }
 
 func findMissingRequiredColumnsV5(ctx context.Context, db *sql.DB, existingTables map[string]bool) ([]string, error) {
-	tableNames := make([]string, 0, len(requiredSQLiteColumnsV5))
-	for tbl := range requiredSQLiteColumnsV5 {
+	tableNames := make([]string, 0, len(requiredSQLiteColumnsV6))
+	for tbl := range requiredSQLiteColumnsV6 {
 		tableNames = append(tableNames, tbl)
 	}
 	sort.Strings(tableNames)
@@ -204,7 +206,7 @@ func findMissingRequiredColumnsV5(ctx context.Context, db *sql.DB, existingTable
 		if err != nil {
 			return nil, err
 		}
-		for _, reqCol := range requiredSQLiteColumnsV5[tbl] {
+		for _, reqCol := range requiredSQLiteColumnsV6[tbl] {
 			if !cols[reqCol] {
 				missing = append(missing, tbl+"."+reqCol)
 			}
@@ -214,7 +216,7 @@ func findMissingRequiredColumnsV5(ctx context.Context, db *sql.DB, existingTable
 }
 
 func listSQLiteTableColumns(ctx context.Context, db *sql.DB, tableName string) (map[string]bool, error) {
-	// tableName is strictly sourced from the static compile-time requiredSQLiteColumnsV5 map.
+	// tableName is strictly sourced from the static compile-time requiredSQLiteColumnsV6 map.
 	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+tableName+`)`)
 	if err != nil {
 		return nil, err
@@ -998,4 +1000,211 @@ func removeRunArtifactFilesSafe(stateDir string, runIDs []string) (removed, errC
 		}
 	}
 	return removed, errCount
+}
+
+// GetMetricsSnapshot gathers lightweight aggregate operational counts for Prometheus exposition
+// without executing full PRAGMA integrity_check scans.
+func addInt64Checked(acc, delta int64) (int64, bool) {
+	if (delta > 0 && acc > math.MaxInt64-delta) || (delta < 0 && acc < math.MinInt64-delta) {
+		return 0, false
+	}
+	return acc + delta, true
+}
+
+func (s *SQLiteStore) GetMetricsSnapshot(ctx context.Context) (domain.MetricsSnapshot, error) {
+	if s == nil || s.db == nil {
+		return domain.MetricsSnapshot{}, security.InvalidInputError("sqlite store is not open")
+	}
+	snap := domain.MetricsSnapshot{
+		RunsByModeStatus:    make(map[domain.RunMode]map[domain.RunStatus]int),
+		PublicationsByState: make(map[domain.PublicationState]int),
+		QueuedJobsByState:   make(map[string]int),
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot begin metrics snapshot transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&snap.SchemaVersion); err != nil {
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read sqlite schema version")
+	}
+
+	runRows, err := tx.QueryContext(ctx, `SELECT mode, status, COUNT(*) FROM runs GROUP BY mode, status`)
+	if err != nil {
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot aggregate run metrics")
+	}
+	for runRows.Next() {
+		var modeStr, statusStr string
+		var count int
+		if serr := runRows.Scan(&modeStr, &statusStr, &count); serr != nil {
+			_ = runRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode run metric row")
+		}
+		mode := domain.RunMode(modeStr)
+		status := domain.RunStatus(statusStr)
+		if snap.RunsByModeStatus[mode] == nil {
+			snap.RunsByModeStatus[mode] = make(map[domain.RunStatus]int)
+		}
+		snap.RunsByModeStatus[mode][status] += count
+	}
+	if err := runRows.Err(); err != nil {
+		_ = runRows.Close()
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate run metrics")
+	}
+	_ = runRows.Close()
+
+	usageRows, err := tx.QueryContext(ctx, `SELECT usage_json FROM runs WHERE usage_json != ''`)
+	if err != nil {
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot aggregate usage metrics")
+	}
+	for usageRows.Next() {
+		var raw string
+		if serr := usageRows.Scan(&raw); serr != nil {
+			_ = usageRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode usage metric row")
+		}
+		var u domain.UsageSummary
+		if uerr := json.Unmarshal([]byte(raw), &u); uerr != nil {
+			_ = usageRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode usage summary metrics")
+		}
+		if verr := u.Validate(); verr != nil {
+			_ = usageRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "invalid persisted usage summary metrics")
+		}
+		var ok bool
+		if snap.UsageRequests, ok = addInt64Checked(snap.UsageRequests, int64(u.Requests)); !ok {
+			_ = usageRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "usage request count overflow")
+		}
+		if snap.UsageInputTokens, ok = addInt64Checked(snap.UsageInputTokens, u.InputTokens); !ok {
+			_ = usageRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "usage input token count overflow")
+		}
+		if snap.UsageOutputTokens, ok = addInt64Checked(snap.UsageOutputTokens, u.OutputTokens); !ok {
+			_ = usageRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "usage output token count overflow")
+		}
+		sumUSD := snap.UsageEstimatedUSD + u.EstimatedUSD
+		if math.IsNaN(u.EstimatedUSD) || math.IsInf(u.EstimatedUSD, 0) || math.IsNaN(sumUSD) || math.IsInf(sumUSD, 0) {
+			_ = usageRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "usage estimated usd overflow")
+		}
+		snap.UsageEstimatedUSD = sumUSD
+	}
+	if err := usageRows.Err(); err != nil {
+		_ = usageRows.Close()
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate usage metrics")
+	}
+	_ = usageRows.Close()
+
+	gs := domain.GateStats{ByKind: make(map[domain.GateKind]int)}
+	gateRows, err := tx.QueryContext(ctx, `SELECT kind, decision FROM gates`)
+	if err != nil {
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query gate stats")
+	}
+	for gateRows.Next() {
+		var kindStr, decStr string
+		if scanErr := gateRows.Scan(&kindStr, &decStr); scanErr != nil {
+			_ = gateRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode gate stats")
+		}
+		gs.Total++
+		kind := domain.GateKind(kindStr)
+		gs.ByKind[kind]++
+		if kind == domain.GateKindMeatProxy {
+			gs.MeatProxyCount++
+		}
+		switch domain.GateDecision(decStr) {
+		case domain.GateDecisionPending:
+			gs.Pending++
+		case domain.GateDecisionApproved:
+			gs.Approved++
+		case domain.GateDecisionRejected:
+			gs.Rejected++
+		}
+	}
+	if err := gateRows.Err(); err != nil {
+		_ = gateRows.Close()
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate gate stats")
+	}
+	_ = gateRows.Close()
+	if gs.Total > 0 {
+		gs.MeatProxyRatio = float64(gs.MeatProxyCount) / float64(gs.Total)
+	}
+	snap.GateStats = gs
+
+	pubRows, err := tx.QueryContext(ctx, `SELECT state, COUNT(*) FROM publications GROUP BY state`)
+	if err != nil {
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot aggregate publication metrics")
+	}
+	for pubRows.Next() {
+		var stateStr string
+		var count int
+		if serr := pubRows.Scan(&stateStr, &count); serr != nil {
+			_ = pubRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode publication metric row")
+		}
+		snap.PublicationsByState[domain.PublicationState(stateStr)] += count
+	}
+	if err := pubRows.Err(); err != nil {
+		_ = pubRows.Close()
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate publication metrics")
+	}
+	_ = pubRows.Close()
+
+	schedRows, err := tx.QueryContext(ctx, `SELECT enabled, COUNT(*) FROM schedules GROUP BY enabled`)
+	if err != nil {
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot aggregate schedule metrics")
+	}
+	for schedRows.Next() {
+		var enabledInt, count int
+		if serr := schedRows.Scan(&enabledInt, &count); serr != nil {
+			_ = schedRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode schedule metric row")
+		}
+		if enabledInt != 0 {
+			snap.SchedulesEnabled += count
+		} else {
+			snap.SchedulesDisabled += count
+		}
+	}
+	if err := schedRows.Err(); err != nil {
+		_ = schedRows.Close()
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate schedule metrics")
+	}
+	_ = schedRows.Close()
+
+	jobRows, err := tx.QueryContext(ctx, `SELECT state, COUNT(*) FROM queued_jobs GROUP BY state`)
+	if err != nil {
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot aggregate queued job metrics")
+	}
+	for jobRows.Next() {
+		var stateStr string
+		var count int
+		if serr := jobRows.Scan(&stateStr, &count); serr != nil {
+			_ = jobRows.Close()
+			return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode queued job metric row")
+		}
+		snap.QueuedJobsByState[stateStr] += count
+	}
+	if err := jobRows.Err(); err != nil {
+		_ = jobRows.Close()
+		return domain.MetricsSnapshot{}, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate queued job metrics")
+	}
+	_ = jobRows.Close()
+	_ = tx.Commit()
+
+	if stateRoot, rerr := os.OpenRoot(s.stateDir); rerr == nil {
+		if info, serr := stateRoot.Lstat("oap.db"); serr == nil {
+			snap.DBBytes = info.Size()
+		}
+		if info, serr := stateRoot.Lstat("oap.db-wal"); serr == nil {
+			snap.WALBytes = info.Size()
+		}
+		_ = stateRoot.Close()
+	}
+	return snap, nil
 }

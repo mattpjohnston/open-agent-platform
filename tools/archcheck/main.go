@@ -222,7 +222,7 @@ var (
 		"SaveBenchVariantDiff": true, "GetBenchVariantDiff": true, "SaveRunUsage": true,
 		"CreateGateIfCapacity": true, "ReservePublish": true, "FinalizePublishReservation": true,
 		"UpsertPublication": true, "BeginPublicationAttempt": true, "TransitionPublication": true, "RenewPublicationLock": true, "ReleasePublicationLock": true,
-		"GetPublicationByID": true, "GetPublicationByIntent": true, "ListPublications": true,
+		"GetPublicationByID": true, "GetPublicationByIntent": true, "ListPublications": true, "ListPublicationsPage": true,
 		"InspectBranch": true, "FindOpenPR": true,
 		"ArmUnboundedLeases": true, "SetWorkerLeasesExpiry": true, "ResumeWorkerLeases": true, "ExpireStaleLeases": true,
 		"AppendWorkerEventDedup": true, "BlockLeasedRun": true, "AckWorkerSteer": true, "GetLeasedDeliveredSteerSeq": true,

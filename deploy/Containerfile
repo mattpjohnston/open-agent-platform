@@ -1,6 +1,6 @@
 # Reproducible static CGO_ENABLED=0 build for Open Agent Platform (oap).
 # Build: docker build -f deploy/Containerfile -t oap:local .
-ARG GO_IMAGE=docker.io/library/golang:1.27.4-alpine
+ARG GO_IMAGE=docker.io/library/golang:1.27.5-alpine
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot
 
 FROM ${GO_IMAGE} AS builder

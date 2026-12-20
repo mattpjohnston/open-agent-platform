@@ -17,6 +17,25 @@ type GateFilter struct {
 	Limit    int
 }
 
+// GateReservationExclusion identifies an unexpired reservation held by a recovering
+// publication so Chore gate admission does not double-count that publication's own slot.
+type GateReservationExclusion struct {
+	ReservationID string
+	IntentDigest  string
+}
+
+// BeginPublicationOptions carries optional atomic eligibility constraints checked inside
+// BeginPublicationAttempt's IMMEDIATE transaction.
+type BeginPublicationOptions struct {
+	// RequireExistingRecoverable fails closed unless the target intent row already exists
+	// in a recoverable state (reserved, push_pending, pushed, pr_pending, reconciliation_required, or published).
+	RequireExistingRecoverable bool
+	// ConflictingIntentDigest fails closed if a conflicting publication row already exists
+	// under this alternate intent digest (any row when RequireExistingRecoverable is set,
+	// or any non-prepared/non-failed row otherwise).
+	ConflictingIntentDigest string
+}
+
 // MaxDiffBytes caps persisted and transmitted diff patch size at 16 MiB.
 const MaxDiffBytes = 16 << 20
 
@@ -50,7 +69,7 @@ type Store interface {
 	SaveDiff(ctx context.Context, runID string, patch []byte) error
 	GetDiff(ctx context.Context, runID string) ([]byte, bool, error)
 	CreateGate(ctx context.Context, gate domain.Gate) error
-	CreateGateIfCapacity(ctx context.Context, gate domain.Gate, mode domain.RunMode, budget *domain.PacingBudget, now time.Time) (domain.Gate, error)
+	CreateGateIfCapacity(ctx context.Context, gate domain.Gate, mode domain.RunMode, budget *domain.PacingBudget, now time.Time, exclude *GateReservationExclusion) (domain.Gate, error)
 	GetGate(ctx context.Context, gateID string) (domain.Gate, bool, error)
 	ListGates(ctx context.Context, filter GateFilter) ([]domain.Gate, error)
 	ResolveGate(ctx context.Context, gateID string, decision domain.GateDecision, actor, note string, at time.Time) (domain.Gate, error)
@@ -60,13 +79,15 @@ type Store interface {
 	ReservePublish(ctx context.Context, reservationID, runID, channel, intentDigest string, mode domain.RunMode, budget *domain.PacingBudget, now time.Time) error
 	FinalizePublishReservation(ctx context.Context, reservationID string, committed bool, at time.Time) error
 	UpsertPublication(ctx context.Context, pub domain.Publication) error
-	BeginPublicationAttempt(ctx context.Context, pub domain.Publication, candidateReservationID, ownerID string, lockTTL time.Duration, budget *domain.PacingBudget, now time.Time) (domain.Publication, bool, error)
-	TransitionPublication(ctx context.Context, pub domain.Publication, ownerID string, expectedState domain.PublicationState, lockTTL time.Duration) error
+	RecordPublicationReceipt(ctx context.Context, pub domain.Publication) (stored domain.Publication, created bool, err error)
+	BeginPublicationAttempt(ctx context.Context, pub domain.Publication, candidateReservationID, ownerID string, lockTTL time.Duration, budget *domain.PacingBudget, now time.Time, opts ...BeginPublicationOptions) (domain.Publication, bool, error)
+	TransitionPublication(ctx context.Context, pub domain.Publication, ownerID string, expectedState domain.PublicationState, lockTTL time.Duration, now time.Time) error
 	RenewPublicationLock(ctx context.Context, pubID, ownerID string, lockTTL time.Duration, now time.Time) error
 	ReleasePublicationLock(ctx context.Context, pubID, ownerID string) error
 	GetPublicationByID(ctx context.Context, pubID string) (domain.Publication, bool, error)
 	GetPublicationByIntent(ctx context.Context, intentDigest string) (domain.Publication, bool, error)
 	ListPublications(ctx context.Context, runID string) ([]domain.Publication, error)
+	ListPublicationsPage(ctx context.Context, runID string, limit int, hasCursor bool, beforeCreatedAtNs int64, beforeID string) ([]domain.Publication, error)
 	GetGateStats(ctx context.Context, runID string) (domain.GateStats, error)
 	ListChildRuns(ctx context.Context, parentRunID string) ([]domain.Run, error)
 	UpsertSchedule(ctx context.Context, sched domain.Schedule) error
@@ -106,5 +127,6 @@ type Store interface {
 	ListBenchReports(ctx context.Context, sourceRunID string, limit int) ([]domain.BenchReport, error)
 	SaveBenchVariantDiff(ctx context.Context, benchID, variant string, patch []byte) error
 	GetBenchVariantDiff(ctx context.Context, benchID, variant string) ([]byte, bool, error)
+	GetMetricsSnapshot(ctx context.Context) (domain.MetricsSnapshot, error)
 	Close() error
 }

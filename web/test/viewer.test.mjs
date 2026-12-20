@@ -614,6 +614,15 @@ test("renderGates surfaces bound publish intent metadata on gate cards", async (
     if (s.includes("/api/v1/health")) {
       return { ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 0, chore_queued: 0 }, workers_online: 0 }) };
     }
+    if (s.includes("/api/v1/runs?")) {
+      return { ok: true, status: 200, json: async () => [{ id: "run-pub-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-16T00:00:00Z", updated_at: "2026-12-16T00:00:00Z" }] };
+    }
+    if (s.endsWith("/api/v1/runs/run-pub-1")) {
+      return { ok: true, status: 200, json: async () => ({ id: "run-pub-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-16T00:00:00Z", updated_at: "2026-12-16T00:00:00Z" }) };
+    }
+    if (s.endsWith("/api/v1/runs/run-pub-1/diff")) {
+      return { ok: false, status: 404, text: async () => "" };
+    }
     if (s.includes("/api/v1/gates/stats")) {
       return { ok: true, status: 200, json: async () => ({ total: 1, pending: 1, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
     }
@@ -1042,7 +1051,9 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
 
     // Completion-versus-cancellation race: clicking Cancel when run already succeeded (HTTP 200)
     // must report that the run already finished instead of claiming "Cancellation requested".
+    resetDashboardState();
     runStatus = "running";
+    await refreshAll(false);
     await selectRun("run-live-1", false);
     assert.equal(cancelBtn.hidden, false);
     const prevFetchRace = globalThis.fetch;
@@ -1061,7 +1072,9 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
     assert.equal(cancelBtn.hidden, true);
 
     // Terminal SSE event updates displayed run status and hides Cancel button automatically.
+    resetDashboardState();
     runStatus = "running";
+    await refreshAll(false);
     const prevFetchSSE = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
       const s = String(url);
@@ -1125,6 +1138,3228 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
     resetDashboardState();
     assert.equal(elements.get("publications-list").children.length, 0);
     assert.equal(cancelBtn.hidden, true);
+  } finally {
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer role, and render fleet panels", async () => {
+  const css = await fs.readFile(path.resolve(__dirname, "../public/styles.css"), "utf8");
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  const html = await fs.readFile(path.resolve(__dirname, "../public/index.html"), "utf8");
+  assert.match(html, /<form id="steer-form"[^>]*\bhidden\b/);
+  assert.match(html, /<input id="steer-input"[^>]*\bdisabled\b/);
+  assert.match(html, /<button type="submit"[^>]*\bdisabled\b[^>]*>Send Steer<\/button>/);
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+
+  const makeEl = (tag) => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      hidden: false,
+      disabled: false,
+      placeholder: "",
+      value: "",
+      children: [],
+      listeners: new Map(),
+      attrs: new Map(),
+      addEventListener(ev, fn) {
+        this.listeners.set(ev, fn);
+      },
+      setAttribute(k, v) {
+        this.attrs.set(k, v);
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      replaceChildren(...nodes) {
+        this.children = [...nodes];
+      },
+      querySelector() {
+        return null;
+      },
+    };
+    return node;
+  };
+
+  const steerSubmit = makeEl("button");
+  const steerForm = makeEl("form");
+  steerForm.querySelector = (sel) => (sel === 'button[type="submit"]' ? steerSubmit : null);
+  const steerInput = makeEl("input");
+  const cancelBtn = makeEl("button");
+  const pubToggle = makeEl("button");
+  const ids = [
+    "active-run-title",
+    "status-notice",
+    "queue-pill",
+    "meat-proxy-pill",
+    "wasm-pill",
+    "run-list",
+    "bench-list",
+    "bench-title",
+    "bench-summary",
+    "bench-compare",
+    "transcript-view",
+    "search-input",
+    "search-matches",
+    "diff-view",
+    "diff-stats",
+    "gates-list",
+    "publications-list",
+    "workers-list",
+    "schedules-list",
+    "oidc-auth-bar",
+    "oidc-user-pill",
+    "oidc-login-link",
+    "oidc-logout-btn",
+    "auth-form",
+  ];
+  const elements = new Map(ids.map((id) => [id, makeEl("div")]));
+  elements.set("steer-form", steerForm);
+  elements.set("steer-input", steerInput);
+  elements.set("token-input", makeEl("input"));
+  elements.set("cancel-run-btn", cancelBtn);
+  elements.set("pub-scope-toggle", pubToggle);
+
+  let role = "operator";
+  let runStatus = "running";
+  const sessionKV = new Map([["oap_api_token", "tok-m9"]]);
+  globalThis.sessionStorage = {
+    getItem: (k) => sessionKV.get(k) ?? null,
+    setItem: (k, v) => { sessionKV.set(k, v); },
+    removeItem: (k) => { sessionKV.delete(k); },
+  };
+  const winListeners = new Map();
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://127.0.0.1", href: "http://127.0.0.1/" },
+    history: { pushState: () => {} },
+    addEventListener: (ev, fn) => { winListeners.set(ev, fn); },
+  };
+  globalThis.document = {
+    getElementById: (id) => elements.get(id) ?? null,
+    createElement: (tag) => makeEl(tag),
+    createDocumentFragment: () => makeEl("fragment"),
+  };
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("/api/v1/auth/me")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          auth_method: "bearer",
+          oidc_login_enabled: false,
+          subject: "alice@example.com",
+          role,
+        }),
+      };
+    }
+    if (s.includes("/api/v1/health")) {
+      return { ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 1, chore_queued: 0 }, workers_online: 1 }) };
+    }
+    if (s.endsWith("/api/v1/workers")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            id: "wrk-gpu-1",
+            labels: { gpu: "true" },
+            status: "online",
+            active_runs: 1,
+            max_concurrent: 2,
+            connected_at: "2026-12-19T00:00:00Z",
+            last_heartbeat_at: "2026-12-19T00:01:00Z",
+          },
+        ],
+      };
+    }
+    if (s.endsWith("/api/v1/schedules")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            id: "sched-nightly",
+            cron: "0 3 * * *",
+            repos: ["org/repo"],
+            mode: "chore",
+            harness: "exec",
+            command: ["echo", "ok"],
+            enabled: true,
+            last_run_at: "2026-12-19T03:00:00Z",
+            created_at: "2026-12-18T00:00:00Z",
+          },
+        ],
+      };
+    }
+    if (s.includes("/api/v1/gates/stats")) {
+      return { ok: true, status: 200, json: async () => ({ total: 1, pending: 1, approved: 0, rejected: 0, by_kind: { taste: 1 }, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
+    }
+    if (s.includes("/api/v1/gates")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "review", created_at: "2026-12-19T00:00:00Z" }],
+      };
+    }
+    if (s.includes("/api/v1/benchmarks")) {
+      if (s.includes("/variants/")) {
+        return { ok: false, status: 404, text: async () => "" };
+      }
+      const rep = {
+        id: "bench-m9-1",
+        source_run_id: "run-m9-1",
+        repo: "org/repo",
+        base_commit: "abc1234567890",
+        created_at: "2026-12-19T00:00:00Z",
+        overall_verdict: "AMBIGUOUS",
+        variants: [{ variant: "arm-a", run_id: "run-m9-1", harness: "exec", status: "succeeded", exit_code: 0, duration_ms: 10, diff_bytes: 0, verdict: "AMBIGUOUS", gate_id: "gate-1" }],
+      };
+      if (s.endsWith("/api/v1/benchmarks/bench-m9-1")) {
+        return { ok: true, status: 200, json: async () => rep };
+      }
+      return { ok: true, status: 200, json: async () => [rep] };
+    }
+    if (s.includes("/api/v1/runs/run-m9-1/events")) {
+      if (s.includes("stream=1")) {
+        return { ok: false, status: 404, text: async () => "no stream" };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    if (s.endsWith("/api/v1/runs/run-m9-1/diff")) {
+      return { ok: false, status: 404, text: async () => "" };
+    }
+    if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: "pub-run-1", run_id: "run-m9-1", mode: "craft", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/1", base_branch: "main", base_commit: "abc12345", intent_digest: "a".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+        ],
+      };
+    }
+    if (s.endsWith("/api/v1/publications")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: "pub-all-1", run_id: "run-other", mode: "chore", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/other", base_branch: "main", base_commit: "def67890", intent_digest: "b".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+        ],
+      };
+    }
+    if (s.endsWith("/api/v1/runs/run-m9-1")) {
+      return { ok: true, status: 200, json: async () => ({ id: "run-m9-1", mode: "craft", status: runStatus, repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }) };
+    }
+    if (s.includes("/api/v1/runs?")) {
+      return { ok: true, status: 200, json: async () => [{ id: "run-m9-1", mode: "craft", status: runStatus, repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }] };
+    }
+    return { ok: false, status: 404, text: async () => "not found" };
+  };
+
+  try {
+    await init();
+    // Active run as operator: Steer + Cancel enabled, Workers + Schedules rendered.
+    assert.equal(steerForm.hidden, false);
+    assert.equal(steerInput.disabled, false);
+    assert.equal(steerSubmit.disabled, false);
+    assert.equal(cancelBtn.hidden, false);
+    assert.equal(elements.get("oidc-auth-bar").hidden, true);
+    assert.match(JSON.stringify(elements.get("workers-list").children), /wrk-gpu-1/);
+    assert.match(JSON.stringify(elements.get("workers-list").children), /gpu=true/);
+    assert.match(JSON.stringify(elements.get("schedules-list").children), /sched-nightly/);
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-run-1/);
+
+    // Toggle Publications scope to All Runs.
+    await pubToggle.listeners.get("click")();
+    assert.equal(pubToggle.textContent, "Scope: All Runs");
+    const allPubsJSON = JSON.stringify(elements.get("publications-list").children);
+    assert.match(allPubsJSON, /pub-all-1/);
+    assert.match(allPubsJSON, /run-other/);
+
+    // Terminal run disables Steer and hides Cancel.
+    runStatus = "succeeded";
+    await selectRun("run-m9-1", false);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+    assert.match(steerInput.placeholder, /no longer active/);
+    assert.equal(cancelBtn.hidden, true);
+    resetDashboardState();
+    runStatus = "running";
+    await refreshAll(false);
+    await pubToggle.listeners.get("click")();
+    assert.equal(pubToggle.textContent, "Scope: All Runs");
+
+    // Select benchmark as operator first (buttons visible), then demote to viewer via
+    // refreshAll(false) WITHOUT re-selecting the benchmark: gate action buttons must disappear immediately.
+    await selectBenchmark("bench-m9-1", false);
+    assert.match(JSON.stringify(elements.get("bench-compare").children), /Approve Gate/);
+
+    // Viewer role hides Steer form, Cancel button, pending Gate Approve/Reject buttons, and benchmark gate buttons.
+    role = "viewer";
+    runStatus = "running";
+    await refreshAll(false);
+    const benchAfterDemoteJSON = JSON.stringify(elements.get("bench-compare").children);
+    assert.match(benchAfterDemoteJSON, /pending \(read-only\)/);
+    assert.doesNotMatch(benchAfterDemoteJSON, /Approve Gate/);
+    assert.doesNotMatch(benchAfterDemoteJSON, /Reject Gate/);
+    await selectRun("run-m9-1", false);
+    assert.equal(steerForm.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(cancelBtn.hidden, true);
+    const gateJSON = JSON.stringify(elements.get("gates-list").children);
+    assert.match(gateJSON, /Read-only viewer role/);
+    assert.doesNotMatch(gateJSON, /Approve/);
+    assert.doesNotMatch(gateJSON, /Reject/);
+    assert.match(elements.get("oidc-user-pill").textContent, /viewer/);
+
+    // Return to Selected Run scope before verifying stale All Runs toggle response is ignored.
+    await pubToggle.listeners.get("click")();
+    assert.equal(pubToggle.textContent, "Scope: Selected Run");
+
+    // Stale publication scope toggle response must not overwrite a newer toggle.
+    let resolveDelayedAll;
+    const delayedAllPromise = new Promise((resolve) => {
+      resolveDelayedAll = resolve;
+    });
+    const prevFetchStale = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/publications")) {
+        await delayedAllPromise;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "pub-stale-all", run_id: "run-stale", mode: "chore", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/s", base_branch: "main", base_commit: "def67890", intent_digest: "c".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+          ],
+        };
+      }
+      return prevFetchStale(url, initOpts);
+    };
+    const toggleToAll = pubToggle.listeners.get("click")();
+    await pubToggle.listeners.get("click")();
+    resolveDelayedAll();
+    await toggleToAll;
+    globalThis.fetch = prevFetchStale;
+    assert.equal(pubToggle.textContent, "Scope: Selected Run");
+    const afterStaleJSON = JSON.stringify(elements.get("publications-list").children);
+    assert.doesNotMatch(afterStaleJSON, /pub-stale-all/);
+    assert.match(afterStaleJSON, /pub-run-1/);
+
+    // /api/v1/auth/me failure starting FROM operator mode (with /api/v1/runs also failing so
+    // refreshAll cannot re-render gates) must fail closed across Steer, Cancel, Governance Gates,
+    // and Benchmark Gates; /api/v1/schedules failure renders an explicit error notice.
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    await selectBenchmark("bench-m9-1", false);
+    assert.equal(steerForm.hidden, false);
+    assert.equal(cancelBtn.hidden, false);
+    assert.match(JSON.stringify(elements.get("gates-list").children), /Approve/);
+    assert.match(JSON.stringify(elements.get("bench-compare").children), /Approve Gate/);
+
+    const prevFetchErr = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/auth/me")) {
+        return { ok: false, status: 500, text: async () => "auth outage" };
+      }
+      if (s.includes("/api/v1/runs?")) {
+        return { ok: false, status: 500, text: async () => "runs outage" };
+      }
+      return prevFetchErr(url, initOpts);
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchErr;
+    assert.equal(steerForm.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(cancelBtn.hidden, true);
+    const gateErrAuthJSON = JSON.stringify(elements.get("gates-list").children);
+    assert.match(gateErrAuthJSON, /Read-only viewer role/);
+    assert.doesNotMatch(gateErrAuthJSON, /Approve/);
+    assert.doesNotMatch(gateErrAuthJSON, /Reject/);
+    const benchErrAuthJSON = JSON.stringify(elements.get("bench-compare").children);
+    assert.match(benchErrAuthJSON, /pending \(read-only\)/);
+    assert.doesNotMatch(benchErrAuthJSON, /Approve Gate/);
+
+    // Schedule fetch failure renders an explicit error notice instead of empty state.
+    const prevFetchSchedErr = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/schedules")) {
+        return { ok: false, status: 500, text: async () => "schedules outage" };
+      }
+      return prevFetchSchedErr(url, initOpts);
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchSchedErr;
+    const schedErrJSON = JSON.stringify(elements.get("schedules-list").children);
+    assert.match(schedErrJSON, /Failed to load schedules/);
+    assert.doesNotMatch(schedErrJSON, /No recurring schedules configured/);
+
+    // Unauthenticated /api/v1/auth/me response must keep viewer mode (never default to operator).
+    const prevFetchUnauth = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/auth/me")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ authenticated: false, auth_method: "none", oidc_login_enabled: true }),
+        };
+      }
+      return prevFetchUnauth(url, initOpts);
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchUnauth;
+    assert.equal(steerForm.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(cancelBtn.hidden, true);
+    assert.doesNotMatch(JSON.stringify(elements.get("gates-list").children), /Approve/);
+    assert.doesNotMatch(JSON.stringify(elements.get("bench-compare").children), /Approve Gate/);
+
+    // Switching benchmarks clears prior benchmark action buttons immediately while loading.
+    role = "operator";
+    await refreshAll(false);
+    await selectBenchmark("bench-m9-1", false);
+    assert.match(JSON.stringify(elements.get("bench-compare").children), /Approve Gate/);
+    let releaseSlowBench;
+    const slowBenchGate = new Promise((resolve) => {
+      releaseSlowBench = resolve;
+    });
+    const prevFetchBench = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/benchmarks/bench-slow")) {
+        await slowBenchGate;
+        return { ok: false, status: 500, text: async () => "slow fail" };
+      }
+      return prevFetchBench(url, initOpts);
+    };
+    const benchSwitchPromise = selectBenchmark("bench-slow", false);
+    assert.equal(elements.get("bench-compare").children.length, 0);
+    releaseSlowBench();
+    await benchSwitchPromise;
+    globalThis.fetch = prevFetchBench;
+
+    // Within All Runs scope, a delayed toggle response must NOT overwrite a newer refreshAll().
+    await pubToggle.listeners.get("click")();
+    assert.equal(pubToggle.textContent, "Scope: All Runs");
+    await pubToggle.listeners.get("click")();
+    assert.equal(pubToggle.textContent, "Scope: Selected Run");
+    let allPubsCall = 0;
+    let releaseFirstAll;
+    const firstAllGate = new Promise((resolve) => {
+      releaseFirstAll = resolve;
+    });
+    const prevFetchOrder = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/publications")) {
+        allPubsCall += 1;
+        const callNum = allPubsCall;
+        if (callNum === 1) {
+          await firstAllGate;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              { id: "pub-old-toggle", run_id: "run-old", mode: "chore", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/o", base_branch: "main", base_commit: "def67890", intent_digest: "d".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+            ],
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "pub-newer-refresh", run_id: "run-new", mode: "craft", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/n", base_branch: "main", base_commit: "abc12345", intent_digest: "e".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+          ],
+        };
+      }
+      return prevFetchOrder(url, initOpts);
+    };
+    const delayedToggle = pubToggle.listeners.get("click")();
+    await refreshAll(false);
+    releaseFirstAll();
+    await delayedToggle;
+    globalThis.fetch = prevFetchOrder;
+    const orderedPubsJSON = JSON.stringify(elements.get("publications-list").children);
+    assert.match(orderedPubsJSON, /pub-newer-refresh/);
+    assert.doesNotMatch(orderedPubsJSON, /pub-old-toggle/);
+
+    // Delayed selectRun failure must NOT clear publications rendered by a newer scope toggle.
+    await pubToggle.listeners.get("click")();
+    assert.equal(pubToggle.textContent, "Scope: Selected Run");
+    let releaseSlowDiff;
+    const slowDiffGate = new Promise((resolve) => {
+      releaseSlowDiff = resolve;
+    });
+    const prevFetchDiffErr = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/diff")) {
+        await slowDiffGate;
+        return { ok: false, status: 500, text: async () => "diff fail" };
+      }
+      if (String(url).endsWith("/api/v1/publications")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "pub-after-toggle", run_id: "run-new", mode: "craft", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/n", base_branch: "main", base_commit: "abc12345", intent_digest: "f".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+          ],
+        };
+      }
+      return prevFetchDiffErr(url, initOpts);
+    };
+    const failingSelect = selectRun("run-m9-1", false);
+    await pubToggle.listeners.get("click")(); // -> All Runs
+    await pubToggle.listeners.get("click")(); // -> Selected Run (newer pubScopeGeneration)
+    releaseSlowDiff();
+    await failingSelect;
+    globalThis.fetch = prevFetchDiffErr;
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-run-1/);
+
+    // In-flight All Runs publication toggle must NOT be invalidated by a failing selectRun().
+    let releaseAllRuns;
+    const allRunsWait = new Promise((resolve) => {
+      releaseAllRuns = resolve;
+    });
+    const prevFetchDecoupled = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/diff")) {
+        return { ok: false, status: 500, text: async () => "diff fail" };
+      }
+      if (String(url).endsWith("/api/v1/publications")) {
+        await allRunsWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "pub-global-survived", run_id: "run-global", mode: "craft", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/g", base_branch: "main", base_commit: "abc12345", intent_digest: "9".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+          ],
+        };
+      }
+      return prevFetchDecoupled(url, initOpts);
+    };
+    const allRunsToggle = pubToggle.listeners.get("click")(); // -> All Runs (in flight)
+    assert.equal(pubToggle.textContent, "Scope: All Runs");
+    await selectRun("run-m9-1", false); // fails on diff; must NOT cancel All Runs fetch
+    releaseAllRuns();
+    await allRunsToggle;
+    globalThis.fetch = prevFetchDecoupled;
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-global-survived/);
+
+    // In All Runs mode, refreshAll() must still render its successful publications fetch even
+    // when an unrelated request (/api/v1/runs) fails with HTTP 500.
+    const prevFetchPartialRefresh = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs?")) {
+        return { ok: false, status: 500, text: async () => "runs outage" };
+      }
+      if (s.endsWith("/api/v1/publications")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "pub-partial-refresh", run_id: "run-pr", mode: "craft", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/p", base_branch: "main", base_commit: "abc12345", intent_digest: "8".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+          ],
+        };
+      }
+      return prevFetchPartialRefresh(url, initOpts);
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchPartialRefresh;
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-partial-refresh/);
+
+    // Switching benchmarks while a gate approve click is in flight must NOT pull UI back to old benchmark.
+    await selectBenchmark("bench-m9-1", false);
+    const approveCard = elements.get("bench-compare").children[0];
+    const actionsRow = approveCard.children[approveCard.children.length - 1];
+    const approveBtn = actionsRow.children.find((c) => c.textContent === "Approve Gate");
+    assert.ok(approveBtn, "expected Approve Gate button");
+    let releaseResolve;
+    const resolveGateWait = new Promise((resolve) => {
+      releaseResolve = resolve;
+    });
+    const prevFetchApprove = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/gates/gate-1/approve")) {
+        await resolveGateWait;
+        return { ok: true, status: 200, json: async () => ({ id: "gate-1", decision: "approved" }) };
+      }
+      if (s.endsWith("/api/v1/benchmarks/bench-b")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: "bench-b",
+            source_run_id: "run-m9-1",
+            repo: "org/repo",
+            base_commit: "def6789012345",
+            created_at: "2026-12-19T00:00:00Z",
+            overall_verdict: "PASS",
+            variants: [],
+          }),
+        };
+      }
+      return prevFetchApprove(url, initOpts);
+    };
+    const approveClick = approveBtn.listeners.get("click")();
+    await selectBenchmark("bench-b", false);
+    releaseResolve();
+    await approveClick;
+    globalThis.fetch = prevFetchApprove;
+    assert.equal(elements.get("bench-title").textContent, "A/B Benchmark bench-b");
+
+    // Delayed refreshAll() error must NOT overwrite a newer 401 auth-required notice after
+    // awaiting allPubsPromise.
+    let releaseDelayedAllPubs;
+    const delayedAllPubsWait = new Promise((resolve) => {
+      releaseDelayedAllPubs = resolve;
+    });
+    const prevFetchStaleErrNotice = globalThis.fetch;
+    let firstRunsCall = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs?")) {
+        if (firstRunsCall) {
+          firstRunsCall = false;
+          return { ok: false, status: 500, text: async () => "old 500" };
+        }
+        return { ok: false, status: 401, text: async () => "unauthorized" };
+      }
+      if (s.endsWith("/api/v1/publications")) {
+        await delayedAllPubsWait;
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      return prevFetchStaleErrNotice(url, initOpts);
+    };
+    const staleRefresh = refreshAll(false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const newer401 = refreshAll(false);
+    await newer401;
+    releaseDelayedAllPubs();
+    await staleRefresh;
+    globalThis.fetch = prevFetchStaleErrNotice;
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+
+    // HTTP 401 from /api/v1/schedules alone resets dashboard state instead of swallowing 401.
+    role = "operator";
+    await refreshAll(false);
+    const prevFetchSched401 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/schedules")) {
+        return { ok: false, status: 401, text: async () => "unauthorized" };
+      }
+      return prevFetchSched401(url, initOpts);
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchSched401;
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+    assert.equal(elements.get("run-list").children.length, 0);
+
+    // HTTP 401 from /api/v1/publications in All Runs mode also resets dashboard state.
+    await refreshAll(false);
+    await pubToggle.listeners.get("click")(); // -> All Runs
+    assert.equal(pubToggle.textContent, "Scope: All Runs");
+    const prevFetchPub401 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/publications")) {
+        return { ok: false, status: 401, text: async () => "unauthorized" };
+      }
+      return prevFetchPub401(url, initOpts);
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchPub401;
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+    assert.equal(elements.get("run-list").children.length, 0);
+
+    // HTTP 401 when toggling Publications to All Runs also resets dashboard state.
+    await refreshAll(false);
+    const prevFetchToggle401 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/publications")) {
+        return { ok: false, status: 401, text: async () => "unauthorized" };
+      }
+      return prevFetchToggle401(url, initOpts);
+    };
+    await pubToggle.listeners.get("click")();
+    globalThis.fetch = prevFetchToggle401;
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+    assert.equal(elements.get("run-list").children.length, 0);
+
+    // Delayed HTTP 401 from /api/v1/schedules resets dashboard even when /api/v1/runs rejects first with 500.
+    await refreshAll(false);
+    let releaseDelayedSched401;
+    const delayedSched401Wait = new Promise((resolve) => {
+      releaseDelayedSched401 = resolve;
+    });
+    const prevFetchDelayedSched401 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs?")) {
+        return { ok: false, status: 500, text: async () => "runs 500" };
+      }
+      if (s.endsWith("/api/v1/schedules")) {
+        await delayedSched401Wait;
+        return { ok: false, status: 401, text: async () => "unauthorized" };
+      }
+      return prevFetchDelayedSched401(url, initOpts);
+    };
+    const refreshDelayed = refreshAll(false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseDelayedSched401();
+    await refreshDelayed;
+    globalThis.fetch = prevFetchDelayedSched401;
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+    assert.equal(elements.get("run-list").children.length, 0);
+
+    // Session-authenticated refresh hitting HTTP 401 restores sign-in controls (#auth-form + #oidc-login-link).
+    const prevFetchSess401 = globalThis.fetch;
+    let expireSess = false;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/auth/me")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            authenticated: true,
+            auth_method: "session",
+            oidc_login_enabled: true,
+            subject: "matt@example.com",
+            role: "operator",
+            csrf_token: "csrf-1",
+          }),
+        };
+      }
+      if (expireSess && s.includes("/api/v1/runs?")) {
+        return { ok: false, status: 401, text: async () => "expired session" };
+      }
+      return prevFetchSess401(url, initOpts);
+    };
+    await refreshAll(false);
+    assert.equal(elements.get("auth-form").hidden, true);
+    assert.equal(elements.get("oidc-login-link").hidden, true);
+    // Transient /api/v1/auth/me HTTP 500 downgrades to viewer and clears stale session · operator pill.
+    const healthySessionFetch = globalThis.fetch;
+    globalThis.fetch = async (url, opts) =>
+      String(url).includes("/auth/me")
+        ? { ok: false, status: 500, text: async () => "auth outage" }
+        : healthySessionFetch(url, opts);
+    await refreshAll(false);
+    assert.equal(elements.get("oidc-user-pill").hidden, true);
+    assert.equal(elements.get("oidc-user-pill").textContent, "");
+    assert.equal(elements.get("oidc-logout-btn").hidden, true);
+    assert.equal(elements.get("auth-form").hidden, false);
+    assert.match(JSON.stringify(elements.get("gates-list").children), /Read-only viewer role/);
+    globalThis.fetch = healthySessionFetch;
+    await refreshAll(false);
+    assert.equal(elements.get("oidc-user-pill").hidden, false);
+    assert.match(elements.get("oidc-user-pill").textContent, /session · operator/);
+    expireSess = true;
+    await refreshAll(false);
+    globalThis.fetch = prevFetchSess401;
+    assert.equal(elements.get("auth-form").hidden, false);
+    assert.equal(elements.get("oidc-login-link").hidden, false);
+    assert.equal(elements.get("oidc-auth-bar").hidden, false);
+    assert.equal(elements.get("oidc-logout-btn").hidden, true);
+
+    // selectRun() hitting HTTP 401 on /publications (alone) resets dashboard state.
+    await refreshAll(false);
+    const prevFetchRunPub401 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/runs/run-m9-1/publications")) {
+        return { ok: false, status: 401, text: async () => "unauthorized" };
+      }
+      return prevFetchRunPub401(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    globalThis.fetch = prevFetchRunPub401;
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+    assert.equal(elements.get("run-list").children.length, 0);
+
+    // selectRun() delayed HTTP 401 on /publications resets dashboard even when /diff rejects first with 500.
+    await refreshAll(false);
+    let releaseDelayedRunPub401;
+    const delayedRunPub401Wait = new Promise((resolve) => {
+      releaseDelayedRunPub401 = resolve;
+    });
+    const prevFetchDelayedRunPub401 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-m9-1/diff")) {
+        return { ok: false, status: 500, text: async () => "diff 500" };
+      }
+      if (s.includes("/api/v1/runs/run-m9-1/publications")) {
+        await delayedRunPub401Wait;
+        return { ok: false, status: 401, text: async () => "unauthorized" };
+      }
+      return prevFetchDelayedRunPub401(url, initOpts);
+    };
+    const delayedRunSelect = selectRun("run-m9-1", false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseDelayedRunPub401();
+    await delayedRunSelect;
+    globalThis.fetch = prevFetchDelayedRunPub401;
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+    assert.equal(elements.get("run-list").children.length, 0);
+
+    // refreshAll() delayed HTTP 401 from /api/v1/workers resets dashboard even when /api/v1/runs rejects first with 500.
+    await refreshAll(false);
+    let releaseDelayedWorkers401;
+    const delayedWorkers401Wait = new Promise((resolve) => {
+      releaseDelayedWorkers401 = resolve;
+    });
+    const prevFetchDelayedWorkers401 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs?")) {
+        return { ok: false, status: 500, text: async () => "runs 500" };
+      }
+      if (s.endsWith("/api/v1/workers")) {
+        await delayedWorkers401Wait;
+        return { ok: false, status: 401, text: async () => "unauthorized" };
+      }
+      return prevFetchDelayedWorkers401(url, initOpts);
+    };
+    const refreshDelayedWorkers = refreshAll(false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseDelayedWorkers401();
+    await refreshDelayedWorkers;
+    globalThis.fetch = prevFetchDelayedWorkers401;
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+    assert.equal(elements.get("run-list").children.length, 0);
+
+    // selectBenchmark() hitting HTTP 401 on variant diff resets dashboard state.
+    await refreshAll(false);
+    const prevFetchBenchDiff401 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/benchmarks/bench-m9-1/variants/") && String(url).endsWith("/diff")) {
+        return { ok: false, status: 401, text: async () => "unauthorized" };
+      }
+      return prevFetchBenchDiff401(url, initOpts);
+    };
+    await selectBenchmark("bench-m9-1", false);
+    globalThis.fetch = prevFetchBenchDiff401;
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+    assert.equal(elements.get("bench-compare").children.length, 0);
+
+    // Non-terminal publication with origin_publication_id shows Origin ID and resumes using origin ID.
+    await refreshAll(false);
+    const prevFetchOriginPub = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/runs/run-m9-1/publications")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: "pub-srv-1",
+              origin_publication_id: "pub-hostB-2",
+              run_id: "run-m9-1",
+              mode: "craft",
+              publisher: "git-local",
+              repo: "org/repo",
+              remote: "r",
+              head_branch: "oap/b",
+              base_branch: "main",
+              base_commit: "abc12345",
+              intent_digest: "4".repeat(64),
+              state: "reconciliation_required",
+              created_at: "2026-12-19T00:00:00Z",
+              updated_at: "2026-12-19T00:00:00Z",
+            },
+          ],
+        };
+      }
+      return prevFetchOriginPub(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    globalThis.fetch = prevFetchOriginPub;
+    const originPubsJSON = JSON.stringify(elements.get("publications-list").children);
+    assert.match(originPubsJSON, /Origin ID: pub-hostB-2/);
+    assert.match(originPubsJSON, /Resume on originating host: oap publish resume --publication pub-hostB-2 --server http:\/\/127\.0\.0\.1 --token-env OAP_API_TOKEN/);
+
+    // Failed publications remain retryable and must keep resume guidance with --server,
+    // and refreshAll() must reload selected-run publications even when the run is already terminal.
+    const prevFetchRefreshRunPub = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: "pub-srv-failed-1",
+              origin_publication_id: "pub-hostC-3",
+              run_id: "run-m9-1",
+              mode: "craft",
+              publisher: "git-local",
+              repo: "org/repo",
+              remote: "r",
+              head_branch: "oap/c",
+              base_branch: "main",
+              base_commit: "abc12345",
+              intent_digest: "5".repeat(64),
+              state: "failed",
+              last_error: "verify_failed",
+              created_at: "2026-12-19T00:00:00Z",
+              updated_at: "2026-12-19T00:01:00Z",
+            },
+          ],
+        };
+      }
+      return prevFetchRefreshRunPub(url, initOpts);
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchRefreshRunPub;
+    const refreshedRunPubsJSON = JSON.stringify(elements.get("publications-list").children);
+    assert.match(refreshedRunPubsJSON, /pub-srv-failed-1/);
+    assert.match(refreshedRunPubsJSON, /Resume on originating host: oap publish resume --publication pub-hostC-3 --server http:\/\/127\.0\.0\.1 --token-env OAP_API_TOKEN/);
+
+    // Unauthenticated loopback servers return HTTP 401 on /api/v1/runs/<id>/publications;
+    // refreshAll() resets auth state and leaves publications cleared instead of showing a tokenless hint.
+    const savedLoopbackTok = sessionStorage.getItem("oap_api_token") ?? "";
+    const prevFetchUnauthLoop = globalThis.fetch;
+    sessionStorage.setItem("oap_api_token", "");
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/auth/me")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ authenticated: false, auth_method: "none", oidc_login_enabled: false }),
+        };
+      }
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+        return {
+          ok: false,
+          status: 401,
+          text: async () => '{"error":{"code":"unauthorized","message":"invalid or missing control token"}}',
+        };
+      }
+      return prevFetchUnauthLoop(url, initOpts);
+    };
+    await refreshAll(false);
+    assert.equal(elements.get("publications-list").children.length, 0);
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+    sessionStorage.setItem("oap_api_token", savedLoopbackTok);
+    globalThis.fetch = prevFetchUnauthLoop;
+
+    // Loop #67 race regression: refreshAll() started on run A with delayed /api/v1/auth/me
+    // must not increment pubScopeGeneration after switching to run B and hide B's receipt.
+    let releaseRaceAuth;
+    const raceAuthWait = new Promise((resolve) => {
+      releaseRaceAuth = resolve;
+    });
+    let releaseRaceBPubs;
+    const raceBPubsWait = new Promise((resolve) => {
+      releaseRaceBPubs = resolve;
+    });
+    let raceAuthDelayed = true;
+    const prevFetchRace = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (raceAuthDelayed && s.includes("/api/v1/auth/me")) {
+        raceAuthDelayed = false;
+        await raceAuthWait;
+      }
+      if (s.endsWith("/api/v1/runs/run-race-b")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: "run-race-b",
+            mode: "craft",
+            status: "succeeded",
+            repo: "org/repo",
+            harness: "exec",
+            created_at: "2026-12-19T00:00:00Z",
+            updated_at: "2026-12-19T00:00:00Z",
+          }),
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-race-b/publications")) {
+        await raceBPubsWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: "pub-race-b-1",
+              run_id: "run-race-b",
+              mode: "craft",
+              publisher: "git-local",
+              repo: "org/repo",
+              remote: "r",
+              head_branch: "oap/race-b",
+              base_branch: "main",
+              base_commit: "abc12345",
+              intent_digest: "7".repeat(64),
+              state: "published",
+              pr_id: "42",
+              created_at: "2026-12-19T00:00:00Z",
+              updated_at: "2026-12-19T00:01:00Z",
+            },
+          ],
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-race-b/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/runs/run-race-b/")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      return prevFetchRace(url, initOpts);
+    };
+    const raceRefresh = refreshAll(false);
+    const raceSelectB = selectRun("run-race-b", false);
+    releaseRaceAuth();
+    await new Promise((r) => setTimeout(r, 15));
+    releaseRaceBPubs();
+    await Promise.all([raceRefresh, raceSelectB]);
+    globalThis.fetch = prevFetchRace;
+    const raceBPubsJSON = JSON.stringify(elements.get("publications-list").children);
+    assert.match(raceBPubsJSON, /pub-race-b-1/);
+    assert.doesNotMatch(raceBPubsJSON, /No publications recorded for this run/);
+
+    // All Runs view surfaces an explicit truncation notice when hitting the 100-row API cap.
+    const prevFetchCapPubs = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/publications")) {
+        const rows = Array.from({ length: 100 }, (_, i) => ({
+          id: `pub-cap-${i}`,
+          run_id: `run-cap-${i}`,
+          mode: "craft",
+          publisher: "git-local",
+          repo: "org/repo",
+          remote: "r",
+          head_branch: `oap/cap-${i}`,
+          base_branch: "main",
+          base_commit: "abc12345",
+          intent_digest: "8".repeat(64),
+          state: "published",
+          created_at: "2026-12-19T00:00:00Z",
+          updated_at: "2026-12-19T00:01:00Z",
+        }));
+        return { ok: true, status: 200, json: async () => rows };
+      }
+      return prevFetchCapPubs(url, initOpts);
+    };
+    await pubToggle.listeners.get("click")(); // -> All Runs
+    assert.match(JSON.stringify(elements.get("publications-list").children), /Showing the 100 most recently updated publications/);
+    await pubToggle.listeners.get("click")(); // -> Selected Run
+    globalThis.fetch = prevFetchCapPubs;
+
+    // Account reset clears the transcript search filter so a prior account's query never persists.
+    elements.get("search-input").value = "prior-account-filter";
+    resetDashboardState();
+    assert.equal(elements.get("search-input").value, "");
+    await refreshAll(false);
+
+    await selectRun("run-m9-1", false);
+
+    // Switching runs clears previous run's gate buttons synchronously before the new run resolves.
+    let releaseRun2;
+    const run2Wait = new Promise((resolve) => {
+      releaseRun2 = resolve;
+    });
+    const prevFetchSwitchGates = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-switch-2")) {
+        await run2Wait;
+        return { ok: true, status: 200, json: async () => ({ id: "run-switch-2", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }) };
+      }
+      if (String(url).includes("/api/v1/runs/run-switch-2/")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      return prevFetchSwitchGates(url, initOpts);
+    };
+    assert.match(JSON.stringify(elements.get("gates-list").children), /Approve/);
+    const switchPromise = selectRun("run-switch-2", false);
+    const switchingGatesJSON = JSON.stringify(elements.get("gates-list").children);
+    assert.doesNotMatch(switchingGatesJSON, /Approve/);
+    assert.doesNotMatch(switchingGatesJSON, /Reject/);
+    assert.doesNotMatch(JSON.stringify(elements.get("publications-list").children), /pub-hostB-2/);
+    assert.equal(elements.get("transcript-view").children.length, 0);
+    assert.equal(elements.get("diff-stats").textContent, "No diff captured");
+    releaseRun2();
+    await switchPromise;
+    globalThis.fetch = prevFetchSwitchGates;
+
+    // Replacing a non-empty API token invalidates prior in-flight requests so a delayed
+    // HTTP 401 from the old token cannot reset the newly authenticated dashboard.
+    sessionStorage.setItem("oap_api_token", "old-tok");
+    await selectRun("run-m9-1", false);
+    let releaseOldTok401;
+    const oldTok401Wait = new Promise((resolve) => {
+      releaseOldTok401 = resolve;
+    });
+    const prevFetchRotateTok = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const auth = new Headers(initOpts?.headers).get("Authorization") ?? "";
+      if (auth === "Bearer old-tok" && String(url).endsWith("/api/v1/runs/run-m9-1")) {
+        await oldTok401Wait;
+        return { ok: false, status: 401, text: async () => "stale old token" };
+      }
+      return prevFetchRotateTok(url, initOpts);
+    };
+    const oldSelect = selectRun("run-m9-1", false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const tokenInput = elements.get("token-input");
+    tokenInput.value = "new-tok";
+    steerInput.value = "old-cred-draft";
+    await elements.get("auth-form").listeners.get("submit")({ preventDefault() {} });
+    releaseOldTok401();
+    await oldSelect;
+    globalThis.fetch = prevFetchRotateTok;
+    assert.equal(sessionStorage.getItem("oap_api_token"), "new-tok");
+    assert.equal(steerInput.value, "");
+    assert.doesNotMatch(elements.get("status-notice").textContent, /Authentication required/);
+    assert.ok(elements.get("run-list").children.length > 0);
+
+    // Operator-to-viewer token rotation when BOTH run and benchmark are selected clears stale
+    // benchmark actions and reloads both selections so Approve Gate cannot remain visible.
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    await selectBenchmark("bench-m9-1", false);
+    assert.match(JSON.stringify(elements.get("bench-compare").children), /Approve Gate/);
+    const prevFetchOpToViewer = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const auth = new Headers(initOpts?.headers).get("Authorization") ?? "";
+      if (String(url).includes("/api/v1/auth/me") && auth === "Bearer viewer-tok") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            authenticated: true,
+            auth_method: "bearer",
+            oidc_login_enabled: false,
+            subject: "viewer@example.com",
+            role: "viewer",
+          }),
+        };
+      }
+      return prevFetchOpToViewer(url, initOpts);
+    };
+    tokenInput.value = "viewer-tok";
+    await elements.get("auth-form").listeners.get("submit")({ preventDefault() {} });
+    globalThis.fetch = prevFetchOpToViewer;
+    const rotatedBenchJSON = JSON.stringify(elements.get("bench-compare").children);
+    assert.match(rotatedBenchJSON, /pending \(read-only\)/);
+    assert.doesNotMatch(rotatedBenchJSON, /Approve Gate/);
+
+    // Rotating token clears ALL account-scoped panels and resets role/identity synchronously
+    // BEFORE the deferred /api/v1/auth/me response arrives.
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    await selectBenchmark("bench-m9-1", false);
+    assert.ok(elements.get("run-list").children.length > 0);
+    assert.ok(elements.get("bench-list").children.length > 0);
+    assert.ok(elements.get("workers-list").children.length > 0);
+    assert.ok(elements.get("schedules-list").children.length > 0);
+    assert.equal(elements.get("oidc-user-pill").hidden, false);
+    assert.equal(steerForm.hidden, false);
+    let releaseDeferredAuth;
+    const deferredAuthWait = new Promise((resolve) => {
+      releaseDeferredAuth = resolve;
+    });
+    const prevFetchDeferredAuth = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/auth/me")) {
+        await deferredAuthWait;
+      }
+      return prevFetchDeferredAuth(url, initOpts);
+    };
+    tokenInput.value = "pending-tok";
+    const pendingSubmit = elements.get("auth-form").listeners.get("submit")({ preventDefault() {} });
+    assert.equal(elements.get("run-list").children.length, 0);
+    assert.equal(elements.get("bench-list").children.length, 0);
+    assert.equal(elements.get("workers-list").children.length, 0);
+    assert.equal(elements.get("schedules-list").children.length, 0);
+    assert.equal(elements.get("active-run-title").textContent, "Select a run");
+    assert.equal(elements.get("transcript-view").children.length, 0);
+    assert.equal(elements.get("diff-view").children.length, 0);
+    assert.equal(elements.get("gates-list").children.length, 0);
+    assert.equal(elements.get("publications-list").children.length, 0);
+    assert.equal(elements.get("bench-compare").children.length, 0);
+    assert.equal(elements.get("oidc-user-pill").hidden, true);
+    assert.equal(elements.get("oidc-user-pill").textContent, "");
+    assert.equal(elements.get("cancel-run-btn").hidden, true);
+    assert.equal(steerForm.hidden, true);
+    assert.equal(elements.get("queue-pill").textContent, "Craft: 0 · Chore: 0 · Workers: 0");
+    assert.equal(elements.get("meat-proxy-pill").textContent, "Pending Gates: 0");
+    releaseDeferredAuth();
+    await pendingSubmit;
+    globalThis.fetch = prevFetchDeferredAuth;
+
+    // Popstate navigation to a benchmark clears selectedRunRecord, Cancel, and Steer
+    // while immediately restoring fleet-wide Governance Gates (and keeping run controls cleared on refresh).
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    assert.equal(cancelBtn.hidden, false);
+    assert.equal(steerForm.hidden, false);
+    assert.match(JSON.stringify(elements.get("gates-list").children), /Approve/);
+    globalThis.window.location.pathname = "/benchmarks/bench-m9-1";
+    const popHandler = winListeners.get("popstate");
+    assert.ok(popHandler, "expected popstate listener registered");
+    const prevFetchSlowDiff = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/benchmarks/bench-m9-1/variants/") && String(url).endsWith("/diff")) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      return prevFetchSlowDiff(url, initOpts);
+    };
+    popHandler();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+    const fleetGatesImmediately = JSON.stringify(elements.get("gates-list").children);
+    assert.match(fleetGatesImmediately, /gate-1/);
+    assert.match(fleetGatesImmediately, /Run: run-m9-1/);
+    // Loop #56 regression (P2): operator resolution note draft and input node must survive
+    // completion of the delayed benchmark variant diff fetch.
+    const gateCardBeforeDiff = elements.get("gates-list").children[0];
+    const noteInputBeforeDiff = gateCardBeforeDiff.children.find((c) => c.className === "gate-note-input");
+    assert.ok(noteInputBeforeDiff, "expected gate-note-input on pending gate card");
+    noteInputBeforeDiff.value = "looks good";
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    const gateCardAfterDiff = elements.get("gates-list").children[0];
+    const noteInputAfterDiff = gateCardAfterDiff.children.find((c) => c.className === "gate-note-input");
+    assert.equal(noteInputAfterDiff, noteInputBeforeDiff);
+    assert.equal(noteInputAfterDiff.value, "looks good");
+    // Loop #56 regression (P2): newly pending gate added by refreshAll while benchmark
+    // variant diffs are delayed must NOT be removed when the diffs finish loading.
+    let releaseDiffWithNewGate;
+    let diffWithNewGateStarted;
+    const diffWithNewGateWait = new Promise((resolve) => {
+      releaseDiffWithNewGate = resolve;
+    });
+    const diffWithNewGateReady = new Promise((resolve) => {
+      diffWithNewGateStarted = resolve;
+    });
+    let includeGate2 = false;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/benchmarks/bench-m9-1/variants/") && s.endsWith("/diff")) {
+        diffWithNewGateStarted();
+        await diffWithNewGateWait;
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (includeGate2 && s.endsWith("/api/v1/gates")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "review" },
+            { id: "gate-2", run_id: "run-m9-2", kind: "publish", decision: "pending", reason: "new approval" },
+          ],
+        };
+      }
+      return prevFetchSlowDiff(url, initOpts);
+    };
+    const delayedBenchPromise = selectBenchmark("bench-m9-1", false);
+    await diffWithNewGateReady;
+    includeGate2 = true;
+    await refreshAll(false);
+    releaseDiffWithNewGate();
+    await delayedBenchPromise;
+    globalThis.fetch = prevFetchSlowDiff;
+    const gatesAfterConcurrentRefresh = JSON.stringify(elements.get("gates-list").children);
+    assert.match(gatesAfterConcurrentRefresh, /gate-1/);
+    assert.match(gatesAfterConcurrentRefresh, /gate-2/);
+    // Loop #58 regression (P2): adding unrelated gate-2 must preserve gate-1's existing
+    // .gate-note-input DOM node and typed draft value.
+    const gate1CardWithGate2 = elements.get("gates-list").children[0];
+    const gate1NoteWithGate2 = gate1CardWithGate2.children.find((c) => c.className === "gate-note-input");
+    assert.equal(gate1NoteWithGate2, noteInputBeforeDiff);
+    assert.equal(gate1NoteWithGate2.value, "looks good");
+
+    // Loop #57 regression (P2): unchanged refreshAll(false) must preserve the operator's
+    // typed resolution note and .gate-note-input DOM node, and an older delayed refreshAll(false)
+    // must NOT overwrite newer fleet gates rendered by a subsequent selectBenchmark().
+    const cardBeforeRefresh = elements.get("gates-list").children[0];
+    const noteBeforeRefresh = cardBeforeRefresh.children.find((c) => c.className === "gate-note-input");
+    assert.ok(noteBeforeRefresh, "expected gate-note-input before unchanged refreshAll");
+    noteBeforeRefresh.value = "keep my draft";
+    includeGate2 = false;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/gates")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "review" },
+            { id: "gate-2", run_id: "run-m9-2", kind: "publish", decision: "pending", reason: "new approval" },
+          ],
+        };
+      }
+      return prevFetchSlowDiff(url, initOpts);
+    };
+    await refreshAll(false);
+    const cardAfterRefresh = elements.get("gates-list").children[0];
+    const noteAfterRefresh = cardAfterRefresh.children.find((c) => c.className === "gate-note-input");
+    assert.equal(noteAfterRefresh, noteBeforeRefresh);
+    assert.equal(noteAfterRefresh.value, "keep my draft");
+
+    let releaseLoop57RefreshGates;
+    let loop57RefreshGatesStarted;
+    const loop57RefreshWait = new Promise((resolve) => {
+      releaseLoop57RefreshGates = resolve;
+    });
+    const loop57RefreshReady = new Promise((resolve) => {
+      loop57RefreshGatesStarted = resolve;
+    });
+    let loop57GatesCall = 0;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/gates")) {
+        loop57GatesCall++;
+        if (loop57GatesCall === 1) {
+          loop57RefreshGatesStarted();
+          await loop57RefreshWait;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              { id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "stale" },
+            ],
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "fresh" },
+            { id: "gate-2", run_id: "run-m9-2", kind: "publish", decision: "pending", reason: "newer bench gate" },
+          ],
+        };
+      }
+      return prevFetchSlowDiff(url, initOpts);
+    };
+    const staleRefreshPromise = refreshAll(false);
+    await loop57RefreshReady;
+    await selectBenchmark("bench-m9-1", false);
+    releaseLoop57RefreshGates();
+    await staleRefreshPromise;
+    globalThis.fetch = prevFetchSlowDiff;
+    const gatesAfterStaleRefresh = JSON.stringify(elements.get("gates-list").children);
+    assert.match(gatesAfterStaleRefresh, /gate-1/);
+    assert.match(gatesAfterStaleRefresh, /gate-2/);
+    await refreshAll(false);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+    const fleetGatesAfterPopRefresh = JSON.stringify(elements.get("gates-list").children);
+    assert.match(fleetGatesAfterPopRefresh, /gate-1/);
+    assert.match(fleetGatesAfterPopRefresh, /Run: run-m9-1/);
+
+    // Steer switching runs clears previous draft, blocks duplicate submits while in flight,
+    // and never clears the new run's draft or reports success against the wrong run.
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    let releaseSteer;
+    let steerCalls = 0;
+    const steerWait = new Promise((resolve) => {
+      releaseSteer = resolve;
+    });
+    const prevFetchSteerRace = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-m9-1/steer")) {
+        steerCalls++;
+        await steerWait;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (s.endsWith("/api/v1/runs/run-other-steer")) {
+        return { ok: true, status: 200, json: async () => ({ id: "run-other-steer", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }) };
+      }
+      if (s.endsWith("/api/v1/runs/run-other-steer/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/runs/run-other-steer/")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      return prevFetchSteerRace(url, initOpts);
+    };
+    steerInput.value = "msg-for-run-1";
+    const steerSubmitP = steerForm.listeners.get("submit")({ preventDefault() {} });
+    assert.equal(steerSubmit.disabled, true);
+    await steerForm.listeners.get("submit")({ preventDefault() {} });
+    assert.equal(steerCalls, 1);
+    // Reselecting the SAME active run retains the draft but MUST keep duplicate-submit blocked.
+    await selectRun("run-m9-1", false);
+    assert.equal(steerInput.value, "msg-for-run-1");
+    assert.equal(steerSubmit.disabled, true);
+    await steerForm.listeners.get("submit")({ preventDefault() {} });
+    assert.equal(steerCalls, 1);
+    await selectRun("run-other-steer", false);
+    assert.match(elements.get("active-run-title").textContent, /run-other-steer · craft · running/);
+    assert.equal(steerInput.disabled, false);
+    assert.equal(steerSubmit.disabled, false);
+    assert.equal(steerInput.value, "");
+    steerInput.value = "draft-for-run-2";
+    releaseSteer();
+    await steerSubmitP;
+    globalThis.fetch = prevFetchSteerRace;
+    assert.equal(steerInput.value, "draft-for-run-2");
+    assert.doesNotMatch(elements.get("status-notice").textContent, /run-m9-1/);
+
+    // Steering run B while run A is pending keeps A's pending guard intact when returning to A,
+    // and completing a steer after reselecting the same run clears the unchanged submitted draft.
+    let releaseA;
+    let releaseB;
+    let callsA = 0;
+    const waitA = new Promise((resolve) => { releaseA = resolve; });
+    const waitB = new Promise((resolve) => { releaseB = resolve; });
+    const prevFetchMultiSteer = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-m9-1/steer")) {
+        callsA++;
+        await waitA;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (s.includes("/api/v1/runs/run-other-steer/steer")) {
+        await waitB;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (s.endsWith("/api/v1/runs/run-other-steer")) {
+        return { ok: true, status: 200, json: async () => ({ id: "run-other-steer", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }) };
+      }
+      if (s.endsWith("/api/v1/runs/run-other-steer/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/runs/run-other-steer/")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      return prevFetchMultiSteer(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    steerInput.value = "steer-a";
+    const pA = steerForm.listeners.get("submit")({ preventDefault() {} });
+    await selectRun("run-other-steer", false);
+    steerInput.value = "steer-b";
+    const pB = steerForm.listeners.get("submit")({ preventDefault() {} });
+    await selectRun("run-m9-1", false);
+    assert.equal(steerSubmit.disabled, true);
+    steerInput.value = "steer-a";
+    await steerForm.listeners.get("submit")({ preventDefault() {} });
+    assert.equal(callsA, 1);
+    releaseA();
+    await pA;
+    assert.equal(steerInput.value, "");
+    assert.match(elements.get("status-notice").textContent, /Steer message sent to run-m9-1/);
+    assert.equal(steerSubmit.disabled, false);
+    releaseB();
+    await pB;
+    globalThis.fetch = prevFetchMultiSteer;
+
+    for (const mutCase of [
+      {
+        name: "gate-approve-401",
+        match: (s) => s.includes("/api/v1/gates/gate-1/approve"),
+        run: async () => {
+          await refreshAll(false);
+          await selectRun("run-m9-1", false);
+          const gCard = elements.get("gates-list").children[0];
+          const gActions = gCard.children[gCard.children.length - 1];
+          const gApprove = gActions.children.find((c) => c.textContent === "Approve");
+          await gApprove.listeners.get("click")();
+        },
+      },
+      {
+        name: "bench-gate-approve-401",
+        match: (s) => s.includes("/api/v1/gates/gate-1/approve"),
+        run: async () => {
+          await refreshAll(false);
+          await selectBenchmark("bench-m9-1", false);
+          const bCard = elements.get("bench-compare").children[0];
+          const bActions = bCard.children[bCard.children.length - 1];
+          const bApprove = bActions.children.find((c) => c.textContent === "Approve Gate");
+          await bApprove.listeners.get("click")();
+        },
+      },
+      {
+        name: "cancel-401",
+        match: (s) => s.includes("/api/v1/runs/run-m9-1/cancel"),
+        run: async () => {
+          await refreshAll(false);
+          await selectRun("run-m9-1", false);
+          await cancelBtn.listeners.get("click")();
+        },
+      },
+      {
+        name: "steer-401",
+        match: (s) => s.includes("/api/v1/runs/run-m9-1/steer"),
+        run: async () => {
+          await refreshAll(false);
+          await selectRun("run-m9-1", false);
+          steerInput.value = "steer-401-msg";
+          await steerForm.listeners.get("submit")({ preventDefault() {} });
+        },
+      },
+    ]) {
+      const prevF = globalThis.fetch;
+      globalThis.fetch = async (url, initOpts) => {
+        if (mutCase.match(String(url))) {
+          return { ok: false, status: 401, text: async () => "expired" };
+        }
+        return prevF(url, initOpts);
+      };
+      await mutCase.run();
+      globalThis.fetch = prevF;
+      assert.match(elements.get("status-notice").textContent, /Authentication required/, mutCase.name);
+      assert.equal(elements.get("run-list").children.length, 0, mutCase.name);
+    }
+
+    // Without SSE events, refreshAll() synchronizes selectedRunRecord from the refreshed
+    // run list so a running -> succeeded transition hides Cancel, disables Steer, updates
+    // the active-run title, and reloads the final transcript and diff.
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    assert.equal(cancelBtn.hidden, false);
+    assert.equal(steerInput.disabled, false);
+    assert.equal(steerSubmit.disabled, false);
+    const prevFetchTerminal = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-m9-1/events")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { seq: 1, run_id: "run-m9-1", type: "run.completed", summary: "final-event", ts: "2026-12-19T00:00:01Z" },
+          ],
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/diff")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => "diff --git a/final.txt b/final.txt\n+final-diff\n",
+        };
+      }
+      return prevFetchTerminal(url, initOpts);
+    };
+    runStatus = "succeeded";
+    await refreshAll(false);
+    globalThis.fetch = prevFetchTerminal;
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("transcript-view").children), /final-event/);
+    assert.match(JSON.stringify(elements.get("diff-view").children), /final-diff/);
+
+    // A delayed active listRuns snapshot from an earlier refreshAll() must NEVER overwrite
+    // a newer terminal selectedRunRecord or re-enable Cancel/Steer.
+    resetDashboardState();
+    runStatus = "running";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    assert.equal(cancelBtn.hidden, false);
+    assert.equal(steerInput.disabled, false);
+    let releaseStaleList;
+    const staleListWait = new Promise((resolve) => {
+      releaseStaleList = resolve;
+    });
+    const prevFetchStaleActive = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs?limit=")) {
+        await staleListWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "run-m9-1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+          ],
+        };
+      }
+      return prevFetchStaleActive(url, initOpts);
+    };
+    const delayedRefresh = refreshAll(false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    globalThis.fetch = prevFetchStaleActive;
+    runStatus = "succeeded";
+    await selectRun("run-m9-1", false);
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    releaseStaleList();
+    await delayedRefresh;
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
+    assert.doesNotMatch(JSON.stringify(elements.get("run-list").children), /status-running/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+
+    // Reverse race: if selectRun()'s getRun() is delayed returning "running" while refreshAll()
+    // sees "succeeded", refreshAll() invalidates that in-flight selection and reloads terminal
+    // details so the delayed active response cannot restore Cancel/Steer or reconnect SSE.
+    resetDashboardState();
+    runStatus = "running";
+    await refreshAll(false);
+    let releaseSlowDetail;
+    const slowDetailWait = new Promise((resolve) => {
+      releaseSlowDetail = resolve;
+    });
+    const prevFetchSlowDetail = globalThis.fetch;
+    let delayedOnce = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (delayedOnce && s.endsWith("/api/v1/runs/run-m9-1")) {
+        delayedOnce = false;
+        await slowDetailWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }),
+        };
+      }
+      return prevFetchSlowDetail(url, initOpts);
+    };
+    const slowSelect = selectRun("run-m9-1", false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    runStatus = "succeeded";
+    await refreshAll(false);
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    releaseSlowDetail();
+    await slowSelect;
+    globalThis.fetch = prevFetchSlowDetail;
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+
+    // Ordering: if selectRun() clears selectedRunRecord while its terminal getRun() is in
+    // flight and a stale active listRuns snapshot resolves in that gap, the subsequent
+    // terminal detail resolution must update the sidebar status badge as well as the title.
+    resetDashboardState();
+    runStatus = "running";
+    await refreshAll(false);
+    let releaseStaleListGap;
+    const staleListGapWait = new Promise((resolve) => {
+      releaseStaleListGap = resolve;
+    });
+    let releaseTermDetailGap;
+    const termDetailGapWait = new Promise((resolve) => {
+      releaseTermDetailGap = resolve;
+    });
+    const prevFetchGap = globalThis.fetch;
+    let gapDetailOnce = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs?limit=")) {
+        await staleListGapWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "run-m9-1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+          ],
+        };
+      }
+      if (gapDetailOnce && s.endsWith("/api/v1/runs/run-m9-1")) {
+        gapDetailOnce = false;
+        await termDetailGapWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }),
+        };
+      }
+      return prevFetchGap(url, initOpts);
+    };
+    const gapRefresh = refreshAll(false);
+    const gapSelect = selectRun("run-m9-1", false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseStaleListGap();
+    await gapRefresh;
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+    releaseTermDetailGap();
+    await gapSelect;
+    globalThis.fetch = prevFetchGap;
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
+    assert.doesNotMatch(JSON.stringify(elements.get("run-list").children), /status-running/);
+
+    // Concurrent race: delayed selectRun() started BEFORE a newer refreshAll() that
+    // returns terminal status; the older active getRun() response must be ignored so
+    // terminal title, sidebar badge, and disabled Cancel/Steer controls stay intact.
+    resetDashboardState();
+    runStatus = "running";
+    await refreshAll(false);
+    let releaseStaleActiveDetail;
+    const staleActiveDetailWait = new Promise((resolve) => {
+      releaseStaleActiveDetail = resolve;
+    });
+    const prevFetchKnownTerm = globalThis.fetch;
+    let returnActiveOnce = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (returnActiveOnce && s.endsWith("/api/v1/runs/run-m9-1")) {
+        returnActiveOnce = false;
+        await staleActiveDetailWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }),
+        };
+      }
+      return prevFetchKnownTerm(url, initOpts);
+    };
+    const staleSelectAfterTerm = selectRun("run-m9-1", false);
+    runStatus = "succeeded";
+    await refreshAll(false);
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    releaseStaleActiveDetail();
+    await staleSelectAfterTerm;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    globalThis.fetch = prevFetchKnownTerm;
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
+    assert.doesNotMatch(JSON.stringify(elements.get("run-list").children), /status-running/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+
+    // Loop #35 regression A: active refreshAll() during a delayed selectRun() must NOT
+    // enable Cancel/Steer or populate gates while loading, and must NOT supersede the
+    // pending selectRun() detail response or suppress SSE connection.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    let releaseActiveSelect;
+    const activeSelectWait = new Promise((resolve) => {
+      releaseActiveSelect = resolve;
+    });
+    let sseRequested = false;
+    const prevFetchActiveOverlap = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1")) {
+        await activeSelectWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }),
+        };
+      }
+      if (s.includes("/api/v1/runs/run-m9-1/events") && s.includes("stream=1")) {
+        sseRequested = true;
+        return { ok: false, status: 404, text: async () => "no stream" };
+      }
+      return prevFetchActiveOverlap(url, initOpts);
+    };
+    const pendingActiveSelect = selectRun("run-m9-1", false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await refreshAll(false);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+    assert.match(JSON.stringify(elements.get("gates-list").children), /No gates for this scope/);
+    assert.doesNotMatch(JSON.stringify(elements.get("gates-list").children), /Approve/);
+    releaseActiveSelect();
+    await pendingActiveSelect;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    globalThis.fetch = prevFetchActiveOverlap;
+    assert.match(elements.get("active-run-title").textContent, /run-m9-1 · craft · running/);
+    assert.equal(cancelBtn.hidden, false);
+    assert.equal(cancelBtn.disabled, false);
+    assert.equal(steerInput.disabled, false);
+    assert.equal(steerSubmit.disabled, false);
+    assert.equal(sseRequested, true);
+
+    // Loop #35 regression B: refreshAll() started with delayed /api/v1/auth/me BEFORE a later
+    // selectRun() whose getRun() returns stale "running" still wins once refreshAll() sees
+    // "succeeded"; terminal title, sidebar badge, and disabled controls stay intact with no SSE.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    let releaseAuthGate;
+    const authGateWait = new Promise((resolve) => {
+      releaseAuthGate = resolve;
+    });
+    let releaseStaleRunningDetail;
+    const staleRunningDetailWait = new Promise((resolve) => {
+      releaseStaleRunningDetail = resolve;
+    });
+    let authDelayedOnce = true;
+    let staleRunningOnce = true;
+    let unexpectedSSE = false;
+    const prevFetchReversed = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (authDelayedOnce && s.includes("/api/v1/auth/me")) {
+        authDelayedOnce = false;
+        await authGateWait;
+      }
+      if (staleRunningOnce && s.endsWith("/api/v1/runs/run-m9-1")) {
+        staleRunningOnce = false;
+        await staleRunningDetailWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }),
+        };
+      }
+      if (s.includes("/api/v1/runs/run-m9-1/events") && s.includes("stream=1")) {
+        unexpectedSSE = true;
+        return { ok: false, status: 404, text: async () => "no stream" };
+      }
+      return prevFetchReversed(url, initOpts);
+    };
+    const authDelayedRefresh = refreshAll(false);
+    const laterStaleSelect = selectRun("run-m9-1", false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    runStatus = "succeeded";
+    releaseAuthGate();
+    await authDelayedRefresh;
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
+    assert.doesNotMatch(JSON.stringify(elements.get("run-list").children), /status-running/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    releaseStaleRunningDetail();
+    await laterStaleSelect;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    globalThis.fetch = prevFetchReversed;
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
+    assert.doesNotMatch(JSON.stringify(elements.get("run-list").children), /status-running/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+    assert.equal(unexpectedSSE, false);
+
+    // Bounded retry under persistent stale getRun() for a known-terminal run.
+    let staleGetRunCalls = 0;
+    let persistentRetrySSE = false;
+    const prevFetchPersistentStale = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1")) {
+        staleGetRunCalls++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }),
+        };
+      }
+      if (s.includes("/api/v1/runs/run-m9-1/events") && s.includes("stream=1")) {
+        persistentRetrySSE = true;
+        return { ok: false, status: 404, text: async () => "no stream" };
+      }
+      return prevFetchPersistentStale(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    globalThis.fetch = prevFetchPersistentStale;
+    assert.ok(staleGetRunCalls >= 1 && staleGetRunCalls <= 2, `expected bounded retries, got ${staleGetRunCalls}`);
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+    assert.equal(persistentRetrySSE, false);
+
+    // Loop #36 regression 1 (P1): if initial diff returns 404 before getRun() confirms
+    // succeeded, selectRun() performs one post-terminal reload and renders the final patch.
+    resetDashboardState();
+    role = "operator";
+    let diffCalls = 0;
+    const prevFetchDiffRace = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" }),
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/diff")) {
+        diffCalls++;
+        if (diffCalls === 1) {
+          return { ok: false, status: 404, text: async () => "" };
+        }
+        return { ok: true, status: 200, text: async () => "diff --git a/done.txt b/done.txt\n+post-terminal-patch\n" };
+      }
+      return prevFetchDiffRace(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    globalThis.fetch = prevFetchDiffRace;
+    assert.equal(diffCalls, 2);
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("diff-view").children), /post-terminal-patch/);
+
+    // Loop #36 regression 2 (P2): flat HTTP 200 Cancel Run response enforces monotonicity
+    // immediately even when the follow-up listRuns snapshot is delayed and stale-active.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    let releaseCancelFollowup;
+    const cancelFollowupWait = new Promise((resolve) => {
+      releaseCancelFollowup = resolve;
+    });
+    const prevFetchFlatCancel = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1/cancel")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "cancelled", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" }),
+        };
+      }
+      if (s.includes("/api/v1/runs?limit=")) {
+        await cancelFollowupWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: "run-m9-1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }],
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "cancelled", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" }),
+        };
+      }
+      return prevFetchFlatCancel(url, initOpts);
+    };
+    const flatCancelPromise = cancelBtn.listeners.get("click")();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-cancelled/);
+    releaseCancelFollowup();
+    await flatCancelPromise;
+    globalThis.fetch = prevFetchFlatCancel;
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-cancelled/);
+    assert.doesNotMatch(JSON.stringify(elements.get("run-list").children), /status-running/);
+
+    // Loop #36 regression 3 (P2): if selectRun() fails on /diff HTTP 500 after getRun()
+    // confirmed terminal status, an overlapping stale-active refresh must not regress it.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    const prevFetchPartialFail = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" }),
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/diff")) {
+        return { ok: false, status: 500, text: async () => "diff boom" };
+      }
+      if (s.includes("/api/v1/runs?limit=")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: "run-m9-1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }],
+        };
+      }
+      return prevFetchPartialFail(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    await refreshAll(false);
+    globalThis.fetch = prevFetchPartialFail;
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
+    assert.doesNotMatch(JSON.stringify(elements.get("run-list").children), /status-running/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(cancelBtn.disabled, true);
+    assert.equal(steerInput.disabled, true);
+    assert.equal(steerSubmit.disabled, true);
+
+    // Loop #36 regression 4 (P2): delayed refreshAll() that captured a pending gate while
+    // selectRun() was loading must NOT overwrite the approved gate once selectRun() finishes.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    let releaseDelayedRefreshGates;
+    const delayedRefreshGatesWait = new Promise((resolve) => {
+      releaseDelayedRefreshGates = resolve;
+    });
+    let releaseSelectApprovedGate;
+    const selectApprovedGateWait = new Promise((resolve) => {
+      releaseSelectApprovedGate = resolve;
+    });
+    let gateReqCount = 0;
+    const prevFetchGateRace = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/gates?run_id=run-m9-1")) {
+        gateReqCount++;
+        if (gateReqCount === 1) {
+          await selectApprovedGateWait;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [{ id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "approved", reason: "approved in detail", resolved_by: "alice" }],
+          };
+        }
+        await delayedRefreshGatesWait;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "stale pending from refresh" }],
+        };
+      }
+      return prevFetchGateRace(url, initOpts);
+    };
+    const selectApprovedP = selectRun("run-m9-1", false);
+    const delayedRefreshP = refreshAll(false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseSelectApprovedGate();
+    await selectApprovedP;
+    assert.match(JSON.stringify(elements.get("gates-list").children), /approved/);
+    assert.doesNotMatch(JSON.stringify(elements.get("gates-list").children), /Approve/);
+    releaseDelayedRefreshGates();
+    await delayedRefreshP;
+    globalThis.fetch = prevFetchGateRace;
+    assert.match(JSON.stringify(elements.get("gates-list").children), /approved/);
+    assert.doesNotMatch(JSON.stringify(elements.get("gates-list").children), /Approve/);
+    assert.doesNotMatch(JSON.stringify(elements.get("gates-list").children), /Reject/);
+
+    // Loop #36 regression 5 (P2): approving a benchmark-linked gate through the run panel
+    // updates cached benchmark gate state so subsequent auth syncs never restore Approve Gate.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    await selectBenchmark("bench-m9-1", false);
+    assert.match(JSON.stringify(elements.get("bench-compare").children), /Approve Gate/);
+    const prevFetchBenchGateSync = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/gates/gate-1/approve")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "approved", resolved_by: "web-reviewer" }),
+        };
+      }
+      if (s.includes("/api/v1/gates?run_id=run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "approved", resolved_by: "web-reviewer" }],
+        };
+      }
+      return prevFetchBenchGateSync(url, initOpts);
+    };
+    const runGateCard = elements.get("gates-list").children[0];
+    const runGateActions = runGateCard.children[runGateCard.children.length - 1];
+    const runApproveBtn = runGateActions.children.find((c) => c.textContent === "Approve");
+    await runApproveBtn.listeners.get("click")();
+    globalThis.fetch = prevFetchBenchGateSync;
+    const benchAfterRunApprove = JSON.stringify(elements.get("bench-compare").children);
+    assert.match(benchAfterRunApprove, /Gate gate-1: approved/);
+    assert.doesNotMatch(benchAfterRunApprove, /Approve Gate/);
+    assert.doesNotMatch(benchAfterRunApprove, /Reject Gate/);
+
+    // Loop #36 regression 6 (P3): active refresh updates title when status advances pending -> running.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "pending";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    assert.match(elements.get("active-run-title").textContent, /pending/);
+    runStatus = "running";
+    await refreshAll(false);
+    assert.match(elements.get("active-run-title").textContent, /running/);
+    assert.doesNotMatch(elements.get("active-run-title").textContent, /pending/);
+
+    // Loop #37 regression 1 (P2): approving a gate from the run panel while selectBenchmark()
+    // is awaiting variant diffs must NOT let the delayed benchmark snapshot restore Approve Gate.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "succeeded";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    let releaseSlowBenchDiff;
+    let slowBenchDiffStarted;
+    const slowBenchDiffWait = new Promise((resolve) => {
+      releaseSlowBenchDiff = resolve;
+    });
+    const slowBenchDiffReady = new Promise((resolve) => {
+      slowBenchDiffStarted = resolve;
+    });
+    const prevFetchSlowBenchGate = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/variants/")) {
+        slowBenchDiffStarted();
+        await slowBenchDiffWait;
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/gates/gate-1/approve")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "gate-1", decision: "approved", resolved_by: "web-reviewer" }),
+        };
+      }
+      if (s.includes("/api/v1/gates?run_id=run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "approved", resolved_by: "web-reviewer" }],
+        };
+      }
+      return prevFetchSlowBenchGate(url, initOpts);
+    };
+    const slowBenchPromise = selectBenchmark("bench-m9-1", false);
+    await slowBenchDiffReady;
+    const gateCardInFlight = elements.get("gates-list").children[0];
+    const gateActionsInFlight = gateCardInFlight.children[gateCardInFlight.children.length - 1];
+    const approveInFlightBtn = gateActionsInFlight.children.find((c) => c.textContent === "Approve");
+    await approveInFlightBtn.listeners.get("click")();
+    releaseSlowBenchDiff();
+    await slowBenchPromise;
+    globalThis.fetch = prevFetchSlowBenchGate;
+    const benchAfterInFlightApprove = JSON.stringify(elements.get("bench-compare").children);
+    assert.match(benchAfterInFlightApprove, /Gate gate-1: approved/);
+    assert.doesNotMatch(benchAfterInFlightApprove, /Approve Gate/);
+    assert.doesNotMatch(benchAfterInFlightApprove, /Reject Gate/);
+
+    // Loop #37 regression 2 (P2): if refreshAll() fails (e.g. /workers HTTP 500) right after
+    // approving a gate, both run panel and benchmark panel must stay approved without actions.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    await selectBenchmark("bench-m9-1", false);
+    const prevFetchRefreshFailGate = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/gates/gate-1/approve")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "gate-1", decision: "approved", resolved_by: "web-reviewer" }),
+        };
+      }
+      if (s.endsWith("/api/v1/workers")) {
+        return { ok: false, status: 500, text: async () => "workers outage" };
+      }
+      return prevFetchRefreshFailGate(url, initOpts);
+    };
+    const gateCardFailRefresh = elements.get("gates-list").children[0];
+    const gateActionsFailRefresh = gateCardFailRefresh.children[gateCardFailRefresh.children.length - 1];
+    const approveFailRefreshBtn = gateActionsFailRefresh.children.find((c) => c.textContent === "Approve");
+    await approveFailRefreshBtn.listeners.get("click")();
+    globalThis.fetch = prevFetchRefreshFailGate;
+    const runGatesAfterRefreshFail = JSON.stringify(elements.get("gates-list").children);
+    assert.match(runGatesAfterRefreshFail, /approved/);
+    assert.doesNotMatch(runGatesAfterRefreshFail, /Approve/);
+    assert.doesNotMatch(runGatesAfterRefreshFail, /Reject/);
+    const benchAfterRefreshFail = JSON.stringify(elements.get("bench-compare").children);
+    assert.match(benchAfterRefreshFail, /Gate gate-1: approved/);
+    assert.doesNotMatch(benchAfterRefreshFail, /Approve Gate/);
+    assert.doesNotMatch(benchAfterRefreshFail, /Reject Gate/);
+
+    // Loop #38 regression (P2): >500 gates must NOT evict an approved gate while
+    // selectBenchmark() is awaiting variant diffs and the operator switches runs.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "succeeded";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    const manyPendingGates = Array.from({ length: 500 }, (_, i) => ({
+      id: `gate-extra-${i}`,
+      run_id: "run-other-gate",
+      kind: "taste",
+      decision: "pending",
+      reason: "extra",
+      created_at: "2026-12-19T00:00:00Z",
+    }));
+    manyPendingGates.push({
+      id: "gate-1",
+      run_id: "run-m9-1",
+      kind: "taste",
+      decision: "pending",
+      reason: "review",
+      created_at: "2026-12-19T00:00:00Z",
+    });
+    let releaseManyBenchDiff;
+    let manyBenchDiffStarted;
+    const manyBenchDiffWait = new Promise((resolve) => {
+      releaseManyBenchDiff = resolve;
+    });
+    const manyBenchDiffReady = new Promise((resolve) => {
+      manyBenchDiffStarted = resolve;
+    });
+    const prevFetchManyGates = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/gates")) {
+        return { ok: true, status: 200, json: async () => manyPendingGates };
+      }
+      if (s.includes("/variants/")) {
+        manyBenchDiffStarted();
+        await manyBenchDiffWait;
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/gates/gate-1/approve")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "gate-1", decision: "approved", resolved_by: "web-reviewer" }),
+        };
+      }
+      if (s.includes("/api/v1/gates?run_id=run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "approved", resolved_by: "web-reviewer" }],
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-other-gate")) {
+        return { ok: true, status: 200, json: async () => ({ id: "run-other-gate", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }) };
+      }
+      if (s.endsWith("/api/v1/runs/run-other-gate/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/runs/run-other-gate/")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      return prevFetchManyGates(url, initOpts);
+    };
+    const manyBenchPromise = selectBenchmark("bench-m9-1", false);
+    await manyBenchDiffReady;
+    const manyGateCard = elements.get("gates-list").children[0];
+    const manyGateActions = manyGateCard.children[manyGateCard.children.length - 1];
+    const manyApproveBtn = manyGateActions.children.find((c) => c.textContent === "Approve");
+    await manyApproveBtn.listeners.get("click")();
+    await selectRun("run-other-gate", false);
+    releaseManyBenchDiff();
+    await manyBenchPromise;
+    globalThis.fetch = prevFetchManyGates;
+    const benchAfterManyGates = JSON.stringify(elements.get("bench-compare").children);
+    assert.match(benchAfterManyGates, /Gate gate-1: approved/);
+    assert.doesNotMatch(benchAfterManyGates, /Approve Gate/);
+    assert.doesNotMatch(benchAfterManyGates, /Reject Gate/);
+
+    // Loop #41 regression (P2): when selecting an uncached terminal run triggers a post-terminal
+    // reload and that second request fails with HTTP 500, confirmed transcript/diff stay visible.
+    resetDashboardState();
+    role = "operator";
+    let termReloadDiffCalls = 0;
+    const prevFetchPostTerm500 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" }),
+        };
+      }
+      if (s.includes("/api/v1/runs/run-m9-1/events")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ seq: 1, run_id: "run-m9-1", type: "run.completed", summary: "ev-initial", ts: "2026-12-19T00:00:01Z" }],
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/diff")) {
+        termReloadDiffCalls++;
+        if (termReloadDiffCalls === 1) {
+          return { ok: true, status: 200, text: async () => "diff --git a/init.txt b/init.txt\n+initial-patch\n" };
+        }
+        return { ok: false, status: 500, text: async () => "retry diff outage" };
+      }
+      return prevFetchPostTerm500(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    globalThis.fetch = prevFetchPostTerm500;
+    assert.equal(termReloadDiffCalls, 2);
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("transcript-view").children), /ev-initial/);
+    assert.match(JSON.stringify(elements.get("diff-view").children), /initial-patch/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.match(elements.get("status-notice").textContent, /Failed to refresh run run-m9-1/);
+
+    // Loop #42 regression 1 (P2): publication-only HTTP 500 on post-terminal reload preserves
+    // the confirmed receipt instead of replacing it with an empty error state.
+    resetDashboardState();
+    role = "operator";
+    let termReloadPubCalls = 0;
+    const prevFetchPostTermPub500 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-m9-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" }),
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+        termReloadPubCalls++;
+        if (termReloadPubCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              { id: "pub-init-1", run_id: "run-m9-1", mode: "craft", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/1", base_branch: "main", base_commit: "abc12345", intent_digest: "a".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" },
+            ],
+          };
+        }
+        return { ok: false, status: 500, text: async () => "publications outage" };
+      }
+      return prevFetchPostTermPub500(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    globalThis.fetch = prevFetchPostTermPub500;
+    assert.equal(termReloadPubCalls, 2);
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-init-1/);
+    assert.match(elements.get("status-notice").textContent, /Failed to refresh publications for run run-m9-1/);
+
+    // Loop #42 regression 2 (P2): refreshAll() observing terminal transition and triggering a
+    // failing detail reload preserves previously confirmed transcript, diff, and publications.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    await refreshAll(false);
+    const prevFetchRefreshTerm500 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-m9-1/events") && !s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ seq: 1, run_id: "run-m9-1", type: "progress", summary: "kept-ev", ts: "2026-12-19T00:00:00Z" }],
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/diff")) {
+        return { ok: true, status: 200, text: async () => "diff --git a/kept.txt b/kept.txt\n+kept-diff\n" };
+      }
+      return prevFetchRefreshTerm500(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    assert.match(JSON.stringify(elements.get("transcript-view").children), /kept-ev/);
+    assert.match(JSON.stringify(elements.get("diff-view").children), /kept-diff/);
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-run-1/);
+    runStatus = "succeeded";
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/diff")) {
+        return { ok: false, status: 500, text: async () => "transient diff failure" };
+      }
+      return prevFetchRefreshTerm500(url, initOpts);
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchRefreshTerm500;
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("transcript-view").children), /kept-ev/);
+    assert.match(JSON.stringify(elements.get("diff-view").children), /kept-diff/);
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-run-1/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.match(elements.get("status-notice").textContent, /Failed to refresh run run-m9-1/);
+
+    // Loop #80 regression: once /diff recovers, the next refreshAll() reloads final terminal details.
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/diff")) {
+        return { ok: true, status: 200, text: async () => "diff --git a/final b/final\n+final-patch\n" };
+      }
+      return prevFetchRefreshTerm500(url, initOpts);
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchRefreshTerm500;
+    assert.match(JSON.stringify(elements.get("diff-view").children), /final-patch/);
+
+    // Loop #43 regression (P2): explicitly clicking the already-selected terminal sidebar item
+    // preserves confirmed transcript, diff, and publications on publication-only or detail HTTP 500.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "succeeded";
+    await refreshAll(false);
+    const prevFetchSidebarReselect = globalThis.fetch;
+    const withKeptData = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-m9-1/events") && !s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ seq: 1, run_id: "run-m9-1", type: "run.completed", summary: "kept-click-ev", ts: "2026-12-19T00:00:01Z" }],
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/diff")) {
+        return { ok: true, status: 200, text: async () => "diff --git a/click.txt b/click.txt\n+kept-click-diff\n" };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "pub-click-1", run_id: "run-m9-1", mode: "craft", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/1", base_branch: "main", base_commit: "abc12345", intent_digest: "a".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" },
+          ],
+        };
+      }
+      return prevFetchSidebarReselect(url, initOpts);
+    };
+    globalThis.fetch = withKeptData;
+    await selectRun("run-m9-1", false);
+    assert.match(JSON.stringify(elements.get("transcript-view").children), /kept-click-ev/);
+    assert.match(JSON.stringify(elements.get("diff-view").children), /kept-click-diff/);
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-click-1/);
+    const getSidebarBtn = () => elements.get("run-list").children[0];
+    // Click 1: publication-only HTTP 500.
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+        return { ok: false, status: 500, text: async () => "pubs 500" };
+      }
+      return withKeptData(url, initOpts);
+    };
+    getSidebarBtn().listeners.get("click")();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-click-1/);
+    assert.match(elements.get("status-notice").textContent, /Failed to refresh publications for run run-m9-1/);
+    // Click 2: /diff HTTP 500.
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/diff")) {
+        return { ok: false, status: 500, text: async () => "diff 500" };
+      }
+      return withKeptData(url, initOpts);
+    };
+    getSidebarBtn().listeners.get("click")();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    globalThis.fetch = prevFetchSidebarReselect;
+    assert.match(elements.get("active-run-title").textContent, /succeeded/);
+    assert.match(JSON.stringify(elements.get("transcript-view").children), /kept-click-ev/);
+    assert.match(JSON.stringify(elements.get("diff-view").children), /kept-click-diff/);
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-click-1/);
+    assert.equal(cancelBtn.hidden, true);
+    assert.equal(steerInput.disabled, true);
+    assert.match(elements.get("status-notice").textContent, /Failed to refresh run run-m9-1/);
+
+    // Loop #44 regression (P2): switching All Runs -> Selected Run while the scope request is
+    // pending and then reselecting the same terminal run with a publication HTTP 500 must NOT
+    // retain All Runs receipts from another run under Selected Run scope.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "succeeded";
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    // Toggle to All Runs (renders pub-all-1 belonging to run-other).
+    await pubToggle.listeners.get("click")();
+    assert.equal(pubToggle.textContent, "Scope: All Runs");
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-all-1/);
+    let releasePendingRunScope;
+    const pendingRunScopeWait = new Promise((resolve) => {
+      releasePendingRunScope = resolve;
+    });
+    const prevFetchScopeLeak = globalThis.fetch;
+    let firstScopeRunReq = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+        if (firstScopeRunReq) {
+          firstScopeRunReq = false;
+          await pendingRunScopeWait;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              { id: "pub-run-1", run_id: "run-m9-1", mode: "craft", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/1", base_branch: "main", base_commit: "abc12345", intent_digest: "a".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" },
+            ],
+          };
+        }
+        return { ok: false, status: 500, text: async () => "pubs outage" };
+      }
+      return prevFetchScopeLeak(url, initOpts);
+    };
+    const scopeToRunPromise = pubToggle.listeners.get("click")();
+    assert.equal(pubToggle.textContent, "Scope: Selected Run");
+    // Stale All Runs receipts must disappear immediately while the Selected Run fetch is pending.
+    const pubsWhileScopePending = JSON.stringify(elements.get("publications-list").children);
+    assert.doesNotMatch(pubsWhileScopePending, /pub-all-1/);
+    assert.doesNotMatch(pubsWhileScopePending, /run-other/);
+    assert.match(pubsWhileScopePending, /Loading run publications/);
+    await selectRun("run-m9-1", false);
+    releasePendingRunScope();
+    await scopeToRunPromise;
+    globalThis.fetch = prevFetchScopeLeak;
+    const pubsAfterScopeLeakAttempt = JSON.stringify(elements.get("publications-list").children);
+    assert.doesNotMatch(pubsAfterScopeLeakAttempt, /pub-all-1/);
+    assert.doesNotMatch(pubsAfterScopeLeakAttempt, /run-other/);
+    assert.match(pubsAfterScopeLeakAttempt, /Failed to load publications/);
+
+    // Loop #51 regression (P3): published PR with requested draft=true and pr_draft=false
+    // must NOT display "(draft)".
+    const prevFetchReadyPR = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: "pub-ready-1",
+              run_id: "run-m9-1",
+              mode: "craft",
+              publisher: "github",
+              repo: "org/repo",
+              remote: "origin",
+              head_branch: "oap/1",
+              base_branch: "main",
+              base_commit: "abc12345",
+              commit_sha: "def67890",
+              intent_digest: "b".repeat(64),
+              state: "published",
+              draft: true,
+              pr_draft: false,
+              pr_id: "42",
+              pr_number: 42,
+              pr_url: "https://github.com/org/repo/pull/42",
+              created_at: "2026-12-19T00:00:00Z",
+              updated_at: "2026-12-19T00:00:01Z",
+            },
+          ],
+        };
+      }
+      return prevFetchReadyPR(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    globalThis.fetch = prevFetchReadyPR;
+    const readyPRText = JSON.stringify(elements.get("publications-list").children);
+    assert.match(readyPRText, /PR 42/);
+    assert.doesNotMatch(readyPRText, /\(draft\)/);
+
+    // Loop #53 regression (P3): published PR receipt with only pr_id (empty pr_url)
+    // must still display PR receipt identifier.
+    const prevFetchPRIDOnly = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: "pub-prid-only-1",
+              run_id: "run-m9-1",
+              mode: "craft",
+              publisher: "github",
+              repo: "org/repo",
+              remote: "origin",
+              head_branch: "oap/1",
+              base_branch: "main",
+              base_commit: "abc12345",
+              commit_sha: "def67890",
+              intent_digest: "c".repeat(64),
+              state: "published",
+              draft: false,
+              pr_draft: false,
+              pr_id: "77",
+              pr_number: 77,
+              pr_url: "",
+              created_at: "2026-12-19T00:00:00Z",
+              updated_at: "2026-12-19T00:00:01Z",
+            },
+          ],
+        };
+      }
+      return prevFetchPRIDOnly(url, initOpts);
+    };
+    await selectRun("run-m9-1", false);
+    globalThis.fetch = prevFetchPRIDOnly;
+    const prIDOnlyText = JSON.stringify(elements.get("publications-list").children);
+    assert.match(prIDOnlyText, /PR receipt: 77/);
+
+    // Loop #49 regression (P2): same scenario followed by HTTP 500 on run details
+    // must also clear stale All Runs receipts instead of preserving them under Selected Run.
+    await pubToggle.listeners.get("click")(); // -> All Runs
+    assert.equal(pubToggle.textContent, "Scope: All Runs");
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-all-1/);
+    let releasePendingRunScope2;
+    const pendingRunScopeWait2 = new Promise((resolve) => {
+      releasePendingRunScope2 = resolve;
+    });
+    const prevFetchScopeDetails500 = globalThis.fetch;
+    let firstScopeRunReq2 = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1/publications") && firstScopeRunReq2) {
+        firstScopeRunReq2 = false;
+        await pendingRunScopeWait2;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "pub-run-1", run_id: "run-m9-1", mode: "craft", publisher: "git-local", repo: "org/repo", remote: "r", head_branch: "oap/1", base_branch: "main", base_commit: "abc12345", intent_digest: "a".repeat(64), state: "published", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" },
+          ],
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1")) {
+        return { ok: false, status: 500, text: async () => "run details outage" };
+      }
+      return prevFetchScopeDetails500(url, initOpts);
+    };
+    const scopeToRunPromise2 = pubToggle.listeners.get("click")();
+    assert.equal(pubToggle.textContent, "Scope: Selected Run");
+    await selectRun("run-m9-1", false);
+    releasePendingRunScope2();
+    await scopeToRunPromise2;
+    globalThis.fetch = prevFetchScopeDetails500;
+    const pubsAfterDetails500 = JSON.stringify(elements.get("publications-list").children);
+    assert.doesNotMatch(pubsAfterDetails500, /pub-all-1/);
+    assert.doesNotMatch(pubsAfterDetails500, /run-other/);
+    assert.match(pubsAfterDetails500, /Failed to load publications/);
+
+    // Loop #53 regression (P2): opening a benchmark directly (no selectedRunId) must load
+    // fleet-wide gates from /api/v1/gates rather than replacing the panel with an empty list.
+    resetDashboardState();
+    role = "operator";
+    const prevFetchBenchGates = globalThis.fetch;
+    let sawFleetGatesReq = false;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/gates")) {
+        sawFleetGatesReq = true;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: "gate-fleet-1",
+              run_id: "run-m9-1",
+              kind: "publish",
+              action: "publish",
+              status: "pending",
+              reason: "fleet approval needed",
+              created_at: "2026-12-19T00:00:00Z",
+            },
+          ],
+        };
+      }
+      return prevFetchBenchGates(url, initOpts);
+    };
+    await selectBenchmark("bench-m9-1", false);
+    await refreshAll(false);
+    globalThis.fetch = prevFetchBenchGates;
+    assert.equal(sawFleetGatesReq, true);
+    const benchGatesText = JSON.stringify(elements.get("gates-list").children);
+    assert.match(benchGatesText, /fleet approval needed/);
+
+    // Loop #59 regression (P2): reselecting the same pending run preserves typed resolution
+    // notes, and refreshAll() refreshes benchmark gates even when selectedRunId differs
+    // from the displayed benchmark's source_run_id.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "pending";
+    let gateOtherApproved = false;
+    const prevFetchLoop59 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/gates")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "gate-other", run_id: "run-other", kind: "taste", decision: gateOtherApproved ? "approved" : "pending" },
+          ],
+        };
+      }
+      if (s.endsWith("/api/v1/gates?run_id=run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "awaiting approval" },
+          ],
+        };
+      }
+      if (s.endsWith("/api/v1/benchmarks/bench-m9-1")) {
+        const base = await (await prevFetchLoop59(url, initOpts)).json();
+        base.source_run_id = "run-other";
+        base.variants[0].gate_id = "gate-other";
+        return { ok: true, status: 200, json: async () => base };
+      }
+      return prevFetchLoop59(url, initOpts);
+    };
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    await selectBenchmark("bench-m9-1", false);
+    const pendingNoteBeforeReselect = elements.get("gates-list").children[0].children.find((c) => c.className === "gate-note-input");
+    assert.ok(pendingNoteBeforeReselect, "expected pending gate-note-input before reselect");
+    pendingNoteBeforeReselect.value = "draft";
+    gateOtherApproved = true;
+    await selectRun("run-m9-1", false);
+    await refreshAll(false);
+    globalThis.fetch = prevFetchLoop59;
+    const pendingNoteAfterReselect = elements.get("gates-list").children[0].children.find((c) => c.className === "gate-note-input");
+    assert.equal(pendingNoteAfterReselect, pendingNoteBeforeReselect);
+    assert.equal(pendingNoteAfterReselect.value, "draft");
+    const benchCompareAfterRefresh = JSON.stringify(elements.get("bench-compare").children);
+    assert.doesNotMatch(benchCompareAfterRefresh, /Approve Gate/);
+    assert.doesNotMatch(benchCompareAfterRefresh, /Reject Gate/);
+
+    // Loop #60 regression (P2): verify BOTH benchmark and run panels reconcile symmetrically
+    // when fleet and scoped gate responses disagree on the same gate bound to bench-m9-1.
+    for (const tc of [
+      { name: "fleet_approved_scoped_pending", fleetDecision: "approved", scopedDecision: "pending" },
+      { name: "scoped_approved_fleet_pending", fleetDecision: "pending", scopedDecision: "approved" },
+    ]) {
+      resetDashboardState();
+      role = "operator";
+      runStatus = "pending";
+      let resolvedNow = false;
+      const prevFetchLoop60 = globalThis.fetch;
+      globalThis.fetch = async (url, initOpts) => {
+        const s = String(url);
+        if (s.endsWith("/api/v1/gates")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              {
+                id: "gate-1",
+                run_id: "run-m9-1",
+                kind: "taste",
+                decision: resolvedNow ? tc.fleetDecision : "pending",
+                resolved_by: resolvedNow && tc.fleetDecision === "approved" ? "other-op" : undefined,
+              },
+            ],
+          };
+        }
+        if (s.endsWith("/api/v1/gates?run_id=run-m9-1")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              {
+                id: "gate-1",
+                run_id: "run-m9-1",
+                kind: "taste",
+                decision: resolvedNow ? tc.scopedDecision : "pending",
+                resolved_by: resolvedNow && tc.scopedDecision === "approved" ? "other-op" : undefined,
+              },
+            ],
+          };
+        }
+        return prevFetchLoop60(url, initOpts);
+      };
+      await refreshAll(false);
+      await selectRun("run-m9-1", false);
+      await selectBenchmark("bench-m9-1", false);
+      assert.match(JSON.stringify(elements.get("bench-compare").children), /Approve Gate/, tc.name);
+      assert.match(JSON.stringify(elements.get("gates-list").children), /"Approve"/, tc.name);
+      resolvedNow = true;
+      await refreshAll(false);
+      globalThis.fetch = prevFetchLoop60;
+      const benchAfter = JSON.stringify(elements.get("bench-compare").children);
+      const runAfter = JSON.stringify(elements.get("gates-list").children);
+      assert.match(benchAfter, /approved/, tc.name);
+      assert.doesNotMatch(benchAfter, /Approve Gate/, tc.name);
+      assert.doesNotMatch(benchAfter, /Reject Gate/, tc.name);
+      assert.match(runAfter, /approved/, tc.name);
+      assert.doesNotMatch(runAfter, /"Approve"/, tc.name);
+      assert.doesNotMatch(runAfter, /"Reject"/, tc.name);
+    }
+
+    // Loop #62 regression (P2): when concurrent same-run reselection completes during an in-flight
+    // refreshAll() (making selectionStable=false), newly resolved gate decisions learned by
+    // refreshAll() must still rerender #gates-list to remove Approve/Reject buttons.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    let releaseLoop62Refresh;
+    let loop62RefreshStarted;
+    const loop62RefreshWait = new Promise((resolve) => {
+      releaseLoop62Refresh = resolve;
+    });
+    const loop62RefreshReady = new Promise((resolve) => {
+      loop62RefreshStarted = resolve;
+    });
+    let delayLoop62Refresh = false;
+    const prevFetchLoop62 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/gates?run_id=run-m9-1")) {
+        if (delayLoop62Refresh) {
+          delayLoop62Refresh = false;
+          loop62RefreshStarted();
+          await loop62RefreshWait;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              { id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "approved", resolved_by: "other-op" },
+            ],
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "gate-1", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "still pending" },
+          ],
+        };
+      }
+      return prevFetchLoop62(url, initOpts);
+    };
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    delayLoop62Refresh = true;
+    const loop62RefreshPromise = refreshAll(false);
+    await loop62RefreshReady;
+    await selectRun("run-m9-1", false);
+    releaseLoop62Refresh();
+    await loop62RefreshPromise;
+    globalThis.fetch = prevFetchLoop62;
+    const runGatesLoop62 = JSON.stringify(elements.get("gates-list").children);
+    assert.match(runGatesLoop62, /approved/);
+    assert.doesNotMatch(runGatesLoop62, /"Approve"/);
+    assert.doesNotMatch(runGatesLoop62, /"Reject"/);
+
+    // Loop #73 regressions:
+    // (1) Reselecting a non-terminal run during a transient /diff HTTP 500 preserves pending gate
+    // cards and the operator's unsaved note draft.
+    // (2) refreshAll() preserves confirmed run-scoped publication receipts on HTTP 500.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    let failDiffOnce = false;
+    let failRunPubsOnce = false;
+    const prevFetchLoop73 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (failDiffOnce && s.endsWith("/api/v1/runs/run-m9-1/diff")) {
+        failDiffOnce = false;
+        return { ok: false, status: 500, text: async () => "diff outage" };
+      }
+      if (s.endsWith("/api/v1/gates?run_id=run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "gate-loop73", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "review draft" },
+          ],
+        };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+        if (failRunPubsOnce) {
+          failRunPubsOnce = false;
+          return { ok: false, status: 500, text: async () => "pubs outage" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: "pub-loop73-1",
+              run_id: "run-m9-1",
+              mode: "craft",
+              publisher: "git-local",
+              repo: "org/repo",
+              remote: "r",
+              head_branch: "oap/l73",
+              base_branch: "main",
+              base_commit: "abc12345",
+              intent_digest: "9".repeat(64),
+              state: "published",
+              pr_id: "73",
+              created_at: "2026-12-20T00:00:00Z",
+              updated_at: "2026-12-20T00:01:00Z",
+            },
+          ],
+        };
+      }
+      return prevFetchLoop73(url, initOpts);
+    };
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    const noteBefore73 = elements.get("gates-list").children[0].children.find((c) => c.className === "gate-note-input");
+    assert.ok(noteBefore73, "expected pending gate-note-input before transient diff 500");
+    noteBefore73.value = "draft";
+    failDiffOnce = true;
+    await selectRun("run-m9-1", false);
+    const noteAfter73 = elements.get("gates-list").children[0].children.find((c) => c.className === "gate-note-input");
+    assert.equal(noteAfter73, noteBefore73);
+    assert.equal(noteAfter73.value, "draft");
+    await selectRun("run-m9-1", false);
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-loop73-1/);
+    failRunPubsOnce = true;
+    await refreshAll(false);
+    globalThis.fetch = prevFetchLoop73;
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-loop73-1/);
+    assert.match(elements.get("status-notice").textContent, /Failed to refresh publications for run run-m9-1/);
+
+    // Loop #74 regressions:
+    // (1) refreshAll() must keep Cancel disabled while a cancel request is in flight so a
+    // second click cannot issue a duplicate cancellation request.
+    // (2) Transient /auth/me HTTP 500 fails closed to viewer mode yet preserves unsaved
+    // gate note drafts once operator auth recovers, and resetDashboardState() clears them.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    let cancelCalls = 0;
+    let releaseCancelReq;
+    const cancelReqWait = new Promise((resolve) => {
+      releaseCancelReq = resolve;
+    });
+    let failAuthOnce = false;
+    const prevFetchLoop74 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (failAuthOnce && s.includes("/api/v1/auth/me")) {
+        failAuthOnce = false;
+        return { ok: false, status: 500, text: async () => "auth outage" };
+      }
+      if (s.endsWith("/api/v1/runs/run-m9-1/cancel") && initOpts?.method === "POST") {
+        cancelCalls++;
+        await cancelReqWait;
+        return { ok: true, status: 202, json: async () => ({ run_id: "run-m9-1", cancel_requested: true, http_status: 202 }) };
+      }
+      if (s.endsWith("/api/v1/gates?run_id=run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "gate-loop74", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "draft across auth outage" },
+          ],
+        };
+      }
+      return prevFetchLoop74(url, initOpts);
+    };
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    const firstCancel = cancelBtn.listeners.get("click")();
+    await refreshAll(false);
+    assert.equal(cancelBtn.disabled, true);
+    await cancelBtn.listeners.get("click")();
+    assert.equal(cancelCalls, 1);
+    releaseCancelReq();
+    await firstCancel;
+
+    const noteBefore74 = elements.get("gates-list").children[0].children.find((c) => c.className === "gate-note-input");
+    assert.ok(noteBefore74, "expected pending gate-note-input before transient auth 500");
+    noteBefore74.value = "draft";
+    failAuthOnce = true;
+    await refreshAll(false);
+    assert.match(JSON.stringify(elements.get("gates-list").children), /Read-only viewer role/);
+    await refreshAll(false);
+    const noteAfter74 = elements.get("gates-list").children[0].children.find((c) => c.className === "gate-note-input");
+    assert.ok(noteAfter74, "expected operator gate-note-input after auth recovery");
+    assert.equal(noteAfter74.value, "draft");
+
+    resetDashboardState();
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    const noteAfterReset74 = elements.get("gates-list").children[0].children.find((c) => c.className === "gate-note-input");
+    assert.equal(noteAfterReset74.value, "");
+    globalThis.fetch = prevFetchLoop74;
+
+    // Loop #77 regression: if a benchmark's referenced gate was missing from the initial
+    // selectBenchmark() snapshot, a later refreshAll() returning that gate adds approval controls.
+    resetDashboardState();
+    role = "operator";
+    let includeLateGate77 = false;
+    const prevFetchLoop77 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/benchmarks/bench-m9-1")) {
+        const base = await (await prevFetchLoop77(url, initOpts)).json();
+        base.variants[0].gate_id = "gate-late-77";
+        return { ok: true, status: 200, json: async () => base };
+      }
+      if (s.endsWith("/api/v1/gates")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () =>
+            includeLateGate77
+              ? [{ id: "gate-late-77", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "late gate" }]
+              : [],
+        };
+      }
+      return prevFetchLoop77(url, initOpts);
+    };
+    await refreshAll(false);
+    await selectBenchmark("bench-m9-1", false);
+    assert.doesNotMatch(JSON.stringify(elements.get("bench-compare").children), /Approve Gate/);
+    includeLateGate77 = true;
+    await refreshAll(false);
+    globalThis.fetch = prevFetchLoop77;
+    const benchAfterLateGate = JSON.stringify(elements.get("bench-compare").children);
+    assert.match(benchAfterLateGate, /Approve Gate/);
+    assert.match(benchAfterLateGate, /Reject Gate/);
+
+    // Loop #79 regressions:
+    // (1) HTTP 401 clears any stale bearer token from sessionStorage so OIDC sign-in recovery
+    // is not shadowed by the expired Authorization header.
+    // (2) syncSelectedRunStatus() updates active title and sidebar when a pending run starts running.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "pending";
+    const prevFetchLoop79 = globalThis.fetch;
+    let streamController79;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("stream=1")) {
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              streamController79 = c;
+            },
+          }),
+        );
+      }
+      return prevFetchLoop79(url, initOpts);
+    };
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    assert.match(elements.get("active-run-title").textContent, /pending/);
+    runStatus = "running";
+    // Leave SSE open with zero events to verify pending status polling transitions to running.
+    await new Promise((r) => setTimeout(r, 650));
+    assert.match(elements.get("active-run-title").textContent, /running/);
+    assert.match(JSON.stringify(elements.get("run-list").children), /running/);
+    streamController79.close();
+
+    sessionStorage.setItem("oap_api_token", "expired-tok");
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/api/v1/auth/me")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ authenticated: false, auth_method: "none", oidc_login_enabled: true }),
+        };
+      }
+      return { ok: false, status: 401, text: async () => "expired" };
+    };
+    await refreshAll(false);
+    globalThis.fetch = prevFetchLoop79;
+    assert.equal(sessionKV.has("oap_api_token"), false);
+    assert.equal(elements.get("oidc-login-link").hidden, false);
+    assert.match(elements.get("status-notice").textContent, /Authentication required/);
+
+    // Loop #84 regression: delayed global gates response resolving a gate must re-render
+    // active pending gate controls even when the selected run changed during the refresh.
+    resetDashboardState();
+    role = "operator";
+    runStatus = "running";
+    let releaseDelayedGlobalGates;
+    const delayedGlobalGatesWait = new Promise((resolve) => {
+      releaseDelayedGlobalGates = resolve;
+    });
+    const prevFetchLoop84 = globalThis.fetch;
+    let delayNextGlobalGates = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("stream=1")) {
+        return new Response("");
+      }
+      if (s.endsWith("/api/v1/gates")) {
+        if (delayNextGlobalGates) {
+          delayNextGlobalGates = false;
+          await delayedGlobalGatesWait;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              { id: "gate-84", run_id: "run-m9-1", kind: "taste", decision: "approved", reason: "loop84" },
+            ],
+          };
+        }
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (s.endsWith("/api/v1/gates?run_id=run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "gate-84", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "loop84" },
+          ],
+        };
+      }
+      return prevFetchLoop84(url, initOpts);
+    };
+    const delayedRefresh84 = refreshAll(false);
+    await selectRun("run-m9-1", false);
+    assert.match(JSON.stringify(elements.get("gates-list").children), /"textContent":"Approve"/);
+    releaseDelayedGlobalGates();
+    await delayedRefresh84;
+    globalThis.fetch = prevFetchLoop84;
+    const gatesAfterLoop84 = JSON.stringify(elements.get("gates-list").children);
+    assert.match(gatesAfterLoop84, /approved/);
+    assert.doesNotMatch(gatesAfterLoop84, /"textContent":"Approve"/);
+    assert.doesNotMatch(gatesAfterLoop84, /"textContent":"Reject"/);
+
+    // Loop #91 regression: benchmark loading must retain referenced gates discovered by a
+    // concurrent refreshAll() while variant diffs were still in flight.
+    resetDashboardState();
+    role = "operator";
+    let releaseBenchDiff91;
+    const benchDiffWait91 = new Promise((resolve) => {
+      releaseBenchDiff91 = resolve;
+    });
+    let includeGate91 = false;
+    const prevFetchLoop91 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/benchmarks/bench-91/variants/") && s.endsWith("/diff")) {
+        await benchDiffWait91;
+        return { ok: true, status: 200, text: async () => "diff --git a/a b/a\n" };
+      }
+      if (s.endsWith("/api/v1/benchmarks/bench-91")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: "bench-91",
+            source_run_id: "run-m9-1",
+            repo: "org/repo",
+            base_commit: "abc1234567890",
+            created_at: "2026-12-20T00:00:00Z",
+            overall_verdict: "AMBIGUOUS",
+            variants: [{ variant: "v1", run_id: "run-v1", verdict: "AMBIGUOUS", gate_id: "gate-91", score: 0.5 }],
+          }),
+        };
+      }
+      if (s.endsWith("/api/v1/gates") || s.endsWith("/api/v1/gates?run_id=run-m9-1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () =>
+            includeGate91
+              ? [{ id: "gate-91", run_id: "run-m9-1", kind: "taste", decision: "pending", reason: "loop91" }]
+              : [],
+        };
+      }
+      return prevFetchLoop91(url, initOpts);
+    };
+    const pendingBench91 = selectBenchmark("bench-91", false);
+    includeGate91 = true;
+    await refreshAll(false);
+    releaseBenchDiff91();
+    await pendingBench91;
+    globalThis.fetch = prevFetchLoop91;
+    const benchAfterLoop91 = JSON.stringify(elements.get("bench-compare").children);
+    assert.match(benchAfterLoop91, /Approve Gate/);
+    assert.match(benchAfterLoop91, /Reject Gate/);
+
+    // Loop #98 regression: command-backed resume hint includes --publisher-cmd and --verify-runner-cmd.
+    resetDashboardState();
+    role = "operator";
+    const prevFetchLoop98 = globalThis.fetch;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              id: "pub-cmd-98",
+              run_id: "run-m9-1",
+              mode: "craft",
+              publisher: "COMMAND",
+              verify_runner: "COMMAND",
+              repo: "org/repo",
+              remote: "r",
+              head_branch: "oap/cmd98",
+              base_branch: "main",
+              base_commit: "abc12345",
+              intent_digest: "a".repeat(64),
+              state: "failed",
+              created_at: "2026-12-20T00:00:00Z",
+              updated_at: "2026-12-20T00:00:00Z",
+            },
+            {
+              id: "pub-local-98",
+              run_id: "run-m9-1",
+              mode: "craft",
+              publisher: "git-local",
+              verify_runner: "docker",
+              repo: "org/repo",
+              remote: "r",
+              head_branch: "oap/loc98",
+              base_branch: "main",
+              base_commit: "abc12345",
+              intent_digest: "b".repeat(64),
+              state: "failed",
+              created_at: "2026-12-20T00:00:00Z",
+              updated_at: "2026-12-20T00:00:00Z",
+            },
+          ],
+        };
+      }
+      return prevFetchLoop98(url, initOpts);
+    };
+    await refreshAll(false);
+    await selectRun("run-m9-1", false);
+    globalThis.fetch = prevFetchLoop98;
+    const pubCards98 = elements.get("publications-list").children;
+    const cmdCard98 = JSON.stringify(pubCards98[0]);
+    const localCard98 = JSON.stringify(pubCards98[1]);
+    assert.match(cmdCard98, /--publisher-cmd <path>/);
+    assert.match(cmdCard98, /--verify-runner-cmd <path>/);
+    assert.doesNotMatch(localCard98, /--publisher-cmd/);
+    assert.doesNotMatch(localCard98, /--verify-runner-cmd/);
   } finally {
     resetDashboardState();
     globalThis.window = origWindow;

@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 5
+	currentSQLiteSchemaVersion = 6
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -684,6 +684,15 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 5`); err != nil {
 			return true, err
 		}
+		userVersion = 5
+	}
+	if userVersion < 6 {
+		if err := ensureM9V6ColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 6`); err != nil {
+			return true, err
+		}
 	}
 
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
@@ -950,6 +959,47 @@ func ensureM7V5ColumnsConn(ctx context.Context, conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, `ALTER TABLE queued_jobs ADD COLUMN last_delivered_steer_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func ensureM9V6ColumnsConn(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(publications)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid         int
+			name, ctype string
+			notnull     int
+			dflt        sql.NullString
+			pk          int
+		)
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if !cols["origin_publication_id"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE publications ADD COLUMN origin_publication_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// Match ListPublicationsPage row-value cursor order (created_at_ns DESC, id DESC)
+	// so pagination performs B-tree seeks instead of full-table scans + temp sorts.
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_publications_created ON publications(created_at_ns DESC, id DESC)`); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_publications_run_created ON publications(run_id, created_at_ns DESC, id DESC)`); err != nil {
+		return err
 	}
 	return nil
 }

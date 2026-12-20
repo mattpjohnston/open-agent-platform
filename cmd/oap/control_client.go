@@ -149,11 +149,14 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 
 	var bodyRdr io.Reader
 	if reqBody != nil {
-		raw, merr := json.Marshal(reqBody)
-		if merr != nil {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		// Avoid 6x HTML-escaping expansion (&, <, >) on application/json API payloads.
+		enc.SetEscapeHTML(false)
+		if merr := enc.Encode(reqBody); merr != nil {
 			return merr
 		}
-		bodyRdr = bytes.NewReader(raw)
+		bodyRdr = bytes.NewReader(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, target, bodyRdr)
@@ -358,6 +361,8 @@ func mapControlErrorCode(code string, statusCode int) error {
 	switch code {
 	case "unauthorized":
 		return security.AuthDeniedError("authentication required or denied")
+	case "forbidden":
+		return security.AuthDeniedError("operation denied for current role")
 	case "secret_detected":
 		return security.SecretBlockedError("control_plane", "redacted")
 	case "path_denied":
