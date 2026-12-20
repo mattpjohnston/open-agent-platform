@@ -2,6 +2,12 @@
 
 Open Agent Platform runs coding agent harnesses inside credential-free sandboxes, routes model and host-allowlisted MCP traffic through a host-side Unix domain socket proxy, and coordinates fleet chores via outbound-only self-hosted workers and an embedded TypeScript + WASM session viewer.
 
+## Vision and roadmap
+
+- [docs/VISION.md](docs/VISION.md): Product north star, honest `v0.5.0` substrate-vs-environment assessment, high-craft ethos, and the 6 agentic pillars going into 2027.
+- [docs/ROADMAP.md](docs/ROADMAP.md): Sequenced `v0.6.0`–`v1.0.0` plan, M10 triage, and preserved hard invariants.
+- [docs/SPIKE-AGENTIC-CRAFT.md](docs/SPIKE-AGENTIC-CRAFT.md): Timeboxed 1-week spike charter validating `oap craft`, native harness integrations, closed-loop verify-and-repair, and local-to-remote handoff on this repository.
+
 ## Install
 
 Download the platform release tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mattpjohnston/open-agent-platform/releases), then verify checksums before installing.
