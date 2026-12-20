@@ -88,7 +88,7 @@ func deepTargets() []mutTarget {
 		mutTarget{
 			File:     "internal/sandbox/command.go",
 			Pkg:      "./internal/sandbox",
-			RunRegex: "TestCommandDiffParserAndRunnerEdges|TestCommandRunnerPluginProtocolAndSecurityChecks|TestDifferentialPluginDiffAgainstGitApply|TestSandboxRunnerContractSuite/(direct|command)",
+			RunRegex: "TestCommandDiffParserAndRunnerEdges|TestCommandRunner|TestVerifyPatchCommandRunner|TestDifferentialPluginDiffAgainstGitApply|TestTrackedGitignoredFileCapturedAndPluginOmissionRejected|TestSandboxRunnerContractSuite/command",
 		},
 		mutTarget{
 			File:     "internal/gate/pacing.go",
@@ -108,17 +108,17 @@ func deepTargets() []mutTarget {
 		mutTarget{
 			File:     "internal/proxy/mcp_proxy.go",
 			Pkg:      "./internal/proxy",
-			RunRegex: "TestCheckRepoMCPBlockedAndYAMLConfig|TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim",
+			RunRegex: "TestCheckRepoMCPBlocked|TestMCPProxy",
 		},
 		mutTarget{
 			File:     "internal/auth/oidc.go",
 			Pkg:      "./internal/auth",
-			RunRegex: "TestOIDCVerifierAllAlgorithmsAndRejections",
+			RunRegex: "TestOIDC",
 		},
 		mutTarget{
 			File:     "internal/bench/scorer.go",
 			Pkg:      "./internal/bench",
-			RunRegex: "TestCommandScorerFailClosedContracts|TestVerifyScorerContracts",
+			RunRegex: "TestCommandScorerFailClosedContracts|TestVerifyScorerContracts|TestReplayABIsolationThreeWayScorersAndGates",
 		},
 	)
 }

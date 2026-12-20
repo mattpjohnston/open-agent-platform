@@ -1087,43 +1087,65 @@ sys.exit(0 if r1.status == 200 and r2.status == 429 else 1)
 		t.Fatalf("expected external proxy Chore MaxRequests=1 enforcement (200 then 429), got code=%d summary=%s err=%v", code, summary, gerr)
 	}
 
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git required for docker runner PATH isolation test: %v", err)
+	}
+	gitOnlyDir := t.TempDir()
+	if err := os.Symlink(gitBin, filepath.Join(gitOnlyDir, "git")); err != nil {
+		t.Fatalf("symlink git into temp PATH: %v", err)
+	}
+	sockDir, err := os.MkdirTemp("/tmp", "oap-ds-")
+	if err != nil {
+		t.Fatalf("create short temp dir for proxy socket: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	shimSock := filepath.Join(sockDir, "p.sock")
+
 	// Verify Runner == nil defaults to DockerRunner (not DirectRunner) and resolves ShimBinaryPath.
 	t.Run("nil runner defaults to DockerRunner", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
+		t.Setenv("PATH", gitOnlyDir)
 		dockerDefaultExec := &control.LocalSandboxExecutor{
 			WorkRoot:        t.TempDir(),
 			AllowAnyRepo:    true,
-			ProxySocketPath: "/nonexistent/docker-check.sock",
+			ProxySocketPath: shimSock,
 		}
-		_, derr := dockerDefaultExec.StartJob(context.Background(), control.QueuedJob{
+		job, derr := dockerDefaultExec.StartJob(context.Background(), control.QueuedJob{
 			RunID:   "run-docker-default",
 			Mode:    domain.RunModeCraft,
 			Repo:    outsideRepo,
 			Command: []string{"/bin/true"},
 		})
-		if derr == nil {
-			t.Fatal("expected nil Runner to invoke DockerRunner and fail without docker binary on PATH")
+		if job != nil {
+			_, _, _, _ = job.Wait()
 		}
-		if strings.Contains(derr.Error(), "shim binary") {
-			t.Fatalf("LocalSandboxExecutor failed ShimBinaryPath on default DockerRunner: %v", derr)
+		if derr == nil || !errors.Is(derr, security.ErrUpstreamFailed) || !strings.Contains(derr.Error(), "docker sandbox") {
+			t.Fatalf("expected nil Runner to pass git+shim checks and fail starting docker sandbox, got: %v", derr)
 		}
 	})
 
 	// Verify Runner explicit DockerRunner populates ShimBinaryPath rather than failing missing shim.
-	dockerExec := &control.LocalSandboxExecutor{
-		WorkRoot:        t.TempDir(),
-		AllowAnyRepo:    true,
-		ProxySocketPath: "/nonexistent/docker-check.sock",
-		Runner:          &sandbox.DockerRunner{DefaultImage: "alpine:latest"},
-	}
-	if _, derr := dockerExec.StartJob(context.Background(), control.QueuedJob{
-		RunID:   "run-docker-shim",
-		Mode:    domain.RunModeCraft,
-		Repo:    outsideRepo,
-		Command: []string{"true"},
-	}); derr != nil && strings.Contains(derr.Error(), "shim binary") {
-		t.Fatalf("LocalSandboxExecutor failed to resolve Docker ShimBinaryPath: %v", derr)
-	}
+	t.Run("explicit DockerRunner populates ShimBinaryPath", func(t *testing.T) {
+		t.Setenv("PATH", gitOnlyDir)
+		dockerExec := &control.LocalSandboxExecutor{
+			WorkRoot:        t.TempDir(),
+			AllowAnyRepo:    true,
+			ProxySocketPath: shimSock,
+			Runner:          &sandbox.DockerRunner{DefaultImage: "alpine:latest"},
+		}
+		job, derr := dockerExec.StartJob(context.Background(), control.QueuedJob{
+			RunID:   "run-docker-shim",
+			Mode:    domain.RunModeCraft,
+			Repo:    outsideRepo,
+			Command: []string{"true"},
+		})
+		if job != nil {
+			_, _, _, _ = job.Wait()
+		}
+		if derr == nil || !errors.Is(derr, security.ErrUpstreamFailed) || !strings.Contains(derr.Error(), "docker sandbox") {
+			t.Fatalf("expected explicit DockerRunner to pass git+shim checks and fail starting docker sandbox, got: %v", derr)
+		}
+	})
 }
 
 type blockingSteerJobExec struct {
