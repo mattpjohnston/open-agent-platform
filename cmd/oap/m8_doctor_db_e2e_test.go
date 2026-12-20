@@ -374,7 +374,7 @@ func TestM8DBStatusBackupAndSafeRetentionPrune(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &statusRep); err != nil {
 		t.Fatalf("decode db status: %v\n%s", err, out.String())
 	}
-	if !statusRep.IntegrityOK || statusRep.SchemaVersion != 5 || statusRep.ActiveLeasedJobs != 1 || statusRep.PendingGates != 2 || statusRep.InFlightPubs != 2 {
+	if !statusRep.IntegrityOK || statusRep.SchemaVersion != 6 || statusRep.ActiveLeasedJobs != 1 || statusRep.PendingGates != 2 || statusRep.InFlightPubs != 2 {
 		t.Fatalf("unexpected db status: %+v", statusRep)
 	}
 

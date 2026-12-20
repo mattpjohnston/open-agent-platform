@@ -108,6 +108,12 @@ export function resolveGate(gateId, action, actor, note, token, csrfToken) {
         body: JSON.stringify({ actor, note }),
     }, token, csrfToken);
 }
+export function listAllPublications(token) {
+    return apiFetch("/api/v1/publications", undefined, token);
+}
+export function listSchedules(token) {
+    return apiFetch("/api/v1/schedules", undefined, token);
+}
 export function listWorkers(token) {
     return apiFetch("/api/v1/workers", undefined, token);
 }

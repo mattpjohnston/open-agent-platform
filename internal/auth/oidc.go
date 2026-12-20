@@ -47,6 +47,8 @@ type OIDCConfig struct {
 	JWKSURL               string
 	AllowedGroups         []string
 	AllowedSubjects       []string
+	ViewerGroups          []string
+	ViewerSubjects        []string
 	AllowAnyAuthenticated bool
 	ClockSkew             time.Duration
 	JWKSTTL               time.Duration
@@ -65,15 +67,18 @@ type jwkVerifyKey struct {
 
 // OIDCVerifier validates OIDC bearer JWTs against cached JWKS keys without external JWT deps.
 type OIDCVerifier struct {
-	issuer          string
-	audience        string
-	jwksURL         string
-	allowedGroups   map[string]struct{}
-	allowedSubjects map[string]struct{}
-	skew            time.Duration
-	jwksTTL         time.Duration
-	client          *http.Client
-	now             func() time.Time
+	issuer                string
+	audience              string
+	jwksURL               string
+	allowedGroups         map[string]struct{}
+	allowedSubjects       map[string]struct{}
+	viewerGroups          map[string]struct{}
+	viewerSubjects        map[string]struct{}
+	allowAnyAuthenticated bool
+	skew                  time.Duration
+	jwksTTL               time.Duration
+	client                *http.Client
+	now                   func() time.Time
 
 	refreshMu          sync.Mutex
 	mu                 sync.RWMutex
@@ -132,21 +137,39 @@ func NewOIDCVerifier(cfg OIDCConfig) (*OIDCVerifier, error) {
 			subjects[t] = struct{}{}
 		}
 	}
-	if len(groups) == 0 && len(subjects) == 0 && !cfg.AllowAnyAuthenticated {
-		return nil, security.InvalidInputError("oidc verifier requires allowed_groups, allowed_subjects, or AllowAnyAuthenticated")
+	viewerGroups := make(map[string]struct{}, len(cfg.ViewerGroups))
+	for _, g := range cfg.ViewerGroups {
+		if t := strings.TrimSpace(g); t != "" {
+			viewerGroups[t] = struct{}{}
+		}
+	}
+	viewerSubjects := make(map[string]struct{}, len(cfg.ViewerSubjects))
+	for _, s := range cfg.ViewerSubjects {
+		if t := strings.TrimSpace(s); t != "" {
+			viewerSubjects[t] = struct{}{}
+		}
+	}
+	if cfg.AllowAnyAuthenticated && (len(viewerGroups) > 0 || len(viewerSubjects) > 0) {
+		return nil, security.InvalidInputError("oidc AllowAnyAuthenticated cannot be combined with viewer role lists")
+	}
+	if len(groups) == 0 && len(subjects) == 0 && len(viewerGroups) == 0 && len(viewerSubjects) == 0 && !cfg.AllowAnyAuthenticated {
+		return nil, security.InvalidInputError("oidc verifier requires allowed_groups, allowed_subjects, viewer role lists, or AllowAnyAuthenticated")
 	}
 
 	return &OIDCVerifier{
-		issuer:          issuer,
-		audience:        aud,
-		jwksURL:         jwksURL,
-		allowedGroups:   groups,
-		allowedSubjects: subjects,
-		skew:            skew,
-		jwksTTL:         ttl,
-		client:          client,
-		now:             nowFn,
-		keys:            make(map[string]jwkVerifyKey),
+		issuer:                issuer,
+		audience:              aud,
+		jwksURL:               jwksURL,
+		allowedGroups:         groups,
+		allowedSubjects:       subjects,
+		viewerGroups:          viewerGroups,
+		viewerSubjects:        viewerSubjects,
+		allowAnyAuthenticated: cfg.AllowAnyAuthenticated,
+		skew:                  skew,
+		jwksTTL:               ttl,
+		client:                client,
+		now:                   nowFn,
+		keys:                  make(map[string]jwkVerifyKey),
 	}, nil
 }
 
@@ -286,40 +309,63 @@ func (v *OIDCVerifier) verifyTokenForAudience(ctx context.Context, rawToken, exp
 		Groups:  append([]string(nil), claims.Groups...),
 		Issuer:  claims.Iss,
 	}
-	if err := v.authorizePrincipal(principal); err != nil {
+	role, err := v.authorizePrincipal(principal)
+	if err != nil {
 		return domain.Principal{}, err
 	}
+	principal.Role = role
 	return principal, nil
 }
 
-func (v *OIDCVerifier) authorizePrincipal(principal domain.Principal) error {
+func (v *OIDCVerifier) authorizePrincipal(principal domain.Principal) (domain.PrincipalRole, error) {
 	if v == nil {
-		return security.OIDCDeniedError("oidc verifier is not initialized")
+		return "", security.OIDCDeniedError("oidc verifier is not initialized")
 	}
 	if err := principal.Validate(); err != nil {
-		return security.OIDCDeniedError("jwt principal claims invalid")
+		return "", security.OIDCDeniedError("jwt principal claims invalid")
 	}
 	if principal.Issuer != v.issuer {
-		return security.OIDCDeniedError("jwt issuer mismatch")
+		return "", security.OIDCDeniedError("jwt issuer mismatch")
 	}
-	if len(v.allowedSubjects) > 0 {
-		if _, ok := v.allowedSubjects[principal.Subject]; !ok {
-			return security.OIDCDeniedError("jwt subject not allowlisted")
+	hasOperatorPolicy := len(v.allowedSubjects) > 0 || len(v.allowedGroups) > 0
+	hasViewerPolicy := len(v.viewerSubjects) > 0 || len(v.viewerGroups) > 0
+	if hasOperatorPolicy {
+		subjOK := true
+		if len(v.allowedSubjects) > 0 {
+			_, subjOK = v.allowedSubjects[principal.Subject]
 		}
-	}
-	if len(v.allowedGroups) > 0 {
-		matchedGroup := false
-		for _, g := range principal.Groups {
-			if _, ok := v.allowedGroups[g]; ok {
-				matchedGroup = true
-				break
+		groupOK := true
+		if len(v.allowedGroups) > 0 {
+			groupOK = matchesAnyGroup(v.allowedGroups, principal.Groups)
+		}
+		if subjOK && groupOK {
+			return domain.PrincipalRoleOperator, nil
+		}
+		if !hasViewerPolicy {
+			if !subjOK {
+				return "", security.OIDCDeniedError("jwt subject not allowlisted")
 			}
+			return "", security.OIDCDeniedError("jwt groups not allowlisted")
 		}
-		if !matchedGroup {
-			return security.OIDCDeniedError("jwt groups not allowlisted")
+	} else if v.allowAnyAuthenticated {
+		return domain.PrincipalRoleOperator, nil
+	}
+	if hasViewerPolicy {
+		if _, ok := v.viewerSubjects[principal.Subject]; ok || matchesAnyGroup(v.viewerGroups, principal.Groups) {
+			return domain.PrincipalRoleViewer, nil
+		}
+		return "", security.OIDCDeniedError("jwt principal not allowlisted for operator or viewer role")
+	}
+	return "", security.OIDCDeniedError("jwt principal not allowlisted")
+}
+
+func matchesAnyGroup(allowSet map[string]struct{}, groups []string) bool {
+	for _, g := range groups {
+		if _, ok := allowSet[g]; ok {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
 func verifyJWSSignature(alg string, key jwkVerifyKey, signingInput string, sig []byte) bool {

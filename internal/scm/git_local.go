@@ -35,6 +35,7 @@ type GitLocalPublisher struct {
 var (
 	_ Publisher           = (*GitLocalPublisher)(nil)
 	_ PublisherReconciler = (*GitLocalPublisher)(nil)
+	_ BranchPairInspector = (*GitLocalPublisher)(nil)
 )
 
 // Name returns "git-local".
@@ -82,6 +83,13 @@ func (p *GitLocalPublisher) FetchMirror(ctx context.Context, req FetchMirrorRequ
 	if _, err := runIsolatedGitCmd(ctx, "", nil, args...); err != nil {
 		return nil, security.UpstreamFailedError("failed to clone local git mirror")
 	}
+	if ref := strings.TrimSpace(req.BaseRef); ref != "" {
+		// git clone --branch accepts tags; require HEAD to stay attached to refs/heads/<ref>.
+		symOut, serr := runIsolatedGitCmd(ctx, destDir, nil, "symbolic-ref", "-q", "HEAD")
+		if serr != nil || strings.TrimSpace(string(symOut)) != "refs/heads/"+ref {
+			return nil, security.GateBlockedError("base ref is not a branch")
+		}
+	}
 	if err := security.VerifyWorkspaceNoSymlinkEscape(destDir); err != nil {
 		return nil, err
 	}
@@ -116,12 +124,17 @@ func (p *GitLocalPublisher) PushBranch(ctx context.Context, req PushBranchReques
 	if err := validateRefName(req.Branch); err != nil {
 		return PushResult{}, err
 	}
-	if _, err := runIsolatedGitCmd(ctx, req.WorkDir, nil, "push", "--no-verify", "-q", req.Remote, "HEAD:refs/heads/"+req.Branch); err != nil {
-		return PushResult{}, security.UpstreamFailedError("failed to push branch to local remote")
+	if base := strings.TrimSpace(req.BaseBranch); base != "" && strings.TrimSpace(req.Branch) == base {
+		return PushResult{}, security.InvalidInputError("head branch must not equal base branch")
 	}
 	sha, err := headCommitSHA(ctx, req.WorkDir)
 	if err != nil {
 		return PushResult{}, err
+	}
+	// Push HEAD (never a raw SHA refspec, which Git resolves against refs/tags/<sha> first)
+	// while capturing the commit SHA before push so post-push rev-parse failures cannot lose it.
+	if _, err := runIsolatedGitCmd(ctx, req.WorkDir, nil, "push", "--no-verify", "-q", req.Remote, "HEAD:refs/heads/"+req.Branch); err != nil {
+		return PushResult{}, security.UpstreamFailedError("failed to push branch to local remote")
 	}
 	return PushResult{
 		Remote:    req.Remote,
@@ -273,6 +286,27 @@ func (p *GitLocalPublisher) InspectBranch(ctx context.Context, req PushBranchReq
 	return parseLsRemoteBranch(out, req.Branch), nil
 }
 
+// InspectBranches queries refs/heads/<base_branch> and refs/heads/<branch> in one isolated git ls-remote call.
+func (p *GitLocalPublisher) InspectBranches(ctx context.Context, req PushBranchRequest) (BranchPairState, error) {
+	if err := validateRemoteTarget(req.Remote); err != nil {
+		return BranchPairState{}, err
+	}
+	if err := validateRefName(req.BaseBranch); err != nil {
+		return BranchPairState{}, err
+	}
+	if err := validateRefName(req.Branch); err != nil {
+		return BranchPairState{}, err
+	}
+	out, err := runIsolatedGitCmd(ctx, req.WorkDir, nil, "ls-remote", "--heads", req.Remote, "refs/heads/"+req.BaseBranch, "refs/heads/"+req.Branch)
+	if err != nil {
+		return BranchPairState{}, security.UpstreamFailedError("failed to inspect remote branch pair state")
+	}
+	return BranchPairState{
+		Base: parseLsRemoteBranch(out, req.BaseBranch),
+		Head: parseLsRemoteBranch(out, req.Branch),
+	}, nil
+}
+
 // FindOpenPR inspects persisted local PR records (and in-memory session PRs) for an existing PR matching head/base.
 func (p *GitLocalPublisher) FindOpenPR(_ context.Context, req OpenPRRequest) (PRResult, bool, error) {
 	if err := validateRefName(req.HeadBranch); err != nil {
@@ -417,9 +451,9 @@ func scanMaxLocalPRNumber(dir string) int {
 func parseLsRemoteBranch(out []byte, branch string) RemoteBranchState {
 	wantRef := "refs/heads/" + branch
 	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[1] == wantRef && len(fields[0]) >= 40 {
-			return RemoteBranchState{Exists: true, CommitSHA: fields[0]}
+		sha, ref, ok := strings.Cut(strings.TrimSuffix(line, "\r"), "\t")
+		if ok && ref == wantRef && len(sha) >= 40 {
+			return RemoteBranchState{Exists: true, CommitSHA: sha}
 		}
 	}
 	return RemoteBranchState{}

@@ -384,6 +384,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	var ghMu sync.Mutex
 	var prBearerTokens []string
 	var oauthRefreshTokensSeen []string
+	bareRemote := filepath.Join(t.TempDir(), "remote.git")
 	ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -410,6 +411,13 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 				"expires_in":    28800,
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/org/repo/pulls":
+			var payload struct {
+				Head string `json:"head"`
+				Base string `json:"base"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output() //nolint:gosec // test fixture git repo (2026-12-20)
+			baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output() //nolint:gosec // test fixture git repo (2026-12-20)
 			ghMu.Lock()
 			prBearerTokens = append(prBearerTokens, r.Header.Get("Authorization"))
 			ghMu.Unlock()
@@ -419,6 +427,8 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 				"number":   51,
 				"html_url": "https://github.com/org/repo/pull/51",
 				"draft":    true,
+				"head":     map[string]string{"sha": strings.TrimSpace(string(headOut))},
+				"base":     map[string]string{"sha": strings.TrimSpace(string(baseOut))},
 			})
 		default:
 			http.NotFound(w, r)
@@ -429,7 +439,6 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	// Prepare verified diff run + local bare remote.
 	pubState := t.TempDir()
 	pubRepo := initCLITestGitRepo(t, map[string]string{".oap.yaml": "verify: \"grep -qx changed change.txt\"\n"})
-	bareRemote := filepath.Join(t.TempDir(), "remote.git")
 	bareCmd := exec.CommandContext(context.Background(), "git", "clone", "--bare", "-q", pubRepo, bareRemote) //nolint:gosec // bare local remote for publish test (2026-12-15)
 	if out, cerr := bareCmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("git clone --bare: %v (%s)", cerr, out)

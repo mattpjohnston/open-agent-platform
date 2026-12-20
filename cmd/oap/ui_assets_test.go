@@ -67,10 +67,15 @@ func TestControlServerServesEmbeddedWASMUI(t *testing.T) {
 		needle string
 	}{
 		{path: "/", wantCT: "text/html", needle: "oidc-login-link"},
+		{path: "/", wantCT: "text/html", needle: "workers-list"},
+		{path: "/", wantCT: "text/html", needle: "schedules-list"},
+		{path: "/", wantCT: "text/html", needle: "pub-scope-toggle"},
 		{path: "/runs/run-1", wantCT: "text/html", needle: "active-run-title"},
 		{path: "/benchmarks/bench-1", wantCT: "text/html", needle: "bench-compare"},
+		{path: "/assets/styles.css", wantCT: "text/css", needle: "[hidden]"},
 		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/auth/me"},
 		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/benchmarks"},
+		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/schedules"},
 		{path: "/assets/app.js", wantCT: "application/javascript", needle: "selectBenchmark"},
 		{path: "/assets/app.js", wantCT: "application/javascript", needle: "resetDashboardState"},
 	} {

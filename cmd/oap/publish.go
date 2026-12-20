@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,9 +12,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -103,7 +106,7 @@ func bindPublishFlags(cmd *cobra.Command, opts *publishOptions, requireRun bool)
 	cmd.Flags().StringVar(&opts.recordsDir, "records-dir", "", "optional directory for git-local PR records")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
-	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL to pull read-only run/diff/gates for host-side credentialed publish")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL to pull run/diff/gates and sync publication receipts for host-side credentialed publish")
 	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token when --server is set")
 }
 
@@ -125,24 +128,59 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 
 func newPublishStatusCmd(rootOpts *rootOptions) *cobra.Command {
 	var (
-		runID    string
-		stateDir string
+		runID     string
+		stateDir  string
+		serverURL string
+		tokenEnv  string
 	)
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Inspect durable publication lifecycle state and receipts",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			backstop := security.NewSecretBackstop()
-			st, err := store.OpenSQLite(stateDir, backstop)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = st.Close() }()
+			trimmedRun := strings.TrimSpace(runID)
+			var pubs []domain.Publication
+			if strings.TrimSpace(serverURL) != "" {
+				if trimmedRun != "" {
+					if _, err := domain.NewRunID(trimmedRun); err != nil {
+						return security.InvalidInputError("invalid run id filter")
+					}
+				}
+				tok, err := readOptionalEnvToken(tokenEnv)
+				if err != nil {
+					return err
+				}
+				pubs, err = listAllPublicationsPaged(8, func(limit int, hasCursor bool, beforeNs int64, beforeID string) ([]domain.Publication, error) {
+					q := url.Values{}
+					q.Set("limit", strconv.Itoa(limit))
+					if trimmedRun != "" {
+						q.Set("run_id", trimmedRun)
+					}
+					if hasCursor {
+						q.Set("before_created_at_ns", strconv.FormatInt(beforeNs, 10))
+						q.Set("before_id", beforeID)
+					}
+					var page []domain.Publication
+					ferr := doControlRequest(cmd.Context(), serverURL, tok, http.MethodGet, "/api/v1/publications?"+q.Encode(), nil, &page)
+					return page, ferr
+				})
+				if err != nil {
+					return err
+				}
+			} else {
+				backstop := security.NewSecretBackstop()
+				st, err := store.OpenSQLite(stateDir, backstop)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = st.Close() }()
 
-			pubs, err := st.ListPublications(cmd.Context(), strings.TrimSpace(runID))
-			if err != nil {
-				return err
+				pubs, err = listAllPublicationsPaged(100, func(limit int, hasCursor bool, beforeNs int64, beforeID string) ([]domain.Publication, error) {
+					return st.ListPublicationsPage(cmd.Context(), trimmedRun, limit, hasCursor, beforeNs, beforeID)
+				})
+				if err != nil {
+					return err
+				}
 			}
 			if pubs == nil {
 				pubs = []domain.Publication{}
@@ -155,15 +193,110 @@ func newPublishStatusCmd(rootOpts *rootOptions) *cobra.Command {
 				return nil
 			}
 			for _, pub := range pubs {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\trun=%s\tstate=%s\tbranch=%s\tcommit=%s\tpr=%s\terr=%s\n",
-					pub.ID, pub.RunID, pub.State, pub.HeadBranch, pub.CommitSHA, pub.PRURL, pub.LastError)
+				origin := ""
+				if pub.OriginPublicationID != "" && pub.OriginPublicationID != pub.ID {
+					origin = "\torigin=" + sanitizeStatusField(pub.OriginPublicationID)
+				}
+				pr := pub.PRURL
+				if pr == "" {
+					pr = pub.PRID
+				}
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\trun=%s\tstate=%s\tbranch=%s\tcommit=%s\tpr=%s\terr=%s%s\n",
+					sanitizeStatusField(pub.ID),
+					sanitizeStatusField(pub.RunID),
+					sanitizeStatusField(string(pub.State)),
+					sanitizeStatusField(pub.HeadBranch),
+					sanitizeStatusField(pub.CommitSHA),
+					sanitizeStatusField(pr),
+					sanitizeStatusField(pub.LastError),
+					origin)
 			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&runID, "run", "", "optional run ID filter")
 	cmd.Flags().StringVar(&stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
+	cmd.Flags().StringVar(&serverURL, "server", "", "optional remote oap server URL")
+	cmd.Flags().StringVar(&tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	return cmd
+}
+
+func listAllPublicationsPaged(
+	initialLimit int,
+	fetch func(limit int, hasCursor bool, beforeNs int64, beforeID string) ([]domain.Publication, error),
+) ([]domain.Publication, error) {
+	// Cap total receipts (not request count) so remote 8-row pages and local 100-row
+	// pages share the same upper bound and exact multiples like 80,000 complete cleanly.
+	const maxPubStatusReceipts = 1_000_000
+	pageLimit := initialLimit
+	seen := make(map[string]struct{})
+	var (
+		pubs      []domain.Publication
+		hasCursor bool
+		beforeNs  int64
+		beforeID  string
+	)
+	for {
+		page, err := fetch(pageLimit, hasCursor, beforeNs, beforeID)
+		if err != nil {
+			// Go's JSON encoder HTML-escapes &, <, and > up to 6x; halve page size and retry
+			// the same cursor so valid large receipts still fit under maxControlResponseBytes.
+			if errors.Is(err, errControlResponseTooLarge) && pageLimit > 1 {
+				pageLimit /= 2
+				continue
+			}
+			return nil, err
+		}
+		if len(page) > pageLimit {
+			return nil, security.UpstreamFailedError("control server does not support publication pagination")
+		}
+		added := 0
+		for _, item := range page {
+			if _, dup := seen[item.ID]; dup {
+				continue
+			}
+			seen[item.ID] = struct{}{}
+			if len(pubs) >= maxPubStatusReceipts {
+				return nil, security.UpstreamFailedError("publication status pagination limit exceeded")
+			}
+			pubs = append(pubs, item)
+			added++
+		}
+		if hasCursor && len(page) > 0 && added == 0 {
+			return nil, security.UpstreamFailedError("control server repeated publication page during pagination")
+		}
+		if len(page) < pageLimit {
+			slices.SortFunc(pubs, func(a, b domain.Publication) int {
+				if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
+					return c
+				}
+				return cmp.Compare(b.ID, a.ID)
+			})
+			return pubs, nil
+		}
+		last := page[len(page)-1]
+		if last.ID == "" || last.CreatedAt.IsZero() {
+			slices.SortFunc(pubs, func(a, b domain.Publication) int {
+				if c := b.UpdatedAt.Compare(a.UpdatedAt); c != 0 {
+					return c
+				}
+				return cmp.Compare(b.ID, a.ID)
+			})
+			return pubs, nil
+		}
+		hasCursor = true
+		beforeNs = last.CreatedAt.UTC().UnixNano()
+		beforeID = last.ID
+	}
+}
+
+func sanitizeStatusField(s string) string {
+	for _, r := range s {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return strconv.Quote(s)
+		}
+	}
+	return s
 }
 
 func newPublishResumeCmd(rootOpts *rootOptions) *cobra.Command {
@@ -213,50 +346,73 @@ func newPublishResumeCmd(rootOpts *rootOptions) *cobra.Command {
 			opts.runID = target.RunID
 			opts.publicationID = target.ID
 			opts.explicitPublicationID = pubID != ""
-			if !cmd.Flags().Changed("repo") && target.Repo != "" {
-				opts.repo = target.Repo
-			}
-			if !cmd.Flags().Changed("remote") && target.Remote != "" {
-				opts.remote = target.Remote
-			}
-			if !cmd.Flags().Changed("branch") && target.HeadBranch != "" {
-				opts.branch = target.HeadBranch
-			}
-			if !cmd.Flags().Changed("base") && target.BaseBranch != "" {
-				opts.baseBranch = target.BaseBranch
-			}
-			if !cmd.Flags().Changed("title") && target.Title != "" {
-				opts.title = target.Title
-			}
-			if !cmd.Flags().Changed("body") && target.Body != "" {
-				opts.body = target.Body
-			}
-			if !cmd.Flags().Changed("draft") {
-				opts.draft = target.Draft
-			}
-			if !cmd.Flags().Changed("publisher") && target.Publisher != "" {
-				opts.publisherName = target.Publisher
-			}
-			if !cmd.Flags().Changed("github-api") && target.APIBaseURL != "" {
-				opts.githubAPI = target.APIBaseURL
-			}
-			if !cmd.Flags().Changed("github-repo") && target.Publisher == "github" && target.Repo != "" {
-				opts.githubRepo = target.Repo
-			}
-			if !cmd.Flags().Changed("records-dir") && target.RecordsDir != "" {
-				opts.recordsDir = target.RecordsDir
-			}
-			if !cmd.Flags().Changed("channel") && target.Channel != "" {
-				opts.channel = target.Channel
-			}
-			if !cmd.Flags().Changed("gate-kind") && target.GateKind != "" {
-				opts.gateKind = string(target.GateKind)
-			}
-			if !cmd.Flags().Changed("verify-runner") && target.VerifyRunner != "" {
-				opts.verifyRunner = target.VerifyRunner
-			}
-			if !cmd.Flags().Changed("verify") && len(target.VerifyCommands) > 0 {
-				opts.resumeVerifyCommands = append([]string(nil), target.VerifyCommands...)
+			if target.OriginPublicationID != "" {
+				if !cmd.Flags().Changed("repo") || strings.TrimSpace(opts.repo) == "" {
+					return security.InvalidInputError("resuming an imported publication receipt requires explicit non-empty --repo")
+				}
+				if !cmd.Flags().Changed("remote") || strings.TrimSpace(opts.remote) == "" {
+					return security.InvalidInputError("resuming an imported publication receipt requires explicit non-empty --remote")
+				}
+				if !cmd.Flags().Changed("base") || strings.TrimSpace(opts.baseBranch) == "" {
+					return security.InvalidInputError("resuming an imported publication receipt requires explicit non-empty --base")
+				}
+				if !cmd.Flags().Changed("branch") || strings.TrimSpace(opts.branch) == "" {
+					return security.InvalidInputError("resuming an imported publication receipt requires explicit non-empty --branch")
+				}
+				if target.Publisher == "github" {
+					if !cmd.Flags().Changed("github-repo") || strings.TrimSpace(opts.githubRepo) == "" {
+						return security.InvalidInputError("resuming an imported github publication receipt requires explicit non-empty --github-repo")
+					}
+					if target.APIBaseURL != "" && (!cmd.Flags().Changed("github-api") || strings.TrimSpace(opts.githubAPI) == "") {
+						return security.InvalidInputError("resuming an imported github publication receipt requires explicit non-empty --github-api")
+					}
+				}
+			} else {
+				if !cmd.Flags().Changed("repo") && target.Repo != "" {
+					opts.repo = target.Repo
+				}
+				if !cmd.Flags().Changed("remote") && target.Remote != "" {
+					opts.remote = target.Remote
+				}
+				if !cmd.Flags().Changed("base") && target.BaseBranch != "" {
+					opts.baseBranch = target.BaseBranch
+				}
+				if !cmd.Flags().Changed("branch") && target.HeadBranch != "" {
+					opts.branch = target.HeadBranch
+				}
+				if !cmd.Flags().Changed("github-api") && target.APIBaseURL != "" {
+					opts.githubAPI = target.APIBaseURL
+				}
+				if !cmd.Flags().Changed("github-repo") && target.Publisher == "github" && target.Repo != "" {
+					opts.githubRepo = target.Repo
+				}
+				if !cmd.Flags().Changed("records-dir") && target.RecordsDir != "" {
+					opts.recordsDir = target.RecordsDir
+				}
+				if !cmd.Flags().Changed("verify-runner") && target.VerifyRunner != "" {
+					opts.verifyRunner = target.VerifyRunner
+				}
+				if !cmd.Flags().Changed("verify") && len(target.VerifyCommands) > 0 {
+					opts.resumeVerifyCommands = append([]string(nil), target.VerifyCommands...)
+				}
+				if !cmd.Flags().Changed("channel") && target.Channel != "" {
+					opts.channel = target.Channel
+				}
+				if !cmd.Flags().Changed("title") && target.Title != "" {
+					opts.title = target.Title
+				}
+				if !cmd.Flags().Changed("body") && target.Body != "" {
+					opts.body = target.Body
+				}
+				if !cmd.Flags().Changed("draft") {
+					opts.draft = target.Draft
+				}
+				if !cmd.Flags().Changed("publisher") && target.Publisher != "" {
+					opts.publisherName = target.Publisher
+				}
+				if !cmd.Flags().Changed("gate-kind") && target.GateKind != "" {
+					opts.gateKind = string(target.GateKind)
+				}
 			}
 			return runPublishCmd(cmd, rootOpts, opts)
 		},
@@ -292,7 +448,7 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 	}
 	defer func() { _ = st.Close() }()
 
-	// Host-pull remote publish: fetch read-only run/diff/gates from remote oap server
+	// Host-pull remote publish: fetch run/diff/gates from remote oap server (receipts sync back after execute).
 	// into host SQLite while keeping all SCM push credentials strictly on the host.
 	// If resuming a validated, already-published local receipt, skip remote diff sync so
 	// idempotent receipt retrieval still succeeds after server-side retention pruning.
@@ -313,13 +469,18 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 			}
 		}
 	}
-	if strings.TrimSpace(opts.serverURL) != "" && !skipRemoteSync {
-		token, terr := readOptionalEnvToken(opts.tokenEnv)
+	var serverToken string
+	hasRemoteServer := strings.TrimSpace(opts.serverURL) != ""
+	if hasRemoteServer {
+		var terr error
+		serverToken, terr = readOptionalEnvToken(opts.tokenEnv)
 		if terr != nil {
 			return terr
 		}
-		if serr := syncRemoteRunForHostPublish(cmd.Context(), st, opts.serverURL, token, strings.TrimSpace(opts.runID), expectedLocalPatchSHA); serr != nil {
-			return serr
+		if !skipRemoteSync {
+			if serr := syncRemoteRunForHostPublish(cmd.Context(), st, opts.serverURL, serverToken, strings.TrimSpace(opts.runID), expectedLocalPatchSHA); serr != nil {
+				return serr
+			}
 		}
 	}
 
@@ -362,6 +523,8 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		return err
 	}
 
+	trimmedRunID := strings.TrimSpace(opts.runID)
+
 	pipe := &scm.PublishPipeline{
 		Store:     st,
 		Publisher: pub,
@@ -370,7 +533,7 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		Now:       func() time.Time { return time.Now().UTC() },
 	}
 	res, err := pipe.Execute(cmd.Context(), scm.PublishRequest{
-		RunID:               strings.TrimSpace(opts.runID),
+		RunID:               trimmedRunID,
 		ResumePublicationID: strings.TrimSpace(opts.publicationID),
 		Repo:                targetRepo,
 		Remote:              strings.TrimSpace(opts.remote),
@@ -390,6 +553,9 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		GateKind:            domain.GateKind(strings.TrimSpace(opts.gateKind)),
 		GateReason:          opts.gateReason,
 	})
+	if hasRemoteServer && !res.ImportedReceipt {
+		syncPublicationReceiptsToServer(cmd, st, opts.serverURL, serverToken, res.PublicationID)
+	}
 	if err != nil {
 		if errors.Is(err, security.ErrGateBlocked) && res.BlockedGateID != "" {
 			approveHint := fmt.Sprintf("oap gate approve --state-dir %s %s --by REVIEWER", shellSingleQuote(opts.stateDir), res.BlockedGateID)
@@ -406,7 +572,7 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 				return exitError{code: 1, err: err}
 			}
 			if strings.TrimSpace(opts.serverURL) != "" {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pending gate %s queued in host state-dir %s (remote --server is read-only); approve with: %s\n",
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pending gate %s queued in host state-dir %s (remote --server does not sync gates); approve with: %s\n",
 					res.BlockedGateID, shellSingleQuote(opts.stateDir), approveHint)
 			} else {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pending gate %s queued; approve with: %s\n",
@@ -418,13 +584,73 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 	if rootOpts.jsonOutput {
 		return writeJSON(cmd.OutOrStdout(), res)
 	}
+	pr := res.PR.URL
+	if pr == "" {
+		pr = res.PR.ID
+	}
+	if res.ImportedReceipt {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "oap publish %s: publisher=%s branch=%s pr=%s draft=%v verified=%v imported_receipt=true\n",
+			res.RunID, res.Publisher, res.Branch, pr, res.PR.Draft, res.Verified)
+		return nil
+	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "oap publish %s: publisher=%s branch=%s pr=%s draft=%v verified=%v\n",
-		res.RunID, res.Publisher, res.Branch, res.PR.URL, res.PR.Draft, res.Verified)
+		res.RunID, res.Publisher, res.Branch, pr, res.PR.Draft, res.Verified)
 	return nil
 }
 
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func sanitizeRemoteForReceipt(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.User == nil {
+		return trimmed
+	}
+	u.User = nil
+	return u.String()
+}
+
+func syncPublicationReceiptsToServer(
+	cmd *cobra.Command,
+	st store.Store,
+	serverURL, token, resultPubID string,
+) {
+	pubID := strings.TrimSpace(resultPubID)
+	if pubID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	pub, found, err := st.GetPublicationByID(ctx, pubID)
+	if err != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to load local publication receipt %s for control server sync: %s\n", pubID, err.Error())
+		return
+	}
+	if !found || pub.OriginPublicationID != "" {
+		return
+	}
+	receipt := pub
+	receipt.ReservationID = ""
+	receipt.RecordsDir = ""
+	receipt.OriginPublicationID = ""
+	receipt.Remote = sanitizeRemoteForReceipt(receipt.Remote)
+	if err := receipt.Validate(); err != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: refused to sync invalid publication receipt %s to control server\n", receipt.ID)
+		return
+	}
+	if err := receipt.ValidateReceiptTargets(); err != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: refused to sync unsafe publication receipt %s to control server: target or URL failed validation\n", receipt.ID)
+		return
+	}
+	if err := doControlRequest(ctx, serverURL, token, http.MethodPost, "/api/v1/publications", receipt, nil); err != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to sync publication receipt %s to control server: %s\n", receipt.ID, err.Error())
+	}
 }
 
 func syncRemoteRunForHostPublish(ctx context.Context, st store.Store, serverURL, token, runID, expectedLocalPatchSHA string) error {
@@ -482,9 +708,14 @@ func syncRemoteRunForHostPublish(ctx context.Context, st store.Store, serverURL,
 		if err := st.CreateRun(ctx, remoteRun); err != nil {
 			return err
 		}
-	} else if !localRun.Status.IsTerminal() && remoteRun.Status != localRun.Status {
-		if err := st.UpdateRun(ctx, remoteRun); err != nil {
-			return err
+	} else {
+		if localRun.Mode != remoteRun.Mode {
+			return security.GateBlockedError("local run mode conflicts with remote server run mode")
+		}
+		if !localRun.Status.IsTerminal() && remoteRun.Status != localRun.Status {
+			if err := st.UpdateRun(ctx, remoteRun); err != nil {
+				return err
+			}
 		}
 	}
 	if !useVerifiedLocalDiff {

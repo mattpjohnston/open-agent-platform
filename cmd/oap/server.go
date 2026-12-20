@@ -24,11 +24,14 @@ type serverOptions struct {
 	listenAddr             string
 	stateDir               string
 	authTokenEnv           string
+	metricsTokenEnv        string
 	oidcIssuer             string
 	oidcAudience           string
 	oidcJWKSURL            string
 	oidcAllowedGroups      []string
 	oidcAllowedSubjects    []string
+	oidcViewerGroups       []string
+	oidcViewerSubjects     []string
 	oidcAllowAny           bool
 	oidcClientID           string
 	oidcClientSecretEnv    string
@@ -64,11 +67,14 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.listenAddr, "listen", "127.0.0.1:8080", "HTTP listen address")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and artifact directory")
 	cmd.Flags().StringVar(&opts.authTokenEnv, "auth-token-env", "", "host env var holding operator control API bearer token")
+	cmd.Flags().StringVar(&opts.metricsTokenEnv, "metrics-token-env", "", "optional host env var holding read-only Prometheus /metrics scrape bearer token")
 	cmd.Flags().StringVar(&opts.oidcIssuer, "oidc-issuer", "", "optional OpenID Connect issuer URL for bearer JWT operator auth (defaults to OAP_OIDC_ISSUER)")
 	cmd.Flags().StringVar(&opts.oidcAudience, "oidc-audience", "", "required OIDC audience claim when --oidc-issuer is enabled (defaults to OAP_OIDC_AUDIENCE)")
 	cmd.Flags().StringVar(&opts.oidcJWKSURL, "oidc-jwks-url", "", "optional explicit OIDC JWKS URL overriding discovery (defaults to OAP_OIDC_JWKS_URL)")
 	cmd.Flags().StringSliceVar(&opts.oidcAllowedGroups, "oidc-allowed-group", nil, "allowed OIDC groups claim value (repeatable)")
 	cmd.Flags().StringSliceVar(&opts.oidcAllowedSubjects, "oidc-allowed-subject", nil, "allowed OIDC subject claim value (repeatable)")
+	cmd.Flags().StringSliceVar(&opts.oidcViewerGroups, "oidc-viewer-group", nil, "read-only viewer OIDC groups claim value (repeatable)")
+	cmd.Flags().StringSliceVar(&opts.oidcViewerSubjects, "oidc-viewer-subject", nil, "read-only viewer OIDC subject claim value (repeatable)")
 	cmd.Flags().BoolVar(&opts.oidcAllowAny, "oidc-allow-any-authenticated", false, "allow any verified token matching issuer and audience without group/subject restrictions")
 	cmd.Flags().StringVar(&opts.oidcClientID, "oidc-client-id", "", "optional OIDC client ID enabling browser PKCE UI login (defaults to OAP_OIDC_CLIENT_ID)")
 	cmd.Flags().StringVar(&opts.oidcClientSecretEnv, "oidc-client-secret-env", "", "optional host env var holding OIDC client secret for browser login")
@@ -109,6 +115,10 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	if err != nil {
 		return err
 	}
+	metricsToken, err := readOptionalEnvToken(opts.metricsTokenEnv)
+	if err != nil {
+		return err
+	}
 	oidcIssuer := strings.TrimSpace(opts.oidcIssuer)
 	if oidcIssuer == "" {
 		oidcIssuer = strings.TrimSpace(os.Getenv("OAP_OIDC_ISSUER"))
@@ -146,6 +156,14 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(metricsToken) != "" && strings.TrimSpace(oidcSessionSecret) != "" &&
+		strings.TrimSpace(metricsToken) == strings.TrimSpace(oidcSessionSecret) {
+		return security.InvalidInputError("metrics token must differ from oidc session secret")
+	}
+	if strings.TrimSpace(metricsToken) != "" && strings.TrimSpace(oidcClientSecret) != "" &&
+		strings.TrimSpace(metricsToken) == strings.TrimSpace(oidcClientSecret) {
+		return security.InvalidInputError("metrics token must differ from oidc client secret")
+	}
 
 	if !isLoopbackListenSpec(opts.listenAddr) && strings.TrimSpace(authToken) == "" && oidcIssuer == "" {
 		return security.AuthDeniedError("non-loopback server listen requires --auth-token-env or --oidc-issuer")
@@ -162,6 +180,8 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 			JWKSURL:               oidcJWKSURL,
 			AllowedGroups:         opts.oidcAllowedGroups,
 			AllowedSubjects:       opts.oidcAllowedSubjects,
+			ViewerGroups:          opts.oidcViewerGroups,
+			ViewerSubjects:        opts.oidcViewerSubjects,
 			AllowAnyAuthenticated: opts.oidcAllowAny,
 		})
 		if verr != nil {
@@ -294,6 +314,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	srv, err := control.NewServer(control.ServerConfig{
 		Store:                  st,
 		AuthToken:              authToken,
+		MetricsAuthToken:       metricsToken,
 		OIDCVerifier:           oidcVerifier,
 		BrowserAuth:            browserAuth,
 		WorkerAuthToken:        workerAuthToken,

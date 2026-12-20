@@ -14,15 +14,17 @@ import (
 
 // EnqueueRequest specifies parameters to queue a typed human-attention gate.
 type EnqueueRequest struct {
-	ID           string
-	RunID        string
-	Kind         domain.GateKind
-	Assignee     string
-	Channel      string
-	Reason       string
-	Metadata     map[string]string
-	Mode         domain.RunMode
-	PacingBudget *domain.PacingBudget
+	ID                   string
+	RunID                string
+	Kind                 domain.GateKind
+	Assignee             string
+	Channel              string
+	Reason               string
+	Metadata             map[string]string
+	Mode                 domain.RunMode
+	PacingBudget         *domain.PacingBudget
+	ExcludeReservationID string
+	ExcludeIntentDigest  string
 }
 
 // Queue manages typed human-attention gates backed by a persistent Store.
@@ -86,7 +88,16 @@ func (q *Queue) Enqueue(ctx context.Context, req EnqueueRequest) (domain.Gate, e
 	if err := security.CheckInvariant(!g.Decision.IsTerminal(), "newly enqueued gate must start pending"); err != nil {
 		return domain.Gate{}, err
 	}
-	return q.st.CreateGateIfCapacity(ctx, g, req.Mode, req.PacingBudget, now)
+	var exclude *store.GateReservationExclusion
+	exResID := strings.TrimSpace(req.ExcludeReservationID)
+	exIntent := strings.TrimSpace(req.ExcludeIntentDigest)
+	if exResID != "" && exIntent != "" {
+		exclude = &store.GateReservationExclusion{
+			ReservationID: exResID,
+			IntentDigest:  exIntent,
+		}
+	}
+	return q.st.CreateGateIfCapacity(ctx, g, req.Mode, req.PacingBudget, now, exclude)
 }
 
 // Approve atomically marks a pending gate approved and resumes any paused spawned child job.

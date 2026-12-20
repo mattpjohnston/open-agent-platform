@@ -63,6 +63,8 @@ type publisherPluginResponse struct {
 	Number     int    `json:"number,omitempty"`
 	URL        string `json:"url,omitempty"`
 	Draft      bool   `json:"draft,omitempty"`
+	HeadSHA    string `json:"head_sha,omitempty"`
+	BaseSHA    string `json:"base_sha,omitempty"`
 	Error      string `json:"error,omitempty"`
 }
 
@@ -249,7 +251,7 @@ func (c *CommandPublisher) OpenPR(ctx context.Context, req OpenPRRequest) (PRRes
 	if err != nil {
 		return PRResult{}, err
 	}
-	for _, s := range []string{resp.ID, resp.URL} {
+	for _, s := range []string{resp.ID, resp.URL, resp.HeadSHA, resp.BaseSHA} {
 		if err := backstop.Check([]byte(s)); err != nil {
 			return PRResult{}, err
 		}
@@ -261,6 +263,8 @@ func (c *CommandPublisher) OpenPR(ctx context.Context, req OpenPRRequest) (PRRes
 		Draft:      resp.Draft,
 		HeadBranch: req.HeadBranch,
 		BaseBranch: req.BaseBranch,
+		HeadSHA:    strings.TrimSpace(resp.HeadSHA),
+		BaseSHA:    strings.TrimSpace(resp.BaseSHA),
 	}, nil
 }
 

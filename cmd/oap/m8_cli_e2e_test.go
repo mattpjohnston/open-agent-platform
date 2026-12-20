@@ -376,7 +376,7 @@ func TestM8WorkerDiffCapturedBeforeVerifyAndRemoteRunJSONAndPublishGateHint(t *t
 	if code == 0 {
 		t.Fatal("expected human-mode publish without approval to fail")
 	}
-	if !strings.Contains(errOut.String(), "oap gate approve --state-dir") || !strings.Contains(errOut.String(), "read-only") {
+	if !strings.Contains(errOut.String(), "oap gate approve --state-dir") || !strings.Contains(errOut.String(), "remote --server does not sync gates") {
 		t.Fatalf("expected actionable host state-dir hint on stderr, got: %q", errOut.String())
 	}
 }
@@ -831,16 +831,51 @@ func TestM8RemotePublishResumeInterruptedAfterServerPrune(t *testing.T) {
 	}
 	pubID := pubs[0].ID
 
-	// 2. Remove the push hook and prune the remote server's old diff (returning 404 on /diff).
+	// 2. Remove the push hook and confirm M9's synced in-flight publication receipt protects
+	//    srvStore's diff from retention pruning; then stand up prunedTS representing a server
+	//    that pruned the old diff before ever receiving the in-flight receipt (e.g. receipt-sync
+	//    outage or pre-M9 server) to verify explicit --publication local-diff resume.
 	if err := os.Remove(hookPath); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := srvStore.Prune(ctx, store.PruneOptions{OlderThan: 30 * 24 * time.Hour}); err != nil {
 		t.Fatalf("server prune failed: %v", err)
 	}
-	if _, hasDiff, _ := srvStore.GetDiff(ctx, runID); hasDiff {
-		t.Fatal("expected server diff to be pruned")
+	if _, hasDiff, _ := srvStore.GetDiff(ctx, runID); !hasDiff {
+		t.Fatal("expected synced in-flight publication receipt to protect server diff from prune")
 	}
+
+	prunedState := filepath.Join(root, "srv-pruned-state")
+	prunedStore, err := store.OpenSQLite(prunedState, backstop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = prunedStore.Close() }()
+	if err := prunedStore.CreateRun(ctx, domain.Run{
+		ID: runID, Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
+		Repo: repoDir, Harness: "exec", CreatedAt: oldTS, UpdatedAt: oldTS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := prunedStore.SaveDiff(ctx, runID, patch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prunedStore.Prune(ctx, store.PruneOptions{OlderThan: 30 * 24 * time.Hour}); err != nil {
+		t.Fatalf("pruned server prune failed: %v", err)
+	}
+	if _, hasDiff, _ := prunedStore.GetDiff(ctx, runID); hasDiff {
+		t.Fatal("expected pruned server diff to be pruned")
+	}
+	prunedSrv, err := control.NewServer(control.ServerConfig{
+		Store:     prunedStore,
+		AuthToken: opTok,
+		Backstop:  backstop,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prunedTS := httptest.NewServer(prunedSrv)
+	defer prunedTS.Close()
 
 	// 3. Negative controls after server diff prune:
 	//    (a) Fresh `oap publish --server ...` (without --publication) fails closed on 404.
@@ -848,7 +883,7 @@ func TestM8RemotePublishResumeInterruptedAfterServerPrune(t *testing.T) {
 	errOut.Reset()
 	if code := run([]string{
 		"--json", "publish",
-		"--server", ts.URL,
+		"--server", prunedTS.URL,
 		"--token-env", "M8_INTR_OP_TOK",
 		"--state-dir", hostState,
 		"--run", runID,
@@ -866,7 +901,7 @@ func TestM8RemotePublishResumeInterruptedAfterServerPrune(t *testing.T) {
 	errOut.Reset()
 	if code := run([]string{
 		"--json", "publish", "resume",
-		"--server", ts.URL,
+		"--server", prunedTS.URL,
 		"--token-env", "M8_INTR_OP_TOK",
 		"--state-dir", hostState,
 		"--run", runID,
@@ -915,12 +950,19 @@ func TestM8RemotePublishResumeInterruptedAfterServerPrune(t *testing.T) {
 	errOut.Reset()
 	if code := run([]string{
 		"--json", "publish", "resume",
-		"--server", ts.URL,
+		"--server", prunedTS.URL,
 		"--token-env", "M8_INTR_OP_TOK",
 		"--state-dir", hostState,
 		"--publication", pubID,
 	}, &out, &errOut); code != 0 {
 		t.Fatalf("expected interrupted remote publish resume after server prune to succeed, stderr=%s", errOut.String())
+	}
+	if strings.Contains(errOut.String(), "warning:") {
+		t.Fatalf("expected terminal published receipt sync to succeed after prune without warning, stderr=%s", errOut.String())
+	}
+	prunedPubs, err := prunedStore.ListPublications(ctx, runID)
+	if err != nil || len(prunedPubs) != 1 || prunedPubs[0].State != domain.PublicationStatePublished || prunedPubs[0].ID != pubID {
+		t.Fatalf("expected pruned server to persist synced published receipt %s, got %+v err=%v", pubID, prunedPubs, err)
 	}
 	var resumed struct {
 		RunID string   `json:"run_id"`

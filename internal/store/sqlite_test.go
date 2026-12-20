@@ -914,3 +914,75 @@ func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput when corrupted stored report fails validation on ListBenchReports, got %v", lerr)
 	}
 }
+
+func TestGetMetricsSnapshotAtomicConsistency(t *testing.T) {
+	ctx := context.Background()
+	backstop := security.NewSecretBackstop()
+	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	base := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	const totalJobs = 40
+	for i := range totalJobs {
+		runID := fmt.Sprintf("run-snap-%02d", i)
+		run := domain.Run{
+			ID: runID, Mode: domain.RunModeCraft, Status: domain.RunStatusPending,
+			Repo: "org/repo", Harness: "exec", CreatedAt: base, UpdatedAt: base,
+		}
+		job := store.QueuedJobRecord{
+			RunID: runID, Mode: domain.RunModeCraft, Repo: "org/repo",
+			Harness: "exec", Command: []string{"true"}, State: "queued", EnqueuedAt: base,
+		}
+		if err := st.CreateQueuedRuns(ctx, []domain.Run{run}, []store.QueuedJobRecord{job}); err != nil {
+			t.Fatal(err)
+		}
+		leaseID := fmt.Sprintf("lease-snap-%02d", i)
+		if _, ok, err := st.LeaseQueuedJob(ctx, runID, "worker-snap-1", leaseID, base); err != nil || !ok {
+			t.Fatalf("lease %s failed: ok=%v err=%v", runID, ok, err)
+		}
+		if err := st.MarkLeasedRunRunning(ctx, runID, "worker-snap-1", leaseID, base); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	doneCh := make(chan struct{})
+	writerErrCh := make(chan error, 1)
+	go func() {
+		defer close(doneCh)
+		for i := range totalJobs {
+			runID := fmt.Sprintf("run-snap-%02d", i)
+			leaseID := fmt.Sprintf("lease-snap-%02d", i)
+			usage := &domain.UsageSummary{Requests: 1, InputTokens: 10, OutputTokens: 5, EstimatedUSD: 0.01}
+			if err := st.CompleteLeasedJob(ctx, runID, "worker-snap-1", leaseID, domain.RunStatusSucceeded, 0, "ok", nil, usage, nil, base.Add(time.Second)); err != nil {
+				writerErrCh <- err
+				return
+			}
+		}
+	}()
+
+	for {
+		snap, serr := st.GetMetricsSnapshot(ctx)
+		if serr != nil {
+			t.Fatalf("GetMetricsSnapshot failed: %v", serr)
+		}
+		doneJobs := snap.QueuedJobsByState["done"]
+		succeededRuns := snap.RunsByModeStatus[domain.RunModeCraft][domain.RunStatusSucceeded]
+		if succeededRuns != doneJobs || snap.UsageInputTokens != int64(doneJobs)*10 || snap.UsageOutputTokens != int64(doneJobs)*5 {
+			t.Fatalf("inconsistent metrics snapshot: done=%d succeeded=%d in=%d out=%d",
+				doneJobs, succeededRuns, snap.UsageInputTokens, snap.UsageOutputTokens)
+		}
+		select {
+		case <-doneCh:
+			select {
+			case werr := <-writerErrCh:
+				t.Fatalf("writer failed: %v", werr)
+			default:
+			}
+			return
+		default:
+		}
+	}
+}

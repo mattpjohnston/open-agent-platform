@@ -182,7 +182,7 @@ func VerifyPostVerifyWorkspace(
 			return err
 		}
 		if postDigest != state.digest {
-			return security.VerifyFailedError("verification modified tracked or patched files after diff capture")
+			return security.NewBoundaryError(security.ErrVerifyFailed, "verify_mutated_tracked_files", "verification modified tracked or patched files after diff capture")
 		}
 		return nil
 	})
