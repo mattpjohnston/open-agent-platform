@@ -1009,14 +1009,14 @@ func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing
 		WorkRoot:     t.TempDir(),
 		AllowAnyRepo: true,
 		Runner:       &sandbox.DirectRunner{},
-		ChoreTimeout: 150 * time.Millisecond,
+		ChoreTimeout: 1 * time.Second,
 	}
 	jobExec, err := execTimeout.StartJob(context.Background(), control.QueuedJob{
 		RunID:   "run-chore-timeout",
 		Mode:    domain.RunModeChore,
 		Repo:    outsideRepo,
 		Harness: "exec",
-		Command: []string{"/bin/sh", "-c", "sleep 5"},
+		Command: []string{"/bin/sh", "-c", "sleep 10"},
 	})
 	if err != nil {
 		t.Fatalf("StartJob chore timeout fixture failed: %v", err)
