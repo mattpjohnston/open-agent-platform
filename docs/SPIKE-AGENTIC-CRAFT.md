@@ -1,9 +1,9 @@
 # Spike Charter — Agentic Craft Vertical Slice
 
-- **Status:** Proposed (next step after PR #85 hygiene fix and `v0.5.0` release)
+- **Status:** In progress (Day 1 complete; see [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.md))
 - **Timebox:** 1 week (5 working days)
 - **Target repository for dogfooding:** `open-agent-platform` itself
-- **Related docs:** [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md)
+- **Related docs:** [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md), [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.md)
 
 ## Objective and core question
 
