@@ -76,3 +76,7 @@ linters:
       - path: "(^cmd/|^tools/|_test\\.go$)"
         linters:
           - forbidigo
+      - path: "_test\\.go$"
+        linters:
+          - gosec
+        text: "^(G204|G302|G304|G306|G403|G404|G703|G704):"
