@@ -26,6 +26,10 @@ linters:
   settings:
     exhaustive:
       default-signifies-exhaustive: false
+    gosec:
+      config:
+        global:
+          nosec: "true"
     depguard:
       rules:
         global-ban:

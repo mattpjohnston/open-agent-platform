@@ -26,7 +26,7 @@ const (
 
 var (
 	datedNolintRe    = regexp.MustCompile(`\b20\d{2}-\d{2}-\d{2}\b`)
-	nolintDirective  = regexp.MustCompile(`(?://|/\*)\s*nolint\b`)
+	nolintDirective  = regexp.MustCompile(`^(?://|/\*)\s*nolint\b`)
 	versionSuffixRe  = regexp.MustCompile(`^v[0-9]+$`)
 	bannedDepPrefix  = []string{"github.com/aws/", "cloud.google.com/", "github.com/Azure/"}
 	allowedDirectDep = map[string]bool{
@@ -552,9 +552,9 @@ func checkASTFiles(fset *token.FileSet, modPath string, files []parsedFile) []st
 						pos := fset.Position(c.Pos())
 						violations = append(violations, fmt.Sprintf("%s:%d: //nolint must include both a reason comment and YYYY-MM-DD date", pf.rel, pos.Line))
 					}
-					if msg, bad := checkTestGosecNolint(pf, fset, c); bad {
-						violations = append(violations, msg)
-					}
+				}
+				if msg, bad := checkTestGosecNolint(pf, fset, c); bad {
+					violations = append(violations, msg)
 				}
 			}
 		}

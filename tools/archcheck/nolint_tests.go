@@ -5,56 +5,81 @@ import (
 	"go/ast"
 	"go/token"
 	"strings"
+	"unicode"
 )
 
-const testGosecNolintMsg = "//nolint:gosec is forbidden in *_test.go; test gosec rules are excluded in .golangci.yml, so remove this directive or narrow the exclusion there if a new rule ID is genuinely needed"
+const (
+	testGosecNolintMsg   = "//nolint:gosec is forbidden in *_test.go; test gosec rules are excluded in .golangci.yml, so remove this directive or extend the _test.go exclusion there if a new rule ID is genuinely needed"
+	testBlanketNolintMsg = "blanket //nolint is forbidden in *_test.go; name the specific non-gosec linter, and note that test gosec rules are excluded in .golangci.yml (remove this directive or extend the _test.go exclusion there if a new rule ID is genuinely needed)"
+	testNosecMsg         = "#nosec is forbidden in *_test.go; test gosec rules are excluded in .golangci.yml, so remove this directive or extend the _test.go exclusion there if a new rule ID is genuinely needed"
+)
 
 func checkTestGosecNolint(pf parsedFile, fset *token.FileSet, c *ast.Comment) (string, bool) {
-	if !pf.isTest || !hasGosecNolintDirective(c.Text) {
+	if !pf.isTest {
+		return "", false
+	}
+	msg, bad := classifyTestGosecComment(c.Text)
+	if !bad {
 		return "", false
 	}
 	pos := fset.Position(c.Pos())
-	return fmt.Sprintf("%s:%d: %s", pf.rel, pos.Line, testGosecNolintMsg), true
+	return fmt.Sprintf("%s:%d: %s", pf.rel, pos.Line, msg), true
 }
 
-func hasGosecNolintDirective(text string) bool {
-	for _, loc := range nolintDirective.FindAllStringIndex(text, -1) {
-		if nolintListContainsGosec(text[loc[1]:]) {
-			return true
+func classifyTestGosecComment(text string) (string, bool) {
+	body := text
+	switch {
+	case strings.HasPrefix(body, "//"):
+		body = body[2:]
+	case strings.HasPrefix(body, "/*"):
+		body = strings.TrimSuffix(body[2:], "*/")
+	default:
+		return "", false
+	}
+
+	if strings.Contains(strings.ToLower(body), "#nosec") {
+		return testNosecMsg, true
+	}
+
+	trimmed := strings.TrimLeftFunc(body, unicode.IsSpace)
+	if !strings.HasPrefix(trimmed, "nolint") {
+		return "", false
+	}
+	rest := trimmed[len("nolint"):]
+	if len(rest) > 0 && isNolintWordChar(rest[0]) {
+		return "", false
+	}
+	if len(rest) == 0 || rest[0] != ':' {
+		return testBlanketNolintMsg, true
+	}
+
+	listPart := rest[1:]
+	if idx := strings.Index(listPart, "//"); idx >= 0 {
+		listPart = listPart[:idx]
+	}
+
+	hasGosec := false
+	hasBlanket := false
+	for _, raw := range strings.Split(listPart, ",") {
+		name := strings.TrimSpace(raw)
+		switch {
+		case name == "":
+			hasBlanket = true
+		case strings.EqualFold(name, "gosec"):
+			hasGosec = true
+		case strings.EqualFold(name, "all"):
+			hasBlanket = true
 		}
 	}
-	return false
+	if hasGosec {
+		return testGosecNolintMsg, true
+	}
+	if hasBlanket {
+		return testBlanketNolintMsg, true
+	}
+	return "", false
 }
 
-func nolintListContainsGosec(afterNolint string) bool {
-	if len(afterNolint) == 0 || afterNolint[0] != ':' {
-		return false
-	}
-	i := 1
-	for {
-		for i < len(afterNolint) && (afterNolint[i] == ' ' || afterNolint[i] == '\t') {
-			i++
-		}
-		tokStart := i
-		for i < len(afterNolint) && isNolintLinterChar(afterNolint[i]) {
-			i++
-		}
-		if i == tokStart {
-			return false
-		}
-		if strings.EqualFold(afterNolint[tokStart:i], "gosec") {
-			return true
-		}
-		for i < len(afterNolint) && (afterNolint[i] == ' ' || afterNolint[i] == '\t') {
-			i++
-		}
-		if i >= len(afterNolint) || afterNolint[i] != ',' {
-			return false
-		}
-		i++
-	}
-}
-
-func isNolintLinterChar(c byte) bool {
+func isNolintWordChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 }
