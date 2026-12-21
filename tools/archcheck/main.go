@@ -258,7 +258,7 @@ func run(args []string) int {
 	fsFlags := flag.NewFlagSet("archcheck", flag.ContinueOnError)
 	fsFlags.SetOutput(os.Stderr)
 	rootDir := fsFlags.String("root", ".", "repository root directory")
-	dupBaseline := fsFlags.String("dup-baseline", dupBaselineRelPath, "path to shrink-only duplicate-body baseline file")
+	dupBaseline := fsFlags.String("dup-baseline", dupBaselineRelPath, "path to duplicate-body baseline file")
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
 	}

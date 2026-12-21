@@ -14,7 +14,7 @@ const (
 		}
 	}
 	return false`
-	sampleDupBodyHash = "55ed1c23819cec48"
+	sampleDupBodyHash = "3f56b4d8270cb6c0"
 )
 
 func writeFixtureFile(t *testing.T, root, rel, content string) {
@@ -42,7 +42,7 @@ func TestDuplicateBodyRuleBehaviour(t *testing.T) {
 		for _, want := range []string{
 			"internal/security/ctrl.go:3: duplicate function body hasCtrlSec",
 			"matches internal/domain/ctrl.go:3 hasCtrlDomain",
-			"move the helper to its owning shared package",
+			"move or reuse the helper as an exported function in an allowed shared package (see allowedInternalImports) with production callers",
 		} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("expected violation containing %q, got:\n%s", want, joined)
@@ -50,7 +50,7 @@ func TestDuplicateBodyRuleBehaviour(t *testing.T) {
 		}
 	})
 
-	t.Run("new test duplicate fails naming first copy and test-support package fix", func(t *testing.T) {
+	t.Run("new test duplicate fails naming first copy and guard-compliant test fix", func(t *testing.T) {
 		root := seedMinimalCleanRepo(t)
 		writeFixtureFile(t, root, "internal/domain/helper_test.go", "package domain\n\nfunc checkDomainCtrl(s string) bool {\n"+sampleDupBody+"\n}\n")
 		writeFixtureFile(t, root, "internal/security/helper_test.go", "package security\n\nfunc checkSecCtrl(s string) bool {\n"+sampleDupBody+"\n}\n")
@@ -63,7 +63,7 @@ func TestDuplicateBodyRuleBehaviour(t *testing.T) {
 		for _, want := range []string{
 			"internal/security/helper_test.go:3: duplicate function body checkSecCtrl",
 			"matches internal/domain/helper_test.go:3 checkDomainCtrl",
-			"move the helper to a shared test-support package",
+			"reuse an existing production-referenced exported helper from an allowed package, or mark this deliberate test copy with // dup-ok: <reason>",
 		} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("expected violation containing %q, got:\n%s", want, joined)
@@ -71,7 +71,7 @@ func TestDuplicateBodyRuleBehaviour(t *testing.T) {
 		}
 	})
 
-	t.Run("mixed production and test duplicate suggests owning shared package", func(t *testing.T) {
+	t.Run("mixed production and test duplicate suggests allowed shared package with production callers", func(t *testing.T) {
 		root := seedMinimalCleanRepo(t)
 		writeFixtureFile(t, root, "internal/domain/ctrl.go", "package domain\n\nfunc hasCtrlDomain(s string) bool {\n"+sampleDupBody+"\n}\n")
 		writeFixtureFile(t, root, "internal/security/ctrl_test.go", "package security\n\nfunc checkSecCtrl(s string) bool {\n"+sampleDupBody+"\n}\n")
@@ -84,7 +84,7 @@ func TestDuplicateBodyRuleBehaviour(t *testing.T) {
 		for _, want := range []string{
 			"internal/security/ctrl_test.go:3: duplicate function body checkSecCtrl",
 			"matches internal/domain/ctrl.go:3 hasCtrlDomain",
-			"move the helper to its owning shared package",
+			"move or reuse the helper as an exported function in an allowed shared package (see allowedInternalImports) with production callers",
 		} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("expected violation containing %q, got:\n%s", want, joined)
@@ -178,8 +178,8 @@ func TestDuplicateBodyRuleBehaviour(t *testing.T) {
 		}
 		joined := strings.Join(v, "\n")
 		for _, want := range []string{
-			"internal/domain/detached.go:5: // dup-ok must be placed directly above a plain function declaration",
-			"internal/domain/detached.go:16: // dup-ok must be placed directly above a plain function declaration",
+			"internal/domain/detached.go:5: // dup-ok must be placed directly above a plain function or package-level func var declaration",
+			"internal/domain/detached.go:16: // dup-ok must be placed directly above a plain function or package-level func var declaration",
 		} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("expected misplaced dup-ok violation %q, got:\n%s", want, joined)
@@ -264,7 +264,7 @@ func TestDuplicateBodyRuleBehaviour(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CheckRepo error: %v", err)
 		}
-		want := "internal/domain/linedir.go:14: duplicate function body secondInFile (matches internal/domain/linedir.go:4 firstInFile); move the helper to its owning shared package or mark deliberate copies with // dup-ok: <reason>"
+		want := "internal/domain/linedir.go:14: duplicate function body secondInFile (matches internal/domain/linedir.go:4 firstInFile); reuse firstInFile in internal/domain or mark deliberate copies with // dup-ok: <reason>"
 		if len(v) != 1 || v[0] != want {
 			t.Fatalf("expected single violation %q, got:\n%s", want, strings.Join(v, "\n"))
 		}
@@ -402,7 +402,7 @@ func TestDuplicateBodyBaselineFailsLoudly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected empty baseline file to load without error, got: %v", err)
 		}
-		want := "internal/security/ctrl.go:3: duplicate function body hasCtrlSec (matches internal/domain/ctrl.go:3 hasCtrlDomain); move the helper to its owning shared package or mark deliberate copies with // dup-ok: <reason>"
+		want := "internal/security/ctrl.go:3: duplicate function body hasCtrlSec (matches internal/domain/ctrl.go:3 hasCtrlDomain); move or reuse the helper as an exported function in an allowed shared package (see allowedInternalImports) with production callers, or mark deliberate copies with // dup-ok: <reason>"
 		if len(v) != 1 || v[0] != want {
 			t.Fatalf("expected single violation %q, got:\n%s", want, strings.Join(v, "\n"))
 		}
@@ -410,4 +410,355 @@ func TestDuplicateBodyBaselineFailsLoudly(t *testing.T) {
 			t.Fatalf("expected exit code 1 for empty -dup-baseline override, got %d", code)
 		}
 	})
+}
+
+func TestAlphaNormalisationCatchesRenamedBindingsWithoutFalsePositives(t *testing.T) {
+	t.Run("renamed parameters and locals match as duplicates", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/hex_a.go", `package domain
+
+func isValidHexCommit(sha string) bool {
+	if len(sha) < 7 || len(sha) > 64 {
+		return false
+	}
+	for i := 0; i < len(sha); i++ {
+		c := sha[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+`)
+		writeFixtureFile(t, root, "internal/domain/hex_b.go", `package domain
+
+func isHexCommitSHA(s string) bool {
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for idx := 0; idx < len(s); idx++ {
+		ch := s[idx]
+		ok := (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/hex_b.go:3: duplicate function body isHexCommitSHA (matches internal/domain/hex_a.go:3 isValidHexCommit)") {
+			t.Fatalf("expected alpha-normalised duplicate violation, got:\n%s", joined)
+		}
+	})
+
+	t.Run("renamed local shadowing predeclared identifier matches", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/tok_a_test.go", `package domain
+
+func makeTokA(prefix string, n int) string {
+	const chars = "abc"
+	buf := make([]byte, n)
+	limit := len(chars)
+	for i := range buf {
+		buf[i] = chars[i%limit]
+	}
+	return prefix + string(buf)
+}
+`)
+		writeFixtureFile(t, root, "internal/security/tok_b_test.go", `package security
+
+func makeTokB(p string, count int) string {
+	const alphabet = "abc"
+	b := make([]byte, count)
+	max := len(alphabet)
+	for idx := range b {
+		b[idx] = alphabet[idx%max]
+	}
+	return p + string(b)
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/security/tok_b_test.go:3: duplicate function body makeTokB (matches internal/domain/tok_a_test.go:3 makeTokA)") {
+			t.Fatalf("expected shadowed-local duplicate violation, got:\n%s", joined)
+		}
+	})
+
+	t.Run("swapped parameter order, distinct selectors, struct keys, and package symbols do not collide", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/distinct.go", `package domain
+
+import "strings"
+
+type pair struct {
+	Left  int
+	Right int
+}
+
+func subOrderA(a, b int) int {
+	if a == 0 {
+		return 0
+	}
+	d := a - b
+	return d
+}
+
+func subOrderB(a, b int) int {
+	if a == 0 {
+		return 0
+	}
+	d := b - a
+	return d
+}
+
+func readLeft(p pair) int {
+	if p.Left < 0 {
+		return 0
+	}
+	v := p.Left + 1
+	return v
+}
+
+func readRight(p pair) int {
+	if p.Right < 0 {
+		return 0
+	}
+	v := p.Right + 1
+	return v
+}
+
+func buildLeft(x int) pair {
+	if x < 0 {
+		return pair{}
+	}
+	return pair{
+		Left: x,
+	}
+}
+
+func buildRight(x int) pair {
+	if x < 0 {
+		return pair{}
+	}
+	return pair{
+		Right: x,
+	}
+}
+
+func checkPrefix(s, sub string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.HasPrefix(s, sub)
+}
+
+func checkSuffix(s, sub string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.HasSuffix(s, sub)
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("expected distinct functions not to collide, got:\n%s", strings.Join(v, "\n"))
+		}
+	})
+}
+
+func TestMultiLineLiteralBodyMeetsLineFloor(t *testing.T) {
+	root := seedMinimalCleanRepo(t)
+	writeFixtureFile(t, root, "internal/domain/cfg.go", `package domain
+
+type Cfg struct {
+	A int
+	B int
+	C int
+	D int
+}
+
+func defaultCfgA() Cfg {
+	return Cfg{
+		A: 1,
+		B: 2,
+		C: 3,
+		D: 4,
+	}
+}
+`)
+	writeFixtureFile(t, root, "internal/domain/cfg_copy.go", `package domain
+
+func defaultCfgCopy() Cfg {
+	return Cfg{
+		A: 1,
+		B: 2,
+		C: 3,
+		D: 4,
+	}
+}
+`)
+	v, err := CheckRepo(root)
+	if err != nil {
+		t.Fatalf("CheckRepo error: %v", err)
+	}
+	joined := strings.Join(v, "\n")
+	if !strings.Contains(joined, "internal/domain/cfg_copy.go:3: duplicate function body defaultCfgCopy (matches internal/domain/cfg.go:10 defaultCfgA)") {
+		t.Fatalf("expected multi-line struct literal duplicate violation, got:\n%s", joined)
+	}
+}
+
+func TestTopLevelFuncLitScanningAndDupOK(t *testing.T) {
+	t.Run("package-level var FuncLit duplicates plain func and another var FuncLit", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/fn.go", "package domain\n\nfunc hasCtrlDomain(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/security/fnvar.go", "package security\n\nvar hasCtrlVar = func(s string) bool {\n"+sampleDupBody+"\n}\n")
+
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/security/fnvar.go:3: duplicate function body hasCtrlVar (matches internal/domain/fn.go:3 hasCtrlDomain)") {
+			t.Fatalf("expected package-level FuncLit duplicate violation, got:\n%s", joined)
+		}
+	})
+
+	t.Run("dup-ok directly above standalone and grouped var FuncLit passes", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/fn.go", "package domain\n\nfunc hasCtrlDomain(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/security/fnvar.go", "package security\n\n// dup-ok: deliberate standalone func var\nvar hasCtrlVar = func(s string) bool {\n"+sampleDupBody+"\n}\n\nvar (\n\t// dup-ok: deliberate grouped func var\n\thasCtrlGrouped = func(s string) bool {\n"+sampleDupBody+"\n\t}\n)\n")
+
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("expected dup-ok on var FuncLit to pass, got:\n%s", strings.Join(v, "\n"))
+		}
+	})
+
+	t.Run("dup-ok without reason on var FuncLit fails", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/fn.go", "package domain\n\nfunc hasCtrlDomain(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/security/fnvar.go", "package security\n\n// dup-ok\nvar hasCtrlVar = func(s string) bool {\n"+sampleDupBody+"\n}\n")
+
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "// dup-ok requires a non-empty reason") || !strings.Contains(joined, "duplicate function body hasCtrlVar") {
+			t.Fatalf("expected missing-reason and duplicate violations for var FuncLit, got:\n%s", joined)
+		}
+	})
+}
+
+func TestRemediationGuidanceCompliesWithArchCheckGuards(t *testing.T) {
+	t.Run("cross-package test duplicate advice does not suggest unlisted test-support package and passes guards when followed", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/helper_test.go", "package domain\n\nfunc checkDomainCtrl(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/security/helper_test.go", "package security\n\nfunc checkSecCtrl(s string) bool {\n"+sampleDupBody+"\n}\n")
+
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if strings.Contains(joined, "move the helper to a shared test-support package") {
+			t.Fatalf("advice must not suggest creating an unlisted test-support package, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "// dup-ok: <reason>") {
+			t.Fatalf("expected advice to mention // dup-ok: <reason>, got:\n%s", joined)
+		}
+
+		writeFixtureFile(t, root, "internal/security/helper_test.go", "package security\n\n// dup-ok: cross-package test helper; archcheck forbids test-only internal exports\nfunc checkSecCtrl(s string) bool {\n"+sampleDupBody+"\n}\n")
+		v, err = CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("following printed advice should pass all archcheck guards, got:\n%s", strings.Join(v, "\n"))
+		}
+	})
+
+	t.Run("cross-package production duplicate passes all guards when moved to allowed package with production callers", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/ctrl.go", "package domain\n\nfunc hasCtrlDomain(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/security/ctrl.go", "package security\n\nfunc hasCtrlSec(s string) bool {\n"+sampleDupBody+"\n}\n")
+
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) == 0 {
+			t.Fatal("expected duplicate violation before applying remediation")
+		}
+
+		writeFixtureFile(t, root, "internal/domain/ctrl.go", "package domain\n\nfunc HasCtrl(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/security/ctrl.go", "package security\n\nimport \"github.com/mattpjohnston/open-agent-platform/internal/domain\"\n\nfunc checkCtrl(s string) bool { return domain.HasCtrl(s) }\n")
+		v, err = CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("following production remediation should pass all archcheck guards, got:\n%s", strings.Join(v, "\n"))
+		}
+	})
+
+	t.Run("same-package test duplicate advice passes all guards when reused", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/security/a_test.go", "package security\n\nfunc helperA(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/security/b_test.go", "package security\n\nfunc helperB(s string) bool {\n"+sampleDupBody+"\n}\n")
+
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "reuse helperA in internal/security") {
+			t.Fatalf("expected same-package reuse advice, got:\n%s", joined)
+		}
+
+		writeFixtureFile(t, root, "internal/security/b_test.go", "package security\n\nfunc callShared(s string) bool { return helperA(s) }\n")
+		v, err = CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("reusing helper in same package should pass all archcheck guards, got:\n%s", strings.Join(v, "\n"))
+		}
+	})
+}
+
+func TestBaselineWordingDoesNotClaimToolEnforcedShrinkOnly(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	for _, rel := range []string{dupBaselineRelPath, "tools/archcheck/main.go", "tools/archcheck/dups.go"} {
+		raw, err := root.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if strings.Contains(strings.ToLower(string(raw)), "shrink-only") {
+			t.Fatalf("%s must not claim the baseline is tool-enforced shrink-only", rel)
+		}
+	}
 }
