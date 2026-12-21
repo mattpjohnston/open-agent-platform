@@ -552,6 +552,9 @@ func checkASTFiles(fset *token.FileSet, modPath string, files []parsedFile) []st
 						pos := fset.Position(c.Pos())
 						violations = append(violations, fmt.Sprintf("%s:%d: //nolint must include both a reason comment and YYYY-MM-DD date", pf.rel, pos.Line))
 					}
+					if msg, bad := checkTestGosecNolint(pf, fset, c); bad {
+						violations = append(violations, msg)
+					}
 				}
 			}
 		}
