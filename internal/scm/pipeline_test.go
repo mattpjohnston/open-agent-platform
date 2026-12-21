@@ -104,8 +104,8 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 			Base string `json:"base"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&payload)
-		headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bare, "rev-parse", "refs/heads/"+payload.Head).Output() //nolint:gosec // test fixture git repo (2026-12-20)
-		baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bare, "rev-parse", "refs/heads/"+payload.Base).Output() //nolint:gosec // test fixture git repo (2026-12-20)
+		headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bare, "rev-parse", "refs/heads/"+payload.Head).Output()
+		baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bare, "rev-parse", "refs/heads/"+payload.Base).Output()
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id":       1,
@@ -228,7 +228,7 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 	if err != nil || !craftEnvRes.Verified {
 		t.Fatalf("expected direct craft verify to succeed without host credentials, got res=%+v err=%v", craftEnvRes, err)
 	}
-	envBytes, err := os.ReadFile(envMarker) //nolint:gosec // reading temp verify env output from this test (2026-12-11)
+	envBytes, err := os.ReadFile(envMarker)
 	if err != nil || strings.Contains(string(envBytes), tok) {
 		t.Fatalf("verify env missing or leaked token: err=%v", err)
 	}
@@ -442,7 +442,7 @@ elif op == "push_branch":
 else:
     print(json.dumps({"protocol": "oap.plugin.v1", "error": "unexpected op"}))
 `
-	if err := os.WriteFile(emptySHAScript, []byte(emptySHACode), 0o700); err != nil { //nolint:gosec // temp plugin fixture in test (2026-12-13)
+	if err := os.WriteFile(emptySHAScript, []byte(emptySHACode), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	emptySHAPipe := &PublishPipeline{
@@ -515,7 +515,7 @@ if req["op"] == "fetch_mirror":
 else:
     print(json.dumps({"protocol": "oap.plugin.v1", "error": "should not reach later ops"}))
 `
-	if err := os.WriteFile(badBaseScript, []byte(badBaseCode), 0o700); err != nil { //nolint:gosec // temp plugin fixture in test (2026-12-13)
+	if err := os.WriteFile(badBaseScript, []byte(badBaseCode), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	badBasePipe := &PublishPipeline{

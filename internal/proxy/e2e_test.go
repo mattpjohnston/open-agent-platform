@@ -77,7 +77,7 @@ func runE2EChildHelper() int {
 			return 2
 		}
 		req.Header.Set("x-api-key", os.Getenv("ANTHROPIC_API_KEY"))
-		resp, err := client.Do(req) //nolint:gosec // validated loopback shim URL (2026-12-08)
+		resp, err := client.Do(req)
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err.Error())
 			return 2
@@ -95,7 +95,7 @@ func runE2EChildHelper() int {
 		for i := 1; i <= 5; i++ {
 			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, targetURL, strings.NewReader(`{}`))
 			req.Header.Set("Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"))
-			resp, err := client.Do(req) //nolint:gosec // validated loopback shim URL (2026-12-08)
+			resp, err := client.Do(req)
 			if err != nil {
 				return 2
 			}
@@ -113,7 +113,7 @@ func runE2EChildHelper() int {
 			req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, targetURL, strings.NewReader(`{}`))
 			req.Header.Set("Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"))
 			req.Header.Set("Accept-Encoding", "gzip")
-			resp, err := client.Do(req) //nolint:gosec // validated loopback shim URL (2026-12-08)
+			resp, err := client.Do(req)
 			if err != nil {
 				_, _ = fmt.Fprintf(os.Stdout, "err:%v;", err)
 				return 2
@@ -169,14 +169,14 @@ func runE2EChildHelper() int {
 		if body != "" {
 			bodyReader = strings.NewReader(body)
 		}
-		req, err := http.NewRequestWithContext(context.Background(), method, urlStr, bodyReader) //nolint:gosec // validated loopback shim URL (2026-12-08)
+		req, err := http.NewRequestWithContext(context.Background(), method, urlStr, bodyReader)
 		if err != nil {
 			return 0, "", err
 		}
 		if hdrName != "" {
 			req.Header.Set(hdrName, hdrVal)
 		}
-		resp, err := client.Do(req) //nolint:gosec // validated loopback shim URL (2026-12-08)
+		resp, err := client.Do(req)
 		if err != nil {
 			return 0, "", err
 		}
@@ -237,7 +237,7 @@ func runE2EChildHelper() int {
 	sseReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, sseURL, strings.NewReader(`{"stream":true}`))
 	sseReq.Header.Set("Authorization", "Bearer "+os.Getenv("OPENAI_API_KEY"))
 	sseReq.Header.Set("Accept", "text/event-stream")
-	sseResp, err := client.Do(sseReq) //nolint:gosec // validated loopback shim URL (2026-12-08)
+	sseResp, err := client.Do(sseReq)
 	if err == nil {
 		scanner := bufio.NewScanner(sseResp.Body)
 		for scanner.Scan() {
@@ -491,7 +491,7 @@ func TestEndToEndShimToUDSProxyAndMockUpstream(t *testing.T) {
 	mu.Unlock()
 
 	// Verify audit log recorded events cleanly with zero real keys.
-	auditRaw, err := os.ReadFile(auditPath) //nolint:gosec // reading temp audit log created by this test (2026-12-08)
+	auditRaw, err := os.ReadFile(auditPath)
 	if err != nil {
 		t.Fatal(err)
 	}

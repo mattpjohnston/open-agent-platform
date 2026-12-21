@@ -141,7 +141,7 @@ func TestSampleRandAndErr(t *testing.T) {
 		t.Fatalf("expected --apply exit 0, got %d", code)
 	}
 
-	secUpdated, err := os.ReadFile(filepath.Join(secDir, "errors.go")) //nolint:gosec // temp fixture path (2026-12-10)
+	secUpdated, err := os.ReadFile(filepath.Join(secDir, "errors.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestSampleRandAndErr(t *testing.T) {
 		t.Fatalf("expected unqualified security Err comparison rewrite, got:\n%s", string(secUpdated))
 	}
 
-	prodUpdated, err := os.ReadFile(prodPath) //nolint:gosec // temp fixture path (2026-12-10)
+	prodUpdated, err := os.ReadFile(prodPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestSampleRandAndErr(t *testing.T) {
 		}
 	}
 
-	testUpdated, err := os.ReadFile(testPath) //nolint:gosec // temp fixture path (2026-12-10)
+	testUpdated, err := os.ReadFile(testPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestSampleRandAndErr(t *testing.T) {
 		}
 	}
 
-	customUpdated, err := os.ReadFile(customCallerPath) //nolint:gosec // temp fixture path (2026-12-10)
+	customUpdated, err := os.ReadFile(customCallerPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestSampleRandAndErr(t *testing.T) {
 	}
 
 	// Verify the rewritten workspace actually compiles cleanly with go test.
-	cmd := exec.CommandContext(context.Background(), "go", "test", "./...") //nolint:gosec // compiles temp rewritten module with go compiler (2026-12-10)
+	cmd := exec.CommandContext(context.Background(), "go", "test", "./...")
 	cmd.Dir = root
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("rewritten Go code failed to compile/test: %v\n%s", cerr, string(out))

@@ -86,7 +86,7 @@ func TestM5BenchReplayCLIEndToEnd(t *testing.T) {
 		"GIT_COMMITTER_EMAIL=test@example.com",
 	}
 	for _, args := range [][]string{{"add", "moved_head.txt"}, {"commit", "--no-gpg-sign", "-q", "-m", "advance head"}} {
-		gc := exec.CommandContext(ctx, "git", args...) //nolint:gosec // advance test repo commit beyond snapshot base (2026-12-15)
+		gc := exec.CommandContext(ctx, "git", args...)
 		gc.Dir = repo
 		gc.Env = gitEnv
 		if out, gerr := gc.CombinedOutput(); gerr != nil {
@@ -105,7 +105,7 @@ if v == "arm-pass":
 else:
     print(json.dumps({"protocol": "oap.plugin.v1", "scorer": "ci-ext", "verdict": "AMBIGUOUS", "score": 0.5, "needs_human_gate": True, "summary": "tie break"}))
 `
-	if err := os.WriteFile(scorerScript, []byte(scorerBody), 0o700); err != nil { //nolint:gosec // test scorer script (2026-12-15)
+	if err := os.WriteFile(scorerScript, []byte(scorerBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -134,7 +134,7 @@ else:
 	}
 	relScorerBase := "tmp-rel-scorer-" + runOut.RunID + ".py"
 	relScorerFull := filepath.Join(relScorerDir, relScorerBase)
-	if err := os.WriteFile(relScorerFull, []byte(scorerBody), 0o700); err != nil { //nolint:gosec // temp relative scorer fixture (2026-12-15)
+	if err := os.WriteFile(relScorerFull, []byte(scorerBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Remove(relScorerFull) })
@@ -307,7 +307,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	// 1. Start oap --json server with --oidc-issuer + --oidc-audience and verify bearer JWT auth live.
 	srvCtx, srvCancel := context.WithCancel(context.Background())
 	defer srvCancel()
-	srvCmd := exec.CommandContext(srvCtx, bin, //nolint:gosec // built oap binary OIDC server E2E test (2026-12-15)
+	srvCmd := exec.CommandContext(srvCtx, bin,
 		"--json", "server",
 		"--listen", "127.0.0.1:0",
 		"--state-dir", stateDir,
@@ -357,7 +357,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 
 	httpClient := &http.Client{Timeout: 3 * time.Second}
 	unauthReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+startup.Listen+"/api/v1/runs", nil)
-	unauthResp, err := httpClient.Do(unauthReq) //nolint:gosec // test loopback oap server URL (2026-12-15)
+	unauthResp, err := httpClient.Do(unauthReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 
 	authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+startup.Listen+"/api/v1/runs", nil)
 	authReq.Header.Set("Authorization", "Bearer "+jwt)
-	authResp, err := httpClient.Do(authReq) //nolint:gosec // test loopback oap server URL (2026-12-15)
+	authResp, err := httpClient.Do(authReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,8 +416,8 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 				Base string `json:"base"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&payload)
-			headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output() //nolint:gosec // test fixture git repo (2026-12-20)
-			baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output() //nolint:gosec // test fixture git repo (2026-12-20)
+			headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output()
+			baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output()
 			ghMu.Lock()
 			prBearerTokens = append(prBearerTokens, r.Header.Get("Authorization"))
 			ghMu.Unlock()
@@ -439,7 +439,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	// Prepare verified diff run + local bare remote.
 	pubState := t.TempDir()
 	pubRepo := initCLITestGitRepo(t, map[string]string{".oap.yaml": "verify: \"grep -qx changed change.txt\"\n"})
-	bareCmd := exec.CommandContext(context.Background(), "git", "clone", "--bare", "-q", pubRepo, bareRemote) //nolint:gosec // bare local remote for publish test (2026-12-15)
+	bareCmd := exec.CommandContext(context.Background(), "git", "clone", "--bare", "-q", pubRepo, bareRemote)
 	if out, cerr := bareCmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("git clone --bare: %v (%s)", cerr, out)
 	}
@@ -505,7 +505,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	if err != nil || p2Code != 0 {
 		t.Fatalf("oap publish (github-oauth) failed: code=%d err=%v out=%s stderr=%s", p2Code, err, p2Out, p2Err)
 	}
-	rotatedRaw, err := os.ReadFile(refreshFile) //nolint:gosec // test check for rotated refresh token file (2026-12-15)
+	rotatedRaw, err := os.ReadFile(refreshFile)
 	if err != nil || strings.TrimSpace(string(rotatedRaw)) != "rft-next" {
 		t.Fatalf("expected rotated refresh token 'rft-next' persisted on disk, got %q err=%v", string(rotatedRaw), err)
 	}
@@ -533,7 +533,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 	}
 
 	// Publish #2b: Explicit --github-app-key-env must override ambient OAP_GITHUB_APP_KEY_FILE.
-	appPEMBytes, err := os.ReadFile(appPEMPath) //nolint:gosec // read test RSA PEM for env var test (2026-12-15)
+	appPEMBytes, err := os.ReadFile(appPEMPath)
 	if err != nil {
 		t.Fatal(err)
 	}

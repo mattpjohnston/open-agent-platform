@@ -157,7 +157,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	rpcReqBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs"}}`)
 	rpcReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://"+shimAddr+"/mcp/docs", bytes.NewReader(rpcReqBody))
 	rpcReq.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
-	rpcResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(rpcReq) //nolint:gosec // test loopback shim URL (2026-12-14)
+	rpcResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(rpcReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	// Disallowed MCP tool returns 403 over UDS.
 	badToolReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://"+shimAddr+"/mcp/docs", bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete_all"}}`)))
 	badToolReq.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
-	badToolResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(badToolReq) //nolint:gosec // test loopback shim URL (2026-12-14)
+	badToolResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(badToolReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 
 	// Verify API requires operator bearer authentication.
 	unauthReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/health", nil)
-	unauthResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(unauthReq) //nolint:gosec // test loopback server URL (2026-12-14)
+	unauthResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(unauthReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	waitUntil(func() bool {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/workers", nil)
 		req.Header.Set("Authorization", "Bearer "+ctrlToken)
-		resp, derr := client.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		resp, derr := client.Do(req)
 		if derr != nil {
 			return false
 		}
@@ -297,7 +297,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	waitUntil(func() bool {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/runs/"+holderID+"/events", nil)
 		req.Header.Set("Authorization", "Bearer "+ctrlToken)
-		resp, derr := client.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		resp, derr := client.Do(req)
 		if derr != nil {
 			return false
 		}
@@ -347,7 +347,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	// Open authenticated SSE stream for holderID and deliver mid-run `oap steer` to release it!
 	sseReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/runs/"+holderID+"/events?stream=1", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+ctrlToken)
-	sseResp, err := client.Do(sseReq) //nolint:gosec // test loopback URL (2026-12-14)
+	sseResp, err := client.Do(sseReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	whReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, serverURL+"/api/v1/webhooks/github", bytes.NewReader(ghBody))
 	whReq.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	whReq.Header.Set("X-GitHub-Delivery", "e2e-wh-1")
-	whResp, err := client.Do(whReq) //nolint:gosec // test loopback URL (2026-12-14)
+	whResp, err := client.Do(whReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +385,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	// Approve spawn Gate via Web UI HTTP endpoint.
 	appReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, serverURL+"/api/v1/gates/"+spawnRes.Gate.ID+"/approve", bytes.NewReader([]byte(`{"actor":"web-ui","note":"approved"}`)))
 	appReq.Header.Set("Authorization", "Bearer "+ctrlToken)
-	appResp, err := client.Do(appReq) //nolint:gosec // test loopback URL (2026-12-14)
+	appResp, err := client.Do(appReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +398,7 @@ func TestM4ControlPlaneEndToEndCLI(t *testing.T) {
 	getRun := func(id string) (domain.Run, bool) {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/runs/"+id, nil)
 		req.Header.Set("Authorization", "Bearer "+ctrlToken)
-		resp, derr := client.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		resp, derr := client.Do(req)
 		if derr != nil || resp.StatusCode != http.StatusOK {
 			if resp != nil {
 				_ = resp.Body.Close()
@@ -571,7 +571,7 @@ case "$sub" in
     ;;
 esac
 `
-	if err := os.WriteFile(mockDocker, []byte(script), 0o700); err != nil { //nolint:gosec // executable mock docker fixture in test temp dir (2026-12-14)
+	if err := os.WriteFile(mockDocker, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -620,7 +620,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	workerCmd := exec.CommandContext(context.Background(), selfExe, //nolint:gosec // test subprocess invoking itself via OAP_TEST_RUN_CMD (2026-12-14)
+	workerCmd := exec.CommandContext(context.Background(), selfExe,
 		"--json", "worker",
 		"--id", "worker-docker-sub",
 		"--server", serverURL,
@@ -644,7 +644,7 @@ esac
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/workers", nil)
 		req.Header.Set("Authorization", "Bearer "+ctrlTok)
-		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		resp, derr := httpClient.Do(req)
 		if derr == nil {
 			b, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
@@ -678,7 +678,7 @@ esac
 		}
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, serverURL+"/api/v1/runs/"+runID, nil)
 		req.Header.Set("Authorization", "Bearer "+ctrlTok)
-		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		resp, derr := httpClient.Do(req)
 		if derr == nil {
 			var r domain.Run
 			_ = json.NewDecoder(resp.Body).Decode(&r)
@@ -694,7 +694,7 @@ esac
 		t.Fatal("default docker worker subprocess job did not succeed")
 	}
 
-	logBytes, err := os.ReadFile(dockerLog) //nolint:gosec // test inspecting temp docker arg log (2026-12-14)
+	logBytes, err := os.ReadFile(dockerLog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,7 +799,7 @@ with open("out.txt", "w", encoding="utf-8") as f:
 	}()
 	serverURL := "http://" + srvStart.Listen
 
-	workerCmd := exec.CommandContext(ctx, oapBin, //nolint:gosec // real built static oap worker under test (2026-12-15)
+	workerCmd := exec.CommandContext(ctx, oapBin,
 		"--json", "worker",
 		"--id", "worker-live-docker",
 		"--server", serverURL,
@@ -826,7 +826,7 @@ with open("out.txt", "w", encoding="utf-8") as f:
 	for time.Now().Before(regDeadline) {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/api/v1/workers", nil)
 		req.Header.Set("Authorization", "Bearer "+ctrlTok)
-		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-15)
+		resp, derr := httpClient.Do(req)
 		if derr == nil {
 			b, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
@@ -864,7 +864,7 @@ with open("out.txt", "w", encoding="utf-8") as f:
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/api/v1/runs/"+runID, nil)
 		req.Header.Set("Authorization", "Bearer "+ctrlTok)
-		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-15)
+		resp, derr := httpClient.Do(req)
 		if derr == nil {
 			var r domain.Run
 			_ = json.NewDecoder(resp.Body).Decode(&r)
@@ -908,7 +908,7 @@ with open("out.txt", "w", encoding="utf-8") as f:
 	defer func() { _ = os.RemoveAll(extSockDir) }()
 	extSockPath := filepath.Join(extSockDir, "upstream.sock")
 
-	extProxyCmd := exec.CommandContext(ctx, oapBin, //nolint:gosec // real host oap proxy under test (2026-12-15)
+	extProxyCmd := exec.CommandContext(ctx, oapBin,
 		"--json", "proxy",
 		"--sock", extSockPath,
 		"--config", proxyCfgPath,
@@ -934,7 +934,7 @@ with open("out.txt", "w", encoding="utf-8") as f:
 	authSeen = ""
 	mu.Unlock()
 
-	worker2Cmd := exec.CommandContext(ctx, oapBin, //nolint:gosec // real built static oap worker under test (2026-12-15)
+	worker2Cmd := exec.CommandContext(ctx, oapBin,
 		"--json", "worker",
 		"--id", "worker-live-docker-ext",
 		"--server", serverURL,
@@ -958,7 +958,7 @@ with open("out.txt", "w", encoding="utf-8") as f:
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/api/v1/workers", nil)
 		req.Header.Set("Authorization", "Bearer "+ctrlTok)
-		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-15)
+		resp, derr := httpClient.Do(req)
 		if derr == nil {
 			b, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
@@ -994,7 +994,7 @@ with open("out.txt", "w", encoding="utf-8") as f:
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/api/v1/runs/"+run2ID, nil)
 		req.Header.Set("Authorization", "Bearer "+ctrlTok)
-		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-15)
+		resp, derr := httpClient.Do(req)
 		if derr == nil {
 			var r domain.Run
 			_ = json.NewDecoder(resp.Body).Decode(&r)
@@ -1038,7 +1038,7 @@ func processHasListeningTCPSocket(pid int) (bool, error) {
 		return false, nil
 	}
 	for _, procNet := range []string{"tcp", "tcp6"} {
-		data, rerr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "net", procNet)) //nolint:gosec // reads /proc/<pid>/net/tcp for zero-listen verification (2026-12-14)
+		data, rerr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "net", procNet))
 		if rerr != nil {
 			continue
 		}

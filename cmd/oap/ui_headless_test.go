@@ -39,7 +39,7 @@ func TestControlServerHeadlessDisablesWASMUIAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := ts.Client().Do(req) //nolint:gosec // test loopback server URL (2026-12-14)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

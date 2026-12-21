@@ -137,20 +137,20 @@ func runMockACPAgent(behavior string) int {
 				return 0
 			}
 			if behavior == "oversized-init-canary-boundary" {
-				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE"))
 				tok := strings.TrimSpace(string(canaryRaw))
 				_, _ = os.Stdout.WriteString(strings.Repeat("x", 1024*1024-8) + tok + strings.Repeat("y", 64))
 				time.Sleep(10 * time.Second)
 				return 0
 			}
 			if behavior == "handshake-stderr-canary" {
-				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE"))
 				fmt.Fprintln(os.Stderr, "leaked: "+strings.TrimSpace(string(canaryRaw)))
 				time.Sleep(10 * time.Second)
 				return 0
 			}
 			if behavior == "handshake-escaped-notif-canary" {
-				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE"))
 				tok := strings.TrimSpace(string(canaryRaw))
 				escaped := `\u006f` + tok[1:]
 				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-pre","update":{"sessionUpdate":"%s","status":"ok"}}}`+"\n", escaped)
@@ -158,7 +158,7 @@ func runMockACPAgent(behavior string) int {
 				return 0
 			}
 			if behavior == "handshake-flood-stderr-and-stdout-canary" {
-				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE"))
 				for i := range 300 {
 					fmt.Fprintf(os.Stderr, "hs-canary-flood-%d\n", i)
 				}
@@ -193,7 +193,7 @@ func runMockACPAgent(behavior string) int {
 				return 0
 			}
 			if behavior == "leak-escaped-canary-session" {
-				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE"))
 				tok := strings.TrimSpace(string(canaryRaw))
 				escaped := `\u006f` + tok[1:]
 				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%v,"result":{"sessionId":"%s"}}`+"\n", req.ID, escaped)
@@ -213,7 +213,7 @@ func runMockACPAgent(behavior string) int {
 			fmt.Fprintf(os.Stderr, "acp-stderr-turn-%d\n", turn)
 			switch behavior {
 			case "leak-escaped-canary-update":
-				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-10)
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE"))
 				tok := strings.TrimSpace(string(canaryRaw))
 				escaped := `\u006f` + tok[1:]
 				_, _ = fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-123","update":{"sessionUpdate":"%s","status":"ok","content":{"type":"text","text":"innocent"}}}}`+"\n", escaped)
@@ -226,7 +226,7 @@ func runMockACPAgent(behavior string) int {
 					"params":  map[string]any{"tool": "bash"},
 				})
 			case "leak-canary":
-				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE")) //nolint:gosec // test helper reads canary fixture path from test env (2026-12-09)
+				canaryRaw, _ := os.ReadFile(os.Getenv("CANARY_FILE"))
 				writeMsg(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  "session/update",
@@ -293,7 +293,7 @@ func runMockACPAgent(behavior string) int {
 			}
 		case "session/cancel":
 			if marker := os.Getenv("CANCEL_MARKER"); marker != "" {
-				_ = os.WriteFile(marker, []byte("cancelled"), 0o600) //nolint:gosec // test helper writes temp cancel marker file (2026-12-09)
+				_ = os.WriteFile(marker, []byte("cancelled"), 0o600)
 			}
 			return 0
 		}
@@ -317,7 +317,7 @@ func setupDirectSandbox(t *testing.T) (*sandbox.DirectRunner, *sandbox.Instance)
 
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test git repo setup (2026-12-09)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = repo
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 		out, err := cmd.CombinedOutput()
@@ -1069,7 +1069,7 @@ func TestRalphLoopExampleOverDirectRunnerProxy(t *testing.T) {
 	ctx := context.Background()
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test git repo setup (2026-12-09)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = repo
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 		if out, gerr := cmd.CombinedOutput(); gerr != nil {
@@ -1079,7 +1079,7 @@ func TestRalphLoopExampleOverDirectRunnerProxy(t *testing.T) {
 	runGit("init", "-q")
 	runGit("config", "user.name", "Test")
 	runGit("config", "user.email", "test@example.com")
-	if err := os.WriteFile(filepath.Join(repo, "ralph.py"), ralphSrc, 0o600); err != nil { //nolint:gosec // test copies ralph.py into temp repo (2026-12-09)
+	if err := os.WriteFile(filepath.Join(repo, "ralph.py"), ralphSrc, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", "-A")

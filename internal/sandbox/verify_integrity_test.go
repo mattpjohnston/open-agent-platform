@@ -23,7 +23,7 @@ func writeGitTrapScript(t *testing.T, sentinelPath string) string {
 	trapDir := t.TempDir()
 	trapScript := filepath.Join(trapDir, "trip.sh")
 	body := "#!/bin/sh\nprintf tripped > '" + sentinelPath + "'\n"
-	if err := os.WriteFile(trapScript, []byte(body), 0o700); err != nil { //nolint:gosec // executable test trap script inside temp dir (2026-12-18)
+	if err := os.WriteFile(trapScript, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return trapScript
@@ -39,7 +39,7 @@ func assertPositiveGitTrapControl(t *testing.T, trapScript, sentinelPath string)
 	if err := os.WriteFile(filepath.Join(ctrlRepo, ".git", "config"), []byte(poison), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(context.Background(), "git", "-c", "core.fsmonitor=false", "-C", ctrlRepo, "diff", "HEAD") //nolint:gosec // positive control proving untrusted git diff triggers trap (2026-12-18)
+	cmd := exec.CommandContext(context.Background(), "git", "-c", "core.fsmonitor=false", "-C", ctrlRepo, "diff", "HEAD")
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
 	_ = cmd.Run()
 	if _, err := os.Stat(sentinelPath); err != nil {
@@ -165,7 +165,7 @@ func TestVerifyIntegrityFailClosedCompletenessAndPostVerifyHygiene(t *testing.T)
 	}
 
 	// 5. Changing executable bit on a regular file MUST fail closed.
-	if err := os.Chmod(scriptPath, 0o700); err != nil { //nolint:gosec // test toggles owner executable bit 0o700 to verify mode fingerprinting (2026-12-18)
+	if err := os.Chmod(scriptPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := sandbox.VerifyPostVerifyWorkspace(ctx, direct, inst, state, true); !errors.Is(err, security.ErrVerifyFailed) {
@@ -361,7 +361,7 @@ func TestCommandRunnerNonEmptyPluginDiffAtomicVerification(t *testing.T) {
 	// AND an incompatible ancestor .git/config (`core.repositoryformatversion=99`) so any
 	// ancestor .git discovery causes `git apply` to fail (verified via positive control).
 	parentRepo := initTestGitRepo(t, map[string]string{"parent.txt": "ancestor\n"})
-	cfgTrap := exec.CommandContext(ctx, "git", "-C", parentRepo, "config", "core.repositoryformatversion", "99") //nolint:gosec // temp test repo config (2026-12-18)
+	cfgTrap := exec.CommandContext(ctx, "git", "-C", parentRepo, "config", "core.repositoryformatversion", "99")
 	if out, err := cfgTrap.CombinedOutput(); err != nil {
 		t.Fatalf("configure ancestor git trap failed: %v\n%s", err, out)
 	}
@@ -374,7 +374,7 @@ func TestCommandRunnerNonEmptyPluginDiffAtomicVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	stateAPatch := "diff --git a/app.txt b/app.txt\nindex 0000001..0000002 100644\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-v1\n+v2\n"
-	posCmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "apply", "--binary", "--whitespace=nowarn", "-") //nolint:gosec // positive control verifying ancestor discovery breaks unisolated git apply (2026-12-18)
+	posCmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "apply", "--binary", "--whitespace=nowarn", "-")
 	posCmd.Dir = posDir
 	posCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
 	posCmd.Stdin = bytes.NewReader([]byte(stateAPatch))
@@ -461,7 +461,7 @@ func TestTrackedGitignoredFileCapturedAndPluginOmissionRejected(t *testing.T) {
 		{"-C", repoDir, "add", "-f", "tracked.gen"},
 		{"-C", repoDir, "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-q", "-m", "track ignored file"},
 	} {
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // temp git repo fixture (2026-12-18)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		if out, cerr := cmd.CombinedOutput(); cerr != nil {
 			t.Fatalf("git %v failed: %v\n%s", args, cerr, out)
 		}

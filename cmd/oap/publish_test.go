@@ -39,7 +39,7 @@ func synthCLIToken(t *testing.T, prefix string, n int) string {
 
 func runGitTestCmd(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test git repo setup (2026-12-11)
+	cmd := exec.CommandContext(context.Background(), "git", args...)
 	cmd.Dir = dir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 	out, err := cmd.CombinedOutput()
@@ -251,8 +251,8 @@ pacing_budget:
 			Base string `json:"base"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&payload)
-		headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output() //nolint:gosec // test fixture git repo (2026-12-20)
-		baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output() //nolint:gosec // test fixture git repo (2026-12-20)
+		headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output()
+		baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output()
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id":       77,
@@ -285,7 +285,7 @@ pacing_budget:
 	if !strings.Contains(branches, "oap/chore-approved") || !strings.Contains(branches, "oap/craft-gh") {
 		t.Fatalf("expected pushed branches on remote, got:\n%s", branches)
 	}
-	auditRaw, err := os.ReadFile(auditPath) //nolint:gosec // read temp audit log written in test (2026-12-11)
+	auditRaw, err := os.ReadFile(auditPath)
 	if err != nil || strings.Contains(string(auditRaw), ghToken) {
 		t.Fatalf("audit log read error or leaked token: err=%v", err)
 	}
@@ -314,7 +314,7 @@ elif op == "destroy":
 else:
     print(json.dumps({"protocol": "oap.plugin.v1", "error": "unsupported op"}))
 `
-	if err := os.WriteFile(script, []byte(code), 0o700); err != nil { //nolint:gosec // temp plugin fixture for -short publish test (2026-12-16)
+	if err := os.WriteFile(script, []byte(code), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return script
@@ -519,10 +519,10 @@ func TestPublishStatusAndResumeCLIEndToEnd(t *testing.T) {
 	_ = st.Close()
 
 	// Make recordsDir read-only so PushBranch succeeds and OpenPR fails mid-publish (pr_pending).
-	if err := os.Chmod(recordsDir, 0o500); err != nil { //nolint:gosec // test temp directory read-only fault injection (2026-12-16)
+	if err := os.Chmod(recordsDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = os.Chmod(recordsDir, 0o700) }() //nolint:gosec // restore test temp directory permissions for cleanup (2026-12-16)
+	defer func() { _ = os.Chmod(recordsDir, 0o700) }()
 
 	var out, errOut bytes.Buffer
 	if code := run([]string{
@@ -556,7 +556,7 @@ func TestPublishStatusAndResumeCLIEndToEnd(t *testing.T) {
 	pushedSHA := midPubs[0].CommitSHA
 
 	// Restore recordsDir and resume WITHOUT repeating --repo/--remote/--branch/--title.
-	if err := os.Chmod(recordsDir, 0o700); err != nil { //nolint:gosec // restore test temp directory permissions before resume (2026-12-16)
+	if err := os.Chmod(recordsDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()

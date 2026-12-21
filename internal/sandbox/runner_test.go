@@ -61,7 +61,7 @@ func runMockSandboxPlugin() int {
 		_, _ = fmt.Fprintln(os.Stdout, `{"protocol":"oap.plugin.v1","error":"sensitive internal stack trace"}`)
 		return 0
 	case "grandchild-hang":
-		cmd := exec.CommandContext(context.Background(), "sleep", "10") //nolint:gosec // test helper verifying pgid kill (2026-12-09)
+		cmd := exec.CommandContext(context.Background(), "sleep", "10")
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		_ = cmd.Start()
@@ -157,7 +157,7 @@ func runMockSandboxPlugin() int {
 		}
 	case "custom-diff-file":
 		if req.Op == "extract_diff" {
-			rawDiff, rerr := os.ReadFile(os.Getenv("OAP_TEST_PLUGIN_DIFF_FILE")) //nolint:gosec // test helper reads temp diff fixture (2026-12-18)
+			rawDiff, rerr := os.ReadFile(os.Getenv("OAP_TEST_PLUGIN_DIFF_FILE"))
 			if rerr != nil {
 				return 3
 			}
@@ -784,7 +784,7 @@ func TestVerifyPatchCommandRunnerPrepareSeesOnlyUnpatchedBaseRef(t *testing.T) {
 
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git command (2026-12-17)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = repoDir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=tester",
@@ -846,7 +846,7 @@ case "$op" in
     ;;
 esac
 `
-	if err := os.WriteFile(pluginScript, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // executable test plugin script (2026-12-17)
+	if err := os.WriteFile(pluginScript, []byte(scriptBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

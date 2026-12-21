@@ -30,7 +30,7 @@ func assertGolden(t *testing.T, name string, actual []byte) {
 		}
 		return
 	}
-	want, err := os.ReadFile(goldenPath) //nolint:gosec // test compares snapshot against checked-in golden fixture (2026-12-10)
+	want, err := os.ReadFile(goldenPath)
 	if err != nil {
 		t.Fatalf("missing golden file %s (run with -update to generate): %v", goldenPath, err)
 	}

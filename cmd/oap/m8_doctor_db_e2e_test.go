@@ -414,11 +414,11 @@ func TestM8DBStatusBackupAndSafeRetentionPrune(t *testing.T) {
 	if err := os.MkdirAll(restoredState, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	rawBackup, err := os.ReadFile(backupPath) //nolint:gosec // test reads backup created inside temp dir (2026-12-18)
+	rawBackup, err := os.ReadFile(backupPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(restoredState, "oap.db"), rawBackup, 0o600); err != nil { //nolint:gosec // test restores backup into temp stateDir (2026-12-18)
+	if err := os.WriteFile(filepath.Join(restoredState, "oap.db"), rawBackup, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rst, err := store.OpenSQLite(restoredState, backstop)
@@ -712,7 +712,7 @@ func TestM8SQLiteReadOnlyNonMutationSchemaCompatAndSymlinkedRunsRoot(t *testing.
 			t.Fatalf("expected %v to reject symlinked runs directory", args)
 		}
 	}
-	if rawVictim, rerr := os.ReadFile(victimFile); rerr != nil || string(rawVictim) != "precious" { //nolint:gosec // test reads temp victim sentinel (2026-12-18)
+	if rawVictim, rerr := os.ReadFile(victimFile); rerr != nil || string(rawVictim) != "precious" {
 		t.Fatalf("victim file behind symlinked runs root was disturbed: err=%v raw=%q", rerr, string(rawVictim))
 	}
 
@@ -832,7 +832,7 @@ func TestM8SQLiteReadOnlyNonMutationSchemaCompatAndSymlinkedRunsRoot(t *testing.
 			t.Fatalf("expected %v to reject internal symlinked run dir", args)
 		}
 	}
-	if rawProt, perr := os.ReadFile(filepath.Join(intSymState, "runs", "run-new-prot", "diff.patch")); perr != nil || !strings.Contains(string(rawProt), "+keep") { //nolint:gosec // test reads temp protected artifact (2026-12-18)
+	if rawProt, perr := os.ReadFile(filepath.Join(intSymState, "runs", "run-new-prot", "diff.patch")); perr != nil || !strings.Contains(string(rawProt), "+keep") {
 		t.Fatalf("protected sibling run artifact was disturbed by internal symlink prune: err=%v", perr)
 	}
 

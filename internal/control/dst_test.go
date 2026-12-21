@@ -32,7 +32,7 @@ func TestDeterministicSimulationControlReplay(t *testing.T) {
 	labelsPool := []string{"linux", "gpu", "xcode"}
 
 	for seed := 1; seed <= seeds; seed++ {
-		rng := rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x517cc1b727220a95)) //nolint:gosec // deterministic DST seed PRNG (2026-12-14)
+		rng := rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x517cc1b727220a95))
 		q := control.NewPriorityQueue()
 
 		st, err := store.OpenSQLite(t.TempDir(), nil)
@@ -152,7 +152,7 @@ func TestDeterministicSimulationWorkerLeaseLifecycle(t *testing.T) {
 	ctx := context.Background()
 
 	for seed := 1; seed <= seeds; seed++ {
-		rng := rand.New(rand.NewPCG(uint64(seed)^0x9e3779b97f4a7c15, uint64(seed))) //nolint:gosec // deterministic DST seed PRNG (2026-12-16)
+		rng := rand.New(rand.NewPCG(uint64(seed)^0x9e3779b97f4a7c15, uint64(seed)))
 		st, err := store.OpenSQLite(t.TempDir(), nil)
 		if err != nil {
 			t.Fatal(err)

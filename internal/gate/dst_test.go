@@ -45,7 +45,7 @@ func simSeeds(t *testing.T) []uint64 {
 }
 
 func runGateSim(stateDir string, seed uint64) (string, error) {
-	rng := rand.New(rand.NewPCG(seed, seed^0x9e37)) //nolint:gosec // deterministic seeded DST RNG in test (2026-12-11)
+	rng := rand.New(rand.NewPCG(seed, seed^0x9e37))
 	st, err := store.OpenSQLite(stateDir, nil)
 	if err != nil {
 		return "", err

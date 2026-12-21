@@ -31,7 +31,7 @@ func TestM9LocalRunVerifyFailureAndMutationSummaries(t *testing.T) {
 
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+		cmd := exec.CommandContext(context.Background(), "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=tester",
@@ -134,7 +134,7 @@ func TestM9CrossHostPublishReceiptSyncAndRemoteStatusParity(t *testing.T) {
 
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=tester",
@@ -250,7 +250,7 @@ func TestM9CrossHostPublishReceiptSyncAndRemoteStatusParity(t *testing.T) {
 	// Verify GET /api/v1/runs/{id}/publications serves the same receipt.
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/runs/"+runID+"/publications", nil)
 	req.Header.Set("Authorization", "Bearer "+opTok)
-	resp, err := ts.Client().Do(req) //nolint:gosec // test loopback server URL (2026-12-19)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +278,7 @@ func TestM9CrossHostPublishReceiptSyncAndRemoteStatusParity(t *testing.T) {
 	}
 	recheckReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/publications?run_id="+runID, nil)
 	recheckReq.Header.Set("Authorization", "Bearer "+opTok)
-	recheckResp, err := ts.Client().Do(recheckReq) //nolint:gosec // test loopback server URL (2026-12-19)
+	recheckResp, err := ts.Client().Do(recheckReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,8 +408,8 @@ func TestM9CrossHostPublishReceiptSyncAndRemoteStatusParity(t *testing.T) {
 				Base string `json:"base"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&payload)
-			headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output() //nolint:gosec // test fixture git repo (2026-12-20)
-			baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output() //nolint:gosec // test fixture git repo (2026-12-20)
+			headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output()
+			baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output()
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":       99,
@@ -570,8 +570,8 @@ func TestM9CrossHostPublishReceiptSyncAndRemoteStatusParity(t *testing.T) {
 			nonDraftPosts++
 			v := payload.Draft
 			gotDraft = &v
-			headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output() //nolint:gosec // test fixture git repo (2026-12-20)
-			baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output() //nolint:gosec // test fixture git repo (2026-12-20)
+			headOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Head).Output()
+			baseOut, _ := exec.CommandContext(r.Context(), "git", "-C", bareRemote, "rev-parse", "refs/heads/"+payload.Base).Output()
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":       100,
@@ -998,7 +998,7 @@ func TestM9RemotePublishStatusPaginatesLargeReceipts(t *testing.T) {
 	for _, badQuery := range []string{"limit=0", "limit=101", "before_id=pub-large-a0", "before_created_at_ns=123", "before_created_at_ns=abc&before_id=pub-large-a0"} {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/publications?"+badQuery, nil)
 		req.Header.Set("Authorization", "Bearer "+opTok)
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-20)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -1073,7 +1073,7 @@ func TestM9RemotePublishStatusPaginatesLargeReceipts(t *testing.T) {
 		postReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/publications", &rawBuf)
 		postReq.Header.Set("Authorization", "Bearer "+opTok)
 		postReq.Header.Set("Content-Type", "application/json")
-		postResp, perr := ts.Client().Do(postReq) //nolint:gosec // test loopback URL (2026-12-20)
+		postResp, perr := ts.Client().Do(postReq)
 		if perr != nil {
 			t.Fatalf("POST amp receipt %d failed: %v", i, perr)
 		}
@@ -1353,7 +1353,7 @@ func TestM9RemoteChoreRunBlockedWhenLocalRunModeConflicts(t *testing.T) {
 	bare := filepath.Join(t.TempDir(), "origin.git")
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git repo (2026-12-20)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@local",
@@ -1391,7 +1391,7 @@ func TestM9RemoteChoreRunBlockedWhenLocalRunModeConflicts(t *testing.T) {
 	if !strings.Contains(errOut.String(), "local run mode conflicts with remote server run mode") {
 		t.Fatalf("expected mode conflict error, got stderr=%q", errOut.String())
 	}
-	headsOut, herr := exec.CommandContext(ctx, "git", "--git-dir", bare, "ls-remote", "--heads", bare, "refs/heads/oap/"+runID).Output() //nolint:gosec // test fixture git repo (2026-12-20)
+	headsOut, herr := exec.CommandContext(ctx, "git", "--git-dir", bare, "ls-remote", "--heads", bare, "refs/heads/oap/"+runID).Output()
 	if herr != nil || len(strings.TrimSpace(string(headsOut))) != 0 {
 		t.Fatalf("expected branch not pushed on mode conflict, heads=%q err=%v", string(headsOut), herr)
 	}

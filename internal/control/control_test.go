@@ -61,7 +61,7 @@ func initTempGitRepo(t *testing.T, withMCPJSON bool) string {
 	dir := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // temp repo fixture initialization (2026-12-14)
+		cmd := exec.CommandContext(context.Background(), "git", args...)
 		cmd.Dir = dir
 		cmd.Env = []string{
 			"PATH=" + os.Getenv("PATH"),
@@ -206,7 +206,7 @@ func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
 		for k, v := range extraHeaders {
 			req.Header.Set(k, v)
 		}
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test httptest loopback URL (2026-12-14)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -217,7 +217,7 @@ func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
 
 	// Verify API requires auth token.
 	unauthReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/health", nil)
-	unauthResp, err := ts.Client().Do(unauthReq) //nolint:gosec // test loopback URL (2026-12-14)
+	unauthResp, err := ts.Client().Do(unauthReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
 
 	// UI root path routes to embedded UI (or headless handler) cleanly without server errors.
 	uiReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/", nil)
-	uiResp, err := ts.Client().Do(uiReq) //nolint:gosec // test loopback URL (2026-12-14)
+	uiResp, err := ts.Client().Do(uiReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
 	defer sseCancel()
 	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+parentID+"/events?stream=1", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+authTok)
-	sseResp, err := ts.Client().Do(sseReq) //nolint:gosec // test loopback URL (2026-12-14)
+	sseResp, err := ts.Client().Do(sseReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,7 +436,7 @@ sseWait:
 	ghReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/webhooks/github", bytes.NewReader(ghPayload))
 	ghReq.Header.Set("X-Hub-Signature-256", signHex(ghSecret, ghPayload, true))
 	ghReq.Header.Set("X-GitHub-Delivery", "gh-deliv-100")
-	ghResp, err := ts.Client().Do(ghReq) //nolint:gosec // test loopback URL (2026-12-14)
+	ghResp, err := ts.Client().Do(ghReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ sseWait:
 	replayReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/webhooks/github", bytes.NewReader(ghPayload))
 	replayReq.Header.Set("X-Hub-Signature-256", signHex(ghSecret, ghPayload, true))
 	replayReq.Header.Set("X-GitHub-Delivery", "gh-deliv-100")
-	replayResp, err := ts.Client().Do(replayReq) //nolint:gosec // test loopback URL (2026-12-14)
+	replayResp, err := ts.Client().Do(replayReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ sseWait:
 	badSigReq.Header.Set("X-OAP-Signature-256", "sha256=deadbeef")
 	badSigReq.Header.Set("X-OAP-Delivery", "gen-deliv-1")
 	badSigReq.Header.Set("X-OAP-Timestamp", nowTS)
-	badSigResp, _ := ts.Client().Do(badSigReq) //nolint:gosec // test loopback URL (2026-12-14)
+	badSigResp, _ := ts.Client().Do(badSigReq)
 	_ = badSigResp.Body.Close()
 	if badSigResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on bad generic webhook sig, got %d", badSigResp.StatusCode)
@@ -475,7 +475,7 @@ sseWait:
 	genReq.Header.Set("X-OAP-Signature-256", signHex(genSecret, genEnvMsg, true))
 	genReq.Header.Set("X-OAP-Delivery", genDeliv)
 	genReq.Header.Set("X-OAP-Timestamp", nowTS)
-	genResp, _ := ts.Client().Do(genReq) //nolint:gosec // test loopback URL (2026-12-14)
+	genResp, _ := ts.Client().Do(genReq)
 	genBody, _ := io.ReadAll(genResp.Body)
 	_ = genResp.Body.Close()
 	if genResp.StatusCode != http.StatusAccepted {
@@ -581,7 +581,7 @@ func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
 	noAuthTS := httptest.NewServer(noAuthSrv)
 	defer noAuthTS.Close()
 	unauthReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, noAuthTS.URL+"/api/v1/health", nil)
-	unauthResp, err := noAuthTS.Client().Do(unauthReq) //nolint:gosec // test loopback URL (2026-12-14)
+	unauthResp, err := noAuthTS.Client().Do(unauthReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +622,7 @@ func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
 	// Worker token cannot invoke operator endpoints.
 	wAPIReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/workers", nil)
 	wAPIReq.Header.Set("Authorization", "Bearer "+tokA)
-	wAPIResp, err := ts.Client().Do(wAPIReq) //nolint:gosec // test loopback URL (2026-12-14)
+	wAPIResp, err := ts.Client().Do(wAPIReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -697,7 +697,7 @@ func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -800,7 +800,7 @@ func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/webhooks/github", bytes.NewReader(ghBody))
 		req.Header.Set("X-Hub-Signature-256", signHex(ghSecret, ghBody, true))
 		req.Header.Set("X-GitHub-Delivery", deliv)
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -820,7 +820,7 @@ func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
 	staleReq.Header.Set("X-OAP-Delivery", "gen-stale")
 	staleReq.Header.Set("X-OAP-Timestamp", staleTS)
 	staleReq.Header.Set("X-OAP-Signature-256", signHex(genSecret, []byte(staleTS+".gen-stale."+string(ghBody)), false))
-	staleResp, err := ts.Client().Do(staleReq) //nolint:gosec // test loopback URL (2026-12-14)
+	staleResp, err := ts.Client().Do(staleReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -853,7 +853,7 @@ func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+path, bytes.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+opTok)
 		req.Header.Set("Content-Type", "application/json")
-		resp, derr := (&http.Client{Timeout: 5 * time.Second}).Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		resp, derr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -942,7 +942,7 @@ func TestControlServerRestartRecoveryConcurrentSpawnAndWorkerPolicies(t *testing
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts2.URL+"/api/v1/runs/"+cOut.Run.ID, nil)
 		req.Header.Set("Authorization", "Bearer "+opTok)
-		resp, derr := ts2.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-14)
+		resp, derr := ts2.Client().Do(req)
 		if derr == nil {
 			var r domain.Run
 			_ = json.NewDecoder(resp.Body).Decode(&r)
@@ -1545,7 +1545,7 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 	createReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs", bytes.NewReader(createBody))
 	createReq.Header.Set("Authorization", "Bearer "+opTok)
 	createReq.Header.Set("Content-Type", "application/json")
-	createResp, err := ts.Client().Do(createReq) //nolint:gosec // test loopback URL (2026-12-14)
+	createResp, err := ts.Client().Do(createReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1569,7 +1569,7 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 	for time.Now().Before(evictDeadline) {
 		wReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/workers", nil)
 		wReq.Header.Set("Authorization", "Bearer "+opTok)
-		wResp, werr := ts.Client().Do(wReq) //nolint:gosec // test loopback URL (2026-12-14)
+		wResp, werr := ts.Client().Do(wReq)
 		if werr == nil {
 			raw, _ := io.ReadAll(wResp.Body)
 			_ = wResp.Body.Close()
@@ -1610,7 +1610,7 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 	for time.Now().Before(runDeadline) {
 		rReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/runs/"+createOut.Run.ID, nil)
 		rReq.Header.Set("Authorization", "Bearer "+opTok)
-		rResp, rerr := ts.Client().Do(rReq) //nolint:gosec // test loopback URL (2026-12-14)
+		rResp, rerr := ts.Client().Do(rReq)
 		if rerr == nil {
 			var run domain.Run
 			_ = json.NewDecoder(rResp.Body).Decode(&run)
@@ -1849,7 +1849,7 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 	for _, badJWT := range []string{wrongAudJWT, wrongGroupJWT, "not.a.jwt"} {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs", strings.NewReader(createBody))
 		req.Header.Set("Authorization", "Bearer "+badJWT)
-		resp, doErr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-15)
+		resp, doErr := ts.Client().Do(req)
 		if doErr != nil {
 			t.Fatal(doErr)
 		}
@@ -1876,7 +1876,7 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 	// Valid OIDC JWT creates a run, worker executes it, and OTLP span emits.
 	cReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs", strings.NewReader(createBody))
 	cReq.Header.Set("Authorization", "Bearer "+validJWT)
-	cResp, err := ts.Client().Do(cReq) //nolint:gosec // test loopback URL (2026-12-15)
+	cResp, err := ts.Client().Do(cReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1902,7 +1902,7 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 	}
 	gReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/gates/gate-oidc-1/approve", strings.NewReader(`{"actor":"spoofed-admin"}`))
 	gReq.Header.Set("Authorization", "Bearer "+validJWT)
-	gResp, err := ts.Client().Do(gReq) //nolint:gosec // test loopback URL (2026-12-15)
+	gResp, err := ts.Client().Do(gReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1914,7 +1914,7 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 	}
 	sReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs/"+createOut.Run.ID+"/steer", strings.NewReader(`{"author":"spoofed-author","content":"keep tests deterministic"}`))
 	sReq.Header.Set("Authorization", "Bearer "+validJWT)
-	sResp, err := ts.Client().Do(sReq) //nolint:gosec // test loopback URL (2026-12-15)
+	sResp, err := ts.Client().Do(sReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1926,7 +1926,7 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 	}
 	spReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs/"+createOut.Run.ID+"/spawn", strings.NewReader(`{"command":["echo","spawned"]}`))
 	spReq.Header.Set("Authorization", "Bearer "+validJWT)
-	spResp, err := ts.Client().Do(spReq) //nolint:gosec // test loopback URL (2026-12-15)
+	spResp, err := ts.Client().Do(spReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1977,7 +1977,7 @@ func TestControlServerOIDCAndOTLP(t *testing.T) {
 	for time.Now().Before(doneDeadline) {
 		gRunReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/runs/"+createOut.Run.ID, nil)
 		gRunReq.Header.Set("Authorization", "Bearer "+validJWT)
-		gRunResp, rerr := ts.Client().Do(gRunReq) //nolint:gosec // test loopback URL (2026-12-15)
+		gRunResp, rerr := ts.Client().Do(gRunReq)
 		if rerr == nil {
 			var got domain.Run
 			_ = json.NewDecoder(gRunResp.Body).Decode(&got)
@@ -2281,7 +2281,7 @@ func TestControlBenchmarksAPIAndLinkedGateResolution(t *testing.T) {
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback control URL (2026-12-15)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -2524,7 +2524,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 
 	// 1. Unauthenticated /api/v1/auth/me advertises browser OIDC login.
 	meReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/auth/me", nil)
-	meResp, err := noRedirClient.Do(meReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	meResp, err := noRedirClient.Do(meReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2542,7 +2542,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 
 	// 2. GET /auth/login issues HttpOnly flow cookie and redirects to IdP authorize URL.
 	loginReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/auth/login", nil)
-	loginResp, err := noRedirClient.Do(loginReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	loginResp, err := noRedirClient.Do(loginReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2575,7 +2575,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	// 3. Callback with tampered state rejects 401 and expires flow cookie.
 	badCBReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/auth/callback?code="+authCode+"&state=wrong", nil)
 	badCBReq.AddCookie(flowCookie)
-	badCBResp, err := noRedirClient.Do(badCBReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	badCBResp, err := noRedirClient.Do(badCBReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2587,7 +2587,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	// 4. Valid callback establishes HttpOnly oap_session cookie and clears flow cookie.
 	cbReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/auth/callback?code="+url.QueryEscape(authCode)+"&state="+url.QueryEscape(aq.Get("state")), nil)
 	cbReq.AddCookie(flowCookie)
-	cbResp, err := noRedirClient.Do(cbReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	cbResp, err := noRedirClient.Do(cbReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2612,7 +2612,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	// 5. Cookie authenticates GET /api/v1/auth/me (exposing csrf_token) & GET /api/v1/runs.
 	meAuthReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/auth/me", nil)
 	meAuthReq.AddCookie(sessCookie)
-	meAuthResp, err := noRedirClient.Do(meAuthReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	meAuthResp, err := noRedirClient.Do(meAuthReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2631,7 +2631,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 
 	runsGetReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/runs", nil)
 	runsGetReq.AddCookie(sessCookie)
-	runsGetResp, err := noRedirClient.Do(runsGetReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	runsGetResp, err := noRedirClient.Do(runsGetReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2646,7 +2646,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	noCSRFReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createPayload))
 	noCSRFReq.AddCookie(sessCookie)
 	noCSRFReq.Header.Set("Content-Type", "application/json")
-	noCSRFResp, err := noRedirClient.Do(noCSRFReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	noCSRFResp, err := noRedirClient.Do(noCSRFReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2660,7 +2660,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	crossSiteReq.Header.Set("Content-Type", "application/json")
 	crossSiteReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
 	crossSiteReq.Header.Set("Sec-Fetch-Site", "cross-site")
-	crossSiteResp, err := noRedirClient.Do(crossSiteReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	crossSiteResp, err := noRedirClient.Do(crossSiteReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2674,7 +2674,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	sameSiteReq.Header.Set("Content-Type", "application/json")
 	sameSiteReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
 	sameSiteReq.Header.Set("Sec-Fetch-Site", "same-site")
-	sameSiteResp, err := noRedirClient.Do(sameSiteReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	sameSiteResp, err := noRedirClient.Do(sameSiteReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2689,7 +2689,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	badOriginReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
 	badOriginReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	badOriginReq.Header.Set("Origin", "https://evil.example")
-	badOriginResp, err := noRedirClient.Do(badOriginReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	badOriginResp, err := noRedirClient.Do(badOriginReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2704,7 +2704,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	validMutReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
 	validMutReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	validMutReq.Header.Set("Origin", baseURL)
-	validMutResp, err := noRedirClient.Do(validMutReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	validMutResp, err := noRedirClient.Do(validMutReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2727,7 +2727,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	steerReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
 	steerReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	steerReq.Header.Set("Origin", baseURL)
-	steerResp, err := noRedirClient.Do(steerReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	steerResp, err := noRedirClient.Do(steerReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2740,7 +2740,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	// 7. POST /auth/logout revokes cookie immediately and blocks cookie replay.
 	badLogoutReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth/logout", nil)
 	badLogoutReq.AddCookie(sessCookie)
-	badLogoutResp, err := noRedirClient.Do(badLogoutReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	badLogoutResp, err := noRedirClient.Do(badLogoutReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2753,7 +2753,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 	logoutReq.AddCookie(sessCookie)
 	logoutReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
 	logoutReq.Header.Set("Origin", baseURL)
-	logoutResp, err := noRedirClient.Do(logoutReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	logoutResp, err := noRedirClient.Do(logoutReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2764,7 +2764,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 
 	replayReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/runs", nil)
 	replayReq.AddCookie(sessCookie)
-	replayResp, err := noRedirClient.Do(replayReq) //nolint:gosec // test loopback control URL (2026-12-15)
+	replayResp, err := noRedirClient.Do(replayReq)
 	if err != nil {
 		t.Fatal(err)
 	}

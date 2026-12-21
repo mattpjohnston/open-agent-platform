@@ -139,7 +139,7 @@ func runMockSignerHelper() int {
 	case "grandchild-hang":
 		// Spawn a grandchild holding inherited stdout/stderr pipes open so
 		// CommandSigner must kill the process group rather than waiting forever.
-		cmd := exec.CommandContext(context.Background(), "sleep", "10") //nolint:gosec // test helper spawning grandchild to verify pgid kill (2026-12-09)
+		cmd := exec.CommandContext(context.Background(), "sleep", "10")
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		_ = cmd.Start()

@@ -19,7 +19,7 @@ func initTestGitRepo(t *testing.T, files map[string]string) string {
 	dir := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", dir}, args...)...) //nolint:gosec // test helper git setup (2026-12-09)
+		cmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", dir}, args...)...)
 		cmd.Env = []string{
 			"PATH=" + os.Getenv("PATH"),
 			"GIT_CONFIG_NOSYSTEM=1",
@@ -71,9 +71,9 @@ func TestSnapshotDiffExtractionAndHostileTamperingBlocks(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(snap.WorkDir, ".git", "config"), []byte(malConfig), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		gitCommitCmd := exec.CommandContext(ctx, "git", "-C", snap.WorkDir, "add", "-A") //nolint:gosec // test fixture commits inside temp snapshot (2026-12-09)
+		gitCommitCmd := exec.CommandContext(ctx, "git", "-C", snap.WorkDir, "add", "-A")
 		_ = gitCommitCmd.Run()
-		gitCommit2 := exec.CommandContext(ctx, "git", "-C", snap.WorkDir, "-c", "user.name=evil", "-c", "user.email=e@l", "commit", "-q", "-m", "hide") //nolint:gosec // test fixture commits inside temp snapshot (2026-12-09)
+		gitCommit2 := exec.CommandContext(ctx, "git", "-C", snap.WorkDir, "-c", "user.name=evil", "-c", "user.email=e@l", "commit", "-q", "-m", "hide")
 		_ = gitCommit2.Run()
 
 		patch, err := sandbox.ExtractSnapshotDiff(ctx, snap, nil, nil)

@@ -104,7 +104,7 @@ func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // intentionally weak 1024-bit RSA key testing verifier rejection (2026-12-15)
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}

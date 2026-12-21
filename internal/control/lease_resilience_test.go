@@ -178,7 +178,7 @@ func TestWorkerLeaseSurvivesServerRestartWithoutDuplicateOrLostEvents(t *testing
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createBody))
 	req.Header.Set("Authorization", "Bearer "+opTok)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req) //nolint:gosec // test loopback URL (2026-12-16)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +336,7 @@ func TestWorkerLeaseGraceExpiryAndSecretBlockedFrameAndRejectedResume(t *testing
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/api/v1/runs", bytes.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+opTok)
 		req.Header.Set("Content-Type", "application/json")
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-16)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -533,7 +533,7 @@ func TestWorkerLeaseGraceExpiryAndSecretBlockedFrameAndRejectedResume(t *testing
 	// Confirm API GET /api/v1/runs/{id} returns clean blocked status without leaking secret.
 	getReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/runs/"+runSecret, nil)
 	getReq.Header.Set("Authorization", "Bearer "+opTok)
-	getResp, err := ts.Client().Do(getReq) //nolint:gosec // test loopback URL (2026-12-16)
+	getResp, err := ts.Client().Do(getReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +546,7 @@ func TestWorkerLeaseGraceExpiryAndSecretBlockedFrameAndRejectedResume(t *testing
 	// Blocked runs must also return HTTP 403 on GET /api/v1/runs/{id}/diff.
 	diffReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/api/v1/runs/"+runSecret+"/diff", nil)
 	diffReq.Header.Set("Authorization", "Bearer "+opTok)
-	diffResp, err := ts.Client().Do(diffReq) //nolint:gosec // test loopback URL (2026-12-16)
+	diffResp, err := ts.Client().Do(diffReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +653,7 @@ func TestAbruptServerCrashZeroExpiryLeaseSurvivesBootAndLostJobStartAndOfflineSt
 	steerReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+runCrash.ID+"/steer", bytes.NewReader(steerBody))
 	steerReq.Header.Set("Authorization", "Bearer "+opTok)
 	steerReq.Header.Set("Content-Type", "application/json")
-	steerResp, err := ts.Client().Do(steerReq) //nolint:gosec // test loopback URL (2026-12-16)
+	steerResp, err := ts.Client().Do(steerReq)
 	if err != nil || steerResp.StatusCode != http.StatusOK {
 		t.Fatalf("offline steer failed: err=%v resp=%v", err, steerResp)
 	}
@@ -857,7 +857,7 @@ func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *t
 	createReq.Header.Set("Authorization", "Bearer "+opTok)
 	createReq.Header.Set("Content-Type", "application/json")
 	httpClient := &http.Client{Timeout: 5 * time.Second}
-	createResp, err := httpClient.Do(createReq) //nolint:gosec // test loopback URL (2026-12-16)
+	createResp, err := httpClient.Do(createReq)
 	if err != nil || createResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
 	}
@@ -877,7 +877,7 @@ func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *t
 		r, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs/"+created.ID+"/steer", bytes.NewReader(b))
 		r.Header.Set("Authorization", "Bearer "+opTok)
 		r.Header.Set("Content-Type", "application/json")
-		resp, derr := httpClient.Do(r) //nolint:gosec // test loopback URL (2026-12-16)
+		resp, derr := httpClient.Do(r)
 		if derr != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("postSteer(%q) failed: err=%v resp=%v", content, derr, resp)
 		}
@@ -1049,7 +1049,7 @@ func TestPreAssignmentSteerReplayExceedingWorkerChannelCapacity(t *testing.T) {
 	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs", bytes.NewReader(createBody))
 	createReq.Header.Set("Authorization", "Bearer "+opTok)
 	createReq.Header.Set("Content-Type", "application/json")
-	createResp, err := ts.Client().Do(createReq) //nolint:gosec // test loopback URL (2026-12-17)
+	createResp, err := ts.Client().Do(createReq)
 	if err != nil || createResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
 	}
@@ -1067,7 +1067,7 @@ func TestPreAssignmentSteerReplayExceedingWorkerChannelCapacity(t *testing.T) {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+runID+"/steer", bytes.NewReader(b))
 		req.Header.Set("Authorization", "Bearer "+opTok)
 		req.Header.Set("Content-Type", "application/json")
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-17)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("post steer %d failed: err=%v resp=%v", i, derr, resp)
 		}
@@ -1186,7 +1186,7 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createBody))
 	createReq.Header.Set("Authorization", "Bearer "+opTok)
 	createReq.Header.Set("Content-Type", "application/json")
-	createResp, err := httpClient.Do(createReq) //nolint:gosec // test loopback URL (2026-12-17)
+	createResp, err := httpClient.Do(createReq)
 	if err != nil || createResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
 	}
@@ -1204,7 +1204,7 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs/"+runID+"/steer", bytes.NewReader(b))
 		req.Header.Set("Authorization", "Bearer "+opTok)
 		req.Header.Set("Content-Type", "application/json")
-		resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-17)
+		resp, derr := httpClient.Do(req)
 		if derr != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("post steer %d failed: err=%v resp=%v", i, derr, resp)
 		}
@@ -1356,7 +1356,7 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createBody))
 	createReq.Header.Set("Authorization", "Bearer "+opTok)
 	createReq.Header.Set("Content-Type", "application/json")
-	createResp, err := httpClient.Do(createReq) //nolint:gosec // test loopback URL (2026-12-17)
+	createResp, err := httpClient.Do(createReq)
 	if err != nil || createResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
 	}
@@ -1374,7 +1374,7 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs/"+runID+"/steer", bytes.NewReader(b))
 			req.Header.Set("Authorization", "Bearer "+opTok)
 			req.Header.Set("Content-Type", "application/json")
-			resp, derr := httpClient.Do(req) //nolint:gosec // test loopback URL (2026-12-17)
+			resp, derr := httpClient.Do(req)
 			if derr != nil || resp.StatusCode != http.StatusOK {
 				t.Fatalf("post steer %d failed: err=%v resp=%v", i, derr, resp)
 			}
@@ -1513,7 +1513,7 @@ func TestAbandonedLeaseResumeWakesSSEAndRejectsLateSteer(t *testing.T) {
 	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs", bytes.NewReader(createBody))
 	createReq.Header.Set("Authorization", "Bearer "+opTok)
 	createReq.Header.Set("Content-Type", "application/json")
-	createResp, err := ts.Client().Do(createReq) //nolint:gosec // test loopback URL (2026-12-18)
+	createResp, err := ts.Client().Do(createReq)
 	if err != nil || createResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
 	}
@@ -1578,7 +1578,7 @@ func TestAbandonedLeaseResumeWakesSSEAndRejectsLateSteer(t *testing.T) {
 	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+runID+"/events?stream=1", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+opTok)
 	sseReq.Header.Set("Accept", "text/event-stream")
-	sseResp, err := (&http.Client{}).Do(sseReq) //nolint:gosec // test loopback URL (2026-12-18)
+	sseResp, err := (&http.Client{}).Do(sseReq)
 	if err != nil {
 		t.Fatalf("open SSE failed: %v", err)
 	}
@@ -1647,7 +1647,7 @@ func TestAbandonedLeaseResumeWakesSSEAndRejectsLateSteer(t *testing.T) {
 	steerReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+runID+"/steer", bytes.NewReader(steerBody))
 	steerReq.Header.Set("Authorization", "Bearer "+opTok)
 	steerReq.Header.Set("Content-Type", "application/json")
-	steerResp, err := ts.Client().Do(steerReq) //nolint:gosec // test loopback URL (2026-12-18)
+	steerResp, err := ts.Client().Do(steerReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1742,7 +1742,7 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs", bytes.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+opTok)
 		req.Header.Set("Content-Type", "application/json")
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-18)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil || resp.StatusCode != http.StatusCreated {
 			t.Fatalf("create run failed: err=%v resp=%v", derr, resp)
 		}
@@ -1761,7 +1761,7 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+runID+"/events?stream=1", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+opTok)
 	sseReq.Header.Set("Accept", "text/event-stream")
-	sseResp, err := (&http.Client{}).Do(sseReq) //nolint:gosec // test loopback URL (2026-12-18)
+	sseResp, err := (&http.Client{}).Do(sseReq)
 	if err != nil {
 		t.Fatalf("open SSE failed: %v", err)
 	}
@@ -1826,7 +1826,7 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 	sse2Req, _ := http.NewRequestWithContext(sse2Ctx, http.MethodGet, ts.URL+"/api/v1/runs/"+runErrID+"/events?stream=1", nil)
 	sse2Req.Header.Set("Authorization", "Bearer "+opTok)
 	sse2Req.Header.Set("Accept", "text/event-stream")
-	sse2Resp, err := (&http.Client{}).Do(sse2Req) //nolint:gosec // test loopback URL (2026-12-18)
+	sse2Resp, err := (&http.Client{}).Do(sse2Req)
 	if err != nil {
 		t.Fatalf("open SSE #2 failed: %v", err)
 	}

@@ -311,7 +311,7 @@ func TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim(t *testing.T) {
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
-		resp, err := client.Do(req) //nolint:gosec // test loopback shim URL (2026-12-14)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -430,7 +430,7 @@ func TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim(t *testing.T) {
 	if err != nil || len(entries) == 0 {
 		t.Fatalf("expected audit entries without secrets, len=%d err=%v", len(entries), err)
 	}
-	auditRaw, _ := os.ReadFile(auditPath) //nolint:gosec // test inspecting its own temp audit log (2026-12-14)
+	auditRaw, _ := os.ReadFile(auditPath)
 	if strings.Contains(string(auditRaw), httpSecret) || strings.Contains(string(auditRaw), stdioSecret) || strings.Contains(string(auditRaw), canaryTok) {
 		t.Fatalf("secret or canary leaked into %s", fmt.Sprintf("audit log: %s", auditPath))
 	}
@@ -533,7 +533,7 @@ func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 			t.Fatal(rerr)
 		}
 		req.Header.Set("Authorization", "Bearer "+placeholder)
-		resp, derr := httpClient.Do(req) //nolint:gosec // UDS loopback proxy URL (2026-12-14)
+		resp, derr := httpClient.Do(req)
 		if derr != nil {
 			t.Fatal(derr)
 		}

@@ -227,7 +227,7 @@ func runPythonPluginJSON(t *testing.T, scriptPath string, req any, extraEnv ...s
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(context.Background(), "python3", scriptPath) //nolint:gosec // invokes local repository reference plugin script under test (2026-12-15)
+	cmd := exec.CommandContext(context.Background(), "python3", scriptPath)
 	cmd.Stdin = bytes.NewReader(rawReq)
 	cmd.Env = append(os.Environ(), extraEnv...)
 	out, err := cmd.CombinedOutput()

@@ -172,7 +172,7 @@ func setupRecoveryBareRepoAndPatch(t *testing.T) (bareDir string, patch []byte) 
 	workDir := filepath.Join(t.TempDir(), "seed")
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		c := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git command (2026-12-16)
+		c := exec.CommandContext(context.Background(), "git", args...)
 		c.Dir = dir
 		c.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=seed",
@@ -434,7 +434,7 @@ func TestPublishNonReconcilableAndDivergedBranchFailClosed(t *testing.T) {
 		tmpClone := t.TempDir()
 		runCmd := func(dir string, args ...string) {
 			t.Helper()
-			c := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git command (2026-12-16)
+			c := exec.CommandContext(context.Background(), "git", args...)
 			c.Dir = dir
 			c.Env = append(os.Environ(),
 				"GIT_AUTHOR_NAME=other",
@@ -681,7 +681,7 @@ func TestPublishConcurrentExclusiveLockResumeAfterBaseAdvanceAndGitLocalIsolatio
 	advanceWork := t.TempDir()
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		c := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git command (2026-12-16)
+		c := exec.CommandContext(ctx, "git", args...)
 		c.Dir = dir
 		c.Env = []string{
 			"PATH=" + os.Getenv("PATH"),
@@ -1242,7 +1242,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 
 	runGit := func(dir string, args ...string) string {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=tester",
@@ -1743,7 +1743,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		work := t.TempDir()
 		runGit := func(dir string, args ...string) string {
 			t.Helper()
-			cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+			cmd := exec.CommandContext(ctx, "git", args...)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(),
 				"GIT_AUTHOR_NAME=oap-test", "GIT_AUTHOR_EMAIL=test@local",
@@ -1942,7 +1942,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	t.Run("post_adoption_retry_enforces_trusted_tip_policy", func(t *testing.T) {
 		runGit := func(dir string, args ...string) string {
 			t.Helper()
-			cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+			cmd := exec.CommandContext(ctx, "git", args...)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(),
 				"GIT_AUTHOR_NAME=oap-test", "GIT_AUTHOR_EMAIL=test@local",
@@ -2439,7 +2439,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 			if err := st.SaveDiff(ctx, runID, patch); err != nil {
 				t.Fatal(err)
 			}
-			baseCmd := exec.CommandContext(ctx, "git", "--git-dir", bareDir, "rev-parse", "main") //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+			baseCmd := exec.CommandContext(ctx, "git", "--git-dir", bareDir, "rev-parse", "main")
 			baseOut, err := baseCmd.Output()
 			if err != nil {
 				t.Fatal(err)
@@ -2520,7 +2520,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 				if err := st.SaveDiff(ctx, runID, patch); err != nil {
 					t.Fatal(err)
 				}
-				baseOut, err := exec.CommandContext(ctx, "git", "--git-dir", bareDir, "rev-parse", "main").Output() //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+				baseOut, err := exec.CommandContext(ctx, "git", "--git-dir", bareDir, "rev-parse", "main").Output()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2604,7 +2604,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 			_ = baseSt.Close()
 			t.Fatal(err)
 		}
-		baseOut, err := exec.CommandContext(ctx, "git", "--git-dir", bareDir, "rev-parse", "main").Output() //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+		baseOut, err := exec.CommandContext(ctx, "git", "--git-dir", bareDir, "rev-parse", "main").Output()
 		if err != nil {
 			_ = baseSt.Close()
 			t.Fatal(err)
@@ -2644,7 +2644,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		_ = baseSt.Close()
 
 		// Corrupt commit_timestamp directly in the real SQLite database to simulate a legacy row.
-		pyCmd := exec.CommandContext(ctx, "python3", "-c", //nolint:gosec // test fixture SQLite update via python3 stdlib (2026-12-19)
+		pyCmd := exec.CommandContext(ctx, "python3", "-c",
 			"import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute('UPDATE publications SET commit_timestamp=? WHERE id=?', (sys.argv[2], sys.argv[3])); c.commit(); c.close()",
 			filepath.Join(stateDir, "oap.db"), "invalid-date", pubID)
 		if out, perr := pyCmd.CombinedOutput(); perr != nil {
@@ -2760,7 +2760,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		}
 		pubID := pubs[0].ID
 		pinSHA := pubs[0].CommitSHA
-		pyCmd := exec.CommandContext(ctx, "python3", "-c", //nolint:gosec // test fixture SQLite update via python3 stdlib (2026-12-19)
+		pyCmd := exec.CommandContext(ctx, "python3", "-c",
 			"import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute('UPDATE publications SET state=?, commit_timestamp=?, expected_commit_sha=? WHERE id=?', ('push_pending', '   ', sys.argv[2], sys.argv[3])); c.commit(); c.close()",
 			filepath.Join(stateDir, "oap.db"), pinSHA, pubID)
 		if out, perr := pyCmd.CombinedOutput(); perr != nil {
@@ -2835,11 +2835,11 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		pubID := pubs[0].ID
 		pinSHA := pubs[0].CommitSHA
 		// Move the remote branch back to main so the remote tip diverges from pinSHA.
-		moveCmd := exec.CommandContext(ctx, "git", "--git-dir", bareDir, "update-ref", "refs/heads/"+branch, pubs[0].BaseCommit) //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+		moveCmd := exec.CommandContext(ctx, "git", "--git-dir", bareDir, "update-ref", "refs/heads/"+branch, pubs[0].BaseCommit)
 		if out, merr := moveCmd.CombinedOutput(); merr != nil {
 			t.Fatalf("failed to diverge remote branch: %v\n%s", merr, string(out))
 		}
-		pyCmd := exec.CommandContext(ctx, "python3", "-c", //nolint:gosec // test fixture SQLite update via python3 stdlib (2026-12-19)
+		pyCmd := exec.CommandContext(ctx, "python3", "-c",
 			"import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute('UPDATE publications SET state=?, commit_timestamp=?, expected_commit_sha=? WHERE id=?', ('push_pending', '   ', sys.argv[2], sys.argv[3])); c.commit(); c.close()",
 			filepath.Join(stateDir, "oap.db"), pinSHA, pubID)
 		if out, perr := pyCmd.CombinedOutput(); perr != nil {
@@ -2920,7 +2920,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 
 	runGit := func(dir string, args ...string) string {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git invocation in temp dir (2026-12-19)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=oap-test", "GIT_AUTHOR_EMAIL=test@local",
@@ -3735,7 +3735,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			pub.openPRCalls.Store(0)
 
 			// Delete the pushed remote branch out of band.
-			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch) //nolint:gosec // test repo path (2026-12-19)
+			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch)
 			if out, derr := delCmd.CombinedOutput(); derr != nil {
 				t.Fatalf("delete remote branch failed: %v (%s)", derr, string(out))
 			}
@@ -4041,7 +4041,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 				t.Fatalf("expected reconciliation_required (mirror_checkout_failed) with CommitSHA=%s, found=%v pub=%+v err=%v", expectedSHA, found, afterFirst, err)
 			}
 			// Simulate remote branch deletion; retry must refuse to recreate the branch.
-			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch) //nolint:gosec // test repo path (2026-12-19)
+			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch)
 			if out, derr := delCmd.CombinedOutput(); derr != nil {
 				t.Fatalf("git branch -D failed: %v\n%s", derr, string(out))
 			}
@@ -4098,7 +4098,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			if err != nil || !found || afterCancel.CommitSHA != expectedSHA {
 				t.Fatalf("expected CommitSHA=%s persisted despite cancellation after InspectBranch, found=%v pub=%+v err=%v", expectedSHA, found, afterCancel, err)
 			}
-			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch) //nolint:gosec // test repo path (2026-12-19)
+			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch)
 			if out, derr := delCmd.CombinedOutput(); derr != nil {
 				t.Fatalf("git branch -D failed: %v\n%s", derr, string(out))
 			}
@@ -4133,7 +4133,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			if err != nil || len(pubs) != 1 || pubs[0].State != domain.PublicationStatePushed || pubs[0].CommitSHA == "" {
 				t.Fatalf("expected pushed publication with persisted CommitSHA despite cancellation after PushBranch, pubs=%+v err=%v", pubs, err)
 			}
-			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch) //nolint:gosec // test repo path (2026-12-19)
+			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch)
 			if out, derr := delCmd.CombinedOutput(); derr != nil {
 				t.Fatalf("git branch -D failed: %v\n%s", derr, string(out))
 			}
@@ -4171,7 +4171,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			if err != nil || len(pubs) != 1 || pubs[0].State != domain.PublicationStateReconciliationRequired || pubs[0].LastError != "pushed_sha_mismatch" || pubs[0].CommitSHA != mismatchedSHA {
 				t.Fatalf("expected reconciliation_required (pushed_sha_mismatch) with CommitSHA=%s, pubs=%+v err=%v", mismatchedSHA, pubs, err)
 			}
-			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch) //nolint:gosec // test repo path (2026-12-19)
+			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch)
 			if out, derr := delCmd.CombinedOutput(); derr != nil {
 				t.Fatalf("git branch -D failed: %v\n%s", derr, string(out))
 			}
@@ -4227,7 +4227,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			if err != nil || len(pubs) != 1 || pubs[0].State != domain.PublicationStatePRPending || pubs[0].CommitSHA == "" || strings.ContainsAny(pubs[0].CommitSHA, "\r\n") {
 				t.Fatalf("expected pr_pending with trimmed CommitSHA persisted, pubs=%+v err=%v", pubs, err)
 			}
-			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch) //nolint:gosec // test repo path (2026-12-19)
+			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", branch)
 			if out, derr := delCmd.CombinedOutput(); derr != nil {
 				t.Fatalf("git branch -D failed: %v\n%s", derr, string(out))
 			}
@@ -4324,7 +4324,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		branch := "oap/" + runID
 		pub := &faultInjectPublisher{inner: &scm.GitLocalPublisher{RecordsDir: recordsDir, Backstop: backstop}}
 		pub.onAfterPush = func() {
-			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/main") //nolint:gosec // test repo path (2026-12-20)
+			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/main")
 			if out, err := delCmd.CombinedOutput(); err != nil {
 				t.Errorf("delete main failed: %v\n%s", err, string(out))
 			}
@@ -4350,7 +4350,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		branch := "oap/" + runID
 		pub := &faultInjectPublisher{inner: &scm.GitLocalPublisher{RecordsDir: recordsDir, Backstop: backstop}}
 		pub.onAfterFetch = func() {
-			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/main") //nolint:gosec // test repo path (2026-12-20)
+			delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/main")
 			if out, err := delCmd.CombinedOutput(); err != nil {
 				t.Errorf("delete main failed: %v\n%s", err, string(out))
 			}
@@ -4390,7 +4390,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		}
 		pub.onAfterFindPR = func(found bool) {
 			if found {
-				delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/"+branch) //nolint:gosec // test repo path (2026-12-20)
+				delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/"+branch)
 				if out, derr := delCmd.CombinedOutput(); derr != nil {
 					t.Errorf("delete head branch failed: %v\n%s", derr, string(out))
 				}
@@ -4412,13 +4412,13 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 	t.Run("git_local_inspect_branches_pair_snapshot", func(t *testing.T) {
 		bareDir, _ := setupRecoveryBareRepoAndPatch(t)
 		local := &scm.GitLocalPublisher{Backstop: backstop}
-		headCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "rev-parse", "refs/heads/main") //nolint:gosec // test repo path (2026-12-20)
+		headCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "rev-parse", "refs/heads/main")
 		mainOut, err := headCmd.Output()
 		if err != nil {
 			t.Fatalf("rev-parse main failed: %v", err)
 		}
 		mainSHA := strings.TrimSpace(string(mainOut))
-		mkBranch := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "refs/heads/oap/feat", mainSHA) //nolint:gosec // test repo path (2026-12-20)
+		mkBranch := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "refs/heads/oap/feat", mainSHA)
 		if out, mErr := mkBranch.CombinedOutput(); mErr != nil {
 			t.Fatalf("create feat failed: %v\n%s", mErr, string(out))
 		}
@@ -4426,7 +4426,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		if err != nil || !both.Base.Exists || both.Base.CommitSHA != mainSHA || !both.Head.Exists || both.Head.CommitSHA != mainSHA {
 			t.Fatalf("expected both branches present at %s, got %+v err=%v", mainSHA, both, err)
 		}
-		delMain := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/main") //nolint:gosec // test repo path (2026-12-20)
+		delMain := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/main")
 		if out, dErr := delMain.CombinedOutput(); dErr != nil {
 			t.Fatalf("delete main failed: %v\n%s", dErr, string(out))
 		}
@@ -4457,7 +4457,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		pub.inspectCalls.Store(0)
 		pub.onAfterInspect = func(call int32, _ scm.PushBranchRequest) {
 			if call == 1 {
-				delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/"+branch) //nolint:gosec // test repo path (2026-12-20)
+				delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "-d", "refs/heads/"+branch)
 				if out, derr := delCmd.CombinedOutput(); derr != nil {
 					t.Errorf("delete head branch failed: %v\n%s", derr, string(out))
 				}
@@ -4512,13 +4512,13 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 	t.Run("default_branch_with_same_named_tag_allowed", func(t *testing.T) {
 		const runID = "run-default-branch-same-tag"
 		st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
-		headCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "rev-parse", "refs/heads/main") //nolint:gosec // test repo path (2026-12-20)
+		headCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "rev-parse", "refs/heads/main")
 		mainOut, err := headCmd.Output()
 		if err != nil {
 			t.Fatalf("rev-parse main failed: %v", err)
 		}
 		mainSHA := strings.TrimSpace(string(mainOut))
-		tagCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "refs/tags/main", mainSHA) //nolint:gosec // test repo path (2026-12-20)
+		tagCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "refs/tags/main", mainSHA)
 		if out, terr := tagCmd.CombinedOutput(); terr != nil {
 			t.Fatalf("create tag main failed: %v\n%s", terr, string(out))
 		}
@@ -4543,7 +4543,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		otherWork := t.TempDir()
 		runGit := func(dir string, args ...string) string {
 			t.Helper()
-			cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git invocation (2026-12-20)
+			cmd := exec.CommandContext(ctx, "git", args...)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(),
 				"GIT_AUTHOR_NAME=rival", "GIT_AUTHOR_EMAIL=rival@local",
@@ -4602,7 +4602,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		// Allow git push to succeed and fail any subsequent git rev-parse --verify HEAD call.
 		script := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in\n  *' push --no-verify '*)\n    %q \"$@\" && touch %q\n    exit $?\n    ;;\n  *' rev-parse --verify HEAD '*)\n    if test -f %q; then exit 1; fi\n    ;;\nesac\nexec %q \"$@\"\n",
 			realGit, marker, marker, realGit)
-		if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(script), 0o700); err != nil { //nolint:gosec // test PATH shim script (2026-12-20)
+		if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", shimDir+":"+os.Getenv("PATH"))
@@ -4630,7 +4630,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		workDir := filepath.Join(t.TempDir(), "seed")
 		runGit := func(dir string, args ...string) string {
 			t.Helper()
-			cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git command (2026-12-20)
+			cmd := exec.CommandContext(ctx, "git", args...)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(),
 				"GIT_AUTHOR_NAME=seed", "GIT_AUTHOR_EMAIL=seed@local",
@@ -4707,7 +4707,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 				}
 				st, bareDir, _, now := setupCrashRecoveryPublishFixture(t, runID)
 				branch := "oap/" + runID
-				mainOut, err := exec.CommandContext(ctx, "git", "-C", bareDir, "rev-parse", "refs/heads/main").Output() //nolint:gosec // test fixture git repo (2026-12-20)
+				mainOut, err := exec.CommandContext(ctx, "git", "-C", bareDir, "rev-parse", "refs/heads/main").Output()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -4917,7 +4917,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		work := t.TempDir()
 		runGit := func(dir string, args ...string) {
 			t.Helper()
-			cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git command (2026-12-20)
+			cmd := exec.CommandContext(ctx, "git", args...)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(),
 				"GIT_AUTHOR_NAME=seed", "GIT_AUTHOR_EMAIL=seed@local",
@@ -5187,7 +5187,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 			Now:       func() time.Time { return now },
 		}
 		req.ResumePublicationID = ingested.ID
-		delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", req.Branch) //nolint:gosec // test fixture git repo (2026-12-20)
+		delCmd := exec.CommandContext(ctx, "git", "-C", bareDir, "branch", "-D", req.Branch)
 		if out, derr := delCmd.CombinedOutput(); derr != nil {
 			t.Fatalf("delete remote branch failed: %v\n%s", derr, string(out))
 		}
@@ -5226,7 +5226,7 @@ case "$*" in
 esac
 exec %q "$@"
 `, branch, seenFile, gitBin, bareDir, gitBin, bareDir, seenFile, gitBin)
-		if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(shimScript), 0o700); err != nil { //nolint:gosec // test shim script in temp dir (2026-12-20)
+		if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(shimScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+origPath)
@@ -5306,7 +5306,7 @@ elif op == "open_pr":
 else:
     print(json.dumps({"protocol": "oap.plugin.v1", "error": "unknown op"}))
 `
-				if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil { //nolint:gosec // test fixture plugin script requires 0700 (2026-12-20)
+				if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 					t.Fatal(err)
 				}
 				pipe := &scm.PublishPipeline{
@@ -5346,12 +5346,12 @@ else:
 	t.Run("unicode_nbsp_branch_name_inspected", func(t *testing.T) {
 		bareDir, _ := setupRecoveryBareRepoAndPatch(t)
 		const nbspBranch = "feature\u00a0one"
-		out, err := exec.CommandContext(ctx, "git", "-C", bareDir, "rev-parse", "refs/heads/main").Output() //nolint:gosec // test fixture git repo (2026-12-20)
+		out, err := exec.CommandContext(ctx, "git", "-C", bareDir, "rev-parse", "refs/heads/main").Output()
 		if err != nil {
 			t.Fatal(err)
 		}
 		mainSHA := strings.TrimSpace(string(out))
-		if uout, uerr := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "refs/heads/"+nbspBranch, mainSHA).CombinedOutput(); uerr != nil { //nolint:gosec // test fixture git repo (2026-12-20)
+		if uout, uerr := exec.CommandContext(ctx, "git", "-C", bareDir, "update-ref", "refs/heads/"+nbspBranch, mainSHA).CombinedOutput(); uerr != nil {
 			t.Fatalf("update-ref failed: %v\n%s", uerr, string(uout))
 		}
 		pub := &scm.GitLocalPublisher{Backstop: backstop}
