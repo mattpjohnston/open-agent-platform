@@ -6,24 +6,27 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { cancelRun, logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
 import { init, refreshAll, resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
-import { createFallbackEngine, loadWasmViewer } from "../../internal/ui/dist/assets/wasm.js";
+import { createViewerTextEngine } from "../../internal/ui/dist/assets/text.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const wasmPath = path.resolve(__dirname, "../../internal/ui/dist/assets/viewer.wasm");
 
-test("WASM viewer strips ANSI, classifies diffs, and counts matches", async () => {
-  const bytes = await fs.readFile(wasmPath);
-  const engine = await loadWasmViewer(bytes);
-  assert.equal(engine.isWasmBacked, true, "expected genuine viewer.wasm instantiation");
+test("Viewer text engine strips ANSI, classifies stateful diff hunks, and counts Unicode matches", () => {
+  const engine = createViewerTextEngine();
 
-  const stripped = engine.stripAnsi("\x1b[32mPASS\x1b[0m \x1b]0;oap\x07unit");
-  assert.equal(stripped, "PASS unit");
+  assert.equal(engine.stripAnsi("plain text"), "plain text");
+  assert.equal(engine.stripAnsi("\x1b[32mPASS\x1b[0m \x1b]0;oap\x07unit"), "PASS unit");
+  assert.equal(engine.stripAnsi("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"), "link");
+  // C1 CSI and malformed CSI/OSC must not leave codes or swallow subsequent controls/lines.
+  assert.equal(engine.stripAnsi("\u009b31mERR\u009b0m"), "ERR");
+  assert.equal(engine.stripAnsi("a\x1b[31\nERROR"), "a\nERROR");
+  assert.equal(engine.stripAnsi("a\x1b]0;unterminated\nERROR"), "a\nERROR");
+  assert.equal(engine.stripAnsi("a\x1b]0;unterminated\x1b[32mOK\x1b[0m"), "aOK");
 
   const patch = [
     "diff --git a/cmd/oap/main.go b/cmd/oap/main.go",
     "--- a/cmd/oap/main.go",
     "+++ b/cmd/oap/main.go",
-    "@@ -1,2 +1,2 @@",
+    "@@ -1,3 +1,3 @@",
     "-old",
     "+new",
     " ctx",
@@ -35,19 +38,73 @@ test("WASM viewer strips ANSI, classifies diffs, and counts matches", async () =
   assert.equal(diff.removed, 1);
   assert.deepEqual(diff.tags, ["H", "H", "H", "@", "-", "+", " "]);
 
-  assert.equal(engine.countMatches("Craft priority CRAFT craft", "craft"), 3);
-  assert.equal(engine.countMatches("anything", ""), 0);
-});
+  // Content lines beginning with "--- " or "+++ " inside hunks must stay deletions/additions.
+  const markerPatch = [
+    "diff --git a/note.md b/note.md",
+    "--- a/note.md",
+    "+++ b/note.md",
+    "@@ -1,2 +1,2 @@",
+    "--- old",
+    "+++ new",
+    " ctx",
+  ].join("\n");
+  const markerDiff = engine.classifyDiff(markerPatch);
+  assert.equal(markerDiff.files, 1);
+  assert.equal(markerDiff.hunks, 1);
+  assert.equal(markerDiff.added, 1);
+  assert.equal(markerDiff.removed, 1);
+  assert.deepEqual(markerDiff.tags, ["H", "H", "H", "@", "-", "+", " "]);
 
-test("Fallback TS engine preserves semantics parity with WASM", () => {
-  const fb = createFallbackEngine();
-  assert.equal(fb.isWasmBacked, false);
-  assert.equal(fb.stripAnsi("\x1b[31mERR\x1b[0m"), "ERR");
-  assert.equal(fb.countMatches("One ONE one", "one"), 3);
-  const diff = fb.classifyDiff("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b");
-  assert.equal(diff.added, 1);
-  assert.equal(diff.removed, 1);
-  assert.equal(diff.hunks, 1);
+  // Omitted hunk counts, "\ No newline" markers, and CRLF line endings.
+  const shortHunk = "--- a/a\r\n+++ b/a\r\n@@ -1 +1 @@\r\n-old\r\n\\ No newline at end of file\r\n+new\r\n";
+  const shortDiff = engine.classifyDiff(shortHunk);
+  assert.equal(shortDiff.files, 1);
+  assert.equal(shortDiff.added, 1);
+  assert.equal(shortDiff.removed, 1);
+  assert.deepEqual(shortDiff.tags, ["H", "H", "@", "-", " ", "+", " "]);
+
+  // Multi-file plain diff -u counts paired ---/+++ headers as files.
+  const multiPlain = [
+    "--- a/one.txt",
+    "+++ b/one.txt",
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "--- a/two.txt",
+    "+++ b/two.txt",
+    "@@ -1 +1 @@",
+    "--- x",
+    "+++ y",
+  ].join("\n");
+  const multiDiff = engine.classifyDiff(multiPlain);
+  assert.equal(multiDiff.files, 2);
+  assert.equal(multiDiff.hunks, 2);
+  assert.equal(multiDiff.added, 2);
+  assert.equal(multiDiff.removed, 2);
+  assert.deepEqual(multiDiff.tags, ["H", "H", "@", "-", "+", "H", "H", "@", "-", "+"]);
+
+  // Malformed or overflowed @@ header must not count as a hunk or swallow subsequent plain headers.
+  const badHunk = [
+    "@@ not-a-hunk @@",
+    "@@ -1,9999999999999999999999999999999 +1,1 @@",
+    "--- a/x.txt",
+    "+++ b/x.txt",
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+  ].join("\n");
+  const badDiff = engine.classifyDiff(badHunk);
+  assert.equal(badDiff.hunks, 1);
+  assert.equal(badDiff.files, 1);
+  assert.deepEqual(badDiff.tags, [" ", " ", "H", "H", "@", "-", "+"]);
+
+  // Unicode case-insensitive search (including Greek final sigma).
+  assert.equal(engine.countMatches("Craft priority CRAFT craft", "craft"), 3);
+  assert.equal(engine.countMatches("É café", "é"), 2);
+  assert.equal(engine.countMatches("ΟΣ", "Σ"), 1);
+  assert.equal(engine.matchesQuery("ΟΣ", "Σ"), true);
+  assert.equal(engine.matchesQuery("É café", "é"), true);
+  assert.equal(engine.countMatches("anything", ""), 0);
 });
 
 test("streamRunEvents attaches Authorization bearer token and parses live SSE frames", async () => {
@@ -711,7 +768,6 @@ test("OIDC logout button preserves CSRF token and Sign Out button on HTTP 500 fo
     ["oidc-login-link", makeNode("a")],
     ["oidc-logout-btn", makeNode("button")],
     ["auth-form", makeNode("form")],
-    ["wasm-pill", makeNode("span")],
     ["diff-stats", makeNode("span")],
     ["diff-view", makeNode("div")],
     ["transcript-view", makeNode("div")],
@@ -746,9 +802,6 @@ test("OIDC logout button preserves CSRF token and Sign Out button on HTTP 500 fo
 
   globalThis.fetch = async (url, initOpts) => {
     const s = String(url);
-    if (s.includes("/assets/viewer.wasm")) {
-      return { ok: false, status: 404 };
-    }
     if (s.includes("/api/v1/auth/me")) {
       if (signedOut) {
         return {
@@ -859,7 +912,6 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
     ["oidc-login-link", makeNode("a")],
     ["oidc-logout-btn", makeNode("button")],
     ["auth-form", makeNode("form")],
-    ["wasm-pill", makeNode("span")],
     ["diff-stats", makeNode("span")],
     ["diff-view", makeNode("div")],
     ["transcript-view", makeNode("div")],
@@ -893,8 +945,18 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
 
   globalThis.fetch = async (url, initOpts) => {
     const s = String(url);
-    if (s.includes("/assets/viewer.wasm") || s.includes("stream=1")) {
-      return { ok: false, status: 404, text: async () => "missing", body: null };
+    if (s.includes("stream=1")) {
+      return {
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(ctrl) {
+            initOpts?.signal?.addEventListener?.("abort", () => {
+              try { ctrl.close(); } catch {}
+            }, { once: true });
+          },
+        }),
+      };
     }
     if (s.includes("/api/v1/auth/me")) {
       return {
@@ -1203,7 +1265,6 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     "status-notice",
     "queue-pill",
     "meat-proxy-pill",
-    "wasm-pill",
     "run-list",
     "bench-list",
     "bench-title",
@@ -1250,7 +1311,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     createElement: (tag) => makeEl(tag),
     createDocumentFragment: () => makeEl("fragment"),
   };
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, initOpts) => {
     const s = String(url);
     if (s.includes("/api/v1/auth/me")) {
       return {
@@ -1334,7 +1395,17 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     }
     if (s.includes("/api/v1/runs/run-m9-1/events")) {
       if (s.includes("stream=1")) {
-        return { ok: false, status: 404, text: async () => "no stream" };
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            start(ctrl) {
+              initOpts?.signal?.addEventListener?.("abort", () => {
+                try { ctrl.close(); } catch {}
+              }, { once: true });
+            },
+          }),
+        };
       }
       return { ok: true, status: 200, json: async () => [] };
     }
@@ -2568,7 +2639,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     releaseA();
     await pA;
     assert.equal(steerInput.value, "");
-    assert.match(elements.get("status-notice").textContent, /Steer message sent to run-m9-1/);
+    assert.match(elements.get("status-notice").textContent, /Steer accepted for run-m9-1 \(queued\/sent to worker\)/);
     assert.equal(steerSubmit.disabled, false);
     releaseB();
     await pB;
@@ -2883,7 +2954,17 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       }
       if (s.includes("/api/v1/runs/run-m9-1/events") && s.includes("stream=1")) {
         sseRequested = true;
-        return { ok: false, status: 404, text: async () => "no stream" };
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            start(ctrl) {
+              initOpts?.signal?.addEventListener?.("abort", () => {
+                try { ctrl.close(); } catch {}
+              }, { once: true });
+            },
+          }),
+        };
       }
       return prevFetchActiveOverlap(url, initOpts);
     };
@@ -4366,5 +4447,528 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     globalThis.document = origDoc;
     globalThis.sessionStorage = origSession;
     globalThis.fetch = origFetch;
+  }
+});
+
+test("NOW A continuity: preserves deep links across 401, appends transcript without replacing nodes, labels spawn/publish gates, and retains stale evidence", async () => {
+  const makeNode = (tag) => {
+    const attrs = new Map();
+    return {
+      tagName: tag,
+      className: "",
+      textContent: "",
+      href: "",
+      type: "",
+      value: "",
+      hidden: false,
+      scrollTop: 0,
+      scrollHeight: 100,
+      clientHeight: 100,
+      children: [],
+      listeners: new Map(),
+      appendChild(child) {
+        if (child && child.isFragment) {
+          this.children.push(...child.children);
+        } else {
+          this.children.push(child);
+        }
+        return child;
+      },
+      replaceChildren(...nodes) {
+        this.children = [...nodes];
+      },
+      addEventListener(ev, fn) {
+        this.listeners.set(ev, fn);
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.get(k) ?? null;
+      },
+      scrollIntoView() {
+        scrolledIntoView.push(this);
+      },
+      querySelector() {
+        return null;
+      },
+    };
+  };
+
+  const scrolledIntoView = [];
+  const elements = new Map(
+    [
+      "auth-form",
+      "token-input",
+      "token-clear-btn",
+      "oidc-auth-bar",
+      "oidc-user-pill",
+      "oidc-login-link",
+      "oidc-logout-btn",
+      "queue-pill",
+      "meat-proxy-pill",
+      "status-notice",
+      "run-list",
+      "bench-list",
+      "active-run-title",
+      "run-meta",
+      "sync-status",
+      "cancel-run-btn",
+      "copy-link-btn",
+      "steer-form",
+      "steer-input",
+      "search-input",
+      "search-matches",
+      "copy-transcript-btn",
+      "transcript-view",
+      "jump-latest-btn",
+      "verify-status",
+      "diff-stats",
+      "copy-diff-btn",
+      "diff-view",
+      "gates-list",
+      "pub-scope-toggle",
+      "publications-list",
+      "workers-list",
+      "schedules-list",
+      "bench-title",
+      "bench-summary",
+      "bench-compare",
+    ].map((id) => [id, makeNode("div")]),
+  );
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+  const origClearInterval = globalThis.clearInterval;
+
+  const store = new Map();
+  globalThis.sessionStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+  const pushed = [];
+  const windowListeners = new Map();
+  const intervalCallbacks = new Map();
+  let nextIntervalId = 1;
+  const applyLocation = (rawTarget) => {
+    const u = new URL(rawTarget, "http://127.0.0.1");
+    globalThis.window.location.pathname = u.pathname;
+    globalThis.window.location.hash = u.hash;
+    globalThis.window.location.href = u.href;
+  };
+  globalThis.clearInterval = (id) => {
+    intervalCallbacks.delete(id);
+  };
+  globalThis.window = {
+    location: { pathname: "/runs/run-deep-1", hash: "#seq=2", origin: "http://127.0.0.1", href: "http://127.0.0.1/runs/run-deep-1#seq=2" },
+    history: {
+      pushState: (_s, _t, p) => {
+        pushed.push(p);
+        applyLocation(p);
+      },
+    },
+    setInterval: (fn) => {
+      const id = nextIntervalId++;
+      intervalCallbacks.set(id, fn);
+      return id;
+    },
+    clearInterval: (id) => {
+      intervalCallbacks.delete(id);
+    },
+    addEventListener: (ev, fn) => {
+      windowListeners.set(ev, fn);
+    },
+  };
+  globalThis.document = {
+    visibilityState: "visible",
+    getElementById: (id) => elements.get(id) ?? null,
+    createElement: (tag) => makeNode(tag),
+    createDocumentFragment: () => ({ isFragment: true, children: [], appendChild(c) { this.children.push(c); } }),
+  };
+
+  let authOK = false;
+  let networkDown = false;
+  let runEvents = [
+    { id: "e1", run_id: "run-deep-1", seq: 1, type: "output.stdout", timestamp: "2026-12-21T14:00:00Z", summary: "line 1" },
+    { id: "e2", run_id: "run-deep-1", seq: 2, type: "output.stdout", timestamp: "2026-12-21T14:00:01Z", summary: "line 2" },
+    { id: "e3", run_id: "run-deep-1", seq: 3, type: "verify.finished", timestamp: "2026-12-21T14:00:02Z", summary: "verify exited with code 0", metadata: { exit_code: "0" } },
+  ];
+  let otherEvents = [
+    { id: "o1", run_id: "run-other-2", seq: 1, type: "output.stdout", timestamp: "2026-12-21T14:01:00Z", summary: "other 1" },
+  ];
+  let runStatus = "running";
+  let streamOpenCount = 0;
+  let failNextStream = false;
+  let nextStreamStatus = 0;
+  let failInitialLoad = false;
+  let deferredHealth;
+  let healthCalls = 0;
+  let workerCountOverride = 1;
+  const encoder = new TextEncoder();
+  let streamController;
+
+  const fireFleetTick = async () => {
+    const callbacks = [...intervalCallbacks.values()];
+    for (const cb of callbacks) {
+      cb();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  };
+
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("/api/v1/auth/me")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ authenticated: authOK, auth_method: authOK ? "bearer" : "none", role: "operator", oidc_login_enabled: true }),
+      };
+    }
+    if (!authOK) {
+      return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+    }
+    if (networkDown) {
+      throw new TypeError("Failed to fetch");
+    }
+    if (s.includes("stream=1")) {
+      if (nextStreamStatus > 0) {
+        const st = nextStreamStatus;
+        nextStreamStatus = 0;
+        return { ok: false, status: st, text: async () => "forbidden" };
+      }
+      if (failNextStream) {
+        failNextStream = false;
+        throw new TypeError("SSE dropped");
+      }
+      streamOpenCount++;
+      const body = new ReadableStream({
+        start(ctrl) {
+          streamController = ctrl;
+        },
+      });
+      return { ok: true, status: 200, body };
+    }
+    if (s.includes("/api/v1/health")) {
+      healthCalls++;
+      if (deferredHealth) {
+        const d = deferredHealth;
+        deferredHealth = undefined;
+        return d.promise;
+      }
+      return { ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 0, chore_queued: 0 }, workers_online: workerCountOverride }) };
+    }
+    if (s.includes("/api/v1/workers")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => Array.from({ length: workerCountOverride }, (_, i) => ({ id: `w-${i}`, status: "online", active_runs: 0, max_concurrent: 1, last_seen_at: "2026-12-21T14:00:00Z" })),
+      };
+    }
+    if (s.includes("/api/v1/gates/stats")) {
+      return { ok: true, status: 200, json: async () => ({ total: 2, pending: 2, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
+    }
+    if (s.includes("/api/v1/runs/run-other-2/events")) {
+      return { ok: true, status: 200, json: async () => otherEvents };
+    }
+    if (s.includes("/api/v1/runs/run-other-2/diff")) {
+      return { ok: true, status: 200, text: async () => "" };
+    }
+    if (s.includes("/api/v1/runs/run-other-2/publications")) {
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    if (s.includes("/api/v1/runs/run-other-2")) {
+      return { ok: true, status: 200, json: async () => ({ id: "run-other-2", worker_id: "worker-other", mode: "craft", status: "failed", repo: "org/repo", harness: "exec", created_at: "2026-12-21T14:01:00Z", updated_at: "2026-12-21T14:01:02Z" }) };
+    }
+    if (s.includes("/api/v1/runs/run-incomplete-4/events")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: "i1", run_id: "run-incomplete-4", seq: 1, type: "verify.finished", timestamp: "2026-12-21T14:00:02Z", summary: "verify exited with code 0", metadata: { exit_code: "0" } },
+          { id: "i2", run_id: "run-incomplete-4", seq: 2, type: "verify.started", timestamp: "2026-12-21T14:00:03Z", summary: "starting verify" },
+        ],
+      };
+    }
+    if (s.includes("/api/v1/runs/run-incomplete-4/diff")) {
+      return { ok: true, status: 200, text: async () => "" };
+    }
+    if (s.includes("/api/v1/runs/run-incomplete-4/publications")) {
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    if (s.includes("/api/v1/runs/run-incomplete-4")) {
+      return { ok: true, status: 200, json: async () => ({ id: "run-incomplete-4", worker_id: "worker-fedora-01", mode: "craft", status: "failed", repo: "org/repo", harness: "exec", created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:03Z" }) };
+    }
+    if (s.includes("/api/v1/benchmarks/bench-42")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: "bench-42", repo: "org/repo", base_commit: "abc", status: "completed", variants: [], created_at: "2026-12-21T14:00:00Z" }),
+      };
+    }
+    if (s.includes("/api/v1/runs/run-deep-1") && failInitialLoad) {
+      throw new TypeError("temporary blip");
+    }
+    if (s.includes("/api/v1/runs/run-deep-1/events")) {
+      return { ok: true, status: 200, json: async () => runEvents };
+    }
+    if (s.includes("/api/v1/runs/run-deep-1/diff")) {
+      return { ok: true, status: 200, text: async () => "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n" };
+    }
+    if (s.includes("/api/v1/runs/run-deep-1/publications")) {
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    if (s.includes("/api/v1/runs/run-deep-1")) {
+      return { ok: true, status: 200, json: async () => ({ id: "run-deep-1", worker_id: "worker-fedora-01", mode: "craft", status: runStatus, repo: "org/repo", harness: "exec", created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:02Z" }) };
+    }
+    if (s.includes("/api/v1/runs?")) {
+      return { ok: true, status: 200, json: async () => [{ id: "run-deep-1", worker_id: "worker-fedora-01", mode: "craft", status: runStatus, repo: "org/repo", harness: "exec", created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:02Z" }] };
+    }
+    if (s.includes("/api/v1/gates")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: "g-spawn", run_id: "run-deep-1", kind: "accountability", decision: "pending", reason: "spawn child", metadata: { action: "spawn", child_run_id: "run-c1" }, created_at: "2026-12-21T14:00:00Z" },
+          { id: "g-pub", run_id: "run-deep-1", kind: "accountability", decision: "pending", reason: "publish pr", metadata: { action: "publish" }, created_at: "2026-12-21T14:00:01Z" },
+        ],
+      };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  try {
+    // 1. Unauthenticated deep link MUST NOT push "/" and MUST wire OIDC login href with next + seq.
+    await init();
+    assert.equal(pushed.length, 0, "401 must not wipe deep-link route");
+    assert.equal(elements.get("oidc-login-link").href, "/auth/login?next=%2Fruns%2Frun-deep-1&seq=2");
+
+    // 2. After auth succeeds, loads deep-linked run, scrolls anchor #seq=2 into view, surfaces worker, verify badge, and action-specific gates.
+    authOK = true;
+    store.set("oap_api_token", "tok-ok");
+    await refreshAll(true);
+    await selectRun("run-deep-1", false);
+    assert.match(JSON.stringify(elements.get("run-meta").children), /worker-fedora-01/);
+    assert.equal(elements.get("verify-status").textContent, "Verification passed");
+    assert.equal(elements.get("transcript-view").children[1].className, "log-line anchored");
+    assert.equal(scrolledIntoView.at(-1), elements.get("transcript-view").children[1], "initial anchored row must scroll into view");
+    const gatesJSON = JSON.stringify(elements.get("gates-list").children);
+    assert.match(gatesJSON, /Approve child execution/);
+    assert.match(gatesJSON, /Approve publication intent/);
+    assert.match(gatesJSON, /host-local publish gates remain on the publishing host/);
+
+    // 3. Append-only SSE update preserves existing DOM nodes and shows jump-latest when scrolled up (anchored on #seq=2).
+    const transcriptEl = elements.get("transcript-view");
+    const firstRowBefore = transcriptEl.children[0];
+    transcriptEl.scrollHeight = 500;
+    transcriptEl.clientHeight = 100;
+    transcriptEl.scrollTop = 20;
+    assert.equal(streamController !== undefined, true);
+    const ev4 = { id: "e4", run_id: "run-deep-1", seq: 4, type: "output.stdout", timestamp: "2026-12-21T14:00:03Z", summary: "line 4" };
+    streamController.enqueue(encoder.encode(`id: 4\nevent: oap-event\ndata: ${JSON.stringify(ev4)}\n\n`));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(transcriptEl.children.length, 4);
+    assert.equal(transcriptEl.children[0], firstRowBefore, "existing transcript DOM node must be preserved on SSE append");
+    assert.equal(transcriptEl.scrollTop, 20, "scrolled-up reader must not be pulled to tail");
+    assert.equal(elements.get("jump-latest-btn").hidden, false);
+    assert.match(elements.get("jump-latest-btn").textContent, /1 new event/);
+
+    // 4. Jump to latest clears anchor highlight, removes #seq from route, and resumes tail-follow.
+    elements.get("jump-latest-btn").listeners.get("click")();
+    assert.equal(transcriptEl.children[1].className, "log-line");
+    assert.equal(globalThis.window.location.hash, "");
+    assert.equal(globalThis.window.location.pathname, "/runs/run-deep-1");
+
+    // 5. Same-run popstate restores #seq=1 highlight and scroll position; returning to unanchored route scrolls to tail and clears unseen count.
+    applyLocation("/runs/run-deep-1#seq=1");
+    windowListeners.get("popstate")();
+    assert.equal(transcriptEl.children[0].className, "log-line anchored");
+    assert.equal(scrolledIntoView.at(-1), transcriptEl.children[0]);
+    transcriptEl.scrollHeight = 600;
+    transcriptEl.scrollTop = 10;
+    applyLocation("/runs/run-deep-1");
+    windowListeners.get("popstate")();
+    assert.equal(transcriptEl.children[0].className, "log-line");
+    assert.equal(transcriptEl.scrollTop, 600);
+    assert.equal(elements.get("jump-latest-btn").hidden, true);
+
+    // 6. Switching to another run clears the previous run's hash anchor and reports unrecorded verify properly.
+    await selectRun("run-other-2", true);
+    assert.equal(globalThis.window.location.pathname, "/runs/run-other-2");
+    assert.equal(globalThis.window.location.hash, "", "explicit run switch must not leak previous #seq hash");
+    assert.equal(elements.get("verify-status").textContent, "Not recorded");
+    assert.equal(elements.get("transcript-view").children[0].className, "log-line");
+
+    // 7. Newer verify.started overrides older verify.finished (incomplete, not passed).
+    await selectRun("run-incomplete-4", true);
+    assert.equal(elements.get("verify-status").textContent, "Verification incomplete");
+
+    // 8. Return to running run-deep-1: unrelated fleet poll success MUST NOT clear an active SSE stream failure.
+    failNextStream = true;
+    await selectRun("run-deep-1", true);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.match(elements.get("status-notice").textContent, /Disconnected/, "SSE failure must mark view stale");
+    const gapNodesBefore = elements.get("transcript-view").children.filter((n) => n.className === "transcript-gap").length;
+    assert.equal(gapNodesBefore, 1);
+    await fireFleetTick();
+    assert.match(elements.get("status-notice").textContent, /Disconnected/, "fleet poll success must not clear active SSE failure");
+
+    // 9. Refresh failure on already-loaded run retains transcript; subsequent fleet poll retries selectRun and reconnects SSE.
+    const streamsBeforeOffline = streamOpenCount;
+    networkDown = true;
+    await selectRun("run-deep-1", false);
+    assert.equal(elements.get("transcript-view").children.length >= 3, true, "offline refresh must retain previously loaded transcript");
+    assert.match(elements.get("status-notice").textContent, /Disconnected — Failed to refresh run run-deep-1; showing stale data/);
+    assert.equal(elements.get("cancel-run-btn").disabled, true);
+    networkDown = false;
+    await fireFleetTick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(streamOpenCount > streamsBeforeOffline, true, "fleet recovery must retry selectRun and reconnect SSE");
+    assert.match(elements.get("status-notice").textContent, /Reconnected — synced/);
+
+    // 10. Overlapping fleet polls serialize so a delayed earlier poll cannot overwrite newer state.
+    let resolveSlow;
+    deferredHealth = { promise: new Promise((resolve) => { resolveSlow = resolve; }) };
+    const slowTick = [...intervalCallbacks.values()][0]();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const callsWhileInFlight = healthCalls;
+    [...intervalCallbacks.values()][0]();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(healthCalls, callsWhileInFlight, "overlapping fleet poll tick must not fire while previous tick is in flight");
+    workerCountOverride = 2;
+    resolveSlow({ ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 0, chore_queued: 0 }, workers_online: 1 }) });
+    await slowTick;
+
+    // 11. SSE 403 marks stream stale and disables controls even when fleet polls succeed;
+    // switching to another run clears the stopped-stream banner and previous run timestamps.
+    nextStreamStatus = 403;
+    await selectRun("run-deep-1", true);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.match(elements.get("status-notice").textContent, /Live stream stopped \(HTTP 403\)/);
+    assert.equal(elements.get("cancel-run-btn").disabled, true);
+    await fireFleetTick();
+    assert.match(elements.get("status-notice").textContent, /Live stream stopped \(HTTP 403\)/);
+    await selectRun("run-other-2", true);
+    assert.equal(elements.get("status-notice").textContent, "", "switching runs must clear previous run stale banner");
+    await selectRun("run-deep-1", true);
+
+    // 12. Benchmark route takes precedence for OIDC login link even while a run stays selected.
+    applyLocation("/benchmarks/bench-42");
+    await selectBenchmark("bench-42", false);
+    assert.equal(elements.get("oidc-login-link").href, "/auth/login?next=%2Fbenchmarks%2Fbench-42");
+    applyLocation("/runs/run-deep-1");
+
+    // 13. Resetting dashboard state clears previous account run metadata immediately;
+    // retryable initial load failure retries on fleet poll, and permanent 404 stops retrying.
+    assert.match(JSON.stringify(elements.get("run-meta").children), /worker-fedora-01/);
+    resetDashboardState();
+    assert.equal(elements.get("run-meta").children.length, 0, "resetDashboardState must clear previous account metadata");
+    failInitialLoad = true;
+    await selectRun("run-deep-1", false);
+    assert.match(elements.get("status-notice").textContent, /Failed to load run run-deep-1/);
+    failInitialLoad = false;
+    await fireFleetTick();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.match(JSON.stringify(elements.get("run-meta").children), /worker-fedora-01/, "fleet poll must retry failed initial run load");
+
+    // 14. Full-refresh retry respects fleetPollInFlight serialization.
+    resetDashboardState();
+    networkDown = true;
+    await refreshAll(true);
+    networkDown = false;
+    let resolveInitialRetry;
+    deferredHealth = { promise: new Promise((resolve) => { resolveInitialRetry = resolve; }) };
+    const retryTickPromise = [...intervalCallbacks.values()][0]();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const retryCalls = healthCalls;
+    [...intervalCallbacks.values()][0]();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(healthCalls, retryCalls, "overlapping full-refresh retry tick must wait for in-flight refresh");
+    resolveInitialRetry({ ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 0, chore_queued: 0 }, workers_online: 1 }) });
+    await retryTickPromise;
+
+    // 15. Retryable 503 followed by permanent 404 stops automatic retries, and switching runs clears the 404 error notice.
+    resetDashboardState();
+    const baseFetch = globalThis.fetch;
+    let permanentCalls = 0;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-deep-1")) {
+        permanentCalls++;
+        return { ok: false, status: permanentCalls === 1 ? 503 : 404, json: async () => ({ error: "err" }) };
+      }
+      return baseFetch(url, initOpts);
+    };
+    await selectRun("run-deep-1", true);
+    await fireFleetTick();
+    await fireFleetTick();
+    globalThis.fetch = baseFetch;
+    assert.equal(permanentCalls, 2, "permanent HTTP 404 after 503 must stop automatic retries");
+    assert.match(elements.get("status-notice").textContent, /Failed to load run run-deep-1/);
+    await selectRun("run-other-2", true);
+    assert.equal(elements.get("status-notice").textContent, "", "switching runs must clear previous permanent 404 notice");
+
+    // 16. Already-loaded run receiving 503 then 404 retains transcript, stays stale (controls disabled), and stops automatic retries.
+    resetDashboardState();
+    await selectRun("run-deep-1", true);
+    const loadedTranscriptCount = elements.get("transcript-view").children.length;
+    assert.equal(loadedTranscriptCount >= 3, true);
+    let refreshPermanentCalls = 0;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).endsWith("/api/v1/runs/run-deep-1")) {
+        refreshPermanentCalls++;
+        return { ok: false, status: refreshPermanentCalls === 1 ? 503 : 404, json: async () => ({ error: "err" }) };
+      }
+      return baseFetch(url, initOpts);
+    };
+    await selectRun("run-deep-1", false);
+    runStatus = "succeeded";
+    await fireFleetTick();
+    await fireFleetTick();
+    globalThis.fetch = baseFetch;
+    assert.equal(refreshPermanentCalls, 2, "preserveExistingOnError must stop retrying after permanent 404 even on terminal transition");
+    assert.equal(elements.get("transcript-view").children.length, loadedTranscriptCount, "permanent refresh 404 must retain existing transcript");
+    assert.match(elements.get("sync-status").textContent, /Stale/, "permanent refresh 404 must keep cached run marked stale");
+    assert.equal(elements.get("cancel-run-btn").disabled, true, "permanent refresh 404 must keep mutating controls disabled");
+    assert.equal(elements.get("steer-input").disabled, true, "permanent refresh 404 must keep steer input disabled");
+
+    // 17. Disconnected stream whose run turns terminal reconciles banner cleanly instead of keeping "Disconnected".
+    resetDashboardState();
+    let termRunStatus = "running";
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-term-gap") && s.includes("stream=1")) {
+        throw new TypeError("SSE dropped");
+      }
+      if (s.includes("/api/v1/runs/run-term-gap/events")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (s.includes("/api/v1/runs/run-term-gap/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/runs/run-term-gap/publications")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (s.includes("/api/v1/runs/run-term-gap")) {
+        return { ok: true, status: 200, json: async () => ({ id: "run-term-gap", worker_id: "w1", mode: "craft", status: termRunStatus, repo: "org/repo", harness: "exec", created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:02Z" }) };
+      }
+      return baseFetch(url, initOpts);
+    };
+    await selectRun("run-term-gap", true);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.match(elements.get("status-notice").textContent, /Disconnected/);
+    termRunStatus = "succeeded";
+    await selectRun("run-term-gap", false);
+    globalThis.fetch = baseFetch;
+    assert.match(elements.get("status-notice").textContent, /Reconnected — synced/, "terminal refresh after SSE drop must clear Disconnected banner");
+    assert.doesNotMatch(elements.get("status-notice").textContent, /Disconnected/);
+  } finally {
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
+    globalThis.clearInterval = origClearInterval;
   }
 });

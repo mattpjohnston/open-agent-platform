@@ -1,18 +1,25 @@
 import { cancelRun, fetchHealth, getAuthMe, getBenchmark, getBenchVariantDiff, getGateStats, getRun, getRunDiff, listBenchmarks, listGates, listRunEvents, listRunPublications, listAllPublications, listRuns, listSchedules, listWorkers, logoutSession, resolveGate, sendSteer, streamRunEvents, } from "./api.js";
-import { createFallbackEngine, loadWasmViewer } from "./wasm.js";
-let engine = createFallbackEngine();
+import { createViewerTextEngine } from "./text.js";
+let engine = createViewerTextEngine();
 let selectedRunId = "";
 let selectedRunRecord;
 let selectedBenchId = "";
 let lastBenchRender;
 let sessionCSRFToken = "";
 const AUTH_REQUIRED_NOTICE = "Authentication required — sign in or enter a control API token";
+const MAX_ANCHOR_SEQ = 1_000_000_000;
+const FLEET_REFRESH_INTERVAL_MS = 8000;
 function isHTTP401(err) {
     return String(err).includes("HTTP 401");
 }
 function handleUnauthorized() {
     sessionStorage.removeItem("oap_api_token");
-    resetDashboardState();
+    // Preserve deep-linked route and event cursor across auth failures while clearing all
+    // account-scoped data, tokens, role, scope, and controls.
+    publicationScope = "run";
+    updatePubScopeToggle();
+    resetDashboardDOMAndAuth(true);
+    updateOIDCLoginLinkHref();
     setStatusNotice(AUTH_REQUIRED_NOTICE);
 }
 let lastOIDCLoginEnabled = false;
@@ -24,6 +31,10 @@ const gateNoteDrafts = new Map();
 let lastRenderedRuns = [];
 let events = [];
 let streamAbort = null;
+let fleetPollTimer;
+let fleetPollInFlight = false;
+let fleetPollGeneration = 0;
+let initialRefreshPending = false;
 let selectGeneration = 0;
 let benchGeneration = 0;
 let refreshGeneration = 0;
@@ -37,6 +48,60 @@ let terminalDetailsPendingRunId = "";
 let lastRenderedPublicationsScope = "";
 let lastRenderedPublicationsRunId = "";
 let selectCompletedGeneration = 0;
+let targetEventSeq = 0;
+let anchoredSeq = 0;
+let renderedTranscriptRunId = "";
+let renderedTranscriptFilter = "";
+const renderedEventNodes = new Map();
+let followingTail = true;
+let unseenTailCount = 0;
+let lastGapAfterSeq = -1;
+let fleetSyncedAt;
+let selectedRunSyncedAt;
+let streamSyncedAt;
+let fleetStale = false;
+let fleetStaleReason = "";
+let selectedRunStale = false;
+let selectedRunRetryable = false;
+let selectedRunStaleReason = "";
+let streamStale = false;
+let streamStaleReason = "";
+let streamStopped = false;
+let runNoticeActive = false;
+let selectedRunStaleLabel = "";
+function isConnectionStale() {
+    return fleetStale || selectedRunStale || streamStale;
+}
+function displaySyncedAt() {
+    if (selectedRunStale) {
+        return selectedRunSyncedAt;
+    }
+    if (streamStale) {
+        return streamSyncedAt ?? selectedRunSyncedAt;
+    }
+    if (fleetStale) {
+        return fleetSyncedAt;
+    }
+    const stamps = [fleetSyncedAt, selectedRunSyncedAt, streamSyncedAt].filter((d) => d !== undefined);
+    if (stamps.length === 0) {
+        return undefined;
+    }
+    stamps.sort((a, b) => b.getTime() - a.getTime());
+    return stamps[0];
+}
+function currentStaleReason() {
+    const parts = [];
+    if (selectedRunStale && selectedRunStaleReason) {
+        parts.push(selectedRunStaleReason);
+    }
+    if (streamStale && streamStaleReason) {
+        parts.push(streamStaleReason);
+    }
+    if (fleetStale && fleetStaleReason) {
+        parts.push(fleetStaleReason);
+    }
+    return parts.join("; ") || "disconnected";
+}
 const knownRunStates = new Map();
 const knownGates = new Map();
 const knownResolvedGates = new Map();
@@ -67,22 +132,254 @@ function parseBenchRoute() {
     const match = /^\/benchmarks\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/.exec(window.location.pathname);
     return match ? match[1] : "";
 }
-function setRunRoute(runId) {
-    const target = runId ? `/runs/${encodeURIComponent(runId)}` : "/";
-    if (window.location.pathname !== target) {
-        window.history.pushState({ runId }, "", target);
+function parseEventSeqHash() {
+    const hash = typeof window !== "undefined" ? (window.location?.hash ?? "") : "";
+    const match = /^#seq=([1-9][0-9]{0,9})$/.exec(hash);
+    if (!match) {
+        return 0;
     }
+    const seq = Number(match[1]);
+    return Number.isSafeInteger(seq) && seq > 0 && seq <= MAX_ANCHOR_SEQ ? seq : 0;
+}
+function canonicalRunURL(runId, seq = 0) {
+    const origin = typeof window !== "undefined" ? (window.location?.origin ?? "") : "";
+    const hash = seq > 0 && seq <= MAX_ANCHOR_SEQ ? `#seq=${seq}` : "";
+    return `${origin}/runs/${encodeURIComponent(runId)}${hash}`;
+}
+function formatClockTime(raw) {
+    if (!raw) {
+        return "";
+    }
+    const d = raw instanceof Date ? raw : new Date(raw);
+    if (Number.isNaN(d.getTime())) {
+        return "";
+    }
+    return d.toISOString().slice(11, 19);
+}
+function updateOIDCLoginLinkHref() {
+    const loginLink = document.getElementById("oidc-login-link");
+    if (!loginLink) {
+        return;
+    }
+    const routeBench = typeof window !== "undefined" ? parseBenchRoute() : "";
+    const routeRun = typeof window !== "undefined" ? parseRunRoute() : "";
+    const activeBench = routeBench || (!routeRun ? selectedBenchId : "");
+    const activeRun = routeRun || (!routeBench ? selectedRunId : "");
+    if (activeBench) {
+        loginLink.href = `/auth/login?next=${encodeURIComponent(`/benchmarks/${activeBench}`)}`;
+        return;
+    }
+    if (activeRun) {
+        const params = new URLSearchParams();
+        params.set("next", `/runs/${activeRun}`);
+        const seq = anchoredSeq || targetEventSeq;
+        if (seq > 0) {
+            params.set("seq", String(seq));
+        }
+        loginLink.href = `/auth/login?${params.toString()}`;
+        return;
+    }
+    loginLink.href = "/auth/login";
+}
+function setRunRoute(runId, seq = 0) {
+    const hash = runId && seq > 0 && seq <= MAX_ANCHOR_SEQ ? `#seq=${seq}` : "";
+    const target = runId ? `/runs/${encodeURIComponent(runId)}${hash}` : "/";
+    const current = `${window.location.pathname}${window.location.hash ?? ""}`;
+    if (current !== target) {
+        window.history.pushState({ runId, seq }, "", target);
+    }
+    updateOIDCLoginLinkHref();
 }
 function setBenchRoute(benchId) {
     const target = benchId ? `/benchmarks/${encodeURIComponent(benchId)}` : "/";
     if (window.location.pathname !== target) {
         window.history.pushState({ benchId }, "", target);
     }
+    updateOIDCLoginLinkHref();
 }
-function setStatusNotice(text) {
+function setStatusNotice(text, stale = false, isRunNotice = false) {
+    runNoticeActive = isRunNotice;
     const banner = document.getElementById("status-notice");
     if (banner) {
         banner.textContent = text;
+        banner.className = stale ? "notice stale-banner" : "notice";
+    }
+}
+function startFleetPolling() {
+    if (fleetPollTimer !== undefined || typeof window === "undefined" || typeof window.setInterval !== "function") {
+        return;
+    }
+    fleetPollTimer = window.setInterval(() => {
+        void pollFleetTick();
+    }, FLEET_REFRESH_INTERVAL_MS);
+}
+async function pollFleetTick() {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+    }
+    if (fleetPollInFlight) {
+        return;
+    }
+    const tok = getToken();
+    const credGen = credentialGeneration;
+    const refreshGenAtStart = refreshGeneration;
+    const pollGen = ++fleetPollGeneration;
+    fleetPollInFlight = true;
+    try {
+        if (initialRefreshPending) {
+            await refreshAll(!selectedRunId && !selectedBenchId);
+            return;
+        }
+        const [healthRes, runsRes, workersRes] = await Promise.allSettled([
+            fetchHealth(tok),
+            listRuns(50, tok),
+            listWorkers(tok),
+        ]);
+        if (credGen !== credentialGeneration || pollGen !== fleetPollGeneration || refreshGenAtStart !== refreshGeneration) {
+            return;
+        }
+        if ((healthRes.status === "rejected" && isHTTP401(healthRes.reason)) ||
+            (runsRes.status === "rejected" && isHTTP401(runsRes.reason)) ||
+            (workersRes.status === "rejected" && isHTTP401(workersRes.reason))) {
+            handleUnauthorized();
+            return;
+        }
+        if (healthRes.status === "fulfilled" && workersRes.status === "fulfilled" && runsRes.status === "fulfilled") {
+            const queueBadge = document.getElementById("queue-pill");
+            if (queueBadge) {
+                queueBadge.textContent = `Craft: ${healthRes.value.queue.craft_queued} · Chore: ${healthRes.value.queue.chore_queued} · Workers: ${workersRes.value.length}`;
+            }
+            renderWorkers(workersRes.value);
+            markFleetFresh();
+        }
+        else {
+            if (healthRes.status === "fulfilled" && workersRes.status === "fulfilled") {
+                const queueBadge = document.getElementById("queue-pill");
+                if (queueBadge) {
+                    queueBadge.textContent = `Craft: ${healthRes.value.queue.craft_queued} · Chore: ${healthRes.value.queue.chore_queued} · Workers: ${workersRes.value.length}`;
+                }
+                renderWorkers(workersRes.value);
+            }
+            const reason = healthRes.status === "rejected"
+                ? String(healthRes.reason)
+                : workersRes.status === "rejected"
+                    ? String(workersRes.reason)
+                    : runsRes.status === "rejected"
+                        ? String(runsRes.reason)
+                        : "poll failed";
+            markFleetStale(reason);
+        }
+        if (runsRes.status === "fulfilled") {
+            const merged = runsRes.value.map(enforceRunMonotonicity);
+            renderRunList(merged);
+            if (selectedRunId) {
+                const cur = merged.find((r) => r.id === selectedRunId);
+                if (cur) {
+                    const prevStatus = selectedRunRecord?.status;
+                    selectedRunRecord = cur;
+                    const titleEl = document.getElementById("active-run-title");
+                    if (titleEl) {
+                        titleEl.textContent = formatRunTitle(cur);
+                    }
+                    renderSyncAndMeta();
+                    renderVerifyBadge(cur);
+                    updateCancelRunButton(cur);
+                    updateSteerForm(cur);
+                    if (prevStatus && !isTerminalRunStatus(prevStatus) && isTerminalRunStatus(cur.status) && (!selectedRunStale || selectedRunRetryable)) {
+                        void selectRun(cur.id, false);
+                    }
+                }
+            }
+        }
+        if (selectedRunStale && selectedRunRetryable && selectedRunId && selectLoadingRunId === "") {
+            void selectRun(selectedRunId, false);
+        }
+    }
+    finally {
+        if (pollGen === fleetPollGeneration) {
+            fleetPollInFlight = false;
+        }
+    }
+}
+function syncConnectionBanner(wasStale) {
+    const staleNow = isConnectionStale();
+    const stamp = displaySyncedAt();
+    if (staleNow) {
+        const ageText = stamp ? ` from ${formatClockTime(stamp)}Z` : "";
+        if (streamStopped && !selectedRunStale && !fleetStale) {
+            setStatusNotice(`${streamStaleReason}${ageText}`, true);
+        }
+        else {
+            const prefix = selectedRunStale && selectedRunStaleLabel
+                ? `Disconnected — ${selectedRunStaleLabel}; showing stale data`
+                : "Disconnected — showing stale data";
+            const suffix = streamStopped || (selectedRunStale && !selectedRunRetryable) ? "" : "; reconnecting…";
+            setStatusNotice(`${prefix}${ageText} (${currentStaleReason()}${suffix})`, true, selectedRunStale || streamStopped);
+        }
+    }
+    else if (wasStale && stamp) {
+        setStatusNotice(`Reconnected — synced ${formatClockTime(stamp)}Z`);
+    }
+    renderSyncAndMeta();
+    updateCancelRunButton(selectedRunRecord);
+    updateSteerForm(selectedRunRecord);
+}
+function markFleetFresh() {
+    const wasStale = isConnectionStale();
+    fleetSyncedAt = new Date();
+    fleetStale = false;
+    fleetStaleReason = "";
+    syncConnectionBanner(wasStale);
+    startFleetPolling();
+}
+function markFleetStale(reason) {
+    const wasStale = isConnectionStale();
+    fleetStale = true;
+    fleetStaleReason = reason;
+    syncConnectionBanner(wasStale);
+}
+function markSelectedRunFresh(forceWasStale = false) {
+    const wasStale = forceWasStale || isConnectionStale();
+    selectedRunSyncedAt = new Date();
+    selectedRunStale = false;
+    selectedRunRetryable = false;
+    selectedRunStaleReason = "";
+    selectedRunStaleLabel = "";
+    syncConnectionBanner(wasStale);
+    startFleetPolling();
+}
+function markSelectedRunStale(reason, contextLabel = "", retryable = true) {
+    const wasStale = isConnectionStale();
+    selectedRunStale = true;
+    selectedRunRetryable = retryable;
+    selectedRunStaleReason = reason;
+    selectedRunStaleLabel = contextLabel;
+    syncConnectionBanner(wasStale);
+}
+function markStreamFresh() {
+    const wasStale = isConnectionStale();
+    streamSyncedAt = new Date();
+    streamStale = false;
+    streamStaleReason = "";
+    streamStopped = false;
+    lastGapAfterSeq = -1;
+    syncConnectionBanner(wasStale);
+    startFleetPolling();
+}
+function markStreamStale(reason, stopped = false) {
+    const wasStale = isConnectionStale();
+    streamStale = true;
+    streamStaleReason = reason;
+    streamStopped = stopped;
+    syncConnectionBanner(wasStale);
+}
+async function copyTextLiteral(text, okNotice) {
+    try {
+        await navigator.clipboard.writeText(text);
+        setStatusNotice(okNotice);
+    }
+    catch {
+        setStatusNotice(`Copy failed — select manually (${text.length} chars)`);
     }
 }
 function formatUsageSummary(usage) {
@@ -117,14 +414,26 @@ function renderRunList(runs) {
     if (!list) {
         return;
     }
+    const activeRunId = typeof document !== "undefined" && document.activeElement
+        ? document.activeElement.getAttribute?.("data-run-id") ?? ""
+        : "";
     list.replaceChildren();
     if (runs.length === 0) {
         list.appendChild(el("p", "muted", "No runs recorded yet."));
         return;
     }
+    let restoreBtn;
     for (const r of runs) {
-        const btn = el("button", `run-item${r.id === selectedRunId ? " active" : ""}`);
+        const isActive = r.id === selectedRunId;
+        const btn = el("button", `run-item${isActive ? " active" : ""}`);
         btn.type = "button";
+        btn.setAttribute("data-run-id", r.id);
+        if (isActive) {
+            btn.setAttribute("aria-current", "true");
+        }
+        if (activeRunId && activeRunId === r.id) {
+            restoreBtn = btn;
+        }
         btn.addEventListener("click", () => {
             void selectRun(r.id);
         });
@@ -133,10 +442,14 @@ function renderRunList(runs) {
         top.appendChild(el("span", `badge badge-${r.mode}`, r.mode));
         btn.appendChild(top);
         const meta = el("div", "run-item-meta");
-        meta.appendChild(el("span", `status status-${r.status}`, r.status));
+        const workerTag = r.worker_id ? ` · ${r.worker_id}` : "";
+        meta.appendChild(el("span", `status status-${r.status}`, `${r.status}${workerTag}`));
         meta.appendChild(el("span", "repo-label", r.repo));
         btn.appendChild(meta);
         list.appendChild(btn);
+    }
+    if (restoreBtn && typeof restoreBtn.focus === "function") {
+        restoreBtn.focus();
     }
 }
 function extractCancelRunRecord(res) {
@@ -207,6 +520,99 @@ function formatRunTitle(run) {
     const usageText = formatUsageSummary(run.usage);
     return `${run.id} · ${run.mode} · ${run.status} (${run.repo})${usageText ? ` · ${usageText}` : ""}`;
 }
+function deriveVerificationLabel(run, evs = events) {
+    if (!run) {
+        return { label: "", cls: "badge" };
+    }
+    if (run.status === "blocked") {
+        return { label: "Blocked by host policy", cls: "badge verdict-FAIL" };
+    }
+    for (let i = evs.length - 1; i >= 0; i--) {
+        const ev = evs[i];
+        if (ev.type === "verify.failed") {
+            return { label: "Verification failed", cls: "badge verdict-FAIL" };
+        }
+        if (ev.type === "verify.finished") {
+            const code = (ev.metadata?.exit_code ?? "").trim();
+            if (code === "0" || (!code && (ev.summary ?? "").includes("exited with code 0"))) {
+                return { label: "Verification passed", cls: "badge verdict-PASS" };
+            }
+            return { label: "Verification failed", cls: "badge verdict-FAIL" };
+        }
+        if (ev.type === "verify.started" || ev.type === "verify.output") {
+            return isTerminalRunStatus(run.status)
+                ? { label: "Verification incomplete", cls: "badge verdict-AMBIGUOUS" }
+                : { label: "Verification running", cls: "badge badge-chore" };
+        }
+    }
+    return isTerminalRunStatus(run.status)
+        ? { label: "Not recorded", cls: "badge" }
+        : { label: "Not run", cls: "badge" };
+}
+function renderVerifyBadge(run) {
+    const badge = document.getElementById("verify-status");
+    if (!badge) {
+        return;
+    }
+    if (!run) {
+        badge.hidden = true;
+        badge.textContent = "";
+        return;
+    }
+    const info = deriveVerificationLabel(run, events);
+    badge.hidden = !info.label;
+    badge.className = info.cls;
+    badge.textContent = info.label;
+}
+function renderSyncAndMeta() {
+    const metaEl = document.getElementById("run-meta");
+    const syncEl = document.getElementById("sync-status");
+    const stamp = displaySyncedAt();
+    const syncedClock = stamp ? `${formatClockTime(stamp)}Z` : "";
+    if (syncEl) {
+        if (isConnectionStale()) {
+            syncEl.textContent = syncedClock
+                ? `Stale — last synced ${syncedClock} (${currentStaleReason()})`
+                : "Stale — disconnected";
+            syncEl.className = "muted status-stale";
+        }
+        else if (syncedClock) {
+            syncEl.textContent = `Synced ${syncedClock}`;
+            syncEl.className = "muted";
+        }
+        else {
+            syncEl.textContent = "";
+        }
+    }
+    if (!metaEl) {
+        return;
+    }
+    metaEl.replaceChildren();
+    const run = selectedRunRecord;
+    if (!run) {
+        return;
+    }
+    const worker = run.worker_id ? run.worker_id : "unassigned";
+    const runner = run.runner ? run.runner : "—";
+    const exitText = isTerminalRunStatus(run.status)
+        ? String(run.exit_code ?? (run.status === "succeeded" ? 0 : "—"))
+        : "—";
+    metaEl.appendChild(el("span", undefined, `Worker: ${worker}`));
+    metaEl.appendChild(el("span", undefined, `Harness: ${run.harness || "—"}`));
+    metaEl.appendChild(el("span", undefined, `Runner: ${runner}`));
+    metaEl.appendChild(el("span", undefined, `Exit: ${exitText}`));
+    if (run.parent_run_id) {
+        const parentBtn = el("button", "run-meta-link", `Parent: ${run.parent_run_id}`);
+        parentBtn.type = "button";
+        parentBtn.addEventListener("click", () => {
+            void selectRun(run.parent_run_id);
+        });
+        metaEl.appendChild(parentBtn);
+    }
+    if (run.usage && (run.usage.requests || run.usage.input_tokens || run.usage.output_tokens || run.usage.estimated_usd)) {
+        metaEl.appendChild(el("span", undefined, `Observed proxy usage: ${formatUsageSummary(run.usage)}`));
+    }
+}
 function runStatusRank(status) {
     if (isTerminalRunStatus(status)) {
         return 2;
@@ -237,31 +643,232 @@ function syncRunInSidebar(run) {
     updated[idx] = effective;
     renderRunList(updated);
 }
-function renderTranscript() {
+function formatEventLinePlain(ev) {
+    const cleanSummary = engine.stripAnsi(ev.summary ?? "");
+    const ts = formatClockTime(ev.timestamp);
+    const tsPrefix = ts ? `${ts} ` : "";
+    return `${tsPrefix}[#${ev.seq}] ${ev.type}: ${cleanSummary}`;
+}
+function updateJumpLatestButton() {
+    const btn = document.getElementById("jump-latest-btn");
+    if (!btn) {
+        return;
+    }
+    if (followingTail || unseenTailCount <= 0) {
+        btn.hidden = true;
+        btn.textContent = "Jump to latest";
+    }
+    else {
+        btn.hidden = false;
+        btn.textContent = `${unseenTailCount} new event${unseenTailCount === 1 ? "" : "s"} — Jump to latest`;
+    }
+}
+function isScrolledNearBottom(box) {
+    const sh = typeof box.scrollHeight === "number" ? box.scrollHeight : 0;
+    const ch = typeof box.clientHeight === "number" ? box.clientHeight : 0;
+    const st = typeof box.scrollTop === "number" ? box.scrollTop : 0;
+    if (sh <= ch) {
+        return true;
+    }
+    return sh - ch - st <= 8;
+}
+function buildTranscriptRow(ev) {
+    const cleanSummary = engine.stripAnsi(ev.summary ?? "");
+    const row = el("div", `log-line${anchoredSeq === ev.seq ? " anchored" : ""}`);
+    row.setAttribute("data-seq", String(ev.seq));
+    const ts = formatClockTime(ev.timestamp);
+    if (ts) {
+        const tsSpan = el("span", "log-ts", ts);
+        tsSpan.setAttribute("title", ev.timestamp);
+        row.appendChild(tsSpan);
+    }
+    const seqBtn = el("button", "log-seq", `[#${ev.seq}]`);
+    seqBtn.type = "button";
+    seqBtn.setAttribute("aria-label", `Link to event sequence ${ev.seq}`);
+    seqBtn.addEventListener("click", () => {
+        const prev = renderedEventNodes.get(anchoredSeq);
+        if (prev) {
+            prev.className = "log-line";
+        }
+        anchoredSeq = ev.seq;
+        targetEventSeq = ev.seq;
+        followingTail = false;
+        row.className = "log-line anchored";
+        if (selectedRunId) {
+            setRunRoute(selectedRunId, ev.seq);
+        }
+    });
+    row.appendChild(seqBtn);
+    row.appendChild(el("span", "log-text", ` ${ev.type}: ${cleanSummary}`));
+    return row;
+}
+function insertTranscriptGap(afterSeq) {
+    if (lastGapAfterSeq === afterSeq) {
+        return;
+    }
     const logEl = document.getElementById("transcript-view");
+    if (!logEl) {
+        return;
+    }
+    const wasAtTail = followingTail && isScrolledNearBottom(logEl);
+    lastGapAfterSeq = afterSeq;
+    const gap = el("div", "transcript-gap", `--- connection lost; reconnecting from seq #${afterSeq} ---`);
+    gap.setAttribute("role", "status");
+    logEl.appendChild(gap);
+    if (wasAtTail && typeof logEl.scrollHeight === "number") {
+        logEl.scrollTop = logEl.scrollHeight;
+    }
+}
+function jumpTranscriptToLatest(updateRoute) {
+    const prev = renderedEventNodes.get(anchoredSeq);
+    if (prev) {
+        prev.className = "log-line";
+    }
+    anchoredSeq = 0;
+    targetEventSeq = 0;
+    followingTail = true;
+    unseenTailCount = 0;
+    if (updateRoute && selectedRunId) {
+        setRunRoute(selectedRunId, 0);
+    }
+    const box = document.getElementById("transcript-view");
+    if (box && typeof box.scrollHeight === "number") {
+        box.scrollTop = box.scrollHeight;
+    }
+    updateJumpLatestButton();
+}
+function applyTranscriptAnchor(seq) {
+    if (seq <= 0) {
+        jumpTranscriptToLatest(false);
+        return;
+    }
+    const prev = renderedEventNodes.get(anchoredSeq);
+    if (prev) {
+        prev.className = "log-line";
+    }
+    targetEventSeq = seq;
+    anchoredSeq = 0;
+    const targetRow = renderedEventNodes.get(seq);
+    if (targetRow) {
+        anchoredSeq = seq;
+        targetRow.className = "log-line anchored";
+        followingTail = false;
+        if (typeof targetRow.scrollIntoView === "function") {
+            targetRow.scrollIntoView({ block: "center" });
+        }
+    }
+    updateJumpLatestButton();
+}
+function updateTranscriptMatchBadge() {
     const filterInput = document.getElementById("search-input");
     const matchBadge = document.getElementById("search-matches");
+    if (!matchBadge) {
+        return;
+    }
+    const needle = (filterInput?.value ?? "").trim();
+    if (!needle) {
+        matchBadge.textContent = `${events.length} events`;
+        return;
+    }
+    const combined = events.map((ev) => `[#${ev.seq}] ${ev.type}: ${engine.stripAnsi(ev.summary ?? "")}`).join("\n");
+    const count = engine.countMatches(combined, needle);
+    matchBadge.textContent = `${count} matches`;
+}
+function renderTranscript(forceRebuild = false) {
+    const logEl = document.getElementById("transcript-view");
+    const filterInput = document.getElementById("search-input");
     if (!logEl) {
         return;
     }
     const needle = (filterInput?.value ?? "").trim();
-    const strippedLines = events.map((ev) => {
-        const cleanSummary = engine.stripAnsi(ev.summary ?? "");
-        return `[#${ev.seq}] ${ev.type}: ${cleanSummary}`.trim();
-    });
-    const combined = strippedLines.join("\n");
-    if (matchBadge) {
-        const count = needle ? engine.countMatches(combined, needle) : 0;
-        matchBadge.textContent = needle ? `${count} matches` : `${events.length} events`;
+    const canAppend = !forceRebuild &&
+        renderedTranscriptRunId === selectedRunId &&
+        renderedTranscriptFilter === needle &&
+        renderedEventNodes.size <= events.length;
+    updateTranscriptMatchBadge();
+    if (!canAppend) {
+        renderedTranscriptRunId = selectedRunId;
+        renderedTranscriptFilter = needle;
+        renderedEventNodes.clear();
+        logEl.replaceChildren();
+        for (const ev of events) {
+            const matchText = `[#${ev.seq}] ${ev.type}: ${engine.stripAnsi(ev.summary ?? "")}`;
+            if (needle && !engine.matchesQuery(matchText, needle)) {
+                continue;
+            }
+            const row = buildTranscriptRow(ev);
+            renderedEventNodes.set(ev.seq, row);
+            logEl.appendChild(row);
+        }
+        if (targetEventSeq > 0) {
+            const targetRow = renderedEventNodes.get(targetEventSeq);
+            if (targetRow) {
+                anchoredSeq = targetEventSeq;
+                targetRow.className = "log-line anchored";
+                followingTail = false;
+                if (typeof targetRow.scrollIntoView === "function") {
+                    targetRow.scrollIntoView({ block: "center" });
+                }
+            }
+        }
+        else if (followingTail && typeof logEl.scrollHeight === "number") {
+            logEl.scrollTop = logEl.scrollHeight;
+            unseenTailCount = 0;
+        }
+        updateJumpLatestButton();
+        renderVerifyBadge(selectedRunRecord);
+        return;
     }
-    logEl.replaceChildren();
-    const lowerNeedle = needle.toLowerCase();
-    for (const line of strippedLines) {
-        if (lowerNeedle && !line.toLowerCase().includes(lowerNeedle)) {
+    const wasAtTail = followingTail && isScrolledNearBottom(logEl);
+    let appended = 0;
+    for (const ev of events) {
+        if (renderedEventNodes.has(ev.seq)) {
             continue;
         }
-        logEl.appendChild(el("div", "log-line", line));
+        const matchText = `[#${ev.seq}] ${ev.type}: ${engine.stripAnsi(ev.summary ?? "")}`;
+        if (needle && !engine.matchesQuery(matchText, needle)) {
+            continue;
+        }
+        const row = buildTranscriptRow(ev);
+        renderedEventNodes.set(ev.seq, row);
+        logEl.appendChild(row);
+        appended++;
     }
+    if (appended > 0) {
+        if (targetEventSeq > 0 && anchoredSeq !== targetEventSeq) {
+            const targetRow = renderedEventNodes.get(targetEventSeq);
+            if (targetRow) {
+                const prev = renderedEventNodes.get(anchoredSeq);
+                if (prev) {
+                    prev.className = "log-line";
+                }
+                anchoredSeq = targetEventSeq;
+                targetRow.className = "log-line anchored";
+                followingTail = false;
+                if (typeof targetRow.scrollIntoView === "function") {
+                    targetRow.scrollIntoView({ block: "center" });
+                }
+            }
+            else if (wasAtTail && typeof logEl.scrollHeight === "number") {
+                logEl.scrollTop = logEl.scrollHeight;
+                unseenTailCount = 0;
+            }
+            else {
+                followingTail = false;
+                unseenTailCount += appended;
+            }
+        }
+        else if (wasAtTail && typeof logEl.scrollHeight === "number") {
+            logEl.scrollTop = logEl.scrollHeight;
+            unseenTailCount = 0;
+        }
+        else {
+            followingTail = false;
+            unseenTailCount += appended;
+        }
+    }
+    updateJumpLatestButton();
+    renderVerifyBadge(selectedRunRecord);
 }
 function appendClassifiedDiffLines(container, patch) {
     const classified = engine.classifyDiff(patch);
@@ -394,6 +1001,24 @@ function renderGates(gates) {
                 container.appendChild(card);
                 continue;
             }
+            const gateAction = (g.metadata?.action ?? "").trim();
+            if (gateAction === "publish") {
+                card.appendChild(el("div", "gate-meta", "Authority: control server · operator (host-local publish gates remain on the publishing host)"));
+            }
+            else if (gateAction === "spawn") {
+                const child = g.metadata?.child_run_id ? ` child=${g.metadata.child_run_id}` : "";
+                card.appendChild(el("div", "gate-meta", `Authority: control server · operator${child}`));
+            }
+            const approveLabel = gateAction === "spawn"
+                ? "Approve child execution"
+                : gateAction === "publish"
+                    ? "Approve publication intent"
+                    : "Approve";
+            const rejectLabel = gateAction === "spawn"
+                ? "Reject child execution"
+                : gateAction === "publish"
+                    ? "Reject publication intent"
+                    : "Reject";
             const noteInput = el("input", "gate-note-input");
             noteInput.type = "text";
             noteInput.placeholder = "Resolution note (optional)";
@@ -411,7 +1036,7 @@ function renderGates(gates) {
                 }
             });
             const actions = el("div", "gate-actions");
-            const approveBtn = el("button", "btn btn-approve", "Approve");
+            const approveBtn = el("button", "btn btn-approve", approveLabel);
             approveBtn.type = "button";
             approveBtn.addEventListener("click", async () => {
                 const credGen = credentialGeneration;
@@ -437,7 +1062,7 @@ function renderGates(gates) {
                     setStatusNotice(`Gate approval failed: ${String(err)}`);
                 }
             });
-            const rejectBtn = el("button", "btn btn-reject", "Reject");
+            const rejectBtn = el("button", "btn btn-reject", rejectLabel);
             rejectBtn.type = "button";
             rejectBtn.addEventListener("click", async () => {
                 const credGen = credentialGeneration;
@@ -507,7 +1132,7 @@ function updateSteerForm(run) {
     if (form) {
         form.hidden = isViewer;
     }
-    const canSteer = !isViewer && Boolean(run && (run.status === "pending" || run.status === "running"));
+    const canSteer = !isConnectionStale() && !isViewer && Boolean(run && (run.status === "pending" || run.status === "running"));
     if (input) {
         input.disabled = !canSteer;
         if (canSteer) {
@@ -530,7 +1155,7 @@ function updateCancelRunButton(run) {
     if (!btn) {
         return;
     }
-    const canCancel = currentRole !== "viewer" && Boolean(run && (run.status === "pending" || run.status === "running"));
+    const canCancel = !isConnectionStale() && currentRole !== "viewer" && Boolean(run && (run.status === "pending" || run.status === "running"));
     const inFlight = Boolean(run && cancelInFlightKeys.has(steerPendingKey(run.id, credentialGeneration)));
     btn.hidden = !canCancel;
     btn.disabled = !canCancel || inFlight;
@@ -665,7 +1290,16 @@ function renderPublications(pubs, loadError, showRunID = publicationScope === "a
             const tokenFlag = serverFlag ? " --token-env OAP_API_TOKEN" : "";
             const pubCmdFlag = pub.publisher.trim().toLowerCase() === "command" ? " --publisher-cmd <path>" : "";
             const verifyCmdFlag = (pub.verify_runner ?? "").trim().toLowerCase() === "command" ? " --verify-runner-cmd <path>" : "";
-            card.appendChild(el("div", "gate-meta", `Resume on originating host: oap publish resume --publication ${resumePubID}${serverFlag}${tokenFlag}${pubCmdFlag}${verifyCmdFlag}`));
+            const resumeCmd = `oap publish resume --publication ${resumePubID}${serverFlag}${tokenFlag}${pubCmdFlag}${verifyCmdFlag}`;
+            card.appendChild(el("div", "gate-meta resume-cmd", `Resume on originating host: ${resumeCmd}`));
+            const copyActions = el("div", "gate-actions");
+            const copyCmdBtn = el("button", "btn", "Copy command");
+            copyCmdBtn.type = "button";
+            copyCmdBtn.addEventListener("click", () => {
+                void copyTextLiteral(resumeCmd, "Copied publish resume command");
+            });
+            copyActions.appendChild(copyCmdBtn);
+            card.appendChild(copyActions);
         }
         container.appendChild(card);
     }
@@ -848,6 +1482,9 @@ export async function selectBenchmark(benchId, updateRoute = true) {
     if (updateRoute) {
         setBenchRoute(benchId);
     }
+    else {
+        updateOIDCLoginLinkHref();
+    }
     const container = document.getElementById("bench-compare");
     const titleEl = document.getElementById("bench-title");
     const summaryEl = document.getElementById("bench-summary");
@@ -1001,7 +1638,9 @@ async function syncSelectedRunStatus(runId, controller) {
         }
         const run = enforceRunMonotonicity(rawRun);
         const isTerminal = isTerminalRunStatus(run.status);
-        if (isTerminal || !selectedRunRecord || selectedRunRecord.id !== run.id || selectedRunRecord.status !== run.status) {
+        const workerChanged = (selectedRunRecord?.worker_id ?? "") !== (run.worker_id ?? "");
+        const updatedChanged = (selectedRunRecord?.updated_at ?? "") !== (run.updated_at ?? "");
+        if (isTerminal || !selectedRunRecord || selectedRunRecord.id !== run.id || selectedRunRecord.status !== run.status || workerChanged || updatedChanged) {
             const titleEl = document.getElementById("active-run-title");
             if (titleEl) {
                 titleEl.textContent = formatRunTitle(run);
@@ -1010,7 +1649,9 @@ async function syncSelectedRunStatus(runId, controller) {
             syncRunInSidebar(run);
             updateCancelRunButton(run);
             updateSteerForm(run);
+            renderVerifyBadge(run);
         }
+        markSelectedRunFresh();
         if (isTerminal) {
             controller.abort();
             void refreshAll(false);
@@ -1087,13 +1728,18 @@ function connectEventStream(runId) {
                         events.push(parsed);
                         renderTranscript();
                     }
+                    markStreamFresh();
                     if (isTerminalEventType(parsed.type)) {
                         void syncSelectedRunStatus(runId, controller);
                     }
                     else {
                         probePendingStatus();
                     }
-                }, controller.signal);
+                }, controller.signal, "", () => {
+                    if (!controller.signal.aborted && selectedRunId === runId) {
+                        markStreamFresh();
+                    }
+                });
             }
             catch (err) {
                 if (controller.signal.aborted) {
@@ -1107,9 +1753,12 @@ function connectEventStream(runId) {
                     return;
                 }
                 if (msg.includes("HTTP 403") || msg.includes("HTTP 404")) {
-                    setStatusNotice(`Live stream stopped: ${msg}`);
+                    const code = msg.includes("HTTP 403") ? "HTTP 403" : "HTTP 404";
+                    markStreamStale(`Live stream stopped (${code}); reselect run to retry`, true);
                     return;
                 }
+                markStreamStale(msg);
+                insertTranscriptGap(afterSeq);
             }
             if (controller.signal.aborted || selectedRunId !== runId) {
                 return;
@@ -1134,8 +1783,17 @@ function connectEventStream(runId) {
 export function resetDashboardState() {
     resetDashboardDOMAndAuth(false);
 }
+function stopFleetPolling() {
+    if (fleetPollTimer !== undefined) {
+        clearInterval(fleetPollTimer);
+        fleetPollTimer = undefined;
+    }
+}
 function resetDashboardDOMAndAuth(preserveSelections) {
     closeEventStream();
+    stopFleetPolling();
+    fleetPollInFlight = false;
+    fleetPollGeneration++;
     selectGeneration++;
     benchGeneration++;
     refreshGeneration++;
@@ -1145,11 +1803,36 @@ function resetDashboardDOMAndAuth(preserveSelections) {
     if (!preserveSelections) {
         selectedRunId = "";
         selectedBenchId = "";
+        targetEventSeq = 0;
+        anchoredSeq = 0;
         publicationScope = "run";
         setRunRoute("");
         updatePubScopeToggle();
     }
     selectedRunRecord = undefined;
+    renderedTranscriptRunId = "";
+    renderedTranscriptFilter = "";
+    renderedEventNodes.clear();
+    followingTail = true;
+    unseenTailCount = 0;
+    lastGapAfterSeq = -1;
+    initialRefreshPending = false;
+    fleetSyncedAt = undefined;
+    selectedRunSyncedAt = undefined;
+    streamSyncedAt = undefined;
+    fleetStale = false;
+    fleetStaleReason = "";
+    selectedRunStale = false;
+    selectedRunRetryable = false;
+    selectedRunStaleReason = "";
+    selectedRunStaleLabel = "";
+    streamStale = false;
+    streamStaleReason = "";
+    streamStopped = false;
+    runNoticeActive = false;
+    updateJumpLatestButton();
+    renderSyncAndMeta();
+    renderVerifyBadge(undefined);
     lastBenchRender = undefined;
     lastRenderedGates = [];
     renderedPendingGateCards.clear();
@@ -1274,7 +1957,7 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
     const preKnown = runId ? knownRunStates.get(runId) : undefined;
     const preKnownTerminal = preKnown && isTerminalRunStatus(preKnown.status) ? preKnown : undefined;
     const startedKnownTerminal = Boolean(preKnownTerminal);
-    const preserveExistingOnError = startedKnownTerminal && runId === prevRunId && hasConfirmedDetailsForRunId === runId;
+    const preserveExistingOnError = runId === prevRunId && hasConfirmedDetailsForRunId === runId;
     selectLoadingRunId = runId;
     selectLoadingKnownTerminal = startedKnownTerminal;
     const scopeAtStart = publicationScope;
@@ -1282,13 +1965,40 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
     selectedRunId = runId;
     selectedRunRecord = undefined;
     if (runId !== prevRunId) {
+        const wasStale = isConnectionStale();
+        const hadRunNotice = runNoticeActive;
+        targetEventSeq = updateRoute ? 0 : parseEventSeqHash();
+        anchoredSeq = 0;
+        followingTail = targetEventSeq === 0;
+        unseenTailCount = 0;
+        lastGapAfterSeq = -1;
+        selectedRunSyncedAt = undefined;
+        streamSyncedAt = undefined;
+        streamStale = false;
+        streamStaleReason = "";
+        streamStopped = false;
+        selectedRunStale = false;
+        selectedRunRetryable = false;
+        selectedRunStaleReason = "";
+        selectedRunStaleLabel = "";
+        if ((wasStale || hadRunNotice) && !isConnectionStale()) {
+            setStatusNotice("");
+        }
+        else if (wasStale) {
+            syncConnectionBanner(false);
+        }
+        renderedTranscriptRunId = "";
+        renderedTranscriptFilter = "";
+        renderedEventNodes.clear();
         hasConfirmedDetailsForRunId = "";
         terminalDetailsPendingRunId = "";
         lastRenderedPublicationsScope = "";
         lastRenderedPublicationsRunId = "";
         events = [];
-        renderTranscript();
+        renderTranscript(true);
         renderDiff("");
+        renderVerifyBadge(undefined);
+        renderSyncAndMeta();
         if (scopeAtStart === "run") {
             renderPublications([]);
         }
@@ -1307,7 +2017,10 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
     updateCancelRunButton(undefined);
     updateSteerForm(undefined);
     if (updateRoute) {
-        setRunRoute(runId);
+        setRunRoute(runId, runId === prevRunId ? anchoredSeq : targetEventSeq);
+    }
+    else {
+        updateOIDCLoginLinkHref();
     }
     const token = getToken();
     const titleEl = document.getElementById("active-run-title");
@@ -1409,14 +2122,23 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         updateCancelRunButton(run);
         updateSteerForm(run);
         events = evs;
-        renderTranscript();
+        renderTranscript(renderedEventNodes.size === 0 && evs.length > 0);
         renderDiff(patch);
+        renderVerifyBadge(run);
         if (diffBlocked || (run.status === "blocked" && !patch)) {
             const diffStats = document.getElementById("diff-stats");
             if (diffStats) {
                 diffStats.textContent = "Diff blocked by host security guard";
             }
         }
+        const wasStaleBeforeTerminal = isConnectionStale();
+        if (isTerminalRunStatus(run.status)) {
+            streamStale = false;
+            streamStaleReason = "";
+            streamStopped = false;
+            lastGapAfterSeq = -1;
+        }
+        markSelectedRunFresh(isTerminalRunStatus(run.status) && wasStaleBeforeTerminal);
         renderGates(gates);
         syncBenchmarkGates(gates);
         if (scopeAtStart === "run" && pubGen === pubScopeGeneration && publicationScope === "run") {
@@ -1457,20 +2179,28 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
             handleUnauthorized();
             return;
         }
-        if (preserveExistingOnError && preKnownTerminal) {
-            terminalDetailsPendingRunId = runId;
-            selectedRunRecord = preKnownTerminal;
-            syncRunInSidebar(preKnownTerminal);
-            if (titleEl) {
-                titleEl.textContent = formatRunTitle(preKnownTerminal);
+        if (preserveExistingOnError) {
+            const msg = String(err);
+            if (preKnownTerminal) {
+                terminalDetailsPendingRunId = runId;
+                selectedRunRecord = preKnownTerminal;
+                syncRunInSidebar(preKnownTerminal);
+                if (titleEl) {
+                    titleEl.textContent = formatRunTitle(preKnownTerminal);
+                }
             }
-            updateCancelRunButton(preKnownTerminal);
-            updateSteerForm(preKnownTerminal);
+            else if (preKnown) {
+                selectedRunRecord = preKnown;
+            }
             if (publicationScope === "run" &&
                 (lastRenderedPublicationsScope !== "run" || lastRenderedPublicationsRunId !== runId)) {
-                renderPublications([], String(err), false);
+                renderPublications([], msg, false);
             }
-            setStatusNotice(`Failed to refresh run ${runId}: ${String(err)}`);
+            if (msg.includes("HTTP 403") || msg.includes("HTTP 404")) {
+                markSelectedRunStale(msg, `Failed to refresh run ${runId}`, false);
+                return;
+            }
+            markSelectedRunStale(msg, `Failed to refresh run ${runId}`, true);
             return;
         }
         hasConfirmedDetailsForRunId = "";
@@ -1496,7 +2226,19 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         }
         updateCancelRunButton(undefined);
         updateSteerForm(undefined);
-        setStatusNotice(`Failed to load run ${runId}: ${String(err)}`);
+        const msg = String(err);
+        if (msg.includes("HTTP 403") || msg.includes("HTTP 404")) {
+            selectedRunStale = false;
+            selectedRunRetryable = false;
+            selectedRunStaleReason = "";
+            selectedRunStaleLabel = "";
+            renderSyncAndMeta();
+            setStatusNotice(`Failed to load run ${runId}: ${msg}`, false, true);
+        }
+        else {
+            markSelectedRunStale(msg, `Failed to load run ${runId}`);
+            startFleetPolling();
+        }
     }
 }
 function rerenderRoleGatedControls() {
@@ -1535,6 +2277,7 @@ async function syncAuthState() {
         }
         if (loginLink) {
             loginLink.hidden = !me.oidc_login_enabled || me.authenticated;
+            updateOIDCLoginLinkHref();
         }
         if (logoutBtn) {
             logoutBtn.hidden = me.auth_method !== "session";
@@ -1689,7 +2432,19 @@ export async function refreshAll(autoSelect = true) {
             handleUnauthorized();
             return;
         }
-        setStatusNotice(`Control plane sync warning: ${String(firstFailed.reason)}`);
+        const msg = String(firstFailed.reason);
+        if (!msg.includes("HTTP 403") && !msg.includes("HTTP 404")) {
+            initialRefreshPending = true;
+            markFleetStale(msg);
+            startFleetPolling();
+        }
+        else {
+            initialRefreshPending = false;
+            fleetStale = false;
+            fleetStaleReason = "";
+            renderSyncAndMeta();
+            setStatusNotice(`Control plane sync warning: ${msg}`);
+        }
         return;
     }
     if (healthRes.status !== "fulfilled" ||
@@ -1719,8 +2474,10 @@ export async function refreshAll(autoSelect = true) {
         const pct = Math.round(gateStats.meat_proxy_ratio * 100);
         meatBadge.textContent = `Pending Gates: ${gateStats.pending} · meat_proxy: ${gateStats.meat_proxy_count}/${gateStats.total} (${pct}%)`;
     }
+    initialRefreshPending = false;
     renderWorkers(workers);
     renderSchedules(schedules, schedulesError || undefined);
+    markFleetFresh();
     const mergedRuns = runs.map(enforceRunMonotonicity);
     if (autoSelect && !selectedRunId && !selectedBenchId && mergedRuns.length > 0) {
         await selectRun(mergedRuns[0].id);
@@ -1792,7 +2549,7 @@ export async function refreshAll(autoSelect = true) {
     }
     renderRunList(runs.map(enforceRunMonotonicity));
     let autoPickedBench = false;
-    if (autoSelect && !selectedBenchId && benchmarks.length > 0) {
+    if (autoSelect && !selectedBenchId && !selectedRunId && benchmarks.length > 0) {
         selectedBenchId = benchmarks[0].id;
         autoPickedBench = true;
     }
@@ -1802,24 +2559,12 @@ export async function refreshAll(autoSelect = true) {
     }
 }
 export async function init() {
-    try {
-        const wasmResp = await fetch("/assets/viewer.wasm");
-        if (wasmResp.ok) {
-            const buf = await wasmResp.arrayBuffer();
-            engine = await loadWasmViewer(buf);
-        }
-    }
-    catch {
-        engine = createFallbackEngine();
-    }
-    const wasmPill = document.getElementById("wasm-pill");
-    if (wasmPill) {
-        wasmPill.textContent = engine.isWasmBacked ? "WASM Accelerated" : "JS Fallback";
-    }
     const initialRunId = parseRunRoute();
     const initialBenchId = parseBenchRoute();
     selectedRunId = initialRunId;
     selectedBenchId = initialBenchId;
+    targetEventSeq = initialRunId ? parseEventSeqHash() : 0;
+    updateOIDCLoginLinkHref();
     const tokenInput = document.getElementById("token-input");
     if (tokenInput && getToken()) {
         tokenInput.value = getToken();
@@ -1877,7 +2622,34 @@ export async function init() {
         await refreshAll(true);
     });
     const searchInput = document.getElementById("search-input");
-    searchInput?.addEventListener("input", () => renderTranscript());
+    searchInput?.addEventListener("input", () => renderTranscript(true));
+    const transcriptBox = document.getElementById("transcript-view");
+    transcriptBox?.addEventListener?.("scroll", () => {
+        if (isScrolledNearBottom(transcriptBox)) {
+            followingTail = true;
+            unseenTailCount = 0;
+        }
+        else {
+            followingTail = false;
+        }
+        updateJumpLatestButton();
+    });
+    const jumpLatestBtn = document.getElementById("jump-latest-btn");
+    jumpLatestBtn?.addEventListener?.("click", () => {
+        jumpTranscriptToLatest(true);
+    });
+    const copyTranscriptBtn = document.getElementById("copy-transcript-btn");
+    copyTranscriptBtn?.addEventListener?.("click", () => {
+        const filterVal = (document.getElementById("search-input")?.value ?? "").trim();
+        const lines = events
+            .filter((ev) => !filterVal || engine.matchesQuery(`[#${ev.seq}] ${ev.type}: ${engine.stripAnsi(ev.summary ?? "")}`, filterVal))
+            .map(formatEventLinePlain);
+        void copyTextLiteral(lines.join("\n"), `Copied ${lines.length} transcript lines`);
+    });
+    const copyDiffBtn = document.getElementById("copy-diff-btn");
+    copyDiffBtn?.addEventListener?.("click", () => {
+        void copyTextLiteral(diffText, diffText ? "Copied patch" : "No patch to copy");
+    });
     const cancelRunBtn = document.getElementById("cancel-run-btn");
     cancelRunBtn?.addEventListener("click", async () => {
         const targetRunId = selectedRunId;
@@ -1999,13 +2771,10 @@ export async function init() {
     });
     const shareBtn = document.getElementById("copy-link-btn");
     shareBtn?.addEventListener("click", async () => {
-        try {
-            await navigator.clipboard.writeText(window.location.href);
-            setStatusNotice("Copied shareable run URL");
-        }
-        catch {
-            setStatusNotice(`Shareable URL: ${window.location.href}`);
-        }
+        const shareURL = selectedRunId
+            ? canonicalRunURL(selectedRunId, anchoredSeq || targetEventSeq)
+            : window.location.href;
+        await copyTextLiteral(shareURL, "Copied shareable run URL");
     });
     const steerForm = document.getElementById("steer-form");
     steerForm?.addEventListener("submit", async (e) => {
@@ -2036,7 +2805,7 @@ export async function init() {
             if (input && input.value.trim() === submittedMsg) {
                 input.value = "";
             }
-            setStatusNotice(`Steer message sent to ${targetRunId}`);
+            setStatusNotice(`Steer accepted for ${targetRunId} (queued/sent to worker)`);
         }
         catch (err) {
             if (credGen !== credentialGeneration) {
@@ -2060,11 +2829,17 @@ export async function init() {
     window.addEventListener("popstate", () => {
         const benchRoute = parseBenchRoute();
         const runRoute = parseRunRoute();
+        const hashSeq = parseEventSeqHash();
         if (benchRoute) {
             void selectRun("", false);
             void selectBenchmark(benchRoute, false);
         }
+        else if (runRoute && runRoute === selectedRunId && hasConfirmedDetailsForRunId === runRoute) {
+            applyTranscriptAnchor(hashSeq);
+            updateOIDCLoginLinkHref();
+        }
         else {
+            targetEventSeq = runRoute ? hashSeq : 0;
             void selectRun(runRoute, false);
         }
     });

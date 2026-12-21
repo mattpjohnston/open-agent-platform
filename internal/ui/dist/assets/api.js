@@ -142,7 +142,7 @@ export async function getBenchVariantDiff(benchId, variant, token) {
     }
     return resp.text();
 }
-export async function streamRunEvents(runId, afterSeq, token, onEvent, signal, baseUrl = "") {
+export async function streamRunEvents(runId, afterSeq, token, onEvent, signal, baseUrl = "", onOpen) {
     const headers = new Headers();
     headers.set("Accept", "text/event-stream");
     if (token) {
@@ -156,6 +156,7 @@ export async function streamRunEvents(runId, afterSeq, token, onEvent, signal, b
     if (!resp.body) {
         throw new Error("missing response body for event stream");
     }
+    onOpen?.();
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";

@@ -20,13 +20,42 @@ func newSteerCmd(rootOpts *rootOptions) *cobra.Command {
 		message   string
 	)
 	cmd := &cobra.Command{
-		Use:   "steer [flags] [message]",
+		Use:   "steer [flags] [run-id] [message]",
 		Short: "Send mid-run checkpoint guidance to an active control-plane run",
-		Args:  cobra.MaximumNArgs(1),
+		Args:  cobra.RangeArgs(0, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			content := strings.TrimSpace(message)
-			if content == "" && len(args) > 0 {
+			flagRun := strings.TrimSpace(runID)
+			flagMsg := strings.TrimSpace(message)
+			var targetRunID, content string
+			switch {
+			case flagRun != "" && flagMsg != "":
+				if len(args) > 0 {
+					return security.InvalidInputError("unexpected positional arguments when --run and --message are set")
+				}
+				targetRunID = flagRun
+				content = flagMsg
+			case flagRun != "":
+				if len(args) != 1 {
+					return security.InvalidInputError("expected exactly one positional <message> when --run is set")
+				}
+				targetRunID = flagRun
 				content = strings.TrimSpace(args[0])
+			case flagMsg != "":
+				if len(args) != 1 {
+					return security.InvalidInputError("expected exactly one positional <run-id> when --message is set")
+				}
+				targetRunID = strings.TrimSpace(args[0])
+				content = flagMsg
+			default:
+				if len(args) != 2 {
+					return security.InvalidInputError("expected <run-id> and <message> (or --run and --message flags)")
+				}
+				targetRunID = strings.TrimSpace(args[0])
+				content = strings.TrimSpace(args[1])
+			}
+			rid, err := domain.NewRunID(targetRunID)
+			if err != nil {
+				return security.InvalidInputError("valid run id is required (--run or positional <run-id>)")
 			}
 			if content == "" {
 				return security.InvalidInputError("steer message must not be empty")
@@ -36,7 +65,7 @@ func newSteerCmd(rootOpts *rootOptions) *cobra.Command {
 				return err
 			}
 			var out domain.SteerMessage
-			err = doControlRequest(cmd.Context(), serverURL, token, http.MethodPost, "/api/v1/runs/"+runID+"/steer", map[string]string{
+			err = doControlRequest(cmd.Context(), serverURL, token, http.MethodPost, "/api/v1/runs/"+rid.String()+"/steer", map[string]string{
 				"author":  author,
 				"content": content,
 			}, &out)
@@ -46,7 +75,7 @@ func newSteerCmd(rootOpts *rootOptions) *cobra.Command {
 			if rootOpts.jsonOutput {
 				return writeJSON(cmd.OutOrStdout(), out)
 			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "steered run %s (seq=%d)\n", out.RunID, out.Seq)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "steer accepted for run %s (seq=%d; delivery confirmed via steer.delivered event)\n", out.RunID, out.Seq)
 			return nil
 		},
 	}
@@ -56,6 +85,5 @@ func newSteerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&runID, "run", "", "target run identifier")
 	cmd.Flags().StringVar(&author, "author", "operator", "author identity recorded with steer message")
 	cmd.Flags().StringVar(&message, "message", "", "checkpoint guidance text")
-	_ = cmd.MarkFlagRequired("run")
 	return cmd
 }

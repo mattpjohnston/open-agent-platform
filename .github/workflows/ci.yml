@@ -92,6 +92,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends z3
 
+      - name: Install pinned TypeScript compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund -g typescript@7.1.2
+          tsc --version
+
       - name: Run repository tests
         shell: bash
         run: |

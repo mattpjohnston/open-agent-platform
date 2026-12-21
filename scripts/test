@@ -38,7 +38,8 @@ golangci-lint run
 echo "[8/13] Running go test -race..."
 go test -race -count=1 ./...
 
-echo "[9/13] Running Web UI & WASM JS tests..."
+echo "[9/13] Checking Web UI dist freshness and running JS tests..."
+./scripts/check-web-dist
 node --test web/test/viewer.test.mjs
 
 echo "[10/13] Running 1 MB SecretBackstop timing SLA (<50ms)..."

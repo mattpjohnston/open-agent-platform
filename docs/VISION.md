@@ -1,53 +1,62 @@
 # Vision
 
-Open Agent Platform (`oap`) aims to be the open-source environment where individually excellent engineers trust, direct, compare, and continuously collaborate with any coding agent.
+Open Agent Platform (`oap`) is an open-source environment where engineers run, inspect, compare, and direct coding agents without giving up host credentials, verification evidence, or publication authority.
 
-Going into 2027, software engineering is shifting decisively from single-turn chat assistants and one-shot job scripts to persistent, verified, multi-agent workflows. `oap` combines the trustworthy execution substrate already shipped in `v0.1.0`–`v0.5.0` with a first-class, low-friction agentic development layer.
+Leave a coding agent working locally or on a self-hosted worker, return to the exact evidence and event position, see what was verified, and keep explicit authority over what happens next.
 
-## Honest `v0.5.0` assessment — substrate versus environment
+## `v0.5.0` capabilities and gaps
 
-Through Milestone 9 (`v0.5.0`), `oap` built an unusually strong **governed execution substrate**:
+Through Milestone 9 (`v0.5.0`), `oap` shipped a governed execution layer.
 
-- Host-owned credentials kept out of sandboxes (`oap proxy` + `oap shim` with `oap-placeholder-token`, `SecretBackstop`, honey-token canary checks, and host proxy SELinux `spc_t` domain for confined `container_t` Docker sandboxes on enforcing Linux hosts).
-- Runner-scoped verification isolation (Docker enforces `--network none`, `direct` runs on the host with a stripped environment, and `command` delegates isolation to its plugin), monotonic base-branch `.oap.yaml` policy, and host-extracted diffs that never invoke host `git` on untrusted `WorkDir/.git`.
-- Human-first scheduling (`craft > chore` preemption, unlimited Craft Mode inference) paired with unattended Chore circuit breakers, `PacingBudget` backpressure, `publish_window` contracts, and `meat_proxy` gap tracking.
-- Reproducible `BaseCommit`-pinned A/B replay and three-way scoring (`PASS`/`AMBIGUOUS`/`FAIL`) via `oap bench`.
-- Single static `CGO_ENABLED=0` binary portability, outbound-only `oap worker` fleets with zero inbound ports, cross-host split-credential `oap publish --server` with receipt sync, Prometheus `/metrics`, Viewer vs Operator OIDC RBAC, and an embedded TypeScript + Rust WASM viewer.
+- Host-owned credentials stay out of sandboxes (`oap proxy` and `oap shim` with `oap-placeholder-token`, `SecretBackstop`, honey-token canary checks, and SELinux `spc_t` host proxy support for confined Docker sandboxes on enforcing Linux hosts).
+- Verification isolation follows the selected runner. Docker enforces `--network none`, `direct` runs on the host with a stripped environment, and `command` delegates isolation to its plugin. Base-branch `.oap.yaml` policy is monotonic, and host-extracted diffs never invoke host `git` on untrusted `WorkDir/.git`.
+- Scheduling prioritizes interactive work (`craft > chore` preemption, unlimited Craft Mode inference) while unattended Chore jobs use circuit breakers, `PacingBudget` backpressure, `publish_window` contracts, and `meat_proxy` gap tracking.
+- `oap bench` runs reproducible `BaseCommit`-pinned A/B replay with three-way scoring (`PASS`, `AMBIGUOUS`, `FAIL`).
+- `oap` ships as a static `CGO_ENABLED=0` binary with outbound-only `oap worker` fleets that bind zero inbound ports, cross-host split-credential `oap publish --server` with receipt sync, Prometheus `/metrics`, Viewer and Operator OIDC RBAC, and an embedded session viewer.
 
-What `v0.5.0` has **not** built yet is the **daily agentic development environment**. Today, `cmd/oap/run.go` executes a one-shot job (`Start` → drain → extract diff → verify once → exit). Verification failures do not automatically feed back into an iterative repair turn; the iterative coding loop lives outside `oap` in `examples/ralph-loop/ralph.py`. High-craft engineers still face too much setup ceremony compared to launching Claude Code or Codex directly, and `web/src/app.ts` functions primarily as an operator console rather than an engineering cockpit.
+What `v0.5.0` has not shipped yet is a persistent multi-turn daily coding loop. `cmd/oap/run.go` executes a one-shot job (`Start`, drain, extract diff, verify once, exit). Verification failures do not feed back into a repair turn; that loop still lives outside `oap` in `examples/ralph-loop/ralph.py`. Launching a session requires more setup than invoking an external coding CLI directly, and `web/src/app.ts` still resembles an operator dashboard more than a multi-turn engineering workspace.
 
-In short, an independent strategic review alongside Astra 6.3 (`gpt-6.3-astra`) reached the same verdict: `oap` has built a differentiated execution and trust substrate, and now needs to invest directly in the agentic product experience before expanding operational admin surface area.
+Unreleased local changes close several continuity and viewer gaps without altering the SQLite schema. They add `oap show`, deep-link survival across bearer `401` and OIDC login redirects, append-only transcript rendering that keeps selection and scroll stable, separate `Changes` and `Verification` states, action-specific pending gate labels, stale-data retention on disconnect, and a pure-TypeScript viewer engine with bundled Paper Mono (`OFL.txt`) and a `script-src 'self'` and `font-src 'self'` CSP.
 
-## Design ethos — high-craft engineering and the trust curve
+## Design principles
 
-`oap` aligns with the high-craft engineering ethos popularized by practitioners like Lauren Tan (earning trust through verification, strict architectural enforcement, reusable playbooks, and coordinated agent teams) while prioritizing individual engineer leverage over bureaucracy:
+- Earn trust through runtime verification. Agents prove changes against real tests, linters, running apps, formal checks, and evals before work is trusted or published.
+- Enforce architecture mechanically and stay quiet. Keep host-owned credentials, host-extracted diffs, runner-enforced verification isolation, fail-closed boundaries, and `craft > chore` active without adding prompts when rules pass.
+- Start from one command with sensible defaults. Target a single-command interactive flow (`oap craft "<goal>"` after the spike validates it) with zero boilerplate YAML required.
+- Preserve intent and evidence across local runs, remote workers, CLI, browser, and review. Keep worker assignment, event position, changes, verification state, and permitted actions consistent when switching clients or recovering from an interruption.
+- Stay agent-neutral and model-neutral. Wrap external CLI agents and ACP JSON-RPC agents behind narrow adapters without locking engineers to one model vendor or terminal.
 
-- **Earn trust incrementally through runtime verification.** Agents prove changes against real tests, linters, running apps, formal checks, and evals before work is trusted or published — preventing AI slop instead of scaling it.
-- **Enforce architecture mechanically and stay out of the way.** Preserve `oap`'s hard security and architecture invariants (host-owned credentials, host-owned diffs, runner-enforced verification isolation, fail-closed boundaries, `craft > chore`), but keep them invisible until a boundary is crossed.
-- **Zero-friction individual craft first.** An engineer should move from any repository to an active, verified agentic session in one command (`oap craft "<goal>"`), with zero boilerplate YAML required to feel the value.
-- **Continuity of intent across local, remote, review, and delivery.** Start locally, inspect diffs, interrupt and redirect, checkpoint and resume, hand off to outbound workers, compare approaches cleanly with `oap bench`, and shepherd pull requests through CI and review without losing context.
-- **Bring Your Own Agent (BYOA) and model independence.** Wrap best-in-class coding harnesses (Claude Code, Codex, OpenCode, ACP, and custom loops) natively. Never lock engineers into one model vendor or one proprietary terminal.
+## Positioning
 
-## Positioning against Warp and Oz
+`oap` focuses on open, self-hosted execution control and verifiable evidence rather than a proprietary foundation model, a GPU terminal emulator, or a hosted SaaS control plane.
 
-Warp evolved from a Rust terminal into an Agentic Development Environment paired with Oz cloud orchestration, proving demand for multi-threaded local/cloud agent collaboration, live steering, session handoff, and shared team context. Rather than cloning Warp's GPU terminal or building a closed SaaS backend, `oap` differentiates on:
+- Self-hosted control plane and single-binary ownership. Both `oap server` and outbound-only `oap worker` run from one static binary with zero SaaS dependency and zero inbound worker ports.
+- Execution trust independent of the agent process. Credential-free sandboxes, host-extracted diffs, monotonic base-branch policy, and runner-enforced verification isolation hold regardless of which agent runs inside.
+- Clean-room comparative evaluation. `oap bench` replays candidate configurations on pinned repository snapshots so engineers compare models, agents, and playbooks with reproducible evidence.
+- Explicit authority boundaries. Pending decisions state their action and owning authority, host-local publish gates stay on the publishing host, and steering reports acceptance followed by `steer.delivered` or `steer.failed` events.
 
-- **Open, self-hosted control plane and single-binary ownership** — while Oz supports self-hosted execution workers paired with a Warp-hosted control plane, `oap` keeps the entire control plane self-hosted in a single binary with zero SaaS dependency and outbound-only workers that bind zero inbound listening ports.
-- **Stronger execution trust guarantees** — credential-free sandboxes, host-extracted diffs, monotonic base-branch policy, and runner-enforced verification isolation (`--network none` on Docker, delegated isolation on `command` plugins) independent of the agent process.
-- **Clean-room comparative evaluation** (`oap bench`) so engineers empirically compare models, harnesses, and playbooks on real repository snapshots rather than anecdotes.
-- **Provider and harness neutrality** so any local CLI or ACP-speaking agent gains continuity, safety, and auditability without vendor lock-in.
+## Six planned pillars
 
-## Six agentic pillars
+1. Persistent interactive `oap craft` sessions. Launch from any repository with defaults, stream structured tool calls and diffs, interrupt and steer mid-turn, checkpoint state, resume later, and hand off to outbound workers.
+2. Native agent adapters. Discover and wrap structured CLI agent protocols and ACP JSON-RPC agents with event streaming, explicit permission mediation, credential isolation through `oap proxy` and `oap shim`, and durable session restoration. Vendor-specific protocol notes live in [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.md).
+3. Closed-loop verification and repair. Feed test, lint, build, runtime, and review failures back into subsequent turns, detect stagnation, support optional cross-model review-fix loops, and attach verification evidence to every candidate patch.
+4. Context continuity, portable playbooks, and bounded multi-agent pipelines. Support versioned repository instructions, reusable playbooks with explicit checks, task memory, warm environments, and bounded role pipelines (implementer, verifier, reviewer, coordinator).
+5. Autonomous PR stewardship. Monitor pull request CI failures and review comments through declarative fail-closed webhooks, run scoped repair turns on `oap/<run-id>`, re-verify offline, post grounded updates, and support policy-gated merging under `PacingBudget` and `publish_window`.
+6. Multi-turn viewer built on verified evidence. Evolve the embedded TypeScript viewer (with bundled Paper Mono and `OFL.txt`) from a run inspector into a session, turn, change, verification, and decision view backed by the validated M10 persistence model.
 
-1. **Persistent interactive `oap craft` sessions.** Launch from any repository with sensible defaults. Stream structured tool calls and diffs live, interrupt and redirect mid-turn, checkpoint state, resume later, and hand off seamlessly between local execution and remote workers.
-2. **First-class native harness integrations.** Auto-discover and wrap Claude Code, Codex, OpenCode, and ACP agents with structured event streaming, explicit permission mediation, credential isolation via `oap proxy`/`oap shim`, and durable session restoration.
-3. **Closed-loop verification and repair.** Automatically feed test, lint, build, runtime, and review failures back into subsequent agent turns. Detect stagnation cleanly, run optional cross-model review-fix loops, and attach verified evidence bundles to every candidate patch.
-4. **Context continuity, portable playbooks, and multi-agent pipelines.** Support versioned repository instructions, portable reusable playbooks/skills (engineering procedures packaged as structured prompts and checks), explicit task memory and decision records, warm reusable execution environments, and bounded role pipelines (implementer → verifier → cross-model reviewer → coordinator).
-5. **Autonomous PR stewardship.** Monitor pull request CI failures and review comments via declarative fail-closed Forge/GitHub webhooks, execute scoped repair turns on `oap/<run-id>`, re-verify offline, post grounded updates, and support policy-gated merging under `PacingBudget` and `publish_window` contracts.
-6. **Engineering-first UI cockpit.** Refocus the embedded TypeScript + WASM UI from fleet administration to doing engineering work: interactive multi-turn timelines, inline diff review, follow-up steering prompts, one-click local takeover/fork, and richer interactive `oap bench` comparisons (building on the existing side-by-side view with delta inspection and launching follow-ups from winning variants). Fleet workers, schedules, and metrics stay accessible as secondary operational views.
+## Product family boundaries
+
+`oap` shares behavioral and evidence contracts with adjacent tools while staying independent. There is no shared shell, common database, compulsory account, or cross-product event bus.
+
+- Baro owns host-performance investigation and sample-pair comparison. `oap` shares source labeling, observation age, disconnect staleness, explicit history gaps, and stable inspection position.
+- Pace owns account-wide allowance tracking and reset reconciliation. `oap` reports observed proxy usage only, without attempting provider quota reconciliation or double counting.
+- Cede owns host usability, workstation workload admission, and OS intervention. `oap` owns agent orchestration and repository or sandbox policy caps. Neither tool requires the other.
+- ProofRig owns brownfield failure scenarios, invariant authoring, and offline container grading against withheld faults. `oap` runs governed agent sessions and benchmarks without embedding grading rigs.
+- Latis binds review decisions to stable revisions, rules, findings, and supporting evidence without relying on color or column order. `oap` keeps execution, gate, and publication authority and can consume external scorers through `oap.plugin.v1`.
+- `mattpjohnston.com` may feature grounded, sanitized captures of real handoffs and verified diffs as editorial examples without exposing private operational state.
 
 ## Explicit non-goals
 
-- **Not building a proprietary foundation-model agent.** We orchestrate, isolate, verify, and compare best-in-class harnesses rather than competing with frontier model providers' inner agent loops.
-- **Not cloning a GPU terminal emulator.** `oap` composes cleanly with whatever terminal, editor, or multiplexer an engineer already loves (plus its embedded web cockpit).
-- **Not enterprise committee-ware.** Governance exists to protect high-trust autonomy and human attention, never to bury individual engineering craft under mandatory YAML, ticket queues, or ceremony.
+- Not building a proprietary foundation-model agent. `oap` isolates, verifies, and compares existing agents instead of replacing them.
+- Not building a GPU terminal emulator. `oap` composes with the terminal, editor, or multiplexer an engineer already uses alongside its embedded web viewer.
+- Not building enterprise committee workflows. Governance protects human attention and autonomous execution without mandatory YAML, ticket queues, or ceremony.

@@ -380,6 +380,7 @@ export async function streamRunEvents(
   onEvent: (ev: RunEventRecord) => void,
   signal: AbortSignal,
   baseUrl = "",
+  onOpen?: () => void,
 ): Promise<void> {
   const headers = new Headers();
   headers.set("Accept", "text/event-stream");
@@ -394,6 +395,7 @@ export async function streamRunEvents(
   if (!resp.body) {
     throw new Error("missing response body for event stream");
   }
+  onOpen?.();
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();

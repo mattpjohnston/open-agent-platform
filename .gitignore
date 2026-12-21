@@ -230,9 +230,8 @@ __marimo__/
 *.test
 *.out
 
-# Web & WASM UI build intermediates (embedded assets live in internal/ui/dist/)
+# Web UI build intermediates (embedded assets live in internal/ui/dist/)
 web/node_modules/
-web/wasm/target/
 web/.cache/
 !internal/ui/dist/
 !internal/ui/dist/*
