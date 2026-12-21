@@ -1,0 +1,22 @@
+# Shrink-only baseline of identical Go function bodies (>= 5 canonical lines).
+# Format: <relpath> <funcname> <16-char sha256>
+# Delete entries as duplicates are consolidated; never add new entries.
+internal/auth/oidc.go isLoopbackAuthHost b41401ee3be42d0a
+internal/control/m9_rbac_metrics_test.go signM9JWT 7b4714c6f248a72d
+internal/control/worker.go isLoopbackHostname b41401ee3be42d0a
+internal/harness/dst_test.go harnessSimSeeds 92fd3a6e091550c7
+internal/proxy/dst_test.go simSeeds 92fd3a6e091550c7
+internal/proxy/signer_other.go killSignerProcessGroup e3f63acd725501a5
+internal/proxy/signer_unix.go killSignerProcessGroup 5ac43b91a35d2334
+internal/sandbox/command_other.go configureRunnerProcessGroup a0b6cbe502960c6a
+internal/sandbox/command_other.go killRunnerProcessGroup 58e03cae8ab67903
+internal/sandbox/command_unix.go configureRunnerProcessGroup c518de26f30fdba4
+internal/scm/command_unix.go configurePluginProcessGroup c518de26f30fdba4
+internal/scm/command_unix.go killPluginProcessGroup 5ac43b91a35d2334
+internal/scm/contract_test.go synthTestToken ade04d85e87e7c6d
+internal/scm/pipeline.go writeQuotedPolicyKV ad6fa091d26c64c4
+internal/scm/publisher.go hasASCIIControl 55ed1c23819cec48
+internal/security/diff.go HasASCIIControlBytes 55ed1c23819cec48
+internal/store/maintenance.go addInt64Checked 3b56ba91753ac299
+internal/telemetry/otlp.go hasHeaderControlChars 55ed1c23819cec48
+internal/telemetry/otlp.go isLoopbackEndpointHost b41401ee3be42d0a

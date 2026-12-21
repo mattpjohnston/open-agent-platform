@@ -19,6 +19,7 @@ func seedMinimalCleanRepo(t *testing.T) string {
 		"internal/domain/d.go":         "package domain\n\ntype Model struct{}\n",
 		"internal/security/s.go":       "package security\n\nfunc Boundary() {}\n",
 		"cmd/oap/main.go":              "package main\n\nimport (\n\t\"github.com/mattpjohnston/open-agent-platform/internal/domain\"\n\t\"github.com/mattpjohnston/open-agent-platform/internal/security\"\n)\n\nfunc main() {\n\t_ = domain.Model{}\n\tsecurity.Boundary()\n}\n",
+		dupBaselineRelPath:             "# Shrink-only duplicate-body baseline for test fixture.\n",
 	}
 	for rel, content := range files {
 		full := filepath.Join(root, rel)
