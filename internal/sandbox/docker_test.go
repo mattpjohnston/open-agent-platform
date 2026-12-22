@@ -140,13 +140,8 @@ func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
 
 	sockPath := startHostProxyForDockerTest(t, upstream.URL, realKey)
 
-	// Build static CGO_ENABLED=0 binary for /opt/oap/oap mount inside alpine container.
-	shimBin := filepath.Join(t.TempDir(), "oap")
-	buildCmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", shimBin, "../../cmd/oap") //nolint:gosec // build static shim binary for real docker container test (2026-12-09)
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("failed building static oap shim: %v\n%s", err, string(out))
-	}
+	// Reuse cached static CGO_ENABLED=0 binary for /opt/oap/oap mount inside alpine container.
+	shimBin := buildContractShimBinary(t)
 
 	repoDir := initTestGitRepo(t, map[string]string{
 		"app.txt":     "initial\n",
