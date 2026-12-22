@@ -123,7 +123,7 @@
       "negative_control": {
         "file": "internal/auth/oidc.go",
         "find": "if !verifyJWSSignature(hdr.Alg, key, signingInput, sigBytes) {\n\t\treturn domain.Principal{}, security.OIDCDeniedError(\"invalid jwt signature\")\n\t}",
-        "replace": "_ = verifyJWSSignature"
+        "replace": "_ = verifyJWSSignature(hdr.Alg, key, signingInput, sigBytes)"
       }
     }
   ]

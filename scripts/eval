@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import shlex
@@ -31,17 +32,76 @@ def run_cmd(cmd: list[str], cwd: Path, extra_env: dict[str, str] | None = None) 
     return proc.returncode, proc.stdout
 
 
-def grade_case(case: dict, workdir: Path) -> tuple[bool, list[dict]]:
+def classify_grader_result(cmd: list[str], rc: int, out: str) -> tuple[bool, bool]:
+    """Return (passed, infra_error).
+
+    Distinguishes clean deterministic rejections (e.g. Go test/archcheck/codemod exit 1
+    or Z3 sat/unknown) from infrastructure/execution errors (signal kills, missing
+    binaries, OOM 137, Z3 non-zero exit, or Go build/flag failures).
+    """
+    if cmd and cmd[0] == "z3":
+        if rc != 0:
+            return False, True
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if not lines:
+            return False, True
+        if all(ln == "unsat" for ln in lines):
+            return True, False
+        if any(ln in ("sat", "unknown") for ln in lines):
+            return False, False
+        return False, True
+
+    if rc == 0:
+        return True, False
+    if rc < 0 or rc >= 126:
+        return False, True
+    lines = out.splitlines()
+    if any(
+        marker in out
+        for marker in (
+            "[build failed]",
+            "[setup failed]",
+            "declared and not used",
+            "undefined:",
+            "signal: ",
+            "fork/exec ",
+            "no space left on device",
+            "too many open files",
+            "read-only file system",
+        )
+    ) or any(ln.startswith("go: ") for ln in lines):
+        return False, True
+    if len(cmd) >= 2 and cmd[0] == "go" and cmd[1] == "test":
+        if rc in (1, 2) and ("--- FAIL:" in out or "panic:" in out):
+            return False, False
+        return False, True
+    if len(cmd) >= 3 and cmd[0] == "go" and cmd[1] == "run":
+        if cmd[2] == "./tools/archcheck":
+            has_infra_diag = any(
+                ln.startswith("archcheck: walk error:") or ln.startswith("archcheck: parse failure in ")
+                for ln in lines
+            )
+            if has_infra_diag:
+                return False, True
+            real_violation = any(ln.startswith("archcheck: ") for ln in lines)
+            return False, not (rc == 1 and real_violation)
+        if cmd[2] == "./tools/codemod":
+            return False, not (rc == 1 and any(ln.startswith("codemod needed: ") for ln in lines))
+    if rc == 1:
+        return False, False
+    if rc == 2 and ("--- FAIL:" in out or "panic:" in out):
+        return False, False
+    return False, True
+
+
+def grade_case(case: dict, workdir: Path, extra_env: dict[str, str] | None = None) -> tuple[bool, list[dict]]:
     results = []
     all_ok = True
     for cmd in case["graders"]:
         # Special Z3 rule assertion: z3 must print strictly unsat lines.
-        rc, out = run_cmd(cmd, workdir)
-        passed = rc == 0
-        if passed and cmd and cmd[0] == "z3":
-            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            passed = bool(lines) and all(ln == "unsat" for ln in lines)
-        results.append({"cmd": cmd, "rc": rc, "passed": passed, "output": out.strip()})
+        rc, out = run_cmd(cmd, workdir, extra_env=extra_env)
+        passed, infra_err = classify_grader_result(cmd, rc, out)
+        results.append({"cmd": cmd, "rc": rc, "passed": passed, "infra_error": infra_err, "output": out.strip()})
         if not passed:
             all_ok = False
     return all_ok, results
@@ -64,6 +124,13 @@ def inject_negative_control(neg: dict, workdir: Path) -> None:
     raise RuntimeError(f"unsupported negative_control shape: {neg!r}")
 
 
+def resolve_workers() -> int:
+    raw = os.environ.get("GOMAXPROCS", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return min(int(raw), 4)
+    return min(os.cpu_count() or 2, 4)
+
+
 def run_deterministic(repo_root: Path, cases: list[dict]) -> int:
     start = time.monotonic()
     agents_lines = len((repo_root / "AGENTS.md").read_text(encoding="utf-8").splitlines())
@@ -75,24 +142,45 @@ def run_deterministic(repo_root: Path, cases: list[dict]) -> int:
         ws = Path(tmp) / "repo"
         shutil.copytree(repo_root, ws, ignore=shutil.ignore_patterns(".git"))
 
-        passed_cases = 0
-        for case in cases:
+        workers = min(resolve_workers(), len(cases))
+        child_env = {"GOMAXPROCS": "1"} if workers > 1 else None
+
+        def verify_case(case: dict) -> tuple[str, str | None]:
             cid = case["id"]
-            ok, details = grade_case(case, ws)
+            ok, details = grade_case(case, ws, extra_env=child_env)
             if not ok:
-                print(f"EVAL FAIL (clean baseline) [{cid}]:", file=sys.stderr)
-                print(json.dumps(details, indent=2), file=sys.stderr)
-                return 1
+                return cid, f"EVAL FAIL (clean baseline) [{cid}]:\n{json.dumps(details, indent=2)}"
 
             # Verify grader catches a concrete broken implementation in an isolated copy.
             neg_ws = Path(tmp) / f"neg-{cid}"
             shutil.copytree(ws, neg_ws)
             inject_negative_control(case["negative_control"], neg_ws)
-            neg_ok, _ = grade_case(case, neg_ws)
+            neg_ok, neg_details = grade_case(case, neg_ws, extra_env=child_env)
+            infra_failures = [d for d in neg_details if d["infra_error"]]
+            if infra_failures:
+                return cid, f"EVAL FAIL (infrastructure error during negative control) [{cid}]:\n{json.dumps(infra_failures, indent=2)}"
+            neg_target = case["negative_control"].get("file") or case["negative_control"].get("create_file") or ""
+            if neg_target.endswith(".go"):
+                # Go negative controls must be caught by a Go grader while Z3 SMT proofs remain unsat.
+                z3_failed = [d for d in neg_details if d["cmd"] and d["cmd"][0] == "z3" and not d["passed"]]
+                if z3_failed:
+                    return cid, f"EVAL FAIL (unrelated Z3 grader failed during Go negative control) [{cid}]:\n{json.dumps(z3_failed, indent=2)}"
+                go_rejected = any(d["cmd"] and d["cmd"][0] != "z3" and not d["passed"] for d in neg_details)
+                if not go_rejected:
+                    return cid, f"EVAL FAIL (negative control was not caught by Go grader!) [{cid}]:\n{json.dumps(neg_details, indent=2)}"
             if neg_ok:
-                print(f"EVAL FAIL (negative control was not caught!) [{cid}]", file=sys.stderr)
-                return 1
-            passed_cases += 1
+                return cid, f"EVAL FAIL (negative control was not caught!) [{cid}]"
+            return cid, None
+
+        passed_cases = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(verify_case, case) for case in cases]
+            for fut in futures:
+                _, err_msg = fut.result()
+                if err_msg is not None:
+                    print(err_msg, file=sys.stderr)
+                    return 1
+                passed_cases += 1
 
     elapsed = time.monotonic() - start
     print(f"eval --deterministic: ok ({passed_cases}/{len(cases)} cases passed baseline + caught negative controls in {elapsed:.2f}s)")

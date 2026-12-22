@@ -53,6 +53,9 @@ func runDockerTestProxy() int {
 
 func startHostProxyForDockerTest(t *testing.T, upstreamURL, realKey string) string {
 	t.Helper()
+	if !proxy.InspectSELinux().Enforcing {
+		return startInProcessProxyForSandboxTest(t, upstreamURL, realKey)
+	}
 	sockDir, err := os.MkdirTemp("/tmp", "oapdk-")
 	if err != nil {
 		t.Fatal(err)
@@ -113,6 +116,7 @@ func startHostProxyForDockerTest(t *testing.T, upstreamURL, realKey string) stri
 }
 
 func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping real docker container test in -short mode")
 	}

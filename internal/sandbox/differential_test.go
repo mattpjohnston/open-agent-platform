@@ -7,6 +7,7 @@ import (
 )
 
 func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
+	t.Parallel()
 	repo := initEmptyGitRepo(t)
 
 	adversarialTargets := []string{
@@ -118,6 +119,7 @@ func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
 }
 
 func TestGitApplyOutputViolatesPolicy(t *testing.T) {
+	t.Parallel()
 	benign := []string{
 		"1\t0\t{.mcp.json\n create {.mcp.json\n",
 		"1\t0\t1 .mcp.json\n create 1 .mcp.json\n",

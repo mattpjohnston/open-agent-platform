@@ -102,6 +102,7 @@ func TestReferencePluginVerifyScorerEndToEnd(t *testing.T) {
 }
 
 func TestReferencePluginCommandRunnerEndToEnd(t *testing.T) {
+	t.Parallel()
 	runnerPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "command-runner", "runner.py"))
 	if err != nil {
 		t.Fatal(err)
@@ -242,6 +243,7 @@ func runPythonPluginJSON(t *testing.T, scriptPath string, req any, extraEnv ...s
 }
 
 func TestReferencePluginsNegativeSecurityCases(t *testing.T) {
+	t.Parallel()
 	verifierPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "plugins", "verify-scorer", "oap-verify.py"))
 	if err != nil {
 		t.Fatal(err)
