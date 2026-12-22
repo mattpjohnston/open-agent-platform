@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+// In-memory fetches and stream reads settle through promises. For callbacks that
+// return void, nextTurn() drains that work up to the next explicitly held response.
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { cancelRun, listRunEvents, logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
 import { init, refreshAll, resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
@@ -172,6 +175,100 @@ test("streamRunEvents attaches Authorization bearer token and parses live SSE fr
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+function installReadTimeoutSpy() {
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const timers = new Map();
+  let scheduled = 0;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms !== 7000) {
+      return origSetTimeout(fn, ms, ...args);
+    }
+    const id = Symbol();
+    scheduled++;
+    timers.set(id, () => fn(...args));
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (!timers.delete(id)) {
+      origClearTimeout(id);
+    }
+  };
+  return {
+    pendingCount: () => timers.size,
+    scheduledCount: () => scheduled,
+    firePendingReadTimeouts() {
+      const callbacks = [...timers.values()];
+      timers.clear();
+      for (const cb of callbacks) {
+        cb();
+      }
+    },
+    restore() {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    },
+  };
+}
+
+test("listRunEvents renews the idle timeout for each non-empty chunk and clears it at EOF", async (t) => {
+  const spy = installReadTimeoutSpy();
+  t.after(spy.restore);
+  const encoder = new TextEncoder();
+  const chunks = ['[{"id":"c1","run_id":"r","seq":1,', '"type":"output.stdout","timestamp":"2026-12-21T14:00:00Z",', '"summary":"chunked-ok"}]'];
+  let streamCtrl;
+  const body = new ReadableStream({
+    start(ctrl) { streamCtrl = ctrl; },
+  });
+  t.mock.method(globalThis, "fetch", async () => new Response(body));
+  const eventsP = listRunEvents("r", 0, "tok");
+  await nextTurn();
+  assert.equal(spy.pendingCount(), 1, "expected 1 active idle timer while waiting for first chunk");
+  for (const ch of chunks) {
+    const prevCount = spy.scheduledCount();
+    streamCtrl.enqueue(encoder.encode(ch));
+    await nextTurn();
+    assert.equal(spy.pendingCount(), 1, "prior idle timer must clear when next chunk arrives");
+    assert.equal(spy.scheduledCount() > prevCount, true, "non-empty chunk must reset the 7s idle timer");
+  }
+  streamCtrl.close();
+  const got = await eventsP;
+  assert.equal(got.length, 1);
+  assert.equal(got[0].summary, "chunked-ok");
+  assert.equal(spy.pendingCount(), 0, "idle timer must clear after streaming read finishes");
+});
+
+test("listRunEvents aborts a stalled download even when empty chunks arrive", async (t) => {
+  const spy = installReadTimeoutSpy();
+  t.after(spy.restore);
+  let stallCtrl;
+  let abortedMidBody = false;
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(ctrl) { stallCtrl = ctrl; },
+    cancel() { cancelled = true; },
+  });
+  t.mock.method(globalThis, "fetch", async (_url, { signal }) => {
+    signal.addEventListener("abort", () => { abortedMidBody = true; }, { once: true });
+    return new Response(body);
+  });
+  const stallP = listRunEvents("r", 0, "tok");
+  await nextTurn();
+  stallCtrl.enqueue(new TextEncoder().encode('[{"id":"c1"'));
+  await nextTurn();
+  assert.equal(spy.pendingCount(), 1);
+  const beforeEmpty = spy.scheduledCount();
+  stallCtrl.enqueue(new Uint8Array());
+  await nextTurn();
+  assert.equal(spy.scheduledCount(), beforeEmpty, "empty chunks must not extend the deadline");
+  assert.equal(spy.pendingCount(), 1, "empty chunks must leave the current deadline active");
+  spy.firePendingReadTimeouts();
+  await assert.rejects(() => stallP, /request timed out after 7000ms/);
+  assert.equal(abortedMidBody, true, "mid-body idle timeout must abort fetch signal");
+  assert.equal(cancelled, true, "the stalled response body must be cancelled");
+  assert.equal(spy.pendingCount(), 0, "all idle timers must clear after mid-body timeout");
 });
 
 test("index.html includes sessionStorage bearer token form without query params", async () => {
@@ -402,7 +499,7 @@ test("selectBenchmark ignores stale responses, inspects source_run_id, and clear
     const inspectBtn = actions.children[0];
     assert.equal(inspectBtn.textContent, "Inspect Source (src-fast)");
     inspectBtn.listeners.get("click")();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTurn();
     assert.equal(elements.get("active-run-title").textContent, "src-fast · craft · succeeded (repo-fast)");
     assert.ok(requestedURLs.some((u) => u.includes("/runs/src-fast")));
     assert.ok(!requestedURLs.some((u) => u.endsWith("/runs/bench-fast-v0")));
@@ -477,6 +574,23 @@ test("resolveGate and logoutSession attach X-OAP-CSRF header with same-origin cr
   }
 });
 
+function deferredResponse() {
+  let release;
+  let requested = false;
+  const response = new Promise((resolve) => { release = resolve; });
+  return {
+    hold() {
+      requested = true;
+      return response;
+    },
+    async assertRequested() {
+      await nextTurn();
+      assert.ok(requested, "expected an in-flight request before changing viewer state");
+    },
+    release,
+  };
+}
+
 test("refreshAll drops stale pre-logout responses and stale 401 rejections after sign-in", async () => {
   const makeNode = (tag) => ({
     tagName: tag,
@@ -536,14 +650,8 @@ test("refreshAll drops stale pre-logout responses and stale 401 rejections after
     createElement: (tag) => makeNode(tag),
   };
 
-  let releaseStaleRuns;
-  const staleRunsGate = new Promise((resolve) => {
-    releaseStaleRuns = resolve;
-  });
-  let releaseStale401;
-  const stale401Gate = new Promise((resolve) => {
-    releaseStale401 = resolve;
-  });
+  const staleRuns = deferredResponse();
+  const stale401 = deferredResponse();
   let mode = "slow-authed";
 
   globalThis.fetch = async (url) => {
@@ -559,11 +667,11 @@ test("refreshAll drops stale pre-logout responses and stale 401 rejections after
       };
     }
     if (mode === "slow-authed" && s.includes("/api/v1/runs?")) {
-      await staleRunsGate;
+      await staleRuns.hold();
       return { ok: true, status: 200, json: async () => [{ id: "run-stale", mode: "craft", status: "succeeded", repo: "r" }] };
     }
     if (mode === "slow-401" && s.includes("/api/v1/health")) {
-      await stale401Gate;
+      await stale401.hold();
       return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
     }
     if (s.includes("/api/v1/health")) {
@@ -587,10 +695,10 @@ test("refreshAll drops stale pre-logout responses and stale 401 rejections after
   try {
     // 1. In-flight refreshAll resolving after resetDashboardState must NOT repopulate DOM or push /runs/...
     const pStale = refreshAll(true);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await staleRuns.assertRequested();
     resetDashboardState();
     pushedPaths = [];
-    releaseStaleRuns();
+    staleRuns.release();
     await pStale;
     assert.equal(elements.get("run-list").children.length, 0);
     assert.equal(elements.get("active-run-title").textContent, "Select a run");
@@ -599,11 +707,11 @@ test("refreshAll drops stale pre-logout responses and stale 401 rejections after
     // 2. Stale 401 refreshAll rejecting after a newer authenticated refreshAll succeeds must NOT wipe the dashboard.
     mode = "slow-401";
     const pSlow401 = refreshAll(true);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await stale401.assertRequested();
     mode = "fast-authed";
     await refreshAll(true);
     assert.equal(elements.get("active-run-title").textContent, "run-fresh · craft · succeeded (fresh-repo)");
-    releaseStale401();
+    stale401.release();
     await pSlow401;
     assert.equal(elements.get("active-run-title").textContent, "run-fresh · craft · succeeded (fresh-repo)");
   } finally {
@@ -1167,7 +1275,7 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
       return prevFetchSSE(url, initOpts);
     };
     await selectRun("run-live-1", false);
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await nextTurn();
     globalThis.fetch = prevFetchSSE;
     assert.equal(cancelBtn.hidden, true);
     assert.match(elements.get("active-run-title").textContent, /succeeded/);
@@ -1209,7 +1317,7 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
   }
 });
 
-test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer role, and render fleet panels", async () => {
+test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer role, and render fleet panels", async (t) => {
   const css = await fs.readFile(path.resolve(__dirname, "../public/styles.css"), "utf8");
   assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
   const html = await fs.readFile(path.resolve(__dirname, "../public/index.html"), "utf8");
@@ -1795,10 +1903,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
 
     // Delayed refreshAll() error must NOT overwrite a newer 401 auth-required notice after
     // awaiting allPubsPromise.
-    let releaseDelayedAllPubs;
-    const delayedAllPubsWait = new Promise((resolve) => {
-      releaseDelayedAllPubs = resolve;
-    });
+    const delayedAllPubs = deferredResponse();
     const prevFetchStaleErrNotice = globalThis.fetch;
     let firstRunsCall = true;
     globalThis.fetch = async (url, initOpts) => {
@@ -1811,16 +1916,16 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
         return { ok: false, status: 401, text: async () => "unauthorized" };
       }
       if (s.endsWith("/api/v1/publications")) {
-        await delayedAllPubsWait;
+        await delayedAllPubs.hold();
         return { ok: true, status: 200, json: async () => [] };
       }
       return prevFetchStaleErrNotice(url, initOpts);
     };
     const staleRefresh = refreshAll(false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await delayedAllPubs.assertRequested();
     const newer401 = refreshAll(false);
     await newer401;
-    releaseDelayedAllPubs();
+    delayedAllPubs.release();
     await staleRefresh;
     globalThis.fetch = prevFetchStaleErrNotice;
     assert.match(elements.get("status-notice").textContent, /Authentication required/);
@@ -1872,10 +1977,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
 
     // Delayed HTTP 401 from /api/v1/schedules resets dashboard even when /api/v1/runs rejects first with 500.
     await refreshAll(false);
-    let releaseDelayedSched401;
-    const delayedSched401Wait = new Promise((resolve) => {
-      releaseDelayedSched401 = resolve;
-    });
+    const delayedSched401 = deferredResponse();
     const prevFetchDelayedSched401 = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
       const s = String(url);
@@ -1883,14 +1985,14 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
         return { ok: false, status: 500, text: async () => "runs 500" };
       }
       if (s.endsWith("/api/v1/schedules")) {
-        await delayedSched401Wait;
+        await delayedSched401.hold();
         return { ok: false, status: 401, text: async () => "unauthorized" };
       }
       return prevFetchDelayedSched401(url, initOpts);
     };
     const refreshDelayed = refreshAll(false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    releaseDelayedSched401();
+    await delayedSched401.assertRequested();
+    delayedSched401.release();
     await refreshDelayed;
     globalThis.fetch = prevFetchDelayedSched401;
     assert.match(elements.get("status-notice").textContent, /Authentication required/);
@@ -1963,10 +2065,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
 
     // selectRun() delayed HTTP 401 on /publications resets dashboard even when /diff rejects first with 500.
     await refreshAll(false);
-    let releaseDelayedRunPub401;
-    const delayedRunPub401Wait = new Promise((resolve) => {
-      releaseDelayedRunPub401 = resolve;
-    });
+    const delayedRunPub401 = deferredResponse();
     const prevFetchDelayedRunPub401 = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
       const s = String(url);
@@ -1974,14 +2073,14 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
         return { ok: false, status: 500, text: async () => "diff 500" };
       }
       if (s.includes("/api/v1/runs/run-m9-1/publications")) {
-        await delayedRunPub401Wait;
+        await delayedRunPub401.hold();
         return { ok: false, status: 401, text: async () => "unauthorized" };
       }
       return prevFetchDelayedRunPub401(url, initOpts);
     };
     const delayedRunSelect = selectRun("run-m9-1", false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    releaseDelayedRunPub401();
+    await delayedRunPub401.assertRequested();
+    delayedRunPub401.release();
     await delayedRunSelect;
     globalThis.fetch = prevFetchDelayedRunPub401;
     assert.match(elements.get("status-notice").textContent, /Authentication required/);
@@ -1989,10 +2088,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
 
     // refreshAll() delayed HTTP 401 from /api/v1/workers resets dashboard even when /api/v1/runs rejects first with 500.
     await refreshAll(false);
-    let releaseDelayedWorkers401;
-    const delayedWorkers401Wait = new Promise((resolve) => {
-      releaseDelayedWorkers401 = resolve;
-    });
+    const delayedWorkers401 = deferredResponse();
     const prevFetchDelayedWorkers401 = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
       const s = String(url);
@@ -2000,14 +2096,14 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
         return { ok: false, status: 500, text: async () => "runs 500" };
       }
       if (s.endsWith("/api/v1/workers")) {
-        await delayedWorkers401Wait;
+        await delayedWorkers401.hold();
         return { ok: false, status: 401, text: async () => "unauthorized" };
       }
       return prevFetchDelayedWorkers401(url, initOpts);
     };
     const refreshDelayedWorkers = refreshAll(false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    releaseDelayedWorkers401();
+    await delayedWorkers401.assertRequested();
+    delayedWorkers401.release();
     await refreshDelayedWorkers;
     globalThis.fetch = prevFetchDelayedWorkers401;
     assert.match(elements.get("status-notice").textContent, /Authentication required/);
@@ -2197,7 +2293,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     const raceRefresh = refreshAll(false);
     const raceSelectB = selectRun("run-race-b", false);
     releaseRaceAuth();
-    await new Promise((r) => setTimeout(r, 15));
+    await nextTurn();
     releaseRaceBPubs();
     await Promise.all([raceRefresh, raceSelectB]);
     globalThis.fetch = prevFetchRace;
@@ -2273,26 +2369,23 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     // HTTP 401 from the old token cannot reset the newly authenticated dashboard.
     sessionStorage.setItem("oap_api_token", "old-tok");
     await selectRun("run-m9-1", false);
-    let releaseOldTok401;
-    const oldTok401Wait = new Promise((resolve) => {
-      releaseOldTok401 = resolve;
-    });
+    const oldTok401 = deferredResponse();
     const prevFetchRotateTok = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
       const auth = new Headers(initOpts?.headers).get("Authorization") ?? "";
       if (auth === "Bearer old-tok" && String(url).endsWith("/api/v1/runs/run-m9-1")) {
-        await oldTok401Wait;
+        await oldTok401.hold();
         return { ok: false, status: 401, text: async () => "stale old token" };
       }
       return prevFetchRotateTok(url, initOpts);
     };
     const oldSelect = selectRun("run-m9-1", false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await oldTok401.assertRequested();
     const tokenInput = elements.get("token-input");
     tokenInput.value = "new-tok";
     steerInput.value = "old-cred-draft";
     await elements.get("auth-form").listeners.get("submit")({ preventDefault() {} });
-    releaseOldTok401();
+    oldTok401.release();
     await oldSelect;
     globalThis.fetch = prevFetchRotateTok;
     assert.equal(sessionStorage.getItem("oap_api_token"), "new-tok");
@@ -2392,27 +2485,35 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     const popHandler = winListeners.get("popstate");
     assert.ok(popHandler, "expected popstate listener registered");
     const prevFetchSlowDiff = globalThis.fetch;
+    const variantDiff = deferredResponse();
     globalThis.fetch = async (url, initOpts) => {
       if (String(url).includes("/api/v1/benchmarks/bench-m9-1/variants/") && String(url).endsWith("/diff")) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await variantDiff.hold();
       }
       return prevFetchSlowDiff(url, initOpts);
     };
-    popHandler();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(cancelBtn.hidden, true);
-    assert.equal(steerInput.disabled, true);
-    assert.equal(steerSubmit.disabled, true);
-    const fleetGatesImmediately = JSON.stringify(elements.get("gates-list").children);
-    assert.match(fleetGatesImmediately, /gate-1/);
-    assert.match(fleetGatesImmediately, /Run: run-m9-1/);
-    // Loop #56 regression (P2): operator resolution note draft and input node must survive
-    // completion of the delayed benchmark variant diff fetch.
-    const gateCardBeforeDiff = elements.get("gates-list").children[0];
-    const noteInputBeforeDiff = gateCardBeforeDiff.children.find((c) => c.className === "gate-note-input");
-    assert.ok(noteInputBeforeDiff, "expected gate-note-input on pending gate card");
-    noteInputBeforeDiff.value = "looks good";
-    await new Promise((resolve) => setTimeout(resolve, 260));
+    let noteInputBeforeDiff;
+    try {
+      popHandler();
+      await variantDiff.assertRequested();
+      assert.equal(elements.get("bench-compare").children.length, 0);
+      assert.equal(cancelBtn.hidden, true);
+      assert.equal(steerInput.disabled, true);
+      assert.equal(steerSubmit.disabled, true);
+      const fleetGatesImmediately = JSON.stringify(elements.get("gates-list").children);
+      assert.match(fleetGatesImmediately, /gate-1/);
+      assert.match(fleetGatesImmediately, /Run: run-m9-1/);
+      // Loop #56 regression (P2): operator resolution note draft and input node must survive
+      // completion of the delayed benchmark variant diff fetch.
+      const gateCardBeforeDiff = elements.get("gates-list").children[0];
+      noteInputBeforeDiff = gateCardBeforeDiff.children.find((c) => c.className === "gate-note-input");
+      assert.ok(noteInputBeforeDiff, "expected gate-note-input on pending gate card");
+      noteInputBeforeDiff.value = "looks good";
+    } finally {
+      variantDiff.release();
+    }
+    await nextTurn();
+    assert.match(JSON.stringify(elements.get("bench-compare").children), /arm-a/);
     const gateCardAfterDiff = elements.get("gates-list").children[0];
     const noteInputAfterDiff = gateCardAfterDiff.children.find((c) => c.className === "gate-note-input");
     assert.equal(noteInputAfterDiff, noteInputBeforeDiff);
@@ -2773,7 +2874,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       return prevFetchStaleActive(url, initOpts);
     };
     const delayedRefresh = refreshAll(false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTurn();
     globalThis.fetch = prevFetchStaleActive;
     runStatus = "succeeded";
     await selectRun("run-m9-1", false);
@@ -2816,7 +2917,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       return prevFetchSlowDetail(url, initOpts);
     };
     const slowSelect = selectRun("run-m9-1", false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTurn();
     runStatus = "succeeded";
     await refreshAll(false);
     assert.match(elements.get("active-run-title").textContent, /succeeded/);
@@ -2872,7 +2973,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     };
     const gapRefresh = refreshAll(false);
     const gapSelect = selectRun("run-m9-1", false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTurn();
     releaseStaleListGap();
     await gapRefresh;
     assert.equal(cancelBtn.hidden, true);
@@ -2919,7 +3020,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     assert.equal(steerInput.disabled, true);
     releaseStaleActiveDetail();
     await staleSelectAfterTerm;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTurn();
     globalThis.fetch = prevFetchKnownTerm;
     assert.match(elements.get("active-run-title").textContent, /succeeded/);
     assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
@@ -2969,7 +3070,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       return prevFetchActiveOverlap(url, initOpts);
     };
     const pendingActiveSelect = selectRun("run-m9-1", false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTurn();
     await refreshAll(false);
     assert.equal(cancelBtn.hidden, true);
     assert.equal(cancelBtn.disabled, true);
@@ -2979,7 +3080,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     assert.doesNotMatch(JSON.stringify(elements.get("gates-list").children), /Approve/);
     releaseActiveSelect();
     await pendingActiveSelect;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTurn();
     globalThis.fetch = prevFetchActiveOverlap;
     assert.match(elements.get("active-run-title").textContent, /run-m9-1 · craft · running/);
     assert.equal(cancelBtn.hidden, false);
@@ -3030,7 +3131,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     };
     const authDelayedRefresh = refreshAll(false);
     const laterStaleSelect = selectRun("run-m9-1", false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTurn();
     runStatus = "succeeded";
     releaseAuthGate();
     await authDelayedRefresh;
@@ -3041,7 +3142,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     assert.equal(steerInput.disabled, true);
     releaseStaleRunningDetail();
     await laterStaleSelect;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTurn();
     globalThis.fetch = prevFetchReversed;
     assert.match(elements.get("active-run-title").textContent, /succeeded/);
     assert.match(JSON.stringify(elements.get("run-list").children), /status-succeeded/);
@@ -3073,7 +3174,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       return prevFetchPersistentStale(url, initOpts);
     };
     await selectRun("run-m9-1", false);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTurn();
     globalThis.fetch = prevFetchPersistentStale;
     assert.ok(staleGetRunCalls >= 1 && staleGetRunCalls <= 2, `expected bounded retries, got ${staleGetRunCalls}`);
     assert.match(elements.get("active-run-title").textContent, /succeeded/);
@@ -3152,7 +3253,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       return prevFetchFlatCancel(url, initOpts);
     };
     const flatCancelPromise = cancelBtn.listeners.get("click")();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTurn();
     assert.equal(cancelBtn.hidden, true);
     assert.equal(cancelBtn.disabled, true);
     assert.equal(steerInput.disabled, true);
@@ -3248,7 +3349,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     };
     const selectApprovedP = selectRun("run-m9-1", false);
     const delayedRefreshP = refreshAll(false);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTurn();
     releaseSelectApprovedGate();
     await selectApprovedP;
     assert.match(JSON.stringify(elements.get("gates-list").children), /approved/);
@@ -3656,7 +3757,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       return withKeptData(url, initOpts);
     };
     getSidebarBtn().listeners.get("click")();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTurn();
     assert.match(JSON.stringify(elements.get("publications-list").children), /pub-click-1/);
     assert.match(elements.get("status-notice").textContent, /Failed to refresh publications for run run-m9-1/);
     // Click 2: /diff HTTP 500.
@@ -3667,7 +3768,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       return withKeptData(url, initOpts);
     };
     getSidebarBtn().listeners.get("click")();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTurn();
     globalThis.fetch = prevFetchSidebarReselect;
     assert.match(elements.get("active-run-title").textContent, /succeeded/);
     assert.match(JSON.stringify(elements.get("transcript-view").children), /kept-click-ev/);
@@ -4237,9 +4338,14 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     role = "operator";
     runStatus = "pending";
     const prevFetchLoop79 = globalThis.fetch;
+    t.mock.timers.enable({ apis: ["setInterval"] });
     let streamController79;
+    let statusReads = 0;
     globalThis.fetch = async (url, initOpts) => {
       const s = String(url);
+      if (s.endsWith("/api/v1/runs/run-m9-1")) {
+        statusReads++;
+      }
       if (s.includes("stream=1")) {
         return new Response(
           new ReadableStream({
@@ -4256,12 +4362,18 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     assert.match(elements.get("active-run-title").textContent, /pending/);
     runStatus = "running";
     // Leave SSE open with zero events to verify pending status polling transitions to running.
-    await new Promise((r) => setTimeout(r, 650));
+    t.mock.timers.tick(650);
+    await nextTurn();
     assert.match(elements.get("active-run-title").textContent, /running/);
     assert.match(JSON.stringify(elements.get("run-list").children), /running/);
+    const readsWhileRunning = statusReads;
+    t.mock.timers.tick(1000);
+    await nextTurn();
+    assert.equal(statusReads, readsWhileRunning, "a running stream must stop pending-status polls");
+    t.mock.timers.reset();
     streamController79.close();
     // Let the closed stream's status probe finish before swapping fetch for the 401 scenario below.
-    await new Promise((r) => setTimeout(r, 20));
+    await nextTurn();
 
     sessionStorage.setItem("oap_api_token", "expired-tok");
     globalThis.fetch = async (url) => {
@@ -4623,11 +4735,10 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
   let streamController;
 
   const fireFleetTick = async () => {
-    const callbacks = [...intervalCallbacks.values()];
-    for (const cb of callbacks) {
-      cb();
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(intervalCallbacks.size, 1, "expected a single active fleet poll");
+    const [tick] = intervalCallbacks.values();
+    tick();
+    await nextTurn();
   };
 
   globalThis.fetch = async (url) => {
@@ -4780,7 +4891,7 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     assert.equal(streamController !== undefined, true);
     const ev4 = { id: "e4", run_id: "run-deep-1", seq: 4, type: "output.stdout", timestamp: "2026-12-21T14:00:03Z", summary: "line 4" };
     streamController.enqueue(encoder.encode(`id: 4\nevent: oap-event\ndata: ${JSON.stringify(ev4)}\n\n`));
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await nextTurn();
     assert.equal(transcriptEl.children.length, 4);
     assert.equal(transcriptEl.children[0], firstRowBefore, "existing transcript DOM node must be preserved on SSE append");
     assert.equal(transcriptEl.scrollTop, 20, "scrolled-up reader must not be pulled to tail");
@@ -4820,7 +4931,7 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     // 8. Return to running run-deep-1: unrelated fleet poll success MUST NOT clear an active SSE stream failure.
     failNextStream = true;
     await selectRun("run-deep-1", true);
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await nextTurn();
     assert.match(elements.get("status-notice").textContent, /Disconnected/, "SSE failure must mark view stale");
     const gapNodesBefore = elements.get("transcript-view").children.filter((n) => n.className === "transcript-gap").length;
     assert.equal(gapNodesBefore, 1);
@@ -4836,28 +4947,27 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     assert.equal(elements.get("cancel-run-btn").disabled, true);
     networkDown = false;
     await fireFleetTick();
-    await new Promise((resolve) => setTimeout(resolve, 25));
     assert.equal(streamOpenCount > streamsBeforeOffline, true, "fleet recovery must retry selectRun and reconnect SSE");
     assert.match(elements.get("status-notice").textContent, /Reconnected — synced/);
 
     // 10. Overlapping fleet polls serialize so a delayed earlier poll cannot overwrite newer state.
     let resolveSlow;
     deferredHealth = { promise: new Promise((resolve) => { resolveSlow = resolve; }) };
-    const slowTick = [...intervalCallbacks.values()][0]();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    const callsBeforePoll = healthCalls;
+    await fireFleetTick();
+    assert.equal(healthCalls, callsBeforePoll + 1, "the first poll must reach the held health request");
     const callsWhileInFlight = healthCalls;
-    [...intervalCallbacks.values()][0]();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await fireFleetTick();
     assert.equal(healthCalls, callsWhileInFlight, "overlapping fleet poll tick must not fire while previous tick is in flight");
     workerCountOverride = 2;
     resolveSlow({ ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 0, chore_queued: 0 }, workers_online: 1 }) });
-    await slowTick;
+    await nextTurn();
 
     // 11. SSE 403 marks stream stale and disables controls even when fleet polls succeed;
     // switching to another run clears the stopped-stream banner and previous run timestamps.
     nextStreamStatus = 403;
     await selectRun("run-deep-1", true);
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await nextTurn();
     assert.match(elements.get("status-notice").textContent, /Live stream stopped \(HTTP 403\)/);
     assert.equal(elements.get("cancel-run-btn").disabled, true);
     await fireFleetTick();
@@ -4882,7 +4992,6 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     assert.match(elements.get("status-notice").textContent, /Failed to load run run-deep-1/);
     failInitialLoad = false;
     await fireFleetTick();
-    await new Promise((resolve) => setTimeout(resolve, 25));
     assert.match(JSON.stringify(elements.get("run-meta").children), /worker-fedora-01/, "fleet poll must retry failed initial run load");
 
     // 14. Full-refresh retry respects fleetPollInFlight serialization.
@@ -4892,14 +5001,14 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     networkDown = false;
     let resolveInitialRetry;
     deferredHealth = { promise: new Promise((resolve) => { resolveInitialRetry = resolve; }) };
-    const retryTickPromise = [...intervalCallbacks.values()][0]();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    const callsBeforeRetry = healthCalls;
+    await fireFleetTick();
+    assert.equal(healthCalls, callsBeforeRetry + 1, "the recovery poll must reach the held health request");
     const retryCalls = healthCalls;
-    [...intervalCallbacks.values()][0]();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await fireFleetTick();
     assert.equal(healthCalls, retryCalls, "overlapping full-refresh retry tick must wait for in-flight refresh");
     resolveInitialRetry({ ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 0, chore_queued: 0 }, workers_online: 1 }) });
-    await retryTickPromise;
+    await nextTurn();
 
     // 15. Retryable 503 followed by permanent 404 stops automatic retries, and switching runs clears the 404 error notice.
     resetDashboardState();
@@ -4968,7 +5077,7 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       return baseFetch(url, initOpts);
     };
     await selectRun("run-term-gap", true);
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await nextTurn();
     assert.match(elements.get("status-notice").textContent, /Disconnected/);
     termRunStatus = "succeeded";
     await selectRun("run-term-gap", false);
@@ -5061,9 +5170,14 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
 
     // 21. Unchanged benchmark gates during fleet polling preserve variant diff DOM node and scrollTop.
     resetDashboardState();
+    await refreshAll(false);
+    let gateReads = 0;
     globalThis.fetch = async (url, initOpts) => {
       const s = String(url);
-      if (s.includes("/api/v1/benchmarks/bench-scroll")) {
+      if (s.endsWith("/api/v1/gates")) {
+        gateReads++;
+      }
+      if (s.endsWith("/api/v1/benchmarks/bench-scroll")) {
         return {
           ok: true,
           status: 200,
@@ -5088,9 +5202,13 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     assert.equal(benchCardBefore !== undefined, true);
     const diffBoxBefore = benchCardBefore.children.find((c) => c.getAttribute("data-bench-variant") === "arm-a");
     assert.equal(diffBoxBefore !== undefined, true);
+    assert.ok(diffBoxBefore.children.some((line) => line.textContent === "+b"));
     diffBoxBefore.scrollTop = 120;
+    const readsBeforePoll = gateReads;
     await fireFleetTick();
+    assert.ok(gateReads > readsBeforePoll, "fleet poll must refresh the benchmark gates");
     assert.equal(elements.get("bench-compare").children[0], benchCardBefore, "unchanged gates must not rebuild benchmark cards");
+    assert.ok(benchCardBefore.children.includes(diffBoxBefore), "the scrolled diff must stay attached");
     assert.equal(diffBoxBefore.scrollTop, 120);
     globalThis.fetch = baseFetch;
 
@@ -5133,40 +5251,6 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     globalThis.fetch = baseFetch;
 
     // 23. Stalled fleet poll request times out, marks fleet stale, clears in-flight lock, and next tick recovers.
-    const origSetTimeout = globalThis.setTimeout;
-    const origClearTimeout = globalThis.clearTimeout;
-    const installReadTimeoutSpy = () => {
-      const timers = new Map();
-      let nextId = 900000;
-      globalThis.setTimeout = (fn, ms, ...args) => {
-        if (ms === 7000) {
-          const id = nextId++;
-          timers.set(id, () => fn(...args));
-          return id;
-        }
-        return origSetTimeout(fn, ms, ...args);
-      };
-      globalThis.clearTimeout = (id) => {
-        if (timers.delete(id)) {
-          return;
-        }
-        return origClearTimeout(id);
-      };
-      return {
-        pendingCount: () => timers.size,
-        firePendingReadTimeouts: () => {
-          const entries = [...timers.entries()];
-          timers.clear();
-          for (const [, cb] of entries) {
-            cb();
-          }
-        },
-        restore: () => {
-          globalThis.setTimeout = origSetTimeout;
-          globalThis.clearTimeout = origClearTimeout;
-        },
-      };
-    };
     resetDashboardState();
     let spy = installReadTimeoutSpy();
     let stallGates = false;
@@ -5182,12 +5266,10 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       await selectRun("run-deep-1", true);
       await refreshAll(false);
       stallGates = true;
-      const stalledPromise = [...intervalCallbacks.values()][0]();
-      await new Promise((resolve) => origSetTimeout(resolve, 10));
+      await fireFleetTick();
       assert.equal(spy.pendingCount() > 0, true, "expected 7000ms read timeout timer");
       spy.firePendingReadTimeouts();
-      await stalledPromise;
-      await new Promise((resolve) => origSetTimeout(resolve, 10));
+      await nextTurn();
       assert.match(elements.get("status-notice").textContent, /request timed out after 7000ms/, "timed-out fleet poll must mark fleet stale");
       stallGates = false;
       await fireFleetTick();
@@ -5214,16 +5296,14 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       return baseFetch(url, initOpts);
     };
     try {
-      const recoveryTick = [...intervalCallbacks.values()][0]();
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      await fireFleetTick();
       assert.equal(spy.pendingCount() > 0, true, "expected 7000ms timeout on initialRefreshPending recovery");
       spy.firePendingReadTimeouts();
-      await recoveryTick;
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      await nextTurn();
       assert.match(elements.get("status-notice").textContent, /request timed out after 7000ms/);
       resolveStalledHealth({ ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 9, chore_queued: 0 }, workers_online: 9 }) });
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
-      assert.doesNotMatch(elements.get("queue-pill").textContent, /Workers: 9/, "late timed-out recovery response must be ignored");
+      await nextTurn();
+      assert.doesNotMatch(elements.get("queue-pill").textContent, /(?:Craft|Workers): 9/, "late timed-out recovery response must be ignored");
       await fireFleetTick();
       assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
       assert.match(elements.get("status-notice").textContent, /Reconnected — synced/, "subsequent tick after recovery timeout must succeed");
@@ -5251,12 +5331,11 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       return baseFetch(url, initOpts);
     };
     try {
-      const tick401 = [...intervalCallbacks.values()][0]();
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      await fireFleetTick();
       assert.equal(elements.get("run-meta").children.length, 0, "401 must immediately clear account-scoped metadata even when another poll request stalls");
       assert.match(elements.get("status-notice").textContent, /Authentication required/);
       spy.firePendingReadTimeouts();
-      await tick401;
+      await nextTurn();
       assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after 401 teardown");
     } finally {
       spy.restore();
@@ -5309,19 +5388,16 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       return baseFetch(url, initOpts);
     };
     try {
-      const recSelTick = [...intervalCallbacks.values()][0]();
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      await fireFleetTick();
       assert.equal(spy.pendingCount() > 0, true, "expected 7000ms read timeout timer");
       assert.equal(eventsFetchCount, 1, "expected auto-selected run transcript request");
       spy.firePendingReadTimeouts();
-      await recSelTick;
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      await nextTurn();
       assert.equal(abortedEvents, true, "read timeout must abort stalled selectRun() requests");
       assert.match(elements.get("status-notice").textContent, /request timed out after 7000ms/);
       assert.doesNotMatch(elements.get("status-notice").textContent, /Reconnected — synced/);
       stallEvents = false;
       await fireFleetTick();
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
       assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
       assert.equal(eventsFetchCount >= 2, true, "subsequent recovery tick must retry stalled selectRun()");
       assert.equal(elements.get("transcript-view").children.length > 0, true, "retried selectRun() must populate transcript rows");
@@ -5377,17 +5453,15 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     };
     try {
       const initAuthP = init();
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      await nextTurn();
       assert.equal(spy.pendingCount() > 0, true, "expected 7000ms read timeout on /api/v1/auth/me");
       spy.firePendingReadTimeouts();
       await initAuthP;
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
       assert.equal(abortedInitAuth, true, "read timeout must abort stalled /api/v1/auth/me");
       assert.equal(intervalCallbacks.size > 0, true, "init must start fleet polling for recovery");
       assert.match(JSON.stringify(elements.get("gates-list").children), /Read-only viewer role/, "failed /auth/me must degrade to viewer");
       stallInitAuth = false;
       await fireFleetTick();
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
       assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
       assert.match(elements.get("oidc-user-pill").textContent, /init-op/, "next fleet poll must retry auth and restore operator identity");
       assert.match(JSON.stringify(elements.get("gates-list").children), /Approve/, "restored operator role must re-enable gate Approve controls");
@@ -5432,16 +5506,14 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     };
     try {
       const deepInitP = init();
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      await nextTurn();
       assert.equal(spy.pendingCount() > 0, true, "expected 7000ms read timeout on deep-linked /api/v1/health");
       spy.firePendingReadTimeouts();
       await deepInitP;
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
       assert.equal(abortedDeepHealth, true, "read timeout must abort stalled /api/v1/health");
       assert.match(elements.get("status-notice").textContent, /request timed out after 7000ms/);
       stallDeepHealth = false;
       await fireFleetTick();
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
       assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
       assert.equal(elements.get("transcript-view").children.length > 0, true, "deep-linked run must load on recovery tick");
       assert.match(elements.get("status-notice").textContent, /Reconnected — synced/);
@@ -5498,16 +5570,14 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     try {
       runStatus = "failed";
       await fireFleetTick();
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
       assert.equal(termEventsCalls, 1, "terminal transition must trigger selectRun() events fetch");
       assert.equal(spy.pendingCount() > 0, true, "terminal transition selectRun() must install read timeout");
       spy.firePendingReadTimeouts();
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      await nextTurn();
       assert.match(elements.get("sync-status").textContent, /Stale/, "timed-out terminal reload must mark sync status Stale");
       assert.match(elements.get("status-notice").textContent, /Disconnected — Failed to refresh run run-deep-1/);
       stallTermEvents = false;
       await fireFleetTick();
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
       assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after terminal retry");
       assert.equal(termEventsCalls >= 2, true, "subsequent poll must retry stalled terminal reload");
       assert.notEqual(elements.get("verify-status").textContent, "Verification passed", "obsolete passing verify badge must update after reload");
@@ -5579,18 +5649,16 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     };
     try {
       const offlistInitP = init();
-      await new Promise((resolve) => origSetTimeout(resolve, 20));
+      await nextTurn();
       assert.equal(offlistEventsCalls, 2, "uncached terminal run must perform post-terminal reload");
       spy.firePendingReadTimeouts();
       await offlistInitP;
-      await new Promise((resolve) => origSetTimeout(resolve, 20));
       assert.match(JSON.stringify(elements.get("transcript-view").children), /offlist-pass1/, "timed-out post-terminal reload must preserve pass-1 transcript");
       assert.match(elements.get("status-notice").textContent, /Disconnected — Failed to refresh run run-offlist-term/);
       assert.doesNotMatch(elements.get("status-notice").textContent, /Reconnected — synced/);
       stallOfflistPass2 = false;
       offlistPass2 = true;
       await fireFleetTick();
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
       assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after off-list recovery");
       assert.equal(offlistEventsCalls >= 3, true, "next poll must retry timed-out off-list post-terminal reload");
       assert.match(JSON.stringify(elements.get("transcript-view").children), /offlist-final/);
@@ -5652,17 +5720,15 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     try {
       elements.get("token-input").value = "tok-bearer-recover";
       const submitP = elements.get("auth-form").listeners.get("submit")({ preventDefault() {} });
-      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      await nextTurn();
       assert.equal(spy.pendingCount() > 0, true, "bearer sign-in /api/v1/auth/me must install read timeout");
       spy.firePendingReadTimeouts();
       await submitP;
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
       assert.equal(abortedBearerAuth, true, "read timeout must abort stalled bearer sign-in /api/v1/auth/me");
       assert.equal(intervalCallbacks.size > 0, true, "bearer sign-in timeout must still start fleet polling");
       assert.match(JSON.stringify(elements.get("gates-list").children), /Read-only viewer role/);
       stallBearerAuth = false;
       await fireFleetTick();
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
       assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after bearer recovery");
       assert.match(elements.get("oidc-user-pill").textContent, /bearer-op/);
       assert.match(JSON.stringify(elements.get("gates-list").children), /Approve/);
@@ -5740,7 +5806,7 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     };
     try {
       await selectRun("run-deep-1", true);
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      await nextTurn();
       assert.equal(sseAttempt, 1);
       assert.match(elements.get("sync-status").textContent, /Stale/, "clean SSE EOF on running run must mark sync status Stale");
       assert.match(elements.get("status-notice").textContent, /Live stream ended/);
@@ -5748,25 +5814,25 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       // Second immediate clean EOF without advancing cursor must NOT append a duplicate gap row.
       reconnectTimerCb();
       reconnectTimerCb = undefined;
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      await nextTurn();
       assert.equal(sseAttempt, 2);
       const gapMatches = JSON.stringify(elements.get("transcript-view").children).match(/connection lost; reconnecting from seq #/g) ?? [];
       assert.equal(gapMatches.length, 1, "consecutive clean EOFs at same cursor must deduplicate transcript gap row");
       assert.equal(typeof reconnectTimerCb, "function", "expected 1s SSE reconnect timer after second EOF");
       reconnectTimerCb();
       reconnectTimerCb = undefined;
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      await nextTurn();
       assert.equal(sseAttempt, 3, "reconnect attempt must fire after delay");
       assert.equal(spy.pendingCount() > 0, true, "stalled SSE reconnect handshake must install 7s timeout");
       await fireFleetTick();
       assert.match(elements.get("sync-status").textContent, /Stale/, "fleet poll success must not clear stale SSE stream");
       spy.firePendingReadTimeouts();
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      await nextTurn();
       assert.equal(abortedReconnect, true, "handshake timeout must abort stalled SSE reconnect");
       assert.equal(typeof reconnectTimerCb, "function", "expected retry after handshake timeout");
       reconnectTimerCb();
       reconnectTimerCb = undefined;
-      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      await nextTurn();
       assert.equal(sseAttempt, 4);
       assert.equal(spy.pendingCount(), 0, "all handshake timeout timers must clear once SSE opens");
       assert.match(elements.get("sync-status").textContent, /^Synced /);
@@ -5846,93 +5912,6 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       assert.equal(elements.get("bench-title").textContent, "A/B Benchmark bench-rec");
       assert.equal(elements.get("status-notice").textContent, "", "successful benchmark retry must clear its failure notice");
     } finally {
-      globalThis.fetch = baseFetch;
-    }
-
-    // 34. Loop 7 P2 regression: listRunEvents uses a connect + idle-chunk timeout rather than a hard total-body timer.
-    // Slow progressing multi-chunk responses succeed while each chunk resets the idle timer; mid-body stalls time out cleanly.
-    const encoder34 = new TextEncoder();
-    const timers34 = new Map();
-    const timerHistory34 = [];
-    let nextTimer34 = 950000;
-    const savedSet34 = globalThis.setTimeout;
-    const savedClear34 = globalThis.clearTimeout;
-    globalThis.setTimeout = (fn, ms, ...args) => {
-      if (ms === 7000) {
-        const id = nextTimer34++;
-        timers34.set(id, () => fn(...args));
-        timerHistory34.push(id);
-        return id;
-      }
-      return savedSet34(fn, ms, ...args);
-    };
-    globalThis.clearTimeout = (id) => {
-      if (timers34.delete(id)) {
-        return;
-      }
-      return savedClear34(id);
-    };
-    try {
-      const chunks = ['[{"id":"c1","run_id":"r","seq":1,', '"type":"output.stdout","timestamp":"2026-12-21T14:00:00Z",', '"summary":"chunked-ok"}]'];
-      let streamCtrl;
-      globalThis.fetch = async () => ({
-        ok: true,
-        status: 200,
-        body: new ReadableStream({
-          start(ctrl) {
-            streamCtrl = ctrl;
-          },
-        }),
-      });
-      const eventsP = listRunEvents("r", 0, "tok");
-      await new Promise((r) => origSetTimeout(r, 10));
-      assert.equal(timers34.size, 1, "expected 1 active idle timer while waiting for first chunk");
-      let prevCount = timerHistory34.length;
-      for (const ch of chunks) {
-        streamCtrl.enqueue(encoder34.encode(ch));
-        await new Promise((r) => origSetTimeout(r, 10));
-        assert.equal(timers34.size, 1, "prior idle timer must clear when next chunk arrives");
-        assert.equal(timerHistory34.length > prevCount, true, "non-empty chunk must reset the 7s idle timer");
-        prevCount = timerHistory34.length;
-      }
-      streamCtrl.close();
-      const got = await eventsP;
-      assert.equal(got.length, 1);
-      assert.equal(got[0].summary, "chunked-ok");
-      assert.equal(timers34.size, 0, "idle timer must clear after streaming read finishes");
-
-      let stallCtrl;
-      let abortedMidBody = false;
-      globalThis.fetch = async (_url, initOpts) => {
-        initOpts?.signal?.addEventListener?.("abort", () => {
-          abortedMidBody = true;
-        }, { once: true });
-        return {
-          ok: true,
-          status: 200,
-          body: new ReadableStream({
-            start(ctrl) {
-              stallCtrl = ctrl;
-            },
-          }),
-        };
-      };
-      const stallP = listRunEvents("r", 0, "tok");
-      await new Promise((r) => origSetTimeout(r, 10));
-      stallCtrl.enqueue(encoder34.encode('[{"id":"c1"'));
-      await new Promise((r) => origSetTimeout(r, 10));
-      assert.equal(timers34.size, 1);
-      const pendingEntries = [...timers34.entries()];
-      timers34.clear();
-      for (const [, cb] of pendingEntries) {
-        cb();
-      }
-      await assert.rejects(() => stallP, /request timed out after 7000ms/);
-      assert.equal(abortedMidBody, true, "mid-body idle timeout must abort fetch signal");
-      assert.equal(timers34.size, 0, "all idle timers must clear after mid-body timeout");
-    } finally {
-      globalThis.setTimeout = savedSet34;
-      globalThis.clearTimeout = savedClear34;
       globalThis.fetch = baseFetch;
     }
 
@@ -6024,12 +6003,12 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       assert.equal(elements.get("search-matches").textContent, "1 matches");
       const firstRowBefore = elements.get("transcript-view").children[0];
       streamCtrl36.enqueue(enc36.encode('event: oap-event\ndata: {"id":"f3","run_id":"run-deep-1","seq":3,"type":"output.stdout","timestamp":"2026-12-21T14:00:02Z","summary":"still unrelated"}\n\n'));
-      await new Promise((r) => origSetTimeout(r, 15));
+      await nextTurn();
       assert.equal(elements.get("search-matches").textContent, "1 matches");
       assert.equal(elements.get("transcript-view").children.length, 1);
       assert.equal(elements.get("transcript-view").children[0], firstRowBefore, "filtered append must keep existing DOM node");
       streamCtrl36.enqueue(enc36.encode('event: oap-event\ndata: {"id":"f4","run_id":"run-deep-1","seq":4,"type":"output.stdout","timestamp":"2026-12-21T14:00:03Z","summary":"needle needle"}\n\n'));
-      await new Promise((r) => origSetTimeout(r, 15));
+      await nextTurn();
       assert.equal(elements.get("search-matches").textContent, "3 matches");
       assert.equal(elements.get("transcript-view").children.length, 2);
       assert.equal(elements.get("transcript-view").children[0], firstRowBefore, "matching filtered append must keep existing DOM node");
@@ -6102,7 +6081,7 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       for (let i = 1; i <= 20; i++) {
         streamCtrlO1.enqueue(enc36.encode(`event: oap-event\ndata: {"id":"n-${500 + i}","run_id":"run-o1","seq":${500 + i},"type":"output.stdout","timestamp":"2026-12-21T14:00:05Z","summary":"ordinary live line"}\n\n`));
       }
-      await new Promise((r) => origSetTimeout(r, 25));
+      await nextTurn();
       assert.equal(priorSeqReads <= 60, true, `expected O(1) prior seq reads (<=60), got ${priorSeqReads}`);
       assert.equal(priorTypeReads, 0, `expected 0 prior type reads during live append, got ${priorTypeReads}`);
       assert.equal(elements.get("search-matches").textContent, "0 matches");
