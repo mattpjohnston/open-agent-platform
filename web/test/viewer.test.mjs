@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { cancelRun, logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
+import { cancelRun, listRunEvents, logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
 import { init, refreshAll, resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
 import { createViewerTextEngine } from "../../internal/ui/dist/assets/text.js";
 
@@ -4260,6 +4260,8 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     assert.match(elements.get("active-run-title").textContent, /running/);
     assert.match(JSON.stringify(elements.get("run-list").children), /running/);
     streamController79.close();
+    // Let the closed stream's status probe finish before swapping fetch for the 401 scenario below.
+    await new Promise((r) => setTimeout(r, 20));
 
     sessionStorage.setItem("oap_api_token", "expired-tok");
     globalThis.fetch = async (url) => {
@@ -4489,6 +4491,9 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       scrollIntoView() {
         scrolledIntoView.push(this);
       },
+      focus(opts) {
+        focusCalls.push({ el: this, opts });
+      },
       querySelector() {
         return null;
       },
@@ -4496,6 +4501,7 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
   };
 
   const scrolledIntoView = [];
+  const focusCalls = [];
   const elements = new Map(
     [
       "auth-form",
@@ -4604,6 +4610,12 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
   let failNextStream = false;
   let nextStreamStatus = 0;
   let failInitialLoad = false;
+  let failGatesPoll = false;
+  let gatesFixture = [
+    { id: "g-spawn", run_id: "run-deep-1", kind: "accountability", decision: "pending", reason: "spawn child", metadata: { action: "spawn", child_run_id: "run-c1" }, created_at: "2026-12-21T14:00:00Z" },
+    { id: "g-pub", run_id: "run-deep-1", kind: "accountability", decision: "pending", reason: "publish pr", metadata: { action: "publish" }, created_at: "2026-12-21T14:00:01Z" },
+  ];
+  let gateStatsFixture = { total: 2, pending: 2, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 };
   let deferredHealth;
   let healthCalls = 0;
   let workerCountOverride = 1;
@@ -4668,7 +4680,7 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       };
     }
     if (s.includes("/api/v1/gates/stats")) {
-      return { ok: true, status: 200, json: async () => ({ total: 2, pending: 2, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
+      return { ok: true, status: 200, json: async () => gateStatsFixture };
     }
     if (s.includes("/api/v1/runs/run-other-2/events")) {
       return { ok: true, status: 200, json: async () => otherEvents };
@@ -4727,13 +4739,13 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       return { ok: true, status: 200, json: async () => [{ id: "run-deep-1", worker_id: "worker-fedora-01", mode: "craft", status: runStatus, repo: "org/repo", harness: "exec", created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:02Z" }] };
     }
     if (s.includes("/api/v1/gates")) {
+      if (failGatesPoll) {
+        return { ok: false, status: 503, json: async () => ({ error: "gates unavailable" }) };
+      }
       return {
         ok: true,
         status: 200,
-        json: async () => [
-          { id: "g-spawn", run_id: "run-deep-1", kind: "accountability", decision: "pending", reason: "spawn child", metadata: { action: "spawn", child_run_id: "run-c1" }, created_at: "2026-12-21T14:00:00Z" },
-          { id: "g-pub", run_id: "run-deep-1", kind: "accountability", decision: "pending", reason: "publish pr", metadata: { action: "publish" }, created_at: "2026-12-21T14:00:01Z" },
-        ],
+        json: async () => gatesFixture,
       };
     }
     return { ok: true, status: 200, json: async () => [] };
@@ -4963,6 +4975,1148 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     globalThis.fetch = baseFetch;
     assert.match(elements.get("status-notice").textContent, /Reconnected — synced/, "terminal refresh after SSE drop must clear Disconnected banner");
     assert.doesNotMatch(elements.get("status-notice").textContent, /Disconnected/);
+
+    // 18. Fleet polling refreshes gates & gate stats while preserving pending note drafts,
+    // restores run-list and gate-note focus with { preventScroll: true }, and marks fleet stale if gates fail.
+    resetDashboardState();
+    runStatus = "running";
+    await selectRun("run-deep-1", true);
+    await refreshAll(false);
+    const activeRunBtn = elements.get("run-list").children[0];
+    assert.equal(activeRunBtn !== undefined, true);
+    globalThis.document.activeElement = activeRunBtn;
+    focusCalls.length = 0;
+    await fireFleetTick();
+    assert.equal(focusCalls.length >= 1, true, "expected run-list focus restoration during fleet poll");
+    assert.deepEqual(focusCalls.at(-1).opts, { preventScroll: true }, "run-list focus restore must pass preventScroll: true");
+
+    // Draft note on g-pub while CLI resolves g-spawn; focus inside g-pub note input must restore with preventScroll: true.
+    const pubCardBefore = elements.get("gates-list").children[1];
+    const pubNoteInput = pubCardBefore.children.find((c) => c.className === "gate-note-input");
+    assert.equal(pubNoteInput !== undefined, true);
+    pubNoteInput.value = "hold until staging check";
+    pubNoteInput.listeners.get("input")();
+    globalThis.document.activeElement = pubNoteInput;
+    focusCalls.length = 0;
+    gatesFixture = [
+      { id: "g-spawn", run_id: "run-deep-1", kind: "accountability", decision: "approved", reason: "spawn child", resolved_by: "matt-cli", resolution_note: "cli ok", metadata: { action: "spawn", child_run_id: "run-c1" }, created_at: "2026-12-21T14:00:00Z" },
+      { id: "g-pub", run_id: "run-deep-1", kind: "accountability", decision: "pending", reason: "publish pr", metadata: { action: "publish" }, created_at: "2026-12-21T14:00:01Z" },
+    ];
+    gateStatsFixture = { total: 2, pending: 1, approved: 1, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 };
+    await fireFleetTick();
+    assert.match(elements.get("meat-proxy-pill").textContent, /Pending Gates: 1/);
+    const gatesAfterJSON = JSON.stringify(elements.get("gates-list").children);
+    assert.match(gatesAfterJSON, /Resolved by matt-cli: cli ok/);
+    assert.doesNotMatch(gatesAfterJSON, /Approve child execution/);
+    const pubCardAfter = elements.get("gates-list").children[1];
+    const pubNoteAfter = pubCardAfter.children.find((c) => c.className === "gate-note-input");
+    assert.equal(pubNoteAfter.value, "hold until staging check", "fleet gate refresh must preserve in-progress note draft");
+    assert.deepEqual(focusCalls.at(-1).opts, { preventScroll: true }, "gate note focus restore must pass preventScroll: true");
+
+    failGatesPoll = true;
+    await fireFleetTick();
+    failGatesPoll = false;
+    assert.match(elements.get("status-notice").textContent, /Disconnected/, "gates poll failure must mark fleet stale");
+    globalThis.document.activeElement = null;
+
+    // 19. Cancelled never-started run (exit_code=0) displays 'Exit: —' in run metadata.
+    resetDashboardState();
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-cancel-0/events")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (s.includes("/api/v1/runs/run-cancel-0/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/runs/run-cancel-0/publications")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (s.includes("/api/v1/runs/run-cancel-0")) {
+        return { ok: true, status: 200, json: async () => ({ id: "run-cancel-0", mode: "chore", status: "cancelled", repo: "org/repo", harness: "exec", exit_code: 0, created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:01Z" }) };
+      }
+      return baseFetch(url, initOpts);
+    };
+    await selectRun("run-cancel-0", true);
+    globalThis.fetch = baseFetch;
+    assert.match(JSON.stringify(elements.get("run-meta").children), /Exit: —/, "never-started cancelled run must display unknown exit");
+
+    // 20. Copy Run URL without a selected run returns canonical origin route (no userinfo/query/fragment).
+    const origNav = globalThis.navigator;
+    let copiedText = "";
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { clipboard: { writeText: async (t) => { copiedText = t; } } },
+    });
+    resetDashboardState();
+    globalThis.window.location.href = "http://alice:s3cr3t@127.0.0.1/?token=leak#frag";
+    globalThis.window.location.origin = "http://127.0.0.1";
+    await elements.get("copy-link-btn").listeners.get("click")();
+    assert.equal(copiedText, "http://127.0.0.1/", "copy-link fallback must never copy raw window.location.href");
+    if (origNav === undefined) {
+      delete globalThis.navigator;
+    } else {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+    }
+
+    // 21. Unchanged benchmark gates during fleet polling preserve variant diff DOM node and scrollTop.
+    resetDashboardState();
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/benchmarks/bench-scroll")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: "bench-scroll",
+            source_run_id: "run-deep-1",
+            repo: "org/repo",
+            base_commit: "abc123456789",
+            created_at: "2026-12-21T14:00:00Z",
+            overall_verdict: "AMBIGUOUS",
+            variants: [{ variant: "arm-a", run_id: "run-deep-1", harness: "exec", status: "succeeded", exit_code: 0, duration_ms: 10, diff_bytes: 5, verdict: "AMBIGUOUS", gate_id: "g-spawn" }],
+          }),
+        };
+      }
+      if (s.includes("/variants/arm-a/diff")) {
+        return { ok: true, status: 200, text: async () => "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n" };
+      }
+      return baseFetch(url, initOpts);
+    };
+    await selectBenchmark("bench-scroll", false);
+    const benchCardBefore = elements.get("bench-compare").children[0];
+    assert.equal(benchCardBefore !== undefined, true);
+    const diffBoxBefore = benchCardBefore.children.find((c) => c.getAttribute("data-bench-variant") === "arm-a");
+    assert.equal(diffBoxBefore !== undefined, true);
+    diffBoxBefore.scrollTop = 120;
+    await fireFleetTick();
+    assert.equal(elements.get("bench-compare").children[0], benchCardBefore, "unchanged gates must not rebuild benchmark cards");
+    assert.equal(diffBoxBefore.scrollTop, 120);
+    globalThis.fetch = baseFetch;
+
+    // 22. Parent button in #run-meta keeps focus across SSE events and fleet polls (preventScroll: true on rebuild).
+    resetDashboardState();
+    let childUsageReq = 1;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-child-meta/events") && !s.includes("stream=1")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (s.includes("/api/v1/runs/run-child-meta/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/runs/run-child-meta/publications")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (s.includes("/api/v1/runs/run-child-meta") && !s.includes("stream=1")) {
+        const rec = { id: "run-child-meta", parent_run_id: "run-parent-1", worker_id: "w1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", usage: { requests: childUsageReq }, created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:01Z" };
+        return { ok: true, status: 200, json: async () => rec };
+      }
+      if (s.includes("/api/v1/runs?")) {
+        const rec = { id: "run-child-meta", parent_run_id: "run-parent-1", worker_id: "w1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", usage: { requests: childUsageReq }, created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:01Z" };
+        return { ok: true, status: 200, json: async () => [rec] };
+      }
+      return baseFetch(url, initOpts);
+    };
+    await selectRun("run-child-meta", true);
+    const parentBtnBefore = elements.get("run-meta").children.find((c) => c.getAttribute("data-parent-run-id") === "run-parent-1");
+    assert.equal(parentBtnBefore !== undefined, true);
+    globalThis.document.activeElement = parentBtnBefore;
+    await fireFleetTick();
+    assert.equal(elements.get("run-meta").children.find((c) => c.getAttribute("data-parent-run-id") === "run-parent-1"), parentBtnBefore, "unchanged metadata must reuse Parent button node");
+    childUsageReq = 2;
+    focusCalls.length = 0;
+    await fireFleetTick();
+    const parentBtnAfter = elements.get("run-meta").children.find((c) => c.getAttribute("data-parent-run-id") === "run-parent-1");
+    assert.equal(focusCalls.some((fc) => fc.el === parentBtnAfter && fc.opts?.preventScroll === true), true, "changed metadata rebuild must restore Parent focus with preventScroll: true");
+    globalThis.document.activeElement = null;
+    globalThis.fetch = baseFetch;
+
+    // 23. Stalled fleet poll request times out, marks fleet stale, clears in-flight lock, and next tick recovers.
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const installReadTimeoutSpy = () => {
+      const timers = new Map();
+      let nextId = 900000;
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        if (ms === 7000) {
+          const id = nextId++;
+          timers.set(id, () => fn(...args));
+          return id;
+        }
+        return origSetTimeout(fn, ms, ...args);
+      };
+      globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) {
+          return;
+        }
+        return origClearTimeout(id);
+      };
+      return {
+        pendingCount: () => timers.size,
+        firePendingReadTimeouts: () => {
+          const entries = [...timers.entries()];
+          timers.clear();
+          for (const [, cb] of entries) {
+            cb();
+          }
+        },
+        restore: () => {
+          globalThis.setTimeout = origSetTimeout;
+          globalThis.clearTimeout = origClearTimeout;
+        },
+      };
+    };
+    resetDashboardState();
+    let spy = installReadTimeoutSpy();
+    let stallGates = false;
+    globalThis.fetch = async (url, initOpts) => {
+      if (stallGates && String(url).includes("/api/v1/gates") && !String(url).includes("stats")) {
+        return new Promise((_resolve, reject) => {
+          initOpts?.signal?.addEventListener?.("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      await selectRun("run-deep-1", true);
+      await refreshAll(false);
+      stallGates = true;
+      const stalledPromise = [...intervalCallbacks.values()][0]();
+      await new Promise((resolve) => origSetTimeout(resolve, 10));
+      assert.equal(spy.pendingCount() > 0, true, "expected 7000ms read timeout timer");
+      spy.firePendingReadTimeouts();
+      await stalledPromise;
+      await new Promise((resolve) => origSetTimeout(resolve, 10));
+      assert.match(elements.get("status-notice").textContent, /request timed out after 7000ms/, "timed-out fleet poll must mark fleet stale");
+      stallGates = false;
+      await fireFleetTick();
+      assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
+      assert.match(elements.get("status-notice").textContent, /Reconnected — synced/, "subsequent fleet poll after timeout must recover");
+    } finally {
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    // 24. Initial recovery refreshAll() timing out releases fleetPollInFlight, ignores late response, and recovers next tick.
+    resetDashboardState();
+    networkDown = true;
+    await refreshAll(true);
+    networkDown = false;
+    spy = installReadTimeoutSpy();
+    let resolveStalledHealth;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/health") && !resolveStalledHealth) {
+        return new Promise((resolve) => {
+          resolveStalledHealth = resolve;
+        });
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      const recoveryTick = [...intervalCallbacks.values()][0]();
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(spy.pendingCount() > 0, true, "expected 7000ms timeout on initialRefreshPending recovery");
+      spy.firePendingReadTimeouts();
+      await recoveryTick;
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.match(elements.get("status-notice").textContent, /request timed out after 7000ms/);
+      resolveStalledHealth({ ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 9, chore_queued: 0 }, workers_online: 9 }) });
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.doesNotMatch(elements.get("queue-pill").textContent, /Workers: 9/, "late timed-out recovery response must be ignored");
+      await fireFleetTick();
+      assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
+      assert.match(elements.get("status-notice").textContent, /Reconnected — synced/, "subsequent tick after recovery timeout must succeed");
+    } finally {
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    // 25. HTTP 401 on one fleet poll request triggers handleUnauthorized() immediately even if another request stalls.
+    resetDashboardState();
+    await selectRun("run-deep-1", true);
+    await refreshAll(false);
+    assert.equal(elements.get("run-meta").children.length > 0, true);
+    spy = installReadTimeoutSpy();
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/workers")) {
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+      }
+      if (s.includes("/api/v1/gates") && !s.includes("stats")) {
+        return new Promise((_resolve, reject) => {
+          initOpts?.signal?.addEventListener?.("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      const tick401 = [...intervalCallbacks.values()][0]();
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(elements.get("run-meta").children.length, 0, "401 must immediately clear account-scoped metadata even when another poll request stalls");
+      assert.match(elements.get("status-notice").textContent, /Authentication required/);
+      spy.firePendingReadTimeouts();
+      await tick401;
+      assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after 401 teardown");
+    } finally {
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    // 26. Recovery timeout during auto-selected selectRun() aborts the stalled transcript fetch,
+    // keeps connection stale until the run loads, and retries selectRun() + SSE on the next tick.
+    resetDashboardState();
+    runStatus = "running";
+    networkDown = true;
+    await refreshAll(true);
+    networkDown = false;
+    spy = installReadTimeoutSpy();
+    let eventsFetchCount = 0;
+    let streamFetchCount = 0;
+    let abortedEvents = false;
+    let stallEvents = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-deep-1/events") && s.includes("stream=1")) {
+        streamFetchCount++;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  return new Promise((resolve) => {
+                    initOpts?.signal?.addEventListener?.("abort", () => resolve({ done: true, value: undefined }), { once: true });
+                  });
+                },
+              };
+            },
+          },
+        };
+      }
+      if (s.includes("/api/v1/runs/run-deep-1/events") && !s.includes("stream=1")) {
+        eventsFetchCount++;
+        if (stallEvents) {
+          return new Promise((_resolve, reject) => {
+            initOpts?.signal?.addEventListener?.("abort", () => {
+              abortedEvents = true;
+              reject(new DOMException("aborted", "AbortError"));
+            }, { once: true });
+          });
+        }
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      const recSelTick = [...intervalCallbacks.values()][0]();
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(spy.pendingCount() > 0, true, "expected 7000ms read timeout timer");
+      assert.equal(eventsFetchCount, 1, "expected auto-selected run transcript request");
+      spy.firePendingReadTimeouts();
+      await recSelTick;
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(abortedEvents, true, "read timeout must abort stalled selectRun() requests");
+      assert.match(elements.get("status-notice").textContent, /request timed out after 7000ms/);
+      assert.doesNotMatch(elements.get("status-notice").textContent, /Reconnected — synced/);
+      stallEvents = false;
+      await fireFleetTick();
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
+      assert.equal(eventsFetchCount >= 2, true, "subsequent recovery tick must retry stalled selectRun()");
+      assert.equal(elements.get("transcript-view").children.length > 0, true, "retried selectRun() must populate transcript rows");
+      assert.equal(streamFetchCount >= 1, true, "retried selectRun() must open SSE stream for running run");
+      assert.match(elements.get("status-notice").textContent, /Reconnected — synced/);
+    } finally {
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    // 27. Initial dashboard load init() bounds stalled /auth/me (degrading to viewer and recovering operator
+    // via authSyncPending) and deep-linked /health, starting fleet polling and recovering on the next tick.
+    resetDashboardState();
+    applyLocation("/");
+    spy = installReadTimeoutSpy();
+    let abortedInitAuth = false;
+    let stallInitAuth = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/auth/me")) {
+        if (stallInitAuth) {
+          return new Promise((_resolve, reject) => {
+            initOpts?.signal?.addEventListener?.("abort", () => {
+              abortedInitAuth = true;
+              reject(new DOMException("aborted", "AbortError"));
+            }, { once: true });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ authenticated: true, auth_method: "bearer", role: "operator", subject: "init-op", oidc_login_enabled: true }),
+        };
+      }
+      if (s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  return new Promise((resolve) => {
+                    initOpts?.signal?.addEventListener?.("abort", () => resolve({ done: true, value: undefined }), { once: true });
+                  });
+                },
+              };
+            },
+          },
+        };
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      const initAuthP = init();
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(spy.pendingCount() > 0, true, "expected 7000ms read timeout on /api/v1/auth/me");
+      spy.firePendingReadTimeouts();
+      await initAuthP;
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(abortedInitAuth, true, "read timeout must abort stalled /api/v1/auth/me");
+      assert.equal(intervalCallbacks.size > 0, true, "init must start fleet polling for recovery");
+      assert.match(JSON.stringify(elements.get("gates-list").children), /Read-only viewer role/, "failed /auth/me must degrade to viewer");
+      stallInitAuth = false;
+      await fireFleetTick();
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
+      assert.match(elements.get("oidc-user-pill").textContent, /init-op/, "next fleet poll must retry auth and restore operator identity");
+      assert.match(JSON.stringify(elements.get("gates-list").children), /Approve/, "restored operator role must re-enable gate Approve controls");
+    } finally {
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    resetDashboardState();
+    applyLocation("/runs/run-deep-1");
+    spy = installReadTimeoutSpy();
+    let abortedDeepHealth = false;
+    let stallDeepHealth = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (stallDeepHealth && s.includes("/api/v1/health")) {
+        return new Promise((_resolve, reject) => {
+          initOpts?.signal?.addEventListener?.("abort", () => {
+            abortedDeepHealth = true;
+            reject(new DOMException("aborted", "AbortError"));
+          }, { once: true });
+        });
+      }
+      if (s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  return new Promise((resolve) => {
+                    initOpts?.signal?.addEventListener?.("abort", () => resolve({ done: true, value: undefined }), { once: true });
+                  });
+                },
+              };
+            },
+          },
+        };
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      const deepInitP = init();
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(spy.pendingCount() > 0, true, "expected 7000ms read timeout on deep-linked /api/v1/health");
+      spy.firePendingReadTimeouts();
+      await deepInitP;
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(abortedDeepHealth, true, "read timeout must abort stalled /api/v1/health");
+      assert.match(elements.get("status-notice").textContent, /request timed out after 7000ms/);
+      stallDeepHealth = false;
+      await fireFleetTick();
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
+      assert.equal(elements.get("transcript-view").children.length > 0, true, "deep-linked run must load on recovery tick");
+      assert.match(elements.get("status-notice").textContent, /Reconnected — synced/);
+    } finally {
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    // 28. Loop 4 P1 regression: ordinary fleet poll terminal transition runs bounded selectRun();
+    // stalled /events times out, marks run Stale, and next poll retries and updates verify badge.
+    resetDashboardState();
+    runStatus = "running";
+    await selectRun("run-deep-1", true);
+    assert.equal(elements.get("verify-status").textContent, "Verification passed");
+    spy = installReadTimeoutSpy();
+    let termEventsCalls = 0;
+    let stallTermEvents = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  return new Promise((resolve) => {
+                    initOpts?.signal?.addEventListener?.("abort", () => resolve({ done: true, value: undefined }), { once: true });
+                  });
+                },
+              };
+            },
+          },
+        };
+      }
+      if (s.includes("/api/v1/runs/run-deep-1/events") && !s.includes("stream=1")) {
+        termEventsCalls++;
+        if (stallTermEvents) {
+          return new Promise((_resolve, reject) => {
+            initOpts?.signal?.addEventListener?.("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "f1", run_id: "run-deep-1", seq: 1, type: "verify.finished", timestamp: "2026-12-21T14:00:05Z", summary: "verify exited with code 1", metadata: { exit_code: "1" } },
+          ],
+        };
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      runStatus = "failed";
+      await fireFleetTick();
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(termEventsCalls, 1, "terminal transition must trigger selectRun() events fetch");
+      assert.equal(spy.pendingCount() > 0, true, "terminal transition selectRun() must install read timeout");
+      spy.firePendingReadTimeouts();
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.match(elements.get("sync-status").textContent, /Stale/, "timed-out terminal reload must mark sync status Stale");
+      assert.match(elements.get("status-notice").textContent, /Disconnected — Failed to refresh run run-deep-1/);
+      stallTermEvents = false;
+      await fireFleetTick();
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after terminal retry");
+      assert.equal(termEventsCalls >= 2, true, "subsequent poll must retry stalled terminal reload");
+      assert.notEqual(elements.get("verify-status").textContent, "Verification passed", "obsolete passing verify badge must update after reload");
+      assert.match(elements.get("verify-status").textContent, /fail/i);
+      assert.match(elements.get("status-notice").textContent, /Reconnected — synced/);
+    } finally {
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    // 29. Loop 4 P2 regression: timeout during post-terminal reload of an off-list terminal run
+    // preserves pass-1 transcript, stays stale (not Reconnected), and retries on the next poll.
+    resetDashboardState();
+    applyLocation("/runs/run-offlist-term");
+    spy = installReadTimeoutSpy();
+    let offlistEventsCalls = 0;
+    let stallOfflistPass2 = true;
+    let offlistPass2 = false;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-offlist-term/events") && !s.includes("stream=1")) {
+        offlistEventsCalls++;
+        if (offlistEventsCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              { id: "o1", run_id: "run-offlist-term", seq: 1, type: "output.stdout", timestamp: "2026-12-21T10:00:02Z", summary: "offlist-pass1" },
+            ],
+          };
+        }
+        if (stallOfflistPass2) {
+          return new Promise((_resolve, reject) => {
+            initOpts?.signal?.addEventListener?.("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "o1", run_id: "run-offlist-term", seq: 1, type: "output.stdout", timestamp: "2026-12-21T10:00:02Z", summary: "offlist-pass1" },
+            { id: "o2", run_id: "run-offlist-term", seq: 2, type: "output.stdout", timestamp: "2026-12-21T10:00:05Z", summary: "offlist-final" },
+          ],
+        };
+      }
+      if (s.includes("/api/v1/runs/run-offlist-term/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/runs/run-offlist-term/publications")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (s.includes("/api/v1/runs/run-offlist-term") && !s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: "run-offlist-term",
+            worker_id: offlistPass2 ? "worker-final" : "",
+            mode: "craft",
+            status: "succeeded",
+            repo: "org/repo",
+            harness: "exec",
+            created_at: "2026-12-21T10:00:00Z",
+            updated_at: "2026-12-21T10:00:05Z",
+          }),
+        };
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      const offlistInitP = init();
+      await new Promise((resolve) => origSetTimeout(resolve, 20));
+      assert.equal(offlistEventsCalls, 2, "uncached terminal run must perform post-terminal reload");
+      spy.firePendingReadTimeouts();
+      await offlistInitP;
+      await new Promise((resolve) => origSetTimeout(resolve, 20));
+      assert.match(JSON.stringify(elements.get("transcript-view").children), /offlist-pass1/, "timed-out post-terminal reload must preserve pass-1 transcript");
+      assert.match(elements.get("status-notice").textContent, /Disconnected — Failed to refresh run run-offlist-term/);
+      assert.doesNotMatch(elements.get("status-notice").textContent, /Reconnected — synced/);
+      stallOfflistPass2 = false;
+      offlistPass2 = true;
+      await fireFleetTick();
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after off-list recovery");
+      assert.equal(offlistEventsCalls >= 3, true, "next poll must retry timed-out off-list post-terminal reload");
+      assert.match(JSON.stringify(elements.get("transcript-view").children), /offlist-final/);
+      assert.match(JSON.stringify(elements.get("run-meta").children), /worker-final/);
+      assert.match(elements.get("status-notice").textContent, /Reconnected — synced/);
+    } finally {
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    // 30. Loop 4 P2 regression: bearer sign-in with stalled /api/v1/auth/me times out,
+    // starts fleet polling, and recovers operator role and run details on the next tick.
+    resetDashboardState();
+    applyLocation("/runs/run-deep-1");
+    runStatus = "running";
+    authOK = false;
+    await init();
+    assert.equal(intervalCallbacks.size, 0, "unauthenticated initial load must leave polling stopped");
+    authOK = true;
+    spy = installReadTimeoutSpy();
+    let stallBearerAuth = true;
+    let abortedBearerAuth = false;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/auth/me")) {
+        if (stallBearerAuth) {
+          return new Promise((_resolve, reject) => {
+            initOpts?.signal?.addEventListener?.("abort", () => {
+              abortedBearerAuth = true;
+              reject(new DOMException("aborted", "AbortError"));
+            }, { once: true });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ authenticated: true, auth_method: "bearer", role: "operator", subject: "bearer-op", oidc_login_enabled: true }),
+        };
+      }
+      if (s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  return new Promise((resolve) => {
+                    initOpts?.signal?.addEventListener?.("abort", () => resolve({ done: true, value: undefined }), { once: true });
+                  });
+                },
+              };
+            },
+          },
+        };
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      elements.get("token-input").value = "tok-bearer-recover";
+      const submitP = elements.get("auth-form").listeners.get("submit")({ preventDefault() {} });
+      await new Promise((resolve) => origSetTimeout(resolve, 15));
+      assert.equal(spy.pendingCount() > 0, true, "bearer sign-in /api/v1/auth/me must install read timeout");
+      spy.firePendingReadTimeouts();
+      await submitP;
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.equal(abortedBearerAuth, true, "read timeout must abort stalled bearer sign-in /api/v1/auth/me");
+      assert.equal(intervalCallbacks.size > 0, true, "bearer sign-in timeout must still start fleet polling");
+      assert.match(JSON.stringify(elements.get("gates-list").children), /Read-only viewer role/);
+      stallBearerAuth = false;
+      await fireFleetTick();
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after bearer recovery");
+      assert.match(elements.get("oidc-user-pill").textContent, /bearer-op/);
+      assert.match(JSON.stringify(elements.get("gates-list").children), /Approve/);
+      assert.equal(elements.get("transcript-view").children.length > 0, true);
+    } finally {
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    // 31. Clean SSE EOF marks running stream stale instead of Synced, bounds stalled reconnect handshake,
+    // and removes reconnect abort listeners when the 1s delay expires normally.
+    resetDashboardState();
+    runStatus = "running";
+    authOK = true;
+    spy = installReadTimeoutSpy();
+    let sseAttempt = 0;
+    let abortedReconnect = false;
+    let reconnectTimerCb;
+    const savedSetTimeout31 = globalThis.setTimeout;
+    const savedClearTimeout31 = globalThis.clearTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === 1000) {
+        reconnectTimerCb = () => fn(...args);
+        return 888001;
+      }
+      return savedSetTimeout31(fn, ms, ...args);
+    };
+    globalThis.clearTimeout = (id) => {
+      if (id === 888001) {
+        reconnectTimerCb = undefined;
+        return;
+      }
+      return savedClearTimeout31(id);
+    };
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("stream=1")) {
+        sseAttempt++;
+        if (sseAttempt <= 2) {
+          return {
+            ok: true,
+            status: 200,
+            body: {
+              getReader() {
+                return { async read() { return { done: true, value: undefined }; } };
+              },
+            },
+          };
+        }
+        if (sseAttempt === 3) {
+          return new Promise((_resolve, reject) => {
+            initOpts?.signal?.addEventListener?.("abort", () => {
+              abortedReconnect = true;
+              reject(new DOMException("aborted", "AbortError"));
+            }, { once: true });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  return new Promise((resolve) => {
+                    initOpts?.signal?.addEventListener?.("abort", () => resolve({ done: true, value: undefined }), { once: true });
+                  });
+                },
+              };
+            },
+          },
+        };
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      await selectRun("run-deep-1", true);
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.equal(sseAttempt, 1);
+      assert.match(elements.get("sync-status").textContent, /Stale/, "clean SSE EOF on running run must mark sync status Stale");
+      assert.match(elements.get("status-notice").textContent, /Live stream ended/);
+      assert.equal(typeof reconnectTimerCb, "function", "expected 1s SSE reconnect timer");
+      // Second immediate clean EOF without advancing cursor must NOT append a duplicate gap row.
+      reconnectTimerCb();
+      reconnectTimerCb = undefined;
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.equal(sseAttempt, 2);
+      const gapMatches = JSON.stringify(elements.get("transcript-view").children).match(/connection lost; reconnecting from seq #/g) ?? [];
+      assert.equal(gapMatches.length, 1, "consecutive clean EOFs at same cursor must deduplicate transcript gap row");
+      assert.equal(typeof reconnectTimerCb, "function", "expected 1s SSE reconnect timer after second EOF");
+      reconnectTimerCb();
+      reconnectTimerCb = undefined;
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.equal(sseAttempt, 3, "reconnect attempt must fire after delay");
+      assert.equal(spy.pendingCount() > 0, true, "stalled SSE reconnect handshake must install 7s timeout");
+      await fireFleetTick();
+      assert.match(elements.get("sync-status").textContent, /Stale/, "fleet poll success must not clear stale SSE stream");
+      spy.firePendingReadTimeouts();
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.equal(abortedReconnect, true, "handshake timeout must abort stalled SSE reconnect");
+      assert.equal(typeof reconnectTimerCb, "function", "expected retry after handshake timeout");
+      reconnectTimerCb();
+      reconnectTimerCb = undefined;
+      await new Promise((resolve) => origSetTimeout(resolve, 25));
+      assert.equal(sseAttempt, 4);
+      assert.equal(spy.pendingCount(), 0, "all handshake timeout timers must clear once SSE opens");
+      assert.match(elements.get("sync-status").textContent, /^Synced /);
+    } finally {
+      globalThis.setTimeout = savedSetTimeout31;
+      globalThis.clearTimeout = savedClearTimeout31;
+      spy.restore();
+      globalThis.fetch = baseFetch;
+    }
+
+    // 32. Initial /auth/me failure followed by 401 keeps auth-only discovery polling active so
+    // OIDC sign-in reappears once connectivity returns, then stops polling.
+    resetDashboardState();
+    applyLocation("/runs/run-deep-1");
+    authOK = false;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/auth/me")) {
+        return { ok: true, status: 200, json: async () => ({ authenticated: false, auth_method: "none", oidc_login_enabled: false }) };
+      }
+      return baseFetch(url, initOpts);
+    };
+    await init();
+    assert.equal(elements.get("oidc-login-link").hidden, true);
+    let authOutage = true;
+    globalThis.fetch = async (url, initOpts) => {
+      if (String(url).includes("/api/v1/auth/me")) {
+        if (authOutage) {
+          return { ok: false, status: 503, json: async () => ({ error: "unavailable" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ authenticated: false, auth_method: "none", oidc_login_enabled: true }) };
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      await init();
+      assert.equal(elements.get("oidc-login-link").hidden, true, "OIDC link stays hidden while /auth/me fails");
+      assert.equal(intervalCallbacks.size > 0, true, "401 after failed /auth/me must keep auth discovery polling active");
+      authOutage = false;
+      await fireFleetTick();
+      assert.equal(elements.get("oidc-login-link").hidden, false, "recovered /auth/me must unhide OIDC login link");
+      assert.equal(intervalCallbacks.size, 0, "auth-only discovery polling must stop once /auth/me succeeds");
+    } finally {
+      globalThis.fetch = baseFetch;
+    }
+
+    // 33. Automatic benchmark retry clears its own failure notice on success.
+    resetDashboardState();
+    authOK = true;
+    let failBenchOnce = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/benchmarks/bench-rec")) {
+        if (failBenchOnce) {
+          failBenchOnce = false;
+          return { ok: false, status: 503, json: async () => ({ error: "temporary outage" }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: "bench-rec",
+            source_run_id: "run-deep-1",
+            repo: "org/repo",
+            base_commit: "abc123456789",
+            created_at: "2026-12-21T14:00:00Z",
+            overall_verdict: "PASS",
+            variants: [],
+          }),
+        };
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      await selectBenchmark("bench-rec", false);
+      assert.match(elements.get("status-notice").textContent, /Failed to load benchmark bench-rec:/);
+      await fireFleetTick();
+      assert.equal(elements.get("bench-title").textContent, "A/B Benchmark bench-rec");
+      assert.equal(elements.get("status-notice").textContent, "", "successful benchmark retry must clear its failure notice");
+    } finally {
+      globalThis.fetch = baseFetch;
+    }
+
+    // 34. Loop 7 P2 regression: listRunEvents uses a connect + idle-chunk timeout rather than a hard total-body timer.
+    // Slow progressing multi-chunk responses succeed while each chunk resets the idle timer; mid-body stalls time out cleanly.
+    const encoder34 = new TextEncoder();
+    const timers34 = new Map();
+    const timerHistory34 = [];
+    let nextTimer34 = 950000;
+    const savedSet34 = globalThis.setTimeout;
+    const savedClear34 = globalThis.clearTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === 7000) {
+        const id = nextTimer34++;
+        timers34.set(id, () => fn(...args));
+        timerHistory34.push(id);
+        return id;
+      }
+      return savedSet34(fn, ms, ...args);
+    };
+    globalThis.clearTimeout = (id) => {
+      if (timers34.delete(id)) {
+        return;
+      }
+      return savedClear34(id);
+    };
+    try {
+      const chunks = ['[{"id":"c1","run_id":"r","seq":1,', '"type":"output.stdout","timestamp":"2026-12-21T14:00:00Z",', '"summary":"chunked-ok"}]'];
+      let streamCtrl;
+      globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(ctrl) {
+            streamCtrl = ctrl;
+          },
+        }),
+      });
+      const eventsP = listRunEvents("r", 0, "tok");
+      await new Promise((r) => origSetTimeout(r, 10));
+      assert.equal(timers34.size, 1, "expected 1 active idle timer while waiting for first chunk");
+      let prevCount = timerHistory34.length;
+      for (const ch of chunks) {
+        streamCtrl.enqueue(encoder34.encode(ch));
+        await new Promise((r) => origSetTimeout(r, 10));
+        assert.equal(timers34.size, 1, "prior idle timer must clear when next chunk arrives");
+        assert.equal(timerHistory34.length > prevCount, true, "non-empty chunk must reset the 7s idle timer");
+        prevCount = timerHistory34.length;
+      }
+      streamCtrl.close();
+      const got = await eventsP;
+      assert.equal(got.length, 1);
+      assert.equal(got[0].summary, "chunked-ok");
+      assert.equal(timers34.size, 0, "idle timer must clear after streaming read finishes");
+
+      let stallCtrl;
+      let abortedMidBody = false;
+      globalThis.fetch = async (_url, initOpts) => {
+        initOpts?.signal?.addEventListener?.("abort", () => {
+          abortedMidBody = true;
+        }, { once: true });
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            start(ctrl) {
+              stallCtrl = ctrl;
+            },
+          }),
+        };
+      };
+      const stallP = listRunEvents("r", 0, "tok");
+      await new Promise((r) => origSetTimeout(r, 10));
+      stallCtrl.enqueue(encoder34.encode('[{"id":"c1"'));
+      await new Promise((r) => origSetTimeout(r, 10));
+      assert.equal(timers34.size, 1);
+      const pendingEntries = [...timers34.entries()];
+      timers34.clear();
+      for (const [, cb] of pendingEntries) {
+        cb();
+      }
+      await assert.rejects(() => stallP, /request timed out after 7000ms/);
+      assert.equal(abortedMidBody, true, "mid-body idle timeout must abort fetch signal");
+      assert.equal(timers34.size, 0, "all idle timers must clear after mid-body timeout");
+    } finally {
+      globalThis.setTimeout = savedSet34;
+      globalThis.clearTimeout = savedClear34;
+      globalThis.fetch = baseFetch;
+    }
+
+    // 35. Failed run with post-verify workspace mutation summary shows Verification failed
+    // even if the last event is verify.finished with exit_code 0.
+    resetDashboardState();
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-verify-mut/events") && !s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: "vm-1", run_id: "run-verify-mut", seq: 1, type: "verify.finished", timestamp: "2026-12-21T14:00:00Z", summary: "verify exited with code 0", metadata: { exit_code: "0" } }],
+        };
+      }
+      if (s.includes("/api/v1/runs/run-verify-mut/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      if (s.includes("/api/v1/runs/run-verify-mut/publications")) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (s.includes("/api/v1/runs/run-verify-mut") && !s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: "run-verify-mut", mode: "craft", status: "failed", repo: "org/repo", harness: "exec", exit_code: 1, summary: "verification modified tracked files", created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:01Z" }),
+        };
+      }
+      return baseFetch(url, initOpts);
+    };
+    try {
+      await selectRun("run-verify-mut", false);
+      assert.equal(elements.get("verify-status").textContent, "Verification failed");
+    } finally {
+      globalThis.fetch = baseFetch;
+    }
+
+    // 36. Loop 12 regressions:
+    // (a) Filtered live transcript appends update #search-matches incrementally without rebuilding existing nodes.
+    // (b) Copy patch / Copy log on empty content must not call navigator.clipboard.writeText("").
+    resetDashboardState();
+    runStatus = "running";
+    let streamCtrl36;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("/api/v1/runs/run-deep-1/events") && s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            start(ctrl) {
+              streamCtrl36 = ctrl;
+            },
+          }),
+        };
+      }
+      if (s.includes("/api/v1/runs/run-deep-1/events") && !s.includes("stream=1")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { id: "f1", run_id: "run-deep-1", seq: 1, type: "output.stdout", timestamp: "2026-12-21T14:00:00Z", summary: "needle first" },
+            { id: "f2", run_id: "run-deep-1", seq: 2, type: "output.stdout", timestamp: "2026-12-21T14:00:01Z", summary: "unrelated line" },
+          ],
+        };
+      }
+      if (s.includes("/api/v1/runs/run-deep-1/diff")) {
+        return { ok: true, status: 200, text: async () => "" };
+      }
+      return baseFetch(url, initOpts);
+    };
+    const origClipboard = globalThis.navigator?.clipboard;
+    const origNavigator = globalThis.navigator;
+    const clipboardCalls = [];
+    const fakeClipboard = {
+      writeText: async (text) => {
+        clipboardCalls.push(text);
+      },
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      value: { ...(origNavigator ?? {}), clipboard: fakeClipboard },
+      configurable: true,
+    });
+    const enc36 = new TextEncoder();
+    try {
+      await selectRun("run-deep-1", true);
+      elements.get("search-input").value = "needle";
+      elements.get("search-input").listeners.get("input")?.();
+      assert.equal(elements.get("search-matches").textContent, "1 matches");
+      const firstRowBefore = elements.get("transcript-view").children[0];
+      streamCtrl36.enqueue(enc36.encode('event: oap-event\ndata: {"id":"f3","run_id":"run-deep-1","seq":3,"type":"output.stdout","timestamp":"2026-12-21T14:00:02Z","summary":"still unrelated"}\n\n'));
+      await new Promise((r) => origSetTimeout(r, 15));
+      assert.equal(elements.get("search-matches").textContent, "1 matches");
+      assert.equal(elements.get("transcript-view").children.length, 1);
+      assert.equal(elements.get("transcript-view").children[0], firstRowBefore, "filtered append must keep existing DOM node");
+      streamCtrl36.enqueue(enc36.encode('event: oap-event\ndata: {"id":"f4","run_id":"run-deep-1","seq":4,"type":"output.stdout","timestamp":"2026-12-21T14:00:03Z","summary":"needle needle"}\n\n'));
+      await new Promise((r) => origSetTimeout(r, 15));
+      assert.equal(elements.get("search-matches").textContent, "3 matches");
+      assert.equal(elements.get("transcript-view").children.length, 2);
+      assert.equal(elements.get("transcript-view").children[0], firstRowBefore, "matching filtered append must keep existing DOM node");
+
+      elements.get("copy-diff-btn").listeners.get("click")?.();
+      assert.equal(elements.get("status-notice").textContent, "No patch to copy");
+      assert.equal(clipboardCalls.length, 0, "Copy patch with empty diff must not clear clipboard");
+
+      elements.get("search-input").value = "no-such-token-xyz";
+      elements.get("search-input").listeners.get("input")?.();
+      elements.get("copy-transcript-btn").listeners.get("click")?.();
+      assert.equal(elements.get("status-notice").textContent, "No transcript lines to copy");
+      assert.equal(clipboardCalls.length, 0, "Copy log with zero matching lines must not clear clipboard");
+
+      // Verify O(1) per-event work on a 500-event unmatched filtered transcript (zero quadratic scans).
+      let priorSeqReads = 0;
+      let priorTypeReads = 0;
+      const initial500 = Array.from({ length: 500 }, (_, idx) => {
+        const seqVal = idx + 1;
+        const typeVal = "output.stdout";
+        return {
+          id: `q-${seqVal}`,
+          run_id: "run-o1",
+          get seq() {
+            priorSeqReads++;
+            return seqVal;
+          },
+          get type() {
+            priorTypeReads++;
+            return typeVal;
+          },
+          timestamp: "2026-12-21T14:00:00Z",
+          summary: "ordinary output line",
+        };
+      });
+      let streamCtrlO1;
+      globalThis.fetch = async (url, initOpts) => {
+        const s = String(url);
+        if (s.includes("/api/v1/runs/run-o1/events") && s.includes("stream=1")) {
+          return {
+            ok: true,
+            status: 200,
+            body: new ReadableStream({
+              start(ctrl) {
+                streamCtrlO1 = ctrl;
+              },
+            }),
+          };
+        }
+        if (s.includes("/api/v1/runs/run-o1/events") && !s.includes("stream=1")) {
+          return { ok: true, status: 200, json: async () => initial500 };
+        }
+        if (s.includes("/api/v1/runs/run-o1/diff")) {
+          return { ok: true, status: 200, text: async () => "" };
+        }
+        if (s.includes("/api/v1/runs/run-o1/publications")) {
+          return { ok: true, status: 200, json: async () => [] };
+        }
+        if (s.includes("/api/v1/runs/run-o1") && !s.includes("stream=1")) {
+          return { ok: true, status: 200, json: async () => ({ id: "run-o1", mode: "craft", status: "running", repo: "org/repo", harness: "exec", created_at: "2026-12-21T14:00:00Z", updated_at: "2026-12-21T14:00:00Z" }) };
+        }
+        return baseFetch(url, initOpts);
+      };
+      await selectRun("run-o1", false);
+      elements.get("search-input").value = "unmatched-needle-zzz";
+      elements.get("search-input").listeners.get("input")?.();
+      assert.equal(elements.get("search-matches").textContent, "0 matches");
+      priorSeqReads = 0;
+      priorTypeReads = 0;
+      for (let i = 1; i <= 20; i++) {
+        streamCtrlO1.enqueue(enc36.encode(`event: oap-event\ndata: {"id":"n-${500 + i}","run_id":"run-o1","seq":${500 + i},"type":"output.stdout","timestamp":"2026-12-21T14:00:05Z","summary":"ordinary live line"}\n\n`));
+      }
+      await new Promise((r) => origSetTimeout(r, 25));
+      assert.equal(priorSeqReads <= 60, true, `expected O(1) prior seq reads (<=60), got ${priorSeqReads}`);
+      assert.equal(priorTypeReads, 0, `expected 0 prior type reads during live append, got ${priorTypeReads}`);
+      assert.equal(elements.get("search-matches").textContent, "0 matches");
+    } finally {
+      if (origNavigator === undefined) {
+        delete globalThis.navigator;
+      } else {
+        Object.defineProperty(globalThis, "navigator", { value: origNavigator, configurable: true });
+      }
+      if (origClipboard !== undefined && globalThis.navigator) {
+        globalThis.navigator.clipboard = origClipboard;
+      }
+      globalThis.fetch = baseFetch;
+    }
   } finally {
     resetDashboardState();
     globalThis.window = origWindow;

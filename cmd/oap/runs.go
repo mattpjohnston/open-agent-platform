@@ -130,7 +130,7 @@ func runListRunsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runsOptions)
 			runner = "-"
 		}
 		exitCol := "-"
-		if r.Status.IsTerminal() {
+		if hasKnownExitCode(r) {
 			exitCol = strconv.Itoa(r.ExitCode)
 		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -155,9 +155,21 @@ func newShowCmd(rootOpts *rootOptions) *cobra.Command {
 	return cmd
 }
 
+func isVerifyFailureSummary(summary string) bool {
+	switch strings.TrimSpace(summary) {
+	case "verification failed", "verification modified tracked files", "verification violated workspace security policy":
+		return true
+	default:
+		return false
+	}
+}
+
 func deriveVerificationStatus(run domain.Run, events []domain.Event) string {
 	if run.Status == domain.RunStatusBlocked {
 		return "blocked"
+	}
+	if run.Status == domain.RunStatusFailed && isVerifyFailureSummary(run.Summary) {
+		return "failed"
 	}
 	for i := len(events) - 1; i >= 0; i-- {
 		ev := events[i]
@@ -188,6 +200,29 @@ func deriveVerificationStatus(run domain.Run, events []domain.Event) string {
 	return "not_run"
 }
 
+func hasKnownExitCode(run domain.Run) bool {
+	if !run.Status.IsTerminal() {
+		return false
+	}
+	if run.Status == domain.RunStatusSucceeded {
+		return true
+	}
+	return run.ExitCode != 0
+}
+
+func sanitizeDisplayServerURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.RawPath = ""
+	u.Path = strings.TrimRight(u.Path, "/")
+	return strings.TrimRight(u.String(), "/")
+}
+
 func shellQuoteArg(s string) string {
 	if s == "" {
 		return "''"
@@ -214,15 +249,17 @@ func runShowCmd(cmd *cobra.Command, rootOpts *rootOptions, opts showOptions, run
 		return security.InvalidInputError("invalid run id")
 	}
 	var (
-		run         domain.Run
-		events      []domain.Event
-		patch       []byte
-		hasDiff     bool
-		diffBlocked bool
-		gates       []domain.Gate
-		viewerURL   string
+		run              domain.Run
+		events           []domain.Event
+		patch            []byte
+		hasDiff          bool
+		diffBlocked      bool
+		gates            []domain.Gate
+		viewerURL        string
+		displayServerURL string
 	)
 	if strings.TrimSpace(opts.serverURL) != "" {
+		displayServerURL = sanitizeDisplayServerURL(opts.serverURL)
 		token, terr := readOptionalEnvToken(opts.tokenEnv)
 		if terr != nil {
 			return terr
@@ -231,7 +268,7 @@ func runShowCmd(cmd *cobra.Command, rootOpts *rootOptions, opts showOptions, run
 		if err := doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, runPath, nil, &run); err != nil {
 			return err
 		}
-		events, err = fetchAllRemoteEventsPaginated(cmd.Context(), opts.serverURL, token, runPath+"/events", 0)
+		events, err = fetchAllRemoteEventsPaginated(cmd.Context(), opts.serverURL, token, runPath+"/events", 0, !run.Status.IsTerminal())
 		if err != nil {
 			return err
 		}
@@ -252,8 +289,9 @@ func runShowCmd(cmd *cobra.Command, rootOpts *rootOptions, opts showOptions, run
 		if gerr := doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, "/api/v1/gates?run_id="+url.QueryEscape(rid.String()), nil, &gates); gerr != nil {
 			return gerr
 		}
-		base := strings.TrimRight(strings.TrimSpace(opts.serverURL), "/")
-		viewerURL = base + "/runs/" + url.PathEscape(rid.String())
+		if displayServerURL != "" {
+			viewerURL = displayServerURL + "/runs/" + url.PathEscape(rid.String())
+		}
 	} else {
 		st, serr := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
 		if serr != nil {
@@ -315,7 +353,7 @@ func runShowCmd(cmd *cobra.Command, rootOpts *rootOptions, opts showOptions, run
 	info := runShowInfo{
 		Run:                run,
 		Worker:             worker,
-		ExitKnown:          run.Status.IsTerminal(),
+		ExitKnown:          hasKnownExitCode(run),
 		LatestSeq:          latestSeq,
 		ChangesStatus:      changesStatus,
 		DiffBytes:          len(patch),
@@ -375,6 +413,8 @@ func runShowCmd(cmd *cobra.Command, rootOpts *rootOptions, opts showOptions, run
 			authority := "local state dir"
 			if strings.TrimSpace(opts.serverURL) != "" {
 				authority = "control server · operator"
+			} else if action == "spawn" {
+				authority = "control server · operator (approve via --server so the live queue dispatches immediately)"
 			}
 			_, _ = fmt.Fprintf(out, "  %s    %s (%s)\n", g.ID, heading, g.Kind)
 			_, _ = fmt.Fprintf(out, "  Authority   %s\n", authority)
@@ -382,16 +422,21 @@ func runShowCmd(cmd *cobra.Command, rootOpts *rootOptions, opts showOptions, run
 				_, _ = fmt.Fprintf(out, "  Reason      %s\n", g.Reason)
 			}
 			targetArgs := ""
-			if strings.TrimSpace(opts.serverURL) != "" {
-				targetArgs = " --server " + shellQuoteArg(strings.TrimSpace(opts.serverURL))
+			if displayServerURL != "" {
+				targetArgs = " --server " + shellQuoteArg(displayServerURL)
 				if strings.TrimSpace(opts.tokenEnv) != "" {
 					targetArgs += " --token-env " + shellQuoteArg(strings.TrimSpace(opts.tokenEnv))
 				}
-			} else if strings.TrimSpace(opts.stateDir) != "" && (cmd.Flags().Changed("state-dir") || opts.stateDir != defaultStateDir()) {
+			} else if strings.TrimSpace(opts.serverURL) == "" && strings.TrimSpace(opts.stateDir) != "" && (cmd.Flags().Changed("state-dir") || opts.stateDir != defaultStateDir()) {
 				targetArgs = " --state-dir " + shellQuoteArg(opts.stateDir)
 			}
-			_, _ = fmt.Fprintf(out, "  oap gate approve %s%s\n", g.ID, targetArgs)
-			_, _ = fmt.Fprintf(out, "  oap gate reject  %s%s\n", g.ID, targetArgs)
+			if action == "spawn" && displayServerURL == "" {
+				_, _ = fmt.Fprintf(out, "  oap gate approve %s --server <url>\n", g.ID)
+				_, _ = fmt.Fprintf(out, "  oap gate reject  %s --server <url>\n", g.ID)
+			} else {
+				_, _ = fmt.Fprintf(out, "  oap gate approve %s%s\n", g.ID, targetArgs)
+				_, _ = fmt.Fprintf(out, "  oap gate reject  %s%s\n", g.ID, targetArgs)
+			}
 		}
 	}
 	return nil
@@ -544,7 +589,7 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 		return err
 	}
 	if !opts.follow || run.Status.IsTerminal() {
-		events, perr := fetchAllRemoteEventsPaginated(cmd.Context(), opts.serverURL, token, eventsPath, opts.afterSeq)
+		events, perr := fetchAllRemoteEventsPaginated(cmd.Context(), opts.serverURL, token, eventsPath, opts.afterSeq, !run.Status.IsTerminal())
 		if perr != nil {
 			return perr
 		}
@@ -646,8 +691,11 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 		case <-timer.C:
 		}
 		if streamCtx.Err() != nil {
+			if followCtx.Err() != nil {
+				break
+			}
 			var curCheck domain.Run
-			if rerr := doControlRequest(context.Background(), opts.serverURL, token, http.MethodGet, runPath, nil, &curCheck); rerr == nil && curCheck.Status.IsTerminal() {
+			if rerr := doControlRequest(followCtx, opts.serverURL, token, http.MethodGet, runPath, nil, &curCheck); rerr == nil && curCheck.Status.IsTerminal() {
 				run = curCheck
 				terminal = true
 				streamErr = nil
@@ -657,7 +705,10 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 	}
 	cancelStream()
 	<-watchDone
-	if !terminal && followCtx.Err() == nil {
+	if !terminal {
+		if followCtx.Err() != nil {
+			return nil
+		}
 		if streamErr != nil {
 			return streamErr
 		}
@@ -665,11 +716,17 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 	}
 
 	// Final paginated catch-up read so arbitrarily large transcripts (>4 MiB) never truncate.
-	tail, terr := fetchAllRemoteEventsPaginated(context.Background(), opts.serverURL, token, eventsPath, lastSeq)
+	tail, terr := fetchAllRemoteEventsPaginated(followCtx, opts.serverURL, token, eventsPath, lastSeq, false)
 	if terr != nil {
+		if followCtx.Err() != nil {
+			return nil
+		}
 		return terr
 	}
 	for _, ev := range tail {
+		if followCtx.Err() != nil {
+			return nil
+		}
 		if ev.Seq > lastSeq {
 			if eerr := emit(ev); eerr != nil {
 				return eerr
@@ -685,33 +742,57 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 	return nil
 }
 
-func fetchAllRemoteEventsPaginated(ctx context.Context, serverURL, token, eventsPath string, afterSeq int64) ([]domain.Event, error) {
-	pageSize := 32
+const remoteEventsDefaultPageSize = 256
+
+func fetchAllRemoteEventsPaginated(ctx context.Context, serverURL, token, eventsPath string, afterSeq int64, liveSnapshot bool) ([]domain.Event, error) {
+	pageSize := remoteEventsDefaultPageSize
 	out := make([]domain.Event, 0)
 	cursor := afterSeq
+	var (
+		snapshotMaxSeq    int64
+		hasSnapshotMaxSeq bool
+	)
 	for {
+		reqLimit := pageSize
+		if hasSnapshotMaxSeq && snapshotMaxSeq > cursor && snapshotMaxSeq-cursor < int64(reqLimit) {
+			reqLimit = int(snapshotMaxSeq - cursor)
+		}
 		var page []domain.Event
-		reqPath := fmt.Sprintf("%s?after_seq=%d&limit=%d", eventsPath, cursor, pageSize)
-		err := doControlRequest(ctx, serverURL, token, http.MethodGet, reqPath, nil, &page)
-		if errors.Is(err, errControlResponseTooLarge) && pageSize > 1 {
-			pageSize /= 2
+		reqPath := fmt.Sprintf("%s?after_seq=%d&limit=%d", eventsPath, cursor, reqLimit)
+		hdrs, err := doControlRequestWithHeaders(ctx, serverURL, token, http.MethodGet, reqPath, nil, &page)
+		if errors.Is(err, errControlResponseTooLarge) && reqLimit > 1 {
+			pageSize = reqLimit / 2
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
+		if liveSnapshot && !hasSnapshotMaxSeq {
+			if rawLatest := strings.TrimSpace(hdrs.Get("X-OAP-Latest-Seq")); rawLatest != "" {
+				if parsed, perr := strconv.ParseInt(rawLatest, 10, 64); perr == nil && parsed >= 0 {
+					snapshotMaxSeq = parsed
+					hasSnapshotMaxSeq = true
+				}
+			}
+		}
 		if len(page) == 0 {
 			return out, nil
 		}
 		advanced := false
+		reachedSnapshot := false
 		for _, ev := range page {
-			if ev.Seq > cursor {
-				out = append(out, ev)
-				cursor = ev.Seq
-				advanced = true
+			if ev.Seq <= cursor {
+				continue
 			}
+			if hasSnapshotMaxSeq && ev.Seq > snapshotMaxSeq {
+				reachedSnapshot = true
+				break
+			}
+			out = append(out, ev)
+			cursor = ev.Seq
+			advanced = true
 		}
-		if !advanced {
+		if !advanced || reachedSnapshot || (!hasSnapshotMaxSeq && len(page) < reqLimit) || (hasSnapshotMaxSeq && cursor >= snapshotMaxSeq) {
 			return out, nil
 		}
 	}

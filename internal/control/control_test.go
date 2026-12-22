@@ -1333,7 +1333,7 @@ func TestWorkerPreAssignCancelAndFullSteerQueue(t *testing.T) {
 
 	select {
 	case res := <-preCancelRes:
-		if res.Status != domain.RunStatusCancelled || res.ExitCode != 130 {
+		if res.Status != domain.RunStatusCancelled || res.ExitCode != 0 {
 			t.Fatalf("unexpected pre-cancel result: %+v", res)
 		}
 	case <-time.After(5 * time.Second):
@@ -1345,7 +1345,7 @@ func TestWorkerPreAssignCancelAndFullSteerQueue(t *testing.T) {
 
 	select {
 	case ev := <-steerFailedEvt:
-		if ev.Summary != "steer input queue full" {
+		if !strings.HasPrefix(ev.Summary, "steer input queue full") || ev.Metadata["steer_id"] != "s1" {
 			t.Fatalf("unexpected steer.failed event: %+v", ev)
 		}
 	case <-time.After(5 * time.Second):
@@ -1478,6 +1478,9 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 					})
 					_ = conn.Write(ctx, websocket.MessageText, steerRaw)
 				} else if msg.Type == "job_event" && msg.Event != nil && msg.Event.Type == "steer.delivered" {
+					if msg.Event.Metadata["steer_id"] != "s-nodl" {
+						t.Errorf("expected steer_id=s-nodl in steer.delivered metadata, got %+v", msg.Event)
+					}
 					sawDelivered.Store(true)
 					return
 				}

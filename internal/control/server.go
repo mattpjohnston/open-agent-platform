@@ -1567,14 +1567,24 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		// Read latestSeq before the page so a concurrent append cannot push X-OAP-Latest-Seq past a short page.
+		latestSeq, err := s.store.LatestEventSeq(r.Context(), runID)
+		if err != nil {
+			writeBoundaryError(w, err)
+			return
+		}
 		events, err := s.store.ListEventsPage(r.Context(), runID, afterSeq, limit)
 		if err != nil {
 			writeBoundaryError(w, err)
 			return
 		}
+		if len(events) > 0 && events[len(events)-1].Seq > latestSeq {
+			latestSeq = events[len(events)-1].Seq
+		}
 		if events == nil {
 			events = []domain.Event{}
 		}
+		w.Header().Set("X-OAP-Latest-Seq", strconv.FormatInt(latestSeq, 10))
 		writeControlJSON(w, http.StatusOK, events)
 		return
 	}

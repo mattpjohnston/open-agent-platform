@@ -174,7 +174,99 @@ export interface AuthMeRecord {
   csrf_token?: string;
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit, authToken?: string, csrfToken?: string): Promise<T> {
+const API_READ_TIMEOUT_MS = 7000;
+
+async function fetchReadWithIdleTimeout<T>(
+  path: string,
+  init: RequestInit,
+  outerSignal: AbortSignal | undefined,
+  parse: "json" | "text",
+  notFoundFallback?: { value: T },
+  timeoutMs = API_READ_TIMEOUT_MS,
+): Promise<T> {
+  const ctrl = new AbortController();
+  const onOuterAbort = (): void => {
+    ctrl.abort();
+  };
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      ctrl.abort();
+    } else {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectTimeout: ((err: Error) => void) | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    rejectTimeout = reject;
+  });
+  timeoutPromise.catch(() => {});
+  const resetTimer = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+      rejectTimeout?.(new Error(`request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  };
+  const raceTimeout = <R>(p: Promise<R>): Promise<R> => {
+    // Prevent unhandled rejections if the underlying fetch/read rejects after timeout wins.
+    p.catch(() => {});
+    return Promise.race([p, timeoutPromise]);
+  };
+  try {
+    resetTimer();
+    const resp = await raceTimeout(fetch(path, { ...init, signal: ctrl.signal }));
+    if (notFoundFallback !== undefined && resp.status === 404) {
+      void resp.body?.cancel?.().catch(() => {});
+      return notFoundFallback.value;
+    }
+    if (!resp.ok) {
+      void resp.body?.cancel?.().catch(() => {});
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    if (resp.body && typeof resp.body.getReader === "function") {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      try {
+        resetTimer();
+        let chunk = await raceTimeout(reader.read());
+        while (!chunk.done) {
+          if (chunk.value && chunk.value.byteLength > 0) {
+            resetTimer();
+            text += decoder.decode(chunk.value, { stream: true });
+          }
+          chunk = await raceTimeout(reader.read());
+        }
+        text += decoder.decode();
+      } catch (readErr) {
+        void reader.cancel().catch(() => {});
+        throw readErr;
+      } finally {
+        reader.releaseLock();
+      }
+      return (parse === "json" ? JSON.parse(text) : text) as T;
+    }
+    resetTimer();
+    return (await raceTimeout(parse === "json" ? resp.json() : resp.text())) as T;
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`request timed out after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    outerSignal?.removeEventListener("abort", onOuterAbort);
+  }
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit, authToken?: string, csrfToken?: string, signal?: AbortSignal): Promise<T> {
   const headers = new Headers(init?.headers ?? {});
   if (authToken) {
     headers.set("Authorization", `Bearer ${authToken}`);
@@ -185,15 +277,19 @@ async function apiFetch<T>(path: string, init?: RequestInit, authToken?: string,
   if (init?.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  const resp = await fetch(path, { ...init, credentials: "same-origin", headers });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`);
+  const isRead = !init?.method || init.method.toUpperCase() === "GET";
+  if (!isRead) {
+    const resp = await fetch(path, { ...init, credentials: "same-origin", headers, signal });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    return (await resp.json()) as T;
   }
-  return (await resp.json()) as T;
+  return fetchReadWithIdleTimeout<T>(path, { ...init, credentials: "same-origin", headers }, signal, "json");
 }
 
-export function getAuthMe(token?: string): Promise<AuthMeRecord> {
-  return apiFetch<AuthMeRecord>("/api/v1/auth/me", undefined, token);
+export function getAuthMe(token?: string, signal?: AbortSignal): Promise<AuthMeRecord> {
+  return apiFetch<AuthMeRecord>("/api/v1/auth/me", undefined, token, undefined, signal);
 }
 
 export function logoutSession(csrfToken?: string, token?: string): Promise<{ ok: boolean }> {
@@ -207,39 +303,40 @@ export function logoutSession(csrfToken?: string, token?: string): Promise<{ ok:
   );
 }
 
-export function fetchHealth(token?: string): Promise<HealthRecord> {
-  return apiFetch<HealthRecord>("/api/v1/health", undefined, token);
+export function fetchHealth(token?: string, signal?: AbortSignal): Promise<HealthRecord> {
+  return apiFetch<HealthRecord>("/api/v1/health", undefined, token, undefined, signal);
 }
 
-export function listRuns(limit = 50, token?: string): Promise<RunRecord[]> {
-  return apiFetch<RunRecord[]>(`/api/v1/runs?limit=${encodeURIComponent(String(limit))}`, undefined, token);
+export function listRuns(limit = 50, token?: string, signal?: AbortSignal): Promise<RunRecord[]> {
+  return apiFetch<RunRecord[]>(`/api/v1/runs?limit=${encodeURIComponent(String(limit))}`, undefined, token, undefined, signal);
 }
 
-export function getRun(runId: string, token?: string): Promise<RunRecord> {
-  return apiFetch<RunRecord>(`/api/v1/runs/${encodeURIComponent(runId)}`, undefined, token);
+export function getRun(runId: string, token?: string, signal?: AbortSignal): Promise<RunRecord> {
+  return apiFetch<RunRecord>(`/api/v1/runs/${encodeURIComponent(runId)}`, undefined, token, undefined, signal);
 }
 
-export function listRunEvents(runId: string, afterSeq = 0, token?: string): Promise<RunEventRecord[]> {
+export function listRunEvents(runId: string, afterSeq = 0, token?: string, signal?: AbortSignal): Promise<RunEventRecord[]> {
   return apiFetch<RunEventRecord[]>(
     `/api/v1/runs/${encodeURIComponent(runId)}/events?after_seq=${encodeURIComponent(String(afterSeq))}`,
     undefined,
     token,
+    undefined,
+    signal,
   );
 }
 
-export async function getRunDiff(runId: string, token?: string): Promise<string> {
+export async function getRunDiff(runId: string, token?: string, signal?: AbortSignal): Promise<string> {
   const headers = new Headers();
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/diff`, { credentials: "same-origin", headers });
-  if (resp.status === 404) {
-    return "";
-  }
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`);
-  }
-  return resp.text();
+  return fetchReadWithIdleTimeout<string>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/diff`,
+    { credentials: "same-origin", headers },
+    signal,
+    "text",
+    { value: "" },
+  );
 }
 
 export function sendSteer(runId: string, author: string, content: string, token?: string, csrfToken?: string): Promise<unknown> {
@@ -284,31 +381,27 @@ export async function cancelRun(runId: string, token?: string, csrfToken?: strin
   };
 }
 
-export async function listRunPublications(runId: string, token?: string): Promise<PublicationRecord[]> {
+export async function listRunPublications(runId: string, token?: string, signal?: AbortSignal): Promise<PublicationRecord[]> {
   const headers = new Headers();
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/publications`, {
-    credentials: "same-origin",
-    headers,
-  });
-  if (resp.status === 404) {
-    return [];
-  }
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`);
-  }
-  return (await resp.json()) as PublicationRecord[];
+  return fetchReadWithIdleTimeout<PublicationRecord[]>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/publications`,
+    { credentials: "same-origin", headers },
+    signal,
+    "json",
+    { value: [] },
+  );
 }
 
-export function listGates(runId?: string, token?: string): Promise<GateRecord[]> {
+export function listGates(runId?: string, token?: string, signal?: AbortSignal): Promise<GateRecord[]> {
   const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
-  return apiFetch<GateRecord[]>(`/api/v1/gates${query}`, undefined, token);
+  return apiFetch<GateRecord[]>(`/api/v1/gates${query}`, undefined, token, undefined, signal);
 }
 
-export function getGateStats(token?: string): Promise<GateStatsRecord> {
-  return apiFetch<GateStatsRecord>("/api/v1/gates/stats", undefined, token);
+export function getGateStats(token?: string, signal?: AbortSignal): Promise<GateStatsRecord> {
+  return apiFetch<GateStatsRecord>("/api/v1/gates/stats", undefined, token, undefined, signal);
 }
 
 export function resolveGate(
@@ -330,47 +423,43 @@ export function resolveGate(
   );
 }
 
-export function listAllPublications(token?: string): Promise<PublicationRecord[]> {
-  return apiFetch<PublicationRecord[]>("/api/v1/publications", undefined, token);
+export function listAllPublications(token?: string, signal?: AbortSignal): Promise<PublicationRecord[]> {
+  return apiFetch<PublicationRecord[]>("/api/v1/publications", undefined, token, undefined, signal);
 }
 
-export function listSchedules(token?: string): Promise<ScheduleRecord[]> {
-  return apiFetch<ScheduleRecord[]>("/api/v1/schedules", undefined, token);
+export function listSchedules(token?: string, signal?: AbortSignal): Promise<ScheduleRecord[]> {
+  return apiFetch<ScheduleRecord[]>("/api/v1/schedules", undefined, token, undefined, signal);
 }
 
-export function listWorkers(token?: string): Promise<WorkerRecord[]> {
-  return apiFetch<WorkerRecord[]>("/api/v1/workers", undefined, token);
+export function listWorkers(token?: string, signal?: AbortSignal): Promise<WorkerRecord[]> {
+  return apiFetch<WorkerRecord[]>("/api/v1/workers", undefined, token, undefined, signal);
 }
 
-export function listBenchmarks(runId?: string, limit = 50, token?: string): Promise<BenchReportRecord[]> {
+export function listBenchmarks(runId?: string, limit = 50, token?: string, signal?: AbortSignal): Promise<BenchReportRecord[]> {
   const params = new URLSearchParams();
   params.set("limit", String(limit));
   if (runId) {
     params.set("run_id", runId);
   }
-  return apiFetch<BenchReportRecord[]>(`/api/v1/benchmarks?${params.toString()}`, undefined, token);
+  return apiFetch<BenchReportRecord[]>(`/api/v1/benchmarks?${params.toString()}`, undefined, token, undefined, signal);
 }
 
-export function getBenchmark(benchId: string, token?: string): Promise<BenchReportRecord> {
-  return apiFetch<BenchReportRecord>(`/api/v1/benchmarks/${encodeURIComponent(benchId)}`, undefined, token);
+export function getBenchmark(benchId: string, token?: string, signal?: AbortSignal): Promise<BenchReportRecord> {
+  return apiFetch<BenchReportRecord>(`/api/v1/benchmarks/${encodeURIComponent(benchId)}`, undefined, token, undefined, signal);
 }
 
-export async function getBenchVariantDiff(benchId: string, variant: string, token?: string): Promise<string> {
+export async function getBenchVariantDiff(benchId: string, variant: string, token?: string, signal?: AbortSignal): Promise<string> {
   const headers = new Headers();
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const resp = await fetch(
+  return fetchReadWithIdleTimeout<string>(
     `/api/v1/benchmarks/${encodeURIComponent(benchId)}/variants/${encodeURIComponent(variant)}/diff`,
     { credentials: "same-origin", headers },
+    signal,
+    "text",
+    { value: "" },
   );
-  if (resp.status === 404) {
-    return "";
-  }
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`);
-  }
-  return resp.text();
 }
 
 export async function streamRunEvents(
@@ -388,57 +477,91 @@ export async function streamRunEvents(
     headers.set("Authorization", `Bearer ${token}`);
   }
   const url = `${baseUrl}/api/v1/runs/${encodeURIComponent(runId)}/events?stream=1&after_seq=${encodeURIComponent(String(afterSeq))}`;
-  const resp = await fetch(url, { credentials: "same-origin", headers, signal });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`);
-  }
-  if (!resp.body) {
-    throw new Error("missing response body for event stream");
-  }
-  onOpen?.();
-
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  const processBlock = (rawBlock: string): void => {
-    const lines = rawBlock.split(/\r?\n/);
-    let eventName = "message";
-    const dataLines: string[] = [];
-    for (const line of lines) {
-      if (line === "" || line.startsWith(":")) {
-        continue;
-      }
-      if (line.startsWith("event:")) {
-        eventName = line.slice("event:".length).trim();
-      } else if (line.startsWith("data:")) {
-        dataLines.push(line.slice("data:".length).trimStart());
-      }
-    }
-    if (eventName !== "oap-event" || dataLines.length === 0) {
-      return;
-    }
-    const parsed = JSON.parse(dataLines.join("\n")) as RunEventRecord;
-    onEvent(parsed);
+  const connectCtrl = new AbortController();
+  const onOuterAbort = (): void => {
+    connectCtrl.abort();
   };
-
-  let chunk = await reader.read();
-  while (!chunk.done) {
-    buffer += decoder.decode(chunk.value, { stream: true });
-    let splitMatch = /\r?\n\r?\n/.exec(buffer);
-    while (splitMatch !== null) {
-      const block = buffer.slice(0, splitMatch.index);
-      buffer = buffer.slice(splitMatch.index + splitMatch[0].length);
-      if (block.trim() !== "") {
-        processBlock(block);
-      }
-      splitMatch = /\r?\n\r?\n/.exec(buffer);
-    }
-    chunk = await reader.read();
+  if (signal.aborted) {
+    connectCtrl.abort();
+  } else {
+    signal.addEventListener("abort", onOuterAbort, { once: true });
   }
+  let connectTimedOut = false;
+  let connectTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+    connectTimedOut = true;
+    connectCtrl.abort();
+  }, API_READ_TIMEOUT_MS);
+  try {
+    let resp: Response;
+    try {
+      resp = await fetch(url, { credentials: "same-origin", headers, signal: connectCtrl.signal });
+    } catch (err) {
+      if (connectTimedOut) {
+        throw new Error(`request timed out after ${API_READ_TIMEOUT_MS}ms`);
+      }
+      throw err;
+    } finally {
+      if (connectTimer !== undefined) {
+        clearTimeout(connectTimer);
+        connectTimer = undefined;
+      }
+    }
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    if (!resp.body) {
+      throw new Error("missing response body for event stream");
+    }
+    onOpen?.();
 
-  buffer += decoder.decode();
-  if (buffer.trim() !== "") {
-    processBlock(buffer);
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    const processBlock = (rawBlock: string): void => {
+      const lines = rawBlock.split(/\r?\n/);
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const line of lines) {
+        if (line === "" || line.startsWith(":")) {
+          continue;
+        }
+        if (line.startsWith("event:")) {
+          eventName = line.slice("event:".length).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice("data:".length).trimStart());
+        }
+      }
+      if (eventName !== "oap-event" || dataLines.length === 0) {
+        return;
+      }
+      const parsed = JSON.parse(dataLines.join("\n")) as RunEventRecord;
+      onEvent(parsed);
+    };
+
+    let chunk = await reader.read();
+    while (!chunk.done) {
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let splitMatch = /\r?\n\r?\n/.exec(buffer);
+      while (splitMatch !== null) {
+        const block = buffer.slice(0, splitMatch.index);
+        buffer = buffer.slice(splitMatch.index + splitMatch[0].length);
+        if (block.trim() !== "") {
+          processBlock(block);
+        }
+        splitMatch = /\r?\n\r?\n/.exec(buffer);
+      }
+      chunk = await reader.read();
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim() !== "") {
+      processBlock(buffer);
+    }
+  } finally {
+    if (connectTimer !== undefined) {
+      clearTimeout(connectTimer);
+    }
+    signal.removeEventListener("abort", onOuterAbort);
   }
 }

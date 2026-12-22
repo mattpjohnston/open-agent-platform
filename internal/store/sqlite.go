@@ -1483,6 +1483,21 @@ func (s *SQLiteStore) ListEventsPage(ctx context.Context, runID string, afterSeq
 	return out, nil
 }
 
+// LatestEventSeq returns the highest persisted event sequence for runID (0 when none exist).
+func (s *SQLiteStore) LatestEventSeq(ctx context.Context, runID string) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return 0, err
+	}
+	var latest int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id=?`, runID).Scan(&latest); err != nil {
+		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query latest event seq")
+	}
+	return latest, nil
+}
+
 // SaveDiff checks patch against SecretBackstop, stores it in SQLite, and writes
 // <stateDir>/runs/<runID>/diff.patch atomically with mode 0o600.
 func (s *SQLiteStore) SaveDiff(ctx context.Context, runID string, patch []byte) error {
