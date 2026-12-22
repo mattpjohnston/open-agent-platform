@@ -1,6 +1,6 @@
 //go:build !headless
 
-// Package ui embeds the static TypeScript + WASM session viewer assets into the oap binary.
+// Package ui embeds the static TypeScript session viewer assets and bundled Paper Mono font into the oap binary.
 package ui
 
 import (
@@ -14,7 +14,7 @@ import (
 //go:embed dist
 var embeddedAssets embed.FS
 
-// NewHandler serves the embedded session viewer UI and WASM assets with strict security headers.
+// NewHandler serves the embedded session viewer UI assets with strict security headers.
 func NewHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w.Header())
@@ -79,12 +79,14 @@ func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, embeddedPath, con
 
 func contentTypeForAsset(assetPath string) string {
 	switch path.Ext(assetPath) {
-	case ".wasm":
-		return "application/wasm"
 	case ".js", ".mjs":
 		return "application/javascript; charset=utf-8"
 	case ".css":
 		return "text/css; charset=utf-8"
+	case ".woff2":
+		return "font/woff2"
+	case ".txt":
+		return "text/plain; charset=utf-8"
 	case ".html":
 		return "text/html; charset=utf-8"
 	case ".json":
@@ -95,7 +97,7 @@ func contentTypeForAsset(assetPath string) string {
 }
 
 func setSecurityHeaders(h http.Header) {
-	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")

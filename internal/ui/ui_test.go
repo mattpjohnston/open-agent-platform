@@ -31,25 +31,39 @@ func TestEmbeddedUIServesViewerAssetsAndSecurityHeaders(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), "/assets/app.js") {
 			t.Fatalf("%s missing app.js reference", route)
 		}
+		csp := rec.Header().Get("Content-Security-Policy")
 		if rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
 			rec.Header().Get("X-Frame-Options") != "DENY" ||
-			!strings.Contains(rec.Header().Get("Content-Security-Policy"), "'wasm-unsafe-eval'") {
+			!strings.Contains(csp, "script-src 'self'") ||
+			!strings.Contains(csp, "font-src 'self'") ||
+			strings.Contains(csp, "wasm-unsafe-eval") {
 			t.Fatalf("%s missing required security headers: %v", route, rec.Header())
 		}
 	}
 
-	// WASM binary starts with \x00asm magic bytes and uses application/wasm MIME type.
-	wasmReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/assets/viewer.wasm", nil)
-	wasmRec := httptest.NewRecorder()
-	handler.ServeHTTP(wasmRec, wasmReq)
-	if wasmRec.Code != http.StatusOK {
-		t.Fatalf("/assets/viewer.wasm returned %d", wasmRec.Code)
+	// Retired WASM assets must return 404.
+	for _, retired := range []string{"/assets/viewer.wasm", "/assets/wasm.js"} {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, retired, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for retired asset %s, got %d", retired, rec.Code)
+		}
 	}
-	if ct := wasmRec.Header().Get("Content-Type"); ct != "application/wasm" {
-		t.Fatalf("unexpected wasm Content-Type: %q", ct)
+
+	// Self-hosted Paper Mono WOFF2 font and SIL OFL license are served from 'self'.
+	fontReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/assets/paper.woff2", nil)
+	fontRec := httptest.NewRecorder()
+	handler.ServeHTTP(fontRec, fontReq)
+	if fontRec.Code != http.StatusOK || fontRec.Header().Get("Content-Type") != "font/woff2" || !bytes.HasPrefix(fontRec.Body.Bytes(), []byte("wOF2")) {
+		t.Fatalf("unexpected paper.woff2 response: code=%d ct=%q len=%d", fontRec.Code, fontRec.Header().Get("Content-Type"), fontRec.Body.Len())
 	}
-	if !bytes.HasPrefix(wasmRec.Body.Bytes(), []byte("\x00asm")) {
-		t.Fatalf("viewer.wasm missing WASM magic header")
+
+	oflReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/assets/OFL.txt", nil)
+	oflRec := httptest.NewRecorder()
+	handler.ServeHTTP(oflRec, oflReq)
+	if oflRec.Code != http.StatusOK || !strings.Contains(oflRec.Header().Get("Content-Type"), "text/plain") || !strings.Contains(oflRec.Body.String(), "SIL OPEN FONT LICENSE") {
+		t.Fatalf("unexpected OFL.txt response: code=%d ct=%q", oflRec.Code, oflRec.Header().Get("Content-Type"))
 	}
 
 	// Compiled JS & CSS assets resolve cleanly.
@@ -58,7 +72,7 @@ func TestEmbeddedUIServesViewerAssetsAndSecurityHeaders(t *testing.T) {
 		ct   string
 	}{
 		{"/assets/app.js", "application/javascript"},
-		{"/assets/wasm.js", "application/javascript"},
+		{"/assets/text.js", "application/javascript"},
 		{"/assets/api.js", "application/javascript"},
 		{"/assets/styles.css", "text/css"},
 	} {

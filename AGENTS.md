@@ -31,6 +31,8 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 
 ## Agent judgment (beyond mechanical tools)
 
+- In the session viewer, keep the run, worker and selection visible as output arrives. Follow the tail only while the reader is there. Use proportional text for explanations and Paper Mono as the reference for times, identifiers and output. Test optional duospacing on short activity summaries only. Preserve literal spacing, punctuation and copy behaviour in commands, logs and diffs. Keep routine activity neutral and pair exceptions with text.
+
 - Design deep modules with narrow interfaces; make illegal states unrepresentable with refinement types.
 - Delete dead code and legacy patterns immediately so agents never copy stale idioms.
 - Write behavioral, contract, differential, or property tests (avoid brittle mocks); run `go run ./tools/codemod --apply` for repo-wide AST refactors.

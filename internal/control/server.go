@@ -41,8 +41,10 @@ type apiPrincipalContextKey struct{}
 
 const (
 	oapFlowCookieName    = "oap_oidc_flow"
+	oapReturnCookieName  = "oap_oidc_return"
 	oapSessionCookieName = "oap_session"
 	oapCSRFHeaderName    = "X-OAP-CSRF"
+	maxViewerAnchorSeq   = 1_000_000_000
 )
 
 // TokenVerifier validates an inbound operator bearer JWT and returns the authenticated principal.
@@ -747,6 +749,55 @@ func (s *Server) setOIDCCookie(w http.ResponseWriter, r *http.Request, name, val
 	http.SetCookie(w, cookie)
 }
 
+func sanitizeViewerReturnTarget(rawNext, rawSeq string) string {
+	candidate := strings.TrimSpace(rawNext)
+	if candidate == "" || !strings.HasPrefix(candidate, "/") || strings.HasPrefix(candidate, "//") || strings.ContainsRune(candidate, '\\') {
+		return "/"
+	}
+	pathPart := candidate
+	fragSeq := ""
+	if idx := strings.IndexByte(candidate, '#'); idx >= 0 {
+		pathPart = candidate[:idx]
+		frag := candidate[idx+1:]
+		if strings.HasPrefix(frag, "seq=") {
+			fragSeq = strings.TrimPrefix(frag, "seq=")
+		} else if frag != "" {
+			return "/"
+		}
+	}
+	if strings.ContainsRune(pathPart, '?') {
+		return "/"
+	}
+	switch {
+	case strings.HasPrefix(pathPart, "/runs/"):
+		id := strings.TrimPrefix(pathPart, "/runs/")
+		rid, err := domain.NewRunID(id)
+		if err != nil {
+			return "/"
+		}
+		seqRaw := strings.TrimSpace(rawSeq)
+		if seqRaw == "" {
+			seqRaw = strings.TrimSpace(fragSeq)
+		}
+		if seqRaw != "" {
+			seq, perr := strconv.ParseInt(seqRaw, 10, 64)
+			if perr == nil && seq > 0 && seq <= maxViewerAnchorSeq {
+				return "/runs/" + rid.String() + "#seq=" + strconv.FormatInt(seq, 10)
+			}
+		}
+		return "/runs/" + rid.String()
+	case strings.HasPrefix(pathPart, "/benchmarks/"):
+		id := strings.TrimPrefix(pathPart, "/benchmarks/")
+		bid, err := domain.NewBenchID(id)
+		if err != nil {
+			return "/"
+		}
+		return "/benchmarks/" + bid.String()
+	default:
+		return "/"
+	}
+}
+
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if s.cfg.BrowserAuth == nil {
@@ -759,6 +810,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setOIDCCookie(w, r, oapFlowCookieName, flowCookie, "/auth/callback", 600)
+	if ret := sanitizeViewerReturnTarget(r.URL.Query().Get("next"), r.URL.Query().Get("seq")); ret != "/" {
+		s.setOIDCCookie(w, r, oapReturnCookieName, url.QueryEscape(ret), "/auth/callback", 600)
+	} else {
+		s.setOIDCCookie(w, r, oapReturnCookieName, "", "/auth/callback", -1)
+	}
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
@@ -769,6 +825,13 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setOIDCCookie(w, r, oapFlowCookieName, "", "/auth/callback", -1)
+	returnTarget := "/"
+	if rc, err := r.Cookie(oapReturnCookieName); err == nil && rc.Value != "" {
+		if decoded, uerr := url.QueryUnescape(rc.Value); uerr == nil {
+			returnTarget = sanitizeViewerReturnTarget(decoded, "")
+		}
+	}
+	s.setOIDCCookie(w, r, oapReturnCookieName, "", "/auth/callback", -1)
 
 	flowVal := ""
 	if c, err := r.Cookie(oapFlowCookieName); err == nil {
@@ -784,7 +847,7 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setOIDCCookie(w, r, oapSessionCookieName, sessCookie, "/", s.cfg.BrowserAuth.SessionMaxAgeSeconds())
 	s.recordAudit("", principal.Subject, "control.auth.login", "allow", "oidc browser session established")
-	http.Redirect(w, r, "/", http.StatusFound)
+	http.Redirect(w, r, returnTarget, http.StatusFound)
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -1504,14 +1567,24 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		// Read latestSeq before the page so a concurrent append cannot push X-OAP-Latest-Seq past a short page.
+		latestSeq, err := s.store.LatestEventSeq(r.Context(), runID)
+		if err != nil {
+			writeBoundaryError(w, err)
+			return
+		}
 		events, err := s.store.ListEventsPage(r.Context(), runID, afterSeq, limit)
 		if err != nil {
 			writeBoundaryError(w, err)
 			return
 		}
+		if len(events) > 0 && events[len(events)-1].Seq > latestSeq {
+			latestSeq = events[len(events)-1].Seq
+		}
 		if events == nil {
 			events = []domain.Event{}
 		}
+		w.Header().Set("X-OAP-Latest-Seq", strconv.FormatInt(latestSeq, 10))
 		writeControlJSON(w, http.StatusOK, events)
 		return
 	}
@@ -1763,7 +1836,7 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 	if wc != nil && !closing && leaseID != "" && leaseID != "reserving" {
 		if perr := s.pumpWorkerSteersLocked(wc.ctx, wc, runID, leaseID); perr == nil {
 			if win := wc.steerWindow[runID]; win != nil && win.sentSeq >= msg.Seq {
-				auditDetail = "delivered"
+				auditDetail = "sent_to_worker"
 			} else {
 				auditDetail = "queued_backpressure"
 			}

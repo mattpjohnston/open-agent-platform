@@ -759,7 +759,7 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 						RunID:      job.RunID,
 						LeaseID:    job.LeaseID,
 						Status:     domain.RunStatusCancelled,
-						ExitCode:   130,
+						ExitCode:   0,
 						Summary:    "cancelled",
 						FinishedAt: time.Now().UTC(),
 					},
@@ -856,10 +856,12 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 							w.signalOutbox()
 						}
 					}
+					summary, meta := steerEventSummaryAndMetadata("steer input queue full", *msg.Steer)
 					w.enqueueLeaseEvent(sessCtx, lease, domain.Event{
-						RunID:   msg.Steer.RunID,
-						Type:    "steer.failed",
-						Summary: "steer input queue full",
+						RunID:    msg.Steer.RunID,
+						Type:     "steer.failed",
+						Summary:  summary,
+						Metadata: meta,
 					}, false)
 				}
 			}
@@ -880,6 +882,24 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 	}
 }
 
+func steerEventSummaryAndMetadata(base string, msg domain.SteerMessage) (string, map[string]string) {
+	summary := base
+	var meta map[string]string
+	if msg.Seq > 0 {
+		summary = fmt.Sprintf("%s (steer_seq=%d)", base, msg.Seq)
+		meta = map[string]string{
+			"steer_seq": strconv.FormatInt(msg.Seq, 10),
+		}
+	}
+	if id := strings.TrimSpace(msg.ID); id != "" {
+		if meta == nil {
+			meta = map[string]string{}
+		}
+		meta["steer_id"] = id
+	}
+	return summary, meta
+}
+
 func (w *Worker) executeAssignedJob(
 	jobCtx context.Context,
 	lease *workerLease,
@@ -896,7 +916,7 @@ func (w *Worker) executeAssignedJob(
 			RunID:      job.RunID,
 			LeaseID:    job.LeaseID,
 			Status:     domain.RunStatusCancelled,
-			ExitCode:   130,
+			ExitCode:   0,
 			Summary:    "cancelled",
 			FinishedAt: time.Now().UTC(),
 		})
@@ -930,11 +950,15 @@ func (w *Worker) executeAssignedJob(
 	exec, err := w.cfg.Executor.StartJob(jobCtx, job)
 	if err != nil {
 		status, summary := classifyJobFailure(0, jobCtx.Err(), err, "worker failed to start job")
+		startExitCode := 1
+		if status == domain.RunStatusCancelled {
+			startExitCode = 0
+		}
 		w.completeLease(lease, JobResult{
 			RunID:      job.RunID,
 			LeaseID:    job.LeaseID,
 			Status:     status,
-			ExitCode:   1,
+			ExitCode:   startExitCode,
 			Summary:    summary,
 			FinishedAt: time.Now().UTC(),
 		})
@@ -971,10 +995,12 @@ func (w *Worker) executeAssignedJob(
 						}
 					}
 					if steerCtx.Err() == nil {
+						summary, meta := steerEventSummaryAndMetadata("failed delivering steer input", msg)
 						w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
-							RunID:   job.RunID,
-							Type:    "steer.failed",
-							Summary: "failed delivering steer input",
+							RunID:    job.RunID,
+							Type:     "steer.failed",
+							Summary:  summary,
+							Metadata: meta,
 						}, true)
 					}
 				} else {
@@ -1008,10 +1034,12 @@ func (w *Worker) executeAssignedJob(
 							w.signalOutbox()
 						}
 					}
+					summary, meta := steerEventSummaryAndMetadata("delivered steer input to stdin", msg)
 					w.enqueueLeaseEvent(jobCtx, lease, domain.Event{
-						RunID:   job.RunID,
-						Type:    "steer.delivered",
-						Summary: "delivered steer input to stdin",
+						RunID:    job.RunID,
+						Type:     "steer.delivered",
+						Summary:  summary,
+						Metadata: meta,
 					}, true)
 				}
 			case <-steerCtx.Done():
@@ -1525,6 +1553,12 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 					} else {
 						summary = "verification modified tracked files"
 					}
+					execHandle.emitEvent(domain.Event{
+						RunID:     execHandle.runID,
+						Type:      "verify.failed",
+						Timestamp: time.Now().UTC(),
+						Summary:   summary,
+					})
 				}
 			}
 		}

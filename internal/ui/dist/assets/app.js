@@ -1,19 +1,32 @@
 import { cancelRun, fetchHealth, getAuthMe, getBenchmark, getBenchVariantDiff, getGateStats, getRun, getRunDiff, listBenchmarks, listGates, listRunEvents, listRunPublications, listAllPublications, listRuns, listSchedules, listWorkers, logoutSession, resolveGate, sendSteer, streamRunEvents, } from "./api.js";
-import { createFallbackEngine, loadWasmViewer } from "./wasm.js";
-let engine = createFallbackEngine();
+import { createViewerTextEngine } from "./text.js";
+let engine = createViewerTextEngine();
 let selectedRunId = "";
 let selectedRunRecord;
 let selectedBenchId = "";
 let lastBenchRender;
 let sessionCSRFToken = "";
 const AUTH_REQUIRED_NOTICE = "Authentication required — sign in or enter a control API token";
+const MAX_ANCHOR_SEQ = 1_000_000_000;
+const FLEET_REFRESH_INTERVAL_MS = 8000;
 function isHTTP401(err) {
     return String(err).includes("HTTP 401");
 }
 function handleUnauthorized() {
+    const needsAuthDiscovery = authSyncPending;
     sessionStorage.removeItem("oap_api_token");
-    resetDashboardState();
+    // Preserve deep-linked route and event cursor across auth failures while clearing all
+    // account-scoped data, tokens, role, scope, and controls.
+    publicationScope = "run";
+    updatePubScopeToggle();
+    resetDashboardDOMAndAuth(true);
+    updateOIDCLoginLinkHref();
     setStatusNotice(AUTH_REQUIRED_NOTICE);
+    if (needsAuthDiscovery) {
+        authSyncPending = true;
+        authOnlyRetry = true;
+        startFleetPolling();
+    }
 }
 let lastOIDCLoginEnabled = false;
 let currentRole = "viewer";
@@ -23,7 +36,45 @@ let renderedPendingGateCards = new Map();
 const gateNoteDrafts = new Map();
 let lastRenderedRuns = [];
 let events = [];
+const knownEventSeqs = new Set();
+let lastVerifyEvent;
+function isVerifyEventType(evType) {
+    return (evType === "verify.failed" ||
+        evType === "verify.finished" ||
+        evType === "verify.started" ||
+        evType === "verify.output");
+}
+function setEvents(next) {
+    events = next;
+    knownEventSeqs.clear();
+    lastVerifyEvent = undefined;
+    for (const ev of next) {
+        knownEventSeqs.add(ev.seq);
+        if (isVerifyEventType(ev.type) && (!lastVerifyEvent || ev.seq >= lastVerifyEvent.seq)) {
+            lastVerifyEvent = ev;
+        }
+    }
+}
+function appendEventIfNew(ev) {
+    if (knownEventSeqs.has(ev.seq)) {
+        return false;
+    }
+    knownEventSeqs.add(ev.seq);
+    events.push(ev);
+    if (isVerifyEventType(ev.type) && (!lastVerifyEvent || ev.seq >= lastVerifyEvent.seq)) {
+        lastVerifyEvent = ev;
+    }
+    return true;
+}
 let streamAbort = null;
+let fleetPollTimer;
+let fleetPollAbort = null;
+let fleetPollInFlight = false;
+let fleetPollGeneration = 0;
+let lastRenderedMetaKey = "";
+let initialRefreshPending = false;
+let authSyncPending = false;
+let authOnlyRetry = false;
 let selectGeneration = 0;
 let benchGeneration = 0;
 let refreshGeneration = 0;
@@ -32,11 +83,70 @@ let credentialGeneration = 0;
 let pubScopeGeneration = 0;
 let selectLoadingRunId = "";
 let selectLoadingKnownTerminal = false;
+let benchLoadingId = "";
+let benchStaleRetryId = "";
 let hasConfirmedDetailsForRunId = "";
 let terminalDetailsPendingRunId = "";
 let lastRenderedPublicationsScope = "";
 let lastRenderedPublicationsRunId = "";
 let selectCompletedGeneration = 0;
+let targetEventSeq = 0;
+let anchoredSeq = 0;
+let renderedTranscriptRunId = "";
+let renderedTranscriptFilter = "";
+let renderedEventCount = 0;
+let renderedLastEventSeq = 0;
+let renderedTranscriptMatchCount = 0;
+const renderedEventNodes = new Map();
+let followingTail = true;
+let unseenTailCount = 0;
+let lastGapAfterSeq = -1;
+let fleetSyncedAt;
+let selectedRunSyncedAt;
+let streamSyncedAt;
+let fleetStale = false;
+let fleetStaleReason = "";
+let selectedRunStale = false;
+let selectedRunRetryable = false;
+let selectedRunStaleReason = "";
+let streamStale = false;
+let streamStaleReason = "";
+let streamStopped = false;
+let runNoticeActive = false;
+let selectedRunStaleLabel = "";
+function isConnectionStale() {
+    return fleetStale || selectedRunStale || streamStale;
+}
+function displaySyncedAt() {
+    if (selectedRunStale) {
+        return selectedRunSyncedAt;
+    }
+    if (streamStale) {
+        return streamSyncedAt ?? selectedRunSyncedAt;
+    }
+    if (fleetStale) {
+        return fleetSyncedAt;
+    }
+    const stamps = [fleetSyncedAt, selectedRunSyncedAt, streamSyncedAt].filter((d) => d !== undefined);
+    if (stamps.length === 0) {
+        return undefined;
+    }
+    stamps.sort((a, b) => b.getTime() - a.getTime());
+    return stamps[0];
+}
+function currentStaleReason() {
+    const parts = [];
+    if (selectedRunStale && selectedRunStaleReason) {
+        parts.push(selectedRunStaleReason);
+    }
+    if (streamStale && streamStaleReason) {
+        parts.push(streamStaleReason);
+    }
+    if (fleetStale && fleetStaleReason) {
+        parts.push(fleetStaleReason);
+    }
+    return parts.join("; ") || "disconnected";
+}
 const knownRunStates = new Map();
 const knownGates = new Map();
 const knownResolvedGates = new Map();
@@ -67,22 +177,340 @@ function parseBenchRoute() {
     const match = /^\/benchmarks\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$/.exec(window.location.pathname);
     return match ? match[1] : "";
 }
-function setRunRoute(runId) {
-    const target = runId ? `/runs/${encodeURIComponent(runId)}` : "/";
-    if (window.location.pathname !== target) {
-        window.history.pushState({ runId }, "", target);
+function parseEventSeqHash() {
+    const hash = typeof window !== "undefined" ? (window.location?.hash ?? "") : "";
+    const match = /^#seq=([1-9][0-9]{0,9})$/.exec(hash);
+    if (!match) {
+        return 0;
     }
+    const seq = Number(match[1]);
+    return Number.isSafeInteger(seq) && seq > 0 && seq <= MAX_ANCHOR_SEQ ? seq : 0;
+}
+function canonicalRunURL(runId, seq = 0) {
+    const origin = typeof window !== "undefined" ? (window.location?.origin ?? "") : "";
+    const hash = seq > 0 && seq <= MAX_ANCHOR_SEQ ? `#seq=${seq}` : "";
+    return `${origin}/runs/${encodeURIComponent(runId)}${hash}`;
+}
+function canonicalCurrentURL() {
+    const origin = typeof window !== "undefined" ? (window.location?.origin ?? "") : "";
+    if (selectedRunId) {
+        return canonicalRunURL(selectedRunId, anchoredSeq || targetEventSeq);
+    }
+    if (selectedBenchId) {
+        return `${origin}/benchmarks/${encodeURIComponent(selectedBenchId)}`;
+    }
+    return `${origin}/`;
+}
+function formatClockTime(raw) {
+    if (!raw) {
+        return "";
+    }
+    const d = raw instanceof Date ? raw : new Date(raw);
+    if (Number.isNaN(d.getTime())) {
+        return "";
+    }
+    return d.toISOString().slice(11, 19);
+}
+function updateOIDCLoginLinkHref() {
+    const loginLink = document.getElementById("oidc-login-link");
+    if (!loginLink) {
+        return;
+    }
+    const routeBench = typeof window !== "undefined" ? parseBenchRoute() : "";
+    const routeRun = typeof window !== "undefined" ? parseRunRoute() : "";
+    const activeBench = routeBench || (!routeRun ? selectedBenchId : "");
+    const activeRun = routeRun || (!routeBench ? selectedRunId : "");
+    if (activeBench) {
+        loginLink.href = `/auth/login?next=${encodeURIComponent(`/benchmarks/${activeBench}`)}`;
+        return;
+    }
+    if (activeRun) {
+        const params = new URLSearchParams();
+        params.set("next", `/runs/${activeRun}`);
+        const seq = anchoredSeq || targetEventSeq;
+        if (seq > 0) {
+            params.set("seq", String(seq));
+        }
+        loginLink.href = `/auth/login?${params.toString()}`;
+        return;
+    }
+    loginLink.href = "/auth/login";
+}
+function setRunRoute(runId, seq = 0) {
+    const hash = runId && seq > 0 && seq <= MAX_ANCHOR_SEQ ? `#seq=${seq}` : "";
+    const target = runId ? `/runs/${encodeURIComponent(runId)}${hash}` : "/";
+    const current = `${window.location.pathname}${window.location.hash ?? ""}`;
+    if (current !== target) {
+        window.history.pushState({ runId, seq }, "", target);
+    }
+    updateOIDCLoginLinkHref();
 }
 function setBenchRoute(benchId) {
     const target = benchId ? `/benchmarks/${encodeURIComponent(benchId)}` : "/";
     if (window.location.pathname !== target) {
         window.history.pushState({ benchId }, "", target);
     }
+    updateOIDCLoginLinkHref();
 }
-function setStatusNotice(text) {
+function setStatusNotice(text, stale = false, isRunNotice = false) {
+    runNoticeActive = isRunNotice;
     const banner = document.getElementById("status-notice");
     if (banner) {
         banner.textContent = text;
+        banner.className = stale ? "notice stale-banner" : "notice";
+    }
+}
+function startFleetPolling() {
+    if (fleetPollTimer !== undefined || typeof window === "undefined" || typeof window.setInterval !== "function") {
+        return;
+    }
+    fleetPollTimer = window.setInterval(() => {
+        void pollFleetTick();
+    }, FLEET_REFRESH_INTERVAL_MS);
+}
+async function pollFleetTick() {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+    }
+    if (fleetPollInFlight) {
+        return;
+    }
+    const tok = getToken();
+    const credGen = credentialGeneration;
+    const refreshGenAtStart = refreshGeneration;
+    const startRunId = selectedRunId;
+    const startRunGen = selectGeneration;
+    const startSelectCompletedGen = selectCompletedGeneration;
+    const startBenchId = selectedBenchId;
+    const startBenchGen = benchGeneration;
+    const pollGen = ++fleetPollGeneration;
+    const pollAbort = new AbortController();
+    fleetPollAbort = pollAbort;
+    fleetPollInFlight = true;
+    try {
+        if (authOnlyRetry) {
+            await syncAuthState(pollAbort.signal);
+            if (credGen === credentialGeneration && pollGen === fleetPollGeneration && !authSyncPending) {
+                authOnlyRetry = false;
+                stopFleetPolling();
+            }
+            return;
+        }
+        if (initialRefreshPending) {
+            await refreshAll(!selectedRunId && !selectedBenchId, pollAbort.signal);
+            return;
+        }
+        const guardPoll401 = (p) => p.catch((err) => {
+            if (isHTTP401(err) &&
+                credGen === credentialGeneration &&
+                pollGen === fleetPollGeneration &&
+                refreshGenAtStart === refreshGeneration) {
+                handleUnauthorized();
+            }
+            throw err;
+        });
+        const authRetryPromise = authSyncPending ? syncAuthState(pollAbort.signal) : Promise.resolve();
+        const benchGatesPromise = startRunId && (startBenchId || lastBenchRender)
+            ? guardPoll401(listGates(undefined, tok, pollAbort.signal))
+            : Promise.resolve(undefined);
+        const [healthRes, runsRes, workersRes, gateStatsRes, gatesRes, benchGatesRes] = await Promise.allSettled([
+            guardPoll401(fetchHealth(tok, pollAbort.signal)),
+            guardPoll401(listRuns(50, tok, pollAbort.signal)),
+            guardPoll401(listWorkers(tok, pollAbort.signal)),
+            guardPoll401(getGateStats(tok, pollAbort.signal)),
+            guardPoll401(listGates(startRunId || undefined, tok, pollAbort.signal)),
+            benchGatesPromise,
+        ]);
+        if (credGen !== credentialGeneration || pollGen !== fleetPollGeneration || refreshGenAtStart !== refreshGeneration) {
+            return;
+        }
+        if ((healthRes.status === "rejected" && isHTTP401(healthRes.reason)) ||
+            (runsRes.status === "rejected" && isHTTP401(runsRes.reason)) ||
+            (workersRes.status === "rejected" && isHTTP401(workersRes.reason)) ||
+            (gateStatsRes.status === "rejected" && isHTTP401(gateStatsRes.reason)) ||
+            (gatesRes.status === "rejected" && isHTTP401(gatesRes.reason)) ||
+            (benchGatesRes.status === "rejected" && isHTTP401(benchGatesRes.reason))) {
+            handleUnauthorized();
+            return;
+        }
+        await authRetryPromise;
+        if (credGen !== credentialGeneration || pollGen !== fleetPollGeneration || refreshGenAtStart !== refreshGeneration) {
+            return;
+        }
+        if (healthRes.status === "fulfilled" && workersRes.status === "fulfilled") {
+            const queueBadge = document.getElementById("queue-pill");
+            if (queueBadge) {
+                queueBadge.textContent = `Craft: ${healthRes.value.queue.craft_queued} · Chore: ${healthRes.value.queue.chore_queued} · Workers: ${workersRes.value.length}`;
+            }
+            renderWorkers(workersRes.value);
+        }
+        if (gateStatsRes.status === "fulfilled") {
+            const meatBadge = document.getElementById("meat-proxy-pill");
+            if (meatBadge) {
+                const pct = Math.round(gateStatsRes.value.meat_proxy_ratio * 100);
+                meatBadge.textContent = `Pending Gates: ${gateStatsRes.value.pending} · meat_proxy: ${gateStatsRes.value.meat_proxy_count}/${gateStatsRes.value.total} (${pct}%)`;
+            }
+        }
+        const allSettled = [healthRes, runsRes, workersRes, gateStatsRes, gatesRes, benchGatesRes];
+        const firstFailed = allSettled.find((res) => res.status === "rejected");
+        if (!firstFailed) {
+            markFleetFresh();
+        }
+        else if (firstFailed.status === "rejected") {
+            markFleetStale(String(firstFailed.reason));
+        }
+        if (gatesRes.status === "fulfilled") {
+            const reconciledGates = gatesRes.value.map(enforceGateMonotonicity);
+            const effectiveBenchGates = benchGatesRes.status === "fulfilled" && benchGatesRes.value !== undefined
+                ? benchGatesRes.value.map(enforceGateMonotonicity)
+                : reconciledGates;
+            if (startBenchGen === benchGeneration && selectedBenchId === startBenchId) {
+                syncBenchmarkGates(effectiveBenchGates);
+            }
+            const selectionStable = selectLoadingRunId === "" &&
+                startRunGen === selectGeneration &&
+                startSelectCompletedGen === selectCompletedGeneration &&
+                selectedRunId === startRunId &&
+                startBenchGen === benchGeneration &&
+                selectedBenchId === startBenchId;
+            if (selectionStable) {
+                if (!sameRenderedGates(reconciledGates)) {
+                    renderGates(reconciledGates);
+                }
+            }
+            else if (lastRenderedGates.some((existing) => {
+                const updated = knownResolvedGates.get(existing.id);
+                return updated !== undefined && updated.decision !== existing.decision;
+            })) {
+                renderGates(lastRenderedGates);
+            }
+        }
+        if (runsRes.status === "fulfilled") {
+            const merged = runsRes.value.map(enforceRunMonotonicity);
+            renderRunList(merged);
+            if (selectedRunId) {
+                const cur = merged.find((r) => r.id === selectedRunId);
+                if (cur) {
+                    const prevStatus = selectedRunRecord?.status;
+                    selectedRunRecord = cur;
+                    const titleEl = document.getElementById("active-run-title");
+                    if (titleEl) {
+                        titleEl.textContent = formatRunTitle(cur);
+                    }
+                    renderSyncAndMeta();
+                    renderVerifyBadge(cur);
+                    updateCancelRunButton(cur);
+                    updateSteerForm(cur);
+                    const transitionedTerminal = (prevStatus !== undefined && !isTerminalRunStatus(prevStatus)) ||
+                        (selectLoadingRunId === cur.id && !selectLoadingKnownTerminal);
+                    if (transitionedTerminal && isTerminalRunStatus(cur.status) && (!selectedRunStale || selectedRunRetryable)) {
+                        terminalDetailsPendingRunId = cur.id;
+                        closeEventStream();
+                        void selectRun(cur.id, false);
+                    }
+                }
+            }
+        }
+        if (selectedRunId &&
+            selectLoadingRunId === "" &&
+            ((selectedRunStale && selectedRunRetryable) ||
+                (terminalDetailsPendingRunId === selectedRunId && (!selectedRunStale || selectedRunRetryable)))) {
+            void selectRun(selectedRunId, false);
+        }
+        if (selectedBenchId && benchStaleRetryId === selectedBenchId && !lastBenchRender && benchLoadingId === "") {
+            void selectBenchmark(selectedBenchId, false);
+        }
+    }
+    finally {
+        if (fleetPollAbort === pollAbort) {
+            fleetPollAbort = null;
+        }
+        if (pollGen === fleetPollGeneration) {
+            fleetPollInFlight = false;
+        }
+    }
+}
+function syncConnectionBanner(wasStale) {
+    const staleNow = isConnectionStale();
+    const stamp = displaySyncedAt();
+    if (staleNow) {
+        const ageText = stamp ? ` from ${formatClockTime(stamp)}Z` : "";
+        if (streamStopped && !selectedRunStale && !fleetStale) {
+            setStatusNotice(`${streamStaleReason}${ageText}`, true);
+        }
+        else {
+            const prefix = selectedRunStale && selectedRunStaleLabel
+                ? `Disconnected — ${selectedRunStaleLabel}; showing stale data`
+                : "Disconnected — showing stale data";
+            const suffix = streamStopped || (selectedRunStale && !selectedRunRetryable) ? "" : "; reconnecting…";
+            setStatusNotice(`${prefix}${ageText} (${currentStaleReason()}${suffix})`, true, selectedRunStale || streamStopped);
+        }
+    }
+    else if (wasStale && stamp) {
+        setStatusNotice(`Reconnected — synced ${formatClockTime(stamp)}Z`);
+    }
+    renderSyncAndMeta();
+    updateCancelRunButton(selectedRunRecord);
+    updateSteerForm(selectedRunRecord);
+}
+function markFleetFresh() {
+    const wasStale = isConnectionStale();
+    fleetSyncedAt = new Date();
+    fleetStale = false;
+    fleetStaleReason = "";
+    syncConnectionBanner(wasStale);
+    startFleetPolling();
+}
+function markFleetStale(reason) {
+    const wasStale = isConnectionStale();
+    fleetStale = true;
+    fleetStaleReason = reason;
+    syncConnectionBanner(wasStale);
+}
+function markSelectedRunFresh(forceWasStale = false) {
+    const wasStale = forceWasStale || isConnectionStale();
+    selectedRunSyncedAt = new Date();
+    selectedRunStale = false;
+    selectedRunRetryable = false;
+    selectedRunStaleReason = "";
+    selectedRunStaleLabel = "";
+    syncConnectionBanner(wasStale);
+    startFleetPolling();
+}
+function markSelectedRunStale(reason, contextLabel = "", retryable = true) {
+    const wasStale = isConnectionStale();
+    selectedRunStale = true;
+    selectedRunRetryable = retryable;
+    selectedRunStaleReason = reason;
+    selectedRunStaleLabel = contextLabel;
+    syncConnectionBanner(wasStale);
+}
+function markStreamFresh(resetGap = false) {
+    const wasStale = isConnectionStale();
+    streamSyncedAt = new Date();
+    streamStale = false;
+    streamStaleReason = "";
+    streamStopped = false;
+    if (resetGap) {
+        lastGapAfterSeq = -1;
+    }
+    syncConnectionBanner(wasStale);
+    startFleetPolling();
+}
+function markStreamStale(reason, stopped = false) {
+    const wasStale = isConnectionStale();
+    streamStale = true;
+    streamStaleReason = reason;
+    streamStopped = stopped;
+    syncConnectionBanner(wasStale);
+}
+async function copyTextLiteral(text, okNotice) {
+    try {
+        await navigator.clipboard.writeText(text);
+        setStatusNotice(okNotice);
+    }
+    catch {
+        setStatusNotice(`Copy failed — select manually (${text.length} chars)`);
     }
 }
 function formatUsageSummary(usage) {
@@ -117,14 +545,26 @@ function renderRunList(runs) {
     if (!list) {
         return;
     }
+    const activeRunId = typeof document !== "undefined" && document.activeElement
+        ? document.activeElement.getAttribute?.("data-run-id") ?? ""
+        : "";
     list.replaceChildren();
     if (runs.length === 0) {
         list.appendChild(el("p", "muted", "No runs recorded yet."));
         return;
     }
+    let restoreBtn;
     for (const r of runs) {
-        const btn = el("button", `run-item${r.id === selectedRunId ? " active" : ""}`);
+        const isActive = r.id === selectedRunId;
+        const btn = el("button", `run-item${isActive ? " active" : ""}`);
         btn.type = "button";
+        btn.setAttribute("data-run-id", r.id);
+        if (isActive) {
+            btn.setAttribute("aria-current", "true");
+        }
+        if (activeRunId && activeRunId === r.id) {
+            restoreBtn = btn;
+        }
         btn.addEventListener("click", () => {
             void selectRun(r.id);
         });
@@ -133,10 +573,14 @@ function renderRunList(runs) {
         top.appendChild(el("span", `badge badge-${r.mode}`, r.mode));
         btn.appendChild(top);
         const meta = el("div", "run-item-meta");
-        meta.appendChild(el("span", `status status-${r.status}`, r.status));
+        const workerTag = r.worker_id ? ` · ${r.worker_id}` : "";
+        meta.appendChild(el("span", `status status-${r.status}`, `${r.status}${workerTag}`));
         meta.appendChild(el("span", "repo-label", r.repo));
         btn.appendChild(meta);
         list.appendChild(btn);
+    }
+    if (restoreBtn && typeof restoreBtn.focus === "function") {
+        restoreBtn.focus({ preventScroll: true });
     }
 }
 function extractCancelRunRecord(res) {
@@ -196,6 +640,9 @@ function syncBenchmarkGates(gates) {
         if (existing && existing.decision !== "pending" && g.decision === "pending") {
             continue;
         }
+        if (existing && sameGateRecord(existing, g)) {
+            continue;
+        }
         lastBenchRender.gatesByID.set(g.id, g);
         changed = true;
     }
@@ -206,6 +653,124 @@ function syncBenchmarkGates(gates) {
 function formatRunTitle(run) {
     const usageText = formatUsageSummary(run.usage);
     return `${run.id} · ${run.mode} · ${run.status} (${run.repo})${usageText ? ` · ${usageText}` : ""}`;
+}
+function deriveVerificationLabel(run, evs = events) {
+    if (!run) {
+        return { label: "", cls: "badge" };
+    }
+    if (run.status === "blocked") {
+        return { label: "Blocked by host policy", cls: "badge verdict-FAIL" };
+    }
+    if (run.status === "failed" &&
+        (run.summary === "verification failed" ||
+            run.summary === "verification modified tracked files" ||
+            run.summary === "verification violated workspace security policy")) {
+        return { label: "Verification failed", cls: "badge verdict-FAIL" };
+    }
+    for (let i = evs.length - 1; i >= 0; i--) {
+        const ev = evs[i];
+        if (ev.type === "verify.failed") {
+            return { label: "Verification failed", cls: "badge verdict-FAIL" };
+        }
+        if (ev.type === "verify.finished") {
+            const code = (ev.metadata?.exit_code ?? "").trim();
+            if (code === "0" || (!code && (ev.summary ?? "").includes("exited with code 0"))) {
+                return { label: "Verification passed", cls: "badge verdict-PASS" };
+            }
+            return { label: "Verification failed", cls: "badge verdict-FAIL" };
+        }
+        if (ev.type === "verify.started" || ev.type === "verify.output") {
+            return isTerminalRunStatus(run.status)
+                ? { label: "Verification incomplete", cls: "badge verdict-AMBIGUOUS" }
+                : { label: "Verification running", cls: "badge badge-chore" };
+        }
+    }
+    return isTerminalRunStatus(run.status)
+        ? { label: "Not recorded", cls: "badge" }
+        : { label: "Not run", cls: "badge" };
+}
+function renderVerifyBadge(run) {
+    const badge = document.getElementById("verify-status");
+    if (!badge) {
+        return;
+    }
+    if (!run) {
+        badge.hidden = true;
+        badge.textContent = "";
+        return;
+    }
+    const info = deriveVerificationLabel(run, lastVerifyEvent ? [lastVerifyEvent] : []);
+    badge.hidden = !info.label;
+    badge.className = info.cls;
+    badge.textContent = info.label;
+}
+function renderSyncAndMeta() {
+    const metaEl = document.getElementById("run-meta");
+    const syncEl = document.getElementById("sync-status");
+    const stamp = displaySyncedAt();
+    const syncedClock = stamp ? `${formatClockTime(stamp)}Z` : "";
+    if (syncEl) {
+        if (isConnectionStale()) {
+            syncEl.textContent = syncedClock
+                ? `Stale — last synced ${syncedClock} (${currentStaleReason()})`
+                : "Stale — disconnected";
+            syncEl.className = "muted status-stale";
+        }
+        else if (syncedClock) {
+            syncEl.textContent = `Synced ${syncedClock}`;
+            syncEl.className = "muted";
+        }
+        else {
+            syncEl.textContent = "";
+        }
+    }
+    if (!metaEl) {
+        return;
+    }
+    const run = selectedRunRecord;
+    if (!run) {
+        lastRenderedMetaKey = "";
+        metaEl.replaceChildren();
+        return;
+    }
+    const worker = run.worker_id ? run.worker_id : "unassigned";
+    const runner = run.runner ? run.runner : "—";
+    const exitText = run.status === "succeeded"
+        ? String(run.exit_code ?? 0)
+        : isTerminalRunStatus(run.status) && typeof run.exit_code === "number" && run.exit_code !== 0
+            ? String(run.exit_code)
+            : "—";
+    const usageStr = run.usage && (run.usage.requests || run.usage.input_tokens || run.usage.output_tokens || run.usage.estimated_usd)
+        ? formatUsageSummary(run.usage)
+        : "";
+    const metaKey = JSON.stringify([run.id, worker, run.harness || "—", runner, exitText, run.parent_run_id ?? "", usageStr]);
+    if (metaKey === lastRenderedMetaKey && metaEl.children && metaEl.children.length > 0) {
+        return;
+    }
+    const focusedParentId = typeof document !== "undefined" && document.activeElement
+        ? document.activeElement.getAttribute?.("data-parent-run-id") ?? ""
+        : "";
+    lastRenderedMetaKey = metaKey;
+    metaEl.replaceChildren();
+    metaEl.appendChild(el("span", undefined, `Worker: ${worker}`));
+    metaEl.appendChild(el("span", undefined, `Harness: ${run.harness || "—"}`));
+    metaEl.appendChild(el("span", undefined, `Runner: ${runner}`));
+    metaEl.appendChild(el("span", undefined, `Exit: ${exitText}`));
+    if (run.parent_run_id) {
+        const parentBtn = el("button", "run-meta-link", `Parent: ${run.parent_run_id}`);
+        parentBtn.type = "button";
+        parentBtn.setAttribute("data-parent-run-id", run.parent_run_id);
+        parentBtn.addEventListener("click", () => {
+            void selectRun(run.parent_run_id);
+        });
+        metaEl.appendChild(parentBtn);
+        if (focusedParentId && focusedParentId === run.parent_run_id && typeof parentBtn.focus === "function") {
+            parentBtn.focus({ preventScroll: true });
+        }
+    }
+    if (usageStr) {
+        metaEl.appendChild(el("span", undefined, `Observed proxy usage: ${usageStr}`));
+    }
 }
 function runStatusRank(status) {
     if (isTerminalRunStatus(status)) {
@@ -237,31 +802,236 @@ function syncRunInSidebar(run) {
     updated[idx] = effective;
     renderRunList(updated);
 }
-function renderTranscript() {
+function formatEventLinePlain(ev) {
+    const cleanSummary = engine.stripAnsi(ev.summary ?? "");
+    const ts = formatClockTime(ev.timestamp);
+    const tsPrefix = ts ? `${ts} ` : "";
+    return `${tsPrefix}[#${ev.seq}] ${ev.type}: ${cleanSummary}`;
+}
+function updateJumpLatestButton() {
+    const btn = document.getElementById("jump-latest-btn");
+    if (!btn) {
+        return;
+    }
+    if (followingTail || unseenTailCount <= 0) {
+        btn.hidden = true;
+        btn.textContent = "Jump to latest";
+    }
+    else {
+        btn.hidden = false;
+        btn.textContent = `${unseenTailCount} new event${unseenTailCount === 1 ? "" : "s"} — Jump to latest`;
+    }
+}
+function isScrolledNearBottom(box) {
+    const sh = typeof box.scrollHeight === "number" ? box.scrollHeight : 0;
+    const ch = typeof box.clientHeight === "number" ? box.clientHeight : 0;
+    const st = typeof box.scrollTop === "number" ? box.scrollTop : 0;
+    if (sh <= ch) {
+        return true;
+    }
+    return sh - ch - st <= 8;
+}
+function buildTranscriptRow(ev) {
+    const cleanSummary = engine.stripAnsi(ev.summary ?? "");
+    const row = el("div", `log-line${anchoredSeq === ev.seq ? " anchored" : ""}`);
+    row.setAttribute("data-seq", String(ev.seq));
+    const ts = formatClockTime(ev.timestamp);
+    if (ts) {
+        const tsSpan = el("span", "log-ts", ts);
+        tsSpan.setAttribute("title", ev.timestamp);
+        row.appendChild(tsSpan);
+    }
+    const seqBtn = el("button", "log-seq", `[#${ev.seq}]`);
+    seqBtn.type = "button";
+    seqBtn.setAttribute("aria-label", `Link to event sequence ${ev.seq}`);
+    seqBtn.addEventListener("click", () => {
+        const prev = renderedEventNodes.get(anchoredSeq);
+        if (prev) {
+            prev.className = "log-line";
+        }
+        anchoredSeq = ev.seq;
+        targetEventSeq = ev.seq;
+        followingTail = false;
+        row.className = "log-line anchored";
+        if (selectedRunId) {
+            setRunRoute(selectedRunId, ev.seq);
+        }
+    });
+    row.appendChild(seqBtn);
+    row.appendChild(el("span", "log-text", ` ${ev.type}: ${cleanSummary}`));
+    return row;
+}
+function insertTranscriptGap(afterSeq) {
+    if (lastGapAfterSeq === afterSeq) {
+        return;
+    }
+    const logEl = document.getElementById("transcript-view");
+    if (!logEl) {
+        return;
+    }
+    const wasAtTail = followingTail && isScrolledNearBottom(logEl);
+    lastGapAfterSeq = afterSeq;
+    const gap = el("div", "transcript-gap", `--- connection lost; reconnecting from seq #${afterSeq} ---`);
+    gap.setAttribute("role", "status");
+    logEl.appendChild(gap);
+    if (wasAtTail && typeof logEl.scrollHeight === "number") {
+        logEl.scrollTop = logEl.scrollHeight;
+    }
+}
+function jumpTranscriptToLatest(updateRoute) {
+    const prev = renderedEventNodes.get(anchoredSeq);
+    if (prev) {
+        prev.className = "log-line";
+    }
+    anchoredSeq = 0;
+    targetEventSeq = 0;
+    followingTail = true;
+    unseenTailCount = 0;
+    if (updateRoute && selectedRunId) {
+        setRunRoute(selectedRunId, 0);
+    }
+    const box = document.getElementById("transcript-view");
+    if (box && typeof box.scrollHeight === "number") {
+        box.scrollTop = box.scrollHeight;
+    }
+    updateJumpLatestButton();
+}
+function applyTranscriptAnchor(seq) {
+    if (seq <= 0) {
+        jumpTranscriptToLatest(false);
+        return;
+    }
+    const prev = renderedEventNodes.get(anchoredSeq);
+    if (prev) {
+        prev.className = "log-line";
+    }
+    targetEventSeq = seq;
+    anchoredSeq = 0;
+    const targetRow = renderedEventNodes.get(seq);
+    if (targetRow) {
+        anchoredSeq = seq;
+        targetRow.className = "log-line anchored";
+        followingTail = false;
+        if (typeof targetRow.scrollIntoView === "function") {
+            targetRow.scrollIntoView({ block: "center" });
+        }
+    }
+    updateJumpLatestButton();
+}
+function setTranscriptMatchBadge(needle) {
+    const matchBadge = document.getElementById("search-matches");
+    if (!matchBadge) {
+        return;
+    }
+    matchBadge.textContent = needle ? `${renderedTranscriptMatchCount} matches` : `${events.length} events`;
+}
+function renderTranscript(forceRebuild = false) {
     const logEl = document.getElementById("transcript-view");
     const filterInput = document.getElementById("search-input");
-    const matchBadge = document.getElementById("search-matches");
     if (!logEl) {
         return;
     }
     const needle = (filterInput?.value ?? "").trim();
-    const strippedLines = events.map((ev) => {
-        const cleanSummary = engine.stripAnsi(ev.summary ?? "");
-        return `[#${ev.seq}] ${ev.type}: ${cleanSummary}`.trim();
-    });
-    const combined = strippedLines.join("\n");
-    if (matchBadge) {
-        const count = needle ? engine.countMatches(combined, needle) : 0;
-        matchBadge.textContent = needle ? `${count} matches` : `${events.length} events`;
+    const canAppend = !forceRebuild &&
+        renderedTranscriptRunId === selectedRunId &&
+        renderedTranscriptFilter === needle &&
+        renderedEventCount <= events.length &&
+        (renderedEventCount === 0 || events[renderedEventCount - 1]?.seq === renderedLastEventSeq);
+    if (!canAppend) {
+        renderedTranscriptRunId = selectedRunId;
+        renderedTranscriptFilter = needle;
+        renderedTranscriptMatchCount = 0;
+        renderedEventNodes.clear();
+        logEl.replaceChildren();
+        for (const ev of events) {
+            const matchText = `[#${ev.seq}] ${ev.type}: ${engine.stripAnsi(ev.summary ?? "")}`;
+            const matchCount = needle ? engine.countMatches(matchText, needle) : 0;
+            renderedTranscriptMatchCount += matchCount;
+            if (needle && matchCount === 0) {
+                continue;
+            }
+            const row = buildTranscriptRow(ev);
+            renderedEventNodes.set(ev.seq, row);
+            logEl.appendChild(row);
+        }
+        renderedEventCount = events.length;
+        renderedLastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0;
+        setTranscriptMatchBadge(needle);
+        if (targetEventSeq > 0) {
+            const targetRow = renderedEventNodes.get(targetEventSeq);
+            if (targetRow) {
+                anchoredSeq = targetEventSeq;
+                targetRow.className = "log-line anchored";
+                followingTail = false;
+                if (typeof targetRow.scrollIntoView === "function") {
+                    targetRow.scrollIntoView({ block: "center" });
+                }
+            }
+        }
+        else if (followingTail && typeof logEl.scrollHeight === "number") {
+            logEl.scrollTop = logEl.scrollHeight;
+            unseenTailCount = 0;
+        }
+        updateJumpLatestButton();
+        renderVerifyBadge(selectedRunRecord);
+        return;
     }
-    logEl.replaceChildren();
-    const lowerNeedle = needle.toLowerCase();
-    for (const line of strippedLines) {
-        if (lowerNeedle && !line.toLowerCase().includes(lowerNeedle)) {
+    const wasAtTail = followingTail && isScrolledNearBottom(logEl);
+    let appended = 0;
+    for (let i = renderedEventCount; i < events.length; i++) {
+        const ev = events[i];
+        if (renderedEventNodes.has(ev.seq)) {
             continue;
         }
-        logEl.appendChild(el("div", "log-line", line));
+        const matchText = `[#${ev.seq}] ${ev.type}: ${engine.stripAnsi(ev.summary ?? "")}`;
+        const matchCount = needle ? engine.countMatches(matchText, needle) : 0;
+        renderedTranscriptMatchCount += matchCount;
+        if (needle && matchCount === 0) {
+            continue;
+        }
+        const row = buildTranscriptRow(ev);
+        renderedEventNodes.set(ev.seq, row);
+        logEl.appendChild(row);
+        appended++;
     }
+    renderedEventCount = events.length;
+    renderedLastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0;
+    setTranscriptMatchBadge(needle);
+    if (appended > 0) {
+        if (targetEventSeq > 0 && anchoredSeq !== targetEventSeq) {
+            const targetRow = renderedEventNodes.get(targetEventSeq);
+            if (targetRow) {
+                const prev = renderedEventNodes.get(anchoredSeq);
+                if (prev) {
+                    prev.className = "log-line";
+                }
+                anchoredSeq = targetEventSeq;
+                targetRow.className = "log-line anchored";
+                followingTail = false;
+                if (typeof targetRow.scrollIntoView === "function") {
+                    targetRow.scrollIntoView({ block: "center" });
+                }
+            }
+            else if (wasAtTail && typeof logEl.scrollHeight === "number") {
+                logEl.scrollTop = logEl.scrollHeight;
+                unseenTailCount = 0;
+            }
+            else {
+                followingTail = false;
+                unseenTailCount += appended;
+            }
+        }
+        else if (wasAtTail && typeof logEl.scrollHeight === "number") {
+            logEl.scrollTop = logEl.scrollHeight;
+            unseenTailCount = 0;
+        }
+        else {
+            followingTail = false;
+            unseenTailCount += appended;
+        }
+    }
+    updateJumpLatestButton();
+    renderVerifyBadge(selectedRunRecord);
 }
 function appendClassifiedDiffLines(container, patch) {
     const classified = engine.classifyDiff(patch);
@@ -394,6 +1164,24 @@ function renderGates(gates) {
                 container.appendChild(card);
                 continue;
             }
+            const gateAction = (g.metadata?.action ?? "").trim();
+            if (gateAction === "publish") {
+                card.appendChild(el("div", "gate-meta", "Authority: control server · operator (host-local publish gates remain on the publishing host)"));
+            }
+            else if (gateAction === "spawn") {
+                const child = g.metadata?.child_run_id ? ` child=${g.metadata.child_run_id}` : "";
+                card.appendChild(el("div", "gate-meta", `Authority: control server · operator${child}`));
+            }
+            const approveLabel = gateAction === "spawn"
+                ? "Approve child execution"
+                : gateAction === "publish"
+                    ? "Approve publication intent"
+                    : "Approve";
+            const rejectLabel = gateAction === "spawn"
+                ? "Reject child execution"
+                : gateAction === "publish"
+                    ? "Reject publication intent"
+                    : "Reject";
             const noteInput = el("input", "gate-note-input");
             noteInput.type = "text";
             noteInput.placeholder = "Resolution note (optional)";
@@ -411,7 +1199,7 @@ function renderGates(gates) {
                 }
             });
             const actions = el("div", "gate-actions");
-            const approveBtn = el("button", "btn btn-approve", "Approve");
+            const approveBtn = el("button", "btn btn-approve", approveLabel);
             approveBtn.type = "button";
             approveBtn.addEventListener("click", async () => {
                 const credGen = credentialGeneration;
@@ -437,7 +1225,7 @@ function renderGates(gates) {
                     setStatusNotice(`Gate approval failed: ${String(err)}`);
                 }
             });
-            const rejectBtn = el("button", "btn btn-reject", "Reject");
+            const rejectBtn = el("button", "btn btn-reject", rejectLabel);
             rejectBtn.type = "button";
             rejectBtn.addEventListener("click", async () => {
                 const credGen = credentialGeneration;
@@ -479,7 +1267,7 @@ function renderGates(gates) {
     }
     renderedPendingGateCards = nextPendingCards;
     if (restoreFocus) {
-        restoreFocus.el.focus();
+        restoreFocus.el.focus({ preventScroll: true });
         if (restoreFocus.start !== null &&
             restoreFocus.end !== null &&
             typeof restoreFocus.el.setSelectionRange === "function") {
@@ -507,7 +1295,7 @@ function updateSteerForm(run) {
     if (form) {
         form.hidden = isViewer;
     }
-    const canSteer = !isViewer && Boolean(run && (run.status === "pending" || run.status === "running"));
+    const canSteer = !isConnectionStale() && !isViewer && Boolean(run && (run.status === "pending" || run.status === "running"));
     if (input) {
         input.disabled = !canSteer;
         if (canSteer) {
@@ -530,7 +1318,7 @@ function updateCancelRunButton(run) {
     if (!btn) {
         return;
     }
-    const canCancel = currentRole !== "viewer" && Boolean(run && (run.status === "pending" || run.status === "running"));
+    const canCancel = !isConnectionStale() && currentRole !== "viewer" && Boolean(run && (run.status === "pending" || run.status === "running"));
     const inFlight = Boolean(run && cancelInFlightKeys.has(steerPendingKey(run.id, credentialGeneration)));
     btn.hidden = !canCancel;
     btn.disabled = !canCancel || inFlight;
@@ -665,7 +1453,16 @@ function renderPublications(pubs, loadError, showRunID = publicationScope === "a
             const tokenFlag = serverFlag ? " --token-env OAP_API_TOKEN" : "";
             const pubCmdFlag = pub.publisher.trim().toLowerCase() === "command" ? " --publisher-cmd <path>" : "";
             const verifyCmdFlag = (pub.verify_runner ?? "").trim().toLowerCase() === "command" ? " --verify-runner-cmd <path>" : "";
-            card.appendChild(el("div", "gate-meta", `Resume on originating host: oap publish resume --publication ${resumePubID}${serverFlag}${tokenFlag}${pubCmdFlag}${verifyCmdFlag}`));
+            const resumeCmd = `oap publish resume --publication ${resumePubID}${serverFlag}${tokenFlag}${pubCmdFlag}${verifyCmdFlag}`;
+            card.appendChild(el("div", "gate-meta resume-cmd", `Resume on originating host: ${resumeCmd}`));
+            const copyActions = el("div", "gate-actions");
+            const copyCmdBtn = el("button", "btn", "Copy command");
+            copyCmdBtn.type = "button";
+            copyCmdBtn.addEventListener("click", () => {
+                void copyTextLiteral(resumeCmd, "Copied publish resume command");
+            });
+            copyActions.appendChild(copyCmdBtn);
+            card.appendChild(copyActions);
         }
         container.appendChild(card);
     }
@@ -711,6 +1508,19 @@ function renderBenchmarkComparison(rep, variantDiffs, variantDiffErrors, gatesBy
         const commitShort = rep.base_commit ? rep.base_commit.slice(0, 12) : "unknown";
         summaryEl.textContent = `${rep.overall_verdict} · Source: ${rep.source_run_id} @ ${commitShort}${rep.summary ? ` — ${rep.summary}` : ""}`;
     }
+    const savedDiffScroll = new Map();
+    if (container.children) {
+        for (const cardNode of Array.from(container.children)) {
+            const existingDiff = cardNode.querySelector?.("[data-bench-variant]");
+            const variantName = existingDiff?.getAttribute?.("data-bench-variant");
+            if (existingDiff && variantName) {
+                savedDiffScroll.set(variantName, {
+                    top: existingDiff.scrollTop ?? 0,
+                    left: existingDiff.scrollLeft ?? 0,
+                });
+            }
+        }
+    }
     container.replaceChildren();
     for (const v of rep.variants) {
         const card = el("article", "bench-card");
@@ -736,6 +1546,7 @@ function renderBenchmarkComparison(rep, variantDiffs, variantDiffErrors, gatesBy
             card.appendChild(scorersBox);
         }
         const diffBox = el("div", "code-box bench-diff");
+        diffBox.setAttribute("data-bench-variant", v.variant);
         const diffErr = variantDiffErrors.get(v.variant);
         const patch = variantDiffs.get(v.variant) ?? "";
         if (diffErr) {
@@ -746,6 +1557,11 @@ function renderBenchmarkComparison(rep, variantDiffs, variantDiffErrors, gatesBy
         }
         else {
             diffBox.appendChild(el("span", "muted", "No diff recorded for variant."));
+        }
+        const prevScroll = savedDiffScroll.get(v.variant);
+        if (prevScroll) {
+            diffBox.scrollTop = prevScroll.top;
+            diffBox.scrollLeft = prevScroll.left;
         }
         card.appendChild(diffBox);
         const actions = el("div", "gate-actions");
@@ -831,22 +1647,37 @@ function renderBenchmarkComparison(rep, variantDiffs, variantDiffErrors, gatesBy
         container.appendChild(card);
     }
 }
+function sameGateRecord(a, b) {
+    return (a.id === b.id &&
+        a.decision === b.decision &&
+        (a.assignee ?? "") === (b.assignee ?? "") &&
+        (a.reason ?? "") === (b.reason ?? "") &&
+        (a.resolved_by ?? "") === (b.resolved_by ?? "") &&
+        (a.resolution_note ?? "") === (b.resolution_note ?? ""));
+}
 function sameRenderedGates(next) {
     return (next.length > 0 &&
         next.length === lastRenderedGates.length &&
         next.every((g, idx) => {
             const prev = lastRenderedGates[idx];
-            return prev !== undefined && prev.id === g.id && prev.decision === g.decision;
+            return prev !== undefined && sameGateRecord(prev, g);
         }));
 }
-export async function selectBenchmark(benchId, updateRoute = true) {
+export async function selectBenchmark(benchId, updateRoute = true, signal) {
     const gen = ++benchGeneration;
     const credGen = credentialGeneration;
     const startRefreshGen = refreshGeneration;
     selectedBenchId = benchId;
+    benchLoadingId = benchId;
+    if (benchStaleRetryId === benchId) {
+        benchStaleRetryId = "";
+    }
     lastBenchRender = undefined;
     if (updateRoute) {
         setBenchRoute(benchId);
+    }
+    else {
+        updateOIDCLoginLinkHref();
     }
     const container = document.getElementById("bench-compare");
     const titleEl = document.getElementById("bench-title");
@@ -867,23 +1698,23 @@ export async function selectBenchmark(benchId, updateRoute = true) {
     }
     const token = getToken();
     const guardBench401 = (p) => p.catch((err) => {
-        if (isHTTP401(err) && gen === benchGeneration && selectedBenchId === benchId) {
+        if (isHTTP401(err) && gen === benchGeneration && selectedBenchId === benchId && !signal?.aborted) {
             handleUnauthorized();
         }
         throw err;
     });
     try {
         const [repRes, gatesRes] = await Promise.allSettled([
-            guardBench401(getBenchmark(benchId, token)),
-            guardBench401(listGates(undefined, token)),
+            guardBench401(getBenchmark(benchId, token, signal)),
+            guardBench401(listGates(undefined, token, signal)),
         ]);
-        if (credGen !== credentialGeneration) {
+        if (credGen !== credentialGeneration || signal?.aborted) {
             return;
         }
         if (gatesRes.status === "fulfilled") {
             gatesRes.value.forEach(enforceGateMonotonicity);
         }
-        if (gen !== benchGeneration || selectedBenchId !== benchId) {
+        if (gen !== benchGeneration || selectedBenchId !== benchId || signal?.aborted) {
             return;
         }
         if (repRes.status !== "fulfilled") {
@@ -928,16 +1759,16 @@ export async function selectBenchmark(benchId, updateRoute = true) {
         const variantDiffErrors = new Map();
         await Promise.all(rep.variants.map(async (v) => {
             try {
-                variantDiffs.set(v.variant, await guardBench401(getBenchVariantDiff(rep.id, v.variant, token)));
+                variantDiffs.set(v.variant, await guardBench401(getBenchVariantDiff(rep.id, v.variant, token, signal)));
             }
             catch (diffErr) {
-                if (isHTTP401(diffErr)) {
+                if (isHTTP401(diffErr) || signal?.aborted) {
                     return;
                 }
                 variantDiffErrors.set(v.variant, diffErr instanceof Error ? diffErr.message : String(diffErr));
             }
         }));
-        if (credGen !== credentialGeneration || gen !== benchGeneration || selectedBenchId !== benchId) {
+        if (credGen !== credentialGeneration || gen !== benchGeneration || selectedBenchId !== benchId || signal?.aborted) {
             return;
         }
         const gatesByID = buildEffectiveGates();
@@ -949,14 +1780,23 @@ export async function selectBenchmark(benchId, updateRoute = true) {
         }
         lastBenchRender = { rep, variantDiffs, variantDiffErrors, gatesByID };
         renderBenchmarkComparison(rep, variantDiffs, variantDiffErrors, gatesByID);
+        const banner = document.getElementById("status-notice");
+        if (banner?.textContent?.startsWith(`Failed to load benchmark ${benchId}: `)) {
+            setStatusNotice("");
+        }
     }
     catch (err) {
-        if (gen !== benchGeneration || selectedBenchId !== benchId) {
+        if (gen !== benchGeneration || selectedBenchId !== benchId || signal?.aborted) {
             return;
         }
         if (isHTTP401(err)) {
             handleUnauthorized();
             return;
+        }
+        const msg = String(err);
+        if (!msg.includes("HTTP 403") && !msg.includes("HTTP 404")) {
+            benchStaleRetryId = benchId;
+            startFleetPolling();
         }
         if (titleEl) {
             titleEl.textContent = `A/B Benchmark ${benchId}`;
@@ -967,7 +1807,12 @@ export async function selectBenchmark(benchId, updateRoute = true) {
         if (container) {
             container.replaceChildren();
         }
-        setStatusNotice(`Failed to load benchmark ${benchId}: ${String(err)}`);
+        setStatusNotice(`Failed to load benchmark ${benchId}: ${msg}`);
+    }
+    finally {
+        if (gen === benchGeneration) {
+            benchLoadingId = "";
+        }
     }
 }
 function closeEventStream() {
@@ -1001,7 +1846,9 @@ async function syncSelectedRunStatus(runId, controller) {
         }
         const run = enforceRunMonotonicity(rawRun);
         const isTerminal = isTerminalRunStatus(run.status);
-        if (isTerminal || !selectedRunRecord || selectedRunRecord.id !== run.id || selectedRunRecord.status !== run.status) {
+        const workerChanged = (selectedRunRecord?.worker_id ?? "") !== (run.worker_id ?? "");
+        const updatedChanged = (selectedRunRecord?.updated_at ?? "") !== (run.updated_at ?? "");
+        if (isTerminal || !selectedRunRecord || selectedRunRecord.id !== run.id || selectedRunRecord.status !== run.status || workerChanged || updatedChanged) {
             const titleEl = document.getElementById("active-run-title");
             if (titleEl) {
                 titleEl.textContent = formatRunTitle(run);
@@ -1010,7 +1857,9 @@ async function syncSelectedRunStatus(runId, controller) {
             syncRunInSidebar(run);
             updateCancelRunButton(run);
             updateSteerForm(run);
+            renderVerifyBadge(run);
         }
+        markSelectedRunFresh();
         if (isTerminal) {
             controller.abort();
             void refreshAll(false);
@@ -1075,27 +1924,34 @@ function connectEventStream(runId) {
     }
     const runLoop = async () => {
         while (!controller.signal.aborted && selectedRunId === runId) {
+            let threw = false;
             try {
                 await streamRunEvents(runId, afterSeq, getToken(), (parsed) => {
                     if (controller.signal.aborted || selectedRunId !== runId) {
                         return;
                     }
-                    if (parsed.seq > afterSeq) {
+                    const cursorAdvanced = parsed.seq > afterSeq;
+                    if (cursorAdvanced) {
                         afterSeq = parsed.seq;
                     }
-                    if (!events.some((existing) => existing.seq === parsed.seq)) {
-                        events.push(parsed);
+                    if (appendEventIfNew(parsed)) {
                         renderTranscript();
                     }
+                    markStreamFresh(cursorAdvanced);
                     if (isTerminalEventType(parsed.type)) {
                         void syncSelectedRunStatus(runId, controller);
                     }
                     else {
                         probePendingStatus();
                     }
-                }, controller.signal);
+                }, controller.signal, "", () => {
+                    if (!controller.signal.aborted && selectedRunId === runId) {
+                        markStreamFresh();
+                    }
+                });
             }
             catch (err) {
+                threw = true;
                 if (controller.signal.aborted) {
                     return;
                 }
@@ -1107,9 +1963,12 @@ function connectEventStream(runId) {
                     return;
                 }
                 if (msg.includes("HTTP 403") || msg.includes("HTTP 404")) {
-                    setStatusNotice(`Live stream stopped: ${msg}`);
+                    const code = msg.includes("HTTP 403") ? "HTTP 403" : "HTTP 404";
+                    markStreamStale(`Live stream stopped (${code}); reselect run to retry`, true);
                     return;
                 }
+                markStreamStale(msg);
+                insertTranscriptGap(afterSeq);
             }
             if (controller.signal.aborted || selectedRunId !== runId) {
                 return;
@@ -1120,12 +1979,20 @@ function connectEventStream(runId) {
             if (controller.signal.aborted || selectedRunId !== runId) {
                 return;
             }
+            if (!threw) {
+                markStreamStale("Live stream ended");
+                insertTranscriptGap(afterSeq);
+            }
             await new Promise((resolve) => {
-                const timer = setTimeout(resolve, 1000);
-                controller.signal.addEventListener("abort", () => {
+                const onAbort = () => {
                     clearTimeout(timer);
                     resolve();
-                }, { once: true });
+                };
+                const timer = setTimeout(() => {
+                    controller.signal.removeEventListener("abort", onAbort);
+                    resolve();
+                }, 1000);
+                controller.signal.addEventListener("abort", onAbort, { once: true });
             });
         }
     };
@@ -1134,8 +2001,22 @@ function connectEventStream(runId) {
 export function resetDashboardState() {
     resetDashboardDOMAndAuth(false);
 }
+function stopFleetPolling() {
+    if (fleetPollTimer !== undefined) {
+        clearInterval(fleetPollTimer);
+        fleetPollTimer = undefined;
+    }
+    if (fleetPollAbort) {
+        fleetPollAbort.abort();
+        fleetPollAbort = null;
+    }
+}
 function resetDashboardDOMAndAuth(preserveSelections) {
     closeEventStream();
+    stopFleetPolling();
+    fleetPollInFlight = false;
+    fleetPollGeneration++;
+    lastRenderedMetaKey = "";
     selectGeneration++;
     benchGeneration++;
     refreshGeneration++;
@@ -1145,11 +2026,41 @@ function resetDashboardDOMAndAuth(preserveSelections) {
     if (!preserveSelections) {
         selectedRunId = "";
         selectedBenchId = "";
+        targetEventSeq = 0;
+        anchoredSeq = 0;
         publicationScope = "run";
         setRunRoute("");
         updatePubScopeToggle();
     }
     selectedRunRecord = undefined;
+    renderedTranscriptRunId = "";
+    renderedTranscriptFilter = "";
+    renderedEventCount = 0;
+    renderedLastEventSeq = 0;
+    renderedTranscriptMatchCount = 0;
+    renderedEventNodes.clear();
+    followingTail = true;
+    unseenTailCount = 0;
+    lastGapAfterSeq = -1;
+    initialRefreshPending = false;
+    authSyncPending = false;
+    authOnlyRetry = false;
+    fleetSyncedAt = undefined;
+    selectedRunSyncedAt = undefined;
+    streamSyncedAt = undefined;
+    fleetStale = false;
+    fleetStaleReason = "";
+    selectedRunStale = false;
+    selectedRunRetryable = false;
+    selectedRunStaleReason = "";
+    selectedRunStaleLabel = "";
+    streamStale = false;
+    streamStaleReason = "";
+    streamStopped = false;
+    runNoticeActive = false;
+    updateJumpLatestButton();
+    renderSyncAndMeta();
+    renderVerifyBadge(undefined);
     lastBenchRender = undefined;
     lastRenderedGates = [];
     renderedPendingGateCards.clear();
@@ -1157,6 +2068,8 @@ function resetDashboardDOMAndAuth(preserveSelections) {
     lastRenderedRuns = [];
     selectLoadingRunId = "";
     selectLoadingKnownTerminal = false;
+    benchLoadingId = "";
+    benchStaleRetryId = "";
     hasConfirmedDetailsForRunId = "";
     terminalDetailsPendingRunId = "";
     lastRenderedPublicationsScope = "";
@@ -1169,7 +2082,7 @@ function resetDashboardDOMAndAuth(preserveSelections) {
     currentRole = "viewer";
     steerInFlightKeys.clear();
     cancelInFlightKeys.clear();
-    events = [];
+    setEvents([]);
     diffText = "";
     const steerInputReset = document.getElementById("steer-input");
     if (steerInputReset) {
@@ -1267,14 +2180,14 @@ function resetDashboardDOMAndAuth(preserveSelections) {
         meatBadge.textContent = "Pending Gates: 0";
     }
 }
-export async function selectRun(runId, updateRoute = true, allowStaleRetry = true) {
+export async function selectRun(runId, updateRoute = true, allowStaleRetry = true, signal) {
     const prevRunId = selectedRunId;
     const gen = ++selectGeneration;
     const credGen = credentialGeneration;
     const preKnown = runId ? knownRunStates.get(runId) : undefined;
     const preKnownTerminal = preKnown && isTerminalRunStatus(preKnown.status) ? preKnown : undefined;
     const startedKnownTerminal = Boolean(preKnownTerminal);
-    const preserveExistingOnError = startedKnownTerminal && runId === prevRunId && hasConfirmedDetailsForRunId === runId;
+    const preserveExistingOnError = runId === prevRunId && (hasConfirmedDetailsForRunId === runId || terminalDetailsPendingRunId === runId);
     selectLoadingRunId = runId;
     selectLoadingKnownTerminal = startedKnownTerminal;
     const scopeAtStart = publicationScope;
@@ -1282,13 +2195,43 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
     selectedRunId = runId;
     selectedRunRecord = undefined;
     if (runId !== prevRunId) {
+        const wasStale = isConnectionStale();
+        const hadRunNotice = runNoticeActive;
+        targetEventSeq = updateRoute ? 0 : parseEventSeqHash();
+        anchoredSeq = 0;
+        followingTail = targetEventSeq === 0;
+        unseenTailCount = 0;
+        lastGapAfterSeq = -1;
+        selectedRunSyncedAt = undefined;
+        streamSyncedAt = undefined;
+        streamStale = false;
+        streamStaleReason = "";
+        streamStopped = false;
+        selectedRunStale = false;
+        selectedRunRetryable = false;
+        selectedRunStaleReason = "";
+        selectedRunStaleLabel = "";
+        if ((wasStale || hadRunNotice) && !isConnectionStale()) {
+            setStatusNotice("");
+        }
+        else if (wasStale) {
+            syncConnectionBanner(false);
+        }
+        renderedTranscriptRunId = "";
+        renderedTranscriptFilter = "";
+        renderedEventCount = 0;
+        renderedLastEventSeq = 0;
+        renderedTranscriptMatchCount = 0;
+        renderedEventNodes.clear();
         hasConfirmedDetailsForRunId = "";
         terminalDetailsPendingRunId = "";
         lastRenderedPublicationsScope = "";
         lastRenderedPublicationsRunId = "";
-        events = [];
-        renderTranscript();
+        setEvents([]);
+        renderTranscript(true);
         renderDiff("");
+        renderVerifyBadge(undefined);
+        renderSyncAndMeta();
         if (scopeAtStart === "run") {
             renderPublications([]);
         }
@@ -1307,7 +2250,10 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
     updateCancelRunButton(undefined);
     updateSteerForm(undefined);
     if (updateRoute) {
-        setRunRoute(runId);
+        setRunRoute(runId, runId === prevRunId ? anchoredSeq : targetEventSeq);
+    }
+    else {
+        updateOIDCLoginLinkHref();
     }
     const token = getToken();
     const titleEl = document.getElementById("active-run-title");
@@ -1327,7 +2273,7 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         terminalDetailsPendingRunId = "";
         lastRenderedPublicationsScope = "";
         lastRenderedPublicationsRunId = "";
-        events = [];
+        setEvents([]);
         renderTranscript();
         renderDiff("");
         renderGates([]);
@@ -1339,7 +2285,7 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         return;
     }
     const guardRun401 = (p) => p.catch((err) => {
-        if (isHTTP401(err) && gen === selectGeneration && selectedRunId === runId) {
+        if (isHTTP401(err) && gen === selectGeneration && selectedRunId === runId && !signal?.aborted) {
             handleUnauthorized();
         }
         throw err;
@@ -1348,7 +2294,7 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         let pubsError = "";
         let diffBlocked = false;
         const pubsPromise = scopeAtStart === "run"
-            ? guardRun401(listRunPublications(runId, token)).catch((perr) => {
+            ? guardRun401(listRunPublications(runId, token, signal)).catch((perr) => {
                 if (isHTTP401(perr)) {
                     throw perr;
                 }
@@ -1357,25 +2303,25 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
             })
             : Promise.resolve([]);
         const [runRes, evsRes, patchRes, gatesRes, pubsRes] = await Promise.allSettled([
-            guardRun401(getRun(runId, token)),
-            guardRun401(listRunEvents(runId, 0, token)),
-            guardRun401(getRunDiff(runId, token)).catch((derr) => {
+            guardRun401(getRun(runId, token, signal)),
+            guardRun401(listRunEvents(runId, 0, token, signal)),
+            guardRun401(getRunDiff(runId, token, signal)).catch((derr) => {
                 if (String(derr).includes("HTTP 403")) {
                     diffBlocked = true;
                     return "";
                 }
                 throw derr;
             }),
-            guardRun401(listGates(runId, token)),
+            guardRun401(listGates(runId, token, signal)),
             pubsPromise,
         ]);
-        if (credGen !== credentialGeneration) {
+        if (credGen !== credentialGeneration || signal?.aborted) {
             return;
         }
         if (runRes.status === "fulfilled") {
             enforceRunMonotonicity(runRes.value);
         }
-        if (gen !== selectGeneration || selectedRunId !== runId) {
+        if (gen !== selectGeneration || selectedRunId !== runId || signal?.aborted) {
             return;
         }
         const settledResults = [runRes, evsRes, patchRes, gatesRes, pubsRes];
@@ -1408,15 +2354,24 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         }
         updateCancelRunButton(run);
         updateSteerForm(run);
-        events = evs;
-        renderTranscript();
+        setEvents(evs);
+        renderTranscript(renderedEventNodes.size === 0 && evs.length > 0);
         renderDiff(patch);
+        renderVerifyBadge(run);
         if (diffBlocked || (run.status === "blocked" && !patch)) {
             const diffStats = document.getElementById("diff-stats");
             if (diffStats) {
                 diffStats.textContent = "Diff blocked by host security guard";
             }
         }
+        const wasStaleBeforeTerminal = isConnectionStale();
+        if (isTerminalRunStatus(run.status)) {
+            streamStale = false;
+            streamStaleReason = "";
+            streamStopped = false;
+            lastGapAfterSeq = -1;
+        }
+        markSelectedRunFresh(isTerminalRunStatus(run.status) && wasStaleBeforeTerminal);
         renderGates(gates);
         syncBenchmarkGates(gates);
         if (scopeAtStart === "run" && pubGen === pubScopeGeneration && publicationScope === "run") {
@@ -1430,15 +2385,15 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
                 renderPublications(pubs, pubsError || undefined, false);
             }
         }
-        hasConfirmedDetailsForRunId = runId;
         if (needsPostTerminalReload) {
             terminalDetailsPendingRunId = runId;
             closeEventStream();
             if (allowStaleRetry) {
-                await selectRun(run.id, false, false);
+                await selectRun(run.id, false, false, signal);
             }
         }
         else {
+            hasConfirmedDetailsForRunId = runId;
             if (terminalDetailsPendingRunId === runId && isTerminalRunStatus(run.status)) {
                 terminalDetailsPendingRunId = "";
             }
@@ -1448,7 +2403,7 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         }
     }
     catch (err) {
-        if (gen !== selectGeneration || selectedRunId !== runId) {
+        if (gen !== selectGeneration || selectedRunId !== runId || signal?.aborted) {
             return;
         }
         selectLoadingRunId = "";
@@ -1457,20 +2412,29 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
             handleUnauthorized();
             return;
         }
-        if (preserveExistingOnError && preKnownTerminal) {
-            terminalDetailsPendingRunId = runId;
-            selectedRunRecord = preKnownTerminal;
-            syncRunInSidebar(preKnownTerminal);
-            if (titleEl) {
-                titleEl.textContent = formatRunTitle(preKnownTerminal);
+        if (preserveExistingOnError) {
+            const msg = String(err);
+            if (preKnownTerminal) {
+                terminalDetailsPendingRunId = runId;
+                selectedRunRecord = preKnownTerminal;
+                syncRunInSidebar(preKnownTerminal);
+                if (titleEl) {
+                    titleEl.textContent = formatRunTitle(preKnownTerminal);
+                }
             }
-            updateCancelRunButton(preKnownTerminal);
-            updateSteerForm(preKnownTerminal);
+            else if (preKnown) {
+                selectedRunRecord = preKnown;
+            }
             if (publicationScope === "run" &&
                 (lastRenderedPublicationsScope !== "run" || lastRenderedPublicationsRunId !== runId)) {
-                renderPublications([], String(err), false);
+                renderPublications([], msg, false);
             }
-            setStatusNotice(`Failed to refresh run ${runId}: ${String(err)}`);
+            if (msg.includes("HTTP 403") || msg.includes("HTTP 404")) {
+                markSelectedRunStale(msg, `Failed to refresh run ${runId}`, false);
+                return;
+            }
+            markSelectedRunStale(msg, `Failed to refresh run ${runId}`, true);
+            startFleetPolling();
             return;
         }
         hasConfirmedDetailsForRunId = "";
@@ -1485,7 +2449,7 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
                 titleEl.textContent = formatRunTitle(knownTerminal);
             }
         }
-        events = [];
+        setEvents([]);
         renderTranscript();
         renderDiff("");
         if (!(runId && runId === prevRunId && renderedPendingGateCards.size > 0)) {
@@ -1496,7 +2460,19 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         }
         updateCancelRunButton(undefined);
         updateSteerForm(undefined);
-        setStatusNotice(`Failed to load run ${runId}: ${String(err)}`);
+        const msg = String(err);
+        if (msg.includes("HTTP 403") || msg.includes("HTTP 404")) {
+            selectedRunStale = false;
+            selectedRunRetryable = false;
+            selectedRunStaleReason = "";
+            selectedRunStaleLabel = "";
+            renderSyncAndMeta();
+            setStatusNotice(`Failed to load run ${runId}: ${msg}`, false, true);
+        }
+        else {
+            markSelectedRunStale(msg, `Failed to load run ${runId}`);
+            startFleetPolling();
+        }
     }
 }
 function rerenderRoleGatedControls() {
@@ -1509,7 +2485,7 @@ function rerenderRoleGatedControls() {
         renderBenchmarkComparison(lastBenchRender.rep, lastBenchRender.variantDiffs, lastBenchRender.variantDiffErrors, lastBenchRender.gatesByID);
     }
 }
-async function syncAuthState() {
+async function syncAuthState(signal) {
     const gen = ++authGeneration;
     const oidcBar = document.getElementById("oidc-auth-bar");
     const userPill = document.getElementById("oidc-user-pill");
@@ -1517,10 +2493,11 @@ async function syncAuthState() {
     const logoutBtn = document.getElementById("oidc-logout-btn");
     const authForm = document.getElementById("auth-form");
     try {
-        const me = await getAuthMe(getToken());
-        if (gen !== authGeneration) {
+        const me = await getAuthMe(getToken(), signal);
+        if (gen !== authGeneration || signal?.aborted) {
             return;
         }
+        authSyncPending = false;
         const prevRole = currentRole;
         sessionCSRFToken = me.auth_method === "session" ? (me.csrf_token ?? "") : "";
         lastOIDCLoginEnabled = Boolean(me.oidc_login_enabled);
@@ -1535,6 +2512,7 @@ async function syncAuthState() {
         }
         if (loginLink) {
             loginLink.hidden = !me.oidc_login_enabled || me.authenticated;
+            updateOIDCLoginLinkHref();
         }
         if (logoutBtn) {
             logoutBtn.hidden = me.auth_method !== "session";
@@ -1547,9 +2525,10 @@ async function syncAuthState() {
         }
     }
     catch {
-        if (gen !== authGeneration) {
+        if (gen !== authGeneration || signal?.aborted) {
             return;
         }
+        authSyncPending = true;
         const prevRole = currentRole;
         sessionCSRFToken = "";
         currentRole = "viewer";
@@ -1574,15 +2553,15 @@ async function syncAuthState() {
         }
     }
 }
-export async function refreshAll(autoSelect = true) {
+export async function refreshAll(autoSelect = true, signal) {
     const rGen = ++refreshGeneration;
     const startRunGen = selectGeneration;
     const startSelectCompletedGen = selectCompletedGeneration;
     const startRunId = selectedRunId;
     const startBenchGen = benchGeneration;
     const startBenchId = selectedBenchId;
-    await syncAuthState();
-    if (rGen !== refreshGeneration) {
+    await syncAuthState(signal);
+    if (rGen !== refreshGeneration || signal?.aborted) {
         return;
     }
     const token = getToken();
@@ -1590,15 +2569,15 @@ export async function refreshAll(autoSelect = true) {
     let pubsPromise = Promise.resolve();
     if (scopeAtStart === "all") {
         const pubGen = ++pubScopeGeneration;
-        pubsPromise = listAllPublications(token)
+        pubsPromise = listAllPublications(token, signal)
             .then((allPubs) => {
-            if (rGen !== refreshGeneration || pubGen !== pubScopeGeneration || publicationScope !== "all") {
+            if (rGen !== refreshGeneration || pubGen !== pubScopeGeneration || publicationScope !== "all" || signal?.aborted) {
                 return;
             }
             renderPublications(allPubs, undefined, true);
         })
             .catch((perr) => {
-            if (rGen !== refreshGeneration) {
+            if (rGen !== refreshGeneration || signal?.aborted) {
                 return;
             }
             if (isHTTP401(perr)) {
@@ -1616,18 +2595,19 @@ export async function refreshAll(autoSelect = true) {
         selectGeneration === startRunGen &&
         !selectLoadingRunId) {
         const pubGen = ++pubScopeGeneration;
-        pubsPromise = listRunPublications(startRunId, token)
+        pubsPromise = listRunPublications(startRunId, token, signal)
             .then((runPubs) => {
             if (rGen !== refreshGeneration ||
                 pubGen !== pubScopeGeneration ||
                 publicationScope !== "run" ||
-                selectedRunId !== startRunId) {
+                selectedRunId !== startRunId ||
+                signal?.aborted) {
                 return;
             }
             renderPublications(runPubs, undefined, false);
         })
             .catch((perr) => {
-            if (rGen !== refreshGeneration) {
+            if (rGen !== refreshGeneration || signal?.aborted) {
                 return;
             }
             if (isHTTP401(perr)) {
@@ -1649,13 +2629,13 @@ export async function refreshAll(autoSelect = true) {
         });
     }
     const guardRefresh401 = (p) => p.catch((err) => {
-        if (isHTTP401(err) && rGen === refreshGeneration) {
+        if (isHTTP401(err) && rGen === refreshGeneration && !signal?.aborted) {
             handleUnauthorized();
         }
         throw err;
     });
     let schedulesError = "";
-    const schedulesPromise = guardRefresh401(listSchedules(token)).catch((serr) => {
+    const schedulesPromise = guardRefresh401(listSchedules(token, signal)).catch((serr) => {
         if (isHTTP401(serr)) {
             throw serr;
         }
@@ -1663,23 +2643,23 @@ export async function refreshAll(autoSelect = true) {
         return [];
     });
     const benchGatesPromise = startRunId && (startBenchId || lastBenchRender)
-        ? guardRefresh401(listGates(undefined, token))
+        ? guardRefresh401(listGates(undefined, token, signal))
         : Promise.resolve(undefined);
     const [healthRes, runsRes, workersRes, schedulesRes, gateStatsRes, allGatesRes, benchGatesRes, benchmarksRes] = await Promise.allSettled([
-        guardRefresh401(fetchHealth(token)),
-        guardRefresh401(listRuns(50, token)),
-        guardRefresh401(listWorkers(token)),
+        guardRefresh401(fetchHealth(token, signal)),
+        guardRefresh401(listRuns(50, token, signal)),
+        guardRefresh401(listWorkers(token, signal)),
         schedulesPromise,
-        guardRefresh401(getGateStats(token)),
-        guardRefresh401(listGates(startRunId || undefined, token)),
+        guardRefresh401(getGateStats(token, signal)),
+        guardRefresh401(listGates(startRunId || undefined, token, signal)),
         benchGatesPromise,
-        guardRefresh401(listBenchmarks(undefined, 25, token)),
+        guardRefresh401(listBenchmarks(undefined, 25, token, signal)),
     ]);
-    if (rGen !== refreshGeneration) {
+    if (rGen !== refreshGeneration || signal?.aborted) {
         return;
     }
     await pubsPromise;
-    if (rGen !== refreshGeneration) {
+    if (rGen !== refreshGeneration || signal?.aborted) {
         return;
     }
     const allResults = [healthRes, runsRes, workersRes, schedulesRes, gateStatsRes, allGatesRes, benchGatesRes, benchmarksRes];
@@ -1689,7 +2669,19 @@ export async function refreshAll(autoSelect = true) {
             handleUnauthorized();
             return;
         }
-        setStatusNotice(`Control plane sync warning: ${String(firstFailed.reason)}`);
+        const msg = String(firstFailed.reason);
+        if (!msg.includes("HTTP 403") && !msg.includes("HTTP 404")) {
+            initialRefreshPending = true;
+            markFleetStale(msg);
+            startFleetPolling();
+        }
+        else {
+            initialRefreshPending = false;
+            fleetStale = false;
+            fleetStaleReason = "";
+            renderSyncAndMeta();
+            setStatusNotice(`Control plane sync warning: ${msg}`);
+        }
         return;
     }
     if (healthRes.status !== "fulfilled" ||
@@ -1719,12 +2711,14 @@ export async function refreshAll(autoSelect = true) {
         const pct = Math.round(gateStats.meat_proxy_ratio * 100);
         meatBadge.textContent = `Pending Gates: ${gateStats.pending} · meat_proxy: ${gateStats.meat_proxy_count}/${gateStats.total} (${pct}%)`;
     }
+    initialRefreshPending = false;
     renderWorkers(workers);
     renderSchedules(schedules, schedulesError || undefined);
+    markFleetFresh();
     const mergedRuns = runs.map(enforceRunMonotonicity);
     if (autoSelect && !selectedRunId && !selectedBenchId && mergedRuns.length > 0) {
-        await selectRun(mergedRuns[0].id);
-        if (rGen !== refreshGeneration) {
+        await selectRun(mergedRuns[0].id, true, true, signal);
+        if (rGen !== refreshGeneration || signal?.aborted) {
             return;
         }
     }
@@ -1752,6 +2746,7 @@ export async function refreshAll(autoSelect = true) {
         })) {
             renderGates(lastRenderedGates);
         }
+        let retriedSelectedRun = false;
         if (selectedRunId) {
             const refreshed = mergedRuns.find((run) => run.id === selectedRunId);
             if (refreshed) {
@@ -1765,17 +2760,27 @@ export async function refreshAll(autoSelect = true) {
                     if (titleEl) {
                         titleEl.textContent = formatRunTitle(refreshed);
                     }
+                    renderSyncAndMeta();
                     updateCancelRunButton(refreshed);
                     updateSteerForm(refreshed);
                     closeEventStream();
                     if ((!wasSelectedTerminal && selectLoadingRunId !== refreshed.id) ||
                         loadingPreTerminal ||
                         terminalDetailsPendingRunId === refreshed.id) {
+                        retriedSelectedRun = true;
                         renderRunList(mergedRuns);
-                        await selectRun(refreshed.id, false);
-                        if (rGen !== refreshGeneration) {
+                        await selectRun(refreshed.id, false, true, signal);
+                        if (rGen !== refreshGeneration || signal?.aborted) {
                             return;
                         }
+                    }
+                }
+                else if (selectedRunStale && selectedRunRetryable && selectLoadingRunId === "") {
+                    retriedSelectedRun = true;
+                    renderRunList(mergedRuns);
+                    await selectRun(refreshed.id, false, true, signal);
+                    if (rGen !== refreshGeneration || signal?.aborted) {
+                        return;
                     }
                 }
                 else if (selectionStable) {
@@ -1788,38 +2793,40 @@ export async function refreshAll(autoSelect = true) {
                     updateSteerForm(refreshed);
                 }
             }
+            if (!retriedSelectedRun &&
+                selectedRunId &&
+                selectLoadingRunId === "" &&
+                ((selectedRunStale && selectedRunRetryable) ||
+                    (terminalDetailsPendingRunId === selectedRunId && (!selectedRunStale || selectedRunRetryable)))) {
+                renderRunList(mergedRuns);
+                await selectRun(selectedRunId, false, true, signal);
+                if (rGen !== refreshGeneration || signal?.aborted) {
+                    return;
+                }
+            }
         }
     }
     renderRunList(runs.map(enforceRunMonotonicity));
     let autoPickedBench = false;
-    if (autoSelect && !selectedBenchId && benchmarks.length > 0) {
+    if (autoSelect && !selectedBenchId && !selectedRunId && benchmarks.length > 0) {
         selectedBenchId = benchmarks[0].id;
         autoPickedBench = true;
     }
     renderBenchList(benchmarks);
     if (autoPickedBench && selectedBenchId) {
-        await selectBenchmark(selectedBenchId, false);
+        await selectBenchmark(selectedBenchId, false, signal);
+    }
+    else if (selectedBenchId && benchStaleRetryId === selectedBenchId && !lastBenchRender && benchLoadingId === "") {
+        await selectBenchmark(selectedBenchId, false, signal);
     }
 }
 export async function init() {
-    try {
-        const wasmResp = await fetch("/assets/viewer.wasm");
-        if (wasmResp.ok) {
-            const buf = await wasmResp.arrayBuffer();
-            engine = await loadWasmViewer(buf);
-        }
-    }
-    catch {
-        engine = createFallbackEngine();
-    }
-    const wasmPill = document.getElementById("wasm-pill");
-    if (wasmPill) {
-        wasmPill.textContent = engine.isWasmBacked ? "WASM Accelerated" : "JS Fallback";
-    }
     const initialRunId = parseRunRoute();
     const initialBenchId = parseBenchRoute();
     selectedRunId = initialRunId;
     selectedBenchId = initialBenchId;
+    targetEventSeq = initialRunId ? parseEventSeqHash() : 0;
+    updateOIDCLoginLinkHref();
     const tokenInput = document.getElementById("token-input");
     if (tokenInput && getToken()) {
         tokenInput.value = getToken();
@@ -1835,13 +2842,21 @@ export async function init() {
             // awaiting the new credential's /auth/me and data refresh so stale panels or delayed
             // HTTP 401s from the prior credential can never remain visible or reset the new session.
             resetDashboardDOMAndAuth(true);
+            const postResetCredGen = credentialGeneration;
             sessionStorage.setItem("oap_api_token", tok);
             setStatusNotice("API token saved for session");
             await refreshAll(!currentRun && !currentBench);
-            if (currentRun && selectedRunId === currentRun) {
+            if (postResetCredGen !== credentialGeneration) {
+                return;
+            }
+            if (currentRun &&
+                selectedRunId === currentRun &&
+                (hasConfirmedDetailsForRunId !== currentRun || terminalDetailsPendingRunId === currentRun) &&
+                selectLoadingRunId === "" &&
+                !runNoticeActive) {
                 await selectRun(currentRun, false);
             }
-            if (currentBench && selectedBenchId === currentBench) {
+            if (currentBench && selectedBenchId === currentBench && !lastBenchRender) {
                 await selectBenchmark(currentBench, false);
             }
         }
@@ -1877,7 +2892,42 @@ export async function init() {
         await refreshAll(true);
     });
     const searchInput = document.getElementById("search-input");
-    searchInput?.addEventListener("input", () => renderTranscript());
+    searchInput?.addEventListener("input", () => renderTranscript(true));
+    const transcriptBox = document.getElementById("transcript-view");
+    transcriptBox?.addEventListener?.("scroll", () => {
+        if (isScrolledNearBottom(transcriptBox)) {
+            followingTail = true;
+            unseenTailCount = 0;
+        }
+        else {
+            followingTail = false;
+        }
+        updateJumpLatestButton();
+    });
+    const jumpLatestBtn = document.getElementById("jump-latest-btn");
+    jumpLatestBtn?.addEventListener?.("click", () => {
+        jumpTranscriptToLatest(true);
+    });
+    const copyTranscriptBtn = document.getElementById("copy-transcript-btn");
+    copyTranscriptBtn?.addEventListener?.("click", () => {
+        const filterVal = (document.getElementById("search-input")?.value ?? "").trim();
+        const lines = events
+            .filter((ev) => !filterVal || engine.matchesQuery(`[#${ev.seq}] ${ev.type}: ${engine.stripAnsi(ev.summary ?? "")}`, filterVal))
+            .map(formatEventLinePlain);
+        if (lines.length === 0) {
+            setStatusNotice("No transcript lines to copy");
+            return;
+        }
+        void copyTextLiteral(lines.join("\n"), `Copied ${lines.length} transcript lines`);
+    });
+    const copyDiffBtn = document.getElementById("copy-diff-btn");
+    copyDiffBtn?.addEventListener?.("click", () => {
+        if (!diffText) {
+            setStatusNotice("No patch to copy");
+            return;
+        }
+        void copyTextLiteral(diffText, "Copied patch");
+    });
     const cancelRunBtn = document.getElementById("cancel-run-btn");
     cancelRunBtn?.addEventListener("click", async () => {
         const targetRunId = selectedRunId;
@@ -1999,13 +3049,8 @@ export async function init() {
     });
     const shareBtn = document.getElementById("copy-link-btn");
     shareBtn?.addEventListener("click", async () => {
-        try {
-            await navigator.clipboard.writeText(window.location.href);
-            setStatusNotice("Copied shareable run URL");
-        }
-        catch {
-            setStatusNotice(`Shareable URL: ${window.location.href}`);
-        }
+        const shareURL = canonicalCurrentURL();
+        await copyTextLiteral(shareURL, "Copied shareable run URL");
     });
     const steerForm = document.getElementById("steer-form");
     steerForm?.addEventListener("submit", async (e) => {
@@ -2036,7 +3081,7 @@ export async function init() {
             if (input && input.value.trim() === submittedMsg) {
                 input.value = "";
             }
-            setStatusNotice(`Steer message sent to ${targetRunId}`);
+            setStatusNotice(`Steer accepted for ${targetRunId} (queued/sent to worker)`);
         }
         catch (err) {
             if (credGen !== credentialGeneration) {
@@ -2060,19 +3105,33 @@ export async function init() {
     window.addEventListener("popstate", () => {
         const benchRoute = parseBenchRoute();
         const runRoute = parseRunRoute();
+        const hashSeq = parseEventSeqHash();
         if (benchRoute) {
             void selectRun("", false);
             void selectBenchmark(benchRoute, false);
         }
+        else if (runRoute && runRoute === selectedRunId && hasConfirmedDetailsForRunId === runRoute) {
+            applyTranscriptAnchor(hashSeq);
+            updateOIDCLoginLinkHref();
+        }
         else {
+            targetEventSeq = runRoute ? hashSeq : 0;
             void selectRun(runRoute, false);
         }
     });
+    const initCredGen = credentialGeneration;
     await refreshAll(true);
-    if (initialRunId && selectedRunId === initialRunId) {
+    if (initCredGen !== credentialGeneration) {
+        return;
+    }
+    if (initialRunId &&
+        selectedRunId === initialRunId &&
+        (hasConfirmedDetailsForRunId !== initialRunId || terminalDetailsPendingRunId === initialRunId) &&
+        selectLoadingRunId === "" &&
+        !runNoticeActive) {
         await selectRun(initialRunId, false);
     }
-    else if (initialBenchId && selectedBenchId === initialBenchId) {
+    else if (initialBenchId && selectedBenchId === initialBenchId && !lastBenchRender) {
         await selectBenchmark(initialBenchId, false);
     }
     else if (diffText) {

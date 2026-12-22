@@ -2,21 +2,69 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-dist_dir="${repo_root}/internal/ui/dist"
-assets_dir="${dist_dir}/assets"
+dist_dir="${OAP_WEB_DIST_DIR:-${repo_root}/internal/ui/dist}"
+dist_parent="$(dirname "${dist_dir}")"
 
-mkdir -p "${assets_dir}"
-rm -f "${assets_dir}"/*.js "${assets_dir}"/*.css "${assets_dir}"/*.wasm "${dist_dir}/index.html"
+if [[ -n "${TSC_BIN:-}" ]]; then
+  tsc_bin="${TSC_BIN}"
+elif [[ -x "${repo_root}/web/node_modules/.bin/tsc" ]]; then
+  tsc_bin="${repo_root}/web/node_modules/.bin/tsc"
+elif command -v tsc >/dev/null 2>&1; then
+  tsc_bin="tsc"
+else
+  echo "ERROR: tsc not found. Install pinned TypeScript (typescript@7.1.2) or set TSC_BIN." >&2
+  exit 1
+fi
 
-(
-  cd "${repo_root}/web/wasm"
-  cargo build --release --target wasm32-unknown-unknown
-)
+mkdir -p "${dist_parent}"
+stage_root="$(mktemp -d "${dist_parent}/.web-dist-stage.XXXXXX")"
+backup_dir=""
+cleanup() {
+  if [[ -n "${backup_dir}" && -d "${backup_dir}" && ! -d "${dist_dir}" ]]; then
+    mv "${backup_dir}" "${dist_dir}"
+  fi
+  rm -rf "${stage_root}" "${backup_dir}"
+}
+trap cleanup EXIT
 
-cp "${repo_root}/web/wasm/target/wasm32-unknown-unknown/release/oap_viewer_wasm.wasm" "${assets_dir}/viewer.wasm"
-cp "${repo_root}/web/public/index.html" "${dist_dir}/index.html"
-cp "${repo_root}/web/public/styles.css" "${assets_dir}/styles.css"
+stage_dist="${stage_root}/dist"
+stage_assets="${stage_dist}/assets"
+mkdir -p "${stage_assets}"
 
-tsc -p "${repo_root}/web/tsconfig.json"
+cp "${repo_root}/web/public/index.html" "${stage_dist}/index.html"
+cp "${repo_root}/web/public/styles.css" "${stage_assets}/styles.css"
+cp "${repo_root}/web/public/fonts/paper.woff2" "${stage_assets}/paper.woff2"
+cp "${repo_root}/web/public/fonts/OFL.txt" "${stage_assets}/OFL.txt"
 
-echo "Built web + WASM assets into ${dist_dir}"
+"${tsc_bin}" -p "${repo_root}/web/tsconfig.json" --outDir "${stage_assets}"
+
+for req in \
+  "${stage_dist}/index.html" \
+  "${stage_assets}/app.js" \
+  "${stage_assets}/api.js" \
+  "${stage_assets}/text.js" \
+  "${stage_assets}/styles.css" \
+  "${stage_assets}/paper.woff2" \
+  "${stage_assets}/OFL.txt"; do
+  if [[ ! -s "${req}" ]]; then
+    echo "ERROR: staged web output missing required file: ${req}" >&2
+    exit 1
+  fi
+done
+
+if [[ -d "${dist_dir}" ]]; then
+  if mv --help 2>&1 | grep -q -- '--exchange'; then
+    # Swap staged and existing directories atomically so dist_dir is never absent.
+    mv -T --exchange "${stage_dist}" "${dist_dir}"
+  else
+    backup_dir="${stage_root}/prev-dist"
+    mv "${dist_dir}" "${backup_dir}"
+    mv "${stage_dist}" "${dist_dir}"
+    rm -rf "${backup_dir}"
+    backup_dir=""
+  fi
+else
+  mv "${stage_dist}" "${dist_dir}"
+fi
+
+echo "Built web assets into ${dist_dir}"

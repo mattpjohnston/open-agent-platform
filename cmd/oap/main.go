@@ -74,6 +74,7 @@ func newRootCmd(out, errOut io.Writer) *cobra.Command {
 		newShimCmd(opts),
 		newRunCmd(opts),
 		newRunsCmd(opts),
+		newShowCmd(opts),
 		newLogsCmd(opts),
 		newDiffCmd(opts),
 		newGateCmd(opts),
