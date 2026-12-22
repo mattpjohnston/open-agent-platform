@@ -125,7 +125,14 @@ func dockerImagesAvailable(ctx context.Context, images ...string) bool {
 }
 
 func runCLI(ctx context.Context, bin string, args ...string) ([]byte, []byte, int, error) {
+	return runCLIWithEnv(ctx, bin, nil, args...)
+}
+
+func runCLIWithEnv(ctx context.Context, bin string, extraEnv []string, args ...string) ([]byte, []byte, int, error) {
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // executes built oap binary under test (2026-12-09)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -143,13 +150,14 @@ func runCLI(ctx context.Context, bin string, args ...string) ([]byte, []byte, in
 }
 
 func TestCLIRunDockerOfflineRalphLoopAndSecurityBlock(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping real docker CLI integration test in -short mode")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer checkCancel()
 
-	if !dockerImagesAvailable(ctx, "python:3.13-slim", "alpine:latest") {
+	if !dockerImagesAvailable(checkCtx, "python:3.13-slim", "alpine:latest") {
 		if os.Getenv("CI") == "true" {
 			t.Fatal("docker daemon or cached python:3.13-slim/alpine:latest images unavailable in CI")
 		}
@@ -207,9 +215,9 @@ func TestCLIRunDockerOfflineRalphLoopAndSecurityBlock(t *testing.T) {
 			},
 		})
 	}))
-	defer upstream.Close()
+	t.Cleanup(upstream.Close)
 
-	t.Setenv("OPENAI_API_KEY", realKey)
+	keyEnv := []string{"OPENAI_API_KEY=" + realKey}
 	cfgPath := filepath.Join(t.TempDir(), "oap.yaml")
 	oapCfgYAML := fmt.Sprintf(`providers:
   openai:
@@ -221,7 +229,6 @@ func TestCLIRunDockerOfflineRalphLoopAndSecurityBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stateDir := t.TempDir()
 	repo := initCLITestGitRepo(t, map[string]string{
 		"ralph.py": string(ralphSrc),
 		".oap.yaml": `image: python:3.13-slim
@@ -231,7 +238,12 @@ verify: "python3 -c 'import mathlib; assert mathlib.mul(3, 4) == 12'"
 	})
 
 	t.Run("offline docker container executes ralph-loop via host proxy and verify", func(t *testing.T) {
-		stdout, stderr, code, err := runCLI(ctx, oapBin,
+		t.Parallel()
+		acquireDockerSlot(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		stateDir := t.TempDir()
+		stdout, stderr, code, err := runCLIWithEnv(ctx, oapBin, keyEnv,
 			"--json", "run",
 			"--repo", repo,
 			"--runner", "docker",
@@ -302,6 +314,11 @@ verify: "python3 -c 'import mathlib; assert mathlib.mul(3, 4) == 12'"
 	})
 
 	t.Run("escaping symlink inside offline container blocks diff and marks run blocked", func(t *testing.T) {
+		t.Parallel()
+		acquireDockerSlot(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		stateDir := t.TempDir()
 		stdout, _, code, _ := runCLI(ctx, oapBin,
 			"--json", "run",
 			"--repo", repo,
@@ -330,6 +347,11 @@ verify: "python3 -c 'import mathlib; assert mathlib.mul(3, 4) == 12'"
 	})
 
 	t.Run("offline docker container runs mock ACP agent through host UDS proxy", func(t *testing.T) {
+		t.Parallel()
+		acquireDockerSlot(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		stateDir := t.TempDir()
 		acpDockerScript := `import json, os, pathlib, sys, urllib.request
 for line in sys.stdin:
     msg = json.loads(line)
@@ -357,7 +379,7 @@ for line in sys.stdin:
 		acpRepo := initCLITestGitRepo(t, map[string]string{
 			"acp_docker_mock.py": acpDockerScript,
 		})
-		stdout, stderr, code, err := runCLI(ctx, oapBin,
+		stdout, stderr, code, err := runCLIWithEnv(ctx, oapBin, keyEnv,
 			"--json", "run",
 			"--repo", acpRepo,
 			"--runner", "docker",
@@ -390,6 +412,10 @@ for line in sys.stdin:
 	})
 
 	t.Run("relative --state-dir works cleanly with --runner docker bind mounts", func(t *testing.T) {
+		t.Parallel()
+		acquireDockerSlot(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
 		workDir := t.TempDir()
 		relCmd := exec.CommandContext(ctx, oapBin, //nolint:gosec // executes built oap binary under test (2026-12-10)
 			"--json", "run",
@@ -413,6 +439,7 @@ for line in sys.stdin:
 }
 
 func TestCLIRunDirectACPAndFollowLogs(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -529,6 +556,7 @@ for line in sys.stdin:
 }
 
 func TestCLIRunCommandPluginAndCraftBreakerRejection(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -599,14 +627,11 @@ else:
 }
 
 func TestCLIRunChoreModeDurationAndRequestBreakers(t *testing.T) {
+	t.Parallel()
 	oapBin := buildTestOAPBinary(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	stateDir := t.TempDir()
 
 	realKey := synthTestSecret("sk-proj-", 28)
-	t.Setenv("OPENAI_API_KEY", realKey)
+	keyEnv := []string{"OPENAI_API_KEY=" + realKey}
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+realKey {
@@ -616,7 +641,7 @@ func TestCLIRunChoreModeDurationAndRequestBreakers(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
 	}))
-	defer upstream.Close()
+	t.Cleanup(upstream.Close)
 
 	cfgPath := filepath.Join(t.TempDir(), "oap.yaml")
 	oapCfgYAML := fmt.Sprintf("providers:\n  openai:\n    kind: openai\n    base_url: %s\n    api_key_env: OPENAI_API_KEY\n", upstream.URL)
@@ -629,6 +654,10 @@ func TestCLIRunChoreModeDurationAndRequestBreakers(t *testing.T) {
 	})
 
 	t.Run("--verify empty overrides .oap.yaml verify", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		stateDir := t.TempDir()
 		stdout, stderr, code, err := runCLI(ctx, oapBin,
 			"--json", "run",
 			"--repo", repo,
@@ -643,6 +672,10 @@ func TestCLIRunChoreModeDurationAndRequestBreakers(t *testing.T) {
 	})
 
 	t.Run("chore-mode --max-duration enforces wall timeout on sandbox command", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		stateDir := t.TempDir()
 		start := time.Now()
 		stdout, _, code, _ := runCLI(ctx, oapBin,
 			"--json", "run",
@@ -669,6 +702,10 @@ func TestCLIRunChoreModeDurationAndRequestBreakers(t *testing.T) {
 	})
 
 	t.Run("chore-mode --max-requests trips proxy breaker after cap", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		stateDir := t.TempDir()
 		pyScript := `import os, sys, urllib.error, urllib.request
 url = os.environ["OPENAI_BASE_URL"] + "/chat/completions"
 hdr = {"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"], "Content-Type": "application/json"}
@@ -680,7 +717,7 @@ try:
 except urllib.error.HTTPError as e:
     assert e.code == 429, f"expected 429, got {e.code}"
 `
-		stdout, stderr, code, err := runCLI(ctx, oapBin,
+		stdout, stderr, code, err := runCLIWithEnv(ctx, oapBin, keyEnv,
 			"--json", "run",
 			"--repo", repo,
 			"--runner", "direct",

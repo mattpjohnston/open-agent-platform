@@ -138,6 +138,7 @@ func TestM8DoctorPreflightDiagnosticsAndZeroSecretEcho(t *testing.T) {
 }
 
 func TestM8DBStatusBackupAndSafeRetentionPrune(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
@@ -503,6 +504,7 @@ func TestM8DBStatusBackupAndSafeRetentionPrune(t *testing.T) {
 }
 
 func TestM8SQLiteReadOnlyNonMutationSchemaCompatAndSymlinkedRunsRoot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 
@@ -901,6 +903,7 @@ func TestM8SQLiteReadOnlyNonMutationSchemaCompatAndSymlinkedRunsRoot(t *testing.
 }
 
 func TestM8DBStatusAndDoctorMissingOperationalColumns(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	stateDir := filepath.Join(t.TempDir(), "broken-cols-state")

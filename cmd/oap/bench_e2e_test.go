@@ -30,6 +30,7 @@ import (
 )
 
 func TestM5BenchReplayCLIEndToEnd(t *testing.T) {
+	t.Parallel()
 	bin := buildTestOAPBinary(t)
 	stateDir := t.TempDir()
 
@@ -471,6 +472,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		"--remote", bareRemote,
 		"--branch", "ws/app-branch",
 		"--title", "App PR",
+		"--verify-runner", "direct",
 		"--github-app-id", "42",
 		"--github-app-installation-id", "77",
 		"--github-app-key-file", appPEMPath,
@@ -497,6 +499,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		"--remote", bareRemote,
 		"--branch", "ws/oauth-branch",
 		"--title", "OAuth PR",
+		"--verify-runner", "direct",
 		"--github-oauth-client-id", "oauth-client-id",
 		"--github-oauth-client-secret-env", "OAP_TEST_GH_CLIENT_SECRET",
 		"--github-oauth-refresh-token-file", refreshFile,
@@ -524,6 +527,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		"--remote", bareRemote,
 		"--branch", "ws/oauth-branch-2",
 		"--title", "OAuth PR 2",
+		"--verify-runner", "direct",
 		"--github-oauth-client-id", "oauth-client-id",
 		"--github-oauth-client-secret-env", "OAP_TEST_GH_CLIENT_SECRET",
 		"--github-oauth-refresh-token-file", refreshFile,
@@ -548,6 +552,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		"--remote", bareRemote,
 		"--branch", "ws/app-key-env-branch",
 		"--title", "App Env Override PR",
+		"--verify-runner", "direct",
 		"--github-app-id", "42",
 		"--github-app-installation-id", "77",
 		"--github-app-key-env", "OAP_TEST_GH_APP_PEM",
@@ -583,6 +588,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		"--remote", bareRemote,
 		"--branch", "ws/app-env-branch",
 		"--title", "App Env PR",
+		"--verify-runner", "direct",
 	)
 	if err != nil || p3Code != 0 {
 		t.Fatalf("oap publish (OAP_GITHUB_APP_KEY_FILE) failed: code=%d err=%v out=%s stderr=%s", p3Code, err, p3Out, p3Err)
@@ -602,6 +608,7 @@ func TestM5ServerOIDCAndPublishDelegatedCLI(t *testing.T) {
 		"--remote", bareRemote,
 		"--branch", "ws/explicit-pat-branch",
 		"--title", "Explicit PAT PR",
+		"--verify-runner", "direct",
 		"--github-token-env", "OAP_TEST_EXPLICIT_PAT",
 	)
 	if err != nil || p4Code != 0 {

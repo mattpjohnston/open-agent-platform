@@ -89,6 +89,7 @@ func initTempGitRepo(t *testing.T, withMCPJSON bool) string {
 }
 
 func TestPriorityQueueCraftPreemptsChoreAndLabels(t *testing.T) {
+	t.Parallel()
 	q := control.NewPriorityQueue()
 	now := time.Now().UTC()
 
@@ -151,6 +152,7 @@ func signHex(secret string, body []byte, withPrefix bool) string {
 }
 
 func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -530,6 +532,7 @@ sseWait:
 }
 
 func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1185,6 +1188,7 @@ func (s *spyPreCancelExecutor) StartJob(_ context.Context, job control.QueuedJob
 }
 
 func TestWorkerPreAssignCancelAndFullSteerQueue(t *testing.T) {
+	t.Parallel()
 	wTok := synthControlSecret(t, "oapwrk_")
 	steerExec := &blockingSteerJobExec{
 		events:       make(chan domain.Event),
@@ -1388,6 +1392,7 @@ func (e *inspectCtxExecutor) StartJob(context.Context, control.QueuedJob) (contr
 }
 
 func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1682,10 +1687,8 @@ func signTestRS256JWT(t *testing.T, key *rsa.PrivateKey, kid string, claims map[
 }
 
 func TestControlServerOIDCAndOTLP(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	priv := sharedControlRSAKey(t)
 	const kid = "k-ctrl-1"
 	var issuerURL string
 	oidcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2067,6 +2070,7 @@ func TestLocalSandboxExecutorLongTMPDIR(t *testing.T) {
 }
 
 func TestLocalSandboxExecutorProxyStarterLifecycle(t *testing.T) {
+	t.Parallel()
 	repoDir := initTempGitRepo(t, false)
 
 	// 1. Propagate ProxyStarter errors directly without starting a job.
@@ -2165,6 +2169,7 @@ func TestLocalSandboxExecutorProxyStarterLifecycle(t *testing.T) {
 }
 
 func TestControlBenchmarksAPIAndLinkedGateResolution(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2377,10 +2382,8 @@ func TestControlBenchmarksAPIAndLinkedGateResolution(t *testing.T) {
 }
 
 func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	priv := sharedControlRSAKey(t)
 	const kid = "k-browser-ctrl"
 
 	var (
@@ -2790,6 +2793,7 @@ func (l *stubNonLoopbackListener) Close() error {
 func (l *stubNonLoopbackListener) Addr() net.Addr { return l.addr }
 
 func TestControlServerNonLoopbackBrowserOIDCRequiresHTTPSRedirect(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2857,6 +2861,7 @@ func (a stubReturnTargetAuth) RedirectOrigin() string       { return "" }
 func (a stubReturnTargetAuth) SessionMaxAgeSeconds() int    { return 3600 }
 
 func TestControlServerOIDCReturnTargetSanitization(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)

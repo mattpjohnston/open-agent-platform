@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -93,69 +92,47 @@ func startTestProxy(t *testing.T, cfg proxy.ServerConfig) string {
 	return cfg.SocketPath
 }
 
-// TestMain handles optional subprocess execution for the mock external signer and E2E child.
+var (
+	initialProxyTempDir = os.TempDir()
+	initialProxyEnv     = append([]string(nil), os.Environ()...)
+	proxyHelperOnce     sync.Once
+	proxyHelperDir      string
+	proxyHelperPath     string
+	errProxyHelper      error
+)
+
 func TestMain(m *testing.M) {
-	switch {
-	case os.Getenv("OAP_TEST_SIGNER_PLUGIN") == "1":
-		os.Exit(runMockSignerHelper())
-	case os.Getenv("OAP_TEST_E2E_CHILD") == "1":
-		os.Exit(runE2EChildHelper())
-	case os.Getenv("OAP_TEST_MCP_SERVER") == "1":
-		os.Exit(runMockMCPServerHelper())
+	code := m.Run()
+	if proxyHelperDir != "" {
+		_ = os.RemoveAll(proxyHelperDir)
 	}
-	os.Exit(m.Run())
+	os.Exit(code)
 }
 
-func runMockSignerHelper() int {
-	raw, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return 2
+// buildProxyHelperBinary compiles the pure-stdlib mock signer/e2e/MCP helper once without
+// -race so test subprocess spawns execute in ~1-2ms instead of ~1s under -race.
+func buildProxyHelperBinary(t *testing.T) string {
+	t.Helper()
+	proxyHelperOnce.Do(func() {
+		dir, err := os.MkdirTemp(initialProxyTempDir, "oap-proxy-helper-")
+		if err != nil {
+			errProxyHelper = err
+			return
+		}
+		proxyHelperDir = dir
+		binPath := filepath.Join(dir, "proxyhelper")
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/proxyhelper") //nolint:gosec // builds local test helper binary without -race (2026-12-22)
+		cmd.Env = append(append([]string(nil), initialProxyEnv...), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			errProxyHelper = fmt.Errorf("failed building proxy helper: %w\n%s", err, string(out))
+			return
+		}
+		proxyHelperPath = binPath
+	})
+	if errProxyHelper != nil {
+		t.Fatal(errProxyHelper)
 	}
-	var req struct {
-		Protocol   string `json:"protocol"`
-		Op         string `json:"op"`
-		Provider   string `json:"provider"`
-		Method     string `json:"method"`
-		URL        string `json:"url"`
-		BodySHA256 string `json:"body_sha256"`
-	}
-	if err := json.Unmarshal(bytes.TrimSpace(raw), &req); err != nil {
-		return 2
-	}
-	mode := os.Getenv("OAP_TEST_SIGNER_MODE")
-	switch mode {
-	case "bad-protocol":
-		_, _ = fmt.Fprintln(os.Stdout, `{"protocol":"wrong.v0","headers":{"X-Sig":"abc"}}`)
-		return 0
-	case "bad-header":
-		_, _ = fmt.Fprintln(os.Stdout, `{"protocol":"oap.plugin.v1","headers":{"Host":"evil.example"}}`)
-		return 0
-	case "plugin-error":
-		_, _ = fmt.Fprintln(os.Stdout, `{"protocol":"oap.plugin.v1","error":"denied by policy"}`)
-		return 0
-	case "sleep":
-		time.Sleep(500 * time.Millisecond)
-		return 0
-	case "grandchild-hang":
-		// Spawn a grandchild holding inherited stdout/stderr pipes open so
-		// CommandSigner must kill the process group rather than waiting forever.
-		cmd := exec.CommandContext(context.Background(), "sleep", "10") //nolint:gosec // test helper spawning grandchild to verify pgid kill (2026-12-09)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		_ = cmd.Start()
-		time.Sleep(500 * time.Millisecond)
-		return 0
-	}
-
-	resp := map[string]any{
-		"protocol": domain.PluginProtocol,
-		"headers": map[string]string{
-			"Authorization": "OAP-SIG " + os.Getenv("OAP_TEST_SIGNER_SECRET"),
-			"X-Body-Hash":   req.BodySHA256,
-		},
-	}
-	_ = json.NewEncoder(os.Stdout).Encode(resp)
-	return 0
+	return proxyHelperPath
 }
 
 func TestRegistryValidation(t *testing.T) {
@@ -210,10 +187,7 @@ func TestBuiltinProvidersYAMLCustomAndSignerPlugin(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	exePath := buildProxyHelperBinary(t)
 	t.Setenv("OAP_TEST_SIGNER_PLUGIN", "1")
 	t.Setenv("OAP_TEST_SIGNER_SECRET", signerSecret)
 
@@ -432,7 +406,11 @@ func TestProxySecurityGuardsScrubbingAndSSE(t *testing.T) {
 			}
 			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
 		case "/v1/models":
-			time.Sleep(900 * time.Millisecond)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(900 * time.Millisecond):
+			}
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
@@ -662,10 +640,7 @@ func TestCraftModeUnlimitedVsChoreModeBreakers(t *testing.T) {
 }
 
 func TestCommandSignerErrorModesAreValueFree(t *testing.T) {
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	exePath := buildProxyHelperBinary(t)
 	t.Setenv("OAP_TEST_SIGNER_PLUGIN", "1")
 	t.Setenv("OAP_TEST_SIGNER_SECRET", synthKey(t, "sig", "-"))
 
@@ -1228,10 +1203,7 @@ func TestHardeningAllowlistYAMLConfigSpendCapsAuditAndSemaphore(t *testing.T) {
 	})
 
 	t.Run("signer body semaphore limits concurrent buffered bodies to 8", func(t *testing.T) {
-		exePath, err := os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
+		exePath := buildProxyHelperBinary(t)
 		t.Setenv("OAP_TEST_SIGNER_PLUGIN", "1")
 		t.Setenv("OAP_TEST_SIGNER_SECRET", synthKey(t, "sig", "-"))
 
@@ -1884,7 +1856,7 @@ func TestProxyAbortedSSEStreamDoesNotFlushHeldSecretPrefix(t *testing.T) {
 }
 
 func TestForwarderMidStreamAbortTriggersClientErrorAndAudit(t *testing.T) {
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -1944,7 +1916,7 @@ func TestForwarderMidStreamSecretOrCanaryBlockAbortsFraming(t *testing.T) {
 	tok := canary.Token()
 	splitAt := len(tok) / 2
 
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2019,7 +1991,7 @@ func TestForwarderSplitSecretAborts(t *testing.T) {
 	tok := "ghp_" + synthCharsProxy(t, 36)
 	splitAt := len(tok) / 2
 
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2092,7 +2064,7 @@ func TestForwarderLongSplitJWTAborts(t *testing.T) {
 	part1 := "data: prefix eyJ" + strings.Repeat("A", 2000) + ".eyJ" + strings.Repeat("B", 2000)
 	part2 := "." + strings.Repeat("C", 40) + "\n\n"
 
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2156,7 +2128,7 @@ func TestForwarderLongSplitJWTAborts(t *testing.T) {
 func TestForwarderOversizeJWTCapAborts(t *testing.T) {
 	payload := "data: prefix eyJ" + strings.Repeat("A", 70000)
 
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2207,7 +2179,7 @@ func TestForwarderOversizeJWTCapAborts(t *testing.T) {
 func TestForwarderCompactJSONPercentStreams(t *testing.T) {
 	payload := `{"pct":"50%","data":"` + strings.Repeat("z", 100000) + `"}`
 
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2251,7 +2223,7 @@ func TestForwarderLargeCertStreams(t *testing.T) {
 	part2 := strings.Repeat("B", 35000) + "\n-----END CERTIFICATE-----\n"
 	want := part1 + part2
 
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2296,7 +2268,7 @@ func TestForwarderSplitPEMKeyAborts(t *testing.T) {
 	part1 := "ok " + "-----BEGIN RSA "
 	part2 := "PRIVATE KEY-----\n" + strings.Repeat("M", 64) + "\n"
 
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2348,7 +2320,7 @@ func TestForwarderSplitPEMKeyAborts(t *testing.T) {
 func TestForwarderBenignEncodedStreams(t *testing.T) {
 	payload := `{"files":"` + strings.Repeat("file%2Etxt", 10000) + `"}`
 
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2390,7 +2362,7 @@ func TestForwarderBenignEncodedStreams(t *testing.T) {
 func TestForwarderDoubleEncJWTAborts(t *testing.T) {
 	payload := "data: %2565%2579%254A" + strings.Repeat("A", 70000)
 
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2455,7 +2427,7 @@ func TestForwarderLongSplitBase64JWTAborts(t *testing.T) {
 			part1 := "data: prefix " + tc.encoded[:split]
 			part2 := tc.encoded[split:] + "\n\n"
 
-			upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+			upstreamSock := shortSockPath(t)
 			ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 			if err != nil {
 				t.Fatal(err)
@@ -2519,7 +2491,7 @@ func TestForwarderLongSplitBase64JWTAborts(t *testing.T) {
 }
 
 func TestForwarderFirstChunkWithReadErrorAuditsAndAborts(t *testing.T) {
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2573,7 +2545,7 @@ func TestForwarderFirstChunkWithReadErrorAuditsAndAborts(t *testing.T) {
 }
 
 func TestForwarderTruncatedJSONUsageStillAccounted(t *testing.T) {
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2902,7 +2874,7 @@ func TestForwarderLargeBase64JSONStreamsIntact(t *testing.T) {
 }
 
 func TestForwarderDownstreamCancelAuditsClientWriteFailed(t *testing.T) {
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)
@@ -2957,7 +2929,7 @@ func TestForwarderDownstreamCancelAuditsClientWriteFailed(t *testing.T) {
 }
 
 func TestForwarderEarlyCancelAuditsClientWriteFailed(t *testing.T) {
-	upstreamSock := filepath.Join(t.TempDir(), "upstream.sock")
+	upstreamSock := shortSockPath(t)
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", upstreamSock)
 	if err != nil {
 		t.Fatal(err)

@@ -15,6 +15,7 @@ import (
 )
 
 func TestEvaluateDiffScopeContracts(t *testing.T) {
+	t.Parallel()
 	patch := []byte(`diff --git a/internal/app/main.go b/internal/app/main.go
 new file mode 100644
 --- /dev/null
@@ -176,6 +177,7 @@ diff --git a/internal/app/helper.go b/internal/app/helper.go
 }
 
 func TestEvaluatePublishWindow(t *testing.T) {
+	t.Parallel()
 	// Friday 2026-12-11 10:00 UTC -> 02:00 PST (America/Los_Angeles).
 	friMorningUTC := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	winWork := domain.PublishWindow{
@@ -269,6 +271,7 @@ func TestEvaluatePublishWindow(t *testing.T) {
 }
 
 func TestPacingBudgetAndQueue(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
