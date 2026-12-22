@@ -134,7 +134,7 @@ func run(args []string) int {
 	gateMode := fsFlags.Bool("gate", true, "run fast critical security/policy mutation gate")
 	allMode := fsFlags.Bool("all", false, "run extended mutation suite across domain types and diff parser")
 	minScore := fsFlags.Int("min-score", 85, "minimum required mutation kill percentage (0-100)")
-	workers := fsFlags.Int("workers", minWorkers(runtime.NumCPU(), 8), "parallel mutation test workers")
+	workers := fsFlags.Int("workers", minWorkers(runtime.GOMAXPROCS(0), 8), "parallel mutation test workers")
 	verbose := fsFlags.Bool("verbose", false, "print surviving mutants")
 	var customTargets stringSliceFlag
 	fsFlags.Var(&customTargets, "target", "custom mutation target file:pkg[:runRegex]")
@@ -480,7 +480,11 @@ func runGoTest(dir string, tgt mutTarget, cacheDir string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	args := []string{"test", "-count=1"}
+	args := []string{"test", "-count=1", "-failfast"}
+	if cacheDir != "" {
+		// Vet the baseline; diagnostics alone must not count as a killed mutant.
+		args = append(args, "-vet=off")
+	}
 	if tgt.RunRegex != "" {
 		args = append(args, "-run", tgt.RunRegex)
 	}

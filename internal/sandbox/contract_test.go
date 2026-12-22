@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -17,15 +19,43 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
+var (
+	initialSandboxTempDir = os.TempDir()
+	initialSandboxEnv     = append([]string(nil), os.Environ()...)
+	cachedSandboxShimOnce sync.Once
+	cachedSandboxShimDir  string
+	cachedSandboxShimPath string
+	errCachedSandboxShim  error
+)
+
+func cleanupCachedSandboxShimBinary() {
+	if cachedSandboxShimDir != "" {
+		_ = os.RemoveAll(cachedSandboxShimDir)
+	}
+}
+
 func buildContractShimBinary(t *testing.T) string {
 	t.Helper()
-	shimBin := filepath.Join(t.TempDir(), "oap")
-	cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", shimBin, "../../cmd/oap") //nolint:gosec // test builds static shim binary for docker contract verification (2026-12-10)
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("failed building static oap shim: %v\n%s", err, string(out))
+	cachedSandboxShimOnce.Do(func() {
+		dir, derr := os.MkdirTemp(initialSandboxTempDir, "oap-sandbox-shim-")
+		if derr != nil {
+			errCachedSandboxShim = derr
+			return
+		}
+		cachedSandboxShimDir = dir
+		shimBin := filepath.Join(dir, "oap")
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", shimBin, "../../cmd/oap") //nolint:gosec // test builds static shim binary for docker contract verification (2026-12-10)
+		cmd.Env = append(append([]string(nil), initialSandboxEnv...), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			errCachedSandboxShim = fmt.Errorf("failed building static oap shim: %w\n%s", err, string(out))
+			return
+		}
+		cachedSandboxShimPath = shimBin
+	})
+	if errCachedSandboxShim != nil {
+		t.Fatal(errCachedSandboxShim)
 	}
-	return shimBin
+	return cachedSandboxShimPath
 }
 
 type runnerFactory struct {

@@ -31,7 +31,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("OAP_TEST_DOCKER_PROXY") == "1" {
 		os.Exit(runDockerTestProxy())
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanupCachedSandboxShimBinary()
+	os.Exit(code)
 }
 
 func runMockSandboxPlugin() int {
