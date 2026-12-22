@@ -2492,22 +2492,26 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       }
       return prevFetchSlowDiff(url, initOpts);
     };
-    popHandler();
-    await variantDiff.assertRequested();
-    assert.equal(elements.get("bench-compare").children.length, 0);
-    assert.equal(cancelBtn.hidden, true);
-    assert.equal(steerInput.disabled, true);
-    assert.equal(steerSubmit.disabled, true);
-    const fleetGatesImmediately = JSON.stringify(elements.get("gates-list").children);
-    assert.match(fleetGatesImmediately, /gate-1/);
-    assert.match(fleetGatesImmediately, /Run: run-m9-1/);
-    // Loop #56 regression (P2): operator resolution note draft and input node must survive
-    // completion of the delayed benchmark variant diff fetch.
-    const gateCardBeforeDiff = elements.get("gates-list").children[0];
-    const noteInputBeforeDiff = gateCardBeforeDiff.children.find((c) => c.className === "gate-note-input");
-    assert.ok(noteInputBeforeDiff, "expected gate-note-input on pending gate card");
-    noteInputBeforeDiff.value = "looks good";
-    variantDiff.release();
+    let noteInputBeforeDiff;
+    try {
+      popHandler();
+      await variantDiff.assertRequested();
+      assert.equal(elements.get("bench-compare").children.length, 0);
+      assert.equal(cancelBtn.hidden, true);
+      assert.equal(steerInput.disabled, true);
+      assert.equal(steerSubmit.disabled, true);
+      const fleetGatesImmediately = JSON.stringify(elements.get("gates-list").children);
+      assert.match(fleetGatesImmediately, /gate-1/);
+      assert.match(fleetGatesImmediately, /Run: run-m9-1/);
+      // Loop #56 regression (P2): operator resolution note draft and input node must survive
+      // completion of the delayed benchmark variant diff fetch.
+      const gateCardBeforeDiff = elements.get("gates-list").children[0];
+      noteInputBeforeDiff = gateCardBeforeDiff.children.find((c) => c.className === "gate-note-input");
+      assert.ok(noteInputBeforeDiff, "expected gate-note-input on pending gate card");
+      noteInputBeforeDiff.value = "looks good";
+    } finally {
+      variantDiff.release();
+    }
     await nextTurn();
     assert.match(JSON.stringify(elements.get("bench-compare").children), /arm-a/);
     const gateCardAfterDiff = elements.get("gates-list").children[0];
@@ -5299,7 +5303,7 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
       assert.match(elements.get("status-notice").textContent, /request timed out after 7000ms/);
       resolveStalledHealth({ ok: true, status: 200, json: async () => ({ status: "ok", queue: { craft_queued: 9, chore_queued: 0 }, workers_online: 9 }) });
       await nextTurn();
-      assert.doesNotMatch(elements.get("queue-pill").textContent, /Workers: 9/, "late timed-out recovery response must be ignored");
+      assert.doesNotMatch(elements.get("queue-pill").textContent, /(?:Craft|Workers): 9/, "late timed-out recovery response must be ignored");
       await fireFleetTick();
       assert.equal(spy.pendingCount(), 0, "all read timeout timers must clear after recovery");
       assert.match(elements.get("status-notice").textContent, /Reconnected — synced/, "subsequent tick after recovery timeout must succeed");
