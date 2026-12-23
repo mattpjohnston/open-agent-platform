@@ -145,5 +145,16 @@ type Store interface {
 	SaveBenchVariantDiff(ctx context.Context, benchID, variant string, patch []byte) error
 	GetBenchVariantDiff(ctx context.Context, benchID, variant string) ([]byte, bool, error)
 	GetMetricsSnapshot(ctx context.Context) (domain.MetricsSnapshot, error)
+	CreateCraftSession(ctx context.Context, sess domain.CraftSession) error
+	UpdateCraftSession(ctx context.Context, sess domain.CraftSession) error
+	GetCraftSession(ctx context.Context, sessionID string) (domain.CraftSession, bool, error)
+	ListCraftSessions(ctx context.Context, limit int) ([]domain.CraftSession, error)
+	AppendCraftEntry(ctx context.Context, entry domain.CraftEntry) (domain.CraftEntry, error)
+	ListCraftEntries(ctx context.Context, sessionID string) ([]domain.CraftEntry, error)
+	GetCraftBranch(ctx context.Context, sessionID, leafEntryID string) ([]domain.CraftEntry, error)
+	ForkCraftSession(ctx context.Context, sourceSessionID, atEntryID, newSessionID string, at time.Time) (domain.CraftSession, error)
+	RewindCraftSession(ctx context.Context, sessionID, toEntryID string, at time.Time) (domain.CraftSession, error)
+	SaveCraftCheckpoint(ctx context.Context, cp domain.CraftCheckpoint) error
+	ListCraftCheckpoints(ctx context.Context, sessionID string) ([]domain.CraftCheckpoint, error)
 	Close() error
 }
