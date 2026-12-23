@@ -1,15 +1,15 @@
 # Spike Charter — Agentic Craft Vertical Slice
 
-- **Status:** In progress (Day 1 complete; see [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.md))
-- **Timebox:** 1 week (5 working days)
-- **Target repository for dogfooding:** `open-agent-platform` itself
+- **Status:** Active (Day 1 complete in [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.md); M10–M13 prerequisite issues `#80`–`#84` merged via `#100`–`#103`; follow-on execution tracked in `#104`–`#108`)
+- **Timebox:** 1 week (Days 2–5) followed by empirical native reference harness benchmark (`#105`)
+- **Target repository for dogfooding:** `open-agent-platform` itself (plus ProofRig `PR-01..03` held-out fault suites for `#105`)
 - **Related docs:** [VISION.md](VISION.md), [ROADMAP.md](ROADMAP.md), [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.md)
 
 ## Objective and core question
 
-Can an individually excellent engineer using an interactive `oap craft` vertical slice on real `open-agent-platform` tasks match or beat raw Claude Code or Codex on speed, leverage, and trust — while keeping 100% of `oap`'s credential-free sandbox, runner-enforced verification isolation (`--network none` on Docker), host-extracted diff, and auditability guarantees?
+Can an individually excellent engineer using an interactive `oap craft` vertical slice on real `open-agent-platform` tasks match or beat raw Claude Code, Codex, or Pi on speed, leverage, and trust—while honoring explicit Dual-Mode boundaries (Mode A `Native Local` running unmodified official CLIs with zero OAuth proxying + offline `--network none` verify-and-repair; Mode B `Vault Sandbox` preserving 100% credential-free container isolation, host-extracted diffs, and auditability)?
 
-If the answer is not a clear **yes**, we iterate on the session UX and loop architecture before writing broad Milestone 10 production code.
+If the answer is not a clear **yes**, we iterate on the session UX and loop architecture before investing in the full Solid 2.0 cockpit rewrite (`#107`).
 
 ## Prototype vertical slice
 
