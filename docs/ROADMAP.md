@@ -64,6 +64,9 @@ Day 1 is merged in [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.
 - Repo-scoped and user-scoped portable playbooks packaged with explicit acceptance checks.
 - Task memory, decision records, and warm reusable execution environments across sessions.
 - Bounded multi-agent role pipelines (implementer, verifier, reviewer, coordinator) honoring `craft > chore` and host-only credential boundaries.
+- Role routing across agents, models, and subscriptions (`#97`). Each role lists suitable choices in order. `oap` takes the first one that is available and has allowance, records why it skipped the others, and accepts a manual override. A reviewer can be required to use a different model family from the author.
+- Allowance-aware selection. Read remaining allowance, reset time, and age from Pace when it is installed. Treat missing or stale readings as unknown, never as free capacity. Reserve expected use so runs that start together do not all claim the same allowance. Allowance can change which choice is used but never caps Craft Mode inference.
+- Subscription boundaries. Use each provider's official CLI with its own login, and never collect or proxy subscription tokens. Do not rotate accounts to avoid a provider's limits. Before implementation, decide how this fits credential-free sandboxes and check each provider's current terms.
 - Chore resource caps (`memory_mb`, `cpus`, `verify_timeout`) and declarative per-model pricing (`#82`), kept strictly separate from unlimited Craft Mode inference.
 
 ### M12 (`v0.8.0`): Autonomous PR stewardship
@@ -75,6 +78,7 @@ Day 1 is merged in [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.
 
 - Graceful worker drain (`oap workers drain`), server-side run filtering and keyset pagination (`GET /api/v1/runs`), Operator-gated UI run launch and recurring schedule management, and `oap doctor --server` `/metrics` and RBAC diagnostics (deferred items from `#83`).
 - Richer interactive `oap bench` delta inspection and follow-up launch from winning variants.
+- Classifier routing experiment (`#98`), after M11 role routing ships. Collect `oap bench` results by task type and model, then compare a classifier with the ordered role table on tasks neither has seen. Run it in advice-only mode first. Adopt it only if it completes as much work for less allowance or cost. If it does not, keep the role table.
 
 ### M14 (`v1.0.0`): Stable contracts, agentic benchmarks, and 60-second onboarding
 
