@@ -177,6 +177,23 @@ func TestArchCheckTestGosecNolint(t *testing.T) {
 			wantSubs: []string{"#nosec", ".golangci.yml", "extend the _test.go exclusion there"},
 		},
 		{
+			name:     "reject multiline block comment #nosec in test file",
+			relPath:  "internal/security/sample_test.go",
+			src:      "package security\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {\n\t/*\n\t * #nosec G402\n\t */\n\t_ = t\n}\n",
+			wantSubs: []string{"#nosec", ".golangci.yml", "extend the _test.go exclusion there"},
+		},
+		{
+			name:     "reject triple-slash #nosec in test file",
+			relPath:  "internal/security/sample_test.go",
+			src:      "package security\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {\n\t_ = t ///#nosec G402\n}\n",
+			wantSubs: []string{"#nosec", ".golangci.yml", "extend the _test.go exclusion there"},
+		},
+		{
+			name:    "allow doc comment prose mentioning #nosec in test file",
+			relPath: "internal/security/sample_test.go",
+			src:     "package security\n\nimport \"testing\"\n\n// TestSample documents that #nosec is banned in tests.\nfunc TestSample(t *testing.T) {\n\t_ = t\n}\n",
+		},
+		{
 			name:    "allow dated nolint:gosec in production file",
 			relPath: "internal/security/sample.go",
 			src:     "package security\n\nfunc prodHelper() {\n\t//nolint:gosec // verified production exception (2026-12-21)\n\t_ = 1\n}\n",

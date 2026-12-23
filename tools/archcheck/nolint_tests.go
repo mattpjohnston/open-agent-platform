@@ -37,7 +37,7 @@ func classifyTestGosecComment(text string) (string, bool) {
 		return "", false
 	}
 
-	if strings.Contains(strings.ToLower(body), "#nosec") {
+	if hasNosecDirective(body) {
 		return testNosecMsg, true
 	}
 
@@ -86,6 +86,21 @@ func classifyTestGosecComment(text string) (string, bool) {
 		return testBlanketNolintMsg, true
 	}
 	return "", false
+}
+
+func hasNosecDirective(body string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimLeftFunc(line, func(r rune) bool {
+			return r == '/' || r == '*' || unicode.IsSpace(r)
+		})
+		if strings.HasPrefix(strings.ToLower(trimmed), "#nosec") {
+			rest := trimmed[len("#nosec"):]
+			if len(rest) == 0 || !isNolintWordChar(rest[0]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isNolintWordChar(c byte) bool {
