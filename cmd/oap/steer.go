@@ -24,23 +24,25 @@ func newSteerCmd(rootOpts *rootOptions) *cobra.Command {
 		Short: "Send mid-run checkpoint guidance to an active control-plane run",
 		Args:  cobra.RangeArgs(0, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			runFlagSet := cmd.Flags().Changed("run")
+			msgFlagSet := cmd.Flags().Changed("message")
 			flagRun := strings.TrimSpace(runID)
 			flagMsg := strings.TrimSpace(message)
 			var targetRunID, content string
 			switch {
-			case flagRun != "" && flagMsg != "":
+			case runFlagSet && msgFlagSet:
 				if len(args) > 0 {
 					return security.InvalidInputError("unexpected positional arguments when --run and --message are set")
 				}
 				targetRunID = flagRun
 				content = flagMsg
-			case flagRun != "":
+			case runFlagSet:
 				if len(args) != 1 {
 					return security.InvalidInputError("expected exactly one positional <message> when --run is set")
 				}
 				targetRunID = flagRun
 				content = strings.TrimSpace(args[0])
-			case flagMsg != "":
+			case msgFlagSet:
 				if len(args) != 1 {
 					return security.InvalidInputError("expected exactly one positional <run-id> when --message is set")
 				}

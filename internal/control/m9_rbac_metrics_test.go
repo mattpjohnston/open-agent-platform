@@ -705,7 +705,7 @@ func TestM9OIDCRBACEnforcementMetricsAndPublicationReceipts(t *testing.T) {
 		`oap_publications_total{state="reconciliation_required"} 1`,
 		`oap_schedules_total{enabled="true"} 1`,
 		`oap_queued_jobs_total{state="done"} 0`,
-		`oap_store_schema_version 6`,
+		`oap_store_schema_version 7`,
 	} {
 		if !strings.Contains(metText, want) {
 			t.Fatalf("missing metric line %q in:\n%s", want, metText)

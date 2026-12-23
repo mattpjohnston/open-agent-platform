@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
@@ -22,20 +26,22 @@ import (
 )
 
 type doctorOptions struct {
-	configPath    string
-	repoDir       string
-	stateDir      string
-	proxySock     string
-	serverURL     string
-	tokenEnv      string
-	requireDocker bool
+	configPath      string
+	repoDir         string
+	stateDir        string
+	proxySock       string
+	serverURL       string
+	tokenEnv        string
+	metricsTokenEnv string
+	requireDocker   bool
 }
 
 type doctorCheck struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	Detail string `json:"detail"`
-	Hint   string `json:"hint,omitempty"`
+	Name     string         `json:"name"`
+	Status   string         `json:"status"`
+	Detail   string         `json:"detail"`
+	Hint     string         `json:"hint,omitempty"`
+	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
 type doctorReport struct {
@@ -58,17 +64,21 @@ func newDoctorCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.repoDir, "repo", "", "optional repository directory to check for .oap.yaml and banned .mcp.json")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
 	cmd.Flags().StringVar(&opts.proxySock, "proxy-sock", "", "optional host proxy Unix domain socket path to validate")
-	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL to probe /api/v1/health")
+	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL to probe /api/v1/health, RBAC role, and /metrics")
 	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token for --server")
+	cmd.Flags().StringVar(&opts.metricsTokenEnv, "metrics-token-env", "", "optional host env var holding dedicated Prometheus /metrics bearer token for --server")
 	cmd.Flags().BoolVar(&opts.requireDocker, "require-docker", false, "treat missing or unreachable Docker daemon as a hard failure")
 	return cmd
 }
 
 func runDoctorCmd(cmd *cobra.Command, rootOpts *rootOptions, opts doctorOptions) error {
+	if strings.TrimSpace(opts.metricsTokenEnv) != "" && strings.TrimSpace(opts.serverURL) == "" {
+		return security.InvalidInputError("doctor --metrics-token-env requires --server")
+	}
 	ctx := cmd.Context()
 	backstop := security.NewSecretBackstop()
 
-	checks := make([]doctorCheck, 0, 7)
+	checks := make([]doctorCheck, 0, 9)
 
 	// 1. Docker daemon availability
 	dockerCheck, dockerOK := checkDoctorDocker(ctx, opts.requireDocker)
@@ -93,9 +103,9 @@ func runDoctorCmd(cmd *cobra.Command, rootOpts *rootOptions, opts doctorOptions)
 		checks = append(checks, checkDoctorRepo(repoDir, backstop))
 	}
 
-	// 7. Optional remote oap server /api/v1/health probe
+	// 7. Optional remote oap server /api/v1/health, /api/v1/auth/me RBAC, and /metrics probes
 	if serverURL := strings.TrimSpace(opts.serverURL); serverURL != "" {
-		checks = append(checks, checkDoctorServer(ctx, serverURL, opts.tokenEnv))
+		checks = append(checks, checkDoctorServer(ctx, serverURL, opts.tokenEnv, opts.metricsTokenEnv, backstop)...)
 	}
 
 	ok := true
@@ -420,15 +430,33 @@ func checkDoctorRepo(repoDir string, backstop *security.SecretBackstop) doctorCh
 	}
 }
 
-func checkDoctorServer(ctx context.Context, serverURL, tokenEnv string) doctorCheck {
-	token, err := readOptionalEnvToken(tokenEnv)
-	if err != nil {
-		return doctorCheck{Name: "control_server", Status: "fail", Detail: err.Error()}
+func checkDoctorServer(ctx context.Context, serverURL, tokenEnv, metricsTokenEnv string, backstop *security.SecretBackstop) []doctorCheck {
+	token, tokErr := readOptionalEnvToken(tokenEnv)
+	if tokErr != nil {
+		out := []doctorCheck{{
+			Name:   "control_server",
+			Status: "fail",
+			Detail: tokErr.Error(),
+			Hint:   "export the configured --token-env variable before running oap doctor --server",
+		}}
+		if strings.TrimSpace(metricsTokenEnv) != "" {
+			out = append(out, checkDoctorMetrics(ctx, serverURL, "", metricsTokenEnv, backstop))
+		}
+		return out
 	}
+
+	healthCheck := checkDoctorServerHealth(ctx, serverURL, token)
+	rbacCheck := checkDoctorServerRBAC(ctx, serverURL, token, backstop)
+	metricsCheck := checkDoctorMetrics(ctx, serverURL, token, metricsTokenEnv, backstop)
+	return []doctorCheck{healthCheck, rbacCheck, metricsCheck}
+}
+
+func checkDoctorServerHealth(ctx context.Context, serverURL, token string) doctorCheck {
 	var health struct {
-		Status        string `json:"status"`
-		WorkersOnline int    `json:"workers_online"`
-		Queue         struct {
+		Status          string `json:"status"`
+		WorkersOnline   int    `json:"workers_online"`
+		WorkersDraining int    `json:"workers_draining"`
+		Queue           struct {
 			CraftQueued int `json:"craft_queued"`
 			ChoreQueued int `json:"chore_queued"`
 		} `json:"queue"`
@@ -454,7 +482,251 @@ func checkDoctorServer(ctx context.Context, serverURL, tokenEnv string) doctorCh
 	return doctorCheck{
 		Name:   "control_server",
 		Status: "pass",
-		Detail: fmt.Sprintf("server healthy (workers_online=%d, craft_queued=%d, chore_queued=%d)",
-			health.WorkersOnline, health.Queue.CraftQueued, health.Queue.ChoreQueued),
+		Detail: fmt.Sprintf("server healthy (workers_online=%d, workers_draining=%d, craft_queued=%d, chore_queued=%d)",
+			health.WorkersOnline, health.WorkersDraining, health.Queue.CraftQueued, health.Queue.ChoreQueued),
+		Metadata: map[string]any{
+			"status":           health.Status,
+			"workers_online":   health.WorkersOnline,
+			"workers_draining": health.WorkersDraining,
+			"craft_queued":     health.Queue.CraftQueued,
+			"chore_queued":     health.Queue.ChoreQueued,
+		},
+	}
+}
+
+func checkDoctorServerRBAC(ctx context.Context, serverURL, token string, backstop *security.SecretBackstop) doctorCheck {
+	var me struct {
+		Authenticated    bool     `json:"authenticated"`
+		AuthMethod       string   `json:"auth_method"`
+		OIDCLoginEnabled bool     `json:"oidc_login_enabled"`
+		Subject          string   `json:"subject"`
+		Groups           []string `json:"groups"`
+		Role             string   `json:"role"`
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := doControlRequest(probeCtx, serverURL, token, http.MethodGet, "/api/v1/auth/me", nil, &me); err != nil {
+		return doctorCheck{
+			Name:   "control_rbac",
+			Status: "fail",
+			Detail: err.Error(),
+			Hint:   "verify oap server /api/v1/auth/me is reachable and TLS/auth settings are valid",
+		}
+	}
+	if !me.Authenticated {
+		status := "fail"
+		detail := "authentication rejected by /api/v1/auth/me (auth_method=none)"
+		if strings.TrimSpace(token) == "" {
+			status = "warn"
+			detail = "unauthenticated against /api/v1/auth/me (no --token-env provided)"
+		}
+		return doctorCheck{
+			Name:   "control_rbac",
+			Status: status,
+			Detail: detail,
+			Hint:   "pass --token-env pointing to a valid operator or viewer token",
+			Metadata: map[string]any{
+				"authenticated":      false,
+				"auth_method":        me.AuthMethod,
+				"oidc_login_enabled": me.OIDCLoginEnabled,
+			},
+		}
+	}
+	role := domain.PrincipalRole(strings.TrimSpace(me.Role))
+	if !role.Valid() {
+		return doctorCheck{
+			Name:   "control_rbac",
+			Status: "fail",
+			Detail: "control server returned an unrecognized RBAC role",
+			Hint:   "verify oap server version and OIDC/RBAC configuration",
+		}
+	}
+	subject := strings.TrimSpace(me.Subject)
+	if subject == "" {
+		subject = "control"
+	}
+	authMethod := strings.TrimSpace(me.AuthMethod)
+	if authMethod == "" {
+		authMethod = "bearer"
+	}
+	if backstop != nil {
+		if berr := backstop.Check([]byte(subject)); berr != nil {
+			return doctorCheck{
+				Name:   "control_rbac",
+				Status: "fail",
+				Detail: berr.Error(),
+			}
+		}
+	}
+	caps := []string{"read"}
+	hint := "use an operator credential for mutating fleet operations"
+	capSummary := "read-only; mutations forbidden"
+	if role.CanMutate() {
+		caps = []string{"read", "mutate"}
+		hint = ""
+		capSummary = "read, mutate"
+	}
+	return doctorCheck{
+		Name:   "control_rbac",
+		Status: "pass",
+		Detail: fmt.Sprintf("authenticated as %s via %s; role=%s (capabilities: %s; oidc_login=%v)",
+			subject, authMethod, role, capSummary, me.OIDCLoginEnabled),
+		Hint: hint,
+		Metadata: map[string]any{
+			"authenticated":      true,
+			"auth_method":        authMethod,
+			"subject":            subject,
+			"role":               string(role),
+			"can_mutate":         role.CanMutate(),
+			"capabilities":       caps,
+			"oidc_login_enabled": me.OIDCLoginEnabled,
+		},
+	}
+}
+
+func checkDoctorMetrics(ctx context.Context, serverURL, apiToken, metricsTokenEnv string, backstop *security.SecretBackstop) doctorCheck {
+	authSource := "none"
+	tok := apiToken
+	if strings.TrimSpace(metricsTokenEnv) != "" {
+		mTok, err := readOptionalEnvToken(metricsTokenEnv)
+		if err != nil {
+			return doctorCheck{
+				Name:   "control_metrics",
+				Status: "fail",
+				Detail: err.Error(),
+				Hint:   "export the configured --metrics-token-env variable before running oap doctor --server",
+			}
+		}
+		tok = mTok
+		authSource = "metrics_token_env"
+	} else if strings.TrimSpace(apiToken) != "" {
+		authSource = "token_env"
+	}
+
+	base, err := parseControlServerURL(serverURL, tok)
+	if err != nil {
+		return doctorCheck{
+			Name:   "control_metrics",
+			Status: "fail",
+			Detail: err.Error(),
+			Hint:   "use https:// for non-loopback control servers when sending bearer tokens",
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(base.String(), "/")+"/metrics", nil)
+	if err != nil {
+		return doctorCheck{Name: "control_metrics", Status: "fail", Detail: "cannot construct /metrics probe request"}
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req) //nolint:gosec // user-configured control plane /metrics diagnostic URL (2026-12-23)
+	if err != nil {
+		return doctorCheck{
+			Name:   "control_metrics",
+			Status: "fail",
+			Detail: "cannot connect to control server /metrics endpoint",
+			Hint:   "verify oap server is reachable and serving GET /metrics",
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	const maxMetricsProbeBytes = 4 << 20
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxMetricsProbeBytes+1))
+	if rerr != nil {
+		return doctorCheck{Name: "control_metrics", Status: "fail", Detail: "failed reading /metrics response body"}
+	}
+	if len(body) > maxMetricsProbeBytes {
+		return doctorCheck{Name: "control_metrics", Status: "fail", Detail: "/metrics response exceeded diagnostic size bound"}
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		status := "fail"
+		detail := fmt.Sprintf("/metrics authentication denied (HTTP %d, auth=%s)", resp.StatusCode, authSource)
+		if strings.TrimSpace(tok) == "" {
+			status = "warn"
+			detail = fmt.Sprintf("/metrics requires authentication (HTTP %d; no --token-env or --metrics-token-env provided)", resp.StatusCode)
+		}
+		return doctorCheck{
+			Name:   "control_metrics",
+			Status: status,
+			Detail: detail,
+			Hint:   "pass --metrics-token-env matching server --metrics-token-env or a valid --token-env credential",
+			Metadata: map[string]any{
+				"reachable":   false,
+				"http_status": resp.StatusCode,
+				"auth_source": authSource,
+			},
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return doctorCheck{
+			Name:   "control_metrics",
+			Status: "fail",
+			Detail: fmt.Sprintf("/metrics returned unexpected HTTP %d", resp.StatusCode),
+			Hint:   "verify --server points to a running oap server with /metrics enabled",
+			Metadata: map[string]any{
+				"reachable":   false,
+				"http_status": resp.StatusCode,
+				"auth_source": authSource,
+			},
+		}
+	}
+	if backstop != nil {
+		if berr := backstop.Check(body); berr != nil {
+			return doctorCheck{
+				Name:   "control_metrics",
+				Status: "fail",
+				Detail: berr.Error(),
+			}
+		}
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "text/plain") {
+		return doctorCheck{
+			Name:   "control_metrics",
+			Status: "fail",
+			Detail: "unexpected /metrics Content-Type (expected Prometheus text/plain)",
+			Hint:   "verify reverse proxy routes /metrics directly to oap server",
+		}
+	}
+	hasOAPUp := false
+	families := 0
+	sc := bufio.NewScanner(bytes.NewReader(body))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "oap_up 1" {
+			hasOAPUp = true
+		}
+		if strings.HasPrefix(line, "# TYPE ") {
+			families++
+		}
+	}
+	if !hasOAPUp {
+		return doctorCheck{
+			Name:   "control_metrics",
+			Status: "fail",
+			Detail: "/metrics payload missing required oap_up 1 indicator",
+			Hint:   "verify --server points to an oap control server instance",
+		}
+	}
+	return doctorCheck{
+		Name:   "control_metrics",
+		Status: "pass",
+		Detail: fmt.Sprintf("/metrics reachable (oap_up=1, families=%d, auth=%s)", families, authSource),
+		Metadata: map[string]any{
+			"reachable":       true,
+			"http_status":     http.StatusOK,
+			"oap_up":          1,
+			"metric_families": families,
+			"auth_source":     authSource,
+		},
 	}
 }

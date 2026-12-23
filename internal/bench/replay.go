@@ -399,7 +399,7 @@ func (r *Replayer) replayVariant(
 		return domain.BenchVariantResult{}, nil, false, err
 	}
 	defer func() {
-		destroyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		destroyCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_ = r.runner.Destroy(destroyCtx, inst)
 	}()

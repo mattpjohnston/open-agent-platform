@@ -1,16 +1,22 @@
 package control
 
 import (
+	"encoding/base64"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
 const (
 	wsMsgWorkerRegister = "worker_register"
+	wsMsgWorkerDrain    = "worker_drain"
 	wsMsgHeartbeat      = "heartbeat"
 	wsMsgLeaseResumeAck = "lease_resume_ack"
 	wsMsgJobAssign      = "job_assign"
+	wsMsgJobReject      = "job_reject"
 	wsMsgJobStart       = "job_start"
 	wsMsgJobEvent       = "job_event"
 	wsMsgJobAck         = "job_ack"
@@ -20,7 +26,39 @@ const (
 
 	// MaxWSFrameBytes accommodates base64-encoded store.MaxDiffBytes (16 MiB) plus envelope overhead.
 	MaxWSFrameBytes = 24 << 20
+
+	maxKeysetCursorLen = 256
 )
+
+// EncodeKeysetCursor encodes an immutable (created_at_ns, id) tuple into an opaque URL-safe cursor.
+func EncodeKeysetCursor(createdAtNs int64, id string) string {
+	raw := strconv.FormatInt(createdAtNs, 10) + "|" + id
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// DecodeKeysetCursor strictly decodes and validates a keyset pagination cursor.
+func DecodeKeysetCursor(raw string) (createdAtNs int64, id string, err error) {
+	if raw == "" || len(raw) > maxKeysetCursorLen || strings.TrimSpace(raw) != raw {
+		return 0, "", security.InvalidInputError("invalid pagination cursor")
+	}
+	decoded, derr := base64.RawURLEncoding.Strict().DecodeString(raw)
+	if derr != nil || base64.RawURLEncoding.EncodeToString(decoded) != raw {
+		return 0, "", security.InvalidInputError("invalid pagination cursor")
+	}
+	nsPart, idPart, ok := strings.Cut(string(decoded), "|")
+	if !ok || nsPart == "" || idPart == "" || strings.ContainsRune(idPart, '|') {
+		return 0, "", security.InvalidInputError("invalid pagination cursor")
+	}
+	ns, perr := strconv.ParseInt(nsPart, 10, 64)
+	if perr != nil || ns <= 0 || strconv.FormatInt(ns, 10) != nsPart {
+		return 0, "", security.InvalidInputError("invalid pagination cursor")
+	}
+	rid, rerr := domain.NewRunID(idPart)
+	if rerr != nil || rid.String() != idPart {
+		return 0, "", security.InvalidInputError("invalid pagination cursor")
+	}
+	return ns, idPart, nil
+}
 
 // ActiveLeaseClaim identifies a running or unacknowledged job lease held by a reconnecting worker.
 type ActiveLeaseClaim struct {
@@ -65,6 +103,8 @@ type WSMessage struct {
 	Type         string               `json:"type"`
 	LeaseID      string               `json:"lease_id,omitempty"`
 	EventSeq     int64                `json:"event_seq,omitempty"`
+	Draining     *bool                `json:"draining,omitempty"`
+	DrainRev     int64                `json:"drain_rev,omitempty"`
 	Worker       *domain.WorkerInfo   `json:"worker,omitempty"`
 	ActiveLeases []ActiveLeaseClaim   `json:"active_leases,omitempty"`
 	ResumeAck    *LeaseResumeAck      `json:"resume_ack,omitempty"`

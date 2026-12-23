@@ -17,6 +17,8 @@ func configureRunnerProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
+func isolateChildProcessGroup(_ *exec.Cmd) {}
+
 func killRunnerProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return

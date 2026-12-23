@@ -872,17 +872,18 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 }
 
 type selinuxProxySpec struct {
-	configPath       string
-	upstreamSock     string
-	providerKinds    map[string]string
-	placeholderToken string
-	auditLogPath     string
-	usageOutPath     string
-	choreMode        bool
-	maxDuration      time.Duration
-	maxRequests      int
-	maxSpendUSD      float64
-	canary           *security.Canary
+	configPath          string
+	upstreamSock        string
+	providerKinds       map[string]string
+	placeholderToken    string
+	auditLogPath        string
+	usageOutPath        string
+	choreMode           bool
+	maxDuration         time.Duration
+	maxRequests         int
+	maxSpendUSD         float64
+	canary              *security.Canary
+	isolateProcessGroup bool
 }
 
 func startSELinuxProxySubprocess(ctx context.Context, spec selinuxProxySpec, sockDir, sockPath string) (string, func(), error) {
@@ -948,6 +949,9 @@ func startSELinuxProxySubprocess(ctx context.Context, spec selinuxProxySpec, soc
 
 	proxyCtx, cancelProxy := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(proxyCtx, "runcon", proxyArgs...) //nolint:gosec // transitions host proxy process into spc_t on SELinux-enforcing Fedora hosts (2026-12-09)
+	if spec.isolateProcessGroup {
+		setIsolatedProcessGroup(cmd)
+	}
 	if entry := spec.canary.EnvEntry("OAP_INTERNAL_CANARY"); entry != "" {
 		cmd.Env = append(os.Environ(), entry)
 	}
@@ -967,19 +971,28 @@ func startSELinuxProxySubprocess(ctx context.Context, spec selinuxProxySpec, soc
 	var stopOnce sync.Once
 	stopChild := func() {
 		stopOnce.Do(func() {
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-			}
 			select {
 			case waitErr := <-waitCh:
 				_ = waitErr
-			case <-time.After(6 * time.Second):
-				cancelProxy()
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
+			default:
+				if spec.isolateProcessGroup {
+					_ = signalIsolatedProcessGroup(cmd, syscall.SIGTERM)
+				} else if cmd.Process != nil {
+					_ = cmd.Process.Signal(syscall.SIGTERM)
 				}
-				waitErr := <-waitCh
-				_ = waitErr
+				select {
+				case waitErr := <-waitCh:
+					_ = waitErr
+				case <-time.After(6 * time.Second):
+					cancelProxy()
+					if spec.isolateProcessGroup {
+						_ = killIsolatedProcessGroup(cmd)
+					} else if cmd.Process != nil {
+						_ = cmd.Process.Kill()
+					}
+					waitErr := <-waitCh
+					_ = waitErr
+				}
 			}
 			cancelProxy()
 			_ = os.RemoveAll(sockDir)

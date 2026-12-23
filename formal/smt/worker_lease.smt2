@@ -106,3 +106,42 @@
 (assert (event_ack_allowed event_saved prior_failed))
 (check-sat)
 (pop)
+
+; Property 7 (M13 Graceful Worker Drain): A worker marked draining by either the server
+; or local SIGTERM NEVER receives a new lease dispatch.
+(define-fun worker_draining ((server_draining Bool) (local_draining Bool)) Bool
+  (or server_draining local_draining))
+
+(define-fun worker_dispatch_allowed ((ready Bool) (closing Bool)
+                                     (server_draining Bool) (local_draining Bool)
+                                     (active_runs Int) (max_concurrent Int)) Bool
+  (and ready
+       (not closing)
+       (not (worker_draining server_draining local_draining))
+       (< active_runs max_concurrent)))
+
+(push)
+(declare-const ready Bool)
+(declare-const closing Bool)
+(declare-const server_draining Bool)
+(declare-const local_draining Bool)
+(declare-const active_runs Int)
+(declare-const max_concurrent Int)
+(assert (worker_draining server_draining local_draining))
+(assert (worker_dispatch_allowed ready closing server_draining local_draining active_runs max_concurrent))
+(check-sat)
+(pop)
+
+; Property 8 (M13 Graceful Worker Drain): Draining a worker NEVER causes a valid
+; in-flight lease within the grace window to be rejected on reconnect resume.
+(push)
+(declare-const now Int)
+(declare-const lease_expires_at Int)
+(declare-const server_draining Bool)
+(declare-const local_draining Bool)
+(assert (worker_draining server_draining local_draining))
+(assert (> lease_expires_at 0))
+(assert (< now lease_expires_at))
+(assert (not (lease_resume_accepted true true now lease_expires_at false false)))
+(check-sat)
+(pop)

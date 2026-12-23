@@ -1352,7 +1352,10 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 
 	addr, stop1 := startSrv("127.0.0.1:0")
 	baseURL := "http://" + addr
-	httpClient := &http.Client{Timeout: 20 * time.Second}
+	httpClient := &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 
 	createBody, _ := json.Marshal(map[string]any{
 		"mode":    "craft",

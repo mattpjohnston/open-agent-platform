@@ -1,4 +1,4 @@
-import { cancelRun, fetchHealth, getAuthMe, getBenchmark, getBenchVariantDiff, getGateStats, getRun, getRunDiff, listBenchmarks, listGates, listRunEvents, listRunPublications, listAllPublications, listRuns, listSchedules, listWorkers, logoutSession, resolveGate, sendSteer, streamRunEvents, } from "./api.js";
+import { cancelRun, createRuns, deleteSchedule, fetchHealth, getAuthMe, getBenchmark, getBenchVariantDiff, getGateStats, getRun, getRunDiff, listAllPublicationsPage, listBenchmarks, listGates, listRunEvents, listRunPublicationsPage, listRunsPage, listSchedules, listWorkers, logoutSession, resolveGate, sendSteer, setScheduleEnabled, setWorkerDraining, streamRunEvents, upsertSchedule, } from "./api.js";
 import { createViewerTextEngine } from "./text.js";
 let engine = createViewerTextEngine();
 let selectedRunId = "";
@@ -9,6 +9,8 @@ let sessionCSRFToken = "";
 const AUTH_REQUIRED_NOTICE = "Authentication required — sign in or enter a control API token";
 const MAX_ANCHOR_SEQ = 1_000_000_000;
 const FLEET_REFRESH_INTERVAL_MS = 8000;
+const RUNS_PAGE_SIZE = 50;
+const PUBS_PAGE_SIZE = 20;
 function isHTTP401(err) {
     return String(err).includes("HTTP 401");
 }
@@ -35,6 +37,29 @@ let lastRenderedGates = [];
 let renderedPendingGateCards = new Map();
 const gateNoteDrafts = new Map();
 let lastRenderedRuns = [];
+let lastRenderedWorkers = [];
+let lastRenderedSchedules = [];
+let lastRenderedSchedulesError = "";
+let runFilterStatus = "";
+let runFilterMode = "";
+let runFilterRepo = "";
+let runCursorStack = [""];
+let runCurrentPageIndex = 0;
+let runNextCursor = "";
+let runHasMore = false;
+let runListGeneration = 0;
+let pubCursorStack = [""];
+let pubCurrentPageIndex = 0;
+let pubNextCursor = "";
+let pubHasMore = false;
+let pubPageNavSeq = 0;
+const activePubPageNavTokens = new Set();
+let launchRunReqSeq = 0;
+let activeLaunchRunReq = 0;
+let scheduleSubmitReqSeq = 0;
+let activeScheduleSubmitReq = 0;
+const workerDrainInFlight = new Set();
+const scheduleActionInFlight = new Set();
 let events = [];
 const knownEventSeqs = new Set();
 let lastVerifyEvent;
@@ -278,6 +303,9 @@ async function pollFleetTick() {
     const tok = getToken();
     const credGen = credentialGeneration;
     const refreshGenAtStart = refreshGeneration;
+    const startRunListGen = runListGeneration;
+    const startRunsQuery = currentRunsQuery();
+    const startRunsQueryKey = runsQueryKey(startRunsQuery);
     const startRunId = selectedRunId;
     const startRunGen = selectGeneration;
     const startSelectCompletedGen = selectCompletedGeneration;
@@ -315,7 +343,7 @@ async function pollFleetTick() {
             : Promise.resolve(undefined);
         const [healthRes, runsRes, workersRes, gateStatsRes, gatesRes, benchGatesRes] = await Promise.allSettled([
             guardPoll401(fetchHealth(tok, pollAbort.signal)),
-            guardPoll401(listRuns(50, tok, pollAbort.signal)),
+            guardPoll401(listRunsPage(startRunsQuery, tok, pollAbort.signal)),
             guardPoll401(listWorkers(tok, pollAbort.signal)),
             guardPoll401(getGateStats(tok, pollAbort.signal)),
             guardPoll401(listGates(startRunId || undefined, tok, pollAbort.signal)),
@@ -340,7 +368,9 @@ async function pollFleetTick() {
         if (healthRes.status === "fulfilled" && workersRes.status === "fulfilled") {
             const queueBadge = document.getElementById("queue-pill");
             if (queueBadge) {
-                queueBadge.textContent = `Craft: ${healthRes.value.queue.craft_queued} · Chore: ${healthRes.value.queue.chore_queued} · Workers: ${workersRes.value.length}`;
+                const drainingCount = workersRes.value.filter((w) => w.draining || w.status === "draining").length;
+                const drainingSuffix = drainingCount > 0 ? ` (${drainingCount} draining)` : "";
+                queueBadge.textContent = `Craft: ${healthRes.value.queue.craft_queued} · Chore: ${healthRes.value.queue.chore_queued} · Workers: ${workersRes.value.length}${drainingSuffix}`;
             }
             renderWorkers(workersRes.value);
         }
@@ -386,8 +416,13 @@ async function pollFleetTick() {
             }
         }
         if (runsRes.status === "fulfilled") {
-            const merged = runsRes.value.map(enforceRunMonotonicity);
-            renderRunList(merged);
+            const merged = runsRes.value.runs.map(enforceRunMonotonicity);
+            if (startRunListGen === runListGeneration && startRunsQueryKey === currentRunsQueryKey()) {
+                runNextCursor = runsRes.value.next_cursor;
+                runHasMore = runsRes.value.has_more;
+                renderRunList(merged);
+                updateRunPaginationControls();
+            }
             if (selectedRunId) {
                 const cur = merged.find((r) => r.id === selectedRunId);
                 if (cur) {
@@ -452,6 +487,15 @@ function syncConnectionBanner(wasStale) {
     renderSyncAndMeta();
     updateCancelRunButton(selectedRunRecord);
     updateSteerForm(selectedRunRecord);
+    updateOperatorManagementControls();
+    if (wasStale !== staleNow && currentRole !== "viewer") {
+        if (lastRenderedWorkers.length > 0) {
+            renderWorkers(lastRenderedWorkers);
+        }
+        if (lastRenderedSchedules.length > 0 || lastRenderedSchedulesError) {
+            renderSchedules(lastRenderedSchedules, lastRenderedSchedulesError || undefined);
+        }
+    }
 }
 function markFleetFresh() {
     const wasStale = isConnectionStale();
@@ -1333,7 +1377,321 @@ function updatePubScopeToggle() {
     }
     btn.textContent = publicationScope === "all" ? "Scope: All Runs" : "Scope: Selected Run";
 }
+function currentRunsQuery() {
+    return {
+        limit: RUNS_PAGE_SIZE,
+        cursor: runCursorStack[runCurrentPageIndex] || undefined,
+        status: runFilterStatus || undefined,
+        mode: runFilterMode || undefined,
+        repo: runFilterRepo || undefined,
+    };
+}
+function runsQueryKey(q) {
+    return JSON.stringify([q.limit ?? RUNS_PAGE_SIZE, q.cursor ?? "", q.status ?? "", q.mode ?? "", q.repo ?? ""]);
+}
+function currentRunsQueryKey() {
+    return runsQueryKey(currentRunsQuery());
+}
+function resetManagementForms() {
+    const clearInput = (id) => {
+        const elNode = document.getElementById(id);
+        if (elNode) {
+            elNode.value = "";
+        }
+    };
+    clearInput("launch-run-repo");
+    clearInput("launch-run-command");
+    clearInput("launch-run-prompt");
+    clearInput("launch-run-required-labels");
+    const launchMode = document.getElementById("launch-run-mode");
+    if (launchMode) {
+        launchMode.value = "craft";
+    }
+    const launchHarness = document.getElementById("launch-run-harness");
+    if (launchHarness) {
+        launchHarness.value = "exec";
+    }
+    clearInput("schedule-id");
+    clearInput("schedule-cron");
+    clearInput("schedule-repos");
+    clearInput("schedule-command");
+    clearInput("schedule-labels");
+    const schedHarness = document.getElementById("schedule-harness");
+    if (schedHarness) {
+        schedHarness.value = "exec";
+    }
+    const schedEnabled = document.getElementById("schedule-enabled");
+    if (schedEnabled) {
+        schedEnabled.checked = true;
+    }
+}
+function resetRunPagination() {
+    runCursorStack = [""];
+    runCurrentPageIndex = 0;
+    runNextCursor = "";
+    runHasMore = false;
+    updateRunPaginationControls();
+}
+function resetPubPagination() {
+    pubCursorStack = [""];
+    pubCurrentPageIndex = 0;
+    pubNextCursor = "";
+    pubHasMore = false;
+    updatePubPaginationControls();
+}
+function updateRunPaginationControls() {
+    const prevBtn = document.getElementById("runs-prev-btn");
+    const nextBtn = document.getElementById("runs-next-btn");
+    const info = document.getElementById("runs-page-info");
+    if (prevBtn) {
+        prevBtn.disabled = runCurrentPageIndex <= 0;
+    }
+    if (nextBtn) {
+        nextBtn.disabled = !runHasMore || !runNextCursor;
+    }
+    if (info) {
+        info.textContent = `Page ${runCurrentPageIndex + 1}`;
+    }
+}
+function updatePubPaginationControls() {
+    const prevBtn = document.getElementById("pubs-prev-btn");
+    const nextBtn = document.getElementById("pubs-next-btn");
+    const info = document.getElementById("pubs-page-info");
+    if (prevBtn) {
+        prevBtn.disabled = pubCurrentPageIndex <= 0;
+    }
+    if (nextBtn) {
+        nextBtn.disabled = !pubHasMore || !pubNextCursor;
+    }
+    if (info) {
+        info.textContent = `Page ${pubCurrentPageIndex + 1}`;
+    }
+}
+function updateOperatorManagementControls() {
+    const isViewer = currentRole === "viewer";
+    const launchPanel = document.getElementById("launch-run-panel");
+    if (launchPanel) {
+        launchPanel.hidden = isViewer;
+    }
+    const launchSubmit = document.getElementById("launch-run-submit-btn");
+    if (launchSubmit) {
+        launchSubmit.disabled = isViewer || isConnectionStale() || activeLaunchRunReq !== 0;
+    }
+    const scheduleForm = document.getElementById("schedule-form");
+    if (scheduleForm) {
+        scheduleForm.hidden = isViewer;
+    }
+    const scheduleSubmit = document.getElementById("schedule-submit-btn");
+    if (scheduleSubmit) {
+        scheduleSubmit.disabled = isViewer || isConnectionStale() || activeScheduleSubmitReq !== 0;
+    }
+}
+export function parseCommandArgs(raw) {
+    const args = [];
+    let cur = "";
+    let inToken = false;
+    let quote = "";
+    for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (quote !== "") {
+            if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+                const next = raw[i + 1];
+                if (next === '"' || next === "\\") {
+                    i++;
+                    cur += next;
+                    inToken = true;
+                    continue;
+                }
+            }
+            if (ch === quote) {
+                quote = "";
+            }
+            else {
+                cur += ch;
+                inToken = true;
+            }
+            continue;
+        }
+        if (ch === "'" || ch === '"') {
+            quote = ch;
+            inToken = true;
+        }
+        else if (ch === "\\" && i + 1 < raw.length) {
+            i++;
+            cur += raw[i];
+            inToken = true;
+        }
+        else if (/\s/.test(ch)) {
+            if (inToken) {
+                args.push(cur);
+                cur = "";
+                inToken = false;
+            }
+        }
+        else {
+            cur += ch;
+            inToken = true;
+        }
+    }
+    if (quote !== "") {
+        return { args: [], error: "unclosed quote in command" };
+    }
+    if (inToken) {
+        args.push(cur);
+    }
+    return { args };
+}
+function parseRepoList(raw) {
+    return raw
+        .split(/[\n,]/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+}
+function parseKeyValueList(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+        return {};
+    }
+    const out = {};
+    for (const entry of trimmed.split(",")) {
+        const part = entry.trim();
+        if (!part) {
+            continue;
+        }
+        const eq = part.indexOf("=");
+        if (eq <= 0 || eq === part.length - 1) {
+            return { error: `invalid label "${part}" (expected key=value)` };
+        }
+        const k = part.slice(0, eq).trim();
+        const v = part.slice(eq + 1).trim();
+        if (!k || !v) {
+            return { error: `invalid label "${part}" (expected key=value)` };
+        }
+        out[k] = v;
+    }
+    return { map: Object.keys(out).length > 0 ? out : undefined };
+}
+async function loadRunsPage(pageIndex, cursorForPage) {
+    const gen = ++runListGeneration;
+    const credGen = credentialGeneration;
+    const targetIndex = Math.max(0, pageIndex);
+    const nextStack = runCursorStack.slice(0, targetIndex + 1);
+    if (targetIndex === 0) {
+        nextStack[0] = "";
+    }
+    else if (cursorForPage !== undefined) {
+        nextStack[targetIndex] = cursorForPage;
+    }
+    const cursor = nextStack[targetIndex] ?? "";
+    try {
+        const page = await listRunsPage({
+            limit: RUNS_PAGE_SIZE,
+            cursor: cursor || undefined,
+            status: runFilterStatus || undefined,
+            mode: runFilterMode || undefined,
+            repo: runFilterRepo || undefined,
+        }, getToken());
+        if (gen !== runListGeneration || credGen !== credentialGeneration) {
+            return;
+        }
+        // Bump generation on commit as well so any fleet poll or refresh started mid-navigation
+        // with the previous page's cursor is deterministically discarded.
+        runListGeneration++;
+        runCursorStack = nextStack;
+        runCurrentPageIndex = targetIndex;
+        runNextCursor = page.next_cursor;
+        runHasMore = page.has_more;
+        renderRunList(page.runs.map(enforceRunMonotonicity));
+        updateRunPaginationControls();
+    }
+    catch (err) {
+        if (gen !== runListGeneration || credGen !== credentialGeneration) {
+            return;
+        }
+        if (isHTTP401(err)) {
+            handleUnauthorized();
+            return;
+        }
+        setStatusNotice(`Failed to load runs: ${String(err)}`);
+    }
+}
+async function loadPublicationsPage(pageIndex, cursorForPage, isExplicitPageNav = false) {
+    const pubGen = ++pubScopeGeneration;
+    const credGen = credentialGeneration;
+    const targetScope = publicationScope;
+    const targetRunId = selectedRunId;
+    const targetIndex = Math.max(0, pageIndex);
+    const nextStack = pubCursorStack.slice(0, targetIndex + 1);
+    if (targetIndex === 0) {
+        nextStack[0] = "";
+    }
+    else if (cursorForPage !== undefined) {
+        nextStack[targetIndex] = cursorForPage;
+    }
+    const cursor = nextStack[targetIndex] ?? "";
+    const pubList = document.getElementById("publications-list");
+    if (pubList) {
+        lastRenderedPublicationsScope = "";
+        lastRenderedPublicationsRunId = "";
+        pubList.replaceChildren(el("p", "muted", targetScope === "all" ? "Loading publications…" : "Loading run publications…"));
+    }
+    const tok = getToken();
+    const navToken = isExplicitPageNav ? ++pubPageNavSeq : 0;
+    if (navToken !== 0) {
+        activePubPageNavTokens.add(navToken);
+    }
+    try {
+        let page;
+        if (targetScope === "all") {
+            page = await listAllPublicationsPage({ limit: PUBS_PAGE_SIZE, cursor: cursor || undefined }, tok);
+            if (pubGen !== pubScopeGeneration || credGen !== credentialGeneration || publicationScope !== targetScope) {
+                return;
+            }
+        }
+        else if (targetRunId) {
+            page = await listRunPublicationsPage(targetRunId, { limit: PUBS_PAGE_SIZE, cursor: cursor || undefined }, tok);
+            if (pubGen !== pubScopeGeneration ||
+                credGen !== credentialGeneration ||
+                publicationScope !== targetScope ||
+                selectedRunId !== targetRunId) {
+                return;
+            }
+        }
+        else {
+            page = { publications: [], next_cursor: "", has_more: false };
+        }
+        // Bump generation on commit so any refresh started mid-navigation with the prior cursor
+        // cannot overwrite the explicitly navigated publication page.
+        pubScopeGeneration++;
+        pubCursorStack = nextStack;
+        pubCurrentPageIndex = targetIndex;
+        pubNextCursor = page.next_cursor;
+        pubHasMore = page.has_more;
+        renderPublications(page.publications, undefined, targetScope === "all");
+        updatePubPaginationControls();
+    }
+    catch (err) {
+        if (pubGen !== pubScopeGeneration ||
+            credGen !== credentialGeneration ||
+            publicationScope !== targetScope ||
+            (targetScope === "run" && selectedRunId !== targetRunId)) {
+            return;
+        }
+        if (isHTTP401(err)) {
+            handleUnauthorized();
+            return;
+        }
+        renderPublications([], String(err), targetScope === "all");
+        updatePubPaginationControls();
+    }
+    finally {
+        if (navToken !== 0) {
+            activePubPageNavTokens.delete(navToken);
+        }
+    }
+}
 function renderWorkers(workers) {
+    lastRenderedWorkers = [...workers];
     const container = document.getElementById("workers-list");
     if (!container) {
         return;
@@ -1344,10 +1702,12 @@ function renderWorkers(workers) {
         return;
     }
     for (const w of workers) {
+        const isDraining = Boolean(w.draining || w.status === "draining");
+        const statusLabel = isDraining ? "draining" : w.status;
         const card = el("article", "worker-card");
         const hdr = el("div", "gate-header");
         hdr.appendChild(el("strong", "run-id", w.id));
-        hdr.appendChild(el("span", `badge status-${w.status}`, w.status));
+        hdr.appendChild(el("span", `badge status-${statusLabel}`, statusLabel));
         card.appendChild(hdr);
         card.appendChild(el("div", "gate-meta", `Slots: ${w.active_runs}/${w.max_concurrent}`));
         const labels = Object.entries(w.labels ?? {});
@@ -1355,10 +1715,55 @@ function renderWorkers(workers) {
             card.appendChild(el("div", "gate-meta", `Labels: ${labels.map(([k, v]) => `${k}=${v}`).join(", ")}`));
         }
         card.appendChild(el("div", "gate-meta", `Heartbeat: ${w.last_heartbeat_at}`));
+        if (currentRole !== "viewer") {
+            const actions = el("div", "gate-actions");
+            const drainBtn = el("button", `btn ${isDraining ? "btn-approve" : "btn-reject"}`, isDraining ? "Undrain" : "Drain");
+            drainBtn.type = "button";
+            drainBtn.setAttribute("data-worker-drain-id", w.id);
+            const pendingKey = steerPendingKey(w.id, credentialGeneration);
+            drainBtn.disabled = isConnectionStale() || workerDrainInFlight.has(pendingKey);
+            drainBtn.addEventListener("click", async () => {
+                const credGen = credentialGeneration;
+                const key = steerPendingKey(w.id, credGen);
+                if (workerDrainInFlight.has(key) || currentRole === "viewer") {
+                    return;
+                }
+                workerDrainInFlight.add(key);
+                drainBtn.disabled = true;
+                try {
+                    const updated = await setWorkerDraining(w.id, !isDraining, getToken(), sessionCSRFToken);
+                    if (credGen !== credentialGeneration) {
+                        return;
+                    }
+                    setStatusNotice(`${updated.draining ? "Draining" : "Undrained"} worker ${updated.id}`);
+                    await refreshAll(false);
+                }
+                catch (err) {
+                    if (credGen !== credentialGeneration) {
+                        return;
+                    }
+                    if (isHTTP401(err)) {
+                        handleUnauthorized();
+                        return;
+                    }
+                    setStatusNotice(`Worker ${isDraining ? "undrain" : "drain"} failed: ${String(err)}`);
+                }
+                finally {
+                    workerDrainInFlight.delete(key);
+                    if (credGen === credentialGeneration) {
+                        renderWorkers(lastRenderedWorkers);
+                    }
+                }
+            });
+            actions.appendChild(drainBtn);
+            card.appendChild(actions);
+        }
         container.appendChild(card);
     }
 }
 function renderSchedules(schedules, loadError) {
+    lastRenderedSchedules = [...schedules];
+    lastRenderedSchedulesError = loadError ?? "";
     const container = document.getElementById("schedules-list");
     if (!container) {
         return;
@@ -1380,8 +1785,96 @@ function renderSchedules(schedules, loadError) {
         card.appendChild(hdr);
         card.appendChild(el("div", "gate-meta", `Cron: ${s.cron} · Harness: ${s.harness}`));
         card.appendChild(el("div", "gate-meta", `Repos: ${s.repos.join(", ")}`));
+        if (Array.isArray(s.command) && s.command.length > 0) {
+            card.appendChild(el("div", "gate-meta", `Command: ${s.command.join(" ")}`));
+        }
         if (s.last_run_at) {
             card.appendChild(el("div", "gate-meta", `Last run: ${s.last_run_at}`));
+        }
+        if (currentRole !== "viewer") {
+            const actions = el("div", "gate-actions");
+            const key = steerPendingKey(s.id, credentialGeneration);
+            const toggleBtn = el("button", `btn ${s.enabled ? "btn-accent" : "btn-approve"}`, s.enabled ? "Pause" : "Resume");
+            toggleBtn.type = "button";
+            toggleBtn.setAttribute("data-schedule-toggle-id", s.id);
+            toggleBtn.disabled = isConnectionStale() || scheduleActionInFlight.has(key);
+            toggleBtn.addEventListener("click", async () => {
+                const credGen = credentialGeneration;
+                const actionKey = steerPendingKey(s.id, credGen);
+                if (scheduleActionInFlight.has(actionKey) || currentRole === "viewer") {
+                    return;
+                }
+                scheduleActionInFlight.add(actionKey);
+                toggleBtn.disabled = true;
+                try {
+                    const nextEnabled = !s.enabled;
+                    await setScheduleEnabled(s.id, nextEnabled, getToken(), sessionCSRFToken);
+                    if (credGen !== credentialGeneration) {
+                        return;
+                    }
+                    setStatusNotice(`${nextEnabled ? "Resumed" : "Paused"} schedule ${s.id}`);
+                    await refreshAll(false);
+                }
+                catch (err) {
+                    if (credGen !== credentialGeneration) {
+                        return;
+                    }
+                    if (isHTTP401(err)) {
+                        handleUnauthorized();
+                        return;
+                    }
+                    setStatusNotice(`Schedule update failed: ${String(err)}`);
+                    if (String(err).includes("HTTP 404")) {
+                        await refreshAll(false);
+                    }
+                }
+                finally {
+                    scheduleActionInFlight.delete(actionKey);
+                    if (credGen === credentialGeneration) {
+                        renderSchedules(lastRenderedSchedules, lastRenderedSchedulesError || undefined);
+                    }
+                }
+            });
+            const deleteBtn = el("button", "btn btn-reject", "Delete");
+            deleteBtn.type = "button";
+            deleteBtn.setAttribute("data-schedule-delete-id", s.id);
+            deleteBtn.disabled = isConnectionStale() || scheduleActionInFlight.has(key);
+            deleteBtn.addEventListener("click", async () => {
+                const credGen = credentialGeneration;
+                const actionKey = steerPendingKey(s.id, credGen);
+                if (scheduleActionInFlight.has(actionKey) || currentRole === "viewer") {
+                    return;
+                }
+                scheduleActionInFlight.add(actionKey);
+                deleteBtn.disabled = true;
+                try {
+                    await deleteSchedule(s.id, getToken(), sessionCSRFToken);
+                    if (credGen !== credentialGeneration) {
+                        return;
+                    }
+                    setStatusNotice(`Deleted schedule ${s.id}`);
+                    await refreshAll(false);
+                }
+                catch (err) {
+                    if (credGen !== credentialGeneration) {
+                        return;
+                    }
+                    if (isHTTP401(err)) {
+                        handleUnauthorized();
+                        return;
+                    }
+                    setStatusNotice(`Schedule delete failed: ${String(err)}`);
+                }
+                finally {
+                    scheduleActionInFlight.delete(actionKey);
+                    if (credGen === credentialGeneration) {
+                        renderSchedules(lastRenderedSchedules, lastRenderedSchedulesError || undefined);
+                    }
+                }
+            });
+            actions.appendChild(toggleBtn);
+            actions.appendChild(deleteBtn);
+            card.appendChild(actions);
         }
         container.appendChild(card);
     }
@@ -2023,15 +2516,34 @@ function resetDashboardDOMAndAuth(preserveSelections) {
     authGeneration++;
     credentialGeneration++;
     pubScopeGeneration++;
+    runListGeneration++;
     if (!preserveSelections) {
         selectedRunId = "";
         selectedBenchId = "";
         targetEventSeq = 0;
         anchoredSeq = 0;
         publicationScope = "run";
+        runFilterStatus = "";
+        runFilterMode = "";
+        runFilterRepo = "";
+        const statusSel = document.getElementById("run-filter-status");
+        if (statusSel) {
+            statusSel.value = "";
+        }
+        const modeSel = document.getElementById("run-filter-mode");
+        if (modeSel) {
+            modeSel.value = "";
+        }
+        const repoInput = document.getElementById("run-filter-repo");
+        if (repoInput) {
+            repoInput.value = "";
+        }
         setRunRoute("");
         updatePubScopeToggle();
     }
+    resetRunPagination();
+    resetPubPagination();
+    resetManagementForms();
     selectedRunRecord = undefined;
     renderedTranscriptRunId = "";
     renderedTranscriptFilter = "";
@@ -2066,6 +2578,14 @@ function resetDashboardDOMAndAuth(preserveSelections) {
     renderedPendingGateCards.clear();
     gateNoteDrafts.clear();
     lastRenderedRuns = [];
+    lastRenderedWorkers = [];
+    lastRenderedSchedules = [];
+    lastRenderedSchedulesError = "";
+    activePubPageNavTokens.clear();
+    activeLaunchRunReq = 0;
+    activeScheduleSubmitReq = 0;
+    workerDrainInFlight.clear();
+    scheduleActionInFlight.clear();
     selectLoadingRunId = "";
     selectLoadingKnownTerminal = false;
     benchLoadingId = "";
@@ -2138,6 +2658,7 @@ function resetDashboardDOMAndAuth(preserveSelections) {
     }
     updateCancelRunButton(undefined);
     updateSteerForm(undefined);
+    updateOperatorManagementControls();
     const authForm = document.getElementById("auth-form");
     if (authForm) {
         authForm.hidden = false;
@@ -2227,6 +2748,9 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         terminalDetailsPendingRunId = "";
         lastRenderedPublicationsScope = "";
         lastRenderedPublicationsRunId = "";
+        if (scopeAtStart === "run") {
+            resetPubPagination();
+        }
         setEvents([]);
         renderTranscript(true);
         renderDiff("");
@@ -2249,6 +2773,7 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
     }
     updateCancelRunButton(undefined);
     updateSteerForm(undefined);
+    updateOperatorManagementControls();
     if (updateRoute) {
         setRunRoute(runId, runId === prevRunId ? anchoredSeq : targetEventSeq);
     }
@@ -2293,15 +2818,16 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
     try {
         let pubsError = "";
         let diffBlocked = false;
+        const pubCursor = scopeAtStart === "run" ? pubCursorStack[pubCurrentPageIndex] || undefined : undefined;
         const pubsPromise = scopeAtStart === "run"
-            ? guardRun401(listRunPublications(runId, token, signal)).catch((perr) => {
+            ? guardRun401(listRunPublicationsPage(runId, { limit: PUBS_PAGE_SIZE, cursor: pubCursor }, token, signal)).catch((perr) => {
                 if (isHTTP401(perr)) {
                     throw perr;
                 }
                 pubsError = String(perr);
-                return [];
+                return { publications: [], next_cursor: "", has_more: false };
             })
-            : Promise.resolve([]);
+            : Promise.resolve({ publications: [], next_cursor: "", has_more: false });
         const [runRes, evsRes, patchRes, gatesRes, pubsRes] = await Promise.allSettled([
             guardRun401(getRun(runId, token, signal)),
             guardRun401(listRunEvents(runId, 0, token, signal)),
@@ -2346,7 +2872,8 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
         const evs = evsRes.value;
         const patch = patchRes.value;
         const gates = gatesRes.value;
-        const pubs = pubsRes.value;
+        const pubsPage = pubsRes.value;
+        const pubs = pubsPage.publications;
         selectedRunRecord = run;
         syncRunInSidebar(run);
         if (titleEl) {
@@ -2382,7 +2909,10 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
                 setStatusNotice(`Failed to refresh publications for run ${runId}: ${pubsError}`);
             }
             else {
+                pubNextCursor = pubsPage.next_cursor;
+                pubHasMore = pubsPage.has_more;
                 renderPublications(pubs, pubsError || undefined, false);
+                updatePubPaginationControls();
             }
         }
         if (needsPostTerminalReload) {
@@ -2478,6 +3008,13 @@ export async function selectRun(runId, updateRoute = true, allowStaleRetry = tru
 function rerenderRoleGatedControls() {
     updateCancelRunButton(selectedRunRecord);
     updateSteerForm(selectedRunRecord);
+    updateOperatorManagementControls();
+    if (lastRenderedWorkers.length > 0) {
+        renderWorkers(lastRenderedWorkers);
+    }
+    if (lastRenderedSchedules.length > 0 || lastRenderedSchedulesError) {
+        renderSchedules(lastRenderedSchedules, lastRenderedSchedulesError || undefined);
+    }
     if (lastRenderedGates.length > 0) {
         renderGates(lastRenderedGates);
     }
@@ -2523,6 +3060,9 @@ async function syncAuthState(signal) {
         if (currentRole !== prevRole) {
             rerenderRoleGatedControls();
         }
+        else {
+            updateOperatorManagementControls();
+        }
     }
     catch {
         if (gen !== authGeneration || signal?.aborted) {
@@ -2551,82 +3091,106 @@ async function syncAuthState(signal) {
         if (currentRole !== prevRole) {
             rerenderRoleGatedControls();
         }
+        else {
+            updateOperatorManagementControls();
+        }
     }
 }
 export async function refreshAll(autoSelect = true, signal) {
     const rGen = ++refreshGeneration;
+    const startRunListGen = runListGeneration;
     const startRunGen = selectGeneration;
     const startSelectCompletedGen = selectCompletedGeneration;
     const startRunId = selectedRunId;
     const startBenchGen = benchGeneration;
     const startBenchId = selectedBenchId;
+    const willRefreshPubsAtStart = activePubPageNavTokens.size === 0 && (publicationScope === "all" || (startRunId !== "" && selectLoadingRunId === ""));
+    const startPubGen = willRefreshPubsAtStart ? ++pubScopeGeneration : pubScopeGeneration;
     await syncAuthState(signal);
     if (rGen !== refreshGeneration || signal?.aborted) {
         return;
     }
     const token = getToken();
+    const startRunsQuery = currentRunsQuery();
+    const startRunsQueryKey = runsQueryKey(startRunsQuery);
     const scopeAtStart = publicationScope;
+    const pubCursorAtStart = pubCursorStack[pubCurrentPageIndex] || undefined;
     let pubsPromise = Promise.resolve();
-    if (scopeAtStart === "all") {
-        const pubGen = ++pubScopeGeneration;
-        pubsPromise = listAllPublications(token, signal)
-            .then((allPubs) => {
-            if (rGen !== refreshGeneration || pubGen !== pubScopeGeneration || publicationScope !== "all" || signal?.aborted) {
-                return;
-            }
-            renderPublications(allPubs, undefined, true);
-        })
-            .catch((perr) => {
-            if (rGen !== refreshGeneration || signal?.aborted) {
-                return;
-            }
-            if (isHTTP401(perr)) {
-                handleUnauthorized();
-                return;
-            }
-            if (pubGen !== pubScopeGeneration || publicationScope !== "all") {
-                return;
-            }
-            renderPublications([], String(perr), true);
-        });
-    }
-    else if (selectedRunId &&
-        selectedRunId === startRunId &&
-        selectGeneration === startRunGen &&
-        !selectLoadingRunId) {
-        const pubGen = ++pubScopeGeneration;
-        pubsPromise = listRunPublications(startRunId, token, signal)
-            .then((runPubs) => {
-            if (rGen !== refreshGeneration ||
-                pubGen !== pubScopeGeneration ||
-                publicationScope !== "run" ||
-                selectedRunId !== startRunId ||
-                signal?.aborted) {
-                return;
-            }
-            renderPublications(runPubs, undefined, false);
-        })
-            .catch((perr) => {
-            if (rGen !== refreshGeneration || signal?.aborted) {
-                return;
-            }
-            if (isHTTP401(perr)) {
-                handleUnauthorized();
-                return;
-            }
-            if (pubGen !== pubScopeGeneration ||
-                publicationScope !== "run" ||
-                selectedRunId !== startRunId) {
-                return;
-            }
-            if (lastRenderedPublicationsScope === "run" &&
-                lastRenderedPublicationsRunId === startRunId) {
-                setStatusNotice(`Failed to refresh publications for run ${startRunId}: ${String(perr)}`);
-            }
-            else {
-                renderPublications([], String(perr), false);
-            }
-        });
+    // Explicit publication pagination or scope toggles increment pubScopeGeneration and take
+    // precedence over background refreshAll runs (never clobber an explicit Next/Prev click).
+    if (willRefreshPubsAtStart && startPubGen === pubScopeGeneration) {
+        if (scopeAtStart === "all") {
+            pubsPromise = listAllPublicationsPage({ limit: PUBS_PAGE_SIZE, cursor: pubCursorAtStart }, token, signal)
+                .then((allPubsPage) => {
+                if (rGen !== refreshGeneration ||
+                    startPubGen !== pubScopeGeneration ||
+                    publicationScope !== "all" ||
+                    pubCursorAtStart !== (pubCursorStack[pubCurrentPageIndex] || undefined) ||
+                    signal?.aborted) {
+                    return;
+                }
+                pubNextCursor = allPubsPage.next_cursor;
+                pubHasMore = allPubsPage.has_more;
+                renderPublications(allPubsPage.publications, undefined, true);
+                updatePubPaginationControls();
+            })
+                .catch((perr) => {
+                if (rGen !== refreshGeneration || signal?.aborted) {
+                    return;
+                }
+                if (isHTTP401(perr)) {
+                    handleUnauthorized();
+                    return;
+                }
+                if (startPubGen !== pubScopeGeneration || publicationScope !== "all") {
+                    return;
+                }
+                renderPublications([], String(perr), true);
+                updatePubPaginationControls();
+            });
+        }
+        else if (selectedRunId &&
+            selectedRunId === startRunId &&
+            selectGeneration === startRunGen &&
+            !selectLoadingRunId) {
+            pubsPromise = listRunPublicationsPage(startRunId, { limit: PUBS_PAGE_SIZE, cursor: pubCursorAtStart }, token, signal)
+                .then((runPubsPage) => {
+                if (rGen !== refreshGeneration ||
+                    startPubGen !== pubScopeGeneration ||
+                    publicationScope !== "run" ||
+                    selectedRunId !== startRunId ||
+                    pubCursorAtStart !== (pubCursorStack[pubCurrentPageIndex] || undefined) ||
+                    signal?.aborted) {
+                    return;
+                }
+                pubNextCursor = runPubsPage.next_cursor;
+                pubHasMore = runPubsPage.has_more;
+                renderPublications(runPubsPage.publications, undefined, false);
+                updatePubPaginationControls();
+            })
+                .catch((perr) => {
+                if (rGen !== refreshGeneration || signal?.aborted) {
+                    return;
+                }
+                if (isHTTP401(perr)) {
+                    handleUnauthorized();
+                    return;
+                }
+                if (startPubGen !== pubScopeGeneration ||
+                    publicationScope !== "run" ||
+                    selectedRunId !== startRunId) {
+                    return;
+                }
+                if (lastRenderedPublicationsScope === "run" &&
+                    lastRenderedPublicationsRunId === startRunId) {
+                    setStatusNotice(`Failed to refresh publications for run ${startRunId}: ${String(perr)}`);
+                }
+                else {
+                    renderPublications([], String(perr), false);
+                    updatePubPaginationControls();
+                }
+            });
+        }
     }
     const guardRefresh401 = (p) => p.catch((err) => {
         if (isHTTP401(err) && rGen === refreshGeneration && !signal?.aborted) {
@@ -2647,7 +3211,7 @@ export async function refreshAll(autoSelect = true, signal) {
         : Promise.resolve(undefined);
     const [healthRes, runsRes, workersRes, schedulesRes, gateStatsRes, allGatesRes, benchGatesRes, benchmarksRes] = await Promise.allSettled([
         guardRefresh401(fetchHealth(token, signal)),
-        guardRefresh401(listRuns(50, token, signal)),
+        guardRefresh401(listRunsPage(startRunsQuery, token, signal)),
         guardRefresh401(listWorkers(token, signal)),
         schedulesPromise,
         guardRefresh401(getGateStats(token, signal)),
@@ -2695,7 +3259,8 @@ export async function refreshAll(autoSelect = true, signal) {
         return;
     }
     const health = healthRes.value;
-    const runs = runsRes.value;
+    const runsPage = runsRes.value;
+    const runs = runsPage.runs;
     const workers = workersRes.value;
     const schedules = schedulesRes.value;
     const gateStats = gateStatsRes.value;
@@ -2704,7 +3269,9 @@ export async function refreshAll(autoSelect = true, signal) {
     const benchmarks = benchmarksRes.value;
     const queueBadge = document.getElementById("queue-pill");
     if (queueBadge) {
-        queueBadge.textContent = `Craft: ${health.queue.craft_queued} · Chore: ${health.queue.chore_queued} · Workers: ${workers.length}`;
+        const drainingCount = workers.filter((w) => w.draining || w.status === "draining").length;
+        const drainingSuffix = drainingCount > 0 ? ` (${drainingCount} draining)` : "";
+        queueBadge.textContent = `Craft: ${health.queue.craft_queued} · Chore: ${health.queue.chore_queued} · Workers: ${workers.length}${drainingSuffix}`;
     }
     const meatBadge = document.getElementById("meat-proxy-pill");
     if (meatBadge) {
@@ -2768,7 +3335,9 @@ export async function refreshAll(autoSelect = true, signal) {
                         loadingPreTerminal ||
                         terminalDetailsPendingRunId === refreshed.id) {
                         retriedSelectedRun = true;
-                        renderRunList(mergedRuns);
+                        if (startRunListGen === runListGeneration && startRunsQueryKey === currentRunsQueryKey()) {
+                            renderRunList(mergedRuns);
+                        }
                         await selectRun(refreshed.id, false, true, signal);
                         if (rGen !== refreshGeneration || signal?.aborted) {
                             return;
@@ -2777,7 +3346,9 @@ export async function refreshAll(autoSelect = true, signal) {
                 }
                 else if (selectedRunStale && selectedRunRetryable && selectLoadingRunId === "") {
                     retriedSelectedRun = true;
-                    renderRunList(mergedRuns);
+                    if (startRunListGen === runListGeneration && startRunsQueryKey === currentRunsQueryKey()) {
+                        renderRunList(mergedRuns);
+                    }
                     await selectRun(refreshed.id, false, true, signal);
                     if (rGen !== refreshGeneration || signal?.aborted) {
                         return;
@@ -2798,7 +3369,9 @@ export async function refreshAll(autoSelect = true, signal) {
                 selectLoadingRunId === "" &&
                 ((selectedRunStale && selectedRunRetryable) ||
                     (terminalDetailsPendingRunId === selectedRunId && (!selectedRunStale || selectedRunRetryable)))) {
-                renderRunList(mergedRuns);
+                if (startRunListGen === runListGeneration && startRunsQueryKey === currentRunsQueryKey()) {
+                    renderRunList(mergedRuns);
+                }
                 await selectRun(selectedRunId, false, true, signal);
                 if (rGen !== refreshGeneration || signal?.aborted) {
                     return;
@@ -2806,7 +3379,12 @@ export async function refreshAll(autoSelect = true, signal) {
             }
         }
     }
-    renderRunList(runs.map(enforceRunMonotonicity));
+    if (startRunListGen === runListGeneration && startRunsQueryKey === currentRunsQueryKey()) {
+        runNextCursor = runsPage.next_cursor;
+        runHasMore = runsPage.has_more;
+        renderRunList(runs.map(enforceRunMonotonicity));
+        updateRunPaginationControls();
+    }
     let autoPickedBench = false;
     if (autoSelect && !selectedBenchId && !selectedRunId && benchmarks.length > 0) {
         selectedBenchId = benchmarks[0].id;
@@ -3003,48 +3581,261 @@ export async function init() {
     updatePubScopeToggle();
     pubScopeToggle?.addEventListener("click", async () => {
         publicationScope = publicationScope === "run" ? "all" : "run";
-        const pubGen = ++pubScopeGeneration;
-        const targetScope = publicationScope;
-        const targetRunId = selectedRunId;
         updatePubScopeToggle();
-        // Clear receipts from the previous scope immediately so unrelated runs' receipts
-        // and resume commands never appear under the new scope label while loading.
-        const pubList = document.getElementById("publications-list");
-        if (pubList) {
-            lastRenderedPublicationsScope = "";
-            lastRenderedPublicationsRunId = "";
-            pubList.replaceChildren(el("p", "muted", targetScope === "all" ? "Loading publications…" : "Loading run publications…"));
+        resetPubPagination();
+        await loadPublicationsPage(0, "");
+    });
+    const runFilterForm = document.getElementById("run-filter-form");
+    const runFilterStatusEl = document.getElementById("run-filter-status");
+    const runFilterModeEl = document.getElementById("run-filter-mode");
+    const runFilterRepoEl = document.getElementById("run-filter-repo");
+    const applyRunFilters = async () => {
+        runFilterStatus = runFilterStatusEl?.value.trim() ?? "";
+        runFilterMode = runFilterModeEl?.value.trim() ?? "";
+        runFilterRepo = runFilterRepoEl?.value.trim() ?? "";
+        resetRunPagination();
+        await loadRunsPage(0, "");
+    };
+    runFilterForm?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        await applyRunFilters();
+    });
+    runFilterStatusEl?.addEventListener("change", () => {
+        void applyRunFilters();
+    });
+    runFilterModeEl?.addEventListener("change", () => {
+        void applyRunFilters();
+    });
+    const runFilterClearBtn = document.getElementById("run-filter-clear-btn");
+    runFilterClearBtn?.addEventListener("click", () => {
+        if (runFilterStatusEl) {
+            runFilterStatusEl.value = "";
         }
-        const tok = getToken();
+        if (runFilterModeEl) {
+            runFilterModeEl.value = "";
+        }
+        if (runFilterRepoEl) {
+            runFilterRepoEl.value = "";
+        }
+        void applyRunFilters();
+    });
+    const runsPrevBtn = document.getElementById("runs-prev-btn");
+    runsPrevBtn?.addEventListener("click", () => {
+        if (runCurrentPageIndex > 0) {
+            void loadRunsPage(runCurrentPageIndex - 1);
+        }
+    });
+    const runsNextBtn = document.getElementById("runs-next-btn");
+    runsNextBtn?.addEventListener("click", () => {
+        if (runHasMore && runNextCursor) {
+            void loadRunsPage(runCurrentPageIndex + 1, runNextCursor);
+        }
+    });
+    const pubsPrevBtn = document.getElementById("pubs-prev-btn");
+    pubsPrevBtn?.addEventListener("click", () => {
+        if (pubCurrentPageIndex > 0) {
+            void loadPublicationsPage(pubCurrentPageIndex - 1, undefined, true);
+        }
+    });
+    const pubsNextBtn = document.getElementById("pubs-next-btn");
+    pubsNextBtn?.addEventListener("click", () => {
+        if (pubHasMore && pubNextCursor) {
+            void loadPublicationsPage(pubCurrentPageIndex + 1, pubNextCursor, true);
+        }
+    });
+    const launchRunForm = document.getElementById("launch-run-form");
+    launchRunForm?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (currentRole === "viewer" || activeLaunchRunReq !== 0) {
+            return;
+        }
+        const repoInput = document.getElementById("launch-run-repo");
+        const modeSelect = document.getElementById("launch-run-mode");
+        const harnessSelect = document.getElementById("launch-run-harness");
+        const cmdInput = document.getElementById("launch-run-command");
+        const promptInput = document.getElementById("launch-run-prompt");
+        const reqLabelsInput = document.getElementById("launch-run-required-labels");
+        const repos = parseRepoList(repoInput?.value ?? "");
+        if (repos.length === 0) {
+            setStatusNotice("Launch run requires at least one repository");
+            return;
+        }
+        const parsedCmd = parseCommandArgs(cmdInput?.value ?? "");
+        if (parsedCmd.error || parsedCmd.args.length === 0) {
+            setStatusNotice(`Invalid launch command: ${parsedCmd.error ?? "command must not be empty"}`);
+            return;
+        }
+        const parsedLabels = parseKeyValueList(reqLabelsInput?.value ?? "");
+        if (parsedLabels.error) {
+            setStatusNotice(`Invalid required labels: ${parsedLabels.error}`);
+            return;
+        }
+        const modeVal = modeSelect?.value === "chore" ? "chore" : "craft";
+        const harnessVal = harnessSelect?.value === "acp" ? "acp" : "exec";
+        const submittedPromptRaw = promptInput?.value ?? "";
+        const promptVal = submittedPromptRaw.trim();
+        const credGen = credentialGeneration;
+        const startRunGen = selectGeneration;
+        const startBenchGen = benchGeneration;
+        const reqSeq = ++launchRunReqSeq;
+        activeLaunchRunReq = reqSeq;
+        updateOperatorManagementControls();
         try {
-            if (targetScope === "all") {
-                const pubs = await listAllPublications(tok);
-                if (pubGen !== pubScopeGeneration || publicationScope !== targetScope) {
-                    return;
-                }
-                renderPublications(pubs, undefined, true);
+            const res = await createRuns({
+                repos,
+                mode: modeVal,
+                harness: harnessVal,
+                command: parsedCmd.args,
+                prompt: promptVal || undefined,
+                required_labels: parsedLabels.map,
+                trigger_source: "web-ui",
+            }, getToken(), sessionCSRFToken);
+            if (credGen !== credentialGeneration) {
+                return;
             }
-            else if (targetRunId) {
-                const pubs = await listRunPublications(targetRunId, tok);
-                if (pubGen !== pubScopeGeneration || publicationScope !== targetScope || selectedRunId !== targetRunId) {
-                    return;
-                }
-                renderPublications(pubs, undefined, false);
+            if (promptInput && promptInput.value === submittedPromptRaw) {
+                promptInput.value = "";
             }
-            else if (pubGen === pubScopeGeneration && publicationScope === targetScope) {
-                renderPublications([], undefined, false);
+            const createdRuns = Array.isArray(res.runs) ? res.runs : res.run ? [res.run] : [];
+            const firstId = res.run?.id ?? createdRuns[0]?.id ?? "";
+            if (res.batch_id) {
+                setStatusNotice(`Launched fleet batch ${res.batch_id} (${createdRuns.length} runs)`);
+            }
+            else if (firstId) {
+                setStatusNotice(`Launched run ${firstId}`);
+            }
+            else {
+                setStatusNotice("Run submitted");
+            }
+            resetRunPagination();
+            await refreshAll(false);
+            if (credGen === credentialGeneration &&
+                firstId &&
+                selectGeneration === startRunGen &&
+                benchGeneration === startBenchGen) {
+                await selectRun(firstId, true);
             }
         }
         catch (err) {
-            if (pubGen !== pubScopeGeneration || publicationScope !== targetScope || (targetScope === "run" && selectedRunId !== targetRunId)) {
+            if (credGen !== credentialGeneration) {
                 return;
             }
-            const msg = String(err);
             if (isHTTP401(err)) {
                 handleUnauthorized();
                 return;
             }
-            renderPublications([], msg, targetScope === "all");
+            setStatusNotice(`Launch run failed: ${String(err)}`);
+        }
+        finally {
+            if (activeLaunchRunReq === reqSeq) {
+                activeLaunchRunReq = 0;
+                if (credGen === credentialGeneration) {
+                    updateOperatorManagementControls();
+                }
+            }
+        }
+    });
+    const scheduleForm = document.getElementById("schedule-form");
+    scheduleForm?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (currentRole === "viewer" || activeScheduleSubmitReq !== 0) {
+            return;
+        }
+        const idInput = document.getElementById("schedule-id");
+        const cronInput = document.getElementById("schedule-cron");
+        const reposInput = document.getElementById("schedule-repos");
+        const harnessSelect = document.getElementById("schedule-harness");
+        const cmdInput = document.getElementById("schedule-command");
+        const labelsInput = document.getElementById("schedule-labels");
+        const enabledInput = document.getElementById("schedule-enabled");
+        const submittedIdRaw = idInput?.value ?? "";
+        const submittedCronRaw = cronInput?.value ?? "";
+        const submittedReposRaw = reposInput?.value ?? "";
+        const submittedCmdRaw = cmdInput?.value ?? "";
+        const submittedLabelsRaw = labelsInput?.value ?? "";
+        const id = submittedIdRaw.trim();
+        const cron = submittedCronRaw.trim();
+        const repos = parseRepoList(submittedReposRaw);
+        const parsedCmd = parseCommandArgs(submittedCmdRaw);
+        const parsedLabels = parseKeyValueList(submittedLabelsRaw);
+        if (!id || !cron || repos.length === 0) {
+            setStatusNotice("Schedule requires id, 5-field UTC cron, and at least one repository");
+            return;
+        }
+        if (parsedCmd.error || parsedCmd.args.length === 0) {
+            setStatusNotice(`Invalid schedule command: ${parsedCmd.error ?? "command must not be empty"}`);
+            return;
+        }
+        if (parsedLabels.error) {
+            setStatusNotice(`Invalid schedule labels: ${parsedLabels.error}`);
+            return;
+        }
+        const harnessVal = harnessSelect?.value === "acp" ? "acp" : "exec";
+        const enabledVal = enabledInput ? Boolean(enabledInput.checked) : true;
+        const credGen = credentialGeneration;
+        const reqSeq = ++scheduleSubmitReqSeq;
+        activeScheduleSubmitReq = reqSeq;
+        updateOperatorManagementControls();
+        try {
+            const saved = await upsertSchedule({
+                id,
+                cron,
+                repos,
+                mode: "chore",
+                harness: harnessVal,
+                command: parsedCmd.args,
+                labels: parsedLabels.map,
+                enabled: enabledVal,
+            }, getToken(), sessionCSRFToken);
+            if (credGen !== credentialGeneration) {
+                return;
+            }
+            const unchangedDraft = (idInput?.value ?? "") === submittedIdRaw &&
+                (cronInput?.value ?? "") === submittedCronRaw &&
+                (reposInput?.value ?? "") === submittedReposRaw &&
+                (cmdInput?.value ?? "") === submittedCmdRaw &&
+                (labelsInput?.value ?? "") === submittedLabelsRaw &&
+                (enabledInput ? Boolean(enabledInput.checked) : true) === enabledVal;
+            if (unchangedDraft) {
+                if (idInput) {
+                    idInput.value = "";
+                }
+                if (cronInput) {
+                    cronInput.value = "";
+                }
+                if (reposInput) {
+                    reposInput.value = "";
+                }
+                if (cmdInput) {
+                    cmdInput.value = "";
+                }
+                if (labelsInput) {
+                    labelsInput.value = "";
+                }
+                if (enabledInput) {
+                    enabledInput.checked = true;
+                }
+            }
+            setStatusNotice(`Saved schedule ${saved.id}`);
+            await refreshAll(false);
+        }
+        catch (err) {
+            if (credGen !== credentialGeneration) {
+                return;
+            }
+            if (isHTTP401(err)) {
+                handleUnauthorized();
+                return;
+            }
+            setStatusNotice(`Save schedule failed: ${String(err)}`);
+        }
+        finally {
+            if (activeScheduleSubmitReq === reqSeq) {
+                activeScheduleSubmitReq = 0;
+                if (credGen === credentialGeneration) {
+                    updateOperatorManagementControls();
+                }
+            }
         }
     });
     const shareBtn = document.getElementById("copy-link-btn");

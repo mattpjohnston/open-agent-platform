@@ -1403,23 +1403,42 @@ func (s *SQLiteStore) ListPublications(ctx context.Context, runID string) ([]dom
 
 // ListPublicationsPage returns one keyset-paginated slice of publications ordered by immutable created_at_ns DESC, id DESC.
 func (s *SQLiteStore) ListPublicationsPage(ctx context.Context, runID string, limit int, hasCursor bool, beforeCreatedAtNs int64, beforeID string) ([]domain.Publication, error) {
+	pubs, _, err := s.listPublicationsKeyset(ctx, runID, limit, false, hasCursor, beforeCreatedAtNs, beforeID)
+	return pubs, err
+}
+
+// ListPublicationsKeyset returns one keyset-paginated slice of publications ordered by
+// immutable (created_at_ns DESC, id DESC) together with an exact hasMore indicator.
+func (s *SQLiteStore) ListPublicationsKeyset(ctx context.Context, runID string, limit int, hasCursor bool, beforeCreatedAtNs int64, beforeID string) ([]domain.Publication, bool, error) {
+	return s.listPublicationsKeyset(ctx, runID, limit, true, hasCursor, beforeCreatedAtNs, beforeID)
+}
+
+func (s *SQLiteStore) listPublicationsKeyset(ctx context.Context, runID string, limit int, peekMore bool, hasCursor bool, beforeCreatedAtNs int64, beforeID string) ([]domain.Publication, bool, error) {
 	if s == nil || s.db == nil {
-		return nil, security.InvalidInputError("store is not initialized")
+		return nil, false, security.InvalidInputError("store is not initialized")
 	}
 	if limit < 1 || limit > 100 {
-		return nil, security.InvalidInputError("publication page limit must be between 1 and 100")
+		return nil, false, security.InvalidInputError("publication page limit must be between 1 and 100")
 	}
 	runID = strings.TrimSpace(runID)
 	if runID != "" {
 		if err := validateRunID(runID); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	if hasCursor {
+		if beforeCreatedAtNs <= 0 {
+			return nil, false, security.InvalidInputError("invalid publication cursor timestamp")
+		}
 		beforeID = strings.TrimSpace(beforeID)
 		if _, err := domain.NewRunID(beforeID); err != nil {
-			return nil, security.InvalidInputError("invalid publication cursor id")
+			return nil, false, security.InvalidInputError("invalid publication cursor id")
 		}
+	}
+
+	queryLimit := limit
+	if peekMore {
+		queryLimit = limit + 1
 	}
 
 	const baseSelect = `SELECT ` + publicationSelectColumns + ` FROM publications`
@@ -1430,19 +1449,27 @@ func (s *SQLiteStore) ListPublicationsPage(ctx context.Context, runID string, li
 	switch {
 	case runID != "" && hasCursor:
 		rows, err = s.db.QueryContext(ctx, baseSelect+` WHERE run_id=? AND (created_at_ns, id) < (?, ?) ORDER BY created_at_ns DESC, id DESC LIMIT ?`,
-			runID, beforeCreatedAtNs, beforeID, limit)
+			runID, beforeCreatedAtNs, beforeID, queryLimit)
 	case runID != "":
-		rows, err = s.db.QueryContext(ctx, baseSelect+` WHERE run_id=? ORDER BY created_at_ns DESC, id DESC LIMIT ?`, runID, limit)
+		rows, err = s.db.QueryContext(ctx, baseSelect+` WHERE run_id=? ORDER BY created_at_ns DESC, id DESC LIMIT ?`, runID, queryLimit)
 	case hasCursor:
 		rows, err = s.db.QueryContext(ctx, baseSelect+` WHERE (created_at_ns, id) < (?, ?) ORDER BY created_at_ns DESC, id DESC LIMIT ?`,
-			beforeCreatedAtNs, beforeID, limit)
+			beforeCreatedAtNs, beforeID, queryLimit)
 	default:
-		rows, err = s.db.QueryContext(ctx, baseSelect+` ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
+		rows, err = s.db.QueryContext(ctx, baseSelect+` ORDER BY created_at_ns DESC, id DESC LIMIT ?`, queryLimit)
 	}
 	if err != nil {
-		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query publications")
+		return nil, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query publications")
 	}
-	return s.scanPublicationRows(rows)
+	out, err := s.scanPublicationRows(rows)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := peekMore && len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
 }
 
 func (s *SQLiteStore) scanPublicationRows(rows *sql.Rows) ([]domain.Publication, error) {

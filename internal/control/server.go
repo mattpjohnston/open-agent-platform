@@ -129,6 +129,19 @@ type workerConn struct {
 	steerWindow     map[string]*workerSteerWindow // guarded by Server.steerMu
 	ready           bool
 	closing         bool
+	serverDraining  bool
+	workerDraining  bool
+	drainRev        int64
+}
+
+func (wc *workerConn) syncDrainingInfo() {
+	draining := wc.serverDraining || wc.workerDraining
+	wc.info.Draining = draining
+	if draining {
+		wc.info.Status = "draining"
+	} else {
+		wc.info.Status = "online"
+	}
 }
 
 func (wc *workerConn) send(ctx context.Context, msg WSMessage) error {
@@ -190,6 +203,7 @@ type Server struct {
 	eventSeq         map[string]int64
 	steerMu          sync.Mutex
 	leaseStoreMu     sync.Mutex
+	workerDrainMu    sync.Mutex
 	httpServer       *http.Server
 }
 
@@ -552,10 +566,13 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("GET /api/v1/benchmarks/{id}", s.withAPIAuth(s.handleGetBenchmark))
 	mux.HandleFunc("GET /api/v1/benchmarks/{id}/variants/{variant}/diff", s.withAPIAuth(s.handleGetBenchVariantDiff))
 	mux.HandleFunc("GET /api/v1/workers", s.withAPIAuth(s.handleListWorkers))
+	mux.HandleFunc("POST /api/v1/workers/{id}/drain", s.withOperatorAPIAuth(s.handleDrainWorker))
+	mux.HandleFunc("POST /api/v1/workers/{id}/undrain", s.withOperatorAPIAuth(s.handleUndrainWorker))
 	mux.HandleFunc("GET /api/v1/schedules", s.withAPIAuth(s.handleListSchedules))
 	mux.HandleFunc("POST /api/v1/schedules", s.withOperatorAPIAuth(s.handleUpsertSchedule))
 	mux.HandleFunc("POST /api/v1/schedules/run-due", s.withOperatorAPIAuth(s.handleRunDueSchedules))
 	mux.HandleFunc("DELETE /api/v1/schedules/{id}", s.withOperatorAPIAuth(s.handleDeleteSchedule))
+	mux.HandleFunc("POST /api/v1/schedules/{id}/enabled", s.withOperatorAPIAuth(s.handleSetScheduleEnabled))
 	mux.HandleFunc("POST /api/v1/webhooks/github", s.handleGitHubWebhook)
 	mux.HandleFunc("POST /api/v1/webhooks/generic", s.handleGenericWebhook)
 	mux.HandleFunc("GET /ws/worker", s.withWorkerAuth(s.handleWorkerWS))
@@ -940,11 +957,18 @@ func validBearerToken(header, expected string) bool {
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	s.mu.Lock()
 	workerCount := len(s.workers)
+	drainingCount := 0
+	for _, wc := range s.workers {
+		if wc.info.Draining {
+			drainingCount++
+		}
+	}
 	s.mu.Unlock()
 	writeControlJSON(w, http.StatusOK, map[string]any{
-		"status":         "ok",
-		"queue":          s.queue.Stats(),
-		"workers_online": workerCount,
+		"status":           "ok",
+		"queue":            s.queue.Stats(),
+		"workers_online":   workerCount,
+		"workers_draining": drainingCount,
 	})
 }
 
@@ -975,23 +999,130 @@ func (s *Server) handleCreateRuns(w http.ResponseWriter, r *http.Request) {
 	writeControlJSON(w, http.StatusCreated, map[string]any{"batch_id": batchID, "runs": runs})
 }
 
+func parsePaginatedFlag(q url.Values) (bool, error) {
+	if !q.Has("paginated") {
+		return false, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(q.Get("paginated"))) {
+	case "1", "true":
+		return true, nil
+	case "0", "false":
+		return false, nil
+	default:
+		return false, security.InvalidInputError("invalid paginated query flag")
+	}
+}
+
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	paginated, perr := parsePaginatedFlag(q)
+	if perr != nil {
+		writeBoundaryError(w, perr)
+		return
+	}
+
+	var statusFilter domain.RunStatus
+	if raw := strings.TrimSpace(q.Get("status")); raw != "" {
+		st := domain.RunStatus(raw)
+		if !st.Valid() {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid run status filter")
+			return
+		}
+		statusFilter = st
+	}
+
+	var modeFilter domain.RunMode
+	if raw := strings.TrimSpace(q.Get("mode")); raw != "" {
+		m := domain.RunMode(raw)
+		if !m.Valid() {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid run mode filter")
+			return
+		}
+		modeFilter = m
+	}
+
+	repoFilter := strings.TrimSpace(q.Get("repo"))
+
+	var (
+		hasCursor         bool
+		beforeCreatedAtNs int64
+		beforeID          string
+	)
+	if q.Has("cursor") {
+		ns, cid, cerr := DecodeKeysetCursor(strings.TrimSpace(q.Get("cursor")))
+		if cerr != nil {
+			writeBoundaryError(w, cerr)
+			return
+		}
+		hasCursor = true
+		beforeCreatedAtNs = ns
+		beforeID = cid
+	}
+
+	isPaginatedOrFiltered := paginated || hasCursor || statusFilter != "" || modeFilter != "" || repoFilter != ""
+
 	limit := 50
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+	if q.Has("limit") {
+		raw := strings.TrimSpace(q.Get("limit"))
 		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed < 0 || parsed > 500 {
+		minLimit := 1
+		if !isPaginatedOrFiltered {
+			minLimit = 0
+		}
+		if err != nil || parsed < minLimit || parsed > 500 {
 			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid runs limit")
 			return
 		}
 		limit = parsed
 	}
-	runs, err := s.store.ListRuns(r.Context(), limit)
+
+	// Preserve legacy unpaginated limit=0 semantics (return all runs).
+	if !isPaginatedOrFiltered && limit == 0 {
+		runs, err := s.store.ListRuns(r.Context(), 0)
+		if err != nil {
+			writeBoundaryError(w, err)
+			return
+		}
+		if runs == nil {
+			runs = []domain.Run{}
+		}
+		w.Header().Set("X-OAP-Has-More", "false")
+		writeControlJSON(w, http.StatusOK, runs)
+		return
+	}
+
+	runs, hasMore, err := s.store.ListRunsPage(r.Context(), store.RunFilter{
+		Status:            statusFilter,
+		Mode:              modeFilter,
+		Repo:              repoFilter,
+		Limit:             limit,
+		HasCursor:         hasCursor,
+		BeforeCreatedAtNs: beforeCreatedAtNs,
+		BeforeID:          beforeID,
+	})
 	if err != nil {
 		writeBoundaryError(w, err)
 		return
 	}
 	if runs == nil {
 		runs = []domain.Run{}
+	}
+	nextCursor := ""
+	if hasMore && len(runs) > 0 {
+		last := runs[len(runs)-1]
+		nextCursor = EncodeKeysetCursor(last.CreatedAt.UTC().UnixNano(), last.ID)
+	}
+	w.Header().Set("X-OAP-Has-More", strconv.FormatBool(hasMore))
+	if nextCursor != "" {
+		w.Header().Set("X-OAP-Next-Cursor", nextCursor)
+	}
+	if paginated {
+		writeControlJSON(w, http.StatusOK, map[string]any{
+			"runs":        runs,
+			"next_cursor": nextCursor,
+			"has_more":    hasMore,
+		})
+		return
 	}
 	writeControlJSON(w, http.StatusOK, runs)
 }
@@ -1057,60 +1188,84 @@ func scrubPublicationsForAPI(pubs []domain.Publication) []domain.Publication {
 	return out
 }
 
-func parsePublicationPageQuery(r *http.Request) (usePage bool, limit int, hasCursor bool, beforeCreatedAtNs int64, beforeID string, err error) {
+func parsePublicationPageQuery(r *http.Request) (usePage, paginated bool, limit int, hasCursor bool, beforeCreatedAtNs int64, beforeID string, err error) {
 	q := r.URL.Query()
+	paginated, perr := parsePaginatedFlag(q)
+	if perr != nil {
+		return false, false, 0, false, 0, "", perr
+	}
+	hasLimit := q.Has("limit")
+	hasOpaqueCursor := q.Has("cursor")
 	rawLimit := strings.TrimSpace(q.Get("limit"))
+	rawCursor := strings.TrimSpace(q.Get("cursor"))
 	rawBeforeNs := strings.TrimSpace(q.Get("before_created_at_ns"))
 	rawBeforeID := strings.TrimSpace(q.Get("before_id"))
-	if rawLimit == "" && rawBeforeNs == "" && rawBeforeID == "" {
-		return false, 0, false, 0, "", nil
+	hasLegacyCursor := q.Has("before_created_at_ns") || q.Has("before_id")
+	if !hasLimit && !hasOpaqueCursor && !hasLegacyCursor && !paginated {
+		return false, false, 0, false, 0, "", nil
+	}
+	if hasOpaqueCursor && hasLegacyCursor {
+		return false, false, 0, false, 0, "", security.InvalidInputError("cannot combine cursor with before_created_at_ns or before_id")
 	}
 	usePage = true
 	limit = 100
-	if rawLimit != "" {
-		parsed, perr := strconv.Atoi(rawLimit)
-		if perr != nil || parsed < 1 || parsed > 100 {
-			return false, 0, false, 0, "", security.InvalidInputError("publication page limit must be between 1 and 100")
+	if hasLimit {
+		parsed, lerr := strconv.Atoi(rawLimit)
+		if lerr != nil || parsed < 1 || parsed > 100 {
+			return false, false, 0, false, 0, "", security.InvalidInputError("publication page limit must be between 1 and 100")
 		}
 		limit = parsed
 	}
-	if rawBeforeNs != "" || rawBeforeID != "" {
-		if rawBeforeNs == "" || rawBeforeID == "" {
-			return false, 0, false, 0, "", security.InvalidInputError("publication cursor requires both before_created_at_ns and before_id")
+	if hasOpaqueCursor {
+		ns, cid, cerr := DecodeKeysetCursor(rawCursor)
+		if cerr != nil {
+			return false, false, 0, false, 0, "", cerr
 		}
-		parsedNs, perr := strconv.ParseInt(rawBeforeNs, 10, 64)
-		if perr != nil {
-			return false, 0, false, 0, "", security.InvalidInputError("invalid before_created_at_ns cursor")
+		hasCursor = true
+		beforeCreatedAtNs = ns
+		beforeID = cid
+	} else if hasLegacyCursor {
+		if rawBeforeNs == "" || rawBeforeID == "" {
+			return false, false, 0, false, 0, "", security.InvalidInputError("publication cursor requires both before_created_at_ns and before_id")
+		}
+		parsedNs, nerr := strconv.ParseInt(rawBeforeNs, 10, 64)
+		if nerr != nil || parsedNs <= 0 {
+			return false, false, 0, false, 0, "", security.InvalidInputError("invalid before_created_at_ns cursor")
 		}
 		if _, rerr := domain.NewRunID(rawBeforeID); rerr != nil {
-			return false, 0, false, 0, "", security.InvalidInputError("invalid before_id cursor")
+			return false, false, 0, false, 0, "", security.InvalidInputError("invalid before_id cursor")
 		}
 		hasCursor = true
 		beforeCreatedAtNs = parsedNs
 		beforeID = rawBeforeID
 	}
-	return usePage, limit, hasCursor, beforeCreatedAtNs, beforeID, nil
+	return usePage, paginated, limit, hasCursor, beforeCreatedAtNs, beforeID, nil
 }
 
-func (s *Server) handleListPublications(w http.ResponseWriter, r *http.Request) {
-	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
-	if runID != "" {
-		if _, err := domain.NewRunID(runID); err != nil {
-			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid run id")
-			return
-		}
-	}
-	usePage, limit, hasCursor, beforeNs, beforeID, perr := parsePublicationPageQuery(r)
+func (s *Server) servePublicationsList(w http.ResponseWriter, r *http.Request, runID string, requireRunExists bool) {
+	usePage, paginated, limit, hasCursor, beforeNs, beforeID, perr := parsePublicationPageQuery(r)
 	if perr != nil {
 		writeBoundaryError(w, perr)
 		return
 	}
+	if requireRunExists {
+		_, found, err := s.store.GetRun(r.Context(), runID)
+		if err != nil {
+			writeBoundaryError(w, err)
+			return
+		}
+		if !found {
+			writeControlError(w, http.StatusNotFound, "not_found", "run not found")
+			return
+		}
+	}
 	var (
-		pubs []domain.Publication
-		err  error
+		pubs    []domain.Publication
+		hasMore bool
+		err     error
 	)
 	if usePage {
-		pubs, err = s.store.ListPublicationsPage(r.Context(), runID, limit, hasCursor, beforeNs, beforeID)
+		pubs, hasMore, err = s.store.ListPublicationsKeyset(r.Context(), runID, limit, hasCursor, beforeNs, beforeID)
 	} else {
 		pubs, err = s.store.ListPublications(r.Context(), runID)
 	}
@@ -1122,7 +1277,37 @@ func (s *Server) handleListPublications(w http.ResponseWriter, r *http.Request) 
 	if !s.checkJSONPayloadBackstop(w, pubs) {
 		return
 	}
+	nextCursor := ""
+	if usePage {
+		if hasMore && len(pubs) > 0 {
+			last := pubs[len(pubs)-1]
+			nextCursor = EncodeKeysetCursor(last.CreatedAt.UTC().UnixNano(), last.ID)
+		}
+		w.Header().Set("X-OAP-Has-More", strconv.FormatBool(hasMore))
+		if nextCursor != "" {
+			w.Header().Set("X-OAP-Next-Cursor", nextCursor)
+		}
+	}
+	if paginated {
+		writeControlJSON(w, http.StatusOK, map[string]any{
+			"publications": pubs,
+			"next_cursor":  nextCursor,
+			"has_more":     hasMore,
+		})
+		return
+	}
 	writeControlJSON(w, http.StatusOK, pubs)
+}
+
+func (s *Server) handleListPublications(w http.ResponseWriter, r *http.Request) {
+	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
+	if runID != "" {
+		if _, err := domain.NewRunID(runID); err != nil {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid run id")
+			return
+		}
+	}
+	s.servePublicationsList(w, r, runID, false)
 }
 
 func (s *Server) handleListRunPublications(w http.ResponseWriter, r *http.Request) {
@@ -1131,43 +1316,7 @@ func (s *Server) handleListRunPublications(w http.ResponseWriter, r *http.Reques
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid run id")
 		return
 	}
-	usePage, limit, hasCursor, beforeNs, beforeID, perr := parsePublicationPageQuery(r)
-	if perr != nil {
-		writeBoundaryError(w, perr)
-		return
-	}
-	_, found, err := s.store.GetRun(r.Context(), runID)
-	if err != nil {
-		writeBoundaryError(w, err)
-		return
-	}
-	if !found {
-		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
-		return
-	}
-	if usePage {
-		pubs, lerr := s.store.ListPublicationsPage(r.Context(), runID, limit, hasCursor, beforeNs, beforeID)
-		if lerr != nil {
-			writeBoundaryError(w, lerr)
-			return
-		}
-		pubs = scrubPublicationsForAPI(pubs)
-		if !s.checkJSONPayloadBackstop(w, pubs) {
-			return
-		}
-		writeControlJSON(w, http.StatusOK, pubs)
-		return
-	}
-	pubs, err := s.store.ListPublications(r.Context(), runID)
-	if err != nil {
-		writeBoundaryError(w, err)
-		return
-	}
-	pubs = scrubPublicationsForAPI(pubs)
-	if !s.checkJSONPayloadBackstop(w, pubs) {
-		return
-	}
-	writeControlJSON(w, http.StatusOK, pubs)
+	s.servePublicationsList(w, r, runID, true)
 }
 
 func (s *Server) handleRecordPublication(w http.ResponseWriter, r *http.Request) {
@@ -2206,6 +2355,95 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, _ *http.Request) {
 	writeControlJSON(w, http.StatusOK, out)
 }
 
+func (s *Server) handleDrainWorker(w http.ResponseWriter, r *http.Request) {
+	s.handleSetWorkerDrain(w, r, true)
+}
+
+func (s *Server) handleUndrainWorker(w http.ResponseWriter, r *http.Request) {
+	s.handleSetWorkerDrain(w, r, false)
+}
+
+func (s *Server) handleSetWorkerDrain(w http.ResponseWriter, r *http.Request, draining bool) {
+	actor := auditActorForRequest(r)
+	action := "control.worker.drain"
+	if !draining {
+		action = "control.worker.undrain"
+	}
+	workerID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := domain.NewWorkerID(workerID); err != nil {
+		s.recordAudit("", actor, action, "deny", "invalid_worker_id")
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid worker id")
+		return
+	}
+
+	s.workerDrainMu.Lock()
+	s.mu.Lock()
+	onlineBefore := s.workers[workerID] != nil
+	s.mu.Unlock()
+
+	found, err := s.store.SetWorkerDraining(r.Context(), workerID, draining, onlineBefore, s.now())
+	if err != nil {
+		s.workerDrainMu.Unlock()
+		s.recordAudit("", actor, action, "deny", "store_failed")
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		s.workerDrainMu.Unlock()
+		s.recordAudit("", actor, action, "deny", "not_found")
+		writeControlError(w, http.StatusNotFound, "not_found", "worker not found")
+		return
+	}
+
+	var (
+		wc       *workerConn
+		respInfo domain.WorkerInfo
+		drainRev int64
+	)
+	s.mu.Lock()
+	wc = s.workers[workerID]
+	if wc != nil {
+		wc.serverDraining = draining
+		wc.drainRev++
+		drainRev = wc.drainRev
+		wc.syncDrainingInfo()
+		respInfo = wc.info
+		respInfo.Labels = maps.Clone(wc.info.Labels)
+	} else {
+		status := "offline"
+		if draining {
+			status = "draining"
+		}
+		respInfo = domain.WorkerInfo{
+			ID:       workerID,
+			Status:   status,
+			Draining: draining,
+		}
+	}
+	s.mu.Unlock()
+	s.workerDrainMu.Unlock()
+
+	if wc != nil {
+		drainCopy := draining
+		notifyCtx, notifyCancel := context.WithTimeout(r.Context(), 3*time.Second)
+		serr := wc.send(notifyCtx, WSMessage{
+			Type:     wsMsgWorkerDrain,
+			Draining: &drainCopy,
+			DrainRev: drainRev,
+		})
+		notifyCancel()
+		if serr != nil {
+			// Force reconnect so the worker synchronizes authoritative drain state on registration.
+			wc.close(websocket.StatusGoingAway, "drain state notification failed")
+		}
+	}
+	if !draining {
+		s.tryDispatch()
+	}
+	s.recordAudit("", actor, action, "allow", workerID)
+	writeControlJSON(w, http.StatusOK, respInfo)
+}
+
 func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 	list, err := s.store.ListSchedules(r.Context())
 	if err != nil {
@@ -2251,6 +2489,37 @@ func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordAudit("", actor, "control.schedule.delete", "allow", schedID)
 	writeControlJSON(w, http.StatusOK, map[string]string{"deleted": schedID})
+}
+
+func (s *Server) handleSetScheduleEnabled(w http.ResponseWriter, r *http.Request) {
+	actor := auditActorForRequest(r)
+	schedID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := domain.NewScheduleID(schedID); err != nil {
+		s.recordAudit("", actor, "control.schedule.enabled", "deny", "invalid_schedule_id")
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid schedule id")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil || req.Enabled == nil {
+		s.recordAudit("", actor, "control.schedule.enabled", "deny", "malformed_body")
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "schedule enabled toggle requires boolean enabled field")
+		return
+	}
+	updated, found, err := s.store.SetScheduleEnabled(r.Context(), schedID, *req.Enabled)
+	if err != nil {
+		s.recordAudit("", actor, "control.schedule.enabled", "deny", "store_failed")
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		s.recordAudit("", actor, "control.schedule.enabled", "deny", "not_found")
+		writeControlError(w, http.StatusNotFound, "not_found", "schedule not found")
+		return
+	}
+	s.recordAudit("", actor, "control.schedule.enabled", "allow", schedID+"="+strconv.FormatBool(*req.Enabled))
+	writeControlJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleRunDueSchedules(w http.ResponseWriter, r *http.Request) {
@@ -2584,16 +2853,28 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		assignedRuns:    make(map[string]string),
 		failedEventRuns: make(map[string]bool),
 		steerWindow:     make(map[string]*workerSteerWindow),
+		workerDraining:  regMsg.Worker.Draining,
 	}
 
+	s.workerDrainMu.Lock()
+	persistedDraining, serr := s.store.RecordWorkerSeen(connCtx, info.ID, now)
+	if serr != nil {
+		s.workerDrainMu.Unlock()
+		_ = conn.Close(websocket.StatusInternalError, "worker registration failed")
+		return
+	}
 	s.mu.Lock()
 	if _, exists := s.workers[info.ID]; exists {
 		s.mu.Unlock()
+		s.workerDrainMu.Unlock()
 		_ = conn.Close(websocket.StatusPolicyViolation, "duplicate active worker id")
 		return
 	}
+	wc.serverDraining = persistedDraining
+	wc.syncDrainingInfo()
 	s.workers[info.ID] = wc
 	s.mu.Unlock()
+	s.workerDrainMu.Unlock()
 
 	defer func() {
 		s.cleanupDisconnectedWorker(info.ID, wc)
@@ -2605,6 +2886,29 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Synchronize server drain state BEFORE enabling dispatch whenever the worker is
+	// durably draining or raced with an operator drain/undrain toggle during registration.
+	// Workers reset cached serverDraining=false at the start of every new WebSocket session,
+	// so clean non-draining registrations omit an extra frame for raw-client wire compatibility.
+	s.mu.Lock()
+	notifyServerDraining := wc.serverDraining
+	needDrainSync := notifyServerDraining || wc.drainRev > 0
+	var initDrainRev int64
+	if needDrainSync {
+		wc.drainRev++
+		initDrainRev = wc.drainRev
+	}
+	s.mu.Unlock()
+	if needDrainSync {
+		if serr := wc.send(connCtx, WSMessage{
+			Type:     wsMsgWorkerDrain,
+			Draining: &notifyServerDraining,
+			DrainRev: initDrainRev,
+		}); serr != nil {
+			_ = conn.Close(websocket.StatusGoingAway, "drain state synchronization failed")
+			return
+		}
+	}
 	s.mu.Lock()
 	wc.ready = true
 	s.mu.Unlock()
@@ -2828,7 +3132,62 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		if msg.Worker.MaxConcurrent > 0 {
 			wc.info.MaxConcurrent = msg.Worker.MaxConcurrent
 		}
+		if msg.Worker.Draining {
+			wc.workerDraining = true
+		}
+		wc.syncDrainingInfo()
+		canDispatch := !wc.info.Draining
 		s.mu.Unlock()
+		if canDispatch {
+			s.tryDispatch()
+		}
+
+	case wsMsgWorkerDrain:
+		draining := true
+		if msg.Draining != nil {
+			draining = *msg.Draining
+		}
+		s.mu.Lock()
+		wc.workerDraining = draining
+		wc.syncDrainingInfo()
+		canDispatch := !wc.info.Draining
+		s.mu.Unlock()
+		if canDispatch {
+			s.tryDispatch()
+		}
+
+	case wsMsgJobReject:
+		runID := strings.TrimSpace(msg.RunID)
+		leaseID := strings.TrimSpace(msg.LeaseID)
+		if runID == "" || leaseID == "" {
+			return
+		}
+		s.mu.Lock()
+		heldLease := wc.assignedRuns[runID]
+		s.mu.Unlock()
+		if heldLease == "" || heldLease != leaseID {
+			return
+		}
+		// Retain assignment ownership until durable lease release succeeds so a transient
+		// SQLite error cannot strand the job with lease_expires_at_ns=0; close the socket
+		// on failure so disconnect cleanup arms lease expiry recovery.
+		if err := s.releaseDispatchedLease(runID, wc.info.ID, leaseID); err != nil {
+			wc.close(websocket.StatusTryAgainLater, "transient reject lease release failure")
+			return
+		}
+		s.steerMu.Lock()
+		s.mu.Lock()
+		if wc.assignedRuns[runID] == leaseID {
+			delete(wc.assignedRuns, runID)
+			wc.info.ActiveRuns = len(wc.assignedRuns)
+			if s.runWorker[runID] == wc.info.ID {
+				delete(s.runWorker, runID)
+			}
+			delete(wc.failedEventRuns, runID)
+			delete(wc.steerWindow, runID)
+		}
+		s.mu.Unlock()
+		s.steerMu.Unlock()
 		s.tryDispatch()
 
 	case wsMsgJobStart:
@@ -3301,14 +3660,14 @@ func (s *Server) reapExpiredLeases() {
 	}
 }
 
-func (s *Server) releaseDispatchedLease(runID, workerID, leaseID string) {
+func (s *Server) releaseDispatchedLease(runID, workerID, leaseID string) error {
 	released, rok, rerr := s.store.ReleaseJobLease(context.Background(), runID, workerID, leaseID, s.now())
 	if rerr != nil {
-		return
+		return rerr
 	}
 	if rok {
 		_ = s.queue.Enqueue(recordToQueuedJob(released))
-		return
+		return nil
 	}
 	// ReleaseJobLease returns rok=false without error when cancel_requested finalized the run
 	// as cancelled (or the run already reached a terminal state); wake SSE & cancel waiters
@@ -3316,6 +3675,56 @@ func (s *Server) releaseDispatchedLease(runID, workerID, leaseID string) {
 	s.pruneEventSeq(runID)
 	s.notifySSE(runID)
 	s.notifyCancelWaiters(runID)
+	return nil
+}
+
+func (s *Server) recoverFailedDispatchLease(wc *workerConn, runID, workerID, leaseID string, closeOnErr bool) {
+	if rerr := s.releaseDispatchedLease(runID, workerID, leaseID); rerr == nil {
+		s.mu.Lock()
+		if cur, exists := wc.assignedRuns[runID]; exists && cur == leaseID {
+			delete(wc.assignedRuns, runID)
+			wc.info.ActiveRuns = len(wc.assignedRuns)
+		}
+		if s.runWorker[runID] == workerID {
+			delete(s.runWorker, runID)
+		}
+		s.mu.Unlock()
+		return
+	}
+	if closeOnErr {
+		wc.close(websocket.StatusTryAgainLater, "transient dispatch recovery failure")
+	}
+	// Retry release asynchronously under s.wg until durable or server shutdown so transient
+	// SQLite failures can never strand a lease with lease_expires_at_ns=0.
+	if s.baseCtx.Err() != nil {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.baseCtx.Done():
+				return
+			case <-ticker.C:
+				if rerr := s.releaseDispatchedLease(runID, workerID, leaseID); rerr == nil {
+					s.mu.Lock()
+					if cur, exists := wc.assignedRuns[runID]; exists && cur == leaseID {
+						delete(wc.assignedRuns, runID)
+						wc.info.ActiveRuns = len(wc.assignedRuns)
+					}
+					if s.runWorker[runID] == workerID {
+						delete(s.runWorker, runID)
+					}
+					s.mu.Unlock()
+					s.tryDispatch()
+					return
+				}
+			}
+		}
+	}()
 }
 
 func (s *Server) tryDispatch() {
@@ -3334,7 +3743,7 @@ func (s *Server) tryDispatch() {
 
 	for _, id := range workerIDs {
 		wc := s.workers[id]
-		if !wc.ready || wc.closing {
+		if !wc.ready || wc.closing || wc.info.Draining {
 			continue
 		}
 		for len(wc.assignedRuns) < wc.info.MaxConcurrent {
@@ -3379,11 +3788,13 @@ func (s *Server) tryDispatch() {
 
 		s.mu.Lock()
 		curWC := s.workers[cand.wc.info.ID]
-		if curWC != cand.wc || cand.wc.closing {
-			delete(cand.wc.assignedRuns, cand.job.RunID)
+		if curWC != cand.wc || cand.wc.closing || cand.wc.info.Draining {
+			// Replace the "reserving" placeholder with the concrete leaseID until durable release
+			// succeeds so disconnect cleanup and retry recovery retain full lease ownership.
+			cand.wc.assignedRuns[cand.job.RunID] = leaseID
 			cand.wc.info.ActiveRuns = len(cand.wc.assignedRuns)
 			s.mu.Unlock()
-			s.releaseDispatchedLease(cand.job.RunID, cand.wc.info.ID, leaseID)
+			s.recoverFailedDispatchLease(cand.wc, cand.job.RunID, cand.wc.info.ID, leaseID, false)
 			continue
 		}
 		cand.wc.assignedRuns[cand.job.RunID] = leaseID
@@ -3392,16 +3803,7 @@ func (s *Server) tryDispatch() {
 
 		cand.job.LeaseID = leaseID
 		if err := cand.wc.send(cand.wc.ctx, WSMessage{Type: wsMsgJobAssign, LeaseID: leaseID, Job: &cand.job}); err != nil {
-			s.mu.Lock()
-			if cur, exists := cand.wc.assignedRuns[cand.job.RunID]; exists && cur == leaseID {
-				delete(cand.wc.assignedRuns, cand.job.RunID)
-				cand.wc.info.ActiveRuns = len(cand.wc.assignedRuns)
-			}
-			if s.runWorker[cand.job.RunID] == cand.wc.info.ID {
-				delete(s.runWorker, cand.job.RunID)
-			}
-			s.mu.Unlock()
-			s.releaseDispatchedLease(cand.job.RunID, cand.wc.info.ID, leaseID)
+			s.recoverFailedDispatchLease(cand.wc, cand.job.RunID, cand.wc.info.ID, leaseID, true)
 			continue
 		}
 

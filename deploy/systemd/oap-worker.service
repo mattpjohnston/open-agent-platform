@@ -24,6 +24,9 @@ ExecStart=/usr/local/bin/oap worker \
   --config /etc/oap/oap.yaml
 Restart=on-failure
 RestartSec=5s
+# Send SIGTERM only to the main oap worker coordinator so active sandbox/proxy
+# jobs finish cleanly inside --drain-timeout (default 30s) before SIGKILL at 45s.
+KillMode=mixed
 TimeoutStopSec=45s
 
 # Hardening notes:
