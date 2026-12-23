@@ -328,13 +328,20 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		readersWG.Wait()
 	}
 
-	failHandshake := func(err error) (*Session, error) {
-		cleanupFailedHandshake()
+	canaryLeakErr := func() error {
 		if cerr := sess.canaryError(); cerr != nil {
-			return nil, cerr
+			return cerr
 		}
 		if perr := getProtocolErr(); errors.Is(perr, security.ErrCanaryLeak) {
-			return nil, perr
+			return perr
+		}
+		return nil
+	}
+
+	failHandshake := func(err error) (*Session, error) {
+		cleanupFailedHandshake()
+		if cerr := canaryLeakErr(); cerr != nil {
+			return nil, cerr
 		}
 		return nil, err
 	}
@@ -442,9 +449,14 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		}
 	}
 
+	if cerr := canaryLeakErr(); cerr != nil {
+		return failHandshake(cerr)
+	}
+
 	var (
-		initID     int64
-		initRespCh chan acpRPCEnvelope
+		initID           int64
+		initRespCh       chan acpRPCEnvelope
+		promptDispatched bool
 	)
 	if cfg.Prompt != "" {
 		// Dispatch initial prompt synchronously before Start returns so immediate
@@ -457,7 +469,17 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			},
 		})
 		if serr != nil {
-			return failHandshake(serr)
+			// If the agent received the initial prompt and leaked a canary fast enough
+			// to close the stdin pipe before writeContext returned (without caller ctx
+			// cancellation/timeout), keep the session running through normal teardown so
+			// callers observe security.blocked and ErrCanaryLeak from Wait().
+			if cerr := canaryLeakErr(); cerr != nil && !errors.Is(serr, context.Canceled) && !errors.Is(serr, context.DeadlineExceeded) {
+				recordProtocolErr(cerr)
+			} else {
+				return failHandshake(serr)
+			}
+		} else {
+			promptDispatched = true
 		}
 	}
 
@@ -474,7 +496,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		}
 	}()
 
-	if cfg.Prompt != "" {
+	if promptDispatched {
 		promptWG.Add(1)
 		go func() {
 			defer promptWG.Done()
