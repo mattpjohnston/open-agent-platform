@@ -740,6 +740,234 @@ func TestRemediationGuidanceCompliesWithArchCheckGuards(t *testing.T) {
 			t.Fatalf("reusing helper in same package should pass all archcheck guards, got:\n%s", strings.Join(v, "\n"))
 		}
 	})
+
+	t.Run("same-directory external test package does not recommend direct unexported reuse", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/a_test.go", "package domain\n\nfunc helperInternal(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/domain/b_test.go", "package domain_test\n\nfunc helperExternal(s string) bool {\n"+sampleDupBody+"\n}\n")
+
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if strings.Contains(joined, "reuse helperInternal in internal/domain") {
+			t.Fatalf("advice must not recommend direct reuse across package domain and package domain_test, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "reuse an existing production-referenced exported helper") {
+			t.Fatalf("expected cross-package test advice, got:\n%s", joined)
+		}
+	})
+
+	t.Run("same-package test copy before production copy advises moving out of _test.go", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/a_test.go", "package domain\n\nfunc testOnlyHelper(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/domain/z.go", "package domain\n\nfunc prodHelper(s string) bool {\n"+sampleDupBody+"\n}\n")
+
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if strings.Contains(joined, "reuse testOnlyHelper in internal/domain") {
+			t.Fatalf("production code cannot directly call a helper defined in _test.go, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "move testOnlyHelper out of *_test.go into a non-test file in internal/domain") {
+			t.Fatalf("expected move-out-of-test advice, got:\n%s", joined)
+		}
+	})
+}
+
+func TestAlphaNormalisationNamedMapsTypeSwitchAndFuncLitScopes(t *testing.T) {
+	t.Run("named map literal distinguishes swapped positional keys and matches renamed keys", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/maps.go", `package domain
+
+type counts map[string]int
+
+func first(key, other string) counts {
+	if key == other {
+		return nil
+	}
+	return counts{
+		key: 1,
+	}
+}
+
+func swapped(other, key string) counts {
+	if other == key {
+		return nil
+	}
+	return counts{
+		key: 1,
+	}
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("swapped positional keys in named map literal must not false-positive, got:\n%s", strings.Join(v, "\n"))
+		}
+
+		writeFixtureFile(t, root, "internal/domain/maps_dup.go", `package domain
+
+func renamed(k, other string) counts {
+	if k == other {
+		return nil
+	}
+	return counts{
+		k: 1,
+	}
+}
+`)
+		v, err = CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/maps_dup.go:3: duplicate function body renamed (matches internal/domain/maps.go:5 first)") {
+			t.Fatalf("renamed key in named map literal must match duplicate, got:\n%s", joined)
+		}
+	})
+
+	t.Run("cross-package and elided named map literals rewrite map keys", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/maptypes.go", `package domain
+
+type Counts map[string]int
+
+type Bag struct {
+	Items Counts
+}
+`)
+		writeFixtureFile(t, root, "internal/security/m1.go", `package security
+
+import "github.com/mattpjohnston/open-agent-platform/internal/domain"
+
+func buildOne(key, other string) domain.Bag {
+	if key == other {
+		return domain.Bag{}
+	}
+	return domain.Bag{
+		Items: {key: 1},
+	}
+}
+
+func buildSwapped(other, key string) domain.Bag {
+	if other == key {
+		return domain.Bag{}
+	}
+	return domain.Bag{
+		Items: {key: 1},
+	}
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("swapped keys in elided cross-package map field must not false-positive, got:\n%s", strings.Join(v, "\n"))
+		}
+
+		writeFixtureFile(t, root, "internal/security/m2.go", `package security
+
+import "github.com/mattpjohnston/open-agent-platform/internal/domain"
+
+func buildRenamed(k, other string) domain.Bag {
+	if k == other {
+		return domain.Bag{}
+	}
+	return domain.Bag{
+		Items: {k: 1},
+	}
+}
+`)
+		v, err = CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/security/m2.go:5: duplicate function body buildRenamed (matches internal/security/m1.go:5 buildOne)") {
+			t.Fatalf("renamed key in elided cross-package map field must match duplicate, got:\n%s", joined)
+		}
+	})
+
+	t.Run("type-switch guard variable does not shadow case type expression", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/ts.go", `package domain
+
+type event struct {
+	ID string
+}
+
+func inspectA(x any) string {
+	switch event := x.(type) {
+	case event:
+		return event.ID
+	default:
+		return ""
+	}
+}
+
+func inspectB(x any) string {
+	switch e := x.(type) {
+	case event:
+		return e.ID
+	default:
+		return ""
+	}
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/ts.go:16: duplicate function body inspectB (matches internal/domain/ts.go:7 inspectA)") {
+			t.Fatalf("expected type-switch guard renaming to match duplicate, got:\n%s", joined)
+		}
+	})
+
+	t.Run("func literal parameter does not shadow signature types", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/fl.go", `package domain
+
+type event struct {
+	ID string
+}
+
+func makeA() func(event) event {
+	fn := func(event event) event {
+		if event.ID == "" {
+			return event
+		}
+		return event
+	}
+	return fn
+}
+
+func makeB() func(event) event {
+	fn := func(e event) event {
+		if e.ID == "" {
+			return e
+		}
+		return e
+	}
+	return fn
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/fl.go:17: duplicate function body makeB (matches internal/domain/fl.go:7 makeA)") {
+			t.Fatalf("expected func literal parameter shadowing signature type to match duplicate, got:\n%s", joined)
+		}
+	})
 }
 
 func TestBaselineWordingDoesNotClaimToolEnforcedShrinkOnly(t *testing.T) {

@@ -306,7 +306,7 @@ func checkRepo(root, dupBaselinePath string) ([]string, error) {
 
 	violations = append(violations, checkASTFiles(fset, modPath, files)...)
 	violations = append(violations, checkDeadInternalExports(fset, modPath, files)...)
-	dupViolations, err := checkDuplicateBodies(absRoot, fset, files, dupBaselinePath)
+	dupViolations, err := checkDuplicateBodies(absRoot, modPath, fset, files, dupBaselinePath)
 	if err != nil {
 		return nil, err
 	}

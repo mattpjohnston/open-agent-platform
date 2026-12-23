@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -32,12 +33,82 @@ var (
 )
 
 type funcBodyEntry struct {
-	rel    string
-	dirRel string
-	line   int
-	name   string
-	isTest bool
-	hash   string
+	rel     string
+	dirRel  string
+	pkgName string
+	line    int
+	name    string
+	isTest  bool
+	hash    string
+}
+
+type pkgTypeKey struct {
+	dirRel  string
+	pkgName string
+}
+
+type dupTypeDef struct {
+	expr    ast.Expr
+	pkgKey  pkgTypeKey
+	imports map[string]string
+}
+
+type dupTypeCatalog struct {
+	modPath       string
+	byPkg         map[pkgTypeKey]map[string]dupTypeDef
+	prodPkgByDir  map[string]string
+	importsByFile map[string]map[string]string
+}
+
+func buildDupTypeCatalog(modPath string, files []parsedFile) *dupTypeCatalog {
+	cat := &dupTypeCatalog{
+		modPath:       modPath,
+		byPkg:         make(map[pkgTypeKey]map[string]dupTypeDef),
+		prodPkgByDir:  make(map[string]string),
+		importsByFile: make(map[string]map[string]string, len(files)),
+	}
+	for _, pf := range files {
+		imports := make(map[string]string, len(pf.file.Imports))
+		for _, imp := range pf.file.Imports {
+			if imp.Path == nil {
+				continue
+			}
+			impPath, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			localName := resolveImportLocalName(imp, impPath)
+			if localName != "_" && localName != "." {
+				imports[localName] = impPath
+			}
+		}
+		cat.importsByFile[pf.rel] = imports
+		key := pkgTypeKey{dirRel: pf.dirRel, pkgName: pf.pkgName}
+		if !pf.isTest {
+			cat.prodPkgByDir[pf.dirRel] = pf.pkgName
+		}
+		if cat.byPkg[key] == nil {
+			cat.byPkg[key] = make(map[string]dupTypeDef)
+		}
+		for _, decl := range pf.file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok || ts.Name == nil || ts.Name.Name == "_" {
+					continue
+				}
+				cat.byPkg[key][ts.Name.Name] = dupTypeDef{
+					expr:    ts.Type,
+					pkgKey:  key,
+					imports: imports,
+				}
+			}
+		}
+	}
+	return cat
 }
 
 type dupBaselineKey struct {
@@ -59,7 +130,7 @@ type dupCandidate struct {
 	body  *ast.BlockStmt
 }
 
-func checkDuplicateBodies(absRoot string, fset *token.FileSet, files []parsedFile, baselinePath string) ([]string, error) {
+func checkDuplicateBodies(absRoot, modPath string, fset *token.FileSet, files []parsedFile, baselinePath string) ([]string, error) {
 	resolvedPath, displayPath, err := resolveBaselinePath(absRoot, baselinePath)
 	if err != nil {
 		return nil, err
@@ -69,11 +140,12 @@ func checkDuplicateBodies(absRoot string, fset *token.FileSet, files []parsedFil
 		return nil, err
 	}
 
+	catalog := buildDupTypeCatalog(modPath, files)
 	var violations []string
 	var funcs []funcBodyEntry
 
 	for _, pf := range files {
-		fileViolations, fileFuncs, err := collectDuplicateCandidates(fset, pf)
+		fileViolations, fileFuncs, err := collectDuplicateCandidates(fset, pf, catalog)
 		if err != nil {
 			return nil, err
 		}
@@ -140,7 +212,10 @@ func checkDuplicateBodies(absRoot string, fset *token.FileSet, files []parsedFil
 }
 
 func remediationAdvice(first, dup funcBodyEntry) string {
-	if dup.dirRel == first.dirRel {
+	if dup.dirRel == first.dirRel && dup.pkgName == first.pkgName {
+		if first.isTest && !dup.isTest {
+			return fmt.Sprintf("move %s out of *_test.go into a non-test file in %s so production and test code can reuse it, or mark deliberate copies with // dup-ok: <reason>", first.name, first.dirRel)
+		}
 		return fmt.Sprintf("reuse %s in %s or mark deliberate copies with // dup-ok: <reason>", first.name, first.dirRel)
 	}
 	if dup.isTest && first.isTest {
@@ -233,7 +308,7 @@ func isValidBaselineRelPath(rel string) bool {
 	return strings.HasSuffix(rel, ".go")
 }
 
-func collectDuplicateCandidates(fset *token.FileSet, pf parsedFile) ([]string, []funcBodyEntry, error) {
+func collectDuplicateCandidates(fset *token.FileSet, pf parsedFile, catalog *dupTypeCatalog) ([]string, []funcBodyEntry, error) {
 	docOwner := make(map[*ast.Comment]any)
 	var candidates []dupCandidate
 
@@ -325,12 +400,14 @@ func collectDuplicateCandidates(fset *token.FileSet, pf parsedFile) ([]string, [
 		}
 	}
 
+	pkgKey := pkgTypeKey{dirRel: pf.dirRel, pkgName: pf.pkgName}
+	fileImports := catalog.importsByFile[pf.rel]
 	var out []funcBodyEntry
 	for _, cand := range candidates {
 		if exemptOwners[cand.owner] && !invalidDupOK[cand.owner] {
 			continue
 		}
-		bodyText, bodyLines, err := canonicalBody(fset, cand.ft, cand.body)
+		bodyText, bodyLines, err := canonicalBody(fset, cand.ft, cand.body, catalog, pkgKey, fileImports)
 		if err != nil {
 			return nil, nil, fmt.Errorf("canonicalise body %s.%s: %w", pf.rel, cand.name, err)
 		}
@@ -339,18 +416,19 @@ func collectDuplicateCandidates(fset *token.FileSet, pf parsedFile) ([]string, [
 		}
 		sum := sha256.Sum256([]byte(bodyText))
 		out = append(out, funcBodyEntry{
-			rel:    pf.rel,
-			dirRel: pf.dirRel,
-			line:   cand.line,
-			name:   cand.name,
-			isTest: pf.isTest,
-			hash:   hex.EncodeToString(sum[:dupHashHexLen/2]),
+			rel:     pf.rel,
+			dirRel:  pf.dirRel,
+			pkgName: pf.pkgName,
+			line:    cand.line,
+			name:    cand.name,
+			isTest:  pf.isTest,
+			hash:    hex.EncodeToString(sum[:dupHashHexLen/2]),
 		})
 	}
 	return violations, out, nil
 }
 
-func canonicalBody(fset *token.FileSet, ft *ast.FuncType, body *ast.BlockStmt) (string, int, error) {
+func canonicalBody(fset *token.FileSet, ft *ast.FuncType, body *ast.BlockStmt, catalog *dupTypeCatalog, pkgKey pkgTypeKey, fileImports map[string]string) (string, int, error) {
 	cfg := printer.Config{Mode: printer.TabIndent, Tabwidth: 8}
 	wrapper := &ast.FuncDecl{
 		Name: ast.NewIdent("_"),
@@ -379,7 +457,7 @@ func canonicalBody(fset *token.FileSet, ft *ast.FuncType, body *ast.BlockStmt) (
 	}
 	preservedLines := countNonEmptyLines(preserved.String())
 
-	alphaNormaliseFunc(cleanFn.Type, cleanFn.Body)
+	alphaNormaliseFunc(cleanFn.Type, cleanFn.Body, catalog, pkgKey, fileImports)
 
 	var canon bytes.Buffer
 	if err := cfg.Fprint(&canon, token.NewFileSet(), cleanFn.Body); err != nil {
@@ -400,13 +478,28 @@ func countNonEmptyLines(s string) int {
 	return n
 }
 
-type alphaNormaliser struct {
-	scopes    []map[string]string
-	localNext int
+type typeCtx struct {
+	expr    ast.Expr
+	pkgKey  pkgTypeKey
+	imports map[string]string
+	isLocal bool
 }
 
-func alphaNormaliseFunc(ft *ast.FuncType, body *ast.BlockStmt) {
-	a := &alphaNormaliser{}
+type alphaNormaliser struct {
+	scopes      []map[string]string
+	localTypes  []map[string]ast.Expr
+	localNext   int
+	catalog     *dupTypeCatalog
+	pkgKey      pkgTypeKey
+	fileImports map[string]string
+}
+
+func alphaNormaliseFunc(ft *ast.FuncType, body *ast.BlockStmt, catalog *dupTypeCatalog, pkgKey pkgTypeKey, fileImports map[string]string) {
+	a := &alphaNormaliser{
+		catalog:     catalog,
+		pkgKey:      pkgKey,
+		fileImports: fileImports,
+	}
 	a.pushScope()
 	if ft != nil {
 		a.bindFieldList(ft.TypeParams, "_t")
@@ -421,10 +514,12 @@ func alphaNormaliseFunc(ft *ast.FuncType, body *ast.BlockStmt) {
 
 func (a *alphaNormaliser) pushScope() {
 	a.scopes = append(a.scopes, make(map[string]string))
+	a.localTypes = append(a.localTypes, make(map[string]ast.Expr))
 }
 
 func (a *alphaNormaliser) popScope() {
 	a.scopes = a.scopes[:len(a.scopes)-1]
+	a.localTypes = a.localTypes[:len(a.localTypes)-1]
 }
 
 func (a *alphaNormaliser) bindFieldList(fl *ast.FieldList, prefix string) {
@@ -448,12 +543,20 @@ func (a *alphaNormaliser) bindFieldList(fl *ast.FieldList, prefix string) {
 	}
 }
 
-func (a *alphaNormaliser) bindLocalFieldList(fl *ast.FieldList) {
+func (a *alphaNormaliser) walkFieldListTypes(fl *ast.FieldList) {
 	if fl == nil {
 		return
 	}
 	for _, field := range fl.List {
-		a.walkExpr(field.Type, nil)
+		a.walkExpr(field.Type, typeCtx{})
+	}
+}
+
+func (a *alphaNormaliser) bindLocalFieldNames(fl *ast.FieldList) {
+	if fl == nil {
+		return
+	}
+	for _, field := range fl.List {
 		for _, id := range field.Names {
 			a.bindLocal(id)
 		}
@@ -487,6 +590,163 @@ func (a *alphaNormaliser) rewriteIdent(id *ast.Ident) {
 	}
 }
 
+func (a *alphaNormaliser) localTypeCtx(expr ast.Expr) typeCtx {
+	if expr == nil {
+		return typeCtx{}
+	}
+	return typeCtx{
+		expr:    expr,
+		pkgKey:  a.pkgKey,
+		imports: a.fileImports,
+		isLocal: true,
+	}
+}
+
+func (a *alphaNormaliser) lookupLocalType(name string) (ast.Expr, bool) {
+	for i := len(a.localTypes) - 1; i >= 0; i-- {
+		if expr, ok := a.localTypes[i][name]; ok {
+			return expr, true
+		}
+	}
+	return nil, false
+}
+
+func isStdlibMapType(impPath, name string) bool {
+	return (impPath == "net/http" && name == "Header") ||
+		(impPath == "net/url" && name == "Values") ||
+		(impPath == "net/textproto" && name == "MIMEHeader") ||
+		(impPath == "net/mail" && name == "Header")
+}
+
+func (a *alphaNormaliser) resolveUnderlyingType(tc typeCtx) typeCtx {
+	cur := tc
+	for range 32 {
+		if cur.expr == nil {
+			return typeCtx{}
+		}
+		switch t := cur.expr.(type) {
+		case *ast.ParenExpr:
+			cur.expr = t.X
+		case *ast.StarExpr:
+			cur.expr = t.X
+		case *ast.IndexExpr:
+			cur.expr = t.X
+		case *ast.IndexListExpr:
+			cur.expr = t.X
+		case *ast.MapType, *ast.ArrayType, *ast.StructType:
+			return cur
+		case *ast.Ident:
+			if cur.isLocal {
+				if localExpr, ok := a.lookupLocalType(t.Name); ok {
+					cur.expr = localExpr
+					continue
+				}
+			}
+			if a.catalog != nil {
+				if def, ok := a.catalog.byPkg[cur.pkgKey][t.Name]; ok {
+					cur = typeCtx{
+						expr:    def.expr,
+						pkgKey:  def.pkgKey,
+						imports: def.imports,
+						isLocal: false,
+					}
+					continue
+				}
+			}
+			return typeCtx{}
+		case *ast.SelectorExpr:
+			pkgIdent, ok := t.X.(*ast.Ident)
+			if !ok {
+				return typeCtx{}
+			}
+			impPath := cur.imports[pkgIdent.Name]
+			if impPath == "" {
+				return typeCtx{}
+			}
+			if isStdlibMapType(impPath, t.Sel.Name) {
+				return typeCtx{expr: &ast.MapType{}}
+			}
+			if a.catalog != nil && strings.HasPrefix(impPath, a.catalog.modPath+"/") {
+				targetDir := strings.TrimPrefix(impPath, a.catalog.modPath+"/")
+				targetPkg := a.catalog.prodPkgByDir[targetDir]
+				targetKey := pkgTypeKey{dirRel: targetDir, pkgName: targetPkg}
+				if def, ok := a.catalog.byPkg[targetKey][t.Sel.Name]; ok {
+					cur = typeCtx{
+						expr:    def.expr,
+						pkgKey:  def.pkgKey,
+						imports: def.imports,
+						isLocal: false,
+					}
+					continue
+				}
+			}
+			return typeCtx{}
+		default:
+			return typeCtx{}
+		}
+	}
+	return typeCtx{}
+}
+
+func structFieldType(st *ast.StructType, fieldName string) ast.Expr {
+	if st == nil || st.Fields == nil {
+		return nil
+	}
+	for _, f := range st.Fields.List {
+		if len(f.Names) == 0 {
+			if embeddedName(f.Type) == fieldName {
+				return f.Type
+			}
+			continue
+		}
+		for _, n := range f.Names {
+			if n.Name == fieldName {
+				return f.Type
+			}
+		}
+	}
+	return nil
+}
+
+func structPositionalFieldType(st *ast.StructType, idx int) ast.Expr {
+	if st == nil || st.Fields == nil || idx < 0 {
+		return nil
+	}
+	cur := 0
+	for _, f := range st.Fields.List {
+		count := len(f.Names)
+		if count == 0 {
+			count = 1
+		}
+		if idx < cur+count {
+			return f.Type
+		}
+		cur += count
+	}
+	return nil
+}
+
+func embeddedName(expr ast.Expr) string {
+	for {
+		switch t := expr.(type) {
+		case *ast.StarExpr:
+			expr = t.X
+		case *ast.ParenExpr:
+			expr = t.X
+		case *ast.IndexExpr:
+			expr = t.X
+		case *ast.IndexListExpr:
+			expr = t.X
+		case *ast.Ident:
+			return t.Name
+		case *ast.SelectorExpr:
+			return t.Sel.Name
+		default:
+			return ""
+		}
+	}
+}
+
 func (a *alphaNormaliser) walkStmt(stmt ast.Stmt) {
 	if stmt == nil {
 		return
@@ -500,7 +760,7 @@ func (a *alphaNormaliser) walkStmt(stmt ast.Stmt) {
 		a.popScope()
 	case *ast.AssignStmt:
 		for _, rhs := range s.Rhs {
-			a.walkExpr(rhs, nil)
+			a.walkExpr(rhs, typeCtx{})
 		}
 		for _, lhs := range s.Lhs {
 			if s.Tok == token.DEFINE {
@@ -509,7 +769,7 @@ func (a *alphaNormaliser) walkStmt(stmt ast.Stmt) {
 					continue
 				}
 			}
-			a.walkExpr(lhs, nil)
+			a.walkExpr(lhs, typeCtx{})
 		}
 	case *ast.DeclStmt:
 		gd, ok := s.Decl.(*ast.GenDecl)
@@ -519,9 +779,10 @@ func (a *alphaNormaliser) walkStmt(stmt ast.Stmt) {
 		for _, spec := range gd.Specs {
 			switch sp := spec.(type) {
 			case *ast.ValueSpec:
-				a.walkExpr(sp.Type, nil)
+				a.walkExpr(sp.Type, typeCtx{})
+				valType := a.localTypeCtx(sp.Type)
 				for _, val := range sp.Values {
-					a.walkExpr(val, sp.Type)
+					a.walkExpr(val, valType)
 				}
 				for _, id := range sp.Names {
 					a.bindLocal(id)
@@ -530,64 +791,100 @@ func (a *alphaNormaliser) walkStmt(stmt ast.Stmt) {
 				a.bindLocal(sp.Name)
 				if sp.TypeParams != nil {
 					a.pushScope()
-					a.bindLocalFieldList(sp.TypeParams)
-					a.walkExpr(sp.Type, nil)
+					a.bindLocalFieldNames(sp.TypeParams)
+					a.walkFieldListTypes(sp.TypeParams)
+					a.walkExpr(sp.Type, typeCtx{})
 					a.popScope()
 				} else {
-					a.walkExpr(sp.Type, nil)
+					a.walkExpr(sp.Type, typeCtx{})
+				}
+				if sp.Name != nil && sp.Name.Name != "" && sp.Name.Name != "_" {
+					a.localTypes[len(a.localTypes)-1][sp.Name.Name] = sp.Type
 				}
 			}
 		}
 	case *ast.IfStmt:
 		a.pushScope()
 		a.walkStmt(s.Init)
-		a.walkExpr(s.Cond, nil)
+		a.walkExpr(s.Cond, typeCtx{})
 		a.walkStmt(s.Body)
 		a.walkStmt(s.Else)
 		a.popScope()
 	case *ast.ForStmt:
 		a.pushScope()
 		a.walkStmt(s.Init)
-		a.walkExpr(s.Cond, nil)
+		a.walkExpr(s.Cond, typeCtx{})
 		a.walkStmt(s.Post)
 		a.walkStmt(s.Body)
 		a.popScope()
 	case *ast.RangeStmt:
 		a.pushScope()
-		a.walkExpr(s.X, nil)
+		a.walkExpr(s.X, typeCtx{})
 		if s.Tok == token.DEFINE {
 			if id, ok := s.Key.(*ast.Ident); ok {
 				a.bindLocal(id)
 			} else {
-				a.walkExpr(s.Key, nil)
+				a.walkExpr(s.Key, typeCtx{})
 			}
 			if id, ok := s.Value.(*ast.Ident); ok {
 				a.bindLocal(id)
 			} else {
-				a.walkExpr(s.Value, nil)
+				a.walkExpr(s.Value, typeCtx{})
 			}
 		} else {
-			a.walkExpr(s.Key, nil)
-			a.walkExpr(s.Value, nil)
+			a.walkExpr(s.Key, typeCtx{})
+			a.walkExpr(s.Value, typeCtx{})
 		}
 		a.walkStmt(s.Body)
 		a.popScope()
 	case *ast.SwitchStmt:
 		a.pushScope()
 		a.walkStmt(s.Init)
-		a.walkExpr(s.Tag, nil)
+		a.walkExpr(s.Tag, typeCtx{})
 		a.walkStmt(s.Body)
 		a.popScope()
 	case *ast.TypeSwitchStmt:
 		a.pushScope()
 		a.walkStmt(s.Init)
-		a.walkStmt(s.Assign)
-		a.walkStmt(s.Body)
+		var guardOrig, guardCanon string
+		if as, ok := s.Assign.(*ast.AssignStmt); ok && as.Tok == token.DEFINE && len(as.Lhs) == 1 {
+			for _, rhs := range as.Rhs {
+				a.walkExpr(rhs, typeCtx{})
+			}
+			if id, ok := as.Lhs[0].(*ast.Ident); ok && id.Name != "" && id.Name != "_" {
+				guardOrig = id.Name
+				guardCanon = fmt.Sprintf("_v%d", a.localNext)
+				a.localNext++
+				id.Name = guardCanon
+			}
+		} else {
+			a.walkStmt(s.Assign)
+		}
+		if s.Body != nil {
+			for _, bodyStmt := range s.Body.List {
+				cc, ok := bodyStmt.(*ast.CaseClause)
+				if !ok {
+					a.walkStmt(bodyStmt)
+					continue
+				}
+				for _, expr := range cc.List {
+					a.walkExpr(expr, typeCtx{})
+				}
+				a.pushScope()
+				if guardOrig != "" {
+					a.scopes[len(a.scopes)-1][guardOrig] = guardCanon
+				}
+				for _, inner := range cc.Body {
+					a.walkStmt(inner)
+				}
+				a.popScope()
+			}
+		}
 		a.popScope()
 	case *ast.CaseClause:
 		a.pushScope()
 		for _, expr := range s.List {
-			a.walkExpr(expr, nil)
+			a.walkExpr(expr, typeCtx{})
 		}
 		for _, inner := range s.Body {
 			a.walkStmt(inner)
@@ -605,24 +902,24 @@ func (a *alphaNormaliser) walkStmt(stmt ast.Stmt) {
 	case *ast.LabeledStmt:
 		a.walkStmt(s.Stmt)
 	case *ast.ExprStmt:
-		a.walkExpr(s.X, nil)
+		a.walkExpr(s.X, typeCtx{})
 	case *ast.ReturnStmt:
 		for _, res := range s.Results {
-			a.walkExpr(res, nil)
+			a.walkExpr(res, typeCtx{})
 		}
 	case *ast.DeferStmt:
-		a.walkExpr(s.Call, nil)
+		a.walkExpr(s.Call, typeCtx{})
 	case *ast.GoStmt:
-		a.walkExpr(s.Call, nil)
+		a.walkExpr(s.Call, typeCtx{})
 	case *ast.SendStmt:
-		a.walkExpr(s.Chan, nil)
-		a.walkExpr(s.Value, nil)
+		a.walkExpr(s.Chan, typeCtx{})
+		a.walkExpr(s.Value, typeCtx{})
 	case *ast.IncDecStmt:
-		a.walkExpr(s.X, nil)
+		a.walkExpr(s.X, typeCtx{})
 	}
 }
 
-func (a *alphaNormaliser) walkExpr(expr ast.Expr, expectedType ast.Expr) {
+func (a *alphaNormaliser) walkExpr(expr ast.Expr, expectedType typeCtx) {
 	if expr == nil {
 		return
 	}
@@ -630,61 +927,82 @@ func (a *alphaNormaliser) walkExpr(expr ast.Expr, expectedType ast.Expr) {
 	case *ast.Ident:
 		a.rewriteIdent(e)
 	case *ast.SelectorExpr:
-		a.walkExpr(e.X, nil)
+		a.walkExpr(e.X, typeCtx{})
 	case *ast.CompositeLit:
-		a.walkExpr(e.Type, nil)
-		litType := e.Type
-		if litType == nil {
-			litType = expectedType
+		a.walkExpr(e.Type, typeCtx{})
+		litCtx := expectedType
+		if e.Type != nil {
+			litCtx = a.localTypeCtx(e.Type)
 		}
-		for {
-			star, ok := litType.(*ast.StarExpr)
-			if !ok {
-				break
-			}
-			litType = star.X
-		}
-		switch container := litType.(type) {
+		resolved := a.resolveUnderlyingType(litCtx)
+		switch container := resolved.expr.(type) {
 		case *ast.MapType:
+			keyCtx := typeCtx{expr: container.Key, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
+			valCtx := typeCtx{expr: container.Value, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
 			for _, elt := range e.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					a.walkExpr(kv.Key, container.Key)
-					a.walkExpr(kv.Value, container.Value)
+					a.walkExpr(kv.Key, keyCtx)
+					a.walkExpr(kv.Value, valCtx)
 				} else {
-					a.walkExpr(elt, container.Value)
+					a.walkExpr(elt, valCtx)
 				}
 			}
 		case *ast.ArrayType:
+			eltCtx := typeCtx{expr: container.Elt, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
 			for _, elt := range e.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					a.walkExpr(kv.Key, nil)
-					a.walkExpr(kv.Value, container.Elt)
+					a.walkExpr(kv.Key, typeCtx{})
+					a.walkExpr(kv.Value, eltCtx)
 				} else {
-					a.walkExpr(elt, container.Elt)
+					a.walkExpr(elt, eltCtx)
+				}
+			}
+		case *ast.StructType:
+			for i, elt := range e.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					valCtx := typeCtx{}
+					if fieldID, isFieldKey := kv.Key.(*ast.Ident); isFieldKey {
+						if ft := structFieldType(container, fieldID.Name); ft != nil {
+							valCtx = typeCtx{expr: ft, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
+						}
+					} else {
+						a.walkExpr(kv.Key, typeCtx{})
+					}
+					a.walkExpr(kv.Value, valCtx)
+				} else {
+					valCtx := typeCtx{}
+					if ft := structPositionalFieldType(container, i); ft != nil {
+						valCtx = typeCtx{expr: ft, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
+					}
+					a.walkExpr(elt, valCtx)
 				}
 			}
 		default:
 			for _, elt := range e.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
 					if _, isFieldKey := kv.Key.(*ast.Ident); !isFieldKey {
-						a.walkExpr(kv.Key, nil)
+						a.walkExpr(kv.Key, typeCtx{})
 					}
-					a.walkExpr(kv.Value, nil)
+					a.walkExpr(kv.Value, typeCtx{})
 				} else {
-					a.walkExpr(elt, nil)
+					a.walkExpr(elt, typeCtx{})
 				}
 			}
 		}
 	case *ast.KeyValueExpr:
 		if _, isFieldKey := e.Key.(*ast.Ident); !isFieldKey {
-			a.walkExpr(e.Key, nil)
+			a.walkExpr(e.Key, typeCtx{})
 		}
-		a.walkExpr(e.Value, nil)
+		a.walkExpr(e.Value, typeCtx{})
 	case *ast.FuncLit:
+		if e.Type != nil {
+			a.walkFieldListTypes(e.Type.Params)
+			a.walkFieldListTypes(e.Type.Results)
+		}
 		a.pushScope()
 		if e.Type != nil {
-			a.bindLocalFieldList(e.Type.Params)
-			a.bindLocalFieldList(e.Type.Results)
+			a.bindLocalFieldNames(e.Type.Params)
+			a.bindLocalFieldNames(e.Type.Results)
 		}
 		if e.Body != nil {
 			for _, inner := range e.Body.List {
@@ -693,66 +1011,66 @@ func (a *alphaNormaliser) walkExpr(expr ast.Expr, expectedType ast.Expr) {
 		}
 		a.popScope()
 	case *ast.CallExpr:
-		a.walkExpr(e.Fun, nil)
+		a.walkExpr(e.Fun, typeCtx{})
 		for _, arg := range e.Args {
-			a.walkExpr(arg, nil)
+			a.walkExpr(arg, typeCtx{})
 		}
 	case *ast.UnaryExpr:
 		a.walkExpr(e.X, expectedType)
 	case *ast.BinaryExpr:
-		a.walkExpr(e.X, nil)
-		a.walkExpr(e.Y, nil)
+		a.walkExpr(e.X, typeCtx{})
+		a.walkExpr(e.Y, typeCtx{})
 	case *ast.ParenExpr:
 		a.walkExpr(e.X, expectedType)
 	case *ast.StarExpr:
-		a.walkExpr(e.X, nil)
+		a.walkExpr(e.X, typeCtx{})
 	case *ast.IndexExpr:
-		a.walkExpr(e.X, nil)
-		a.walkExpr(e.Index, nil)
+		a.walkExpr(e.X, typeCtx{})
+		a.walkExpr(e.Index, typeCtx{})
 	case *ast.IndexListExpr:
-		a.walkExpr(e.X, nil)
+		a.walkExpr(e.X, typeCtx{})
 		for _, idx := range e.Indices {
-			a.walkExpr(idx, nil)
+			a.walkExpr(idx, typeCtx{})
 		}
 	case *ast.SliceExpr:
-		a.walkExpr(e.X, nil)
-		a.walkExpr(e.Low, nil)
-		a.walkExpr(e.High, nil)
-		a.walkExpr(e.Max, nil)
+		a.walkExpr(e.X, typeCtx{})
+		a.walkExpr(e.Low, typeCtx{})
+		a.walkExpr(e.High, typeCtx{})
+		a.walkExpr(e.Max, typeCtx{})
 	case *ast.TypeAssertExpr:
-		a.walkExpr(e.X, nil)
-		a.walkExpr(e.Type, nil)
+		a.walkExpr(e.X, typeCtx{})
+		a.walkExpr(e.Type, typeCtx{})
 	case *ast.Ellipsis:
-		a.walkExpr(e.Elt, nil)
+		a.walkExpr(e.Elt, typeCtx{})
 	case *ast.ArrayType:
-		a.walkExpr(e.Len, nil)
-		a.walkExpr(e.Elt, nil)
+		a.walkExpr(e.Len, typeCtx{})
+		a.walkExpr(e.Elt, typeCtx{})
 	case *ast.MapType:
-		a.walkExpr(e.Key, nil)
-		a.walkExpr(e.Value, nil)
+		a.walkExpr(e.Key, typeCtx{})
+		a.walkExpr(e.Value, typeCtx{})
 	case *ast.ChanType:
-		a.walkExpr(e.Value, nil)
+		a.walkExpr(e.Value, typeCtx{})
 	case *ast.StructType:
 		if e.Fields != nil {
 			for _, f := range e.Fields.List {
-				a.walkExpr(f.Type, nil)
+				a.walkExpr(f.Type, typeCtx{})
 			}
 		}
 	case *ast.InterfaceType:
 		if e.Methods != nil {
 			for _, f := range e.Methods.List {
-				a.walkExpr(f.Type, nil)
+				a.walkExpr(f.Type, typeCtx{})
 			}
 		}
 	case *ast.FuncType:
 		if e.Params != nil {
 			for _, f := range e.Params.List {
-				a.walkExpr(f.Type, nil)
+				a.walkExpr(f.Type, typeCtx{})
 			}
 		}
 		if e.Results != nil {
 			for _, f := range e.Results.List {
-				a.walkExpr(f.Type, nil)
+				a.walkExpr(f.Type, typeCtx{})
 			}
 		}
 	}
