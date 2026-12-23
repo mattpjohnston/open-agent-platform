@@ -43,6 +43,7 @@ type benchReplayOptions struct {
 	stateDir                string
 	serverURL               string
 	tokenEnv                string
+	resourceCeilings        resourceCeilingFlags
 }
 
 type benchListOptions struct {
@@ -98,6 +99,7 @@ func newBenchReplayCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
 	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL to fetch snapshot and upload benchmark report/diffs")
 	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token when --server is set")
+	bindResourceCeilingFlags(cmd, &opts.resourceCeilings)
 	return cmd
 }
 
@@ -286,7 +288,11 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 		}
 	}
 
-	runner, shimBin, err := resolveSandboxRunner(effectiveRunner, opts.runnerCmd)
+	hostCeilings, err := resolveResourceCeilings(cmd, opts.resourceCeilings)
+	if err != nil {
+		return err
+	}
+	runner, shimBin, err := resolveSandboxRunner(effectiveRunner, opts.runnerCmd, hostCeilings)
 	if err != nil {
 		return err
 	}
@@ -321,14 +327,15 @@ func runBenchReplayCmd(cmd *cobra.Command, rootOpts *rootOptions, opts benchRepl
 	}
 
 	replayer, err := bench.NewReplayer(bench.ReplayerConfig{
-		Store:           st,
-		Runner:          runner,
-		SkipGateEnqueue: serverURL != "",
-		ShimBinaryPath:  shimBin,
-		ProxyLauncher:   proxyLauncher,
-		Telemetry:       otlpExp,
-		Backstop:        backstop,
-		Canary:          canary,
+		Store:            st,
+		Runner:           runner,
+		SkipGateEnqueue:  serverURL != "",
+		ShimBinaryPath:   shimBin,
+		ResourceCeilings: hostCeilings,
+		ProxyLauncher:    proxyLauncher,
+		Telemetry:        otlpExp,
+		Backstop:         backstop,
+		Canary:           canary,
 	})
 	if err != nil {
 		return err
@@ -451,7 +458,10 @@ func reconcileRemoteSnapshotPrepConfig(ctx context.Context, snap *domain.RunSnap
 	prepMatches := strings.TrimSpace(snap.RepoConfig.Image) == strings.TrimSpace(localCfg.Image) &&
 		strings.TrimSpace(snap.RepoConfig.Dockerfile) == strings.TrimSpace(localCfg.Dockerfile) &&
 		slices.Equal(snap.RepoConfig.Setup, localCfg.Setup) &&
-		strings.TrimSpace(snap.VerifyCmd) == strings.TrimSpace(localCfg.Verify)
+		strings.TrimSpace(snap.VerifyCmd) == strings.TrimSpace(localCfg.Verify) &&
+		snap.RepoConfig.MemoryMB == localCfg.MemoryMB &&
+		snap.RepoConfig.CPUs == localCfg.CPUs &&
+		strings.TrimSpace(snap.RepoConfig.VerifyTimeout) == strings.TrimSpace(localCfg.VerifyTimeout)
 
 	if !prepMatches && !allowOverride {
 		return security.GateBlockedError("remote snapshot preparation or verify config disagrees with local repository at base_commit")
@@ -460,6 +470,9 @@ func reconcileRemoteSnapshotPrepConfig(ctx context.Context, snap *domain.RunSnap
 		snap.RepoConfig.Image = localCfg.Image
 		snap.RepoConfig.Dockerfile = localCfg.Dockerfile
 		snap.RepoConfig.Setup = append([]string(nil), localCfg.Setup...)
+		snap.RepoConfig.MemoryMB = localCfg.MemoryMB
+		snap.RepoConfig.CPUs = localCfg.CPUs
+		snap.RepoConfig.VerifyTimeout = localCfg.VerifyTimeout
 		snap.VerifyCmd = localCfg.Verify
 	}
 	return nil

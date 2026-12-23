@@ -248,7 +248,7 @@ func TestEndToEndShimToUDSProxyAndMockUpstream(t *testing.T) {
 	mu.Unlock()
 
 	// Verify audit log recorded events cleanly with zero real keys.
-	auditRaw, err := os.ReadFile(auditPath) //nolint:gosec // reading temp audit log created by this test (2026-12-08)
+	auditRaw, err := os.ReadFile(auditPath)
 	if err != nil {
 		t.Fatal(err)
 	}

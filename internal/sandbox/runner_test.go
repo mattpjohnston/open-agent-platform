@@ -54,7 +54,7 @@ func buildSandboxPluginHelperBinary(t *testing.T) string {
 		}
 		sandboxPluginHelperDir = dir
 		binPath := filepath.Join(dir, "pluginhelper")
-		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/pluginhelper") //nolint:gosec // builds local test plugin helper without -race (2026-12-22)
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/pluginhelper")
 		cmd.Env = append(append([]string(nil), initialSandboxEnv...), "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			errSandboxPluginHelper = fmt.Errorf("failed building sandbox plugin helper: %w\n%s", err, string(out))
@@ -373,7 +373,7 @@ func TestVerifyPatchCommandRunnerPrepareSeesOnlyUnpatchedBaseRef(t *testing.T) {
 
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test fixture git command (2026-12-17)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = repoDir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=tester",
@@ -435,7 +435,7 @@ case "$op" in
     ;;
 esac
 `
-	if err := os.WriteFile(pluginScript, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // executable test plugin script (2026-12-17)
+	if err := os.WriteFile(pluginScript, []byte(scriptBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

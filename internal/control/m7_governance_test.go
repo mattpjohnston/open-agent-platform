@@ -449,7 +449,7 @@ func TestLogoutFailsClosedWith500WhenRevocationPersistenceFails(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: "oap_session", Value: "valid-sess", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
 	req.Header.Set("X-OAP-CSRF", "csrf-fail-test")
 	req.Header.Set("Origin", ts.URL)
-	resp, err := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-16)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +466,7 @@ func TestLogoutFailsClosedWith500WhenRevocationPersistenceFails(t *testing.T) {
 	// Ordinary API calls are immediately blocked in memory even after failed persistence.
 	runsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/runs", nil)
 	runsReq.AddCookie(&http.Cookie{Name: "oap_session", Value: "valid-sess", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
-	runsResp, err := ts.Client().Do(runsReq) //nolint:gosec // test loopback URL (2026-12-16)
+	runsResp, err := ts.Client().Do(runsReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +481,7 @@ func TestLogoutFailsClosedWith500WhenRevocationPersistenceFails(t *testing.T) {
 	retryReq.AddCookie(&http.Cookie{Name: "oap_session", Value: "valid-sess", HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
 	retryReq.Header.Set("X-OAP-CSRF", "csrf-fail-test")
 	retryReq.Header.Set("Origin", ts.URL)
-	retryResp, err := ts.Client().Do(retryReq) //nolint:gosec // test loopback URL (2026-12-16)
+	retryResp, err := ts.Client().Do(retryReq)
 	if err != nil {
 		t.Fatal(err)
 	}

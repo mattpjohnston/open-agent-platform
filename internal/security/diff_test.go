@@ -61,11 +61,22 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 			name: "quoted_mixed_and_multispace_git_headers",
 			diff: "diff --git \"a/dir space/one.txt\" \"b/dir space/two.txt\"\n" +
 				"diff --git \"a/q 1.txt\" b/plain.txt\n" +
-				"diff --git a/plain.txt \"b/q 2.txt\"\n" +
+				"diff --git a/my dir/plain.txt \"b/q 2.txt\"\n" +
 				"diff --git a/two words.txt b/two words.txt\n" +
+				"diff --git foo.txt bar.txt\n" +
 				"--- \"a/q 1.txt\"\n" +
 				"+++ /dev/null\n",
-			wantFiles: []string{"dir space/one.txt", "dir space/two.txt", "plain.txt", "q 1.txt", "q 2.txt", "two words.txt"},
+			wantFiles: []string{"bar.txt", "dir space/one.txt", "dir space/two.txt", "foo.txt", "my dir/plain.txt", "plain.txt", "q 1.txt", "q 2.txt", "two words.txt"},
+		},
+		{
+			name:      "two_field_index_and_high_digit_hunk_and_similarity",
+			diff:      "diff --git a/num.txt b/num.txt\nindex 0123456789abcdef..ABCDEF0123456789\nsimilarity index 99%\ndissimilarity index 100%\n--- a/num.txt\n+++ b/num.txt\n@@ -9,0 +9,0 @@\n",
+			wantFiles: []string{"num.txt"},
+		},
+		{
+			name:      "unified_tab_timestamp_preserves_spaced_path_without_prefixes",
+			diff:      "--- a/my file.txt\t2026-12-10\n+++ b/my file.txt\t2026-12-10\n@@ -1 +1 @@\n-a\n+b\n",
+			wantFiles: []string{"my file.txt"},
 		},
 		{
 			name:      "trailing_no_newline_marker_outside_hunk",
@@ -102,8 +113,8 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 		},
 		{
 			name:      "git_cstyle_octal_and_quote_escapes",
-			diff:      "diff --git a/x b/x\n--- \"a/dir\\040space/a\\\"b.txt\"\n+++ \"b/dir\\040space/a\\\"b.txt\"\n@@ -1 +1 @@\n-old\n+new\n",
-			wantFiles: []string{"dir space/a\"b.txt", "x"},
+			diff:      "diff --git a/x b/x\n--- \"a/dir\\040space/a\\\"b\\070\\047\"\n+++ \"b/dir\\040space/a\\\"b\\070\\047\"\n@@ -1 +1 @@\n-old\n+new\n",
+			wantFiles: []string{"dir space/a\"b8'", "x"},
 		},
 	}
 
@@ -156,10 +167,15 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 		{"malformed_hunk_line", "--- a/a\n+++ b/a\n@@ -1,1 +1,1 @@\nbadline\n", ErrPathDenied},
 		{"control_in_trailing_backslash_marker", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n\\ No newline\x01\n", ErrPathDenied},
 		{"hunk_without_headers", "@@ -1 +1 @@\n-a\n+b\n", ErrPathDenied},
+		{"invalid_hunk_header_missing_minus", "--- a/a\n+++ b/a\n@@ +1 +1 @@\n", ErrPathDenied},
+		{"invalid_hunk_header_empty_before_close", "--- a/a\n+++ b/a\n@@ - @@\n", ErrPathDenied},
 		{"invalid_hunk_header_missing_close", "--- a/a\n+++ b/a\n@@ -1 +1\n", ErrPathDenied},
 		{"invalid_hunk_header_suffix", "--- a/a\n+++ b/a\n@@ -1 +1 @@trailing\n", ErrPathDenied},
 		{"invalid_hunk_header_missing_plus", "--- a/a\n+++ b/a\n@@ -1 1 @@\n", ErrPathDenied},
 		{"invalid_hunk_header_empty_start", "--- a/a\n+++ b/a\n@@ - +1 @@\n", ErrPathDenied},
+		{"invalid_hunk_header_empty_start_with_comma", "--- a/a\n+++ b/a\n@@ -,1 +1 @@\n", ErrPathDenied},
+		{"invalid_hunk_header_bad_start", "--- a/a\n+++ b/a\n@@ -x,1 +1 @@\n", ErrPathDenied},
+		{"invalid_hunk_header_overflow", "--- a/a\n+++ b/a\n@@ -999999999999999999999 +1 @@\n", ErrPathDenied},
 		{"invalid_hunk_header_empty_count", "--- a/a\n+++ b/a\n@@ -1, +1 @@\n", ErrPathDenied},
 		{"invalid_hunk_header_nondigit_low", "--- a/a\n+++ b/a\n@@ -1,/ +1 @@\n", ErrPathDenied},
 		{"invalid_hunk_header_nondigit_high", "--- a/a\n+++ b/a\n@@ -1,: +1 @@\n", ErrPathDenied},
@@ -171,8 +187,10 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 		{"mode_suid", "diff --git a/s b/s\nnew file mode 104755\n", ErrSymlinkEscape},
 		{"mode_nondigit", "new file mode 100800\n", ErrSymlinkEscape},
 		{"mode_below_zero", "new file mode 100/00\n", ErrSymlinkEscape},
+		{"mode_overflow", "new file mode 77777777777777777777\n", ErrSymlinkEscape},
 		{"mode_empty", "new file mode \n", ErrSymlinkEscape},
 		{"mode_control", "new file mode 100644\x01\n", ErrSymlinkEscape},
+		{"index_one_field", "index \n", ErrPathDenied},
 		{"index_bad_mode", "index 1111..2222 120000\n", ErrSymlinkEscape},
 		{"index_extra_fields", "index 1111..2222 100644 extra\n", ErrSymlinkEscape},
 		{"index_missing_dots", "index 11112222\n", ErrPathDenied},
@@ -183,6 +201,7 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 		{"index_below_upper_a", "index 111@..2222\n", ErrPathDenied},
 		{"index_above_upper_f", "index 111G..2222\n", ErrPathDenied},
 		{"similarity_over_100", "similarity index 101%\n", ErrPathDenied},
+		{"dissimilarity_over_100", "dissimilarity index 101%\n", ErrPathDenied},
 		{"similarity_no_percent", "similarity index 50\n", ErrPathDenied},
 		{"similarity_empty_pct", "similarity index %\n", ErrPathDenied},
 		{"similarity_ctrl", "dissimilarity index 50\x01%\n", ErrPathDenied},
@@ -204,22 +223,33 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 		{"diff_git_quoted_second_extra", "diff --git \"a/ok\" \"b/ok\" extra\n", ErrPathDenied},
 		{"diff_git_quoted_first_forbidden", "diff --git \"a/.mcp.json\" b/ok.txt\n", ErrPathDenied},
 		{"diff_git_quoted_second_forbidden", "diff --git \"a/ok.txt\" \"b/.git/x\"\n", ErrPathDenied},
-		{"diff_git_mixed_first_forbidden", "diff --git a/.mcp.json \"b/ok.txt\"\n", ErrPathDenied},
-		{"diff_git_mixed_second_forbidden", "diff --git a/ok.txt \"b/.mcp.json\"\n", ErrPathDenied},
+		{"diff_git_mixed_first_forbidden", "diff --git a/my dir/.mcp.json \"b/ok.txt\"\n", ErrPathDenied},
+		{"diff_git_mixed_second_forbidden", "diff --git a/my dir/ok.txt \"b/.mcp.json\"\n", ErrPathDenied},
+		{"diff_git_mixed_trailing_extra", "diff --git a/my dir/ok.txt \"b/ok.txt\" extra\n", ErrPathDenied},
 		{"diff_git_spaced_first_forbidden", "diff --git a/.mcp.json/dir x b/ok.txt\n", ErrPathDenied},
 		{"diff_git_spaced_second_forbidden", "diff --git a/ok.txt b/.git/hooks x\n", ErrPathDenied},
 		{"diff_git_single_token", "diff --git onlyone\n", ErrPathDenied},
 		{"diff_git_extra_token", "diff --git x y extra\n", ErrPathDenied},
+		{"diff_git_simple_second_forbidden", "diff --git ok.txt .mcp.json\n", ErrPathDenied},
 		{"unified_ctrl", "--- a/ok\x01\n", ErrPathDenied},
 		{"unified_del", "+++ b/ok\x7f\n", ErrPathDenied},
+		{"unified_del_after_tab", "+++ b/ok.txt\t2026-12-10\x7f\n", ErrPathDenied},
+		{"unified_ctrl_after_tab", "+++ b/ok.txt\t2026-12-10\x01\n", ErrPathDenied},
 		{"unified_empty", "+++   \n", ErrPathDenied},
+		{"unified_quoted_empty", "+++ \"\"\n", ErrPathDenied},
 		{"unified_quoted_bad", "+++ \"b/unterminated\n", ErrPathDenied},
 		{"unified_quoted_bad_old", "--- \"a/unterminated\n", ErrPathDenied},
 		{"unified_quoted_forbidden", "+++ \"b/.mcp.json\"\n", ErrPathDenied},
 		{"unified_backslash", "+++ b\\ok\n", ErrPathDenied},
 		{"unified_embedded_quote", "+++ a\"b\n", ErrPathDenied},
 		{"unified_bad_cquote_escape", "+++ \"b/\\q\"\n", ErrPathDenied},
-		{"unified_quoted_ctrl_inside", "+++ \"b/foo\\nbar\"\n", ErrPathDenied},
+		{"unified_quoted_ctrl_a", "+++ \"b/foo\\abar\"\n", ErrPathDenied},
+		{"unified_quoted_ctrl_b", "+++ \"b/foo\\bbar\"\n", ErrPathDenied},
+		{"unified_quoted_ctrl_f", "+++ \"b/foo\\fbar\"\n", ErrPathDenied},
+		{"unified_quoted_ctrl_n", "+++ \"b/foo\\nbar\"\n", ErrPathDenied},
+		{"unified_quoted_ctrl_r", "+++ \"b/foo\\rbar\"\n", ErrPathDenied},
+		{"unified_quoted_ctrl_t", "+++ \"b/foo\\tbar\"\n", ErrPathDenied},
+		{"unified_quoted_ctrl_v", "+++ \"b/foo\\vbar\"\n", ErrPathDenied},
 		{"unified_quoted_backslash_inside", "+++ \"b/foo\\\\bar\"\n", ErrPathDenied},
 		{"unified_prefix_traversal", "+++ b/.git 2026-12-10\n", ErrPathDenied},
 		{"unified_prefix_dotdot", "+++ b/sub/.. 2026-12-10\n", ErrPathDenied},
@@ -235,7 +265,10 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 		{"p0_diff_git_no_space_after_quote", "diff --git \"a/ok.txt\"\"b/ok.txt\"\n", ErrPathDenied},
 		{"git_cstyle_short_octal", "+++ \"b/x\\05\"\n", ErrPathDenied},
 		{"git_cstyle_octal_over_377", "+++ \"b/x\\400\"\n", ErrPathDenied},
-		{"git_cstyle_octal_bad_digit", "+++ \"b/x\\088\"\n", ErrPathDenied},
+		{"git_cstyle_octal_d1_low", "+++ \"b/x\\0/0\"\n", ErrPathDenied},
+		{"git_cstyle_octal_d1_high", "+++ \"b/x\\080\"\n", ErrPathDenied},
+		{"git_cstyle_octal_d2_low", "+++ \"b/x\\00/\"\n", ErrPathDenied},
+		{"git_cstyle_octal_d2_high", "+++ \"b/x\\008\"\n", ErrPathDenied},
 		{"double_slash_p1_abs", "--- /dev/null\n+++ x//etc/passwd\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
 		{"root_dot_path", "--- /dev/null\n+++ a/.\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
 		{"leading_dotdot_clean", "--- /dev/null\n+++ ..\n@@ -0,0 +1 @@\n+pwn\n", ErrPathDenied},
@@ -263,6 +296,40 @@ func TestExtractSafeDiffFiles(t *testing.T) {
 		if !HasASCIIControlBytes(s) {
 			t.Fatalf("expected control byte detection for %q", s)
 		}
+	}
+
+	// Verify internal unquoteGitCStyle and helper boundary invariants directly.
+	for _, bad := range []string{"", `"`, `abc`, `"abc`, `abc"`, `"a"b"`, `"a\`} {
+		if _, err := unquoteGitCStyle(bad); !errors.Is(err, ErrPathDenied) {
+			t.Fatalf("expected ErrPathDenied for malformed unquoteGitCStyle(%q), got %v", bad, err)
+		}
+	}
+	if _, _, _, ok := splitQuotedOrSimplePair(""); ok {
+		t.Fatal("expected splitQuotedOrSimplePair empty string to return ok=false")
+	}
+	if _, _, _, ok := splitQuotedOrSimplePair("single"); ok {
+		t.Fatal("expected splitQuotedOrSimplePair single token to return ok=false")
+	}
+	if _, _, ok := readDiffToken(""); ok {
+		t.Fatal("expected readDiffToken empty string to return ok=false")
+	}
+	if _, _, ok := readDiffToken(`"unterminated`); ok {
+		t.Fatal("expected readDiffToken unterminated quote to return ok=false")
+	}
+	if tok, rem, ok := readDiffToken("alpha beta"); !ok || tok != "alpha" || rem != " beta" {
+		t.Fatalf("unexpected readDiffToken space split: tok=%q rem=%q ok=%v", tok, rem, ok)
+	}
+	if tok, rem, ok := readDiffToken("solo"); !ok || tok != "solo" || rem != "" {
+		t.Fatalf("unexpected readDiffToken solo: tok=%q rem=%q ok=%v", tok, rem, ok)
+	}
+	if isValidGitIndexHeader("not-index 11..22") {
+		t.Fatal("expected non-index line rejected by isValidGitIndexHeader")
+	}
+	if isValidGitIndexHeader("index 11..22\x01") {
+		t.Fatal("expected control byte rejected by isValidGitIndexHeader")
+	}
+	if isValidSimilarityHeader("other index 50%") {
+		t.Fatal("expected non-similarity line rejected by isValidSimilarityHeader")
 	}
 	if strings.TrimSpace("x") == "" {
 		t.Fatal("unreachable sanity")

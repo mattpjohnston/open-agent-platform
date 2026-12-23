@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 
 	"github.com/spf13/cobra"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
 func defaultProxySocketPath() string {
@@ -90,7 +92,17 @@ func newRootCmd(out, errOut io.Writer) *cobra.Command {
 		newDoctorCmd(opts),
 		newDBCmd(opts),
 	)
+	applyValueFreeFlagErrors(cmd)
 	return cmd
+}
+
+func applyValueFreeFlagErrors(cmd *cobra.Command) {
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, _ error) error {
+		return security.InvalidInputError("invalid command flag or value")
+	})
+	for _, sub := range cmd.Commands() {
+		applyValueFreeFlagErrors(sub)
+	}
 }
 
 func writeJSON(w io.Writer, v any) error {

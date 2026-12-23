@@ -250,7 +250,7 @@ func TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim(t *testing.T) {
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
-		resp, err := client.Do(req) //nolint:gosec // test loopback shim URL (2026-12-14)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -369,7 +369,7 @@ func TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim(t *testing.T) {
 	if err != nil || len(entries) == 0 {
 		t.Fatalf("expected audit entries without secrets, len=%d err=%v", len(entries), err)
 	}
-	auditRaw, _ := os.ReadFile(auditPath) //nolint:gosec // test inspecting its own temp audit log (2026-12-14)
+	auditRaw, _ := os.ReadFile(auditPath)
 	if strings.Contains(string(auditRaw), httpSecret) || strings.Contains(string(auditRaw), stdioSecret) || strings.Contains(string(auditRaw), canaryTok) {
 		t.Fatalf("secret or canary leaked into %s", fmt.Sprintf("audit log: %s", auditPath))
 	}
@@ -472,7 +472,7 @@ func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 			t.Fatal(rerr)
 		}
 		req.Header.Set("Authorization", "Bearer "+placeholder)
-		resp, derr := httpClient.Do(req) //nolint:gosec // UDS loopback proxy URL (2026-12-14)
+		resp, derr := httpClient.Do(req)
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -518,4 +518,352 @@ func TestMCPProxyStrictJSONAndEscapedShortSecretBlocking(t *testing.T) {
 	if st, body := postRaw(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_docs"}}`); st != http.StatusBadGateway || strings.Contains(string(body), shortAllowSecret) {
 		t.Fatalf("expected 502 blocking short EnvAllowlist credential, got %d (%s)", st, body)
 	}
+}
+
+func TestMCPProxyBoundariesAndErrorContracts(t *testing.T) {
+	t.Parallel()
+	// CheckRepoMCPBlocked rejects regular file paths as non-directory.
+	filePath := filepath.Join(t.TempDir(), "not-a-dir.txt")
+	if err := os.WriteFile(filePath, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.CheckRepoMCPBlocked(filePath); !errors.Is(err, security.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for non-directory file path, got %v", err)
+	}
+
+	// NewMCPProxy rejects invalid server specs and duplicate server names.
+	if _, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
+		Servers: []domain.MCPServerSpec{{Name: "", Transport: "http", BaseURL: "http://127.0.0.1"}},
+	}); !errors.Is(err, security.ErrMCPDenied) {
+		t.Fatalf("expected ErrMCPDenied for invalid server spec, got %v", err)
+	}
+	if _, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
+		Servers: []domain.MCPServerSpec{
+			{Name: "dup", Transport: "http", BaseURL: "http://127.0.0.1", AllowedTools: []string{"t1"}},
+			{Name: "dup", Transport: "http", BaseURL: "http://127.0.0.1", AllowedTools: []string{"t2"}},
+		},
+	}); !errors.Is(err, security.ErrMCPDenied) {
+		t.Fatalf("expected ErrMCPDenied for duplicate server name, got %v", err)
+	}
+
+	// HTTP upstream exercising status boundaries (199/200/299/300), auth header formatting,
+	// exact response body size boundary, timeout, and nested response secrets.
+	var (
+		upstreamStatus  atomic.Int32
+		upstreamDelayMs atomic.Int32
+		upstreamPayload atomic.Value
+		seenAuthHdr     atomic.Value
+		seenCustomHdr   atomic.Value
+	)
+	upstreamStatus.Store(http.StatusOK)
+	upstreamPayload.Store(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuthHdr.Store(r.Header.Get("Authorization"))
+		seenCustomHdr.Store(r.Header.Get("X-API-Key"))
+		if d := upstreamDelayMs.Load(); d > 0 {
+			time.Sleep(time.Duration(d) * time.Millisecond)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(int(upstreamStatus.Load()))
+		_, _ = io.WriteString(w, upstreamPayload.Load().(string))
+	}))
+	defer upstream.Close()
+
+	const maxBody = 1024
+	const shortNonCred7 = "abc1234"
+	const nonCred8 = "xyz98765"
+	unsetHTTPVar := strings.Join([]string{"UNSET", "HTTP", "VAR"}, "_")
+	unsetStdioVar := strings.Join([]string{"UNSET", "STDIO", "VAR"}, "_")
+	envMap := map[string]string{
+		"PREFIXED_BEARER": "Bearer already-prefixed-token",
+		"CUSTOM_KEY":      "raw-custom-key-val",
+		"SHORT_LABEL":     shortNonCred7,
+		"LONG_LABEL":      nonCred8,
+	}
+
+	auditPath := filepath.Join(t.TempDir(), "mcp-bound-audit.jsonl")
+	auditLog, err := security.OpenAuditLog(auditPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Use empty PlaceholderToken (defaults to DefaultPlaceholderToken), nil Canary, nil Transport.
+	mcpProxy, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
+		Timeout:      250 * time.Millisecond,
+		MaxBodyBytes: maxBody,
+		AuditLog:     auditLog,
+		LookupEnv:    func(k string) string { return envMap[k] },
+		Servers: []domain.MCPServerSpec{
+			{
+				Name:         "bearer-srv",
+				Transport:    "http",
+				BaseURL:      upstream.URL,
+				AllowedTools: []string{"ok_tool"},
+				APIKeyEnv:    "PREFIXED_BEARER",
+				EnvAllowlist: []string{"SHORT_LABEL", "LONG_LABEL"},
+			},
+			{
+				Name:         "custom-srv",
+				Transport:    "http",
+				BaseURL:      upstream.URL,
+				AllowedTools: []string{"ok_tool"},
+				AuthHeader:   "X-API-Key",
+				APIKeyEnv:    "CUSTOM_KEY",
+			},
+			{
+				Name:         "missing-auth-srv",
+				Transport:    "http",
+				BaseURL:      upstream.URL,
+				AllowedTools: []string{"ok_tool"},
+				APIKeyEnv:    unsetHTTPVar,
+			},
+			{
+				Name:         "stdio-missing-auth",
+				Transport:    "stdio",
+				Command:      []string{"/bin/true"},
+				AllowedTools: []string{"ok_tool"},
+				APIKeyEnv:    unsetStdioVar,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMCPProxy failed: %v", err)
+	}
+
+	doDirect := func(method, reqPath string, headers map[string]string, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequestWithContext(context.Background(), method, reqPath, strings.NewReader(body))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		mcpProxy.ServeHTTP(rec, req)
+		return rec
+	}
+
+	authBearer := map[string]string{"Authorization": "Bearer " + proxy.DefaultPlaceholderToken}
+	pingBody := `{"jsonrpc":"2.0","id":"req-1","method":"ping"}`
+
+	// Method, unsafe path, route extraction, and direct placeholder auth variants.
+	if rec := doDirect(http.MethodGet, "/mcp/bearer-srv", authBearer, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET, got %d", rec.Code)
+	}
+	if rec := doDirect(http.MethodPost, "/mcp/%2e%2e/bearer-srv", authBearer, pingBody); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on encoded traversal path, got %d", rec.Code)
+	}
+	for _, badRoute := range []string{"/mcp", "/mcp/", "/mcp/bearer-srv/extra"} {
+		if rec := doDirect(http.MethodPost, badRoute, authBearer, pingBody); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for route %q, got %d", badRoute, rec.Code)
+		}
+	}
+	// Auth: raw Authorization (without Bearer prefix), OAP-Proxy-Token header, and wrong token rejections.
+	if rec := doDirect(http.MethodPost, "/bearer-srv", map[string]string{"Authorization": proxy.DefaultPlaceholderToken}, pingBody); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with raw Authorization placeholder, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", map[string]string{"OAP-Proxy-Token": proxy.DefaultPlaceholderToken}, pingBody); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with OAP-Proxy-Token placeholder, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", map[string]string{"OAP-Proxy-Token": "wrong"}, pingBody); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong OAP-Proxy-Token, got %d", rec.Code)
+	}
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", nil, pingBody); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth headers, got %d", rec.Code)
+	}
+
+	// Verify Server -> MCPProxy withMCPPlaceholderValidated context bypasses MCPProxy's own placeholder mismatch.
+	otherPlaceholder := synthKey(t, "oap", "-alt-")
+	customMCP, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
+		PlaceholderToken: otherPlaceholder,
+		LookupEnv:        func(k string) string { return envMap[k] },
+		Servers: []domain.MCPServerSpec{
+			{Name: "bearer-srv", Transport: "http", BaseURL: upstream.URL, AllowedTools: []string{"ok_tool"}, APIKeyEnv: "PREFIXED_BEARER"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapSock := startTestProxy(t, proxy.ServerConfig{
+		PlaceholderToken: proxy.DefaultPlaceholderToken,
+		MCP:              customMCP,
+	})
+	wrapClient := newUnixHTTPClient(wrapSock)
+	wrapReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/mcp/bearer-srv", strings.NewReader(pingBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapReq.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+	wrapResp, err := wrapClient.Do(wrapReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wrapResp.Body.Close()
+	if wrapResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected Server-validated MCP request to pass withMCPPlaceholderValidated, got %d", wrapResp.StatusCode)
+	}
+
+	// Verify AuthHeader default + no double "Bearer " prefix, and custom header without "Bearer ".
+	if got := seenAuthHdr.Load().(string); got != "Bearer already-prefixed-token" {
+		t.Fatalf("expected single Bearer prefix on already-prefixed secret, got %q", got)
+	}
+	if rec := doDirect(http.MethodPost, "/mcp/custom-srv", authBearer, pingBody); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on custom-srv, got %d", rec.Code)
+	}
+	if got := seenCustomHdr.Load().(string); got != "raw-custom-key-val" {
+		t.Fatalf("expected custom X-API-Key without Bearer prefix, got %q", got)
+	}
+
+	// Missing APIKeyEnv returns 502 upstream_auth_unconfigured for both HTTP and stdio.
+	for _, srvName := range []string{"missing-auth-srv", "stdio-missing-auth"} {
+		rec := doDirect(http.MethodPost, "/mcp/"+srvName, authBearer, pingBody)
+		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "upstream_auth_unconfigured") {
+			t.Fatalf("%s expected 502 upstream_auth_unconfigured, got %d (%s)", srvName, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Request body size boundary: exact maxBody accepted, maxBody+1 -> 413.
+	exactPrefix := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"p":"`
+	exactSuffix := `"}}`
+	exactReq := exactPrefix + strings.Repeat("a", maxBody-len(exactPrefix)-len(exactSuffix)) + exactSuffix
+	if len(exactReq) != maxBody {
+		t.Fatalf("expected exact request len %d, got %d", maxBody, len(exactReq))
+	}
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, exactReq); rec.Code != http.StatusOK {
+		t.Fatalf("expected exact maxBody request accepted, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	overReq := exactPrefix + strings.Repeat("a", maxBody-len(exactPrefix)-len(exactSuffix)+1) + exactSuffix
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, overReq); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for maxBody+1 request, got %d", rec.Code)
+	}
+
+	// Strict JSON-RPC request decoding boundaries (including arrays, id types, depth 64 vs 65).
+	depth64Req := `{"jsonrpc":"2.0","id":null,"method":"ping","params":` + strings.Repeat("[", 63) + `1` + strings.Repeat("]", 63) + `}`
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, depth64Req); rec.Code != http.StatusOK {
+		t.Fatalf("expected depth-64 array params accepted, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	depth65Req := `{"jsonrpc":"2.0","id":1,"method":"ping","params":` + strings.Repeat("[", 64) + `1` + strings.Repeat("]", 64) + `}`
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, depth65Req); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on depth-65 request, got %d", rec.Code)
+	}
+	for _, badRPC := range []string{
+		"",
+		"[]",
+		`{"jsonrpc":"1.0","id":1,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"   "}`,
+		`{"jsonrpc":"2.0","id":1,"method":123}`,
+		`{"jsonrpc":"2.0","id":{},"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":"not-an-object"}`,
+	} {
+		if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, badRPC); rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malformed JSON-RPC %q, got %d (%s)", badRPC, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":""}}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for tools/call with empty tool name, got %d", rec.Code)
+	}
+
+	// HTTP status boundaries (299 allowed, 300 and 199 rejected), exact response size, and timeout -> 504.
+	upstreamStatus.Store(299)
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, pingBody); rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 299 upstream accepted, got %d", rec.Code)
+	}
+	upstreamStatus.Store(300)
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, pingBody); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected HTTP 300 upstream rejected with 502, got %d", rec.Code)
+	}
+	upstreamStatus.Store(http.StatusOK)
+
+	// Custom RoundTripper verifies StatusCode < 200 (199) is rejected with 502.
+	rt199Proxy, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 199,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)),
+			}, nil
+		}),
+		Servers: []domain.MCPServerSpec{
+			{Name: "s199", Transport: "http", BaseURL: "http://127.0.0.1/mcp", AllowedTools: []string{"ok_tool"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req199 := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/mcp/s199", strings.NewReader(pingBody))
+	req199.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
+	rec199 := httptest.NewRecorder()
+	rt199Proxy.ServeHTTP(rec199, req199)
+	if rec199.Code != http.StatusBadGateway {
+		t.Fatalf("expected HTTP 199 upstream rejected with 502, got %d", rec199.Code)
+	}
+
+	// Exact maxBody response accepted, maxBody+1 rejected with 502.
+	respPrefix := `{"jsonrpc":"2.0","id":1,"result":{"v":"`
+	respSuffix := `"}}`
+	exactResp := respPrefix + strings.Repeat("b", maxBody-len(respPrefix)-len(respSuffix)) + respSuffix
+	upstreamPayload.Store(exactResp)
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, pingBody); rec.Code != http.StatusOK {
+		t.Fatalf("expected exact maxBody response accepted, got %d", rec.Code)
+	}
+	upstreamPayload.Store(respPrefix + strings.Repeat("b", maxBody-len(respPrefix)-len(respSuffix)+1) + respSuffix)
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, pingBody); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on maxBody+1 response, got %d", rec.Code)
+	}
+
+	// Non-credential EnvAllowlist minLen boundary: 7-char value allowed, 8-char value blocked (502),
+	// plus response secret inside array element and map key, plus exact response depth 64 vs 65.
+	upstreamPayload.Store(`{"jsonrpc":"2.0","id":1,"result":{"v":"` + shortNonCred7 + `"}}`)
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, pingBody); rec.Code != http.StatusOK {
+		t.Fatalf("expected 7-char non-credential env value allowed, got %d", rec.Code)
+	}
+	for _, leakPayload := range []string{
+		`{"jsonrpc":"2.0","id":1,"result":{"v":"` + nonCred8 + `"}}`,
+		`{"jsonrpc":"2.0","id":1,"result":["` + nonCred8 + `"]}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"\u0078yz98765":"ok"}}`,
+	} {
+		upstreamPayload.Store(leakPayload)
+		if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, pingBody); rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 blocking secret payload %s, got %d", leakPayload, rec.Code)
+		}
+	}
+	depth64Resp := `{"jsonrpc":"2.0","id":1,"result":` + strings.Repeat("[", 63) + `"ok"` + strings.Repeat("]", 63) + `}`
+	upstreamPayload.Store(depth64Resp)
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, pingBody); rec.Code != http.StatusOK {
+		t.Fatalf("expected depth-64 response accepted, got %d", rec.Code)
+	}
+	depth65Resp := `{"jsonrpc":"2.0","id":1,"result":` + strings.Repeat("[", 64) + `"ok"` + strings.Repeat("]", 64) + `}`
+	upstreamPayload.Store(depth65Resp)
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, pingBody); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected depth-65 response rejected with 502, got %d", rec.Code)
+	}
+
+	// Upstream HTTP timeout returns 504 upstream_timeout.
+	upstreamPayload.Store(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
+	upstreamDelayMs.Store(400)
+	if rec := doDirect(http.MethodPost, "/mcp/bearer-srv", authBearer, pingBody); rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 on HTTP upstream timeout, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	upstreamDelayMs.Store(0)
+
+	// Verify audit entries preserve benign server resource name (not over-redacted).
+	entries, err := auditLog.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBenignServer := false
+	for _, e := range entries {
+		if e.Resource == "bearer-srv" && e.Outcome == "allow" {
+			foundBenignServer = true
+			break
+		}
+	}
+	if !foundBenignServer {
+		t.Fatalf("expected audit log to preserve benign server name bearer-srv, got %+v", entries)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

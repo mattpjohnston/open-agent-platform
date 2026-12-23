@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -32,20 +33,8 @@ const (
 	maxSSETailCaptureBytes = maxUsageCaptureBytes
 )
 
-// CostEstimator estimates USD cost for a provider response when usage tokens are reported.
+// CostEstimator optionally overrides per-request USD cost estimation on a proxy Server.
 type CostEstimator func(provider string, u Usage) float64
-
-// DefaultCostEstimator provides conservative non-zero spend estimation when a provider
-// reports input/output tokens without an upstream USD total.
-func DefaultCostEstimator(_ string, u Usage) float64 {
-	if u.EstimatedUSD > 0 {
-		return u.EstimatedUSD
-	}
-	if u.InputTokens <= 0 && u.OutputTokens <= 0 {
-		return 0
-	}
-	return float64(u.InputTokens)*3e-6 + float64(u.OutputTokens)*15e-6
-}
 
 // ServerConfig configures the host Unix domain socket inference proxy.
 type ServerConfig struct {
@@ -60,6 +49,7 @@ type ServerConfig struct {
 	ResponseHeaderTimeout time.Duration
 	Transport             http.RoundTripper
 	CostEstimator         CostEstimator
+	PricingEstimator      *PricingEstimator
 	MCP                   *MCPProxy
 	UpstreamSocketPath    string
 	ProviderKinds         map[string]string
@@ -70,14 +60,15 @@ type ServerConfig struct {
 // and provider path allowlists, injects real credentials strictly on the host, and
 // streams responses without leaking secrets.
 type Server struct {
-	cfg           ServerConfig
-	httpServer    *http.Server
-	client        *http.Client
-	backstop      *security.SecretBackstop
-	breaker       *Breaker
-	costEstimator CostEstimator
-	baseCtx       context.Context
-	baseCancel    context.CancelFunc
+	cfg              ServerConfig
+	httpServer       *http.Server
+	client           *http.Client
+	backstop         *security.SecretBackstop
+	breaker          *Breaker
+	costEstimator    CostEstimator
+	pricingEstimator *PricingEstimator
+	baseCtx          context.Context
+	baseCancel       context.CancelFunc
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -163,9 +154,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			return nil, err
 		}
 	}
-	costFn := cfg.CostEstimator
-	if costFn == nil {
-		costFn = DefaultCostEstimator
+	pricingEst := cfg.PricingEstimator
+	if pricingEst == nil {
+		pricingEst = &PricingEstimator{}
 	}
 
 	transport := cfg.Transport
@@ -199,12 +190,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	srv := &Server{
-		cfg:           cfg,
-		backstop:      cfg.Backstop,
-		breaker:       breaker,
-		costEstimator: costFn,
-		baseCtx:       baseCtx,
-		baseCancel:    baseCancel,
+		cfg:              cfg,
+		backstop:         cfg.Backstop,
+		breaker:          breaker,
+		costEstimator:    cfg.CostEstimator,
+		pricingEstimator: pricingEst,
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
 		client: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -498,24 +490,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	usage, uerr := prov.ParseUsage(capture.Bytes())
-	if uerr == nil {
-		usage.EstimatedUSD = s.costEstimator(providerName, usage)
-		s.breaker.RecordUsage(usage)
-		s.recordObservedUsage(providerName, usage)
-	} else {
-		s.recordObservedUsage(providerName, Usage{})
-	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.breaker.HasSpendCap() {
-		switch {
-		case uerr != nil:
-			s.breaker.Trip("chore mode usage parse failed")
-		case r.Method == http.MethodPost && !isNonBillablePath(upstreamPath) && usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.EstimatedUSD <= 0:
-			// Fail closed on 2xx inference POST responses (such as OpenAI chat SSE without
-			// stream_options.include_usage) that report zero verifiable token or spend usage.
-			s.breaker.Trip("chore mode inference response missing usage")
-		}
-	}
+	capturedBytes, incompleteSSE := capture.Result()
+	usage, uerr := prov.ParseUsage(capturedBytes)
+	s.accountObservedUsage(providerName, r.Method, upstreamPath, resp.StatusCode, usage, uerr, streamReadErr != nil || incompleteSSE)
 
 	switch {
 	case streamReadErr != nil:
@@ -959,10 +936,8 @@ func (u *usageCapture) Write(p []byte) {
 			if nl < 0 {
 				break
 			}
-			lineCopy := bytes.TrimSpace(u.lineBuf[:nl])
-			matched := bytes.HasPrefix(lineCopy, []byte("data:")) && bytes.Contains(lineCopy, []byte(`"message_start"`))
-			if matched {
-				u.messageStart = append([]byte(nil), bytes.TrimSpace(bytes.TrimPrefix(lineCopy, []byte("data:")))...)
+			if start := extractAnthropicMessageStart(u.lineBuf[:nl]); start != nil {
+				u.messageStart = start
 				u.lineBuf = nil
 				break
 			}
@@ -983,18 +958,44 @@ func (u *usageCapture) Write(p []byte) {
 }
 
 func (u *usageCapture) Bytes() []byte {
+	raw, _ := u.Result()
+	return raw
+}
+
+func (u *usageCapture) Result() ([]byte, bool) {
 	if !u.sse {
-		return u.buf
+		return u.buf, false
 	}
 	if len(u.messageStart) == 0 && len(u.lineBuf) > 0 {
-		trimmed := bytes.TrimSpace(u.lineBuf)
-		if bytes.HasPrefix(trimmed, []byte("data:")) && bytes.Contains(trimmed, []byte(`"message_start"`)) {
-			u.messageStart = append([]byte(nil), bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))...)
+		if start := extractAnthropicMessageStart(u.lineBuf); start != nil {
+			u.messageStart = start
 		}
 		u.lineBuf = nil
 	}
 	var tailPayload []byte
 	lines := bytes.Split(u.buf, []byte("\n"))
+	if len(u.messageStart) > 0 {
+		// For Anthropic SSE streams, require a genuine message_delta event carrying
+		// explicit numeric usage.output_tokens so content_block_delta text containing
+		// the word "usage" cannot falsely mark a truncated stream complete.
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := bytes.TrimSpace(lines[i])
+			if !bytes.HasPrefix(line, []byte("data:")) {
+				continue
+			}
+			payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+			if len(payload) > 0 && payload[0] == '{' && isAnthropicMessageDeltaUsage(payload) {
+				tailPayload = payload
+				break
+			}
+		}
+		if len(tailPayload) > 0 {
+			if merged, ok := mergeAnthropicSSEUsage(u.messageStart, tailPayload); ok {
+				return merged, false
+			}
+		}
+		return u.messageStart, true
+	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := bytes.TrimSpace(lines[i])
 		if !bytes.HasPrefix(line, []byte("data:")) {
@@ -1006,15 +1007,81 @@ func (u *usageCapture) Bytes() []byte {
 			break
 		}
 	}
-	if len(u.messageStart) > 0 && len(tailPayload) > 0 && !bytes.Equal(u.messageStart, tailPayload) {
-		if merged, ok := mergeAnthropicSSEUsage(u.messageStart, tailPayload); ok {
-			return merged
+	return tailPayload, false
+}
+
+func extractAnthropicMessageStart(line []byte) []byte {
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+		return nil
+	}
+	payload := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
+	if !isAnthropicMessageStart(payload) {
+		return nil
+	}
+	return append([]byte(nil), payload...)
+}
+
+func isAnthropicMessageStart(payload []byte) bool {
+	if len(payload) == 0 || payload[0] != '{' || !bytes.Contains(payload, []byte(`"message_start"`)) {
+		return false
+	}
+	var ev struct {
+		Type    string `json:"type"`
+		Message *struct {
+			Usage json.RawMessage `json:"usage"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(payload, &ev); err != nil {
+		return false
+	}
+	return ev.Type == "message_start" && ev.Message != nil
+}
+
+func isAnthropicMessageDeltaUsage(payload []byte) bool {
+	var ev struct {
+		Type  string `json:"type"`
+		Usage *struct {
+			OutputTokens *int64 `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(payload, &ev); err != nil {
+		return false
+	}
+	return ev.Type == "message_delta" && ev.Usage != nil && ev.Usage.OutputTokens != nil
+}
+
+func (s *Server) accountObservedUsage(providerName, method, upstreamPath string, statusCode int, usage Usage, uerr error, streamIncomplete bool) {
+	if uerr == nil {
+		if strings.TrimSpace(usage.Model) == "" {
+			if pathModel := geminiModelFromPath(upstreamPath); pathModel != "" {
+				usage.Model = pathModel
+			}
+		}
+		if s.costEstimator != nil {
+			usage.EstimatedUSD = s.costEstimator(providerName, usage)
+			s.breaker.RecordUsage(usage)
+		} else {
+			var exactUSD *big.Rat
+			usage.EstimatedUSD, exactUSD = s.pricingEstimator.Estimate(providerName, usage)
+			s.breaker.recordSpend(usage, exactUSD)
+		}
+		s.recordObservedUsage(providerName, usage)
+	} else {
+		s.recordObservedUsage(providerName, Usage{})
+	}
+	if statusCode >= 200 && statusCode < 300 && s.breaker.HasSpendCap() {
+		switch {
+		case uerr != nil:
+			s.breaker.Trip("chore mode usage parse failed")
+		case streamIncomplete:
+			s.breaker.Trip("chore mode inference stream incomplete")
+		case method == http.MethodPost && !isNonBillablePath(upstreamPath) && usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.EstimatedUSD <= 0:
+			// Fail closed on 2xx inference POST responses (such as OpenAI chat SSE without
+			// stream_options.include_usage) that report zero verifiable token or spend usage.
+			s.breaker.Trip("chore mode inference response missing usage")
 		}
 	}
-	if len(tailPayload) > 0 {
-		return tailPayload
-	}
-	return u.messageStart
 }
 
 func mergeAnthropicSSEUsage(startEvent, deltaEvent []byte) ([]byte, bool) {
@@ -1025,14 +1092,23 @@ func mergeAnthropicSSEUsage(startEvent, deltaEvent []byte) ([]byte, bool) {
 	}
 	inTok := max(startUsage.InputTokens, deltaUsage.InputTokens)
 	outTok := max(startUsage.OutputTokens, deltaUsage.OutputTokens)
+	cachedTok := min(max(startUsage.CachedInputTokens, deltaUsage.CachedInputTokens), inTok)
+	writeTok := min(max(startUsage.CacheWriteInputTokens, deltaUsage.CacheWriteInputTokens), inTok-cachedTok)
 	if inTok == 0 && outTok == 0 {
 		return nil, false
 	}
+	usageFields := map[string]int64{
+		"input_tokens":  inTok - cachedTok - writeTok,
+		"output_tokens": outTok,
+	}
+	if cachedTok > 0 {
+		usageFields["cache_read_input_tokens"] = cachedTok
+	}
+	if writeTok > 0 {
+		usageFields["cache_creation_input_tokens"] = writeTok
+	}
 	combined := map[string]any{
-		"usage": map[string]int64{
-			"input_tokens":  inTok,
-			"output_tokens": outTok,
-		},
+		"usage": usageFields,
 	}
 	if m := startUsage.Model; m != "" {
 		combined["model"] = m

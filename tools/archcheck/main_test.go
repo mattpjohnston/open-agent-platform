@@ -19,6 +19,7 @@ func seedMinimalCleanRepo(t *testing.T) string {
 		"internal/domain/d.go":         "package domain\n\ntype Model struct{}\n",
 		"internal/security/s.go":       "package security\n\nfunc Boundary() {}\n",
 		"cmd/oap/main.go":              "package main\n\nimport (\n\t\"github.com/mattpjohnston/open-agent-platform/internal/domain\"\n\t\"github.com/mattpjohnston/open-agent-platform/internal/security\"\n)\n\nfunc main() {\n\t_ = domain.Model{}\n\tsecurity.Boundary()\n}\n",
+		dupBaselineRelPath:             "# Duplicate-body baseline for test fixture.\n",
 	}
 	for rel, content := range files {
 		full := filepath.Join(root, rel)
@@ -235,6 +236,14 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 			mutate: func(t *testing.T, root string) {
 				t.Helper()
 				_ = os.WriteFile(filepath.Join(root, "internal/security/nl2.go"), []byte("package security\n/*nolint:gosec*/\nfunc Ok2() {}\n"), 0o600)
+			},
+			wantSub: "//nolint must include both a reason comment and YYYY-MM-DD date",
+		},
+		{
+			name: "triple-slash nolint without date",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "internal/security/nl3.go"), []byte("package security\n///nolint:gosec // missing date\nfunc Ok3() {}\n"), 0o600)
 			},
 			wantSub: "//nolint must include both a reason comment and YYYY-MM-DD date",
 		},

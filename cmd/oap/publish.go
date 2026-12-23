@@ -67,6 +67,7 @@ type publishOptions struct {
 	stateDir                   string
 	serverURL                  string
 	tokenEnv                   string
+	resourceCeilings           resourceCeilingFlags
 }
 
 func bindPublishFlags(cmd *cobra.Command, opts *publishOptions, requireRun bool) {
@@ -108,6 +109,7 @@ func bindPublishFlags(cmd *cobra.Command, opts *publishOptions, requireRun bool)
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and run artifact directory")
 	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL to pull run/diff/gates and sync publication receipts for host-side credentialed publish")
 	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token when --server is set")
+	bindResourceCeilingFlags(cmd, &opts.resourceCeilings)
 }
 
 func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
@@ -123,6 +125,7 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 	bindPublishFlags(cmd, &opts, true)
 	cmd.AddCommand(newPublishStatusCmd(rootOpts))
 	cmd.AddCommand(newPublishResumeCmd(rootOpts))
+	cmd.AddCommand(newPublishCommentCmd(rootOpts))
 	return cmd
 }
 
@@ -518,6 +521,11 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		}
 	}
 
+	hostCeilings, err := resolveResourceCeilings(cmd, opts.resourceCeilings)
+	if err != nil {
+		return err
+	}
+
 	pub, targetRepo, err := buildPublisher(cmd, opts, backstop)
 	if err != nil {
 		return err
@@ -548,6 +556,7 @@ func runPublishCmd(cmd *cobra.Command, rootOpts *rootOptions, opts publishOption
 		VerifyCommands:      append([]string(nil), opts.resumeVerifyCommands...),
 		VerifyRunner:        strings.TrimSpace(opts.verifyRunner),
 		VerifyRunnerCmd:     append([]string(nil), opts.verifyRunnerCmd...),
+		ResourceCeilings:    hostCeilings,
 		Assignee:            strings.TrimSpace(opts.assignee),
 		Channel:             strings.TrimSpace(opts.channel),
 		GateKind:            domain.GateKind(strings.TrimSpace(opts.gateKind)),

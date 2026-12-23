@@ -29,9 +29,65 @@ const (
 // DockerRunner implements two-phase sandbox isolation over Docker containers:
 // Phase 1 (Prepare) builds dependencies with optional network access, and Phase 2
 // (Start/Exec) enforces --network none, --cap-drop ALL, --security-opt no-new-privileges:true,
-// --pids-limit 256, read-only /opt/oap/oap shim mount, and SELinux labels when active.
+// --pids-limit 256, read-only /opt/oap/oap shim mount, SELinux labels when active,
+// and monotonically bounded --memory / --cpus container resource caps on setup and
+// execution containers (Dockerfile image builds run under the host Docker builder's
+// own cgroup/driver limits).
 type DockerRunner struct {
-	DefaultImage string
+	DefaultImage     string
+	ResourceCeilings domain.SandboxResourceCaps
+}
+
+func appendDockerResourceCapArgs(args []string, caps domain.SandboxResourceCaps) []string {
+	if mem := caps.FormatDockerMemory(); mem != "" {
+		args = append(args, "--memory", mem)
+	}
+	if cpus := caps.FormatDockerCPUs(); cpus != "" {
+		args = append(args, "--cpus", cpus)
+	}
+	return args
+}
+
+// BuildDockerSetupCreateArgs builds the Phase-1 setup `docker create` argv with
+// monotonically bounded container resource caps placed before the image separator.
+func BuildDockerSetupCreateArgs(containerName, image, setupScript string, caps domain.SandboxResourceCaps) []string {
+	args := []string{
+		"create", "--name", containerName,
+		"--init",
+		"--pids-limit", "256",
+		"--security-opt", "no-new-privileges:true",
+	}
+	args = appendDockerResourceCapArgs(args, caps)
+	return append(args,
+		"-w", "/workspace",
+		"--", image,
+		"sh", "-ec", setupScript,
+	)
+}
+
+// BuildDockerRunArgs builds the Phase-2 offline hardened `docker run` argv with
+// monotonically bounded container resource caps placed before the image separator.
+func BuildDockerRunArgs(containerName, userSpec, image, workMount, shimMount, sockMount string, caps domain.SandboxResourceCaps) []string {
+	args := []string{
+		"run", "-d",
+		"--name", containerName,
+		"--init",
+		"--network", "none",
+		"--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges:true",
+		"--pids-limit", "256",
+		"--user", userSpec,
+	}
+	args = appendDockerResourceCapArgs(args, caps)
+	if shimMount != "" && sockMount != "" {
+		args = append(args, "-v", shimMount, "-v", sockMount)
+	}
+	return append(args,
+		"-v", workMount,
+		"-w", "/workspace",
+		"--", image,
+		"sh", "-c", dockerStandbyScript,
+	)
 }
 
 // Name returns the built-in runner identifier "docker".
@@ -75,6 +131,10 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 	if err := (domain.RepoConfig{Image: baseImg}).Validate(); err != nil {
 		return nil, security.InvalidInputError("invalid docker image reference")
 	}
+	effectiveCaps, err := resolveEffectiveSandboxCaps(d.ResourceCeilings, spec.ResourceCeilings, spec.RepoConfig)
+	if err != nil {
+		return nil, err
+	}
 
 	var patchCopy []byte
 	if len(spec.Patch) > 0 {
@@ -87,6 +147,7 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 		RepoDir:          spec.RepoDir,
 		BaseRef:          strings.TrimSpace(spec.BaseRef),
 		WorkRoot:         spec.WorkRoot,
+		ResourceCaps:     effectiveCaps,
 		ProxySocketPath:  spec.ProxySocketPath,
 		ShimBinaryPath:   spec.ShimBinaryPath,
 		PlaceholderToken: spec.PlaceholderToken,
@@ -155,18 +216,10 @@ func (d *DockerRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepared
 		prepCont := "oap-setup-" + spec.RunID
 		prepTag := fmt.Sprintf("oap-prep-%s:latest", strings.ToLower(spec.RunID))
 		defer func() {
-			_, _ = runDockerCommand(context.Background(), "rm", "-f", prepCont)
+			forceRemoveDockerContainer(prepCont)
 		}()
 
-		if err := runDockerChecked(prepCtx,
-			"create", "--name", prepCont,
-			"--init",
-			"--pids-limit", "256",
-			"--security-opt", "no-new-privileges:true",
-			"-w", "/workspace",
-			"--", env.Image,
-			"sh", "-ec", setupScript,
-		); err != nil {
+		if err := runDockerChecked(prepCtx, BuildDockerSetupCreateArgs(prepCont, env.Image, setupScript, effectiveCaps)...); err != nil {
 			return nil, security.UpstreamFailedError("docker prepare container creation failed")
 		}
 		if err := runDockerChecked(prepCtx, "cp", setupSnap.WorkDir+"/.", prepCont+":/workspace"); err != nil {
@@ -235,6 +288,10 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 	if err := (domain.RepoConfig{Image: env.Image}).Validate(); err != nil {
 		return nil, security.InvalidInputError("invalid docker image reference")
 	}
+	effectiveCaps, err := domain.TightenSandboxResourceCaps(d.ResourceCeilings, env.ResourceCaps)
+	if err != nil {
+		return nil, security.InvalidInputError("invalid sandbox resource caps")
+	}
 	if !env.NoProxy {
 		if err := validateSocketDirSafe(env.ProxySocketPath); err != nil {
 			return nil, err
@@ -273,7 +330,11 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 		workMount += ":z"
 	}
 
-	var stagedShim string
+	var (
+		stagedShim string
+		shimMount  string
+		sockMount  string
+	)
 	containerName := "oap-run-" + env.RunID
 	uid, gid := os.Getuid(), os.Getgid()
 	if uid == 0 || gid == 0 {
@@ -281,16 +342,6 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 	}
 	userSpec := fmt.Sprintf("%d:%d", uid, gid)
 
-	args := []string{
-		"run", "-d",
-		"--name", containerName,
-		"--init",
-		"--network", "none",
-		"--cap-drop", "ALL",
-		"--security-opt", "no-new-privileges:true",
-		"--pids-limit", "256",
-		"--user", userSpec,
-	}
 	if !env.NoProxy {
 		// Stage a disposable copy of the host shim binary so applying SELinux :ro,z
 		// never mutates security labels on the user's original binary.
@@ -298,24 +349,18 @@ func (d *DockerRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance, 
 		if err := copyExecutableFile(env.ShimBinaryPath, stagedShim); err != nil {
 			return nil, security.InvalidInputError("cannot stage container shim binary")
 		}
-		shimMount := stagedShim + ":/opt/oap/oap:ro"
-		sockMount := filepath.Dir(env.ProxySocketPath) + ":/run/oap-proxy:ro"
+		shimMount = stagedShim + ":/opt/oap/oap:ro"
+		sockMount = filepath.Dir(env.ProxySocketPath) + ":/run/oap-proxy:ro"
 		if selinuxEnforcing {
 			shimMount += ",z"
 			sockMount += ",z"
 		}
-		args = append(args, "-v", shimMount, "-v", sockMount)
 	}
-	args = append(args,
-		"-v", workMount,
-		"-w", "/workspace",
-		"--", env.Image,
-		"sh", "-c", dockerStandbyScript,
-	)
+	args := BuildDockerRunArgs(containerName, userSpec, env.Image, workMount, shimMount, sockMount, effectiveCaps)
 
 	out, err := runDockerCommand(ctx, args...)
 	if err != nil {
-		_, _ = runDockerCommand(context.Background(), "rm", "-f", containerName)
+		forceRemoveDockerContainer(containerName)
 		return nil, security.UpstreamFailedError("cannot start hardened docker sandbox")
 	}
 	cid := strings.TrimSpace(string(out))
@@ -580,6 +625,12 @@ func runDockerCommand(ctx context.Context, args ...string) ([]byte, error) {
 func runDockerChecked(ctx context.Context, args ...string) error {
 	_, err := runDockerCommand(ctx, args...)
 	return err
+}
+
+func forceRemoveDockerContainer(name string) {
+	cleanCtx, cancel := context.WithTimeout(context.Background(), dockerDestroyTimeout)
+	defer cancel()
+	_, _ = runDockerCommand(cleanCtx, "rm", "-f", name)
 }
 
 func exitCodeFromExecErr(err error) (int, error) {

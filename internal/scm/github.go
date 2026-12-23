@@ -56,6 +56,7 @@ var (
 	_ Publisher           = (*GitHubPublisher)(nil)
 	_ PublisherReconciler = (*GitHubPublisher)(nil)
 	_ BranchPairInspector = (*GitHubPublisher)(nil)
+	_ StatusPoster        = (*GitHubPublisher)(nil)
 )
 
 // Name returns "github".
@@ -252,6 +253,28 @@ func (g *GitHubPublisher) Comment(ctx context.Context, req CommentRequest) error
 	return g.postJSON(ctx, endpointPath, payload, nil)
 }
 
+// PostCommitStatus creates a GitHub/GHES commit status via the REST API after SecretBackstop checks.
+func (g *GitHubPublisher) PostCommitStatus(ctx context.Context, req CommitStatusRequest) error {
+	req.Repo = g.pickRepo(req.Repo)
+	clean, owner, repoName, err := validateCommitStatusRequest(req, true, g.effectiveBackstop())
+	if err != nil {
+		return err
+	}
+	payload := struct {
+		State       string `json:"state"`
+		Context     string `json:"context"`
+		Description string `json:"description,omitempty"`
+		TargetURL   string `json:"target_url,omitempty"`
+	}{
+		State:       string(clean.State),
+		Context:     clean.Context,
+		Description: clean.Description,
+		TargetURL:   clean.TargetURL,
+	}
+	endpointPath := fmt.Sprintf("/repos/%s/%s/statuses/%s", owner, repoName, clean.CommitSHA)
+	return g.postJSON(ctx, endpointPath, payload, nil)
+}
+
 // InspectBranch observes refs/heads/<branch> on the remote via host-only GIT_ASKPASS ls-remote.
 func (g *GitHubPublisher) InspectBranch(ctx context.Context, req PushBranchRequest) (RemoteBranchState, error) {
 	if err := validateRemoteTarget(req.Remote); err != nil {
@@ -418,20 +441,44 @@ func (g *GitHubPublisher) postJSON(ctx context.Context, relPath string, reqBody,
 	return g.doJSON(ctx, http.MethodPost, relPath, reqBody, out)
 }
 
-func (g *GitHubPublisher) doJSON(ctx context.Context, method, relPath string, reqBody, out any) error {
+// ValidateGitHubAPIBaseURL validates and normalizes a GitHub or GHES REST API base URL.
+// An empty value defaults to https://api.github.com.
+func ValidateGitHubAPIBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
 	rawBase := defaultGitHubAPIURL
-	if g != nil && strings.TrimSpace(g.APIBaseURL) != "" {
-		rawBase = strings.TrimRight(strings.TrimSpace(g.APIBaseURL), "/")
+	if trimmed != "" {
+		rawBase = strings.TrimRight(trimmed, "/")
+		if rawBase == "" {
+			return "", security.InvalidInputError("invalid github api_base_url")
+		}
+	}
+	if hasASCIIControl(rawBase) {
+		return "", security.InvalidInputError("invalid github api_base_url")
 	}
 	parsedBase, err := url.Parse(rawBase)
 	if err != nil || parsedBase.Scheme == "" || parsedBase.Host == "" {
-		return security.InvalidInputError("invalid github api_base_url")
+		return "", security.InvalidInputError("invalid github api_base_url")
 	}
 	if parsedBase.User != nil {
-		return security.AuthDeniedError("github api_base_url must not contain userinfo")
+		return "", security.AuthDeniedError("github api_base_url must not contain userinfo")
+	}
+	if parsedBase.RawQuery != "" || parsedBase.Fragment != "" {
+		return "", security.InvalidInputError("github api_base_url must not include query or fragment")
 	}
 	if parsedBase.Scheme != "https" && (parsedBase.Scheme != "http" || !isLoopbackHost(parsedBase.Hostname())) {
-		return security.AuthDeniedError("github api_base_url requires https outside loopback tests")
+		return "", security.AuthDeniedError("github api_base_url requires https outside loopback tests")
+	}
+	return rawBase, nil
+}
+
+func (g *GitHubPublisher) doJSON(ctx context.Context, method, relPath string, reqBody, out any) error {
+	rawInput := ""
+	if g != nil {
+		rawInput = g.APIBaseURL
+	}
+	rawBase, err := ValidateGitHubAPIBaseURL(rawInput)
+	if err != nil {
+		return err
 	}
 
 	var bodyReader io.Reader
@@ -481,6 +528,17 @@ func (g *GitHubPublisher) doJSON(ctx context.Context, method, relPath string, re
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxGitHubAPIResponseLen))
+		return security.UpstreamFailedError("github api returned non-success status")
+	}
+	if out == nil {
+		// Mutation endpoints that ignore the response body (e.g. comments and commit statuses)
+		// succeed once a 2xx status is received; drain best-effort so a late connection drop
+		// does not report a false failure that induces duplicate retries.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxGitHubAPIResponseLen))
+		return nil
+	}
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubAPIResponseLen+1))
 	if err != nil {
 		return security.UpstreamFailedError("failed reading github api response")
@@ -488,10 +546,7 @@ func (g *GitHubPublisher) doJSON(ctx context.Context, method, relPath string, re
 	if len(respBytes) > maxGitHubAPIResponseLen {
 		return security.UpstreamFailedError("github api response exceeded size limit")
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return security.UpstreamFailedError("github api returned non-success status")
-	}
-	if out != nil && len(bytes.TrimSpace(respBytes)) > 0 {
+	if len(bytes.TrimSpace(respBytes)) > 0 {
 		if err := json.Unmarshal(respBytes, out); err != nil {
 			return security.UpstreamFailedError("github api returned malformed json")
 		}

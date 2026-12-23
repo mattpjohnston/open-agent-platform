@@ -573,8 +573,10 @@ func (s *SQLiteStore) CreateQueuedRuns(ctx context.Context, runs []domain.Run, j
 	return nil
 }
 
-// CreateWebhookRuns atomically records an authenticated webhook replay key and persists its durable jobs.
-func (s *SQLiteStore) CreateWebhookRuns(ctx context.Context, source, deliveryKey string, receivedAt time.Time, runs []domain.Run, jobs []QueuedJobRecord) (bool, error) {
+// CreateWebhookRuns atomically records authenticated webhook replay key(s) and persists durable jobs.
+// If any supplied replay key (delivery ID or authenticated body digest) was already seen, the
+// entire transaction rolls back and returns (false, nil).
+func (s *SQLiteStore) CreateWebhookRuns(ctx context.Context, source, deliveryKey string, receivedAt time.Time, runs []domain.Run, jobs []QueuedJobRecord, extraReplayKeys ...string) (bool, error) {
 	if s == nil || s.db == nil {
 		return false, security.InvalidInputError("store is not initialized")
 	}
@@ -583,10 +585,38 @@ func (s *SQLiteStore) CreateWebhookRuns(ctx context.Context, source, deliveryKey
 	if source == "" || deliveryKey == "" {
 		return false, security.InvalidInputError("webhook source and delivery key must not be empty")
 	}
-	if _, err := domain.NewTriggerID(deliveryKey); err != nil {
-		return false, security.InvalidInputError("invalid webhook delivery key")
+	keys := make([]string, 0, 1+len(extraReplayKeys))
+	seenKeys := make(map[string]struct{}, 1+len(extraReplayKeys))
+	addKey := func(raw string) error {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			return security.InvalidInputError("webhook delivery key must not be empty")
+		}
+		if _, err := domain.NewTriggerID(k); err != nil {
+			return security.InvalidInputError("invalid webhook delivery key")
+		}
+		if _, dup := seenKeys[k]; dup {
+			return nil
+		}
+		seenKeys[k] = struct{}{}
+		keys = append(keys, k)
+		return nil
 	}
-	if _, err := s.checkFieldsAndMapSecrets([]string{source, deliveryKey}, nil); err != nil {
+	if err := addKey(deliveryKey); err != nil {
+		return false, err
+	}
+	for _, extra := range extraReplayKeys {
+		if strings.TrimSpace(extra) == "" {
+			continue
+		}
+		if err := addKey(extra); err != nil {
+			return false, err
+		}
+	}
+	secretFields := make([]string, 0, 1+len(keys))
+	secretFields = append(secretFields, source)
+	secretFields = append(secretFields, keys...)
+	if _, err := s.checkFieldsAndMapSecrets(secretFields, nil); err != nil {
 		return false, err
 	}
 	if receivedAt.IsZero() {
@@ -606,19 +636,22 @@ func (s *SQLiteStore) CreateWebhookRuns(ctx context.Context, source, deliveryKey
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO webhook_deliveries (source, delivery_id, received_at_ns) VALUES (?, ?, ?)`,
-		source, deliveryKey, receivedAt.UTC().UnixNano(),
-	)
-	if err != nil {
-		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot record webhook delivery")
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot inspect webhook delivery result")
-	}
-	if affected == 0 {
-		return false, nil
+	receivedNs := receivedAt.UTC().UnixNano()
+	for _, k := range keys {
+		res, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO webhook_deliveries (source, delivery_id, received_at_ns) VALUES (?, ?, ?)`,
+			source, k, receivedNs,
+		)
+		if err != nil {
+			return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot record webhook delivery")
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot inspect webhook delivery result")
+		}
+		if affected == 0 {
+			return false, nil
+		}
 	}
 
 	if err := s.insertPreparedRunJobsTx(ctx, tx, items); err != nil {

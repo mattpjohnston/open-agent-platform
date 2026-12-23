@@ -104,16 +104,19 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 	}
 
 	upstreamSock := strings.TrimSpace(opts.upstreamSock)
-	if upstreamSock != "" && strings.TrimSpace(opts.configPath) != "" {
-		return security.InvalidInputError("proxy --upstream-sock and --config are mutually exclusive")
-	}
 	var (
-		reg      *proxy.Registry
-		mcpProxy *proxy.MCPProxy
-		mcpNames []string
+		reg              *proxy.Registry
+		mcpProxy         *proxy.MCPProxy
+		mcpNames         []string
+		pricingEstimator *proxy.PricingEstimator
 	)
-	if upstreamSock == "" {
-		reg, mcpProxy, mcpNames, err = buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
+	if upstreamSock != "" {
+		pricingEstimator, err = loadForwardingPricingEstimator(strings.TrimSpace(opts.configPath))
+		if err != nil {
+			return err
+		}
+	} else {
+		reg, mcpProxy, mcpNames, pricingEstimator, err = buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
 		if err != nil {
 			return err
 		}
@@ -131,6 +134,7 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 		Registry:              reg,
 		PlaceholderToken:      opts.placeholderToken,
 		Breaker:               breaker,
+		PricingEstimator:      pricingEstimator,
 		AuditLog:              auditLog,
 		Backstop:              backstop,
 		Canary:                canary,
@@ -190,30 +194,43 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 	}
 }
 
-func buildProxyComponents(configPath, placeholderToken string, auditLog *security.AuditLog, backstop *security.SecretBackstop, canary *security.Canary) (*proxy.Registry, *proxy.MCPProxy, []string, error) {
+func loadForwardingPricingEstimator(configPath string) (*proxy.PricingEstimator, error) {
 	if configPath == "" {
-		reg, err := proxy.BuildDefaultRegistry(os.Getenv)
-		return reg, nil, nil, err
+		return nil, nil
 	}
 	cfg, err := proxy.LoadConfig(configPath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
-	var reg *proxy.Registry
-	if len(cfg.Providers) > 0 {
-		reg, err = proxy.BuildRegistry(cfg)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-	} else {
-		reg = proxy.NewRegistry()
+	if len(cfg.Providers) > 0 || len(cfg.MCPServers) > 0 {
+		return nil, security.InvalidInputError("forwarding proxy socket cannot combine with providers or mcp_servers in --config")
+	}
+	return proxy.BuildPricingEstimator(cfg)
+}
+
+func buildProxyComponents(configPath, placeholderToken string, auditLog *security.AuditLog, backstop *security.SecretBackstop, canary *security.Canary) (*proxy.Registry, *proxy.MCPProxy, []string, *proxy.PricingEstimator, error) {
+	if configPath == "" {
+		reg, err := proxy.BuildDefaultRegistry(os.Getenv)
+		return reg, nil, nil, nil, err
+	}
+	cfg, err := proxy.LoadConfig(configPath)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	pricingEstimator, err := proxy.BuildPricingEstimator(cfg)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	reg, err := proxy.BuildRegistryForConfig(cfg, os.Getenv)
+	if err != nil {
+		return nil, nil, nil, nil, err
 	}
 	mcpSpecs, err := proxy.BuildMCPSpecs(cfg)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	if len(mcpSpecs) == 0 {
-		return reg, nil, nil, nil
+		return reg, nil, nil, pricingEstimator, nil
 	}
 	mcpNames := make([]string, 0, len(mcpSpecs))
 	for _, sp := range mcpSpecs {
@@ -227,7 +244,7 @@ func buildProxyComponents(configPath, placeholderToken string, auditLog *securit
 		Canary:           canary,
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return reg, mcpProxy, mcpNames, nil
+	return reg, mcpProxy, mcpNames, pricingEstimator, nil
 }

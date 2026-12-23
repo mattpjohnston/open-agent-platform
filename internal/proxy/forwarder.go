@@ -108,6 +108,7 @@ func (s *Server) serveUnixForward(w http.ResponseWriter, r *http.Request, routeP
 	buf := make([]byte, 32*1024)
 	firstN, firstErr := resp.Body.Read(buf)
 	if firstN == 0 && firstErr != nil && !errors.Is(firstErr, io.EOF) {
+		s.recordForwardedBreakerUsage(r.Method, routePath, resp.StatusCode, nil, true)
 		if r.Context().Err() != nil {
 			s.recordAudit("forward", routePath, resp.StatusCode, "error", "client_write_failed")
 			return
@@ -146,7 +147,8 @@ func (s *Server) serveUnixForward(w http.ResponseWriter, r *http.Request, routeP
 		return true
 	}
 	defer func() {
-		s.recordForwardedBreakerUsage(r.Method, routePath, resp.StatusCode, capture.Bytes())
+		capturedBytes, incompleteSSE := capture.Result()
+		s.recordForwardedBreakerUsage(r.Method, routePath, resp.StatusCode, capturedBytes, streamReadErr != nil || midStreamBlocked || incompleteSSE)
 		s.recordAudit("forward", routePath, resp.StatusCode, auditDecision, auditReason)
 	}()
 	flushedHeaders := false
@@ -311,7 +313,7 @@ func (s *Server) scanSecurityPayload(raw []byte) (code, msg string, blocked bool
 	return "", "", false
 }
 
-func (s *Server) recordForwardedBreakerUsage(method, routePath string, statusCode int, captured []byte) {
+func (s *Server) recordForwardedBreakerUsage(method, routePath string, statusCode int, captured []byte, streamIncomplete bool) {
 	if routePath == "/mcp" || strings.HasPrefix(routePath, "/mcp/") {
 		return
 	}
@@ -320,21 +322,7 @@ func (s *Server) recordForwardedBreakerUsage(method, routePath string, statusCod
 		return
 	}
 	usage, uerr := s.parseUsageForForwardedProvider(providerName, captured)
-	if uerr == nil {
-		usage.EstimatedUSD = s.costEstimator(providerName, usage)
-		s.breaker.RecordUsage(usage)
-		s.recordObservedUsage(providerName, usage)
-	} else {
-		s.recordObservedUsage(providerName, Usage{})
-	}
-	if statusCode >= 200 && statusCode < 300 && s.breaker.HasSpendCap() {
-		switch {
-		case uerr != nil:
-			s.breaker.Trip("chore mode usage parse failed")
-		case method == http.MethodPost && !isNonBillablePath(upstreamPath) && usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.EstimatedUSD <= 0:
-			s.breaker.Trip("chore mode inference response missing usage")
-		}
-	}
+	s.accountObservedUsage(providerName, method, upstreamPath, statusCode, usage, uerr, streamIncomplete)
 }
 
 func (s *Server) parseUsageForForwardedProvider(providerName string, body []byte) (Usage, error) {

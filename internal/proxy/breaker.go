@@ -1,12 +1,26 @@
 package proxy
 
 import (
+	"math"
+	"math/big"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
+
+func usdToExactRat(usd float64) *big.Rat {
+	if usd <= 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
+		return nil
+	}
+	r, ok := new(big.Rat).SetString(strconv.FormatFloat(usd, 'g', -1, 64))
+	if !ok || r.Sign() <= 0 {
+		return nil
+	}
+	return r
+}
 
 // BreakerConfig sets unattended Chore Mode safety limits.
 // All fields must remain zero in Craft Mode.
@@ -18,18 +32,20 @@ type BreakerConfig struct {
 }
 
 // Breaker enforces unattended-only Chore Mode circuit breakers while leaving
-// interactive Craft Mode strictly unlimited.
+// interactive Craft Mode strictly unlimited. Spend caps are enforced retrospectively
+// after each completed response using exact rational decimal accumulation so neither
+// binary floating-point drift nor per-response rounding misses an exact spend threshold.
 type Breaker struct {
 	mode        domain.RunMode
 	maxDuration time.Duration
 	maxRequests int
-	maxSpendUSD float64
+	maxSpend    *big.Rat
 	now         func() time.Time
 	startedAt   time.Time
 
 	mu        sync.Mutex
 	requests  int
-	spendUSD  float64
+	spend     *big.Rat
 	tripped   bool
 	trippedBy string
 }
@@ -69,7 +85,8 @@ func NewBreaker(mode domain.RunMode, cfg BreakerConfig) (*Breaker, error) {
 		mode:        pol.Mode,
 		maxDuration: pol.MaxDuration,
 		maxRequests: pol.MaxRequests,
-		maxSpendUSD: pol.MaxSpendUSD,
+		maxSpend:    usdToExactRat(pol.MaxSpendUSD),
+		spend:       new(big.Rat),
 		now:         nowFn,
 		startedAt:   nowFn(),
 	}, nil
@@ -77,7 +94,7 @@ func NewBreaker(mode domain.RunMode, cfg BreakerConfig) (*Breaker, error) {
 
 // HasSpendCap reports whether a Chore Mode spend limit is active.
 func (b *Breaker) HasSpendCap() bool {
-	return b != nil && b.mode == domain.RunModeChore && b.maxSpendUSD > 0
+	return b != nil && b.mode == domain.RunModeChore && b.maxSpend != nil
 }
 
 // RemainingDuration returns the wall-time remaining before Chore Mode max_duration trips,
@@ -118,6 +135,8 @@ func (b *Breaker) trippedError() error {
 		return security.CircuitTrippedError("chore mode usage parse failed")
 	case "chore mode inference response missing usage":
 		return security.CircuitTrippedError("chore mode inference response missing usage")
+	case "chore mode inference stream incomplete":
+		return security.CircuitTrippedError("chore mode inference stream incomplete")
 	default:
 		return security.CircuitTrippedError("chore mode circuit breaker tripped")
 	}
@@ -149,7 +168,7 @@ func (b *Breaker) Allow() error {
 		b.trippedBy = "chore mode max_requests exceeded"
 		return security.CircuitTrippedError("chore mode max_requests exceeded")
 	}
-	if b.maxSpendUSD > 0 && b.spendUSD >= b.maxSpendUSD {
+	if b.maxSpend != nil && b.spend.Cmp(b.maxSpend) >= 0 {
 		b.tripped = true
 		b.trippedBy = "chore mode max_spend_usd exceeded"
 		return security.CircuitTrippedError("chore mode max_spend_usd exceeded")
@@ -158,8 +177,13 @@ func (b *Breaker) Allow() error {
 	return nil
 }
 
-// RecordUsage accumulates observed usage and latches spend caps in Chore Mode.
+// RecordUsage accumulates observed usage in exact decimal rationals and latches
+// spend caps in Chore Mode.
 func (b *Breaker) RecordUsage(u Usage) {
+	b.recordSpend(u, usdToExactRat(u.EstimatedUSD))
+}
+
+func (b *Breaker) recordSpend(u Usage, exactUSD *big.Rat) {
 	if b == nil || b.mode == domain.RunModeCraft {
 		return
 	}
@@ -167,10 +191,13 @@ func (b *Breaker) RecordUsage(u Usage) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if u.EstimatedUSD > 0 {
-		b.spendUSD += u.EstimatedUSD
+	switch {
+	case math.IsInf(u.EstimatedUSD, 1) && b.maxSpend != nil:
+		b.spend.Set(b.maxSpend)
+	case exactUSD != nil:
+		b.spend.Add(b.spend, exactUSD)
 	}
-	if b.maxSpendUSD > 0 && b.spendUSD >= b.maxSpendUSD && !b.tripped {
+	if b.maxSpend != nil && b.spend.Cmp(b.maxSpend) >= 0 && !b.tripped {
 		b.tripped = true
 		b.trippedBy = "chore mode max_spend_usd exceeded"
 	}

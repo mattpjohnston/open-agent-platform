@@ -123,7 +123,7 @@ func TestSQLiteStoreLifecyclePersistenceAndSecurity(t *testing.T) {
 	}
 
 	// Verify transcript.jsonl contains 10 lines and zero secrets.
-	transcriptRaw, err := os.ReadFile(filepath.Join(stateDir, "runs", "run-1", "transcript.jsonl")) //nolint:gosec // test reading stateDir transcript (2026-12-09)
+	transcriptRaw, err := os.ReadFile(filepath.Join(stateDir, "runs", "run-1", "transcript.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -991,5 +991,68 @@ func TestGetMetricsSnapshotAtomicConsistency(t *testing.T) {
 			return
 		default:
 		}
+	}
+}
+
+func TestCreateWebhookRunsMultiKeyDeduplication(t *testing.T) {
+	t.Parallel()
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	makeRunJob := func(id string) ([]domain.Run, []store.QueuedJobRecord) {
+		return []domain.Run{{
+			ID:        id,
+			Mode:      domain.RunModeChore,
+			Status:    domain.RunStatusPending,
+			Repo:      "org/repo",
+			Harness:   "exec",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}}, []store.QueuedJobRecord{{
+			RunID:      id,
+			Mode:       domain.RunModeChore,
+			Repo:       "org/repo",
+			Harness:    "exec",
+			Command:    []string{"true"},
+			State:      "queued",
+			EnqueuedAt: now,
+		}}
+	}
+
+	runs1, jobs1 := makeRunJob("run-wh-1")
+	accepted, err := st.CreateWebhookRuns(ctx, "github", "ghd-key-a", now, runs1, jobs1, "gh-body-a")
+	if err != nil || !accepted {
+		t.Fatalf("first CreateWebhookRuns failed: accepted=%v err=%v", accepted, err)
+	}
+
+	// Same delivery key with different body key must fail and roll back without burning gh-body-b!
+	runs2, jobs2 := makeRunJob("run-wh-2")
+	accepted2, err := st.CreateWebhookRuns(ctx, "github", "ghd-key-a", now, runs2, jobs2, "gh-body-b")
+	if err != nil || accepted2 {
+		t.Fatalf("expected duplicate delivery key to be rejected, accepted=%v err=%v", accepted2, err)
+	}
+
+	// Different delivery key with same body key must fail and roll back without burning ghd-key-b!
+	runs3, jobs3 := makeRunJob("run-wh-3")
+	accepted3, err := st.CreateWebhookRuns(ctx, "github", "ghd-key-b", now, runs3, jobs3, "gh-body-a")
+	if err != nil || accepted3 {
+		t.Fatalf("expected duplicate body key to be rejected, accepted=%v err=%v", accepted3, err)
+	}
+
+	// Neither ghd-key-b nor gh-body-b was burned by rolled-back attempts, so a fresh delivery succeeds.
+	runs4, jobs4 := makeRunJob("run-wh-4")
+	accepted4, err := st.CreateWebhookRuns(ctx, "github", "ghd-key-b", now, runs4, jobs4, "gh-body-b")
+	if err != nil || !accepted4 {
+		t.Fatalf("expected unburned fresh pair to succeed, accepted=%v err=%v", accepted4, err)
+	}
+
+	listed, err := st.ListRuns(ctx, 10)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("expected strictly 2 persisted runs, got len=%d err=%v", len(listed), err)
 	}
 }

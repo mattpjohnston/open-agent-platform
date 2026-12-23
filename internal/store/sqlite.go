@@ -1257,7 +1257,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 
 // GetRun fetches one Run by ID, returning found=false if absent.
 func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || (!s.readOnly && s.db == nil) {
 		return domain.Run{}, false, security.InvalidInputError("store is not initialized")
 	}
 	if err := validateRunID(runID); err != nil {
@@ -1265,13 +1265,27 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 	}
 
 	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs WHERE id=?`
-	row := s.db.QueryRowContext(ctx, q, runID)
-	run, err := scanRun(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Run{}, false, nil
-	}
+	var (
+		run   domain.Run
+		found bool
+	)
+	err := s.withReadOnlyConn(ctx, false, func(db *sql.DB) error {
+		r, scanErr := scanRun(db.QueryRowContext(ctx, q, runID))
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return nil
+		}
+		if scanErr != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run record")
+		}
+		run = r
+		found = true
+		return nil
+	})
 	if err != nil {
-		return domain.Run{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run record")
+		return domain.Run{}, false, err
+	}
+	if !found {
+		return domain.Run{}, false, nil
 	}
 	if _, _, serr := s.checkRunSecrets(run); serr != nil {
 		return domain.Run{}, false, serr

@@ -54,6 +54,7 @@ type runOptions struct {
 	placeholderToken string
 	keepSandbox      bool
 	otlpEndpoint     string
+	resourceCeilings resourceCeilingFlags
 }
 
 type runResultInfo struct {
@@ -102,6 +103,7 @@ func newRunCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder bearer/key token")
 	cmd.Flags().BoolVar(&opts.keepSandbox, "keep-sandbox", false, "keep sandbox container/workspace after run completes")
 	cmd.Flags().StringVar(&opts.otlpEndpoint, "otlp-endpoint", "", "optional OpenTelemetry OTLP/HTTP trace endpoint (defaults to OAP_OTLP_ENDPOINT)")
+	bindResourceCeilingFlags(cmd, &opts.resourceCeilings)
 
 	return cmd
 }
@@ -128,6 +130,15 @@ func runExecuteCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, a
 }
 
 func runRemoteFleetCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions, args []string) error {
+	if hasAnyResourceCeilingFlags(cmd) {
+		return security.InvalidInputError("host resource ceiling flags apply to local runs and workers, not remote --server submissions")
+	}
+	if cmd.Flags().Changed("max-duration") || cmd.Flags().Changed("max-requests") || cmd.Flags().Changed("max-spend-usd") {
+		return security.InvalidInputError("chore limit flags (--max-duration, --max-requests, --max-spend-usd) apply to local runs and workers, not remote --server submissions")
+	}
+	if cmd.Flags().Changed("config") {
+		return security.InvalidInputError("--config applies to local runs and workers, not remote --server submissions")
+	}
 	token, err := readOptionalEnvToken(opts.tokenEnv)
 	if err != nil {
 		return err
@@ -384,6 +395,7 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		RunID:            runID,
 		RepoDir:          resolved.absRepo,
 		RepoConfig:       resolved.repoCfg,
+		ResourceCeilings: resolved.hostCeilings,
 		ProxySocketPath:  sockPath,
 		ShimBinaryPath:   resolved.shimBin,
 		PlaceholderToken: opts.placeholderToken,
@@ -396,6 +408,11 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 	if err != nil {
 		recordEvent(domain.Event{Type: "run.failed", Summary: "sandbox prepare failed"})
 		return finalizeFailure(domain.RunStatusFailed, "sandbox prepare failed", err)
+	}
+	effectiveCaps, err := domain.TightenSandboxResourceCaps(resolved.effectiveCaps, prepEnv.ResourceCaps)
+	if err != nil {
+		recordEvent(domain.Event{Type: "run.failed", Summary: "invalid prepared resource caps"})
+		return finalizeFailure(domain.RunStatusFailed, "invalid prepared resource caps", err)
 	}
 
 	inst, err := resolved.runner.Start(runCtx, prepEnv)
@@ -471,14 +488,20 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		patch, verifyState, diffErr = sandbox.ExtractDiffAndCaptureVerifyIntegrity(context.Background(), resolved.runner, inst, willVerify)
 	}
 	if willVerify && diffErr == nil {
-		vCode, vErr := runSandboxVerify(runCtx, cmd, rootOpts, resolved.runner, inst, runID, resolved.verifyCmd, backstop, canary, recordEvent)
+		vCode, vErr := runSandboxVerify(runCtx, cmd, rootOpts, resolved.runner, inst, runID, resolved.verifyCmd, effectiveCaps.VerifyTimeout, backstop, canary, recordEvent)
 		if vErr != nil {
 			sessErr = vErr
-			verifyFailureSummary = "verification failed"
+			if errors.Is(vErr, security.ErrVerifyFailed) && strings.Contains(vErr.Error(), "timed out") {
+				verifyFailureSummary = "verification timed out"
+			} else {
+				verifyFailureSummary = "verification failed"
+			}
 		}
 		if vCode != 0 {
 			exitCode = vCode
-			verifyFailureSummary = "verification failed"
+			if verifyFailureSummary == "" {
+				verifyFailureSummary = "verification failed"
+			}
 		}
 		postErr := sandbox.VerifyPostVerifyWorkspace(context.Background(), resolved.runner, inst, verifyState, sessErr == nil && exitCode == 0)
 		if postErr != nil {
@@ -632,15 +655,17 @@ func usageTelemetryFields(u *domain.UsageSummary) (provider, model string, inTok
 }
 
 type resolvedRunSetup struct {
-	absRepo   string
-	stateDir  string
-	mode      domain.RunMode
-	breaker   *proxy.Breaker
-	repoCfg   domain.RepoConfig
-	verifyCmd string
-	runner    sandbox.Runner
-	adapter   harness.Adapter
-	shimBin   string
+	absRepo       string
+	stateDir      string
+	mode          domain.RunMode
+	breaker       *proxy.Breaker
+	repoCfg       domain.RepoConfig
+	hostCeilings  domain.SandboxResourceCaps
+	effectiveCaps domain.SandboxResourceCaps
+	verifyCmd     string
+	runner        sandbox.Runner
+	adapter       harness.Adapter
+	shimBin       string
 }
 
 func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.SecretBackstop) (resolvedRunSetup, error) {
@@ -714,13 +739,25 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	if err := repoCfg.Validate(); err != nil {
 		return resolvedRunSetup{}, err
 	}
+	hostCeilings, err := resolveResourceCeilings(cmd, opts.resourceCeilings)
+	if err != nil {
+		return resolvedRunSetup{}, err
+	}
+	repoCaps, err := repoCfg.ResourceCaps()
+	if err != nil {
+		return resolvedRunSetup{}, security.InvalidInputError("invalid repo sandbox resource caps")
+	}
+	effectiveCaps, err := domain.TightenSandboxResourceCaps(hostCeilings, repoCaps)
+	if err != nil {
+		return resolvedRunSetup{}, security.InvalidInputError("invalid sandbox resource caps")
+	}
 
 	hReg := harness.DefaultRegistry()
 	adapter, ok := hReg.Get(harnessName)
 	if !ok {
 		return resolvedRunSetup{}, security.InvalidInputError("unknown harness adapter")
 	}
-	runner, shimBin, err := resolveSandboxRunner(opts.runnerName, opts.runnerCmd)
+	runner, shimBin, err := resolveSandboxRunner(opts.runnerName, opts.runnerCmd, hostCeilings)
 	if err != nil {
 		return resolvedRunSetup{}, err
 	}
@@ -739,15 +776,17 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	stateDir = absStateDir
 
 	return resolvedRunSetup{
-		absRepo:   absRepo,
-		stateDir:  stateDir,
-		mode:      mode,
-		breaker:   breaker,
-		repoCfg:   repoCfg,
-		verifyCmd: verifyCmd,
-		runner:    runner,
-		adapter:   adapter,
-		shimBin:   shimBin,
+		absRepo:       absRepo,
+		stateDir:      stateDir,
+		mode:          mode,
+		breaker:       breaker,
+		repoCfg:       repoCfg,
+		hostCeilings:  hostCeilings,
+		effectiveCaps: effectiveCaps,
+		verifyCmd:     verifyCmd,
+		runner:        runner,
+		adapter:       adapter,
+		shimBin:       shimBin,
 	}, nil
 }
 
@@ -794,7 +833,7 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 		return "", nil, err
 	}
 
-	reg, mcpProxy, _, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
+	reg, mcpProxy, _, pricingEstimator, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
 		return "", nil, err
@@ -805,6 +844,7 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 		Registry:         reg,
 		PlaceholderToken: opts.placeholderToken,
 		Breaker:          setup.breaker,
+		PricingEstimator: pricingEstimator,
 		AuditLog:         auditLog,
 		Backstop:         backstop,
 		MCP:              mcpProxy,
@@ -998,6 +1038,7 @@ func runSandboxVerify(
 	inst *sandbox.Instance,
 	runID string,
 	verifyCmd string,
+	verifyTimeout time.Duration,
 	backstop *security.SecretBackstop,
 	canary *security.Canary,
 	recordEvent func(domain.Event),
@@ -1005,9 +1046,15 @@ func runSandboxVerify(
 	if err := backstop.Check([]byte(verifyCmd)); err != nil {
 		return 1, err
 	}
+	verifyCtx := ctx
+	if verifyTimeout > 0 {
+		var cancel context.CancelFunc
+		verifyCtx, cancel = context.WithTimeout(ctx, verifyTimeout)
+		defer cancel()
+	}
 	execAdapter := &harness.ExecAdapter{}
 	recordEvent(domain.Event{Type: "verify.started", Summary: "running post-execution verification"})
-	sess, err := execAdapter.Start(ctx, harness.StartConfig{
+	sess, err := execAdapter.Start(verifyCtx, harness.StartConfig{
 		RunID:    runID,
 		Runner:   runner,
 		Instance: inst,
@@ -1019,6 +1066,14 @@ func runSandboxVerify(
 		return 1, err
 	}
 	code, werr := drainHarnessSession(cmd, rootOpts, execAdapter, sess, recordEvent)
+	if verifyTimeout > 0 && errors.Is(verifyCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		recordEvent(domain.Event{
+			Type:     "verify.finished",
+			Summary:  "verification timed out",
+			Metadata: map[string]string{"exit_code": "124"},
+		})
+		return 124, security.VerifyFailedError("verification command timed out")
+	}
 	recordEvent(domain.Event{
 		Type:     "verify.finished",
 		Summary:  fmt.Sprintf("verification exited with code %d", code),
@@ -1078,9 +1133,9 @@ func generateRunID() (string, error) {
 	return "run-" + hex.EncodeToString(buf), nil
 }
 
-func resolveSandboxRunner(runnerName string, runnerCmd []string) (sandbox.Runner, string, error) {
+func resolveSandboxRunner(runnerName string, runnerCmd []string, hostCeilings domain.SandboxResourceCaps) (sandbox.Runner, string, error) {
 	sReg := sandbox.NewRegistry()
-	if err := sReg.Register(&sandbox.DockerRunner{DefaultImage: "alpine:latest"}); err != nil {
+	if err := sReg.Register(&sandbox.DockerRunner{DefaultImage: "alpine:latest", ResourceCeilings: hostCeilings}); err != nil {
 		return nil, "", err
 	}
 	if err := sReg.Register(&sandbox.DirectRunner{}); err != nil {

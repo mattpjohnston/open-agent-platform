@@ -356,12 +356,18 @@ func TestPublicationValidateReceiptTargets(t *testing.T) {
 		{"local-pr", func(p *Publication) { p.PRURL = "local://pr/1" }},
 		{"local-plugin-pr", func(p *Publication) { p.PRURL = "local://plugin-pr/7" }},
 		{"loopback-http-pr", func(p *Publication) { p.PRURL = "http://127.0.0.1:8080/pr/1" }},
+		{"http-api-base", func(p *Publication) { p.APIBaseURL = "http://127.0.0.1:8080/api" }},
 		{"file-remote", func(p *Publication) { p.Remote = "file:///tmp/repo.git" }},
 		{"local-path-hash", func(p *Publication) { p.Remote = "/tmp/repo#1.git"; p.Repo = "/tmp/repo#1.git" }},
 		{"local-path-query", func(p *Publication) { p.Remote = "./repo?1.git" }},
+		{"parent-local-path-helper-chars", func(p *Publication) { p.Remote = "../dir::repo?1.git" }},
+		{"rel-subdir-helper-after-slash", func(p *Publication) { p.Remote = "org/repo::tag.git" }},
 		{"scp-remote", func(p *Publication) { p.Remote = "git@github.com:org/repo.git" }},
+		{"slash-before-at-colon", func(p *Publication) { p.Remote = "dir/a:b@c.git" }},
+		{"at-zero-no-colon-before", func(p *Publication) { p.Remote = "@host:org/repo.git" }},
+		{"colon-at-zero-allowed-in-path", func(p *Publication) { p.Remote = "org/repo@v1:2" }},
 		{"valid-canon", func(p *Publication) {
-			p.CanonicalTarget = "api=https://api.github.com|remote=https://github.com/org/repo.git|repo=org/repo"
+			p.CanonicalTarget = "api=https://api.github.com| |remote=https://github.com/org/repo.git|repo=org/repo|https://github.com/org/repo.git"
 		}},
 		{"canon-local-path-hash", func(p *Publication) {
 			p.CanonicalTarget = "remote=/tmp/repo#1.git|repo=/tmp/repo#1.git"
@@ -382,11 +388,22 @@ func TestPublicationValidateReceiptTargets(t *testing.T) {
 		{"https-empty-host-pr", func(p *Publication) { p.PRURL = "https://:443/pr/1" }},
 		{"cred-pr-url", func(p *Publication) { p.PRURL = "https://user:abc@host/pr/1" }},
 		{"empty-host-api", func(p *Publication) { p.APIBaseURL = "https://:443/api" }},
+		{"ftp-api-scheme", func(p *Publication) { p.APIBaseURL = "ftp://api.example.com" }},
 		{"empty-host-ssh", func(p *Publication) { p.Remote = "ssh://:22/repo.git" }},
 		{"empty-host-file", func(p *Publication) { p.Remote = "file://:123/tmp/repo.git" }},
+		{"scp-embedded-cred", func(p *Publication) { p.Remote = "user:pass@github.com:org/repo.git" }},
+		{"scp-leading-colon-cred", func(p *Publication) { p.Remote = ":pass@github.com/org/repo.git" }},
 		{"helper-remote", func(p *Publication) { p.Remote = "ext::sh -c id" }},
+		{"helper-remote-at-zero", func(p *Publication) { p.Remote = "::sh -c id" }},
+		{"helper-before-slash", func(p *Publication) { p.Remote = "ext::sh/foo" }},
 		{"canon-empty-host-api", func(p *Publication) {
 			p.CanonicalTarget = "api=https://:443/api|remote=https://github.com/org/repo.git"
+		}},
+		{"canon-bad-remote", func(p *Publication) {
+			p.CanonicalTarget = "remote=ext::sh -c id"
+		}},
+		{"canon-bad-bare", func(p *Publication) {
+			p.CanonicalTarget = "https://user:pass@github.com/org/repo.git"
 		}},
 		{"pr-query-sig", func(p *Publication) { p.PRURL = "https://host/pr/1?sig=abc" }},
 		{"pr-force-query", func(p *Publication) { p.PRURL = "https://host/pr/1?" }},
