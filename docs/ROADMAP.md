@@ -58,6 +58,7 @@ Work is sequenced by evidence gates so interactive sessions, pairing, and the na
 - Frozen `oap.plugin.v1`, HTTP/WS/Worker/Pairing protocol, and SQLite migration compatibility guarantees.
 - Self-hosted VPC Enterprise governance pack & frozen zero-source-code cloud control plane boundary (`#108`): Team Spaces & visibility RBAC, SAML 2.0 + SCIM 2.0, signed org policy locks (with Z3 proofs), SIEM/audit compliance bundles (with optional Latis CBOM/PQC & ProofRig `run-record/v1` plugins), pragmatic reverse-proxy Portals, and optional PostgreSQL HA while preserving Apache-2.0 single-binary self-hosting at **$0/min self-hosted compute markup** and **0% BYOK markup**.
 - Reproducible agentic benchmark suite on real repositories and updated `README.md` onboarding centered on verified `oap craft` sessions.
+- Unified distribution and signing. Tagged releases emit `SHA256SUMS.txt` and `release-manifest.json`, install via `install.sh` and `mattpjohnston/homebrew-tap` (auto-updated when `HOMEBREW_TAP_TOKEN` is set). Paid signing (Apple Developer ID notarization on macOS and Microsoft Trusted Signing on Windows, covering the CLI and planned M10 Tauri shell) is tracked in the milestone roadmap.
 
 ## Preserved hard invariants
 

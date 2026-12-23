@@ -10,7 +10,18 @@ Open Agent Platform runs coding agent harnesses inside credential-free sandboxes
 
 ## Install
 
-Download the `v0.5.0` release tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mattpjohnston/open-agent-platform/releases), then verify checksums before installing. Note that `v0.5.0` does not yet include the unreleased `oap show` command, `oap logs --after-seq`, positional `oap steer <run-id> <message>`, updated `oap runs` columns, or bundled Paper Mono; build from source below to use those features.
+Install with Homebrew (macOS and Linux, arm64 and x86-64) or the checksum-verified installer script.
+
+```sh
+brew tap mattpjohnston/tap
+brew install mattpjohnston/tap/oap
+```
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mattpjohnston/open-agent-platform/main/install.sh | sh
+```
+
+Or download the `v0.5.0` release tarball and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mattpjohnston/open-agent-platform/releases), then verify checksums before installing. Note that `v0.5.0` does not yet include the unreleased `oap show` command, `oap logs --after-seq`, positional `oap steer <run-id> <message>`, updated `oap runs` columns, or bundled Paper Mono; build from source below to use those features.
 
 On Linux (`ARCH=amd64` or `ARCH=arm64`):
 
