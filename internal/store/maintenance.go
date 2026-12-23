@@ -25,6 +25,9 @@ var requiredSQLiteTablesV5 = []string{
 	"auth_revocations",
 	"bench_reports",
 	"bench_variant_diffs",
+	"craft_checkpoints",
+	"craft_entries",
+	"craft_sessions",
 	"diffs",
 	"events",
 	"gates",
@@ -50,6 +53,20 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 	},
 	"bench_variant_diffs": {
 		"bench_id", "variant", "patch", "updated_at_ns",
+	},
+	"craft_checkpoints": {
+		"id", "session_id", "entry_id", "base_commit", "diff_sha256",
+		"diff_bytes", "patch", "verify_status", "stagnation_fp", "created_at",
+	},
+	"craft_entries": {
+		"id", "session_id", "parent_id", "seq", "kind",
+		"payload_json", "context_edit_target_id", "created_at",
+	},
+	"craft_sessions": {
+		"id", "repo_root", "base_commit", "mode", "harness", "model",
+		"billing_source", "status", "head_entry_id", "worktree_path",
+		"native_session_id", "source_session_id", "source_entry_id",
+		"created_at", "updated_at",
 	},
 	"diffs": {
 		"run_id", "patch", "updated_at_ns",
@@ -334,6 +351,9 @@ func (s *SQLiteStore) DBStatus(ctx context.Context) (DBStatusReport, error) {
 			{"queued_jobs", `SELECT COUNT(*) FROM queued_jobs`},
 			{"run_snapshots", `SELECT COUNT(*) FROM run_snapshots`},
 			{"auth_revocations", `SELECT COUNT(*) FROM auth_revocations`},
+			{"craft_sessions", `SELECT COUNT(*) FROM craft_sessions`},
+			{"craft_entries", `SELECT COUNT(*) FROM craft_entries`},
+			{"craft_checkpoints", `SELECT COUNT(*) FROM craft_checkpoints`},
 		}
 		for _, tq := range tableQueries {
 			if !existingTables[tq.name] {

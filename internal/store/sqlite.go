@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 7
+	currentSQLiteSchemaVersion = 8
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -258,6 +258,54 @@ CREATE TABLE IF NOT EXISTS worker_states (
 CREATE INDEX IF NOT EXISTS idx_runs_status_created ON runs(status, created_at_ns DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_mode_created ON runs(mode, created_at_ns DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_repo_created ON runs(repo, created_at_ns DESC, id DESC);
+`
+
+	sqliteMigrationV8 = `
+CREATE TABLE IF NOT EXISTS craft_sessions (
+	id TEXT PRIMARY KEY,
+	repo_root TEXT NOT NULL,
+	base_commit TEXT NOT NULL,
+	mode TEXT NOT NULL,
+	harness TEXT NOT NULL,
+	model TEXT NOT NULL DEFAULT '',
+	billing_source TEXT NOT NULL,
+	status TEXT NOT NULL,
+	head_entry_id TEXT NOT NULL DEFAULT '',
+	worktree_path TEXT NOT NULL DEFAULT '',
+	native_session_id TEXT NOT NULL DEFAULT '',
+	source_session_id TEXT NOT NULL DEFAULT '',
+	source_entry_id TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_craft_sessions_updated ON craft_sessions(updated_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS craft_entries (
+	id TEXT NOT NULL,
+	session_id TEXT NOT NULL REFERENCES craft_sessions(id) ON DELETE CASCADE,
+	parent_id TEXT NOT NULL DEFAULT '',
+	seq INTEGER NOT NULL,
+	kind TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	context_edit_target_id TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (session_id, id),
+	UNIQUE (session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_craft_entries_session_seq ON craft_entries(session_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_craft_entries_parent ON craft_entries(session_id, parent_id);
+CREATE TABLE IF NOT EXISTS craft_checkpoints (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL REFERENCES craft_sessions(id) ON DELETE CASCADE,
+	entry_id TEXT NOT NULL,
+	base_commit TEXT NOT NULL,
+	diff_sha256 TEXT NOT NULL,
+	diff_bytes INTEGER NOT NULL,
+	patch BLOB NOT NULL DEFAULT x'',
+	verify_status TEXT NOT NULL,
+	stagnation_fp TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_craft_checkpoints_session_created ON craft_checkpoints(session_id, created_at DESC, id DESC);
 `
 )
 
@@ -711,6 +759,15 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 			return true, err
 		}
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 7`); err != nil {
+			return true, err
+		}
+		userVersion = 7
+	}
+	if userVersion < 8 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV8); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 8`); err != nil {
 			return true, err
 		}
 	}

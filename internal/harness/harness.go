@@ -28,15 +28,18 @@ const (
 
 // StartConfig configures a harness session inside an already-started sandbox Instance.
 type StartConfig struct {
-	RunID       string
-	Runner      sandbox.Runner
-	Instance    *sandbox.Instance
-	Command     []string
-	Prompt      string
-	Env         []string
-	Interactive bool
-	Backstop    *security.SecretBackstop
-	Canary      *security.Canary
+	RunID           string
+	Runner          sandbox.Runner
+	Instance        *sandbox.Instance
+	Command         []string
+	Prompt          string
+	Env             []string
+	Interactive     bool
+	WorkDir         string
+	ResumeSessionID string
+	OnPermission    PermissionMediator
+	Backstop        *security.SecretBackstop
+	Canary          *security.Canary
 }
 
 // Adapter starts and controls one agent protocol inside a sandbox Instance.

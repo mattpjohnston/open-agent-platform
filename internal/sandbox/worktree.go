@@ -57,6 +57,87 @@ func CreateSnapshot(ctx context.Context, runID, repoDir, workRoot string) (*Snap
 	return createSnapshotAtRef(ctx, runID, repoDir, "HEAD", workRoot)
 }
 
+// CreateSnapshotAtCommit exports the specified commit ref of repoDir into an
+// isolated host-trusted Snapshot without copying host remotes, hooks, or credentials.
+func CreateSnapshotAtCommit(ctx context.Context, runID, repoDir, ref, workRoot string) (*Snapshot, error) {
+	return createSnapshotForRef(ctx, runID, repoDir, ref, workRoot)
+}
+
+// OpenExistingSnapshot re-attaches to a previously created host-owned Snapshot root
+// directory after verifying base, hostgit, and work subdirectories are real non-symlink dirs.
+// Returns os.ErrNotExist when the snapshot directory has been removed so callers can
+// distinguish missing ephemeral workspaces from symlink/security violations.
+func OpenExistingSnapshot(rootDir string) (*Snapshot, error) {
+	cleanRoot := filepath.Clean(strings.TrimSpace(rootDir))
+	if cleanRoot == "" || cleanRoot == "." {
+		return nil, security.InvalidInputError("snapshot root directory must not be empty")
+	}
+	snap := &Snapshot{
+		RootDir:    cleanRoot,
+		BaseDir:    filepath.Join(cleanRoot, "base"),
+		HostGitDir: filepath.Join(cleanRoot, "hostgit"),
+		WorkDir:    filepath.Join(cleanRoot, "work"),
+	}
+	for _, dir := range []string{snap.RootDir, snap.BaseDir, snap.HostGitDir, snap.WorkDir} {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, os.ErrNotExist
+			}
+			return nil, security.SymlinkBlockedError("snapshot directory unreadable")
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, security.SymlinkBlockedError("snapshot directory is a symlink or non-directory")
+		}
+	}
+	return snap, nil
+}
+
+// ApplyPatchToSnapshot validates patch paths and applies a verified unified diff cleanly
+// onto snap.WorkDir using a host-private isolated GIT_DIR (never reading untrusted WorkDir/.git)
+// without modifying snap.BaseDir or snap.HostGitDir.
+func ApplyPatchToSnapshot(ctx context.Context, snap *Snapshot, patch []byte) error {
+	if snap == nil || strings.TrimSpace(snap.WorkDir) == "" || strings.TrimSpace(snap.RootDir) == "" {
+		return security.InvalidInputError("sandbox snapshot is not initialized")
+	}
+	if len(patch) == 0 {
+		return nil
+	}
+	if _, err := security.ExtractSafeDiffFiles(string(patch)); err != nil {
+		return err
+	}
+	if err := VerifyCleanWorkspaceTree(snap.WorkDir); err != nil {
+		return err
+	}
+	tmpGitDir, err := os.MkdirTemp(snap.RootDir, "applygit-")
+	if err != nil {
+		return security.InvalidInputError("cannot create isolated git dir for patch apply")
+	}
+	defer func() { _ = os.RemoveAll(tmpGitDir) }()
+
+	applyEnv := []string{
+		"GIT_DIR=" + tmpGitDir,
+		"GIT_WORK_TREE=" + snap.WorkDir,
+	}
+	if _, err := runIsolatedGit(ctx, applyEnv, "init", "-q"); err != nil {
+		return security.InvalidInputError("cannot initialize isolated git metadata for patch apply")
+	}
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "apply", "--binary", "--whitespace=nowarn", "-") //nolint:gosec // isolated git apply using host-private GIT_DIR (2026-12-23)
+	cmd.Dir = snap.WorkDir
+	cmd.Env = append(isolatedGitEnv(), applyEnv...)
+	cmd.Stdin = bytes.NewReader(patch)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return security.UpstreamFailedError("failed to apply verified diff onto snapshot")
+	}
+	if err := security.VerifyWorkspaceNoSymlinkEscape(snap.WorkDir); err != nil {
+		return err
+	}
+	return VerifyCleanWorkspaceTree(snap.WorkDir)
+}
+
 func createSnapshotForRef(ctx context.Context, runID, repoDir, ref, workRoot string) (*Snapshot, error) {
 	if strings.TrimSpace(ref) == "" {
 		return CreateSnapshot(ctx, runID, repoDir, workRoot)

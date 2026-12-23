@@ -161,3 +161,30 @@ Both persistent-process harnesses (`claude` `stream-json`, `opencode acp`, `code
 - Validate `opencode acp` `session/load` + `session/prompt` round-trip using a local loopback provider stub (zero external API calls).
 - Confirm `internal/proxy/shim.go` and Codex config changes needed so `codex` routes strictly through `oap proxy` (`CODEX_API_KEY`, explicit provider base URL, WebSocket `/v1/responses` handling or forced HTTP over the existing `POST /v1/responses` allowlist, and disabling remote model-list fetches) before adding Codex to M10.
 - Verify how `oap craft` terminal output handles live streaming, `Ctrl+C` turn interrupt (without killing the session), and clean diff summaries.
+
+## 5. Addendum — `pi --mode rpc`, `freehand acp`, and `#105` Host-Brain / Sandbox-Hands Baseline
+
+The M10 implementation (`#104`) extends the Day 1 harness contract with two additional Tier-1 protocol targets and locks the interface boundary for the upcoming `#105` native reference engine:
+
+### 5.1 Pi (`pi --mode rpc`)
+
+- **Wire framing:** Strict LF-only (`0x0A`) JSONL over stdin/stdout. Unlike JavaScript or Unicode-aware line splitters, the Go adapter (`internal/harness/pi.go`) reads via `bufio.Reader.ReadSlice('\n')` so literal UTF-8 `U+2028` (Line Separator) and `U+2029` (Paragraph Separator) characters embedded inside model outputs or code snippets stay intact inside a single JSONL frame.
+- **Control mapping:** `CraftSessionHandle` maps `RunTurn` → `{"type":"prompt"}`, `Steer` → `{"type":"steer"}`, `Queue` → `{"type":"follow_up"}`, `Interrupt` → `{"type":"abort"}`, and turn completion on `agent_settled` (with `agent_end` fallback), while scanning every line with `SecretBackstop` and `Canary`.
+- **Non-destructive `ContextEdit`:** OAP adopts Pi v1.11's branch-relative `ContextEdit` semantics directly in host SQLite (`craft_entries` schema v8, `kind="context_edit"` with `context_edit_target_id`). Raw persisted rows are strictly append-only and never mutated; `GetCraftBranch` computes branch-relative `omit`/`replace` projections on read without altering sibling branches or audit history (proved in `formal/smt/craft_session.smt2`).
+
+### 5.2 FreeHand (`freehand acp`) and Upgraded ACP (`opencode`, `copilot`, `agy`)
+
+- `internal/harness/acp.go` and `internal/harness/acp_craft.go` upgrade ACP with:
+  1. **Real workspace `cwd`** (replacing hardcoded `"."`),
+  2. **Optional `session/load` resume** when `initialize` advertises `agentCapabilities.loadSession: true` (falling back cleanly to `session/new` otherwise),
+  3. **Mid-turn steering** via `_meta.steering: true` when advertised, and
+  4. **Explicit host permission mediation** (`session/request_permission` routed through `CraftOpenConfig.OnPermission`, deterministic `PreToolUse` `exit 2` hooks, and fail-closed read-only enforcement).
+- Because FreeHand (`freehand acp`) ships without built-in sandbox permissions or host approval gates, running it through `ACPCraftHarness` + Mode B (`Vault Sandbox` `--network none` + `oap proxy`) restores OS-level containment, host-extracted diffs, and fail-closed permission mediation without adding prompt bloat.
+
+### 5.3 `#105` Host-Brain / Sandbox-Hands Baseline Interface
+
+Issue `#105` (`internal/nativeagent`, `--harness native`) plugs directly into the exact same `harness.CraftHarness` / `harness.CraftSessionHandle` contract and SQLite v8 `craft_sessions` / `craft_entries` / `craft_checkpoints` schema shipped in `#104`:
+
+- **Host brain (trusted Go binary):** Owns provider HTTP clients (via `internal/proxy` + `SecretBackstop` + `Canary`), dual capability-aware profiles (`frontier` 2-tool `bash` + `context_edit` vs. `assisted` 4-tool + threshold compaction), live cost/cache metering, and append-only `context_edit` entries in host SQLite.
+- **Sandbox hands (`oap-execd` inside existing static `oap shim`):** Executes shell commands and deferred `oap-mcp search|call` strictly inside the `--network none` container with zero Node/Python container dependencies and zero API keys crossing the sandbox boundary.
+- **Empirical gate:** Because `--harness native` implements `harness.CraftHarness`, `oap bench` compares it head-to-head against BYO `claude`, `codex`, `pi`, and `acp` (`opencode`/`freehand acp`) under identical `BaseCommit`, offline verification, and ProofRig `PR-01..03` held-out fault suites.

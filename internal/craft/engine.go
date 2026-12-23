@@ -1,0 +1,1599 @@
+package craft
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/harness"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
+)
+
+const (
+	defaultMaxRepairTurns = 3
+	maxReviewRounds       = 2
+	maxReviewDiffBytes    = 32 * 1024
+)
+
+// Engine coordinates persistent tree-structured Craft sessions, offline verify-and-repair,
+// deterministic lifecycle hooks, curated /handoff, and bounded cross-family review.
+type Engine struct {
+	Store         store.Store
+	Harnesses     *harness.CraftRegistry
+	VerifyRunner  sandbox.Runner
+	SandboxRunner sandbox.Runner
+	StateDir      string
+	Backstop      *security.SecretBackstop
+	Canary        *security.Canary
+	Hooks         HookConfig
+	EventSink     func(domain.Event)
+	Now           func() time.Time
+
+	eventMu sync.Mutex
+}
+
+// StartRequest configures starting a new Craft session.
+type StartRequest struct {
+	RepoDir        string
+	Goal           string
+	Mode           domain.CraftTrustMode
+	HarnessName    string
+	HarnessCommand []string
+	HarnessEnv     []string
+	Model          string
+	BillingSource  string
+	VerifyCommand  string
+	SkipVerify     bool
+	MaxRepairTurns int
+	VerifyTimeout  time.Duration
+	ReviewHarness  string
+	ReviewCommand  []string
+	ReviewEnv      []string
+	ReviewModel    string
+	ProxySocket    string
+	ShimBinary     string
+	Placeholder    string
+	OnPermission   harness.PermissionMediator
+	PermissionMode string
+}
+
+// ResumeRequest configures continuing an existing persistent Craft session.
+type ResumeRequest struct {
+	SessionID      string
+	Prompt         string
+	HarnessName    string
+	HarnessCommand []string
+	HarnessEnv     []string
+	Model          string
+	VerifyCommand  string
+	SkipVerify     bool
+	MaxRepairTurns int
+	VerifyTimeout  time.Duration
+	ReviewHarness  string
+	ReviewCommand  []string
+	ReviewEnv      []string
+	ReviewModel    string
+	ProxySocket    string
+	ShimBinary     string
+	Placeholder    string
+	OnPermission   harness.PermissionMediator
+	PermissionMode string
+}
+
+// HandoffRequest configures distilling a Craft session into a curated fresh session.
+type HandoffRequest struct {
+	SourceSessionID string
+	Goal            string
+	TargetHarness   string
+	TargetModel     string
+	TargetMode      domain.CraftTrustMode
+	BillingSource   string
+}
+
+// ReviewSummary summarizes the bounded cross-family read-only review loop.
+type ReviewSummary struct {
+	Harness  string   `json:"harness,omitempty"`
+	Model    string   `json:"model,omitempty"`
+	Rounds   int      `json:"rounds"`
+	Clean    bool     `json:"clean"`
+	Findings []string `json:"findings,omitempty"`
+}
+
+// RunOutcome summarizes the result of a Craft Start or Resume invocation.
+type RunOutcome struct {
+	Session       domain.CraftSession      `json:"session"`
+	TrustHeader   string                   `json:"trust_header"`
+	VerifyCommand string                   `json:"verify_command,omitempty"`
+	VerifyStatus  domain.CraftVerifyStatus `json:"verify_status"`
+	TurnsExecuted int                      `json:"turns_executed"`
+	RepairTurns   int                      `json:"repair_turns"`
+	DiffSHA256    string                   `json:"diff_sha256,omitempty"`
+	DiffBytes     int                      `json:"diff_bytes"`
+	StagnationFP  string                   `json:"stagnation_fp,omitempty"`
+	HookBlocked   bool                     `json:"hook_blocked,omitempty"`
+	HookReason    string                   `json:"hook_reason,omitempty"`
+	Review        *ReviewSummary           `json:"review,omitempty"`
+	Checkpoints   []domain.CraftCheckpoint `json:"checkpoints,omitempty"`
+}
+
+// HandoffOutcome summarizes a newly created curated /handoff session.
+type HandoffOutcome struct {
+	SourceSessionID string                   `json:"source_session_id"`
+	SourceEntryID   string                   `json:"source_entry_id,omitempty"`
+	Session         domain.CraftSession      `json:"session"`
+	HandoffEntry    domain.CraftEntry        `json:"handoff_entry"`
+	ChangedFiles    []string                 `json:"changed_files,omitempty"`
+	DiffSHA256      string                   `json:"diff_sha256,omitempty"`
+	DiffBytes       int                      `json:"diff_bytes"`
+	VerifyStatus    domain.CraftVerifyStatus `json:"verify_status"`
+}
+
+func (e *Engine) now() time.Time {
+	if e != nil && e.Now != nil {
+		return e.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (e *Engine) backstop() *security.SecretBackstop {
+	if e != nil && e.Backstop != nil {
+		return e.Backstop
+	}
+	return security.NewSecretBackstop()
+}
+
+func (e *Engine) registry() *harness.CraftRegistry {
+	if e != nil && e.Harnesses != nil {
+		return e.Harnesses
+	}
+	return harness.DefaultCraftRegistry()
+}
+
+func (e *Engine) verifyRunner() sandbox.Runner {
+	if e != nil && e.VerifyRunner != nil {
+		return e.VerifyRunner
+	}
+	return &sandbox.DirectRunner{DisableSignalForwarding: true}
+}
+
+func (e *Engine) emitEvent(ev domain.Event) {
+	if e == nil || e.EventSink == nil {
+		return
+	}
+	e.eventMu.Lock()
+	defer e.eventMu.Unlock()
+	e.EventSink(ev)
+}
+
+func newCraftID(prefix string) (string, error) {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", security.InvalidInputError("cannot generate craft identifier")
+	}
+	return prefix + "-" + hex.EncodeToString(b[:]), nil
+}
+
+func (e *Engine) workRootForSession(sessionID string) string {
+	if strings.TrimSpace(e.StateDir) != "" {
+		return filepath.Join(e.StateDir, "craft", sessionID)
+	}
+	return filepath.Join(os.TempDir(), "oap-craft", sessionID)
+}
+
+func snapshotRootFromWorktree(worktreePath string) string {
+	trimmed := strings.TrimSpace(worktreePath)
+	if trimmed == "" {
+		return ""
+	}
+	if filepath.Base(trimmed) == "work" {
+		return filepath.Dir(trimmed)
+	}
+	return trimmed
+}
+
+// latestBranchCheckpoint finds the newest non-blocked checkpoint whose EntryID lies on
+// leafEntryID's active ancestor chain so abandoned/rewound branches and blocked diffs
+// never leak into Resume, Fork, Rewind, Handoff, or RunPrePublish.
+func (e *Engine) latestBranchCheckpoint(ctx context.Context, sessionID, leafEntryID string) (domain.CraftCheckpoint, bool, error) {
+	if strings.TrimSpace(leafEntryID) == "" {
+		return domain.CraftCheckpoint{}, false, nil
+	}
+	rawEntries, err := e.Store.ListCraftEntries(ctx, sessionID)
+	if err != nil {
+		return domain.CraftCheckpoint{}, false, err
+	}
+	byID := make(map[string]domain.CraftEntry, len(rawEntries))
+	for _, entry := range rawEntries {
+		byID[entry.ID] = entry
+	}
+	ancestors := make(map[string]bool, len(rawEntries))
+	cur := leafEntryID
+	for cur != "" {
+		if ancestors[cur] {
+			return domain.CraftCheckpoint{}, false, security.InvalidInputError("craft entry parent chain contains a cycle")
+		}
+		entry, ok := byID[cur]
+		if !ok {
+			return domain.CraftCheckpoint{}, false, security.InvalidInputError("craft entry not found in session")
+		}
+		ancestors[cur] = true
+		cur = entry.ParentID
+	}
+
+	cps, err := e.Store.ListCraftCheckpoints(ctx, sessionID)
+	if err != nil {
+		return domain.CraftCheckpoint{}, false, err
+	}
+	for _, cp := range cps {
+		if ancestors[cp.EntryID] && cp.VerifyStatus != domain.CraftVerifyBlocked {
+			return cp, true, nil
+		}
+	}
+	return domain.CraftCheckpoint{}, false, nil
+}
+
+// Start creates a new persistent tree-structured Craft session, runs the closed-loop
+// offline verify-and-repair loop, enforces deterministic exit-2 hooks, and optionally
+// executes a bounded cross-family read-only review loop.
+func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error) {
+	if e == nil || e.Store == nil {
+		return RunOutcome{}, security.InvalidInputError("craft engine requires initialized store")
+	}
+	goal := strings.TrimSpace(req.Goal)
+	if goal == "" {
+		return RunOutcome{}, security.InvalidInputError("craft goal must not be empty")
+	}
+	backstop := e.backstop()
+	if e.Canary != nil {
+		if err := e.Canary.Scan([]byte(goal)); err != nil {
+			return RunOutcome{}, err
+		}
+	}
+	if err := backstop.Check([]byte(goal)); err != nil {
+		return RunOutcome{}, err
+	}
+
+	mode := req.Mode
+	if mode == "" {
+		mode = domain.CraftTrustModeNativeLocal
+	}
+	if !mode.Valid() {
+		return RunOutcome{}, security.InvalidInputError("invalid craft trust mode")
+	}
+
+	det, err := DetectRepo(ctx, req.RepoDir, backstop)
+	if err != nil {
+		return RunOutcome{}, err
+	}
+	h, err := ResolveHarness(ctx, req.HarnessName, e.registry())
+	if err != nil {
+		return RunOutcome{}, err
+	}
+
+	sessionID, err := newCraftID("craft")
+	if err != nil {
+		return RunOutcome{}, err
+	}
+
+	billing := strings.TrimSpace(req.BillingSource)
+	if billing == "" {
+		billing = mode.DefaultBillingSource()
+	}
+
+	workRoot := e.workRootForSession(sessionID)
+	var (
+		snap     *sandbox.Snapshot
+		sbInst   *sandbox.Instance
+		sbRunner sandbox.Runner
+	)
+	if mode == domain.CraftTrustModeVaultSandbox {
+		sbRunner = e.SandboxRunner
+		if sbRunner == nil {
+			return RunOutcome{}, security.InvalidInputError("vault sandbox mode requires sandbox runner")
+		}
+		if strings.TrimSpace(req.ProxySocket) == "" {
+			return RunOutcome{}, security.InvalidInputError("vault sandbox mode requires host proxy socket")
+		}
+		prepEnv, perr := sbRunner.Prepare(ctx, sandbox.SandboxSpec{
+			RunID:            sessionID,
+			RepoDir:          det.RepoRoot,
+			BaseRef:          det.BaseCommit,
+			RepoConfig:       det.RepoConfig,
+			ProxySocketPath:  req.ProxySocket,
+			ShimBinaryPath:   req.ShimBinary,
+			PlaceholderToken: req.Placeholder,
+			WorkRoot:         workRoot,
+			Backstop:         backstop,
+			Canary:           e.Canary,
+		})
+		if perr != nil {
+			return RunOutcome{}, perr
+		}
+		sbInst, err = sbRunner.Start(ctx, prepEnv)
+		if err != nil {
+			return RunOutcome{}, err
+		}
+		snap = sbInst.Workspace
+	} else {
+		// Mode A (Native Local): isolated host-trusted snapshot; never touches proxy or OAuth files.
+		snap, err = sandbox.CreateSnapshotAtCommit(ctx, sessionID, det.RepoRoot, det.BaseCommit, workRoot)
+		if err != nil {
+			return RunOutcome{}, err
+		}
+	}
+
+	now := e.now()
+	sess := domain.CraftSession{
+		ID:            sessionID,
+		RepoRoot:      det.RepoRoot,
+		BaseCommit:    det.BaseCommit,
+		Mode:          mode,
+		Harness:       h.Name(),
+		Model:         strings.TrimSpace(req.Model),
+		BillingSource: billing,
+		Status:        domain.CraftStatusActive,
+		WorktreePath:  snap.WorkDir,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := e.Store.CreateCraftSession(ctx, sess); err != nil {
+		if sbInst != nil && sbRunner != nil {
+			_ = sbRunner.Destroy(context.Background(), sbInst)
+		} else if snap != nil {
+			_ = snap.Cleanup()
+		}
+		return RunOutcome{}, err
+	}
+
+	verifyCmd := strings.TrimSpace(req.VerifyCommand)
+	if req.SkipVerify {
+		verifyCmd = ""
+	} else if verifyCmd == "" {
+		verifyCmd = det.VerifyCommand
+	}
+
+	return e.runCraftSession(ctx, sessionLoopParams{
+		sess:           sess,
+		repoCfg:        det.RepoConfig,
+		snap:           snap,
+		sbRunner:       sbRunner,
+		sbInst:         sbInst,
+		h:              h,
+		prompt:         goal,
+		harnessCommand: req.HarnessCommand,
+		harnessEnv:     req.HarnessEnv,
+		verifyCmd:      verifyCmd,
+		maxRepairTurns: req.MaxRepairTurns,
+		verifyTimeout:  req.VerifyTimeout,
+		reviewHarness:  req.ReviewHarness,
+		reviewCommand:  req.ReviewCommand,
+		reviewEnv:      req.ReviewEnv,
+		reviewModel:    req.ReviewModel,
+		onPermission:   req.OnPermission,
+		permissionMode: req.PermissionMode,
+	})
+}
+
+// Resume re-attaches to an existing Craft session (using its persisted snapshot or
+// re-materializing its active branch's latest checkpoint patch onto a fresh snapshot)
+// and runs a new turn.
+func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, error) {
+	if e == nil || e.Store == nil {
+		return RunOutcome{}, security.InvalidInputError("craft engine requires initialized store")
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		return RunOutcome{}, security.InvalidInputError("resume prompt must not be empty")
+	}
+	backstop := e.backstop()
+	if e.Canary != nil {
+		if err := e.Canary.Scan([]byte(prompt)); err != nil {
+			return RunOutcome{}, err
+		}
+	}
+	if err := backstop.Check([]byte(prompt)); err != nil {
+		return RunOutcome{}, err
+	}
+
+	sess, found, err := e.Store.GetCraftSession(ctx, req.SessionID)
+	if err != nil {
+		return RunOutcome{}, err
+	}
+	if !found {
+		return RunOutcome{}, security.InvalidInputError("craft session not found")
+	}
+
+	harnessName := strings.TrimSpace(req.HarnessName)
+	if harnessName == "" {
+		harnessName = sess.Harness
+	}
+	h, err := ResolveHarness(ctx, harnessName, e.registry())
+	if err != nil {
+		return RunOutcome{}, err
+	}
+	switchedHarness := h.Name() != sess.Harness
+	if switchedHarness {
+		sess.Harness = h.Name()
+		sess.NativeSessionID = ""
+	}
+	if strings.TrimSpace(req.Model) != "" {
+		sess.Model = strings.TrimSpace(req.Model)
+	}
+
+	repoCfg, _, err := sandbox.LoadRepoConfig(sess.RepoRoot, backstop)
+	if err != nil {
+		return RunOutcome{}, err
+	}
+
+	branchCP, hasBranchCP, err := e.latestBranchCheckpoint(ctx, sess.ID, sess.HeadEntryID)
+	if err != nil {
+		return RunOutcome{}, err
+	}
+	var latestPatch []byte
+	if hasBranchCP {
+		latestPatch = branchCP.Patch
+	}
+
+	var (
+		snap        *sandbox.Snapshot
+		createdSnap bool
+		sbInst      *sandbox.Instance
+		sbRunner    sandbox.Runner
+	)
+	if sess.Mode == domain.CraftTrustModeVaultSandbox {
+		sbRunner = e.SandboxRunner
+		if sbRunner == nil || strings.TrimSpace(req.ProxySocket) == "" {
+			return RunOutcome{}, security.InvalidInputError("vault sandbox resume requires sandbox runner and host proxy socket")
+		}
+		prepEnv, perr := sbRunner.Prepare(ctx, sandbox.SandboxSpec{
+			RunID:            sess.ID,
+			RepoDir:          sess.RepoRoot,
+			BaseRef:          sess.BaseCommit,
+			RepoConfig:       repoCfg,
+			ProxySocketPath:  req.ProxySocket,
+			ShimBinaryPath:   req.ShimBinary,
+			PlaceholderToken: req.Placeholder,
+			Patch:            latestPatch,
+			WorkRoot:         e.workRootForSession(sess.ID),
+			Backstop:         backstop,
+			Canary:           e.Canary,
+		})
+		if perr != nil {
+			return RunOutcome{}, perr
+		}
+		sbInst, err = sbRunner.Start(ctx, prepEnv)
+		if err != nil {
+			return RunOutcome{}, err
+		}
+		snap = sbInst.Workspace
+	} else {
+		snapRoot := snapshotRootFromWorktree(sess.WorktreePath)
+		if snapRoot != "" {
+			snap, err = sandbox.OpenExistingSnapshot(snapRoot)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				// Fail closed on symlink/security/permission violations instead of recreating.
+				return RunOutcome{}, err
+			}
+		}
+		if snap == nil {
+			snap, err = sandbox.CreateSnapshotAtCommit(ctx, sess.ID, sess.RepoRoot, sess.BaseCommit, e.workRootForSession(sess.ID))
+			if err != nil {
+				return RunOutcome{}, err
+			}
+			createdSnap = true
+			if len(latestPatch) > 0 {
+				if aerr := sandbox.ApplyPatchToSnapshot(ctx, snap, latestPatch); aerr != nil {
+					_ = snap.Cleanup()
+					return RunOutcome{}, aerr
+				}
+			}
+		}
+	}
+
+	sess.WorktreePath = snap.WorkDir
+	sess.Status = domain.CraftStatusActive
+	sess.UpdatedAt = e.now()
+	if err := e.Store.UpdateCraftSession(ctx, sess); err != nil {
+		if sbInst != nil && sbRunner != nil {
+			_ = sbRunner.Destroy(context.Background(), sbInst)
+		} else if createdSnap && snap != nil {
+			_ = snap.Cleanup()
+		}
+		return RunOutcome{}, err
+	}
+
+	verifyCmd := strings.TrimSpace(req.VerifyCommand)
+	if req.SkipVerify {
+		verifyCmd = ""
+	} else if verifyCmd == "" {
+		verifyCmd = strings.TrimSpace(repoCfg.Verify)
+		if verifyCmd == "" {
+			verifyCmd = DetectDefaultVerifyCommand(sess.RepoRoot)
+		}
+	}
+
+	// If switching harness or resuming without a native session ID, prepend projected branch
+	// context (respecting context_edit omissions/replacements) seamlessly.
+	fullPrompt := prompt
+	if sess.NativeSessionID == "" || switchedHarness {
+		branch, berr := e.Store.GetCraftBranch(ctx, sess.ID, sess.HeadEntryID)
+		if berr != nil {
+			if sbInst != nil && sbRunner != nil {
+				_ = sbRunner.Destroy(context.Background(), sbInst)
+			}
+			return RunOutcome{}, berr
+		}
+		if len(branch) > 0 {
+			fullPrompt = formatBranchCarryContext(branch) + "\n\nNext instruction:\n" + prompt
+		}
+	}
+
+	return e.runCraftSession(ctx, sessionLoopParams{
+		sess:           sess,
+		repoCfg:        repoCfg,
+		snap:           snap,
+		sbRunner:       sbRunner,
+		sbInst:         sbInst,
+		h:              h,
+		prompt:         fullPrompt,
+		userDisplay:    prompt,
+		harnessCommand: req.HarnessCommand,
+		harnessEnv:     req.HarnessEnv,
+		verifyCmd:      verifyCmd,
+		maxRepairTurns: req.MaxRepairTurns,
+		verifyTimeout:  req.VerifyTimeout,
+		reviewHarness:  req.ReviewHarness,
+		reviewCommand:  req.ReviewCommand,
+		reviewEnv:      req.ReviewEnv,
+		reviewModel:    req.ReviewModel,
+		onPermission:   req.OnPermission,
+		permissionMode: req.PermissionMode,
+	})
+}
+
+// Fork non-destructively branches sourceSessionID at atEntryID into a new CraftSession
+// with its own isolated worktree snapshot copy and seeded branch checkpoint.
+func (e *Engine) Fork(ctx context.Context, sourceSessionID, atEntryID string) (domain.CraftSession, error) {
+	if e == nil || e.Store == nil {
+		return domain.CraftSession{}, security.InvalidInputError("craft engine requires initialized store")
+	}
+	srcCP, hasCP, err := e.latestBranchCheckpoint(ctx, sourceSessionID, atEntryID)
+	if err != nil {
+		return domain.CraftSession{}, err
+	}
+	newID, err := newCraftID("craft")
+	if err != nil {
+		return domain.CraftSession{}, err
+	}
+	forked, err := e.Store.ForkCraftSession(ctx, sourceSessionID, atEntryID, newID, e.now())
+	if err != nil {
+		return domain.CraftSession{}, err
+	}
+
+	snap, err := sandbox.CreateSnapshotAtCommit(ctx, forked.ID, forked.RepoRoot, forked.BaseCommit, e.workRootForSession(forked.ID))
+	if err != nil {
+		return domain.CraftSession{}, err
+	}
+	cleanupSnap := true
+	defer func() {
+		if cleanupSnap {
+			_ = snap.Cleanup()
+		}
+	}()
+
+	if hasCP && len(srcCP.Patch) > 0 {
+		if err := sandbox.ApplyPatchToSnapshot(ctx, snap, srcCP.Patch); err != nil {
+			return domain.CraftSession{}, err
+		}
+		cpID, err := newCraftID("cp")
+		if err != nil {
+			return domain.CraftSession{}, err
+		}
+		if err := e.Store.SaveCraftCheckpoint(ctx, domain.CraftCheckpoint{
+			ID:           cpID,
+			SessionID:    forked.ID,
+			EntryID:      atEntryID,
+			BaseCommit:   forked.BaseCommit,
+			DiffSHA256:   srcCP.DiffSHA256,
+			DiffBytes:    srcCP.DiffBytes,
+			Patch:        srcCP.Patch,
+			VerifyStatus: srcCP.VerifyStatus,
+			StagnationFP: srcCP.StagnationFP,
+			CreatedAt:    e.now(),
+		}); err != nil {
+			return domain.CraftSession{}, err
+		}
+	}
+
+	forked.WorktreePath = snap.WorkDir
+	forked.UpdatedAt = e.now()
+	if err := e.Store.UpdateCraftSession(ctx, forked); err != nil {
+		return domain.CraftSession{}, err
+	}
+	cleanupSnap = false
+	return forked, nil
+}
+
+// Rewind moves head_entry_id to toEntryID without deleting any existing entries,
+// clears the stale post-rewind NativeSessionID, and re-materializes a clean snapshot
+// matching the rewound branch checkpoint.
+func (e *Engine) Rewind(ctx context.Context, sessionID, toEntryID string) (domain.CraftSession, error) {
+	if e == nil || e.Store == nil {
+		return domain.CraftSession{}, security.InvalidInputError("craft engine requires initialized store")
+	}
+	rewound, err := e.Store.RewindCraftSession(ctx, sessionID, toEntryID, e.now())
+	if err != nil {
+		return domain.CraftSession{}, err
+	}
+	branchCP, hasCP, err := e.latestBranchCheckpoint(ctx, rewound.ID, toEntryID)
+	if err != nil {
+		return domain.CraftSession{}, err
+	}
+
+	snap, err := sandbox.CreateSnapshotAtCommit(ctx, rewound.ID, rewound.RepoRoot, rewound.BaseCommit, e.workRootForSession(rewound.ID))
+	if err != nil {
+		return domain.CraftSession{}, err
+	}
+	cleanupSnap := true
+	defer func() {
+		if cleanupSnap {
+			_ = snap.Cleanup()
+		}
+	}()
+
+	if hasCP && len(branchCP.Patch) > 0 {
+		if err := sandbox.ApplyPatchToSnapshot(ctx, snap, branchCP.Patch); err != nil {
+			return domain.CraftSession{}, err
+		}
+	}
+
+	rewound.NativeSessionID = ""
+	rewound.WorktreePath = snap.WorkDir
+	rewound.UpdatedAt = e.now()
+	if err := e.Store.UpdateCraftSession(ctx, rewound); err != nil {
+		return domain.CraftSession{}, err
+	}
+	cleanupSnap = false
+	return rewound, nil
+}
+
+// Handoff distills a Craft session's goal, host-extracted verified diff, targeted changed
+// files, projected branch context, and verification summary into a clean fresh Craft
+// session (optionally switching harness or model family).
+func (e *Engine) Handoff(ctx context.Context, req HandoffRequest) (HandoffOutcome, error) {
+	if e == nil || e.Store == nil {
+		return HandoffOutcome{}, security.InvalidInputError("craft engine requires initialized store")
+	}
+	goal := strings.TrimSpace(req.Goal)
+	if goal == "" {
+		return HandoffOutcome{}, security.InvalidInputError("handoff goal must not be empty")
+	}
+	backstop := e.backstop()
+	if e.Canary != nil {
+		if err := e.Canary.Scan([]byte(goal)); err != nil {
+			return HandoffOutcome{}, err
+		}
+	}
+	if err := backstop.Check([]byte(goal)); err != nil {
+		return HandoffOutcome{}, err
+	}
+
+	srcSess, found, err := e.Store.GetCraftSession(ctx, req.SourceSessionID)
+	if err != nil {
+		return HandoffOutcome{}, err
+	}
+	if !found {
+		return HandoffOutcome{}, security.InvalidInputError("source craft session not found")
+	}
+
+	branch, err := e.Store.GetCraftBranch(ctx, srcSess.ID, srcSess.HeadEntryID)
+	if err != nil {
+		return HandoffOutcome{}, err
+	}
+	branchCP, hasCP, err := e.latestBranchCheckpoint(ctx, srcSess.ID, srcSess.HeadEntryID)
+	if err != nil {
+		return HandoffOutcome{}, err
+	}
+
+	var (
+		patch        []byte
+		diffSHA      string
+		verifyStatus = domain.CraftVerifyPending
+	)
+	if hasCP {
+		patch = branchCP.Patch
+		diffSHA = branchCP.DiffSHA256
+		verifyStatus = branchCP.VerifyStatus
+	} else if snapRoot := snapshotRootFromWorktree(srcSess.WorktreePath); snapRoot != "" {
+		srcSnap, serr := sandbox.OpenExistingSnapshot(snapRoot)
+		if serr != nil {
+			if !errors.Is(serr, os.ErrNotExist) {
+				return HandoffOutcome{}, serr
+			}
+		} else {
+			extracted, derr := sandbox.ExtractSnapshotDiff(ctx, srcSnap, backstop, e.Canary)
+			if derr != nil {
+				return HandoffOutcome{}, derr
+			}
+			patch = extracted
+			sum := sha256.Sum256(patch)
+			diffSHA = hex.EncodeToString(sum[:])
+		}
+	}
+
+	var changedFiles []string
+	if len(patch) > 0 {
+		files, ferr := security.ExtractSafeDiffFiles(string(patch))
+		if ferr != nil {
+			return HandoffOutcome{}, ferr
+		}
+		changedFiles = files
+	}
+
+	targetHarness := strings.ToLower(strings.TrimSpace(req.TargetHarness))
+	if targetHarness == "" {
+		targetHarness = srcSess.Harness
+	}
+	if !domain.ValidCraftHarnessName(targetHarness) {
+		return HandoffOutcome{}, security.InvalidInputError("unsupported handoff target harness")
+	}
+	targetMode := req.TargetMode
+	if targetMode == "" {
+		targetMode = srcSess.Mode
+	}
+	if !targetMode.Valid() {
+		return HandoffOutcome{}, security.InvalidInputError("invalid handoff target mode")
+	}
+	targetModel := strings.TrimSpace(req.TargetModel)
+	if targetModel == "" && targetHarness == srcSess.Harness {
+		targetModel = srcSess.Model
+	}
+	billing := strings.TrimSpace(req.BillingSource)
+	if billing == "" {
+		billing = targetMode.DefaultBillingSource()
+	}
+
+	newID, err := newCraftID("craft")
+	if err != nil {
+		return HandoffOutcome{}, err
+	}
+	snap, err := sandbox.CreateSnapshotAtCommit(ctx, newID, srcSess.RepoRoot, srcSess.BaseCommit, e.workRootForSession(newID))
+	if err != nil {
+		return HandoffOutcome{}, err
+	}
+	cleanupSnap := true
+	defer func() {
+		if cleanupSnap {
+			_ = snap.Cleanup()
+		}
+	}()
+
+	if len(patch) > 0 {
+		if err := sandbox.ApplyPatchToSnapshot(ctx, snap, patch); err != nil {
+			return HandoffOutcome{}, err
+		}
+	}
+
+	now := e.now()
+	newSess := domain.CraftSession{
+		ID:              newID,
+		RepoRoot:        srcSess.RepoRoot,
+		BaseCommit:      srcSess.BaseCommit,
+		Mode:            targetMode,
+		Harness:         targetHarness,
+		Model:           targetModel,
+		BillingSource:   billing,
+		Status:          domain.CraftStatusActive,
+		WorktreePath:    snap.WorkDir,
+		SourceSessionID: srcSess.ID,
+		SourceEntryID:   srcSess.HeadEntryID,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := e.Store.CreateCraftSession(ctx, newSess); err != nil {
+		return HandoffOutcome{}, err
+	}
+
+	handoffPayload, err := json.Marshal(map[string]any{
+		"goal":              goal,
+		"source_session_id": srcSess.ID,
+		"source_entry_id":   srcSess.HeadEntryID,
+		"base_commit":       srcSess.BaseCommit,
+		"diff_sha256":       diffSHA,
+		"diff_bytes":        len(patch),
+		"changed_files":     changedFiles,
+		"verify_status":     verifyStatus,
+		"branch_summary":    formatBranchCarryContext(branch),
+	})
+	if err != nil {
+		return HandoffOutcome{}, security.InvalidInputError("cannot encode handoff payload")
+	}
+
+	entryID, err := newCraftID("ent")
+	if err != nil {
+		return HandoffOutcome{}, err
+	}
+	entry, err := e.Store.AppendCraftEntry(ctx, domain.CraftEntry{
+		ID:          entryID,
+		SessionID:   newSess.ID,
+		Kind:        domain.CraftEntryHandoff,
+		PayloadJSON: string(handoffPayload),
+		CreatedAt:   now,
+	})
+	if err != nil {
+		return HandoffOutcome{}, err
+	}
+	newSess.HeadEntryID = entry.ID
+
+	if len(patch) > 0 {
+		cpID, err := newCraftID("cp")
+		if err != nil {
+			return HandoffOutcome{}, err
+		}
+		if err := e.Store.SaveCraftCheckpoint(ctx, domain.CraftCheckpoint{
+			ID:           cpID,
+			SessionID:    newSess.ID,
+			EntryID:      entry.ID,
+			BaseCommit:   newSess.BaseCommit,
+			DiffSHA256:   diffSHA,
+			DiffBytes:    len(patch),
+			Patch:        patch,
+			VerifyStatus: verifyStatus,
+			CreatedAt:    now,
+		}); err != nil {
+			return HandoffOutcome{}, err
+		}
+	}
+
+	cleanupSnap = false
+	return HandoffOutcome{
+		SourceSessionID: srcSess.ID,
+		SourceEntryID:   srcSess.HeadEntryID,
+		Session:         newSess,
+		HandoffEntry:    entry,
+		ChangedFiles:    changedFiles,
+		DiffSHA256:      diffSHA,
+		DiffBytes:       len(patch),
+		VerifyStatus:    verifyStatus,
+	}, nil
+}
+
+// RunPrePublish evaluates configured PrePublish hooks against sessionID's active branch
+// checkpoint and logs a hook_block entry fail-closed if blocked (e.g. exit 2 or security error).
+func (e *Engine) RunPrePublish(ctx context.Context, sessionID string) (HookResult, error) {
+	if e == nil || e.Store == nil {
+		return HookResult{}, security.InvalidInputError("craft engine requires initialized store")
+	}
+	sess, found, err := e.Store.GetCraftSession(ctx, sessionID)
+	if err != nil {
+		return HookResult{}, err
+	}
+	if !found {
+		return HookResult{}, security.InvalidInputError("craft session not found")
+	}
+	branchCP, hasCP, err := e.latestBranchCheckpoint(ctx, sess.ID, sess.HeadEntryID)
+	if err != nil {
+		return HookResult{}, err
+	}
+	var (
+		diffSHA  string
+		verifyOK bool
+	)
+	if hasCP {
+		diffSHA = branchCP.DiffSHA256
+		verifyOK = branchCP.VerifyStatus == domain.CraftVerifyPassed
+	}
+	res, hookErr := RunHooks(ctx, e.Hooks, HookInput{
+		Event:      domain.CraftHookPrePublish,
+		SessionID:  sess.ID,
+		Mode:       sess.Mode,
+		RepoRoot:   sess.RepoRoot,
+		DiffSHA256: diffSHA,
+		VerifyOK:   &verifyOK,
+	}, e.backstop(), e.Canary)
+	if hookErr != nil || !res.Allowed {
+		var mu sync.Mutex
+		blockErr := e.appendHookBlockEntry(ctx, &mu, &sess, domain.CraftHookPrePublish, res)
+		sess.Status = domain.CraftStatusBlocked
+		sess.UpdatedAt = e.now()
+		updErr := e.Store.UpdateCraftSession(ctx, sess)
+		if hookErr != nil {
+			return res, hookErr
+		}
+		if blockErr != nil {
+			return res, blockErr
+		}
+		if updErr != nil {
+			return res, updErr
+		}
+	}
+	return res, nil
+}
+
+type sessionLoopParams struct {
+	sess           domain.CraftSession
+	repoCfg        domain.RepoConfig
+	snap           *sandbox.Snapshot
+	sbRunner       sandbox.Runner
+	sbInst         *sandbox.Instance
+	h              harness.CraftHarness
+	prompt         string
+	userDisplay    string
+	harnessCommand []string
+	harnessEnv     []string
+	verifyCmd      string
+	maxRepairTurns int
+	verifyTimeout  time.Duration
+	reviewHarness  string
+	reviewCommand  []string
+	reviewEnv      []string
+	reviewModel    string
+	onPermission   harness.PermissionMediator
+	permissionMode string
+}
+
+func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunOutcome, error) {
+	backstop := e.backstop()
+	var sessMu sync.Mutex
+	sess := p.sess
+	outcome := RunOutcome{
+		Session:       sess,
+		TrustHeader:   sess.Mode.HeaderLabel(),
+		VerifyCommand: p.verifyCmd,
+		VerifyStatus:  domain.CraftVerifyPending,
+	}
+
+	if p.sbInst != nil && p.sbRunner != nil {
+		defer func() {
+			_ = p.sbRunner.Destroy(context.Background(), p.sbInst)
+		}()
+	}
+
+	userText := p.userDisplay
+	if userText == "" {
+		userText = p.prompt
+	}
+	if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryUser, map[string]any{
+		"text": userText,
+	}); err != nil {
+		return outcome, err
+	}
+
+	var (
+		hookMu         sync.Mutex
+		preToolBlocked bool
+		preToolReason  string
+		preToolErr     error
+		handleRef      harness.CraftSessionHandle
+	)
+	mediator := func(mctx context.Context, req harness.PermissionRequest) (harness.PermissionDecision, error) {
+		if len(e.Hooks.PreToolUse) > 0 {
+			sessMu.Lock()
+			sid := sess.ID
+			smode := sess.Mode
+			sroot := sess.RepoRoot
+			sessMu.Unlock()
+
+			hres, herr := RunHooks(mctx, e.Hooks, HookInput{
+				Event:     domain.CraftHookPreToolUse,
+				SessionID: sid,
+				Mode:      smode,
+				RepoRoot:  sroot,
+				Tool:      req.Tool,
+				Action:    req.Action,
+				Command:   req.Command,
+				Path:      req.Path,
+			}, backstop, e.Canary)
+			if herr != nil {
+				hookMu.Lock()
+				preToolBlocked = true
+				preToolReason = hres.Reason
+				if preToolErr == nil || errors.Is(herr, security.ErrCanaryLeak) {
+					preToolErr = herr
+				}
+				href := handleRef
+				hookMu.Unlock()
+				if errors.Is(herr, security.ErrCanaryLeak) && href != nil {
+					go func(h harness.CraftSessionHandle) {
+						_ = h.Interrupt(mctx)
+					}(href)
+				}
+				return harness.PermissionDecision{Allow: false, Reason: "pre-tool hook security error", Scope: "deny"}, herr
+			}
+			if !hres.Allowed {
+				blockErr := e.appendHookBlockEntry(mctx, &sessMu, &sess, domain.CraftHookPreToolUse, hres)
+				hookMu.Lock()
+				preToolBlocked = true
+				preToolReason = hres.Reason
+				if blockErr != nil && preToolErr == nil {
+					preToolErr = blockErr
+				}
+				hookMu.Unlock()
+				return harness.PermissionDecision{Allow: false, Reason: hres.Reason, Scope: "deny"}, nil
+			}
+		}
+		if p.onPermission != nil {
+			return p.onPermission(mctx, req)
+		}
+		return harness.PermissionDecision{Allow: true, Scope: "once"}, nil
+	}
+
+	handle, err := p.h.Open(ctx, harness.CraftOpenConfig{
+		SessionID:       sess.ID,
+		Mode:            sess.Mode,
+		WorkDir:         p.snap.WorkDir,
+		Model:           sess.Model,
+		Command:         p.harnessCommand,
+		Env:             p.harnessEnv,
+		ResumeSessionID: sess.NativeSessionID,
+		Runner:          p.sbRunner,
+		Instance:        p.sbInst,
+		Backstop:        backstop,
+		Canary:          e.Canary,
+		OnPermission:    mediator,
+		PermissionMode:  p.permissionMode,
+	})
+	if err != nil {
+		status := domain.CraftStatusFailed
+		if isCraftSecurityErr(err) {
+			status = domain.CraftStatusBlocked
+		}
+		return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, err)
+	}
+	hookMu.Lock()
+	handleRef = handle
+	hookMu.Unlock()
+
+	var (
+		evWG    sync.WaitGroup
+		toolMu  sync.Mutex
+		toolEvs []domain.Event
+	)
+	evWG.Add(1)
+	go func() {
+		defer evWG.Done()
+		for ev := range handle.Events() {
+			e.emitEvent(ev)
+			if ev.Type == "tool.call" || ev.Type == "tool.result" {
+				toolMu.Lock()
+				toolEvs = append(toolEvs, ev)
+				toolMu.Unlock()
+			}
+		}
+	}()
+	defer func() {
+		_ = handle.Close(context.Background())
+		evWG.Wait()
+	}()
+
+	maxRepairs := p.maxRepairTurns
+	if maxRepairs < 0 {
+		maxRepairs = defaultMaxRepairTurns
+	}
+
+	currentPrompt := p.prompt
+	currentRole := "user"
+	seenFPs := make(map[string]bool)
+	prevFailed := false
+	prevDiffSHA := ""
+	prevFP := ""
+	reviewRoundsDone := 0
+	prevReviewFindings := 0
+
+	for turnIdx := 0; ; turnIdx++ {
+		turnRes, turnErr := handle.RunTurn(ctx, harness.TurnInput{
+			Prompt: currentPrompt,
+			Role:   currentRole,
+		})
+		outcome.TurnsExecuted++
+
+		if nid := handle.NativeSessionID(); nid != "" {
+			sessMu.Lock()
+			changed := nid != sess.NativeSessionID
+			if changed {
+				sess.NativeSessionID = nid
+				sess.UpdatedAt = e.now()
+			}
+			snapSess := sess
+			sessMu.Unlock()
+			if changed {
+				if uerr := e.Store.UpdateCraftSession(ctx, snapSess); uerr != nil {
+					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusFailed, uerr)
+				}
+			}
+		}
+
+		// Flush observed tool_call / tool_result events into immutable craft_entries.
+		toolMu.Lock()
+		flushed := append([]domain.Event(nil), toolEvs...)
+		toolEvs = nil
+		toolMu.Unlock()
+		for _, tev := range flushed {
+			kind := domain.CraftEntryToolCall
+			if tev.Type == "tool.result" {
+				kind = domain.CraftEntryToolResult
+			}
+			if aerr := e.appendJSONEntry(ctx, &sessMu, &sess, kind, map[string]any{
+				"summary":  tev.Summary,
+				"metadata": tev.Metadata,
+			}); aerr != nil {
+				status := domain.CraftStatusFailed
+				if isCraftSecurityErr(aerr) {
+					status = domain.CraftStatusBlocked
+				}
+				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, aerr)
+			}
+		}
+
+		// Check if PreToolUse hook hard-blocked or triggered a security error during this turn.
+		hookMu.Lock()
+		wasPreBlocked := preToolBlocked
+		preReason := preToolReason
+		preErr := preToolErr
+		hookMu.Unlock()
+		if wasPreBlocked {
+			outcome.HookBlocked = true
+			outcome.HookReason = preReason
+			outcome.VerifyStatus = domain.CraftVerifyBlocked
+			retErr := preErr
+			if retErr == nil {
+				retErr = security.GateBlockedError("craft turn blocked by PreToolUse hook")
+			}
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, retErr)
+		}
+
+		if turnErr != nil {
+			status := domain.CraftStatusFailed
+			if isCraftSecurityErr(turnErr) {
+				status = domain.CraftStatusBlocked
+			} else if errors.Is(turnErr, context.Canceled) {
+				status = domain.CraftStatusCancelled
+			}
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, turnErr)
+		}
+
+		if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryAssistant, map[string]any{
+			"text":        turnRes.AssistantText,
+			"stop_reason": turnRes.StopReason,
+			"tool_calls":  turnRes.ToolCalls,
+			"is_error":    turnRes.IsError,
+		}); err != nil {
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, err)
+		}
+
+		// Extract host-trusted diff (NEVER invoking host git against untrusted WorkDir/.git).
+		var (
+			patch   []byte
+			diffErr error
+		)
+		if p.sbRunner != nil && p.sbInst != nil {
+			patch, _, diffErr = sandbox.ExtractDiffAndCaptureVerifyIntegrity(context.Background(), p.sbRunner, p.sbInst, false)
+		} else {
+			patch, diffErr = sandbox.ExtractSnapshotDiff(context.Background(), p.snap, backstop, e.Canary)
+		}
+		if diffErr != nil {
+			outcome.VerifyStatus = domain.CraftVerifyBlocked
+			status := domain.CraftStatusFailed
+			if isCraftSecurityErr(diffErr) {
+				status = domain.CraftStatusBlocked
+			}
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, diffErr)
+		}
+
+		sum := sha256.Sum256(patch)
+		diffSHA := hex.EncodeToString(sum[:])
+		outcome.DiffSHA256 = diffSHA
+		outcome.DiffBytes = len(patch)
+
+		if p.verifyCmd == "" {
+			outcome.VerifyStatus = domain.CraftVerifySkipped
+			if cpErr := e.saveCheckpoint(ctx, &sessMu, &sess, diffSHA, patch, domain.CraftVerifySkipped, ""); cpErr != nil {
+				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusFailed, cpErr)
+			}
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCompleted, nil)
+		}
+
+		// If diff did not change at all after a previously failed verify turn, halt immediately as stagnant.
+		if prevFailed && diffSHA == prevDiffSHA {
+			outcome.VerifyStatus = domain.CraftVerifyFailed
+			outcome.StagnationFP = prevFP
+			if cpErr := e.saveCheckpoint(ctx, &sessMu, &sess, diffSHA, patch, domain.CraftVerifyFailed, prevFP); cpErr != nil {
+				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusFailed, cpErr)
+			}
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusStagnant, nil)
+		}
+
+		// Execute deterministic offline verification + post-verify workspace mutation guard.
+		vOut, vErr := RunOfflineVerify(ctx, e.verifyRunner(), OfflineVerifySpec{
+			SessionID:   sess.ID,
+			BaseRepoDir: sess.RepoRoot,
+			BaseCommit:  sess.BaseCommit,
+			RepoConfig:  p.repoCfg,
+			Patch:       patch,
+			Command:     p.verifyCmd,
+			Timeout:     p.verifyTimeout,
+			WorkRoot:    filepath.Join(e.workRootForSession(sess.ID), "verify"),
+			Backstop:    backstop,
+			Canary:      e.Canary,
+		})
+		if vOut.Redacted {
+			e.emitEvent(domain.Event{
+				RunID:     sess.ID,
+				Type:      "security.redacted",
+				Timestamp: e.now(),
+				Summary:   "verify output redacted: secret pattern detected",
+			})
+		}
+		if vErr != nil {
+			outcome.VerifyStatus = domain.CraftVerifyBlocked
+			_ = e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryVerify, map[string]any{
+				"command":   p.verifyCmd,
+				"runner":    vOut.Runner,
+				"passed":    false,
+				"blocked":   true,
+				"exit_code": vOut.ExitCode,
+				"summary":   vErr.Error(),
+			})
+			_ = e.saveCheckpoint(ctx, &sessMu, &sess, diffSHA, nil, domain.CraftVerifyBlocked, "")
+			status := domain.CraftStatusBlocked
+			if !isCraftSecurityErr(vErr) && !vOut.MutatedProtectedFiles {
+				status = domain.CraftStatusFailed
+			}
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, vErr)
+		}
+
+		if aerr := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryVerify, map[string]any{
+			"command":   p.verifyCmd,
+			"runner":    vOut.Runner,
+			"passed":    vOut.Passed,
+			"exit_code": vOut.ExitCode,
+			"output":    vOut.Output,
+		}); aerr != nil {
+			status := domain.CraftStatusFailed
+			if isCraftSecurityErr(aerr) {
+				status = domain.CraftStatusBlocked
+			}
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, aerr)
+		}
+
+		// Run deterministic PostVerify lifecycle hooks (exit 2 hard-blocks fail-closed!).
+		verifyOK := vOut.Passed
+		postHookRes, postHookErr := RunHooks(ctx, e.Hooks, HookInput{
+			Event:      domain.CraftHookPostVerify,
+			SessionID:  sess.ID,
+			Mode:       sess.Mode,
+			RepoRoot:   sess.RepoRoot,
+			DiffSHA256: diffSHA,
+			VerifyOK:   &verifyOK,
+			Summary:    vOut.Output,
+		}, backstop, e.Canary)
+		if postHookErr != nil {
+			outcome.VerifyStatus = domain.CraftVerifyBlocked
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, postHookErr)
+		}
+		if !postHookRes.Allowed {
+			outcome.HookBlocked = true
+			outcome.HookReason = postHookRes.Reason
+			outcome.VerifyStatus = domain.CraftVerifyBlocked
+			if berr := e.appendHookBlockEntry(ctx, &sessMu, &sess, domain.CraftHookPostVerify, postHookRes); berr != nil {
+				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, berr)
+			}
+			if cpErr := e.saveCheckpoint(ctx, &sessMu, &sess, diffSHA, nil, domain.CraftVerifyBlocked, ""); cpErr != nil {
+				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, cpErr)
+			}
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, security.GateBlockedError("craft turn blocked by PostVerify hook"))
+		}
+
+		if vOut.Passed {
+			outcome.VerifyStatus = domain.CraftVerifyPassed
+			if cpErr := e.saveCheckpoint(ctx, &sessMu, &sess, diffSHA, patch, domain.CraftVerifyPassed, ""); cpErr != nil {
+				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusFailed, cpErr)
+			}
+
+			// Optional bounded cross-family read-only review loop (max 2 rounds).
+			if strings.TrimSpace(p.reviewHarness) != "" {
+				revRes, revErr := e.runReadOnlyReview(ctx, &sessMu, &sess, p, patch, vOut)
+				if revErr != nil {
+					status := domain.CraftStatusFailed
+					if isCraftSecurityErr(revErr) {
+						status = domain.CraftStatusBlocked
+					}
+					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, revErr)
+				}
+				reviewRoundsDone++
+				outcome.Review = &ReviewSummary{
+					Harness:  p.reviewHarness,
+					Model:    p.reviewModel,
+					Rounds:   reviewRoundsDone,
+					Clean:    revRes.clean,
+					Findings: revRes.findings,
+				}
+				if revRes.clean {
+					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCompleted, nil)
+				}
+				// Bound review loop: stop if max rounds reached OR findings did not decrease.
+				if reviewRoundsDone >= maxReviewRounds || (prevReviewFindings > 0 && len(revRes.findings) >= prevReviewFindings) {
+					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusPaused, nil)
+				}
+				prevReviewFindings = len(revRes.findings)
+				currentPrompt = "Independent read-only review found issues to fix before completion:\n- " + strings.Join(revRes.findings, "\n- ")
+				currentRole = "review_feedback"
+				continue
+			}
+
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCompleted, nil)
+		}
+
+		// Verify failed: compute deterministic stagnation fingerprint and halt if repeated.
+		fp := ComputeStagnationFingerprint(diffSHA, vOut.Output)
+		outcome.VerifyStatus = domain.CraftVerifyFailed
+		outcome.StagnationFP = fp
+		if cpErr := e.saveCheckpoint(ctx, &sessMu, &sess, diffSHA, patch, domain.CraftVerifyFailed, fp); cpErr != nil {
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusFailed, cpErr)
+		}
+
+		if seenFPs[fp] {
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusStagnant, nil)
+		}
+		seenFPs[fp] = true
+		prevFailed = true
+		prevDiffSHA = diffSHA
+		prevFP = fp
+
+		if outcome.RepairTurns >= maxRepairs {
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusFailed, security.VerifyFailedError("craft verification failed after repair turns"))
+		}
+
+		feedback, redacted, ferr := FormatRepairFeedback(p.verifyCmd, vOut.ExitCode, vOut.Output, backstop, e.Canary)
+		if ferr != nil {
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, ferr)
+		}
+		if redacted {
+			e.emitEvent(domain.Event{
+				RunID:     sess.ID,
+				Type:      "security.redacted",
+				Timestamp: e.now(),
+				Summary:   "repair feedback redacted: secret pattern detected",
+			})
+		}
+		outcome.RepairTurns++
+		currentPrompt = feedback
+		currentRole = "verify_feedback"
+	}
+}
+
+type singleReviewResult struct {
+	clean    bool
+	findings []string
+	rawText  string
+}
+
+func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess *domain.CraftSession, p sessionLoopParams, patch []byte, vOut VerifyOutcome) (singleReviewResult, error) {
+	revH, err := ResolveHarness(ctx, p.reviewHarness, e.registry())
+	if err != nil {
+		return singleReviewResult{}, err
+	}
+	sessMu.Lock()
+	sessionMode := sess.Mode
+	sessionID := sess.ID
+	sessMu.Unlock()
+
+	if sessionMode == domain.CraftTrustModeVaultSandbox && (p.sbRunner == nil || p.sbInst == nil) {
+		return singleReviewResult{}, security.InvalidInputError("vault sandbox review requires sandbox runner and instance")
+	}
+
+	diffText := string(patch)
+	if len(diffText) > maxReviewDiffBytes {
+		diffText = diffText[:maxReviewDiffBytes] + "\n...[diff truncated]"
+	}
+	reviewPrompt := fmt.Sprintf(
+		"Perform a strict read-only code review.\nGoal: %s\nVerification command (%s): PASSED\n\nHost-extracted diff:\n```diff\n%s\n```\n\nIf there are zero real defects, reply with 'VERDICT: CLEAN'. Otherwise list each concrete defect on its own line prefixed with 'FINDING: '.",
+		p.prompt, vOut.Command, diffText,
+	)
+
+	revSess, err := revH.Open(ctx, harness.CraftOpenConfig{
+		SessionID: sessionID + "-rev",
+		Mode:      sessionMode,
+		WorkDir:   p.snap.WorkDir,
+		Model:     p.reviewModel,
+		Command:   p.reviewCommand,
+		Env:       p.reviewEnv,
+		Runner:    p.sbRunner,
+		Instance:  p.sbInst,
+		Backstop:  e.backstop(),
+		Canary:    e.Canary,
+		ReadOnly:  true,
+		OnPermission: func(_ context.Context, _ harness.PermissionRequest) (harness.PermissionDecision, error) {
+			return harness.PermissionDecision{Allow: false, Reason: "read-only reviewer denies mutations", Scope: "deny"}, nil
+		},
+	})
+	if err != nil {
+		return singleReviewResult{}, err
+	}
+	evDone := make(chan struct{})
+	go func() {
+		defer close(evDone)
+		for ev := range revSess.Events() {
+			e.emitEvent(ev)
+		}
+	}()
+	res, rerr := revSess.RunTurn(ctx, harness.TurnInput{
+		Prompt: reviewPrompt,
+		Role:   "review",
+	})
+	_ = revSess.Close(context.Background())
+	<-evDone
+	if rerr != nil {
+		return singleReviewResult{}, rerr
+	}
+	if res.IsError {
+		return singleReviewResult{}, security.VerifyFailedError("read-only reviewer turn failed")
+	}
+
+	findings, clean := parseReviewFindings(res.AssistantText)
+	if aerr := e.appendJSONEntry(ctx, sessMu, sess, domain.CraftEntryReview, map[string]any{
+		"reviewer_harness": revH.Name(),
+		"reviewer_model":   p.reviewModel,
+		"clean":            clean,
+		"findings":         findings,
+		"summary":          res.AssistantText,
+	}); aerr != nil {
+		return singleReviewResult{}, aerr
+	}
+	return singleReviewResult{
+		clean:    clean,
+		findings: findings,
+		rawText:  res.AssistantText,
+	}, nil
+}
+
+func parseReviewFindings(text string) (findings []string, clean bool) {
+	explicitClean := false
+	for _, ln := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(ln)
+		upper := strings.ToUpper(trimmed)
+		if strings.HasPrefix(upper, "FINDING:") {
+			item := strings.TrimSpace(trimmed[len("FINDING:"):])
+			if item != "" {
+				findings = append(findings, item)
+			}
+			continue
+		}
+		if upper == "VERDICT: CLEAN" || strings.HasPrefix(upper, "VERDICT: CLEAN ") || strings.HasPrefix(upper, "VERDICT: CLEAN.") {
+			explicitClean = true
+		}
+	}
+	if len(findings) == 0 && explicitClean {
+		return nil, true
+	}
+	if len(findings) == 0 {
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" {
+			return []string{"read-only reviewer returned empty output without explicit VERDICT: CLEAN"}, false
+		}
+		return []string{trimmed}, false
+	}
+	return findings, false
+}
+
+func (e *Engine) appendJSONEntry(ctx context.Context, sessMu *sync.Mutex, sess *domain.CraftSession, kind domain.CraftEntryKind, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return security.InvalidInputError("cannot encode craft entry payload")
+	}
+	if e.Canary != nil {
+		if cerr := e.Canary.Scan(raw); cerr != nil {
+			return cerr
+		}
+	}
+	if e.backstop().HasSecret(raw) {
+		raw = []byte(`{"redacted":true}`)
+	}
+	entryID, err := newCraftID("ent")
+	if err != nil {
+		return err
+	}
+	sessMu.Lock()
+	defer sessMu.Unlock()
+	stored, err := e.Store.AppendCraftEntry(ctx, domain.CraftEntry{
+		ID:          entryID,
+		SessionID:   sess.ID,
+		ParentID:    sess.HeadEntryID,
+		Kind:        kind,
+		PayloadJSON: string(raw),
+		CreatedAt:   e.now(),
+	})
+	if err != nil {
+		return err
+	}
+	sess.HeadEntryID = stored.ID
+	sess.UpdatedAt = stored.CreatedAt
+	return nil
+}
+
+func (e *Engine) appendHookBlockEntry(ctx context.Context, sessMu *sync.Mutex, sess *domain.CraftSession, ev domain.CraftHookEvent, res HookResult) error {
+	return e.appendJSONEntry(ctx, sessMu, sess, domain.CraftEntryHookBlock, map[string]any{
+		"event":     ev,
+		"hook_name": res.HookName,
+		"exit_code": res.ExitCode,
+		"reason":    res.Reason,
+	})
+}
+
+func (e *Engine) saveCheckpoint(ctx context.Context, sessMu *sync.Mutex, sess *domain.CraftSession, diffSHA string, patch []byte, status domain.CraftVerifyStatus, stagnationFP string) error {
+	if err := e.appendJSONEntry(ctx, sessMu, sess, domain.CraftEntryCheckpoint, map[string]any{
+		"diff_sha256":   diffSHA,
+		"diff_bytes":    len(patch),
+		"verify_status": status,
+		"stagnation_fp": stagnationFP,
+	}); err != nil {
+		return err
+	}
+	cpID, err := newCraftID("cp")
+	if err != nil {
+		return err
+	}
+	sessMu.Lock()
+	sessionID := sess.ID
+	entryID := sess.HeadEntryID
+	baseCommit := sess.BaseCommit
+	sessMu.Unlock()
+	return e.Store.SaveCraftCheckpoint(ctx, domain.CraftCheckpoint{
+		ID:           cpID,
+		SessionID:    sessionID,
+		EntryID:      entryID,
+		BaseCommit:   baseCommit,
+		DiffSHA256:   diffSHA,
+		DiffBytes:    len(patch),
+		Patch:        patch,
+		VerifyStatus: status,
+		StagnationFP: stagnationFP,
+		CreatedAt:    e.now(),
+	})
+}
+
+func (e *Engine) finalizeOutcome(ctx context.Context, sessMu *sync.Mutex, sess *domain.CraftSession, out RunOutcome, status domain.CraftSessionStatus, retErr error) (RunOutcome, error) {
+	sessMu.Lock()
+	sess.Status = status
+	sess.UpdatedAt = e.now()
+	snapSess := *sess
+	sessMu.Unlock()
+
+	if uerr := e.Store.UpdateCraftSession(ctx, snapSess); uerr != nil && retErr == nil {
+		retErr = uerr
+	}
+	out.Session = snapSess
+	if cps, err := e.Store.ListCraftCheckpoints(ctx, snapSess.ID); err == nil {
+		out.Checkpoints = cps
+	}
+	return out, retErr
+}
+
+func formatBranchCarryContext(branch []domain.CraftEntry) string {
+	var b strings.Builder
+	b.WriteString("Prior session context:\n")
+	start := 0
+	if len(branch) > 12 {
+		start = len(branch) - 12
+	}
+	for _, entry := range branch[start:] {
+		summary := entry.PayloadJSON
+		if len(summary) > 512 {
+			summary = summary[:512] + "..."
+		}
+		_, _ = fmt.Fprintf(&b, "- [%s] %s\n", entry.Kind, summary)
+	}
+	return strings.TrimSpace(b.String())
+}

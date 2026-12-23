@@ -65,7 +65,7 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 	}
 	_ = st.Close()
 
-	// Verify PRAGMA user_version is 7 and test forward-incompatible newer DB fails closed.
+	// Verify PRAGMA user_version is 8 and test forward-incompatible newer DB fails closed.
 	checkDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -74,8 +74,8 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 	if err := checkDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil {
 		t.Fatal(err)
 	}
-	if ver != 7 {
-		t.Fatalf("expected PRAGMA user_version == 7, got %d", ver)
+	if ver != 8 {
+		t.Fatalf("expected PRAGMA user_version == 8, got %d", ver)
 	}
 	if _, err := checkDB.ExecContext(ctx, `PRAGMA user_version = 999`); err != nil {
 		t.Fatal(err)
@@ -86,8 +86,8 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 		t.Fatal("expected OpenSQLite to fail closed on newer unsupported PRAGMA user_version=999")
 	}
 
-	// Verify incremental upgrades starting from v1..v6 fixtures all reach v7 cleanly.
-	for _, startVer := range []int{1, 2, 3, 4, 5, 6} {
+	// Verify incremental upgrades starting from v1..v7 fixtures all reach v8 cleanly.
+	for _, startVer := range []int{1, 2, 3, 4, 5, 6, 7} {
 		t.Run(fmt.Sprintf("upgrade_from_v%d", startVer), func(t *testing.T) {
 			dir := t.TempDir()
 			stInit, err := store.OpenSQLite(dir, nil)
@@ -101,6 +101,11 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 			db, err := sql.Open("sqlite", p)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if startVer < 8 {
+				_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS craft_checkpoints`)
+				_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS craft_entries`)
+				_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS craft_sessions`)
 			}
 			if startVer < 7 {
 				_, _ = db.ExecContext(ctx, `DROP TABLE IF EXISTS worker_states`)
@@ -165,8 +170,8 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 			if err := check.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&gotVer); err != nil {
 				t.Fatal(err)
 			}
-			if gotVer != 7 {
-				t.Fatalf("expected v%d -> v7, got v%d", startVer, gotVer)
+			if gotVer != 8 {
+				t.Fatalf("expected v%d -> v8, got v%d", startVer, gotVer)
 			}
 			if startVer == 5 {
 				pubs, lerr := upgraded.ListPublications(ctx, "run-v5-pub")

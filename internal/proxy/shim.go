@@ -66,6 +66,8 @@ func BuildChildEnv(baseEnv []string, boundAddr, placeholderToken string) []strin
 	overrides := map[string]string{
 		"ANTHROPIC_BASE_URL":     baseURL + "/anthropic",
 		"OPENAI_BASE_URL":        baseURL + "/openai/v1",
+		"CODEX_BASE_URL":         baseURL + "/openai/v1",
+		"OPENAI_RESPONSES_URL":   baseURL + "/openai/v1/responses",
 		"GEMINI_API_BASE":        baseURL + "/gemini",
 		"GOOGLE_GEMINI_BASE_URL": baseURL + "/gemini",
 		"OPENAI_COMPAT_BASE_URL": baseURL + "/openai-compat/v1",
@@ -73,6 +75,7 @@ func BuildChildEnv(baseEnv []string, boundAddr, placeholderToken string) []strin
 		"OAP_MCP_BASE_URL":       baseURL + "/mcp",
 		"ANTHROPIC_API_KEY":      placeholderToken,
 		"OPENAI_API_KEY":         placeholderToken,
+		"CODEX_API_KEY":          placeholderToken,
 		"GEMINI_API_KEY":         placeholderToken,
 		"GOOGLE_API_KEY":         placeholderToken,
 		"OPENAI_COMPAT_API_KEY":  placeholderToken,
@@ -85,7 +88,7 @@ func BuildChildEnv(baseEnv []string, boundAddr, placeholderToken string) []strin
 		if !hasEq {
 			continue
 		}
-		if key == "ANTHROPIC_AUTH_TOKEN" {
+		if key == "ANTHROPIC_AUTH_TOKEN" || key == "CODEX_HOME" {
 			continue
 		}
 		if _, replaced := overrides[key]; replaced {
@@ -97,6 +100,30 @@ func BuildChildEnv(baseEnv []string, boundAddr, placeholderToken string) []strin
 		out = append(out, k+"="+v)
 	}
 	return out
+}
+
+func prepareShimCodexHome(boundAddr string) (string, error) {
+	dir, err := os.MkdirTemp("", "oap-codex-home-")
+	if err != nil {
+		return "", security.InvalidInputError("shim cannot prepare ephemeral codex home")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // owner-only temp directory requires execute bit 0o700 (2026-12-23)
+		_ = os.RemoveAll(dir)
+		return "", security.InvalidInputError("shim cannot restrict ephemeral codex home")
+	}
+	cfgText := "model_provider = \"oap_proxy\"\n\n" +
+		"[model_providers.oap_proxy]\n" +
+		"name = \"OAP Host Proxy\"\n" +
+		"base_url = \"http://" + boundAddr + "/openai/v1\"\n" +
+		"env_key = \"CODEX_API_KEY\"\n" +
+		"wire_api = \"responses\"\n" +
+		"supports_websockets = false\n"
+	cfgPath := dir + string(os.PathSeparator) + "config.toml"
+	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o600); err != nil { //nolint:gosec // writes credential-free codex config inside ephemeral 0o700 temp dir (2026-12-23)
+		_ = os.RemoveAll(dir)
+		return "", security.InvalidInputError("shim cannot write ephemeral codex config")
+	}
+	return dir, nil
 }
 
 // RunShim starts a loopback-only HTTP/SSE forwarder to cfg.SocketPath, executes cfg.Command
@@ -192,6 +219,16 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 	}
 
 	boundAddr := ln.Addr().String()
+	codexHome, err := prepareShimCodexHome(boundAddr)
+	if err != nil {
+		if sigCh != nil {
+			signal.Stop(sigCh)
+		}
+		stopServer()
+		return 1, err
+	}
+	defer func() { _ = os.RemoveAll(codexHome) }()
+
 	if cfg.OnReady != nil {
 		cfg.OnReady(boundAddr)
 	}
@@ -206,7 +243,7 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 	if strings.TrimSpace(cfg.Dir) != "" {
 		cmd.Dir = cfg.Dir
 	}
-	cmd.Env = BuildChildEnv(baseEnv, boundAddr, cfg.PlaceholderToken)
+	cmd.Env = append(BuildChildEnv(baseEnv, boundAddr, cfg.PlaceholderToken), "CODEX_HOME="+codexHome)
 	cmd.Stdin = cfg.Stdin
 	cmd.Stdout = cfg.Stdout
 	cmd.Stderr = cfg.Stderr

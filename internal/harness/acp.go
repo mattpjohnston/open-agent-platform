@@ -51,6 +51,85 @@ type acpNewSessionResult struct {
 	SessionID string `json:"sessionId"`
 }
 
+type acpInitResult struct {
+	AgentCapabilities struct {
+		LoadSession bool `json:"loadSession"`
+	} `json:"agentCapabilities"`
+	Meta struct {
+		Steering struct {
+			Supported bool `json:"supported"`
+		} `json:"steering"`
+	} `json:"_meta"`
+}
+
+func parseACPInitCapabilities(raw json.RawMessage) (loadSession, steeringSupported bool) {
+	var parsed acpInitResult
+	if len(raw) == 0 || json.Unmarshal(raw, &parsed) != nil {
+		return false, false
+	}
+	return parsed.AgentCapabilities.LoadSession, parsed.Meta.Steering.Supported
+}
+
+func resolveACPCwd(workDir string, inst *sandbox.Instance) string {
+	if inst != nil && strings.EqualFold(strings.TrimSpace(inst.Runner), "docker") {
+		return "/workspace"
+	}
+	if trimmed := strings.TrimSpace(workDir); trimmed != "" {
+		return trimmed
+	}
+	if inst != nil && strings.TrimSpace(inst.WorkDir) != "" {
+		return strings.TrimSpace(inst.WorkDir)
+	}
+	return "."
+}
+
+func buildACPPermissionResponse(rawID json.RawMessage, dec PermissionDecision) map[string]any {
+	outcome := map[string]any{"outcome": "cancelled"}
+	if dec.Allow {
+		outcome = map[string]any{
+			"outcome":  "selected",
+			"optionId": "allow",
+		}
+	}
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      rawID,
+		"result": map[string]any{
+			"outcome": outcome,
+		},
+	}
+}
+
+func parseACPPermissionRequest(rawID json.RawMessage, params json.RawMessage) PermissionRequest {
+	var p struct {
+		Tool     string `json:"tool"`
+		ToolCall *struct {
+			Title string `json:"title"`
+			Kind  string `json:"kind"`
+		} `json:"toolCall"`
+		Command string `json:"command"`
+		Path    string `json:"path"`
+	}
+	_ = json.Unmarshal(params, &p)
+	tool := strings.TrimSpace(p.Tool)
+	action := ""
+	if tool == "" && p.ToolCall != nil {
+		tool = strings.TrimSpace(p.ToolCall.Title)
+		action = strings.TrimSpace(p.ToolCall.Kind)
+	}
+	if tool == "" {
+		tool = "acp_tool"
+	}
+	return PermissionRequest{
+		ID:        string(rawID),
+		Tool:      tool,
+		Action:    action,
+		Command:   p.Command,
+		Path:      p.Path,
+		RawMethod: "session/request_permission",
+	}
+}
+
 type acpSessionUpdateParams struct {
 	SessionID string `json:"sessionId"`
 	Update    struct {
@@ -295,8 +374,27 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 			_ = stdoutR.Close()
 		}()
 		readACPLines(stdoutR, sess, pendingMuLock{mu: &pendingMu, pending: pending},
-			func(reqID json.RawMessage) {
+			func(reqID json.RawMessage, env acpRPCEnvelope, redacted bool) {
 				wctx, wcancel := context.WithTimeout(procCtx, acpCancelGrace)
+				defer wcancel()
+				if env.Method == "session/request_permission" && cfg.OnPermission != nil {
+					if redacted {
+						sess.emit(domain.Event{
+							Type:    "security.redacted",
+							Summary: "output redacted: secret pattern detected",
+							Metadata: map[string]string{
+								"stream": "acp",
+								"method": env.Method,
+							},
+						})
+						_ = writeJSONLine(wctx, buildACPPermissionResponse(reqID, PermissionDecision{Allow: false}))
+						return
+					}
+					req := parseACPPermissionRequest(reqID, env.Params)
+					dec := mediateCraftPermission(procCtx, sess, false, cfg.OnPermission, req)
+					_ = writeJSONLine(wctx, buildACPPermissionResponse(reqID, dec))
+					return
+				}
 				_ = writeJSONLine(wctx, map[string]any{
 					"jsonrpc": "2.0",
 					"id":      reqID,
@@ -305,7 +403,6 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 						"message": "method not found",
 					},
 				})
-				wcancel()
 			},
 			func(perr error) {
 				recordProtocolErr(perr)
@@ -354,7 +451,7 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]string{
 			"name":    "oap",
-			"version": "0.2.0",
+			"version": "0.6.0",
 		},
 	})
 	if herr != nil {
@@ -363,22 +460,40 @@ func (a *ACPAdapter) Start(ctx context.Context, cfg StartConfig) (*Session, erro
 	if err := scanDecodedJSONSecurity(sess, initResp.Result); err != nil {
 		return failHandshake(err)
 	}
+	loadCap, _ := parseACPInitCapabilities(initResp.Result)
+	cwd := resolveACPCwd(cfg.WorkDir, cfg.Instance)
 
-	newResp, herr := callRPC(hsCtx, "session/new", map[string]any{
-		"cwd":        ".",
-		"mcpServers": []any{},
-	})
-	if herr != nil {
-		return failHandshake(herr)
+	var sessionID string
+	if resumeID := strings.TrimSpace(cfg.ResumeSessionID); resumeID != "" && loadCap {
+		loadResp, lerr := callRPC(hsCtx, "session/load", map[string]any{
+			"sessionId":  resumeID,
+			"cwd":        cwd,
+			"mcpServers": []any{},
+		})
+		if lerr != nil {
+			return failHandshake(lerr)
+		}
+		if err := scanDecodedJSONSecurity(sess, loadResp.Result); err != nil {
+			return failHandshake(err)
+		}
+		sessionID = resumeID
+	} else {
+		newResp, nerr := callRPC(hsCtx, "session/new", map[string]any{
+			"cwd":        cwd,
+			"mcpServers": []any{},
+		})
+		if nerr != nil {
+			return failHandshake(nerr)
+		}
+		if err := scanDecodedJSONSecurity(sess, newResp.Result); err != nil {
+			return failHandshake(err)
+		}
+		var newResult acpNewSessionResult
+		if len(newResp.Result) == 0 || json.Unmarshal(newResp.Result, &newResult) != nil || strings.TrimSpace(newResult.SessionID) == "" {
+			return failHandshake(security.PluginFailedError("acp session/new missing sessionId"))
+		}
+		sessionID = strings.TrimSpace(newResult.SessionID)
 	}
-	if err := scanDecodedJSONSecurity(sess, newResp.Result); err != nil {
-		return failHandshake(err)
-	}
-	var newResult acpNewSessionResult
-	if len(newResp.Result) == 0 || json.Unmarshal(newResp.Result, &newResult) != nil || strings.TrimSpace(newResult.SessionID) == "" {
-		return failHandshake(security.PluginFailedError("acp session/new missing sessionId"))
-	}
-	sessionID := strings.TrimSpace(newResult.SessionID)
 	if err := sess.scanSecurity([]byte(sessionID)); err != nil {
 		return failHandshake(err)
 	}
@@ -587,7 +702,7 @@ func (p pendingMuLock) resolve(id int64, env acpRPCEnvelope) bool {
 	return true
 }
 
-func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onAgentReq func(json.RawMessage), onFatal func(error)) {
+func readACPLines(r io.Reader, sess *Session, pending pendingMuLock, onAgentReq func(json.RawMessage, acpRPCEnvelope, bool), onFatal func(error)) {
 	br := bufio.NewReaderSize(r, acpMaxLineBytes)
 	for {
 		line, err := br.ReadSlice('\n')
@@ -637,7 +752,7 @@ func drainAndScanRemainder(br *bufio.Reader, firstChunk []byte, sess *Session, o
 	}
 }
 
-func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onAgentReq func(json.RawMessage), onFatal func(error)) bool {
+func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onAgentReq func(json.RawMessage, acpRPCEnvelope, bool), onFatal func(error)) bool {
 	if err := sess.canary.Scan(trimmed); err != nil {
 		onFatal(err)
 		sess.triggerCanaryAbort(err)
@@ -653,15 +768,29 @@ func handleACPRawLine(trimmed []byte, sess *Session, pending pendingMuLock, onAg
 	if env.Method != "" {
 		trimmedID := bytes.TrimSpace(env.ID)
 		if len(trimmedID) > 0 && !bytes.Equal(trimmedID, []byte("null")) {
-			if err := sess.scanSecurity([]byte(env.Method)); errors.Is(err, security.ErrCanaryLeak) {
-				onFatal(err)
-				sess.triggerCanaryAbort(err)
-				return false
+			redacted := false
+			if err := sess.scanSecurity([]byte(env.Method)); err != nil {
+				if errors.Is(err, security.ErrCanaryLeak) {
+					onFatal(err)
+					sess.triggerCanaryAbort(err)
+					return false
+				}
+				redacted = true
+			}
+			if err := scanDecodedJSONSecurity(sess, env.Params); err != nil {
+				if errors.Is(err, security.ErrCanaryLeak) {
+					onFatal(err)
+					sess.triggerCanaryAbort(err)
+					return false
+				}
+				if errors.Is(err, security.ErrSecretDetected) {
+					redacted = true
+				}
 			}
 			if onAgentReq != nil {
 				idCopy := make([]byte, len(trimmedID))
 				copy(idCopy, trimmedID)
-				onAgentReq(idCopy)
+				onAgentReq(idCopy, env, redacted)
 			}
 			return true
 		}

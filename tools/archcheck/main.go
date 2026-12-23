@@ -117,6 +117,14 @@ var (
 			"internal/gate":      true,
 			"internal/telemetry": true,
 		},
+		"internal/craft": {
+			"internal/domain":   true,
+			"internal/security": true,
+			"internal/store":    true,
+			"internal/proxy":    true,
+			"internal/sandbox":  true,
+			"internal/harness":  true,
+		},
 		"cmd/oap": {
 			"internal/domain":    true,
 			"internal/security":  true,
@@ -131,6 +139,7 @@ var (
 			"internal/auth":      true,
 			"internal/telemetry": true,
 			"internal/bench":     true,
+			"internal/craft":     true,
 		},
 		"tools/archcheck": {},
 		"tools/codemod":   {},
@@ -162,6 +171,7 @@ var (
 		"internal/bench": {
 			"gopkg.in/yaml.v3": true,
 		},
+		"internal/craft": {},
 		"cmd/oap": {
 			"github.com/spf13/cobra": true,
 		},
@@ -229,6 +239,12 @@ var (
 		"AppendWorkerEventDedup": true, "BlockLeasedRun": true, "AckWorkerSteer": true, "GetLeasedDeliveredSteerSeq": true,
 		"RecordWorkerSeen": true, "SetWorkerDraining": true, "SetScheduleEnabled": true,
 		"IsAuthRevoked": true, "RecordAuthRevocation": true, "ConsumeAuthOnce": true,
+		"CreateCraftSession": true, "UpdateCraftSession": true, "GetCraftSession": true, "ListCraftSessions": true,
+		"AppendCraftEntry": true, "ListCraftEntries": true, "GetCraftBranch": true,
+		"ForkCraftSession": true, "RewindCraftSession": true,
+		"SaveCraftCheckpoint": true, "ListCraftCheckpoints": true,
+		"Detect": true, "Open": true, "NativeSessionID": true, "RunTurn": true,
+		"Steer": true, "Queue": true, "Interrupt": true,
 	}
 
 	// Production code must never extract raw canary tokens; Token() is intentionally scoped to test fixtures.
