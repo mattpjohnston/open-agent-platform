@@ -49,7 +49,7 @@ Hold variables constant across each pair: identical starting commit (`BaseCommit
 - **Day 2:** Implement throwaway zero-config `oap craft "<goal>"` wrapper with structured event stream and resumable session metadata.
 - **Day 3:** Wire automatic closed-loop verify-and-repair (feeding structured failure output back into the next turn with stagnation detection and optional cross-model review trigger).
 - **Day 4:** Spike local-to-remote session checkpoint/handoff contract and run the 3–5 head-to-head dogfood tasks on `open-agent-platform`.
-- **Day 5:** Fill out the scorecard, write a concise ADR capturing the chosen architecture, update/re-scope GitHub issues `#80`–`#84`, and decide exact M10 (`v0.6.0`) deliverables.
+- **Day 5:** Fill out the scorecard, write a concise ADR capturing the chosen architecture, review the completed work in `#80` through `#82`, re-scope `#83` and `#84`, and decide exact M10 (`v0.6.0`) deliverables.
 
 ## Exit criteria and go/no-go gate
 
