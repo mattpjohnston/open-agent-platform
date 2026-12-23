@@ -267,21 +267,8 @@ func TightenPacingBudget(a, b *PacingBudget) *PacingBudget {
 		return &cp
 	}
 	return &PacingBudget{
-		MaxPendingPerHuman:        minPositiveInt(a.MaxPendingPerHuman, b.MaxPendingPerHuman),
-		MaxOutboundPerChannelHour: minPositiveInt(a.MaxOutboundPerChannelHour, b.MaxOutboundPerChannelHour),
-	}
-}
-
-func minPositiveInt(a, b int) int {
-	switch {
-	case a <= 0:
-		return b
-	case b <= 0:
-		return a
-	case a < b:
-		return a
-	default:
-		return b
+		MaxPendingPerHuman:        minPositive(a.MaxPendingPerHuman, b.MaxPendingPerHuman),
+		MaxOutboundPerChannelHour: minPositive(a.MaxOutboundPerChannelHour, b.MaxOutboundPerChannelHour),
 	}
 }
 

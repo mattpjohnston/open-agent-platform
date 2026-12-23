@@ -50,7 +50,8 @@ func TestPropertyBreakerCraftUnlimitedAndChoreMonotonicLatch(t *testing.T) {
 		nowChore := time.Unix(1700000000, 0).UTC()
 		maxReq := rng.IntN(6) + 1
 		maxDur := time.Duration(rng.IntN(10)+1) * time.Second
-		maxSpend := float64(rng.IntN(50)+10) / 10.0
+		maxSpendTenths := rng.IntN(50) + 10
+		maxSpend := float64(maxSpendTenths) / 10.0
 		chore, err := NewBreaker(domain.RunModeChore, BreakerConfig{
 			MaxRequests: maxReq,
 			MaxDuration: maxDur,
@@ -61,22 +62,22 @@ func TestPropertyBreakerCraftUnlimitedAndChoreMonotonicLatch(t *testing.T) {
 			t.Fatalf("chore breaker failed: %v", err)
 		}
 		var (
-			reqs    int
-			spend   float64
-			elapsed time.Duration
-			tripped bool
+			reqs        int
+			spendTenths int
+			elapsed     time.Duration
+			tripped     bool
 		)
 		for range 12 {
 			dt := time.Duration(rng.IntN(4)) * time.Second
 			nowChore = nowChore.Add(dt)
 			elapsed += dt
 
-			shouldTrip := tripped || elapsed >= maxDur || reqs >= maxReq || spend >= maxSpend
+			shouldTrip := tripped || elapsed >= maxDur || reqs >= maxReq || spendTenths >= maxSpendTenths
 			allowErr := chore.Allow()
 			if shouldTrip {
 				if !errors.Is(allowErr, security.ErrCircuitTripped) {
-					t.Fatalf("seed=%d trial=%d: expected circuit trip (elapsed=%v reqs=%d spend=%v), got %v",
-						seed, trial, elapsed, reqs, spend, allowErr)
+					t.Fatalf("seed=%d trial=%d: expected circuit trip (elapsed=%v reqs=%d spend=%.1f max=%.1f), got %v",
+						seed, trial, elapsed, reqs, float64(spendTenths)/10.0, maxSpend, allowErr)
 				}
 				tripped = true
 			} else if allowErr != nil {
@@ -84,10 +85,10 @@ func TestPropertyBreakerCraftUnlimitedAndChoreMonotonicLatch(t *testing.T) {
 			}
 			if !tripped {
 				reqs++
-				deltaSpend := float64(rng.IntN(20)) / 10.0
-				chore.RecordUsage(Usage{EstimatedUSD: deltaSpend})
-				spend += deltaSpend
-				if spend >= maxSpend {
+				deltaTenths := rng.IntN(20)
+				chore.RecordUsage(Usage{EstimatedUSD: float64(deltaTenths) / 10.0})
+				spendTenths += deltaTenths
+				if spendTenths >= maxSpendTenths {
 					tripped = true
 				}
 			}

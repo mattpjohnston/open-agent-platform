@@ -639,6 +639,26 @@ type RepoConfig struct {
 	DeniedPaths   []string       `json:"denied_paths,omitempty" yaml:"denied_paths,omitempty"`
 	PacingBudget  *PacingBudget  `json:"pacing_budget,omitempty" yaml:"pacing_budget,omitempty"`
 	PublishWindow *PublishWindow `json:"publish_window,omitempty" yaml:"publish_window,omitempty"`
+	MemoryMB      int            `json:"memory_mb,omitempty" yaml:"memory_mb,omitempty"`
+	CPUs          float64        `json:"cpus,omitempty" yaml:"cpus,omitempty"`
+	VerifyTimeout string         `json:"verify_timeout,omitempty" yaml:"verify_timeout,omitempty"`
+}
+
+// ResourceCaps parses and validates optional sandbox resource caps declared in .oap.yaml.
+func (c RepoConfig) ResourceCaps() (SandboxResourceCaps, error) {
+	verifyTimeout, err := ParseVerifyTimeout(c.VerifyTimeout)
+	if err != nil {
+		return SandboxResourceCaps{}, err
+	}
+	caps := SandboxResourceCaps{
+		MemoryMB:      c.MemoryMB,
+		CPUs:          c.CPUs,
+		VerifyTimeout: verifyTimeout,
+	}
+	if err := caps.Validate(); err != nil {
+		return SandboxResourceCaps{}, err
+	}
+	return caps, nil
 }
 
 func hasControlBytes(s string) bool {
@@ -710,6 +730,9 @@ func (c RepoConfig) Validate() error {
 		if err := c.PublishWindow.Validate(); err != nil {
 			return err
 		}
+	}
+	if _, err := c.ResourceCaps(); err != nil {
+		return err
 	}
 	return nil
 }

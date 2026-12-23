@@ -39,6 +39,9 @@ type runnerPluginRequest struct {
 	Image            string            `json:"image,omitempty"`
 	Dockerfile       string            `json:"dockerfile,omitempty"`
 	Setup            []string          `json:"setup,omitempty"`
+	MemoryMB         int               `json:"memory_mb,omitempty"`
+	CPUs             float64           `json:"cpus,omitempty"`
+	VerifyTimeout    string            `json:"verify_timeout,omitempty"`
 	ProxySocketPath  string            `json:"proxy_socket_path,omitempty"`
 	PlaceholderToken string            `json:"placeholder_token,omitempty"`
 	NoProxy          bool              `json:"no_proxy,omitempty"`
@@ -79,6 +82,10 @@ func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepare
 	if strings.TrimSpace(spec.RepoDir) == "" {
 		return nil, security.InvalidInputError("repository path must not be empty")
 	}
+	effectiveCaps, err := resolveEffectiveSandboxCaps(domain.SandboxResourceCaps{}, spec.ResourceCeilings, spec.RepoConfig)
+	if err != nil {
+		return nil, err
+	}
 	backstop := spec.Backstop
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
@@ -107,6 +114,10 @@ func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepare
 		}
 	}
 
+	var verifyTimeoutStr string
+	if effectiveCaps.VerifyTimeout > 0 {
+		verifyTimeoutStr = effectiveCaps.VerifyTimeout.String()
+	}
 	resp, err := c.invoke(ctx, runnerPluginRequest{
 		Op:               "prepare",
 		RunID:            spec.RunID,
@@ -114,6 +125,9 @@ func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepare
 		Image:            spec.RepoConfig.Image,
 		Dockerfile:       spec.RepoConfig.Dockerfile,
 		Setup:            append([]string(nil), spec.RepoConfig.Setup...),
+		MemoryMB:         effectiveCaps.MemoryMB,
+		CPUs:             effectiveCaps.CPUs,
+		VerifyTimeout:    verifyTimeoutStr,
 		ProxySocketPath:  spec.ProxySocketPath,
 		PlaceholderToken: spec.PlaceholderToken,
 		NoProxy:          spec.NoProxy,
@@ -133,6 +147,7 @@ func (c *CommandRunner) Prepare(ctx context.Context, spec SandboxSpec) (*Prepare
 		RepoDir:          spec.RepoDir,
 		BaseRef:          baseRef,
 		WorkRoot:         spec.WorkRoot,
+		ResourceCaps:     effectiveCaps,
 		ProxySocketPath:  spec.ProxySocketPath,
 		ShimBinaryPath:   spec.ShimBinaryPath,
 		PlaceholderToken: spec.PlaceholderToken,
@@ -176,11 +191,21 @@ func (c *CommandRunner) Start(ctx context.Context, env *PreparedEnv) (*Instance,
 	if env.StripGit || env.BaseRef != "" {
 		startRepoDir = snap.WorkDir
 	}
+	if err := env.ResourceCaps.Validate(); err != nil {
+		return nil, security.InvalidInputError("invalid sandbox resource caps")
+	}
+	var startVerifyTimeout string
+	if env.ResourceCaps.VerifyTimeout > 0 {
+		startVerifyTimeout = env.ResourceCaps.VerifyTimeout.String()
+	}
 	resp, err := c.invoke(ctx, runnerPluginRequest{
 		Op:               "start",
 		RunID:            env.RunID,
 		RepoDir:          startRepoDir,
 		Image:            env.Image,
+		MemoryMB:         env.ResourceCaps.MemoryMB,
+		CPUs:             env.ResourceCaps.CPUs,
+		VerifyTimeout:    startVerifyTimeout,
 		ProxySocketPath:  env.ProxySocketPath,
 		PlaceholderToken: env.PlaceholderToken,
 		NoProxy:          env.NoProxy,

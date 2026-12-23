@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -445,10 +446,18 @@ func parseAnthropicUsage(body []byte) (Usage, error) {
 	if u == nil {
 		return Usage{Model: model}, nil
 	}
+	baseIn := max(u.InputTokens, 0)
+	cacheWrite := max(u.CacheCreationInputTokens, 0)
+	cacheRead := max(u.CacheReadInputTokens, 0)
+	inTok := addNonNegInt64(addNonNegInt64(baseIn, cacheWrite), cacheRead)
+	cachedTok := min(cacheRead, inTok)
+	writeTok := min(cacheWrite, inTok-cachedTok)
 	return Usage{
-		InputTokens:  u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens,
-		OutputTokens: u.OutputTokens,
-		Model:        model,
+		InputTokens:           inTok,
+		CachedInputTokens:     cachedTok,
+		CacheWriteInputTokens: writeTok,
+		OutputTokens:          max(u.OutputTokens, 0),
+		Model:                 model,
 	}, nil
 }
 
@@ -460,11 +469,16 @@ func parseOpenAIUsage(body []byte) (Usage, error) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return Usage{}, nil
 	}
+	type openAITokenDetails struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	}
 	type openAIUsageFields struct {
-		PromptTokens     int64 `json:"prompt_tokens"`
-		CompletionTokens int64 `json:"completion_tokens"`
-		InputTokens      int64 `json:"input_tokens"`
-		OutputTokens     int64 `json:"output_tokens"`
+		PromptTokens        int64               `json:"prompt_tokens"`
+		CompletionTokens    int64               `json:"completion_tokens"`
+		InputTokens         int64               `json:"input_tokens"`
+		OutputTokens        int64               `json:"output_tokens"`
+		PromptTokensDetails *openAITokenDetails `json:"prompt_tokens_details"`
+		InputTokensDetails  *openAITokenDetails `json:"input_tokens_details"`
 	}
 	var payload struct {
 		Model    string             `json:"model"`
@@ -496,10 +510,20 @@ func parseOpenAIUsage(body []byte) (Usage, error) {
 	if u.OutputTokens > 0 {
 		outTok = u.OutputTokens
 	}
+	var cachedTok int64
+	if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens > 0 {
+		cachedTok = u.InputTokensDetails.CachedTokens
+	} else if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+		cachedTok = u.PromptTokensDetails.CachedTokens
+	}
+	inTok = max(inTok, 0)
+	outTok = max(outTok, 0)
+	cachedTok = min(max(cachedTok, 0), inTok)
 	return Usage{
-		InputTokens:  inTok,
-		OutputTokens: outTok,
-		Model:        model,
+		InputTokens:       inTok,
+		CachedInputTokens: cachedTok,
+		OutputTokens:      outTok,
+		Model:             model,
 	}, nil
 }
 
@@ -514,8 +538,10 @@ func parseGeminiUsage(body []byte) (Usage, error) {
 	type geminiEntry struct {
 		ModelVersion  string `json:"modelVersion"`
 		UsageMetadata *struct {
-			PromptTokenCount     int64 `json:"promptTokenCount"`
-			CandidatesTokenCount int64 `json:"candidatesTokenCount"`
+			PromptTokenCount        int64 `json:"promptTokenCount"`
+			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
 		} `json:"usageMetadata"`
 	}
 	switch trimmed[0] {
@@ -528,17 +554,21 @@ func parseGeminiUsage(body []byte) (Usage, error) {
 		if payload.UsageMetadata == nil {
 			return Usage{Model: model}, nil
 		}
+		inTok := max(payload.UsageMetadata.PromptTokenCount, 0)
+		cachedTok := min(max(payload.UsageMetadata.CachedContentTokenCount, 0), inTok)
+		outTok := addNonNegInt64(max(payload.UsageMetadata.CandidatesTokenCount, 0), max(payload.UsageMetadata.ThoughtsTokenCount, 0))
 		return Usage{
-			InputTokens:  payload.UsageMetadata.PromptTokenCount,
-			OutputTokens: payload.UsageMetadata.CandidatesTokenCount,
-			Model:        model,
+			InputTokens:       inTok,
+			CachedInputTokens: cachedTok,
+			OutputTokens:      outTok,
+			Model:             model,
 		}, nil
 	case '[':
 		var entries []geminiEntry
 		if err := json.Unmarshal(trimmed, &entries); err != nil {
 			return Usage{}, err
 		}
-		var maxIn, maxOut int64
+		var maxIn, maxCached, maxCand, maxThoughts int64
 		var model string
 		for _, item := range entries {
 			if m := strings.TrimSpace(item.ModelVersion); m != "" {
@@ -550,16 +580,52 @@ func parseGeminiUsage(body []byte) (Usage, error) {
 			if item.UsageMetadata.PromptTokenCount > maxIn {
 				maxIn = item.UsageMetadata.PromptTokenCount
 			}
-			if item.UsageMetadata.CandidatesTokenCount > maxOut {
-				maxOut = item.UsageMetadata.CandidatesTokenCount
+			if item.UsageMetadata.CachedContentTokenCount > maxCached {
+				maxCached = item.UsageMetadata.CachedContentTokenCount
+			}
+			if item.UsageMetadata.CandidatesTokenCount > maxCand {
+				maxCand = item.UsageMetadata.CandidatesTokenCount
+			}
+			if item.UsageMetadata.ThoughtsTokenCount > maxThoughts {
+				maxThoughts = item.UsageMetadata.ThoughtsTokenCount
 			}
 		}
+		maxIn = max(maxIn, 0)
+		maxCached = min(max(maxCached, 0), maxIn)
+		outTok := addNonNegInt64(max(maxCand, 0), max(maxThoughts, 0))
 		return Usage{
-			InputTokens:  maxIn,
-			OutputTokens: maxOut,
-			Model:        model,
+			InputTokens:       maxIn,
+			CachedInputTokens: maxCached,
+			OutputTokens:      outTok,
+			Model:             model,
 		}, nil
 	default:
 		return Usage{}, nil
 	}
+}
+
+func addNonNegInt64(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func geminiModelFromPath(upstreamPath string) string {
+	const prefix = "/v1beta/models/"
+	if !strings.HasPrefix(upstreamPath, prefix) {
+		return ""
+	}
+	rest := strings.TrimPrefix(upstreamPath, prefix)
+	model, _, ok := strings.Cut(rest, ":")
+	if !ok || model == "." || !validGeminiModelRe.MatchString(model) {
+		return ""
+	}
+	return model
 }

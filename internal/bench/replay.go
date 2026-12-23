@@ -39,19 +39,20 @@ type VariantProxySpec struct {
 
 // ReplayerConfig configures clean-room A/B snapshot replay, three-way scoring, and gate escalation.
 type ReplayerConfig struct {
-	Store           store.Store
-	Runner          sandbox.Runner
-	Harnesses       *harness.Registry
-	Gates           *gate.Queue
-	SkipGateEnqueue bool
-	Telemetry       *telemetry.OTLPExporter
-	Backstop        *security.SecretBackstop
-	Canary          *security.Canary
-	WorkRoot        string
-	ShimBinaryPath  string
-	ProxyLauncher   func(VariantProxySpec) (string, func(), error)
-	DefaultScorers  []Scorer
-	Now             func() time.Time
+	Store            store.Store
+	Runner           sandbox.Runner
+	Harnesses        *harness.Registry
+	Gates            *gate.Queue
+	SkipGateEnqueue  bool
+	Telemetry        *telemetry.OTLPExporter
+	Backstop         *security.SecretBackstop
+	Canary           *security.Canary
+	WorkRoot         string
+	ShimBinaryPath   string
+	ResourceCeilings domain.SandboxResourceCaps
+	ProxyLauncher    func(VariantProxySpec) (string, func(), error)
+	DefaultScorers   []Scorer
+	Now              func() time.Time
 }
 
 // ReplayRequest specifies a historical run snapshot and variant arms to compare in clean isolation.
@@ -66,24 +67,28 @@ type ReplayRequest struct {
 
 // Replayer reconstructs pinned clean-room workspaces from historical snapshots and compares A/B variants.
 type Replayer struct {
-	store          store.Store
-	runner         sandbox.Runner
-	harnesses      *harness.Registry
-	gates          *gate.Queue
-	telemetry      *telemetry.OTLPExporter
-	backstop       *security.SecretBackstop
-	canary         *security.Canary
-	workRoot       string
-	shimBinaryPath string
-	proxyLauncher  func(VariantProxySpec) (string, func(), error)
-	defaultScorers []Scorer
-	now            func() time.Time
+	store            store.Store
+	runner           sandbox.Runner
+	harnesses        *harness.Registry
+	gates            *gate.Queue
+	telemetry        *telemetry.OTLPExporter
+	backstop         *security.SecretBackstop
+	canary           *security.Canary
+	workRoot         string
+	shimBinaryPath   string
+	resourceCeilings domain.SandboxResourceCaps
+	proxyLauncher    func(VariantProxySpec) (string, func(), error)
+	defaultScorers   []Scorer
+	now              func() time.Time
 }
 
 // NewReplayer validates cfg and returns a Replayer.
 func NewReplayer(cfg ReplayerConfig) (*Replayer, error) {
 	if cfg.Store == nil {
 		return nil, security.InvalidInputError("bench replayer requires non-nil store")
+	}
+	if err := cfg.ResourceCeilings.Validate(); err != nil {
+		return nil, security.InvalidInputError("invalid bench resource ceilings")
 	}
 	backstop := cfg.Backstop
 	if backstop == nil {
@@ -109,18 +114,19 @@ func NewReplayer(cfg ReplayerConfig) (*Replayer, error) {
 		}
 	}
 	return &Replayer{
-		store:          cfg.Store,
-		runner:         runner,
-		harnesses:      harnesses,
-		gates:          gates,
-		telemetry:      cfg.Telemetry,
-		backstop:       backstop,
-		canary:         cfg.Canary,
-		workRoot:       strings.TrimSpace(cfg.WorkRoot),
-		shimBinaryPath: strings.TrimSpace(cfg.ShimBinaryPath),
-		proxyLauncher:  cfg.ProxyLauncher,
-		defaultScorers: append([]Scorer(nil), cfg.DefaultScorers...),
-		now:            nowFn,
+		store:            cfg.Store,
+		runner:           runner,
+		harnesses:        harnesses,
+		gates:            gates,
+		telemetry:        cfg.Telemetry,
+		backstop:         backstop,
+		canary:           cfg.Canary,
+		workRoot:         strings.TrimSpace(cfg.WorkRoot),
+		shimBinaryPath:   strings.TrimSpace(cfg.ShimBinaryPath),
+		resourceCeilings: cfg.ResourceCeilings,
+		proxyLauncher:    cfg.ProxyLauncher,
+		defaultScorers:   append([]Scorer(nil), cfg.DefaultScorers...),
+		now:              nowFn,
 	}, nil
 }
 
@@ -172,22 +178,15 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 		defer workRootCleanup()
 	}
 
-	scorers := make([]Scorer, 0, 1+len(r.defaultScorers)+len(req.Scorers))
-	if strings.TrimSpace(snap.VerifyCmd) != "" {
-		scorers = append(scorers, VerifyScorer{
-			Timeout:  req.VariantTimeout,
-			Backstop: r.backstop,
-			Canary:   r.canary,
-		})
-	}
+	extraScorers := make([]Scorer, 0, len(r.defaultScorers)+len(req.Scorers))
 	for _, sc := range r.defaultScorers {
 		if sc != nil {
-			scorers = append(scorers, sc)
+			extraScorers = append(extraScorers, sc)
 		}
 	}
 	for _, sc := range req.Scorers {
 		if sc != nil {
-			scorers = append(scorers, sc)
+			extraScorers = append(extraScorers, sc)
 		}
 	}
 
@@ -198,7 +197,7 @@ func (r *Replayer) Replay(ctx context.Context, req ReplayRequest) (domain.BenchR
 
 	variantDiffs := make([][]byte, len(req.Variants))
 	for idx, variant := range req.Variants {
-		res, diffPatch, needsGate, err := r.replayVariant(ctx, benchID, idx, snap, variant, scorers, workRoot, req.VariantTimeout, traceID)
+		res, diffPatch, needsGate, err := r.replayVariant(ctx, benchID, idx, snap, variant, extraScorers, workRoot, req.VariantTimeout, traceID)
 		if err != nil {
 			return domain.BenchReport{}, err
 		}
@@ -383,6 +382,7 @@ func (r *Replayer) replayVariant(
 		RunID:            variantRunID,
 		RepoDir:          cleanRepoDir,
 		RepoConfig:       snap.RepoConfig,
+		ResourceCeilings: r.resourceCeilings,
 		ProxySocketPath:  proxySock,
 		ShimBinaryPath:   r.shimBinaryPath,
 		PlaceholderToken: placeholderTok,
@@ -403,6 +403,37 @@ func (r *Replayer) replayVariant(
 		defer cancel()
 		_ = r.runner.Destroy(destroyCtx, inst)
 	}()
+
+	variantScorers := make([]Scorer, 0, 1+len(scorers))
+	if strings.TrimSpace(snap.VerifyCmd) != "" {
+		repoCaps, rerr := snap.RepoConfig.ResourceCaps()
+		if rerr != nil {
+			return domain.BenchVariantResult{}, nil, false, security.InvalidInputError("invalid bench repo resource caps")
+		}
+		verifyCaps, verr := domain.TightenSandboxResourceCaps(r.resourceCeilings, prepared.ResourceCaps)
+		if verr != nil {
+			return domain.BenchVariantResult{}, nil, false, security.InvalidInputError("invalid bench verify resource caps")
+		}
+		// Explicit verify timeout comes from the stricter of repo verify_timeout and caller
+		// VariantTimeout; fall back to defaultScorerTimeout (2m) only when neither is set.
+		// Host/runner ceilings then monotonically tighten (never extend) that timeout.
+		verifyTimeout := repoCaps.VerifyTimeout
+		if timeout > 0 && (verifyTimeout <= 0 || timeout < verifyTimeout) {
+			verifyTimeout = timeout
+		}
+		if verifyTimeout <= 0 {
+			verifyTimeout = defaultScorerTimeout
+		}
+		if verifyCaps.VerifyTimeout > 0 && verifyCaps.VerifyTimeout < verifyTimeout {
+			verifyTimeout = verifyCaps.VerifyTimeout
+		}
+		variantScorers = append(variantScorers, VerifyScorer{
+			Timeout:  verifyTimeout,
+			Backstop: r.backstop,
+			Canary:   r.canary,
+		})
+	}
+	variantScorers = append(variantScorers, scorers...)
 
 	var env []string
 	if variant.Provider != "" {
@@ -519,7 +550,7 @@ func (r *Replayer) replayVariant(
 		Duration:             duration,
 		Events:               events,
 	}
-	for _, sc := range scorers {
+	for _, sc := range variantScorers {
 		res, scErr := sc.Score(ctx, scoreInput)
 		if scErr != nil {
 			if ctx.Err() != nil {
@@ -748,6 +779,7 @@ func materializePinnedCheckout(ctx context.Context, snap domain.RunSnapshot, rep
 func startVariantProxy(spec VariantProxySpec) (string, func(), error) {
 	var reg *proxy.Registry
 	var mcpProxy *proxy.MCPProxy
+	var pricingEstimator *proxy.PricingEstimator
 	trimmedCfg := strings.TrimSpace(spec.ConfigPath)
 	if trimmedCfg == "" {
 		var err error
@@ -767,11 +799,11 @@ func startVariantProxy(spec VariantProxySpec) (string, func(), error) {
 		if err != nil {
 			return "", nil, err
 		}
-		if len(cfg.Providers) > 0 {
-			reg, err = proxy.BuildRegistry(cfg)
-		} else {
-			reg, err = proxy.BuildDefaultRegistry(os.Getenv)
+		pricingEstimator, err = proxy.BuildPricingEstimator(cfg)
+		if err != nil {
+			return "", nil, err
 		}
+		reg, err = proxy.BuildRegistryForConfig(cfg, os.Getenv)
 		if err != nil {
 			return "", nil, err
 		}
@@ -815,6 +847,7 @@ func startVariantProxy(spec VariantProxySpec) (string, func(), error) {
 		Registry:         reg,
 		PlaceholderToken: spec.PlaceholderToken,
 		Breaker:          breaker,
+		PricingEstimator: pricingEstimator,
 		Backstop:         spec.Backstop,
 		MCP:              mcpProxy,
 	})

@@ -75,13 +75,67 @@ func ParseRepoConfig(raw []byte, backstop *security.SecretBackstop) (domain.Repo
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return cfg, nil
 	}
+	if err := validateRepoConfigResourceNodes(raw); err != nil {
+		return domain.RepoConfig{}, err
+	}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-		return domain.RepoConfig{}, security.InvalidInputError("invalid .oap.yaml syntax or unknown field")
+	if err := dec.Decode(&cfg); err != nil {
+		if !errors.Is(err, io.EOF) {
+			return domain.RepoConfig{}, security.InvalidInputError("invalid .oap.yaml syntax or unknown field")
+		}
+	} else {
+		var extra yaml.Node
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			return domain.RepoConfig{}, security.InvalidInputError("invalid .oap.yaml: multi-document yaml is not supported")
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		return domain.RepoConfig{}, security.InvalidInputError("invalid .oap.yaml configuration")
 	}
 	return cfg, nil
+}
+
+func validateRepoConfigResourceNodes(raw []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return security.InvalidInputError("invalid .oap.yaml syntax or unknown field")
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return security.InvalidInputError("invalid .oap.yaml: multi-document yaml is not supported")
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil
+	}
+	root := doc.Content[0]
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		keyNode := root.Content[i]
+		if keyNode.Tag == "!!merge" || keyNode.Value == "<<" {
+			return security.InvalidInputError("invalid .oap.yaml merge keys are not supported")
+		}
+		val := root.Content[i+1]
+		for val.Kind == yaml.AliasNode && val.Alias != nil {
+			val = val.Alias
+		}
+		switch keyNode.Value {
+		case "memory_mb":
+			if val.Kind != yaml.ScalarNode || val.Tag != "!!int" {
+				return security.InvalidInputError("invalid .oap.yaml memory_mb must be an integer")
+			}
+		case "cpus":
+			if val.Kind != yaml.ScalarNode || (val.Tag != "!!int" && val.Tag != "!!float") {
+				return security.InvalidInputError("invalid .oap.yaml cpus must be numeric")
+			}
+		case "verify_timeout":
+			if val.Kind != yaml.ScalarNode || val.Tag != "!!str" {
+				return security.InvalidInputError("invalid .oap.yaml verify_timeout must be a duration string")
+			}
+		}
+	}
+	return nil
 }

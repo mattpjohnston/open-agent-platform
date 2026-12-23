@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
@@ -32,6 +33,10 @@ func (d *DirectRunner) Prepare(_ context.Context, spec SandboxSpec) (*PreparedEn
 	if !spec.NoProxy && strings.TrimSpace(spec.ProxySocketPath) == "" {
 		return nil, security.InvalidInputError("direct runner requires proxy socket path")
 	}
+	effectiveCaps, err := resolveEffectiveSandboxCaps(domain.SandboxResourceCaps{}, spec.ResourceCeilings, spec.RepoConfig)
+	if err != nil {
+		return nil, err
+	}
 	backstop := spec.Backstop
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
@@ -46,6 +51,7 @@ func (d *DirectRunner) Prepare(_ context.Context, spec SandboxSpec) (*PreparedEn
 		RepoDir:          spec.RepoDir,
 		BaseRef:          strings.TrimSpace(spec.BaseRef),
 		WorkRoot:         spec.WorkRoot,
+		ResourceCaps:     effectiveCaps,
 		ProxySocketPath:  spec.ProxySocketPath,
 		ShimBinaryPath:   spec.ShimBinaryPath,
 		PlaceholderToken: spec.PlaceholderToken,

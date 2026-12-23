@@ -16,6 +16,7 @@ type SandboxSpec struct {
 	RepoDir          string
 	BaseRef          string
 	RepoConfig       domain.RepoConfig
+	ResourceCeilings domain.SandboxResourceCaps
 	ProxySocketPath  string
 	ShimBinaryPath   string
 	PlaceholderToken string
@@ -36,6 +37,7 @@ type PreparedEnv struct {
 	RepoDir          string
 	BaseRef          string
 	WorkRoot         string
+	ResourceCaps     domain.SandboxResourceCaps
 	ProxySocketPath  string
 	ShimBinaryPath   string
 	PlaceholderToken string
@@ -130,4 +132,20 @@ func validateSandboxID(id string) error {
 		return security.InvalidInputError("invalid sandbox run id")
 	}
 	return nil
+}
+
+func resolveEffectiveSandboxCaps(runnerCeilings, specCeilings domain.SandboxResourceCaps, repoCfg domain.RepoConfig) (domain.SandboxResourceCaps, error) {
+	repoCaps, err := repoCfg.ResourceCaps()
+	if err != nil {
+		return domain.SandboxResourceCaps{}, security.InvalidInputError("invalid repo sandbox resource caps")
+	}
+	hostCeilings, err := domain.TightenSandboxResourceCaps(runnerCeilings, specCeilings)
+	if err != nil {
+		return domain.SandboxResourceCaps{}, security.InvalidInputError("invalid host sandbox resource ceilings")
+	}
+	effective, err := domain.TightenSandboxResourceCaps(hostCeilings, repoCaps)
+	if err != nil {
+		return domain.SandboxResourceCaps{}, security.InvalidInputError("invalid sandbox resource caps")
+	}
+	return effective, nil
 }
