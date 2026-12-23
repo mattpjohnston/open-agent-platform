@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -373,4 +377,110 @@ func TestKillProcessTreeReapsSeparateProcessGroupDescendants(t *testing.T) {
 	}
 	_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
 	t.Fatalf("expected reparented separate-pgid grandchild PID %d to be terminated by killProcessTree", grandchildPID)
+}
+
+func TestDeepTargetsMatchRealFilesAndEveryRegexBranch(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenFiles := map[string]bool{}
+	for _, mt := range deepTargets() {
+		if seenFiles[mt.File] {
+			t.Fatalf("duplicate deepTarget file %q", mt.File)
+		}
+		seenFiles[mt.File] = true
+		fullPath := filepath.Join(repoRoot, filepath.FromSlash(mt.File))
+		st, err := os.Stat(fullPath)
+		if err != nil || st.IsDir() {
+			t.Fatalf("deepTarget file %q missing or dir: %v", mt.File, err)
+		}
+
+		pkgDir := filepath.Join(repoRoot, filepath.FromSlash(strings.TrimPrefix(mt.Pkg, "./")))
+		entries, err := os.ReadDir(pkgDir)
+		if err != nil {
+			t.Fatalf("read pkg dir %q for %q: %v", pkgDir, mt.File, err)
+		}
+		fset := token.NewFileSet()
+		testFuncs := map[string]*ast.FuncDecl{}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			f, perr := parser.ParseFile(fset, filepath.Join(pkgDir, ent.Name()), nil, 0)
+			if perr != nil {
+				t.Fatalf("parse %s: %v", ent.Name(), perr)
+			}
+			for _, decl := range f.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") {
+					testFuncs[fn.Name.Name] = fn
+				}
+			}
+		}
+		if len(testFuncs) == 0 {
+			t.Fatalf("no Test* functions found in %q for target %q", mt.Pkg, mt.File)
+		}
+		if _, err := regexp.Compile(mt.RunRegex); err != nil {
+			t.Fatalf("invalid RunRegex %q for %q: %v", mt.RunRegex, mt.File, err)
+		}
+		// Verify every top-level alternation branch matches at least one real Test* function,
+		// and when a /subtest pattern is present, verify a matching t.Run literal exists inside it.
+		for _, branch := range strings.Split(mt.RunRegex, "|") {
+			parts := strings.SplitN(branch, "/", 2)
+			topRe, err := regexp.Compile(parts[0])
+			if err != nil {
+				t.Fatalf("invalid branch pattern %q in %q for %q: %v", parts[0], mt.RunRegex, mt.File, err)
+			}
+			var matchedFns []*ast.FuncDecl
+			for name, fn := range testFuncs {
+				if topRe.MatchString(name) {
+					matchedFns = append(matchedFns, fn)
+				}
+			}
+			if len(matchedFns) == 0 {
+				t.Fatalf("deepTarget %q RunRegex branch %q matched zero Test* functions in %q", mt.File, branch, mt.Pkg)
+			}
+			if len(parts) == 2 {
+				subRe, err := regexp.Compile(parts[1])
+				if err != nil {
+					t.Fatalf("invalid subtest pattern %q in %q for %q: %v", parts[1], mt.RunRegex, mt.File, err)
+				}
+				subMatched := false
+				for _, fn := range matchedFns {
+					ast.Inspect(fn.Body, func(n ast.Node) bool {
+						if subMatched {
+							return false
+						}
+						call, ok := n.(*ast.CallExpr)
+						if !ok || len(call.Args) < 2 {
+							return true
+						}
+						sel, ok := call.Fun.(*ast.SelectorExpr)
+						if !ok || sel.Sel.Name != "Run" {
+							return true
+						}
+						lit, ok := call.Args[0].(*ast.BasicLit)
+						if !ok || lit.Kind != token.STRING {
+							return true
+						}
+						unq, uerr := strconv.Unquote(lit.Value)
+						if uerr != nil {
+							return true
+						}
+						// Go's testing package replaces spaces with underscores in subtest names.
+						norm := strings.ReplaceAll(unq, " ", "_")
+						if subRe.MatchString(norm) {
+							subMatched = true
+							return false
+						}
+						return true
+					})
+				}
+				if !subMatched {
+					t.Fatalf("deepTarget %q RunRegex subtest branch %q matched zero t.Run subtests in %q", mt.File, branch, mt.Pkg)
+				}
+			}
+		}
+	}
 }

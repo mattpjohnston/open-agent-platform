@@ -1,9 +1,12 @@
 package proxy
 
 import (
+	"bytes"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
 func FuzzProxyPathAllowlist(f *testing.F) {
@@ -102,6 +105,54 @@ func FuzzProxyPathAllowlist(f *testing.F) {
 			if prov.AllowedPath(method, upstreamPath) {
 				if parsed, perr := url.ParseRequestURI("https://upstream.example" + upstreamPath); perr != nil || parsed.Host != "upstream.example" {
 					t.Fatalf("%s upstream route %q escaped host or failed URI parse: %v", prov.Name(), upstreamPath, perr)
+				}
+			}
+		}
+	})
+}
+
+func FuzzForwardHoldTailBytes(f *testing.F) {
+	canary, err := security.GenerateCanary()
+	if err != nil {
+		f.Fatal(err)
+	}
+	canaryVars := canaryPrefixVariants(canary)
+
+	f.Add([]byte("data: ok prefix -----BEGIN RSA "))
+	f.Add([]byte("data: prefix eyJ" + strings.Repeat("A", 600)))
+	f.Add([]byte("data: %2565%2579%254A" + strings.Repeat("B", 600)))
+	f.Add([]byte("hello " + canary.Token()[:10]))
+	f.Add([]byte(`{"pct":"50%","items":"` + strings.Repeat("?>~", 200) + `"}`))
+	f.Add([]byte(""))
+
+	f.Fuzz(func(t *testing.T, buf []byte) {
+		if len(buf) > maxForwardTokenHoldBytes+2048 {
+			buf = buf[:maxForwardTokenHoldBytes+2048]
+		}
+		hold, exceeded := forwardHoldTailBytes(buf, canaryVars)
+		if exceeded {
+			if hold != 0 {
+				t.Fatalf("exceeded=true must return hold=0, got %d", hold)
+			}
+			return
+		}
+		if hold < 0 || hold > len(buf) {
+			t.Fatalf("hold %d out of bounds [0, %d]", hold, len(buf))
+		}
+		if hold > maxForwardTokenHoldBytes {
+			t.Fatalf("hold %d exceeded maxForwardTokenHoldBytes (%d)", hold, maxForwardTokenHoldBytes)
+		}
+		// Any trailing partial canary prefix variant (every matching length 1..len(v)-1)
+		// must never be released into the safe prefix.
+		for _, v := range canaryVars {
+			maxL := min(len(buf), len(v)-1)
+			for l := maxL; l >= 1; l-- {
+				if bytes.HasSuffix(buf, v[:l]) {
+					wantMinHold := min(l, forwardScanOverlapByte)
+					if hold < wantMinHold {
+						t.Fatalf("safe prefix leaked %d-byte canary prefix variant (hold=%d, want>=%d, len=%d)", l, hold, wantMinHold, len(buf))
+					}
+					break
 				}
 			}
 		}
