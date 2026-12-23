@@ -27,7 +27,7 @@ func propProxySeed(t *testing.T) uint64 {
 
 func TestPropertyBreakerCraftUnlimitedAndChoreMonotonicLatch(t *testing.T) {
 	seed := propProxySeed(t)
-	rng := rand.New(rand.NewPCG(seed, seed^0xa5a5a5a5a5a5a5a5)) //nolint:gosec // deterministic seeded RNG in property test (2026-12-10)
+	rng := rand.New(rand.NewPCG(seed, seed^0xa5a5a5a5a5a5a5a5))
 
 	const trials = 1500
 	for trial := range trials {

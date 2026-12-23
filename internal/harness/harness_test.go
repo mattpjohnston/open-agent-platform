@@ -53,7 +53,7 @@ func buildHarnessHelperBinary(t *testing.T) string {
 		}
 		harnessHelperDir = dir
 		binPath := filepath.Join(dir, "harnesshelper")
-		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/harnesshelper") //nolint:gosec // builds local test helper binary without -race (2026-12-22)
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/harnesshelper")
 		cmd.Env = append(append([]string(nil), initialHarnessEnv...), "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			errHarnessHelper = fmt.Errorf("failed building harness helper: %w\n%s", err, string(out))
@@ -83,7 +83,7 @@ func setupDirectSandbox(t *testing.T) (*sandbox.DirectRunner, *sandbox.Instance)
 
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test git repo setup (2026-12-09)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = repo
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 		out, err := cmd.CombinedOutput()
@@ -829,7 +829,7 @@ func TestRalphLoopExampleOverDirectRunnerProxy(t *testing.T) {
 	ctx := context.Background()
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // test git repo setup (2026-12-09)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = repo
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 		if out, gerr := cmd.CombinedOutput(); gerr != nil {
@@ -839,7 +839,7 @@ func TestRalphLoopExampleOverDirectRunnerProxy(t *testing.T) {
 	runGit("init", "-q")
 	runGit("config", "user.name", "Test")
 	runGit("config", "user.email", "test@example.com")
-	if err := os.WriteFile(filepath.Join(repo, "ralph.py"), ralphSrc, 0o600); err != nil { //nolint:gosec // test copies ralph.py into temp repo (2026-12-09)
+	if err := os.WriteFile(filepath.Join(repo, "ralph.py"), ralphSrc, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", "-A")

@@ -123,7 +123,7 @@ func TestSQLiteStoreLifecyclePersistenceAndSecurity(t *testing.T) {
 	}
 
 	// Verify transcript.jsonl contains 10 lines and zero secrets.
-	transcriptRaw, err := os.ReadFile(filepath.Join(stateDir, "runs", "run-1", "transcript.jsonl")) //nolint:gosec // test reading stateDir transcript (2026-12-09)
+	transcriptRaw, err := os.ReadFile(filepath.Join(stateDir, "runs", "run-1", "transcript.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}

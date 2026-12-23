@@ -26,7 +26,7 @@ const (
 
 var (
 	datedNolintRe    = regexp.MustCompile(`\b20\d{2}-\d{2}-\d{2}\b`)
-	nolintDirective  = regexp.MustCompile(`(?://|/\*)\s*nolint\b`)
+	nolintDirective  = regexp.MustCompile(`^(?://[\s/]*|/\*[\s/]*)nolint\b`)
 	versionSuffixRe  = regexp.MustCompile(`^v[0-9]+$`)
 	bannedDepPrefix  = []string{"github.com/aws/", "cloud.google.com/", "github.com/Azure/"}
 	allowedDirectDep = map[string]bool{
@@ -258,10 +258,11 @@ func run(args []string) int {
 	fsFlags := flag.NewFlagSet("archcheck", flag.ContinueOnError)
 	fsFlags.SetOutput(os.Stderr)
 	rootDir := fsFlags.String("root", ".", "repository root directory")
+	dupBaseline := fsFlags.String("dup-baseline", dupBaselineRelPath, "path to duplicate-body baseline file")
 	if err := fsFlags.Parse(args); err != nil {
 		return 2
 	}
-	violations, err := CheckRepo(*rootDir)
+	violations, err := checkRepo(*rootDir, *dupBaseline)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "archcheck error: %v\n", err)
 		return 1
@@ -277,6 +278,10 @@ func run(args []string) int {
 
 // CheckRepo validates all architectural, boundary, dependency, dead-export, and hygiene rules under root.
 func CheckRepo(root string) ([]string, error) {
+	return checkRepo(root, dupBaselineRelPath)
+}
+
+func checkRepo(root, dupBaselinePath string) ([]string, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -301,6 +306,11 @@ func CheckRepo(root string) ([]string, error) {
 
 	violations = append(violations, checkASTFiles(fset, modPath, files)...)
 	violations = append(violations, checkDeadInternalExports(fset, modPath, files)...)
+	dupViolations, err := checkDuplicateBodies(absRoot, modPath, fset, files, dupBaselinePath)
+	if err != nil {
+		return nil, err
+	}
+	violations = append(violations, dupViolations...)
 
 	sort.Strings(violations)
 	return violations, nil
@@ -552,6 +562,9 @@ func checkASTFiles(fset *token.FileSet, modPath string, files []parsedFile) []st
 						pos := fset.Position(c.Pos())
 						violations = append(violations, fmt.Sprintf("%s:%d: //nolint must include both a reason comment and YYYY-MM-DD date", pf.rel, pos.Line))
 					}
+				}
+				if msg, bad := checkTestGosecNolint(pf, fset, c); bad {
+					violations = append(violations, msg)
 				}
 			}
 		}

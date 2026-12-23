@@ -40,7 +40,7 @@ func TestM8DiffCapturedBeforeVerifyAndLocalUsageInJSON(t *testing.T) {
 
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git invocation in temp dir (2026-12-18)
+		cmd := exec.CommandContext(context.Background(), "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=tester",
@@ -184,7 +184,7 @@ func TestM8WorkerDiffCapturedBeforeVerifyAndRemoteRunJSONAndPublishGateHint(t *t
 
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git invocation in temp dir (2026-12-18)
+		cmd := exec.CommandContext(context.Background(), "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=tester",
@@ -549,7 +549,7 @@ func TestM8VerifyCreatingMCPJsonBlocksRunAndPoisonedGitConfigIgnored(t *testing.
 	stateDir := filepath.Join(root, "state")
 	sentinel := filepath.Join(root, "host-pwned")
 	trapScript := filepath.Join(root, "trip.sh")
-	if err := os.WriteFile(trapScript, []byte("#!/bin/sh\nprintf tripped > '"+sentinel+"'\n"), 0o700); err != nil { //nolint:gosec // executable test trap script inside temp dir (2026-12-18)
+	if err := os.WriteFile(trapScript, []byte("#!/bin/sh\nprintf tripped > '"+sentinel+"'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	// Positive control: prove an untrusted host `git diff` against this exact trap fixture fires sentinel.
@@ -560,7 +560,7 @@ func TestM8VerifyCreatingMCPJsonBlocksRunAndPoisonedGitConfigIgnored(t *testing.
 	if err := os.WriteFile(filepath.Join(ctrlRepo, ".git", "config"), []byte("[core]\n\trepositoryformatversion = 0\n[diff]\n\texternal = "+trapScript+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctrlCmd := exec.CommandContext(context.Background(), "git", "-c", "core.fsmonitor=false", "-C", ctrlRepo, "diff", "HEAD") //nolint:gosec // positive control for CLI git-trap fixture (2026-12-18)
+	ctrlCmd := exec.CommandContext(context.Background(), "git", "-c", "core.fsmonitor=false", "-C", ctrlRepo, "diff", "HEAD")
 	ctrlCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"}
 	_ = ctrlCmd.Run()
 	if _, err := os.Stat(sentinel); err != nil {
@@ -616,11 +616,11 @@ func TestM8RemotePublishResumeCompletedReceiptAfterServerDiffPruned(t *testing.T
 	recordsDir := filepath.Join(root, "pr-records")
 	repoDir := initCLITestGitRepo(t, map[string]string{"app.txt": "v1\n"})
 
-	initBare := exec.CommandContext(ctx, "git", "init", "--bare", "-b", "main", bareRemote) //nolint:gosec // temp bare remote for E2E test (2026-12-18)
+	initBare := exec.CommandContext(ctx, "git", "init", "--bare", "-b", "main", bareRemote)
 	if out, err := initBare.CombinedOutput(); err != nil {
 		t.Fatalf("git init --bare failed: %v\n%s", err, out)
 	}
-	pushBase := exec.CommandContext(ctx, "git", "-C", repoDir, "push", bareRemote, "HEAD:refs/heads/main") //nolint:gosec // push base commit to temp bare remote (2026-12-18)
+	pushBase := exec.CommandContext(ctx, "git", "-C", repoDir, "push", bareRemote, "HEAD:refs/heads/main")
 	if out, err := pushBase.CombinedOutput(); err != nil {
 		t.Fatalf("git push main failed: %v\n%s", err, out)
 	}
@@ -754,11 +754,11 @@ func TestM8RemotePublishResumeInterruptedAfterServerPrune(t *testing.T) {
 	recordsDir := filepath.Join(root, "pr-records")
 	repoDir := initCLITestGitRepo(t, map[string]string{"app.txt": "v1\n"})
 
-	initBare := exec.CommandContext(ctx, "git", "init", "--bare", "-b", "main", bareRemote) //nolint:gosec // temp bare remote for E2E test (2026-12-18)
+	initBare := exec.CommandContext(ctx, "git", "init", "--bare", "-b", "main", bareRemote)
 	if out, err := initBare.CombinedOutput(); err != nil {
 		t.Fatalf("git init --bare failed: %v\n%s", err, out)
 	}
-	pushBase := exec.CommandContext(ctx, "git", "-C", repoDir, "push", bareRemote, "HEAD:refs/heads/main") //nolint:gosec // push base commit to temp bare remote (2026-12-18)
+	pushBase := exec.CommandContext(ctx, "git", "-C", repoDir, "push", bareRemote, "HEAD:refs/heads/main")
 	if out, err := pushBase.CombinedOutput(); err != nil {
 		t.Fatalf("git push main failed: %v\n%s", err, out)
 	}
@@ -766,7 +766,7 @@ func TestM8RemotePublishResumeInterruptedAfterServerPrune(t *testing.T) {
 	// Reject the first push via a bare pre-receive hook so PublishPipeline records a real
 	// interrupted host publication alongside the locally synced diff.
 	hookPath := filepath.Join(bareRemote, "hooks", "pre-receive")
-	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil { //nolint:gosec // executable git hook in temp test remote (2026-12-18)
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

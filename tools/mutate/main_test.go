@@ -336,7 +336,7 @@ func TestKillProcessTreeReapsSeparateProcessGroupDescendants(t *testing.T) {
 	// Parent spawns a separate-session grandchild via setsid and exits immediately without
 	// waiting, reparenting the grandchild before Wait() returns; confirm the grandchild
 	// entered its own process group before asserting killProcessTree reaps it via OAP_MUT_RUN_ID.
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `setsid sh -c 'echo $$ > "$1"; exec sleep 30' _ "$1" </dev/null >/dev/null 2>&1 &`, "_", pidFile) //nolint:gosec // test fixture spawns reparented isolated-pgid sleep to verify process-tree reaping (2026-12-22)
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `setsid sh -c 'echo $$ > "$1"; exec sleep 30' _ "$1" </dev/null >/dev/null 2>&1 &`, "_", pidFile)
 	setProcessGroup(cmd, runTag)
 	cmd.Env = append(os.Environ(), "OAP_MUT_RUN_ID="+runTag)
 	if err := cmd.Start(); err != nil {
@@ -348,7 +348,7 @@ func TestKillProcessTreeReapsSeparateProcessGroupDescendants(t *testing.T) {
 	var grandchildPID int
 	waitDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(waitDeadline) {
-		raw, err := os.ReadFile(pidFile) //nolint:gosec // reads test temp pid file (2026-12-22)
+		raw, err := os.ReadFile(pidFile)
 		if err == nil {
 			if n, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && n > 0 {
 				grandchildPID = n

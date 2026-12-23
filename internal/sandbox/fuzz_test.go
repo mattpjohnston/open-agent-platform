@@ -20,7 +20,7 @@ type failHelper interface {
 
 func initGitRepoDir(h failHelper, dir string) {
 	h.Helper()
-	cmd := exec.CommandContext(context.Background(), "git", "init", "-q") //nolint:gosec // test helper initializes temp git repo (2026-12-10)
+	cmd := exec.CommandContext(context.Background(), "git", "init", "-q")
 	cmd.Dir = dir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -36,7 +36,7 @@ func initEmptyGitRepo(t *testing.T) string {
 }
 
 func runGitApplySummary(repoDir, diff string) (string, bool) {
-	cmd := exec.CommandContext(context.Background(), "git", "apply", "--whitespace=nowarn", "--summary", "--numstat", "-") //nolint:gosec // differential test executes local git apply --summary inside temp repo (2026-12-10)
+	cmd := exec.CommandContext(context.Background(), "git", "apply", "--whitespace=nowarn", "--summary", "--numstat", "-")
 	cmd.Dir = repoDir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 	cmd.Stdin = strings.NewReader(diff)

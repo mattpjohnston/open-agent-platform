@@ -30,7 +30,7 @@ func initTestRepoWithTwoCommits(t *testing.T) (repo string, baseSHA string) {
 	repo = t.TempDir()
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git repo init (2026-12-15)
+		cmd := exec.CommandContext(context.Background(), "git", args...)
 		cmd.Dir = repo
 		cmd.Env = []string{
 			"PATH=" + os.Getenv("PATH"),
@@ -146,7 +146,7 @@ elif vname == "arm-ambig":
 else:
     print(json.dumps({"protocol": "oap.plugin.v1", "scorer": "ext", "verdict": "FAIL", "score": 0.0, "summary": "rejected"}))
 `
-	if err := os.WriteFile(scorerScript, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // test fixture external scorer script (2026-12-15)
+	if err := os.WriteFile(scorerScript, []byte(scriptBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -291,7 +291,7 @@ func TestCommandScorerFailClosedContracts(t *testing.T) {
 	// 1. Secret leak in plugin stdout fails closed with ErrSecretDetected.
 	leakScript := filepath.Join(t.TempDir(), "leak.py")
 	leakBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'PASS', 'score': 1.0, 'summary': 'ghp_' + 'A'*36}))\n"
-	if err := os.WriteFile(leakScript, []byte(leakBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(leakScript, []byte(leakBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	scLeak := &bench.CommandScorer{Command: []string{"python3", leakScript}}
@@ -302,7 +302,7 @@ func TestCommandScorerFailClosedContracts(t *testing.T) {
 	// Oversized output > 2 MiB fails closed quickly with ErrScorerFailed without stalling pipe write.
 	bigScript := filepath.Join(t.TempDir(), "big.py")
 	bigBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nsys.stdout.write('x' * (3*1024*1024 + 32))\n"
-	if err := os.WriteFile(bigScript, []byte(bigBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(bigScript, []byte(bigBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	scBig := &bench.CommandScorer{Command: []string{"python3", bigScript}, Timeout: 10 * time.Second}
@@ -317,7 +317,7 @@ func TestCommandScorerFailClosedContracts(t *testing.T) {
 	// 3. Wrong protocol fails closed with ErrScorerFailed.
 	badProto := filepath.Join(t.TempDir(), "proto.py")
 	badProtoBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v0', 'verdict': 'PASS', 'score': 1.0}))\n"
-	if err := os.WriteFile(badProto, []byte(badProtoBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(badProto, []byte(badProtoBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	scProto := &bench.CommandScorer{Command: []string{"python3", badProto}}
@@ -338,7 +338,7 @@ elif os.environ.get('OAP_SAFE_PASS') != 'safe-val' or os.environ.get('OAP_EXPLIC
 else:
     print(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'PASS', 'score': 1.0}))
 `
-	if err := os.WriteFile(envScript, []byte(envBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(envScript, []byte(envBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	scEnv := &bench.CommandScorer{
@@ -379,7 +379,7 @@ else:
 
 	canaryOutScript := filepath.Join(t.TempDir(), "canary_out.py")
 	canaryOutBody := "#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'PASS', 'score': 1.0, 'summary': " + strconvQuote(canary.Token()) + "}))\n"
-	if err := os.WriteFile(canaryOutScript, []byte(canaryOutBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(canaryOutScript, []byte(canaryOutBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := (&bench.CommandScorer{Command: []string{"python3", canaryOutScript}, Canary: canary}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrCanaryLeak) {
@@ -387,7 +387,7 @@ else:
 	}
 
 	errPlugin := filepath.Join(t.TempDir(), "err_field.py")
-	if err := os.WriteFile(errPlugin, []byte("#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'error': 'boom'}))\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(errPlugin, []byte("#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'error': 'boom'}))\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := (&bench.CommandScorer{Command: []string{"python3", errPlugin}}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
@@ -395,7 +395,7 @@ else:
 	}
 
 	exitFailPlugin := filepath.Join(t.TempDir(), "exit_fail.py")
-	if err := os.WriteFile(exitFailPlugin, []byte("#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(exitFailPlugin, []byte("#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := (&bench.CommandScorer{Command: []string{"python3", exitFailPlugin}}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
@@ -403,7 +403,7 @@ else:
 	}
 
 	timeoutPlugin := filepath.Join(t.TempDir(), "slow.py")
-	if err := os.WriteFile(timeoutPlugin, []byte("#!/usr/bin/env python3\nimport time\ntime.sleep(2)\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(timeoutPlugin, []byte("#!/usr/bin/env python3\nimport time\ntime.sleep(2)\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := (&bench.CommandScorer{Command: []string{"python3", timeoutPlugin}, Timeout: 50 * time.Millisecond}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
@@ -413,7 +413,7 @@ else:
 	// Grandchildren inheriting stdout/stderr in the same process group must be killed on timeout without hanging.
 	grandchildPlugin := filepath.Join(t.TempDir(), "grandchild_hang.py")
 	grandchildBody := "#!/usr/bin/env python3\nimport subprocess, sys, time\nsubprocess.Popen(['sleep', '10'], stdout=sys.stdout, stderr=sys.stderr)\ntime.sleep(10)\n"
-	if err := os.WriteFile(grandchildPlugin, []byte(grandchildBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(grandchildPlugin, []byte(grandchildBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	gcStart := time.Now()
@@ -427,7 +427,7 @@ else:
 	// Plugin exiting 0 cleanly while a lingering child holds stdout open must succeed quickly (WaitDelay reap) instead of timing out.
 	exitZeroChildPlugin := filepath.Join(t.TempDir(), "exit0_child.py")
 	exitZeroBody := "#!/usr/bin/env python3\nimport json, subprocess, sys\n_ = json.load(sys.stdin)\nsubprocess.Popen(['sleep', '10'], stdout=sys.stdout, stderr=sys.stderr)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'PASS', 'score': 1.0}))\n"
-	if err := os.WriteFile(exitZeroChildPlugin, []byte(exitZeroBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(exitZeroChildPlugin, []byte(exitZeroBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	zStart := time.Now()
@@ -456,7 +456,7 @@ if wd in (os.path.realpath(os.environ.get("HOME", "")), os.path.realpath(os.envi
 else:
     print(json.dumps({"protocol": "oap.plugin.v1", "verdict": "PASS", "score": 1.0}))
 `
-	if err := os.WriteFile(isoPlugin, []byte(isoBody), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(isoPlugin, []byte(isoBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if res, err := (&bench.CommandScorer{Command: []string{"python3", isoPlugin}}).Score(context.Background(), baseInput); err != nil || res.Verdict != domain.VerdictPass {
@@ -470,7 +470,7 @@ else:
 		"print(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'NOPE', 'score': 1.0}))",
 	} {
 		badScript := filepath.Join(t.TempDir(), "bad_out.py")
-		if err := os.WriteFile(badScript, []byte("#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\n"+badOut+"\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+		if err := os.WriteFile(badScript, []byte("#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\n"+badOut+"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := (&bench.CommandScorer{Command: []string{"python3", badScript}}).Score(context.Background(), baseInput); !errors.Is(err, security.ErrScorerFailed) {
@@ -478,7 +478,7 @@ else:
 		}
 	}
 	ambScript := filepath.Join(t.TempDir(), "amb.py")
-	if err := os.WriteFile(ambScript, []byte("#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'AMBIGUOUS', 'score': 0.5}))\n"), 0o700); err != nil { //nolint:gosec // test fixture script (2026-12-15)
+	if err := os.WriteFile(ambScript, []byte("#!/usr/bin/env python3\nimport json, sys\n_ = json.load(sys.stdin)\nprint(json.dumps({'protocol': 'oap.plugin.v1', 'verdict': 'AMBIGUOUS', 'score': 0.5}))\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	ambRes, err := (&bench.CommandScorer{Command: []string{"python3", ambScript}}).Score(context.Background(), baseInput)
@@ -649,14 +649,14 @@ func TestReplaySubdirUntrackedSymlinkAndDeferredGates(t *testing.T) {
 		"GIT_COMMITTER_EMAIL=bench@example.com",
 	}
 	for _, args := range [][]string{{"add", "services/api/svc.txt"}, {"commit", "--no-gpg-sign", "-m", "add subdir"}} {
-		gc := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture subdir commit (2026-12-15)
+		gc := exec.CommandContext(context.Background(), "git", args...)
 		gc.Dir = rootRepo
 		gc.Env = gitEnv
 		if out, err := gc.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v (%s)", args, err, out)
 		}
 	}
-	revCmd := exec.CommandContext(context.Background(), "git", "-C", rootRepo, "rev-parse", "HEAD") //nolint:gosec // test fixture HEAD read (2026-12-15)
+	revCmd := exec.CommandContext(context.Background(), "git", "-C", rootRepo, "rev-parse", "HEAD")
 	revOut, err := revCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("rev-parse HEAD: %v", err)

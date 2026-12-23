@@ -223,7 +223,7 @@ func TestCommandDiffParserAndRunnerEdges(t *testing.T) {
 		{"add", "a.txt"},
 		{"-c", "user.name=oap", "-c", "user.email=oap@example.com", "commit", "-qm", "init"},
 	} {
-		gitCmd := exec.CommandContext(ctx, "git", gitArgs...) //nolint:gosec // temp git repo init in unit test (2026-12-10)
+		gitCmd := exec.CommandContext(ctx, "git", gitArgs...)
 		gitCmd.Dir = repoDir
 		if out, err := gitCmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v %s", gitArgs, err, string(out))
