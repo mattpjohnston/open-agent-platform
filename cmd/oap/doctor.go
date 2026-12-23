@@ -349,7 +349,7 @@ func checkDoctorProxyConfig(cfgPath string) doctorCheck {
 			Detail: err.Error(),
 		}
 	}
-	reg, err := proxy.BuildRegistry(cfg)
+	reg, err := proxy.BuildRegistryForConfig(cfg, os.Getenv)
 	if err != nil {
 		return doctorCheck{
 			Name:   "proxy_config",
@@ -366,10 +366,21 @@ func checkDoctorProxyConfig(cfgPath string) doctorCheck {
 			Detail: err.Error(),
 		}
 	}
+	if _, err := proxy.BuildPricingEstimator(cfg); err != nil {
+		return doctorCheck{
+			Name:   "proxy_config",
+			Status: "fail",
+			Detail: err.Error(),
+		}
+	}
+	pricingCount := 0
+	if cfg.Pricing != nil {
+		pricingCount = len(cfg.Pricing.Models)
+	}
 	return doctorCheck{
 		Name:   "proxy_config",
 		Status: "pass",
-		Detail: fmt.Sprintf("oap.yaml valid (%d providers, %d mcp servers)", len(reg.Names()), len(mcpSpecs)),
+		Detail: fmt.Sprintf("oap.yaml valid (%d providers, %d mcp servers, %d model pricing rules)", len(reg.Names()), len(mcpSpecs), pricingCount),
 	}
 }
 

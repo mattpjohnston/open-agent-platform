@@ -52,6 +52,7 @@ type PublishRequest struct {
 	VerifyRunner        string
 	VerifyRunnerCmd     []string
 	VerifyTimeout       time.Duration
+	ResourceCeilings    domain.SandboxResourceCaps
 	AllowedPaths        []string
 	DeniedPaths         []string
 	PacingBudget        *domain.PacingBudget
@@ -379,12 +380,34 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 		}
 	}
 
-	// Phase-1 prepare configuration comes strictly from trusted base-branch .oap.yaml
-	// (never from patched or caller-supplied setup scripts/Dockerfiles).
+	// Phase-1 prepare configuration (Dockerfile, Setup, and base Image when declared) comes
+	// from trusted base-branch .oap.yaml (falling back to req.RepoConfig.Image only when the
+	// base defines neither Image nor Dockerfile), while sandbox resource caps are monotonically
+	// tightened across trusted base and local .oap.yaml.
+	baseCaps, err := baseCfg.ResourceCaps()
+	if err != nil {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.InvalidInputError("invalid base repo sandbox resource caps")
+	}
+	localCaps, err := req.RepoConfig.ResourceCaps()
+	if err != nil {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.InvalidInputError("invalid local repo sandbox resource caps")
+	}
+	composedRepoCaps, err := domain.TightenSandboxResourceCaps(baseCaps, localCaps)
+	if err != nil {
+		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+		return PublishResult{}, security.InvalidInputError("invalid repo sandbox resource caps")
+	}
 	verifyPrepCfg := domain.RepoConfig{
 		Image:      strings.TrimSpace(baseCfg.Image),
 		Dockerfile: strings.TrimSpace(baseCfg.Dockerfile),
 		Setup:      append([]string(nil), baseCfg.Setup...),
+		MemoryMB:   composedRepoCaps.MemoryMB,
+		CPUs:       composedRepoCaps.CPUs,
+	}
+	if composedRepoCaps.VerifyTimeout > 0 {
+		verifyPrepCfg.VerifyTimeout = composedRepoCaps.VerifyTimeout.String()
 	}
 	if verifyPrepCfg.Image == "" && verifyPrepCfg.Dockerfile == "" && strings.TrimSpace(req.RepoConfig.Image) != "" {
 		verifyPrepCfg.Image = strings.TrimSpace(req.RepoConfig.Image)
@@ -439,11 +462,20 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 	policyCanonical := legacyPolicyCanonical
 	verifyBindingStable := true
 	if len(verifyCmds) > 0 {
-		// Bind effective verification preparation config and resolved runner identity into
-		// the policy digest so resumed publications cannot reuse stale Verified state across
-		// environment or injected-runner changes.
+		if req.VerifyTimeout < 0 {
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, security.InvalidInputError("publish verify_timeout must be non-negative")
+		}
+		effectiveVerifyCaps, cerr := resolvePublishVerifyCaps(verifyRunner, verifyPrepCfg, req.ResourceCeilings, req.VerifyTimeout)
+		if cerr != nil {
+			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
+			return PublishResult{}, cerr
+		}
+		// Bind effective verification preparation config, resolved runner identity, and
+		// effective resource caps into the policy digest so resumed publications cannot
+		// reuse stale Verified state across environment, runner, or cap changes.
 		var bindSuffix string
-		bindSuffix, verifyBindingStable = verifyRunnerPolicyBinding(verifyRunner, verifyPrepCfg)
+		bindSuffix, verifyBindingStable = verifyRunnerPolicyBinding(verifyRunner, verifyPrepCfg, effectiveVerifyCaps)
 		policyCanonical += bindSuffix
 	}
 	policySum := sha256.Sum256([]byte(policyCanonical))
@@ -892,14 +924,15 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 				return "", cfgReadErr
 			}
 			evidence, rerr = sandbox.VerifyPatch(opCtx, verifyRunner, sandbox.VerifyPatchSpec{
-				RunID:       run.ID,
-				BaseRepoDir: mirror.Dir,
-				BaseCommit:  baseCommit,
-				RepoConfig:  verifyPrepCfg,
-				Patch:       patch,
-				Commands:    verifyCmds,
-				Timeout:     req.VerifyTimeout,
-				Backstop:    backstop,
+				RunID:            run.ID,
+				BaseRepoDir:      mirror.Dir,
+				BaseCommit:       baseCommit,
+				RepoConfig:       verifyPrepCfg,
+				ResourceCeilings: req.ResourceCeilings,
+				Patch:            patch,
+				Commands:         verifyCmds,
+				Timeout:          req.VerifyTimeout,
+				Backstop:         backstop,
 			})
 			if rerr != nil {
 				_ = transitionPub(domain.PublicationStateReconciliationRequired, "verify_failed")
@@ -1193,14 +1226,15 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 
 		if len(verifyCmds) > 0 && !pub.Verified {
 			evidence, err = sandbox.VerifyPatch(opCtx, verifyRunner, sandbox.VerifyPatchSpec{
-				RunID:       run.ID,
-				BaseRepoDir: mirror.Dir,
-				BaseCommit:  baseCommit,
-				RepoConfig:  verifyPrepCfg,
-				Patch:       patch,
-				Commands:    verifyCmds,
-				Timeout:     req.VerifyTimeout,
-				Backstop:    backstop,
+				RunID:            run.ID,
+				BaseRepoDir:      mirror.Dir,
+				BaseCommit:       baseCommit,
+				RepoConfig:       verifyPrepCfg,
+				ResourceCeilings: req.ResourceCeilings,
+				Patch:            patch,
+				Commands:         verifyCmds,
+				Timeout:          req.VerifyTimeout,
+				Backstop:         backstop,
 			})
 			if err != nil {
 				p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
@@ -1390,7 +1424,43 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 	return publicationToResult(pub, scopeRep.Files), nil
 }
 
-func verifyRunnerPolicyBinding(verifyRunner sandbox.Runner, prepCfg domain.RepoConfig) (suffix string, stable bool) {
+func resolvePublishVerifyCaps(verifyRunner sandbox.Runner, prepCfg domain.RepoConfig, hostCeilings domain.SandboxResourceCaps, reqTimeout time.Duration) (domain.SandboxResourceCaps, error) {
+	var runnerCeilings domain.SandboxResourceCaps
+	if dr, ok := verifyRunner.(*sandbox.DockerRunner); ok && dr != nil {
+		runnerCeilings = dr.ResourceCeilings
+	}
+	caps, err := domain.TightenSandboxResourceCaps(runnerCeilings, hostCeilings)
+	if err != nil {
+		return domain.SandboxResourceCaps{}, security.InvalidInputError("invalid publish verify resource ceilings")
+	}
+	if reqTimeout > 0 {
+		caps, err = domain.TightenSandboxResourceCaps(caps, domain.SandboxResourceCaps{VerifyTimeout: reqTimeout})
+		if err != nil {
+			return domain.SandboxResourceCaps{}, security.InvalidInputError("invalid publish verify timeout")
+		}
+	}
+	repoCaps, err := prepCfg.ResourceCaps()
+	if err != nil {
+		return domain.SandboxResourceCaps{}, security.InvalidInputError("invalid base repo resource caps")
+	}
+	caps, err = domain.TightenSandboxResourceCaps(caps, repoCaps)
+	if err != nil {
+		return domain.SandboxResourceCaps{}, security.InvalidInputError("invalid publish verify resource caps")
+	}
+	requestedTimeout := repoCaps.VerifyTimeout
+	if reqTimeout > 0 && (requestedTimeout <= 0 || reqTimeout < requestedTimeout) {
+		requestedTimeout = reqTimeout
+	}
+	if requestedTimeout <= 0 {
+		requestedTimeout = sandbox.DefaultVerifyPatchTimeout
+	}
+	if caps.VerifyTimeout <= 0 || requestedTimeout < caps.VerifyTimeout {
+		caps.VerifyTimeout = requestedTimeout
+	}
+	return caps, nil
+}
+
+func verifyRunnerPolicyBinding(verifyRunner sandbox.Runner, prepCfg domain.RepoConfig, effectiveCaps domain.SandboxResourceCaps) (suffix string, stable bool) {
 	var vb strings.Builder
 	switch r := verifyRunner.(type) {
 	case *sandbox.DirectRunner:
@@ -1429,6 +1499,15 @@ func verifyRunnerPolicyBinding(verifyRunner sandbox.Runner, prepCfg domain.RepoC
 		if strings.TrimSpace(setupCmd) != "" {
 			writeQuotedPolicyKV(&vb, "verify.setup."+strconv.Itoa(i+1), setupCmd)
 		}
+	}
+	if mem := effectiveCaps.FormatDockerMemory(); mem != "" {
+		writeQuotedPolicyKV(&vb, "verify.memory", mem)
+	}
+	if cpus := effectiveCaps.FormatDockerCPUs(); cpus != "" {
+		writeQuotedPolicyKV(&vb, "verify.cpus", cpus)
+	}
+	if effectiveCaps.VerifyTimeout > 0 && effectiveCaps.VerifyTimeout != sandbox.DefaultVerifyPatchTimeout {
+		writeQuotedPolicyKV(&vb, "verify.timeout", effectiveCaps.VerifyTimeout.String())
 	}
 	return vb.String(), stable
 }

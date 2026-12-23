@@ -16,11 +16,15 @@ import (
 var validProviderNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // Usage records token, model, and estimated spend metrics extracted from an upstream response.
+// InputTokens is total input tokens (including any CachedInputTokens cache-read and
+// CacheWriteInputTokens cache-creation subsets).
 type Usage struct {
-	InputTokens  int64
-	OutputTokens int64
-	EstimatedUSD float64
-	Model        string
+	InputTokens           int64
+	CachedInputTokens     int64
+	CacheWriteInputTokens int64
+	OutputTokens          int64
+	EstimatedUSD          float64
+	Model                 string
 }
 
 // Provider defines a pluggable upstream model backend contract.

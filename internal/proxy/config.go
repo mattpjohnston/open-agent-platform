@@ -2,6 +2,10 @@ package proxy
 
 import (
 	"bytes"
+	"errors"
+	"io"
+	"math"
+	"math/big"
 	"net/http"
 	"os"
 	"path"
@@ -19,6 +23,7 @@ import (
 type Config struct {
 	Providers  map[string]ProviderConfig  `yaml:"providers,omitempty"`
 	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
+	Pricing    *domain.PricingTable       `yaml:"pricing,omitempty"`
 }
 
 // MCPServerConfig declaratively describes a host-mediated MCP backend in oap.yaml.
@@ -196,18 +201,257 @@ func LoadConfig(path string) (*Config, error) {
 	return ParseConfig(raw)
 }
 
+type yamlModelPricing struct {
+	InputPer1M           *float64 `yaml:"input_per_1m"`
+	OutputPer1M          *float64 `yaml:"output_per_1m"`
+	CachedInputPer1M     *float64 `yaml:"cached_input_per_1m,omitempty"`
+	CacheWriteInputPer1M *float64 `yaml:"cache_write_input_per_1m,omitempty"`
+}
+
+type yamlPricingTable struct {
+	Default *yamlModelPricing            `yaml:"default,omitempty"`
+	Models  map[string]*yamlModelPricing `yaml:"models,omitempty"`
+}
+
+type yamlConfig struct {
+	Providers  map[string]ProviderConfig  `yaml:"providers,omitempty"`
+	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
+	Pricing    *yamlPricingTable          `yaml:"pricing,omitempty"`
+}
+
+func resolveYAMLAlias(node *yaml.Node) *yaml.Node {
+	for node != nil && node.Kind == yaml.AliasNode && node.Alias != nil {
+		node = node.Alias
+	}
+	return node
+}
+
+func validatePricingYAMLNodes(raw []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		return security.InvalidInputError("invalid proxy yaml config")
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return security.InvalidInputError("invalid proxy yaml config: multi-document yaml is not supported")
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil
+	}
+	root := doc.Content[0]
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		kNode := root.Content[i]
+		if kNode.Tag == "!!merge" || kNode.Value == "<<" {
+			return security.InvalidInputError("invalid proxy yaml config")
+		}
+		if kNode.Value != "pricing" {
+			continue
+		}
+		pNode := resolveYAMLAlias(root.Content[i+1])
+		if pNode == nil || pNode.Kind != yaml.MappingNode {
+			return security.InvalidInputError("invalid pricing configuration")
+		}
+		for j := 0; j+1 < len(pNode.Content); j += 2 {
+			fKey := pNode.Content[j]
+			if fKey.Tag == "!!merge" || fKey.Value == "<<" {
+				return security.InvalidInputError("invalid pricing configuration")
+			}
+			fieldVal := resolveYAMLAlias(pNode.Content[j+1])
+			switch fKey.Value {
+			case "default":
+				if err := validateModelPricingNode(fieldVal); err != nil {
+					return err
+				}
+			case "models":
+				if fieldVal == nil || fieldVal.Kind != yaml.MappingNode {
+					return security.InvalidInputError("invalid pricing configuration")
+				}
+				for k := 0; k+1 < len(fieldVal.Content); k += 2 {
+					mKey := fieldVal.Content[k]
+					if mKey.Tag == "!!merge" || mKey.Value == "<<" {
+						return security.InvalidInputError("invalid pricing configuration")
+					}
+					if err := validateModelPricingNode(resolveYAMLAlias(fieldVal.Content[k+1])); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateModelPricingNode(node *yaml.Node) error {
+	node = resolveYAMLAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return security.InvalidInputError("pricing entry must be a mapping with explicit input_per_1m and output_per_1m")
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		kNode := node.Content[i]
+		if kNode.Tag == "!!merge" || kNode.Value == "<<" {
+			return security.InvalidInputError("invalid pricing configuration")
+		}
+		val := resolveYAMLAlias(node.Content[i+1])
+		if val == nil || (val.Kind == yaml.ScalarNode && val.Tag == "!!null") {
+			return security.InvalidInputError("pricing rate must not be null")
+		}
+	}
+	return nil
+}
+
+func convertYAMLModelPricing(in *yamlModelPricing) (domain.ModelPricing, error) {
+	if in == nil || in.InputPer1M == nil || in.OutputPer1M == nil {
+		return domain.ModelPricing{}, security.InvalidInputError("pricing entry requires explicit input_per_1m and output_per_1m")
+	}
+	out := domain.ModelPricing{
+		InputPer1M:  *in.InputPer1M,
+		OutputPer1M: *in.OutputPer1M,
+	}
+	if in.CachedInputPer1M != nil {
+		v := *in.CachedInputPer1M
+		out.CachedInputPer1M = &v
+	}
+	if in.CacheWriteInputPer1M != nil {
+		v := *in.CacheWriteInputPer1M
+		out.CacheWriteInputPer1M = &v
+	}
+	return out, nil
+}
+
 // ParseConfig parses YAML configuration bytes with strict field checking.
 func ParseConfig(raw []byte) (*Config, error) {
-	var cfg Config
+	if err := validatePricingYAMLNodes(raw); err != nil {
+		return nil, err
+	}
+	var rawCfg yamlConfig
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil {
+	if err := dec.Decode(&rawCfg); err != nil {
 		return nil, security.InvalidInputError("invalid proxy yaml config")
 	}
-	if len(cfg.Providers) == 0 && len(cfg.MCPServers) == 0 {
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, security.InvalidInputError("invalid proxy yaml config: multi-document yaml is not supported")
+	}
+	cfg := Config{
+		Providers:  rawCfg.Providers,
+		MCPServers: rawCfg.MCPServers,
+	}
+	if rawCfg.Pricing != nil {
+		tbl := &domain.PricingTable{}
+		if rawCfg.Pricing.Default != nil {
+			def, err := convertYAMLModelPricing(rawCfg.Pricing.Default)
+			if err != nil {
+				return nil, err
+			}
+			tbl.Default = &def
+		}
+		if len(rawCfg.Pricing.Models) > 0 {
+			tbl.Models = make(map[string]domain.ModelPricing, len(rawCfg.Pricing.Models))
+			for k, v := range rawCfg.Pricing.Models {
+				converted, err := convertYAMLModelPricing(v)
+				if err != nil {
+					return nil, err
+				}
+				tbl.Models[k] = converted
+			}
+		}
+		if err := tbl.Validate(); err != nil {
+			return nil, security.InvalidInputError("invalid pricing configuration")
+		}
+		cfg.Pricing = tbl
+	}
+	if len(cfg.Providers) == 0 && len(cfg.MCPServers) == 0 && (cfg.Pricing == nil || cfg.Pricing.IsEmpty()) {
 		return nil, security.InvalidInputError("proxy config defines no providers")
 	}
 	return &cfg, nil
+}
+
+// PricingEstimator computes exact rational USD spend (for Chore spend-cap
+// enforcement without intermediate float64 rounding drift) and float64 telemetry
+// estimates from a validated domain.PricingTable (falling back to $3/$15 per 1M).
+type PricingEstimator struct {
+	table domain.PricingTable
+}
+
+// NewPricingEstimator validates table and constructs an immutable PricingEstimator.
+func NewPricingEstimator(table domain.PricingTable) (*PricingEstimator, error) {
+	if err := table.Validate(); err != nil {
+		return nil, security.InvalidInputError("invalid pricing configuration")
+	}
+	return &PricingEstimator{table: table.Clone()}, nil
+}
+
+// BuildPricingEstimator builds a PricingEstimator from cfg.Pricing, falling back to
+// built-in $3/$15 per 1M token pricing when cfg has no pricing table.
+func BuildPricingEstimator(cfg *Config) (*PricingEstimator, error) {
+	if cfg == nil || cfg.Pricing == nil || cfg.Pricing.IsEmpty() {
+		return &PricingEstimator{}, nil
+	}
+	return NewPricingEstimator(*cfg.Pricing)
+}
+
+// Estimate returns the nearest float64 USD estimate (for usage/Prometheus telemetry)
+// together with the exact decimal rational USD spend (for Chore spend-cap accounting).
+func (e *PricingEstimator) Estimate(provider string, u Usage) (float64, *big.Rat) {
+	if u.EstimatedUSD > 0 && !math.IsNaN(u.EstimatedUSD) && !math.IsInf(u.EstimatedUSD, 0) {
+		return u.EstimatedUSD, usdToExactRat(u.EstimatedUSD)
+	}
+	var table domain.PricingTable
+	if e != nil {
+		table = e.table
+	}
+	rate, _ := table.Resolve(provider, u.Model)
+	billing, ok := rate.Billing(u.InputTokens, u.CachedInputTokens, u.CacheWriteInputTokens, u.OutputTokens)
+	if !ok {
+		return 0, nil
+	}
+	totalMicro := new(big.Rat)
+	addScaledTokenCost(totalMicro, billing.UncachedInputTokens, billing.InputPer1M)
+	addScaledTokenCost(totalMicro, billing.CachedInputTokens, billing.CachedInputPer1M)
+	addScaledTokenCost(totalMicro, billing.CacheWriteInputTokens, billing.CacheWriteInputPer1M)
+	addScaledTokenCost(totalMicro, billing.OutputTokens, billing.OutputPer1M)
+	if totalMicro.Sign() <= 0 {
+		return 0, nil
+	}
+	exact := new(big.Rat).Quo(totalMicro, big.NewRat(1_000_000, 1))
+	f, _ := exact.Float64()
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return 0, exact
+	}
+	return f, exact
+}
+
+func addScaledTokenCost(acc *big.Rat, tokens int64, ratePer1M float64) {
+	if tokens <= 0 {
+		return
+	}
+	rate := usdToExactRat(ratePer1M)
+	if rate == nil {
+		return
+	}
+	acc.Add(acc, new(big.Rat).Mul(new(big.Rat).SetInt64(tokens), rate))
+}
+
+// BuildRegistryForConfig selects the active provider registry consistently across
+// proxy, run, worker, bench, and doctor: explicit providers take priority, pricing-only
+// configs activate default env-based providers, and MCP-only configs stay provider-free.
+func BuildRegistryForConfig(cfg *Config, lookupEnv func(string) string) (*Registry, error) {
+	if lookupEnv == nil {
+		lookupEnv = os.Getenv
+	}
+	if cfg == nil {
+		return BuildDefaultRegistry(lookupEnv)
+	}
+	switch {
+	case len(cfg.Providers) > 0:
+		return BuildRegistryWithLookup(cfg, lookupEnv)
+	case len(cfg.MCPServers) == 0:
+		return BuildDefaultRegistry(lookupEnv)
+	default:
+		return NewRegistry(), nil
+	}
 }
 
 // BuildMCPSpecs validates and converts configured YAML mcp_servers into sorted domain specs.
@@ -232,11 +476,6 @@ func BuildMCPSpecs(cfg *Config) ([]domain.MCPServerSpec, error) {
 		specs = append(specs, spec)
 	}
 	return specs, nil
-}
-
-// BuildRegistry builds a validated provider registry from cfg using host os.Getenv.
-func BuildRegistry(cfg *Config) (*Registry, error) {
-	return BuildRegistryWithLookup(cfg, os.Getenv)
 }
 
 // BuildRegistryWithLookup builds a validated provider registry using lookupEnv to resolve host secrets.

@@ -36,6 +36,10 @@ type workerOptions struct {
 	configPath        string
 	placeholderToken  string
 	heartbeatInterval time.Duration
+	choreTimeout      time.Duration
+	choreMaxRequests  int
+	choreMaxSpendUSD  float64
+	resourceCeilings  resourceCeilingFlags
 }
 
 func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
@@ -69,6 +73,10 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.configPath, "config", "", "optional YAML provider & MCP config file (oap.yaml)")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder token")
 	cmd.Flags().DurationVar(&opts.heartbeatInterval, "heartbeat-interval", 10*time.Second, "worker heartbeat interval (max 10s)")
+	cmd.Flags().DurationVar(&opts.choreTimeout, "chore-timeout", 0, "optional chore-mode wall duration limit (0 = default 10m; Craft Mode remains unlimited)")
+	cmd.Flags().IntVar(&opts.choreMaxRequests, "chore-max-requests", 0, "optional chore-mode request count limit (0 = default 200; Craft Mode remains unlimited)")
+	cmd.Flags().Float64Var(&opts.choreMaxSpendUSD, "chore-max-spend-usd", 0, "optional chore-mode estimated USD spend cap (0 = unset; Craft Mode remains unlimited)")
+	bindResourceCeilingFlags(cmd, &opts.resourceCeilings)
 
 	return cmd
 }
@@ -85,6 +93,13 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	if err != nil {
 		return err
 	}
+	hostCeilings, err := resolveResourceCeilings(cmd, opts.resourceCeilings)
+	if err != nil {
+		return err
+	}
+	if _, err := domain.ChorePolicy(opts.choreTimeout, opts.choreMaxRequests, opts.choreMaxSpendUSD); err != nil {
+		return security.InvalidInputError("invalid worker chore limits")
+	}
 
 	var (
 		runner  sandbox.Runner
@@ -92,7 +107,7 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	)
 	switch strings.TrimSpace(opts.runnerName) {
 	case "docker", "":
-		runner = &sandbox.DockerRunner{DefaultImage: "alpine:latest"}
+		runner = &sandbox.DockerRunner{DefaultImage: "alpine:latest", ResourceCeilings: hostCeilings}
 		shimBin, err = proxy.ResolveCurrentContainerShimPath()
 		if err != nil {
 			return err
@@ -109,8 +124,16 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	backstop := security.NewSecretBackstop()
 	upstreamSock := strings.TrimSpace(opts.proxySock)
 	cfgPath := strings.TrimSpace(opts.configPath)
+	var forwardPricingEstimator *proxy.PricingEstimator
 	if upstreamSock != "" && cfgPath != "" {
-		return security.InvalidInputError("worker --proxy-sock and --config are mutually exclusive")
+		forwardPricingEstimator, err = loadForwardingPricingEstimator(cfgPath)
+		if err != nil {
+			return err
+		}
+	} else if cfgPath != "" {
+		if _, err := proxy.LoadConfig(cfgPath); err != nil {
+			return err
+		}
 	}
 	if upstreamSock != "" {
 		if err := validateReachableUnixSocket(cmd.Context(), upstreamSock); err != nil {
@@ -146,10 +169,15 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 			ProxySocketPath:  effectiveProxySock,
 			ProviderKinds:    providerKinds,
 			ProxyStarter:     proxyStarter,
+			PricingEstimator: forwardPricingEstimator,
 			ShimBinaryPath:   shimBin,
 			PlaceholderToken: opts.placeholderToken,
 			Runner:           runner,
 			Backstop:         backstop,
+			ResourceCeilings: hostCeilings,
+			ChoreTimeout:     opts.choreTimeout,
+			ChoreMaxRequests: opts.choreMaxRequests,
+			ChoreMaxSpendUSD: opts.choreMaxSpendUSD,
 		},
 	})
 	if err != nil {
@@ -241,11 +269,18 @@ func startWorkerJobProxy(
 	}
 
 	var (
-		reg      *proxy.Registry
-		mcpProxy *proxy.MCPProxy
+		reg              *proxy.Registry
+		mcpProxy         *proxy.MCPProxy
+		pricingEstimator *proxy.PricingEstimator
 	)
 	if upstreamSock == "" {
-		reg, mcpProxy, _, err = buildProxyComponents(configPath, spec.PlaceholderToken, nil, backstop, spec.Canary)
+		reg, mcpProxy, _, pricingEstimator, err = buildProxyComponents(configPath, spec.PlaceholderToken, nil, backstop, spec.Canary)
+		if err != nil {
+			_ = os.RemoveAll(sockDir)
+			return "", nil, err
+		}
+	} else {
+		pricingEstimator, err = loadForwardingPricingEstimator(configPath)
 		if err != nil {
 			_ = os.RemoveAll(sockDir)
 			return "", nil, err
@@ -272,6 +307,7 @@ func startWorkerJobProxy(
 		Registry:           reg,
 		PlaceholderToken:   spec.PlaceholderToken,
 		Breaker:            breaker,
+		PricingEstimator:   pricingEstimator,
 		Backstop:           backstop,
 		Canary:             spec.Canary,
 		MCP:                mcpProxy,

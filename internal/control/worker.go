@@ -1161,10 +1161,12 @@ type LocalSandboxExecutor struct {
 	ProxySocketPath  string
 	ProviderKinds    map[string]string
 	ProxyStarter     func(ctx context.Context, spec WorkerProxySpec) (sockPath string, cleanup func(), err error)
+	PricingEstimator *proxy.PricingEstimator
 	ShimBinaryPath   string
 	PlaceholderToken string
 	Runner           sandbox.Runner
 	Backstop         *security.SecretBackstop
+	ResourceCeilings domain.SandboxResourceCaps
 	ChoreTimeout     time.Duration
 	ChoreMaxRequests int
 	ChoreMaxSpendUSD float64
@@ -1178,6 +1180,7 @@ type localJobExec struct {
 	sess                *harness.Session
 	runCtx              context.Context
 	verifyCmd           string
+	verifyTimeout       time.Duration
 	backstop            *security.SecretBackstop
 	canary              *security.Canary
 	eventsCh            chan domain.Event
@@ -1220,6 +1223,14 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 	repoCfg, _, err := sandbox.LoadRepoConfig(repoDir, backstop)
 	if err != nil {
 		return nil, err
+	}
+	repoCaps, err := repoCfg.ResourceCaps()
+	if err != nil {
+		return nil, security.InvalidInputError("invalid repo sandbox resource caps")
+	}
+	effectiveCaps, err := domain.TightenSandboxResourceCaps(e.ResourceCeilings, repoCaps)
+	if err != nil {
+		return nil, security.InvalidInputError("invalid sandbox resource ceilings")
 	}
 	canary, err := security.GenerateCanary()
 	if err != nil {
@@ -1357,6 +1368,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 			PlaceholderToken: placeholder,
 			ProviderKinds:    maps.Clone(e.ProviderKinds),
 			Breaker:          breaker,
+			PricingEstimator: e.PricingEstimator,
 			Backstop:         backstop,
 			Canary:           canary,
 		}
@@ -1395,6 +1407,7 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		RepoDir:          repoDir,
 		BaseRef:          baseCommit,
 		RepoConfig:       repoCfg,
+		ResourceCeilings: e.ResourceCeilings,
 		WorkRoot:         e.WorkRoot,
 		ProxySocketPath:  sockPath,
 		ShimBinaryPath:   shimBin,
@@ -1405,6 +1418,11 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 	if err != nil {
 		runCleanup()
 		return nil, err
+	}
+	effectiveCaps, err = domain.TightenSandboxResourceCaps(effectiveCaps, prep.ResourceCaps)
+	if err != nil {
+		runCleanup()
+		return nil, security.InvalidInputError("invalid prepared sandbox resource caps")
 	}
 	inst, err := runner.Start(jobRunCtx, prep)
 	if err != nil {
@@ -1482,22 +1500,23 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 	runDone := make(chan struct{})
 	keepUsageDir = true
 	execHandle := &localJobExec{
-		runID:       job.RunID,
-		runner:      runner,
-		inst:        inst,
-		adapter:     adapter,
-		sess:        sess,
-		runCtx:      jobRunCtx,
-		verifyCmd:   strings.TrimSpace(repoCfg.Verify),
-		backstop:    backstop,
-		canary:      canary,
-		eventsCh:    eventsCh,
-		runDone:     runDone,
-		stopWatch:   stopWatch,
-		watchDone:   watchDone,
-		cleanupFunc: runCleanup,
-		readUsage:   readUsage,
-		snapshot:    snapshot,
+		runID:         job.RunID,
+		runner:        runner,
+		inst:          inst,
+		adapter:       adapter,
+		sess:          sess,
+		runCtx:        jobRunCtx,
+		verifyCmd:     strings.TrimSpace(repoCfg.Verify),
+		verifyTimeout: effectiveCaps.VerifyTimeout,
+		backstop:      backstop,
+		canary:        canary,
+		eventsCh:      eventsCh,
+		runDone:       runDone,
+		stopWatch:     stopWatch,
+		watchDone:     watchDone,
+		cleanupFunc:   runCleanup,
+		readUsage:     readUsage,
+		snapshot:      snapshot,
 	}
 	diffBaseCtx := context.WithoutCancel(jobRunCtx)
 	go func() {
@@ -1538,7 +1557,18 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 						exitCode = 1
 					}
 					waitErr = vErr
-					summary = "verification failed"
+					if errors.Is(vErr, security.ErrVerifyFailed) && strings.Contains(vErr.Error(), "timed out") {
+						summary = "verification timed out"
+					} else {
+						summary = "verification failed"
+					}
+				}
+				if jobRunCtx != nil && jobRunCtx.Err() != nil && !isLocalSecurityBlockErr(waitErr) {
+					waitErr = errors.Join(waitErr, jobRunCtx.Err())
+					if exitCode == 0 {
+						exitCode = 1
+					}
+					summary = ""
 				}
 				postCtx, postCancel := context.WithTimeout(diffBaseCtx, 15*time.Second)
 				postErr := sandbox.VerifyPostVerifyWorkspace(postCtx, execHandle.runner, execHandle.inst, verifyState, waitErr == nil && exitCode == 0)
@@ -1740,9 +1770,15 @@ func (l *localJobExec) runSandboxedVerify() (int, error) {
 		Timestamp: time.Now().UTC(),
 		Summary:   "running sandboxed verify",
 	})
-	verifyCtx := l.runCtx
-	if verifyCtx == nil {
-		verifyCtx = context.Background()
+	parentCtx := l.runCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	verifyCtx := parentCtx
+	if l.verifyTimeout > 0 {
+		var cancel context.CancelFunc
+		verifyCtx, cancel = context.WithTimeout(parentCtx, l.verifyTimeout)
+		defer cancel()
 	}
 	execAdapter := &harness.ExecAdapter{}
 	sess, err := execAdapter.Start(verifyCtx, harness.StartConfig{
@@ -1783,6 +1819,15 @@ func (l *localJobExec) runSandboxedVerify() (int, error) {
 	code, waitErr := sess.Wait()
 	if blockErr != nil {
 		return 1, blockErr
+	}
+	if l.verifyTimeout > 0 && errors.Is(verifyCtx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
+		l.emitEvent(domain.Event{
+			RunID:     l.runID,
+			Type:      "verify.finished",
+			Timestamp: time.Now().UTC(),
+			Summary:   "verify timed out",
+		})
+		return 124, security.VerifyFailedError("verification command timed out")
 	}
 	finishSummary := fmt.Sprintf("verify exited with code %d", code)
 	l.emitEvent(domain.Event{

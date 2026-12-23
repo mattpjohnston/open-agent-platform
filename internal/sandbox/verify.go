@@ -18,7 +18,10 @@ import (
 )
 
 const (
-	defaultVerifyPatchTimeout = 5 * time.Minute
+	// DefaultVerifyPatchTimeout is the default execution timeout for publish verification
+	// commands when neither .oap.yaml nor the caller specifies a verify_timeout.
+	DefaultVerifyPatchTimeout = 5 * time.Minute
+	defaultVerifyStartTimeout = DefaultVerifyPatchTimeout
 	maxVerifyOutputBytes      = 1 << 20
 	verifyScanOverlapBytes    = 4096
 )
@@ -26,15 +29,16 @@ const (
 // VerifyPatchSpec configures credential-free offline verification of a verified diff
 // against a trusted unpatched base repository tree.
 type VerifyPatchSpec struct {
-	RunID       string
-	BaseRepoDir string
-	BaseCommit  string
-	RepoConfig  domain.RepoConfig
-	Patch       []byte
-	Commands    []string
-	Timeout     time.Duration
-	WorkRoot    string
-	Backstop    *security.SecretBackstop
+	RunID            string
+	BaseRepoDir      string
+	BaseCommit       string
+	RepoConfig       domain.RepoConfig
+	ResourceCeilings domain.SandboxResourceCaps
+	Patch            []byte
+	Commands         []string
+	Timeout          time.Duration
+	WorkRoot         string
+	Backstop         *security.SecretBackstop
 }
 
 type boundedVerifyBuffer struct {
@@ -114,46 +118,85 @@ func VerifyPatch(ctx context.Context, runner Runner, spec VerifyPatchSpec) (doma
 		return domain.VerifyEvidence{}, security.InvalidInputError("cannot generate verify sandbox identifier")
 	}
 
-	// Only base-branch image/dockerfile/setup may enter Phase-1 Prepare;
-	// never propagate agent-edited scripts or credentials.
+	// Only base-branch image/dockerfile/setup and monotonically bounded resource caps
+	// may enter Phase-1 Prepare; never propagate agent-edited scripts or credentials.
 	prepCfg := domain.RepoConfig{
-		Image:      strings.TrimSpace(spec.RepoConfig.Image),
-		Dockerfile: strings.TrimSpace(spec.RepoConfig.Dockerfile),
-		Setup:      append([]string(nil), spec.RepoConfig.Setup...),
+		Image:         strings.TrimSpace(spec.RepoConfig.Image),
+		Dockerfile:    strings.TrimSpace(spec.RepoConfig.Dockerfile),
+		Setup:         append([]string(nil), spec.RepoConfig.Setup...),
+		MemoryMB:      spec.RepoConfig.MemoryMB,
+		CPUs:          spec.RepoConfig.CPUs,
+		VerifyTimeout: strings.TrimSpace(spec.RepoConfig.VerifyTimeout),
 	}
 	if err := prepCfg.Validate(); err != nil {
 		return domain.VerifyEvidence{}, security.InvalidInputError("invalid base repo config for verify sandbox")
 	}
-
-	timeout := spec.Timeout
-	if timeout <= 0 {
-		timeout = defaultVerifyPatchTimeout
+	repoCaps, err := prepCfg.ResourceCaps()
+	if err != nil {
+		return domain.VerifyEvidence{}, security.InvalidInputError("invalid base repo config for verify sandbox")
 	}
-	verifyCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	if spec.Timeout < 0 {
+		return domain.VerifyEvidence{}, security.InvalidInputError("verify timeout must be non-negative")
+	}
+	if spec.Timeout > 0 {
+		if err := (domain.SandboxResourceCaps{VerifyTimeout: spec.Timeout}).Validate(); err != nil {
+			return domain.VerifyEvidence{}, security.InvalidInputError("invalid verify timeout")
+		}
+	}
+	effectiveCaps, err := resolveEffectiveSandboxCaps(domain.SandboxResourceCaps{}, spec.ResourceCeilings, prepCfg)
+	if err != nil {
+		return domain.VerifyEvidence{}, err
+	}
+	// Host ceilings tighten verify_timeout and never extend the built-in 5-minute default
+	// when neither .oap.yaml nor spec.Timeout requested an explicit timeout.
+	requestedTimeout := repoCaps.VerifyTimeout
+	if spec.Timeout > 0 && (requestedTimeout <= 0 || spec.Timeout < requestedTimeout) {
+		requestedTimeout = spec.Timeout
+	}
+	if requestedTimeout <= 0 {
+		requestedTimeout = DefaultVerifyPatchTimeout
+	}
+	if effectiveCaps.VerifyTimeout <= 0 || requestedTimeout < effectiveCaps.VerifyTimeout {
+		effectiveCaps.VerifyTimeout = requestedTimeout
+	}
 
-	env, err := runner.Prepare(verifyCtx, SandboxSpec{
-		RunID:      verifyID,
-		RepoDir:    spec.BaseRepoDir,
-		BaseRef:    baseCommit,
-		RepoConfig: prepCfg,
-		NoProxy:    true,
-		Patch:      spec.Patch,
-		StripGit:   true,
-		WorkRoot:   spec.WorkRoot,
-		Backstop:   backstop,
+	env, err := runner.Prepare(ctx, SandboxSpec{
+		RunID:            verifyID,
+		RepoDir:          spec.BaseRepoDir,
+		BaseRef:          baseCommit,
+		RepoConfig:       prepCfg,
+		ResourceCeilings: effectiveCaps,
+		NoProxy:          true,
+		Patch:            spec.Patch,
+		StripGit:         true,
+		WorkRoot:         spec.WorkRoot,
+		Backstop:         backstop,
 	})
 	if err != nil {
 		return domain.VerifyEvidence{}, err
 	}
+	effectiveCaps, err = domain.TightenSandboxResourceCaps(effectiveCaps, env.ResourceCaps)
+	if err != nil {
+		return domain.VerifyEvidence{}, security.InvalidInputError("invalid prepared verify resource caps")
+	}
 
-	inst, err := runner.Start(verifyCtx, env)
+	startCtx, startCancel := context.WithTimeout(ctx, defaultVerifyStartTimeout)
+	inst, err := runner.Start(startCtx, env)
+	startCancel()
 	if err != nil {
 		return domain.VerifyEvidence{}, err
 	}
 	defer func() {
 		_ = runner.Destroy(context.Background(), inst)
 	}()
+
+	// Apply verify_timeout strictly to verify command execution (not Phase-1 image/setup prepare).
+	timeout := effectiveCaps.VerifyTimeout
+	if timeout <= 0 {
+		timeout = DefaultVerifyPatchTimeout
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	execEnv := []string{
 		"CI=true",
@@ -183,6 +226,9 @@ func VerifyPatch(ctx context.Context, runner Runner, spec VerifyPatchSpec) (doma
 		}
 		if serr := backstop.Check(stderr.buf.Bytes()); serr != nil {
 			return domain.VerifyEvidence{}, serr
+		}
+		if errors.Is(verifyCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return domain.VerifyEvidence{}, security.VerifyFailedError("repository verify command timed out before publish")
 		}
 		if execErr != nil {
 			if errors.Is(execErr, security.ErrSecretDetected) || errors.Is(execErr, security.ErrCanaryLeak) || errors.Is(execErr, security.ErrPathDenied) || errors.Is(execErr, security.ErrSymlinkEscape) {

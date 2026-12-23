@@ -114,6 +114,9 @@ func (v VerifyScorer) Score(ctx context.Context, input ScoreInput) (domain.Score
 		Stdout: &combined,
 		Stderr: &combined,
 	})
+	verifyTimedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+	parentCanceled := errors.Is(ctx.Err(), context.Canceled)
+	cancel()
 	rawOut := combined.buf.Bytes()
 	if berr := backstop.Check(rawOut); berr != nil {
 		return domain.ScorerResult{}, berr
@@ -125,7 +128,7 @@ func (v VerifyScorer) Score(ctx context.Context, input ScoreInput) (domain.Score
 	}
 
 	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	postErr := sandbox.VerifyPostVerifyWorkspace(postCtx, input.Runner, input.Instance, verifyState, err == nil && code == 0)
+	postErr := sandbox.VerifyPostVerifyWorkspace(postCtx, input.Runner, input.Instance, verifyState, err == nil && code == 0 && !verifyTimedOut && !parentCanceled)
 	postCancel()
 	if postErr != nil {
 		if errors.Is(postErr, security.ErrVerifyFailed) {
@@ -139,20 +142,23 @@ func (v VerifyScorer) Score(ctx context.Context, input ScoreInput) (domain.Score
 		return domain.ScorerResult{}, postErr
 	}
 
+	if parentCanceled || errors.Is(ctx.Err(), context.Canceled) {
+		return domain.ScorerResult{}, context.Canceled
+	}
+	if verifyTimedOut {
+		return domain.ScorerResult{
+			Scorer:  v.Name(),
+			Verdict: domain.VerdictFail,
+			Score:   0.0,
+			Summary: "verify command timed out",
+		}, nil
+	}
 	if err == nil && code == 0 {
 		return domain.ScorerResult{
 			Scorer:  v.Name(),
 			Verdict: domain.VerdictPass,
 			Score:   1.0,
 			Summary: "verify command succeeded",
-		}, nil
-	}
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return domain.ScorerResult{
-			Scorer:  v.Name(),
-			Verdict: domain.VerdictFail,
-			Score:   0.0,
-			Summary: "verify command timed out",
 		}, nil
 	}
 	return domain.ScorerResult{
