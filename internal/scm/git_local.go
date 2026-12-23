@@ -36,6 +36,7 @@ var (
 	_ Publisher           = (*GitLocalPublisher)(nil)
 	_ PublisherReconciler = (*GitLocalPublisher)(nil)
 	_ BranchPairInspector = (*GitLocalPublisher)(nil)
+	_ StatusPoster        = (*GitLocalPublisher)(nil)
 )
 
 // Name returns "git-local".
@@ -467,21 +468,101 @@ func (p *GitLocalPublisher) Comment(_ context.Context, req CommentRequest) error
 	if err := p.effectiveBackstop().Check([]byte(req.Body)); err != nil {
 		return err
 	}
+	targetKind := strings.ToLower(strings.TrimSpace(req.TargetKind))
+	if targetKind != "" && targetKind != "pr" && targetKind != "issue" {
+		return security.InvalidInputError("comment target_kind must be pr or issue")
+	}
 	var cleanID string
 	if req.PRID != "" {
 		cleanID = strings.TrimSpace(req.PRID)
 		if cleanID == "" || cleanID == "." || cleanID == ".." || strings.ContainsAny(cleanID, "/\\") || hasASCIIControl(cleanID) {
 			return security.PathDeniedError("invalid local pr_id for comment")
 		}
+		if req.PRNumber > 0 && cleanID != fmt.Sprintf("local-pr-%d", req.PRNumber) && cleanID != strconv.Itoa(req.PRNumber) {
+			return security.InvalidInputError("conflicting pr_number and pr_id for git-local comment")
+		}
 	}
 	if dir := strings.TrimSpace(p.RecordsDir); dir != "" {
-		name := fmt.Sprintf("comment-%d.json", req.PRNumber)
-		if cleanID != "" {
-			name = "comment-" + cleanID + ".json"
+		scopePrefix := localFeedbackScopePrefix(req.Repo, req.Remote)
+		name := fmt.Sprintf("comment-%s%d.json", scopePrefix, req.PRNumber)
+		if targetKind == "issue" && cleanID == "" {
+			name = fmt.Sprintf("comment-%sissue-%d.json", scopePrefix, req.PRNumber)
+		} else if cleanID != "" {
+			name = "comment-" + scopePrefix + cleanID + ".json"
 		}
 		return p.writeRecord(dir, name, req, p.effectiveBackstop())
 	}
 	return nil
+}
+
+// PostCommitStatus validates commit status metadata with SecretBackstop and stores a local status record when configured.
+func (p *GitLocalPublisher) PostCommitStatus(_ context.Context, req CommitStatusRequest) error {
+	clean, _, _, err := validateCommitStatusRequest(req, false, p.effectiveBackstop())
+	if err != nil {
+		return err
+	}
+	if dir := strings.TrimSpace(p.RecordsDir); dir != "" {
+		scopePrefix := localFeedbackScopePrefix(clean.Repo, clean.Remote)
+		ctxSum := sha256.Sum256([]byte(clean.Context))
+		fileName := fmt.Sprintf("status-%s%s-%s.json", scopePrefix, clean.CommitSHA, hex.EncodeToString(ctxSum[:6]))
+		return p.writeRecord(dir, fileName, clean, p.effectiveBackstop())
+	}
+	return nil
+}
+
+// IsRemoteURLOrSCP reports whether raw uses URL (scheme://...) or Git SCP-style
+// ([user@]host:path) remote syntax. Local paths containing '@' without a colon
+// (such as CI workspace directory "checkout@2") return false.
+func IsRemoteURLOrSCP(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if strings.Contains(trimmed, "://") {
+		return true
+	}
+	colon := strings.IndexByte(trimmed, ':')
+	if colon <= 1 || colon == len(trimmed)-1 {
+		return false
+	}
+	if strings.HasPrefix(trimmed[colon+1:], ":") {
+		return false
+	}
+	hostPart := trimmed[:colon]
+	// Git treats [user@]host:path as SCP-like only when no slash appears before the first colon.
+	if strings.ContainsAny(hostPart, "/\\ ") {
+		return false
+	}
+	if at := strings.IndexByte(hostPart, '@'); at >= 0 {
+		if at == 0 || at == len(hostPart)-1 || strings.IndexByte(hostPart[at+1:], '@') >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalLocalFeedbackTarget(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if IsRemoteURLOrSCP(trimmed) {
+		return strings.TrimRight(trimmed, "/")
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		return filepath.Clean(abs)
+	}
+	return strings.TrimRight(filepath.Clean(trimmed), "/")
+}
+
+func localFeedbackScopePrefix(repo, remote string) string {
+	normRepo := canonicalLocalFeedbackTarget(repo)
+	normRemote := canonicalLocalFeedbackTarget(remote)
+	if normRepo == "" && normRemote == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(normRepo + "\x00" + normRemote))
+	return hex.EncodeToString(sum[:6]) + "-"
 }
 
 func (p *GitLocalPublisher) effectiveBackstop() *security.SecretBackstop {
@@ -506,9 +587,36 @@ func (p *GitLocalPublisher) writeRecord(dir, fileName string, payload any, backs
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return security.InvalidInputError("cannot prepare local pr records directory")
 	}
-	if err := os.WriteFile(filepath.Join(dir, cleanName), append(raw, '\n'), 0o600); err != nil {
-		return security.InvalidInputError("cannot write local pr record")
+	tmp, err := os.CreateTemp(dir, ".oap-rec-*.tmp")
+	if err != nil {
+		return security.InvalidInputError("cannot create temporary local pr record")
 	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if cerr := tmp.Chmod(0o600); cerr != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot restrict temporary local pr record")
+	}
+	if _, werr := tmp.Write(append(raw, '\n')); werr != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot write temporary local pr record")
+	}
+	if serr := tmp.Sync(); serr != nil {
+		_ = tmp.Close()
+		return security.InvalidInputError("cannot sync temporary local pr record")
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		return security.InvalidInputError("cannot close temporary local pr record")
+	}
+	if err := os.Rename(tmpPath, filepath.Join(dir, cleanName)); err != nil {
+		return security.InvalidInputError("cannot install local pr record")
+	}
+	cleanupTmp = false
 	return nil
 }
 

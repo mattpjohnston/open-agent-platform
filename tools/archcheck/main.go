@@ -155,6 +155,7 @@ var (
 		"internal/ui":      {},
 		"internal/control": {
 			"github.com/coder/websocket": true,
+			"gopkg.in/yaml.v3":           true,
 		},
 		"internal/auth":      {},
 		"internal/telemetry": {},

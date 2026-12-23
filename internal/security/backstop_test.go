@@ -596,3 +596,62 @@ func TestSecretBackstopScanManyShortBase64RunsLinear(t *testing.T) {
 		t.Fatalf("Scan over %d short Base64 matched runs (%d bytes) took %s > %s", runCount, len(payload), elapsed, budget)
 	}
 }
+
+func TestSecretBackstopRedact(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+
+	// Clean text passes through untouched.
+	clean, redacted, err := backstop.Redact("All checks green on PR #42.")
+	if err != nil || redacted || clean != "All checks green on PR #42." {
+		t.Fatalf("expected clean passthrough, got (%q, %v, %v)", clean, redacted, err)
+	}
+
+	// Raw secrets are replaced in place while keeping surrounding prose intact.
+	ghTok := "gh" + "p_" + synthChars(t, charsetAlphaNum, 28)
+	skTok := "sk-ant-api03-" + synthChars(t, charsetAlphaNum, 24)
+	rawIn := "Found token " + ghTok + " and key " + skTok + " in logs."
+	out, redacted, err := backstop.Redact(rawIn)
+	if err != nil || !redacted {
+		t.Fatalf("expected raw redaction success, got (%q, %v, %v)", out, redacted, err)
+	}
+	if strings.Contains(out, ghTok) || strings.Contains(out, skTok) || !strings.Contains(out, "[REDACTED]") || !strings.Contains(out, "in logs.") {
+		t.Fatalf("unexpected raw redacted output: %q", out)
+	}
+	if cerr := backstop.Check([]byte(out)); cerr != nil {
+		t.Fatalf("post-redaction Check must pass: %v", cerr)
+	}
+
+	// Base64- and percent-encoded secrets fall back to line-level redaction and satisfy Check.
+	b64Tok := base64.StdEncoding.EncodeToString([]byte(ghTok))
+	encIn := "header ok\nencoded=" + b64Tok + "\nfooter ok"
+	encOut, encRedacted, err := backstop.Redact(encIn)
+	if err != nil || !encRedacted {
+		t.Fatalf("expected encoded redaction success, got (%q, %v, %v)", encOut, encRedacted, err)
+	}
+	if strings.Contains(encOut, b64Tok) || !strings.Contains(encOut, "header ok") || !strings.Contains(encOut, "footer ok") {
+		t.Fatalf("unexpected encoded redacted output: %q", encOut)
+	}
+	if cerr := backstop.Check([]byte(encOut)); cerr != nil {
+		t.Fatalf("post-redaction encoded Check must pass: %v", cerr)
+	}
+
+	pctTok := strings.Replace(ghTok, "_", "%5f", 1)
+	pctOut, pctRedacted, err := backstop.Redact("line1\n" + pctTok + "\nline3")
+	if err != nil || !pctRedacted || strings.Contains(pctOut, pctTok) {
+		t.Fatalf("expected percent-encoded redaction, got (%q, %v, %v)", pctOut, pctRedacted, err)
+	}
+	if cerr := backstop.Check([]byte(pctOut)); cerr != nil {
+		t.Fatalf("post-redaction percent Check must pass: %v", cerr)
+	}
+
+	// Multi-line PEM private key block redacts the entire body through the END footer.
+	pemBody := synthChars(t, charsetAlphaNum, 48)
+	pemText := "before\n-----BEGIN RSA " + "PRIVATE KEY-----\n" + pemBody + "\n-----END RSA " + "PRIVATE KEY-----\nafter"
+	pemOut, pemRedacted, err := backstop.Redact(pemText)
+	if err != nil || !pemRedacted {
+		t.Fatalf("expected PEM redaction success, got (%q, %v, %v)", pemOut, pemRedacted, err)
+	}
+	if strings.Contains(pemOut, pemBody) || strings.Contains(pemOut, "PRIVATE KEY") || !strings.Contains(pemOut, "before") || !strings.Contains(pemOut, "after") {
+		t.Fatalf("expected full PEM block redaction preserving surrounding text, got %q", pemOut)
+	}
+}

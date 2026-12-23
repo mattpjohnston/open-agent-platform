@@ -99,7 +99,7 @@ type Store interface {
 	ListSteer(ctx context.Context, runID string, afterSeq int64) ([]domain.SteerMessage, error)
 	RecordDeliveryIfNew(ctx context.Context, source, deliveryID string, at time.Time) (bool, error)
 	CreateQueuedRuns(ctx context.Context, runs []domain.Run, jobs []QueuedJobRecord) error
-	CreateWebhookRuns(ctx context.Context, source, deliveryKey string, receivedAt time.Time, runs []domain.Run, jobs []QueuedJobRecord) (bool, error)
+	CreateWebhookRuns(ctx context.Context, source, deliveryKey string, receivedAt time.Time, runs []domain.Run, jobs []QueuedJobRecord, extraReplayKeys ...string) (bool, error)
 	ClaimScheduleRuns(ctx context.Context, scheduleID string, minute time.Time, runs []domain.Run, jobs []QueuedJobRecord) (bool, error)
 	CreateSpawnChild(ctx context.Context, parentRunID string, pol domain.SpawnPolicy, child domain.Run, job QueuedJobRecord, approvalGate *domain.Gate) error
 	ResolveGateAndResumeSpawn(ctx context.Context, gateID string, decision domain.GateDecision, actor, note string, at time.Time) (domain.Gate, *QueuedJobRecord, error)

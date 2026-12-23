@@ -93,6 +93,7 @@ type ServerConfig struct {
 	WorkerTokens           map[string]string
 	WorkerLabels           map[string]map[string]string
 	GitHubWebhookSecret    string
+	GitHubWebhookPolicy    *domain.WebhookRoutingPolicy
 	GenericWebhookSecret   string
 	SpawnPolicy            *domain.SpawnPolicy
 	GateQueue              *gate.Queue
@@ -156,18 +157,19 @@ type workerTimerHandle struct {
 // Server provides the control-plane REST/SSE API, embedded session UI, priority queue,
 // outbound worker WebSocket hub, signed webhook receivers, and cron scheduler.
 type Server struct {
-	cfg         ServerConfig
-	store       store.Store
-	queue       *PriorityQueue
-	gates       *gate.Queue
-	scheduler   *CronScheduler
-	spawnPolicy domain.SpawnPolicy
-	backstop    *security.SecretBackstop
-	now         func() time.Time
-	startedAt   time.Time
-	uiHandler   http.Handler
-	handler     http.Handler
-	telemetry   *telemetry.OTLPExporter
+	cfg                 ServerConfig
+	store               store.Store
+	queue               *PriorityQueue
+	gates               *gate.Queue
+	scheduler           *CronScheduler
+	spawnPolicy         domain.SpawnPolicy
+	githubWebhookPolicy *domain.WebhookRoutingPolicy
+	backstop            *security.SecretBackstop
+	now                 func() time.Time
+	startedAt           time.Time
+	uiHandler           http.Handler
+	handler             http.Handler
+	telemetry           *telemetry.OTLPExporter
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -264,6 +266,19 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 		spawnPol = *cfg.SpawnPolicy
 	}
+	var ghWebhookPol *domain.WebhookRoutingPolicy
+	if cfg.GitHubWebhookPolicy != nil {
+		if strings.TrimSpace(cfg.GitHubWebhookSecret) == "" {
+			return nil, security.InvalidInputError("github webhook routing policy requires github webhook secret")
+		}
+		if err := validateWebhookPolicySecrets(cfg.GitHubWebhookPolicy, backstop); err != nil {
+			return nil, err
+		}
+		if err := cfg.GitHubWebhookPolicy.Validate(); err != nil {
+			return nil, security.InvalidInputError("invalid github webhook routing policy")
+		}
+		ghWebhookPol = cloneWebhookPolicy(cfg.GitHubWebhookPolicy)
+	}
 	gateQueue := cfg.GateQueue
 	if gateQueue == nil {
 		gateQueue = gate.NewQueue(cfg.Store, backstop, nowFn)
@@ -294,27 +309,28 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	srv := &Server{
-		cfg:              cfg,
-		store:            cfg.Store,
-		queue:            q,
-		gates:            gateQueue,
-		spawnPolicy:      spawnPol,
-		backstop:         backstop,
-		telemetry:        cfg.Telemetry,
-		now:              nowFn,
-		startedAt:        nowFn(),
-		uiHandler:        uiHandler,
-		baseCtx:          baseCtx,
-		baseCancel:       baseCancel,
-		workers:          make(map[string]*workerConn),
-		runWorker:        make(map[string]string),
-		finalizingRuns:   make(map[string]int),
-		eventWriters:     make(map[string]int),
-		leaseTimerCancel: make(map[string]*workerTimerHandle),
-		expiryCancel:     make(map[string]*workerTimerHandle),
-		sseWake:          make(map[string]map[chan struct{}]struct{}),
-		cancelWaiters:    make(map[string]map[chan struct{}]struct{}),
-		eventSeq:         make(map[string]int64),
+		cfg:                 cfg,
+		store:               cfg.Store,
+		queue:               q,
+		gates:               gateQueue,
+		spawnPolicy:         spawnPol,
+		githubWebhookPolicy: ghWebhookPol,
+		backstop:            backstop,
+		telemetry:           cfg.Telemetry,
+		now:                 nowFn,
+		startedAt:           nowFn(),
+		uiHandler:           uiHandler,
+		baseCtx:             baseCtx,
+		baseCancel:          baseCancel,
+		workers:             make(map[string]*workerConn),
+		runWorker:           make(map[string]string),
+		finalizingRuns:      make(map[string]int),
+		eventWriters:        make(map[string]int),
+		leaseTimerCancel:    make(map[string]*workerTimerHandle),
+		expiryCancel:        make(map[string]*workerTimerHandle),
+		sseWake:             make(map[string]map[chan struct{}]struct{}),
+		cancelWaiters:       make(map[string]map[chan struct{}]struct{}),
+		eventSeq:            make(map[string]int64),
 	}
 	srv.scheduler = NewCronScheduler(cfg.Store, q, backstop, nowFn, srv.tryDispatch)
 	srv.handler = srv.buildMux()
@@ -2271,7 +2287,100 @@ func (s *Server) handleRunDueSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	if s.githubWebhookPolicy != nil {
+		s.handleDeclarativeGitHubWebhook(w, r)
+		return
+	}
 	s.handleSignedWebhook(w, r, "github", "X-Hub-Signature-256", "X-GitHub-Delivery", s.cfg.GitHubWebhookSecret, true)
+}
+
+func (s *Server) handleDeclarativeGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeControlError(w, http.StatusBadRequest, "webhook_denied", "cannot read webhook payload")
+		return
+	}
+
+	if verr := VerifyGitHubSignature([]byte(s.cfg.GitHubWebhookSecret), r.Header.Get("X-Hub-Signature-256"), rawBody); verr != nil {
+		s.recordAudit("", "webhook-github", "control.webhook.deny", "deny", "signature_rejected")
+		writeControlError(w, http.StatusUnauthorized, "webhook_denied", "webhook signature rejected")
+		return
+	}
+
+	deliveryID := strings.TrimSpace(r.Header.Get("X-GitHub-Delivery"))
+	deliveryKey, derr := GitHubDeliveryKey(deliveryID)
+	if derr != nil {
+		s.recordAudit("", "webhook-github", "control.webhook.deny", "deny", "invalid_delivery_id")
+		writeControlError(w, http.StatusBadRequest, "webhook_denied", "missing or invalid webhook delivery id")
+		return
+	}
+
+	if serr := s.backstop.Check(rawBody); serr != nil {
+		s.recordAudit("", "webhook-github", "control.webhook.deny", "deny", "secret_detected")
+		writeControlError(w, http.StatusForbidden, "secret_detected", "webhook payload blocked by secret guard")
+		return
+	}
+
+	ev, denyCode, perr := parseGitHubEventPayload(r.Header.Get("X-GitHub-Event"), deliveryID, rawBody)
+	if perr != nil {
+		s.recordAudit("", "webhook-github", "control.webhook.deny", "deny", denyCode)
+		if errors.Is(perr, security.ErrInvalidInput) {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid webhook JSON payload")
+			return
+		}
+		writeControlError(w, http.StatusForbidden, "webhook_denied", "webhook event denied by routing policy")
+		return
+	}
+
+	decision := s.githubWebhookPolicy.Evaluate(ev)
+	if !decision.Allowed {
+		s.recordAudit("", "webhook-github", "control.webhook.deny", "deny", decision.DenyReason)
+		writeControlError(w, http.StatusForbidden, "webhook_denied", "webhook event denied by routing policy")
+		return
+	}
+
+	now := s.now()
+	_, runs, jobs, records, err := prepareFanOutBatch(s.backstop, FanOutRequest{
+		Repos:          []string{decision.TargetRepo},
+		Mode:           decision.Mode,
+		Harness:        decision.Harness,
+		Command:        decision.Command,
+		Prompt:         decision.Prompt,
+		RequiredLabels: decision.WorkerLabels,
+		Labels:         decision.RunLabels,
+		TriggerSource:  "webhook-github",
+		TriggerID:      deliveryID,
+	}, now)
+	if err != nil {
+		s.recordAudit("", "webhook-github", "control.webhook.deny", "deny", "prepare_failed")
+		writeBoundaryError(w, err)
+		return
+	}
+
+	bodyReplayKey := GitHubReplayKey(rawBody)
+	accepted, err := s.store.CreateWebhookRuns(r.Context(), "github", deliveryKey, now, runs, records, bodyReplayKey)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !accepted {
+		s.recordAudit("", "webhook-github", "control.webhook.deny", "deny", "duplicate_delivery")
+		writeControlError(w, http.StatusConflict, "webhook_denied", "duplicate webhook delivery rejected")
+		return
+	}
+	for _, job := range jobs {
+		_ = s.queue.Enqueue(job)
+	}
+	s.tryDispatch()
+	s.recordAudit(runs[0].ID, "webhook-github", "control.webhook.trigger", "allow", "rule="+decision.RuleID)
+	writeControlJSON(w, http.StatusAccepted, map[string]any{
+		"delivery_id": deliveryID,
+		"rule_id":     decision.RuleID,
+		"event":       string(ev.Event),
+		"action":      ev.Action,
+		"runs":        runs,
+	})
 }
 
 func (s *Server) handleGenericWebhook(w http.ResponseWriter, r *http.Request) {
@@ -2295,7 +2404,10 @@ func (s *Server) handleSignedWebhook(
 	}
 
 	deliveryID := strings.TrimSpace(r.Header.Get(deliveryHeaderName))
-	var replayKey string
+	var (
+		replayKey   string
+		extraKeyArg []string
+	)
 	if isGitHub {
 		if verr := VerifyGitHubSignature([]byte(secret), r.Header.Get(sigHeaderName), rawBody); verr != nil {
 			s.recordAudit("", "webhook-"+source, "control.webhook.deny", "deny", "signature_rejected")
@@ -2303,10 +2415,12 @@ func (s *Server) handleSignedWebhook(
 			return
 		}
 		if deliveryID != "" {
-			if _, derr := domain.NewTriggerID(deliveryID); derr != nil {
+			delivKey, derr := GitHubDeliveryKey(deliveryID)
+			if derr != nil {
 				writeControlError(w, http.StatusBadRequest, "webhook_denied", "invalid webhook delivery id")
 				return
 			}
+			extraKeyArg = []string{delivKey}
 		}
 		replayKey = GitHubReplayKey(rawBody)
 	} else {
@@ -2379,7 +2493,7 @@ func (s *Server) handleSignedWebhook(
 		return
 	}
 
-	accepted, err := s.store.CreateWebhookRuns(r.Context(), source, replayKey, now, runs, records)
+	accepted, err := s.store.CreateWebhookRuns(r.Context(), source, replayKey, now, runs, records, extraKeyArg...)
 	if err != nil {
 		writeBoundaryError(w, err)
 		return

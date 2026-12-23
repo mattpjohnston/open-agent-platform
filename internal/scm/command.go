@@ -48,6 +48,7 @@ type publisherPluginRequest struct {
 	Title         string `json:"title,omitempty"`
 	Body          string `json:"body,omitempty"`
 	Draft         bool   `json:"draft,omitempty"`
+	TargetKind    string `json:"target_kind,omitempty"`
 	PRNumber      int    `json:"pr_number,omitempty"`
 	PRID          string `json:"pr_id,omitempty"`
 }
@@ -273,6 +274,10 @@ func (c *CommandPublisher) Comment(ctx context.Context, req CommentRequest) erro
 	if strings.TrimSpace(req.Body) == "" {
 		return security.InvalidInputError("comment body must not be empty")
 	}
+	targetKind := strings.ToLower(strings.TrimSpace(req.TargetKind))
+	if targetKind != "" && targetKind != "pr" && targetKind != "issue" {
+		return security.InvalidInputError("comment target_kind must be pr or issue")
+	}
 	if req.Remote != "" {
 		if err := validateRemoteTarget(req.Remote); err != nil {
 			return err
@@ -285,12 +290,13 @@ func (c *CommandPublisher) Comment(ctx context.Context, req CommentRequest) erro
 		}
 	}
 	_, err := c.invoke(ctx, publisherPluginRequest{
-		Op:       "comment",
-		Repo:     req.Repo,
-		Remote:   req.Remote,
-		PRNumber: req.PRNumber,
-		PRID:     req.PRID,
-		Body:     req.Body,
+		Op:         "comment",
+		Repo:       req.Repo,
+		Remote:     req.Remote,
+		TargetKind: targetKind,
+		PRNumber:   req.PRNumber,
+		PRID:       req.PRID,
+		Body:       req.Body,
 	})
 	return err
 }
