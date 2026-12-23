@@ -83,4 +83,4 @@ linters:
       - path: "_test\\.go$"
         linters:
           - gosec
-        text: "^(G115|G122|G204|G302|G304|G306|G403|G404|G702|G703|G704):"
+        text: "^(G115|G122|G204|G302|G304|G306|G403|G404|G703):"

@@ -26,7 +26,7 @@ const (
 
 var (
 	datedNolintRe    = regexp.MustCompile(`\b20\d{2}-\d{2}-\d{2}\b`)
-	nolintDirective  = regexp.MustCompile(`^(?://|/\*)\s*nolint\b`)
+	nolintDirective  = regexp.MustCompile(`^(?://[\s/]*|/\*[\s/]*)nolint\b`)
 	versionSuffixRe  = regexp.MustCompile(`^v[0-9]+$`)
 	bannedDepPrefix  = []string{"github.com/aws/", "cloud.google.com/", "github.com/Azure/"}
 	allowedDirectDep = map[string]bool{

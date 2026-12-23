@@ -69,6 +69,42 @@ func TestArchCheckTestGosecNolint(t *testing.T) {
 			wantSubs: []string{"//nolint:gosec", ".golangci.yml", "extend the _test.go exclusion there"},
 		},
 		{
+			name:     "reject triple-slash nolint:gosec in test file",
+			relPath:  "internal/security/sample_test.go",
+			src:      "package security\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {\n\t_ = t ///nolint:gosec // extra slash bypass (2026-12-23)\n}\n",
+			wantSubs: []string{"//nolint:gosec", ".golangci.yml", "extend the _test.go exclusion there"},
+		},
+		{
+			name:     "reject extra-slash spaced nolint:gosec in test file",
+			relPath:  "internal/security/sample_test.go",
+			src:      "package security\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {\n\t_ = t //// nolint:gosec // extra slashes (2026-12-23)\n}\n",
+			wantSubs: []string{"//nolint:gosec", ".golangci.yml", "extend the _test.go exclusion there"},
+		},
+		{
+			name:     "reject nolint:all with trailing prose without slashes in test file",
+			relPath:  "internal/security/sample_test.go",
+			src:      "package security\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {\n\t_ = t //nolint:all tests only (2026-12-23)\n}\n",
+			wantSubs: []string{"blanket //nolint", "name the specific", ".golangci.yml"},
+		},
+		{
+			name:     "reject nolint:all prefix match in test file",
+			relPath:  "internal/security/sample_test.go",
+			src:      "package security\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {\n\t_ = t //nolint:allstuff tests only (2026-12-23)\n}\n",
+			wantSubs: []string{"blanket //nolint", "name the specific", ".golangci.yml"},
+		},
+		{
+			name:     "reject nolint:gosec with trailing prose without slashes in test file",
+			relPath:  "internal/security/sample_test.go",
+			src:      "package security\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {\n\t_ = t //nolint:gosec tests only (2026-12-23)\n}\n",
+			wantSubs: []string{"//nolint:gosec", ".golangci.yml"},
+		},
+		{
+			name:     "reject nolint:nilerr,all with trailing prose without slashes in test file",
+			relPath:  "internal/security/sample_test.go",
+			src:      "package security\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {\n\t_ = t //nolint:nilerr,all tests only (2026-12-23)\n}\n",
+			wantSubs: []string{"blanket //nolint", "name the specific", ".golangci.yml"},
+		},
+		{
 			name:     "reject bare nolint in test file",
 			relPath:  "internal/security/sample_test.go",
 			src:      "package security\n\nimport \"testing\"\n\nfunc TestSample(t *testing.T) {\n\t_ = t //nolint // blanket suppression (2026-12-21)\n}\n",

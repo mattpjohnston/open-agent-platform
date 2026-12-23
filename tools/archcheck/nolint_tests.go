@@ -41,7 +41,9 @@ func classifyTestGosecComment(text string) (string, bool) {
 		return testNosecMsg, true
 	}
 
-	trimmed := strings.TrimLeftFunc(body, unicode.IsSpace)
+	trimmed := strings.TrimLeftFunc(body, func(r rune) bool {
+		return r == '/' || unicode.IsSpace(r)
+	})
 	if !strings.HasPrefix(trimmed, "nolint") {
 		return "", false
 	}
@@ -57,11 +59,17 @@ func classifyTestGosecComment(text string) (string, bool) {
 	if idx := strings.Index(listPart, "//"); idx >= 0 {
 		listPart = listPart[:idx]
 	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimLeftFunc(listPart, unicode.IsSpace)), "all") {
+		return testBlanketNolintMsg, true
+	}
 
 	hasGosec := false
 	hasBlanket := false
 	for _, raw := range strings.Split(listPart, ",") {
 		name := strings.TrimSpace(raw)
+		if sp := strings.IndexFunc(name, unicode.IsSpace); sp >= 0 {
+			name = name[:sp]
+		}
 		switch {
 		case name == "":
 			hasBlanket = true
