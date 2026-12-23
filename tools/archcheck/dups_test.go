@@ -649,6 +649,21 @@ func TestTopLevelFuncLitScanningAndDupOK(t *testing.T) {
 		}
 	})
 
+	t.Run("parenthesised package-level var FuncLit still triggers duplicate detection", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/fn.go", "package domain\n\nfunc hasCtrlDomain(s string) bool {\n"+sampleDupBody+"\n}\n")
+		writeFixtureFile(t, root, "internal/security/fnvar.go", "package security\n\nvar hasCtrlParen = (func(s string) bool {\n"+sampleDupBody+"\n})\n")
+
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/security/fnvar.go:3: duplicate function body hasCtrlParen (matches internal/domain/fn.go:3 hasCtrlDomain)") {
+			t.Fatalf("expected parenthesised package-level FuncLit duplicate violation, got:\n%s", joined)
+		}
+	})
+
 	t.Run("dup-ok without reason on var FuncLit fails", func(t *testing.T) {
 		root := seedMinimalCleanRepo(t)
 		writeFixtureFile(t, root, "internal/domain/fn.go", "package domain\n\nfunc hasCtrlDomain(s string) bool {\n"+sampleDupBody+"\n}\n")
@@ -838,9 +853,7 @@ func renamed(k, other string) counts {
 
 type Counts map[string]int
 
-type Bag struct {
-	Items Counts
-}
+type Bag []Counts
 `)
 		writeFixtureFile(t, root, "internal/security/m1.go", `package security
 
@@ -848,19 +861,19 @@ import "github.com/mattpjohnston/open-agent-platform/internal/domain"
 
 func buildOne(key, other string) domain.Bag {
 	if key == other {
-		return domain.Bag{}
+		return nil
 	}
 	return domain.Bag{
-		Items: {key: 1},
+		{key: 1},
 	}
 }
 
 func buildSwapped(other, key string) domain.Bag {
 	if other == key {
-		return domain.Bag{}
+		return nil
 	}
 	return domain.Bag{
-		Items: {key: 1},
+		{key: 1},
 	}
 }
 `)
@@ -869,7 +882,7 @@ func buildSwapped(other, key string) domain.Bag {
 			t.Fatalf("CheckRepo error: %v", err)
 		}
 		if len(v) != 0 {
-			t.Fatalf("swapped keys in elided cross-package map field must not false-positive, got:\n%s", strings.Join(v, "\n"))
+			t.Fatalf("swapped keys in elided cross-package map slice must not false-positive, got:\n%s", strings.Join(v, "\n"))
 		}
 
 		writeFixtureFile(t, root, "internal/security/m2.go", `package security
@@ -878,10 +891,10 @@ import "github.com/mattpjohnston/open-agent-platform/internal/domain"
 
 func buildRenamed(k, other string) domain.Bag {
 	if k == other {
-		return domain.Bag{}
+		return nil
 	}
 	return domain.Bag{
-		Items: {k: 1},
+		{k: 1},
 	}
 }
 `)
@@ -891,7 +904,90 @@ func buildRenamed(k, other string) domain.Bag {
 		}
 		joined := strings.Join(v, "\n")
 		if !strings.Contains(joined, "internal/security/m2.go:5: duplicate function body buildRenamed (matches internal/security/m1.go:5 buildOne)") {
-			t.Fatalf("renamed key in elided cross-package map field must match duplicate, got:\n%s", joined)
+			t.Fatalf("renamed key in elided cross-package map slice must match duplicate, got:\n%s", joined)
+		}
+	})
+
+	t.Run("generic map-constrained type parameter distinguishes swapped keys and matches renamed keys", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/genmaps.go", `package domain
+
+func first[M ~map[string]int](key, other string) M {
+	if key == other {
+		return nil
+	}
+	return M{
+		key: 1,
+	}
+}
+
+func swapped[M ~map[string]int](other, key string) M {
+	if other == key {
+		return nil
+	}
+	return M{
+		key: 1,
+	}
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("swapped positional keys in generic map literal must not false-positive, got:\n%s", strings.Join(v, "\n"))
+		}
+
+		writeFixtureFile(t, root, "internal/domain/genmaps_dup.go", `package domain
+
+func renamed[N ~map[string]int](k, other string) N {
+	if k == other {
+		return nil
+	}
+	return N{
+		k: 1,
+	}
+}
+`)
+		v, err = CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/genmaps_dup.go:3: duplicate function body renamed (matches internal/domain/genmaps.go:3 first)") {
+			t.Fatalf("renamed key in generic map literal must match duplicate, got:\n%s", joined)
+		}
+	})
+
+	t.Run("stdlib template FuncMap literals distinguish swapped keys and match renamed keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			imp  string
+		}{
+			{name: "text_template", imp: "text/template"},
+			{name: "html_template", imp: "html/template"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := seedMinimalCleanRepo(t)
+				writeFixtureFile(t, root, "internal/security/funcs.go", "package security\n\nimport \""+tc.imp+"\"\n\nfunc first(key, other string) template.FuncMap {\n\tif key == other {\n\t\treturn nil\n\t}\n\treturn template.FuncMap{\n\t\tkey: func() {},\n\t}\n}\n\nfunc swapped(other, key string) template.FuncMap {\n\tif other == key {\n\t\treturn nil\n\t}\n\treturn template.FuncMap{\n\t\tkey: func() {},\n\t}\n}\n")
+				v, err := CheckRepo(root)
+				if err != nil {
+					t.Fatalf("CheckRepo error: %v", err)
+				}
+				if len(v) != 0 {
+					t.Fatalf("swapped keys in %s.FuncMap must not false-positive, got:\n%s", tc.imp, strings.Join(v, "\n"))
+				}
+
+				writeFixtureFile(t, root, "internal/security/funcs_dup.go", "package security\n\nimport \""+tc.imp+"\"\n\nfunc renamed(k, other string) template.FuncMap {\n\tif k == other {\n\t\treturn nil\n\t}\n\treturn template.FuncMap{\n\t\tk: func() {},\n\t}\n}\n")
+				v, err = CheckRepo(root)
+				if err != nil {
+					t.Fatalf("CheckRepo error: %v", err)
+				}
+				joined := strings.Join(v, "\n")
+				if !strings.Contains(joined, "internal/security/funcs_dup.go:5: duplicate function body renamed (matches internal/security/funcs.go:5 first)") {
+					t.Fatalf("renamed key in %s.FuncMap must match duplicate, got:\n%s", tc.imp, joined)
+				}
+			})
 		}
 	})
 

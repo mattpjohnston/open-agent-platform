@@ -341,7 +341,7 @@ func collectDuplicateCandidates(fset *token.FileSet, pf parsedFile, catalog *dup
 				}
 				hasFuncLit := false
 				for i, val := range vs.Values {
-					lit, ok := val.(*ast.FuncLit)
+					lit, ok := ast.Unparen(val).(*ast.FuncLit)
 					if !ok || lit.Body == nil {
 						continue
 					}
@@ -503,6 +503,7 @@ func alphaNormaliseFunc(ft *ast.FuncType, body *ast.BlockStmt, catalog *dupTypeC
 	a.pushScope()
 	if ft != nil {
 		a.bindFieldList(ft.TypeParams, "_t")
+		a.recordTypeParamConstraints(ft.TypeParams)
 		a.bindFieldList(ft.Params, "_p")
 		a.bindFieldList(ft.Results, "_r")
 	}
@@ -539,6 +540,22 @@ func (a *alphaNormaliser) bindFieldList(fl *ast.FieldList, prefix string) {
 				id.Name = canon
 			}
 			idx++
+		}
+	}
+}
+
+func (a *alphaNormaliser) recordTypeParamConstraints(fl *ast.FieldList) {
+	if fl == nil {
+		return
+	}
+	for _, field := range fl.List {
+		if field.Type == nil {
+			continue
+		}
+		for _, id := range field.Names {
+			if id != nil && id.Name != "" && id.Name != "_" {
+				a.localTypes[len(a.localTypes)-1][id.Name] = field.Type
+			}
 		}
 	}
 }
@@ -611,16 +628,28 @@ func (a *alphaNormaliser) lookupLocalType(name string) (ast.Expr, bool) {
 	return nil, false
 }
 
+var stdlibMapTypes = map[string]map[string]bool{
+	"go/ast":         {"CommentMap": true},
+	"html/template":  {"FuncMap": true},
+	"net/http":       {"Header": true},
+	"net/mail":       {"Header": true},
+	"net/textproto":  {"MIMEHeader": true},
+	"net/url":        {"Values": true},
+	"testing/fstest": {"MapFS": true},
+	"text/template":  {"FuncMap": true},
+}
+
 func isStdlibMapType(impPath, name string) bool {
-	return (impPath == "net/http" && name == "Header") ||
-		(impPath == "net/url" && name == "Values") ||
-		(impPath == "net/textproto" && name == "MIMEHeader") ||
-		(impPath == "net/mail" && name == "Header")
+	return stdlibMapTypes[impPath][name]
 }
 
 func (a *alphaNormaliser) resolveUnderlyingType(tc typeCtx) typeCtx {
+	return a.resolveUnderlyingTypeDepth(tc, 0)
+}
+
+func (a *alphaNormaliser) resolveUnderlyingTypeDepth(tc typeCtx, depth int) typeCtx {
 	cur := tc
-	for range 32 {
+	for steps := depth; steps < 32; steps++ {
 		if cur.expr == nil {
 			return typeCtx{}
 		}
@@ -633,6 +662,47 @@ func (a *alphaNormaliser) resolveUnderlyingType(tc typeCtx) typeCtx {
 			cur.expr = t.X
 		case *ast.IndexListExpr:
 			cur.expr = t.X
+		case *ast.UnaryExpr:
+			if t.Op == token.TILDE {
+				cur.expr = t.X
+				continue
+			}
+			return typeCtx{}
+		case *ast.BinaryExpr:
+			if t.Op != token.OR {
+				return typeCtx{}
+			}
+			lhs := a.resolveUnderlyingTypeDepth(typeCtx{expr: t.X, pkgKey: cur.pkgKey, imports: cur.imports, isLocal: cur.isLocal}, steps+1)
+			rhs := a.resolveUnderlyingTypeDepth(typeCtx{expr: t.Y, pkgKey: cur.pkgKey, imports: cur.imports, isLocal: cur.isLocal}, steps+1)
+			switch lhs.expr.(type) {
+			case *ast.MapType:
+				if _, ok := rhs.expr.(*ast.MapType); ok {
+					return typeCtx{expr: &ast.MapType{}}
+				}
+			case *ast.ArrayType:
+				if _, ok := rhs.expr.(*ast.ArrayType); ok {
+					return typeCtx{expr: &ast.ArrayType{}}
+				}
+			}
+			return typeCtx{}
+		case *ast.InterfaceType:
+			if t.Methods == nil || len(t.Methods.List) == 0 {
+				return typeCtx{}
+			}
+			var termExpr ast.Expr
+			for _, m := range t.Methods.List {
+				if len(m.Names) > 0 {
+					continue
+				}
+				if termExpr != nil {
+					return typeCtx{}
+				}
+				termExpr = m.Type
+			}
+			if termExpr == nil {
+				return typeCtx{}
+			}
+			cur.expr = termExpr
 		case *ast.MapType, *ast.ArrayType, *ast.StructType:
 			return cur
 		case *ast.Ident:
