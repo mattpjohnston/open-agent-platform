@@ -121,7 +121,7 @@ func buildProxyHelperBinary(t *testing.T) string {
 		}
 		proxyHelperDir = dir
 		binPath := filepath.Join(dir, "proxyhelper")
-		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/proxyhelper") //nolint:gosec // builds local test helper binary without -race (2026-12-22)
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/proxyhelper")
 		cmd.Env = append(append([]string(nil), initialProxyEnv...), "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			errProxyHelper = fmt.Errorf("failed building proxy helper: %w\n%s", err, string(out))

@@ -45,7 +45,7 @@ func buildContractShimBinary(t *testing.T) string {
 		}
 		cachedSandboxShimDir = dir
 		shimBin := filepath.Join(dir, "oap")
-		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", shimBin, "../../cmd/oap") //nolint:gosec // test builds static shim binary for docker contract verification (2026-12-10)
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", shimBin, "../../cmd/oap")
 		cmd.Env = append(append([]string(nil), initialSandboxEnv...), "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			errCachedSandboxShim = fmt.Errorf("failed building static oap shim: %w\n%s", err, string(out))
@@ -71,7 +71,7 @@ func startInProcessProxyForSandboxTest(t *testing.T, upstreamURL, realKey string
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(sockDir, 0o700); err != nil { //nolint:gosec // private owner-only 0o700 socket directory (2026-12-22)
+	if err := os.Chmod(sockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
@@ -217,7 +217,7 @@ else:
     print(json.dumps({"protocol": "oap.plugin.v1"}))
 `
 	p := filepath.Join(t.TempDir(), "plugin.py")
-	if err := os.WriteFile(p, []byte(py), 0o700); err != nil { //nolint:gosec // executable contract plugin script in test temp dir (2026-12-10)
+	if err := os.WriteFile(p, []byte(py), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return p

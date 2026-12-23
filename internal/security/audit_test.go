@@ -68,7 +68,7 @@ func TestAuditLogAppendReadAndFailClosedOnSecrets(t *testing.T) {
 	}
 
 	// Simulate an out-of-band tampered line containing a secret; ReadAll must fail closed.
-	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // intentional test tampering of temp log path (2026-12-08)
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}

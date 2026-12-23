@@ -27,7 +27,7 @@ func propSeed(t *testing.T) uint64 {
 func TestPropertyGateScopeDominanceAndWindowNextOpen(t *testing.T) {
 	t.Parallel()
 	seed := propSeed(t)
-	rng := rand.New(rand.NewPCG(seed, seed^0x7a11)) //nolint:gosec // deterministic seeded RNG in property test (2026-12-11)
+	rng := rand.New(rand.NewPCG(seed, seed^0x7a11))
 
 	dirs := []string{"internal", "cmd", "docs", "pkg"}
 	files := []string{"a.go", "b.md", "secret.txt", "sub/x.go"}

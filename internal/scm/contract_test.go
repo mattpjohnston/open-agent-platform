@@ -247,7 +247,7 @@ elif op == "comment":
 else:
     print(json.dumps({"protocol": "oap.plugin.v1", "error": "unknown op"}))
 `
-		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil { //nolint:gosec // test fixture plugin script requires 0700 (2026-12-11)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		pub := &CommandPublisher{
@@ -359,7 +359,7 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 	for _, suffix := range []string{"", "/", "/."} {
 		symScript := filepath.Join(t.TempDir(), "sym_plugin.py")
 		symCode := fmt.Sprintf("#!/usr/bin/env python3\nimport json, os, sys\nreq = json.load(sys.stdin)\ndest = req[\"dest_dir\"]\nos.symlink(%q, dest)\nprint(json.dumps({\"protocol\": \"oap.plugin.v1\", \"work_dir\": dest + %q}))\n", symTarget, suffix)
-		if err := os.WriteFile(symScript, []byte(symCode), 0o700); err != nil { //nolint:gosec // temp plugin script in test (2026-12-11)
+		if err := os.WriteFile(symScript, []byte(symCode), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		symPub := &CommandPublisher{Command: []string{"python3", symScript}}
@@ -370,7 +370,7 @@ func TestGitHubAskpassLoopbackAndHTTPSGuard(t *testing.T) {
 
 	envScript := filepath.Join(t.TempDir(), "env_plugin.py")
 	envCode := "#!/usr/bin/env python3\nimport json, os, sys\n_ = json.load(sys.stdin)\nif os.environ.get('OAP_TEST_ALLOWED') != 'yes' or os.environ.get('OAP_TEST_EXPLICIT') != 'v1' or 'OAP_TEST_UNRELATED' in os.environ or '' in os.environ:\n    print(json.dumps({'protocol': 'oap.plugin.v1', 'error': 'unexpected env'}))\nelse:\n    print(json.dumps({'protocol': 'oap.plugin.v1'}))\n"
-	if err := os.WriteFile(envScript, []byte(envCode), 0o700); err != nil { //nolint:gosec // temp plugin env test script (2026-12-13)
+	if err := os.WriteFile(envScript, []byte(envCode), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("OAP_TEST_ALLOWED", "yes")

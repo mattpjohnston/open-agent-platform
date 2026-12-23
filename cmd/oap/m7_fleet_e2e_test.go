@@ -369,7 +369,7 @@ echo "worker-step-complete"
 		diffReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet,
 			serverURL+"/api/v1/benchmarks/"+benchRep.ID+"/variants/"+arm+"/diff", nil)
 		diffReq.Header.Set("Authorization", "Bearer "+opTok)
-		diffResp, derr := (&http.Client{Timeout: 5 * time.Second}).Do(diffReq) //nolint:gosec // test loopback URL (2026-12-16)
+		diffResp, derr := (&http.Client{Timeout: 5 * time.Second}).Do(diffReq)
 		if derr != nil {
 			t.Fatal(derr)
 		}

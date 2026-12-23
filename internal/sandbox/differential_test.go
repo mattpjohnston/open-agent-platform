@@ -64,7 +64,7 @@ func TestDifferentialPluginDiffAgainstGitApply(t *testing.T) {
 	}
 
 	// Deterministic random combinations of headers, hunks, and paths (160+ total checks).
-	rng := rand.New(rand.NewPCG(1337, 7331)) //nolint:gosec // deterministic differential fuzz generator (2026-12-10)
+	rng := rand.New(rand.NewPCG(1337, 7331))
 	prefixes := []string{"", " ", "\t", "X"}
 	for range 64 {
 		pfx := prefixes[rng.IntN(len(prefixes))]

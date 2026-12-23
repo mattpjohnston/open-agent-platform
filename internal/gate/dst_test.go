@@ -69,7 +69,7 @@ func seedEmptyGateSQLite(stateDir string) error {
 			errGateSQLiteTpl = err
 			return
 		}
-		gateSQLiteTplBytes, errGateSQLiteTpl = os.ReadFile(filepath.Join(dir, "oap.db")) //nolint:gosec // reads clean template SQLite schema bytes from temp dir (2026-12-22)
+		gateSQLiteTplBytes, errGateSQLiteTpl = os.ReadFile(filepath.Join(dir, "oap.db"))
 	})
 	if errGateSQLiteTpl != nil {
 		return errGateSQLiteTpl
@@ -78,7 +78,7 @@ func seedEmptyGateSQLite(stateDir string) error {
 }
 
 func runGateSim(stateDir string, seed uint64) (string, error) {
-	rng := rand.New(rand.NewPCG(seed, seed^0x9e37)) //nolint:gosec // deterministic seeded DST RNG in test (2026-12-11)
+	rng := rand.New(rand.NewPCG(seed, seed^0x9e37))
 	if err := seedEmptyGateSQLite(stateDir); err != nil {
 		return "", err
 	}

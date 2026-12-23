@@ -119,7 +119,7 @@ func testRSAKey(t *testing.T) *rsa.PrivateKey {
 func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
 	t.Parallel()
 	rsaKey := testRSAKey(t)
-	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // intentionally weak 1024-bit RSA key testing verifier rejection (2026-12-15)
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}

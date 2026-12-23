@@ -123,7 +123,7 @@ func buildSigChildBinary(t *testing.T) string {
 		}
 		sigChildDir = dir
 		binPath := filepath.Join(dir, "sigchild")
-		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/sigchild") //nolint:gosec // builds local test signal helper without -race (2026-12-22)
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/sigchild")
 		cmd.Env = append(append([]string(nil), initialTestEnv...), "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			errSigChild = fmt.Errorf("failed building sigchild helper: %w\n%s", err, string(out))

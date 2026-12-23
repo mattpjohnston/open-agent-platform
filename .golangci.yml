@@ -26,6 +26,10 @@ linters:
   settings:
     exhaustive:
       default-signifies-exhaustive: false
+    gosec:
+      config:
+        global:
+          nosec: "true"
     depguard:
       rules:
         global-ban:
@@ -76,3 +80,7 @@ linters:
       - path: "(^cmd/|^tools/|_test\\.go$)"
         linters:
           - forbidigo
+      - path: "_test\\.go$"
+        linters:
+          - gosec
+        text: "^(G115|G122|G204|G302|G304|G306|G403|G404|G703):"

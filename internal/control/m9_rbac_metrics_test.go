@@ -283,7 +283,7 @@ func TestM9OIDCRBACEnforcementMetricsAndPublicationReceipts(t *testing.T) {
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-19)
+		resp, err := ts.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -852,7 +852,7 @@ func TestM9OIDCRBACEnforcementMetricsAndPublicationReceipts(t *testing.T) {
 	}()
 	reqMet, _ := http.NewRequestWithContext(ctx, http.MethodGet, oidcMetricsTS.URL+"/metrics", nil)
 	reqMet.Header.Set("Authorization", "Bearer "+operatorJWT)
-	respMet, err := oidcMetricsTS.Client().Do(reqMet) //nolint:gosec // test loopback URL (2026-12-19)
+	respMet, err := oidcMetricsTS.Client().Do(reqMet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -862,7 +862,7 @@ func TestM9OIDCRBACEnforcementMetricsAndPublicationReceipts(t *testing.T) {
 	}
 	reqAPI, _ := http.NewRequestWithContext(ctx, http.MethodGet, oidcMetricsTS.URL+"/api/v1/runs", nil)
 	reqAPI.Header.Set("Authorization", "Bearer "+operatorJWT)
-	respAPI, err := oidcMetricsTS.Client().Do(reqAPI) //nolint:gosec // test loopback URL (2026-12-19)
+	respAPI, err := oidcMetricsTS.Client().Do(reqAPI)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -927,7 +927,7 @@ func TestMetricsWorkerCapacityOverflowFailsClosed(t *testing.T) {
 	for {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/workers", nil)
 		req.Header.Set("Authorization", "Bearer "+opTok)
-		resp, err := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-19)
+		resp, err := ts.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -945,7 +945,7 @@ func TestMetricsWorkerCapacityOverflowFailsClosed(t *testing.T) {
 
 	metReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/metrics", nil)
 	metReq.Header.Set("Authorization", "Bearer "+opTok)
-	metResp, err := ts.Client().Do(metReq) //nolint:gosec // test loopback URL (2026-12-19)
+	metResp, err := ts.Client().Do(metReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -958,7 +958,7 @@ func TestMetricsWorkerCapacityOverflowFailsClosed(t *testing.T) {
 	// Confirm server mutex was cleanly released after overflow error.
 	chkReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/workers", nil)
 	chkReq.Header.Set("Authorization", "Bearer "+opTok)
-	chkResp, err := ts.Client().Do(chkReq) //nolint:gosec // test loopback URL (2026-12-19)
+	chkResp, err := ts.Client().Do(chkReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1090,7 +1090,7 @@ func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+runID+"/steer", bytes.NewReader([]byte(`{"author":"op","content":"capture-me"}`)))
 		req.Header.Set("Authorization", "Bearer "+opTok)
 		req.Header.Set("Content-Type", "application/json")
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-19)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil {
 			steerDone <- httpResult{err: derr}
 			return
@@ -1110,7 +1110,7 @@ func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
 	go func() {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+runID+"/cancel", nil)
 		req.Header.Set("Authorization", "Bearer "+opTok)
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-19)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil {
 			cancelDone <- httpResult{err: derr}
 			return
@@ -1129,7 +1129,7 @@ func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
 	// Verify run already reports terminal status while finalization barrier is active.
 	getReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/runs/"+runID, nil)
 	getReq.Header.Set("Authorization", "Bearer "+opTok)
-	getResp, err := ts.Client().Do(getReq) //nolint:gosec // test loopback URL (2026-12-19)
+	getResp, err := ts.Client().Do(getReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1144,7 +1144,7 @@ func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
 	go func() {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/runs/"+runID+"/events", nil)
 		req.Header.Set("Authorization", "Bearer "+opTok)
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-19)
+		resp, derr := ts.Client().Do(req)
 		if derr != nil {
 			eventsDone <- httpResult{err: derr}
 			return
@@ -1165,7 +1165,7 @@ func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
 	defer unrelCancel()
 	unrelReq, _ := http.NewRequestWithContext(unrelCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+unrelatedRunID+"/events", nil)
 	unrelReq.Header.Set("Authorization", "Bearer "+opTok)
-	unrelResp, unrelErr := ts.Client().Do(unrelReq) //nolint:gosec // test loopback URL (2026-12-19)
+	unrelResp, unrelErr := ts.Client().Do(unrelReq)
 	if unrelErr != nil {
 		t.Fatalf("unrelated terminal run events blocked behind stalled steer: %v", unrelErr)
 	}
@@ -1181,7 +1181,7 @@ func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
 	abortReq.Header.Set("Authorization", "Bearer "+opTok)
 	abortReq.Header.Set("X-Test-Track-Exit", "1")
 	abortStart := time.Now()
-	abortResp, abortErr := ts.Client().Do(abortReq) //nolint:gosec // test loopback URL (2026-12-19)
+	abortResp, abortErr := ts.Client().Do(abortReq)
 	if abortResp != nil && abortResp.Body != nil {
 		_ = abortResp.Body.Close()
 	}
@@ -1280,7 +1280,7 @@ func TestRejectSpawnGateCancelsSteeredChildCleanly(t *testing.T) {
 	spawnReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+parentID+"/spawn", bytes.NewReader([]byte(`{"mode":"chore","repo":"org/repo","harness":"exec","command":["/bin/sh","-c","echo child"],"assignee":"alice"}`)))
 	spawnReq.Header.Set("Authorization", "Bearer "+opTok)
 	spawnReq.Header.Set("Content-Type", "application/json")
-	spawnResp, err := ts.Client().Do(spawnReq) //nolint:gosec // test loopback URL (2026-12-19)
+	spawnResp, err := ts.Client().Do(spawnReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1299,7 +1299,7 @@ func TestRejectSpawnGateCancelsSteeredChildCleanly(t *testing.T) {
 	steerReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+spawned.Run.ID+"/steer", bytes.NewReader([]byte(`{"author":"op","content":"pre-reject-steer"}`)))
 	steerReq.Header.Set("Authorization", "Bearer "+opTok)
 	steerReq.Header.Set("Content-Type", "application/json")
-	steerResp, err := ts.Client().Do(steerReq) //nolint:gosec // test loopback URL (2026-12-19)
+	steerResp, err := ts.Client().Do(steerReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1312,7 +1312,7 @@ func TestRejectSpawnGateCancelsSteeredChildCleanly(t *testing.T) {
 	rejReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/gates/"+spawned.Gate.ID+"/reject", bytes.NewReader([]byte(`{"actor":"alice","note":"nope"}`)))
 	rejReq.Header.Set("Authorization", "Bearer "+opTok)
 	rejReq.Header.Set("Content-Type", "application/json")
-	rejResp, err := ts.Client().Do(rejReq) //nolint:gosec // test loopback URL (2026-12-19)
+	rejResp, err := ts.Client().Do(rejReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1325,7 +1325,7 @@ func TestRejectSpawnGateCancelsSteeredChildCleanly(t *testing.T) {
 	steerAfterReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs/"+spawned.Run.ID+"/steer", bytes.NewReader([]byte(`{"author":"op","content":"post-reject-steer"}`)))
 	steerAfterReq.Header.Set("Authorization", "Bearer "+opTok)
 	steerAfterReq.Header.Set("Content-Type", "application/json")
-	steerAfterResp, err := ts.Client().Do(steerAfterReq) //nolint:gosec // test loopback URL (2026-12-19)
+	steerAfterResp, err := ts.Client().Do(steerAfterReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1339,7 +1339,7 @@ func TestRejectSpawnGateCancelsSteeredChildCleanly(t *testing.T) {
 	defer evCancel()
 	evReq, _ := http.NewRequestWithContext(evCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+spawned.Run.ID+"/events", nil)
 	evReq.Header.Set("Authorization", "Bearer "+opTok)
-	evResp, err := ts.Client().Do(evReq) //nolint:gosec // test loopback URL (2026-12-19)
+	evResp, err := ts.Client().Do(evReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1404,7 +1404,7 @@ func TestMetricsStoreFailureReturnsHTTP500(t *testing.T) {
 
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/metrics", nil)
 	req.Header.Set("Authorization", "Bearer "+opTok)
-	resp, err := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-20)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1485,7 +1485,7 @@ func TestMetricsExcludesReservingDispatchFromActiveRuns(t *testing.T) {
 	for {
 		wReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/workers", nil)
 		wReq.Header.Set("Authorization", "Bearer "+opTok)
-		wResp, werr := ts.Client().Do(wReq) //nolint:gosec // test loopback URL (2026-12-20)
+		wResp, werr := ts.Client().Do(wReq)
 		if werr != nil {
 			t.Fatal(werr)
 		}
@@ -1509,7 +1509,7 @@ func TestMetricsExcludesReservingDispatchFromActiveRuns(t *testing.T) {
 		subReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/runs", submitBody)
 		subReq.Header.Set("Authorization", "Bearer "+opTok)
 		subReq.Header.Set("Content-Type", "application/json")
-		subResp, serr := ts.Client().Do(subReq) //nolint:gosec // test loopback URL (2026-12-20)
+		subResp, serr := ts.Client().Do(subReq)
 		if serr != nil {
 			subDone <- serr
 			return
@@ -1533,7 +1533,7 @@ func TestMetricsExcludesReservingDispatchFromActiveRuns(t *testing.T) {
 	}
 	metReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/metrics", nil)
 	metReq.Header.Set("Authorization", "Bearer "+opTok)
-	metResp, err := ts.Client().Do(metReq) //nolint:gosec // test loopback URL (2026-12-20)
+	metResp, err := ts.Client().Do(metReq)
 	if err != nil {
 		close(bs.release)
 		t.Fatalf("metrics request failed: %v (submit=%v)", err, <-subDone)

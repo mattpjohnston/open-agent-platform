@@ -46,7 +46,7 @@ func buildTestOAPBinary(t *testing.T) string {
 		}
 		cachedOAPBinDir = dir
 		binPath := filepath.Join(dir, "oap")
-		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, ".") //nolint:gosec // builds static oap binary under test (2026-12-09)
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, ".")
 		cmd.Env = append(append([]string(nil), initialTestEnv...), "CGO_ENABLED=0")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -67,7 +67,7 @@ func initCLITestGitRepo(t *testing.T, files map[string]string) string {
 	ctx := context.Background()
 	runGit := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // isolated test git repo initialization (2026-12-09)
+		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = repo
 		cmd.Env = []string{
 			"PATH=" + os.Getenv("PATH"),
@@ -117,7 +117,7 @@ func dockerImagesAvailable(ctx context.Context, images ...string) bool {
 		return false
 	}
 	for _, img := range images {
-		if err := exec.CommandContext(ctx, "docker", "image", "inspect", img).Run(); err != nil { //nolint:gosec // checks local test image cache (2026-12-09)
+		if err := exec.CommandContext(ctx, "docker", "image", "inspect", img).Run(); err != nil {
 			return false
 		}
 	}
@@ -129,7 +129,7 @@ func runCLI(ctx context.Context, bin string, args ...string) ([]byte, []byte, in
 }
 
 func runCLIWithEnv(ctx context.Context, bin string, extraEnv []string, args ...string) ([]byte, []byte, int, error) {
-	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // executes built oap binary under test (2026-12-09)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
@@ -417,7 +417,7 @@ for line in sys.stdin:
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		workDir := t.TempDir()
-		relCmd := exec.CommandContext(ctx, oapBin, //nolint:gosec // executes built oap binary under test (2026-12-10)
+		relCmd := exec.CommandContext(ctx, oapBin,
 			"--json", "run",
 			"--repo", repo,
 			"--runner", "docker",
@@ -473,7 +473,7 @@ for line in sys.stdin:
 		"acp_mock.py": acpAgent,
 	})
 
-	runCmd := exec.CommandContext(ctx, oapBin, //nolint:gosec // executes built oap binary under test (2026-12-09)
+	runCmd := exec.CommandContext(ctx, oapBin,
 		"--json", "run",
 		"--repo", repo,
 		"--runner", "direct",

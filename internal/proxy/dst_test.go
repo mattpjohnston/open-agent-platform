@@ -45,7 +45,7 @@ func simSeeds(t *testing.T) []uint64 {
 }
 
 func runProxySim(seed uint64) (string, error) {
-	rng := rand.New(rand.NewPCG(seed, seed^0x51a7)) //nolint:gosec // deterministic seeded DST RNG in test (2026-12-10)
+	rng := rand.New(rand.NewPCG(seed, seed^0x51a7))
 	simTime := time.Unix(1700000000, 0).UTC()
 
 	mode := domain.RunModeCraft

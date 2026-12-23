@@ -239,6 +239,14 @@ func TestArchCheckRejectsEveryRuleViolation(t *testing.T) {
 			wantSub: "//nolint must include both a reason comment and YYYY-MM-DD date",
 		},
 		{
+			name: "triple-slash nolint without date",
+			mutate: func(t *testing.T, root string) {
+				t.Helper()
+				_ = os.WriteFile(filepath.Join(root, "internal/security/nl3.go"), []byte("package security\n///nolint:gosec // missing date\nfunc Ok3() {}\n"), 0o600)
+			},
+			wantSub: "//nolint must include both a reason comment and YYYY-MM-DD date",
+		},
+		{
 			name: "test-only dead exported internal function",
 			mutate: func(t *testing.T, root string) {
 				t.Helper()

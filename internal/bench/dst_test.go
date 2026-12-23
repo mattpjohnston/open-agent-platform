@@ -69,7 +69,7 @@ func TestDeterministicSimulationBenchReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rng := rand.New(rand.NewPCG(20261215, 1)) //nolint:gosec // deterministic seeded PRNG for simulation test (2026-12-15)
+	rng := rand.New(rand.NewPCG(20261215, 1))
 	verdicts := []domain.Verdict{domain.VerdictPass, domain.VerdictAmbiguous, domain.VerdictFail}
 
 	iters := 12

@@ -48,7 +48,7 @@ func openSeededControlSQLite(t *testing.T, backstop *security.SecretBackstop) *s
 			errControlSQLiteTpl = err
 			return
 		}
-		controlSQLiteTplBytes, errControlSQLiteTpl = os.ReadFile(filepath.Join(dir, "oap.db")) //nolint:gosec // reads clean template SQLite schema bytes from temp dir (2026-12-22)
+		controlSQLiteTplBytes, errControlSQLiteTpl = os.ReadFile(filepath.Join(dir, "oap.db"))
 	})
 	if errControlSQLiteTpl != nil {
 		t.Fatal(errControlSQLiteTpl)
@@ -95,7 +95,7 @@ func TestDeterministicSimulationControlReplay(t *testing.T) {
 	for seed := 1; seed <= seeds; seed++ {
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
 			t.Parallel()
-			rng := rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x517cc1b727220a95)) //nolint:gosec // deterministic DST seed PRNG (2026-12-14)
+			rng := rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x517cc1b727220a95))
 			q := control.NewPriorityQueue()
 
 			st := openSeededControlSQLite(t, nil)
@@ -216,7 +216,7 @@ func TestDeterministicSimulationWorkerLeaseLifecycle(t *testing.T) {
 	for seed := 1; seed <= seeds; seed++ {
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
 			t.Parallel()
-			rng := rand.New(rand.NewPCG(uint64(seed)^0x9e3779b97f4a7c15, uint64(seed))) //nolint:gosec // deterministic DST seed PRNG (2026-12-16)
+			rng := rand.New(rand.NewPCG(uint64(seed)^0x9e3779b97f4a7c15, uint64(seed)))
 			st := openSeededControlSQLite(t, nil)
 			defer func() { _ = st.Close() }()
 
