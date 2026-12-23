@@ -68,9 +68,9 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
-          version: v2.15.0
+          version: v2.16.0
           install-only: true
 
       - name: Install pinned Z3 theorem prover
@@ -80,8 +80,8 @@ jobs:
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "${tmpdir}"' EXIT
           curl -fsSL -o "${tmpdir}/z3.zip" \
-            "https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/z3-5.4.1-x64-glibc-2.39.zip"
-          echo "b548bac48ef2452b4e09ea2945cf4b011d5f43fcf39e4799df268ee7e0769d85  ${tmpdir}/z3.zip" | sha256sum -c -
+            "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-x64-glibc-2.43.zip"
+          echo "fad139a681b8cbf5bb3a26e910238235b4a7a6e4dff592e76dc15321f128740e  ${tmpdir}/z3.zip" | sha256sum -c -
           mkdir -p "${HOME}/.local/bin"
           unzip -q -j "${tmpdir}/z3.zip" '*/bin/z3' -d "${HOME}/.local/bin"
           chmod +x "${HOME}/.local/bin/z3"
@@ -197,8 +197,8 @@ jobs:
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "${tmpdir}"' EXIT
           curl -fsSL -o "${tmpdir}/z3.zip" \
-            "https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/z3-5.4.1-x64-glibc-2.39.zip"
-          echo "b548bac48ef2452b4e09ea2945cf4b011d5f43fcf39e4799df268ee7e0769d85  ${tmpdir}/z3.zip" | sha256sum -c -
+            "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-x64-glibc-2.43.zip"
+          echo "fad139a681b8cbf5bb3a26e910238235b4a7a6e4dff592e76dc15321f128740e  ${tmpdir}/z3.zip" | sha256sum -c -
           mkdir -p "${HOME}/.local/bin"
           unzip -q -j "${tmpdir}/z3.zip" '*/bin/z3' -d "${HOME}/.local/bin"
           chmod +x "${HOME}/.local/bin/z3"
