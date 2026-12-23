@@ -1303,7 +1303,7 @@ INSERT INTO publications (
 
 // GetPublicationByID loads a persisted Publication keyed by its durable ID.
 func (s *SQLiteStore) GetPublicationByID(ctx context.Context, pubID string) (domain.Publication, bool, error) {
-	if s == nil || s.db == nil {
+	if s == nil || (!s.readOnly && s.db == nil) {
 		return domain.Publication{}, false, security.InvalidInputError("store is not initialized")
 	}
 	pubID = strings.TrimSpace(pubID)
@@ -1311,12 +1311,27 @@ func (s *SQLiteStore) GetPublicationByID(ctx context.Context, pubID string) (dom
 		return domain.Publication{}, false, security.InvalidInputError("invalid publication id")
 	}
 	const q = `SELECT ` + publicationSelectColumns + ` FROM publications WHERE id=?`
-	pub, err := scanPublication(s.db.QueryRowContext(ctx, q, pubID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Publication{}, false, nil
-	}
+	var (
+		pub   domain.Publication
+		found bool
+	)
+	err := s.withReadOnlyConn(ctx, false, func(db *sql.DB) error {
+		p, scanErr := scanPublication(db.QueryRowContext(ctx, q, pubID))
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return nil
+		}
+		if scanErr != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read publication record")
+		}
+		pub = p
+		found = true
+		return nil
+	})
 	if err != nil {
-		return domain.Publication{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read publication record")
+		return domain.Publication{}, false, err
+	}
+	if !found {
+		return domain.Publication{}, false, nil
 	}
 	if err := s.checkPublicationSecrets(pub); err != nil {
 		return domain.Publication{}, false, err
@@ -1349,7 +1364,7 @@ func (s *SQLiteStore) GetPublicationByIntent(ctx context.Context, intentDigest s
 
 // ListPublications returns persisted publications for runID (or the newest 100 across all runs if empty), ordered by updated_at_ns DESC, id DESC.
 func (s *SQLiteStore) ListPublications(ctx context.Context, runID string) ([]domain.Publication, error) {
-	if s == nil || s.db == nil {
+	if s == nil || (!s.readOnly && s.db == nil) {
 		return nil, security.InvalidInputError("store is not initialized")
 	}
 	runID = strings.TrimSpace(runID)
@@ -1359,19 +1374,31 @@ func (s *SQLiteStore) ListPublications(ctx context.Context, runID string) ([]dom
 		}
 	}
 	const baseSelect = `SELECT ` + publicationSelectColumns + ` FROM publications`
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if runID != "" {
-		rows, err = s.db.QueryContext(ctx, baseSelect+` WHERE run_id=? ORDER BY updated_at_ns DESC, id DESC`, runID)
-	} else {
-		rows, err = s.db.QueryContext(ctx, baseSelect+` ORDER BY updated_at_ns DESC, id DESC LIMIT 100`)
-	}
+	var out []domain.Publication
+	err := s.withReadOnlyConn(ctx, false, func(db *sql.DB) error {
+		var (
+			rows *sql.Rows
+			qerr error
+		)
+		if runID != "" {
+			rows, qerr = db.QueryContext(ctx, baseSelect+` WHERE run_id=? ORDER BY updated_at_ns DESC, id DESC`, runID)
+		} else {
+			rows, qerr = db.QueryContext(ctx, baseSelect+` ORDER BY updated_at_ns DESC, id DESC LIMIT 100`)
+		}
+		if qerr != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query publications")
+		}
+		scanned, serr := s.scanPublicationRows(rows)
+		if serr != nil {
+			return serr
+		}
+		out = scanned
+		return nil
+	})
 	if err != nil {
-		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query publications")
+		return nil, err
 	}
-	return s.scanPublicationRows(rows)
+	return out, nil
 }
 
 // ListPublicationsPage returns one keyset-paginated slice of publications ordered by immutable created_at_ns DESC, id DESC.

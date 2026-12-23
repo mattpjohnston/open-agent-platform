@@ -23,6 +23,19 @@ func GitHubReplayKey(body []byte) string {
 	return "gh-" + hex.EncodeToString(sum[:28])
 }
 
+// GitHubDeliveryKey derives a bounded deduplication key from a validated X-GitHub-Delivery header.
+func GitHubDeliveryKey(deliveryID string) (string, error) {
+	cleanID := strings.TrimSpace(deliveryID)
+	if cleanID == "" {
+		return "", security.WebhookDeniedError("missing webhook delivery id")
+	}
+	if _, err := domain.NewTriggerID(cleanID); err != nil {
+		return "", security.WebhookDeniedError("invalid webhook delivery id")
+	}
+	sum := sha256.Sum256([]byte(cleanID))
+	return "ghd-" + hex.EncodeToString(sum[:28]), nil
+}
+
 // VerifyGenericSignedEnvelope validates generic webhook timestamp freshness (X-OAP-Timestamp),
 // delivery identifier (X-OAP-Delivery), and HMAC-SHA256 over "<ts>.<deliveryID>.<body>".
 func VerifyGenericSignedEnvelope(

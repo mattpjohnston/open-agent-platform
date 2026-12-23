@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"regexp"
+	"sort"
+	"strings"
 )
 
 const minBase64RunLen = 20
@@ -857,6 +859,79 @@ func (s *SecretBackstop) Check(data []byte) error {
 		return nil
 	}
 	return SecretBlockedError(matches[0].Rule, matches[0].Encoding)
+}
+
+// Redact replaces detected secret patterns in raw with "[REDACTED]" and verifies
+// fail-closed via Check that no raw, percent-encoded, or base64-encoded secret survives.
+func (s *SecretBackstop) Redact(raw string) (string, bool, error) {
+	if raw == "" || !s.HasSecret([]byte(raw)) {
+		return raw, false, nil
+	}
+
+	out := redactRawMatches(raw, s.Scan([]byte(raw)))
+	if s.HasSecret([]byte(out)) {
+		lines := strings.Split(out, "\n")
+		for i, line := range lines {
+			if s.HasSecret([]byte(line)) {
+				lines[i] = "[REDACTED]"
+			}
+		}
+		out = strings.Join(lines, "\n")
+	}
+	if err := s.Check([]byte(out)); err != nil {
+		return "", true, err
+	}
+	return out, true, nil
+}
+
+func redactRawMatches(raw string, matches []Match) string {
+	type span struct{ start, end int }
+	var spans []span
+	for _, m := range matches {
+		if m.Encoding != "raw" || m.Length <= 0 || m.Offset < 0 || m.Offset >= len(raw) {
+			continue
+		}
+		end := min(len(raw), m.Offset+m.Length)
+		if m.Rule == "pem_private_key" {
+			// Redact the entire PEM private key block through its END footer (or EOF if truncated)
+			// so the Base64 key body never leaks after stripping the BEGIN header.
+			if footerIdx := strings.Index(raw[end:], "PRIVATE KEY-----"); footerIdx >= 0 {
+				end = min(len(raw), end+footerIdx+len("PRIVATE KEY-----"))
+			} else {
+				end = len(raw)
+			}
+		}
+		if end > m.Offset {
+			spans = append(spans, span{start: m.Offset, end: end})
+		}
+	}
+	if len(spans) == 0 {
+		return raw
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end < spans[j].end
+	})
+	merged := spans[:0]
+	for _, sp := range spans {
+		if len(merged) == 0 || sp.start > merged[len(merged)-1].end {
+			merged = append(merged, sp)
+		} else if sp.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = sp.end
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	cursor := 0
+	for _, sp := range merged {
+		b.WriteString(raw[cursor:sp.start])
+		b.WriteString("[REDACTED]")
+		cursor = sp.end
+	}
+	b.WriteString(raw[cursor:])
+	return b.String()
 }
 
 func (s *SecretBackstop) scanPass(dst []Match, seen *uint64, buf []byte, encoding string, offsetShift int, spaceSensitiveOnly, uniqueByRule, firstOnly bool) []Match {

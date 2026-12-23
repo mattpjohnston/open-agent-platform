@@ -125,6 +125,7 @@ func newPublishCmd(rootOpts *rootOptions) *cobra.Command {
 	bindPublishFlags(cmd, &opts, true)
 	cmd.AddCommand(newPublishStatusCmd(rootOpts))
 	cmd.AddCommand(newPublishResumeCmd(rootOpts))
+	cmd.AddCommand(newPublishCommentCmd(rootOpts))
 	return cmd
 }
 

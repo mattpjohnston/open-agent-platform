@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
@@ -78,13 +79,14 @@ type PRResult struct {
 	BaseSHA    string `json:"base_sha,omitempty"`
 }
 
-// CommentRequest posts a follow-up comment on an existing pull request.
+// CommentRequest posts a follow-up comment on an existing pull request or issue.
 type CommentRequest struct {
-	Repo     string `json:"repo,omitempty"`
-	Remote   string `json:"remote,omitempty"`
-	PRNumber int    `json:"pr_number,omitempty"`
-	PRID     string `json:"pr_id,omitempty"`
-	Body     string `json:"body"`
+	Repo       string `json:"repo,omitempty"`
+	Remote     string `json:"remote,omitempty"`
+	TargetKind string `json:"target_kind,omitempty"`
+	PRNumber   int    `json:"pr_number,omitempty"`
+	PRID       string `json:"pr_id,omitempty"`
+	Body       string `json:"body"`
 }
 
 // RemoteBranchState reports the observed remote branch tip commit SHA during crash recovery.
@@ -198,27 +200,11 @@ func validateRemoteTarget(remote string) error {
 }
 
 func validateGitHubRepoSlug(repo string) (string, string, error) {
-	trimmed := strings.TrimSpace(repo)
-	if trimmed == "" || hasASCIIControl(trimmed) || strings.Contains(trimmed, "..") {
-		return "", "", security.InvalidInputError("github repo slug is invalid")
-	}
-	parts := strings.Split(trimmed, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	owner, name, err := domain.ParseGitHubRepoSlug(strings.TrimSpace(repo))
+	if err != nil {
 		return "", "", security.InvalidInputError("github repo slug must match owner/repo")
 	}
-	for _, seg := range parts {
-		if strings.HasPrefix(seg, "-") || strings.HasPrefix(seg, ".") {
-			return "", "", security.InvalidInputError("github repo segment is invalid")
-		}
-		for i := 0; i < len(seg); i++ {
-			b := seg[i]
-			isOK := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
-			if !isOK {
-				return "", "", security.InvalidInputError("github repo contains invalid characters")
-			}
-		}
-	}
-	return parts[0], parts[1], nil
+	return owner, name, nil
 }
 
 func isolatedGitEnv(extraEnv []string) []string {

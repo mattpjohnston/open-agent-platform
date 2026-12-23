@@ -43,6 +43,7 @@ type serverOptions struct {
 	workerTokenEnvs        []string
 	workerLabels           []string
 	githubSecretEnv        string
+	githubWebhookConfig    string
 	genericSecretEnv       string
 	maxSpawnDepth          int
 	maxSpawnChildren       int
@@ -86,6 +87,7 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringSliceVar(&opts.workerTokenEnvs, "worker-token-env", nil, "per-worker WebSocket token mapping in workerID=ENV_VAR format")
 	cmd.Flags().StringArrayVar(&opts.workerLabels, "worker-label", nil, "trusted server-enforced worker capability label in workerID=key=value format")
 	cmd.Flags().StringVar(&opts.githubSecretEnv, "github-webhook-secret-env", "", "optional host env var holding GitHub webhook HMAC secret")
+	cmd.Flags().StringVar(&opts.githubWebhookConfig, "github-webhook-config", "", "optional path to declarative YAML GitHub/Forge webhook routing policy")
 	cmd.Flags().StringVar(&opts.genericSecretEnv, "generic-webhook-secret-env", "", "optional host env var holding generic webhook HMAC secret")
 	cmd.Flags().IntVar(&opts.maxSpawnDepth, "max-spawn-depth", 2, "maximum parent/child spawn nesting depth")
 	cmd.Flags().IntVar(&opts.maxSpawnChildren, "max-spawn-children", 4, "maximum child runs per parent run")
@@ -265,6 +267,19 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 	if err != nil {
 		return err
 	}
+	var ghWebhookPolicy *domain.WebhookRoutingPolicy
+	if cmd.Flags().Changed("github-webhook-config") || strings.TrimSpace(opts.githubWebhookConfig) != "" {
+		if strings.TrimSpace(opts.githubWebhookConfig) == "" {
+			return security.InvalidInputError("server --github-webhook-config must not be empty")
+		}
+		if strings.TrimSpace(ghSecret) == "" {
+			return security.InvalidInputError("server --github-webhook-config requires --github-webhook-secret-env")
+		}
+		ghWebhookPolicy, err = control.LoadGitHubWebhookPolicy(opts.githubWebhookConfig, backstop)
+		if err != nil {
+			return err
+		}
+	}
 	genSecret, err := readOptionalEnvToken(opts.genericSecretEnv)
 	if err != nil {
 		return err
@@ -321,6 +336,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		WorkerTokens:           workerTokens,
 		WorkerLabels:           workerLabels,
 		GitHubWebhookSecret:    ghSecret,
+		GitHubWebhookPolicy:    ghWebhookPolicy,
 		GenericWebhookSecret:   genSecret,
 		SpawnPolicy:            &spawnPol,
 		Backstop:               backstop,

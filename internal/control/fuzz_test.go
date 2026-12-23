@@ -14,7 +14,10 @@ func FuzzCronAndWebhookParser(f *testing.F) {
 	fixedNow := time.Unix(1780000000, 0).UTC()
 	f.Fuzz(func(_ *testing.T, cronExpr, sigHeader, tsHeader, delivID string, body []byte) {
 		_, _ = domain.ParseCron(cronExpr)
+		_, _, _ = domain.ParseWebhookCommand(string(body), "/oap")
 		_ = control.VerifyGitHubSignature([]byte("fuzz-secret"), sigHeader, body)
+		_, _ = control.GitHubDeliveryKey(delivID)
+		_, _ = control.ParseGitHubWebhookPolicy(body, nil)
 		_, _ = control.VerifyGenericSignedEnvelope([]byte("fuzz-secret"), sigHeader, tsHeader, delivID, body, fixedNow, 5*time.Minute)
 	})
 }
