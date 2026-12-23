@@ -572,10 +572,27 @@ func (pw *pipeStdinWriter) writeContext(ctx context.Context, data []byte) error 
 	select {
 	case err := <-req.done:
 		return err
+	default:
+	}
+
+	select {
+	case err := <-req.done:
+		return err
 	case <-pw.closedCh:
-		return security.InvalidInputError("session input is closed")
+		// Prefer an already-completed write if close raced right after Write returned.
+		select {
+		case err := <-req.done:
+			return err
+		default:
+			return security.InvalidInputError("session input is closed")
+		}
 	case <-ctx.Done():
-		return ctx.Err()
+		select {
+		case err := <-req.done:
+			return err
+		default:
+			return ctx.Err()
+		}
 	}
 }
 
