@@ -42,12 +42,13 @@ case "${os}/${arch}" in
     ;;
 esac
 
-resolve_latest_tag() {
-  json_payload="$(curl --proto '=https' --tlsv1.2 --globoff -fsSL -H 'Accept: application/vnd.github+json' -- "https://api.github.com/repos/${REPO}/releases?per_page=20")"
+extract_tag_field() {
   if command -v python3 >/dev/null 2>&1; then
-    printf '%s' "$json_payload" | python3 -c '
+    python3 -c '
 import json, sys
-releases = [r for r in json.load(sys.stdin) if not r.get("draft")]
+data = json.load(sys.stdin)
+items = data if isinstance(data, list) else [data]
+releases = [r for r in items if not r.get("draft")]
 stable = [r for r in releases if not r.get("prerelease")]
 chosen = (stable or releases or [None])[0]
 if chosen is None or not chosen.get("tag_name"):
@@ -55,28 +56,46 @@ if chosen is None or not chosen.get("tag_name"):
 sys.stdout.write(chosen["tag_name"])
 '
   elif command -v jq >/dev/null 2>&1; then
-    printf '%s' "$json_payload" | jq -r '
-      map(select(.draft | not)) as $r |
-      ((($r | map(select(.prerelease | not))) + $r)[0].tag_name // empty)
+    jq -r '
+      (if type == "array" then . else [.] end)
+      | map(select(.draft | not)) as $r
+      | ((($r | map(select(.prerelease | not))) + $r)[0].tag_name // empty)
     '
   else
-    printf '%s' "$json_payload" | tr '\n' ' ' | awk '
-      {
-        n = split($0, parts, "\"tag_name\"")
-        for (i = 2; i <= n; i++) {
-          chunk = parts[i]
-          if (match(chunk, /:[[:space:]]*"[^"]+"/)) {
-            val = substr(chunk, RSTART, RLENGTH)
-            sub(/^:[[:space:]]*"/, "", val)
-            sub(/"$/, "", val)
-            print val
-            exit
-          }
-        }
-      }
-    '
+    printf "error: python3 or jq is required to resolve the latest release tag (or set OAP_VERSION)\n" >&2
+    exit 1
   fi
 }
+
+resolve_latest_tag() {
+  tmp_api="$1"
+  status="$(curl --proto '=https' --tlsv1.2 --globoff -sSL -H 'Accept: application/vnd.github+json' -o "${tmp_api}/latest.json" -w '%{http_code}' -- "https://api.github.com/repos/${REPO}/releases/latest")"
+  if [ "$status" = "200" ]; then
+    extract_tag_field < "${tmp_api}/latest.json"
+    return
+  fi
+  if [ "$status" != "404" ]; then
+    printf "error: GitHub API returned HTTP %s resolving latest release\n" "$status" >&2
+    exit 1
+  fi
+  curl --proto '=https' --tlsv1.2 --globoff -fsSL -H 'Accept: application/vnd.github+json' -o "${tmp_api}/releases.json" -- "https://api.github.com/repos/${REPO}/releases?per_page=20"
+  extract_tag_field < "${tmp_api}/releases.json"
+}
+
+tmpdir="$(mktemp -d)"
+staged=""
+staged_shim=""
+cleanup() {
+  for tmp_item in "$staged" "$staged_shim"; do
+    if [ -n "$tmp_item" ] && [ -e "$tmp_item" ]; then
+      rm -f "$tmp_item" || true
+    fi
+  done
+  rm -rf "$tmpdir" || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ -n "${OAP_VERSION:-}" ]; then
   tag="$OAP_VERSION"
@@ -86,7 +105,7 @@ if [ -n "${OAP_VERSION:-}" ]; then
     *) tag="v${tag}" ;;
   esac
 else
-  tag="$(resolve_latest_tag)"
+  tag="$(resolve_latest_tag "$tmpdir")"
   if [ -z "$tag" ]; then
     printf "error: failed to resolve latest release tag from GitHub\n" >&2
     exit 1
@@ -101,16 +120,17 @@ fi
 archive="oap_${tag}_${goos}_${goarch}.tar.gz"
 base_url="https://github.com/${REPO}/releases/download/${tag}"
 
-tmpdir="$(mktemp -d)"
-trap 'rm -rf "$tmpdir"' EXIT INT TERM
-
 printf 'Downloading %s (%s)...\n' "$archive" "$tag"
 curl --proto '=https' --tlsv1.2 --globoff -fsSL -o "${tmpdir}/${archive}" -- "${base_url}/${archive}"
 curl --proto '=https' --tlsv1.2 --globoff -fsSL -o "${tmpdir}/SHA256SUMS.txt" -- "${base_url}/SHA256SUMS.txt"
 
-expected="$(awk -v file="$archive" '{ gsub(/\r$/, ""); sub(/^\*/, "", $2); if ($2 == file) { print tolower($1); exit } }' "${tmpdir}/SHA256SUMS.txt")"
+expected="$(awk -v file="$archive" '{ gsub(/\r$/, ""); sub(/^\*/, "", $2); sub(/^\.\//, "", $2); if ($2 == file) { print tolower($1); exit } }' "${tmpdir}/SHA256SUMS.txt")"
 if [ -z "$expected" ]; then
   printf "error: %s missing from SHA256SUMS.txt\n" "$archive" >&2
+  exit 1
+fi
+if ! EXPECTED_CHECK="$expected" awk 'BEGIN { exit !(ENVIRON["EXPECTED_CHECK"] ~ /^[0-9a-f]{64}$/) }'; then
+  printf "error: invalid SHA-256 checksum for %s\n" "$archive" >&2
   exit 1
 fi
 
@@ -132,6 +152,10 @@ extract_dir="${tmpdir}/extract"
 mkdir -p "$extract_dir"
 tar -xzf "${tmpdir}/${archive}" -C "$extract_dir"
 pkg_dir="${extract_dir}/oap_${tag}_${goos}_${goarch}"
+if [ -L "$pkg_dir" ]; then
+  printf "error: extracted package directory must not be a symlink\n" >&2
+  exit 1
+fi
 if [ ! -d "$pkg_dir" ]; then
   pkg_dir="$extract_dir"
 fi
@@ -146,6 +170,7 @@ staged="$(mktemp "${INSTALL_DIR}/.oap.tmp.XXXXXX")"
 cp "${pkg_dir}/oap" "$staged"
 chmod 755 "$staged"
 mv -f "$staged" "${INSTALL_DIR}/oap"
+staged=""
 
 if [ "$goos" = "darwin" ]; then
   shim_name="oap-linux-${goarch}"
@@ -156,6 +181,7 @@ if [ "$goos" = "darwin" ]; then
     cp "${pkg_dir}/${shim_name}" "$staged_shim"
     chmod 755 "$staged_shim"
     mv -f "$staged_shim" "${shim_dir}/${shim_name}"
+    staged_shim=""
   fi
 fi
 
