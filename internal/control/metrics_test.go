@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"math"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -168,4 +169,76 @@ func TestMetricsHelpersAndBoundaryGuards(t *testing.T) {
 	if recNilBS.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /metrics with nil backstop, got %d", recNilBS.Code)
 	}
+}
+
+func FuzzMetricsAuthAndAggregation(f *testing.F) {
+	backstop := security.NewSecretBackstop()
+	st, err := store.OpenSQLite(f.TempDir(), backstop)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(func() { _ = st.Close() })
+
+	metricsTok := "metrics-" + strings.Repeat("m", 20)
+	opTok := "operator-" + strings.Repeat("o", 20)
+	workerTok := "worker-" + strings.Repeat("w", 20)
+	baseTime := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	srv, err := NewServer(ServerConfig{
+		Store:            st,
+		AuthToken:        opTok,
+		WorkerAuthToken:  workerTok,
+		MetricsAuthToken: metricsTok,
+		Backstop:         backstop,
+		Now:              func() time.Time { return baseTime },
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+
+	f.Add("", int64(0), int64(0))
+	f.Add("Bearer "+metricsTok, int64(math.MaxInt64), int64(1))
+	f.Add("Bearer "+opTok, int64(math.MinInt64), int64(-1))
+	f.Add("Bearer wrong", int64(math.MaxInt64-5), int64(5))
+	f.Add("Basic abc123", int64(math.MinInt64+5), int64(-5))
+
+	minBig := big.NewInt(math.MinInt64)
+	maxBig := big.NewInt(math.MaxInt64)
+	f.Fuzz(func(t *testing.T, authHdr string, acc, delta int64) {
+		got, ok := addInt64Metric(acc, delta)
+		exact := new(big.Int).Add(big.NewInt(acc), big.NewInt(delta))
+		inRange := exact.Cmp(minBig) >= 0 && exact.Cmp(maxBig) <= 0
+		if ok != inRange {
+			t.Fatalf("addInt64Metric(%d, %d) ok=%v, want inRange=%v", acc, delta, ok, inRange)
+		}
+		if ok && got != exact.Int64() {
+			t.Fatalf("addInt64Metric(%d, %d) = %d, want %d", acc, delta, got, exact.Int64())
+		}
+		if !ok && got != 0 {
+			t.Fatalf("addInt64Metric(%d, %d) overflow must return 0, got %d", acc, delta, got)
+		}
+
+		if len(authHdr) > 256 || strings.ContainsAny(authHdr, "\r\n") {
+			return
+		}
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil)
+		if authHdr != "" {
+			req.Header.Set("Authorization", authHdr)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		wantAuth := false
+		if tok, tokOK := extractBearerToken(authHdr); tokOK && (tok == metricsTok || tok == opTok) {
+			wantAuth = true
+		}
+		if wantAuth {
+			if rec.Code != http.StatusOK {
+				t.Fatalf("valid auth header unexpectedly returned %d", rec.Code)
+			}
+			if rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("expected Cache-Control: no-store on /metrics, got %q", rec.Header().Get("Cache-Control"))
+			}
+		} else if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid auth header %q unexpectedly returned %d", authHdr, rec.Code)
+		}
+	})
 }

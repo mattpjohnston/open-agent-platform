@@ -142,11 +142,18 @@ func FuzzForwardHoldTailBytes(f *testing.F) {
 		if hold > maxForwardTokenHoldBytes {
 			t.Fatalf("hold %d exceeded maxForwardTokenHoldBytes (%d)", hold, maxForwardTokenHoldBytes)
 		}
-		// Any trailing canary prefix variant must never be released into the safe prefix.
-		safe := buf[:len(buf)-hold]
+		// Any trailing partial canary prefix variant (every matching length 1..len(v)-1)
+		// must never be released into the safe prefix.
 		for _, v := range canaryVars {
-			if len(v) >= 8 && bytes.HasSuffix(buf, v[:8]) && len(safe) > len(buf)-8 {
-				t.Fatalf("safe prefix leaked canary prefix variant (hold=%d, len=%d)", hold, len(buf))
+			maxL := min(len(buf), len(v)-1)
+			for l := maxL; l >= 1; l-- {
+				if bytes.HasSuffix(buf, v[:l]) {
+					wantMinHold := min(l, forwardScanOverlapByte)
+					if hold < wantMinHold {
+						t.Fatalf("safe prefix leaked %d-byte canary prefix variant (hold=%d, want>=%d, len=%d)", l, hold, wantMinHold, len(buf))
+					}
+					break
+				}
 			}
 		}
 	})

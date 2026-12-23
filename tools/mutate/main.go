@@ -157,7 +157,7 @@ func deepTargets() []mutTarget {
 		mutTarget{
 			File:     "internal/proxy/forwarder.go",
 			Pkg:      "./internal/proxy",
-			RunRegex: "TestForwarder|TestProxyAbortedSSEStreamDoesNotFlushHeldSecretPrefix",
+			RunRegex: "TestForwarder|TestProxyAbortedSSEStreamDoesNotFlushHeldSecretPrefix|TestHardeningAllowlistYAMLConfigSpendCapsAuditAndSemaphore/guarded_unix_forwarder",
 		},
 		mutTarget{
 			File:     "internal/auth/oidc.go",
@@ -177,7 +177,7 @@ func deepTargets() []mutTarget {
 		mutTarget{
 			File:     "internal/store/receipt_sync.go",
 			Pkg:      "./internal/store",
-			RunRegex: "TestRecordPublicationReceipt",
+			RunRegex: "TestRecordPublicationReceipt|TestPublicationClockSkewLockAndPacingIsolation",
 		},
 	)
 }

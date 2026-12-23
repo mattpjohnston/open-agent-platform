@@ -427,6 +427,12 @@ func TestForwarderHTTPForwardingBoundariesAndBreakerContracts(t *testing.T) {
 		t.Fatalf("expected 200 on GET /models with zero body, got %d", st)
 	}
 
+	// 4b. Empty 200 response body (firstN == 0, firstErr == io.EOF) forwards cleanly under default timeout.
+	upstreamBody.Store("")
+	if st, body := doReq(http.MethodGet, "/openai/v1/models", DefaultPlaceholderToken, nil); st != http.StatusOK || len(body) != 0 {
+		t.Fatalf("expected 200 empty response body, got status=%d len=%d", st, len(body))
+	}
+
 	// 5. ProviderKinds mapping parses Anthropic (exact case key) and Gemini (lowercase key) usage.
 	upstreamBody.Store(`{"usage":{"input_tokens":11,"output_tokens":7}}`)
 	if st, _ := doReq(http.MethodPost, "/MyAnt/v1/messages", DefaultPlaceholderToken, []byte(`{}`)); st != http.StatusOK {
@@ -435,6 +441,10 @@ func TestForwarderHTTPForwardingBoundariesAndBreakerContracts(t *testing.T) {
 	upstreamBody.Store(`{"usageMetadata":{"promptTokenCount":13,"candidatesTokenCount":9}}`)
 	if st, _ := doReq(http.MethodPost, "/MYGEM/v1beta/models/g:generateContent", DefaultPlaceholderToken, []byte(`{}`)); st != http.StatusOK {
 		t.Fatalf("expected 200 on MYGEM gemini route, got %d", st)
+	}
+	usageDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(usageDeadline) && srv.Usage().InputTokens < 10+11+13 {
+		time.Sleep(5 * time.Millisecond)
 	}
 	u := srv.Usage()
 	if u.InputTokens != 10+11+13 || u.OutputTokens != 5+7+9 {
@@ -471,20 +481,38 @@ func TestForwarderHTTPForwardingBoundariesAndBreakerContracts(t *testing.T) {
 		t.Fatalf("expected 200 on forwarded /mcp/docs, got %d", st)
 	}
 
+	waitForBreakerTrip := func(target *Breaker, label string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			target.mu.Lock()
+			tripped := target.tripped
+			target.mu.Unlock()
+			if tripped {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s breaker deferred trip", label)
+	}
+
 	// 10. Billable POST 2xx with missing usage trips spend-cap breaker so next call returns 429.
 	upstreamBody.Store(`{"choices":[]}`)
 	if st, _ := doReq(http.MethodPost, "/openai/v1/chat/completions", DefaultPlaceholderToken, []byte(`{}`)); st != http.StatusOK {
 		t.Fatalf("expected 200 on billable POST with missing usage before trip, got %d", st)
 	}
+	waitForBreakerTrip(brk, "missing-usage")
 	if st, _ := doReq(http.MethodPost, "/openai/v1/chat/completions", DefaultPlaceholderToken, []byte(`{}`)); st != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after Chore spend-cap breaker tripped on missing usage, got %d", st)
 	}
 
-	// 11. Breaker RemainingDuration clamps UpstreamTimeout (with UpstreamTimeout == 0 and > rem) -> 504,
-	// and malformed usage JSON on 2xx trips spend-cap breaker.
+	// 11. Breaker RemainingDuration clamps UpstreamTimeout (with UpstreamTimeout == 0) -> 504,
+	// using an injectable clock so breaker duration never expires during setup.
+	fixedNow := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	shortBrk, err := NewBreaker(domain.RunModeChore, BreakerConfig{
 		MaxSpendUSD: 10.0,
 		MaxDuration: 150 * time.Millisecond,
+		Now:         func() time.Time { return fixedNow },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -517,20 +545,24 @@ func TestForwarderHTTPForwardingBoundariesAndBreakerContracts(t *testing.T) {
 			},
 		},
 	}
-	upstreamDelayMs.Store(400)
+	upstreamDelayMs.Store(500)
 	tReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{}`))
 	tReq.Header.Set("Authorization", "Bearer "+DefaultPlaceholderToken)
 	tResp, tErr := shortClient.Do(tReq)
 	if tErr != nil {
 		t.Fatalf("timeout test request failed: %v", tErr)
 	}
+	_, _ = io.Copy(io.Discard, tResp.Body)
 	_ = tResp.Body.Close()
 	if tResp.StatusCode != http.StatusGatewayTimeout {
 		t.Fatalf("expected 504 when breaker RemainingDuration clamps timeout, got %d", tResp.StatusCode)
 	}
 
 	// UpstreamTimeout shorter than breaker RemainingDuration must NOT be expanded to rem.
-	longRemBrk, err := NewBreaker(domain.RunModeChore, BreakerConfig{MaxDuration: 10 * time.Second})
+	longRemBrk, err := NewBreaker(domain.RunModeChore, BreakerConfig{
+		MaxDuration: 10 * time.Second,
+		Now:         func() time.Time { return fixedNow },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +571,7 @@ func TestForwarderHTTPForwardingBoundariesAndBreakerContracts(t *testing.T) {
 		SocketPath:         shortUpSock,
 		UpstreamSocketPath: upstreamSock,
 		Breaker:            longRemBrk,
-		UpstreamTimeout:    60 * time.Millisecond,
+		UpstreamTimeout:    100 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -563,22 +595,7 @@ func TestForwarderHTTPForwardingBoundariesAndBreakerContracts(t *testing.T) {
 		},
 	}
 
-	// Empty 200 response body (firstN == 0, firstErr == io.EOF) forwards cleanly.
-	upstreamDelayMs.Store(0)
-	upstreamBody.Store("")
-	emptyReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{}`))
-	emptyReq.Header.Set("Authorization", "Bearer "+DefaultPlaceholderToken)
-	emptyResp, err := shortUpClient.Do(emptyReq)
-	if err != nil {
-		t.Fatalf("empty body request failed: %v", err)
-	}
-	emptyBytes, _ := io.ReadAll(emptyResp.Body)
-	_ = emptyResp.Body.Close()
-	if emptyResp.StatusCode != http.StatusOK || len(emptyBytes) != 0 {
-		t.Fatalf("expected 200 empty body, got status=%d len=%d", emptyResp.StatusCode, len(emptyBytes))
-	}
-
-	upstreamDelayMs.Store(400)
+	upstreamDelayMs.Store(500)
 	upstreamBody.Store(`{"ok":true}`)
 	suReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{}`))
 	suReq.Header.Set("Authorization", "Bearer "+DefaultPlaceholderToken)
@@ -586,6 +603,7 @@ func TestForwarderHTTPForwardingBoundariesAndBreakerContracts(t *testing.T) {
 	if suErr != nil {
 		t.Fatalf("short UpstreamTimeout request failed: %v", suErr)
 	}
+	_, _ = io.Copy(io.Discard, suResp.Body)
 	_ = suResp.Body.Close()
 	if suResp.StatusCode != http.StatusGatewayTimeout {
 		t.Fatalf("expected 504 when UpstreamTimeout < breaker RemainingDuration, got %d", suResp.StatusCode)
@@ -633,13 +651,19 @@ func TestForwarderHTTPForwardingBoundariesAndBreakerContracts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, _ = io.Copy(io.Discard, pResp1.Body)
 	_ = pResp1.Body.Close()
+	if pResp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on malformed usage JSON response before breaker trip, got %d", pResp1.StatusCode)
+	}
+	waitForBreakerTrip(parseBrk, "malformed-usage")
 	pReq2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{}`))
 	pReq2.Header.Set("Authorization", "Bearer "+DefaultPlaceholderToken)
 	pResp2, err := parseClient.Do(pReq2)
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, _ = io.Copy(io.Discard, pResp2.Body)
 	_ = pResp2.Body.Close()
 	if pResp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after malformed usage JSON tripped spend-cap breaker, got %d", pResp2.StatusCode)

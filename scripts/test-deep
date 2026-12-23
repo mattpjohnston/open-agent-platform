@@ -22,6 +22,8 @@ go test -run='^$' ./internal/domain -fuzz='^FuzzPublicationReceiptTargets$' -fuz
 go test -run='^$' ./internal/sandbox -fuzz='^FuzzValidatePluginDiffSafe$' -fuzztime=5s
 go test -run='^$' ./internal/gate -fuzz='^FuzzEvaluateDiffScope$' -fuzztime=5s
 go test -run='^$' ./internal/control -fuzz='^FuzzCronAndWebhookParser$' -fuzztime=5s
+go test -run='^$' ./internal/control -fuzz='^FuzzMetricsAuthAndAggregation$' -fuzztime=5s
+go test -run='^$' ./internal/store -fuzz='^FuzzRecordPublicationReceipt$' -fuzztime=5s
 go test -run='^$' ./internal/auth -fuzz='^FuzzOIDCVerifyToken$' -fuzztime=5s
 go test -run='^$' ./internal/bench -fuzz='^FuzzScorerPluginResponse$' -fuzztime=5s
 
