@@ -47,7 +47,38 @@ oap gate list</pre>
       <div class="panel-header">
         <h2>Runs</h2>
       </div>
+      <form id="run-filter-form" class="filter-form" autocomplete="off">
+        <div class="filter-row">
+          <label for="run-filter-status" class="sr-only">Filter runs by status</label>
+          <select id="run-filter-status" aria-label="Filter runs by status">
+            <option value="">All statuses</option>
+            <option value="pending">pending</option>
+            <option value="running">running</option>
+            <option value="succeeded">succeeded</option>
+            <option value="failed">failed</option>
+            <option value="cancelled">cancelled</option>
+            <option value="blocked">blocked</option>
+          </select>
+          <label for="run-filter-mode" class="sr-only">Filter runs by mode</label>
+          <select id="run-filter-mode" aria-label="Filter runs by mode">
+            <option value="">All modes</option>
+            <option value="craft">craft</option>
+            <option value="chore">chore</option>
+          </select>
+        </div>
+        <div class="filter-row">
+          <label for="run-filter-repo" class="sr-only">Filter runs by repository</label>
+          <input id="run-filter-repo" type="search" placeholder="Repo filter (exact)…" aria-label="Filter runs by repository">
+          <button id="run-filter-apply-btn" type="submit" class="btn">Filter</button>
+          <button id="run-filter-clear-btn" type="button" class="btn">Reset</button>
+        </div>
+      </form>
       <div id="run-list" class="run-list"></div>
+      <div id="run-pagination" class="pagination-bar">
+        <button id="runs-prev-btn" type="button" class="btn" disabled>Previous</button>
+        <span id="runs-page-info" class="muted">Page 1</span>
+        <button id="runs-next-btn" type="button" class="btn" disabled>Next</button>
+      </div>
       <div class="panel-header section-divider">
         <h2>Benchmarks</h2>
       </div>
@@ -55,6 +86,52 @@ oap gate list</pre>
     </aside>
 
     <main class="main-grid">
+      <section id="launch-run-panel" class="panel" hidden>
+        <div class="panel-header">
+          <h2>Launch Run</h2>
+          <span class="muted">Operator control · Craft Mode unlimited</span>
+        </div>
+        <form id="launch-run-form" class="mgmt-form" autocomplete="off">
+          <div class="mgmt-grid">
+            <label class="field">
+              <span class="field-label">Repository</span>
+              <input id="launch-run-repo" type="text" required placeholder="org/repo (comma-separated for fan-out)">
+            </label>
+            <label class="field">
+              <span class="field-label">Mode</span>
+              <select id="launch-run-mode">
+                <option value="craft">craft</option>
+                <option value="chore">chore</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">Harness</span>
+              <select id="launch-run-harness">
+                <option value="exec">exec</option>
+                <option value="acp">acp</option>
+              </select>
+            </label>
+          </div>
+          <div class="mgmt-grid">
+            <label class="field field-wide">
+              <span class="field-label">Command</span>
+              <input id="launch-run-command" type="text" required placeholder='e.g. sh -c "go test ./..."'>
+            </label>
+            <label class="field field-wide">
+              <span class="field-label">Prompt (optional)</span>
+              <input id="launch-run-prompt" type="text" placeholder="Task instructions for the agent…">
+            </label>
+          </div>
+          <div class="mgmt-footer">
+            <label class="field field-inline">
+              <span class="field-label">Required worker labels</span>
+              <input id="launch-run-required-labels" type="text" placeholder="gpu=true,os=linux">
+            </label>
+            <button id="launch-run-submit-btn" type="submit" class="btn btn-accent" disabled>Launch Run</button>
+          </div>
+        </form>
+      </section>
+
       <section class="panel run-summary">
         <div class="panel-header">
           <h1 id="active-run-title">Select a run</h1>
@@ -114,6 +191,11 @@ oap gate list</pre>
           <button id="pub-scope-toggle" type="button" class="btn scope-toggle">Scope: Selected Run</button>
         </div>
         <div id="publications-list" class="gates-list"></div>
+        <div id="pub-pagination" class="pagination-bar">
+          <button id="pubs-prev-btn" type="button" class="btn" disabled>Previous</button>
+          <span id="pubs-page-info" class="muted">Page 1</span>
+          <button id="pubs-next-btn" type="button" class="btn" disabled>Next</button>
+        </div>
       </section>
 
       <section class="panel">
@@ -123,10 +205,50 @@ oap gate list</pre>
         <div id="workers-list" class="fleet-grid"></div>
       </section>
 
-      <section class="panel">
+      <section id="schedules-panel" class="panel">
         <div class="panel-header">
           <h2>Recurring Schedules</h2>
         </div>
+        <form id="schedule-form" class="mgmt-form" autocomplete="off" hidden>
+          <div class="mgmt-grid">
+            <label class="field">
+              <span class="field-label">Schedule ID</span>
+              <input id="schedule-id" type="text" required placeholder="nightly-lint">
+            </label>
+            <label class="field">
+              <span class="field-label">UTC Cron</span>
+              <input id="schedule-cron" type="text" required placeholder="0 3 * * *">
+            </label>
+            <label class="field">
+              <span class="field-label">Harness</span>
+              <select id="schedule-harness">
+                <option value="exec">exec</option>
+                <option value="acp">acp</option>
+              </select>
+            </label>
+          </div>
+          <div class="mgmt-grid">
+            <label class="field field-wide">
+              <span class="field-label">Repositories</span>
+              <input id="schedule-repos" type="text" required placeholder="org/repo-a, org/repo-b">
+            </label>
+            <label class="field field-wide">
+              <span class="field-label">Command</span>
+              <input id="schedule-command" type="text" required placeholder='sh -c "make check"'>
+            </label>
+          </div>
+          <div class="mgmt-footer">
+            <label class="field field-inline">
+              <span class="field-label">Labels (optional)</span>
+              <input id="schedule-labels" type="text" placeholder="tier=nightly">
+            </label>
+            <label class="checkbox-field">
+              <input id="schedule-enabled" type="checkbox" checked>
+              <span>Enabled</span>
+            </label>
+            <button id="schedule-submit-btn" type="submit" class="btn btn-accent" disabled>Save Schedule</button>
+          </div>
+        </form>
         <div id="schedules-list" class="fleet-grid"></div>
       </section>
 

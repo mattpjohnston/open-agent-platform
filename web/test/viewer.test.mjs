@@ -7,11 +7,32 @@ import path from "node:path";
 // return void, nextTurn() drains that work up to the next explicitly held response.
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { cancelRun, listRunEvents, logoutSession, resolveGate, streamRunEvents } from "../../internal/ui/dist/assets/api.js";
-import { init, refreshAll, resetDashboardState, selectBenchmark, selectRun } from "../../internal/ui/dist/assets/app.js";
+import {
+  cancelRun,
+  createRuns,
+  deleteSchedule,
+  listAllPublicationsPage,
+  listRunEvents,
+  listRunsPage,
+  logoutSession,
+  resolveGate,
+  setScheduleEnabled,
+  setWorkerDraining,
+  streamRunEvents,
+  upsertSchedule,
+} from "../../internal/ui/dist/assets/api.js";
+import {
+  init,
+  parseCommandArgs,
+  refreshAll,
+  resetDashboardState,
+  selectBenchmark,
+  selectRun,
+} from "../../internal/ui/dist/assets/app.js";
 import { createViewerTextEngine } from "../../internal/ui/dist/assets/text.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pathOf = (url) => String(url).split("?")[0];
 
 test("Viewer text engine strips ANSI, classifies stateful diff hunks, and counts Unicode matches", () => {
   const engine = createViewerTextEngine();
@@ -1093,7 +1114,7 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
       runStatus = "cancelled";
       return { ok: true, status: 200, json: async () => ({ id: "run-live-1", mode: "craft", status: "cancelled", repo: "demo" }) };
     }
-    if (s.endsWith("/api/v1/runs/run-live-1/publications")) {
+    if (pathOf(s).endsWith("/api/v1/runs/run-live-1/publications")) {
       return {
         ok: true,
         status: 200,
@@ -1156,7 +1177,7 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
     if (s.endsWith("/api/v1/runs/run-live-1")) {
       return { ok: true, status: 200, json: async () => ({ id: "run-live-1", mode: "craft", status: runStatus, repo: "demo" }) };
     }
-    if (s.endsWith("/api/v1/runs/run-pub-err/publications")) {
+    if (pathOf(s).endsWith("/api/v1/runs/run-pub-err/publications")) {
       return { ok: false, status: 500, text: async () => "db error" };
     }
     if (s.endsWith("/api/v1/runs/run-pub-err")) {
@@ -1293,7 +1314,7 @@ test("Web UI Cancel button attaches X-OAP-CSRF and publications panel renders sa
       if (s.endsWith("/api/v1/runs/run-blocked-1/diff")) {
         return { ok: false, status: 403, text: async () => "diff blocked" };
       }
-      if (s.endsWith("/api/v1/runs/run-blocked-1/publications")) {
+      if (pathOf(s).endsWith("/api/v1/runs/run-blocked-1/publications")) {
         return { ok: true, status: 200, json: async () => [] };
       }
       return prevFetchBlocked(url, initOpts);
@@ -1520,7 +1541,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     if (s.endsWith("/api/v1/runs/run-m9-1/diff")) {
       return { ok: false, status: 404, text: async () => "" };
     }
-    if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+    if (pathOf(s).endsWith("/api/v1/runs/run-m9-1/publications")) {
       return {
         ok: true,
         status: 200,
@@ -1529,7 +1550,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
         ],
       };
     }
-    if (s.endsWith("/api/v1/publications")) {
+    if (pathOf(s).endsWith("/api/v1/publications")) {
       return {
         ok: true,
         status: 200,
@@ -1614,7 +1635,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     });
     const prevFetchStale = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
-      if (String(url).endsWith("/api/v1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/publications")) {
         await delayedAllPromise;
         return {
           ok: true,
@@ -1743,7 +1764,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     });
     const prevFetchOrder = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
-      if (String(url).endsWith("/api/v1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/publications")) {
         allPubsCall += 1;
         const callNum = allPubsCall;
         if (callNum === 1) {
@@ -1788,7 +1809,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
         await slowDiffGate;
         return { ok: false, status: 500, text: async () => "diff fail" };
       }
-      if (String(url).endsWith("/api/v1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/publications")) {
         return {
           ok: true,
           status: 200,
@@ -1817,7 +1838,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       if (String(url).endsWith("/api/v1/runs/run-m9-1/diff")) {
         return { ok: false, status: 500, text: async () => "diff fail" };
       }
-      if (String(url).endsWith("/api/v1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/publications")) {
         await allRunsWait;
         return {
           ok: true,
@@ -1845,7 +1866,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       if (s.includes("/api/v1/runs?")) {
         return { ok: false, status: 500, text: async () => "runs outage" };
       }
-      if (s.endsWith("/api/v1/publications")) {
+      if (pathOf(s).endsWith("/api/v1/publications")) {
         return {
           ok: true,
           status: 200,
@@ -1915,7 +1936,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
         }
         return { ok: false, status: 401, text: async () => "unauthorized" };
       }
-      if (s.endsWith("/api/v1/publications")) {
+      if (pathOf(s).endsWith("/api/v1/publications")) {
         await delayedAllPubs.hold();
         return { ok: true, status: 200, json: async () => [] };
       }
@@ -1951,7 +1972,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     assert.equal(pubToggle.textContent, "Scope: All Runs");
     const prevFetchPub401 = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
-      if (String(url).endsWith("/api/v1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/publications")) {
         return { ok: false, status: 401, text: async () => "unauthorized" };
       }
       return prevFetchPub401(url, initOpts);
@@ -1965,7 +1986,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     await refreshAll(false);
     const prevFetchToggle401 = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
-      if (String(url).endsWith("/api/v1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/publications")) {
         return { ok: false, status: 401, text: async () => "unauthorized" };
       }
       return prevFetchToggle401(url, initOpts);
@@ -2163,7 +2184,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     // and refreshAll() must reload selected-run publications even when the run is already terminal.
     const prevFetchRefreshRunPub = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
-      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
         return {
           ok: true,
           status: 200,
@@ -2209,7 +2230,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
           json: async () => ({ authenticated: false, auth_method: "none", oidc_login_enabled: false }),
         };
       }
-      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
         return {
           ok: false,
           status: 401,
@@ -2257,7 +2278,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
           }),
         };
       }
-      if (s.endsWith("/api/v1/runs/run-race-b/publications")) {
+      if (pathOf(s).endsWith("/api/v1/runs/run-race-b/publications")) {
         await raceBPubsWait;
         return {
           ok: true,
@@ -2304,7 +2325,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     // All Runs view surfaces an explicit truncation notice when hitting the 100-row API cap.
     const prevFetchCapPubs = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
-      if (String(url).endsWith("/api/v1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/publications")) {
         const rows = Array.from({ length: 100 }, (_, i) => ({
           id: `pub-cap-${i}`,
           run_id: `run-cap-${i}`,
@@ -3639,7 +3660,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
           json: async () => ({ id: "run-m9-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:01Z" }),
         };
       }
-      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(s).endsWith("/api/v1/runs/run-m9-1/publications")) {
         termReloadPubCalls++;
         if (termReloadPubCalls === 1) {
           return {
@@ -3732,7 +3753,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
       if (s.endsWith("/api/v1/runs/run-m9-1/diff")) {
         return { ok: true, status: 200, text: async () => "diff --git a/click.txt b/click.txt\n+kept-click-diff\n" };
       }
-      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(s).endsWith("/api/v1/runs/run-m9-1/publications")) {
         return {
           ok: true,
           status: 200,
@@ -3751,7 +3772,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     const getSidebarBtn = () => elements.get("run-list").children[0];
     // Click 1: publication-only HTTP 500.
     globalThis.fetch = async (url, initOpts) => {
-      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
         return { ok: false, status: 500, text: async () => "pubs 500" };
       }
       return withKeptData(url, initOpts);
@@ -3798,7 +3819,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     let firstScopeRunReq = true;
     globalThis.fetch = async (url, initOpts) => {
       const s = String(url);
-      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(s).endsWith("/api/v1/runs/run-m9-1/publications")) {
         if (firstScopeRunReq) {
           firstScopeRunReq = false;
           await pendingRunScopeWait;
@@ -3834,7 +3855,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     // must NOT display "(draft)".
     const prevFetchReadyPR = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
-      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
         return {
           ok: true,
           status: 200,
@@ -3875,7 +3896,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     // must still display PR receipt identifier.
     const prevFetchPRIDOnly = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
-      if (String(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(url).endsWith("/api/v1/runs/run-m9-1/publications")) {
         return {
           ok: true,
           status: 200,
@@ -3924,7 +3945,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     let firstScopeRunReq2 = true;
     globalThis.fetch = async (url, initOpts) => {
       const s = String(url);
-      if (s.endsWith("/api/v1/runs/run-m9-1/publications") && firstScopeRunReq2) {
+      if (pathOf(s).endsWith("/api/v1/runs/run-m9-1/publications") && firstScopeRunReq2) {
         firstScopeRunReq2 = false;
         await pendingRunScopeWait2;
         return {
@@ -4182,7 +4203,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
           ],
         };
       }
-      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(s).endsWith("/api/v1/runs/run-m9-1/publications")) {
         if (failRunPubsOnce) {
           failRunPubsOnce = false;
           return { ok: false, status: 500, text: async () => "pubs outage" };
@@ -4503,7 +4524,7 @@ test("M9 styles enforce [hidden], gate Steer/Cancel/Approve by status and viewer
     const prevFetchLoop98 = globalThis.fetch;
     globalThis.fetch = async (url, initOpts) => {
       const s = String(url);
-      if (s.endsWith("/api/v1/runs/run-m9-1/publications")) {
+      if (pathOf(s).endsWith("/api/v1/runs/run-m9-1/publications")) {
         return {
           ok: true,
           status: 200,
@@ -6103,5 +6124,748 @@ test("NOW A continuity: preserves deep links across 401, appends transcript with
     globalThis.sessionStorage = origSession;
     globalThis.fetch = origFetch;
     globalThis.clearInterval = origClearInterval;
+  }
+});
+
+test("M13 Web UI: run filters, run/publication keyset pagination, and operator-gated launch/schedule/drain management", async () => {
+  // Unit-check shell-style command parser used by Launch Run and Schedule forms.
+  assert.deepEqual(parseCommandArgs('sh -c "echo hello world" --flag=\'a b\''), {
+    args: ["sh", "-c", "echo hello world", "--flag=a b"],
+  });
+  // Non-special backslashes inside double quotes (e.g. regexes) must be preserved literally.
+  assert.deepEqual(parseCommandArgs('grep -E "foo\\.bar" "a\\"b\\\\c" file'), {
+    args: ["grep", "-E", "foo\\.bar", 'a"b\\c', "file"],
+  });
+  assert.match(parseCommandArgs('sh -c "unclosed').error ?? "", /unclosed quote/);
+
+  const html = await fs.readFile(path.resolve(__dirname, "../public/index.html"), "utf8");
+  assert.match(html, /<section id="launch-run-panel"[^>]*\bhidden\b/);
+  assert.match(html, /<form id="schedule-form"[^>]*\bhidden\b/);
+  assert.match(html, /<button id="launch-run-submit-btn"[^>]*\bdisabled\b/);
+  assert.match(html, /<button id="schedule-submit-btn"[^>]*\bdisabled\b/);
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+
+  const makeEl = (tag) => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      type: "",
+      className: "",
+      textContent: "",
+      hidden: false,
+      disabled: false,
+      checked: true,
+      placeholder: "",
+      value: "",
+      children: [],
+      listeners: new Map(),
+      attrs: new Map(),
+      addEventListener(ev, fn) {
+        this.listeners.set(ev, fn);
+      },
+      setAttribute(k, v) {
+        this.attrs.set(k, v);
+      },
+      getAttribute(k) {
+        return this.attrs.get(k) ?? null;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      replaceChildren(...nodes) {
+        this.children = [...nodes];
+      },
+      querySelector() {
+        return null;
+      },
+    };
+    return node;
+  };
+
+  const ids = [
+    "active-run-title",
+    "status-notice",
+    "queue-pill",
+    "meat-proxy-pill",
+    "run-list",
+    "bench-list",
+    "bench-title",
+    "bench-summary",
+    "bench-compare",
+    "transcript-view",
+    "search-input",
+    "search-matches",
+    "diff-view",
+    "diff-stats",
+    "gates-list",
+    "publications-list",
+    "workers-list",
+    "schedules-list",
+    "oidc-auth-bar",
+    "oidc-user-pill",
+    "oidc-login-link",
+    "oidc-logout-btn",
+    "auth-form",
+    "steer-form",
+    "steer-input",
+    "token-input",
+    "cancel-run-btn",
+    "pub-scope-toggle",
+    "run-filter-form",
+    "run-filter-status",
+    "run-filter-mode",
+    "run-filter-repo",
+    "run-filter-clear-btn",
+    "runs-prev-btn",
+    "runs-next-btn",
+    "runs-page-info",
+    "pubs-prev-btn",
+    "pubs-next-btn",
+    "pubs-page-info",
+    "launch-run-panel",
+    "launch-run-form",
+    "launch-run-repo",
+    "launch-run-mode",
+    "launch-run-harness",
+    "launch-run-command",
+    "launch-run-prompt",
+    "launch-run-required-labels",
+    "launch-run-submit-btn",
+    "schedule-form",
+    "schedule-id",
+    "schedule-cron",
+    "schedule-repos",
+    "schedule-harness",
+    "schedule-command",
+    "schedule-labels",
+    "schedule-enabled",
+    "schedule-submit-btn",
+  ];
+  const elements = new Map(ids.map((id) => [id, makeEl("div")]));
+  elements.get("launch-run-panel").hidden = true;
+  elements.get("schedule-form").hidden = true;
+  elements.get("launch-run-mode").value = "craft";
+  elements.get("launch-run-harness").value = "exec";
+  elements.get("schedule-harness").value = "exec";
+  elements.get("schedule-enabled").checked = true;
+
+  let role = "operator";
+  let workerDraining = false;
+  let schedulesData = [
+    {
+      id: "sched-nightly",
+      cron: "0 3 * * *",
+      repos: ["org/repo"],
+      mode: "chore",
+      harness: "exec",
+      command: ["echo", "ok"],
+      enabled: true,
+      created_at: "2026-12-18T00:00:00Z",
+    },
+  ];
+  const capturedRunQueries = [];
+  const capturedPubQueries = [];
+  const capturedMutations = [];
+
+  const sessionKV = new Map();
+  globalThis.sessionStorage = {
+    getItem: (k) => sessionKV.get(k) ?? null,
+    setItem: (k, v) => { sessionKV.set(k, v); },
+    removeItem: (k) => { sessionKV.delete(k); },
+  };
+  globalThis.window = {
+    location: { pathname: "/", origin: "http://127.0.0.1", href: "http://127.0.0.1/" },
+    history: { pushState: () => {} },
+    addEventListener: () => {},
+  };
+  globalThis.document = {
+    getElementById: (id) => elements.get(id) ?? null,
+    createElement: (tag) => makeEl(tag),
+    createDocumentFragment: () => makeEl("fragment"),
+  };
+
+  const makePub = (id, runId) => ({
+    id,
+    run_id: runId,
+    mode: "craft",
+    publisher: "git-local",
+    repo: "org/repo",
+    remote: "r",
+    head_branch: `oap/${id}`,
+    base_branch: "main",
+    base_commit: "abc12345",
+    intent_digest: "a".repeat(64),
+    state: "published",
+    created_at: "2026-12-19T00:00:00Z",
+    updated_at: "2026-12-19T00:00:00Z",
+  });
+
+  globalThis.fetch = async (url, initOpts) => {
+    const s = String(url);
+    const p = pathOf(s);
+    const parsed = new URL(s, "http://127.0.0.1");
+    const method = (initOpts?.method ?? "GET").toUpperCase();
+    const csrf = initOpts?.headers?.get?.("X-OAP-CSRF") ?? "";
+
+    if (p === "/api/v1/auth/me") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          auth_method: "session",
+          oidc_login_enabled: true,
+          subject: role === "viewer" ? "bob@example.com" : "alice@example.com",
+          role,
+          csrf_token: "csrf-m13-token",
+        }),
+      };
+    }
+    if (p === "/api/v1/health") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "ok",
+          queue: { craft_queued: 0, chore_queued: 0 },
+          workers_online: 1,
+          workers_draining: workerDraining ? 1 : 0,
+        }),
+      };
+    }
+    if (p === "/api/v1/workers") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          {
+            id: "wrk-1",
+            labels: { gpu: "true" },
+            status: workerDraining ? "draining" : "online",
+            draining: workerDraining,
+            active_runs: 1,
+            max_concurrent: 2,
+            connected_at: "2026-12-19T00:00:00Z",
+            last_heartbeat_at: "2026-12-19T00:01:00Z",
+          },
+        ],
+      };
+    }
+    if (p === "/api/v1/workers/wrk-1/drain" && method === "POST") {
+      capturedMutations.push({ path: p, method, csrf });
+      workerDraining = true;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "wrk-1",
+          status: "draining",
+          draining: true,
+          active_runs: 1,
+          max_concurrent: 2,
+          connected_at: "2026-12-19T00:00:00Z",
+          last_heartbeat_at: "2026-12-19T00:01:00Z",
+        }),
+      };
+    }
+    if (p === "/api/v1/workers/wrk-1/undrain" && method === "POST") {
+      capturedMutations.push({ path: p, method, csrf });
+      workerDraining = false;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "wrk-1",
+          status: "online",
+          draining: false,
+          active_runs: 1,
+          max_concurrent: 2,
+          connected_at: "2026-12-19T00:00:00Z",
+          last_heartbeat_at: "2026-12-19T00:01:00Z",
+        }),
+      };
+    }
+    if (p === "/api/v1/schedules" && method === "GET") {
+      return { ok: true, status: 200, json: async () => schedulesData };
+    }
+    if (p === "/api/v1/schedules" && method === "POST") {
+      const body = JSON.parse(String(initOpts?.body ?? "{}"));
+      capturedMutations.push({ path: p, method, csrf, body });
+      const idx = schedulesData.findIndex((item) => item.id === body.id);
+      const saved = { ...body, created_at: "2026-12-19T00:00:00Z" };
+      if (idx >= 0) {
+        schedulesData[idx] = saved;
+      } else {
+        schedulesData = [...schedulesData, saved];
+      }
+      return { ok: true, status: 201, json: async () => saved };
+    }
+    if (p.startsWith("/api/v1/schedules/") && p.endsWith("/enabled") && method === "POST") {
+      const schedId = decodeURIComponent(p.slice("/api/v1/schedules/".length, -"/enabled".length));
+      const body = JSON.parse(String(initOpts?.body ?? "{}"));
+      capturedMutations.push({ path: p, method, csrf, body });
+      const idx = schedulesData.findIndex((item) => item.id === schedId);
+      if (idx < 0) {
+        return { ok: false, status: 404, text: async () => "not found" };
+      }
+      schedulesData[idx] = { ...schedulesData[idx], enabled: Boolean(body.enabled) };
+      return { ok: true, status: 200, json: async () => schedulesData[idx] };
+    }
+    if (p.startsWith("/api/v1/schedules/") && method === "DELETE") {
+      const schedId = decodeURIComponent(p.slice("/api/v1/schedules/".length));
+      capturedMutations.push({ path: p, method, csrf });
+      schedulesData = schedulesData.filter((item) => item.id !== schedId);
+      return { ok: true, status: 200, json: async () => ({ deleted: schedId }) };
+    }
+    if (p === "/api/v1/runs" && method === "POST") {
+      const body = JSON.parse(String(initOpts?.body ?? "{}"));
+      capturedMutations.push({ path: p, method, csrf, body });
+      const created = {
+        id: "run-launched-1",
+        mode: body.mode,
+        status: "pending",
+        repo: body.repos[0],
+        harness: body.harness,
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z",
+      };
+      return { ok: true, status: 201, json: async () => ({ run: created, runs: [created] }) };
+    }
+    if (p === "/api/v1/runs" && method === "GET") {
+      const q = {
+        status: parsed.searchParams.get("status") ?? "",
+        mode: parsed.searchParams.get("mode") ?? "",
+        repo: parsed.searchParams.get("repo") ?? "",
+        cursor: parsed.searchParams.get("cursor") ?? "",
+        paginated: parsed.searchParams.get("paginated") ?? "",
+      };
+      capturedRunQueries.push(q);
+      if (q.status === "failed" && q.mode === "chore" && q.repo === "org/alpha") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            runs: [{ id: "run-filtered-1", mode: "chore", status: "failed", repo: "org/alpha", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }],
+            next_cursor: "",
+            has_more: false,
+          }),
+        };
+      }
+      if (q.cursor === "cur-runs-p2") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            runs: [{ id: "run-p2-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-18T00:00:00Z", updated_at: "2026-12-18T00:00:00Z" }],
+            next_cursor: "",
+            has_more: false,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          runs: [{ id: "run-p1-1", mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }],
+          next_cursor: "cur-runs-p2",
+          has_more: true,
+        }),
+      };
+    }
+    if (p.startsWith("/api/v1/runs/") && p.endsWith("/publications")) {
+      const cur = parsed.searchParams.get("cursor") ?? "";
+      capturedPubQueries.push({ path: p, cursor: cur, paginated: parsed.searchParams.get("paginated") ?? "" });
+      if (cur === "cur-run-pubs-p2") {
+        return { ok: true, status: 200, json: async () => ({ publications: [makePub("pub-run-p2", "run-p1-1")], next_cursor: "", has_more: false }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ publications: [makePub("pub-run-p1", "run-p1-1")], next_cursor: "cur-run-pubs-p2", has_more: true }) };
+    }
+    if (p === "/api/v1/publications") {
+      const cur = parsed.searchParams.get("cursor") ?? "";
+      capturedPubQueries.push({ path: p, cursor: cur, paginated: parsed.searchParams.get("paginated") ?? "" });
+      if (cur === "cur-all-pubs-p2") {
+        return { ok: true, status: 200, json: async () => ({ publications: [makePub("pub-all-p2", "run-other")], next_cursor: "", has_more: false }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ publications: [makePub("pub-all-p1", "run-other")], next_cursor: "cur-all-pubs-p2", has_more: true }) };
+    }
+    if (p.startsWith("/api/v1/runs/") && p.endsWith("/events")) {
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    if (p.startsWith("/api/v1/runs/") && p.endsWith("/diff")) {
+      return { ok: true, status: 200, text: async () => "" };
+    }
+    if (p.startsWith("/api/v1/runs/")) {
+      const id = p.slice("/api/v1/runs/".length);
+      return { ok: true, status: 200, json: async () => ({ id, mode: "craft", status: "succeeded", repo: "org/repo", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }) };
+    }
+    if (p === "/api/v1/gates/stats") {
+      return { ok: true, status: 200, json: async () => ({ total: 0, pending: 0, approved: 0, rejected: 0, by_kind: {}, meat_proxy_count: 0, meat_proxy_ratio: 0 }) };
+    }
+    if (p === "/api/v1/gates" || p === "/api/v1/benchmarks") {
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    return { ok: false, status: 404, text: async () => "not found" };
+  };
+
+  const findButtonByAttr = (root, attr, val) => {
+    for (const child of root.children ?? []) {
+      if (child.getAttribute?.(attr) === val) return child;
+      const nested = findButtonByAttr(child, attr, val);
+      if (nested) return nested;
+    }
+    return null;
+  };
+
+  try {
+    await init();
+
+    // Operator sees Launch Run panel, Schedule form, and Worker/Schedule action buttons.
+    assert.equal(elements.get("launch-run-panel").hidden, false);
+    assert.equal(elements.get("launch-run-submit-btn").disabled, false);
+    assert.equal(elements.get("schedule-form").hidden, false);
+    assert.equal(elements.get("schedule-submit-btn").disabled, false);
+
+    // Run pagination: page 1 -> Next -> page 2 -> Previous -> page 1.
+    assert.equal(elements.get("runs-prev-btn").disabled, true);
+    assert.equal(elements.get("runs-next-btn").disabled, false);
+    assert.equal(elements.get("runs-page-info").textContent, "Page 1");
+    assert.match(JSON.stringify(elements.get("run-list").children), /run-p1-1/);
+
+    elements.get("runs-next-btn").listeners.get("click")();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(elements.get("runs-prev-btn").disabled, false);
+    assert.equal(elements.get("runs-next-btn").disabled, true);
+    assert.equal(elements.get("runs-page-info").textContent, "Page 2");
+    assert.match(JSON.stringify(elements.get("run-list").children), /run-p2-1/);
+
+    elements.get("runs-prev-btn").listeners.get("click")();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(elements.get("runs-prev-btn").disabled, true);
+    assert.equal(elements.get("runs-page-info").textContent, "Page 1");
+    assert.match(JSON.stringify(elements.get("run-list").children), /run-p1-1/);
+
+    // Server-side run filters: submit status + mode + repo, verify query params & filtered results, then Reset.
+    elements.get("run-filter-status").value = "failed";
+    elements.get("run-filter-mode").value = "chore";
+    elements.get("run-filter-repo").value = "org/alpha";
+    await elements.get("run-filter-form").listeners.get("submit")({ preventDefault() {} });
+    assert.match(JSON.stringify(elements.get("run-list").children), /run-filtered-1/);
+    assert.equal(capturedRunQueries.at(-1).status, "failed");
+    assert.equal(capturedRunQueries.at(-1).mode, "chore");
+    assert.equal(capturedRunQueries.at(-1).repo, "org/alpha");
+    assert.equal(capturedRunQueries.at(-1).paginated, "1");
+
+    elements.get("run-filter-clear-btn").listeners.get("click")();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(elements.get("run-filter-status").value, "");
+    assert.equal(elements.get("run-filter-repo").value, "");
+    assert.match(JSON.stringify(elements.get("run-list").children), /run-p1-1/);
+
+    // Publications keyset pagination in Selected Run scope & All Runs scope.
+    assert.equal(elements.get("pubs-prev-btn").disabled, true);
+    assert.equal(elements.get("pubs-next-btn").disabled, false);
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-run-p1/);
+    elements.get("pubs-next-btn").listeners.get("click")();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(elements.get("pubs-page-info").textContent, "Page 2");
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-run-p2/);
+
+    await elements.get("pub-scope-toggle").listeners.get("click")();
+    assert.equal(elements.get("pubs-page-info").textContent, "Page 1");
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-all-p1/);
+    elements.get("pubs-next-btn").listeners.get("click")();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(elements.get("pubs-page-info").textContent, "Page 2");
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-all-p2/);
+    assert.equal(capturedPubQueries.at(-1).cursor, "cur-all-pubs-p2");
+
+    // Operator drains and undrains worker with CSRF header.
+    const drainBtn = findButtonByAttr(elements.get("workers-list"), "data-worker-drain-id", "wrk-1");
+    assert.ok(drainBtn, "expected Drain button on worker card for operator");
+    assert.equal(drainBtn.textContent, "Drain");
+    await drainBtn.listeners.get("click")();
+    assert.equal(capturedMutations.at(-1).path, "/api/v1/workers/wrk-1/drain");
+    assert.equal(capturedMutations.at(-1).csrf, "csrf-m13-token");
+    assert.match(elements.get("queue-pill").textContent, /\(1 draining\)/);
+    const undrainBtn = findButtonByAttr(elements.get("workers-list"), "data-worker-drain-id", "wrk-1");
+    assert.equal(undrainBtn.textContent, "Undrain");
+    await undrainBtn.listeners.get("click")();
+    assert.equal(capturedMutations.at(-1).path, "/api/v1/workers/wrk-1/undrain");
+    assert.doesNotMatch(elements.get("queue-pill").textContent, /draining/);
+
+    // Operator launches a run via Launch Run form (with CSRF header).
+    elements.get("launch-run-repo").value = "org/repo";
+    elements.get("launch-run-mode").value = "craft";
+    elements.get("launch-run-harness").value = "exec";
+    elements.get("launch-run-command").value = 'sh -c "go test ./..."';
+    elements.get("launch-run-prompt").value = "Verify M13";
+    elements.get("launch-run-required-labels").value = "gpu=true";
+    await elements.get("launch-run-form").listeners.get("submit")({ preventDefault() {} });
+    const launchMut = capturedMutations.find((m) => m.path === "/api/v1/runs");
+    assert.ok(launchMut, "expected POST /api/v1/runs mutation");
+    assert.equal(launchMut.csrf, "csrf-m13-token");
+    assert.deepEqual(launchMut.body.command, ["sh", "-c", "go test ./..."]);
+    assert.equal(launchMut.body.prompt, "Verify M13");
+    assert.deepEqual(launchMut.body.required_labels, { gpu: "true" });
+
+    // Operator creates, pauses, and deletes a recurring schedule via UI (with CSRF header).
+    elements.get("schedule-id").value = "sched-hourly";
+    elements.get("schedule-cron").value = "0 * * * *";
+    elements.get("schedule-repos").value = "org/repo-a, org/repo-b";
+    elements.get("schedule-command").value = "echo hourly";
+    elements.get("schedule-labels").value = "tier=hourly";
+    elements.get("schedule-enabled").checked = true;
+    await elements.get("schedule-form").listeners.get("submit")({ preventDefault() {} });
+    const createSchedMut = capturedMutations.find((m) => m.path === "/api/v1/schedules" && m.body?.id === "sched-hourly");
+    assert.ok(createSchedMut, "expected POST /api/v1/schedules");
+    assert.equal(createSchedMut.csrf, "csrf-m13-token");
+    assert.deepEqual(createSchedMut.body.repos, ["org/repo-a", "org/repo-b"]);
+
+    // Atomic Pause/Resume calls POST /api/v1/schedules/{id}/enabled without clobbering concurrent server edits.
+    const serverEditedSchedule = schedulesData.find((item) => item.id === "sched-hourly");
+    serverEditedSchedule.command = ["echo", "concurrently-edited-by-op2"];
+    const pauseBtn = findButtonByAttr(elements.get("schedules-list"), "data-schedule-toggle-id", "sched-hourly");
+    assert.equal(pauseBtn.textContent, "Pause");
+    await pauseBtn.listeners.get("click")();
+    assert.equal(capturedMutations.at(-1).path, "/api/v1/schedules/sched-hourly/enabled");
+    assert.equal(capturedMutations.at(-1).csrf, "csrf-m13-token");
+    assert.deepEqual(capturedMutations.at(-1).body, { enabled: false });
+    assert.deepEqual(
+      schedulesData.find((item) => item.id === "sched-hourly").command,
+      ["echo", "concurrently-edited-by-op2"],
+      "Pause must not overwrite another operator's concurrent schedule edit",
+    );
+    const resumeBtn = findButtonByAttr(elements.get("schedules-list"), "data-schedule-toggle-id", "sched-hourly");
+    assert.equal(resumeBtn.textContent, "Resume");
+
+    const delBtn = findButtonByAttr(elements.get("schedules-list"), "data-schedule-delete-id", "sched-hourly");
+    await delBtn.listeners.get("click")();
+    assert.equal(capturedMutations.at(-1).path, "/api/v1/schedules/sched-hourly");
+    assert.equal(capturedMutations.at(-1).method, "DELETE");
+    assert.equal(capturedMutations.at(-1).csrf, "csrf-m13-token");
+
+    // Regression (Finding 7): overlapping refreshAll started mid-runs-pagination with page 1's cursor
+    // must NOT overwrite page 2 after explicit Next commits.
+    const baseFetchM13 = globalThis.fetch;
+    let releaseP2Run;
+    const p2RunGate = new Promise((resolve) => { releaseP2Run = resolve; });
+    let releaseStaleP1Run;
+    const staleP1RunGate = new Promise((resolve) => { releaseStaleP1Run = resolve; });
+    let holdFirstP1 = true;
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (pathOf(s) === "/api/v1/runs" && (initOpts?.method ?? "GET").toUpperCase() === "GET") {
+        if (s.includes("cursor=cur-runs-p2")) {
+          await p2RunGate;
+        } else if (holdFirstP1) {
+          holdFirstP1 = false;
+          await staleP1RunGate;
+        }
+      }
+      return baseFetchM13(url, initOpts);
+    };
+    // Ensure we are on page 1, click Next (blocks on p2RunGate), then trigger refreshAll (captures page 1 cursor, blocks on staleP1RunGate).
+    elements.get("runs-next-btn").listeners.get("click")();
+    await nextTurn();
+    const staleRefresh = refreshAll(false);
+    await nextTurn();
+    releaseP2Run();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(elements.get("runs-page-info").textContent, "Page 2");
+    assert.match(JSON.stringify(elements.get("run-list").children), /run-p2-1/);
+    releaseStaleP1Run();
+    await staleRefresh;
+    assert.equal(elements.get("runs-page-info").textContent, "Page 2");
+    assert.match(JSON.stringify(elements.get("run-list").children), /run-p2-1/, "stale page-1 refresh must not overwrite page 2");
+    globalThis.fetch = baseFetchM13;
+
+    // Regression (Finding 8): explicit publication Next during a delayed /api/v1/auth/me in refreshAll
+    // must take precedence and never be discarded.
+    await elements.get("pub-scope-toggle").listeners.get("click")(); // back to Selected Run page 1
+    let releaseDelayedAuth;
+    const delayedAuthGate = new Promise((resolve) => { releaseDelayedAuth = resolve; });
+    let releaseDelayedPubP2;
+    const delayedPubP2Gate = new Promise((resolve) => { releaseDelayedPubP2 = resolve; });
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (pathOf(s) === "/api/v1/auth/me") {
+        await delayedAuthGate;
+      }
+      if (s.includes("cursor=cur-run-pubs-p2")) {
+        await delayedPubP2Gate;
+      }
+      return baseFetchM13(url, initOpts);
+    };
+    const delayedRefresh = refreshAll(false);
+    elements.get("pubs-next-btn").listeners.get("click")();
+    await nextTurn();
+    releaseDelayedAuth();
+    await delayedRefresh;
+    releaseDelayedPubP2();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(elements.get("pubs-page-info").textContent, "Page 2");
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-run-p2/);
+    globalThis.fetch = baseFetchM13;
+
+    // Regression (Round 2 Finding 4): background refreshAll (e.g. after worker drain completes)
+    // must NOT cancel an in-flight explicit publication Next navigation.
+    await elements.get("pub-scope-toggle").listeners.get("click")(); // -> All Runs page 1
+    await elements.get("pub-scope-toggle").listeners.get("click")(); // -> Selected Run page 1
+    let releasePubP2Nav;
+    const pubP2NavGate = new Promise((resolve) => { releasePubP2Nav = resolve; });
+    globalThis.fetch = async (url, initOpts) => {
+      const s = String(url);
+      if (s.includes("cursor=cur-run-pubs-p2")) {
+        await pubP2NavGate;
+      }
+      return baseFetchM13(url, initOpts);
+    };
+    elements.get("pubs-next-btn").listeners.get("click")();
+    await nextTurn();
+    await refreshAll(false);
+    releasePubP2Nav();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(elements.get("pubs-page-info").textContent, "Page 2");
+    assert.match(JSON.stringify(elements.get("publications-list").children), /pub-run-p2/);
+    globalThis.fetch = baseFetchM13;
+
+    // Regression (Round 2 Findings 5 & 6): delayed Launch Run response must preserve newer prompt edits,
+    // must not override an intervening run selection, and a pre-reset stale completion must not unlock
+    // a new session's in-flight launch request.
+    let releaseLaunch1;
+    const launch1Gate = new Promise((resolve) => { releaseLaunch1 = resolve; });
+    let releaseLaunch2;
+    const launch2Gate = new Promise((resolve) => { releaseLaunch2 = resolve; });
+    let launchCallCount = 0;
+    globalThis.fetch = async (url, initOpts) => {
+      const p = pathOf(url);
+      if (p === "/api/v1/runs" && (initOpts?.method ?? "GET").toUpperCase() === "POST") {
+        launchCallCount++;
+        const n = launchCallCount;
+        await (n === 1 ? launch1Gate : launch2Gate);
+      }
+      return baseFetchM13(url, initOpts);
+    };
+    elements.get("launch-run-repo").value = "org/repo";
+    elements.get("launch-run-command").value = "echo first";
+    elements.get("launch-run-prompt").value = "prompt-one";
+    const launch1Promise = elements.get("launch-run-form").listeners.get("submit")({ preventDefault() {} });
+    await nextTurn();
+    // User edits prompt and selects another run while launch 1 is in flight.
+    elements.get("launch-run-prompt").value = "next-draft-prompt";
+    await selectRun("run-p2-1", false);
+    releaseLaunch1();
+    await launch1Promise;
+    assert.equal(elements.get("launch-run-prompt").value, "next-draft-prompt", "newer prompt draft must not be erased");
+    assert.match(elements.get("active-run-title").textContent, /run-p2-1/, "intervening run selection must not be overridden");
+
+    // Stale launch completion across credential reset must not clear active lock for session 2's launch.
+    let releaseStaleLaunch;
+    const staleLaunchGate = new Promise((resolve) => { releaseStaleLaunch = resolve; });
+    let releaseSession2Launch;
+    const session2LaunchGate = new Promise((resolve) => { releaseSession2Launch = resolve; });
+    let crossSessCalls = 0;
+    globalThis.fetch = async (url, initOpts) => {
+      const p = pathOf(url);
+      if (p === "/api/v1/runs" && (initOpts?.method ?? "GET").toUpperCase() === "POST") {
+        crossSessCalls++;
+        const n = crossSessCalls;
+        await (n === 1 ? staleLaunchGate : session2LaunchGate);
+      }
+      return baseFetchM13(url, initOpts);
+    };
+    elements.get("launch-run-repo").value = "org/repo";
+    elements.get("launch-run-command").value = "echo old-sess";
+    const staleLaunchPromise = elements.get("launch-run-form").listeners.get("submit")({ preventDefault() {} });
+    await nextTurn();
+    resetDashboardState();
+    await refreshAll(false);
+    elements.get("launch-run-repo").value = "org/repo";
+    elements.get("launch-run-command").value = "echo new-sess";
+    const sess2LaunchPromise = elements.get("launch-run-form").listeners.get("submit")({ preventDefault() {} });
+    await nextTurn();
+    assert.equal(elements.get("launch-run-submit-btn").disabled, true);
+    releaseStaleLaunch();
+    await staleLaunchPromise;
+    assert.equal(elements.get("launch-run-submit-btn").disabled, true, "stale launch finally must not unlock session 2 submit button");
+    releaseSession2Launch();
+    await sess2LaunchPromise;
+    assert.equal(elements.get("launch-run-submit-btn").disabled, false);
+    globalThis.fetch = baseFetchM13;
+
+    // Regression (Round 2 Finding 8): older server returning a bare array to a filtered/cursor query fails closed.
+    globalThis.fetch = async (url, initOpts) => {
+      if (pathOf(url) === "/api/v1/runs" && (initOpts?.method ?? "GET").toUpperCase() === "GET") {
+        return { ok: true, status: 200, json: async () => [{ id: "unfiltered-legacy", mode: "craft", status: "running", repo: "org/other", harness: "exec", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" }] };
+      }
+      return baseFetchM13(url, initOpts);
+    };
+    await assert.rejects(() => listRunsPage({ limit: 10, status: "failed" }), /does not support run filtering/);
+    globalThis.fetch = baseFetchM13;
+
+    // Regression (Finding 9): resetDashboardState clears Launch Run and Schedule form drafts across logout/reauth.
+    elements.get("launch-run-repo").value = "org/secret-draft";
+    elements.get("launch-run-command").value = "echo draft";
+    elements.get("launch-run-prompt").value = "private prompt";
+    elements.get("launch-run-required-labels").value = "env=prod";
+    elements.get("launch-run-mode").value = "chore";
+    elements.get("schedule-id").value = "draft-sched";
+    elements.get("schedule-cron").value = "0 1 * * *";
+    elements.get("schedule-repos").value = "org/private";
+    elements.get("schedule-command").value = "echo sched";
+    elements.get("schedule-labels").value = "k=v";
+    elements.get("schedule-enabled").checked = false;
+    resetDashboardState();
+    assert.equal(elements.get("launch-run-repo").value, "");
+    assert.equal(elements.get("launch-run-command").value, "");
+    assert.equal(elements.get("launch-run-prompt").value, "");
+    assert.equal(elements.get("launch-run-required-labels").value, "");
+    assert.equal(elements.get("launch-run-mode").value, "craft");
+    assert.equal(elements.get("schedule-id").value, "");
+    assert.equal(elements.get("schedule-cron").value, "");
+    assert.equal(elements.get("schedule-repos").value, "");
+    assert.equal(elements.get("schedule-command").value, "");
+    assert.equal(elements.get("schedule-labels").value, "");
+    assert.equal(elements.get("schedule-enabled").checked, true);
+
+    // Demoting role to viewer immediately hides Launch Run, Schedule form, Worker Drain, and Schedule action buttons.
+    role = "viewer";
+    await refreshAll(false);
+    assert.equal(elements.get("launch-run-panel").hidden, true);
+    assert.equal(elements.get("launch-run-submit-btn").disabled, true);
+    assert.equal(elements.get("schedule-form").hidden, true);
+    assert.equal(elements.get("schedule-submit-btn").disabled, true);
+    assert.equal(findButtonByAttr(elements.get("workers-list"), "data-worker-drain-id", "wrk-1"), null);
+    assert.equal(findButtonByAttr(elements.get("schedules-list"), "data-schedule-toggle-id", "sched-nightly"), null);
+    assert.equal(findButtonByAttr(elements.get("schedules-list"), "data-schedule-delete-id", "sched-nightly"), null);
+
+    // Direct API helpers sanity check.
+    const runsPageDirect = await listRunsPage({ limit: 10, status: "failed", mode: "chore", repo: "org/alpha" });
+    assert.equal(runsPageDirect.runs[0].id, "run-filtered-1");
+    const pubsPageDirect = await listAllPublicationsPage({ limit: 10, cursor: "cur-all-pubs-p2" });
+    assert.equal(pubsPageDirect.publications[0].id, "pub-all-p2");
+    assert.equal(typeof createRuns, "function");
+    assert.equal(typeof upsertSchedule, "function");
+    assert.equal(typeof setScheduleEnabled, "function");
+    assert.equal(typeof deleteSchedule, "function");
+    assert.equal(typeof setWorkerDraining, "function");
+  } finally {
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
   }
 });

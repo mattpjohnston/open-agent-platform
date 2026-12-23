@@ -121,6 +121,41 @@ export function fetchHealth(token, signal) {
 export function listRuns(limit = 50, token, signal) {
     return apiFetch(`/api/v1/runs?limit=${encodeURIComponent(String(limit))}`, undefined, token, undefined, signal);
 }
+export async function listRunsPage(query = {}, token, signal) {
+    const params = new URLSearchParams();
+    params.set("limit", String(query.limit ?? 50));
+    params.set("paginated", "1");
+    if (query.status) {
+        params.set("status", query.status);
+    }
+    if (query.mode) {
+        params.set("mode", query.mode);
+    }
+    if (query.repo) {
+        params.set("repo", query.repo);
+    }
+    if (query.cursor) {
+        params.set("cursor", query.cursor);
+    }
+    const raw = await apiFetch(`/api/v1/runs?${params.toString()}`, undefined, token, undefined, signal);
+    if (Array.isArray(raw)) {
+        if (query.status || query.mode || query.repo || query.cursor) {
+            throw new Error("control server does not support run filtering or keyset pagination");
+        }
+        return { runs: raw, next_cursor: "", has_more: false };
+    }
+    return {
+        runs: Array.isArray(raw?.runs) ? raw.runs : [],
+        next_cursor: typeof raw?.next_cursor === "string" ? raw.next_cursor : "",
+        has_more: Boolean(raw?.has_more),
+    };
+}
+export function createRuns(req, token, csrfToken) {
+    return apiFetch("/api/v1/runs", {
+        method: "POST",
+        body: JSON.stringify(req),
+    }, token, csrfToken);
+}
 export function getRun(runId, token, signal) {
     return apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}`, undefined, token, undefined, signal);
 }
@@ -164,11 +199,32 @@ export async function cancelRun(runId, token, csrfToken) {
     };
 }
 export async function listRunPublications(runId, token, signal) {
+    const page = await listRunPublicationsPage(runId, {}, token, signal);
+    return page.publications;
+}
+export async function listRunPublicationsPage(runId, query = {}, token, signal) {
     const headers = new Headers();
     if (token) {
         headers.set("Authorization", `Bearer ${token}`);
     }
-    return fetchReadWithIdleTimeout(`/api/v1/runs/${encodeURIComponent(runId)}/publications`, { credentials: "same-origin", headers }, signal, "json", { value: [] });
+    const params = new URLSearchParams();
+    params.set("limit", String(query.limit ?? 20));
+    params.set("paginated", "1");
+    if (query.cursor) {
+        params.set("cursor", query.cursor);
+    }
+    const raw = await fetchReadWithIdleTimeout(`/api/v1/runs/${encodeURIComponent(runId)}/publications?${params.toString()}`, { credentials: "same-origin", headers }, signal, "json", { value: [] });
+    if (Array.isArray(raw)) {
+        if (query.cursor) {
+            throw new Error("control server does not support keyset publication pagination");
+        }
+        return { publications: raw, next_cursor: "", has_more: false };
+    }
+    return {
+        publications: Array.isArray(raw?.publications) ? raw.publications : [],
+        next_cursor: typeof raw?.next_cursor === "string" ? raw.next_cursor : "",
+        has_more: Boolean(raw?.has_more),
+    };
 }
 export function listGates(runId, token, signal) {
     const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
@@ -183,14 +239,58 @@ export function resolveGate(gateId, action, actor, note, token, csrfToken) {
         body: JSON.stringify({ actor, note }),
     }, token, csrfToken);
 }
-export function listAllPublications(token, signal) {
-    return apiFetch("/api/v1/publications", undefined, token, undefined, signal);
+export async function listAllPublications(token, signal) {
+    const page = await listAllPublicationsPage({}, token, signal);
+    return page.publications;
+}
+export async function listAllPublicationsPage(query = {}, token, signal) {
+    const params = new URLSearchParams();
+    params.set("limit", String(query.limit ?? 20));
+    params.set("paginated", "1");
+    if (query.cursor) {
+        params.set("cursor", query.cursor);
+    }
+    const raw = await apiFetch(`/api/v1/publications?${params.toString()}`, undefined, token, undefined, signal);
+    if (Array.isArray(raw)) {
+        if (query.cursor) {
+            throw new Error("control server does not support keyset publication pagination");
+        }
+        return { publications: raw, next_cursor: "", has_more: false };
+    }
+    return {
+        publications: Array.isArray(raw?.publications) ? raw.publications : [],
+        next_cursor: typeof raw?.next_cursor === "string" ? raw.next_cursor : "",
+        has_more: Boolean(raw?.has_more),
+    };
 }
 export function listSchedules(token, signal) {
     return apiFetch("/api/v1/schedules", undefined, token, undefined, signal);
 }
+export function upsertSchedule(sched, token, csrfToken) {
+    return apiFetch("/api/v1/schedules", {
+        method: "POST",
+        body: JSON.stringify(sched),
+    }, token, csrfToken);
+}
+export function deleteSchedule(scheduleId, token, csrfToken) {
+    return apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}`, {
+        method: "DELETE",
+    }, token, csrfToken);
+}
+export function setScheduleEnabled(scheduleId, enabled, token, csrfToken) {
+    return apiFetch(`/api/v1/schedules/${encodeURIComponent(scheduleId)}/enabled`, {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+    }, token, csrfToken);
+}
 export function listWorkers(token, signal) {
     return apiFetch("/api/v1/workers", undefined, token, undefined, signal);
+}
+export function setWorkerDraining(workerId, draining, token, csrfToken) {
+    const action = draining ? "drain" : "undrain";
+    return apiFetch(`/api/v1/workers/${encodeURIComponent(workerId)}/${action}`, {
+        method: "POST",
+    }, token, csrfToken);
 }
 export function listBenchmarks(runId, limit = 50, token, signal) {
     const params = new URLSearchParams();

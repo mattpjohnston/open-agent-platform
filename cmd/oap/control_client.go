@@ -128,6 +128,8 @@ func parseControlServerURL(serverURL, token string) (*url.URL, error) {
 	if strings.TrimSpace(token) != "" && base.Scheme == "http" && !isLoopbackHostname(base.Hostname()) {
 		return nil, security.AuthDeniedError("refusing to send bearer token over non-loopback plain http URL")
 	}
+	// Strip embedded userinfo so Go's HTTP client never transmits Basic auth credentials from URLs.
+	base.User = nil
 	base.RawQuery = ""
 	base.Fragment = ""
 	base.RawPath = ""

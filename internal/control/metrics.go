@@ -84,9 +84,13 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	workersOnline := len(s.workers)
+	workersDraining := 0
 	var workersActive, workersMax int64
 	workerOverflow := false
 	for _, wc := range s.workers {
+		if wc.info.Draining {
+			workersDraining++
+		}
 		var ok bool
 		var leased int64
 		for _, leaseID := range wc.assignedRuns {
@@ -127,6 +131,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	writeMetricHeader(&buf, "oap_workers_online", "Number of connected outbound workers.", "gauge")
 	fmt.Fprintf(&buf, "oap_workers_online %d\n", workersOnline)
+	writeMetricHeader(&buf, "oap_workers_draining", "Number of connected outbound workers currently draining.", "gauge")
+	fmt.Fprintf(&buf, "oap_workers_draining %d\n", workersDraining)
 	writeMetricHeader(&buf, "oap_workers_active_runs", "Sum of active leased runs assigned to connected workers.", "gauge")
 	fmt.Fprintf(&buf, "oap_workers_active_runs %d\n", workersActive)
 	writeMetricHeader(&buf, "oap_workers_max_concurrent", "Sum of declared concurrency slots across connected workers.", "gauge")

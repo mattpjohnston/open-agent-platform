@@ -60,6 +60,7 @@ type WorkerInfo struct {
 	ID              string            `json:"id"`
 	Labels          map[string]string `json:"labels,omitempty"`
 	Status          string            `json:"status"`
+	Draining        bool              `json:"draining,omitempty"`
 	ActiveRuns      int               `json:"active_runs"`
 	MaxConcurrent   int               `json:"max_concurrent"`
 	ConnectedAt     time.Time         `json:"connected_at"`

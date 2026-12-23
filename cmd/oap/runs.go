@@ -16,6 +16,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
@@ -26,6 +27,11 @@ type runsOptions struct {
 	serverURL string
 	tokenEnv  string
 	limit     int
+	status    string
+	mode      string
+	repo      string
+	cursor    string
+	paginated bool
 }
 
 type logsOptions struct {
@@ -81,31 +87,109 @@ func newRunsCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.serverURL, "server", "", "optional remote oap server URL")
 	cmd.Flags().StringVar(&opts.tokenEnv, "token-env", "", "optional host env var holding control API bearer token")
 	cmd.Flags().IntVar(&opts.limit, "limit", 20, "maximum number of runs to return")
+	cmd.Flags().StringVar(&opts.status, "status", "", "optional run status filter (pending|running|succeeded|failed|cancelled|blocked)")
+	cmd.Flags().StringVar(&opts.mode, "mode", "", "optional run mode filter (craft|chore)")
+	cmd.Flags().StringVar(&opts.repo, "repo", "", "optional exact repository filter")
+	cmd.Flags().StringVar(&opts.cursor, "cursor", "", "optional keyset pagination cursor from a previous page")
+	cmd.Flags().BoolVar(&opts.paginated, "paginated", false, "emit paginated JSON envelope ({runs, next_cursor, has_more}) when combined with --json")
 	return cmd
 }
 
 func runListRunsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runsOptions) error {
+	statusFilter := domain.RunStatus(strings.TrimSpace(opts.status))
+	if statusFilter != "" && !statusFilter.Valid() {
+		return security.InvalidInputError("invalid --status filter")
+	}
+	modeFilter := domain.RunMode(strings.TrimSpace(opts.mode))
+	if modeFilter != "" && !modeFilter.Valid() {
+		return security.InvalidInputError("invalid --mode filter")
+	}
+	repoFilter := strings.TrimSpace(opts.repo)
+	cursor := strings.TrimSpace(opts.cursor)
+	isRemote := strings.TrimSpace(opts.serverURL) != ""
+	useFilterOrCursor := statusFilter != "" || modeFilter != "" || repoFilter != "" || cursor != "" || opts.paginated
+
+	if opts.limit < 0 {
+		return security.InvalidInputError("invalid runs --limit (must be non-negative)")
+	}
+	if (isRemote || useFilterOrCursor) && opts.limit > 500 {
+		return security.InvalidInputError("invalid runs --limit (must be 1..500)")
+	}
+	if useFilterOrCursor && opts.limit == 0 {
+		opts.limit = 20
+	}
+
 	var (
-		runs []domain.Run
-		err  error
+		runs       []domain.Run
+		hasMore    bool
+		nextCursor string
+		err        error
 	)
-	if strings.TrimSpace(opts.serverURL) != "" {
+	if isRemote {
 		token, terr := readOptionalEnvToken(opts.tokenEnv)
 		if terr != nil {
 			return terr
 		}
-		apiPath := "/api/v1/runs"
-		if opts.limit > 0 {
-			apiPath += "?limit=" + strconv.Itoa(opts.limit)
+		q := url.Values{}
+		if opts.limit > 0 || cmd.Flags().Changed("limit") {
+			q.Set("limit", strconv.Itoa(opts.limit))
 		}
-		err = doControlRequest(cmd.Context(), opts.serverURL, token, http.MethodGet, apiPath, nil, &runs)
+		if statusFilter != "" {
+			q.Set("status", string(statusFilter))
+		}
+		if modeFilter != "" {
+			q.Set("mode", string(modeFilter))
+		}
+		if repoFilter != "" {
+			q.Set("repo", repoFilter)
+		}
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		apiPath := "/api/v1/runs"
+		if encoded := q.Encode(); encoded != "" {
+			apiPath += "?" + encoded
+		}
+		var hdrs http.Header
+		hdrs, err = doControlRequestWithHeaders(cmd.Context(), opts.serverURL, token, http.MethodGet, apiPath, nil, &runs)
+		if err == nil {
+			rawHasMore := strings.TrimSpace(hdrs.Get("X-OAP-Has-More"))
+			if useFilterOrCursor && rawHasMore == "" {
+				return security.InvalidInputError("remote control server does not support server-side run filtering or keyset pagination")
+			}
+			hasMore = strings.EqualFold(rawHasMore, "true")
+			nextCursor = strings.TrimSpace(hdrs.Get("X-OAP-Next-Cursor"))
+		}
 	} else {
 		st, serr := store.OpenSQLite(opts.stateDir, security.NewSecretBackstop())
 		if serr != nil {
 			return serr
 		}
 		defer func() { _ = st.Close() }()
-		runs, err = st.ListRuns(cmd.Context(), opts.limit)
+		if useFilterOrCursor || (opts.limit >= 1 && opts.limit <= 500) {
+			filter := store.RunFilter{
+				Status: statusFilter,
+				Mode:   modeFilter,
+				Repo:   repoFilter,
+				Limit:  opts.limit,
+			}
+			if cursor != "" {
+				ns, cid, cerr := control.DecodeKeysetCursor(cursor)
+				if cerr != nil {
+					return cerr
+				}
+				filter.HasCursor = true
+				filter.BeforeCreatedAtNs = ns
+				filter.BeforeID = cid
+			}
+			runs, hasMore, err = st.ListRunsPage(cmd.Context(), filter)
+			if err == nil && hasMore && len(runs) > 0 {
+				last := runs[len(runs)-1]
+				nextCursor = control.EncodeKeysetCursor(last.CreatedAt.UTC().UnixNano(), last.ID)
+			}
+		} else {
+			runs, err = st.ListRuns(cmd.Context(), opts.limit)
+		}
 	}
 	if err != nil {
 		return err
@@ -115,6 +199,13 @@ func runListRunsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runsOptions)
 	}
 
 	if rootOpts.jsonOutput {
+		if opts.paginated {
+			return writeJSON(cmd.OutOrStdout(), map[string]any{
+				"runs":        runs,
+				"next_cursor": nextCursor,
+				"has_more":    hasMore,
+			})
+		}
 		return writeJSON(cmd.OutOrStdout(), runs)
 	}
 
@@ -136,7 +227,13 @@ func runListRunsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runsOptions)
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			r.ID, r.Mode, r.Status, worker, runner, r.Harness, exitCol, r.CreatedAt.UTC().Format(time.RFC3339))
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if hasMore && nextCursor != "" {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "next_cursor: %s\n", nextCursor)
+	}
+	return nil
 }
 
 func newShowCmd(rootOpts *rootOptions) *cobra.Command {
@@ -460,15 +557,23 @@ func newLogsCmd(rootOpts *rootOptions) *cobra.Command {
 	return cmd
 }
 
-func formatTerminalEmptyLogNotice(run domain.Run) string {
-	if !run.Status.IsTerminal() || run.Status == domain.RunStatusSucceeded {
+func formatTerminalEmptyLogNotice(run domain.Run, afterSeq int64) string {
+	if !run.Status.IsTerminal() {
 		return ""
+	}
+	suffix := "no transcript events emitted"
+	if afterSeq > 0 {
+		suffix = fmt.Sprintf("no transcript events after seq %d", afterSeq)
+	}
+	statusPart := fmt.Sprintf("status=%s", run.Status)
+	if run.ExitCode != 0 {
+		statusPart = fmt.Sprintf("status=%s exit_code=%d", run.Status, run.ExitCode)
 	}
 	summary := strings.TrimSpace(run.Summary)
 	if summary != "" {
-		return fmt.Sprintf("run %s: status=%s (%s)\n", run.ID, run.Status, summary)
+		return fmt.Sprintf("run %s: %s (%s) — %s\n", run.ID, statusPart, summary, suffix)
 	}
-	return fmt.Sprintf("run %s: status=%s\n", run.ID, run.Status)
+	return fmt.Sprintf("run %s: %s — %s\n", run.ID, statusPart, suffix)
 }
 
 func runLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOptions, runID string) error {
@@ -561,7 +666,7 @@ func runLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOptions, run
 				emittedCount++
 			}
 			if !rootOpts.jsonOutput && found && emittedCount == 0 {
-				if notice := formatTerminalEmptyLogNotice(run); notice != "" {
+				if notice := formatTerminalEmptyLogNotice(run, opts.afterSeq); notice != "" {
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), notice)
 				}
 			}
@@ -609,7 +714,7 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 			printLogLine(cmd, ev)
 		}
 		if opts.follow && len(events) == 0 {
-			if notice := formatTerminalEmptyLogNotice(run); notice != "" {
+			if notice := formatTerminalEmptyLogNotice(run, opts.afterSeq); notice != "" {
 				_, _ = fmt.Fprint(cmd.OutOrStdout(), notice)
 			}
 		}
@@ -735,7 +840,7 @@ func runRemoteLogsCmd(cmd *cobra.Command, rootOpts *rootOptions, opts logsOption
 		}
 	}
 	if !rootOpts.jsonOutput && emittedCount == 0 {
-		if notice := formatTerminalEmptyLogNotice(run); notice != "" {
+		if notice := formatTerminalEmptyLogNotice(run, opts.afterSeq); notice != "" {
 			_, _ = fmt.Fprint(cmd.OutOrStdout(), notice)
 		}
 	}

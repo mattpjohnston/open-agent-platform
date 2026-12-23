@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 6
+	currentSQLiteSchemaVersion = 7
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -247,6 +247,17 @@ WHERE status='reserved' AND intent_digest != ''
 CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_res_active_intent
 	ON publish_reservations(intent_digest)
 	WHERE status='reserved' AND intent_digest != '';
+`
+
+	sqliteMigrationV7 = `
+CREATE TABLE IF NOT EXISTS worker_states (
+	worker_id TEXT PRIMARY KEY,
+	draining INTEGER NOT NULL DEFAULT 0,
+	updated_at_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_runs_status_created ON runs(status, created_at_ns DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_mode_created ON runs(mode, created_at_ns DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_repo_created ON runs(repo, created_at_ns DESC, id DESC);
 `
 )
 
@@ -691,6 +702,15 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 			return true, err
 		}
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 6`); err != nil {
+			return true, err
+		}
+		userVersion = 6
+	}
+	if userVersion < 7 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV7); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 7`); err != nil {
 			return true, err
 		}
 	}
@@ -1324,25 +1344,9 @@ func (s *SQLiteStore) SaveRunUsage(ctx context.Context, runID string, usage doma
 	return nil
 }
 
-// ListRuns returns runs ordered newest-first, optionally capped by limit (>0).
-func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, error) {
-	if s == nil || s.db == nil {
-		return nil, security.InvalidInputError("store is not initialized")
-	}
-	if limit < 0 {
-		return nil, security.InvalidInputError("list limit must be non-negative")
-	}
+const runSelectColumns = `id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json`
 
-	var rows *sql.Rows
-	var err error
-	if limit > 0 {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs ORDER BY created_at_ns DESC, id DESC`)
-	}
-	if err != nil {
-		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query runs")
-	}
+func (s *SQLiteStore) scanRunRows(rows *sql.Rows) ([]domain.Run, error) {
 	defer func() { _ = rows.Close() }()
 
 	var out []domain.Run
@@ -1360,6 +1364,108 @@ func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, er
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate runs")
 	}
 	return out, nil
+}
+
+// ListRuns returns runs ordered newest-first, optionally capped by limit (>0).
+func (s *SQLiteStore) ListRuns(ctx context.Context, limit int) ([]domain.Run, error) {
+	if s == nil || s.db == nil {
+		return nil, security.InvalidInputError("store is not initialized")
+	}
+	if limit < 0 {
+		return nil, security.InvalidInputError("list limit must be non-negative")
+	}
+
+	var rows *sql.Rows
+	var err error
+	if limit > 0 {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+runSelectColumns+` FROM runs ORDER BY created_at_ns DESC, id DESC LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `SELECT `+runSelectColumns+` FROM runs ORDER BY created_at_ns DESC, id DESC`)
+	}
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query runs")
+	}
+	return s.scanRunRows(rows)
+}
+
+// ListRunsPage returns one filtered, keyset-paginated slice of runs ordered newest-first
+// by immutable (created_at_ns DESC, id DESC) alongside hasMore.
+func (s *SQLiteStore) ListRunsPage(ctx context.Context, filter RunFilter) ([]domain.Run, bool, error) {
+	if s == nil || s.db == nil {
+		return nil, false, security.InvalidInputError("store is not initialized")
+	}
+	if filter.Limit < 1 || filter.Limit > 500 {
+		return nil, false, security.InvalidInputError("runs page limit must be between 1 and 500")
+	}
+	if filter.Status != "" && !filter.Status.Valid() {
+		return nil, false, security.InvalidInputError("invalid run status filter")
+	}
+	if filter.Mode != "" && !filter.Mode.Valid() {
+		return nil, false, security.InvalidInputError("invalid run mode filter")
+	}
+	repo := strings.TrimSpace(filter.Repo)
+	if repo != "" {
+		if len(repo) > 512 || strings.ContainsFunc(repo, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return nil, false, security.InvalidInputError("invalid run repo filter")
+		}
+		if err := s.backstop.Check([]byte(repo)); err != nil {
+			return nil, false, err
+		}
+	}
+	var beforeID string
+	if filter.HasCursor {
+		if filter.BeforeCreatedAtNs <= 0 {
+			return nil, false, security.InvalidInputError("invalid run cursor timestamp")
+		}
+		beforeID = strings.TrimSpace(filter.BeforeID)
+		if err := validateRunID(beforeID); err != nil {
+			return nil, false, security.InvalidInputError("invalid run cursor id")
+		}
+	}
+
+	var (
+		clauses []string
+		args    []any
+	)
+	if filter.Status != "" {
+		clauses = append(clauses, `status = ?`)
+		args = append(args, string(filter.Status))
+	}
+	if filter.Mode != "" {
+		clauses = append(clauses, `mode = ?`)
+		args = append(args, string(filter.Mode))
+	}
+	if repo != "" {
+		clauses = append(clauses, `repo = ?`)
+		args = append(args, repo)
+	}
+	if filter.HasCursor {
+		clauses = append(clauses, `(created_at_ns, id) < (?, ?)`)
+		args = append(args, filter.BeforeCreatedAtNs, beforeID)
+	}
+
+	var q strings.Builder
+	q.WriteString(`SELECT ` + runSelectColumns + ` FROM runs`)
+	if len(clauses) > 0 {
+		q.WriteString(` WHERE `)
+		q.WriteString(strings.Join(clauses, ` AND `))
+	}
+	q.WriteString(` ORDER BY created_at_ns DESC, id DESC LIMIT ?`)
+	args = append(args, filter.Limit+1)
+
+	rows, err := s.db.QueryContext(ctx, q.String(), args...)
+	if err != nil {
+		return nil, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query runs")
+	}
+	out, err := s.scanRunRows(rows)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > filter.Limit
+	if hasMore {
+		out = out[:filter.Limit]
+	}
+	return out, hasMore, nil
 }
 
 // AppendEvent checks ev against SecretBackstop, records it in SQLite, and appends

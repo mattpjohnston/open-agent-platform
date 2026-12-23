@@ -34,8 +34,9 @@ const (
 // execution containers (Dockerfile image builds run under the host Docker builder's
 // own cgroup/driver limits).
 type DockerRunner struct {
-	DefaultImage     string
-	ResourceCeilings domain.SandboxResourceCaps
+	DefaultImage        string
+	ResourceCeilings    domain.SandboxResourceCaps
+	IsolateProcessGroup bool
 }
 
 func appendDockerResourceCapArgs(args []string, caps domain.SandboxResourceCaps) []string {
@@ -444,6 +445,9 @@ func (d *DockerRunner) Exec(ctx context.Context, inst *Instance, req ExecRequest
 	}
 
 	cmd := exec.CommandContext(ctx, "docker", args...) //nolint:gosec // intentional docker exec wrapping in-container shim (2026-12-09)
+	if d.IsolateProcessGroup {
+		isolateChildProcessGroup(cmd)
+	}
 	cmd.Stdin = req.Stdin
 	cmd.Stdout = req.Stdout
 	cmd.Stderr = req.Stderr
@@ -506,12 +510,16 @@ func (d *DockerRunner) extractDiffAndVerifyState(ctx context.Context, inst *Inst
 }
 
 // Destroy tears down the container, removes ephemeral Phase-1 images, and cleans workspace snapshots.
-func (d *DockerRunner) Destroy(_ context.Context, inst *Instance) error {
+func (d *DockerRunner) Destroy(ctx context.Context, inst *Instance) error {
 	if inst == nil {
 		return nil
 	}
 	var errs []error
-	cleanCtx, cancel := context.WithTimeout(context.Background(), dockerDestroyTimeout)
+	baseCtx := ctx
+	if baseCtx == nil || baseCtx.Err() != nil {
+		baseCtx = context.Background()
+	}
+	cleanCtx, cancel := context.WithTimeout(baseCtx, dockerDestroyTimeout)
 	defer cancel()
 
 	if inst.ContainerID != "" {

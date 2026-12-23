@@ -86,6 +86,11 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 		{path: "/", wantCT: "text/html", needle: "workers-list"},
 		{path: "/", wantCT: "text/html", needle: "schedules-list"},
 		{path: "/", wantCT: "text/html", needle: "pub-scope-toggle"},
+		{path: "/", wantCT: "text/html", needle: "run-filter-form"},
+		{path: "/", wantCT: "text/html", needle: "launch-run-form"},
+		{path: "/", wantCT: "text/html", needle: "schedule-form"},
+		{path: "/", wantCT: "text/html", needle: "runs-next-btn"},
+		{path: "/", wantCT: "text/html", needle: "pubs-next-btn"},
 		{path: "/runs/run-1", wantCT: "text/html", needle: "active-run-title"},
 		{path: "/benchmarks/bench-1", wantCT: "text/html", needle: "bench-compare"},
 		{path: "/assets/styles.css", wantCT: "text/css", needle: "@font-face"},
@@ -95,8 +100,11 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/auth/me"},
 		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/benchmarks"},
 		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/schedules"},
+		{path: "/assets/api.js", wantCT: "application/javascript", needle: "setWorkerDraining"},
+		{path: "/assets/api.js", wantCT: "application/javascript", needle: "listRunsPage"},
 		{path: "/assets/app.js", wantCT: "application/javascript", needle: "selectBenchmark"},
 		{path: "/assets/app.js", wantCT: "application/javascript", needle: "resetDashboardState"},
+		{path: "/assets/app.js", wantCT: "application/javascript", needle: "parseCommandArgs"},
 	} {
 		greq, gerr := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+tc.path, nil)
 		if gerr != nil {

@@ -38,7 +38,11 @@ const (
 	maxCancelledLeaseCacheLen = 256
 	maxPendingWorkerEvents    = 2048
 	connectedBackpressureWait = 500 * time.Millisecond
+	forcedShutdownJobWait     = 7 * time.Second
+	forcedSandboxDestroyWait  = 5 * time.Second
 )
+
+var errWorkerForcedShutdown = errors.New("worker forced shutdown")
 
 // JobExecution represents a single running job managed on an outbound worker.
 type JobExecution interface {
@@ -62,6 +66,9 @@ type WorkerConfig struct {
 	MaxConcurrent     int
 	HeartbeatInterval time.Duration
 	ReconnectDelay    time.Duration
+	DrainTimeout      time.Duration
+	ExitOnDrain       bool
+	ForceStop         <-chan struct{}
 	Executor          JobExecutor
 	Backstop          *security.SecretBackstop
 	HTTPClient        *http.Client
@@ -101,19 +108,28 @@ type workerLease struct {
 // Worker connects outbound over WebSocket to ServerURL, executes jobs concurrently,
 // streams events & verified diffs back to the server, and relays incoming steer commands.
 type Worker struct {
-	cfg           WorkerConfig
-	wsURL         string
-	backstop      *security.SecretBackstop
-	sem           chan struct{}
-	jobsWG        sync.WaitGroup
-	outboxCh      chan struct{}
-	outboxSpaceCh chan struct{}
+	cfg                 WorkerConfig
+	wsURL               string
+	backstop            *security.SecretBackstop
+	sem                 chan struct{}
+	jobsWG              sync.WaitGroup
+	outboxCh            chan struct{}
+	outboxSpaceCh       chan struct{}
+	drainDoneCh         chan struct{}
+	serverDrainChangeCh chan struct{}
 
-	mu              sync.Mutex
-	connected       bool
-	leases          map[string]*workerLease
-	activeByRun     map[string]*workerLease
-	cancelledLeases map[string]time.Time
+	mu                  sync.Mutex
+	connected           bool
+	localDraining       bool
+	serverDraining      bool
+	serverDrainRev      int64
+	drainNotifyPending  bool
+	activeJobGoroutines int
+	inFlightRejects     int
+	pendingRejects      []WSMessage
+	leases              map[string]*workerLease
+	activeByRun         map[string]*workerLease
+	cancelledLeases     map[string]time.Time
 }
 
 // NewWorker validates cfg and constructs an outbound-only Worker (never listens on any port).
@@ -137,6 +153,9 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if cfg.ReconnectDelay <= 0 {
 		cfg.ReconnectDelay = defaultWorkerReconnect
 	}
+	if cfg.DrainTimeout < 0 {
+		return nil, security.InvalidInputError("worker drain timeout must be non-negative")
+	}
 	if cfg.Executor == nil {
 		return nil, security.InvalidInputError("worker job executor must not be nil")
 	}
@@ -146,16 +165,29 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	}
 
 	return &Worker{
-		cfg:             cfg,
-		wsURL:           wsURL,
-		backstop:        backstop,
-		sem:             make(chan struct{}, cfg.MaxConcurrent),
-		outboxCh:        make(chan struct{}, 1),
-		outboxSpaceCh:   make(chan struct{}, 1),
-		leases:          make(map[string]*workerLease),
-		activeByRun:     make(map[string]*workerLease),
-		cancelledLeases: make(map[string]time.Time),
+		cfg:                 cfg,
+		wsURL:               wsURL,
+		backstop:            backstop,
+		sem:                 make(chan struct{}, cfg.MaxConcurrent),
+		outboxCh:            make(chan struct{}, 1),
+		outboxSpaceCh:       make(chan struct{}, 1),
+		drainDoneCh:         make(chan struct{}, 1),
+		serverDrainChangeCh: make(chan struct{}, 1),
+		leases:              make(map[string]*workerLease),
+		activeByRun:         make(map[string]*workerLease),
+		cancelledLeases:     make(map[string]time.Time),
 	}, nil
+}
+
+func (w *Worker) isDrainCompleteLocked() bool {
+	return len(w.leases) == 0 && w.activeJobGoroutines == 0 && len(w.pendingRejects) == 0 && w.inFlightRejects == 0
+}
+
+func (w *Worker) signalDrainCheck() {
+	select {
+	case w.drainDoneCh <- struct{}{}:
+	default:
+	}
 }
 
 func workerLeaseKey(runID, leaseID string) string {
@@ -283,12 +315,28 @@ func (w *Worker) completeLease(lease *workerLease, res JobResult) {
 	w.signalOutbox()
 }
 
-func (w *Worker) drainOutboxBatch() []WSMessage {
+func (w *Worker) drainOutboxBatch() ([]WSMessage, int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	var msgs []WSMessage
+	if w.drainNotifyPending {
+		drainTrue := true
+		msgs = append(msgs, WSMessage{
+			Type:     wsMsgWorkerDrain,
+			Draining: &drainTrue,
+		})
+		w.drainNotifyPending = false
+	}
+	rejectCount := len(w.pendingRejects)
+	if rejectCount > 0 {
+		msgs = append(msgs, w.pendingRejects...)
+		w.pendingRejects = nil
+		w.inFlightRejects += rejectCount
+	}
+
 	if len(w.leases) == 0 {
-		return nil
+		return msgs, rejectCount
 	}
 	keys := make([]string, 0, len(w.leases))
 	for k := range w.leases {
@@ -296,7 +344,6 @@ func (w *Worker) drainOutboxBatch() []WSMessage {
 	}
 	sort.Strings(keys)
 
-	var msgs []WSMessage
 	for _, k := range keys {
 		l := w.leases[k]
 		if !l.resumed {
@@ -345,7 +392,7 @@ func (w *Worker) drainOutboxBatch() []WSMessage {
 			l.sentResult = true
 		}
 	}
-	return msgs
+	return msgs, rejectCount
 }
 
 func cancelledLeaseKey(runID, leaseID string) string {
@@ -460,19 +507,124 @@ func (w *Worker) dialHTTPClient() *http.Client {
 
 // Start maintains an outbound WebSocket session with the control server until ctx cancels.
 // In-flight jobs survive transient WebSocket disconnects and server restarts within the
-// server's lease grace window, and drain cleanly when ctx cancels.
+// server's lease grace window, and drain cleanly within DrainTimeout when ctx cancels.
 func (w *Worker) Start(ctx context.Context) error {
-	defer w.jobsWG.Wait()
+	runCtx, runCancel := context.WithCancelCause(context.Background())
+	stopCoord := make(chan struct{})
+	var forcedShutdown atomic.Bool
+	var coordWG sync.WaitGroup
+	coordWG.Add(1)
+	go func() {
+		defer coordWG.Done()
+		var cancelCause error
+		defer func() {
+			if cancelCause != nil {
+				forcedShutdown.Store(true)
+			}
+			runCancel(cancelCause)
+		}()
+
+		// Phase 1: wait for SIGTERM/SIGINT (ctx.Done), ForceStop, or --exit-on-drain completion.
+		// Server-initiated --exit-on-drain waits indefinitely for active leases to finish cleanly
+		// (never cancelling long-running Craft jobs after DrainTimeout) and automatically resumes
+		// if an operator undrains the worker before active leases finish.
+		for {
+			select {
+			case <-stopCoord:
+				return
+			case <-w.cfg.ForceStop:
+				cancelCause = errWorkerForcedShutdown
+				return
+			case <-w.serverDrainChangeCh:
+				if w.cfg.ExitOnDrain {
+					w.mu.Lock()
+					exitNow := w.serverDraining && w.isDrainCompleteLocked()
+					w.mu.Unlock()
+					if exitNow {
+						return
+					}
+				}
+			case <-w.drainDoneCh:
+				if w.cfg.ExitOnDrain {
+					w.mu.Lock()
+					exitNow := w.serverDraining && w.isDrainCompleteLocked()
+					w.mu.Unlock()
+					if exitNow {
+						return
+					}
+				}
+			case <-ctx.Done():
+				if w.cfg.DrainTimeout <= 0 {
+					cancelCause = errWorkerForcedShutdown
+					return
+				}
+				w.mu.Lock()
+				w.localDraining = true
+				w.drainNotifyPending = true
+				doneNow := w.isDrainCompleteLocked()
+				w.mu.Unlock()
+				if doneNow {
+					return
+				}
+				w.signalOutbox()
+
+				// Phase 2: signal-driven graceful drain bounded by DrainTimeout / ForceStop.
+				timer := time.NewTimer(w.cfg.DrainTimeout)
+				defer timer.Stop()
+				for {
+					select {
+					case <-stopCoord:
+						return
+					case <-w.cfg.ForceStop:
+						cancelCause = errWorkerForcedShutdown
+						return
+					case <-timer.C:
+						cancelCause = errWorkerForcedShutdown
+						return
+					case <-w.drainDoneCh:
+						w.mu.Lock()
+						done := w.isDrainCompleteLocked()
+						w.mu.Unlock()
+						if done {
+							return
+						}
+					}
+				}
+			}
+		}
+	}()
+
+	defer func() {
+		close(stopCoord)
+		coordWG.Wait()
+		if !forcedShutdown.Load() {
+			w.jobsWG.Wait()
+			return
+		}
+		// Bound forced shutdown so a hung executor or post-cancel cleanup cannot blow past
+		// DrainTimeout + systemd TimeoutStopSec.
+		jobsDone := make(chan struct{})
+		go func() {
+			w.jobsWG.Wait()
+			close(jobsDone)
+		}()
+		waitTimer := time.NewTimer(forcedShutdownJobWait)
+		defer waitTimer.Stop()
+		select {
+		case <-jobsDone:
+		case <-waitTimer.C:
+		}
+	}()
 
 	delay := w.cfg.ReconnectDelay
-	for ctx.Err() == nil {
-		connected, sessionErr := w.runSession(ctx)
+	for runCtx.Err() == nil {
+		connected, sessionErr := w.runSession(runCtx)
 		if sessionErr == nil || connected {
 			delay = w.cfg.ReconnectDelay
 		}
 		timer := time.NewTimer(delay)
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			timer.Stop()
 			return nil
 		case <-timer.C:
@@ -537,13 +689,28 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			activeRuns++
 		}
 	}
+	// Reset cached server-side drain state on every new WebSocket session so an offline
+	// undrain never leaves a reconnecting worker rejecting newly dispatched jobs; if the
+	// worker is still durably draining, the server pushes wsMsgWorkerDrain before dispatch.
+	w.serverDraining = false
+	w.serverDrainRev = 0
+	localDraining := w.localDraining
+	effectiveDraining := w.localDraining
+	w.drainNotifyPending = false
+	w.pendingRejects = nil
+	w.inFlightRejects = 0
 	w.mu.Unlock()
 	sort.Slice(claims, func(i, j int) bool { return claims[i].LeaseID < claims[j].LeaseID })
 
+	regStatus := "online"
+	if effectiveDraining {
+		regStatus = "draining"
+	}
 	info := domain.WorkerInfo{
 		ID:            w.cfg.ID,
 		Labels:        maps.Clone(w.cfg.Labels),
-		Status:        "online",
+		Status:        regStatus,
+		Draining:      localDraining,
 		ActiveRuns:    activeRuns,
 		MaxConcurrent: w.cfg.MaxConcurrent,
 		ConnectedAt:   time.Now().UTC(),
@@ -558,7 +725,11 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 
 	w.mu.Lock()
 	w.connected = true
+	drainCompleteNow := w.localDraining && w.isDrainCompleteLocked()
 	w.mu.Unlock()
+	if drainCompleteNow {
+		w.signalDrainCheck()
+	}
 	defer func() {
 		w.mu.Lock()
 		w.connected = false
@@ -579,11 +750,17 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			case now := <-ticker.C:
 				w.mu.Lock()
 				activeCount := len(w.leases)
+				hbLocalDraining := w.localDraining
+				hbStatus := "online"
+				if w.localDraining || w.serverDraining {
+					hbStatus = "draining"
+				}
 				w.mu.Unlock()
 				hb := domain.WorkerInfo{
 					ID:              w.cfg.ID,
 					Labels:          maps.Clone(w.cfg.Labels),
-					Status:          "online",
+					Status:          hbStatus,
+					Draining:        hbLocalDraining,
 					ActiveRuns:      activeCount,
 					MaxConcurrent:   w.cfg.MaxConcurrent,
 					LastHeartbeatAt: now.UTC(),
@@ -601,15 +778,32 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 		defer sessWG.Done()
 		flush := func() bool {
 			for {
-				batch := w.drainOutboxBatch()
+				batch, rejectCount := w.drainOutboxBatch()
 				if len(batch) == 0 {
 					return true
 				}
+				ok := true
 				for _, m := range batch {
 					if serr := sendMsg(m); serr != nil {
 						sessCancel()
-						return false
+						ok = false
+						break
 					}
+				}
+				if rejectCount > 0 {
+					w.mu.Lock()
+					w.inFlightRejects -= rejectCount
+					if w.inFlightRejects < 0 {
+						w.inFlightRejects = 0
+					}
+					drainDone := w.isDrainCompleteLocked()
+					w.mu.Unlock()
+					if drainDone {
+						w.signalDrainCheck()
+					}
+				}
+				if !ok {
+					return false
 				}
 			}
 		}
@@ -647,11 +841,32 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			continue
 		}
 		switch msg.Type {
+		case wsMsgWorkerDrain:
+			draining := true
+			if msg.Draining != nil {
+				draining = *msg.Draining
+			}
+			w.mu.Lock()
+			if msg.DrainRev > 0 && msg.DrainRev < w.serverDrainRev {
+				w.mu.Unlock()
+				continue
+			}
+			if msg.DrainRev > 0 {
+				w.serverDrainRev = msg.DrainRev
+			}
+			w.serverDraining = draining
+			w.mu.Unlock()
+			select {
+			case w.serverDrainChangeCh <- struct{}{}:
+			default:
+			}
+
 		case wsMsgLeaseResumeAck:
 			if msg.ResumeAck == nil {
 				continue
 			}
 			var toCancel []context.CancelFunc
+			var drainDone bool
 			w.mu.Lock()
 			for _, lid := range msg.ResumeAck.Accepted {
 				if l, ok := w.leases[lid]; ok {
@@ -686,9 +901,13 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 					}
 				}
 			}
+			drainDone = w.isDrainCompleteLocked()
 			w.mu.Unlock()
 			for _, fn := range toCancel {
 				fn()
+			}
+			if drainDone {
+				w.signalDrainCheck()
 			}
 			w.signalOutbox()
 
@@ -698,6 +917,7 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			}
 			key := workerLeaseKey(msg.Ack.RunID, msg.Ack.LeaseID)
 			freedSpace := false
+			drainDone := false
 			w.mu.Lock()
 			if l, ok := w.leases[key]; ok {
 				if msg.Ack.StartAcked && !l.startAcked {
@@ -728,11 +948,15 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 						delete(w.activeByRun, l.runID)
 					}
 					freedSpace = true
+					drainDone = w.isDrainCompleteLocked()
 				}
 			}
 			w.mu.Unlock()
 			if freedSpace {
 				w.signalOutboxSpace()
+			}
+			if drainDone {
+				w.signalDrainCheck()
 			}
 
 		case wsMsgJobAssign:
@@ -747,6 +971,17 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			jobCtx, jobCancel := context.WithCancel(workerCtx)
 			steerCh := make(chan domain.SteerMessage, 16)
 			w.mu.Lock()
+			if w.localDraining || w.serverDraining {
+				w.pendingRejects = append(w.pendingRejects, WSMessage{
+					Type:    wsMsgJobReject,
+					RunID:   job.RunID,
+					LeaseID: job.LeaseID,
+				})
+				w.mu.Unlock()
+				jobCancel()
+				w.signalOutbox()
+				continue
+			}
 			if w.consumePreCancelled(job.RunID, job.LeaseID) {
 				lease := &workerLease{
 					runID:   job.RunID,
@@ -788,10 +1023,20 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 			}
 			w.leases[key] = lease
 			w.activeByRun[job.RunID] = lease
+			w.activeJobGoroutines++
 			w.mu.Unlock()
 			w.jobsWG.Add(1)
 			go func() {
-				defer w.jobsWG.Done()
+				defer func() {
+					w.mu.Lock()
+					w.activeJobGoroutines--
+					done := w.isDrainCompleteLocked()
+					w.mu.Unlock()
+					if done {
+						w.signalDrainCheck()
+					}
+					w.jobsWG.Done()
+				}()
 				w.executeAssignedJob(jobCtx, lease, job)
 			}()
 
@@ -1518,8 +1763,15 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 		readUsage:     readUsage,
 		snapshot:      snapshot,
 	}
-	diffBaseCtx := context.WithoutCancel(jobRunCtx)
+	diffBaseCtx, diffBaseCancel := context.WithCancel(context.WithoutCancel(jobRunCtx))
+	stopForceWatch := context.AfterFunc(jobRunCtx, func() {
+		if errors.Is(context.Cause(jobRunCtx), errWorkerForcedShutdown) {
+			diffBaseCancel()
+		}
+	})
 	go func() {
+		defer stopForceWatch()
+		defer diffBaseCancel()
 		defer close(runDone)
 		defer close(eventsCh)
 		if src := adapter.Events(sess); src != nil {
@@ -1540,7 +1792,8 @@ func (e *LocalSandboxExecutor) StartJob(ctx context.Context, job QueuedJob) (Job
 			diffErr     error
 		)
 		willVerify := exitCode == 0 && waitErr == nil && execHandle.verifyCmd != ""
-		if !isLocalSecurityBlockErr(waitErr) {
+		forcedStop := jobRunCtx != nil && errors.Is(context.Cause(jobRunCtx), errWorkerForcedShutdown)
+		if !isLocalSecurityBlockErr(waitErr) && !forcedStop {
 			diffCtx, diffCancel := context.WithTimeout(diffBaseCtx, 30*time.Second)
 			patch, verifyState, diffErr = sandbox.ExtractDiffAndCaptureVerifyIntegrity(diffCtx, execHandle.runner, execHandle.inst, willVerify)
 			diffCancel()
@@ -1726,7 +1979,15 @@ func (l *localJobExec) Wait() (int, string, []byte, error) {
 	defer func() {
 		close(l.stopWatch)
 		<-l.watchDone
-		_ = l.runner.Destroy(context.Background(), l.inst)
+		destroyCtx := context.Background()
+		var destroyCancel context.CancelFunc
+		if l.runCtx != nil && errors.Is(context.Cause(l.runCtx), errWorkerForcedShutdown) {
+			destroyCtx, destroyCancel = context.WithTimeout(context.Background(), forcedSandboxDestroyWait)
+		}
+		_ = l.runner.Destroy(destroyCtx, l.inst)
+		if destroyCancel != nil {
+			destroyCancel()
+		}
 		if l.cleanupFunc != nil {
 			l.cleanupFunc()
 		}

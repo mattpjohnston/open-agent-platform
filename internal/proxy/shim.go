@@ -23,18 +23,19 @@ const defaultShimShutdownTimeout = 5 * time.Second
 
 // ShimConfig configures the in-container loopback-to-UDS HTTP/SSE forwarder and child execution.
 type ShimConfig struct {
-	SocketPath            string
-	ListenAddr            string
-	PlaceholderToken      string
-	Command               []string
-	Dir                   string
-	Env                   []string
-	Stdin                 io.Reader
-	Stdout                io.Writer
-	Stderr                io.Writer
-	ShutdownTimeout       time.Duration
-	ResponseHeaderTimeout time.Duration
-	OnReady               func(boundAddr string)
+	SocketPath              string
+	ListenAddr              string
+	PlaceholderToken        string
+	Command                 []string
+	Dir                     string
+	Env                     []string
+	Stdin                   io.Reader
+	Stdout                  io.Writer
+	Stderr                  io.Writer
+	ShutdownTimeout         time.Duration
+	ResponseHeaderTimeout   time.Duration
+	DisableSignalForwarding bool
+	OnReady                 func(boundAddr string)
 }
 
 // ValidateLoopbackListenAddr verifies addr binds strictly to a loopback IP literal and valid port.
@@ -184,8 +185,11 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 		}
 	}
 
-	sigCh := make(chan os.Signal, 8)
-	signal.Notify(sigCh, forwardedShimSignals...)
+	var sigCh chan os.Signal
+	if !cfg.DisableSignalForwarding {
+		sigCh = make(chan os.Signal, 8)
+		signal.Notify(sigCh, forwardedShimSignals...)
+	}
 
 	boundAddr := ln.Addr().String()
 	if cfg.OnReady != nil {
@@ -210,7 +214,9 @@ func RunShim(ctx context.Context, cfg ShimConfig) (int, error) {
 	configureChildProcessGroup(cmd)
 
 	if startErr := cmd.Start(); startErr != nil {
-		signal.Stop(sigCh)
+		if sigCh != nil {
+			signal.Stop(sigCh)
+		}
 		cmdKill()
 		stopServer()
 		return 1, security.InvalidInputError("shim failed to start child command")
@@ -252,7 +258,9 @@ waitLoop:
 	if cancelTimer != nil {
 		cancelTimer.Stop()
 	}
-	signal.Stop(sigCh)
+	if sigCh != nil {
+		signal.Stop(sigCh)
+	}
 	killChildProcessGroup(cmd)
 	cmdKill()
 	stopServer()

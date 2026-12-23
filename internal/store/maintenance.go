@@ -38,6 +38,7 @@ var requiredSQLiteTablesV5 = []string{
 	"schedules",
 	"steer_messages",
 	"webhook_deliveries",
+	"worker_states",
 }
 
 var requiredSQLiteColumnsV6 = map[string][]string{
@@ -102,6 +103,9 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 	},
 	"webhook_deliveries": {
 		"source", "delivery_id", "received_at_ns",
+	},
+	"worker_states": {
+		"worker_id", "draining", "updated_at_ns",
 	},
 }
 

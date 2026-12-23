@@ -64,10 +64,64 @@ export interface WorkerRecord {
   id: string;
   labels?: Record<string, string>;
   status: string;
+  draining?: boolean;
   active_runs: number;
   max_concurrent: number;
   connected_at: string;
   last_heartbeat_at: string;
+}
+
+export interface RunsPageQuery {
+  limit?: number;
+  cursor?: string;
+  status?: string;
+  mode?: string;
+  repo?: string;
+}
+
+export interface RunsPageRecord {
+  runs: RunRecord[];
+  next_cursor: string;
+  has_more: boolean;
+}
+
+export interface PublicationsPageQuery {
+  limit?: number;
+  cursor?: string;
+}
+
+export interface PublicationsPageRecord {
+  publications: PublicationRecord[];
+  next_cursor: string;
+  has_more: boolean;
+}
+
+export interface CreateRunsRequest {
+  repos: string[];
+  mode: "craft" | "chore";
+  harness: string;
+  command: string[];
+  prompt?: string;
+  required_labels?: Record<string, string>;
+  labels?: Record<string, string>;
+  trigger_source?: string;
+}
+
+export interface CreateRunsResponse {
+  run?: RunRecord;
+  batch_id?: string;
+  runs: RunRecord[];
+}
+
+export interface UpsertScheduleRequest {
+  id: string;
+  cron: string;
+  repos: string[];
+  mode: "chore";
+  harness: string;
+  command: string[];
+  labels?: Record<string, string>;
+  enabled: boolean;
 }
 
 export interface QueueStatsRecord {
@@ -79,6 +133,7 @@ export interface HealthRecord {
   status: string;
   queue: QueueStatsRecord;
   workers_online: number;
+  workers_draining?: number;
 }
 
 export interface ScorerResultRecord {
@@ -311,6 +366,48 @@ export function listRuns(limit = 50, token?: string, signal?: AbortSignal): Prom
   return apiFetch<RunRecord[]>(`/api/v1/runs?limit=${encodeURIComponent(String(limit))}`, undefined, token, undefined, signal);
 }
 
+export async function listRunsPage(query: RunsPageQuery = {}, token?: string, signal?: AbortSignal): Promise<RunsPageRecord> {
+  const params = new URLSearchParams();
+  params.set("limit", String(query.limit ?? 50));
+  params.set("paginated", "1");
+  if (query.status) {
+    params.set("status", query.status);
+  }
+  if (query.mode) {
+    params.set("mode", query.mode);
+  }
+  if (query.repo) {
+    params.set("repo", query.repo);
+  }
+  if (query.cursor) {
+    params.set("cursor", query.cursor);
+  }
+  const raw = await apiFetch<RunRecord[] | Partial<RunsPageRecord>>(`/api/v1/runs?${params.toString()}`, undefined, token, undefined, signal);
+  if (Array.isArray(raw)) {
+    if (query.status || query.mode || query.repo || query.cursor) {
+      throw new Error("control server does not support run filtering or keyset pagination");
+    }
+    return { runs: raw, next_cursor: "", has_more: false };
+  }
+  return {
+    runs: Array.isArray(raw?.runs) ? raw.runs : [],
+    next_cursor: typeof raw?.next_cursor === "string" ? raw.next_cursor : "",
+    has_more: Boolean(raw?.has_more),
+  };
+}
+
+export function createRuns(req: CreateRunsRequest, token?: string, csrfToken?: string): Promise<CreateRunsResponse> {
+  return apiFetch<CreateRunsResponse>(
+    "/api/v1/runs",
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+    token,
+    csrfToken,
+  );
+}
+
 export function getRun(runId: string, token?: string, signal?: AbortSignal): Promise<RunRecord> {
   return apiFetch<RunRecord>(`/api/v1/runs/${encodeURIComponent(runId)}`, undefined, token, undefined, signal);
 }
@@ -382,17 +479,44 @@ export async function cancelRun(runId: string, token?: string, csrfToken?: strin
 }
 
 export async function listRunPublications(runId: string, token?: string, signal?: AbortSignal): Promise<PublicationRecord[]> {
+  const page = await listRunPublicationsPage(runId, {}, token, signal);
+  return page.publications;
+}
+
+export async function listRunPublicationsPage(
+  runId: string,
+  query: PublicationsPageQuery = {},
+  token?: string,
+  signal?: AbortSignal,
+): Promise<PublicationsPageRecord> {
   const headers = new Headers();
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  return fetchReadWithIdleTimeout<PublicationRecord[]>(
-    `/api/v1/runs/${encodeURIComponent(runId)}/publications`,
+  const params = new URLSearchParams();
+  params.set("limit", String(query.limit ?? 20));
+  params.set("paginated", "1");
+  if (query.cursor) {
+    params.set("cursor", query.cursor);
+  }
+  const raw = await fetchReadWithIdleTimeout<PublicationRecord[] | Partial<PublicationsPageRecord>>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/publications?${params.toString()}`,
     { credentials: "same-origin", headers },
     signal,
     "json",
     { value: [] },
   );
+  if (Array.isArray(raw)) {
+    if (query.cursor) {
+      throw new Error("control server does not support keyset publication pagination");
+    }
+    return { publications: raw, next_cursor: "", has_more: false };
+  }
+  return {
+    publications: Array.isArray(raw?.publications) ? raw.publications : [],
+    next_cursor: typeof raw?.next_cursor === "string" ? raw.next_cursor : "",
+    has_more: Boolean(raw?.has_more),
+  };
 }
 
 export function listGates(runId?: string, token?: string, signal?: AbortSignal): Promise<GateRecord[]> {
@@ -423,16 +547,100 @@ export function resolveGate(
   );
 }
 
-export function listAllPublications(token?: string, signal?: AbortSignal): Promise<PublicationRecord[]> {
-  return apiFetch<PublicationRecord[]>("/api/v1/publications", undefined, token, undefined, signal);
+export async function listAllPublications(token?: string, signal?: AbortSignal): Promise<PublicationRecord[]> {
+  const page = await listAllPublicationsPage({}, token, signal);
+  return page.publications;
+}
+
+export async function listAllPublicationsPage(
+  query: PublicationsPageQuery = {},
+  token?: string,
+  signal?: AbortSignal,
+): Promise<PublicationsPageRecord> {
+  const params = new URLSearchParams();
+  params.set("limit", String(query.limit ?? 20));
+  params.set("paginated", "1");
+  if (query.cursor) {
+    params.set("cursor", query.cursor);
+  }
+  const raw = await apiFetch<PublicationRecord[] | Partial<PublicationsPageRecord>>(
+    `/api/v1/publications?${params.toString()}`,
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+  if (Array.isArray(raw)) {
+    if (query.cursor) {
+      throw new Error("control server does not support keyset publication pagination");
+    }
+    return { publications: raw, next_cursor: "", has_more: false };
+  }
+  return {
+    publications: Array.isArray(raw?.publications) ? raw.publications : [],
+    next_cursor: typeof raw?.next_cursor === "string" ? raw.next_cursor : "",
+    has_more: Boolean(raw?.has_more),
+  };
 }
 
 export function listSchedules(token?: string, signal?: AbortSignal): Promise<ScheduleRecord[]> {
   return apiFetch<ScheduleRecord[]>("/api/v1/schedules", undefined, token, undefined, signal);
 }
 
+export function upsertSchedule(sched: UpsertScheduleRequest, token?: string, csrfToken?: string): Promise<ScheduleRecord> {
+  return apiFetch<ScheduleRecord>(
+    "/api/v1/schedules",
+    {
+      method: "POST",
+      body: JSON.stringify(sched),
+    },
+    token,
+    csrfToken,
+  );
+}
+
+export function deleteSchedule(scheduleId: string, token?: string, csrfToken?: string): Promise<{ deleted: string }> {
+  return apiFetch<{ deleted: string }>(
+    `/api/v1/schedules/${encodeURIComponent(scheduleId)}`,
+    {
+      method: "DELETE",
+    },
+    token,
+    csrfToken,
+  );
+}
+
+export function setScheduleEnabled(
+  scheduleId: string,
+  enabled: boolean,
+  token?: string,
+  csrfToken?: string,
+): Promise<ScheduleRecord> {
+  return apiFetch<ScheduleRecord>(
+    `/api/v1/schedules/${encodeURIComponent(scheduleId)}/enabled`,
+    {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    },
+    token,
+    csrfToken,
+  );
+}
+
 export function listWorkers(token?: string, signal?: AbortSignal): Promise<WorkerRecord[]> {
   return apiFetch<WorkerRecord[]>("/api/v1/workers", undefined, token, undefined, signal);
+}
+
+export function setWorkerDraining(workerId: string, draining: boolean, token?: string, csrfToken?: string): Promise<WorkerRecord> {
+  const action = draining ? "drain" : "undrain";
+  return apiFetch<WorkerRecord>(
+    `/api/v1/workers/${encodeURIComponent(workerId)}/${action}`,
+    {
+      method: "POST",
+    },
+    token,
+    csrfToken,
+  );
 }
 
 export function listBenchmarks(runId?: string, limit = 50, token?: string, signal?: AbortSignal): Promise<BenchReportRecord[]> {

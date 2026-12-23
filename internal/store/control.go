@@ -120,6 +120,51 @@ ON CONFLICT(id) DO UPDATE SET
 	return nil
 }
 
+// SetScheduleEnabled atomically updates only the enabled state of an existing schedule
+// without overwriting concurrent edits or resurrecting a deleted schedule.
+func (s *SQLiteStore) SetScheduleEnabled(ctx context.Context, scheduleID string, enabled bool) (domain.Schedule, bool, error) {
+	if s == nil || s.db == nil {
+		return domain.Schedule{}, false, security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewScheduleID(scheduleID); err != nil {
+		return domain.Schedule{}, false, security.InvalidInputError("invalid schedule id")
+	}
+	var enabledInt int
+	if enabled {
+		enabledInt = 1
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return domain.Schedule{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin schedule toggle transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `UPDATE schedules SET enabled=? WHERE id=?`, enabledInt, scheduleID)
+	if err != nil {
+		return domain.Schedule{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update schedule enabled state")
+	}
+	affected, err := res.RowsAffected()
+	if err != nil || affected == 0 {
+		return domain.Schedule{}, false, nil
+	}
+	const selQ = `SELECT id, cron, repos_json, mode, harness, command_json, labels_json, enabled, last_run_at_ns, created_at_ns FROM schedules WHERE id=?`
+	sched, err := scanSchedule(tx.QueryRowContext(ctx, selQ, scheduleID))
+	if err != nil {
+		return domain.Schedule{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read updated schedule record")
+	}
+	if _, _, _, serr := s.checkScheduleSecrets(sched); serr != nil {
+		return domain.Schedule{}, false, serr
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.Schedule{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit schedule toggle")
+	}
+	return sched, true, nil
+}
+
 // GetSchedule fetches one recurring schedule by ID, checking secrets on read.
 func (s *SQLiteStore) GetSchedule(ctx context.Context, scheduleID string) (domain.Schedule, bool, error) {
 	if s == nil || s.db == nil {
@@ -2323,4 +2368,108 @@ func (s *SQLiteStore) ArmUnboundedLeases(ctx context.Context, expiresAt time.Tim
 // used when inbound worker frames are rejected by SecretBackstop.
 func (s *SQLiteStore) BlockLeasedRun(ctx context.Context, runID, workerID, leaseID, summary string, at time.Time) error {
 	return s.CompleteLeasedJob(ctx, runID, workerID, leaseID, domain.RunStatusBlocked, 1, summary, nil, nil, nil, at)
+}
+
+// RecordWorkerSeen records that workerID registered with the control server without clearing
+// any persisted operator drain flag, and returns the current durable draining state.
+func (s *SQLiteStore) RecordWorkerSeen(ctx context.Context, workerID string, at time.Time) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewWorkerID(workerID); err != nil {
+		return false, security.InvalidInputError("invalid worker id")
+	}
+	if _, err := s.checkFieldsAndMapSecrets([]string{workerID}, nil); err != nil {
+		return false, err
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	atNs := at.UTC().UnixNano()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin worker state transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO worker_states (worker_id, draining, updated_at_ns) VALUES (?, 0, ?)
+ON CONFLICT(worker_id) DO UPDATE SET updated_at_ns=excluded.updated_at_ns`,
+		workerID, atNs,
+	); err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot record worker state")
+	}
+	var drainingInt int
+	if err := tx.QueryRowContext(ctx, `SELECT draining FROM worker_states WHERE worker_id=?`, workerID).Scan(&drainingInt); err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read worker drain state")
+	}
+	if err := tx.Commit(); err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit worker state")
+	}
+	return drainingInt != 0, nil
+}
+
+// SetWorkerDraining updates the durable operator drain flag for workerID. When createIfMissing
+// is false and workerID has never registered, it returns (false, nil) without inserting a row.
+func (s *SQLiteStore) SetWorkerDraining(ctx context.Context, workerID string, draining bool, createIfMissing bool, at time.Time) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, security.InvalidInputError("store is not initialized")
+	}
+	if _, err := domain.NewWorkerID(workerID); err != nil {
+		return false, security.InvalidInputError("invalid worker id")
+	}
+	if _, err := s.checkFieldsAndMapSecrets([]string{workerID}, nil); err != nil {
+		return false, err
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	atNs := at.UTC().UnixNano()
+	drainInt := boolToInt(draining)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin worker drain update")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if createIfMissing {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO worker_states (worker_id, draining, updated_at_ns) VALUES (?, ?, ?)
+ON CONFLICT(worker_id) DO UPDATE SET draining=excluded.draining, updated_at_ns=excluded.updated_at_ns`,
+			workerID, drainInt, atNs,
+		); err != nil {
+			return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot upsert worker drain state")
+		}
+		if err := tx.Commit(); err != nil {
+			return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit worker drain state")
+		}
+		return true, nil
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE worker_states SET draining=?, updated_at_ns=? WHERE worker_id=?`,
+		drainInt, atNs, workerID,
+	)
+	if err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot update worker drain state")
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot inspect worker drain update")
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit worker drain update")
+	}
+	return true, nil
 }

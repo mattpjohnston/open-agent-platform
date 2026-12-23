@@ -15,7 +15,9 @@ import (
 // DirectRunner executes commands in an isolated host workspace snapshot via
 // proxy.RunShim (stripping host credentials and forwarding loopback traffic to the
 // host UDS proxy) and extracts verified host diffs.
-type DirectRunner struct{}
+type DirectRunner struct {
+	DisableSignalForwarding bool
+}
 
 // Name returns the built-in runner identifier "direct".
 func (d *DirectRunner) Name() string {
@@ -170,15 +172,16 @@ func (d *DirectRunner) Exec(ctx context.Context, inst *Instance, req ExecRequest
 	}
 
 	return proxy.RunShim(ctx, proxy.ShimConfig{
-		SocketPath:       inst.Prepared.ProxySocketPath,
-		ListenAddr:       "127.0.0.1:0",
-		PlaceholderToken: inst.Prepared.PlaceholderToken,
-		Command:          req.Argv,
-		Dir:              execDir,
-		Env:              envList,
-		Stdin:            req.Stdin,
-		Stdout:           req.Stdout,
-		Stderr:           req.Stderr,
+		SocketPath:              inst.Prepared.ProxySocketPath,
+		ListenAddr:              "127.0.0.1:0",
+		PlaceholderToken:        inst.Prepared.PlaceholderToken,
+		Command:                 req.Argv,
+		Dir:                     execDir,
+		Env:                     envList,
+		Stdin:                   req.Stdin,
+		Stdout:                  req.Stdout,
+		Stderr:                  req.Stderr,
+		DisableSignalForwarding: d.DisableSignalForwarding,
 	})
 }
 

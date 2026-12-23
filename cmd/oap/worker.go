@@ -36,6 +36,8 @@ type workerOptions struct {
 	configPath        string
 	placeholderToken  string
 	heartbeatInterval time.Duration
+	drainTimeout      time.Duration
+	exitOnDrain       bool
 	choreTimeout      time.Duration
 	choreMaxRequests  int
 	choreMaxSpendUSD  float64
@@ -73,6 +75,8 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.configPath, "config", "", "optional YAML provider & MCP config file (oap.yaml)")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "container placeholder token")
 	cmd.Flags().DurationVar(&opts.heartbeatInterval, "heartbeat-interval", 10*time.Second, "worker heartbeat interval (max 10s)")
+	cmd.Flags().DurationVar(&opts.drainTimeout, "drain-timeout", 30*time.Second, "bounded graceful drain window on SIGTERM/SIGINT before cancelling remaining leases")
+	cmd.Flags().BoolVar(&opts.exitOnDrain, "exit-on-drain", false, "exit cleanly once active leases finish after server-initiated drain")
 	cmd.Flags().DurationVar(&opts.choreTimeout, "chore-timeout", 0, "optional chore-mode wall duration limit (0 = default 10m; Craft Mode remains unlimited)")
 	cmd.Flags().IntVar(&opts.choreMaxRequests, "chore-max-requests", 0, "optional chore-mode request count limit (0 = default 200; Craft Mode remains unlimited)")
 	cmd.Flags().Float64Var(&opts.choreMaxSpendUSD, "chore-max-spend-usd", 0, "optional chore-mode estimated USD spend cap (0 = unset; Craft Mode remains unlimited)")
@@ -100,6 +104,9 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	if _, err := domain.ChorePolicy(opts.choreTimeout, opts.choreMaxRequests, opts.choreMaxSpendUSD); err != nil {
 		return security.InvalidInputError("invalid worker chore limits")
 	}
+	if opts.drainTimeout < 0 {
+		return security.InvalidInputError("worker --drain-timeout must be non-negative")
+	}
 
 	var (
 		runner  sandbox.Runner
@@ -107,7 +114,11 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 	)
 	switch strings.TrimSpace(opts.runnerName) {
 	case "docker", "":
-		runner = &sandbox.DockerRunner{DefaultImage: "alpine:latest", ResourceCeilings: hostCeilings}
+		runner = &sandbox.DockerRunner{
+			DefaultImage:        "alpine:latest",
+			ResourceCeilings:    hostCeilings,
+			IsolateProcessGroup: true,
+		}
 		shimBin, err = proxy.ResolveCurrentContainerShimPath()
 		if err != nil {
 			return err
@@ -116,7 +127,7 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 			return security.InvalidInputError("container shim binary not found on host")
 		}
 	case "direct":
-		runner = &sandbox.DirectRunner{}
+		runner = &sandbox.DirectRunner{DisableSignalForwarding: true}
 	default:
 		return security.InvalidInputError("worker --runner must be docker or direct")
 	}
@@ -154,6 +165,7 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 		}
 	}
 
+	forceStop := make(chan struct{})
 	worker, err := control.NewWorker(control.WorkerConfig{
 		ID:                opts.id,
 		ServerURL:         opts.serverURL,
@@ -161,6 +173,9 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 		Labels:            labelMap,
 		MaxConcurrent:     opts.maxConcurrent,
 		HeartbeatInterval: opts.heartbeatInterval,
+		DrainTimeout:      opts.drainTimeout,
+		ExitOnDrain:       opts.exitOnDrain,
+		ForceStop:         forceStop,
 		Backstop:          backstop,
 		Executor: &control.LocalSandboxExecutor{
 			WorkRoot:         opts.workRoot,
@@ -196,9 +211,30 @@ func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions)
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "oap worker %s connecting outbound to %s (0 inbound ports)\n", opts.id, opts.serverURL)
 	}
 
-	sigCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return worker.Start(sigCtx)
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	runCtx, runCancel := context.WithCancel(cmd.Context())
+	defer runCancel()
+
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-sigCh:
+			runCancel()
+		case <-done:
+			return
+		}
+		select {
+		case <-sigCh:
+			close(forceStop)
+		case <-done:
+		}
+	}()
+	defer close(done)
+
+	return worker.Start(runCtx)
 }
 
 func validateReachableUnixSocket(ctx context.Context, sockPath string) error {
@@ -255,16 +291,17 @@ func startWorkerJobProxy(
 
 	if useSELinux {
 		return startSELinuxProxySubprocess(ctx, selinuxProxySpec{
-			configPath:       configPath,
-			upstreamSock:     upstreamSock,
-			providerKinds:    providerKinds,
-			placeholderToken: spec.PlaceholderToken,
-			usageOutPath:     spec.UsageOutPath,
-			choreMode:        spec.Mode == domain.RunModeChore,
-			maxDuration:      spec.ChoreTimeout,
-			maxRequests:      spec.ChoreMaxRequests,
-			maxSpendUSD:      spec.ChoreMaxSpendUSD,
-			canary:           spec.Canary,
+			configPath:          configPath,
+			upstreamSock:        upstreamSock,
+			providerKinds:       providerKinds,
+			placeholderToken:    spec.PlaceholderToken,
+			usageOutPath:        spec.UsageOutPath,
+			choreMode:           spec.Mode == domain.RunModeChore,
+			maxDuration:         spec.ChoreTimeout,
+			maxRequests:         spec.ChoreMaxRequests,
+			maxSpendUSD:         spec.ChoreMaxSpendUSD,
+			canary:              spec.Canary,
+			isolateProcessGroup: true,
 		}, sockDir, sockPath)
 	}
 

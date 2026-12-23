@@ -17,6 +17,17 @@ type GateFilter struct {
 	Limit    int
 }
 
+// RunFilter narrows keyset-paginated run queries by status, mode, repo, and cursor.
+type RunFilter struct {
+	Status            domain.RunStatus
+	Mode              domain.RunMode
+	Repo              string
+	Limit             int
+	HasCursor         bool
+	BeforeCreatedAtNs int64
+	BeforeID          string
+}
+
 // GateReservationExclusion identifies an unexpired reservation held by a recovering
 // publication so Chore gate admission does not double-count that publication's own slot.
 type GateReservationExclusion struct {
@@ -63,6 +74,7 @@ type Store interface {
 	SaveRunUsage(ctx context.Context, runID string, usage domain.UsageSummary) error
 	GetRun(ctx context.Context, runID string) (domain.Run, bool, error)
 	ListRuns(ctx context.Context, limit int) ([]domain.Run, error)
+	ListRunsPage(ctx context.Context, filter RunFilter) ([]domain.Run, bool, error)
 	AppendEvent(ctx context.Context, event domain.Event) error
 	ListEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.Event, error)
 	ListEventsPage(ctx context.Context, runID string, afterSeq int64, limit int) ([]domain.Event, error)
@@ -89,9 +101,11 @@ type Store interface {
 	GetPublicationByIntent(ctx context.Context, intentDigest string) (domain.Publication, bool, error)
 	ListPublications(ctx context.Context, runID string) ([]domain.Publication, error)
 	ListPublicationsPage(ctx context.Context, runID string, limit int, hasCursor bool, beforeCreatedAtNs int64, beforeID string) ([]domain.Publication, error)
+	ListPublicationsKeyset(ctx context.Context, runID string, limit int, hasCursor bool, beforeCreatedAtNs int64, beforeID string) ([]domain.Publication, bool, error)
 	GetGateStats(ctx context.Context, runID string) (domain.GateStats, error)
 	ListChildRuns(ctx context.Context, parentRunID string) ([]domain.Run, error)
 	UpsertSchedule(ctx context.Context, sched domain.Schedule) error
+	SetScheduleEnabled(ctx context.Context, scheduleID string, enabled bool) (domain.Schedule, bool, error)
 	GetSchedule(ctx context.Context, scheduleID string) (domain.Schedule, bool, error)
 	ListSchedules(ctx context.Context) ([]domain.Schedule, error)
 	DeleteSchedule(ctx context.Context, scheduleID string) error
@@ -119,6 +133,8 @@ type Store interface {
 	ExpireStaleLeases(ctx context.Context, now time.Time) (requeued []QueuedJobRecord, expiredRunIDs []string, err error)
 	AppendWorkerEventDedup(ctx context.Context, runID, workerID, leaseID string, workerSeq int64, event domain.Event) (applied bool, err error)
 	BlockLeasedRun(ctx context.Context, runID, workerID, leaseID, summary string, at time.Time) error
+	RecordWorkerSeen(ctx context.Context, workerID string, at time.Time) (draining bool, err error)
+	SetWorkerDraining(ctx context.Context, workerID string, draining bool, createIfMissing bool, at time.Time) (found bool, err error)
 	SaveSnapshot(ctx context.Context, snap domain.RunSnapshot) error
 	GetSnapshot(ctx context.Context, runID string) (domain.RunSnapshot, bool, error)
 	SaveBenchReport(ctx context.Context, report domain.BenchReport) error

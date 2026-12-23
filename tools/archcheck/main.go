@@ -202,7 +202,7 @@ var (
 		"Close": true, "Name": true, "Prepare": true, "Start": true, "Exec": true,
 		"ExtractDiff": true, "Destroy": true, "SendInput": true, "Events": true,
 		"Stop": true, "Rewrite": true, "AllowedPath": true, "ParseUsage": true,
-		"CreateRun": true, "UpdateRun": true, "GetRun": true, "ListRuns": true,
+		"CreateRun": true, "UpdateRun": true, "GetRun": true, "ListRuns": true, "ListRunsPage": true,
 		"AppendEvent": true, "ListEvents": true, "ListEventsPage": true, "LatestEventSeq": true, "SaveDiff": true, "GetDiff": true,
 		"CreateGate": true, "GetGate": true, "ListGates": true, "ResolveGate": true,
 		"CountPendingGates": true, "RecordOutboundEvent": true, "CountOutboundEventsSince": true,
@@ -223,10 +223,11 @@ var (
 		"SaveBenchVariantDiff": true, "GetBenchVariantDiff": true, "SaveRunUsage": true,
 		"CreateGateIfCapacity": true, "ReservePublish": true, "FinalizePublishReservation": true,
 		"UpsertPublication": true, "BeginPublicationAttempt": true, "TransitionPublication": true, "RenewPublicationLock": true, "ReleasePublicationLock": true,
-		"GetPublicationByID": true, "GetPublicationByIntent": true, "ListPublications": true, "ListPublicationsPage": true,
+		"GetPublicationByID": true, "GetPublicationByIntent": true, "ListPublications": true, "ListPublicationsPage": true, "ListPublicationsKeyset": true,
 		"InspectBranch": true, "FindOpenPR": true,
 		"ArmUnboundedLeases": true, "SetWorkerLeasesExpiry": true, "ResumeWorkerLeases": true, "ExpireStaleLeases": true,
 		"AppendWorkerEventDedup": true, "BlockLeasedRun": true, "AckWorkerSteer": true, "GetLeasedDeliveredSteerSeq": true,
+		"RecordWorkerSeen": true, "SetWorkerDraining": true, "SetScheduleEnabled": true,
 		"IsAuthRevoked": true, "RecordAuthRevocation": true, "ConsumeAuthOnce": true,
 	}
 
