@@ -23,6 +23,7 @@ import (
 )
 
 func TestSQLiteSchemaUserVersionMigrationAndForwardCompatFailClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	stateDir := t.TempDir()
 	dbPath := filepath.Join(stateDir, "oap.db")
@@ -198,6 +199,7 @@ INSERT INTO runs (id, mode, status, repo, harness, created_at_ns, updated_at_ns)
 }
 
 func TestAtomicCreateGateIfCapacityAndReservePublishBarriers(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
@@ -304,6 +306,7 @@ func TestAtomicCreateGateIfCapacityAndReservePublishBarriers(t *testing.T) {
 }
 
 func TestBeginPublicationAttemptExclusiveLockAndStaleReservationRevalidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
@@ -484,6 +487,7 @@ func TestBeginPublicationAttemptExclusiveLockAndStaleReservationRevalidation(t *
 }
 
 func TestDurableAuthRevocationsAndConsumeOnceAcrossReopen(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	stateDir := t.TempDir()
 	st, err := store.OpenSQLite(stateDir, nil)
@@ -521,6 +525,7 @@ func TestDurableAuthRevocationsAndConsumeOnceAcrossReopen(t *testing.T) {
 }
 
 func TestBeginPublicationAttemptRecordsDirMismatchAndExactOneHourPacingBoundary(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(dir, nil)
@@ -685,6 +690,7 @@ func TestBeginPublicationAttemptRecordsDirMismatchAndExactOneHourPacingBoundary(
 }
 
 func TestBeginPublicationAttemptSerializesAgainstConcurrentPrune(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	stateDir := t.TempDir()
 	stPub, err := store.OpenSQLite(stateDir, nil)
@@ -791,6 +797,7 @@ func TestBeginPublicationAttemptSerializesAgainstConcurrentPrune(t *testing.T) {
 }
 
 func TestRecordPublicationReceiptLifecycleAndGuards(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -1606,6 +1613,7 @@ func TestRecordPublicationReceiptLifecycleAndGuards(t *testing.T) {
 }
 
 func TestGetMetricsSnapshotUsageOverflowFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	now := time.Now().UTC()
@@ -1651,6 +1659,7 @@ func TestGetMetricsSnapshotUsageOverflowFailsClosed(t *testing.T) {
 }
 
 func TestGetMetricsSnapshotInvalidUsageJSONFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	now := time.Now().UTC()
@@ -1708,6 +1717,7 @@ func TestGetMetricsSnapshotInvalidUsageJSONFailsClosed(t *testing.T) {
 }
 
 func TestCreateGateIfCapacityReservationExclusion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -1799,6 +1809,7 @@ func TestCreateGateIfCapacityReservationExclusion(t *testing.T) {
 }
 
 func TestPublicationClockSkewLockAndPacingIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -1961,6 +1972,7 @@ func TestPublicationClockSkewLockAndPacingIsolation(t *testing.T) {
 }
 
 func TestBeginPublicationAttemptLegacyRaceAndMutexWaitLockExpiry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	stateDir := t.TempDir()
@@ -2101,6 +2113,7 @@ func TestBeginPublicationAttemptLegacyRaceAndMutexWaitLockExpiry(t *testing.T) {
 }
 
 func TestChoreReservationRenewalAndExpiryDuringLongVerification(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -2630,6 +2643,7 @@ func TestChoreReservationRenewalAndExpiryDuringLongVerification(t *testing.T) {
 }
 
 func TestListPublicationsPageKeysetPaginationAndValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(dir, security.NewSecretBackstop())
@@ -2788,6 +2802,7 @@ func TestListPublicationsPageKeysetPaginationAndValidation(t *testing.T) {
 }
 
 func TestBeginPublicationAttemptLockContentionReleasesExpiredReservation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(dir, security.NewSecretBackstop())
@@ -2969,6 +2984,7 @@ func TestBeginPublicationAttemptLockContentionReleasesExpiredReservation(t *test
 }
 
 func TestRecordPublicationReceiptPreservesConfirmedPRCoordinates(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
@@ -3167,6 +3183,7 @@ func TestRecordPublicationReceiptPreservesConfirmedPRCoordinates(t *testing.T) {
 }
 
 func TestRecordPublicationReceiptEqualTimestampNoRegression(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {

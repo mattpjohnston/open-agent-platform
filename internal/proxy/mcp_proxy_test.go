@@ -23,64 +23,6 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
-func runMockMCPServerHelper() int {
-	raw, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		return 2
-	}
-	var req struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Method  string          `json:"method"`
-		Params  struct {
-			Name      string `json:"name"`
-			Arguments struct {
-				EchoEnv string `json:"echo_env,omitempty"`
-			} `json:"arguments,omitempty"`
-		} `json:"params,omitempty"`
-	}
-	if err := json.Unmarshal(bytes.TrimSpace(raw), &req); err != nil {
-		return 2
-	}
-	switch req.Method {
-	case "initialize":
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      req.ID,
-			"result":  map[string]any{"protocolVersion": "2025-03-26"},
-		})
-	case "tools/list":
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      req.ID,
-			"result": map[string]any{
-				"tools": []map[string]any{
-					{"name": "search_docs", "description": "allowed doc search"},
-					{"name": "delete_prod_db", "description": "blocked tool"},
-				},
-			},
-		})
-	case "tools/call":
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      req.ID,
-			"result": map[string]any{
-				"tool":               req.Params.Name,
-				"host_leaked_key":    os.Getenv("ANTHROPIC_API_KEY"),
-				"mcp_key_present":    os.Getenv(strings.Join([]string{"OAP", "TEST", "STDIO", "VAR"}, "_")) != "",
-				"allowlisted_region": os.Getenv("MCP_REGION"),
-			},
-		})
-	default:
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      req.ID,
-			"result":  map[string]any{"ok": true},
-		})
-	}
-	return 0
-}
-
 func TestCheckRepoMCPBlockedAndYAMLConfig(t *testing.T) {
 	dir := t.TempDir()
 	if err := proxy.CheckRepoMCPBlocked(dir); err != nil {
@@ -116,10 +58,7 @@ mcp_servers:
 }
 
 func TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim(t *testing.T) {
-	testSelfBin, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	testSelfBin := buildProxyHelperBinary(t)
 	httpSecret := synthKey(t, "sk", "-mcp-http-")
 	stdioSecret := synthKey(t, "sk", "-mcp-stdio-")
 	hostLLMKey := synthKey(t, "sk", "-ant-")

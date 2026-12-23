@@ -36,6 +36,7 @@ func synthToken(t *testing.T, prefix string, n int) string {
 }
 
 func TestSQLiteStoreLifecyclePersistenceAndSecurity(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	st, err := store.OpenSQLite(stateDir, nil)
 	if err != nil {
@@ -179,6 +180,7 @@ func TestSQLiteStoreLifecyclePersistenceAndSecurity(t *testing.T) {
 }
 
 func TestOpenSQLiteConcurrentWALInit(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	const workers = 12
 	var wg sync.WaitGroup
@@ -218,6 +220,7 @@ func TestOpenSQLiteConcurrentWALInit(t *testing.T) {
 }
 
 func TestSQLiteStoreReadSideSecretBlocking(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	st, err := store.OpenSQLite(stateDir, nil)
 	if err != nil {
@@ -251,6 +254,7 @@ func TestSQLiteStoreReadSideSecretBlocking(t *testing.T) {
 }
 
 func TestSQLiteStoreGatesAndPacing(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	st, err := store.OpenSQLite(stateDir, nil)
 	if err != nil {
@@ -377,6 +381,7 @@ func TestSQLiteStoreGatesAndPacing(t *testing.T) {
 }
 
 func TestSQLiteStoreM4MigrationSchedulesSteerChildrenAndDeliveries(t *testing.T) {
+	t.Parallel()
 	// Create a pre-M4 SQLite runs table lacking parent_run_id/depth/worker_id columns,
 	// then reopen with OpenSQLite to verify idempotent ALTER TABLE migration.
 	stateDir := t.TempDir()
@@ -514,6 +519,7 @@ func TestSQLiteStoreM4MigrationSchedulesSteerChildrenAndDeliveries(t *testing.T)
 }
 
 func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
+	t.Parallel()
 	// Two concurrent OpenSQLite callers on the same pre-M4 SQLite DB must both migrate cleanly.
 	stateDir := t.TempDir()
 	dbPath := filepath.Join(stateDir, "oap.db")
@@ -916,6 +922,7 @@ func TestStoreConcurrentPreM4MigrationAndDurableControlOps(t *testing.T) {
 }
 
 func TestGetMetricsSnapshotAtomicConsistency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)

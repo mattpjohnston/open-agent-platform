@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +76,7 @@ func setupTestRepoAndRemote(t *testing.T, repoYAML string) (repoDir, bareRemote 
 }
 
 func TestPublishAndGateCLIEndToEnd(t *testing.T) {
+	t.Parallel()
 	repoYAML := `verify: "test -f internal/ok.txt && test -z \"${OAP_CLI_TEST_TOKEN:-}\""
 allowed_paths:
   - internal/**
@@ -141,8 +144,7 @@ pacing_budget:
 	_ = st.Close()
 
 	// Token is present in host env during oap publish, but must NOT enter verify command env.
-	ghToken := synthCLIToken(t, "github_pat_", 32)
-	t.Setenv("OAP_CLI_TEST_TOKEN", ghToken)
+	ghToken := requireStaticTestToken(t, "OAP_CLI_TEST_TOKEN")
 
 	// 1. Out-of-scope / denied diff fails closed (both with default repo and owner/repo slug override).
 	var out, errOut bytes.Buffer
@@ -271,7 +273,7 @@ pacing_budget:
 		"--json", "publish", "--run", "run-cli-craft", "--state-dir", stateDir, "--repo", repoDir,
 		"--remote", bareRemote, "--publisher", "github", "--github-api", srv.URL,
 		"--github-repo", "mattpjohnston/open-agent-platform", "--github-token-env", "OAP_CLI_TEST_TOKEN",
-		"--branch", "oap/craft-gh",
+		"--branch", "oap/craft-gh", "--verify-runner", "direct",
 	}, &out, &errOut); code != 0 {
 		t.Fatalf("craft github publish failed: %s", errOut.String())
 	}
@@ -321,6 +323,7 @@ else:
 }
 
 func TestPublishVerifyLiveDockerIsolationE2E(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping live Docker publish isolation test in -short mode")
 	}
@@ -342,9 +345,9 @@ func TestPublishVerifyLiveDockerIsolationE2E(t *testing.T) {
 	if err := os.WriteFile(hostSentinelFile, []byte("host-only-data\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	hostHits := 0
+	var hostHits atomic.Int64
 	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hostHits++
+		hostHits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer hostSrv.Close()
@@ -364,12 +367,7 @@ allowed_paths:
 	runGitTestCmd(t, repoDir, "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-q", "-m", "add check.sh")
 	runGitTestCmd(t, repoDir, "push", "-q", bareRemote, "main:main")
 
-	stateDir := t.TempDir()
 	recordsDir := filepath.Join(t.TempDir(), "records")
-	st, err := store.OpenSQLite(stateDir, security.NewSecretBackstop())
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -406,18 +404,15 @@ allowed_paths:
 		"   - .oap.yaml\n")
 	cleanPatch := makeCheckPatch("#!/bin/sh\nset -e\ntest ! -e .git\ntest ! -e /run/oap-proxy\ntest -z \"${OAP_DOCKER_HOST_SECRET:-}\"\ntest -f internal/ok.txt\n")
 
-	for _, tc := range []struct {
-		id    string
-		patch []byte
-	}{
-		{"run-dk-read-host", readHostPatch},
-		{"run-dk-dial-host", dialHostPatch},
-		{"run-dk-git-dir", gitTamperPatch},
-		{"run-dk-setup-pwn", setupBypassPatch},
-		{"run-dk-clean", cleanPatch},
-	} {
-		if err := st.CreateRun(ctx, domain.Run{
-			ID:        tc.id,
+	seedIsolatedDockerRun := func(id string, patch []byte) string {
+		t.Helper()
+		dir := t.TempDir()
+		s, serr := store.OpenSQLite(dir, security.NewSecretBackstop())
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if cerr := s.CreateRun(ctx, domain.Run{
+			ID:        id,
 			Mode:      domain.RunModeChore,
 			Status:    domain.RunStatusSucceeded,
 			Repo:      repoDir,
@@ -425,36 +420,76 @@ allowed_paths:
 			Runner:    "docker",
 			CreatedAt: now,
 			UpdatedAt: now,
-		}); err != nil {
-			t.Fatal(err)
+		}); cerr != nil {
+			_ = s.Close()
+			t.Fatal(cerr)
 		}
-		if err := st.SaveDiff(ctx, tc.id, tc.patch); err != nil {
-			t.Fatal(err)
+		if derr := s.SaveDiff(ctx, id, patch); derr != nil {
+			_ = s.Close()
+			t.Fatal(derr)
 		}
+		_ = s.Close()
+		return dir
 	}
-	_ = st.Close()
 
-	t.Setenv("OAP_DOCKER_HOST_SECRET", synthCLIToken(t, "ghp_", 32))
-
-	// 1-4: Host file read, loopback dial, .git probe, and patched .oap.yaml setup/verify bypass all FAIL CLOSED.
-	for _, id := range []string{"run-dk-read-host", "run-dk-dial-host", "run-dk-git-dir", "run-dk-setup-pwn"} {
-		var out, errOut bytes.Buffer
-		if code := run([]string{
-			"--json", "publish", "--run", id, "--state-dir", stateDir, "--repo", repoDir,
-			"--remote", bareRemote, "--branch", "oap/" + id, "--records-dir", recordsDir,
-		}, &out, &errOut); code == 0 {
-			t.Fatalf("expected adversarial verify run %s to fail closed, stdout=%s", id, out.String())
-		}
+	advCases := []struct {
+		id       string
+		stateDir string
+		recDir   string
+	}{
+		{"run-dk-read-host", seedIsolatedDockerRun("run-dk-read-host", readHostPatch), filepath.Join(t.TempDir(), "records")},
+		{"run-dk-dial-host", seedIsolatedDockerRun("run-dk-dial-host", dialHostPatch), filepath.Join(t.TempDir(), "records")},
+		{"run-dk-git-dir", seedIsolatedDockerRun("run-dk-git-dir", gitTamperPatch), filepath.Join(t.TempDir(), "records")},
+		{"run-dk-setup-pwn", seedIsolatedDockerRun("run-dk-setup-pwn", setupBypassPatch), filepath.Join(t.TempDir(), "records")},
 	}
-	if hostHits != 0 {
-		t.Fatalf("offline verify container or Phase-1 prepare contacted host HTTP listener %d times", hostHits)
+	cleanStateDir := seedIsolatedDockerRun("run-dk-clean", cleanPatch)
+
+	_ = requireStaticTestToken(t, "OAP_DOCKER_HOST_SECRET")
+
+	// 1-4 & 6: Execute all 4 adversarial Docker verify runs and the clean Docker verify run concurrently
+	// with isolated per-case state dirs; adversarial runs must fail closed without pushing, clean run must pass.
+	var (
+		wg          sync.WaitGroup
+		cleanOut    bytes.Buffer
+		cleanErrOut bytes.Buffer
+		cleanCode   int
+	)
+	for _, tc := range advCases {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			release := acquireDockerSlotFn()
+			defer release()
+			var out, errOut bytes.Buffer
+			if code := run([]string{
+				"--json", "publish", "--run", tc.id, "--state-dir", tc.stateDir, "--repo", repoDir,
+				"--remote", bareRemote, "--branch", "oap/" + tc.id, "--records-dir", tc.recDir,
+			}, &out, &errOut); code == 0 {
+				t.Errorf("expected adversarial verify run %s to fail closed, stdout=%s", tc.id, out.String())
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		release := acquireDockerSlotFn()
+		defer release()
+		cleanCode = run([]string{
+			"--json", "publish", "--run", "run-dk-clean", "--state-dir", cleanStateDir, "--repo", repoDir,
+			"--remote", bareRemote, "--branch", "oap/run-dk-clean", "--records-dir", recordsDir,
+		}, &cleanOut, &cleanErrOut)
+	}()
+	wg.Wait()
+
+	if hits := hostHits.Load(); hits != 0 {
+		t.Fatalf("offline verify container or Phase-1 prepare contacted host HTTP listener %d times", hits)
 	}
 
 	// 5. Mode downgrade (--mode craft) and --verify-runner direct both fail closed on persisted Chore run.
 	for _, extra := range [][]string{{"--mode", "craft"}, {"--verify-runner", "direct"}} {
 		var out, errOut bytes.Buffer
 		args := append([]string{
-			"--json", "publish", "--run", "run-dk-clean", "--state-dir", stateDir, "--repo", repoDir,
+			"--json", "publish", "--run", "run-dk-clean", "--state-dir", cleanStateDir, "--repo", repoDir,
 			"--remote", bareRemote, "--branch", "oap/should-not-push", "--records-dir", recordsDir,
 		}, extra...)
 		if code := run(args, &out, &errOut); code == 0 {
@@ -462,33 +497,31 @@ allowed_paths:
 		}
 	}
 
-	// Verify ZERO adversarial/blocked branches were pushed.
-	branchesBefore := runGitTestCmd(t, bareRemote, "branch")
-	if strings.Contains(branchesBefore, "oap/run-dk-") || strings.Contains(branchesBefore, "oap/should-not-push") {
-		t.Fatalf("blocked runs must never push branches, got:\n%s", branchesBefore)
+	// Verify ZERO adversarial/blocked branches were pushed while oap/run-dk-clean succeeded.
+	branchesAfter := runGitTestCmd(t, bareRemote, "branch")
+	for _, forbidden := range []string{"oap/run-dk-read-host", "oap/run-dk-dial-host", "oap/run-dk-git-dir", "oap/run-dk-setup-pwn", "oap/should-not-push"} {
+		if strings.Contains(branchesAfter, forbidden) {
+			t.Fatalf("blocked run pushed forbidden branch %s, got:\n%s", forbidden, branchesAfter)
+		}
 	}
 
-	// 6. Clean Chore run passes offline Docker verify, pushes exact commit, and returns VerifyEvidence.
-	var out, errOut bytes.Buffer
-	if code := run([]string{
-		"--json", "publish", "--run", "run-dk-clean", "--state-dir", stateDir, "--repo", repoDir,
-		"--remote", bareRemote, "--branch", "oap/run-dk-clean", "--records-dir", recordsDir,
-	}, &out, &errOut); code != 0 {
-		t.Fatalf("expected clean Docker chore publish to succeed, stderr=%s", errOut.String())
+	if cleanCode != 0 {
+		t.Fatalf("expected clean Docker chore publish to succeed, stderr=%s", cleanErrOut.String())
 	}
 	var res scm.PublishResult
-	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
-		t.Fatalf("decode PublishResult failed: %v\nout=%s", err, out.String())
+	if err := json.Unmarshal(cleanOut.Bytes(), &res); err != nil {
+		t.Fatalf("decode PublishResult failed: %v\nout=%s", err, cleanOut.String())
 	}
 	if !res.Verified || !res.VerifyEvidence.Verified || res.VerifyEvidence.Runner != "docker" || res.BaseCommit == "" || !domain.IsHexSHA256(res.VerifyEvidence.PatchSHA256) {
 		t.Fatalf("expected complete docker VerifyEvidence, got %+v", res)
 	}
-	if hostHits != 0 {
-		t.Fatalf("expected 0 host HTTP hits after clean Docker verify, got %d", hostHits)
+	if hits := hostHits.Load(); hits != 0 {
+		t.Fatalf("expected 0 host HTTP hits after clean Docker verify, got %d", hits)
 	}
 }
 
 func TestPublishStatusAndResumeCLIEndToEnd(t *testing.T) {
+	t.Parallel()
 	repoDir, bareRemote := setupTestRepoAndRemote(t, "")
 	stateDir := t.TempDir()
 	recordsDir := filepath.Join(t.TempDir(), "records-readonly")

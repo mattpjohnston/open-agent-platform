@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -166,48 +167,170 @@ func (n *nonReconcilableFaultPublisher) Comment(ctx context.Context, req scm.Com
 	return n.inner.Comment(ctx, req)
 }
 
+var (
+	initialSCMTempDir      = os.TempDir()
+	recoveryBareTplOnce    sync.Once
+	recoveryBareTplDir     string
+	errRecoveryBareTpl     error
+	recoverySQLiteTplOnce  sync.Once
+	recoverySQLiteTplBytes []byte
+	errRecoverySQLiteTpl   error
+	recoveryDefaultPatch   = []byte("diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-v1\n+v2\n")
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if recoveryBareTplDir != "" {
+		_ = os.RemoveAll(recoveryBareTplDir)
+	}
+	os.Exit(code)
+}
+
+func copyDirTree(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, raw, info.Mode().Perm())
+	})
+}
+
+func openRecoverySQLite(t *testing.T, backstop *security.SecretBackstop) (*store.SQLiteStore, error) {
+	t.Helper()
+	recoverySQLiteTplOnce.Do(func() {
+		dir, err := os.MkdirTemp(initialSCMTempDir, "oap-scm-dbtpl-")
+		if err != nil {
+			errRecoverySQLiteTpl = err
+			return
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		st, err := store.OpenSQLite(dir, nil)
+		if err != nil {
+			errRecoverySQLiteTpl = err
+			return
+		}
+		if err := st.Close(); err != nil {
+			errRecoverySQLiteTpl = err
+			return
+		}
+		recoverySQLiteTplBytes, errRecoverySQLiteTpl = os.ReadFile(filepath.Join(dir, "oap.db"))
+	})
+	if errRecoverySQLiteTpl != nil {
+		return nil, errRecoverySQLiteTpl
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "oap.db"), recoverySQLiteTplBytes, 0o600); err != nil {
+		return nil, err
+	}
+	return store.OpenSQLite(dir, backstop)
+}
+
 func setupRecoveryBareRepoAndPatch(t *testing.T) (bareDir string, patch []byte) {
 	t.Helper()
-	bareDir = filepath.Join(t.TempDir(), "origin.git")
-	workDir := filepath.Join(t.TempDir(), "seed")
-	runGit := func(dir string, args ...string) {
-		t.Helper()
-		c := exec.CommandContext(context.Background(), "git", args...)
-		c.Dir = dir
-		c.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=seed",
-			"GIT_AUTHOR_EMAIL=seed@local",
-			"GIT_COMMITTER_NAME=seed",
-			"GIT_COMMITTER_EMAIL=seed@local",
-		)
-		if out, err := c.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	recoveryBareTplOnce.Do(func() {
+		root, err := os.MkdirTemp(initialSCMTempDir, "oap-scm-gittpl-")
+		if err != nil {
+			errRecoveryBareTpl = err
+			return
 		}
+		tplBare := filepath.Join(root, "origin.git")
+		workDir := filepath.Join(root, "seed")
+		runGit := func(dir string, args ...string) error {
+			c := exec.CommandContext(context.Background(), "git", args...)
+			c.Dir = dir
+			c.Env = []string{
+				"PATH=" + os.Getenv("PATH"),
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_CONFIG_GLOBAL=/dev/null",
+				"GIT_AUTHOR_NAME=seed",
+				"GIT_AUTHOR_EMAIL=seed@local",
+				"GIT_COMMITTER_NAME=seed",
+				"GIT_COMMITTER_EMAIL=seed@local",
+			}
+			if out, cerr := c.CombinedOutput(); cerr != nil {
+				return fmt.Errorf("git %v failed: %w\n%s", args, cerr, string(out))
+			}
+			return nil
+		}
+		if err := os.MkdirAll(tplBare, 0o700); err != nil {
+			errRecoveryBareTpl = err
+			_ = os.RemoveAll(root)
+			return
+		}
+		if err := os.MkdirAll(workDir, 0o700); err != nil {
+			errRecoveryBareTpl = err
+			_ = os.RemoveAll(root)
+			return
+		}
+		if err := runGit(tplBare, "init", "--bare", "-q", "-b", "main"); err != nil {
+			errRecoveryBareTpl = err
+			_ = os.RemoveAll(root)
+			return
+		}
+		if err := runGit(workDir, "init", "-q", "-b", "main"); err != nil {
+			errRecoveryBareTpl = err
+			_ = os.RemoveAll(root)
+			return
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "app.txt"), []byte("v1\n"), 0o600); err != nil {
+			errRecoveryBareTpl = err
+			_ = os.RemoveAll(root)
+			return
+		}
+		if err := runGit(workDir, "add", "app.txt"); err != nil {
+			errRecoveryBareTpl = err
+			_ = os.RemoveAll(root)
+			return
+		}
+		if err := runGit(workDir, "commit", "-q", "-m", "initial"); err != nil {
+			errRecoveryBareTpl = err
+			_ = os.RemoveAll(root)
+			return
+		}
+		if err := runGit(workDir, "remote", "add", "origin", tplBare); err != nil {
+			errRecoveryBareTpl = err
+			_ = os.RemoveAll(root)
+			return
+		}
+		if err := runGit(workDir, "push", "-q", "origin", "main:main"); err != nil {
+			errRecoveryBareTpl = err
+			_ = os.RemoveAll(root)
+			return
+		}
+		_ = os.RemoveAll(workDir)
+		recoveryBareTplDir = root
+	})
+	if errRecoveryBareTpl != nil {
+		t.Fatal(errRecoveryBareTpl)
 	}
-	if err := os.MkdirAll(bareDir, 0o700); err != nil {
+	bareDir = filepath.Join(t.TempDir(), "origin.git")
+	if err := copyDirTree(filepath.Join(recoveryBareTplDir, "origin.git"), bareDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit(bareDir, "init", "--bare", "-q", "-b", "main")
-	runGit(workDir, "init", "-q", "-b", "main")
-	if err := os.WriteFile(filepath.Join(workDir, "app.txt"), []byte("v1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(workDir, "add", "app.txt")
-	runGit(workDir, "commit", "-q", "-m", "initial")
-	runGit(workDir, "remote", "add", "origin", bareDir)
-	runGit(workDir, "push", "-q", "origin", "main:main")
-	patch = []byte("diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-v1\n+v2\n")
-	return bareDir, patch
+	return bareDir, append([]byte(nil), recoveryDefaultPatch...)
 }
 
 func setupCrashRecoveryPublishFixture(t *testing.T, runID string) (st *store.SQLiteStore, bareDir, recordsDir string, now time.Time) {
 	t.Helper()
 	bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 	now = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := openRecoverySQLite(t, security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,6 +354,7 @@ func setupCrashRecoveryPublishFixture(t *testing.T, runID string) (st *store.SQL
 }
 
 func TestPublishCrashRecoveryAllFaultPointsAndIdempotentReplay(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name            string
 		configureFault  func(*faultInjectPublisher)
@@ -277,6 +401,7 @@ func TestPublishCrashRecoveryAllFaultPointsAndIdempotentReplay(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			runID := "run-rec-" + strings.ReplaceAll(tc.name, "_", "-")
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			backstop := security.NewSecretBackstop()
@@ -363,7 +488,9 @@ func TestPublishCrashRecoveryAllFaultPointsAndIdempotentReplay(t *testing.T) {
 }
 
 func TestPublishNonReconcilableAndDivergedBranchFailClosed(t *testing.T) {
+	t.Parallel()
 	t.Run("non_reconcilable_stops_in_reconciliation_required", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-nonrec-1"
 		st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 		backstop := security.NewSecretBackstop()
@@ -403,6 +530,7 @@ func TestPublishNonReconcilableAndDivergedBranchFailClosed(t *testing.T) {
 	})
 
 	t.Run("diverged_remote_branch_stops_fail_closed", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-diverge-1"
 		st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 		backstop := security.NewSecretBackstop()
@@ -469,6 +597,7 @@ func TestPublishNonReconcilableAndDivergedBranchFailClosed(t *testing.T) {
 }
 
 func TestGitHubPublisherReconciliationInspectAndFindOpenPR(t *testing.T) {
+	t.Parallel()
 	bareDir, _ := setupRecoveryBareRepoAndPatch(t)
 	var sawAuth atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -561,9 +690,10 @@ func TestGitHubPublisherReconciliationInspectAndFindOpenPR(t *testing.T) {
 }
 
 func TestPublishConcurrentExclusiveLockResumeAfterBaseAdvanceAndGitLocalIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bareDir, patch := setupRecoveryBareRepoAndPatch(t)
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := openRecoverySQLite(t, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -812,6 +942,7 @@ func TestPublishConcurrentExclusiveLockResumeAfterBaseAdvanceAndGitLocalIsolatio
 }
 
 func TestLoop3PublishRecordsDirImplicitRetryCancelledPacingAndSymlinkIntent(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Implicit retry (without ResumePublicationID) with mismatched RecordsDir fails closed.
@@ -867,7 +998,7 @@ func TestLoop3PublishRecordsDirImplicitRetryCancelledPacingAndSymlinkIntent(t *t
 	// 2. Cancelled context during pre-effect verify releases Chore pacing reservation cleanly.
 	t.Run("cancelled_pre_effect_releases_chore_pacing_slot", func(t *testing.T) {
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
-		st, err := store.OpenSQLite(t.TempDir(), nil)
+		st, err := openRecoverySQLite(t, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1072,7 +1203,7 @@ func TestLoop3PublishRecordsDirImplicitRetryCancelledPacingAndSymlinkIntent(t *t
 	// 6. Cancellation right after verify completes (at transitionPub(PushPending)) releases Chore pacing slot.
 	t.Run("cancelled_push_pending_transition_releases_chore_pacing_slot", func(t *testing.T) {
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
-		st, err := store.OpenSQLite(t.TempDir(), nil)
+		st, err := openRecoverySQLite(t, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1237,10 +1368,11 @@ func (r *cancellingVerifyRunner) ExtractDiff(_ context.Context, _ *sandbox.Insta
 func (r *cancellingVerifyRunner) Destroy(_ context.Context, _ *sandbox.Instance) error { return nil }
 
 func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 
-	runGit := func(dir string, args ...string) string {
+	runGit := func(t *testing.T, dir string, args ...string) string {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
@@ -1260,9 +1392,10 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// Case 1: Imported pushed receipt claiming a divergent remote commit SHA fails closed
 	// without opening a PR.
 	t.Run("divergent_remote_commit", func(t *testing.T) {
+		t.Parallel()
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		st, err := store.OpenSQLite(t.TempDir(), backstop)
+		st, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1279,20 +1412,20 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		recordsDir := filepath.Join(t.TempDir(), "pr-records")
 		patchSum := sha256.Sum256(patch)
 		patchSHA := hex.EncodeToString(patchSum[:])
-		baseCommit := runGit(bareDir, "rev-parse", "main")
+		baseCommit := runGit(t, bareDir, "rev-parse", "main")
 
 		// Push a divergent commit to oap/run-imp-div on the bare remote.
 		work := t.TempDir()
-		runGit(work, "clone", bareDir, "wt")
+		runGit(t, work, "clone", bareDir, "wt")
 		wt := filepath.Join(work, "wt")
-		runGit(wt, "checkout", "-b", "oap/run-imp-div")
+		runGit(t, wt, "checkout", "-b", "oap/run-imp-div")
 		if err := os.WriteFile(filepath.Join(wt, "rogue.txt"), []byte("tampered\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		runGit(wt, "add", ".")
-		runGit(wt, "commit", "-m", "rogue commit")
-		runGit(wt, "push", "origin", "oap/run-imp-div")
-		rogueSHA := runGit(wt, "rev-parse", "HEAD")
+		runGit(t, wt, "add", ".")
+		runGit(t, wt, "commit", "-m", "rogue commit")
+		runGit(t, wt, "push", "origin", "oap/run-imp-div")
+		rogueSHA := runGit(t, wt, "rev-parse", "HEAD")
 
 		policyCanon := domain.CanonicalPublishPolicyString(domain.RunModeCraft, nil, nil, nil, nil, nil)
 		policySum := sha256.Sum256([]byte(policyCanon))
@@ -1352,10 +1485,11 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		{"matching_commit_passing_host_verify", false, domain.PublicationStatePublished, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			runID := "run-imp-" + strings.ReplaceAll(tc.name, "_", "-")
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-			st, err := store.OpenSQLite(t.TempDir(), backstop)
+			st, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1442,9 +1576,10 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// Case 4: Imported receipt referencing a base_commit not reachable as an ancestor of
 	// the trusted base branch fails closed before checking it out or loading its .oap.yaml.
 	t.Run("untrusted_base_commit_not_ancestor", func(t *testing.T) {
+		t.Parallel()
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		st, err := store.OpenSQLite(t.TempDir(), backstop)
+		st, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1460,17 +1595,17 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		}
 		// Push an unrelated orphan branch with a rogue .oap.yaml into bareDir.
 		work := t.TempDir()
-		runGit(work, "clone", bareDir, "wt")
+		runGit(t, work, "clone", bareDir, "wt")
 		wt := filepath.Join(work, "wt")
-		runGit(wt, "checkout", "--orphan", "untrusted-base")
-		runGit(wt, "rm", "-rf", ".")
+		runGit(t, wt, "checkout", "--orphan", "untrusted-base")
+		runGit(t, wt, "rm", "-rf", ".")
 		if err := os.WriteFile(filepath.Join(wt, ".oap.yaml"), []byte("verify: \"touch /tmp/should-not-run\"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		runGit(wt, "add", ".")
-		runGit(wt, "commit", "-m", "orphan base")
-		runGit(wt, "push", "origin", "untrusted-base")
-		orphanSHA := runGit(wt, "rev-parse", "HEAD")
+		runGit(t, wt, "add", ".")
+		runGit(t, wt, "commit", "-m", "orphan base")
+		runGit(t, wt, "push", "origin", "untrusted-base")
+		orphanSHA := runGit(t, wt, "rev-parse", "HEAD")
 
 		patchSum := sha256.Sum256(patch)
 		patchSHA := hex.EncodeToString(patchSum[:])
@@ -1516,10 +1651,11 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 
 	// Case 5: Concurrent remote branch update during host verification on recovery fails closed.
 	t.Run("remote_tip_changed_during_verify", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-imp-race-tip"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		st, err := store.OpenSQLite(t.TempDir(), backstop)
+		st, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1586,10 +1722,11 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// ExpectedCommitSHA fall back to CommitSHA and normalize ExpectedCommitSHA on recovery.
 	for _, startState := range []domain.PublicationState{domain.PublicationStatePushPending, domain.PublicationStateReconciliationRequired} {
 		t.Run("fresh_store_commit_sha_fallback_"+string(startState), func(t *testing.T) {
+			t.Parallel()
 			runID := "run-imp-fb-" + strings.ReplaceAll(string(startState), "_", "-")
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-			srcSt, err := store.OpenSQLite(t.TempDir(), backstop)
+			srcSt, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1619,7 +1756,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 			}
 
 			// Ingest into a completely fresh store with ExpectedCommitSHA explicitly empty.
-			freshSt, err := store.OpenSQLite(t.TempDir(), backstop)
+			freshSt, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1667,10 +1804,11 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// Case 7: Recovery of existing pushed commit missing CommitTimestamp fails closed
 	// WITHOUT fabricating or persisting a replacement timestamp.
 	t.Run("missing_timestamp_does_not_fabricate", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-imp-no-ts"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		srcSt, err := store.OpenSQLite(t.TempDir(), backstop)
+		srcSt, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1698,7 +1836,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		if err != nil || len(srcPubs) != 1 {
 			t.Fatalf("expected 1 publication, pubs=%+v err=%v", srcPubs, err)
 		}
-		freshSt, err := store.OpenSQLite(t.TempDir(), backstop)
+		freshSt, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1738,6 +1876,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// Case 8: Imported receipt pointing at an ancestor commit before a base-branch .oap.yaml
 	// policy tightening must enforce the trusted base-branch tip policy, not the ancestor's.
 	t.Run("ancestor_before_policy_tightening", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-imp-tip-policy"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		work := t.TempDir()
@@ -1767,7 +1906,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		runGit(wt, "push", "origin", "main")
 
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		st, err := store.OpenSQLite(t.TempDir(), backstop)
+		st, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1837,10 +1976,11 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// for inspection, but both explicit resume and implicit intent lookup return
 	// ImportedReceipt=true with Verified=false and empty VerifyEvidence.
 	t.Run("published_imported_receipt_clears_host_verified", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-imp-pub-fast"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		srcSt, err := store.OpenSQLite(t.TempDir(), backstop)
+		srcSt, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1870,7 +2010,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		}
 
 		// Ingest as a published imported receipt claiming Verified=true with VerifyEvidence.
-		freshSt, err := store.OpenSQLite(t.TempDir(), backstop)
+		freshSt, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1940,7 +2080,8 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// .oap.yaml policy: tightening main blocks the retry, and an unchanged tip policy
 	// differing from the ancestor preserves the intent digest across retries.
 	t.Run("post_adoption_retry_enforces_trusted_tip_policy", func(t *testing.T) {
-		runGit := func(dir string, args ...string) string {
+		t.Parallel()
+		runGit := func(t *testing.T, dir string, args ...string) string {
 			t.Helper()
 			cmd := exec.CommandContext(ctx, "git", args...)
 			cmd.Dir = dir
@@ -1957,15 +2098,16 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 
 		// Subcase A: interrupt before push -> tighten main to deny app.txt -> retry blocked.
 		t.Run("tightened_after_interrupt", func(t *testing.T) {
+			t.Parallel()
 			runID := "run-imp-retry-tight"
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			work := t.TempDir()
-			runGit(work, "clone", "-q", bareDir, "wt")
+			runGit(t, work, "clone", "-q", bareDir, "wt")
 			wt := filepath.Join(work, "wt")
-			baseSHA := runGit(wt, "rev-parse", "HEAD")
+			baseSHA := runGit(t, wt, "rev-parse", "HEAD")
 
 			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-			st, err := store.OpenSQLite(t.TempDir(), backstop)
+			st, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2023,9 +2165,9 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 			if err := os.WriteFile(filepath.Join(wt, ".oap.yaml"), []byte("denied_paths:\n  - \"app.txt\"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			runGit(wt, "add", ".oap.yaml")
-			runGit(wt, "commit", "-m", "tighten after interrupt")
-			runGit(wt, "push", "origin", "main")
+			runGit(t, wt, "add", ".oap.yaml")
+			runGit(t, wt, "commit", "-m", "tighten after interrupt")
+			runGit(t, wt, "push", "origin", "main")
 
 			if _, err := pipe.Execute(ctx, scm.PublishRequest{
 				RunID: runID, ResumePublicationID: pubID,
@@ -2040,22 +2182,23 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		})
 
 		t.Run("rewound_base_after_adoption_blocked", func(t *testing.T) {
+			t.Parallel()
 			runID := "run-imp-retry-rewind"
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			work := t.TempDir()
-			runGit(work, "clone", "-q", bareDir, "wt")
+			runGit(t, work, "clone", "-q", bareDir, "wt")
 			wt := filepath.Join(work, "wt")
-			common := runGit(wt, "rev-parse", "HEAD")
+			common := runGit(t, wt, "rev-parse", "HEAD")
 			if err := os.WriteFile(filepath.Join(wt, "extra.txt"), []byte("historical\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			runGit(wt, "add", "extra.txt")
-			runGit(wt, "commit", "-m", "historical")
-			runGit(wt, "push", "origin", "main", "HEAD:refs/heads/saved")
-			baseSHA := runGit(wt, "rev-parse", "HEAD")
+			runGit(t, wt, "add", "extra.txt")
+			runGit(t, wt, "commit", "-m", "historical")
+			runGit(t, wt, "push", "origin", "main", "HEAD:refs/heads/saved")
+			baseSHA := runGit(t, wt, "rev-parse", "HEAD")
 
 			backstop := security.NewSecretBackstop()
-			st, err := store.OpenSQLite(t.TempDir(), backstop)
+			st, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2109,7 +2252,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 				t.Fatal("expected simulated interruption before PushBranch")
 			}
 			// Rewind main so the adopted publication's base_commit is no longer an ancestor.
-			runGit(bareDir, "update-ref", "refs/heads/main", common)
+			runGit(t, bareDir, "update-ref", "refs/heads/main", common)
 			if _, err := pipe.Execute(ctx, scm.PublishRequest{
 				RunID: runID, ResumePublicationID: pubID,
 				Repo: bareDir, Remote: bareDir, Branch: branch, BaseBranch: "main",
@@ -2123,15 +2266,16 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		})
 
 		t.Run("base_branch_deleted_with_same_named_tag_blocked", func(t *testing.T) {
+			t.Parallel()
 			runID := "run-imp-base-tag"
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			work := t.TempDir()
-			runGit(work, "clone", "-q", bareDir, "wt")
+			runGit(t, work, "clone", "-q", bareDir, "wt")
 			wt := filepath.Join(work, "wt")
-			baseSHA := runGit(wt, "rev-parse", "HEAD")
+			baseSHA := runGit(t, wt, "rev-parse", "HEAD")
 
 			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-			st, err := store.OpenSQLite(t.TempDir(), backstop)
+			st, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2174,8 +2318,8 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 				t.Fatal(err)
 			}
 			// Create refs/tags/main at baseSHA and delete refs/heads/main so clone --branch main detaches on the tag.
-			runGit(bareDir, "tag", "main", baseSHA)
-			runGit(bareDir, "update-ref", "-d", "refs/heads/main")
+			runGit(t, bareDir, "tag", "main", baseSHA)
+			runGit(t, bareDir, "update-ref", "-d", "refs/heads/main")
 			pub := &faultInjectPublisher{inner: &scm.GitLocalPublisher{RecordsDir: filepath.Join(t.TempDir(), "pr"), Backstop: backstop}}
 			pipe := &scm.PublishPipeline{Store: st, Publisher: pub, Backstop: backstop, Now: func() time.Time { return now }}
 			if _, err := pipe.Execute(ctx, scm.PublishRequest{
@@ -2191,6 +2335,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		})
 
 		t.Run("base_branch_changed_during_verify_blocked", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-base-changed-verify"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -2198,7 +2343,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 			if err != nil || !hasDiff {
 				t.Fatalf("expected fixture diff, hasDiff=%v err=%v", hasDiff, err)
 			}
-			craftSt, err := store.OpenSQLite(t.TempDir(), backstop)
+			craftSt, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2213,15 +2358,15 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 				t.Fatal(err)
 			}
 			otherWork := t.TempDir()
-			runGit(otherWork, "clone", "-q", bareDir, "wt")
+			runGit(t, otherWork, "clone", "-q", bareDir, "wt")
 			wt := filepath.Join(otherWork, "wt")
 			if err := os.WriteFile(filepath.Join(wt, "other.txt"), []byte("unrelated\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			runGit(wt, "add", "other.txt")
-			runGit(wt, "commit", "-q", "-m", "unrelated")
-			otherSHA := runGit(wt, "rev-parse", "HEAD")
-			runGit(wt, "push", "-q", "origin", "HEAD:refs/heads/unrelated")
+			runGit(t, wt, "add", "other.txt")
+			runGit(t, wt, "commit", "-q", "-m", "unrelated")
+			otherSHA := runGit(t, wt, "rev-parse", "HEAD")
+			runGit(t, wt, "push", "-q", "origin", "HEAD:refs/heads/unrelated")
 
 			flagFile := filepath.Join(t.TempDir(), "flip-base")
 			verifyCmd := fmt.Sprintf("if [ -f %s ]; then git -C %s update-ref refs/heads/main %s; fi", flagFile, bareDir, otherSHA)
@@ -2269,21 +2414,22 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		// Subcase B: tip policy differs from ancestor -> interrupt before push -> retry succeeds
 		// without spurious intent-digest mismatch.
 		t.Run("unchanged_tip_policy_preserves_digest", func(t *testing.T) {
+			t.Parallel()
 			runID := "run-imp-retry-digest"
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			work := t.TempDir()
-			runGit(work, "clone", "-q", bareDir, "wt")
+			runGit(t, work, "clone", "-q", bareDir, "wt")
 			wt := filepath.Join(work, "wt")
-			ancestorSHA := runGit(wt, "rev-parse", "HEAD")
+			ancestorSHA := runGit(t, wt, "rev-parse", "HEAD")
 			if err := os.WriteFile(filepath.Join(wt, ".oap.yaml"), []byte("denied_paths:\n  - \"other.txt\"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			runGit(wt, "add", ".oap.yaml")
-			runGit(wt, "commit", "-m", "tip policy denies unrelated file")
-			runGit(wt, "push", "origin", "main")
+			runGit(t, wt, "add", ".oap.yaml")
+			runGit(t, wt, "commit", "-m", "tip policy denies unrelated file")
+			runGit(t, wt, "push", "origin", "main")
 
 			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-			st, err := store.OpenSQLite(t.TempDir(), backstop)
+			st, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2353,14 +2499,15 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		// Subcase C: interrupted verified attempt -> trusted tip requires a different
 		// Dockerfile (same verify command) -> retry must NOT reuse stale Verified state.
 		t.Run("verify_env_change_rejected", func(t *testing.T) {
+			t.Parallel()
 			runID := "run-imp-retry-env"
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			work := t.TempDir()
-			runGit(work, "clone", "-q", bareDir, "wt")
+			runGit(t, work, "clone", "-q", bareDir, "wt")
 			wt := filepath.Join(work, "wt")
 
 			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-			st, err := store.OpenSQLite(t.TempDir(), backstop)
+			st, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2393,9 +2540,9 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 			if err := os.WriteFile(filepath.Join(wt, ".oap.yaml"), []byte("dockerfile: Dockerfile.missing\nverify: \"true\"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			runGit(wt, "add", ".oap.yaml")
-			runGit(wt, "commit", "-m", "require missing dockerfile for verify")
-			runGit(wt, "push", "origin", "main")
+			runGit(t, wt, "add", ".oap.yaml")
+			runGit(t, wt, "commit", "-m", "require missing dockerfile for verify")
+			runGit(t, wt, "push", "origin", "main")
 
 			pub.failBeforeOpenPR.Store(false)
 			if _, err := pipe.Execute(ctx, scm.PublishRequest{
@@ -2422,10 +2569,11 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 		{"absent_remote_mismatched_pin", "2026-12-16T12:00:00Z", strings.Repeat("b", 40)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			runID := "run-pin-" + strings.ReplaceAll(tc.name, "_", "-")
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-			st, err := store.OpenSQLite(t.TempDir(), backstop)
+			st, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2503,10 +2651,11 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	} {
 		for _, pinField := range []string{"expected_commit_sha", "commit_sha", "pr_id", "pr_url", "pr_number"} {
 			t.Run(fmt.Sprintf("pre_effect_%s_%s_blocked", preState, pinField), func(t *testing.T) {
+				t.Parallel()
 				runID := fmt.Sprintf("run-pe-%s-%s", preState, strings.ReplaceAll(pinField, "_", "-"))
 				bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 				now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-				st, err := store.OpenSQLite(t.TempDir(), backstop)
+				st, err := openRecoverySQLite(t, backstop)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2585,6 +2734,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// in real SQLite transitions to reconciliation_required (clearing only the malformed
 	// timestamp and preserving both pins) before invoking Git.
 	t.Run("absent_remote_malformed_timestamp_with_pin", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-bad-ts-pin"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
@@ -2682,10 +2832,11 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// Case 14: A transient failure persisting push_pending before any external effect must
 	// restore pre-effect commit pins before marking failed so retrying the same intent succeeds.
 	t.Run("push_pending_transition_failure_allows_same_intent_retry", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-push-pend-retry"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		st, err := store.OpenSQLite(t.TempDir(), backstop)
+		st, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2723,6 +2874,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// Case 15: Whitespace-only commit_timestamp on a matching remote branch tip must be
 	// cleared so real SQLite persists reconciliation_required (preserving both pins).
 	t.Run("matching_remote_whitespace_timestamp_with_pin", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-ws-ts-pin"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
@@ -2797,6 +2949,7 @@ func TestImportedPushedReceiptRequiresReconstructedCommitAndHostVerify(t *testin
 	// Case 16: Whitespace-only commit_timestamp on a DIVERGENT remote branch tip must still
 	// clear the malformed timestamp and persist reconciliation_required before divergence exit.
 	t.Run("divergent_remote_whitespace_timestamp_with_pin", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-div-ws-ts-pin"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
@@ -2915,10 +3068,11 @@ func (c *countingDirectRunner) Destroy(ctx context.Context, inst *sandbox.Instan
 }
 
 func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 
-	runGit := func(dir string, args ...string) string {
+	runGit := func(t *testing.T, dir string, args ...string) string {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
@@ -2934,13 +3088,14 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 	}
 
 	t.Run("injected_command_runner_swap_rejected", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-cmd-swap"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		work := t.TempDir()
-		runGit(work, "clone", "-q", bareDir, "wt")
-		baseSHA := runGit(filepath.Join(work, "wt"), "rev-parse", "HEAD")
+		runGit(t, work, "clone", "-q", bareDir, "wt")
+		baseSHA := runGit(t, filepath.Join(work, "wt"), "rev-parse", "HEAD")
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		st, err := store.OpenSQLite(t.TempDir(), backstop)
+		st, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3006,13 +3161,14 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 	})
 
 	t.Run("injected_docker_default_image_change_rejected", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-docker-img-swap"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		work := t.TempDir()
-		runGit(work, "clone", "-q", bareDir, "wt")
-		baseSHA := runGit(filepath.Join(work, "wt"), "rev-parse", "HEAD")
+		runGit(t, work, "clone", "-q", bareDir, "wt")
+		baseSHA := runGit(t, filepath.Join(work, "wt"), "rev-parse", "HEAD")
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		st, err := store.OpenSQLite(t.TempDir(), backstop)
+		st, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3078,10 +3234,11 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 	})
 
 	t.Run("opaque_custom_runner_forces_reverify", func(t *testing.T) {
+		t.Parallel()
 		runID := "run-opaque-reverify"
 		bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		st, err := store.OpenSQLite(t.TempDir(), backstop)
+		st, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3126,11 +3283,12 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 	})
 
 	t.Run("legacy_v5_interrupted_pr_pending_recovery", func(t *testing.T) {
+		t.Parallel()
 		seedLegacy := func(t *testing.T, runID string, verifyCmd string) (*store.SQLiteStore, string, string, string, string, time.Time) {
 			t.Helper()
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-			seedSt, err := store.OpenSQLite(t.TempDir(), backstop)
+			seedSt, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3161,7 +3319,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			}
 			// Populate a fresh store with ONLY the v5 legacy PolicyDigest/IntentDigest row
 			// (without verify.* lines), mirroring a real upgraded database.
-			st, err := store.OpenSQLite(t.TempDir(), backstop)
+			st, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3205,6 +3363,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 				modeName = "explicit"
 			}
 			t.Run(modeName+"_reverify_succeeds", func(t *testing.T) {
+				t.Parallel()
 				marker := filepath.Join(t.TempDir(), "reverified")
 				verifyCmd := "touch " + marker
 				st, bareDir, branch, title, legacyID, now := seedLegacy(t, "run-v5-"+modeName, verifyCmd)
@@ -3230,6 +3389,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		}
 
 		t.Run("failing_reverify_persists_unverified", func(t *testing.T) {
+			t.Parallel()
 			flag := filepath.Join(t.TempDir(), "fail-now")
 			verifyCmd := "test ! -f " + flag
 			st, bareDir, branch, title, legacyID, now := seedLegacy(t, "run-v5-fail", verifyCmd)
@@ -3255,6 +3415,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("chore_legacy_reservation_and_gate_enforced", func(t *testing.T) {
+			t.Parallel()
 			runID := "run-v5-chore-res"
 			bareDir, patch := setupRecoveryBareRepoAndPatch(t)
 			now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
@@ -3263,7 +3424,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			branch := "oap/" + runID
 			title := "oap: changes from " + runID
 
-			seedSt, err := store.OpenSQLite(t.TempDir(), backstop)
+			seedSt, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3295,7 +3456,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 
 			setupStore := func(t *testing.T, idSuffix string) (*store.SQLiteStore, string, string, string) {
 				t.Helper()
-				st, err := store.OpenSQLite(t.TempDir(), backstop)
+				st, err := openRecoverySQLite(t, backstop)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -3420,6 +3581,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 
 		for _, preEffectState := range []domain.PublicationState{domain.PublicationStatePrepared, domain.PublicationStateFailed} {
 			t.Run("legacy_"+string(preEffectState)+"_explicit_resume_rejected", func(t *testing.T) {
+				t.Parallel()
 				runID := "run-v5-pre-" + string(preEffectState)
 				srcSt, bareDir, branch, title, legacyID, now := seedLegacy(t, runID, "true")
 				legacyRow, found, err := srcSt.GetPublicationByID(ctx, legacyID)
@@ -3430,7 +3592,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 				if err != nil || !hasDiff {
 					t.Fatalf("expected seeded diff for %s, hasDiff=%v err=%v", runID, hasDiff, err)
 				}
-				st, err := store.OpenSQLite(t.TempDir(), backstop)
+				st, err := openRecoverySQLite(t, backstop)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -3476,6 +3638,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		}
 
 		t.Run("stale_pre_fetch_clock_does_not_expire_initial_lock", func(t *testing.T) {
+			t.Parallel()
 			const srcRunID = "run-lock-fresh-src"
 			const runID = "run-lock-fresh-craft"
 			st, bareDir, recordsDir, baseNow := setupCrashRecoveryPublishFixture(t, srcRunID)
@@ -3546,6 +3709,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("chore_publish_window_enforced_after_slow_fetch_and_verify", func(t *testing.T) {
+			t.Parallel()
 			window := &domain.PublishWindow{
 				Timezone: "UTC",
 				Days:     []string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"},
@@ -3648,6 +3812,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("legacy_reserved_to_failed_race_blocks_stale_resume", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-v5-race-stale"
 			srcSt, bareDir, branch, title, legacyID, now := seedLegacy(t, runID, "true")
 			legacyRow, found, err := srcSt.GetPublicationByID(ctx, legacyID)
@@ -3658,7 +3823,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			if err != nil || !hasDiff {
 				t.Fatalf("expected seeded diff for %s, hasDiff=%v err=%v", runID, hasDiff, err)
 			}
-			st, err := store.OpenSQLite(t.TempDir(), backstop)
+			st, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3707,6 +3872,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("deleted_remote_branch_after_confirmed_push_never_recreated_on_second_retry", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-deleted-after-push"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -3766,6 +3932,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("branch_deleted_during_push_pending_verify_persists_commit_sha_and_blocks_retry", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-deleted-during-verify"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -3774,7 +3941,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			if err != nil || !hasDiff {
 				t.Fatalf("expected fixture diff, hasDiff=%v err=%v", hasDiff, err)
 			}
-			craftSt, err := store.OpenSQLite(t.TempDir(), backstop)
+			craftSt, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3848,6 +4015,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("branch_deleted_during_push_pending_verify_then_inspect_timeout_persists_commit_sha_and_blocks_retry", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-deleted-inspect-timeout"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -3855,7 +4023,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			if err != nil || !hasDiff {
 				t.Fatalf("expected fixture diff, hasDiff=%v err=%v", hasDiff, err)
 			}
-			craftSt, err := store.OpenSQLite(t.TempDir(), backstop)
+			craftSt, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3929,6 +4097,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("commit_sha_persist_failure_aborts_before_verify", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-commit-sha-persist-fail"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -3936,7 +4105,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 			if err != nil || !hasDiff {
 				t.Fatalf("expected fixture diff, hasDiff=%v err=%v", hasDiff, err)
 			}
-			craftSt, err := store.OpenSQLite(t.TempDir(), backstop)
+			craftSt, err := openRecoverySQLite(t, backstop)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -4000,6 +4169,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("mirror_checkout_failure_during_recovery_persists_commit_sha_and_blocks_retry", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-checkout-fail-persists-sha"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -4060,6 +4230,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("cancel_after_inspect_still_persists_commit_sha_and_blocks_retry", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-cancel-after-inspect"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -4117,6 +4288,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("cancel_after_push_still_persists_commit_sha_and_blocks_retry", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-cancel-after-push"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -4152,6 +4324,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("pushed_sha_mismatch_persists_commit_sha_and_blocks_retry", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-push-sha-mismatch"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -4189,6 +4362,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("cancel_after_open_pr_still_persists_published_receipt", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-cancel-after-open-pr"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -4210,6 +4384,7 @@ func TestVerifyRunnerBindingAndLegacyV5IntentRecovery(t *testing.T) {
 		})
 
 		t.Run("trailing_newline_commit_sha_persists_trimmed_and_blocks_retry", func(t *testing.T) {
+			t.Parallel()
 			const runID = "run-push-sha-newline"
 			st, bareDir, recordsDir, now := setupCrashRecoveryPublishFixture(t, runID)
 			branch := "oap/" + runID
@@ -4938,7 +5113,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 		runGit(wt, "push", "origin", "main")
 
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-		st, err := store.OpenSQLite(t.TempDir(), backstop)
+		st, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5062,7 +5237,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 					t.Fatalf("expected 1 pr_pending pub, pubs=%+v err=%v", pubs, err)
 				}
 
-				remote, err := store.OpenSQLite(t.TempDir(), backstop)
+				remote, err := openRecoverySQLite(t, backstop)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -5145,7 +5320,7 @@ func TestPreOpenPRBranchAndWindowGuards(t *testing.T) {
 			t.Fatalf("expected 1 publication, pubs=%+v err=%v", pubs, err)
 		}
 
-		remote, err := store.OpenSQLite(t.TempDir(), backstop)
+		remote, err := openRecoverySQLite(t, backstop)
 		if err != nil {
 			t.Fatal(err)
 		}

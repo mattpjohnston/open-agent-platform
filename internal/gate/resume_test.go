@@ -11,6 +11,7 @@ import (
 )
 
 func TestQueueApproveAndRejectUnifiedWithSpawnResume(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {

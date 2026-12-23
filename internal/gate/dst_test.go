@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,8 +46,42 @@ func simSeeds(t *testing.T) []uint64 {
 	return out
 }
 
+var (
+	gateSQLiteTplOnce  sync.Once
+	gateSQLiteTplBytes []byte
+	errGateSQLiteTpl   error
+)
+
+func seedEmptyGateSQLite(stateDir string) error {
+	gateSQLiteTplOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "oap-gate-tpl-")
+		if err != nil {
+			errGateSQLiteTpl = err
+			return
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		st, err := store.OpenSQLite(dir, nil)
+		if err != nil {
+			errGateSQLiteTpl = err
+			return
+		}
+		if err := st.Close(); err != nil {
+			errGateSQLiteTpl = err
+			return
+		}
+		gateSQLiteTplBytes, errGateSQLiteTpl = os.ReadFile(filepath.Join(dir, "oap.db"))
+	})
+	if errGateSQLiteTpl != nil {
+		return errGateSQLiteTpl
+	}
+	return os.WriteFile(filepath.Join(stateDir, "oap.db"), gateSQLiteTplBytes, 0o600)
+}
+
 func runGateSim(stateDir string, seed uint64) (string, error) {
 	rng := rand.New(rand.NewPCG(seed, seed^0x9e37))
+	if err := seedEmptyGateSQLite(stateDir); err != nil {
+		return "", err
+	}
 	st, err := store.OpenSQLite(stateDir, nil)
 	if err != nil {
 		return "", err
@@ -149,17 +185,21 @@ func runGateSim(stateDir string, seed uint64) (string, error) {
 }
 
 func TestDeterministicSimulationGateReplay(t *testing.T) {
+	t.Parallel()
 	for _, seed := range simSeeds(t) {
-		h1, err := runGateSim(t.TempDir(), seed)
-		if err != nil {
-			t.Fatalf("first gate sim failed: %v", err)
-		}
-		h2, err := runGateSim(t.TempDir(), seed)
-		if err != nil {
-			t.Fatalf("replay gate sim failed: %v", err)
-		}
-		if h1 != h2 {
-			t.Fatalf("seed=%d gate DST trace diverged: %s != %s", seed, h1, h2)
-		}
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			t.Parallel()
+			h1, err := runGateSim(t.TempDir(), seed)
+			if err != nil {
+				t.Fatalf("first gate sim failed: %v", err)
+			}
+			h2, err := runGateSim(t.TempDir(), seed)
+			if err != nil {
+				t.Fatalf("replay gate sim failed: %v", err)
+			}
+			if h1 != h2 {
+				t.Fatalf("seed=%d gate DST trace diverged: %s != %s", seed, h1, h2)
+			}
+		})
 	}
 }

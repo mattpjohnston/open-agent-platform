@@ -108,6 +108,7 @@ func (r *resilientExecutor) StartJob(ctx context.Context, job control.QueuedJob)
 }
 
 func TestWorkerLeaseSurvivesServerRestartWithoutDuplicateOrLostEvents(t *testing.T) {
+	t.Parallel()
 	stDir := t.TempDir()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(stDir, backstop)
@@ -178,7 +179,7 @@ func TestWorkerLeaseSurvivesServerRestartWithoutDuplicateOrLostEvents(t *testing
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createBody))
 	req.Header.Set("Authorization", "Bearer "+opTok)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +292,7 @@ func TestWorkerLeaseSurvivesServerRestartWithoutDuplicateOrLostEvents(t *testing
 }
 
 func TestWorkerLeaseGraceExpiryAndSecretBlockedFrameAndRejectedResume(t *testing.T) {
+	t.Parallel()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
 	if err != nil {
@@ -557,6 +559,7 @@ func TestWorkerLeaseGraceExpiryAndSecretBlockedFrameAndRejectedResume(t *testing
 }
 
 func TestAbruptServerCrashZeroExpiryLeaseSurvivesBootAndLostJobStartAndOfflineSteer(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
@@ -816,6 +819,7 @@ func (e *steerTrackExecutor) StartJob(_ context.Context, _ control.QueuedJob) (c
 }
 
 func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
@@ -856,7 +860,7 @@ func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *t
 	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/v1/runs", bytes.NewReader(createBody))
 	createReq.Header.Set("Authorization", "Bearer "+opTok)
 	createReq.Header.Set("Content-Type", "application/json")
-	httpClient := &http.Client{Timeout: 5 * time.Second}
+	httpClient := &http.Client{Timeout: 20 * time.Second}
 	createResp, err := httpClient.Do(createReq)
 	if err != nil || createResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create run failed: err=%v resp=%v", err, createResp)
@@ -1012,6 +1016,7 @@ func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *t
 }
 
 func TestPreAssignmentSteerReplayExceedingWorkerChannelCapacity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
@@ -1146,6 +1151,7 @@ func TestPreAssignmentSteerReplayExceedingWorkerChannelCapacity(t *testing.T) {
 }
 
 func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
@@ -1176,7 +1182,7 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 	srv1Done := make(chan error, 1)
 	go func() { srv1Done <- srv1.Start(srv1Ctx, ln1, time.Hour) }()
 
-	httpClient := &http.Client{Timeout: 5 * time.Second}
+	httpClient := &http.Client{Timeout: 20 * time.Second}
 	createBody, _ := json.Marshal(map[string]any{
 		"mode":    "craft",
 		"repos":   []string{"repo-stallsteer"},
@@ -1244,7 +1250,7 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 	}()
 
 	// Seqs 2..12 MUST all be delivered on the live connection even while Seq 1 failed (no stall at Seq 8!).
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if len(execHandle.snapshotSteers()) == totalSteers-1 {
 			break
@@ -1290,7 +1296,7 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 		}
 	}()
 
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if len(execHandle.snapshotSteers()) == totalSteers {
 			break
@@ -1305,6 +1311,7 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 }
 
 func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
@@ -1345,7 +1352,7 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 
 	addr, stop1 := startSrv("127.0.0.1:0")
 	baseURL := "http://" + addr
-	httpClient := &http.Client{Timeout: 5 * time.Second}
+	httpClient := &http.Client{Timeout: 20 * time.Second}
 
 	createBody, _ := json.Marshal(map[string]any{
 		"mode":    "craft",
@@ -1420,7 +1427,7 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 
 	waitDelivered := func(want int) {
 		t.Helper()
-		deadline := time.Now().Add(6 * time.Second)
+		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			if len(execHandle.snapshotSteers()) >= want {
 				return
@@ -1475,6 +1482,7 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 }
 
 func TestAbandonedLeaseResumeWakesSSEAndRejectsLateSteer(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -1573,7 +1581,7 @@ func TestAbandonedLeaseResumeWakesSSEAndRejectsLateSteer(t *testing.T) {
 	}
 
 	// Open an SSE stream while the run is actively running.
-	sseCtx, sseCancel := context.WithTimeout(ctx, 5*time.Second)
+	sseCtx, sseCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer sseCancel()
 	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+runID+"/events?stream=1", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+opTok)
@@ -1681,6 +1689,7 @@ func (f *dispatchFaultStore) GetRun(ctx context.Context, id string) (domain.Run,
 }
 
 func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	baseStore, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -1695,20 +1704,38 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 	var (
 		activeConnMu sync.Mutex
 		activeConn   *websocket.Conn
+		serverURL    string
 	)
 	faultStore := &dispatchFaultStore{Store: baseStore}
 	faultStore.onLease = func(lctx context.Context, runID string) {
 		// Record cancel intent while lease is pending, then abruptly sever the worker socket
-		// so tryDispatch fails wc.send and finalizes cancellation via ReleaseJobLease.
+		// so tryDispatch observes the closed worker and finalizes cancellation via ReleaseJobLease.
 		_, _, _, _, _, _ = baseStore.CancelRunIfUnleased(lctx, runID, "cancelled during dispatch", time.Now().UTC())
 		activeConnMu.Lock()
 		c := activeConn
+		u := serverURL
 		activeConnMu.Unlock()
 		if c != nil {
 			_ = c.CloseNow()
-			// Allow handleWorkerWS's read loop to observe EOF and mark wc.closing=true
-			// deterministically before tryDispatch checks curWC != cand.wc || cand.wc.closing.
-			time.Sleep(40 * time.Millisecond)
+			// Wait for observable state: handleWorkerWS's read loop observes EOF and
+			// removes the worker from /api/v1/workers (marking wc.closing=true) before
+			// tryDispatch checks curWC != cand.wc || cand.wc.closing.
+			client := &http.Client{Timeout: 5 * time.Second}
+			waitDeadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(waitDeadline) {
+				req, _ := http.NewRequestWithContext(lctx, http.MethodGet, u+"/api/v1/workers", nil)
+				req.Header.Set("Authorization", "Bearer "+opTok)
+				resp, derr := client.Do(req)
+				if derr == nil {
+					var workers []domain.WorkerInfo
+					decErr := json.NewDecoder(resp.Body).Decode(&workers)
+					_ = resp.Body.Close()
+					if decErr == nil && len(workers) == 0 {
+						break
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 		}
 	}
 
@@ -1723,6 +1750,9 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(srv)
+	activeConnMu.Lock()
+	serverURL = ts.URL
+	activeConnMu.Unlock()
 	defer func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -1756,7 +1786,7 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 
 	runID := createRun("org/cancel-dispatch")
 
-	sseCtx, sseCancel := context.WithTimeout(ctx, 5*time.Second)
+	sseCtx, sseCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer sseCancel()
 	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+runID+"/events?stream=1", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+opTok)
@@ -1805,7 +1835,7 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 		if serr != nil {
 			t.Fatalf("expected clean SSE EOF after dispatch cancellation, got %v", serr)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("SSE stream hung after ReleaseJobLease finalized cancellation during failed dispatch")
 	}
 
@@ -1821,7 +1851,7 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 	faultStore.getRunCalls.Store(0)
 	faultStore.failGetRunOnce.Store(true)
 
-	sse2Ctx, sse2Cancel := context.WithTimeout(ctx, 5*time.Second)
+	sse2Ctx, sse2Cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer sse2Cancel()
 	sse2Req, _ := http.NewRequestWithContext(sse2Ctx, http.MethodGet, ts.URL+"/api/v1/runs/"+runErrID+"/events?stream=1", nil)
 	sse2Req.Header.Set("Authorization", "Bearer "+opTok)
@@ -1844,7 +1874,7 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 		if serr != nil {
 			t.Fatalf("expected clean SSE closure on transient GetRun error, got %v", serr)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("SSE stream hung after transient GetRun error in isRunTerminal")
 	}
 }

@@ -96,9 +96,9 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 	seedRunAndDiff(t, st, "run-failed", domain.RunModeChore, domain.RunStatusFailed, bare, goodPatch)
 
 	tok := synthTestToken(t, "github_pat_", 32)
-	var apiHitCount int
+	var apiHitCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		apiHitCount++
+		apiHitCount.Add(1)
 		var payload struct {
 			Head string `json:"head"`
 			Base string `json:"base"`
@@ -177,21 +177,22 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 		t.Fatalf("expected ErrGateBlocked outside chore publish_window, got %v", err)
 	}
 
-	// 4. Verify failure blocks push & PR cleanly.
+	// 4. Verify failure blocks push & PR cleanly and releases Chore pacing reservation in the shared store.
 	pipe.Now = func() time.Time { return openNow }
-	prevHits := apiHitCount
+	prevHits := apiHitCount.Load()
 	if _, err := pipe.Execute(ctx, PublishRequest{
 		RunID:         "run-chore-ok",
 		Remote:        bare,
 		Repo:          "mattpjohnston/open-agent-platform",
 		AllowedPaths:  []string{"internal/**"},
 		PublishWindow: window,
+		PacingBudget:  budget,
 		VerifyCommand: "false",
 		Draft:         true,
 	}); !errors.Is(err, security.ErrVerifyFailed) {
 		t.Fatalf("expected ErrVerifyFailed when repo verify fails, got %v", err)
 	}
-	if apiHitCount != prevHits {
+	if apiHitCount.Load() != prevHits {
 		t.Fatal("PR API must not be invoked when verify fails")
 	}
 
@@ -277,6 +278,7 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 		Remote:        bare,
 		Repo:          "mattpjohnston/open-agent-platform",
 		Branch:        "oap/run-craft-secret-out",
+		VerifyRunner:  "direct",
 		VerifyCommand: "echo " + synthTestToken(t, "ghp_", 28),
 		Draft:         true,
 	}); !errors.Is(err, security.ErrSecretDetected) {
@@ -295,6 +297,7 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 		Repo:          "mattpjohnston/open-agent-platform",
 		Branch:        "oap/run-craft-nogit-verify",
 		AllowedPaths:  []string{"internal/**"},
+		VerifyRunner:  "direct",
 		VerifyCommand: "test ! -e .git",
 		Draft:         true,
 	})
@@ -404,6 +407,7 @@ func TestPublishPipelineSplitCredentialAndGovernanceGates(t *testing.T) {
 		Repo:          "mattpjohnston/open-agent-platform",
 		Branch:        "oap/run-attr-export",
 		AllowedPaths:  []string{"internal/**"},
+		VerifyRunner:  "direct",
 		VerifyCommand: "test -f internal/app/app.marker",
 		Draft:         true,
 	})
@@ -600,6 +604,7 @@ else:
 }
 
 func TestPublishAuthoritativePolicyAndMonotonicComposition(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
@@ -759,6 +764,7 @@ publish_window:
 }
 
 func TestPublishIntentBindingAndApprovalInvalidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bare := initSeededOriginRepo(t)
 	st, err := store.OpenSQLite(t.TempDir(), nil)
@@ -903,6 +909,7 @@ func TestPublishIntentBindingAndApprovalInvalidation(t *testing.T) {
 }
 
 func TestPublishPipelineConcurrentChorePacingAtomic(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bare := initSeededOriginRepo(t)
 	st, err := store.OpenSQLite(t.TempDir(), nil)
@@ -966,6 +973,7 @@ func TestPublishPipelineConcurrentChorePacingAtomic(t *testing.T) {
 }
 
 func TestPublishVerifyDetectsSecretBeyond1MiBOutput(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bare := initSeededOriginRepo(t)
 	st, err := store.OpenSQLite(t.TempDir(), nil)

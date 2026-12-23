@@ -49,6 +49,7 @@ func assertPositiveGitTrapControl(t *testing.T, trapScript, sentinelPath string)
 }
 
 func TestVerifyIntegrityFailClosedCompletenessAndPostVerifyHygiene(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	direct := &sandbox.DirectRunner{}
 
@@ -235,6 +236,7 @@ func TestVerifyIntegrityFailClosedCompletenessAndPostVerifyHygiene(t *testing.T)
 }
 
 func TestDockerContainerPoisonedGitConfigAndQuiescedVerifyIntegrity(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping real docker container test in -short mode")
 	}
@@ -320,6 +322,7 @@ func (f *failingQuiescerRunner) WithQuiesced(_ context.Context, _ *sandbox.Insta
 }
 
 func TestVerifyPostVerifyQuiesceFailureMapsToPathDenied(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initTestGitRepo(t, map[string]string{"app.txt": "v1\n"})
 	snap, err := sandbox.CreateSnapshot(ctx, "run-qfail-1", repoDir, t.TempDir())
@@ -349,10 +352,7 @@ func TestVerifyPostVerifyQuiesceFailureMapsToPathDenied(t *testing.T) {
 }
 
 func TestCommandRunnerNonEmptyPluginDiffAtomicVerification(t *testing.T) {
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	exePath := buildSandboxPluginHelperBinary(t)
 	t.Setenv("OAP_TEST_SANDBOX_PLUGIN", "1")
 
 	ctx := context.Background()
@@ -441,10 +441,7 @@ func TestCommandRunnerNonEmptyPluginDiffAtomicVerification(t *testing.T) {
 }
 
 func TestTrackedGitignoredFileCapturedAndPluginOmissionRejected(t *testing.T) {
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	exePath := buildSandboxPluginHelperBinary(t)
 	t.Setenv("OAP_TEST_SANDBOX_PLUGIN", "1")
 
 	ctx := context.Background()

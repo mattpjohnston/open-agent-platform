@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/signal"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,37 +21,124 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 )
 
-func TestMain(m *testing.M) {
-	if os.Getenv("OAP_TEST_SHIM_CHILD") == "1" {
-		os.Exit(runTestShimChild())
+var (
+	sigChildOnce  sync.Once
+	sigChildDir   string
+	sigChildPath  string
+	errSigChild   error
+	dockerTestSem = make(chan struct{}, 4)
+)
+
+func acquireDockerSlot(t *testing.T) {
+	t.Helper()
+	dockerTestSem <- struct{}{}
+	t.Cleanup(func() { <-dockerTestSem })
+}
+
+func acquireDockerSlotFn() func() {
+	dockerTestSem <- struct{}{}
+	return func() { <-dockerTestSem }
+}
+
+// initStaticTestTokenEnvs seeds per-test synthetic token env vars once before m.Run()
+// so parallel CLI E2E tests can authenticate via --token-env without mutating process env
+// concurrently (avoiding t.Setenv serialization while remaining 100% race-free).
+var staticTestTokenSpecs = []struct {
+	envName string
+	prefix  string
+	bytes   int
+}{
+	{"OAP_M9_LARGE_PUBS_TOKEN", "oapop_", 16},
+	{"OAP_DOCKER_HOST_SECRET", "ghp_", 16},
+	{"OAP_M4_MCP_TOKEN", "sk", 16},
+	{"OAP_M4_GH_SECRET", "wh_", 16},
+	{"OAP_M4_CTRL_TOKEN", "oapop_", 16},
+	{"OAP_M4_WORKER_TOKEN", "oapw_", 16},
+	{"OAP_CLI_TEST_TOKEN", "github_pat_", 16},
+	{"OAP_LIVE_CTRL_TOKEN", "oapop_", 16},
+	{"OAP_LIVE_WRK_TOKEN", "oapwrk_", 16},
+	{"M9_OP_TOKEN", "oapop_", 16},
+	{"M9_GH_TOKEN", "oapgh_", 16},
+}
+
+func initStaticTestTokenEnvs() func() {
+	type prevVal struct {
+		val string
+		ok  bool
 	}
+	prev := make(map[string]prevVal, len(staticTestTokenSpecs))
+	for _, spec := range staticTestTokenSpecs {
+		v, ok := os.LookupEnv(spec.envName)
+		prev[spec.envName] = prevVal{val: v, ok: ok}
+		buf := make([]byte, spec.bytes)
+		if _, err := rand.Read(buf); err != nil {
+			panic("generate static test token: " + err.Error())
+		}
+		if err := os.Setenv(spec.envName, spec.prefix+hex.EncodeToString(buf)); err != nil {
+			panic("set static test token env: " + err.Error())
+		}
+	}
+	initialTestEnv = append([]string(nil), os.Environ()...)
+	return func() {
+		for envName, p := range prev {
+			if p.ok {
+				_ = os.Setenv(envName, p.val)
+			} else {
+				_ = os.Unsetenv(envName)
+			}
+		}
+	}
+}
+
+func requireStaticTestToken(t *testing.T, envName string) string {
+	t.Helper()
+	v := os.Getenv(envName)
+	if v == "" {
+		t.Fatalf("expected TestMain to pre-seed %s", envName)
+	}
+	return v
+}
+
+func TestMain(m *testing.M) {
 	if os.Getenv("OAP_TEST_RUN_CMD") == "1" {
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
+	restoreEnvs := initStaticTestTokenEnvs()
 	code := m.Run()
+	restoreEnvs()
 	cleanupCachedTestOAPBinary()
+	if sigChildDir != "" {
+		_ = os.RemoveAll(sigChildDir)
+	}
 	os.Exit(code)
 }
 
-func runTestShimChild() int {
-	ch := make(chan os.Signal, 2)
-	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1)
-	_, _ = fmt.Fprintln(os.Stdout, "READY")
-	sig := <-ch
-	switch sig {
-	case syscall.SIGINT:
-		_, _ = fmt.Fprintln(os.Stdout, "GOT_SIGINT")
-		return 77
-	case syscall.SIGUSR1:
-		_, _ = fmt.Fprintln(os.Stdout, "GOT_SIGUSR1")
-		return 79
-	default:
-		_, _ = fmt.Fprintln(os.Stdout, "GOT_SIGTERM")
-		return 88
+func buildSigChildBinary(t *testing.T) string {
+	t.Helper()
+	sigChildOnce.Do(func() {
+		dir, err := os.MkdirTemp(initialTestTempDir, "oap-sigchild-")
+		if err != nil {
+			errSigChild = err
+			return
+		}
+		sigChildDir = dir
+		binPath := filepath.Join(dir, "sigchild")
+		cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", binPath, "./testdata/sigchild")
+		cmd.Env = append(append([]string(nil), initialTestEnv...), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			errSigChild = fmt.Errorf("failed building sigchild helper: %w\n%s", err, string(out))
+			return
+		}
+		sigChildPath = binPath
+	})
+	if errSigChild != nil {
+		t.Fatal(errSigChild)
 	}
+	return sigChildPath
 }
 
 func TestVersionCommand(t *testing.T) {
+	t.Parallel()
 	var out, errOut bytes.Buffer
 	code := run([]string{"version"}, &out, &errOut)
 	if code != 0 {
@@ -75,6 +164,7 @@ func TestVersionCommand(t *testing.T) {
 }
 
 func TestProxyRejectsChoreCapsInCraftMode(t *testing.T) {
+	t.Parallel()
 	var out, errOut bytes.Buffer
 	code := run([]string{"proxy", "--max-requests", "5"}, &out, &errOut)
 	if code == 0 {
@@ -98,6 +188,7 @@ func TestProxyRejectsChoreCapsInCraftMode(t *testing.T) {
 }
 
 func TestShimCLIExitCodePropagation(t *testing.T) {
+	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -189,10 +280,7 @@ func TestShimPreservesSIGINTForChild(t *testing.T) {
 		_ = wait()
 	}()
 
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	exePath := buildSigChildBinary(t)
 	var out syncBuffer
 	ready := make(chan struct{})
 	done := make(chan int, 1)
@@ -201,7 +289,7 @@ func TestShimPreservesSIGINTForChild(t *testing.T) {
 			SocketPath: sockPath,
 			ListenAddr: "127.0.0.1:0",
 			Command:    []string{exePath},
-			Env:        []string{"PATH=" + os.Getenv("PATH"), "OAP_TEST_SHIM_CHILD=1"},
+			Env:        []string{"PATH=" + os.Getenv("PATH")},
 			Stdout:     &out,
 			OnReady:    func(string) { close(ready) },
 		})
@@ -253,10 +341,7 @@ func TestShimPreservesSIGUSR1ForChild(t *testing.T) {
 		_ = wait()
 	}()
 
-	exePath, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	exePath := buildSigChildBinary(t)
 	var out syncBuffer
 	ready := make(chan struct{})
 	done := make(chan int, 1)
@@ -265,7 +350,7 @@ func TestShimPreservesSIGUSR1ForChild(t *testing.T) {
 			SocketPath: sockPath,
 			ListenAddr: "127.0.0.1:0",
 			Command:    []string{exePath},
-			Env:        []string{"PATH=" + os.Getenv("PATH"), "OAP_TEST_SHIM_CHILD=1"},
+			Env:        []string{"PATH=" + os.Getenv("PATH")},
 			Stdout:     &out,
 			OnReady:    func(string) { close(ready) },
 		})

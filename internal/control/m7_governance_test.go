@@ -3,8 +3,6 @@ package control_test
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -26,6 +24,7 @@ import (
 )
 
 func TestControlServerMutationAuditLoggingComplete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
@@ -165,11 +164,9 @@ func TestControlServerMutationAuditLoggingComplete(t *testing.T) {
 }
 
 func TestOIDCBrowserSessionRevocationAndFlowReplayPersistAcrossServerRestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	priv := sharedControlRSAKey(t)
 	kid := "m7-restart-kid"
 	nB64 := base64.RawURLEncoding.EncodeToString(priv.N.Bytes())
 	eB64 := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.E)).Bytes())
@@ -417,6 +414,7 @@ func (f *failingRevocationBrowserAuth) RedirectOrigin() string    { return "" }
 func (f *failingRevocationBrowserAuth) SessionMaxAgeSeconds() int { return 3600 }
 
 func TestLogoutFailsClosedWith500WhenRevocationPersistenceFails(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {

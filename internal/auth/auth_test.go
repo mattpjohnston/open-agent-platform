@@ -99,11 +99,26 @@ func pad32(b []byte) []byte {
 	return out
 }
 
-func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
+var (
+	sharedTestRSAOnce sync.Once
+	sharedTestRSAKey  *rsa.PrivateKey
+	errSharedTestRSA  error
+)
+
+func testRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	sharedTestRSAOnce.Do(func() {
+		sharedTestRSAKey, errSharedTestRSA = rsa.GenerateKey(rand.Reader, 2048)
+	})
+	if errSharedTestRSA != nil {
+		t.Fatal(errSharedTestRSA)
 	}
+	return sharedTestRSAKey
+}
+
+func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
+	t.Parallel()
+	rsaKey := testRSAKey(t)
 	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
 		t.Fatal(err)
@@ -532,10 +547,8 @@ func TestOIDCVerifierAllAlgorithmsAndRejections(t *testing.T) {
 }
 
 func TestGitHubUserAndAppTokenProviders(t *testing.T) {
-	appPriv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	appPriv := testRSAKey(t)
 	pemBytes := pem.EncodeToMemory(&pem.Block{
 		Type:  "RSA PRIVATE KEY",
 		Bytes: x509.MarshalPKCS1PrivateKey(appPriv),
@@ -634,10 +647,8 @@ func TestGitHubUserAndAppTokenProviders(t *testing.T) {
 }
 
 func TestOIDCCanceledCallerDoesNotPoisonJWKSCooldown(t *testing.T) {
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	rsaKey := testRSAKey(t)
 	jwksStarted := make(chan struct{})
 	releaseJWKS := make(chan struct{})
 	var jwksOnce sync.Once
@@ -713,6 +724,7 @@ func TestOIDCCanceledCallerDoesNotPoisonJWKSCooldown(t *testing.T) {
 }
 
 func TestGitHubUserTokenOnRefreshAndHangingIdPCooldown(t *testing.T) {
+	t.Parallel()
 	// 1. OnTokenRefresh receives rotated refresh token before returning access token, and error fails closed.
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -760,10 +772,7 @@ func TestGitHubUserTokenOnRefreshAndHangingIdPCooldown(t *testing.T) {
 	}
 
 	// 2. Hanging IdP fetch advancing mock clock >10s refreshes cooldown upon completion so next request hits cooldown immediately.
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rsaKey := testRSAKey(t)
 	now := time.Date(2026, 12, 15, 5, 0, 0, 0, time.UTC)
 	var jwksCalls atomic.Int32
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -823,10 +832,8 @@ func FuzzOIDCVerifyToken(f *testing.F) {
 }
 
 func TestOIDCBrowserFlowPKCESessionsAndRevocation(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	priv := testRSAKey(t)
 	const kid = "k-browser-1"
 	nowTime := time.Now().UTC().Truncate(time.Second)
 	var mu sync.Mutex
@@ -1046,6 +1053,7 @@ func jsonHTTPResponse(status int, payload any) *http.Response {
 }
 
 func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
+	t.Parallel()
 	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -1396,10 +1404,8 @@ func TestOIDCBrowserFlowSecurityHardening(t *testing.T) {
 }
 
 func TestOIDCViewerVsOperatorRBACAndSessionDemotion(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	key := testRSAKey(t)
 	pubJWK := map[string]any{
 		"kty": "RSA",
 		"kid": "k-rbac",

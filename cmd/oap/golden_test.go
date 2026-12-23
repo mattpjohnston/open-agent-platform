@@ -40,6 +40,7 @@ func assertGolden(t *testing.T, name string, actual []byte) {
 }
 
 func TestGoldenCLIOutputs(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	st, err := store.OpenSQLite(stateDir, security.NewSecretBackstop())
 	if err != nil {

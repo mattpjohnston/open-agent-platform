@@ -45,6 +45,7 @@ func initTestGitRepo(t *testing.T, files map[string]string) string {
 }
 
 func TestSnapshotDiffExtractionAndHostileTamperingBlocks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initTestGitRepo(t, map[string]string{
 		"hello.txt": "hello\n",

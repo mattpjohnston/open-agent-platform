@@ -441,14 +441,20 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 		},
 	}
 
-	const runs = 7
+	runs := 7
 	budget := 50 * time.Millisecond
 	if raceEnabled {
-		// Race instrumentation adds ~10-16x overhead on byte scans; strict <50ms runs without -race.
+		// Race instrumentation adds ~10-16x overhead on byte scans; strict 7-run <50ms SLA
+		// runs in the dedicated non-race gate, while -race verifies detection and data-race
+		// freedom across all 26 inputs in parallel.
+		runs = 1
 		budget = 1500 * time.Millisecond
 	}
 	for _, tc := range adversarialInputs {
 		t.Run(tc.name, func(t *testing.T) {
+			if raceEnabled {
+				t.Parallel()
+			}
 			durations := make([]time.Duration, 0, runs)
 			for i := 0; i < runs; i++ {
 				start := time.Now()
