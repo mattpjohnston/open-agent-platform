@@ -1,0 +1,26 @@
+# Baseline of pre-existing identical Go function bodies (>= 5 lines).
+# Format: <relpath> <funcname> <16-char sha256>
+# Stale entries fail archcheck until deleted. Manual additions are not blocked
+# by archcheck itself; they appear as reviewed diff lines in PRs.
+internal/auth/oidc.go isLoopbackAuthHost 6923c8c3f7dc4bfb
+internal/control/control_test.go synthControlSecret 9f71606f31d2d711
+internal/control/m9_rbac_metrics_test.go signM9JWT 2671981125bd4d5f
+internal/control/worker.go isLoopbackHostname 6923c8c3f7dc4bfb
+internal/domain/publication.go isHexCommitSHA e1b9bfd939284428
+internal/harness/dst_test.go harnessSimSeeds 7052dad4103450ef
+internal/proxy/dst_test.go simSeeds 7052dad4103450ef
+internal/proxy/signer_other.go killSignerProcessGroup 15d2282cb28da538
+internal/proxy/signer_unix.go killSignerProcessGroup f501bf52b18edb99
+internal/sandbox/command_other.go configureRunnerProcessGroup 3bb7fff30bd11027
+internal/sandbox/command_other.go killRunnerProcessGroup bfa872be88ab812d
+internal/sandbox/command_unix.go configureRunnerProcessGroup 38dbbd568b74ba03
+internal/sandbox/repoconfig_test.go synthSecret b077bad661280fd8
+internal/scm/command_unix.go configurePluginProcessGroup 38dbbd568b74ba03
+internal/scm/command_unix.go killPluginProcessGroup f501bf52b18edb99
+internal/scm/contract_test.go synthTestToken b077bad661280fd8
+internal/scm/pipeline.go writeQuotedPolicyKV 9e7d17ef052fd238
+internal/scm/publisher.go hasASCIIControl 3f56b4d8270cb6c0
+internal/security/diff.go HasASCIIControlBytes 3f56b4d8270cb6c0
+internal/store/maintenance.go addInt64Checked 2fedda2a7f685be9
+internal/telemetry/otlp.go hasHeaderControlChars 3f56b4d8270cb6c0
+internal/telemetry/otlp.go isLoopbackEndpointHost 6923c8c3f7dc4bfb
