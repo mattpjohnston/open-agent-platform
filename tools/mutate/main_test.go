@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -373,4 +377,70 @@ func TestKillProcessTreeReapsSeparateProcessGroupDescendants(t *testing.T) {
 	}
 	_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
 	t.Fatalf("expected reparented separate-pgid grandchild PID %d to be terminated by killProcessTree", grandchildPID)
+}
+
+func TestDeepTargetsMatchRealFilesAndEveryRegexBranch(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenFiles := map[string]bool{}
+	for _, mt := range deepTargets() {
+		if seenFiles[mt.File] {
+			t.Fatalf("duplicate deepTarget file %q", mt.File)
+		}
+		seenFiles[mt.File] = true
+		fullPath := filepath.Join(repoRoot, filepath.FromSlash(mt.File))
+		st, err := os.Stat(fullPath)
+		if err != nil || st.IsDir() {
+			t.Fatalf("deepTarget file %q missing or dir: %v", mt.File, err)
+		}
+
+		pkgDir := filepath.Join(repoRoot, filepath.FromSlash(strings.TrimPrefix(mt.Pkg, "./")))
+		entries, err := os.ReadDir(pkgDir)
+		if err != nil {
+			t.Fatalf("read pkg dir %q for %q: %v", pkgDir, mt.File, err)
+		}
+		fset := token.NewFileSet()
+		var testFuncs []string
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), "_test.go") {
+				continue
+			}
+			f, perr := parser.ParseFile(fset, filepath.Join(pkgDir, ent.Name()), nil, 0)
+			if perr != nil {
+				t.Fatalf("parse %s: %v", ent.Name(), perr)
+			}
+			for _, decl := range f.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if ok && fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") {
+					testFuncs = append(testFuncs, fn.Name.Name)
+				}
+			}
+		}
+		if len(testFuncs) == 0 {
+			t.Fatalf("no Test* functions found in %q for target %q", mt.Pkg, mt.File)
+		}
+		if _, err := regexp.Compile(mt.RunRegex); err != nil {
+			t.Fatalf("invalid RunRegex %q for %q: %v", mt.RunRegex, mt.File, err)
+		}
+		// Verify every top-level alternation branch matches at least one real Test* function.
+		for _, branch := range strings.Split(mt.RunRegex, "|") {
+			topPattern := strings.SplitN(branch, "/", 2)[0]
+			re, err := regexp.Compile(topPattern)
+			if err != nil {
+				t.Fatalf("invalid branch pattern %q in %q for %q: %v", topPattern, mt.RunRegex, mt.File, err)
+			}
+			matched := false
+			for _, name := range testFuncs {
+				if re.MatchString(name) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("deepTarget %q RunRegex branch %q matched zero Test* functions in %q", mt.File, branch, mt.Pkg)
+			}
+		}
+	}
 }

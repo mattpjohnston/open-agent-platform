@@ -137,7 +137,7 @@ func deepTargets() []mutTarget {
 		mutTarget{
 			File:     "internal/gate/scope.go",
 			Pkg:      "./internal/gate",
-			RunRegex: "TestEvaluateDiffScopeContracts|TestPropertyGateScopeDominanceAndWindowNextOpen",
+			RunRegex: "TestEvaluateDiffScopeContracts|TestEvaluatePublishWindow|TestPropertyGateScopeDominanceAndWindowNextOpen",
 		},
 		mutTarget{
 			File:     "internal/control/queue.go",
@@ -145,19 +145,39 @@ func deepTargets() []mutTarget {
 			RunRegex: "TestPriorityQueueCraftPreemptsChoreAndLabels|TestDeterministicSimulationControlReplay",
 		},
 		mutTarget{
+			File:     "internal/control/metrics.go",
+			Pkg:      "./internal/control",
+			RunRegex: "TestM9OIDCRBACEnforcementMetricsAndPublicationReceipts|TestMetrics",
+		},
+		mutTarget{
 			File:     "internal/proxy/mcp_proxy.go",
 			Pkg:      "./internal/proxy",
 			RunRegex: "TestCheckRepoMCPBlocked|TestMCPProxy",
 		},
 		mutTarget{
+			File:     "internal/proxy/forwarder.go",
+			Pkg:      "./internal/proxy",
+			RunRegex: "TestForwarder|TestProxyAbortedSSEStreamDoesNotFlushHeldSecretPrefix",
+		},
+		mutTarget{
 			File:     "internal/auth/oidc.go",
 			Pkg:      "./internal/auth",
-			RunRegex: "TestOIDC",
+			RunRegex: "TestOIDC|TestGitHubUserTokenOnRefreshAndHangingIdPCooldown",
 		},
 		mutTarget{
 			File:     "internal/bench/scorer.go",
 			Pkg:      "./internal/bench",
-			RunRegex: "TestCommandScorerFailClosedContracts|TestVerifyScorerContracts|TestReplayABIsolationThreeWayScorersAndGates",
+			RunRegex: "TestCommandScorerFailClosedContracts|TestVerifyScorerContracts|TestReplayABIsolationThreeWayScorersAndGates|TestReplaySubdirUntrackedSymlinkAndDeferredGates",
+		},
+		mutTarget{
+			File:     "internal/domain/publication.go",
+			Pkg:      "./internal/domain",
+			RunRegex: "TestPublication",
+		},
+		mutTarget{
+			File:     "internal/store/receipt_sync.go",
+			Pkg:      "./internal/store",
+			RunRegex: "TestRecordPublicationReceipt",
 		},
 	)
 }

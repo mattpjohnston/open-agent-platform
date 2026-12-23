@@ -1878,6 +1878,10 @@ func TestForwarderMidStreamAbortTriggersClientErrorAndAudit(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 		// Abruptly close without sending 0\r\n\r\n terminator.
 	}()
+	defer func() {
+		_ = ln.Close()
+		<-done
+	}()
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	auditLog, err := security.OpenAuditLog(auditPath, nil)
@@ -1901,6 +1905,7 @@ func TestForwarderMidStreamAbortTriggersClientErrorAndAudit(t *testing.T) {
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if readErr == nil {
 		t.Fatalf("expected error reading aborted forwarded stream, got clean EOF with body %q", string(body))
@@ -1924,6 +1929,7 @@ func TestForwarderMidStreamSecretOrCanaryBlockAbortsFraming(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 
 	firstReceived := make(chan struct{})
+	closeFirst := sync.OnceFunc(func() { close(firstReceived) })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -1940,6 +1946,11 @@ func TestForwarderMidStreamSecretOrCanaryBlockAbortsFraming(t *testing.T) {
 		// Wait until downstream has read part1 so the chunks never coalesce before headers flush.
 		<-firstReceived
 		_, _ = fmt.Fprintf(conn, "%x\r\n%s\r\n0\r\n\r\n", len(part2), part2)
+	}()
+	defer func() {
+		closeFirst()
+		_ = ln.Close()
+		<-done
 	}()
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -1961,19 +1972,20 @@ func TestForwarderMidStreamSecretOrCanaryBlockAbortsFraming(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	resp, err := client.Do(req)
 	if err != nil {
-		close(firstReceived)
+		closeFirst()
 		t.Fatalf("client.Do failed: %v", err)
 	}
 	part1Prefix := "data: prefix "
 	head := make([]byte, len(part1Prefix))
 	if _, hErr := io.ReadFull(resp.Body, head); hErr != nil {
-		close(firstReceived)
+		closeFirst()
 		_ = resp.Body.Close()
 		t.Fatalf("expected safe opening SSE prefix before held canary token: %v", hErr)
 	}
-	close(firstReceived)
+	closeFirst()
 	rest, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	body := make([]byte, 0, len(head)+len(rest))
 	body = append(body, head...)
@@ -1999,6 +2011,7 @@ func TestForwarderSplitSecretAborts(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 
 	firstReceived := make(chan struct{})
+	closeFirst := sync.OnceFunc(func() { close(firstReceived) })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -2014,6 +2027,11 @@ func TestForwarderSplitSecretAborts(t *testing.T) {
 		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(part1), part1)
 		<-firstReceived
 		_, _ = fmt.Fprintf(conn, "%x\r\n%s\r\n0\r\n\r\n", len(part2), part2)
+	}()
+	defer func() {
+		closeFirst()
+		_ = ln.Close()
+		<-done
 	}()
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -2034,19 +2052,20 @@ func TestForwarderSplitSecretAborts(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	resp, err := client.Do(req)
 	if err != nil {
-		close(firstReceived)
+		closeFirst()
 		t.Fatalf("client.Do failed: %v", err)
 	}
 	part1Prefix := "data: prefix "
 	head := make([]byte, len(part1Prefix))
 	if _, hErr := io.ReadFull(resp.Body, head); hErr != nil {
-		close(firstReceived)
+		closeFirst()
 		_ = resp.Body.Close()
 		t.Fatalf("expected safe opening SSE prefix before held secret token: %v", hErr)
 	}
-	close(firstReceived)
+	closeFirst()
 	rest, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	body := make([]byte, 0, len(head)+len(rest))
 	body = append(body, head...)
@@ -2072,6 +2091,7 @@ func TestForwarderLongSplitJWTAborts(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 
 	firstReceived := make(chan struct{})
+	closeFirst := sync.OnceFunc(func() { close(firstReceived) })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -2085,6 +2105,11 @@ func TestForwarderLongSplitJWTAborts(t *testing.T) {
 		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(part1), part1)
 		<-firstReceived
 		_, _ = fmt.Fprintf(conn, "%x\r\n%s\r\n0\r\n\r\n", len(part2), part2)
+	}()
+	defer func() {
+		closeFirst()
+		_ = ln.Close()
+		<-done
 	}()
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -2102,18 +2127,19 @@ func TestForwarderLongSplitJWTAborts(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	resp, err := client.Do(req)
 	if err != nil {
-		close(firstReceived)
+		closeFirst()
 		t.Fatalf("client.Do failed: %v", err)
 	}
 	head := make([]byte, len("data: prefix "))
 	if _, hErr := io.ReadFull(resp.Body, head); hErr != nil {
-		close(firstReceived)
+		closeFirst()
 		_ = resp.Body.Close()
 		t.Fatalf("expected safe prefix before held long JWT: %v", hErr)
 	}
-	close(firstReceived)
+	closeFirst()
 	rest, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	body := string(head) + string(rest)
 	if strings.Contains(body, "eyJ") {
@@ -2163,12 +2189,14 @@ func TestForwarderOversizeJWTCapAborts(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	resp, err := client.Do(req)
 	if err != nil {
+		_ = ln.Close()
 		<-done
 		assertAuditContains(t, auditLog, "deny", "secret_detected")
 		return
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if strings.Contains(string(body), "eyJ") || readErr == nil {
 		t.Fatalf("expected oversized JWT candidate aborted without leaking prefix, readErr=%v len=%d", readErr, len(body))
@@ -2198,6 +2226,10 @@ func TestForwarderCompactJSONPercentStreams(t *testing.T) {
 		_, _ = conn.Read(buf)
 		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(payload), payload)
 	}()
+	defer func() {
+		_ = ln.Close()
+		<-done
+	}()
 
 	guardSock := startTestProxy(t, proxy.ServerConfig{UpstreamSocketPath: upstreamSock})
 	client := newUnixHTTPClient(guardSock)
@@ -2212,6 +2244,7 @@ func TestForwarderCompactJSONPercentStreams(t *testing.T) {
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != payload {
 		t.Fatalf("expected compact JSON with percent to stream intact, status=%d err=%v len=%d", resp.StatusCode, readErr, len(body))
@@ -2244,6 +2277,10 @@ func TestForwarderLargeCertStreams(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 		_, _ = fmt.Fprintf(conn, "%x\r\n%s\r\n0\r\n\r\n", len(part2), part2)
 	}()
+	defer func() {
+		_ = ln.Close()
+		<-done
+	}()
 
 	guardSock := startTestProxy(t, proxy.ServerConfig{UpstreamSocketPath: upstreamSock})
 	client := newUnixHTTPClient(guardSock)
@@ -2258,6 +2295,7 @@ func TestForwarderLargeCertStreams(t *testing.T) {
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != want {
 		t.Fatalf("expected large certificate to stream intact, status=%d err=%v len=%d want=%d", resp.StatusCode, readErr, len(body), len(want))
@@ -2289,6 +2327,10 @@ func TestForwarderSplitPEMKeyAborts(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 		_, _ = fmt.Fprintf(conn, "%x\r\n%s\r\n0\r\n\r\n", len(part2), part2)
 	}()
+	defer func() {
+		_ = ln.Close()
+		<-done
+	}()
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	auditLog, err := security.OpenAuditLog(auditPath, nil)
@@ -2304,12 +2346,14 @@ func TestForwarderSplitPEMKeyAborts(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	resp, err := client.Do(req)
 	if err != nil {
+		_ = ln.Close()
 		<-done
 		assertAuditContains(t, auditLog, "deny", "secret_detected")
 		return
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if strings.Contains(string(body), "-----BEGIN") || readErr == nil {
 		t.Fatalf("expected split PEM key aborted without leaking header prefix, readErr=%v body=%q", readErr, string(body))
@@ -2339,6 +2383,10 @@ func TestForwarderBenignEncodedStreams(t *testing.T) {
 		_, _ = conn.Read(buf)
 		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(payload), payload)
 	}()
+	defer func() {
+		_ = ln.Close()
+		<-done
+	}()
 
 	guardSock := startTestProxy(t, proxy.ServerConfig{UpstreamSocketPath: upstreamSock})
 	client := newUnixHTTPClient(guardSock)
@@ -2353,6 +2401,7 @@ func TestForwarderBenignEncodedStreams(t *testing.T) {
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != payload {
 		t.Fatalf("expected benign percent-encoded JSON to stream intact, status=%d err=%v len=%d want=%d", resp.StatusCode, readErr, len(body), len(payload))
@@ -2381,6 +2430,10 @@ func TestForwarderDoubleEncJWTAborts(t *testing.T) {
 		_, _ = conn.Read(buf)
 		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(payload), payload)
 	}()
+	defer func() {
+		_ = ln.Close()
+		<-done
+	}()
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	auditLog, err := security.OpenAuditLog(auditPath, nil)
@@ -2396,12 +2449,14 @@ func TestForwarderDoubleEncJWTAborts(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	resp, err := client.Do(req)
 	if err != nil {
+		_ = ln.Close()
 		<-done
 		assertAuditContains(t, auditLog, "deny", "secret_detected")
 		return
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if strings.Contains(string(body), "%2565") || readErr == nil {
 		t.Fatalf("expected double-encoded oversized JWT candidate aborted without leaking prefix, readErr=%v len=%d", readErr, len(body))
@@ -2435,6 +2490,7 @@ func TestForwarderLongSplitBase64JWTAborts(t *testing.T) {
 			defer func() { _ = ln.Close() }()
 
 			firstReceived := make(chan struct{})
+			closeFirst := sync.OnceFunc(func() { close(firstReceived) })
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -2448,6 +2504,11 @@ func TestForwarderLongSplitBase64JWTAborts(t *testing.T) {
 				_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(part1), part1)
 				<-firstReceived
 				_, _ = fmt.Fprintf(conn, "%x\r\n%s\r\n0\r\n\r\n", len(part2), part2)
+			}()
+			defer func() {
+				closeFirst()
+				_ = ln.Close()
+				<-done
 			}()
 
 			auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -2465,18 +2526,19 @@ func TestForwarderLongSplitBase64JWTAborts(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 			resp, err := client.Do(req)
 			if err != nil {
-				close(firstReceived)
+				closeFirst()
 				t.Fatalf("client.Do failed: %v", err)
 			}
 			head := make([]byte, len("data: prefix "))
 			if _, hErr := io.ReadFull(resp.Body, head); hErr != nil {
-				close(firstReceived)
+				closeFirst()
 				_ = resp.Body.Close()
 				t.Fatalf("expected safe prefix before held base64 JWT: %v", hErr)
 			}
-			close(firstReceived)
+			closeFirst()
 			rest, readErr := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
+			_ = ln.Close()
 			<-done
 			body := string(head) + string(rest)
 			if strings.Contains(body, tc.encoded[:16]) {
@@ -2531,12 +2593,14 @@ func TestForwarderFirstChunkWithReadErrorAuditsAndAborts(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	resp, err := client.Do(req)
 	if err != nil {
+		_ = ln.Close()
 		<-done
 		assertAuditContains(t, auditLog, "error", "upstream_stream_failed")
 		return
 	}
 	body, readErr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if readErr == nil {
 		t.Fatalf("expected error reading truncated first chunk stream, got clean EOF with body %q", string(body))
@@ -2565,6 +2629,10 @@ func TestForwarderTruncatedJSONUsageStillAccounted(t *testing.T) {
 		payload := `{"usage":{"prompt_tokens":23,"completion_tokens":17}}`
 		// Declare 10 bytes more than delivered so Read returns complete JSON usage then truncates.
 		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(payload)+10, payload)
+	}()
+	defer func() {
+		_ = ln.Close()
+		<-done
 	}()
 
 	sockPath := shortSockPath(t)
@@ -2599,6 +2667,7 @@ func TestForwarderTruncatedJSONUsageStillAccounted(t *testing.T) {
 		_, _ = io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 	}
+	_ = ln.Close()
 	<-done
 	usage := srv.Usage()
 	if usage.InputTokens != 23 || usage.OutputTokens != 17 {
@@ -2631,6 +2700,7 @@ func TestForwarderDownstreamCancelStillAccountsPendingJSONUsage(t *testing.T) {
 	}()
 	defer func() {
 		close(release)
+		_ = ln.Close()
 		<-done
 	}()
 
@@ -2689,6 +2759,7 @@ func TestForwarderWriteErrorCapturesHeldTailUsage(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 
 	clientClosed := make(chan struct{})
+	closeClient := sync.OnceFunc(func() { close(clientClosed) })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -2706,6 +2777,11 @@ func TestForwarderWriteErrorCapturesHeldTailUsage(t *testing.T) {
 		// while carrying the held JSON usage tail.
 		chunk2 := strings.Repeat(" ", 600) + `"usage":{"prompt_tokens":31,"completion_tokens":19}}`
 		_, _ = fmt.Fprintf(conn, "%x\r\n%s\r\n0\r\n\r\n", len(chunk2), chunk2)
+	}()
+	defer func() {
+		closeClient()
+		_ = ln.Close()
+		<-done
 	}()
 
 	sockPath := shortSockPath(t)
@@ -2731,22 +2807,16 @@ func TestForwarderWriteErrorCapturesHeldTailUsage(t *testing.T) {
 
 	conn, err := (&net.Dialer{}).DialContext(context.Background(), "unix", sockPath)
 	if err != nil {
-		close(clientClosed)
-		<-done
 		t.Fatalf("dial failed: %v", err)
 	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	reqStr := fmt.Sprintf("POST /openai/v1/chat/completions HTTP/1.1\r\nHost: oap.proxy\r\nAuthorization: Bearer %s\r\nContent-Length: 16\r\n\r\n{\"stream\":false}", proxy.DefaultPlaceholderToken)
 	if _, err := io.WriteString(conn, reqStr); err != nil {
-		close(clientClosed)
-		_ = conn.Close()
-		<-done
 		t.Fatal(err)
 	}
 	rbuf := make([]byte, 512)
 	if _, err := conn.Read(rbuf); err != nil {
-		close(clientClosed)
-		_ = conn.Close()
-		<-done
 		t.Fatalf("expected response headers/prefix before closing: %v", err)
 	}
 	// Close only the client's read half so r.Context() stays alive while the
@@ -2756,13 +2826,14 @@ func TestForwarderWriteErrorCapturesHeldTailUsage(t *testing.T) {
 	} else {
 		_ = conn.Close()
 	}
-	close(clientClosed)
+	closeClient()
+	_ = ln.Close()
 	<-done
-	_ = conn.Close()
 
 	for i := 0; i < 100 && srv.Usage().Requests == 0; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
+	_ = conn.Close()
 	usage := srv.Usage()
 	if usage.InputTokens != 31 || usage.OutputTokens != 19 {
 		t.Fatalf("expected held tail JSON usage accounted on client write error (in=31 out=19), got %+v", usage)
@@ -2778,6 +2849,7 @@ func TestForwarderFlushesHeadersOnShortHeldInitialChunk(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 
 	headersSeen := make(chan struct{})
+	closeHeaders := sync.OnceFunc(func() { close(headersSeen) })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -2792,6 +2864,11 @@ func TestForwarderFlushesHeadersOnShortHeldInitialChunk(t *testing.T) {
 		<-headersSeen
 		_, _ = io.WriteString(conn, "2\r\n2]\r\n0\r\n\r\n")
 	}()
+	defer func() {
+		closeHeaders()
+		_ = ln.Close()
+		<-done
+	}()
 
 	guardSock := startTestProxy(t, proxy.ServerConfig{UpstreamSocketPath: upstreamSock})
 	client := newUnixHTTPClient(guardSock)
@@ -2804,13 +2881,15 @@ func TestForwarderFlushesHeadersOnShortHeldInitialChunk(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	resp, err := client.Do(req)
 	if err != nil {
-		close(headersSeen)
+		closeHeaders()
+		_ = ln.Close()
 		<-done
 		t.Fatalf("expected response headers flushed immediately despite short held chunk, got %v", err)
 	}
-	close(headersSeen)
+	closeHeaders()
 	body, rerr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if rerr != nil {
 		t.Fatalf("expected clean body read after flush, got %v", rerr)
@@ -2852,6 +2931,10 @@ func TestForwarderLargeBase64JSONStreamsIntact(t *testing.T) {
 		_, _ = conn.Read(buf)
 		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(payload), payload)
 	}()
+	defer func() {
+		_ = ln.Close()
+		<-done
+	}()
 
 	guardSock := startTestProxy(t, proxy.ServerConfig{UpstreamSocketPath: upstreamSock})
 	client := newUnixHTTPClient(guardSock)
@@ -2862,11 +2945,13 @@ func TestForwarderLargeBase64JSONStreamsIntact(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	resp, err := client.Do(req)
 	if err != nil {
+		_ = ln.Close()
 		<-done
 		t.Fatalf("client.Do failed: %v", err)
 	}
 	body, rerr := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	_ = ln.Close()
 	<-done
 	if rerr != nil || resp.StatusCode != http.StatusOK || string(body) != payload {
 		t.Fatalf("expected benign >100KiB base64 JSON streamed intact, status=%d err=%v len=%d want=%d", resp.StatusCode, rerr, len(body), len(payload))
@@ -2963,15 +3048,19 @@ func TestForwarderEarlyCancelAuditsClientWriteFailed(t *testing.T) {
 	client := newUnixHTTPClient(guardSock)
 
 	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://oap.proxy/openai/v1/chat/completions", strings.NewReader(`{"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+proxy.DefaultPlaceholderToken)
 	go func() {
-		<-ready
-		time.Sleep(40 * time.Millisecond)
-		reqCancel()
+		select {
+		case <-ready:
+			time.Sleep(40 * time.Millisecond)
+			reqCancel()
+		case <-reqCtx.Done():
+		}
 	}()
 	resp, _ := client.Do(req)
 	if resp != nil {

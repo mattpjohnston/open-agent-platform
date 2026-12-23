@@ -17,6 +17,8 @@ OAP_SIM_SEEDS=200 go test -race -count=1 ./internal/bench -run TestDeterministic
 echo "[3/5] Running native Go fuzzers (5s each)..."
 go test -run='^$' ./internal/security -fuzz='^FuzzSecretBackstop$' -fuzztime=5s
 go test -run='^$' ./internal/proxy -fuzz='^FuzzProxyPathAllowlist$' -fuzztime=5s
+go test -run='^$' ./internal/proxy -fuzz='^FuzzForwardHoldTailBytes$' -fuzztime=5s
+go test -run='^$' ./internal/domain -fuzz='^FuzzPublicationReceiptTargets$' -fuzztime=5s
 go test -run='^$' ./internal/sandbox -fuzz='^FuzzValidatePluginDiffSafe$' -fuzztime=5s
 go test -run='^$' ./internal/gate -fuzz='^FuzzEvaluateDiffScope$' -fuzztime=5s
 go test -run='^$' ./internal/control -fuzz='^FuzzCronAndWebhookParser$' -fuzztime=5s
