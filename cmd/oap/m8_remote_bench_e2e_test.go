@@ -556,6 +556,7 @@ func TestM8RemoteBenchReplayParityAndPublicationsAPI(t *testing.T) {
 }
 
 func TestM8BenchVerifyScorerRejectsTrackedMutationAndPostVerifyMCPJson(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	seedRepoSnapshot := func(stateDir, runID, repoDir, verifyCmd string) {
@@ -656,6 +657,7 @@ func TestM8BenchVerifyScorerRejectsTrackedMutationAndPostVerifyMCPJson(t *testin
 }
 
 func TestM8RemoteBenchReconcilesSubdirectoryMonorepoRepoConfig(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 

@@ -25,7 +25,8 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
-func TestControlServerServesEmbeddedWASMUI(t *testing.T) {
+func TestControlServerServesEmbeddedUI(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -47,18 +48,33 @@ func TestControlServerServesEmbeddedWASMUI(t *testing.T) {
 		ts.Close()
 	}()
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/assets/viewer.wasm", nil)
+	for _, retired := range []string{"/assets/viewer.wasm", "/assets/wasm.js"} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+retired, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ts.Client().Do(req) //nolint:gosec // test loopback server URL (2026-12-21)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for retired asset %s, got %d", retired, resp.StatusCode)
+		}
+	}
+
+	fontReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/assets/paper.woff2", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := ts.Client().Do(req) //nolint:gosec // test loopback server URL (2026-12-14)
+	fontResp, err := ts.Client().Do(fontReq) //nolint:gosec // test loopback server URL (2026-12-21)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wasmBytes, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/wasm" || !bytes.HasPrefix(wasmBytes, []byte("\x00asm")) {
-		t.Fatalf("expected embedded WASM binary, got status=%d ct=%q len=%d", resp.StatusCode, resp.Header.Get("Content-Type"), len(wasmBytes))
+	fontBytes, _ := io.ReadAll(fontResp.Body)
+	_ = fontResp.Body.Close()
+	if fontResp.StatusCode != http.StatusOK || fontResp.Header.Get("Content-Type") != "font/woff2" || !bytes.HasPrefix(fontBytes, []byte("wOF2")) {
+		t.Fatalf("expected embedded Paper Mono WOFF2, got status=%d ct=%q len=%d", fontResp.StatusCode, fontResp.Header.Get("Content-Type"), len(fontBytes))
 	}
 
 	for _, tc := range []struct {
@@ -72,7 +88,10 @@ func TestControlServerServesEmbeddedWASMUI(t *testing.T) {
 		{path: "/", wantCT: "text/html", needle: "pub-scope-toggle"},
 		{path: "/runs/run-1", wantCT: "text/html", needle: "active-run-title"},
 		{path: "/benchmarks/bench-1", wantCT: "text/html", needle: "bench-compare"},
+		{path: "/assets/styles.css", wantCT: "text/css", needle: "@font-face"},
 		{path: "/assets/styles.css", wantCT: "text/css", needle: "[hidden]"},
+		{path: "/assets/OFL.txt", wantCT: "text/plain", needle: "SIL OPEN FONT LICENSE"},
+		{path: "/assets/text.js", wantCT: "application/javascript", needle: "classifyDiff"},
 		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/auth/me"},
 		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/benchmarks"},
 		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/schedules"},
@@ -92,8 +111,10 @@ func TestControlServerServesEmbeddedWASMUI(t *testing.T) {
 		if gresp.StatusCode != http.StatusOK || !strings.Contains(gresp.Header.Get("Content-Type"), tc.wantCT) || !strings.Contains(string(body), tc.needle) {
 			t.Fatalf("unexpected UI response for %s: status=%d ct=%q body_len=%d", tc.path, gresp.StatusCode, gresp.Header.Get("Content-Type"), len(body))
 		}
+		csp := gresp.Header.Get("Content-Security-Policy")
 		if gresp.Header.Get("X-Content-Type-Options") != "nosniff" || gresp.Header.Get("X-Frame-Options") != "DENY" ||
-			gresp.Header.Get("Referrer-Policy") != "no-referrer" || !strings.Contains(gresp.Header.Get("Content-Security-Policy"), "default-src 'self'") {
+			gresp.Header.Get("Referrer-Policy") != "no-referrer" || !strings.Contains(csp, "script-src 'self'") ||
+			!strings.Contains(csp, "font-src 'self'") || strings.Contains(csp, "wasm-unsafe-eval") {
 			t.Fatalf("missing required security headers on %s: %+v", tc.path, gresp.Header)
 		}
 	}
@@ -126,6 +147,7 @@ func signCLITestIDToken(t *testing.T, priv *rsa.PrivateKey, kid string, claims m
 }
 
 func TestServerCLIBrowserOIDCLoginStartup(t *testing.T) {
+	t.Parallel()
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)

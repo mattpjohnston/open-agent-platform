@@ -13,7 +13,8 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
-func TestControlServerHeadlessDisablesWASMUIAssets(t *testing.T) {
+func TestControlServerHeadlessDisablesUIAssets(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -35,16 +36,18 @@ func TestControlServerHeadlessDisablesWASMUIAssets(t *testing.T) {
 		ts.Close()
 	}()
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+"/assets/viewer.wasm", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := ts.Client().Do(req) //nolint:gosec // test loopback server URL (2026-12-14)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on /assets/viewer.wasm in headless build, got %d", resp.StatusCode)
+	for _, assetPath := range []string{"/assets/app.js", "/assets/paper.woff2"} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+assetPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ts.Client().Do(req) //nolint:gosec // test loopback server URL (2026-12-21)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 on %s in headless build, got %d", assetPath, resp.StatusCode)
+		}
 	}
 }

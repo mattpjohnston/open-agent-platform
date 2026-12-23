@@ -26,11 +26,21 @@
     <div class="pills" aria-live="polite">
       <span id="queue-pill" class="pill">Craft: 0 · Chore: 0 · Workers: 0</span>
       <span id="meat-proxy-pill" class="pill">Pending Gates: 0</span>
-      <span id="wasm-pill" class="pill pill-accent">WASM Loading…</span>
     </div>
   </header>
 
   <div id="status-notice" class="notice" role="status" aria-live="polite"></div>
+
+  <noscript>
+    <div class="panel noscript-notice">
+      <p>The interactive session viewer requires JavaScript. You can inspect runs, transcripts, diffs, and gates directly from the CLI:</p>
+      <pre class="code-box">oap runs
+oap show &lt;run-id&gt;
+oap logs &lt;run-id&gt;
+oap diff &lt;run-id&gt;
+oap gate list</pre>
+    </div>
+  </noscript>
 
   <div class="workspace">
     <aside class="sidebar" aria-label="Runs and Benchmarks">
@@ -59,6 +69,15 @@
           <input id="steer-input" type="text" placeholder="Send mid-run checkpoint guidance (steer)…" disabled>
           <button type="submit" class="btn btn-accent" disabled>Send Steer</button>
         </form>
+        <div id="run-meta" class="run-meta"></div>
+        <span id="sync-status" class="muted"></span>
+      </section>
+
+      <section id="gates-panel" class="panel">
+        <div class="panel-header">
+          <h2>Governance Gates</h2>
+        </div>
+        <div id="gates-list" class="gates-list"></div>
       </section>
 
       <section class="panel">
@@ -66,26 +85,27 @@
           <h2>Live Transcript</h2>
           <div class="search-wrap">
             <label for="search-input" class="sr-only">Filter transcript</label>
-            <input id="search-input" type="search" placeholder="Filter events (WASM)…">
+            <input id="search-input" type="search" placeholder="Filter events…">
             <span id="search-matches" class="muted">0 events</span>
+            <button id="copy-transcript-btn" type="button" class="btn">Copy log</button>
           </div>
         </div>
         <div id="transcript-view" class="code-box" tabindex="0"></div>
+        <div class="transcript-footer">
+          <button id="jump-latest-btn" type="button" class="btn btn-accent" hidden>Jump to latest</button>
+        </div>
       </section>
 
       <section class="panel">
         <div class="panel-header">
-          <h2>Verified Diff</h2>
-          <span id="diff-stats" class="muted">No diff captured</span>
+          <h2>Changes</h2>
+          <div class="run-actions">
+            <span id="verify-status" class="badge" hidden></span>
+            <span id="diff-stats" class="muted">No diff captured</span>
+            <button id="copy-diff-btn" type="button" class="btn">Copy patch</button>
+          </div>
         </div>
         <div id="diff-view" class="code-box" tabindex="0"></div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header">
-          <h2>Governance Gates</h2>
-        </div>
-        <div id="gates-list" class="gates-list"></div>
       </section>
 
       <section class="panel">

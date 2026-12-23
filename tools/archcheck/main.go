@@ -202,7 +202,7 @@ var (
 		"ExtractDiff": true, "Destroy": true, "SendInput": true, "Events": true,
 		"Stop": true, "Rewrite": true, "AllowedPath": true, "ParseUsage": true,
 		"CreateRun": true, "UpdateRun": true, "GetRun": true, "ListRuns": true,
-		"AppendEvent": true, "ListEvents": true, "ListEventsPage": true, "SaveDiff": true, "GetDiff": true,
+		"AppendEvent": true, "ListEvents": true, "ListEventsPage": true, "LatestEventSeq": true, "SaveDiff": true, "GetDiff": true,
 		"CreateGate": true, "GetGate": true, "ListGates": true, "ResolveGate": true,
 		"CountPendingGates": true, "RecordOutboundEvent": true, "CountOutboundEventsSince": true,
 		"GetGateStats": true,

@@ -26,10 +26,7 @@ type harnessCaseConfig struct {
 
 func runHarnessAdapterContract(t *testing.T, hc harnessCaseConfig) {
 	t.Helper()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	exe := buildHarnessHelperBinary(t)
 
 	makeInst := func(subT *testing.T) (sandbox.Runner, *sandbox.Instance) {
 		subT.Helper()

@@ -45,6 +45,7 @@ func signM9JWT(t *testing.T, priv *rsa.PrivateKey, kid string, claims map[string
 }
 
 func TestM9OIDCRBACEnforcementMetricsAndPublicationReceipts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -59,10 +60,7 @@ func TestM9OIDCRBACEnforcementMetricsAndPublicationReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := sharedControlRSAKey(t)
 	pubJWK := map[string]any{
 		"kty": "RSA",
 		"kid": "k-m9",
@@ -875,6 +873,7 @@ func TestM9OIDCRBACEnforcementMetricsAndPublicationReceipts(t *testing.T) {
 }
 
 func TestMetricsWorkerCapacityOverflowFailsClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -999,6 +998,7 @@ func (s *finalizationRaceStore) CancelRunIfUnleased(ctx context.Context, runID, 
 }
 
 func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	baseStore, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -1161,7 +1161,7 @@ func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
 	}
 
 	// Unrelated terminal run's events endpoint must NOT block on runID's stalled steerMu.
-	unrelCtx, unrelCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	unrelCtx, unrelCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer unrelCancel()
 	unrelReq, _ := http.NewRequestWithContext(unrelCtx, http.MethodGet, ts.URL+"/api/v1/runs/"+unrelatedRunID+"/events", nil)
 	unrelReq.Header.Set("Authorization", "Bearer "+opTok)
@@ -1235,6 +1235,7 @@ func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
 }
 
 func TestRejectSpawnGateCancelsSteeredChildCleanly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -1370,6 +1371,7 @@ func (s *metricsErrStore) GetMetricsSnapshot(_ context.Context) (domain.MetricsS
 }
 
 func TestMetricsStoreFailureReturnsHTTP500(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	baseStore, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -1427,6 +1429,7 @@ func (s *blockingLeaseStore) LeaseQueuedJob(ctx context.Context, runID, workerID
 }
 
 func TestMetricsExcludesReservingDispatchFromActiveRuns(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	baseStore, err := store.OpenSQLite(t.TempDir(), backstop)

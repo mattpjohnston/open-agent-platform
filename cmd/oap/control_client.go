@@ -128,6 +128,10 @@ func parseControlServerURL(serverURL, token string) (*url.URL, error) {
 	if strings.TrimSpace(token) != "" && base.Scheme == "http" && !isLoopbackHostname(base.Hostname()) {
 		return nil, security.AuthDeniedError("refusing to send bearer token over non-loopback plain http URL")
 	}
+	base.RawQuery = ""
+	base.Fragment = ""
+	base.RawPath = ""
+	base.Path = strings.TrimRight(base.Path, "/")
 	return base, nil
 }
 
@@ -141,9 +145,14 @@ func isLoopbackHostname(host string) bool {
 }
 
 func doControlRequest(ctx context.Context, serverURL, token, method, apiPath string, reqBody, outDest any) error {
+	_, err := doControlRequestWithHeaders(ctx, serverURL, token, method, apiPath, reqBody, outDest)
+	return err
+}
+
+func doControlRequestWithHeaders(ctx context.Context, serverURL, token, method, apiPath string, reqBody, outDest any) (http.Header, error) {
 	base, err := parseControlServerURL(serverURL, token)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	target := strings.TrimRight(base.String(), "/") + apiPath
 
@@ -154,14 +163,14 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 		// Avoid 6x HTML-escaping expansion (&, <, >) on application/json API payloads.
 		enc.SetEscapeHTML(false)
 		if merr := enc.Encode(reqBody); merr != nil {
-			return merr
+			return nil, merr
 		}
 		bodyRdr = bytes.NewReader(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, target, bodyRdr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -178,16 +187,16 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 	}
 	resp, err := client.Do(req) //nolint:gosec // user-configured control plane HTTP URL (2026-12-14)
 	if err != nil {
-		return security.UpstreamFailedError("cannot connect to control server")
+		return nil, security.UpstreamFailedError("cannot connect to control server")
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxControlResponseBytes+1))
 	if err != nil {
-		return security.UpstreamFailedError("failed reading control server response")
+		return nil, security.UpstreamFailedError("failed reading control server response")
 	}
 	if len(rawResp) > maxControlResponseBytes {
-		return errControlResponseTooLarge
+		return nil, errControlResponseTooLarge
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errEnv struct {
@@ -196,16 +205,16 @@ func doControlRequest(ctx context.Context, serverURL, token, method, apiPath str
 			} `json:"error"`
 		}
 		if json.Unmarshal(rawResp, &errEnv) == nil && errEnv.Error.Code != "" {
-			return mapControlErrorCode(errEnv.Error.Code, resp.StatusCode)
+			return nil, mapControlErrorCode(errEnv.Error.Code, resp.StatusCode)
 		}
-		return fmt.Errorf("control server returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("control server returned HTTP %d", resp.StatusCode)
 	}
 	if outDest != nil && len(bytes.TrimSpace(rawResp)) > 0 {
 		if err := json.Unmarshal(rawResp, outDest); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return resp.Header.Clone(), nil
 }
 
 func doControlRawRequest(ctx context.Context, serverURL, token, method, apiPath string) (statusCode int, body []byte, err error) {

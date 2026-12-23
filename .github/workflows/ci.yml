@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: check
+  static-and-formal:
+    name: static-and-formal
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -60,44 +60,242 @@ jobs:
           print("LICENSE: Apache-2.0 check passed")
           PY
 
-      - name: Run names-guard
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: v2.16.0
+          install-only: true
+
+      - name: Install pinned Z3 theorem prover
         shell: bash
         run: |
           set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+          curl -fsSL -o "${tmpdir}/z3.zip" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-x64-glibc-2.43.zip"
+          echo "fad139a681b8cbf5bb3a26e910238235b4a7a6e4dff592e76dc15321f128740e  ${tmpdir}/z3.zip" | sha256sum -c -
+          mkdir -p "${HOME}/.local/bin"
+          unzip -q -j "${tmpdir}/z3.zip" '*/bin/z3' -d "${HOME}/.local/bin"
+          chmod +x "${HOME}/.local/bin/z3"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/z3" --version
+
+      - name: Install pinned TypeScript compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund -g typescript@7.1.2
+          tsc --version
+
+      - name: Run static, formal, web, and 1MB SecretBackstop SLA gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mcp_files="$(find . -path './.git' -prune -o -name '.mcp.json' -print)"
+          if [[ -n "${mcp_files}" ]]; then
+            echo "ERROR: banned .mcp.json file(s) found:" >&2
+            echo "${mcp_files}" >&2
+            exit 1
+          fi
           python3 scripts/names-guard
+          unformatted="$(gofmt -l .)"
+          if [[ -n "${unformatted}" ]]; then
+            echo "ERROR: unformatted Go files:" >&2
+            echo "${unformatted}" >&2
+            exit 1
+          fi
+          go run ./tools/archcheck
+          ./scripts/verify-formal
+          go vet ./...
+          golangci-lint run
+          ./scripts/check-web-dist
+          node --test web/test/viewer.test.mjs
+          go test -count=1 ./internal/security -run TestSecretBackstopAdversarial1MBTiming
+
+  test-race:
+    name: test-race
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-
-      - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          version: v2.15.0
-          install-only: true
+          cache-dependency-path: |
+            go.mod
+            go.sum
 
       - name: Pull offline sandbox test container images
         shell: bash
         run: |
           set -euo pipefail
-          docker pull alpine:latest
-          docker pull python:3.13-slim
-
-      - name: Install Z3 theorem prover
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends z3
-
-      - name: Run repository tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -f ./scripts/test ]]; then
-            ./scripts/test
-          else
-            echo "Skipping ./scripts/test: file does not exist."
+          pid_alpine=""
+          pid_python=""
+          cleanup_pulls() {
+            for p in "${pid_alpine}" "${pid_python}"; do
+              if [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null; then
+                kill "${p}" 2>/dev/null || true
+                wait "${p}" 2>/dev/null || true
+              fi
+            done
+          }
+          trap cleanup_pulls EXIT
+          docker pull alpine:latest &
+          pid_alpine=$!
+          docker pull python:3.13-slim &
+          pid_python=$!
+          rc_alpine=0
+          wait "${pid_alpine}" || rc_alpine=$?
+          pid_alpine=""
+          rc_python=0
+          wait "${pid_python}" || rc_python=$?
+          pid_python=""
+          if [[ "${rc_alpine}" -ne 0 || "${rc_python}" -ne 0 ]]; then
+            echo "ERROR: docker image pull failed (rc_alpine=${rc_alpine}, rc_python=${rc_python})" >&2
+            exit 1
           fi
+
+      - name: Run Go race test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=1 ./...
+
+  mutate-and-evals:
+    name: mutate-and-evals
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install pinned Z3 theorem prover
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+          curl -fsSL -o "${tmpdir}/z3.zip" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-x64-glibc-2.43.zip"
+          echo "fad139a681b8cbf5bb3a26e910238235b4a7a6e4dff592e76dc15321f128740e  ${tmpdir}/z3.zip" | sha256sum -c -
+          mkdir -p "${HOME}/.local/bin"
+          unzip -q -j "${tmpdir}/z3.zip" '*/bin/z3' -d "${HOME}/.local/bin"
+          chmod +x "${HOME}/.local/bin/z3"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Run AST mutation gate and deterministic evals
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./tools/mutate --gate --min-score 85
+          ./scripts/eval --deterministic
+
+  reproducible-build:
+    name: reproducible-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Verify hermetic reproducible static CGO_ENABLED=0 build
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          pid_a=""
+          pid_b=""
+          cleanup_repro() {
+            for p in "${pid_a}" "${pid_b}"; do
+              if [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null; then
+                kill "${p}" 2>/dev/null || true
+                wait "${p}" 2>/dev/null || true
+              fi
+            done
+            rm -rf "${tmpdir}"
+          }
+          trap cleanup_repro EXIT
+          CGO_ENABLED=0 GOCACHE="${tmpdir}/cache-a" go build -trimpath -buildvcs=false -o "${tmpdir}/oap-a" ./cmd/oap &
+          pid_a=$!
+          CGO_ENABLED=0 GOCACHE="${tmpdir}/cache-b" go build -trimpath -buildvcs=false -o "${tmpdir}/oap-b" ./cmd/oap &
+          pid_b=$!
+          rc_a=0
+          wait "${pid_a}" || rc_a=$?
+          pid_a=""
+          rc_b=0
+          wait "${pid_b}" || rc_b=$?
+          pid_b=""
+          if [[ "${rc_a}" -ne 0 || "${rc_b}" -ne 0 ]]; then
+            echo "ERROR: static build failed (rc_a=${rc_a}, rc_b=${rc_b})" >&2
+            exit 1
+          fi
+          sha_a="$(sha256sum "${tmpdir}/oap-a" | awk '{print $1}')"
+          sha_b="$(sha256sum "${tmpdir}/oap-b" | awk '{print $1}')"
+          if [[ -z "${sha_a}" || "${sha_a}" != "${sha_b}" ]]; then
+            echo "ERROR: static build is not reproducible (${sha_a} vs ${sha_b})" >&2
+            exit 1
+          fi
+          echo "Reproducible static binary sha256: ${sha_a}"
+
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    needs:
+      - static-and-formal
+      - test-race
+      - mutate-and-evals
+      - reproducible-build
+    if: always()
+    permissions:
+      contents: read
+    steps:
+      - name: Verify all CI gates succeeded
+        shell: bash
+        env:
+          RES_STATIC: ${{ needs.static-and-formal.result }}
+          RES_RACE: ${{ needs.test-race.result }}
+          RES_MUTATE: ${{ needs.mutate-and-evals.result }}
+          RES_REPRO: ${{ needs.reproducible-build.result }}
+        run: |
+          set -euo pipefail
+          for pair in \
+            "static-and-formal=${RES_STATIC}" \
+            "test-race=${RES_RACE}" \
+            "mutate-and-evals=${RES_MUTATE}" \
+            "reproducible-build=${RES_REPRO}"; do
+            name="${pair%%=*}"
+            res="${pair#*=}"
+            echo "${name}: ${res}"
+            if [[ "${res}" != "success" ]]; then
+              echo "ERROR: required CI job ${name} did not succeed (result=${res})" >&2
+              exit 1
+            fi
+          done

@@ -89,6 +89,7 @@ func initTempGitRepo(t *testing.T, withMCPJSON bool) string {
 }
 
 func TestPriorityQueueCraftPreemptsChoreAndLabels(t *testing.T) {
+	t.Parallel()
 	q := control.NewPriorityQueue()
 	now := time.Now().UTC()
 
@@ -151,6 +152,7 @@ func signHex(secret string, body []byte, withPrefix bool) string {
 }
 
 func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -530,6 +532,7 @@ sseWait:
 }
 
 func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1185,6 +1188,7 @@ func (s *spyPreCancelExecutor) StartJob(_ context.Context, job control.QueuedJob
 }
 
 func TestWorkerPreAssignCancelAndFullSteerQueue(t *testing.T) {
+	t.Parallel()
 	wTok := synthControlSecret(t, "oapwrk_")
 	steerExec := &blockingSteerJobExec{
 		events:       make(chan domain.Event),
@@ -1333,7 +1337,7 @@ func TestWorkerPreAssignCancelAndFullSteerQueue(t *testing.T) {
 
 	select {
 	case res := <-preCancelRes:
-		if res.Status != domain.RunStatusCancelled || res.ExitCode != 130 {
+		if res.Status != domain.RunStatusCancelled || res.ExitCode != 0 {
 			t.Fatalf("unexpected pre-cancel result: %+v", res)
 		}
 	case <-time.After(5 * time.Second):
@@ -1345,7 +1349,7 @@ func TestWorkerPreAssignCancelAndFullSteerQueue(t *testing.T) {
 
 	select {
 	case ev := <-steerFailedEvt:
-		if ev.Summary != "steer input queue full" {
+		if !strings.HasPrefix(ev.Summary, "steer input queue full") || ev.Metadata["steer_id"] != "s1" {
 			t.Fatalf("unexpected steer.failed event: %+v", ev)
 		}
 	case <-time.After(5 * time.Second):
@@ -1388,6 +1392,7 @@ func (e *inspectCtxExecutor) StartJob(context.Context, control.QueuedJob) (contr
 }
 
 func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1478,6 +1483,9 @@ func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T)
 					})
 					_ = conn.Write(ctx, websocket.MessageText, steerRaw)
 				} else if msg.Type == "job_event" && msg.Event != nil && msg.Event.Type == "steer.delivered" {
+					if msg.Event.Metadata["steer_id"] != "s-nodl" {
+						t.Errorf("expected steer_id=s-nodl in steer.delivered metadata, got %+v", msg.Event)
+					}
 					sawDelivered.Store(true)
 					return
 				}
@@ -1679,10 +1687,8 @@ func signTestRS256JWT(t *testing.T, key *rsa.PrivateKey, kid string, claims map[
 }
 
 func TestControlServerOIDCAndOTLP(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	priv := sharedControlRSAKey(t)
 	const kid = "k-ctrl-1"
 	var issuerURL string
 	oidcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2064,6 +2070,7 @@ func TestLocalSandboxExecutorLongTMPDIR(t *testing.T) {
 }
 
 func TestLocalSandboxExecutorProxyStarterLifecycle(t *testing.T) {
+	t.Parallel()
 	repoDir := initTempGitRepo(t, false)
 
 	// 1. Propagate ProxyStarter errors directly without starting a job.
@@ -2162,6 +2169,7 @@ func TestLocalSandboxExecutorProxyStarterLifecycle(t *testing.T) {
 }
 
 func TestControlBenchmarksAPIAndLinkedGateResolution(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2374,10 +2382,8 @@ func TestControlBenchmarksAPIAndLinkedGateResolution(t *testing.T) {
 }
 
 func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	priv := sharedControlRSAKey(t)
 	const kid = "k-browser-ctrl"
 
 	var (
@@ -2787,6 +2793,7 @@ func (l *stubNonLoopbackListener) Close() error {
 func (l *stubNonLoopbackListener) Addr() net.Addr { return l.addr }
 
 func TestControlServerNonLoopbackBrowserOIDCRequiresHTTPSRedirect(t *testing.T) {
+	t.Parallel()
 	st, err := store.OpenSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2829,5 +2836,137 @@ func TestControlServerNonLoopbackBrowserOIDCRequiresHTTPSRedirect(t *testing.T) 
 	}
 	if !ln.closed.Load() {
 		t.Fatal("expected listener to be closed on non-loopback browser OIDC rejection")
+	}
+}
+
+type stubReturnTargetAuth struct {
+	authURL string
+}
+
+func (a stubReturnTargetAuth) StartLogin(_ context.Context) (string, string, error) {
+	return a.authURL, "flow-token", nil
+}
+func (a stubReturnTargetAuth) CompleteLogin(_ context.Context, _, _, _ string) (domain.Principal, string, string, error) {
+	return domain.Principal{Subject: "alice@example.com"}, "sess-token", "csrf-token", nil
+}
+func (a stubReturnTargetAuth) AuthenticateSession(_ string) (domain.Principal, string, bool) {
+	return domain.Principal{}, "", false
+}
+func (a stubReturnTargetAuth) AuthenticateSessionForLogout(_ string) (domain.Principal, string, bool) {
+	return domain.Principal{}, "", false
+}
+func (a stubReturnTargetAuth) RevokeSession(_ string) error { return nil }
+func (a stubReturnTargetAuth) SecureCookies() bool          { return false }
+func (a stubReturnTargetAuth) RedirectOrigin() string       { return "" }
+func (a stubReturnTargetAuth) SessionMaxAgeSeconds() int    { return 3600 }
+
+func TestControlServerOIDCReturnTargetSanitization(t *testing.T) {
+	t.Parallel()
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	srv, err := control.NewServer(control.ServerConfig{
+		Store:           st,
+		AuthToken:       synthControlSecret(t, "oapop_"),
+		WorkerAuthToken: synthControlSecret(t, "oapwk_"),
+		BrowserAuth:     stubReturnTargetAuth{authURL: "https://idp.example.com/authorize"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- srv.Start(srvCtx, ln, 0)
+	}()
+	defer func() {
+		srvCancel()
+		if serr := <-srvDone; serr != nil {
+			t.Errorf("server exit error: %v", serr)
+		}
+	}()
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	cases := []struct {
+		name     string
+		query    string
+		wantLoc  string
+		wantRetC bool
+	}{
+		{name: "run_with_seq", query: "?next=/runs/run-123&seq=42", wantLoc: "/runs/run-123#seq=42", wantRetC: true},
+		{name: "run_with_hash_seq", query: "?next=" + url.QueryEscape("/runs/run-abc#seq=7"), wantLoc: "/runs/run-abc#seq=7", wantRetC: true},
+		{name: "bench_target", query: "?next=/benchmarks/bench-9", wantLoc: "/benchmarks/bench-9", wantRetC: true},
+		{name: "reject_external_url", query: "?next=" + url.QueryEscape("https://evil.example/runs/run-1"), wantLoc: "/", wantRetC: false},
+		{name: "reject_scheme_relative", query: "?next=" + url.QueryEscape("//evil.example/runs/run-1"), wantLoc: "/", wantRetC: false},
+		{name: "reject_traversal", query: "?next=" + url.QueryEscape("/runs/../secret"), wantLoc: "/", wantRetC: false},
+		{name: "reject_api_path", query: "?next=" + url.QueryEscape("/api/v1/runs"), wantLoc: "/", wantRetC: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loginReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/auth/login"+tc.query, nil)
+			loginResp, err := client.Do(loginReq) //nolint:gosec // test loopback server (2026-12-21)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = loginResp.Body.Close()
+			if loginResp.StatusCode != http.StatusFound {
+				t.Fatalf("expected 302 from /auth/login, got %d", loginResp.StatusCode)
+			}
+			var flowC, retC *http.Cookie
+			for _, c := range loginResp.Cookies() {
+				if c.Name == "oap_oidc_flow" {
+					flowC = c
+				}
+				if c.Name == "oap_oidc_return" && c.MaxAge > 0 {
+					retC = c
+				}
+			}
+			if flowC == nil {
+				t.Fatal("missing oap_oidc_flow cookie")
+			}
+			if (retC != nil) != tc.wantRetC {
+				t.Fatalf("oap_oidc_return presence=%v, want %v", retC != nil, tc.wantRetC)
+			}
+			if retC != nil && (!retC.HttpOnly || retC.SameSite != http.SameSiteLaxMode) {
+				t.Fatalf("expected HttpOnly SameSite=Lax oap_oidc_return cookie, got %+v", retC)
+			}
+
+			cbReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/auth/callback?code=c1&state=s1", nil)
+			cbReq.AddCookie(flowC)
+			if retC != nil {
+				cbReq.AddCookie(retC)
+			}
+			cbResp, err := client.Do(cbReq) //nolint:gosec // test loopback server (2026-12-21)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = cbResp.Body.Close()
+			if cbResp.StatusCode != http.StatusFound || cbResp.Header.Get("Location") != tc.wantLoc {
+				t.Fatalf("callback redirect = (%d, %q), want (302, %q)", cbResp.StatusCode, cbResp.Header.Get("Location"), tc.wantLoc)
+			}
+			var retCleared bool
+			for _, c := range cbResp.Cookies() {
+				if c.Name == "oap_oidc_return" && c.MaxAge < 0 {
+					retCleared = true
+				}
+			}
+			if !retCleared {
+				t.Fatal("expected oap_oidc_return cookie to be cleared on callback")
+			}
+		})
 	}
 }

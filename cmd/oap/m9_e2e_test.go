@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ import (
 )
 
 func TestM9LocalRunVerifyFailureAndMutationSummaries(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	repoDir := filepath.Join(root, "repo")
 	stateDir := filepath.Join(root, "state")
@@ -123,6 +125,7 @@ func TestM9LocalRunVerifyFailureAndMutationSummaries(t *testing.T) {
 }
 
 func TestM9CrossHostPublishReceiptSyncAndRemoteStatusParity(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	root := t.TempDir()
@@ -182,9 +185,8 @@ func TestM9CrossHostPublishReceiptSyncAndRemoteStatusParity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opTok := synthCLIToken(t, "oapop_", 16)
+	opTok := requireStaticTestToken(t, "M9_OP_TOKEN")
 	metricsTok := synthCLIToken(t, "oapmet_", 16)
-	t.Setenv("M9_OP_TOKEN", opTok)
 	srv, err := control.NewServer(control.ServerConfig{
 		Store:            serverStore,
 		AuthToken:        opTok,
@@ -424,7 +426,7 @@ func TestM9CrossHostPublishReceiptSyncAndRemoteStatusParity(t *testing.T) {
 		}
 	}))
 	defer ghAPISrv.Close()
-	t.Setenv("M9_GH_TOKEN", synthCLIToken(t, "oapgh_", 16))
+	_ = requireStaticTestToken(t, "M9_GH_TOKEN")
 
 	policyCanon := domain.CanonicalPublishPolicyString(domain.RunModeCraft, nil, nil, nil, nil, nil)
 	policySum := sha256.Sum256([]byte(policyCanon))
@@ -755,6 +757,7 @@ func TestM9CrossHostPublishReceiptSyncAndRemoteStatusParity(t *testing.T) {
 }
 
 func TestM9SyncPublicationReceiptsSkipsImportedRow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
@@ -888,6 +891,7 @@ func TestM9ServerRejectsMetricsTokenEqualToOIDCClientSecret(t *testing.T) {
 }
 
 func TestM9PublishStatusEscapesControlChars(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/publications" {
 			http.NotFound(w, r)
@@ -922,302 +926,323 @@ func TestM9PublishStatusEscapesControlChars(t *testing.T) {
 }
 
 func TestM9RemotePublishStatusPaginatesLargeReceipts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
 	st, err := store.OpenSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = st.Close() }()
+	t.Cleanup(func() { _ = st.Close() })
 
-	opTok := synthCLIToken(t, "oapop_", 16)
-	t.Setenv("M9_PAGE_OP_TOK", opTok)
+	token := requireStaticTestToken(t, "OAP_M9_LARGE_PUBS_TOKEN")
 	srv, err := control.NewServer(control.ServerConfig{
 		Store:     st,
-		AuthToken: opTok,
+		AuthToken: token,
 		Backstop:  backstop,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(srv)
-	defer func() {
+	t.Cleanup(func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		ts.Close()
-	}()
+	})
 
-	const runID = "run-m9-large-pubs"
 	now := time.Now().UTC().Truncate(time.Second)
 	patch := []byte("diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-a\n+b\n")
-	if err := st.CreateRun(ctx, domain.Run{
-		ID: runID, Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
-		Repo: "org/repo", Harness: "exec", CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SaveDiff(ctx, runID, patch); err != nil {
-		t.Fatal(err)
-	}
 	patchSum := sha256.Sum256(patch)
 	patchSHA := hex.EncodeToString(patchSum[:])
 	policySum := sha256.Sum256([]byte(domain.CanonicalPublishPolicyString(domain.RunModeCraft, nil, nil, nil, nil, nil)))
 	policyDigest := hex.EncodeToString(policySum[:])
-	largeBody := strings.Repeat("x", 900*1024)
 
-	const totalReceipts = 20
-	for i := 0; i < totalReceipts; i++ {
-		pubID := "pub-large-" + string(rune('a'+(i/10))) + string(rune('0'+(i%10)))
-		branch := "oap/large-" + pubID
-		title := "large receipt " + pubID
-		pub := domain.Publication{
-			ID: pubID, RunID: runID, State: domain.PublicationStateFailed, Mode: domain.RunModeCraft,
-			PolicyDigest: policyDigest, CanonicalTarget: "remote=https://github.com/org/repo.git",
-			Publisher: "git-local", Repo: "org/repo", Remote: "https://github.com/org/repo.git",
-			HeadBranch: branch, BaseBranch: "main", BaseCommit: "abc1234",
-			PatchSHA256: patchSHA, Title: title, Body: largeBody,
-			CreatedAt: now, UpdatedAt: now.Add(time.Duration(i%3) * time.Second),
+	t.Run("large_900k_pages_and_invalid_queries", func(t *testing.T) {
+		const runID = "run-m9-large-pubs"
+		if err := st.CreateRun(ctx, domain.Run{
+			ID: runID, Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
+			Repo: "org/repo", Harness: "exec", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
 		}
-		intent := domain.PublishIntent{
-			RunID: pub.RunID, Action: domain.GateActionPublish,
-			PatchSHA256: pub.PatchSHA256, BaseCommit: pub.BaseCommit,
-			Publisher: pub.Publisher, CanonicalTarget: pub.CanonicalTarget,
-			HeadBranch: pub.HeadBranch, BaseBranch: pub.BaseBranch,
-			Title: pub.Title, Body: pub.Body, Draft: pub.Draft,
-			PolicyDigest: pub.PolicyDigest,
+		if err := st.SaveDiff(ctx, runID, patch); err != nil {
+			t.Fatal(err)
 		}
-		sum := sha256.Sum256([]byte(intent.CanonicalString()))
-		pub.IntentDigest = hex.EncodeToString(sum[:])
-		if err := doControlRequest(ctx, ts.URL, opTok, http.MethodPost, "/api/v1/publications", pub, nil); err != nil {
-			t.Fatalf("POST receipt %d failed: %v", i, err)
-		}
-	}
+		largeBody := strings.Repeat("x ", 450*1024)
 
-	// Verify invalid pagination query parameters fail closed with HTTP 400.
-	for _, badQuery := range []string{"limit=0", "limit=101", "before_id=pub-large-a0", "before_created_at_ns=123", "before_created_at_ns=abc&before_id=pub-large-a0"} {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/publications?"+badQuery, nil)
-		req.Header.Set("Authorization", "Bearer "+opTok)
-		resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-20)
-		if derr != nil {
-			t.Fatal(derr)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("expected HTTP 400 for %q, got %d", badQuery, resp.StatusCode)
-		}
-	}
-
-	var out, errOut bytes.Buffer
-	code := run([]string{
-		"--json", "publish", "status",
-		"--server", ts.URL,
-		"--token-env", "M9_PAGE_OP_TOK",
-		"--run", runID,
-	}, &out, &errOut)
-	if code != 0 {
-		t.Fatalf("expected paginated publish status to exit 0, code=%d stderr=%s", code, errOut.String())
-	}
-	var got []domain.Publication
-	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
-		t.Fatalf("decode publish status JSON failed: %v", err)
-	}
-	seen := make(map[string]bool, len(got))
-	for _, p := range got {
-		seen[p.ID] = true
-	}
-	if len(got) != totalReceipts || len(seen) != totalReceipts {
-		t.Fatalf("expected %d unique receipts, got len=%d unique=%d", totalReceipts, len(got), len(seen))
-	}
-
-	// Verify 6x JSON HTML-escaping expansion (400 KiB of '&' per receipt across 8 receipts -> ~19.2 MiB
-	// serialized in a single 8-row page) transparently halves page size and returns all 8 receipts.
-	const ampRunID = "run-m9-amp-pubs"
-	if err := st.CreateRun(ctx, domain.Run{
-		ID: ampRunID, Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
-		Repo: "org/repo", Harness: "exec", CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SaveDiff(ctx, ampRunID, patch); err != nil {
-		t.Fatal(err)
-	}
-	ampBody := strings.Repeat("&", 400*1024)
-	const ampReceipts = 8
-	for i := 0; i < ampReceipts; i++ {
-		pubID := "pub-amp-" + string(rune('0'+i))
-		pub := domain.Publication{
-			ID: pubID, RunID: ampRunID, State: domain.PublicationStateFailed, Mode: domain.RunModeCraft,
-			PolicyDigest: policyDigest, CanonicalTarget: "remote=https://github.com/org/repo.git",
-			Publisher: "git-local", Repo: "org/repo", Remote: "https://github.com/org/repo.git",
-			HeadBranch: "oap/amp-" + pubID, BaseBranch: "main", BaseCommit: "abc1234",
-			PatchSHA256: patchSHA, Title: "amp receipt " + pubID, Body: ampBody,
-			CreatedAt: now, UpdatedAt: now.Add(time.Duration(i) * time.Second),
-		}
-		intent := domain.PublishIntent{
-			RunID: pub.RunID, Action: domain.GateActionPublish,
-			PatchSHA256: pub.PatchSHA256, BaseCommit: pub.BaseCommit,
-			Publisher: pub.Publisher, CanonicalTarget: pub.CanonicalTarget,
-			HeadBranch: pub.HeadBranch, BaseBranch: pub.BaseBranch,
-			Title: pub.Title, Body: pub.Body, Draft: pub.Draft,
-			PolicyDigest: pub.PolicyDigest,
-		}
-		sum := sha256.Sum256([]byte(intent.CanonicalString()))
-		pub.IntentDigest = hex.EncodeToString(sum[:])
-		var rawBuf bytes.Buffer
-		enc := json.NewEncoder(&rawBuf)
-		enc.SetEscapeHTML(false)
-		if eErr := enc.Encode(pub); eErr != nil {
-			t.Fatalf("encode unescaped amp receipt %d failed: %v", i, eErr)
-		}
-		postReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/publications", &rawBuf)
-		postReq.Header.Set("Authorization", "Bearer "+opTok)
-		postReq.Header.Set("Content-Type", "application/json")
-		postResp, perr := ts.Client().Do(postReq) //nolint:gosec // test loopback URL (2026-12-20)
-		if perr != nil {
-			t.Fatalf("POST amp receipt %d failed: %v", i, perr)
-		}
-		_ = postResp.Body.Close()
-		if postResp.StatusCode != http.StatusCreated {
-			t.Fatalf("expected HTTP 201 for unescaped 400 KiB '&' receipt %d, got %d", i, postResp.StatusCode)
-		}
-	}
-	out.Reset()
-	errOut.Reset()
-	code = run([]string{
-		"--json", "publish", "status",
-		"--server", ts.URL,
-		"--token-env", "M9_PAGE_OP_TOK",
-		"--run", ampRunID,
-	}, &out, &errOut)
-	if code != 0 {
-		t.Fatalf("expected adaptive publish status pagination to exit 0 for '&'-heavy receipts, code=%d stderr=%s", code, errOut.String())
-	}
-	var ampGot []domain.Publication
-	if err := json.Unmarshal(out.Bytes(), &ampGot); err != nil {
-		t.Fatalf("decode amp publish status JSON failed: %v", err)
-	}
-	ampSeen := make(map[string]bool, len(ampGot))
-	for _, p := range ampGot {
-		ampSeen[p.ID] = true
-	}
-	if len(ampGot) != ampReceipts || len(ampSeen) != ampReceipts {
-		t.Fatalf("expected %d unique amp receipts, got len=%d unique=%d", ampReceipts, len(ampGot), len(ampSeen))
-	}
-
-	// Verify doControlRequest does not HTML-escape '&' 6x past maxControlBodyBytes on POST.
-	amp90k := strings.Repeat("&", 90*1024)
-	postAmpPub := domain.Publication{
-		ID: "pub-amp-post-1", RunID: ampRunID, State: domain.PublicationStateFailed, Mode: domain.RunModeCraft,
-		PolicyDigest: policyDigest, CanonicalTarget: "remote=https://github.com/org/repo.git",
-		Publisher: "git-local", Repo: "org/repo", Remote: "https://github.com/org/repo.git",
-		HeadBranch: "oap/amp-post-1", BaseBranch: "main", BaseCommit: "abc1234",
-		PatchSHA256: patchSHA, Title: amp90k, Body: amp90k,
-		CreatedAt: now, UpdatedAt: now.Add(30 * time.Second),
-	}
-	postAmpIntent := domain.PublishIntent{
-		RunID: postAmpPub.RunID, Action: domain.GateActionPublish,
-		PatchSHA256: postAmpPub.PatchSHA256, BaseCommit: postAmpPub.BaseCommit,
-		Publisher: postAmpPub.Publisher, CanonicalTarget: postAmpPub.CanonicalTarget,
-		HeadBranch: postAmpPub.HeadBranch, BaseBranch: postAmpPub.BaseBranch,
-		Title: postAmpPub.Title, Body: postAmpPub.Body, Draft: postAmpPub.Draft,
-		PolicyDigest: postAmpPub.PolicyDigest,
-	}
-	postAmpSum := sha256.Sum256([]byte(postAmpIntent.CanonicalString()))
-	postAmpPub.IntentDigest = hex.EncodeToString(postAmpSum[:])
-	if err := doControlRequest(ctx, ts.URL, opTok, http.MethodPost, "/api/v1/publications", postAmpPub, nil); err != nil {
-		t.Fatalf("expected doControlRequest POST with 90 KiB '&' title+body to succeed without 6x escaping bloat, got %v", err)
-	}
-
-	// Verify concurrent UpdatedAt mutation of an unread receipt between page 1 and page 2
-	// does not drop it when paginating on immutable (created_at_ns DESC, id DESC).
-	const concRunID = "run-m9-conc-page"
-	if err := st.CreateRun(ctx, domain.Run{
-		ID: concRunID, Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
-		Repo: "org/repo", Harness: "exec", CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SaveDiff(ctx, concRunID, patch); err != nil {
-		t.Fatal(err)
-	}
-	const concReceipts = 9
-	for i := 0; i < concReceipts; i++ {
-		pubID := "pub-conc-" + string(rune('0'+i))
-		created := now.Add(time.Duration(i) * time.Second)
-		pub := domain.Publication{
-			ID: pubID, RunID: concRunID, State: domain.PublicationStateFailed, Mode: domain.RunModeCraft,
-			PolicyDigest: policyDigest, CanonicalTarget: "remote=https://github.com/org/repo.git",
-			Publisher: "git-local", Repo: "org/repo", Remote: "https://github.com/org/repo.git",
-			HeadBranch: "oap/conc-" + pubID, BaseBranch: "main", BaseCommit: "abc1234",
-			PatchSHA256: patchSHA, Title: "conc receipt " + pubID,
-			CreatedAt: created, UpdatedAt: created,
-		}
-		intent := domain.PublishIntent{
-			RunID: pub.RunID, Action: domain.GateActionPublish,
-			PatchSHA256: pub.PatchSHA256, BaseCommit: pub.BaseCommit,
-			Publisher: pub.Publisher, CanonicalTarget: pub.CanonicalTarget,
-			HeadBranch: pub.HeadBranch, BaseBranch: pub.BaseBranch,
-			Title: pub.Title, Body: pub.Body, Draft: pub.Draft,
-			PolicyDigest: pub.PolicyDigest,
-		}
-		sum := sha256.Sum256([]byte(intent.CanonicalString()))
-		pub.IntentDigest = hex.EncodeToString(sum[:])
-		if err := doControlRequest(ctx, ts.URL, opTok, http.MethodPost, "/api/v1/publications", pub, nil); err != nil {
-			t.Fatalf("POST conc receipt %d failed: %v", i, err)
-		}
-	}
-	bumpedUpdatedAt := now.Add(time.Minute)
-	var concMutated atomic.Bool
-	concSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("before_id") != "" && concMutated.CompareAndSwap(false, true) {
-			oldest, found, gerr := st.GetPublicationByID(ctx, "pub-conc-0")
-			if gerr != nil || !found {
-				t.Errorf("load pub-conc-0 failed: found=%v err=%v", found, gerr)
+		const totalReceipts = 20
+		for i := 0; i < totalReceipts; i++ {
+			pubID := "pub-large-" + string(rune('a'+(i/10))) + string(rune('0'+(i%10)))
+			branch := "oap/large-" + pubID
+			title := "large receipt " + pubID
+			pub := domain.Publication{
+				ID: pubID, RunID: runID, State: domain.PublicationStateFailed, Mode: domain.RunModeCraft,
+				PolicyDigest: policyDigest, CanonicalTarget: "remote=https://github.com/org/repo.git",
+				Publisher: "git-local", Repo: "org/repo", Remote: "https://github.com/org/repo.git",
+				HeadBranch: branch, BaseBranch: "main", BaseCommit: "abc1234",
+				PatchSHA256: patchSHA, Title: title, Body: largeBody,
+				CreatedAt: now, UpdatedAt: now.Add(time.Duration(i%3) * time.Second),
+			}
+			intent := domain.PublishIntent{
+				RunID: pub.RunID, Action: domain.GateActionPublish,
+				PatchSHA256: pub.PatchSHA256, BaseCommit: pub.BaseCommit,
+				Publisher: pub.Publisher, CanonicalTarget: pub.CanonicalTarget,
+				HeadBranch: pub.HeadBranch, BaseBranch: pub.BaseBranch,
+				Title: pub.Title, Body: pub.Body, Draft: pub.Draft,
+				PolicyDigest: pub.PolicyDigest,
+			}
+			sum := sha256.Sum256([]byte(intent.CanonicalString()))
+			pub.IntentDigest = hex.EncodeToString(sum[:])
+			if i == 0 {
+				if err := doControlRequest(ctx, ts.URL, token, http.MethodPost, "/api/v1/publications", pub, nil); err != nil {
+					t.Fatalf("POST receipt %d failed: %v", i, err)
+				}
 			} else {
-				oldest.UpdatedAt = bumpedUpdatedAt
-				if _, _, rerr := st.RecordPublicationReceipt(ctx, oldest); rerr != nil {
-					t.Errorf("update pub-conc-0 UpdatedAt failed: %v", rerr)
+				if _, _, err := st.RecordPublicationReceipt(ctx, pub); err != nil {
+					t.Fatalf("seed receipt %d failed: %v", i, err)
 				}
 			}
 		}
-		srv.ServeHTTP(w, r)
-	}))
-	defer concSrv.Close()
-	out.Reset()
-	errOut.Reset()
-	code = run([]string{
-		"--json", "publish", "status",
-		"--server", concSrv.URL,
-		"--token-env", "M9_PAGE_OP_TOK",
-		"--run", concRunID,
-	}, &out, &errOut)
-	if code != 0 {
-		t.Fatalf("expected concurrent paginated publish status to exit 0, code=%d stderr=%s", code, errOut.String())
-	}
-	var concGot []domain.Publication
-	if err := json.Unmarshal(out.Bytes(), &concGot); err != nil {
-		t.Fatalf("decode concurrent publish status JSON failed: %v", err)
-	}
-	concSeen := make(map[string]bool, len(concGot))
-	var sawBumped bool
-	for _, p := range concGot {
-		concSeen[p.ID] = true
-		if p.ID == "pub-conc-0" && p.UpdatedAt.Equal(bumpedUpdatedAt) {
-			sawBumped = true
+
+		// Verify invalid pagination query parameters fail closed with HTTP 400.
+		for _, badQuery := range []string{"limit=0", "limit=101", "before_id=pub-large-a0", "before_created_at_ns=123", "before_created_at_ns=abc&before_id=pub-large-a0"} {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/publications?"+badQuery, nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, derr := ts.Client().Do(req) //nolint:gosec // test loopback URL (2026-12-20)
+			if derr != nil {
+				t.Fatal(derr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("expected HTTP 400 for %q, got %d", badQuery, resp.StatusCode)
+			}
 		}
-	}
-	if len(concGot) != concReceipts || len(concSeen) != concReceipts || !sawBumped || concGot[0].ID != "pub-conc-0" {
-		t.Fatalf("expected all %d unique receipts sorted by UpdatedAt DESC with pub-conc-0 bumped first, got len=%d unique=%d sawBumped=%v first=%v",
-			concReceipts, len(concGot), len(concSeen), sawBumped, concGot[0].ID)
-	}
+
+		var out, errOut bytes.Buffer
+		code := run([]string{
+			"--json", "publish", "status",
+			"--server", ts.URL,
+			"--token-env", "OAP_M9_LARGE_PUBS_TOKEN",
+			"--run", runID,
+		}, &out, &errOut)
+		if code != 0 {
+			t.Fatalf("expected paginated publish status to exit 0, code=%d stderr=%s", code, errOut.String())
+		}
+		var got []domain.Publication
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+			t.Fatalf("decode publish status JSON failed: %v", err)
+		}
+		seen := make(map[string]bool, len(got))
+		for _, p := range got {
+			seen[p.ID] = true
+		}
+		if len(got) != totalReceipts || len(seen) != totalReceipts {
+			t.Fatalf("expected %d unique receipts, got len=%d unique=%d", totalReceipts, len(got), len(seen))
+		}
+	})
+
+	// Verify 6x JSON HTML-escaping expansion (400 KiB of '&' per receipt across 8 receipts -> ~19.2 MiB
+	// serialized in a single 8-row page) transparently halves page size and returns all 8 receipts.
+	t.Run("amp_6x_escape_halving_and_post", func(t *testing.T) {
+		const ampRunID = "run-m9-amp-pubs"
+		if err := st.CreateRun(ctx, domain.Run{
+			ID: ampRunID, Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
+			Repo: "org/repo", Harness: "exec", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveDiff(ctx, ampRunID, patch); err != nil {
+			t.Fatal(err)
+		}
+		ampBody := strings.Repeat("&", 400*1024)
+		const ampReceipts = 8
+		for i := 0; i < ampReceipts; i++ {
+			pubID := "pub-amp-" + string(rune('0'+i))
+			pub := domain.Publication{
+				ID: pubID, RunID: ampRunID, State: domain.PublicationStateFailed, Mode: domain.RunModeCraft,
+				PolicyDigest: policyDigest, CanonicalTarget: "remote=https://github.com/org/repo.git",
+				Publisher: "git-local", Repo: "org/repo", Remote: "https://github.com/org/repo.git",
+				HeadBranch: "oap/amp-" + pubID, BaseBranch: "main", BaseCommit: "abc1234",
+				PatchSHA256: patchSHA, Title: "amp receipt " + pubID, Body: ampBody,
+				CreatedAt: now, UpdatedAt: now.Add(time.Duration(i) * time.Second),
+			}
+			intent := domain.PublishIntent{
+				RunID: pub.RunID, Action: domain.GateActionPublish,
+				PatchSHA256: pub.PatchSHA256, BaseCommit: pub.BaseCommit,
+				Publisher: pub.Publisher, CanonicalTarget: pub.CanonicalTarget,
+				HeadBranch: pub.HeadBranch, BaseBranch: pub.BaseBranch,
+				Title: pub.Title, Body: pub.Body, Draft: pub.Draft,
+				PolicyDigest: pub.PolicyDigest,
+			}
+			sum := sha256.Sum256([]byte(intent.CanonicalString()))
+			pub.IntentDigest = hex.EncodeToString(sum[:])
+			if i == 0 {
+				var rawBuf bytes.Buffer
+				enc := json.NewEncoder(&rawBuf)
+				enc.SetEscapeHTML(false)
+				if eErr := enc.Encode(pub); eErr != nil {
+					t.Fatalf("encode unescaped amp receipt %d failed: %v", i, eErr)
+				}
+				postReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/publications", &rawBuf)
+				postReq.Header.Set("Authorization", "Bearer "+token)
+				postReq.Header.Set("Content-Type", "application/json")
+				postResp, perr := ts.Client().Do(postReq) //nolint:gosec // test loopback URL (2026-12-20)
+				if perr != nil {
+					t.Fatalf("POST amp receipt %d failed: %v", i, perr)
+				}
+				_ = postResp.Body.Close()
+				if postResp.StatusCode != http.StatusCreated {
+					t.Fatalf("expected HTTP 201 for unescaped 400 KiB '&' receipt %d, got %d", i, postResp.StatusCode)
+				}
+			} else {
+				if _, _, err := st.RecordPublicationReceipt(ctx, pub); err != nil {
+					t.Fatalf("seed amp receipt %d failed: %v", i, err)
+				}
+			}
+		}
+		var out, errOut bytes.Buffer
+		code := run([]string{
+			"--json", "publish", "status",
+			"--server", ts.URL,
+			"--token-env", "OAP_M9_LARGE_PUBS_TOKEN",
+			"--run", ampRunID,
+		}, &out, &errOut)
+		if code != 0 {
+			t.Fatalf("expected adaptive publish status pagination to exit 0 for '&'-heavy receipts, code=%d stderr=%s", code, errOut.String())
+		}
+		var ampGot []domain.Publication
+		if err := json.Unmarshal(out.Bytes(), &ampGot); err != nil {
+			t.Fatalf("decode amp publish status JSON failed: %v", err)
+		}
+		ampSeen := make(map[string]bool, len(ampGot))
+		for _, p := range ampGot {
+			ampSeen[p.ID] = true
+		}
+		if len(ampGot) != ampReceipts || len(ampSeen) != ampReceipts {
+			t.Fatalf("expected %d unique amp receipts, got len=%d unique=%d", ampReceipts, len(ampGot), len(ampSeen))
+		}
+
+		// Verify doControlRequest does not HTML-escape '&' 6x past maxControlBodyBytes on POST.
+		amp90k := strings.Repeat("&", 90*1024)
+		postAmpPub := domain.Publication{
+			ID: "pub-amp-post-1", RunID: ampRunID, State: domain.PublicationStateFailed, Mode: domain.RunModeCraft,
+			PolicyDigest: policyDigest, CanonicalTarget: "remote=https://github.com/org/repo.git",
+			Publisher: "git-local", Repo: "org/repo", Remote: "https://github.com/org/repo.git",
+			HeadBranch: "oap/amp-post-1", BaseBranch: "main", BaseCommit: "abc1234",
+			PatchSHA256: patchSHA, Title: amp90k, Body: amp90k,
+			CreatedAt: now, UpdatedAt: now.Add(30 * time.Second),
+		}
+		postAmpIntent := domain.PublishIntent{
+			RunID: postAmpPub.RunID, Action: domain.GateActionPublish,
+			PatchSHA256: postAmpPub.PatchSHA256, BaseCommit: postAmpPub.BaseCommit,
+			Publisher: postAmpPub.Publisher, CanonicalTarget: postAmpPub.CanonicalTarget,
+			HeadBranch: postAmpPub.HeadBranch, BaseBranch: postAmpPub.BaseBranch,
+			Title: postAmpPub.Title, Body: postAmpPub.Body, Draft: postAmpPub.Draft,
+			PolicyDigest: postAmpPub.PolicyDigest,
+		}
+		postAmpSum := sha256.Sum256([]byte(postAmpIntent.CanonicalString()))
+		postAmpPub.IntentDigest = hex.EncodeToString(postAmpSum[:])
+		if err := doControlRequest(ctx, ts.URL, token, http.MethodPost, "/api/v1/publications", postAmpPub, nil); err != nil {
+			t.Fatalf("expected doControlRequest POST with 90 KiB '&' title+body to succeed without 6x escaping bloat, got %v", err)
+		}
+	})
+
+	// Verify concurrent UpdatedAt mutation of an unread receipt between page 1 and page 2
+	// does not drop it when paginating on immutable (created_at_ns DESC, id DESC).
+	t.Run("concurrent_updated_at_keyset", func(t *testing.T) {
+		const concRunID = "run-m9-conc-page"
+		if err := st.CreateRun(ctx, domain.Run{
+			ID: concRunID, Mode: domain.RunModeCraft, Status: domain.RunStatusSucceeded,
+			Repo: "org/repo", Harness: "exec", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveDiff(ctx, concRunID, patch); err != nil {
+			t.Fatal(err)
+		}
+		const concReceipts = 9
+		for i := 0; i < concReceipts; i++ {
+			pubID := "pub-conc-" + string(rune('0'+i))
+			created := now.Add(time.Duration(i) * time.Second)
+			pub := domain.Publication{
+				ID: pubID, RunID: concRunID, State: domain.PublicationStateFailed, Mode: domain.RunModeCraft,
+				PolicyDigest: policyDigest, CanonicalTarget: "remote=https://github.com/org/repo.git",
+				Publisher: "git-local", Repo: "org/repo", Remote: "https://github.com/org/repo.git",
+				HeadBranch: "oap/conc-" + pubID, BaseBranch: "main", BaseCommit: "abc1234",
+				PatchSHA256: patchSHA, Title: "conc receipt " + pubID,
+				CreatedAt: created, UpdatedAt: created,
+			}
+			intent := domain.PublishIntent{
+				RunID: pub.RunID, Action: domain.GateActionPublish,
+				PatchSHA256: pub.PatchSHA256, BaseCommit: pub.BaseCommit,
+				Publisher: pub.Publisher, CanonicalTarget: pub.CanonicalTarget,
+				HeadBranch: pub.HeadBranch, BaseBranch: pub.BaseBranch,
+				Title: pub.Title, Body: pub.Body, Draft: pub.Draft,
+				PolicyDigest: pub.PolicyDigest,
+			}
+			sum := sha256.Sum256([]byte(intent.CanonicalString()))
+			pub.IntentDigest = hex.EncodeToString(sum[:])
+			if err := doControlRequest(ctx, ts.URL, token, http.MethodPost, "/api/v1/publications", pub, nil); err != nil {
+				t.Fatalf("POST conc receipt %d failed: %v", i, err)
+			}
+		}
+		bumpedUpdatedAt := now.Add(time.Minute)
+		var concMutated atomic.Bool
+		concSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("before_id") != "" && concMutated.CompareAndSwap(false, true) {
+				oldest, found, gerr := st.GetPublicationByID(ctx, "pub-conc-0")
+				if gerr != nil || !found {
+					t.Errorf("load pub-conc-0 failed: found=%v err=%v", found, gerr)
+				} else {
+					oldest.UpdatedAt = bumpedUpdatedAt
+					if _, _, rerr := st.RecordPublicationReceipt(ctx, oldest); rerr != nil {
+						t.Errorf("update pub-conc-0 UpdatedAt failed: %v", rerr)
+					}
+				}
+			}
+			srv.ServeHTTP(w, r)
+		}))
+		defer concSrv.Close()
+		var out, errOut bytes.Buffer
+		code := run([]string{
+			"--json", "publish", "status",
+			"--server", concSrv.URL,
+			"--token-env", "OAP_M9_LARGE_PUBS_TOKEN",
+			"--run", concRunID,
+		}, &out, &errOut)
+		if code != 0 {
+			t.Fatalf("expected concurrent paginated publish status to exit 0, code=%d stderr=%s", code, errOut.String())
+		}
+		var concGot []domain.Publication
+		if err := json.Unmarshal(out.Bytes(), &concGot); err != nil {
+			t.Fatalf("decode concurrent publish status JSON failed: %v", err)
+		}
+		concSeen := make(map[string]bool, len(concGot))
+		var sawBumped bool
+		for _, p := range concGot {
+			concSeen[p.ID] = true
+			if p.ID == "pub-conc-0" && p.UpdatedAt.Equal(bumpedUpdatedAt) {
+				sawBumped = true
+			}
+		}
+		if len(concGot) != concReceipts || len(concSeen) != concReceipts || !sawBumped || concGot[0].ID != "pub-conc-0" {
+			t.Fatalf("expected all %d unique receipts sorted by UpdatedAt DESC with pub-conc-0 bumped first, got len=%d unique=%d sawBumped=%v first=%v",
+				concReceipts, len(concGot), len(concSeen), sawBumped, concGot[0].ID)
+		}
+	})
 }
 
 func TestM9RemotePublishStatusHandles80kReceipts(t *testing.T) {
+	t.Parallel()
 	const total = 80_000
 	base := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
 	baseNs := base.UnixNano()
 	const stepNs = int64(time.Millisecond)
+
+	// Serve all 80,000 receipts end-to-end across 10,000 8-row HTTP pages through the CLI
+	// so pagination, cursor progression, and final CLI JSON output are verified together.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/publications" {
 			http.NotFound(w, r)
@@ -1230,24 +1255,23 @@ func TestM9RemotePublishStatusHandles80kReceipts(t *testing.T) {
 			for i := 0; i < len(raw); i++ {
 				parsed = parsed*10 + int64(raw[i]-'0')
 			}
-			idx := int((parsed-baseNs)/stepNs) - 1
-			start = idx
+			start = int((parsed-baseNs)/stepNs) - 1
 		}
-		limit := 8
-		page := make([]domain.Publication, 0, limit)
-		for i := start; i >= 0 && len(page) < limit; i-- {
-			ts := time.Unix(0, baseNs+int64(i)*stepNs).UTC()
-			page = append(page, domain.Publication{
-				ID:        "pub-80k-" + string(rune('a'+(i/10000))) + string(rune('0'+((i/1000)%10))) + string(rune('0'+((i/100)%10))) + string(rune('0'+((i/10)%10))) + string(rune('0'+(i%10))),
-				RunID:     "run-80k",
-				State:     domain.PublicationStateFailed,
-				Mode:      domain.RunModeCraft,
-				CreatedAt: ts,
-				UpdatedAt: ts,
-			})
+		const limit = 8
+		var buf bytes.Buffer
+		buf.Grow(2048)
+		buf.WriteByte('[')
+		for count, i := 0, start; i >= 0 && count < limit; i, count = i-1, count+1 {
+			if count > 0 {
+				buf.WriteByte(',')
+			}
+			ts := time.Unix(0, baseNs+int64(i)*stepNs).UTC().Format(time.RFC3339Nano)
+			_, _ = fmt.Fprintf(&buf, `{"id":"pub-80k-%c%04d","run_id":"run-80k","state":"failed","mode":"craft","created_at":%q,"updated_at":%q}`,
+				'a'+(i/10000), i%10000, ts, ts)
 		}
+		buf.WriteString("]\n")
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(page)
+		_, _ = w.Write(buf.Bytes())
 	}))
 	defer srv.Close()
 
@@ -1407,11 +1431,11 @@ func TestM9LocalAndRemotePublishStatusParityOver100Receipts(t *testing.T) {
 	}
 	defer func() { _ = st.Close() }()
 
-	opTok := synthCLIToken(t, "oapop_", 16)
-	t.Setenv("M9_PARITY_OP_TOK", opTok)
+	token := synthCLIToken(t, "oapop_", 24)
+	t.Setenv("OAP_M9_PARITY_TOKEN", token)
 	srv, err := control.NewServer(control.ServerConfig{
 		Store:     st,
-		AuthToken: opTok,
+		AuthToken: token,
 		Backstop:  backstop,
 	})
 	if err != nil {
@@ -1455,7 +1479,7 @@ func TestM9LocalAndRemotePublishStatusParityOver100Receipts(t *testing.T) {
 	if code := run([]string{"--json", "publish", "status", "--state-dir", stateDir}, &localOut, &localErr); code != 0 {
 		t.Fatalf("local publish status failed: code=%d stderr=%s", code, localErr.String())
 	}
-	if code := run([]string{"--json", "publish", "status", "--server", ts.URL, "--token-env", "M9_PARITY_OP_TOK"}, &remoteOut, &remoteErr); code != 0 {
+	if code := run([]string{"--json", "publish", "status", "--server", ts.URL, "--token-env", "OAP_M9_PARITY_TOKEN"}, &remoteOut, &remoteErr); code != 0 {
 		t.Fatalf("remote publish status failed: code=%d stderr=%s", code, remoteErr.String())
 	}
 	var localPubs, remotePubs []domain.Publication

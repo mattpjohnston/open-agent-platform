@@ -544,6 +544,7 @@ func TestM8ProxyWorkerAndServerCLIFailFastDiagnostics(t *testing.T) {
 }
 
 func TestM8VerifyCreatingMCPJsonBlocksRunAndPoisonedGitConfigIgnored(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	sentinel := filepath.Join(root, "host-pwned")

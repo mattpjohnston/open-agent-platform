@@ -10,6 +10,7 @@ import (
 )
 
 func TestM8DeployTemplatesHardeningAndHygiene(t *testing.T) {
+	t.Parallel()
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
