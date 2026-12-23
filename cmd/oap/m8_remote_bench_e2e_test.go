@@ -34,7 +34,7 @@ func TestM8RemoteBenchReplayParityAndPublicationsAPI(t *testing.T) {
 
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(context.Background(), "git", args...) //nolint:gosec // test fixture git invocation in temp dir (2026-12-18)
+		cmd := exec.CommandContext(context.Background(), "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=tester",
@@ -561,7 +561,7 @@ func TestM8BenchVerifyScorerRejectsTrackedMutationAndPostVerifyMCPJson(t *testin
 	backstop := security.NewSecretBackstop()
 	seedRepoSnapshot := func(stateDir, runID, repoDir, verifyCmd string) {
 		t.Helper()
-		headCmd := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "HEAD") //nolint:gosec // read-only git rev-parse in temp test repo (2026-12-18)
+		headCmd := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "HEAD")
 		headOut, err := headCmd.Output()
 		if err != nil {
 			t.Fatalf("git rev-parse HEAD failed: %v", err)
@@ -668,7 +668,7 @@ func TestM8RemoteBenchReconcilesSubdirectoryMonorepoRepoConfig(t *testing.T) {
 		"services/api/api.txt":   "OLD\n",
 	})
 	subDir := filepath.Join(monoRoot, "services", "api")
-	headOut, err := exec.CommandContext(ctx, "git", "-C", monoRoot, "rev-parse", "HEAD").Output() //nolint:gosec // test rev-parse in temp repo (2026-12-18)
+	headOut, err := exec.CommandContext(ctx, "git", "-C", monoRoot, "rev-parse", "HEAD").Output()
 	if err != nil {
 		t.Fatal(err)
 	}

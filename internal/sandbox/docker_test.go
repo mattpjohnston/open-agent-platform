@@ -60,7 +60,7 @@ func startHostProxyForDockerTest(t *testing.T, upstreamURL, realKey string) stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(sockDir, 0o700); err != nil { //nolint:gosec // private owner-only 0o700 socket directory (2026-12-10)
+	if err := os.Chmod(sockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
@@ -74,9 +74,9 @@ func startHostProxyForDockerTest(t *testing.T, upstreamURL, realKey string) stri
 	var cmd *exec.Cmd
 	if proxy.InspectSELinux().Enforcing {
 		// Launch proxy listener in spc_t so SELinux-confined container_t can connect via UDS.
-		cmd = exec.CommandContext(context.Background(), "runcon", "-t", "spc_t", "/bin/sh", "-c", `exec "$1"`, "_", exePath) //nolint:gosec // SELinux spc_t test proxy (2026-12-09)
+		cmd = exec.CommandContext(context.Background(), "runcon", "-t", "spc_t", "/bin/sh", "-c", `exec "$1"`, "_", exePath)
 	} else {
-		cmd = exec.CommandContext(context.Background(), exePath) //nolint:gosec // test helper proxy (2026-12-09)
+		cmd = exec.CommandContext(context.Background(), exePath)
 	}
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
@@ -159,7 +159,7 @@ func TestDockerRunnerTwoPhaseOfflineAndDiffVerification(t *testing.T) {
 		{"add", "latest"},
 		{"commit", "-q", "-m", "add internal symlink"},
 	} {
-		gcmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", repoDir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, gargs...)...) //nolint:gosec // test git repo commit (2026-12-10)
+		gcmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", repoDir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, gargs...)...)
 		if gout, gerr := gcmd.CombinedOutput(); gerr != nil {
 			t.Fatalf("git %v failed: %v\n%s", gargs, gerr, string(gout))
 		}

@@ -48,7 +48,7 @@ func harnessSimSeeds(t *testing.T) []uint64 {
 }
 
 func runHarnessSim(seed uint64) (string, error) {
-	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b9)) //nolint:gosec // deterministic seeded DST RNG in test (2026-12-10)
+	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b9))
 	bs := security.NewSecretBackstop()
 	canary, err := security.GenerateCanary()
 	if err != nil {

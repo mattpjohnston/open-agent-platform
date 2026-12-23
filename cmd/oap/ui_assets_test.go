@@ -53,7 +53,7 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := ts.Client().Do(req) //nolint:gosec // test loopback server URL (2026-12-21)
+		resp, err := ts.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -67,7 +67,7 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fontResp, err := ts.Client().Do(fontReq) //nolint:gosec // test loopback server URL (2026-12-21)
+	fontResp, err := ts.Client().Do(fontReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 		if gerr != nil {
 			t.Fatal(gerr)
 		}
-		gresp, derr := ts.Client().Do(greq) //nolint:gosec // test loopback server URL (2026-12-15)
+		gresp, derr := ts.Client().Do(greq)
 		if derr != nil {
 			t.Fatal(derr)
 		}
@@ -123,7 +123,7 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	badResp, err := ts.Client().Do(badReq) //nolint:gosec // test loopback server URL (2026-12-15)
+	badResp, err := ts.Client().Do(badReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestServerCLIBrowserOIDCLoginStartup(t *testing.T) {
 	}
 
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/v1/auth/me", nil)
-	resp, err := noRedir.Do(req) //nolint:gosec // test loopback control server (2026-12-15)
+	resp, err := noRedir.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestServerCLIBrowserOIDCLoginStartup(t *testing.T) {
 
 	// Execute end-to-end login -> callback -> /auth/me -> logout -> replay denied against CLI server.
 	loginReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/auth/login", nil)
-	loginResp, err := noRedir.Do(loginReq) //nolint:gosec // test loopback control server (2026-12-15)
+	loginResp, err := noRedir.Do(loginReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestServerCLIBrowserOIDCLoginStartup(t *testing.T) {
 
 	cbReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/auth/callback?code=cli-code-1&state="+url.QueryEscape(q.Get("state")), nil)
 	cbReq.AddCookie(flowCookie)
-	cbResp, err := noRedir.Do(cbReq) //nolint:gosec // test loopback control server (2026-12-15)
+	cbResp, err := noRedir.Do(cbReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +339,7 @@ func TestServerCLIBrowserOIDCLoginStartup(t *testing.T) {
 
 	meAuthReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/v1/auth/me", nil)
 	meAuthReq.AddCookie(sessCookie)
-	meAuthResp, err := noRedir.Do(meAuthReq) //nolint:gosec // test loopback control server (2026-12-15)
+	meAuthResp, err := noRedir.Do(meAuthReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +358,7 @@ func TestServerCLIBrowserOIDCLoginStartup(t *testing.T) {
 	logoutReq.AddCookie(sessCookie)
 	logoutReq.Header.Set("X-OAP-CSRF", authMe.CSRFToken)
 	logoutReq.Header.Set("Origin", baseURL)
-	logoutResp, err := noRedir.Do(logoutReq) //nolint:gosec // test loopback control server (2026-12-15)
+	logoutResp, err := noRedir.Do(logoutReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +369,7 @@ func TestServerCLIBrowserOIDCLoginStartup(t *testing.T) {
 
 	replayReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/api/v1/runs", nil)
 	replayReq.AddCookie(sessCookie)
-	replayResp, err := noRedir.Do(replayReq) //nolint:gosec // test loopback control server (2026-12-15)
+	replayResp, err := noRedir.Do(replayReq)
 	if err != nil {
 		t.Fatal(err)
 	}
