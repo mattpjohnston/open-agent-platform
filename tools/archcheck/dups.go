@@ -1360,17 +1360,29 @@ func (a *alphaNormaliser) walkExpr(expr ast.Expr, expectedType typeCtx) {
 			}
 		}
 	case *ast.FuncType:
-		if e.Params != nil {
-			for _, f := range e.Params.List {
-				a.walkExpr(f.Type, typeCtx{})
-			}
+		a.normaliseSignatureFieldList(e.Params)
+		a.normaliseSignatureFieldList(e.Results)
+	}
+}
+
+func (a *alphaNormaliser) normaliseSignatureFieldList(fl *ast.FieldList) {
+	if fl == nil {
+		return
+	}
+	expanded := make([]*ast.Field, 0, len(fl.List))
+	for _, f := range fl.List {
+		a.walkExpr(f.Type, typeCtx{})
+		count := len(f.Names)
+		if count <= 1 {
+			f.Names = nil
+			expanded = append(expanded, f)
+			continue
 		}
-		if e.Results != nil {
-			for _, f := range e.Results.List {
-				a.walkExpr(f.Type, typeCtx{})
-			}
+		for range count {
+			expanded = append(expanded, &ast.Field{Type: f.Type})
 		}
 	}
+	fl.List = expanded
 }
 
 func hasDupOKReason(commentText string) bool {

@@ -1197,6 +1197,42 @@ Rows:
 		}
 	})
 
+	t.Run("recursive func variable signature parameter names normalise identically", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/recwalk.go", `package domain
+
+func walkA(root string) error {
+	var walk func(relDir string) error
+	walk = func(relDir string) error {
+		if relDir == "" {
+			return nil
+		}
+		return walk("")
+	}
+	return walk(root)
+}
+
+func walkB(root string) error {
+	var walk func(path string) (err error)
+	walk = func(path string) error {
+		if path == "" {
+			return nil
+		}
+		return walk("")
+	}
+	return walk(root)
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/recwalk.go:14: duplicate function body walkB (matches internal/domain/recwalk.go:3 walkA)") {
+			t.Fatalf("renamed FuncType parameter/result names must match duplicate, got:\n%s", joined)
+		}
+	})
+
 	t.Run("stdlib template FuncMap literals distinguish swapped keys and match renamed keys", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
