@@ -48,9 +48,25 @@ type pkgTypeKey struct {
 }
 
 type dupTypeDef struct {
-	expr    ast.Expr
-	pkgKey  pkgTypeKey
-	imports map[string]string
+	expr       ast.Expr
+	typeParams []string
+	pkgKey     pkgTypeKey
+	imports    map[string]string
+}
+
+func extractTypeParamNames(fl *ast.FieldList) []string {
+	if fl == nil || len(fl.List) == 0 {
+		return nil
+	}
+	var names []string
+	for _, field := range fl.List {
+		for _, id := range field.Names {
+			if id != nil && id.Name != "" {
+				names = append(names, id.Name)
+			}
+		}
+	}
+	return names
 }
 
 type dupTypeCatalog struct {
@@ -101,9 +117,10 @@ func buildDupTypeCatalog(modPath string, files []parsedFile) *dupTypeCatalog {
 					continue
 				}
 				cat.byPkg[key][ts.Name.Name] = dupTypeDef{
-					expr:    ts.Type,
-					pkgKey:  key,
-					imports: imports,
+					expr:       ts.Type,
+					typeParams: extractTypeParamNames(ts.TypeParams),
+					pkgKey:     key,
+					imports:    imports,
 				}
 			}
 		}
@@ -478,16 +495,22 @@ func countNonEmptyLines(s string) int {
 	return n
 }
 
+type localTypeDef struct {
+	expr       ast.Expr
+	typeParams []string
+}
+
 type typeCtx struct {
-	expr    ast.Expr
-	pkgKey  pkgTypeKey
-	imports map[string]string
-	isLocal bool
+	expr     ast.Expr
+	pkgKey   pkgTypeKey
+	imports  map[string]string
+	isLocal  bool
+	typeArgs map[string]typeCtx
 }
 
 type alphaNormaliser struct {
 	scopes      []map[string]string
-	localTypes  []map[string]ast.Expr
+	localTypes  []map[string]localTypeDef
 	localNext   int
 	catalog     *dupTypeCatalog
 	pkgKey      pkgTypeKey
@@ -515,7 +538,7 @@ func alphaNormaliseFunc(ft *ast.FuncType, body *ast.BlockStmt, catalog *dupTypeC
 
 func (a *alphaNormaliser) pushScope() {
 	a.scopes = append(a.scopes, make(map[string]string))
-	a.localTypes = append(a.localTypes, make(map[string]ast.Expr))
+	a.localTypes = append(a.localTypes, make(map[string]localTypeDef))
 }
 
 func (a *alphaNormaliser) popScope() {
@@ -554,7 +577,7 @@ func (a *alphaNormaliser) recordTypeParamConstraints(fl *ast.FieldList) {
 		}
 		for _, id := range field.Names {
 			if id != nil && id.Name != "" && id.Name != "_" {
-				a.localTypes[len(a.localTypes)-1][id.Name] = field.Type
+				a.localTypes[len(a.localTypes)-1][id.Name] = localTypeDef{expr: field.Type}
 			}
 		}
 	}
@@ -619,13 +642,13 @@ func (a *alphaNormaliser) localTypeCtx(expr ast.Expr) typeCtx {
 	}
 }
 
-func (a *alphaNormaliser) lookupLocalType(name string) (ast.Expr, bool) {
+func (a *alphaNormaliser) lookupLocalType(name string) (localTypeDef, bool) {
 	for i := len(a.localTypes) - 1; i >= 0; i-- {
-		if expr, ok := a.localTypes[i][name]; ok {
-			return expr, true
+		if def, ok := a.localTypes[i][name]; ok {
+			return def, true
 		}
 	}
-	return nil, false
+	return localTypeDef{}, false
 }
 
 var stdlibMapTypes = map[string]map[string]bool{
@@ -643,12 +666,88 @@ func isStdlibMapType(impPath, name string) bool {
 	return stdlibMapTypes[impPath][name]
 }
 
+func (tc typeCtx) child(expr ast.Expr) typeCtx {
+	if expr == nil {
+		return typeCtx{}
+	}
+	return typeCtx{
+		expr:     expr,
+		pkgKey:   tc.pkgKey,
+		imports:  tc.imports,
+		isLocal:  tc.isLocal,
+		typeArgs: tc.typeArgs,
+	}
+}
+
+func bindTypeArgs(params []string, args []typeCtx) map[string]typeCtx {
+	if len(params) == 0 || len(args) == 0 {
+		return nil
+	}
+	n := min(len(params), len(args))
+	bound := make(map[string]typeCtx, n)
+	for i := range n {
+		if params[i] != "_" {
+			bound[params[i]] = args[i]
+		}
+	}
+	return bound
+}
+
 func (a *alphaNormaliser) resolveUnderlyingType(tc typeCtx) typeCtx {
 	return a.resolveUnderlyingTypeDepth(tc, 0)
 }
 
+func (a *alphaNormaliser) mergeResolvedTypes(lhs, rhs typeCtx, depth int) typeCtx {
+	switch lt := lhs.expr.(type) {
+	case *ast.MapType:
+		rt, ok := rhs.expr.(*ast.MapType)
+		if !ok {
+			return typeCtx{}
+		}
+		key := a.mergeResolvedTypes(
+			a.resolveUnderlyingTypeDepth(lhs.child(lt.Key), depth+1),
+			a.resolveUnderlyingTypeDepth(rhs.child(rt.Key), depth+1),
+			depth+1,
+		)
+		val := a.mergeResolvedTypes(
+			a.resolveUnderlyingTypeDepth(lhs.child(lt.Value), depth+1),
+			a.resolveUnderlyingTypeDepth(rhs.child(rt.Value), depth+1),
+			depth+1,
+		)
+		return a.syntheticContainerCtx(&ast.MapType{Key: key.expr, Value: val.expr}, key, val)
+	case *ast.ArrayType:
+		rt, ok := rhs.expr.(*ast.ArrayType)
+		if !ok {
+			return typeCtx{}
+		}
+		elt := a.mergeResolvedTypes(
+			a.resolveUnderlyingTypeDepth(lhs.child(lt.Elt), depth+1),
+			a.resolveUnderlyingTypeDepth(rhs.child(rt.Elt), depth+1),
+			depth+1,
+		)
+		return a.syntheticContainerCtx(&ast.ArrayType{Elt: elt.expr}, elt)
+	default:
+		return typeCtx{}
+	}
+}
+
+func (a *alphaNormaliser) syntheticContainerCtx(container ast.Expr, children ...typeCtx) typeCtx {
+	out := typeCtx{expr: container}
+	for _, ch := range children {
+		if ch.expr != nil {
+			out.pkgKey = ch.pkgKey
+			out.imports = ch.imports
+			out.isLocal = ch.isLocal
+			out.typeArgs = ch.typeArgs
+			break
+		}
+	}
+	return out
+}
+
 func (a *alphaNormaliser) resolveUnderlyingTypeDepth(tc typeCtx, depth int) typeCtx {
 	cur := tc
+	var pendingArgs []typeCtx
 	for steps := depth; steps < 32; steps++ {
 		if cur.expr == nil {
 			return typeCtx{}
@@ -657,13 +756,21 @@ func (a *alphaNormaliser) resolveUnderlyingTypeDepth(tc typeCtx, depth int) type
 		case *ast.ParenExpr:
 			cur.expr = t.X
 		case *ast.StarExpr:
+			pendingArgs = nil
 			cur.expr = t.X
 		case *ast.IndexExpr:
+			pendingArgs = []typeCtx{cur.child(t.Index)}
 			cur.expr = t.X
 		case *ast.IndexListExpr:
+			args := make([]typeCtx, len(t.Indices))
+			for i, idx := range t.Indices {
+				args[i] = cur.child(idx)
+			}
+			pendingArgs = args
 			cur.expr = t.X
 		case *ast.UnaryExpr:
 			if t.Op == token.TILDE {
+				pendingArgs = nil
 				cur.expr = t.X
 				continue
 			}
@@ -672,20 +779,11 @@ func (a *alphaNormaliser) resolveUnderlyingTypeDepth(tc typeCtx, depth int) type
 			if t.Op != token.OR {
 				return typeCtx{}
 			}
-			lhs := a.resolveUnderlyingTypeDepth(typeCtx{expr: t.X, pkgKey: cur.pkgKey, imports: cur.imports, isLocal: cur.isLocal}, steps+1)
-			rhs := a.resolveUnderlyingTypeDepth(typeCtx{expr: t.Y, pkgKey: cur.pkgKey, imports: cur.imports, isLocal: cur.isLocal}, steps+1)
-			switch lhs.expr.(type) {
-			case *ast.MapType:
-				if _, ok := rhs.expr.(*ast.MapType); ok {
-					return typeCtx{expr: &ast.MapType{}}
-				}
-			case *ast.ArrayType:
-				if _, ok := rhs.expr.(*ast.ArrayType); ok {
-					return typeCtx{expr: &ast.ArrayType{}}
-				}
-			}
-			return typeCtx{}
+			lhs := a.resolveUnderlyingTypeDepth(cur.child(t.X), steps+1)
+			rhs := a.resolveUnderlyingTypeDepth(cur.child(t.Y), steps+1)
+			return a.mergeResolvedTypes(lhs, rhs, steps+1)
 		case *ast.InterfaceType:
+			pendingArgs = nil
 			if t.Methods == nil || len(t.Methods.List) == 0 {
 				return typeCtx{}
 			}
@@ -706,20 +804,34 @@ func (a *alphaNormaliser) resolveUnderlyingTypeDepth(tc typeCtx, depth int) type
 		case *ast.MapType, *ast.ArrayType, *ast.StructType:
 			return cur
 		case *ast.Ident:
+			if argCtx, ok := cur.typeArgs[t.Name]; ok {
+				pendingArgs = nil
+				cur = argCtx
+				continue
+			}
 			if cur.isLocal {
-				if localExpr, ok := a.lookupLocalType(t.Name); ok {
-					cur.expr = localExpr
+				if localDef, ok := a.lookupLocalType(t.Name); ok {
+					cur = typeCtx{
+						expr:     localDef.expr,
+						pkgKey:   cur.pkgKey,
+						imports:  cur.imports,
+						isLocal:  true,
+						typeArgs: bindTypeArgs(localDef.typeParams, pendingArgs),
+					}
+					pendingArgs = nil
 					continue
 				}
 			}
 			if a.catalog != nil {
 				if def, ok := a.catalog.byPkg[cur.pkgKey][t.Name]; ok {
 					cur = typeCtx{
-						expr:    def.expr,
-						pkgKey:  def.pkgKey,
-						imports: def.imports,
-						isLocal: false,
+						expr:     def.expr,
+						pkgKey:   def.pkgKey,
+						imports:  def.imports,
+						isLocal:  false,
+						typeArgs: bindTypeArgs(def.typeParams, pendingArgs),
 					}
+					pendingArgs = nil
 					continue
 				}
 			}
@@ -742,11 +854,13 @@ func (a *alphaNormaliser) resolveUnderlyingTypeDepth(tc typeCtx, depth int) type
 				targetKey := pkgTypeKey{dirRel: targetDir, pkgName: targetPkg}
 				if def, ok := a.catalog.byPkg[targetKey][t.Sel.Name]; ok {
 					cur = typeCtx{
-						expr:    def.expr,
-						pkgKey:  def.pkgKey,
-						imports: def.imports,
-						isLocal: false,
+						expr:     def.expr,
+						pkgKey:   def.pkgKey,
+						imports:  def.imports,
+						isLocal:  false,
+						typeArgs: bindTypeArgs(def.typeParams, pendingArgs),
 					}
+					pendingArgs = nil
 					continue
 				}
 			}
@@ -869,7 +983,10 @@ func (a *alphaNormaliser) walkStmt(stmt ast.Stmt) {
 					a.walkExpr(sp.Type, typeCtx{})
 				}
 				if sp.Name != nil && sp.Name.Name != "" && sp.Name.Name != "_" {
-					a.localTypes[len(a.localTypes)-1][sp.Name.Name] = sp.Type
+					a.localTypes[len(a.localTypes)-1][sp.Name.Name] = localTypeDef{
+						expr:       sp.Type,
+						typeParams: extractTypeParamNames(sp.TypeParams),
+					}
 				}
 			}
 		}
@@ -1007,8 +1124,8 @@ func (a *alphaNormaliser) walkExpr(expr ast.Expr, expectedType typeCtx) {
 		resolved := a.resolveUnderlyingType(litCtx)
 		switch container := resolved.expr.(type) {
 		case *ast.MapType:
-			keyCtx := typeCtx{expr: container.Key, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
-			valCtx := typeCtx{expr: container.Value, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
+			keyCtx := resolved.child(container.Key)
+			valCtx := resolved.child(container.Value)
 			for _, elt := range e.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
 					a.walkExpr(kv.Key, keyCtx)
@@ -1018,7 +1135,7 @@ func (a *alphaNormaliser) walkExpr(expr ast.Expr, expectedType typeCtx) {
 				}
 			}
 		case *ast.ArrayType:
-			eltCtx := typeCtx{expr: container.Elt, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
+			eltCtx := resolved.child(container.Elt)
 			for _, elt := range e.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
 					a.walkExpr(kv.Key, typeCtx{})
@@ -1033,7 +1150,7 @@ func (a *alphaNormaliser) walkExpr(expr ast.Expr, expectedType typeCtx) {
 					valCtx := typeCtx{}
 					if fieldID, isFieldKey := kv.Key.(*ast.Ident); isFieldKey {
 						if ft := structFieldType(container, fieldID.Name); ft != nil {
-							valCtx = typeCtx{expr: ft, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
+							valCtx = resolved.child(ft)
 						}
 					} else {
 						a.walkExpr(kv.Key, typeCtx{})
@@ -1042,7 +1159,7 @@ func (a *alphaNormaliser) walkExpr(expr ast.Expr, expectedType typeCtx) {
 				} else {
 					valCtx := typeCtx{}
 					if ft := structPositionalFieldType(container, i); ft != nil {
-						valCtx = typeCtx{expr: ft, pkgKey: resolved.pkgKey, imports: resolved.imports, isLocal: resolved.isLocal}
+						valCtx = resolved.child(ft)
 					}
 					a.walkExpr(elt, valCtx)
 				}

@@ -959,6 +959,116 @@ func renamed[N ~map[string]int](k, other string) N {
 		}
 	})
 
+	t.Run("generic container instantiation preserves element map type for elided literals", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/genbag.go", `package domain
+
+type Counts map[string]int
+
+type Bag[T any] []T
+
+func first(key, other string) Bag[Counts] {
+	if key == other {
+		return nil
+	}
+	return Bag[Counts]{
+		{key: 1},
+	}
+}
+
+func swapped(other, key string) Bag[Counts] {
+	if other == key {
+		return nil
+	}
+	return Bag[Counts]{
+		{key: 1},
+	}
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("swapped keys in generic container instantiation must not false-positive, got:\n%s", strings.Join(v, "\n"))
+		}
+
+		writeFixtureFile(t, root, "internal/domain/genbag_dup.go", `package domain
+
+func renamed(k, other string) Bag[Counts] {
+	if k == other {
+		return nil
+	}
+	return Bag[Counts]{
+		{k: 1},
+	}
+}
+`)
+		v, err = CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/genbag_dup.go:3: duplicate function body renamed (matches internal/domain/genbag.go:7 first)") {
+			t.Fatalf("renamed key in generic container instantiation must match duplicate, got:\n%s", joined)
+		}
+	})
+
+	t.Run("union container constraint preserves nested element map type for elided literals", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/unionbag.go", `package domain
+
+type Counts map[string]int
+type BagA []Counts
+type BagB []Counts
+
+func first[B BagA | BagB](key, other string) B {
+	if key == other {
+		return nil
+	}
+	return B{
+		{key: 1},
+	}
+}
+
+func swapped[B BagA | BagB](other, key string) B {
+	if other == key {
+		return nil
+	}
+	return B{
+		{key: 1},
+	}
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("swapped keys in union container constraint must not false-positive, got:\n%s", strings.Join(v, "\n"))
+		}
+
+		writeFixtureFile(t, root, "internal/domain/unionbag_dup.go", `package domain
+
+func renamed[C BagA | BagB](k, other string) C {
+	if k == other {
+		return nil
+	}
+	return C{
+		{k: 1},
+	}
+}
+`)
+		v, err = CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/unionbag_dup.go:3: duplicate function body renamed (matches internal/domain/unionbag.go:7 first)") {
+			t.Fatalf("renamed key in union container constraint must match duplicate, got:\n%s", joined)
+		}
+	})
+
 	t.Run("stdlib template FuncMap literals distinguish swapped keys and match renamed keys", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
