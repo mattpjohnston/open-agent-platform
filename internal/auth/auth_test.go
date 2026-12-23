@@ -1589,7 +1589,7 @@ func TestOIDCViewerVsOperatorRBACAndSessionDemotion(t *testing.T) {
 func TestOIDCVerifierBoundaryContractsAndJWKValidation(t *testing.T) {
 	t.Parallel()
 	rsaKey := testRSAKey(t)
-	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // intentionally weak 1024-bit RSA key for verifier boundary test (2026-12-23)
+	weakRSA, err := rsa.GenerateKey(rand.Reader, 1024) // intentionally weak 1024-bit RSA key for verifier boundary test
 	if err != nil {
 		t.Fatal(err)
 	}
