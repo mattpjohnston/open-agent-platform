@@ -1069,6 +1069,134 @@ func renamed[C BagA | BagB](k, other string) C {
 		}
 	})
 
+	t.Run("dependent generic constraints preserve nested map element types", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/depgen.go", `package domain
+
+func first[M ~map[string]int, B ~[]M](key, other string) B {
+	if key == other {
+		return nil
+	}
+	return B{
+		{key: 1},
+	}
+}
+
+func swapped[M ~map[string]int, B ~[]M](other, key string) B {
+	if other == key {
+		return nil
+	}
+	return B{
+		{key: 1},
+	}
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("swapped keys in dependent generic constraint must not false-positive, got:\n%s", strings.Join(v, "\n"))
+		}
+
+		writeFixtureFile(t, root, "internal/domain/depgen_dup.go", `package domain
+
+func renamed[N ~map[string]int, C ~[]N](k, other string) C {
+	if k == other {
+		return nil
+	}
+	return C{
+		{k: 1},
+	}
+}
+`)
+		v, err = CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/depgen_dup.go:3: duplicate function body renamed (matches internal/domain/depgen.go:3 first)") {
+			t.Fatalf("renamed key in dependent generic constraint must match duplicate, got:\n%s", joined)
+		}
+	})
+
+	t.Run("recursive union map resolves lazily without exponential expansion", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/rectree.go", `package domain
+
+type Tree map[*Tree]Tree
+type A Tree
+type B Tree
+
+func buildA[T A | B](k *Tree, other *Tree) T {
+	if k == other {
+		return nil
+	}
+	return T{
+		k: {},
+	}
+}
+
+func buildSwapped[T A | B](other *Tree, k *Tree) T {
+	if other == k {
+		return nil
+	}
+	return T{
+		k: {},
+	}
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		if len(v) != 0 {
+			t.Fatalf("swapped keys in recursive union map must not false-positive, got:\n%s", strings.Join(v, "\n"))
+		}
+	})
+
+	t.Run("renamed loop and goto labels normalise identically", func(t *testing.T) {
+		root := seedMinimalCleanRepo(t)
+		writeFixtureFile(t, root, "internal/domain/labels.go", `package domain
+
+func first(xs [][]int) int {
+	total := 0
+Outer:
+	for _, row := range xs {
+		for _, x := range row {
+			if x == 0 {
+				continue Outer
+			}
+			total += x
+		}
+	}
+	return total
+}
+
+func second(xs [][]int) int {
+	total := 0
+Rows:
+	for _, row := range xs {
+		for _, x := range row {
+			if x == 0 {
+				continue Rows
+			}
+			total += x
+		}
+	}
+	return total
+}
+`)
+		v, err := CheckRepo(root)
+		if err != nil {
+			t.Fatalf("CheckRepo error: %v", err)
+		}
+		joined := strings.Join(v, "\n")
+		if !strings.Contains(joined, "internal/domain/labels.go:17: duplicate function body second (matches internal/domain/labels.go:3 first)") {
+			t.Fatalf("renamed loop label must match duplicate, got:\n%s", joined)
+		}
+	})
+
 	t.Run("stdlib template FuncMap literals distinguish swapped keys and match renamed keys", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
