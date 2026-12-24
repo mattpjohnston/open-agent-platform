@@ -16,49 +16,45 @@ This roadmap tracks Open Agent Platform (`oap`) from its shipped M1–M13 govern
 | Sandbox Caps & Pricing | `#101` (closes `#82`) | Monotonic sandbox resource caps (`memory_mb`, `cpus`, `verify_timeout`), declarative `math/big.Rat` per-model pricing, Z3 proofs |
 | Webhook Routing | `#102` (closes `#81`) | Fail-closed declarative GitHub/Forge webhook routing (`issues`, `issue_comment`, `pull_request_review_comment`), 7 Z3 authorization proofs, `oap publish comment` |
 | Fleet Drain & UI Parity | `#103` (closes `#83`, `#84`) | SQLite v7 `worker_states`, Operator-gated `oap workers drain`/`undrain` + SIGTERM drain + PGID teardown + Z3 `worker_lease` (58/58 unsat), server-side `GET /api/v1/runs` filtering & keyset pagination, Operator-gated UI launch/schedules/drain, `oap doctor --server` `/metrics` & RBAC checks, CLI polish |
+| M10 Craft Core | `#115` (closes `#104`) | SQLite v8 tree-structured `craft_sessions`/`craft_entries`/`craft_checkpoints`, Tier-1 Dual-Mode BYO adapters (`claude`, `codex` + `oap shim` parity, `pi`, upgraded `acp`), offline verify-and-repair, stagnation fingerprints, `exit 2` hooks, curated `/handoff` |
+| M10 PQ Pairing | `#116` (closes `#106`) | Pure-stdlib `internal/pairclient` speaking `oap-net-pair` (`pair-transport` strict `X25519MLKEM768`), `oap pair`, zero-port `oap worker invite`/`join`, scope-isolated `PairBridge`, `#fragment`/`pair-wasm` PWA hook, Z3 `pairing_boundary`, live PQ E2E |
+| M10 Native Harness | `#117` (closes `#105`) | Pure-Go Host-Brain / Sandbox-Hands `--harness native` (`frontier`/`assisted` profiles), static `oap-execd` + deferred `oap-mcp`, Z3 `native_agent`, offline ProofRig `PR-01..03` scorer plugin, 6-arm head-to-head `oap bench` |
+| M11 Role Routing | `#118` (closes `#97`) | Pure-Go `internal/routing` ordered role table, read-only `pace status --format json`, SQLite v9 atomic `routing_claims`, cross-family enforcement, Craft uncapped Z3 proofs, `/api/v1/routing/status` & `/api/v1/system/status` |
+| M10 Solid 2.0 Cockpit | `#119` (closes `#107`) | Unified `/api/v1/sessions` Session Tree + SQLite v10 + volatile `ephemeralSecretSink`, embedded Solid 2.0 + Vite 8 + native CSS cockpit (`13.98 ms` median cold start, 18 Z3 modules / 88 `unsat`), self-hosted Paper Mono + Instrument Sans, mobile PWA, isolated thin Tauri 2 shell (`apps/desktop/`), 8/8 real Playwright Chromium E2E |
 
-## Active sequence (`v0.6.0` through `v1.0.0`)
+## Active sequence (`v0.7.0` through `v1.0.0`)
 
-Work is sequenced by evidence gates so interactive sessions, pairing, and the native reference harness prove themselves on real tasks before a full UI rewrite or enterprise expansion.
+Work is sequenced into focused, evidence-gated waves to deliver a complete, calm, zero-telemetry replacement for T3 Code, Amp, and Grok Build—starting with self-hosted multi-harness daily driving (`agy`, `claude`, `codex`, `pi`, `opencode`, `native`) across desktop, iPad, and phone, then expanding into Amp-grade authoring workflows and self-hosted/hosted Enterprise Cloud Agents (Orbs).
 
-### Immediate parallel tracks (M10 / `v0.6.0` & M11 Role Routing)
+### Wave 1 — M10.1 & M10.2 (`v0.7.0`): Native Harness v2, First-Class `agy`/`opencode`, and T3-Replacement Cockpit & Desktop v2
 
-1. **Shared local-first post-quantum pairing (`#106`, shared with Baro `#30`/`#24`):**
-   - Stand up the shared standalone Rust `iroh 1.7` pairing stack (`pair-transport`: `pair-core`, `pair-helper` / `oap-net-pair`, blind self-hostable `pair-relay` v3, `pair-wasm`, zero-CGO `go/pairclient`, lightweight edge token/push worker).
-   - Deliver zero-config QR + 6-digit TLS EKM SAS (local-only `403` approval), fail-closed OS `device-policy.jsonc`, one-paste `oap worker join pair-invite/1:...` with crash-safe `PendingJoin`, and `pair-wasm` E2EE PWA connectivity with T3-style single connection supervisor.
-2. **Persistent tree-structured `oap craft`, Dual-Mode BYO adapters & role routing (`#104`, `#97`):**
-   - Complete [SPIKE-AGENTIC-CRAFT.md](SPIKE-AGENTIC-CRAFT.md) Days 2–5: SQLite tree-structured `craft_sessions`/`craft_entries` (non-destructive branching, rewind, `/fork`), explicit Dual-Mode trust boundary (**Mode A `Native Local`** driving unmodified `claude stream-json`, `codex app-server`, `pi --mode rpc`, upgraded `acp` covering `opencode`/`copilot`/`agy`/`freehand acp` with zero OAuth proxying; **Mode B `Vault Sandbox`** full `--network none` containment for commercial API/Bedrock/Vertex/air-gap), closed-loop offline verify-and-repair with stagnation fingerprints, deterministic `exit 2` lifecycle hooks, curated `/handoff`, and Pace-aware role routing (`#97`).
-3. **Empirical Host-Brain / Sandbox-Hands native reference harness (`#105`, gated by `oap bench`):**
-   - Build ~1,500–2,500 LOC Apache-2.0 Go-native `internal/nativeagent` (`--harness native`) + `oap-execd` subcommand inside existing static `oap shim` (zero container Node/Python deps), dual capability-aware profiles (`frontier` 2-tool `bash` + host-owned append-only `context_edit` + live cost/cache meter vs. `assisted` 4-tool + auto-compaction), and deferred `oap-mcp search|call` over UDS.
-   - **Go/No-Go Gate:** Benchmark head-to-head via clean-room `oap bench` against BYO `claude`, `codex`, `pi`, and `freehand acp` on real `open-agent-platform` tasks and ProofRig `PR-01..03` held-out fault suites before promoting `--harness native` to zero-config container default.
-4. **Calm Solid 2.0 embedded coding cockpit & responsive PWA (`#107`):**
-   - Replace imperative `web/src/app.ts` with embedded Solid 2.0 (`//go:embed`, Paper Mono, strict CSP): Triage Inbox (`Needs Approval` / `Working` / `Verified` / `Snoozed`), `Zen` mode, turn-scoped diffs + inline review comment chips, private `request_secret` cards, cross-family Review Guides, explicit trust & billing-source badges, 1-click verified `oap publish`, `pair-wasm` + zero-knowledge VAPID Web Push mobile approvals, and an optional thin Tauri 2 desktop wrapper.
-   - **Go/No-Go Gate:** Daily-driven for 3 consecutive weeks with `< 200ms` single-binary cold start and zero telemetry before scaling team/cloud surfaces.
+1. **Native harness v2 & named `agy`/`opencode` BYO adapters (`#120`):**
+   - Resolve `bash -lc` (fallback `sh -c`) + pipe-holder timeout hints; upgrade `ProviderClient` (`128k` max tokens, adaptive thinking/effort, OpenAI `session_id` + `store: false` + `encrypted_content`, 2-layer retry + keepalive-immune stall watchdog); pure-Go **Hashline v2** + fuzzy multi-edit + BOM/CRLF; embedded declarative model capability catalog.
+   - Wire rolling Anthropic cache breakpoints + live in-bash `max_tokens: 0` economic keepalive, `view_image` + `view_media`, LLM split-turn compaction + frontier 413 overflow fallback, once-per-turn live `[oap]` meter, `PromptCacheFanout`, and first-class `agy` (`agy acp --process-per-session`) & `opencode` (`opencode acp`) adapters.
+2. **Solid 2.0 Cockpit v2, iPad/Phone PWA, & `apps/desktop` Tauri 2 v2 (`#121`):**
+   - Server single-encode SSE fan-out + cross-client `serverRequest/resolved` dismissal; Solid 2.0 10ms `batch()`, 45s keepalive + `visibilitychange` instant resync, LRU instant thread switching, per-session draft store.
+   - `Cmd/Ctrl+K` Command Palette, inline `Ctrl+S` Model/Harness/Effort/Billing/Pace selector, `Enter` Steer vs `Cmd/Ctrl+Enter` Queue editable chips + `Esc Esc` interrupt, inline `1`–`9` quick approval answers, `Shift+Tab` `Build`/`Plan`, `Shift`-click multi-harness fan-out into `Benchmarks`, `DiffWorkspace` v2 (worker-pool syntax diffs, live comment relocation, `--diff-merges=remerge` turn-only diffs, blue-dot smart ordering, host-verified `Restack`, Vim nav), and dedicated desktop/iPad/phone responsive layouts + `pair-wasm` remote onboarding.
+   - Thin Tauri 2 shell v2 (`apps/desktop/`): native macOS App Menu bar + accelerators, SSE + Dock badge + clickable notifications, `oap://` deep links, `window-state.json`, active-run quit guard, shared local daemon attach, opt-in `powerSaveBlocker`, `< 40 MB` bundle gate.
 
-### M11 (`v0.7.0`): Playbooks, task memory, role routing, and unattended caps
+### Wave 2 — M11.1 & M11.2 (`v0.8.0`): Guidance, Checks, Memory, Toolboxes, Portals, & Artifacts
 
-- Role routing across agents, models, and subscriptions with Pace read-only allowance awareness and cross-family reviewer rules (`#97`, documented in [ROLE-ROUTING.md](ROLE-ROUTING.md)).
-- Repo-scoped and user-scoped portable playbooks packaged with explicit acceptance checks, task memory, decision records, and warm reusable execution environments.
-- Bounded multi-agent role pipelines (implementer, verifier, reviewer, coordinator) honoring `craft > chore` and host-only credential boundaries.
-- Sandbox resource caps and declarative per-model pricing (`#82`, done in `#101`).
+1. **Progressive guidance, scoped review checks, cross-session memory & importer (`#122`):**
+   - Pure-Go `internal/guidance` (`AGENTS.md` hierarchical/glob + `SKILL.md` + lazy host-allowlisted MCP), parallel `.agents/checks/*.md` cross-family review subagents, SQLite FTS5 + `session_touched_files` `find_session`/`read_session` v2 + `OAP-Session-ID` git trailers, 2-step editable LLM `/handoff`, and foreign session importer (`claude`, `codex`, `pi`, `agy`).
+2. **Toolboxes, Code-Mode MCP, `Task` subagents, Preview Portals & Artifacts (`#123`):**
+   - Executable `oap.toolbox.v1` scripts (`oap tools make|show|use`) + typed `ask_user_choice` / multi-field dialogs, `oap-mcp batch` + per-tool `allow|ask|deny` + MCP Elicitation, bounded read-only/async `Task` subagents + deferred `oap-lsp` post-edit diagnostics.
+   - Declarative `.oap/services.yaml` loopback/E2EE Preview Portals + `< 5 KB` Visual Feedback Widget (`Cmd+Shift+.`), collaborative revisioned Artifacts + clickable Mermaid + `connect-src 'none'` HTML prototypes, Smart "Snooze Until Needed", `oap worker --discover-dirs`, `oap sync`, and `oap usage --explain`.
 
-### M12 (`v0.8.0`): Autonomous PR stewardship
+### M12 & M13 (`v0.9.0`): Autonomous PR stewardship & Empirical Routing Classifier
 
 - Declarative server-side allowlisted webhook routing with Z3 authorization proofs and `oap publish comment` (`#81`, done in `#102`).
 - End-to-end PR stewardship loops on `oap/<run-id>`: diagnose CI failures, address review comments, re-verify offline, post grounded updates, and support policy-gated merging under `PacingBudget` and `publish_window`.
+- Empirical classifier vs. ordered role-table routing experiment (`#98`), run advice-only first against preset quality and usage thresholds.
 
-### M13 (`v0.9.0`): Secondary fleet operations and benchmark comparison
-
-- Fleet worker drain, server-side run filtering/pagination, UI management parity, `oap doctor --server` `/metrics` & RBAC checks, and CLI UX polish (`#83`, done in `#103`).
-- Richer interactive `oap bench` delta inspection and follow-up launch from winning variants.
-- Empirical classifier vs. ordered role-table routing experiment (`#98`), run advice-only first against preset quality and usage thresholds after `#97` ships.
-
-### M14 (`v1.0.0`): Stable contracts, VPC Enterprise governance, and 60-second onboarding
+### Wave 3 — M14 (`v1.0.0`): Warm Cloud Agents / Orbs, VPC Enterprise Governance, & Signed Releases
 
 - Frozen `oap.plugin.v1`, HTTP/WS/Worker/Pairing protocol, and SQLite migration compatibility guarantees.
-- Self-hosted VPC Enterprise governance pack & frozen zero-source-code cloud control plane boundary (`#108`): Team Spaces & visibility RBAC, SAML 2.0 + SCIM 2.0, signed org policy locks (with Z3 proofs), SIEM/audit compliance bundles (with optional Latis CBOM/PQC & ProofRig `run-record/v1` plugins), pragmatic reverse-proxy Portals, and optional PostgreSQL HA while preserving Apache-2.0 single-binary self-hosting at **$0/min self-hosted compute markup** and **0% BYOK markup**.
-- Reproducible agentic benchmark suite on real repositories and updated `README.md` onboarding centered on verified `oap craft` sessions.
-- Unified distribution and signing. Tagged releases emit `SHA256SUMS.txt` and `release-manifest.json`, install via `install.sh` and `mattpjohnston/homebrew-tap` (auto-updated when `HOMEBREW_TAP_TOKEN` is set). Paid signing (Apple Developer ID notarization on macOS and Microsoft Trusted Signing on Windows, covering the CLI and planned M10 Tauri shell) is tracked in the milestone roadmap.
+- Self-hosted & hosted Cloud Agents / Orbs and VPC Enterprise governance pack (`#108`): pluggable warm `spawn|pause|delete` + `OAP_SNAPSHOT_ID` runner dispatch (`.oap/setup` vs `.oap/resume` across Docker/Podman, Apple Containers, K8s, Firecracker at **$0/min self-hosted compute markup** and **0% BYOK markup**), Team Spaces & visibility RBAC, SAML 2.0 + SCIM 2.0, signed org policy locks (with Z3 proofs), Starlark `execpolicy`, credential-masking / SigV4 egress proxy, SIEM/audit compliance bundles (with optional Latis CBOM/PQC & ProofRig `run-record/v1` plugins), and optional PostgreSQL HA.
+- Unified distribution and signing (`#113`): Apple Developer ID notarization on macOS and Microsoft Trusted Signing on Windows covering the CLI and thin Tauri 2 shell, plus `install.sh` and `mattpjohnston/homebrew-tap`.
 
 ## Preserved hard invariants
 
