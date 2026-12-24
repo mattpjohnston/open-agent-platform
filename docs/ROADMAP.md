@@ -1,6 +1,6 @@
 # Roadmap
 
-This roadmap tracks Open Agent Platform (`oap`) from its shipped M1–M13 governed execution and fleet foundation (`8565971`) to an interactive, locally paired, verified multi-turn agent platform targeting `v1.0.0`. See [VISION.md](VISION.md) for product direction, [SPIKE-AGENTIC-CRAFT.md](SPIKE-AGENTIC-CRAFT.md) for the interactive Craft charter, and [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.md) for the Day 1 harness protocol audit.
+This roadmap tracks Open Agent Platform (`oap`) from its shipped M1–M13 governed execution and fleet foundation (`8565971`) to an interactive, locally paired, verified multi-turn agent platform targeting `v1.0.0`. See [VISION.md](VISION.md) for product direction, [SPIKE-AGENTIC-CRAFT.md](SPIKE-AGENTIC-CRAFT.md) for the interactive Craft charter, [SPIKE-DAY1-HARNESS-CONTRACT.md](SPIKE-DAY1-HARNESS-CONTRACT.md) for the Day 1 harness protocol audit, and [ROLE-ROUTING.md](ROLE-ROUTING.md) for ordered role routing and Dual-Mode allowance boundaries.
 
 ## Completed foundation (M1 through M13)
 
@@ -37,7 +37,7 @@ Work is sequenced by evidence gates so interactive sessions, pairing, and the na
 
 ### M11 (`v0.7.0`): Playbooks, task memory, role routing, and unattended caps
 
-- Role routing across agents, models, and subscriptions with Pace read-only allowance awareness and cross-family reviewer rules (`#97`).
+- Role routing across agents, models, and subscriptions with Pace read-only allowance awareness and cross-family reviewer rules (`#97`, documented in [ROLE-ROUTING.md](ROLE-ROUTING.md)).
 - Repo-scoped and user-scoped portable playbooks packaged with explicit acceptance checks, task memory, decision records, and warm reusable execution environments.
 - Bounded multi-agent role pipelines (implementer, verifier, reviewer, coordinator) honoring `craft > chore` and host-only credential boundaries.
 - Sandbox resource caps and declarative per-model pricing (`#82`, done in `#101`).

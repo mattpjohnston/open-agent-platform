@@ -13,6 +13,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/craft"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
+	"github.com/mattpjohnston/open-agent-platform/internal/routing"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
@@ -21,6 +22,8 @@ import (
 type craftCommonOptions struct {
 	stateDir         string
 	mode             string
+	role             string
+	reviewRole       string
 	harnessName      string
 	profile          string
 	provider         string
@@ -53,10 +56,10 @@ func newCraftCmd(rootOpts *rootOptions) *cobra.Command {
 	}
 
 	bindCraftRunFlags(cmd, &opts)
-	cmd.Flags().StringVar(&opts.repoDir, "repo", ".", "target git repository path")
-	cmd.Flags().StringVar(&opts.mode, "mode", "native-local", "trust mode (native-local|vault-sandbox)")
+	bindCraftStartFlags(cmd, &opts)
 
 	cmd.AddCommand(
+		newCraftStartCmd(rootOpts),
 		newCraftListCmd(rootOpts),
 		newCraftShowCmd(rootOpts),
 		newCraftResumeCmd(rootOpts),
@@ -65,6 +68,28 @@ func newCraftCmd(rootOpts *rootOptions) *cobra.Command {
 		newCraftHandoffCmd(rootOpts),
 	)
 	return cmd
+}
+
+func newCraftStartCmd(rootOpts *rootOptions) *cobra.Command {
+	var opts craftCommonOptions
+	cmd := &cobra.Command{
+		Use:   "start <goal>",
+		Short: "Start a new persistent tree-structured Craft session with optional role routing",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runCraftStartCmd(cmd, rootOpts, opts, args[0])
+		},
+	}
+	bindCraftRunFlags(cmd, &opts)
+	bindCraftStartFlags(cmd, &opts)
+	return cmd
+}
+
+func bindCraftStartFlags(cmd *cobra.Command, opts *craftCommonOptions) {
+	cmd.Flags().StringVar(&opts.repoDir, "repo", ".", "target git repository path")
+	cmd.Flags().StringVar(&opts.mode, "mode", "native-local", "trust mode (native-local|vault-sandbox)")
+	cmd.Flags().StringVar(&opts.role, "role", "", "optional role routing key for the author session (e.g. author, planner)")
+	cmd.Flags().StringVar(&opts.reviewRole, "review-role", "", "optional role routing key for cross-family read-only review (e.g. reviewer)")
 }
 
 func bindCraftRunFlags(cmd *cobra.Command, opts *craftCommonOptions) {
@@ -207,9 +232,32 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s (billing: %s)\n", mode.HeaderLabel(), mode.DefaultBillingSource())
 	}
 
+	craftReg := craft.DefaultRegistry(st)
+	var roleRouter *routing.Router
+	if strings.TrimSpace(opts.role) != "" || strings.TrimSpace(opts.reviewRole) != "" {
+		policy, configuredProviders, _, perr := loadRoutingPolicyForCLI(opts.configPath)
+		if perr != nil {
+			return perr
+		}
+		paceReader := routing.NewPaceReader(policy.EffectivePaceMaxAge(), backstop)
+		avail := routing.NewAvailabilityChecker(configuredProviders, func(cctx context.Context, name string) bool {
+			h, ok := craftReg.Get(name)
+			if !ok {
+				return false
+			}
+			info, derr := h.Detect(cctx)
+			return derr == nil && info.Available
+		})
+		roleRouter, err = routing.NewRouter(policy, st, paceReader, avail)
+		if err != nil {
+			return err
+		}
+	}
+
 	eng := &craft.Engine{
 		Store:         st,
-		Harnesses:     craft.DefaultRegistry(st),
+		Harnesses:     craftReg,
+		Router:        roleRouter,
 		VerifyRunner:  runner,
 		SandboxRunner: sandboxRun,
 		StateDir:      absState,
@@ -227,6 +275,8 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 		RepoDir:        opts.repoDir,
 		Goal:           goal,
 		Mode:           mode,
+		Role:           opts.role,
+		ReviewRole:     opts.reviewRole,
 		HarnessName:    opts.harnessName,
 		Profile:        profile,
 		Provider:       opts.provider,

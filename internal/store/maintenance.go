@@ -35,6 +35,7 @@ var requiredSQLiteTablesV5 = []string{
 	"publications",
 	"publish_reservations",
 	"queued_jobs",
+	"routing_claims",
 	"run_snapshots",
 	"runs",
 	"schedule_claims",
@@ -66,7 +67,7 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 		"id", "repo_root", "base_commit", "mode", "harness", "model",
 		"billing_source", "status", "head_entry_id", "worktree_path",
 		"native_session_id", "source_session_id", "source_entry_id",
-		"created_at", "updated_at",
+		"routing_decision_json", "created_at", "updated_at",
 	},
 	"diffs": {
 		"run_id", "patch", "updated_at_ns",
@@ -99,6 +100,9 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 		"enqueued_at_ns", "leased_at_ns", "cancel_requested",
 		"lease_expires_at_ns", "last_worker_event_seq", "last_delivered_steer_seq",
 	},
+	"routing_claims": {
+		"claim_id", "provider_key", "run_id", "role", "expires_at", "created_at",
+	},
 	"run_snapshots": {
 		"run_id", "repo", "base_commit", "mode", "harness", "runner",
 		"command_json", "prompt", "verify_cmd", "repo_config_json", "recorded_at_ns",
@@ -106,7 +110,7 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 	"runs": {
 		"id", "parent_run_id", "depth", "worker_id", "mode", "status",
 		"repo", "harness", "runner", "exit_code", "summary",
-		"created_at_ns", "updated_at_ns", "labels_json", "usage_json",
+		"created_at_ns", "updated_at_ns", "labels_json", "usage_json", "routing_decision_json",
 	},
 	"schedule_claims": {
 		"schedule_id", "minute_unix", "claimed_at_ns",
@@ -354,6 +358,7 @@ func (s *SQLiteStore) DBStatus(ctx context.Context) (DBStatusReport, error) {
 			{"craft_sessions", `SELECT COUNT(*) FROM craft_sessions`},
 			{"craft_entries", `SELECT COUNT(*) FROM craft_entries`},
 			{"craft_checkpoints", `SELECT COUNT(*) FROM craft_checkpoints`},
+			{"routing_claims", `SELECT COUNT(*) FROM routing_claims`},
 		}
 		for _, tq := range tableQueries {
 			if !existingTables[tq.name] {

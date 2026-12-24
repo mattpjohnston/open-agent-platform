@@ -17,6 +17,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
 	"github.com/mattpjohnston/open-agent-platform/internal/nativeagent"
+	"github.com/mattpjohnston/open-agent-platform/internal/routing"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
@@ -33,6 +34,7 @@ const (
 type Engine struct {
 	Store         store.Store
 	Harnesses     *harness.CraftRegistry
+	Router        *routing.Router
 	VerifyRunner  sandbox.Runner
 	SandboxRunner sandbox.Runner
 	StateDir      string
@@ -50,6 +52,8 @@ type StartRequest struct {
 	RepoDir        string
 	Goal           string
 	Mode           domain.CraftTrustMode
+	Role           string
+	ReviewRole     string
 	HarnessName    string
 	Profile        domain.NativeProfile
 	Provider       string
@@ -111,11 +115,12 @@ type HandoffRequest struct {
 
 // ReviewSummary summarizes the bounded cross-family read-only review loop.
 type ReviewSummary struct {
-	Harness  string   `json:"harness,omitempty"`
-	Model    string   `json:"model,omitempty"`
-	Rounds   int      `json:"rounds"`
-	Clean    bool     `json:"clean"`
-	Findings []string `json:"findings,omitempty"`
+	Harness         string                  `json:"harness,omitempty"`
+	Model           string                  `json:"model,omitempty"`
+	Rounds          int                     `json:"rounds"`
+	Clean           bool                    `json:"clean"`
+	Findings        []string                `json:"findings,omitempty"`
+	RoutingDecision *domain.RoutingDecision `json:"routing_decision,omitempty"`
 }
 
 // RunOutcome summarizes the result of a Craft Start or Resume invocation.
@@ -170,6 +175,26 @@ func (e *Engine) registry() *harness.CraftRegistry {
 		st = e.Store
 	}
 	return DefaultRegistry(st)
+}
+
+func (e *Engine) effectiveRouter() (*routing.Router, error) {
+	if e != nil && e.Router != nil {
+		return e.Router, nil
+	}
+	reg := e.registry()
+	avail := routing.NewAvailabilityChecker(nil, func(ctx context.Context, name string) bool {
+		h, ok := reg.Get(name)
+		if !ok {
+			return false
+		}
+		info, derr := h.Detect(ctx)
+		return derr == nil && info.Available
+	})
+	var st store.Store
+	if e != nil {
+		st = e.Store
+	}
+	return routing.NewRouter(domain.DefaultRoleRoutingPolicy(), st, nil, avail)
 }
 
 func (e *Engine) verifyRunner() sandbox.Runner {
@@ -292,17 +317,102 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 	if err != nil {
 		return RunOutcome{}, err
 	}
-	h, err := ResolveHarness(ctx, req.HarnessName, e.registry())
-	if err != nil {
-		return RunOutcome{}, err
-	}
 
 	sessionID, err := newCraftID("craft")
 	if err != nil {
 		return RunOutcome{}, err
 	}
 
+	harnessName := strings.TrimSpace(req.HarnessName)
+	modelName := strings.TrimSpace(req.Model)
+	providerName := strings.TrimSpace(req.Provider)
 	billing := strings.TrimSpace(req.BillingSource)
+	reviewHarness := strings.TrimSpace(req.ReviewHarness)
+	reviewModel := strings.TrimSpace(req.ReviewModel)
+	reviewProvider := ""
+
+	var (
+		activeRouter   *routing.Router
+		authorDecision *domain.RoutingDecision
+		reviewDecision *domain.RoutingDecision
+	)
+	if strings.TrimSpace(req.Role) != "" || strings.TrimSpace(req.ReviewRole) != "" {
+		activeRouter, err = e.effectiveRouter()
+		if err != nil {
+			return RunOutcome{}, err
+		}
+	}
+
+	if strings.TrimSpace(req.Role) != "" {
+		manualHarness := harnessName
+		if strings.EqualFold(manualHarness, "auto") {
+			manualHarness = ""
+		}
+		dec, rerr := activeRouter.Resolve(ctx, routing.ResolveRequest{
+			Role:           req.Role,
+			Mode:           domain.RunModeCraft,
+			TrustMode:      mode,
+			RunID:          sessionID,
+			ManualHarness:  manualHarness,
+			ManualModel:    modelName,
+			ManualProvider: providerName,
+		})
+		if rerr != nil {
+			return RunOutcome{}, rerr
+		}
+		defer func(cid string) {
+			_ = activeRouter.ReleaseClaim(context.Background(), cid)
+		}(dec.ClaimID)
+		decCopy := dec
+		authorDecision = &decCopy
+		harnessName = dec.Selected.Harness
+		if modelName == "" {
+			modelName = dec.Selected.Model
+		}
+		if providerName == "" {
+			providerName = dec.Selected.Provider
+		}
+		if billing == "" {
+			billing = dec.Selected.BillingSource
+		}
+	}
+
+	h, err := ResolveHarness(ctx, harnessName, e.registry())
+	if err != nil {
+		return RunOutcome{}, err
+	}
+
+	if strings.TrimSpace(req.ReviewRole) != "" {
+		var authorFamily domain.ModelFamily
+		if authorDecision != nil {
+			authorFamily = authorDecision.Selected.EffectiveModelFamily()
+		} else {
+			authorFamily = domain.InferModelFamily(h.Name(), providerName, modelName)
+		}
+		revDec, rerr := activeRouter.Resolve(ctx, routing.ResolveRequest{
+			Role:          req.ReviewRole,
+			Mode:          domain.RunModeCraft,
+			TrustMode:     mode,
+			RunID:         sessionID,
+			ExcludeFamily: authorFamily,
+			ManualHarness: reviewHarness,
+			ManualModel:   reviewModel,
+		})
+		if rerr != nil {
+			return RunOutcome{}, rerr
+		}
+		defer func(cid string) {
+			_ = activeRouter.ReleaseClaim(context.Background(), cid)
+		}(revDec.ClaimID)
+		revDecCopy := revDec
+		reviewDecision = &revDecCopy
+		reviewHarness = revDec.Selected.Harness
+		if reviewModel == "" {
+			reviewModel = revDec.Selected.Model
+		}
+		reviewProvider = revDec.Selected.Provider
+	}
+
 	if billing == "" {
 		billing = mode.DefaultBillingSource()
 	}
@@ -351,17 +461,18 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 
 	now := e.now()
 	sess := domain.CraftSession{
-		ID:            sessionID,
-		RepoRoot:      det.RepoRoot,
-		BaseCommit:    det.BaseCommit,
-		Mode:          mode,
-		Harness:       h.Name(),
-		Model:         strings.TrimSpace(req.Model),
-		BillingSource: billing,
-		Status:        domain.CraftStatusActive,
-		WorktreePath:  snap.WorkDir,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		ID:              sessionID,
+		RepoRoot:        det.RepoRoot,
+		BaseCommit:      det.BaseCommit,
+		Mode:            mode,
+		Harness:         h.Name(),
+		Model:           modelName,
+		BillingSource:   billing,
+		Status:          domain.CraftStatusActive,
+		WorktreePath:    snap.WorkDir,
+		RoutingDecision: authorDecision,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 	if err := e.Store.CreateCraftSession(ctx, sess); err != nil {
 		if sbInst != nil && sbRunner != nil {
@@ -387,7 +498,7 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 		sbInst:         sbInst,
 		h:              h,
 		profile:        req.Profile,
-		provider:       req.Provider,
+		provider:       providerName,
 		configPath:     req.ConfigPath,
 		proxySocket:    req.ProxySocket,
 		shimBinary:     req.ShimBinary,
@@ -398,10 +509,12 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 		verifyCmd:      verifyCmd,
 		maxRepairTurns: req.MaxRepairTurns,
 		verifyTimeout:  req.VerifyTimeout,
-		reviewHarness:  req.ReviewHarness,
+		reviewHarness:  reviewHarness,
 		reviewCommand:  req.ReviewCommand,
 		reviewEnv:      req.ReviewEnv,
-		reviewModel:    req.ReviewModel,
+		reviewModel:    reviewModel,
+		reviewProvider: reviewProvider,
+		reviewDecision: reviewDecision,
 		onPermission:   req.OnPermission,
 		permissionMode: req.PermissionMode,
 	})
@@ -977,6 +1090,8 @@ type sessionLoopParams struct {
 	reviewCommand  []string
 	reviewEnv      []string
 	reviewModel    string
+	reviewProvider string
+	reviewDecision *domain.RoutingDecision
 	onPermission   harness.PermissionMediator
 	permissionMode string
 }
@@ -1408,11 +1523,12 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 				}
 				reviewRoundsDone++
 				outcome.Review = &ReviewSummary{
-					Harness:  p.reviewHarness,
-					Model:    p.reviewModel,
-					Rounds:   reviewRoundsDone,
-					Clean:    revRes.clean,
-					Findings: revRes.findings,
+					Harness:         p.reviewHarness,
+					Model:           p.reviewModel,
+					Rounds:          reviewRoundsDone,
+					Clean:           revRes.clean,
+					Findings:        revRes.findings,
+					RoutingDecision: p.reviewDecision,
 				}
 				if revRes.clean {
 					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCompleted, nil)
@@ -1498,6 +1614,12 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 	)
 
 	revProvider, revModel := resolveReviewProviderAndModel(p.provider, p.reviewModel)
+	if rp := strings.TrimSpace(p.reviewProvider); rp != "" {
+		revProvider = rp
+		if strings.TrimSpace(p.reviewModel) != "" {
+			_, revModel = resolveReviewProviderAndModel(rp, p.reviewModel)
+		}
+	}
 	revSess, err := revH.Open(ctx, harness.CraftOpenConfig{
 		SessionID:          sessionID + "-rev",
 		Mode:               sessionMode,
@@ -1547,13 +1669,17 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 	}
 
 	findings, clean := parseReviewFindings(res.AssistantText)
-	if aerr := e.appendJSONEntry(ctx, sessMu, sess, domain.CraftEntryReview, map[string]any{
+	reviewPayload := map[string]any{
 		"reviewer_harness": revH.Name(),
 		"reviewer_model":   p.reviewModel,
 		"clean":            clean,
 		"findings":         findings,
 		"summary":          res.AssistantText,
-	}); aerr != nil {
+	}
+	if p.reviewDecision != nil {
+		reviewPayload["routing_decision"] = p.reviewDecision
+	}
+	if aerr := e.appendJSONEntry(ctx, sessMu, sess, domain.CraftEntryReview, reviewPayload); aerr != nil {
 		return singleReviewResult{}, aerr
 	}
 	return singleReviewResult{

@@ -25,6 +25,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
+	"github.com/mattpjohnston/open-agent-platform/internal/routing"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
@@ -41,6 +42,8 @@ type runOptions struct {
 	runnerName       string
 	runnerCmd        []string
 	harnessName      string
+	role             string
+	excludeFamily    string
 	prompt           string
 	image            string
 	dockerfile       string
@@ -58,15 +61,16 @@ type runOptions struct {
 }
 
 type runResultInfo struct {
-	RunID     string               `json:"run_id"`
-	Mode      domain.RunMode       `json:"mode"`
-	Status    domain.RunStatus     `json:"status"`
-	Runner    string               `json:"runner"`
-	Harness   string               `json:"harness"`
-	ExitCode  int                  `json:"exit_code"`
-	DiffBytes int                  `json:"diff_bytes"`
-	Summary   string               `json:"summary"`
-	Usage     *domain.UsageSummary `json:"usage,omitempty"`
+	RunID           string                  `json:"run_id"`
+	Mode            domain.RunMode          `json:"mode"`
+	Status          domain.RunStatus        `json:"status"`
+	Runner          string                  `json:"runner"`
+	Harness         string                  `json:"harness"`
+	ExitCode        int                     `json:"exit_code"`
+	DiffBytes       int                     `json:"diff_bytes"`
+	Summary         string                  `json:"summary"`
+	Usage           *domain.UsageSummary    `json:"usage,omitempty"`
+	RoutingDecision *domain.RoutingDecision `json:"routing_decision,omitempty"`
 }
 
 func newRunCmd(rootOpts *rootOptions) *cobra.Command {
@@ -90,6 +94,8 @@ func newRunCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.runnerName, "runner", "docker", "sandbox runner backend (docker|direct|command)")
 	cmd.Flags().StringArrayVar(&opts.runnerCmd, "runner-cmd", nil, "plugin command argv when --runner=command")
 	cmd.Flags().StringVar(&opts.harnessName, "harness", "", "harness adapter (exec|acp; overrides .oap.yaml)")
+	cmd.Flags().StringVar(&opts.role, "role", "", "optional role routing key (e.g. author, reviewer, planner, chore)")
+	cmd.Flags().StringVar(&opts.excludeFamily, "exclude-family", "", "optional model family to exclude when --role is set")
 	cmd.Flags().StringVar(&opts.prompt, "prompt", "", "initial task prompt for the agent")
 	cmd.Flags().StringVar(&opts.image, "image", "", "container image override (overrides .oap.yaml)")
 	cmd.Flags().StringVar(&opts.dockerfile, "dockerfile", "", "Dockerfile path relative to repo (overrides .oap.yaml)")
@@ -161,7 +167,7 @@ func runRemoteFleetCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOption
 		mode = domain.RunModeChore
 	}
 	harnessName := strings.TrimSpace(opts.harnessName)
-	if harnessName == "" {
+	if harnessName == "" && strings.TrimSpace(opts.role) == "" {
 		harnessName = "exec"
 	}
 
@@ -169,6 +175,8 @@ func runRemoteFleetCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOption
 		Repos:          targets,
 		Mode:           mode,
 		Harness:        harnessName,
+		Role:           strings.TrimSpace(opts.role),
+		ExcludeFamily:  strings.TrimSpace(opts.excludeFamily),
 		Command:        args,
 		Prompt:         opts.prompt,
 		RequiredLabels: reqLabelMap,
@@ -247,16 +255,69 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 		return err
 	}
 
+	if strings.TrimSpace(opts.excludeFamily) != "" && strings.TrimSpace(opts.role) == "" {
+		return security.InvalidInputError("run --exclude-family requires --role")
+	}
+
+	var routingDecision *domain.RoutingDecision
+	if strings.TrimSpace(opts.role) != "" {
+		hReg := harness.DefaultRegistry()
+		roleRouter, rerr := buildRunRouterForCLI(opts.configPath, st, backstop, func(_ context.Context, hName string) bool {
+			_, ok := hReg.Get(hName)
+			return ok
+		})
+		if rerr != nil {
+			return rerr
+		}
+		var excl domain.ModelFamily
+		if opts.excludeFamily != "" {
+			parsedExcl, perr := domain.ParseModelFamily(opts.excludeFamily)
+			if perr != nil {
+				return security.InvalidInputError("invalid --exclude-family value")
+			}
+			excl = parsedExcl
+		}
+		manualHarness := ""
+		if cmd.Flags().Changed("harness") {
+			manualHarness = strings.TrimSpace(opts.harnessName)
+		}
+		dec, derr := roleRouter.Resolve(cmd.Context(), routing.ResolveRequest{
+			Role:          opts.role,
+			Mode:          resolved.mode,
+			TrustMode:     domain.CraftTrustModeVaultSandbox,
+			RunID:         runID,
+			ExcludeFamily: excl,
+			ManualHarness: manualHarness,
+		})
+		if derr != nil {
+			return derr
+		}
+		defer func(cid string) {
+			_ = roleRouter.ReleaseClaim(context.Background(), cid)
+		}(dec.ClaimID)
+		adapter, ok := hReg.Get(dec.Selected.Harness)
+		if !ok {
+			return security.InvalidInputError("routed harness adapter is not supported by oap run")
+		}
+		if resolved.runner.Name() == "command" && adapter.Name() == "acp" {
+			return security.InvalidInputError("--runner command does not support interactive --harness acp")
+		}
+		resolved.adapter = adapter
+		decCopy := dec
+		routingDecision = &decCopy
+	}
+
 	now := time.Now().UTC()
 	runRec := domain.Run{
-		ID:        runID,
-		Mode:      resolved.mode,
-		Status:    domain.RunStatusPending,
-		Repo:      resolved.absRepo,
-		Harness:   resolved.adapter.Name(),
-		Runner:    resolved.runner.Name(),
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:              runID,
+		Mode:            resolved.mode,
+		Status:          domain.RunStatusPending,
+		Repo:            resolved.absRepo,
+		Harness:         resolved.adapter.Name(),
+		Runner:          resolved.runner.Name(),
+		RoutingDecision: routingDecision,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 	if err := st.CreateRun(context.Background(), runRec); err != nil {
 		return err
@@ -288,6 +349,20 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 			}
 		}
 		seqMu.Unlock()
+	}
+
+	if routingDecision != nil {
+		recordEvent(domain.Event{
+			Type:    "routing.selected",
+			Summary: fmt.Sprintf("routed role=%s choice=%s harness=%s pace=%s", routingDecision.Role, routingDecision.Selected.ID, routingDecision.Selected.Harness, routingDecision.PaceStatus),
+			Metadata: map[string]string{
+				"role":        routingDecision.Role,
+				"choice_id":   routingDecision.Selected.ID,
+				"harness":     routingDecision.Selected.Harness,
+				"family":      string(routingDecision.Selected.EffectiveModelFamily()),
+				"pace_status": string(routingDecision.PaceStatus),
+			},
+		})
 	}
 
 	var (
@@ -1110,15 +1185,16 @@ func printHumanEvent(cmd *cobra.Command, ev domain.Event) {
 
 func finishRunOutput(cmd *cobra.Command, rootOpts *rootOptions, run domain.Run, diffBytes int, runErr error) error {
 	res := runResultInfo{
-		RunID:     run.ID,
-		Mode:      run.Mode,
-		Status:    run.Status,
-		Runner:    run.Runner,
-		Harness:   run.Harness,
-		ExitCode:  run.ExitCode,
-		DiffBytes: diffBytes,
-		Summary:   run.Summary,
-		Usage:     run.Usage,
+		RunID:           run.ID,
+		Mode:            run.Mode,
+		Status:          run.Status,
+		Runner:          run.Runner,
+		Harness:         run.Harness,
+		ExitCode:        run.ExitCode,
+		DiffBytes:       diffBytes,
+		Summary:         run.Summary,
+		Usage:           run.Usage,
+		RoutingDecision: run.RoutingDecision,
 	}
 	if rootOpts.jsonOutput {
 		if err := writeJSON(cmd.OutOrStdout(), res); err != nil {

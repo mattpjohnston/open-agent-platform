@@ -4,7 +4,7 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 
 ## Layout
 
-- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `craft`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `workers`, `cancel`, `schedule`, `spawn`, `steer`, `bench`, `doctor`, `db`, `--json`).
+- `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `craft`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `workers`, `cancel`, `schedule`, `spawn`, `steer`, `bench`, `routing`, `doctor`, `db`, `--json`).
 - `internal/domain`: Pure zero-I/O value types, lifecycle state machines, and refinement types (`RunID`, `GateID`, `WorkerID`, `ScheduleID`, `TriggerID`, `BenchID`, `SafeRelPath`, `ValidPolicy`, `RunSnapshot`, `ScorerResult`, `BenchReport`).
 - `internal/security`: Linear-time RE2 `SecretBackstop`, egress symlink/canary checks, value-free errors, runtime `CheckInvariant`, JSONL `AuditLog`.
 - `internal/proxy`: Host UDS proxy, provider registry, YAML `oap.yaml`, `oap.plugin.v1` signer hook, chore circuit breaker, `mcp_proxy.go` UDS MCP mediator, `execd.go` static sandbox-hands executor, `oap shim` & `oap-mcp`.
@@ -14,6 +14,7 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 - `internal/nativeagent`: Pure-Go Host-Brain / Sandbox-Hands reference harness (`--harness native`, `frontier`/`assisted` profiles, direct host provider SSE clients, append-only `context_edit`, live resource meter).
 - `internal/craft`: Persistent tree-structured `oap craft` sessions, zero-config repo detection, offline verify-and-repair, stagnation fingerprints, `exit 2` hooks, curated `/handoff`, and bounded cross-family review.
 - `internal/gate`: Diff path-scope guard, `PacingBudget` backpressure, `publish_window` evaluator, typed human-attention queue.
+- `internal/routing`: Ordered role-table router, read-only `pace` allowance & companion inspector (`pace`/`baro`/`cede`), cross-family enforcement, and atomic concurrent allowance claims.
 - `internal/scm`: Pluggable publishers (`git-local`, `github` with host `GIT_ASKPASS`, `oap.plugin.v1` `command`) and split-credential publish pipeline.
 - `internal/control`: Self-hosted `oap server` (HTTP/SSE/WebSocket), outbound-only `oap worker`, `craft > chore` `PriorityQueue`, HMAC webhooks, `CronScheduler`, `--repos` fan-out, and `spawn`/`steer`.
 - `internal/auth`: Zero-dep OIDC RS256/ES256/EdDSA JWT/JWKS verifier and delegated GitHub App / OAuth token exchange providers.

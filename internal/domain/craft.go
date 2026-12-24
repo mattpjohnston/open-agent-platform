@@ -271,6 +271,7 @@ type CraftSession struct {
 	NativeSessionID string             `json:"native_session_id,omitempty"`
 	SourceSessionID string             `json:"source_session_id,omitempty"`
 	SourceEntryID   string             `json:"source_entry_id,omitempty"`
+	RoutingDecision *RoutingDecision   `json:"routing_decision,omitempty"`
 	CreatedAt       time.Time          `json:"created_at"`
 	UpdatedAt       time.Time          `json:"updated_at"`
 }
@@ -317,6 +318,11 @@ func (s CraftSession) Validate() error {
 	if s.SourceEntryID != "" {
 		if _, err := NewCraftEntryID(s.SourceEntryID); err != nil {
 			return errors.New("invalid craft session source_entry_id")
+		}
+	}
+	if s.RoutingDecision != nil {
+		if err := s.RoutingDecision.Validate(); err != nil {
+			return err
 		}
 	}
 	if s.CreatedAt.IsZero() {

@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 8
+	currentSQLiteSchemaVersion = 9
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -306,6 +306,18 @@ CREATE TABLE IF NOT EXISTS craft_checkpoints (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_craft_checkpoints_session_created ON craft_checkpoints(session_id, created_at DESC, id DESC);
+`
+
+	sqliteMigrationV9 = `
+CREATE TABLE IF NOT EXISTS routing_claims (
+	claim_id TEXT PRIMARY KEY,
+	provider_key TEXT NOT NULL,
+	run_id TEXT DEFAULT '',
+	role TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_routing_claims_provider_expires ON routing_claims(provider_key, expires_at);
 `
 )
 
@@ -770,6 +782,18 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 8`); err != nil {
 			return true, err
 		}
+		userVersion = 8
+	}
+	if userVersion < 9 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV9); err != nil {
+			return true, err
+		}
+		if err := ensureM10V9ColumnsConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 9`); err != nil {
+			return true, err
+		}
 	}
 
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
@@ -1081,6 +1105,49 @@ func ensureM9V6ColumnsConn(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
+func ensureM10V9ColumnsConn(ctx context.Context, conn *sql.Conn) error {
+	for _, spec := range []struct {
+		table string
+		stmt  string
+	}{
+		{"runs", `ALTER TABLE runs ADD COLUMN routing_decision_json TEXT NOT NULL DEFAULT ''`},
+		{"craft_sessions", `ALTER TABLE craft_sessions ADD COLUMN routing_decision_json TEXT NOT NULL DEFAULT ''`},
+	} {
+		rows, err := conn.QueryContext(ctx, `PRAGMA table_info(`+spec.table+`)`)
+		if err != nil {
+			return err
+		}
+		hasCol := false
+		for rows.Next() {
+			var (
+				cid         int
+				name, ctype string
+				notnull     int
+				dflt        sql.NullString
+				pk          int
+			)
+			if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			if name == "routing_decision_json" {
+				hasCol = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		if !hasCol {
+			if _, err := conn.ExecContext(ctx, spec.stmt); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func isSQLiteBusyErr(err error) bool {
 	if err == nil {
 		return false
@@ -1169,26 +1236,47 @@ func (s *SQLiteStore) checkFieldsAndMapSecrets(fields []string, m map[string]str
 	return string(raw), nil
 }
 
-func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, string, error) {
+func (s *SQLiteStore) checkRoutingDecisionSecrets(dec *domain.RoutingDecision) (string, error) {
+	if dec == nil {
+		return "", nil
+	}
+	if err := dec.Validate(); err != nil {
+		return "", security.InvalidInputError("invalid routing decision")
+	}
+	raw, err := json.Marshal(dec)
+	if err != nil {
+		return "", security.InvalidInputError("cannot encode routing decision")
+	}
+	if err := s.backstop.Check(raw); err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func (s *SQLiteStore) checkRunSecrets(run domain.Run) (string, string, string, error) {
 	labelsJSON, err := s.checkFieldsAndMapSecrets([]string{run.ID, run.ParentRunID, run.WorkerID, run.Repo, run.Harness, run.Runner, run.Summary}, run.Labels)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	var usageJSON string
 	if run.Usage != nil && !run.Usage.IsEmpty() {
 		if err := run.Usage.Validate(); err != nil {
-			return "", "", security.InvalidInputError("invalid run usage summary")
+			return "", "", "", security.InvalidInputError("invalid run usage summary")
 		}
 		raw, merr := json.Marshal(run.Usage)
 		if merr != nil {
-			return "", "", security.InvalidInputError("cannot encode run usage summary")
+			return "", "", "", security.InvalidInputError("cannot encode run usage summary")
 		}
 		if berr := s.backstop.Check(raw); berr != nil {
-			return "", "", berr
+			return "", "", "", berr
 		}
 		usageJSON = string(raw)
 	}
-	return labelsJSON, usageJSON, nil
+	routingJSON, err := s.checkRoutingDecisionSecrets(run.RoutingDecision)
+	if err != nil {
+		return "", "", "", err
+	}
+	return labelsJSON, usageJSON, routingJSON, nil
 }
 
 func (s *SQLiteStore) checkEventSecrets(ev domain.Event) (string, error) {
@@ -1221,7 +1309,7 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run domain.Run) error {
 	if run.UpdatedAt.IsZero() {
 		run.UpdatedAt = run.CreatedAt
 	}
-	labelsJSON, usageJSON, err := s.checkRunSecrets(run)
+	labelsJSON, usageJSON, routingJSON, err := s.checkRunSecrets(run)
 	if err != nil {
 		return err
 	}
@@ -1233,8 +1321,8 @@ func (s *SQLiteStore) CreateRun(ctx context.Context, run domain.Run) error {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot prepare run artifact directory")
 	}
 
-	const q = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	const q = `INSERT INTO runs (id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json, routing_decision_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err = s.db.ExecContext(ctx, q,
 		run.ID,
 		run.ParentRunID,
@@ -1251,6 +1339,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		run.UpdatedAt.UTC().UnixNano(),
 		labelsJSON,
 		usageJSON,
+		routingJSON,
 	)
 	if err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert run record")
@@ -1272,7 +1361,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 	if run.UpdatedAt.IsZero() {
 		run.UpdatedAt = time.Now().UTC()
 	}
-	labelsJSON, usageJSON, err := s.checkRunSecrets(run)
+	labelsJSON, usageJSON, routingJSON, err := s.checkRunSecrets(run)
 	if err != nil {
 		return err
 	}
@@ -1301,7 +1390,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 		return err
 	}
 
-	const q = `UPDATE runs SET parent_run_id=?, depth=?, worker_id=?, mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=?, usage_json=? WHERE id=?`
+	const q = `UPDATE runs SET parent_run_id=?, depth=?, worker_id=?, mode=?, status=?, repo=?, harness=?, runner=?, exit_code=?, summary=?, updated_at_ns=?, labels_json=?, usage_json=?, routing_decision_json=? WHERE id=?`
 	res, err := tx.ExecContext(ctx, q,
 		run.ParentRunID,
 		run.Depth,
@@ -1316,6 +1405,7 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, run domain.Run) error {
 		run.UpdatedAt.UTC().UnixNano(),
 		labelsJSON,
 		usageJSON,
+		routingJSON,
 		run.ID,
 	)
 	if err != nil {
@@ -1341,7 +1431,7 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 		return domain.Run{}, false, err
 	}
 
-	const q = `SELECT id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json FROM runs WHERE id=?`
+	const q = `SELECT ` + runSelectColumns + ` FROM runs WHERE id=?`
 	var (
 		run   domain.Run
 		found bool
@@ -1364,7 +1454,7 @@ func (s *SQLiteStore) GetRun(ctx context.Context, runID string) (domain.Run, boo
 	if !found {
 		return domain.Run{}, false, nil
 	}
-	if _, _, serr := s.checkRunSecrets(run); serr != nil {
+	if _, _, _, serr := s.checkRunSecrets(run); serr != nil {
 		return domain.Run{}, false, serr
 	}
 	return run, true, nil
@@ -1401,7 +1491,7 @@ func (s *SQLiteStore) SaveRunUsage(ctx context.Context, runID string, usage doma
 	return nil
 }
 
-const runSelectColumns = `id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json`
+const runSelectColumns = `id, parent_run_id, depth, worker_id, mode, status, repo, harness, runner, exit_code, summary, created_at_ns, updated_at_ns, labels_json, usage_json, routing_decision_json`
 
 func (s *SQLiteStore) scanRunRows(rows *sql.Rows) ([]domain.Run, error) {
 	defer func() { _ = rows.Close() }()
@@ -1412,7 +1502,7 @@ func (s *SQLiteStore) scanRunRows(rows *sql.Rows) ([]domain.Run, error) {
 		if scanErr != nil {
 			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode run record")
 		}
-		if _, _, serr := s.checkRunSecrets(r); serr != nil {
+		if _, _, _, serr := s.checkRunSecrets(r); serr != nil {
 			return nil, serr
 		}
 		out = append(out, r)
@@ -1788,13 +1878,14 @@ type rowScanner interface {
 
 func scanRun(rs rowScanner) (domain.Run, error) {
 	var (
-		r          domain.Run
-		modeStr    string
-		statusStr  string
-		createdNs  int64
-		updatedNs  int64
-		labelsJSON string
-		usageJSON  string
+		r           domain.Run
+		modeStr     string
+		statusStr   string
+		createdNs   int64
+		updatedNs   int64
+		labelsJSON  string
+		usageJSON   string
+		routingJSON string
 	)
 	if err := rs.Scan(
 		&r.ID,
@@ -1812,6 +1903,7 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 		&updatedNs,
 		&labelsJSON,
 		&usageJSON,
+		&routingJSON,
 	); err != nil {
 		return domain.Run{}, err
 	}
@@ -1830,6 +1922,13 @@ func scanRun(rs rowScanner) (domain.Run, error) {
 			return domain.Run{}, err
 		}
 		r.Usage = &u
+	}
+	if strings.TrimSpace(routingJSON) != "" {
+		var rd domain.RoutingDecision
+		if err := json.Unmarshal([]byte(routingJSON), &rd); err != nil {
+			return domain.Run{}, err
+		}
+		r.RoutingDecision = &rd
 	}
 	return r, nil
 }

@@ -35,7 +35,11 @@ func validateCraftEntryID(id string) error {
 	return nil
 }
 
-func (s *SQLiteStore) checkCraftSessionSecrets(sess domain.CraftSession) error {
+const craftSessionSelectColumns = `id, repo_root, base_commit, mode, harness, model, billing_source, status,
+		head_entry_id, worktree_path, native_session_id, source_session_id, source_entry_id,
+		routing_decision_json, created_at, updated_at`
+
+func (s *SQLiteStore) checkCraftSessionSecrets(sess domain.CraftSession) (string, error) {
 	_, err := s.checkFieldsAndMapSecrets([]string{
 		sess.ID,
 		sess.RepoRoot,
@@ -51,7 +55,10 @@ func (s *SQLiteStore) checkCraftSessionSecrets(sess domain.CraftSession) error {
 		sess.SourceSessionID,
 		sess.SourceEntryID,
 	}, nil)
-	return err
+	if err != nil {
+		return "", err
+	}
+	return s.checkRoutingDecisionSecrets(sess.RoutingDecision)
 }
 
 func (s *SQLiteStore) checkCraftEntrySecrets(entry domain.CraftEntry) error {
@@ -88,11 +95,12 @@ func (s *SQLiteStore) checkCraftCheckpointSecrets(cp domain.CraftCheckpoint) err
 
 func scanCraftSession(rs rowScanner) (domain.CraftSession, error) {
 	var (
-		sess      domain.CraftSession
-		modeStr   string
-		statusStr string
-		createdNs int64
-		updatedNs int64
+		sess        domain.CraftSession
+		modeStr     string
+		statusStr   string
+		routingJSON string
+		createdNs   int64
+		updatedNs   int64
 	)
 	if err := rs.Scan(
 		&sess.ID,
@@ -108,6 +116,7 @@ func scanCraftSession(rs rowScanner) (domain.CraftSession, error) {
 		&sess.NativeSessionID,
 		&sess.SourceSessionID,
 		&sess.SourceEntryID,
+		&routingJSON,
 		&createdNs,
 		&updatedNs,
 	); err != nil {
@@ -117,6 +126,13 @@ func scanCraftSession(rs rowScanner) (domain.CraftSession, error) {
 	sess.Status = domain.CraftSessionStatus(statusStr)
 	sess.CreatedAt = time.Unix(0, createdNs).UTC()
 	sess.UpdatedAt = time.Unix(0, updatedNs).UTC()
+	if strings.TrimSpace(routingJSON) != "" {
+		var rd domain.RoutingDecision
+		if err := json.Unmarshal([]byte(routingJSON), &rd); err != nil {
+			return domain.CraftSession{}, err
+		}
+		sess.RoutingDecision = &rd
+	}
 	return sess, nil
 }
 
@@ -179,7 +195,8 @@ func (s *SQLiteStore) CreateCraftSession(ctx context.Context, sess domain.CraftS
 	if err := sess.Validate(); err != nil {
 		return security.InvalidInputError("invalid craft session record")
 	}
-	if err := s.checkCraftSessionSecrets(sess); err != nil {
+	routingJSON, err := s.checkCraftSessionSecrets(sess)
+	if err != nil {
 		return err
 	}
 
@@ -189,8 +206,8 @@ func (s *SQLiteStore) CreateCraftSession(ctx context.Context, sess domain.CraftS
 	const q = `INSERT INTO craft_sessions (
 		id, repo_root, base_commit, mode, harness, model, billing_source, status,
 		head_entry_id, worktree_path, native_session_id, source_session_id, source_entry_id,
-		created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		routing_decision_json, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	if _, err := s.db.ExecContext(ctx, q,
 		sess.ID,
 		sess.RepoRoot,
@@ -205,6 +222,7 @@ func (s *SQLiteStore) CreateCraftSession(ctx context.Context, sess domain.CraftS
 		sess.NativeSessionID,
 		sess.SourceSessionID,
 		sess.SourceEntryID,
+		routingJSON,
 		sess.CreatedAt.UTC().UnixNano(),
 		sess.UpdatedAt.UTC().UnixNano(),
 	); err != nil {
@@ -225,7 +243,8 @@ func (s *SQLiteStore) UpdateCraftSession(ctx context.Context, sess domain.CraftS
 	if err := sess.Validate(); err != nil {
 		return security.InvalidInputError("invalid craft session record")
 	}
-	if err := s.checkCraftSessionSecrets(sess); err != nil {
+	routingJSON, err := s.checkCraftSessionSecrets(sess)
+	if err != nil {
 		return err
 	}
 
@@ -233,7 +252,7 @@ func (s *SQLiteStore) UpdateCraftSession(ctx context.Context, sess domain.CraftS
 	defer s.mu.Unlock()
 
 	const q = `UPDATE craft_sessions
-		SET harness=?, model=?, status=?, head_entry_id=?, worktree_path=?, native_session_id=?, updated_at=?
+		SET harness=?, model=?, status=?, head_entry_id=?, worktree_path=?, native_session_id=?, routing_decision_json=?, updated_at=?
 		WHERE id=?`
 	res, err := s.db.ExecContext(ctx, q,
 		sess.Harness,
@@ -242,6 +261,7 @@ func (s *SQLiteStore) UpdateCraftSession(ctx context.Context, sess domain.CraftS
 		sess.HeadEntryID,
 		sess.WorktreePath,
 		sess.NativeSessionID,
+		routingJSON,
 		sess.UpdatedAt.UTC().UnixNano(),
 		sess.ID,
 	)
@@ -264,10 +284,7 @@ func (s *SQLiteStore) GetCraftSession(ctx context.Context, sessionID string) (do
 		return domain.CraftSession{}, false, err
 	}
 
-	const q = `SELECT id, repo_root, base_commit, mode, harness, model, billing_source, status,
-		head_entry_id, worktree_path, native_session_id, source_session_id, source_entry_id,
-		created_at, updated_at
-		FROM craft_sessions WHERE id=?`
+	const q = `SELECT ` + craftSessionSelectColumns + ` FROM craft_sessions WHERE id=?`
 	sess, err := scanCraftSession(s.db.QueryRowContext(ctx, q, sessionID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.CraftSession{}, false, nil
@@ -275,7 +292,7 @@ func (s *SQLiteStore) GetCraftSession(ctx context.Context, sessionID string) (do
 	if err != nil {
 		return domain.CraftSession{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read craft session")
 	}
-	if serr := s.checkCraftSessionSecrets(sess); serr != nil {
+	if _, serr := s.checkCraftSessionSecrets(sess); serr != nil {
 		return domain.CraftSession{}, false, serr
 	}
 	return sess, true, nil
@@ -294,10 +311,7 @@ func (s *SQLiteStore) ListCraftSessions(ctx context.Context, limit int) ([]domai
 		rows *sql.Rows
 		err  error
 	)
-	const baseSelect = `SELECT id, repo_root, base_commit, mode, harness, model, billing_source, status,
-		head_entry_id, worktree_path, native_session_id, source_session_id, source_entry_id,
-		created_at, updated_at
-		FROM craft_sessions ORDER BY updated_at DESC, id DESC`
+	const baseSelect = `SELECT ` + craftSessionSelectColumns + ` FROM craft_sessions ORDER BY updated_at DESC, id DESC`
 	if limit > 0 {
 		rows, err = s.db.QueryContext(ctx, baseSelect+` LIMIT ?`, limit)
 	} else {
@@ -314,7 +328,7 @@ func (s *SQLiteStore) ListCraftSessions(ctx context.Context, limit int) ([]domai
 		if scanErr != nil {
 			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode craft session")
 		}
-		if serr := s.checkCraftSessionSecrets(sess); serr != nil {
+		if _, serr := s.checkCraftSessionSecrets(sess); serr != nil {
 			return nil, serr
 		}
 		out = append(out, sess)
@@ -623,10 +637,7 @@ func (s *SQLiteStore) ForkCraftSession(ctx context.Context, sourceSessionID, atE
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const selSess = `SELECT id, repo_root, base_commit, mode, harness, model, billing_source, status,
-		head_entry_id, worktree_path, native_session_id, source_session_id, source_entry_id,
-		created_at, updated_at
-		FROM craft_sessions WHERE id=?`
+	const selSess = `SELECT ` + craftSessionSelectColumns + ` FROM craft_sessions WHERE id=?`
 	srcSess, err := scanCraftSession(tx.QueryRowContext(ctx, selSess, sourceSessionID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.CraftSession{}, security.InvalidInputError("source craft session not found")
@@ -657,21 +668,23 @@ func (s *SQLiteStore) ForkCraftSession(ctx context.Context, sourceSessionID, atE
 		WorktreePath:    "",
 		SourceSessionID: sourceSessionID,
 		SourceEntryID:   atEntryID,
+		RoutingDecision: srcSess.RoutingDecision,
 		CreatedAt:       at.UTC(),
 		UpdatedAt:       at.UTC(),
 	}
 	if err := forked.Validate(); err != nil {
 		return domain.CraftSession{}, security.InvalidInputError("invalid forked craft session")
 	}
-	if err := s.checkCraftSessionSecrets(forked); err != nil {
+	routingJSON, err := s.checkCraftSessionSecrets(forked)
+	if err != nil {
 		return domain.CraftSession{}, err
 	}
 
 	const insSess = `INSERT INTO craft_sessions (
 		id, repo_root, base_commit, mode, harness, model, billing_source, status,
 		head_entry_id, worktree_path, native_session_id, source_session_id, source_entry_id,
-		created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		routing_decision_json, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	if _, err := tx.ExecContext(ctx, insSess,
 		forked.ID,
 		forked.RepoRoot,
@@ -686,6 +699,7 @@ func (s *SQLiteStore) ForkCraftSession(ctx context.Context, sourceSessionID, atE
 		forked.NativeSessionID,
 		forked.SourceSessionID,
 		forked.SourceEntryID,
+		routingJSON,
 		forked.CreatedAt.UnixNano(),
 		forked.UpdatedAt.UnixNano(),
 	); err != nil {
@@ -740,10 +754,7 @@ func (s *SQLiteStore) RewindCraftSession(ctx context.Context, sessionID, toEntry
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const selSess = `SELECT id, repo_root, base_commit, mode, harness, model, billing_source, status,
-		head_entry_id, worktree_path, native_session_id, source_session_id, source_entry_id,
-		created_at, updated_at
-		FROM craft_sessions WHERE id=?`
+	const selSess = `SELECT ` + craftSessionSelectColumns + ` FROM craft_sessions WHERE id=?`
 	sess, err := scanCraftSession(tx.QueryRowContext(ctx, selSess, sessionID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.CraftSession{}, security.InvalidInputError("craft session not found")
