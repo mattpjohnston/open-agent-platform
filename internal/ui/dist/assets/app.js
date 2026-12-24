@@ -1,6 +1,9 @@
 import { cancelRun, createRuns, deleteSchedule, fetchHealth, getAuthMe, getBenchmark, getBenchVariantDiff, getGateStats, getRun, getRunDiff, listAllPublicationsPage, listBenchmarks, listGates, listRunEvents, listRunPublicationsPage, listRunsPage, listSchedules, listWorkers, logoutSession, resolveGate, sendSteer, setScheduleEnabled, setWorkerDraining, streamRunEvents, upsertSchedule, } from "./api.js";
+import { extractAndStripPairInviteFromLocation, loadPairWasm, PairReplayCursor, } from "./pair.js";
 import { createViewerTextEngine } from "./text.js";
 let engine = createViewerTextEngine();
+let pendingPairInvite;
+const pairReplayCursor = new PairReplayCursor();
 let selectedRunId = "";
 let selectedRunRecord;
 let selectedBenchId = "";
@@ -69,12 +72,19 @@ function isVerifyEventType(evType) {
         evType === "verify.started" ||
         evType === "verify.output");
 }
+export function getPendingPairInvite() {
+    return pendingPairInvite;
+}
+export function getPairReplayCursor() {
+    return pairReplayCursor;
+}
 function setEvents(next) {
     events = next;
     knownEventSeqs.clear();
     lastVerifyEvent = undefined;
     for (const ev of next) {
         knownEventSeqs.add(ev.seq);
+        pairReplayCursor.advance(ev.seq, ev.run_id);
         if (isVerifyEventType(ev.type) && (!lastVerifyEvent || ev.seq >= lastVerifyEvent.seq)) {
             lastVerifyEvent = ev;
         }
@@ -86,6 +96,7 @@ function appendEventIfNew(ev) {
     }
     knownEventSeqs.add(ev.seq);
     events.push(ev);
+    pairReplayCursor.advance(ev.seq, ev.run_id);
     if (isVerifyEventType(ev.type) && (!lastVerifyEvent || ev.seq >= lastVerifyEvent.seq)) {
         lastVerifyEvent = ev;
     }
@@ -3399,6 +3410,25 @@ export async function refreshAll(autoSelect = true, signal) {
     }
 }
 export async function init() {
+    // Strip any #fragment pairing invite from window.location synchronously BEFORE any fetch()
+    // so the single-use join_token never leaves browser memory or leaks in HTTP requests/history.
+    const extractedPair = extractAndStripPairInviteFromLocation();
+    if (extractedPair.found) {
+        pendingPairInvite = extractedPair.invite;
+        if (extractedPair.invite) {
+            pairReplayCursor.reset();
+            const loaded = await loadPairWasm();
+            if (loaded.status === "not_supported") {
+                setStatusNotice("Pairing invite captured (fragment stripped); optional pair-wasm runtime unavailable on this origin (not_supported)");
+            }
+            else {
+                setStatusNotice(`Pairing invite ready for host ${extractedPair.invite.hostEid.slice(0, 12)} (${extractedPair.invite.scope})`);
+            }
+        }
+        else if (extractedPair.error) {
+            setStatusNotice(`Ignored invalid pairing invite fragment: ${extractedPair.error}`);
+        }
+    }
     const initialRunId = parseRunRoute();
     const initialBenchId = parseBenchRoute();
     selectedRunId = initialRunId;

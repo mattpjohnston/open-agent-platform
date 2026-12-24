@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
+	"github.com/mattpjohnston/open-agent-platform/internal/pairclient"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
@@ -72,6 +74,10 @@ type WorkerConfig struct {
 	Executor          JobExecutor
 	Backstop          *security.SecretBackstop
 	HTTPClient        *http.Client
+	PairClient        *pairclient.Client
+	PairHelperManager *pairclient.HelperManager
+	Supervisor        *pairclient.Supervisor
+	ErrorLog          io.Writer
 }
 
 type bufferedWorkerEvent struct {
@@ -111,6 +117,7 @@ type Worker struct {
 	cfg                 WorkerConfig
 	wsURL               string
 	backstop            *security.SecretBackstop
+	supervisor          *pairclient.Supervisor
 	sem                 chan struct{}
 	jobsWG              sync.WaitGroup
 	outboxCh            chan struct{}
@@ -137,7 +144,16 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if _, err := domain.NewWorkerID(cfg.ID); err != nil {
 		return nil, security.InvalidInputError("invalid worker id")
 	}
-	wsURL, err := normalizeWorkerWSURL(cfg.ServerURL, cfg.AuthToken)
+	if cfg.PairClient != nil && cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{
+			Transport: &http.Transport{
+				DialContext:       cfg.PairClient.DialContext,
+				ForceAttemptHTTP2: false,
+			},
+		}
+	}
+	hasPairTransport := cfg.PairClient != nil || (cfg.HTTPClient != nil && cfg.HTTPClient.Transport != nil)
+	wsURL, err := normalizeWorkerWSURL(cfg.ServerURL, cfg.AuthToken, hasPairTransport)
 	if err != nil {
 		return nil, err
 	}
@@ -163,11 +179,16 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
 	}
+	sup := cfg.Supervisor
+	if sup == nil && cfg.PairClient != nil {
+		sup = pairclient.NewSupervisor(pairclient.DefaultSupervisorConfig())
+	}
 
 	return &Worker{
 		cfg:                 cfg,
 		wsURL:               wsURL,
 		backstop:            backstop,
+		supervisor:          sup,
 		sem:                 make(chan struct{}, cfg.MaxConcurrent),
 		outboxCh:            make(chan struct{}, 1),
 		outboxSpaceCh:       make(chan struct{}, 1),
@@ -437,7 +458,7 @@ func (w *Worker) consumePreCancelled(runID, leaseID string) bool {
 	return false
 }
 
-func normalizeWorkerWSURL(raw, authToken string) (string, error) {
+func normalizeWorkerWSURL(raw, authToken string, hasPairTransport bool) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || parsed.Host == "" {
 		return "", security.InvalidInputError("worker server URL must include scheme and host")
@@ -445,16 +466,24 @@ func normalizeWorkerWSURL(raw, authToken string) (string, error) {
 	if parsed.User != nil {
 		return "", security.InvalidInputError("worker server URL must not contain userinfo")
 	}
+	isPair := false
 	switch parsed.Scheme {
 	case "http":
 		parsed.Scheme = "ws"
 	case "https":
 		parsed.Scheme = "wss"
 	case "ws", "wss":
+	case "pair":
+		if !hasPairTransport {
+			return "", security.InvalidInputError("pair:// worker server URL requires pair transport client")
+		}
+		isPair = true
+		parsed.Scheme = "ws"
+		parsed.Path = "/ws/worker"
 	default:
-		return "", security.InvalidInputError("worker server URL must use http, https, ws, or wss")
+		return "", security.InvalidInputError("worker server URL must use http, https, ws, wss, or pair")
 	}
-	if strings.TrimSpace(authToken) != "" && parsed.Scheme == "ws" && !isLoopbackHostname(parsed.Hostname()) {
+	if !isPair && strings.TrimSpace(authToken) != "" && parsed.Scheme == "ws" && !isLoopbackHostname(parsed.Hostname()) {
 		return "", security.AuthDeniedError("refusing to send worker bearer token over non-loopback plain ws URL")
 	}
 	if parsed.Path == "" || parsed.Path == "/" {
@@ -616,9 +645,76 @@ func (w *Worker) Start(ctx context.Context) error {
 		}
 	}()
 
+	if w.supervisor != nil {
+		w.mu.Lock()
+		w.supervisor.Step(pairclient.SupervisorEvent{Kind: pairclient.EventStart, Now: time.Now().UTC()})
+		w.mu.Unlock()
+		defer func() {
+			w.mu.Lock()
+			w.supervisor.Step(pairclient.SupervisorEvent{Kind: pairclient.EventStop, Now: time.Now().UTC()})
+			w.mu.Unlock()
+		}()
+	}
+
 	delay := w.cfg.ReconnectDelay
 	for runCtx.Err() == nil {
+		if w.cfg.PairHelperManager != nil {
+			if _, _, herr := w.cfg.PairHelperManager.EnsureStarted(runCtx); herr != nil && runCtx.Err() == nil {
+				if w.cfg.ErrorLog != nil {
+					_, _ = fmt.Fprintf(w.cfg.ErrorLog, "[worker] oap-net-pair unavailable (%v); retrying\n", herr)
+				}
+				timer := time.NewTimer(delay)
+				select {
+				case <-runCtx.Done():
+					timer.Stop()
+					return nil
+				case <-timer.C:
+				}
+				continue
+			}
+		}
+		if w.supervisor != nil {
+			w.mu.Lock()
+			if w.supervisor.State() == pairclient.StateProbing || w.supervisor.State() == pairclient.StateReconnecting {
+				routes := w.supervisor.OrderedProbeRoutes()
+				route := pairclient.RoutePairRelay
+				if len(routes) > 0 {
+					for _, r := range routes {
+						if r == pairclient.RoutePairRelay {
+							route = r
+							break
+						}
+					}
+				}
+				w.supervisor.Step(pairclient.SupervisorEvent{
+					Kind:      pairclient.EventProbeResult,
+					Now:       time.Now().UTC(),
+					Route:     route,
+					Reachable: true,
+				})
+			}
+			_, _ = w.supervisor.ActiveRoute()
+			_, _ = w.supervisor.StandbyRoute()
+			_ = w.supervisor.Cursor()
+			w.mu.Unlock()
+		}
 		connected, sessionErr := w.runSession(runCtx)
+		if w.supervisor != nil && runCtx.Err() == nil {
+			w.mu.Lock()
+			w.supervisor.Step(pairclient.SupervisorEvent{
+				Kind: pairclient.EventConnectionLost,
+				Now:  time.Now().UTC(),
+			})
+			w.mu.Unlock()
+			if w.cfg.PairClient != nil && sessionErr != nil {
+				notifyCtx, ncancel := context.WithTimeout(runCtx, 2*time.Second)
+				_ = w.cfg.PairClient.NotifyNetworkChange(notifyCtx)
+				ncancel()
+			}
+		}
+		if sessionErr != nil && runCtx.Err() == nil && w.cfg.ErrorLog != nil {
+			_, _ = fmt.Fprintf(w.cfg.ErrorLog, "[worker] control session disconnected (%v); reconnecting in %s\n", sessionErr, delay)
+		}
 		if sessionErr == nil || connected {
 			delay = w.cfg.ReconnectDelay
 		}
@@ -725,6 +821,13 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 
 	w.mu.Lock()
 	w.connected = true
+	if w.supervisor != nil {
+		w.supervisor.Step(pairclient.SupervisorEvent{
+			Kind:  pairclient.EventConnected,
+			Now:   time.Now().UTC(),
+			Route: pairclient.RoutePairRelay,
+		})
+	}
 	drainCompleteNow := w.localDraining && w.isDrainCompleteLocked()
 	w.mu.Unlock()
 	if drainCompleteNow {
@@ -928,6 +1031,13 @@ func (w *Worker) runSession(workerCtx context.Context) (bool, error) {
 				}
 				if msg.Ack.EventSeq > l.ackedEventSeq {
 					l.ackedEventSeq = msg.Ack.EventSeq
+					if w.supervisor != nil && msg.Ack.EventSeq > 0 {
+						w.supervisor.Step(pairclient.SupervisorEvent{
+							Kind:       pairclient.EventFrameReceived,
+							Seq:        uint64(msg.Ack.EventSeq),
+							EventLogID: l.runID,
+						})
+					}
 					before := len(l.pendingEvents)
 					kept := l.pendingEvents[:0]
 					for _, be := range l.pendingEvents {

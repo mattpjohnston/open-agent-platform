@@ -83,6 +83,7 @@ func newRootCmd(out, errOut io.Writer) *cobra.Command {
 		newGateCmd(opts),
 		newPublishCmd(opts),
 		newServerCmd(opts),
+		newPairCmd(opts),
 		newWorkerCmd(opts),
 		newWorkersCmd(opts),
 		newCancelCmd(opts),

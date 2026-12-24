@@ -42,6 +42,7 @@ for req in \
   "${stage_dist}/index.html" \
   "${stage_assets}/app.js" \
   "${stage_assets}/api.js" \
+  "${stage_assets}/pair.js" \
   "${stage_assets}/text.js" \
   "${stage_assets}/styles.css" \
   "${stage_assets}/paper.woff2" \
