@@ -424,4 +424,132 @@ describe("Adversarial review fixes (Findings #3, #6, #10)", () => {
       );
     });
   });
+
+  it("Round 2 Finding #7: defers cold-start oap://needs-approval until listSessions resolves without flashing empty notice", async () => {
+    const workingSession: UnifiedSessionRecord = {
+      ...BASE_SESSION,
+      id: "craft-working-first",
+      triage_bucket: "working",
+      pending_approvals: 0,
+      summary: "Working session first in list",
+    };
+    const approvalSession: UnifiedSessionRecord = {
+      ...BASE_SESSION,
+      id: "craft-needs-approval-target",
+      triage_bucket: "needs_approval",
+      pending_approvals: 1,
+      summary: "Awaiting operator approval",
+    };
+    const approvalDetail: SessionDetailResponse = {
+      ...BASE_DETAIL,
+      session: approvalSession,
+      permissions: [
+        {
+          id: "perm-target-1",
+          session_id: approvalSession.id,
+          tool_name: "bash",
+          summary: "Approve target deployment",
+          decision: "pending",
+          created_at: "2026-12-24T16:00:00Z",
+        },
+      ],
+    };
+    const workingDetail: SessionDetailResponse = {
+      ...BASE_DETAIL,
+      session: workingSession,
+      permissions: [],
+    };
+
+    let resolveSessions!: (res: Response) => void;
+    const sessionsPromise = new Promise<Response>((resolve) => {
+      resolveSessions = resolve;
+    });
+
+    const invokeMock = vi.fn(async (cmd: string) => {
+      if (cmd === "cockpit_ready") {
+        return [{ kind: "next-approval" }];
+      }
+      return [];
+    });
+    (
+      window as unknown as { __TAURI_INTERNALS__: { invoke: typeof invokeMock } }
+    ).__TAURI_INTERNALS__ = {
+      invoke: invokeMock,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/v1/auth/me")) {
+        return new Response(
+          JSON.stringify({ authenticated: true, role: "operator", subject: "op" }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/api/v1/health")) {
+        return new Response(
+          JSON.stringify({ status: "ok", workers_online: 0, workers_draining: 0 }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/api/v1/events/stream") || url.includes("stream=1")) {
+        return makeSSEStreamResponse(() => {});
+      }
+      if (url.endsWith("/api/v1/sessions")) {
+        return sessionsPromise;
+      }
+      if (url.endsWith(`/api/v1/sessions/${approvalSession.id}`)) {
+        return new Response(JSON.stringify(approvalDetail), { status: 200 });
+      }
+      if (url.endsWith(`/api/v1/sessions/${workingSession.id}`)) {
+        return new Response(JSON.stringify(workingDetail), { status: 200 });
+      }
+      if (url.includes("/events")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/diff")) {
+        return new Response(
+          JSON.stringify({
+            session_id: approvalSession.id,
+            scope: "turn",
+            base_commit: "abc",
+            verify_status: "passed",
+            patch: "",
+            excluded_base_drift_files: [],
+            review_guide: [],
+          }),
+          { status: 200 },
+        );
+      }
+      const aux = mockAuxiliaryEndpoint(url);
+      if (aux) return aux;
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    render(() => <App />);
+
+    // Auth resolves immediately while listSessions is still pending; deep link MUST stay queued
+    // and MUST NOT prematurely flash "No sessions awaiting approval.".
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cockpit_ready");
+    });
+    await Promise.resolve();
+    flush();
+    expect(screen.queryByText("No sessions awaiting approval.")).toBeNull();
+
+    // Resolve listSessions -> queued oap://needs-approval drains and selects the approval session!
+    resolveSessions(
+      new Response(
+        JSON.stringify({
+          sessions: [workingSession, approvalSession],
+          counts: { needs_approval: 1, working: 1, verified: 0, snoozed: 0, archived: 0 },
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const permCard = await screen.findByTestId("permission-card-perm-target-1");
+    expect(permCard).toBeTruthy();
+    expect(screen.queryByText("No sessions awaiting approval.")).toBeNull();
+  });
 });

@@ -320,6 +320,7 @@ func (h *sseHub) hasSessionSubscribers(sessionID string) bool {
 
 type ssePublishCoalescer struct {
 	mu        sync.Mutex
+	wg        sync.WaitGroup
 	closed    bool
 	pending   bool
 	sessionID string
@@ -342,11 +343,13 @@ func (c *ssePublishCoalescer) stop() {
 	c.mu.Lock()
 	c.closed = true
 	c.pending = false
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
-	}
+	t := c.timer
+	c.timer = nil
 	c.mu.Unlock()
+	if t != nil && t.Stop() {
+		c.wg.Done()
+	}
+	c.wg.Wait()
 }
 
 func (s *Server) publishSessionUpdated(sessionID, reason string) {
@@ -368,7 +371,9 @@ func (s *Server) publishSessionUpdated(sessionID, reason string) {
 		c.sessionID = sessionID
 		c.reason = reason
 		window := c.window
+		c.wg.Add(1)
 		c.timer = time.AfterFunc(window, func() {
+			defer c.wg.Done()
 			s.flushCoalescedSessionUpdated()
 		})
 	} else {

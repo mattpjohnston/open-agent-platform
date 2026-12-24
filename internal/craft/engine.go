@@ -537,6 +537,7 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 		permissionMode:  req.PermissionMode,
 		interactionMode: interactionMode,
 		effort:          effort,
+		isInitialStart:  true,
 	})
 }
 
@@ -600,10 +601,14 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 	} else if ctrlCfg.ModelSet {
 		sess.Model = ctrlCfg.Model
 	}
+	persistControlMeta := false
 	interactionMode := ctrlCfg.InteractionMode
 	if req.InteractionMode != "" {
 		if !req.InteractionMode.Valid() {
 			return RunOutcome{}, security.InvalidInputError("invalid craft interaction mode")
+		}
+		if req.InteractionMode != interactionMode {
+			persistControlMeta = true
 		}
 		interactionMode = req.InteractionMode
 	}
@@ -612,6 +617,9 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 		parsedEff, eerr := domain.ParseEffortLevel(req.Effort)
 		if eerr != nil {
 			return RunOutcome{}, security.InvalidInputError("invalid craft effort level")
+		}
+		if parsedEff != effort {
+			persistControlMeta = true
 		}
 		effort = parsedEff
 	}
@@ -725,33 +733,34 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 	}
 
 	return e.runCraftSession(ctx, sessionLoopParams{
-		sess:            sess,
-		repoCfg:         repoCfg,
-		snap:            snap,
-		sbRunner:        sbRunner,
-		sbInst:          sbInst,
-		h:               h,
-		profile:         req.Profile,
-		provider:        req.Provider,
-		configPath:      req.ConfigPath,
-		proxySocket:     req.ProxySocket,
-		shimBinary:      req.ShimBinary,
-		placeholder:     req.Placeholder,
-		prompt:          fullPrompt,
-		userDisplay:     prompt,
-		harnessCommand:  req.HarnessCommand,
-		harnessEnv:      req.HarnessEnv,
-		verifyCmd:       verifyCmd,
-		maxRepairTurns:  req.MaxRepairTurns,
-		verifyTimeout:   req.VerifyTimeout,
-		reviewHarness:   req.ReviewHarness,
-		reviewCommand:   req.ReviewCommand,
-		reviewEnv:       req.ReviewEnv,
-		reviewModel:     req.ReviewModel,
-		onPermission:    req.OnPermission,
-		permissionMode:  req.PermissionMode,
-		interactionMode: interactionMode,
-		effort:          effort,
+		sess:               sess,
+		repoCfg:            repoCfg,
+		snap:               snap,
+		sbRunner:           sbRunner,
+		sbInst:             sbInst,
+		h:                  h,
+		profile:            req.Profile,
+		provider:           req.Provider,
+		configPath:         req.ConfigPath,
+		proxySocket:        req.ProxySocket,
+		shimBinary:         req.ShimBinary,
+		placeholder:        req.Placeholder,
+		prompt:             fullPrompt,
+		userDisplay:        prompt,
+		harnessCommand:     req.HarnessCommand,
+		harnessEnv:         req.HarnessEnv,
+		verifyCmd:          verifyCmd,
+		maxRepairTurns:     req.MaxRepairTurns,
+		verifyTimeout:      req.VerifyTimeout,
+		reviewHarness:      req.ReviewHarness,
+		reviewCommand:      req.ReviewCommand,
+		reviewEnv:          req.ReviewEnv,
+		reviewModel:        req.ReviewModel,
+		onPermission:       req.OnPermission,
+		permissionMode:     req.PermissionMode,
+		interactionMode:    interactionMode,
+		effort:             effort,
+		persistControlMeta: persistControlMeta,
 	})
 }
 
@@ -1115,35 +1124,37 @@ func (e *Engine) RunPrePublish(ctx context.Context, sessionID string) (HookResul
 }
 
 type sessionLoopParams struct {
-	sess            domain.CraftSession
-	repoCfg         domain.RepoConfig
-	snap            *sandbox.Snapshot
-	sbRunner        sandbox.Runner
-	sbInst          *sandbox.Instance
-	h               harness.CraftHarness
-	profile         domain.NativeProfile
-	provider        string
-	configPath      string
-	proxySocket     string
-	shimBinary      string
-	placeholder     string
-	prompt          string
-	userDisplay     string
-	harnessCommand  []string
-	harnessEnv      []string
-	verifyCmd       string
-	maxRepairTurns  int
-	verifyTimeout   time.Duration
-	reviewHarness   string
-	reviewCommand   []string
-	reviewEnv       []string
-	reviewModel     string
-	reviewProvider  string
-	reviewDecision  *domain.RoutingDecision
-	onPermission    harness.PermissionMediator
-	permissionMode  string
-	interactionMode domain.InteractionMode
-	effort          string
+	sess               domain.CraftSession
+	repoCfg            domain.RepoConfig
+	snap               *sandbox.Snapshot
+	sbRunner           sandbox.Runner
+	sbInst             *sandbox.Instance
+	h                  harness.CraftHarness
+	profile            domain.NativeProfile
+	provider           string
+	configPath         string
+	proxySocket        string
+	shimBinary         string
+	placeholder        string
+	prompt             string
+	userDisplay        string
+	harnessCommand     []string
+	harnessEnv         []string
+	verifyCmd          string
+	maxRepairTurns     int
+	verifyTimeout      time.Duration
+	reviewHarness      string
+	reviewCommand      []string
+	reviewEnv          []string
+	reviewModel        string
+	reviewProvider     string
+	reviewDecision     *domain.RoutingDecision
+	onPermission       harness.PermissionMediator
+	permissionMode     string
+	interactionMode    domain.InteractionMode
+	effort             string
+	isInitialStart     bool
+	persistControlMeta bool
 }
 
 type engineContextEditRecorder struct {
@@ -1204,9 +1215,42 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		if userText == "" {
 			userText = p.prompt
 		}
-		if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryUser, map[string]any{
+		userPayload := map[string]any{
 			"text": userText,
-		}); err != nil {
+		}
+		if p.isInitialStart {
+			userPayload["delivery"] = "initial"
+			userPayload["interaction_mode"] = string(effectiveMode)
+			if p.effort != "" {
+				userPayload["effort"] = p.effort
+			}
+		}
+		if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryUser, userPayload); err != nil {
+			return outcome, err
+		}
+	} else if p.isInitialStart {
+		metaPayload := map[string]any{
+			"control_meta":     true,
+			"interaction_mode": string(effectiveMode),
+			"text":             "Session initialized",
+		}
+		if p.effort != "" {
+			metaPayload["effort"] = p.effort
+		}
+		if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryReview, metaPayload); err != nil {
+			return outcome, err
+		}
+	}
+	if !p.isInitialStart && p.persistControlMeta {
+		metaPayload := map[string]any{
+			"control_meta":     true,
+			"interaction_mode": string(effectiveMode),
+			"text":             "Updated session control config",
+		}
+		if p.effort != "" {
+			metaPayload["effort"] = p.effort
+		}
+		if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryReview, metaPayload); err != nil {
 			return outcome, err
 		}
 	}
@@ -1218,6 +1262,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		preToolErr     error
 		handleRef      harness.CraftSessionHandle
 	)
+	ctrlWatcher := e.startSessionControl(ctx, &sessMu, &sess, &hookMu, &handleRef)
+	defer ctrlWatcher.Stop()
+
 	mediator := func(mctx context.Context, req harness.PermissionRequest) (harness.PermissionDecision, error) {
 		if blocked, dec := applyPlanModePermission(effectiveMode, req); blocked {
 			return dec, nil
@@ -1229,7 +1276,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 			sroot := sess.RepoRoot
 			sessMu.Unlock()
 
-			hres, herr := RunHooks(mctx, e.Hooks, HookInput{
+			hres, herr := RunHooks(ctrlWatcher.TurnContext(), e.Hooks, HookInput{
 				Event:     domain.CraftHookPreToolUse,
 				SessionID: sid,
 				Mode:      smode,
@@ -1239,6 +1286,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 				Command:   req.Command,
 				Path:      req.Path,
 			}, backstop, e.Canary)
+			if ctrlWatcher.WasInterrupted() && !errors.Is(herr, security.ErrCanaryLeak) {
+				return harness.PermissionDecision{Allow: false, Reason: "session interrupted by operator", Scope: "deny"}, context.Canceled
+			}
 			if herr != nil {
 				hookMu.Lock()
 				preToolBlocked = true
@@ -1296,6 +1346,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		Instance:           p.sbInst,
 		Backstop:           backstop,
 		Canary:             e.Canary,
+		ReadOnly:           effectiveMode == domain.InteractionModePlan,
 		OnPermission:       mediator,
 		ContextEdits:       ceRecorder,
 		PermissionMode:     p.permissionMode,
@@ -1367,12 +1418,13 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		}
 	}()
 	defer func() {
+		hookMu.Lock()
+		handleRef = nil
+		hookMu.Unlock()
+		ctrlWatcher.Stop()
 		_ = handle.Close(context.Background())
 		evWG.Wait()
 	}()
-
-	ctrlWatcher := e.startSessionControl(ctx, &sessMu, &sess, &hookMu, &handleRef)
-	defer ctrlWatcher.Stop()
 
 	maxRepairs := p.maxRepairTurns
 	if maxRepairs < 0 {
@@ -1508,6 +1560,10 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 			ns.UpdateDiffStat(added, deleted)
 		}
 
+		if ctrlWatcher.WasInterrupted() {
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCancelled, context.Canceled)
+		}
+
 		if p.verifyCmd == "" {
 			outcome.VerifyStatus = domain.CraftVerifySkipped
 			if cpErr := e.saveCheckpoint(ctx, &sessMu, &sess, diffSHA, patch, domain.CraftVerifySkipped, ""); cpErr != nil {
@@ -1527,7 +1583,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		}
 
 		// Execute deterministic offline verification + post-verify workspace mutation guard.
-		vOut, vErr := RunOfflineVerify(ctx, e.verifyRunner(), OfflineVerifySpec{
+		vOut, vErr := RunOfflineVerify(ctrlWatcher.TurnContext(), e.verifyRunner(), OfflineVerifySpec{
 			SessionID:   sess.ID,
 			BaseRepoDir: sess.RepoRoot,
 			BaseCommit:  sess.BaseCommit,
@@ -1546,6 +1602,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 				Timestamp: e.now(),
 				Summary:   "verify output redacted: secret pattern detected",
 			})
+		}
+		if ctrlWatcher.WasInterrupted() && !errors.Is(vErr, security.ErrCanaryLeak) {
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCancelled, context.Canceled)
 		}
 		if vErr != nil {
 			outcome.VerifyStatus = domain.CraftVerifyBlocked
@@ -1581,7 +1640,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 
 		// Run deterministic PostVerify lifecycle hooks (exit 2 hard-blocks fail-closed!).
 		verifyOK := vOut.Passed
-		postHookRes, postHookErr := RunHooks(ctx, e.Hooks, HookInput{
+		postHookRes, postHookErr := RunHooks(ctrlWatcher.TurnContext(), e.Hooks, HookInput{
 			Event:      domain.CraftHookPostVerify,
 			SessionID:  sess.ID,
 			Mode:       sess.Mode,
@@ -1590,6 +1649,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 			VerifyOK:   &verifyOK,
 			Summary:    vOut.Output,
 		}, backstop, e.Canary)
+		if ctrlWatcher.WasInterrupted() && !errors.Is(postHookErr, security.ErrCanaryLeak) {
+			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCancelled, context.Canceled)
+		}
 		if postHookErr != nil {
 			outcome.VerifyStatus = domain.CraftVerifyBlocked
 			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, postHookErr)
@@ -1619,6 +1681,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		}
 
 		if vOut.Passed {
+			if ctrlWatcher.WasInterrupted() {
+				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCancelled, context.Canceled)
+			}
 			outcome.VerifyStatus = domain.CraftVerifyPassed
 			if cpErr := e.saveCheckpoint(ctx, &sessMu, &sess, diffSHA, patch, domain.CraftVerifyPassed, ""); cpErr != nil {
 				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusFailed, cpErr)
@@ -1626,7 +1691,10 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 
 			// Optional bounded cross-family read-only review loop (max 2 rounds).
 			if strings.TrimSpace(p.reviewHarness) != "" {
-				revRes, revErr := e.runReadOnlyReview(ctx, &sessMu, &sess, p, patch, vOut)
+				revRes, revErr := e.runReadOnlyReview(ctrlWatcher.TurnContext(), &sessMu, &sess, &hookMu, &handleRef, p, patch, vOut)
+				if ctrlWatcher.WasInterrupted() && !errors.Is(revErr, security.ErrCanaryLeak) {
+					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCancelled, context.Canceled)
+				}
 				if revErr != nil {
 					status := domain.CraftStatusFailed
 					if isCraftSecurityErr(revErr) {
@@ -1644,6 +1712,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 					RoutingDecision: p.reviewDecision,
 				}
 				if revRes.clean {
+					if ctrlWatcher.WasInterrupted() {
+						return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCancelled, context.Canceled)
+					}
 					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCompleted, nil)
 				}
 				// Bound review loop: stop if max rounds reached OR findings did not decrease.
@@ -1656,6 +1727,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 				continue
 			}
 
+			if ctrlWatcher.WasInterrupted() {
+				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCancelled, context.Canceled)
+			}
 			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCompleted, nil)
 		}
 
@@ -1703,7 +1777,7 @@ type singleReviewResult struct {
 	rawText  string
 }
 
-func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess *domain.CraftSession, p sessionLoopParams, patch []byte, vOut VerifyOutcome) (singleReviewResult, error) {
+func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess *domain.CraftSession, hookMu *sync.Mutex, handleRef *harness.CraftSessionHandle, p sessionLoopParams, patch []byte, vOut VerifyOutcome) (singleReviewResult, error) {
 	revH, err := ResolveHarness(ctx, p.reviewHarness, e.registry())
 	if err != nil {
 		return singleReviewResult{}, err
@@ -1761,6 +1835,10 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 	if err != nil {
 		return singleReviewResult{}, err
 	}
+	hookMu.Lock()
+	prevHandle := *handleRef
+	*handleRef = revSess
+	hookMu.Unlock()
 	evDone := make(chan struct{})
 	go func() {
 		defer close(evDone)
@@ -1768,12 +1846,17 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 			e.emitEvent(ev)
 		}
 	}()
+	defer func() {
+		hookMu.Lock()
+		*handleRef = prevHandle
+		hookMu.Unlock()
+		_ = revSess.Close(context.Background())
+		<-evDone
+	}()
 	res, rerr := revSess.RunTurn(ctx, harness.TurnInput{
 		Prompt: reviewPrompt,
 		Role:   "review",
 	})
-	_ = revSess.Close(context.Background())
-	<-evDone
 	if rerr != nil {
 		return singleReviewResult{}, rerr
 	}

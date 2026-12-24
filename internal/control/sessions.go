@@ -511,30 +511,37 @@ func summarizeCraftEntries(entries []domain.CraftEntry) craftEntriesSummary {
 		if e.CreatedAt.After(out.updatedAt) {
 			out.updatedAt = e.CreatedAt
 		}
-		if rawMode, ok := payload["interaction_mode"].(string); ok {
-			if parsed, perr := domain.ParseInteractionMode(rawMode); perr == nil {
-				out.interactionMode = parsed
+		isControlMeta, _ := payload["control_meta"].(bool)
+		delivery, _ := payload["delivery"].(string)
+		isAllowedControlEntry := (isControlMeta && e.Kind == domain.CraftEntryReview) ||
+			(e.Kind == domain.CraftEntryUser && delivery == "initial") ||
+			e.Kind == domain.CraftEntryHandoff
+		if isAllowedControlEntry {
+			if rawMode, ok := payload["interaction_mode"].(string); ok {
+				if parsed, perr := domain.ParseInteractionMode(rawMode); perr == nil {
+					out.interactionMode = parsed
+				}
+			}
+			if rawEff, ok := payload["effort"].(string); ok {
+				if parsed, perr := domain.ParseEffortLevel(rawEff); perr == nil {
+					out.effort = parsed
+				}
+			}
+			if rawHarness, ok := payload["harness"].(string); ok && strings.TrimSpace(rawHarness) != "" {
+				out.harness = strings.TrimSpace(rawHarness)
+			}
+			if rawAlias, ok := payload["harness_alias"].(string); ok {
+				out.harnessAlias = strings.TrimSpace(rawAlias)
+			}
+			if rawModel, ok := payload["model"].(string); ok {
+				out.model = strings.TrimSpace(rawModel)
+				out.modelSet = true
+			}
+			if rawSnooze, ok := payload["snooze_until"].(string); ok {
+				out.snoozeUntil = strings.TrimSpace(rawSnooze)
 			}
 		}
-		if rawEff, ok := payload["effort"].(string); ok {
-			if parsed, perr := domain.ParseEffortLevel(rawEff); perr == nil {
-				out.effort = parsed
-			}
-		}
-		if rawHarness, ok := payload["harness"].(string); ok && strings.TrimSpace(rawHarness) != "" {
-			out.harness = strings.TrimSpace(rawHarness)
-		}
-		if rawAlias, ok := payload["harness_alias"].(string); ok {
-			out.harnessAlias = strings.TrimSpace(rawAlias)
-		}
-		if rawModel, ok := payload["model"].(string); ok {
-			out.model = strings.TrimSpace(rawModel)
-			out.modelSet = true
-		}
-		if rawSnooze, ok := payload["snooze_until"].(string); ok {
-			out.snoozeUntil = strings.TrimSpace(rawSnooze)
-		}
-		if deliv, _ := payload["delivery"].(string); deliv == "queue" && e.Kind == domain.CraftEntryUser {
+		if delivery == "queue" && e.Kind == domain.CraftEntryUser {
 			txt, _ := payload["text"].(string)
 			queuedByID[e.ID] = domain.QueuedTurnSummary{
 				ID:        e.ID,
@@ -557,7 +564,6 @@ func summarizeCraftEntries(entries []domain.CraftEntry) craftEntriesSummary {
 				}
 			}
 		}
-		isControlMeta, _ := payload["control_meta"].(bool)
 		if !isControlMeta {
 			for _, key := range []string{"text", "summary", "content"} {
 				if v, ok := payload[key].(string); ok && strings.TrimSpace(v) != "" {
@@ -3385,6 +3391,10 @@ func resolveHostOwnedRestackWorktree(worktreePath, repoRoot string) (wtDir, repo
 		return "", "", "worktree_required", "host repository does not own a primary .git directory"
 	}
 	worktreesBase := filepath.Join(repoGitDir, "worktrees")
+	wtBaseInfo, err := os.Lstat(worktreesBase)
+	if err != nil || wtBaseInfo.Mode()&os.ModeSymlink != 0 || !wtBaseInfo.IsDir() {
+		return "", "", "worktree_required", "host repository has no valid linked worktrees metadata directory"
+	}
 	realWorktreesBase, err := filepath.EvalSymlinks(worktreesBase)
 	if err != nil {
 		return "", "", "worktree_required", "host repository has no linked worktrees metadata"
@@ -3394,7 +3404,8 @@ func resolveHostOwnedRestackWorktree(worktreePath, repoRoot string) (wtDir, repo
 		return "", "", "worktree_required", "linked worktree gitdir cannot be resolved"
 	}
 	relTarget, err := filepath.Rel(realWorktreesBase, realTargetGitDir)
-	if err != nil || relTarget == "." || relTarget == ".." || strings.HasPrefix(relTarget, ".."+string(filepath.Separator)) || filepath.IsAbs(relTarget) {
+	if err != nil || relTarget == "" || relTarget == "." || relTarget == ".." ||
+		strings.Contains(relTarget, string(filepath.Separator)) || filepath.IsAbs(relTarget) {
 		return "", "", "sandbox_worktree_untrusted", "worktree gitdir is not owned by the host repository"
 	}
 	targetRoot, rootErr := os.OpenRoot(realTargetGitDir)
@@ -3403,8 +3414,33 @@ func resolveHostOwnedRestackWorktree(worktreePath, repoRoot string) (wtDir, repo
 	}
 	defer func() { _ = targetRoot.Close() }()
 	// Reject worktree-local git config overrides that could inject filters or hooks.
-	if _, cfgErr := targetRoot.Lstat("config.worktree"); cfgErr == nil {
+	if _, cfgErr := targetRoot.Lstat("config.worktree"); !errors.Is(cfgErr, os.ErrNotExist) {
 		return "", "", "sandbox_worktree_untrusted", "refusing to restack worktree with custom config.worktree overrides"
+	}
+	if _, cfgErr := targetRoot.Lstat("config"); !errors.Is(cfgErr, os.ErrNotExist) {
+		return "", "", "sandbox_worktree_untrusted", "refusing to restack worktree with per-worktree config file"
+	}
+	// Require commondir to exist as a regular non-symlink file resolving strictly to repoGitDir.
+	commonInfo, commonStatErr := targetRoot.Lstat("commondir")
+	if commonStatErr != nil || commonInfo.Mode()&os.ModeSymlink != 0 || !commonInfo.Mode().IsRegular() || commonInfo.Size() <= 0 || commonInfo.Size() > 4096 {
+		return "", "", "sandbox_worktree_untrusted", "linked worktree metadata is missing valid regular commondir file"
+	}
+	commonRaw, commonReadErr := targetRoot.ReadFile("commondir")
+	if commonReadErr != nil {
+		return "", "", "sandbox_worktree_untrusted", "cannot read linked worktree commondir pointer"
+	}
+	commonRef := strings.TrimSpace(string(commonRaw))
+	if commonRef == "" || strings.ContainsAny(commonRef, "\r\n\x00") {
+		return "", "", "sandbox_worktree_untrusted", "invalid linked worktree commondir pointer"
+	}
+	if !filepath.IsAbs(commonRef) {
+		commonRef = filepath.Clean(filepath.Join(realTargetGitDir, commonRef))
+	} else {
+		commonRef = filepath.Clean(commonRef)
+	}
+	realCommonDir, commonEvalErr := filepath.EvalSymlinks(commonRef)
+	if commonEvalErr != nil || realCommonDir != repoGitDir {
+		return "", "", "sandbox_worktree_untrusted", "linked worktree commondir does not resolve to host repository .git directory"
 	}
 	// Confirm reciprocal host-owned gitdir back-pointer matches this exact worktree `.git` file.
 	backPtrRaw, err := targetRoot.ReadFile("gitdir")
@@ -3420,14 +3456,149 @@ func resolveHostOwnedRestackWorktree(worktreePath, repoRoot string) (wtDir, repo
 		return "", "", "sandbox_worktree_untrusted", "linked worktree gitdir back-pointer does not match worktree path"
 	}
 
-	return realWT, filepath.Join(repoGitDir, "config"), "", ""
+	repoCfgPath := filepath.Join(repoGitDir, "config")
+	repoCfgInfo, repoCfgErr := os.Lstat(repoCfgPath)
+	if repoCfgErr != nil || repoCfgInfo.Mode()&os.ModeSymlink != 0 || !repoCfgInfo.Mode().IsRegular() {
+		return "", "", "sandbox_worktree_untrusted", "host repository .git/config must be a regular non-symlink file"
+	}
+
+	return realWT, repoCfgPath, "", ""
 }
 
-// collectHardenedGitConfigOverrides inspects a host git config file in pure Go (never invoking
-// git) and returns `-c key=` overrides neutralizing every configured filter clean/smudge/process
-// driver and remote uploadpack command as defense-in-depth before executing host git.
-func collectHardenedGitConfigOverrides(configPath string) []string {
-	overrides := []string{
+const maxHardenedGitConfigBytes = 512 * 1024
+
+func stripGitConfigComment(line string) string {
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		b := line[i]
+		if inQuotes {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+				continue
+			}
+			if b == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		if b == '"' {
+			inQuotes = true
+			continue
+		}
+		if b == '#' || b == ';' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func findGitConfigHeaderEnd(line string) int {
+	inQuotes := false
+	escaped := false
+	for i := 1; i < len(line); i++ {
+		b := line[i]
+		if inQuotes {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if b == '\\' {
+				escaped = true
+				continue
+			}
+			if b == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		if b == '"' {
+			inQuotes = true
+			continue
+		}
+		if b == ']' {
+			return i
+		}
+	}
+	return -1
+}
+
+func parseGitConfigSectionHeader(header string) (section, subsection string, hasSub, ok bool) {
+	trimmed := strings.Trim(header, " \t")
+	if trimmed == "" {
+		return "", "", false, false
+	}
+	idx := 0
+	for idx < len(trimmed) {
+		c := trimmed[idx]
+		if c == ' ' || c == '\t' || c == '.' {
+			break
+		}
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
+			return "", "", false, false
+		}
+		idx++
+	}
+	if idx == 0 {
+		return "", "", false, false
+	}
+	section = strings.ToLower(trimmed[:idx])
+	rest := trimmed[idx:]
+	if rest == "" {
+		return section, "", false, true
+	}
+	if rest[0] == '.' {
+		sub := strings.ToLower(strings.Trim(rest[1:], " \t"))
+		if sub == "" || strings.ContainsAny(sub, " \t\"\r\n\x00") {
+			return "", "", false, false
+		}
+		return section, sub, true, true
+	}
+	subTrim := strings.TrimLeft(rest, " \t")
+	if subTrim == "" {
+		return section, "", false, true
+	}
+	if len(subTrim) < 2 || subTrim[0] != '"' {
+		return "", "", false, false
+	}
+	var b strings.Builder
+	escaped := false
+	closed := false
+	endIdx := 0
+	for i := 1; i < len(subTrim); i++ {
+		ch := subTrim[i]
+		if escaped {
+			b.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			closed = true
+			endIdx = i + 1
+			break
+		}
+		b.WriteByte(ch)
+	}
+	if !closed || strings.Trim(subTrim[endIdx:], " \t") != "" {
+		return "", "", false, false
+	}
+	return section, b.String(), true, true
+}
+
+// collectHardenedGitConfigOverrides strictly validates a host git config file in pure Go
+// (never invoking git), fails closed on symlinks, oversized files (>512 KiB), malformed headers,
+// or include/includeIf directives, and returns `-c key=` overrides neutralizing every configured
+// filter clean/smudge/process driver and remote uploadpack/receivepack command before host git runs.
+func collectHardenedGitConfigOverrides(configPath string) (overrides []string, errCode, errMsg string) {
+	overrides = []string{
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "core.sshCommand=false",
@@ -3436,56 +3607,100 @@ func collectHardenedGitConfigOverrides(configPath string) []string {
 		"-c", "protocol.ext.allow=never",
 		"-c", "protocol.file.allow=never",
 		"-c", "diff.external=",
+		"-c", "diff.ignoreSubmodules=all",
+		"-c", "status.submoduleSummary=false",
+		"-c", "gc.auto=0",
 		"-c", "uploadpack.packObjectsHook=",
 		"-c", "core.pager=cat",
 		"-c", "core.quotePath=false",
 		"-c", "status.showUntrackedFiles=all",
 	}
-	if strings.TrimSpace(configPath) == "" {
-		return overrides
+	cleanCfgPath := strings.TrimSpace(configPath)
+	if cleanCfgPath == "" {
+		return nil, "git_config_missing", "refusing to restack without validated host .git/config"
 	}
-	raw, err := os.ReadFile(configPath) //nolint:gosec // reads validated host repo .git/config to neutralize filters/uploadpack (2026-12-24)
-	if err != nil || len(raw) > 512*1024 {
-		return overrides
+	cfgRoot, rootErr := os.OpenRoot(filepath.Dir(cleanCfgPath))
+	if rootErr != nil {
+		return nil, "git_config_unreadable", "cannot open host repository .git directory"
 	}
+	defer func() { _ = cfgRoot.Close() }()
+	cfgBase := filepath.Base(cleanCfgPath)
+	info, statErr := cfgRoot.Lstat(cfgBase)
+	if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, "git_config_symlink", "host repository .git/config must be a regular non-symlink file"
+	}
+	if info.Size() > maxHardenedGitConfigBytes {
+		return nil, "git_config_too_large", "refusing to restack repository whose .git/config exceeds 512 KiB"
+	}
+	f, openErr := cfgRoot.Open(cfgBase)
+	if openErr != nil {
+		return nil, "git_config_unreadable", "cannot open host repository .git/config"
+	}
+	defer func() { _ = f.Close() }()
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxHardenedGitConfigBytes+1))
+	if readErr != nil {
+		return nil, "git_config_unreadable", "cannot read host repository .git/config"
+	}
+	if len(raw) > maxHardenedGitConfigBytes {
+		return nil, "git_config_too_large", "refusing to restack repository whose .git/config exceeds 512 KiB"
+	}
+	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
+
 	seenFilter := make(map[string]bool)
 	seenRemote := make(map[string]bool)
-	for _, line := range strings.Split(string(raw), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
-			continue
-		}
-		inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-		lower := strings.ToLower(inner)
-		if strings.HasPrefix(lower, "filter ") {
-			name := strings.Trim(strings.TrimSpace(inner[len("filter "):]), `"`)
-			if name != "" && !strings.ContainsAny(name, "=\r\n\x00") && !seenFilter[name] {
-				seenFilter[name] = true
-				overrides = append(overrides,
-					"-c", "filter."+name+".clean=",
-					"-c", "filter."+name+".smudge=",
-					"-c", "filter."+name+".process=",
-					"-c", "filter."+name+".required=false",
-				)
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		line = strings.Trim(stripGitConfigComment(line), " \t")
+		for strings.HasPrefix(line, "[") {
+			closeIdx := findGitConfigHeaderEnd(line)
+			if closeIdx < 0 {
+				return nil, "git_config_malformed", "refusing to restack repository with malformed .git/config section header"
 			}
-		} else if strings.HasPrefix(lower, "remote ") {
-			name := strings.Trim(strings.TrimSpace(inner[len("remote "):]), `"`)
-			if name != "" && !strings.ContainsAny(name, "=\r\n\x00") && !seenRemote[name] {
-				seenRemote[name] = true
-				overrides = append(overrides,
-					"-c", "remote."+name+".uploadpack=",
-					"-c", "remote."+name+".receivepack=",
-				)
+			header := line[1:closeIdx]
+			section, sub, hasSub, ok := parseGitConfigSectionHeader(header)
+			if !ok {
+				return nil, "git_config_malformed", "refusing to restack repository with unparseable .git/config section header"
 			}
+			switch section {
+			case "include", "includeif":
+				return nil, "git_config_include_blocked", "refusing to restack repository whose .git/config contains include or includeIf directives"
+			case "filter":
+				if !hasSub || sub == "" || strings.ContainsAny(sub, "=\r\n\x00") {
+					return nil, "git_config_filter_unneutralizable", "refusing to restack repository with unneutralizable filter section in .git/config"
+				}
+				if !seenFilter[sub] {
+					seenFilter[sub] = true
+					overrides = append(overrides,
+						"-c", "filter."+sub+".clean=",
+						"-c", "filter."+sub+".smudge=",
+						"-c", "filter."+sub+".process=",
+						"-c", "filter."+sub+".required=false",
+					)
+				}
+			case "remote":
+				if !hasSub || sub == "" || strings.ContainsAny(sub, "=\r\n\x00") {
+					return nil, "git_config_remote_unneutralizable", "refusing to restack repository with unneutralizable remote section in .git/config"
+				}
+				if !seenRemote[sub] {
+					seenRemote[sub] = true
+					overrides = append(overrides,
+						"-c", "remote."+sub+".uploadpack=",
+						"-c", "remote."+sub+".receivepack=",
+					)
+				}
+			}
+			line = strings.Trim(line[closeIdx+1:], " \t")
 		}
 	}
-	return overrides
+	return overrides, "", ""
 }
 
-func runGitCommandWithEnv(ctx context.Context, dir, repoConfigPath string, extraEnv []string, args ...string) (string, error) {
+func runGitCommandWithEnv(ctx context.Context, dir string, gitOverrides, extraEnv []string, args ...string) (string, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	fullArgs := append(collectHardenedGitConfigOverrides(repoConfigPath), "-C", dir)
+	fullArgs := make([]string, 0, len(gitOverrides)+2+len(args))
+	fullArgs = append(fullArgs, gitOverrides...)
+	fullArgs = append(fullArgs, "-C", dir)
 	fullArgs = append(fullArgs, args...)
 	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...) //nolint:gosec // explicit isolated git invocation on verified host-owned linked worktree (2026-12-24)
 	env := []string{
@@ -3506,16 +3721,16 @@ func runGitCommandWithEnv(ctx context.Context, dir, repoConfigPath string, extra
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-func runGitCommand(ctx context.Context, dir, repoConfigPath string, args ...string) (string, error) {
-	return runGitCommandWithEnv(ctx, dir, repoConfigPath, nil, args...)
+func runGitCommand(ctx context.Context, dir string, gitOverrides []string, args ...string) (string, error) {
+	return runGitCommandWithEnv(ctx, dir, gitOverrides, nil, args...)
 }
 
-func headCommitIdentityEnv(ctx context.Context, gitDir, repoConfigPath string) []string {
+func headCommitIdentityEnv(ctx context.Context, gitDir string, gitOverrides []string) []string {
 	authorName := "OAP Operator"
 	authorEmail := "oap@localhost"
 	committerName := "OAP Operator"
 	committerEmail := "oap@localhost"
-	raw, err := runGitCommand(ctx, gitDir, repoConfigPath, "log", "-1", "--format=%an%n%ae%n%cn%n%ce", "HEAD")
+	raw, err := runGitCommand(ctx, gitDir, gitOverrides, "log", "-1", "--format=%an%n%ae%n%cn%n%ce", "HEAD")
 	if err == nil {
 		lines := strings.Split(raw, "\n")
 		if len(lines) >= 4 {
@@ -3597,8 +3812,14 @@ func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
 		writeControlError(w, http.StatusConflict, wtErrCode, wtErrMsg)
 		return
 	}
+	gitOverrides, cfgErrCode, cfgErrMsg := collectHardenedGitConfigOverrides(repoConfigPath)
+	if cfgErrCode != "" {
+		s.recordAudit(sessionID, actor, "control.sessions.restack", "deny", cfgErrCode)
+		writeControlError(w, http.StatusConflict, "restack_blocked", cfgErrMsg)
+		return
+	}
 
-	dirty, err := runGitCommand(r.Context(), gitDir, repoConfigPath, "status", "--porcelain", "--untracked-files=all")
+	dirty, err := runGitCommand(r.Context(), gitDir, gitOverrides, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all")
 	if err != nil {
 		writeControlError(w, http.StatusConflict, "invalid_state", "unable to inspect git worktree status")
 		return
@@ -3608,7 +3829,7 @@ func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	beforeHead, err := runGitCommand(r.Context(), gitDir, repoConfigPath, "rev-parse", "HEAD")
+	beforeHead, err := runGitCommand(r.Context(), gitDir, gitOverrides, "rev-parse", "HEAD")
 	if err != nil {
 		res := domain.RestackResult{
 			SessionID:    sessionID,
@@ -3619,7 +3840,7 @@ func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
 		writeControlJSON(w, http.StatusOK, res)
 		return
 	}
-	beforeTree, err := runGitCommand(r.Context(), gitDir, repoConfigPath, "rev-parse", "HEAD^{tree}")
+	beforeTree, err := runGitCommand(r.Context(), gitDir, gitOverrides, "rev-parse", "HEAD^{tree}")
 	if err != nil {
 		writeControlError(w, http.StatusConflict, "invalid_state", "unable to hash HEAD tree before restack")
 		return
@@ -3642,7 +3863,7 @@ func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	baseSHA, err := runGitCommand(r.Context(), gitDir, repoConfigPath, "rev-parse", "--verify", baseRef+"^{commit}")
+	baseSHA, err := runGitCommand(r.Context(), gitDir, gitOverrides, "rev-parse", "--verify", baseRef+"^{commit}")
 	if err != nil || baseSHA == "" || baseSHA == beforeHead {
 		res := domain.RestackResult{
 			SessionID:    sessionID,
@@ -3658,7 +3879,7 @@ func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Strictly verify direct ancestry (`--is-ancestor`) rather than walking back to an arbitrary LCA.
-	if _, ancErr := runGitCommand(r.Context(), gitDir, repoConfigPath, "merge-base", "--is-ancestor", "--", baseSHA, "HEAD"); ancErr != nil {
+	if _, ancErr := runGitCommand(r.Context(), gitDir, gitOverrides, "merge-base", "--is-ancestor", "--", baseSHA, "HEAD"); ancErr != nil {
 		res := domain.RestackResult{
 			SessionID:    sessionID,
 			Status:       "no_multi_commit_history",
@@ -3673,14 +3894,14 @@ func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Refuse to flatten merge commits so merged upstream parents are never silently collapsed.
-	mergeCountRaw, mergeErr := runGitCommand(r.Context(), gitDir, repoConfigPath, "rev-list", "--merges", "--count", baseSHA+"..HEAD")
+	mergeCountRaw, mergeErr := runGitCommand(r.Context(), gitDir, gitOverrides, "rev-list", "--merges", "--count", baseSHA+"..HEAD")
 	mergeCount, _ := strconv.Atoi(strings.TrimSpace(mergeCountRaw))
 	if mergeErr != nil || mergeCount > 0 {
 		writeControlError(w, http.StatusConflict, "restack_blocked", "cannot restack across merge commits; rebase onto base first")
 		return
 	}
 
-	countRaw, err := runGitCommand(r.Context(), gitDir, repoConfigPath, "rev-list", "--count", baseSHA+"..HEAD")
+	countRaw, err := runGitCommand(r.Context(), gitDir, gitOverrides, "rev-list", "--count", baseSHA+"..HEAD")
 	commitsBefore, _ := strconv.Atoi(strings.TrimSpace(countRaw))
 	if err != nil || commitsBefore < 2 {
 		res := domain.RestackResult{
@@ -3700,8 +3921,8 @@ func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
 
 	// Refuse to rewrite commits already reachable from the upstream tracking branch (@{u})
 	// or any remote tracking ref so already-pushed history is never rewritten.
-	if upstreamSHA, upErr := runGitCommand(r.Context(), gitDir, repoConfigPath, "rev-parse", "--verify", "--quiet", "@{u}^{commit}"); upErr == nil && upstreamSHA != "" {
-		unpushedRaw, unpErr := runGitCommand(r.Context(), gitDir, repoConfigPath, "rev-list", "--count", "HEAD", "--not", baseSHA, upstreamSHA)
+	if upstreamSHA, upErr := runGitCommand(r.Context(), gitDir, gitOverrides, "rev-parse", "--verify", "--quiet", "@{u}^{commit}"); upErr == nil && upstreamSHA != "" {
+		unpushedRaw, unpErr := runGitCommand(r.Context(), gitDir, gitOverrides, "rev-list", "--count", "HEAD", "--not", baseSHA, upstreamSHA)
 		unpushedCount, _ := strconv.Atoi(strings.TrimSpace(unpushedRaw))
 		if unpErr != nil || unpushedCount < commitsBefore {
 			s.recordAudit(sessionID, actor, "control.sessions.restack", "deny", "already_pushed_upstream")
@@ -3709,13 +3930,22 @@ func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if unpushedRemRaw, remErr := runGitCommand(r.Context(), gitDir, repoConfigPath, "rev-list", "--count", "HEAD", "--not", baseSHA, "--remotes"); remErr == nil {
-		unpushedRemCount, _ := strconv.Atoi(strings.TrimSpace(unpushedRemRaw))
-		if unpushedRemCount < commitsBefore {
-			s.recordAudit(sessionID, actor, "control.sessions.restack", "deny", "already_pushed_remote")
-			writeControlError(w, http.StatusConflict, "restack_blocked", "cannot restack commits already pushed to a remote branch")
-			return
-		}
+	unpushedRemRaw, remErr := runGitCommand(r.Context(), gitDir, gitOverrides, "rev-list", "--count", "HEAD", "--not", baseSHA, "--remotes")
+	if remErr != nil {
+		s.recordAudit(sessionID, actor, "control.sessions.restack", "deny", "remote_check_failed")
+		writeControlError(w, http.StatusConflict, "restack_blocked", "unable to verify whether commits were pushed to a remote branch")
+		return
+	}
+	unpushedRemCount, parseRemErr := strconv.Atoi(strings.TrimSpace(unpushedRemRaw))
+	if parseRemErr != nil {
+		s.recordAudit(sessionID, actor, "control.sessions.restack", "deny", "remote_check_failed")
+		writeControlError(w, http.StatusConflict, "restack_blocked", "unable to parse remote commit reachability count")
+		return
+	}
+	if unpushedRemCount < commitsBefore {
+		s.recordAudit(sessionID, actor, "control.sessions.restack", "deny", "already_pushed_remote")
+		writeControlError(w, http.StatusConflict, "restack_blocked", "cannot restack commits already pushed to a remote branch")
+		return
 	}
 
 	commitMsg := strings.TrimSpace(req.Message)
@@ -3725,25 +3955,25 @@ func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
 
 	// Build restacked commit on the exact verified beforeTree with isolated author/committer
 	// identity, then atomically CAS-update HEAD via update-ref without touching the working tree.
-	idEnv := headCommitIdentityEnv(r.Context(), gitDir, repoConfigPath)
-	newCommit, err := runGitCommandWithEnv(r.Context(), gitDir, repoConfigPath, idEnv, "commit-tree", beforeTree, "-p", baseSHA, "-m", commitMsg)
+	idEnv := headCommitIdentityEnv(r.Context(), gitDir, gitOverrides)
+	newCommit, err := runGitCommandWithEnv(r.Context(), gitDir, gitOverrides, idEnv, "commit-tree", beforeTree, "-p", baseSHA, "-m", commitMsg)
 	if err != nil || newCommit == "" {
 		writeControlError(w, http.StatusConflict, "restack_failed", "failed to build restacked commit")
 		return
 	}
-	if _, err := runGitCommand(r.Context(), gitDir, repoConfigPath, "update-ref", "-m", "oap: host-verified restack", "HEAD", newCommit, beforeHead); err != nil {
+	if _, err := runGitCommand(r.Context(), gitDir, gitOverrides, "update-ref", "-m", "oap: host-verified restack", "HEAD", newCommit, beforeHead); err != nil {
 		writeControlError(w, http.StatusConflict, "restack_conflict", "HEAD moved concurrently during restack; no refs were modified")
 		return
 	}
-	afterTree, err := runGitCommand(r.Context(), gitDir, repoConfigPath, "rev-parse", "HEAD^{tree}")
+	afterTree, err := runGitCommand(r.Context(), gitDir, gitOverrides, "rev-parse", "HEAD^{tree}")
 	if err != nil || afterTree != beforeTree {
-		_, _ = runGitCommand(r.Context(), gitDir, repoConfigPath, "update-ref", "-m", "oap: restack rollback", "HEAD", beforeHead, newCommit)
+		_, _ = runGitCommand(r.Context(), gitDir, gitOverrides, "update-ref", "-m", "oap: restack rollback", "HEAD", beforeHead, newCommit)
 		writeControlError(w, http.StatusConflict, "tree_mismatch", "host tree equality check failed; rolled back restack")
 		return
 	}
-	afterStatus, stErr := runGitCommand(r.Context(), gitDir, repoConfigPath, "status", "--porcelain", "--untracked-files=all")
+	afterStatus, stErr := runGitCommand(r.Context(), gitDir, gitOverrides, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all")
 	if stErr != nil || afterStatus != "" {
-		_, _ = runGitCommand(r.Context(), gitDir, repoConfigPath, "update-ref", "-m", "oap: restack rollback", "HEAD", beforeHead, newCommit)
+		_, _ = runGitCommand(r.Context(), gitDir, gitOverrides, "update-ref", "-m", "oap: restack rollback", "HEAD", beforeHead, newCommit)
 		writeControlError(w, http.StatusConflict, "tree_mismatch", "worktree changed during restack; rolled back restack")
 		return
 	}

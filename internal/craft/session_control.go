@@ -47,6 +47,14 @@ func resolveEffectiveSessionControl(entries []domain.CraftEntry, sess domain.Cra
 		if err := json.Unmarshal([]byte(entry.PayloadJSON), &payload); err != nil || payload == nil {
 			continue
 		}
+		isControlMeta, _ := payload["control_meta"].(bool)
+		delivery, _ := payload["delivery"].(string)
+		isAllowedControlEntry := (isControlMeta && entry.Kind == domain.CraftEntryReview) ||
+			(entry.Kind == domain.CraftEntryUser && delivery == "initial") ||
+			entry.Kind == domain.CraftEntryHandoff
+		if !isAllowedControlEntry {
+			continue
+		}
 		if rawMode, ok := payload["interaction_mode"].(string); ok {
 			if parsed, err := domain.ParseInteractionMode(rawMode); err == nil {
 				out.InteractionMode = parsed
@@ -155,13 +163,17 @@ func isShellToolName(tool string) bool {
 	}
 }
 
+func normalizeShellArg(arg string) string {
+	return strings.NewReplacer(`"`, "", `'`, "", `\`, "").Replace(arg)
+}
+
 func isReadOnlyShellCommand(cmd string) bool {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
 		return false
 	}
-	// Reject redirections, pipes, chaining, command substitution, and multiline scripts.
-	for _, forbidden := range []string{">", "<", ";", "&", "|", "`", "$(", "\n", "\r"} {
+	// Reject redirections, pipes, chaining, command substitution, NUL, and multiline scripts.
+	for _, forbidden := range []string{">", "<", ";", "&", "|", "`", "$(", "\n", "\r", "\x00"} {
 		if strings.Contains(trimmed, forbidden) {
 			return false
 		}
@@ -171,12 +183,37 @@ func isReadOnlyShellCommand(cmd string) bool {
 		return false
 	}
 	switch fields[0] {
-	case "ls", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "stat", "file", "tree":
+	case "ls", "pwd", "cat", "head", "tail", "wc", "grep", "stat", "file":
+		return true
+	case "rg":
+		for _, rawArg := range fields[1:] {
+			arg := normalizeShellArg(rawArg)
+			if arg == "--pre" || strings.HasPrefix(arg, "--pre=") ||
+				arg == "--pre-glob" || strings.HasPrefix(arg, "--pre-glob=") {
+				return false
+			}
+		}
+		return true
+	case "tree":
+		for _, rawArg := range fields[1:] {
+			arg := normalizeShellArg(rawArg)
+			if arg == "-o" || arg == "--output" || strings.HasPrefix(arg, "--output=") {
+				return false
+			}
+			if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.ContainsRune(arg[1:], 'o') {
+				return false
+			}
+		}
 		return true
 	case "find":
-		for _, arg := range fields[1:] {
-			lower := strings.ToLower(arg)
-			if lower == "-delete" || lower == "-exec" || lower == "-execdir" || lower == "-ok" || lower == "-okdir" || strings.HasPrefix(lower, "-fprint") {
+		for _, rawArg := range fields[1:] {
+			lower := strings.ToLower(normalizeShellArg(rawArg))
+			if lower == "-delete" ||
+				lower == "-exec" || lower == "-execdir" ||
+				lower == "-ok" || lower == "-okdir" ||
+				lower == "-fls" || strings.HasPrefix(lower, "-fls=") ||
+				lower == "-fprint" || lower == "-fprint0" || lower == "-fprintf" ||
+				strings.HasPrefix(lower, "-fprint") {
 				return false
 			}
 		}
@@ -185,23 +222,83 @@ func isReadOnlyShellCommand(cmd string) bool {
 		if len(fields) < 2 {
 			return false
 		}
-		switch fields[1] {
+		subcmd := normalizeShellArg(fields[1])
+		// Reject any global git flags before the subcommand (e.g. `git -c ...`, `git --exec-path=...`, `git --config-env=...`).
+		if strings.HasPrefix(subcmd, "-") {
+			return false
+		}
+		switch subcmd {
 		case "status", "diff", "log", "show", "rev-parse", "rev-list", "ls-files", "describe":
-			return true
-		case "branch":
-			for _, arg := range fields[2:] {
-				switch arg {
-				case "-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream":
+			for _, rawArg := range fields[2:] {
+				arg := normalizeShellArg(rawArg)
+				if arg == "--output" || strings.HasPrefix(arg, "--output=") ||
+					arg == "--ext-diff" || arg == "--textconv" ||
+					arg == "-c" ||
+					arg == "--config-env" || strings.HasPrefix(arg, "--config-env=") ||
+					arg == "--exec-path" || strings.HasPrefix(arg, "--exec-path=") ||
+					arg == "--git-dir" || strings.HasPrefix(arg, "--git-dir=") ||
+					arg == "--work-tree" || strings.HasPrefix(arg, "--work-tree=") {
 					return false
 				}
 			}
 			return true
+		case "branch":
+			return isReadOnlyGitBranchArgs(fields[2:])
 		default:
 			return false
 		}
 	default:
 		return false
 	}
+}
+
+func isReadOnlyGitBranchArgs(args []string) bool {
+	sawList := false
+	expectOptCommitArg := false
+	for _, rawArg := range args {
+		tok := normalizeShellArg(rawArg)
+		if tok == "" {
+			return false
+		}
+		if expectOptCommitArg && !strings.HasPrefix(tok, "-") {
+			expectOptCommitArg = false
+			continue
+		}
+		expectOptCommitArg = false
+		if strings.HasPrefix(tok, "-") {
+			switch {
+			case tok == "-l" || tok == "--list":
+				sawList = true
+			case tok == "-a" || tok == "--all" ||
+				tok == "-r" || tok == "--remotes" ||
+				tok == "--show-current" ||
+				tok == "-v" || tok == "-vv" || tok == "--verbose" ||
+				tok == "--no-color" || tok == "--color" || strings.HasPrefix(tok, "--color="):
+				// Pure read-only standalone flags.
+			case tok == "--merged" || tok == "--no-merged" ||
+				tok == "--contains" || tok == "--no-contains" ||
+				tok == "--points-at":
+				expectOptCommitArg = true
+			case strings.HasPrefix(tok, "--merged=") ||
+				strings.HasPrefix(tok, "--no-merged=") ||
+				strings.HasPrefix(tok, "--contains=") ||
+				strings.HasPrefix(tok, "--no-contains=") ||
+				strings.HasPrefix(tok, "--points-at=") ||
+				strings.HasPrefix(tok, "--sort=") ||
+				strings.HasPrefix(tok, "--format="):
+				// Pure read-only value flags.
+			default:
+				// Fail closed on all mutation/unknown/attached flags (-d, -D, -dfoo, -m, -M, -c, -C, -f, --track, --edit-description, --set-upstream*, --unset-upstream, etc.).
+				return false
+			}
+			continue
+		}
+		// Positional arguments are permitted ONLY as patterns when --list / -l is explicitly set.
+		if !sawList {
+			return false
+		}
+	}
+	return true
 }
 
 type sessionControlWatcher struct {

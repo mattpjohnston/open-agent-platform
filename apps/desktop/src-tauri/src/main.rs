@@ -2185,4 +2185,47 @@ mod tests {
             vec![DeepLinkAction::OpenDir("/repo/reloaded".to_string())]
         );
     }
+
+    #[test]
+    fn capabilities_default_covers_ipv4_localhost_and_ipv6_loopback_only() {
+        let raw = include_str!("../capabilities/default.json");
+        let parsed: Result<serde_json::Value, _> = serde_json::from_str(raw);
+        assert!(parsed.is_ok());
+        let Ok(doc) = parsed else {
+            return;
+        };
+        let urls = doc
+            .get("remote")
+            .and_then(|r| r.get("urls"))
+            .and_then(serde_json::Value::as_array);
+        assert!(urls.is_some());
+        let Some(urls) = urls else {
+            return;
+        };
+        let list: Vec<&str> = urls.iter().filter_map(serde_json::Value::as_str).collect();
+        assert_eq!(list.len(), urls.len());
+        assert!(list.contains(&"http://127.0.0.1:*"));
+        assert!(list.contains(&"http://localhost:*"));
+        assert!(list.contains(&r"http://[\:\:1]:*"));
+
+        // Verify every configured URL pattern parses and matches strictly loopback origins.
+        let patterns: Vec<tauri::utils::url::UrlPattern> = list
+            .iter()
+            .filter_map(|p| p.parse::<tauri::utils::url::UrlPattern>().ok())
+            .collect();
+        assert_eq!(patterns.len(), list.len());
+
+        let matches_any = |candidate: &str| -> bool {
+            Url::parse(candidate)
+                .map(|u| patterns.iter().any(|p| p.test(&u)))
+                .unwrap_or(false)
+        };
+        assert!(matches_any("http://127.0.0.1:4173/"));
+        assert!(matches_any("http://localhost:4173/"));
+        assert!(matches_any("http://[::1]:4173/"));
+        assert!(matches_any("http://[::1]/"));
+        assert!(!matches_any("http://[::2]:4173/"));
+        assert!(!matches_any("http://198.51.100.10:4173/"));
+        assert!(!matches_any("https://[::1]:4173/"));
+    }
 }

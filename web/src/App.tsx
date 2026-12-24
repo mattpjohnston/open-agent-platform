@@ -266,6 +266,7 @@ export function App(props: AppProps) {
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   const [routingPickerOpen, setRoutingPickerOpen] = createSignal(false);
   const [showJumpHints, setShowJumpHints] = createSignal(false);
+  const [sessionsLoaded, setSessionsLoaded] = createSignal(false);
   const [pendingDeepLinks, setPendingDeepLinks] = createSignal<
     Array<
       | { kind: "new-session"; dir?: string }
@@ -512,12 +513,17 @@ export function App(props: AppProps) {
     refreshCtrl?.abort();
     const ctrl = new AbortController();
     refreshCtrl = ctrl;
+    const reqAuthGen = authGen;
     const tok = currentBearer(overrideToken);
 
     try {
       const me = await getAuthMe(tok, ctrl.signal);
+      if (ctrl.signal.aborted || reqAuthGen !== authGen) {
+        return;
+      }
       setAuth(me);
       if (!me.authenticated) {
+        setSessionsLoaded(false);
         setStaleOffline(false);
         return;
       }
@@ -526,9 +532,13 @@ export function App(props: AppProps) {
         fetchHealth(tok, ctrl.signal),
         listSessions(undefined, tok, ctrl.signal),
       ]);
+      if (ctrl.signal.aborted || reqAuthGen !== authGen) {
+        return;
+      }
       setHealth(h);
       setSessions((prev) => reconcileByKey(prev, sessRes.sessions, (s) => s.id));
       setCounts(sessRes.counts);
+      setSessionsLoaded(true);
       setStaleOffline(false);
       setLastSyncedAt(new Date().toLocaleTimeString());
 
@@ -1458,6 +1468,7 @@ export function App(props: AppProps) {
     ++authGen;
     sessionCache.clear();
     setAuth(null);
+    setSessionsLoaded(false);
     setHealth(null);
     setSystemStatus(null);
     setRoutingStatus(null);
@@ -1654,7 +1665,7 @@ export function App(props: AppProps) {
       | { kind: "open-session"; id: string }
       | { kind: "next-approval" },
   ): void => {
-    if (!untrack(() => isAuthed())) {
+    if (!untrack(() => isAuthed()) || !untrack(() => sessionsLoaded())) {
       setPendingDeepLinks((prev) => [...prev, item]);
       return;
     }
@@ -1677,15 +1688,15 @@ export function App(props: AppProps) {
   };
 
   createEffect(
-    () => [isAuthed(), canMutate(), pendingDeepLinks().length] as const,
-    ([authed, _canMut, pendingLen]) => {
-      if (!authed || pendingLen === 0) {
+    () => [isAuthed(), sessionsLoaded(), canMutate(), pendingDeepLinks().length] as const,
+    ([authed, loaded, _canMut, pendingLen]) => {
+      if (!authed || !loaded || pendingLen === 0) {
         return;
       }
       const queued = untrack(() => pendingDeepLinks());
       setPendingDeepLinks([]);
       for (const item of queued) {
-        applyDesktopDeepLink(item);
+        untrack(() => applyDesktopDeepLink(item));
       }
     },
   );

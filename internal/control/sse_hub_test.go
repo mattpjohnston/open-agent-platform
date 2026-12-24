@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -215,5 +217,173 @@ func TestGlobalSSEStreamHandshakeAndServerRequestResolved(t *testing.T) {
 		if ev["session_id"] != sid || ev["request_id"] != pid || ev["request_kind"] != "permission" || ev["decision"] != string(domain.ToolPermissionApproved) {
 			t.Fatalf("unexpected serverRequest/resolved payload: %+v", ev)
 		}
+	}
+}
+
+type blockingCoalesceStore struct {
+	store.Store
+	entered       chan struct{}
+	release       chan struct{}
+	enterOnce     sync.Once
+	afterShutdown atomic.Bool
+	postShutCalls atomic.Int64
+}
+
+func (b *blockingCoalesceStore) ListCraftSessions(ctx context.Context, limit int) ([]domain.CraftSession, error) {
+	if b.afterShutdown.Load() {
+		b.postShutCalls.Add(1)
+	}
+	b.enterOnce.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.Store.ListCraftSessions(ctx, limit)
+}
+
+// TestRound2Finding8SSECoalescerStopWaitsForInFlightFlush verifies that ssePublishCoalescer.stop()
+// blocks until any in-flight flushCoalescedSessionUpdated finishes so Server.Shutdown() completes
+// with zero post-shutdown store calls.
+func TestRound2Finding8SSECoalescerStopWaitsForInFlightFlush(t *testing.T) {
+	t.Parallel()
+
+	baseStore, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = baseStore.Close() }()
+
+	blocking := &blockingCoalesceStore{
+		Store:   baseStore,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	srv, err := NewServer(ServerConfig{
+		Store:     blocking,
+		AuthToken: "r2-f8-" + t.Name(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.sseCoalescer.window = 5 * time.Millisecond
+
+	sub, ok := srv.sseHub.subscribeGlobal()
+	if !ok {
+		t.Fatal("subscribeGlobal failed")
+	}
+	defer srv.sseHub.unsubscribeGlobal(sub)
+
+	srv.publishSessionUpdated("craft-coalesce-1", "test")
+	select {
+	case <-blocking.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight coalesced flush to start")
+	}
+
+	shutDone := make(chan error, 1)
+	go func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		shutDone <- srv.Shutdown(shutCtx)
+	}()
+
+	// Shutdown MUST remain blocked while the coalesced flush is still in flight.
+	select {
+	case serr := <-shutDone:
+		t.Fatalf("Shutdown returned prematurely while coalesced flush was still in flight (err=%v)", serr)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(blocking.release)
+	select {
+	case serr := <-shutDone:
+		if serr != nil {
+			t.Fatalf("Shutdown returned error: %v", serr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not finish after releasing in-flight flush")
+	}
+
+	blocking.afterShutdown.Store(true)
+	// Publish attempts after shutdown must be ignored with zero store calls.
+	srv.publishSessionUpdated("craft-coalesce-2", "post-shutdown")
+	time.Sleep(30 * time.Millisecond)
+	if calls := blocking.postShutCalls.Load(); calls != 0 {
+		t.Fatalf("expected 0 post-shutdown store calls, got %d", calls)
+	}
+}
+
+// TestRound2Finding8ReleaseDispatchedLeasePublishesSSE verifies that releaseDispatchedLease
+// emits a global SSE session/updated event with reason="lease.released" when rok == true
+// (re-queuing a leased run back to pending).
+func TestRound2Finding8ReleaseDispatchedLeasePublishesSSE(t *testing.T) {
+	t.Parallel()
+
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	srv, err := NewServer(ServerConfig{
+		Store:     st,
+		AuthToken: "r2-f8-lease-" + t.Name(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.sseCoalescer.window = 10 * time.Millisecond
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	now := time.Now().UTC()
+	runID := "run-r2f8-lease"
+	runRec := domain.Run{
+		ID:        runID,
+		Mode:      domain.RunModeCraft,
+		Status:    domain.RunStatusPending,
+		Repo:      "org/lease-sse",
+		Harness:   "exec",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	jobRec := store.QueuedJobRecord{
+		RunID:      runID,
+		Mode:       domain.RunModeCraft,
+		Repo:       "org/lease-sse",
+		Harness:    "exec",
+		Command:    []string{"true"},
+		State:      "queued",
+		EnqueuedAt: now,
+	}
+	if err := st.CreateQueuedRuns(context.Background(), []domain.Run{runRec}, []store.QueuedJobRecord{jobRec}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := st.LeaseQueuedJob(context.Background(), runID, "worker-a", "lease-1", now)
+	if err != nil || !ok || claimed.RunID != runID {
+		t.Fatalf("LeaseQueuedJob failed: ok=%v err=%v", ok, err)
+	}
+
+	sub, ok := srv.sseHub.subscribeGlobal()
+	if !ok {
+		t.Fatal("subscribeGlobal failed")
+	}
+	defer srv.sseHub.unsubscribeGlobal(sub)
+
+	if err := srv.releaseDispatchedLease(runID, "worker-a", "lease-1"); err != nil {
+		t.Fatalf("releaseDispatchedLease failed: %v", err)
+	}
+
+	select {
+	case frame := <-sub.ch:
+		if !strings.Contains(frame.raw, `"type":"session/updated"`) ||
+			!strings.Contains(frame.raw, `"reason":"lease.released"`) ||
+			!strings.Contains(frame.raw, `"`+runID+`"`) {
+			t.Fatalf("unexpected SSE frame on lease release: %s", frame.raw)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for lease.released global SSE event")
 	}
 }

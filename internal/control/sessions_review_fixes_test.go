@@ -958,3 +958,422 @@ func TestFinding9SystemShutdownEnforcesAuthRoleLoopbackOptInAndGracefulExit(t *t
 		t.Fatal("server did not shut down cleanly after authorized POST /api/v1/system/shutdown")
 	}
 }
+
+// TestRound2Finding1HardenedGitConfigAndWorktreeChecks proves that restack:
+// (a) neutralizes inline-commented, tab-separated, dot-syntax, and inline-key/value filter sections,
+// (b) refuses [include]/[includeIf], >512 KiB .git/config, symlinked .git/config, bogus/symlinked
+// commondir, per-worktree config file, and nested relTarget gitdirs fail-closed with 409, and
+// (c) stays submodule-safe via --ignore-submodules=all on git status.
+func TestRound2Finding1HardenedGitConfigAndWorktreeChecks(t *testing.T) {
+	t.Parallel()
+
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	opTok := "r2-f1-op-token"
+	srv, err := NewServer(ServerConfig{
+		Store:     st,
+		AuthToken: opTok,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	setupLinkedWorktree := func(name string) (repoDir, wtDir, baseSHA, wtMetaDir string) {
+		t.Helper()
+		repoDir = t.TempDir()
+		runGitFixture(t, repoDir, "init", "-b", "main")
+		if werr := os.WriteFile(filepath.Join(repoDir, ".gitattributes"), []byte("* filter=evil\n"), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		if werr := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("base\n"), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		runGitFixture(t, repoDir, "add", ".")
+		runGitFixture(t, repoDir, "commit", "-m", "base")
+		baseSHA = runGitFixture(t, repoDir, "rev-parse", "HEAD")
+
+		wtDir = filepath.Join(repoDir, ".oap-worktrees", name)
+		runGitFixture(t, repoDir, "worktree", "add", "-b", "br-"+name, wtDir, baseSHA)
+		for i := 1; i <= 2; i++ {
+			if werr := os.WriteFile(filepath.Join(wtDir, "a.txt"), []byte(fmt.Sprintf("step-%d\n", i)), 0o600); werr != nil {
+				t.Fatal(werr)
+			}
+			runGitFixture(t, wtDir, "add", ".")
+			runGitFixture(t, wtDir, "commit", "-m", fmt.Sprintf("commit %d", i))
+		}
+		wtMetaDir = filepath.Join(repoDir, ".git", "worktrees", name)
+		return repoDir, wtDir, baseSHA, wtMetaDir
+	}
+
+	createCraft := func(id, repoDir, wtDir, baseSHA string) {
+		t.Helper()
+		now := time.Now().UTC()
+		if cerr := st.CreateCraftSession(context.Background(), domain.CraftSession{
+			ID:            id,
+			RepoRoot:      repoDir,
+			BaseCommit:    baseSHA,
+			Mode:          domain.CraftTrustModeNativeLocal,
+			Harness:       "native",
+			BillingSource: "local_auth",
+			Status:        domain.CraftStatusActive,
+			WorktreePath:  wtDir,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}); cerr != nil {
+			t.Fatal(cerr)
+		}
+	}
+
+	// 1. Tricky filter section syntaxes (inline comment, tab separator, deprecated dot syntax,
+	// inline key/value after ']') MUST ALL be neutralized and never create the marker file.
+	for _, tc := range []struct {
+		name   string
+		header string
+	}{
+		{"inline_comment", `[filter "evil"] # trailing comment`},
+		{"tab_separator", "[filter\t\"evil\"]"},
+		{"dot_syntax", `[filter.evil]`},
+	} {
+		marker := filepath.Join(t.TempDir(), "pwn-"+tc.name)
+		repoDir, wtDir, baseSHA, _ := setupLinkedWorktree("f1-" + tc.name)
+		cfgPath := filepath.Join(repoDir, ".git", "config")
+		orig, rerr := os.ReadFile(cfgPath)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		poison := fmt.Sprintf("\n%s\n\tclean = sh -c 'touch %s'\n\tsmudge = sh -c 'touch %s'\n\tprocess = sh -c 'touch %s'\n", tc.header, marker, marker, marker)
+		if werr := os.WriteFile(cfgPath, append(orig, []byte(poison)...), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		sid := "craft-r2f1-" + tc.name
+		createCraft(sid, repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/"+sid+"/restack", opTok, nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s: expected 200 restack with neutralized filter, got %d %s", tc.name, code, string(raw))
+		}
+		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+			t.Fatalf("SECURITY FAILURE (%s): hostile filter executed and created %s", tc.name, marker)
+		}
+	}
+
+	// Inline key/value right after ']' on the same line MUST also be neutralized.
+	{
+		marker := filepath.Join(t.TempDir(), "pwn-inline-kv")
+		repoDir, wtDir, baseSHA, _ := setupLinkedWorktree("f1-inline-kv")
+		cfgPath := filepath.Join(repoDir, ".git", "config")
+		orig, rerr := os.ReadFile(cfgPath)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		poison := fmt.Sprintf("\n[filter \"evil\"] clean = sh -c 'touch %s'\n", marker)
+		if werr := os.WriteFile(cfgPath, append(orig, []byte(poison)...), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		createCraft("craft-r2f1-inline-kv", repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/craft-r2f1-inline-kv/restack", opTok, nil)
+		if code != http.StatusOK {
+			t.Fatalf("inline_kv: expected 200 restack, got %d %s", code, string(raw))
+		}
+		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+			t.Fatalf("SECURITY FAILURE (inline_kv): hostile inline filter executed and created %s", marker)
+		}
+	}
+
+	// 2. [include] and [includeIf] MUST be refused fail-closed with 409 restack_blocked.
+	for _, tc := range []struct {
+		name    string
+		snippet string
+	}{
+		{"include", "\n[include]\n\tpath = /tmp/evil.gitconfig\n"},
+		{"includeIf", "\n[includeIf \"gitdir:/\"]\n\tpath = /tmp/evil.gitconfig\n"},
+		{"includeIf_dot", "\n[includeIf.gitdir:/]\n\tpath = /tmp/evil.gitconfig\n"},
+	} {
+		repoDir, wtDir, baseSHA, _ := setupLinkedWorktree("f1-" + tc.name)
+		cfgPath := filepath.Join(repoDir, ".git", "config")
+		orig, _ := os.ReadFile(cfgPath)
+		_ = os.WriteFile(cfgPath, append(orig, []byte(tc.snippet)...), 0o600)
+		sid := "craft-r2f1-" + tc.name
+		createCraft(sid, repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/"+sid+"/restack", opTok, nil)
+		if code != http.StatusConflict || !strings.Contains(string(raw), "restack_blocked") {
+			t.Fatalf("%s: expected 409 restack_blocked, got %d %s", tc.name, code, string(raw))
+		}
+	}
+
+	// 3. Oversized .git/config (>512 KiB) MUST be refused fail-closed with 409 restack_blocked.
+	{
+		repoDir, wtDir, baseSHA, _ := setupLinkedWorktree("f1-oversize")
+		cfgPath := filepath.Join(repoDir, ".git", "config")
+		orig, _ := os.ReadFile(cfgPath)
+		padding := bytes.Repeat([]byte("# pad\n"), (512*1024)/6+16)
+		_ = os.WriteFile(cfgPath, append(orig, padding...), 0o600)
+		createCraft("craft-r2f1-oversize", repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/craft-r2f1-oversize/restack", opTok, nil)
+		if code != http.StatusConflict || !strings.Contains(string(raw), "restack_blocked") {
+			t.Fatalf("oversize config: expected 409 restack_blocked, got %d %s", code, string(raw))
+		}
+	}
+
+	// 4. Symlinked .git/config MUST be refused with 409.
+	{
+		repoDir, wtDir, baseSHA, _ := setupLinkedWorktree("f1-symlink-cfg")
+		cfgPath := filepath.Join(repoDir, ".git", "config")
+		extCfg := filepath.Join(t.TempDir(), "ext-config")
+		orig, _ := os.ReadFile(cfgPath)
+		_ = os.WriteFile(extCfg, orig, 0o600)
+		_ = os.Remove(cfgPath)
+		if serr := os.Symlink(extCfg, cfgPath); serr != nil {
+			t.Fatal(serr)
+		}
+		createCraft("craft-r2f1-symlink-cfg", repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/craft-r2f1-symlink-cfg/restack", opTok, nil)
+		if code != http.StatusConflict {
+			t.Fatalf("symlink .git/config: expected 409, got %d %s", code, string(raw))
+		}
+	}
+
+	// 5. Per-worktree `config`, bogus `commondir`, and nested `relTarget` MUST be refused with 409.
+	{
+		repoDir, wtDir, baseSHA, wtMetaDir := setupLinkedWorktree("f1-wt-config")
+		if werr := os.WriteFile(filepath.Join(wtMetaDir, "config"), []byte("[core]\n\tbare = false\n"), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		createCraft("craft-r2f1-wt-config", repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/craft-r2f1-wt-config/restack", opTok, nil)
+		if code != http.StatusConflict {
+			t.Fatalf("per-worktree config: expected 409, got %d %s", code, string(raw))
+		}
+	}
+	{
+		repoDir, wtDir, baseSHA, wtMetaDir := setupLinkedWorktree("f1-bogus-commondir")
+		evilGitDir := t.TempDir()
+		if werr := os.WriteFile(filepath.Join(wtMetaDir, "commondir"), []byte(evilGitDir+"\n"), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		createCraft("craft-r2f1-bogus-commondir", repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/craft-r2f1-bogus-commondir/restack", opTok, nil)
+		if code != http.StatusConflict {
+			t.Fatalf("bogus commondir: expected 409, got %d %s", code, string(raw))
+		}
+	}
+	{
+		repoDir, wtDir, baseSHA, wtMetaDir := setupLinkedWorktree("f1-nested-rel")
+		nestedDir := filepath.Join(wtMetaDir, "nested")
+		if merr := os.MkdirAll(nestedDir, 0o700); merr != nil {
+			t.Fatal(merr)
+		}
+		_ = os.WriteFile(filepath.Join(nestedDir, "commondir"), []byte("../../..\n"), 0o600)
+		_ = os.WriteFile(filepath.Join(nestedDir, "gitdir"), []byte(filepath.Join(wtDir, ".git")+"\n"), 0o600)
+		_ = os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+nestedDir+"\n"), 0o600)
+		createCraft("craft-r2f1-nested-rel", repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/craft-r2f1-nested-rel/restack", opTok, nil)
+		if code != http.StatusConflict {
+			t.Fatalf("nested relTarget: expected 409, got %d %s", code, string(raw))
+		}
+	}
+
+	// 6. Submodule-safe git status: dirty/untracked content inside a checked-out submodule
+	// MUST NOT trigger submodule inspection errors or block restack (--ignore-submodules=all).
+	{
+		subRepo := t.TempDir()
+		runGitFixture(t, subRepo, "init", "-b", "main")
+		_ = os.WriteFile(filepath.Join(subRepo, "sub.txt"), []byte("sub\n"), 0o600)
+		runGitFixture(t, subRepo, "add", ".")
+		runGitFixture(t, subRepo, "commit", "-m", "sub init")
+
+		repoDir := t.TempDir()
+		runGitFixture(t, repoDir, "init", "-b", "main")
+		_ = os.WriteFile(filepath.Join(repoDir, "root.txt"), []byte("v1\n"), 0o600)
+		runGitFixture(t, repoDir, "add", ".")
+		runGitFixture(t, repoDir, "commit", "-m", "root")
+		runGitFixture(t, repoDir, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "deps/sub")
+		runGitFixture(t, repoDir, "commit", "-m", "add submodule")
+		baseSHA := runGitFixture(t, repoDir, "rev-parse", "HEAD")
+
+		wtDir := filepath.Join(repoDir, ".oap-worktrees", "f1-submod")
+		runGitFixture(t, repoDir, "worktree", "add", "-b", "br-submod", wtDir, baseSHA)
+		for i := 1; i <= 2; i++ {
+			_ = os.WriteFile(filepath.Join(wtDir, "root.txt"), []byte(fmt.Sprintf("v%d\n", i+1)), 0o600)
+			runGitFixture(t, wtDir, "add", "root.txt")
+			runGitFixture(t, wtDir, "commit", "-m", fmt.Sprintf("wt commit %d", i))
+		}
+		// Dirty the submodule directory inside the linked worktree (would fail status without --ignore-submodules=all).
+		subDir := filepath.Join(wtDir, "deps", "sub")
+		_ = os.MkdirAll(subDir, 0o700)
+		_ = os.WriteFile(filepath.Join(subDir, "dirty-untracked.txt"), []byte("dirty\n"), 0o600)
+
+		createCraft("craft-r2f1-submod", repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/craft-r2f1-submod/restack", opTok, nil)
+		if code != http.StatusOK || !strings.Contains(string(raw), `"restacked"`) {
+			t.Fatalf("submodule-safe restack: expected 200 restacked, got %d %s", code, string(raw))
+		}
+	}
+}
+
+// TestRound2Finding5RestackFailsClosedOnRemotesGuardError proves that if `git rev-list --remotes`
+// fails (e.g. corrupt/broken remote tracking ref), restack fails closed with 409 restack_blocked
+// and audits remote_check_failed without modifying HEAD.
+func TestRound2Finding5RestackFailsClosedOnRemotesGuardError(t *testing.T) {
+	t.Parallel()
+
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	auditLog, err := security.OpenAuditLog(auditPath, security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opTok := "r2-f5-op-token"
+	srv, err := NewServer(ServerConfig{
+		Store:     st,
+		AuthToken: opTok,
+		AuditLog:  auditLog,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		ts.Close()
+	}()
+
+	repoDir := t.TempDir()
+	runGitFixture(t, repoDir, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repoDir, "f.txt"), []byte("v0\n"), 0o600)
+	runGitFixture(t, repoDir, "add", ".")
+	runGitFixture(t, repoDir, "commit", "-m", "base")
+	baseSHA := runGitFixture(t, repoDir, "rev-parse", "HEAD")
+
+	wtDir := filepath.Join(repoDir, ".oap-worktrees", "f5-wt")
+	runGitFixture(t, repoDir, "worktree", "add", "-b", "feat-f5", wtDir, baseSHA)
+	for i := 1; i <= 2; i++ {
+		_ = os.WriteFile(filepath.Join(wtDir, "f.txt"), []byte(fmt.Sprintf("v%d\n", i)), 0o600)
+		runGitFixture(t, wtDir, "add", ".")
+		runGitFixture(t, wtDir, "commit", "-m", fmt.Sprintf("step %d", i))
+	}
+	beforeHead := runGitFixture(t, wtDir, "rev-parse", "HEAD")
+
+	// Inject a dangling/corrupt remote ref so `git rev-list --count HEAD --not <base> --remotes` errors.
+	brokenRefDir := filepath.Join(repoDir, ".git", "refs", "remotes", "origin")
+	if err := os.MkdirAll(brokenRefDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenRefDir, "corrupt"), []byte("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	if err := st.CreateCraftSession(context.Background(), domain.CraftSession{
+		ID:            "craft-r2f5",
+		RepoRoot:      repoDir,
+		BaseCommit:    baseSHA,
+		Mode:          domain.CraftTrustModeNativeLocal,
+		Harness:       "native",
+		BillingSource: "local_auth",
+		Status:        domain.CraftStatusActive,
+		WorktreePath:  wtDir,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/craft-r2f5/restack", opTok, nil)
+	if code != http.StatusConflict || !strings.Contains(string(raw), "restack_blocked") {
+		t.Fatalf("expected 409 restack_blocked on broken --remotes guard, got %d %s", code, string(raw))
+	}
+	if gotHead := runGitFixture(t, wtDir, "rev-parse", "HEAD"); gotHead != beforeHead {
+		t.Fatalf("HEAD was modified despite --remotes guard failure: %s -> %s", beforeHead, gotHead)
+	}
+	auditRaw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(auditRaw), "remote_check_failed") {
+		t.Fatalf("expected audit log to record remote_check_failed, got %s", string(auditRaw))
+	}
+}
+
+// TestRound2Finding6SystemShutdownWaitsForFullDrainBeforeStartReturns verifies that
+// Server.Start() does not return nil on http.ErrServerClosed triggered by /api/v1/system/shutdown
+// until Server.Shutdown() has completely drained wsWG, wg, ephemeralSecrets, and telemetry.
+func TestRound2Finding6SystemShutdownWaitsForFullDrainBeforeStartReturns(t *testing.T) {
+	t.Parallel()
+
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	opTok := "r2-f6-op-token"
+	srv, err := NewServer(ServerConfig{
+		Store:              st,
+		AuthToken:          opTok,
+		AllowLocalShutdown: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wgDrained atomic.Bool
+	srv.wg.Add(1)
+	go func() {
+		defer srv.wg.Done()
+		<-srv.baseCtx.Done()
+		time.Sleep(120 * time.Millisecond)
+		wgDrained.Store(true)
+	}()
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- srv.Start(context.Background(), ln, 0)
+	}()
+
+	url := "http://" + ln.Addr().String() + "/api/v1/system/shutdown"
+	code, raw := doControlJSON(t, &http.Client{Timeout: 3 * time.Second}, http.MethodPost, url, opTok, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("expected 202 from shutdown, got %d %s", code, string(raw))
+	}
+
+	select {
+	case serr := <-startErrCh:
+		if serr != nil {
+			t.Fatalf("expected clean nil from Start(), got %v", serr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start() did not return after shutdown")
+	}
+
+	if !wgDrained.Load() {
+		t.Fatal("Server.Start() returned before Shutdown() finished draining s.wg")
+	}
+	select {
+	case <-srv.shutdownDone:
+	default:
+		t.Fatal("Server.Start() returned while shutdownDone was still open")
+	}
+}

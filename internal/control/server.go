@@ -202,11 +202,14 @@ type Server struct {
 	paceInFlight   *paceFlight
 	sysStatusCache companionStatusCache
 
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	stopOnce   sync.Once
-	wg         sync.WaitGroup
-	wsWG       sync.WaitGroup
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
+	stopOnce     sync.Once
+	shutdownDone chan struct{}
+	shutdownMu   sync.Mutex
+	shutdownErr  error
+	wg           sync.WaitGroup
+	wsWG         sync.WaitGroup
 
 	mu                      sync.Mutex
 	wsShuttingDown          bool
@@ -391,6 +394,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		uiHandler:               uiHandler,
 		baseCtx:                 baseCtx,
 		baseCancel:              baseCancel,
+		shutdownDone:            make(chan struct{}),
 		workers:                 make(map[string]*workerConn),
 		runWorker:               make(map[string]string),
 		finalizingRuns:          make(map[string]int),
@@ -521,6 +525,9 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 		return err
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.Shutdown(shutCtx)
 			return nil
 		}
 		return err
@@ -530,6 +537,7 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 // Shutdown closes active worker WebSockets and the HTTP listener cleanly.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() {
+		defer close(s.shutdownDone)
 		s.baseCancel()
 		if s.sseCoalescer != nil {
 			s.sseCoalescer.stop()
@@ -571,21 +579,28 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			case <-ctx.Done():
 			}
 		}
-	})
-	var err error
-	if s.httpServer != nil {
-		if serr := s.httpServer.Shutdown(ctx); serr != nil {
-			err = errors.Join(err, serr, s.httpServer.Close())
+		var err error
+		if s.httpServer != nil {
+			if serr := s.httpServer.Shutdown(ctx); serr != nil {
+				err = errors.Join(err, serr, s.httpServer.Close())
+			}
 		}
-	}
-	s.wsWG.Wait()
-	s.wg.Wait()
-	if s.ephemeralSecrets != nil {
-		s.ephemeralSecrets.close()
-	}
-	if s.telemetry != nil {
-		_ = s.telemetry.Flush(ctx)
-	}
+		s.wsWG.Wait()
+		s.wg.Wait()
+		if s.ephemeralSecrets != nil {
+			s.ephemeralSecrets.close()
+		}
+		if s.telemetry != nil {
+			_ = s.telemetry.Flush(ctx)
+		}
+		s.shutdownMu.Lock()
+		s.shutdownErr = err
+		s.shutdownMu.Unlock()
+	})
+	<-s.shutdownDone
+	s.shutdownMu.Lock()
+	err := s.shutdownErr
+	s.shutdownMu.Unlock()
 	return err
 }
 
@@ -3868,6 +3883,7 @@ func (s *Server) releaseDispatchedLease(runID, workerID, leaseID string) error {
 	}
 	if rok {
 		_ = s.queue.Enqueue(recordToQueuedJob(released))
+		s.publishSessionUpdated(runID, "lease.released")
 		return nil
 	}
 	// ReleaseJobLease returns rok=false without error when cancel_requested finalized the run

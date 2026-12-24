@@ -46,6 +46,9 @@ func BuildCodexArgv(cfg CraftOpenConfig) []string {
 	if strings.TrimSpace(cfg.Model) != "" {
 		argv = append(argv, "-c", "model="+strings.TrimSpace(cfg.Model))
 	}
+	if cfg.ReadOnly {
+		argv = append(argv, "-c", "sandbox_mode=read-only")
+	}
 	return argv
 }
 
@@ -113,17 +116,23 @@ func (h *CodexCraftHarness) Open(ctx context.Context, cfg CraftOpenConfig) (Craf
 
 	cwd := resolveACPCwd(cfg.WorkDir, cfg.Instance)
 
+	sandboxPolicy := "workspace-write"
+	if cfg.ReadOnly {
+		sandboxPolicy = "read-only"
+	}
+
 	var threadResp codexRPCFrame
 	if strings.TrimSpace(cfg.ResumeSessionID) != "" {
-		threadResp, err = s.callRPC(hsCtx, "thread/resume", map[string]any{
+		resumeParams := map[string]any{
 			"threadId": strings.TrimSpace(cfg.ResumeSessionID),
 			"cwd":      cwd,
-		})
-	} else {
-		sandboxPolicy := "workspace-write"
-		if cfg.ReadOnly {
-			sandboxPolicy = "read-only"
+			"sandbox":  sandboxPolicy,
 		}
+		if strings.TrimSpace(cfg.Model) != "" {
+			resumeParams["model"] = strings.TrimSpace(cfg.Model)
+		}
+		threadResp, err = s.callRPC(hsCtx, "thread/resume", resumeParams)
+	} else {
 		params := map[string]any{
 			"cwd":     cwd,
 			"sandbox": sandboxPolicy,
