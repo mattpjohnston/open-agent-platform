@@ -13,9 +13,11 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
+	"github.com/mattpjohnston/open-agent-platform/internal/nativeagent"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 // RepoDetection captures zero-config repository discovery results for oap craft.
@@ -122,10 +124,18 @@ func DetectDefaultVerifyCommand(repoRoot string) string {
 	}
 }
 
+// DefaultRegistry returns a CraftRegistry pre-populated with Tier-1 BYO adapters
+// plus the Go-native Host-Brain / Sandbox-Hands reference harness (--harness native).
+func DefaultRegistry(st store.Store) *harness.CraftRegistry {
+	reg := harness.DefaultCraftRegistry()
+	_ = reg.Register(nativeagent.NewCraftHarness(nativeagent.Config{Store: st}))
+	return reg
+}
+
 // ResolveHarness resolves an explicit harness name or "auto" via reg.AutoDetect.
 func ResolveHarness(ctx context.Context, requested string, reg *harness.CraftRegistry) (harness.CraftHarness, error) {
 	if reg == nil {
-		reg = harness.DefaultCraftRegistry()
+		reg = DefaultRegistry(nil)
 	}
 	name := strings.ToLower(strings.TrimSpace(requested))
 	if name == "" || name == "auto" {

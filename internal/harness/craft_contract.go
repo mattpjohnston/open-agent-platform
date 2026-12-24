@@ -56,22 +56,46 @@ type HarnessInfo struct {
 	Protocols         []string `json:"protocols,omitempty"`
 }
 
+// ContextEditOp represents one host-owned append-only context projection edit.
+type ContextEditOp struct {
+	Op      string `json:"op"`
+	EntryID string `json:"entry_id"`
+	Summary string `json:"summary,omitempty"`
+}
+
+// ContextEditRecorder persists immutable entries and branch-relative context_edit overlays
+// in host SQLite without mutating raw persisted rows, and loads projected branch history
+// when resuming a native Craft session across process restarts.
+type ContextEditRecorder interface {
+	RecordEntry(ctx context.Context, sessionID string, kind domain.CraftEntryKind, payloadJSON string) (string, error)
+	RecordContextEdit(ctx context.Context, sessionID string, op ContextEditOp) (string, error)
+	LoadBranch(ctx context.Context, sessionID string) ([]domain.CraftEntry, error)
+}
+
 // CraftOpenConfig configures opening or resuming a multi-turn Craft session.
 type CraftOpenConfig struct {
-	SessionID       string
-	Mode            domain.CraftTrustMode
-	WorkDir         string
-	Model           string
-	Command         []string
-	Env             []string
-	ResumeSessionID string
-	Runner          sandbox.Runner
-	Instance        *sandbox.Instance
-	Backstop        *security.SecretBackstop
-	Canary          *security.Canary
-	OnPermission    PermissionMediator
-	PermissionMode  string
-	ReadOnly        bool
+	SessionID          string
+	Mode               domain.CraftTrustMode
+	WorkDir            string
+	Model              string
+	Profile            domain.NativeProfile
+	Provider           string
+	ProviderConfigPath string
+	ProxySocket        string
+	ShimBinary         string
+	Placeholder        string
+	MaxCmdTimeout      time.Duration
+	Command            []string
+	Env                []string
+	ResumeSessionID    string
+	Runner             sandbox.Runner
+	Instance           *sandbox.Instance
+	Backstop           *security.SecretBackstop
+	Canary             *security.Canary
+	OnPermission       PermissionMediator
+	ContextEdits       ContextEditRecorder
+	PermissionMode     string
+	ReadOnly           bool
 }
 
 // TurnInput carries one prompt, feedback, or handoff turn into a CraftSessionHandle.

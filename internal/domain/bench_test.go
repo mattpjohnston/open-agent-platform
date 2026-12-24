@@ -79,10 +79,11 @@ func TestBenchRefinementsAndVerdictAggregation(t *testing.T) {
 		}
 	}
 
-	// BenchVariant allows multiline repo patches while blocking NUL/control bytes.
+	// BenchVariant allows multiline repo patches while blocking NUL/control bytes and invalid profiles.
 	vOK := BenchVariant{
 		Name:      "arm-a",
 		Harness:   "exec",
+		Profile:   "frontier",
 		Provider:  "openai",
 		Model:     "gpt-mock",
 		Command:   []string{"echo", "hi"},
@@ -91,6 +92,16 @@ func TestBenchRefinementsAndVerdictAggregation(t *testing.T) {
 	}
 	if err := vOK.Validate(); err != nil {
 		t.Fatalf("valid variant failed: %v", err)
+	}
+	vBadProfileCtrl := vOK
+	vBadProfileCtrl.Profile = "frontier\n"
+	if err := vBadProfileCtrl.Validate(); err == nil {
+		t.Fatal("expected control char in Profile to fail")
+	}
+	vBadProfile := vOK
+	vBadProfile.Profile = "unknown-profile"
+	if err := vBadProfile.Validate(); err == nil {
+		t.Fatal("expected unknown Profile to fail")
 	}
 	vBadPatch := vOK
 	vBadPatch.RepoPatch = "bad\x00patch"

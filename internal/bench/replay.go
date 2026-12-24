@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/gate"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
+	"github.com/mattpjohnston/open-agent-platform/internal/nativeagent"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
@@ -105,6 +107,7 @@ func NewReplayer(cfg ReplayerConfig) (*Replayer, error) {
 	harnesses := cfg.Harnesses
 	if harnesses == nil {
 		harnesses = harness.DefaultRegistry()
+		_ = harnesses.Register(nativeagent.NewAdapter(nativeagent.Config{}))
 	}
 	var gates *gate.Queue
 	if !cfg.SkipGateEnqueue {
@@ -329,7 +332,7 @@ func (r *Replayer) replayVariant(
 	if len(cmdArgv) == 0 {
 		cmdArgv = append([]string(nil), snap.Command...)
 	}
-	if len(cmdArgv) == 0 || strings.TrimSpace(cmdArgv[0]) == "" {
+	if harnessName != "native" && (len(cmdArgv) == 0 || strings.TrimSpace(cmdArgv[0]) == "") {
 		return domain.BenchVariantResult{}, nil, false, security.InvalidInputError("variant command must not be empty")
 	}
 
@@ -441,6 +444,12 @@ func (r *Replayer) replayVariant(
 	}
 	if variant.Model != "" {
 		env = append(env, "OAP_BENCH_MODEL="+variant.Model)
+	}
+	if variant.Profile != "" {
+		env = append(env, "OAP_NATIVE_PROFILE="+variant.Profile)
+	}
+	if harnessName == "native" && strings.TrimSpace(variant.ConfigPath) != "" {
+		env = append(env, "OAP_NATIVE_CONFIG_PATH="+strings.TrimSpace(variant.ConfigPath))
 	}
 	for k, v := range variant.Env {
 		env = append(env, k+"="+v)
@@ -579,6 +588,9 @@ func (r *Replayer) replayVariant(
 	}
 	variantVerdict, needsGate = domain.AggregateVerdicts(scorerResults)
 	usageSummary := finishProxy()
+	if usageSummary == nil {
+		usageSummary = extractUsageFromEvents(events)
+	}
 
 	// Validate non-empty diffs with SecretBackstop before returning; persistence happens
 	// strictly after SaveBenchReport succeeds so failed replays never leave orphaned diffs.
@@ -631,6 +643,37 @@ func (r *Replayer) replayVariant(
 		Scorers:    scorerResults,
 		Summary:    summary,
 	}, verifiedDiff, needsGate, nil
+}
+
+func extractUsageFromEvents(events []domain.Event) *domain.UsageSummary {
+	var total domain.UsageSummary
+	for _, ev := range events {
+		if ev.Type != "usage.summary" || len(ev.Metadata) == 0 {
+			continue
+		}
+		var u domain.UsageSummary
+		if v, err := strconv.Atoi(ev.Metadata["requests"]); err == nil && v > 0 {
+			u.Requests = v
+		}
+		if v, err := strconv.ParseInt(ev.Metadata["input_tokens"], 10, 64); err == nil && v > 0 {
+			u.InputTokens = v
+		}
+		if v, err := strconv.ParseInt(ev.Metadata["output_tokens"], 10, 64); err == nil && v > 0 {
+			u.OutputTokens = v
+		}
+		if v, err := strconv.ParseFloat(ev.Metadata["estimated_usd"], 64); err == nil && v > 0 {
+			u.EstimatedUSD = v
+		}
+		if p := strings.TrimSpace(ev.Metadata["provider"]); p != "" {
+			u.Providers = []string{p}
+		}
+		u.LastModel = strings.TrimSpace(ev.Metadata["model"])
+		total.Add(u)
+	}
+	if total.IsEmpty() {
+		return nil
+	}
+	return &total
 }
 
 func resolveTelemetryUsage(defaultProvider, defaultModel string, u *domain.UsageSummary) (provider, model string, inTok, outTok int64) {

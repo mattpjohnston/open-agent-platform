@@ -264,10 +264,14 @@ func TestMCPProxyHTTPStdioAllowlistsCanarySecretsAndShim(t *testing.T) {
 		t.Fatalf("expected 401 on wrong token, got %d", st)
 	}
 
-	// 2. Stdio tools/list filters out unlisted delete_prod_db tool.
+	// 2. Stdio tools/list filters out unlisted delete_prod_db tool, and /mcp/_search discovers allowlisted tools on demand.
 	st, listBody := callMCP("docs", placeholder, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	if st != http.StatusOK || !strings.Contains(string(listBody), "search_docs") || strings.Contains(string(listBody), "delete_prod_db") {
 		t.Fatalf("unexpected stdio tools/list: st=%d body=%s", st, listBody)
+	}
+	st, searchBody := callMCP("_search", placeholder, map[string]any{"query": "create_ticket"})
+	if st != http.StatusOK || !strings.Contains(string(searchBody), "create_ticket") || strings.Contains(string(searchBody), "drop_tenant") || strings.Contains(string(searchBody), "delete_prod_db") {
+		t.Fatalf("unexpected /mcp/_search response: st=%d body=%s", st, searchBody)
 	}
 
 	// 3. Stdio tools/call succeeds with minimal allowlisted env and ZERO ANTHROPIC_API_KEY.

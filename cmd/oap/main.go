@@ -131,5 +131,9 @@ func run(args []string, out, errOut io.Writer) int {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	args := os.Args[1:]
+	if len(os.Args) > 0 && filepath.Base(os.Args[0]) == "oap-mcp" {
+		args = append([]string{"shim", "mcp"}, args...)
+	}
+	os.Exit(run(args, os.Stdout, os.Stderr))
 }

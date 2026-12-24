@@ -232,6 +232,7 @@ func AggregateVerdicts(results []ScorerResult) (verdict Verdict, routeToHuman bo
 type BenchVariant struct {
 	Name       string            `json:"name" yaml:"name"`
 	Harness    string            `json:"harness,omitempty" yaml:"harness"`
+	Profile    string            `json:"profile,omitempty" yaml:"profile"`
 	Provider   string            `json:"provider,omitempty" yaml:"provider"`
 	Model      string            `json:"model,omitempty" yaml:"model"`
 	Command    []string          `json:"command,omitempty" yaml:"command"`
@@ -245,8 +246,13 @@ func (v BenchVariant) Validate() error {
 	if !isValidEntityID(v.Name) {
 		return errors.New("invalid bench variant name")
 	}
-	if hasASCIIControlChars(v.Harness) || hasASCIIControlChars(v.Provider) || hasASCIIControlChars(v.Model) || hasASCIIControlChars(v.ConfigPath) {
+	if hasASCIIControlChars(v.Harness) || hasASCIIControlChars(v.Profile) || hasASCIIControlChars(v.Provider) || hasASCIIControlChars(v.Model) || hasASCIIControlChars(v.ConfigPath) {
 		return errors.New("bench variant contains control characters")
+	}
+	if strings.TrimSpace(v.Profile) != "" {
+		if _, err := ParseNativeProfile(v.Profile); err != nil {
+			return errors.New("invalid bench variant native profile")
+		}
 	}
 	for _, arg := range v.Command {
 		if hasUnsafeMultilineControlChars(arg) {

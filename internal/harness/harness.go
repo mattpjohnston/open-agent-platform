@@ -81,6 +81,51 @@ type Session struct {
 	stopFn       func(context.Context) error
 }
 
+// ManagedSession lets sibling host-side adapters (such as internal/nativeagent) drive a
+// standard *Session while preserving SecretBackstop redaction, Canary abort, and monotonic seqs.
+type ManagedSession struct {
+	sess *Session
+}
+
+// NewManagedSession creates a *Session paired with its host controller handle.
+func NewManagedSession(cfg StartConfig, cancel context.CancelFunc) (*Session, *ManagedSession) {
+	s := newSession(cfg, cancel)
+	return s, &ManagedSession{sess: s}
+}
+
+// Emit publishes an event through Session's SecretBackstop and Canary guards.
+func (m *ManagedSession) Emit(ev domain.Event) bool {
+	if m == nil || m.sess == nil {
+		return false
+	}
+	return m.sess.emit(ev)
+}
+
+// TriggerCanaryAbort immediately aborts the session on a honey-token canary leak.
+func (m *ManagedSession) TriggerCanaryAbort(err error) {
+	if m == nil || m.sess == nil {
+		return
+	}
+	m.sess.triggerCanaryAbort(err)
+}
+
+// Finish emits session.exited and closes the session event stream.
+func (m *ManagedSession) Finish(code int, runErr error) {
+	if m == nil || m.sess == nil {
+		return
+	}
+	m.sess.finish(code, runErr)
+}
+
+// SetHandlers attaches optional interactive SendInput and Stop callbacks.
+func (m *ManagedSession) SetHandlers(sendFn func(context.Context, string) error, stopFn func(context.Context) error) {
+	if m == nil || m.sess == nil {
+		return
+	}
+	m.sess.sendFn = sendFn
+	m.sess.stopFn = stopFn
+}
+
 func newSession(cfg StartConfig, cancel context.CancelFunc) *Session {
 	backstop := cfg.Backstop
 	if backstop == nil {

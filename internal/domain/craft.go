@@ -210,10 +210,46 @@ func (e CraftHookEvent) Valid() bool {
 	}
 }
 
+// NativeProfile selects the capability-aware prompt and tool surface for --harness native.
+type NativeProfile string
+
+const (
+	// NativeProfileAuto picks frontier for frontier models and assisted for mid/lower-tier models.
+	NativeProfileAuto NativeProfile = "auto"
+	// NativeProfileFrontier exposes minimal 2-tool bash + host-owned context_edit surface.
+	NativeProfileFrontier NativeProfile = "frontier"
+	// NativeProfileAssisted exposes 4-tool read/write/apply_patch/bash + threshold auto-compaction.
+	NativeProfileAssisted NativeProfile = "assisted"
+)
+
+// ParseNativeProfile parses and validates a native profile name (empty defaults to auto).
+func ParseNativeProfile(raw string) (NativeProfile, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return NativeProfileAuto, nil
+	case "frontier":
+		return NativeProfileFrontier, nil
+	case "assisted":
+		return NativeProfileAssisted, nil
+	default:
+		return "", errors.New("invalid native profile")
+	}
+}
+
+// Valid reports whether p is a recognized NativeProfile.
+func (p NativeProfile) Valid() bool {
+	switch p {
+	case NativeProfileAuto, NativeProfileFrontier, NativeProfileAssisted:
+		return true
+	default:
+		return false
+	}
+}
+
 // ValidCraftHarnessName reports whether name is a recognized Craft harness adapter.
 func ValidCraftHarnessName(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "claude", "codex", "pi", "acp", "exec":
+	case "native", "claude", "codex", "pi", "acp", "exec":
 		return true
 	default:
 		return false

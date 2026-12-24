@@ -4,15 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/craft"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
+	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
@@ -526,5 +531,145 @@ exit 2
 	rewoundVal, err := os.ReadFile(filepath.Join(rewoundSess.WorktreePath, "value.txt"))
 	if err != nil || strings.TrimSpace(string(rewoundVal)) != "initial" {
 		t.Fatalf("expected Rewind worktree reset to base commit 'initial', got %q err=%v", string(rewoundVal), err)
+	}
+}
+
+func TestCraftEngineNativeReadOnlyReviewInVaultSandbox(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestGitRepo(t, map[string]string{
+		"value.txt":         "initial\n",
+		"scripts/test-fast": "#!/bin/sh\ngrep -q '^fixed$' value.txt\n",
+	})
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Mock host provider serving the native read-only reviewer: calls read(value.txt), then emits VERDICT: CLEAN.
+	var (
+		revStep    atomic.Int32
+		sawReadOut atomic.Bool
+	)
+	mockProv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if revStep.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{"id": "rev-r1", "function": map[string]string{"name": "read", "arguments": `{"path":"value.txt"}`}}},
+					},
+				}},
+			})
+			return
+		}
+		for _, m := range req.Messages {
+			if m.Role == "tool" && strings.Contains(m.Content, "fixed") {
+				sawReadOut.Store(true)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": "VERDICT: CLEAN"}}},
+		})
+	}))
+	defer mockProv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "oap.yaml")
+	if err := os.WriteFile(cfgPath, []byte("providers:\n  mockrev:\n    kind: openai-compat\n    base_url: "+mockProv.URL+"\n    allow_empty_key: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixScript := filepath.Join(t.TempDir(), "fix.sh")
+	if err := os.WriteFile(fixScript, []byte("#!/bin/sh\necho fixed > value.txt\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyDir, err := os.MkdirTemp("/tmp", "oap-craft-rev-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(proxyDir) }()
+	fakeProxySock := filepath.Join(proxyDir, "proxy.sock")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "unix", fakeProxySock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	direct := &sandbox.DirectRunner{}
+	eng := &craft.Engine{
+		Store:         st,
+		Harnesses:     craft.DefaultRegistry(st),
+		VerifyRunner:  direct,
+		SandboxRunner: direct,
+		StateDir:      t.TempDir(),
+	}
+	out, err := eng.Start(ctx, craft.StartRequest{
+		RepoDir:        repo,
+		Goal:           "fix value.txt and verify native read-only reviewer in VaultSandbox",
+		Mode:           domain.CraftTrustModeVaultSandbox,
+		HarnessName:    "exec",
+		HarnessCommand: []string{fixScript},
+		ReviewHarness:  "native",
+		ReviewModel:    "claude-opus-4-6",
+		Provider:       "mockrev",
+		ConfigPath:     cfgPath,
+		ProxySocket:    fakeProxySock,
+	})
+	if err != nil {
+		t.Fatalf("VaultSandbox native review Start failed: %v", err)
+	}
+	if out.Session.Status != domain.CraftStatusCompleted || out.Review == nil || !out.Review.Clean {
+		t.Fatalf("expected clean native read-only review completion, got status=%s review=%+v", out.Session.Status, out.Review)
+	}
+	if !sawReadOut.Load() {
+		t.Fatal("expected native read-only reviewer to successfully execute read(value.txt) and observe 'fixed'")
+	}
+
+	// Verify cross-family review routing: primary --provider anthropic + --review-model gpt-5
+	// routes the native reviewer to the openai provider in multi-provider oap.yaml!
+	var openaiRevHit atomic.Bool
+	openaiRevSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		openaiRevHit.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "completed",
+			"output": []map[string]any{{
+				"type":    "message",
+				"content": []map[string]any{{"type": "output_text", "text": "VERDICT: CLEAN"}},
+			}},
+		})
+	}))
+	defer openaiRevSrv.Close()
+
+	multiCfgPath := filepath.Join(t.TempDir(), "multi-oap.yaml")
+	multiYAML := "providers:\n  anthropic:\n    kind: anthropic\n    base_url: " + mockProv.URL + "\n    allow_empty_key: true\n  openai:\n    kind: openai\n    base_url: " + openaiRevSrv.URL + "\n    allow_empty_key: true\n"
+	if err := os.WriteFile(multiCfgPath, []byte(multiYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	crossOut, err := eng.Start(ctx, craft.StartRequest{
+		RepoDir:        repo,
+		Goal:           "cross-family native review routing",
+		Mode:           domain.CraftTrustModeVaultSandbox,
+		HarnessName:    "exec",
+		HarnessCommand: []string{fixScript},
+		Provider:       "anthropic",
+		Model:          "claude-sonnet-4-5",
+		ReviewHarness:  "native",
+		ReviewModel:    "gpt-5",
+		ConfigPath:     multiCfgPath,
+		ProxySocket:    fakeProxySock,
+	})
+	if err != nil || crossOut.Session.Status != domain.CraftStatusCompleted || crossOut.Review == nil || !crossOut.Review.Clean {
+		t.Fatalf("cross-family native review failed: status=%s review=%+v err=%v", crossOut.Session.Status, crossOut.Review, err)
+	}
+	if !openaiRevHit.Load() {
+		t.Fatal("expected --review-model gpt-5 to route to openai provider instead of primary anthropic provider")
 	}
 }
