@@ -9,6 +9,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -183,15 +186,144 @@ func (s *Server) lookupSessionTarget(ctx context.Context, sessionID string) (ses
 	return sessionTarget{}, false, nil
 }
 
+type craftEntriesSummary struct {
+	turnCount       int
+	summary         string
+	interactionMode domain.InteractionMode
+	effort          string
+	harness         string
+	harnessAlias    string
+	modelSet        bool
+	model           string
+	snoozeUntil     string
+	updatedAt       time.Time
+	queuedTurns     []domain.QueuedTurnSummary
+}
+
+type runControlMetaSummary struct {
+	interactionMode domain.InteractionMode
+	hasMode         bool
+	effort          string
+	hasEffort       bool
+	harness         string
+	harnessAlias    string
+	hasHarness      bool
+	snoozeUntil     string
+	hasSnooze       bool
+}
+
+func summarizeRunControlEvents(events []domain.Event) runControlMetaSummary {
+	var out runControlMetaSummary
+	for _, ev := range events {
+		if ev.Metadata == nil || ev.Metadata["control_meta"] != "true" {
+			continue
+		}
+		if rawMode, ok := ev.Metadata["oap_interaction_mode"]; ok {
+			if parsed, err := domain.ParseInteractionMode(rawMode); err == nil {
+				out.interactionMode = parsed
+				out.hasMode = true
+			}
+		}
+		if rawEff, ok := ev.Metadata["oap_effort"]; ok {
+			if parsed, err := domain.ParseEffortLevel(rawEff); err == nil {
+				out.effort = parsed
+				out.hasEffort = true
+			}
+		}
+		if rawH, ok := ev.Metadata["oap_harness"]; ok && strings.TrimSpace(rawH) != "" {
+			out.harness = strings.TrimSpace(rawH)
+			out.harnessAlias = strings.TrimSpace(ev.Metadata["oap_harness_alias"])
+			out.hasHarness = true
+		}
+		if rawSU, ok := ev.Metadata["oap_snooze_until"]; ok {
+			out.snoozeUntil = strings.TrimSpace(rawSU)
+			out.hasSnooze = true
+		}
+	}
+	return out
+}
+
+func (s *Server) appendRunControlMetaEvent(ctx context.Context, runID, summary string, meta map[string]string) error {
+	s.steerMu.Lock()
+	s.beginRunEventWrite(runID)
+	defer func() {
+		done := s.endRunEventWrite(runID)
+		s.steerMu.Unlock()
+		if done {
+			s.notifySSE(runID)
+		}
+	}()
+	evMeta := make(map[string]string, len(meta)+1)
+	evMeta["control_meta"] = "true"
+	for k, v := range meta {
+		evMeta[k] = v
+	}
+	return s.appendSequentialEventLocked(ctx, domain.Event{
+		RunID:     runID,
+		Type:      "review",
+		Timestamp: s.now().UTC(),
+		Summary:   summary,
+		Metadata:  evMeta,
+	})
+}
+
+func normalizeSelectableHarness(raw string) (craftHarness, harnessAlias string, ok bool) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	switch norm {
+	case "":
+		return "native", "", true
+	case "agy":
+		return "acp", "agy", true
+	case "opencode":
+		return "acp", "opencode", true
+	default:
+		if domain.ValidCraftHarnessName(norm) {
+			return norm, "", true
+		}
+		return "", "", false
+	}
+}
+
+func resolveEffectiveManualTriage(
+	manual domain.TriageBucket,
+	snoozeUntil string,
+	pendingApprovals, pendingSecrets, pendingGates int,
+	now time.Time,
+) (domain.TriageBucket, string) {
+	if manual != domain.TriageSnoozed {
+		return manual, ""
+	}
+	trimmed := strings.TrimSpace(snoozeUntil)
+	if trimmed == "" {
+		return manual, ""
+	}
+	if pendingApprovals > 0 || pendingSecrets > 0 || pendingGates > 0 {
+		return "", ""
+	}
+	if strings.EqualFold(trimmed, "until_needed") {
+		return manual, "until_needed"
+	}
+	if deadline, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		if !deadline.After(now) {
+			return "", ""
+		}
+		return manual, deadline.UTC().Format(time.RFC3339)
+	}
+	return manual, trimmed
+}
+
 func (s *Server) buildUnifiedSessionFromCraft(
 	cs domain.CraftSession,
 	triage domain.SessionTriageState,
-	pendingApprovals, pendingSecrets, pendingGates, turnCount int,
-	summary string,
+	pendingApprovals, pendingSecrets, pendingGates int,
+	meta craftEntriesSummary,
 ) domain.UnifiedSession {
 	provider := ""
 	if cs.RoutingDecision != nil {
 		provider = cs.RoutingDecision.Selected.Provider
+	}
+	if provider == "" && meta.harnessAlias != "" {
+		provider = meta.harnessAlias
 	}
 	branch := ""
 	if cs.BaseCommit != "" {
@@ -200,34 +332,63 @@ func (s *Server) buildUnifiedSessionFromCraft(
 			branch = branch[:12]
 		}
 	}
-	bucket := domain.DeriveTriageBucket(triage.ManualBucket, string(cs.Status), pendingApprovals, pendingSecrets, pendingGates)
+	effectiveManual, activeSnoozeUntil := resolveEffectiveManualTriage(
+		triage.ManualBucket,
+		meta.snoozeUntil,
+		pendingApprovals,
+		pendingSecrets,
+		pendingGates,
+		s.now().UTC(),
+	)
+	bucket := domain.DeriveTriageBucket(effectiveManual, string(cs.Status), pendingApprovals, pendingSecrets, pendingGates)
+	mode := meta.interactionMode
+	if !mode.Valid() {
+		mode = domain.InteractionModeBuild
+	}
+	effectiveHarness := cs.Harness
+	if meta.harness != "" {
+		effectiveHarness = meta.harness
+	}
+	effectiveModel := cs.Model
+	if meta.modelSet {
+		effectiveModel = meta.model
+	}
+	effectiveUpdatedAt := cs.UpdatedAt
+	if meta.updatedAt.After(effectiveUpdatedAt) {
+		effectiveUpdatedAt = meta.updatedAt
+	}
 	return domain.UnifiedSession{
 		ID:                cs.ID,
 		Kind:              domain.SessionKindCraft,
 		TriageBucket:      bucket,
-		ManualTriage:      triage.ManualBucket,
+		ManualTriage:      effectiveManual,
+		SnoozeUntil:       activeSnoozeUntil,
 		Status:            string(cs.Status),
 		Mode:              domain.RunModeCraft,
+		InteractionMode:   mode,
+		Effort:            meta.effort,
 		TrustMode:         cs.Mode,
 		BillingSource:     cs.BillingSource,
 		Repo:              cs.RepoRoot,
 		Branch:            branch,
 		WorktreePath:      cs.WorktreePath,
-		Harness:           cs.Harness,
-		Model:             cs.Model,
+		Harness:           effectiveHarness,
+		HarnessAlias:      meta.harnessAlias,
+		Model:             effectiveModel,
 		Provider:          provider,
 		RoutingDecision:   cs.RoutingDecision,
-		Summary:           summary,
+		Summary:           meta.summary,
 		PinnedSkills:      append([]string(nil), triage.PinnedSkills...),
+		QueuedTurns:       meta.queuedTurns,
 		PendingApprovals:  pendingApprovals,
 		PendingSecrets:    pendingSecrets,
 		PendingGates:      pendingGates,
-		TurnCount:         turnCount,
+		TurnCount:         meta.turnCount,
 		BaroReportSummary: triage.BaroReport,
 		SourceSessionID:   cs.SourceSessionID,
 		HeadEntryID:       cs.HeadEntryID,
 		CreatedAt:         cs.CreatedAt,
-		UpdatedAt:         cs.UpdatedAt,
+		UpdatedAt:         effectiveUpdatedAt,
 	}
 }
 
@@ -235,6 +396,7 @@ func (s *Server) buildUnifiedSessionFromRun(
 	run domain.Run,
 	triage domain.SessionTriageState,
 	pendingApprovals, pendingSecrets, pendingGates, turnCount int,
+	ctrlMeta runControlMetaSummary,
 ) domain.UnifiedSession {
 	trustMode := domain.CraftTrustModeVaultSandbox
 	billing := trustMode.DefaultBillingSource()
@@ -261,22 +423,58 @@ func (s *Server) buildUnifiedSessionFromRun(
 		}
 	}
 	branch := ""
+	interactionMode := domain.InteractionModeBuild
+	effort := ""
+	harness := run.Harness
+	harnessAlias := ""
+	snoozeUntil := ""
 	if run.Labels != nil {
 		branch = run.Labels["branch"]
+		if parsed, err := domain.ParseInteractionMode(run.Labels["oap_interaction_mode"]); err == nil {
+			interactionMode = parsed
+		}
+		effort = run.Labels["oap_effort"]
+		harnessAlias = run.Labels["oap_harness_alias"]
+		snoozeUntil = run.Labels["oap_snooze_until"]
 	}
-	bucket := domain.DeriveTriageBucket(triage.ManualBucket, string(run.Status), pendingApprovals, pendingSecrets, pendingGates)
+	if ctrlMeta.hasMode {
+		interactionMode = ctrlMeta.interactionMode
+	}
+	if ctrlMeta.hasEffort {
+		effort = ctrlMeta.effort
+	}
+	if ctrlMeta.hasHarness {
+		harness = ctrlMeta.harness
+		harnessAlias = ctrlMeta.harnessAlias
+	}
+	if ctrlMeta.hasSnooze {
+		snoozeUntil = ctrlMeta.snoozeUntil
+	}
+	effectiveManual, activeSnoozeUntil := resolveEffectiveManualTriage(
+		triage.ManualBucket,
+		snoozeUntil,
+		pendingApprovals,
+		pendingSecrets,
+		pendingGates,
+		s.now().UTC(),
+	)
+	bucket := domain.DeriveTriageBucket(effectiveManual, string(run.Status), pendingApprovals, pendingSecrets, pendingGates)
 	return domain.UnifiedSession{
 		ID:                run.ID,
 		Kind:              domain.SessionKindRun,
 		TriageBucket:      bucket,
-		ManualTriage:      triage.ManualBucket,
+		ManualTriage:      effectiveManual,
+		SnoozeUntil:       activeSnoozeUntil,
 		Status:            string(run.Status),
 		Mode:              run.Mode,
+		InteractionMode:   interactionMode,
+		Effort:            effort,
 		TrustMode:         trustMode,
 		BillingSource:     billing,
 		Repo:              run.Repo,
 		Branch:            branch,
-		Harness:           run.Harness,
+		Harness:           harness,
+		HarnessAlias:      harnessAlias,
 		Model:             model,
 		Provider:          provider,
 		RoutingDecision:   run.RoutingDecision,
@@ -294,25 +492,193 @@ func (s *Server) buildUnifiedSessionFromRun(
 	}
 }
 
-func summarizeCraftEntries(entries []domain.CraftEntry) (turnCount int, summary string) {
+func summarizeCraftEntries(entries []domain.CraftEntry) craftEntriesSummary {
+	out := craftEntriesSummary{
+		interactionMode: domain.InteractionModeBuild,
+	}
+	var queuedOrder []string
+	queuedByID := make(map[string]domain.QueuedTurnSummary)
+
 	for _, e := range entries {
 		if e.Kind == domain.CraftEntryUser {
-			turnCount++
+			out.turnCount++
 		}
 		var payload map[string]any
-		if err := json.Unmarshal([]byte(e.PayloadJSON), &payload); err == nil {
+		if err := json.Unmarshal([]byte(e.PayloadJSON), &payload); err != nil || payload == nil {
+			continue
+		}
+		if e.CreatedAt.After(out.updatedAt) {
+			out.updatedAt = e.CreatedAt
+		}
+		if rawMode, ok := payload["interaction_mode"].(string); ok {
+			if parsed, perr := domain.ParseInteractionMode(rawMode); perr == nil {
+				out.interactionMode = parsed
+			}
+		}
+		if rawEff, ok := payload["effort"].(string); ok {
+			if parsed, perr := domain.ParseEffortLevel(rawEff); perr == nil {
+				out.effort = parsed
+			}
+		}
+		if rawHarness, ok := payload["harness"].(string); ok && strings.TrimSpace(rawHarness) != "" {
+			out.harness = strings.TrimSpace(rawHarness)
+		}
+		if rawAlias, ok := payload["harness_alias"].(string); ok {
+			out.harnessAlias = strings.TrimSpace(rawAlias)
+		}
+		if rawModel, ok := payload["model"].(string); ok {
+			out.model = strings.TrimSpace(rawModel)
+			out.modelSet = true
+		}
+		if rawSnooze, ok := payload["snooze_until"].(string); ok {
+			out.snoozeUntil = strings.TrimSpace(rawSnooze)
+		}
+		if deliv, _ := payload["delivery"].(string); deliv == "queue" && e.Kind == domain.CraftEntryUser {
+			txt, _ := payload["text"].(string)
+			queuedByID[e.ID] = domain.QueuedTurnSummary{
+				ID:        e.ID,
+				Content:   strings.TrimSpace(txt),
+				CreatedAt: e.CreatedAt,
+			}
+			queuedOrder = append(queuedOrder, e.ID)
+		}
+		if qAction, _ := payload["queue_action"].(string); qAction != "" {
+			targetID, _ := payload["target_entry_id"].(string)
+			switch qAction {
+			case "steer", "cancel":
+				delete(queuedByID, targetID)
+			case "edit":
+				if cur, exists := queuedByID[targetID]; exists {
+					if nextText, _ := payload["text"].(string); strings.TrimSpace(nextText) != "" {
+						cur.Content = strings.TrimSpace(nextText)
+						queuedByID[targetID] = cur
+					}
+				}
+			}
+		}
+		isControlMeta, _ := payload["control_meta"].(bool)
+		if !isControlMeta {
 			for _, key := range []string{"text", "summary", "content"} {
 				if v, ok := payload[key].(string); ok && strings.TrimSpace(v) != "" {
-					summary = strings.TrimSpace(v)
-					if len(summary) > 160 {
-						summary = summary[:160]
+					sum := strings.TrimSpace(v)
+					if len(sum) > 160 {
+						sum = sum[:160]
 					}
+					out.summary = sum
 					break
 				}
 			}
 		}
 	}
-	return turnCount, summary
+
+	for _, id := range queuedOrder {
+		if q, ok := queuedByID[id]; ok {
+			out.queuedTurns = append(out.queuedTurns, q)
+		}
+	}
+	return out
+}
+
+func (s *Server) computeSessionTriageCounts(ctx context.Context) (map[string]int, error) {
+	all, counts, err := s.listAllUnifiedSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	_ = all
+	return counts, nil
+}
+
+func (s *Server) listAllUnifiedSessions(ctx context.Context) ([]domain.UnifiedSession, map[string]int, error) {
+	crafts, err := s.store.ListCraftSessions(ctx, 200)
+	if err != nil {
+		return nil, nil, err
+	}
+	runs, err := s.store.ListRuns(ctx, 200)
+	if err != nil {
+		return nil, nil, err
+	}
+	triages, err := s.store.ListSessionTriages(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	allPerms, err := s.store.ListToolPermissions(ctx, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	pendingPermsBySess := make(map[string]int)
+	for _, p := range allPerms {
+		if p.Decision == domain.ToolPermissionPending {
+			pendingPermsBySess[p.SessionID]++
+		}
+	}
+	allSecrets, err := s.store.ListSecretPrompts(ctx, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	pendingSecretsBySess := make(map[string]int)
+	for _, sp := range allSecrets {
+		if sp.Status == domain.SecretPromptPending {
+			pendingSecretsBySess[sp.SessionID]++
+		}
+	}
+	pendingGatesList, err := s.store.ListGates(ctx, store.GateFilter{Decision: domain.GateDecisionPending})
+	if err != nil {
+		return nil, nil, err
+	}
+	pendingGatesBySess := make(map[string]int)
+	for _, g := range pendingGatesList {
+		pendingGatesBySess[g.RunID]++
+	}
+
+	seenID := make(map[string]bool, len(crafts))
+	all := make([]domain.UnifiedSession, 0, len(crafts)+len(runs))
+	for _, cs := range crafts {
+		seenID[cs.ID] = true
+		entries, _ := s.store.ListCraftEntries(ctx, cs.ID)
+		meta := summarizeCraftEntries(entries)
+		all = append(all, s.buildUnifiedSessionFromCraft(
+			cs,
+			triages[cs.ID],
+			pendingPermsBySess[cs.ID],
+			pendingSecretsBySess[cs.ID],
+			pendingGatesBySess[cs.ID],
+			meta,
+		))
+	}
+	for _, run := range runs {
+		if seenID[run.ID] {
+			continue
+		}
+		runEvents, _ := s.store.ListEvents(ctx, run.ID, 0)
+		all = append(all, s.buildUnifiedSessionFromRun(
+			run,
+			triages[run.ID],
+			pendingPermsBySess[run.ID],
+			pendingSecretsBySess[run.ID],
+			pendingGatesBySess[run.ID],
+			1,
+			summarizeRunControlEvents(runEvents),
+		))
+	}
+
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].UpdatedAt.Equal(all[j].UpdatedAt) {
+			return all[i].UpdatedAt.After(all[j].UpdatedAt)
+		}
+		return all[i].ID > all[j].ID
+	})
+
+	counts := map[string]int{
+		string(domain.TriageNeedsApproval): 0,
+		string(domain.TriageWorking):       0,
+		string(domain.TriageVerified):      0,
+		string(domain.TriageSnoozed):       0,
+		string(domain.TriageArchived):      0,
+	}
+	for _, sess := range all {
+		counts[string(sess.TriageBucket)]++
+	}
+	return all, counts, nil
 }
 
 func (s *Server) assembleUnifiedSession(ctx context.Context, target sessionTarget) (domain.UnifiedSession, error) {
@@ -359,14 +725,26 @@ func (s *Server) assembleUnifiedSession(ctx context.Context, target sessionTarge
 		if eerr != nil {
 			return domain.UnifiedSession{}, eerr
 		}
-		turns, summary := summarizeCraftEntries(entries)
-		return s.buildUnifiedSessionFromCraft(*target.craft, triage, pendingApprovals, pendingSecrets, pendingGates, turns, summary), nil
+		meta := summarizeCraftEntries(entries)
+		return s.buildUnifiedSessionFromCraft(*target.craft, triage, pendingApprovals, pendingSecrets, pendingGates, meta), nil
 	case domain.SessionKindRun:
 		steers, serr := s.store.ListSteer(ctx, id, 0)
 		if serr != nil {
 			return domain.UnifiedSession{}, serr
 		}
-		return s.buildUnifiedSessionFromRun(*target.run, triage, pendingApprovals, pendingSecrets, pendingGates, 1+len(steers)), nil
+		runEvents, eerr := s.store.ListEvents(ctx, id, 0)
+		if eerr != nil {
+			return domain.UnifiedSession{}, eerr
+		}
+		return s.buildUnifiedSessionFromRun(
+			*target.run,
+			triage,
+			pendingApprovals,
+			pendingSecrets,
+			pendingGates,
+			1+len(steers),
+			summarizeRunControlEvents(runEvents),
+		), nil
 	default:
 		return domain.UnifiedSession{}, security.InvalidInputError("unsupported session kind")
 	}
@@ -381,105 +759,18 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	searchQuery := strings.ToLower(strings.TrimSpace(q.Get("q")))
 
-	crafts, err := s.store.ListCraftSessions(r.Context(), 200)
+	all, counts, err := s.listAllUnifiedSessions(r.Context())
 	if err != nil {
 		writeBoundaryError(w, err)
 		return
-	}
-	runs, err := s.store.ListRuns(r.Context(), 200)
-	if err != nil {
-		writeBoundaryError(w, err)
-		return
-	}
-	triages, err := s.store.ListSessionTriages(r.Context())
-	if err != nil {
-		writeBoundaryError(w, err)
-		return
-	}
-	allPerms, err := s.store.ListToolPermissions(r.Context(), "")
-	if err != nil {
-		writeBoundaryError(w, err)
-		return
-	}
-	pendingPermsBySess := make(map[string]int)
-	for _, p := range allPerms {
-		if p.Decision == domain.ToolPermissionPending {
-			pendingPermsBySess[p.SessionID]++
-		}
-	}
-	allSecrets, err := s.store.ListSecretPrompts(r.Context(), "")
-	if err != nil {
-		writeBoundaryError(w, err)
-		return
-	}
-	pendingSecretsBySess := make(map[string]int)
-	for _, sp := range allSecrets {
-		if sp.Status == domain.SecretPromptPending {
-			pendingSecretsBySess[sp.SessionID]++
-		}
-	}
-	pendingGatesList, err := s.store.ListGates(r.Context(), store.GateFilter{Decision: domain.GateDecisionPending})
-	if err != nil {
-		writeBoundaryError(w, err)
-		return
-	}
-	pendingGatesBySess := make(map[string]int)
-	for _, g := range pendingGatesList {
-		pendingGatesBySess[g.RunID]++
-	}
-
-	seenID := make(map[string]bool, len(crafts))
-	all := make([]domain.UnifiedSession, 0, len(crafts)+len(runs))
-	for _, cs := range crafts {
-		seenID[cs.ID] = true
-		entries, _ := s.store.ListCraftEntries(r.Context(), cs.ID)
-		turns, summary := summarizeCraftEntries(entries)
-		all = append(all, s.buildUnifiedSessionFromCraft(
-			cs,
-			triages[cs.ID],
-			pendingPermsBySess[cs.ID],
-			pendingSecretsBySess[cs.ID],
-			pendingGatesBySess[cs.ID],
-			turns,
-			summary,
-		))
-	}
-	for _, run := range runs {
-		if seenID[run.ID] {
-			continue
-		}
-		all = append(all, s.buildUnifiedSessionFromRun(
-			run,
-			triages[run.ID],
-			pendingPermsBySess[run.ID],
-			pendingSecretsBySess[run.ID],
-			pendingGatesBySess[run.ID],
-			1,
-		))
-	}
-
-	sort.Slice(all, func(i, j int) bool {
-		if !all[i].UpdatedAt.Equal(all[j].UpdatedAt) {
-			return all[i].UpdatedAt.After(all[j].UpdatedAt)
-		}
-		return all[i].ID > all[j].ID
-	})
-
-	counts := map[string]int{
-		string(domain.TriageNeedsApproval): 0,
-		string(domain.TriageWorking):       0,
-		string(domain.TriageVerified):      0,
-		string(domain.TriageSnoozed):       0,
-		string(domain.TriageArchived):      0,
 	}
 	filtered := make([]domain.UnifiedSession, 0, len(all))
 	for _, sess := range all {
-		counts[string(sess.TriageBucket)]++
 		if bucketFilter != "" && string(sess.TriageBucket) != bucketFilter {
 			continue
 		}
 		if searchQuery != "" {
-			hay := strings.ToLower(sess.ID + " " + sess.Repo + " " + sess.Harness + " " + sess.Model + " " + sess.Summary + " " + strings.Join(sess.PinnedSkills, " "))
+			hay := strings.ToLower(sess.ID + " " + sess.Repo + " " + sess.Harness + " " + sess.HarnessAlias + " " + sess.Model + " " + sess.Summary + " " + strings.Join(sess.PinnedSkills, " "))
 			if !strings.Contains(hay, searchQuery) {
 				continue
 			}
@@ -505,6 +796,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Prompt          string   `json:"prompt,omitempty"`
 		Harness         string   `json:"harness,omitempty"`
 		Model           string   `json:"model,omitempty"`
+		Effort          string   `json:"effort,omitempty"`
+		InteractionMode string   `json:"interaction_mode,omitempty"`
 		Role            string   `json:"role,omitempty"`
 		TrustMode       string   `json:"trust_mode,omitempty"`
 		WorktreeIsolate bool     `json:"worktree_isolate,omitempty"`
@@ -521,7 +814,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "session repo must not be empty")
 		return
 	}
-	if err := s.checkStringsBackstop(repo, req.Branch, req.BaseCommit, req.Prompt, req.Harness, req.Model, req.Role); err != nil {
+	if err := s.checkStringsBackstop(repo, req.Branch, req.BaseCommit, req.Prompt, req.Harness, req.Model, req.Effort, req.InteractionMode, req.Role); err != nil {
 		writeBoundaryError(w, err)
 		return
 	}
@@ -530,6 +823,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			writeBoundaryError(w, err)
 			return
 		}
+	}
+
+	interactionMode, err := domain.ParseInteractionMode(req.InteractionMode)
+	if err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid interaction_mode")
+		return
+	}
+	effort, err := domain.ParseEffortLevel(req.Effort)
+	if err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid effort level")
+		return
 	}
 
 	kind := domain.SessionKindCraft
@@ -577,6 +881,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			writeBoundaryError(w, err)
 			return
 		}
+		s.publishSessionUpdated(runs[0].ID, "created")
 		s.recordAudit(runs[0].ID, actor, "control.sessions.create", "allow", "run")
 		writeControlJSON(w, http.StatusCreated, unified)
 		return
@@ -587,18 +892,27 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid trust_mode")
 		return
 	}
-	harnessName := strings.ToLower(strings.TrimSpace(req.Harness))
+	rawHarness := strings.ToLower(strings.TrimSpace(req.Harness))
+	harnessName, harnessAlias, okHarness := normalizeSelectableHarness(rawHarness)
+	if !okHarness {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid craft harness")
+		return
+	}
 	modelName := strings.TrimSpace(req.Model)
 	billing := trustMode.DefaultBillingSource()
 	var routingDec *domain.RoutingDecision
 
 	if role := strings.TrimSpace(req.Role); role != "" {
 		paceSnap := s.readCachedPace(r.Context(), false)
+		manualHarness := ""
+		if rawHarness != "" {
+			manualHarness = harnessName
+		}
 		dec, rerr := s.router.Resolve(r.Context(), routing.ResolveRequest{
 			Role:          role,
 			Mode:          domain.RunModeCraft,
 			TrustMode:     trustMode,
-			ManualHarness: harnessName,
+			ManualHarness: manualHarness,
 			PaceSnapshot:  &paceSnap,
 		})
 		if rerr != nil {
@@ -607,7 +921,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 		decCopy := dec
 		routingDec = &decCopy
-		if harnessName == "" {
+		if rawHarness == "" {
 			harnessName = dec.Selected.Harness
 		}
 		if modelName == "" {
@@ -616,13 +930,6 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		if dec.Selected.BillingSource != "" {
 			billing = dec.Selected.BillingSource
 		}
-	}
-	if harnessName == "" {
-		harnessName = "native"
-	}
-	if !domain.ValidCraftHarnessName(harnessName) {
-		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid craft harness")
-		return
 	}
 
 	sessionID, err := randomHexID("craft-")
@@ -667,11 +974,19 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			writeBoundaryError(w, idErr)
 			return
 		}
-		payloadRaw, _ := json.Marshal(map[string]any{
-			"text":     prompt,
-			"author":   actor,
-			"delivery": "initial",
-		})
+		initPayload := map[string]any{
+			"text":             prompt,
+			"author":           actor,
+			"delivery":         "initial",
+			"interaction_mode": string(interactionMode),
+		}
+		if effort != "" {
+			initPayload["effort"] = effort
+		}
+		if harnessAlias != "" {
+			initPayload["harness_alias"] = harnessAlias
+		}
+		payloadRaw, _ := json.Marshal(initPayload)
 		appended, aerr := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
 			ID:          entryID,
 			SessionID:   sessionID,
@@ -684,6 +999,32 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cs.HeadEntryID = appended.ID
+	} else if interactionMode != domain.InteractionModeBuild || effort != "" || harnessAlias != "" {
+		entryID, idErr := randomHexID("ce-")
+		if idErr == nil {
+			metaPayload := map[string]any{
+				"control_meta":     true,
+				"interaction_mode": string(interactionMode),
+				"text":             "Session initialized",
+				"author":           actor,
+			}
+			if effort != "" {
+				metaPayload["effort"] = effort
+			}
+			if harnessAlias != "" {
+				metaPayload["harness_alias"] = harnessAlias
+			}
+			payloadRaw, _ := json.Marshal(metaPayload)
+			if appended, aerr := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
+				ID:          entryID,
+				SessionID:   sessionID,
+				Kind:        domain.CraftEntryReview,
+				PayloadJSON: string(payloadRaw),
+				CreatedAt:   now,
+			}); aerr == nil {
+				cs.HeadEntryID = appended.ID
+			}
+		}
 	}
 
 	if len(req.PinnedSkills) > 0 {
@@ -703,6 +1044,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.notifySSE(sessionID)
+	s.publishSessionUpdated(sessionID, "created")
 	s.recordAudit(sessionID, actor, "control.sessions.create", "allow", string(trustMode))
 	writeControlJSON(w, http.StatusCreated, unified)
 }
@@ -907,10 +1249,17 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	wakeCh := s.subscribeSSEWake(sessionID)
 	defer s.unsubscribeSSEWake(sessionID, wakeCh)
+	sub, okSub := s.sseHub.subscribeSession(sessionID)
+	if !okSub {
+		writeControlError(w, http.StatusServiceUnavailable, "server_shutting_down", "control server shutting down")
+		return
+	}
+	defer s.sseHub.unsubscribeSession(sessionID, sub)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
 	lastSent := afterSeq
@@ -920,11 +1269,11 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		for _, ev := range events {
-			raw, merr := json.Marshal(ev)
+			frame, merr := formatSSEFrame(ev.Seq, ev)
 			if merr != nil {
 				return false
 			}
-			if _, werr := io.WriteString(w, "id: "+strconv.FormatInt(ev.Seq, 10)+"\nevent: oap-event\ndata: "+string(raw)+"\n\n"); werr != nil {
+			if _, werr := io.WriteString(w, frame); werr != nil {
 				return false
 			}
 			lastSent = ev.Seq
@@ -937,16 +1286,45 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	keepalive := time.NewTicker(s.sseHub.keepaliveInterval)
+	defer keepalive.Stop()
+
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-s.baseCtx.Done():
 			return
+		case <-sub.done:
+			return
+		case frame := <-sub.ch:
+			if frame.seq > 0 && frame.seq <= lastSent {
+				continue
+			}
+			// Guard against sequence gaps caused by concurrent appends or non-hub entries
+			// (such as triage updates): catch up sequentially from SQLite so no seq is skipped.
+			if frame.seq > 0 && frame.seq > lastSent+1 {
+				if !writeBatch() {
+					return
+				}
+				continue
+			}
+			if _, werr := io.WriteString(w, frame.raw); werr != nil {
+				return
+			}
+			if frame.seq > lastSent {
+				lastSent = frame.seq
+			}
+			flusher.Flush()
 		case <-wakeCh:
 			if !writeBatch() {
 				return
 			}
+		case <-keepalive.C:
+			if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
+				return
+			}
+			flusher.Flush()
 		}
 	}
 }
@@ -1035,9 +1413,30 @@ func (s *Server) handleSessionDiff(w http.ResponseWriter, r *http.Request) {
 		selectedPatch string
 		excludedDrift []string
 	)
+	conflictResolved := make(map[string]bool)
+	if target.kind == domain.SessionKindCraft {
+		if gitDir := resolveLocalGitDir(target.craft.WorktreePath, target.craft.RepoRoot); gitDir != "" {
+			for p := range inspectRemergeAuthoredPaths(r.Context(), gitDir, baseCommit) {
+				conflictResolved[p] = true
+			}
+		}
+	}
+	if target.kind == domain.SessionKindRun && target.run.Labels != nil {
+		if rawResolved := strings.TrimSpace(target.run.Labels["conflict_resolved_files"]); rawResolved != "" {
+			for _, p := range strings.Split(rawResolved, ",") {
+				if trimmed := strings.TrimSpace(p); trimmed != "" {
+					conflictResolved[trimmed] = true
+				}
+			}
+		}
+	}
 	switch scope {
 	case domain.DiffScopeTurn:
-		selectedPatch, excludedDrift = domain.FilterTurnOnlyPatch(fullPatch, baselinePatch, driftPaths)
+		if len(conflictResolved) > 0 {
+			selectedPatch, excludedDrift = domain.FilterTurnOnlyPatchWithConflicts(fullPatch, baselinePatch, driftPaths, conflictResolved)
+		} else {
+			selectedPatch, excludedDrift = domain.FilterTurnOnlyPatch(fullPatch, baselinePatch, driftPaths)
+		}
 	case domain.DiffScopeUncommitted:
 		selectedPatch = uncommitted
 	case domain.DiffScopeBranch:
@@ -1258,7 +1657,9 @@ func (s *Server) handleSessionTurn(w http.ResponseWriter, r *http.Request) {
 			writeBoundaryError(w, aerr)
 			return
 		}
+		s.sseHub.publishSession(sessionID, entry.Seq, craftEntryToEvent(entry))
 		s.notifySSE(sessionID)
+		s.publishSessionUpdated(sessionID, "turn")
 		s.recordAudit(sessionID, actor, "control.sessions.turn", "allow", delivery)
 		writeControlJSON(w, http.StatusCreated, map[string]any{
 			"entry":                entry,
@@ -1287,6 +1688,7 @@ func (s *Server) handleSessionTurn(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		s.publishSessionUpdated(sessionID, "turn")
 		s.recordAudit(sessionID, actor, "control.sessions.turn", "allow", auditDetail)
 		writeControlJSON(w, http.StatusCreated, map[string]any{
 			"steer":                msg,
@@ -1340,10 +1742,24 @@ func (s *Server) handleSessionTriage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Bucket       *string   `json:"bucket,omitempty"`
 		PinnedSkills *[]string `json:"pinned_skills,omitempty"`
+		SnoozeUntil  *string   `json:"snooze_until,omitempty"`
 	}
 	if err := readJSONBody(w, r, &req); err != nil {
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed triage update request")
 		return
+	}
+	if req.SnoozeUntil != nil {
+		rawSU := strings.TrimSpace(*req.SnoozeUntil)
+		if err := s.checkStringsBackstop(rawSU); err != nil {
+			writeBoundaryError(w, err)
+			return
+		}
+		if rawSU != "" && !strings.EqualFold(rawSU, "until_needed") {
+			if _, perr := time.Parse(time.RFC3339, rawSU); perr != nil {
+				writeControlError(w, http.StatusBadRequest, "invalid_input", "snooze_until must be RFC3339 timestamp or until_needed")
+				return
+			}
+		}
 	}
 
 	var manualBucket *domain.TriageBucket
@@ -1355,9 +1771,51 @@ func (s *Server) handleSessionTriage(w http.ResponseWriter, r *http.Request) {
 		}
 		manualBucket = &parsed
 	}
-	if _, err := s.store.UpdateSessionTriageFields(r.Context(), sessionID, manualBucket, req.PinnedSkills, s.now().UTC()); err != nil {
+	now := s.now().UTC()
+	if _, err := s.store.UpdateSessionTriageFields(r.Context(), sessionID, manualBucket, req.PinnedSkills, now); err != nil {
 		writeBoundaryError(w, err)
 		return
+	}
+	if req.SnoozeUntil != nil || (manualBucket != nil && *manualBucket != domain.TriageSnoozed) {
+		suVal := ""
+		if req.SnoozeUntil != nil {
+			suVal = strings.TrimSpace(*req.SnoozeUntil)
+		}
+		switch target.kind {
+		case domain.SessionKindCraft:
+			entryID, idErr := randomHexID("ce-")
+			if idErr != nil {
+				writeBoundaryError(w, idErr)
+				return
+			}
+			payloadRaw, _ := json.Marshal(map[string]any{
+				"control_meta": true,
+				"snooze_until": suVal,
+				"text":         "Updated triage snooze schedule",
+				"author":       auditActorForRequest(r),
+			})
+			appended, aerr := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
+				ID:          entryID,
+				SessionID:   sessionID,
+				Kind:        domain.CraftEntryReview,
+				PayloadJSON: string(payloadRaw),
+				CreatedAt:   now,
+			})
+			if aerr != nil {
+				writeBoundaryError(w, aerr)
+				return
+			}
+			s.sseHub.publishSession(sessionID, appended.Seq, craftEntryToEvent(appended))
+		case domain.SessionKindRun:
+			// Persist snooze_until via append-only run control event so terminal runs
+			// (failed/blocked/succeeded) and active runs never fail UpdateRun or clobber telemetry.
+			if aerr := s.appendRunControlMetaEvent(r.Context(), sessionID, "Updated triage snooze schedule", map[string]string{
+				"oap_snooze_until": suVal,
+			}); aerr != nil {
+				writeBoundaryError(w, aerr)
+				return
+			}
+		}
 	}
 	unified, err := s.assembleUnifiedSession(r.Context(), target)
 	if err != nil {
@@ -1365,6 +1823,7 @@ func (s *Server) handleSessionTriage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.notifySSE(sessionID)
+	s.publishSessionUpdated(sessionID, "triage")
 	s.recordAudit(sessionID, auditActorForRequest(r), "control.sessions.triage", "allow", string(unified.TriageBucket))
 	writeControlJSON(w, http.StatusOK, unified)
 }
@@ -1479,6 +1938,7 @@ func (s *Server) handleCreateSessionPermission(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.notifySSE(sessionID)
+	s.publishSessionUpdated(sessionID, "permission.created")
 	s.recordAudit(sessionID, auditActorForRequest(r), "control.sessions.permission.create", "allow", rec.ID)
 	writeControlJSON(w, http.StatusCreated, rec)
 }
@@ -1519,17 +1979,20 @@ func (s *Server) handleResolveSessionPermission(w http.ResponseWriter, r *http.R
 				"status":    string(decision),
 				"author":    actor,
 			})
-			_, _ = s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
+			if appended, aerr := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
 				ID:          entryID,
 				SessionID:   sessionID,
 				Kind:        domain.CraftEntryReview,
 				PayloadJSON: string(payloadRaw),
 				CreatedAt:   now,
-			})
+			}); aerr == nil {
+				s.sseHub.publishSession(sessionID, appended.Seq, craftEntryToEvent(appended))
+			}
 		}
 	}
 
 	s.notifySSE(sessionID)
+	s.publishServerRequestResolved(sessionID, "permission", permID, string(decision), actor)
 	s.recordAudit(sessionID, actor, "control.sessions.permission."+string(decision), "allow", permID)
 	writeControlJSON(w, http.StatusOK, resolved)
 }
@@ -1569,6 +2032,7 @@ func (s *Server) handleCreateSessionSecretPrompt(w http.ResponseWriter, r *http.
 		return
 	}
 	s.notifySSE(sessionID)
+	s.publishSessionUpdated(sessionID, "secret.created")
 	s.recordAudit(sessionID, auditActorForRequest(r), "control.sessions.secret.create", "allow", rec.ID)
 	writeControlJSON(w, http.StatusCreated, rec)
 }
@@ -1610,6 +2074,7 @@ func (s *Server) handleResolveSessionSecret(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		s.notifySSE(sessionID)
+		s.publishServerRequestResolved(sessionID, "secret", secretID, string(resolved.Status), actor)
 		s.recordAudit(sessionID, actor, "control.sessions.secret.cancel", "allow", secretID)
 		writeControlJSON(w, http.StatusOK, map[string]any{
 			"id":                   resolved.ID,
@@ -1651,6 +2116,7 @@ func (s *Server) handleResolveSessionSecret(w http.ResponseWriter, r *http.Reque
 	}
 
 	s.notifySSE(sessionID)
+	s.publishServerRequestResolved(sessionID, "secret", resolved.ID, string(resolved.Status), actor)
 	s.recordAudit(sessionID, actor, "control.sessions.secret.provide", "allow", resolved.ID)
 	writeControlJSON(w, http.StatusOK, map[string]any{
 		"id":                   resolved.ID,
@@ -1686,10 +2152,17 @@ func (s *Server) handleSessionHandoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	newHarness := strings.ToLower(strings.TrimSpace(req.Harness))
-	if newHarness != "" && !domain.ValidCraftHarnessName(newHarness) {
-		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid target harness for handoff")
-		return
+	rawNewHarness := strings.ToLower(strings.TrimSpace(req.Harness))
+	newHarness := ""
+	newHarnessAlias := ""
+	if rawNewHarness != "" {
+		normH, alias, okH := normalizeSelectableHarness(rawNewHarness)
+		if !okH {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid target harness for handoff")
+			return
+		}
+		newHarness = normH
+		newHarnessAlias = alias
 	}
 
 	now := s.now().UTC()
@@ -1787,13 +2260,17 @@ func (s *Server) handleSessionHandoff(w http.ResponseWriter, r *http.Request) {
 		writeBoundaryError(w, err)
 		return
 	}
-	payloadRaw, _ := json.Marshal(map[string]any{
+	hoPayload := map[string]any{
 		"text":           handoffSummary,
 		"source_session": sessionID,
 		"target_harness": child.Harness,
 		"target_model":   child.Model,
 		"author":         actor,
-	})
+	}
+	if newHarnessAlias != "" {
+		hoPayload["harness_alias"] = newHarnessAlias
+	}
+	payloadRaw, _ := json.Marshal(hoPayload)
 	appended, err := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
 		ID:          entryID,
 		SessionID:   child.ID,
@@ -1814,6 +2291,7 @@ func (s *Server) handleSessionHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	s.notifySSE(sessionID)
 	s.notifySSE(child.ID)
+	s.publishSessionUpdated(child.ID, "handoff")
 	s.recordAudit(child.ID, actor, "control.sessions.handoff", "allow", sessionID)
 	writeControlJSON(w, http.StatusCreated, unified)
 }
@@ -2201,4 +2679,1115 @@ func (s *Server) checkStringsBackstop(values ...string) error {
 		}
 	}
 	return nil
+}
+
+func (s *Server) handleSessionConfig(w http.ResponseWriter, r *http.Request) {
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	target, found, err := s.lookupSessionTarget(r.Context(), sessionID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "session not found")
+		return
+	}
+
+	var req struct {
+		InteractionMode *string `json:"interaction_mode,omitempty"`
+		Harness         *string `json:"harness,omitempty"`
+		Model           *string `json:"model,omitempty"`
+		Effort          *string `json:"effort,omitempty"`
+		TrustMode       *string `json:"trust_mode,omitempty"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed session config request")
+		return
+	}
+
+	var toCheck []string
+	if req.InteractionMode != nil {
+		toCheck = append(toCheck, *req.InteractionMode)
+	}
+	if req.Harness != nil {
+		toCheck = append(toCheck, *req.Harness)
+	}
+	if req.Model != nil {
+		toCheck = append(toCheck, *req.Model)
+	}
+	if req.Effort != nil {
+		toCheck = append(toCheck, *req.Effort)
+	}
+	if req.TrustMode != nil {
+		toCheck = append(toCheck, *req.TrustMode)
+	}
+	if err := s.checkStringsBackstop(toCheck...); err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+
+	var nextMode *domain.InteractionMode
+	if req.InteractionMode != nil {
+		parsed, perr := domain.ParseInteractionMode(*req.InteractionMode)
+		if perr != nil {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "interaction_mode must be build or plan")
+			return
+		}
+		nextMode = &parsed
+	}
+	var nextEffort *string
+	if req.Effort != nil {
+		parsed, perr := domain.ParseEffortLevel(*req.Effort)
+		if perr != nil {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "effort must be low, medium, high, or xhigh")
+			return
+		}
+		nextEffort = &parsed
+	}
+
+	var (
+		nextHarness      string
+		nextHarnessAlias string
+		hasHarness       bool
+	)
+	if req.Harness != nil {
+		normH, alias, okH := normalizeSelectableHarness(*req.Harness)
+		if !okH {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid harness name")
+			return
+		}
+		nextHarness = normH
+		nextHarnessAlias = alias
+		hasHarness = true
+	}
+
+	var nextTrust *domain.CraftTrustMode
+	if req.TrustMode != nil {
+		tm, terr := domain.ParseCraftTrustMode(*req.TrustMode)
+		if terr != nil {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid trust_mode")
+			return
+		}
+		nextTrust = &tm
+	}
+
+	now := s.now().UTC()
+	actor := auditActorForRequest(r)
+
+	switch target.kind {
+	case domain.SessionKindCraft:
+		cs := *target.craft
+		if nextTrust != nil && *nextTrust != cs.Mode {
+			writeControlError(w, http.StatusConflict, "handoff_required", "switching trust_mode requires /handoff so credentials and sandbox boundaries remain isolated")
+			return
+		}
+		// Compute effective current harness/model from append-only config log so we never
+		// call full-row UpdateCraftSession (which could rewind head_entry_id on concurrent turns).
+		existingEntries, eerr := s.store.ListCraftEntries(r.Context(), sessionID)
+		if eerr != nil {
+			writeBoundaryError(w, eerr)
+			return
+		}
+		curMeta := summarizeCraftEntries(existingEntries)
+		curHarness := cs.Harness
+		if curMeta.harness != "" {
+			curHarness = curMeta.harness
+		}
+		curModel := cs.Model
+		if curMeta.modelSet {
+			curModel = curMeta.model
+		}
+
+		modelChanged := false
+		if hasHarness {
+			if curHarness != nextHarness || curMeta.harnessAlias != nextHarnessAlias {
+				modelChanged = true
+			}
+		}
+		trimmedModel := ""
+		if req.Model != nil {
+			trimmedModel = strings.TrimSpace(*req.Model)
+			// Validate candidate model string against domain CraftSession rules before appending.
+			candidate := cs
+			candidate.Model = trimmedModel
+			if hasHarness {
+				candidate.Harness = nextHarness
+			}
+			if verr := candidate.Validate(); verr != nil {
+				writeBoundaryError(w, verr)
+				return
+			}
+			if curModel != trimmedModel {
+				modelChanged = true
+			}
+		}
+
+		var parts []string
+		payload := map[string]any{
+			"author": actor,
+		}
+		if nextMode != nil {
+			payload["interaction_mode"] = string(*nextMode)
+			if *nextMode == domain.InteractionModePlan {
+				parts = append(parts, "Switched mode to Plan (read-only planning)")
+			} else {
+				parts = append(parts, "Switched mode to Build (edits enabled)")
+			}
+		}
+		if hasHarness {
+			payload["harness"] = nextHarness
+			payload["harness_alias"] = nextHarnessAlias
+			labelH := nextHarness
+			if nextHarnessAlias != "" {
+				labelH = nextHarnessAlias
+			}
+			parts = append(parts, "Harness: "+labelH)
+		}
+		if req.Model != nil {
+			payload["model"] = trimmedModel
+			if trimmedModel != "" {
+				parts = append(parts, "Model: "+trimmedModel)
+			}
+		}
+		if nextEffort != nil {
+			payload["effort"] = *nextEffort
+			if *nextEffort != "" {
+				parts = append(parts, "Effort: "+*nextEffort)
+			} else {
+				parts = append(parts, "Effort: default")
+			}
+		}
+		if modelChanged {
+			parts = append(parts, "(prompt cache will refresh on next turn)")
+		}
+		if len(parts) == 0 {
+			parts = append(parts, "Updated session configuration")
+		}
+		payload["text"] = strings.Join(parts, " · ")
+		payloadRaw, _ := json.Marshal(payload)
+
+		entryID, idErr := randomHexID("ce-")
+		if idErr != nil {
+			writeBoundaryError(w, idErr)
+			return
+		}
+		appended, aerr := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
+			ID:          entryID,
+			SessionID:   sessionID,
+			Kind:        domain.CraftEntryReview,
+			PayloadJSON: string(payloadRaw),
+			CreatedAt:   now,
+		})
+		if aerr != nil {
+			writeBoundaryError(w, aerr)
+			return
+		}
+		s.sseHub.publishSession(sessionID, appended.Seq, craftEntryToEvent(appended))
+	case domain.SessionKindRun:
+		if target.run.Status.IsTerminal() {
+			writeControlError(w, http.StatusConflict, "terminal_session", "cannot reconfigure a terminal run session; use /handoff to start a new session")
+			return
+		}
+		if nextTrust != nil {
+			writeControlError(w, http.StatusConflict, "handoff_required", "switching trust_mode on a run session requires /handoff")
+			return
+		}
+		if req.Model != nil {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "changing model in-place is supported on craft sessions; use /handoff for run sessions")
+			return
+		}
+		meta := make(map[string]string)
+		if nextMode != nil {
+			meta["oap_interaction_mode"] = string(*nextMode)
+		}
+		if nextEffort != nil {
+			meta["oap_effort"] = *nextEffort
+		}
+		if hasHarness {
+			meta["oap_harness"] = nextHarness
+			meta["oap_harness_alias"] = nextHarnessAlias
+		}
+		if aerr := s.appendRunControlMetaEvent(r.Context(), sessionID, "Updated run session configuration", meta); aerr != nil {
+			writeBoundaryError(w, aerr)
+			return
+		}
+	}
+
+	unified, err := s.assembleUnifiedSession(r.Context(), target)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	s.notifySSE(sessionID)
+	s.publishSessionUpdated(sessionID, "config")
+	s.recordAudit(sessionID, actor, "control.sessions.config", "allow", string(unified.InteractionMode))
+	writeControlJSON(w, http.StatusOK, unified)
+}
+
+func (s *Server) handleSessionInterrupt(w http.ResponseWriter, r *http.Request) {
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	target, found, err := s.lookupSessionTarget(r.Context(), sessionID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "session not found")
+		return
+	}
+
+	now := s.now().UTC()
+	actor := auditActorForRequest(r)
+
+	switch target.kind {
+	case domain.SessionKindCraft:
+		entryID, idErr := randomHexID("ce-")
+		if idErr != nil {
+			writeBoundaryError(w, idErr)
+			return
+		}
+		payloadRaw, _ := json.Marshal(map[string]any{
+			"text":   "Active turn interrupted by operator (Esc Esc)",
+			"status": "interrupted",
+			"author": actor,
+		})
+		appended, aerr := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
+			ID:          entryID,
+			SessionID:   sessionID,
+			Kind:        domain.CraftEntryReview,
+			PayloadJSON: string(payloadRaw),
+			CreatedAt:   now,
+		})
+		if aerr != nil {
+			writeBoundaryError(w, aerr)
+			return
+		}
+		s.sseHub.publishSession(sessionID, appended.Seq, craftEntryToEvent(appended))
+		s.notifySSE(sessionID)
+		s.publishSessionUpdated(sessionID, "interrupted")
+		s.recordAudit(sessionID, actor, "control.sessions.interrupt", "allow", appended.ID)
+		writeControlJSON(w, http.StatusOK, map[string]any{
+			"session_id": sessionID,
+			"status":     "interrupted",
+			"entry":      appended,
+		})
+	case domain.SessionKindRun:
+		s.beginRunFinalization(sessionID)
+		cancelled, activeWorkerID, activeLeaseID, run, foundRun, cerr := s.store.CancelRunIfUnleased(r.Context(), sessionID, "interrupted by operator (Esc Esc)", now)
+		if cerr == nil && foundRun && (cancelled || run.Status.IsTerminal()) {
+			_ = s.queue.Cancel(sessionID)
+			s.pruneEventSeq(sessionID)
+		}
+		s.endRunFinalization(sessionID)
+		if cerr != nil {
+			writeBoundaryError(w, cerr)
+			return
+		}
+		if !foundRun {
+			writeControlError(w, http.StatusNotFound, "not_found", "session not found")
+			return
+		}
+		statusLabel := "interrupted"
+		if !cancelled && !run.Status.IsTerminal() {
+			statusLabel = "interrupt_requested"
+			s.mu.Lock()
+			wc := s.workers[activeWorkerID]
+			s.mu.Unlock()
+			if wc != nil && activeLeaseID != "" {
+				_ = wc.send(r.Context(), WSMessage{Type: wsMsgJobCancel, RunID: sessionID, LeaseID: activeLeaseID})
+			}
+		}
+		s.notifySSE(sessionID)
+		s.publishSessionUpdated(sessionID, "interrupted")
+		s.recordAudit(sessionID, actor, "control.sessions.interrupt", "allow", statusLabel)
+		writeControlJSON(w, http.StatusOK, map[string]any{
+			"session_id": sessionID,
+			"status":     statusLabel,
+			"run_status": run.Status,
+		})
+	}
+}
+
+func (s *Server) handleSessionQueueAction(w http.ResponseWriter, r *http.Request) {
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	queueID := strings.TrimSpace(r.PathValue("qid"))
+	target, found, err := s.lookupSessionTarget(r.Context(), sessionID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "session not found")
+		return
+	}
+	if target.kind != domain.SessionKindCraft {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "queued turn editing is supported on craft sessions")
+		return
+	}
+
+	var req struct {
+		Action  string `json:"action"`
+		Content string `json:"content,omitempty"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed queue action request")
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action != "steer" && action != "edit" && action != "cancel" {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "queue action must be steer, edit, or cancel")
+		return
+	}
+	content := strings.TrimSpace(req.Content)
+	if action == "edit" && content == "" {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "edited queued content must not be empty")
+		return
+	}
+	if err := s.checkStringsBackstop(content); err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+
+	entries, err := s.store.ListCraftEntries(r.Context(), sessionID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	meta := summarizeCraftEntries(entries)
+	var matched *domain.QueuedTurnSummary
+	for i := range meta.queuedTurns {
+		if meta.queuedTurns[i].ID == queueID {
+			matched = &meta.queuedTurns[i]
+			break
+		}
+	}
+	if matched == nil {
+		writeControlError(w, http.StatusNotFound, "not_found", "queued turn not found")
+		return
+	}
+
+	now := s.now().UTC()
+	actor := auditActorForRequest(r)
+	entryID, idErr := randomHexID("ce-")
+	if idErr != nil {
+		writeBoundaryError(w, idErr)
+		return
+	}
+
+	kind := domain.CraftEntryReview
+	payload := map[string]any{
+		"queue_action":    action,
+		"target_entry_id": queueID,
+		"author":          actor,
+	}
+	switch action {
+	case "steer":
+		kind = domain.CraftEntryUser
+		payload["delivery"] = "steer"
+		if content != "" {
+			payload["text"] = content
+		} else {
+			payload["text"] = matched.Content
+		}
+	case "edit":
+		payload["control_meta"] = true
+		payload["text"] = content
+	case "cancel":
+		payload["control_meta"] = true
+		payload["text"] = "Cancelled queued follow-up " + queueID
+	}
+	payloadRaw, _ := json.Marshal(payload)
+
+	appended, aerr := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
+		ID:          entryID,
+		SessionID:   sessionID,
+		Kind:        kind,
+		PayloadJSON: string(payloadRaw),
+		CreatedAt:   now,
+	})
+	if aerr != nil {
+		writeBoundaryError(w, aerr)
+		return
+	}
+	s.sseHub.publishSession(sessionID, appended.Seq, craftEntryToEvent(appended))
+	s.notifySSE(sessionID)
+	s.publishSessionUpdated(sessionID, "queue."+action)
+
+	unified, err := s.assembleUnifiedSession(r.Context(), target)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	s.recordAudit(sessionID, actor, "control.sessions.queue."+action, "allow", queueID)
+	writeControlJSON(w, http.StatusOK, unified)
+}
+
+func isValidGitRef(ref string) bool {
+	if len(ref) == 0 || len(ref) > 128 {
+		return false
+	}
+	if ref[0] == '-' || ref[0] == '.' || ref[0] == '/' || ref[len(ref)-1] == '.' || ref[len(ref)-1] == '/' {
+		return false
+	}
+	if strings.Contains(ref, "..") || strings.Contains(ref, "//") || strings.Contains(ref, "@{") {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveLocalGitDir locates the session's local git worktree. When an isolated
+// worktreePath is configured, relative paths are resolved against repoRoot with
+// containment checks and NEVER fall back to mutating the primary repoRoot checkout.
+func resolveLocalGitDir(worktreePath, repoRoot string) string {
+	wt := strings.TrimSpace(worktreePath)
+	rr := strings.TrimSpace(repoRoot)
+	hasGit := func(p string) string {
+		cleaned := filepath.Clean(p)
+		info, err := os.Stat(cleaned)
+		if err != nil || !info.IsDir() {
+			return ""
+		}
+		if _, gerr := os.Stat(filepath.Join(cleaned, ".git")); gerr == nil {
+			return cleaned
+		}
+		return ""
+	}
+	if wt != "" {
+		if filepath.IsAbs(wt) {
+			return hasGit(wt)
+		}
+		if rr != "" && filepath.IsAbs(rr) {
+			baseClean := filepath.Clean(rr)
+			joined := filepath.Clean(filepath.Join(baseClean, wt))
+			rel, rerr := filepath.Rel(baseClean, joined)
+			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return ""
+			}
+			return hasGit(joined)
+		}
+		return ""
+	}
+	if rr != "" && filepath.IsAbs(rr) {
+		return hasGit(rr)
+	}
+	return ""
+}
+
+func runGitCommandWithEnv(ctx context.Context, dir string, extraEnv []string, args ...string) (string, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	fullArgs := append([]string{
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "credential.helper=",
+		"-c", "protocol.ext.allow=never",
+		"-c", "diff.external=",
+		"-c", "core.pager=cat",
+		"-c", "core.quotePath=false",
+		"-c", "status.showUntrackedFiles=all",
+		"-C", dir,
+	}, args...)
+	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...) //nolint:gosec // explicit isolated git invocation on validated session worktree (2026-12-24)
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+		"LC_ALL=C",
+	}
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return strings.TrimSpace(stderr.String()), err
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func runGitCommand(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitCommandWithEnv(ctx, dir, nil, args...)
+}
+
+// inspectRemergeAuthoredPaths runs read-only `git log --merges --first-parent --diff-merges=remerge --name-only`
+// between baseCommit and HEAD so genuine merge-conflict resolutions on the first-parent lineage are retained
+// in Turn-only diffs while clean upstream merge imports and prior-turn files remain excluded.
+func inspectRemergeAuthoredPaths(ctx context.Context, gitDir, baseCommit string) map[string]bool {
+	out := make(map[string]bool)
+	trimmedBase := strings.TrimSpace(baseCommit)
+	if gitDir == "" || trimmedBase == "" || strings.EqualFold(trimmedBase, "HEAD") || !isValidGitRef(trimmedBase) {
+		return out
+	}
+	revRange := trimmedBase + "..HEAD"
+	raw, err := runGitCommand(ctx, gitDir, "log", "--merges", "--first-parent", "--diff-merges=remerge", "--name-only", "--pretty=format:", revRange, "--")
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			out[trimmed] = true
+		}
+	}
+	return out
+}
+
+func headCommitIdentityEnv(ctx context.Context, gitDir string) []string {
+	authorName := "OAP Operator"
+	authorEmail := "oap@localhost"
+	committerName := "OAP Operator"
+	committerEmail := "oap@localhost"
+	raw, err := runGitCommand(ctx, gitDir, "log", "-1", "--format=%an%n%ae%n%cn%n%ce", "HEAD")
+	if err == nil {
+		lines := strings.Split(raw, "\n")
+		if len(lines) >= 4 {
+			if v := strings.TrimSpace(lines[0]); v != "" {
+				authorName = v
+			}
+			if v := strings.TrimSpace(lines[1]); v != "" {
+				authorEmail = v
+			}
+			if v := strings.TrimSpace(lines[2]); v != "" {
+				committerName = v
+			}
+			if v := strings.TrimSpace(lines[3]); v != "" {
+				committerEmail = v
+			}
+		}
+	}
+	return []string{
+		"GIT_AUTHOR_NAME=" + authorName,
+		"GIT_AUTHOR_EMAIL=" + authorEmail,
+		"GIT_COMMITTER_NAME=" + committerName,
+		"GIT_COMMITTER_EMAIL=" + committerEmail,
+	}
+}
+
+func (s *Server) handleSessionRestack(w http.ResponseWriter, r *http.Request) {
+	sessionID := strings.TrimSpace(r.PathValue("id"))
+	target, found, err := s.lookupSessionTarget(r.Context(), sessionID)
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if !found {
+		writeControlError(w, http.StatusNotFound, "not_found", "session not found")
+		return
+	}
+
+	var req struct {
+		BaseCommit string `json:"base_commit,omitempty"`
+		Message    string `json:"message,omitempty"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed restack request")
+		return
+	}
+	if err := s.checkStringsBackstop(req.BaseCommit, req.Message); err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	explicitBase := strings.TrimSpace(req.BaseCommit)
+	if explicitBase != "" && !isValidGitRef(explicitBase) {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid base_commit git ref")
+		return
+	}
+
+	var (
+		worktreePath string
+		repoRoot     string
+		baseCommit   = explicitBase
+	)
+	switch target.kind {
+	case domain.SessionKindCraft:
+		worktreePath = target.craft.WorktreePath
+		repoRoot = target.craft.RepoRoot
+		if baseCommit == "" {
+			baseCommit = strings.TrimSpace(target.craft.BaseCommit)
+		}
+	case domain.SessionKindRun:
+		repoRoot = target.run.Repo
+		if snap, sfound, serr := s.store.GetSnapshot(r.Context(), sessionID); serr == nil && sfound && baseCommit == "" {
+			baseCommit = strings.TrimSpace(snap.BaseCommit)
+		}
+	}
+
+	actor := auditActorForRequest(r)
+	gitDir := resolveLocalGitDir(worktreePath, repoRoot)
+	if gitDir == "" {
+		res := domain.RestackResult{
+			SessionID:    sessionID,
+			Status:       "no_multi_commit_history",
+			TreeVerified: true,
+			Message:      "No local multi-commit git worktree history available to restack for this session.",
+		}
+		s.recordAudit(sessionID, actor, "control.sessions.restack", "allow", res.Status)
+		writeControlJSON(w, http.StatusOK, res)
+		return
+	}
+
+	dirty, err := runGitCommand(r.Context(), gitDir, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		writeControlError(w, http.StatusConflict, "invalid_state", "unable to inspect git worktree status")
+		return
+	}
+	if dirty != "" {
+		writeControlError(w, http.StatusConflict, "dirty_worktree", "commit or stash uncommitted changes before restacking")
+		return
+	}
+
+	beforeHead, err := runGitCommand(r.Context(), gitDir, "rev-parse", "HEAD")
+	if err != nil {
+		res := domain.RestackResult{
+			SessionID:    sessionID,
+			Status:       "no_multi_commit_history",
+			TreeVerified: true,
+			Message:      "Worktree has no committed history to restack.",
+		}
+		writeControlJSON(w, http.StatusOK, res)
+		return
+	}
+	beforeTree, err := runGitCommand(r.Context(), gitDir, "rev-parse", "HEAD^{tree}")
+	if err != nil {
+		writeControlError(w, http.StatusConflict, "invalid_state", "unable to hash HEAD tree before restack")
+		return
+	}
+
+	// Never fall back to the repository's root commit (--max-parents=0): require an explicit,
+	// concrete ancestor base_commit so already-pushed branch history can never be squashed.
+	baseRef := baseCommit
+	if baseRef == "" || strings.EqualFold(baseRef, "HEAD") || !isValidGitRef(baseRef) || baseRef == beforeHead {
+		res := domain.RestackResult{
+			SessionID:    sessionID,
+			Status:       "no_multi_commit_history",
+			TreeVerified: true,
+			BeforeTree:   beforeTree,
+			AfterTree:    beforeTree,
+			Message:      "Session has no concrete ancestor base_commit ahead of which to restack.",
+		}
+		s.recordAudit(sessionID, actor, "control.sessions.restack", "allow", res.Status)
+		writeControlJSON(w, http.StatusOK, res)
+		return
+	}
+
+	baseSHA, err := runGitCommand(r.Context(), gitDir, "rev-parse", "--verify", baseRef+"^{commit}")
+	if err != nil || baseSHA == "" || baseSHA == beforeHead {
+		res := domain.RestackResult{
+			SessionID:    sessionID,
+			Status:       "no_multi_commit_history",
+			TreeVerified: true,
+			BeforeTree:   beforeTree,
+			AfterTree:    beforeTree,
+			Message:      "Base commit is not a distinct valid commit; skipping restack.",
+		}
+		s.recordAudit(sessionID, actor, "control.sessions.restack", "allow", res.Status)
+		writeControlJSON(w, http.StatusOK, res)
+		return
+	}
+
+	// Strictly verify direct ancestry (`--is-ancestor`) rather than walking back to an arbitrary LCA.
+	if _, ancErr := runGitCommand(r.Context(), gitDir, "merge-base", "--is-ancestor", "--", baseSHA, "HEAD"); ancErr != nil {
+		res := domain.RestackResult{
+			SessionID:    sessionID,
+			Status:       "no_multi_commit_history",
+			TreeVerified: true,
+			BeforeTree:   beforeTree,
+			AfterTree:    beforeTree,
+			Message:      "Base commit is not an ancestor of HEAD; skipping restack.",
+		}
+		s.recordAudit(sessionID, actor, "control.sessions.restack", "allow", res.Status)
+		writeControlJSON(w, http.StatusOK, res)
+		return
+	}
+
+	// Refuse to flatten merge commits so merged upstream parents are never silently collapsed.
+	mergeCountRaw, mergeErr := runGitCommand(r.Context(), gitDir, "rev-list", "--merges", "--count", baseSHA+"..HEAD")
+	mergeCount, _ := strconv.Atoi(strings.TrimSpace(mergeCountRaw))
+	if mergeErr != nil || mergeCount > 0 {
+		writeControlError(w, http.StatusConflict, "restack_blocked", "cannot restack across merge commits; rebase onto base first")
+		return
+	}
+
+	countRaw, err := runGitCommand(r.Context(), gitDir, "rev-list", "--count", baseSHA+"..HEAD")
+	commitsBefore, _ := strconv.Atoi(strings.TrimSpace(countRaw))
+	if err != nil || commitsBefore < 2 {
+		res := domain.RestackResult{
+			SessionID:     sessionID,
+			Status:        "no_multi_commit_history",
+			TreeVerified:  true,
+			BeforeTree:    beforeTree,
+			AfterTree:     beforeTree,
+			CommitsBefore: commitsBefore,
+			CommitsAfter:  commitsBefore,
+			Message:       "Worktree has fewer than 2 commits ahead of base; already stacked cleanly.",
+		}
+		s.recordAudit(sessionID, actor, "control.sessions.restack", "allow", res.Status)
+		writeControlJSON(w, http.StatusOK, res)
+		return
+	}
+
+	commitMsg := strings.TrimSpace(req.Message)
+	if commitMsg == "" {
+		commitMsg = "restack(" + sessionID + "): consolidate " + strconv.Itoa(commitsBefore) + " commits"
+	}
+
+	// Build restacked commit on the exact verified beforeTree with isolated author/committer
+	// identity, then atomically CAS-update HEAD via update-ref without touching the working tree.
+	idEnv := headCommitIdentityEnv(r.Context(), gitDir)
+	newCommit, err := runGitCommandWithEnv(r.Context(), gitDir, idEnv, "commit-tree", beforeTree, "-p", baseSHA, "-m", commitMsg)
+	if err != nil || newCommit == "" {
+		writeControlError(w, http.StatusConflict, "restack_failed", "failed to build restacked commit")
+		return
+	}
+	if _, err := runGitCommand(r.Context(), gitDir, "update-ref", "-m", "oap: host-verified restack", "HEAD", newCommit, beforeHead); err != nil {
+		writeControlError(w, http.StatusConflict, "restack_conflict", "HEAD moved concurrently during restack; no refs were modified")
+		return
+	}
+	afterTree, err := runGitCommand(r.Context(), gitDir, "rev-parse", "HEAD^{tree}")
+	if err != nil || afterTree != beforeTree {
+		_, _ = runGitCommand(r.Context(), gitDir, "update-ref", "-m", "oap: restack rollback", "HEAD", beforeHead, newCommit)
+		writeControlError(w, http.StatusConflict, "tree_mismatch", "host tree equality check failed; rolled back restack")
+		return
+	}
+	afterStatus, stErr := runGitCommand(r.Context(), gitDir, "status", "--porcelain", "--untracked-files=all")
+	if stErr != nil || afterStatus != "" {
+		_, _ = runGitCommand(r.Context(), gitDir, "update-ref", "-m", "oap: restack rollback", "HEAD", beforeHead, newCommit)
+		writeControlError(w, http.StatusConflict, "tree_mismatch", "worktree changed during restack; rolled back restack")
+		return
+	}
+
+	now := s.now().UTC()
+	if target.kind == domain.SessionKindCraft {
+		if entryID, idErr := randomHexID("ce-"); idErr == nil {
+			payloadRaw, _ := json.Marshal(map[string]any{
+				"text":           "Host-verified restack consolidated " + strconv.Itoa(commitsBefore) + " commits into 1 clean commit (tree " + afterTree[:min(12, len(afterTree))] + ")",
+				"status":         "passed",
+				"restack":        true,
+				"tree_sha":       afterTree,
+				"commits_before": commitsBefore,
+				"commits_after":  1,
+				"author":         actor,
+			})
+			if appended, aerr := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{
+				ID:          entryID,
+				SessionID:   sessionID,
+				Kind:        domain.CraftEntryCheckpoint,
+				PayloadJSON: string(payloadRaw),
+				CreatedAt:   now,
+			}); aerr == nil {
+				s.sseHub.publishSession(sessionID, appended.Seq, craftEntryToEvent(appended))
+			}
+		}
+	}
+
+	res := domain.RestackResult{
+		SessionID:     sessionID,
+		Status:        "restacked",
+		TreeVerified:  true,
+		BeforeTree:    beforeTree,
+		AfterTree:     afterTree,
+		CommitsBefore: commitsBefore,
+		CommitsAfter:  1,
+		Message:       "Restacked " + strconv.Itoa(commitsBefore) + " commits into 1 commit with verified byte-equal tree.",
+	}
+	s.notifySSE(sessionID)
+	s.publishSessionUpdated(sessionID, "restack")
+	s.recordAudit(sessionID, actor, "control.sessions.restack", "allow", afterTree[:min(12, len(afterTree))])
+	writeControlJSON(w, http.StatusOK, res)
+}
+
+func isHexCommitSHA(s string) bool {
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleSessionFanOut(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Repo            string   `json:"repo"`
+		Branch          string   `json:"branch,omitempty"`
+		BaseCommit      string   `json:"base_commit,omitempty"`
+		Prompt          string   `json:"prompt"`
+		InteractionMode string   `json:"interaction_mode,omitempty"`
+		TrustMode       string   `json:"trust_mode,omitempty"`
+		WorktreeIsolate bool     `json:"worktree_isolate,omitempty"`
+		PinnedSkills    []string `json:"pinned_skills,omitempty"`
+		SourceSessionID string   `json:"source_session_id,omitempty"`
+		Arms            []struct {
+			Harness string `json:"harness"`
+			Model   string `json:"model,omitempty"`
+			Effort  string `json:"effort,omitempty"`
+		} `json:"arms"`
+	}
+	if err := readJSONBody(w, r, &req); err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed fanout request")
+		return
+	}
+	repo := strings.TrimSpace(req.Repo)
+	prompt := strings.TrimSpace(req.Prompt)
+	if repo == "" || prompt == "" {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "fanout requires non-empty repo and prompt")
+		return
+	}
+	if len(req.Arms) < 2 || len(req.Arms) > 8 {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "fanout requires between 2 and 8 arms")
+		return
+	}
+	if err := s.checkStringsBackstop(repo, req.Branch, req.BaseCommit, prompt, req.InteractionMode, req.TrustMode, req.SourceSessionID); err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	for _, sk := range req.PinnedSkills {
+		if err := s.backstop.Check([]byte(sk)); err != nil {
+			writeBoundaryError(w, err)
+			return
+		}
+	}
+
+	interactionMode, err := domain.ParseInteractionMode(req.InteractionMode)
+	if err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid interaction_mode")
+		return
+	}
+	trustMode, err := domain.ParseCraftTrustMode(req.TrustMode)
+	if err != nil {
+		writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid trust_mode")
+		return
+	}
+
+	type parsedArm struct {
+		harness      string
+		harnessAlias string
+		display      string
+		model        string
+		effort       string
+	}
+	arms := make([]parsedArm, 0, len(req.Arms))
+	for _, a := range req.Arms {
+		if err := s.checkStringsBackstop(a.Harness, a.Model, a.Effort); err != nil {
+			writeBoundaryError(w, err)
+			return
+		}
+		h, alias, okH := normalizeSelectableHarness(a.Harness)
+		if !okH {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid harness in fanout arms")
+			return
+		}
+		eff, eerr := domain.ParseEffortLevel(a.Effort)
+		if eerr != nil {
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "invalid effort in fanout arms")
+			return
+		}
+		disp := h
+		if alias != "" {
+			disp = alias
+		}
+		arms = append(arms, parsedArm{
+			harness:      h,
+			harnessAlias: alias,
+			display:      disp,
+			model:        strings.TrimSpace(a.Model),
+			effort:       eff,
+		})
+	}
+
+	now := s.now().UTC()
+	actor := auditActorForRequest(r)
+	fanoutID, err := randomHexID("fanout-")
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	benchID, err := randomHexID("bench-")
+	if err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	baseCommit := strings.TrimSpace(req.BaseCommit)
+	if baseCommit == "" {
+		baseCommit = strings.TrimSpace(req.Branch)
+	}
+	if baseCommit == "" {
+		baseCommit = "HEAD"
+	}
+
+	// Pre-build and pre-validate all sessions, triage records, and benchmark report before
+	// persisting any row so malformed arms never leave orphaned partial fan-out sessions.
+	type preparedArm struct {
+		cs      domain.CraftSession
+		entry   domain.CraftEntry
+		triage  *domain.SessionTriageState
+		variant domain.BenchVariantResult
+	}
+	prepared := make([]preparedArm, 0, len(arms))
+	variants := make([]domain.BenchVariantResult, 0, len(arms))
+	for idx, arm := range arms {
+		sid, idErr := randomHexID("craft-")
+		if idErr != nil {
+			writeBoundaryError(w, idErr)
+			return
+		}
+		wtPath := ""
+		if req.WorktreeIsolate {
+			wtPath = ".oap-worktrees/" + sid
+		}
+		cs := domain.CraftSession{
+			ID:              sid,
+			RepoRoot:        repo,
+			BaseCommit:      baseCommit,
+			Mode:            trustMode,
+			Harness:         arm.harness,
+			Model:           arm.model,
+			BillingSource:   trustMode.DefaultBillingSource(),
+			Status:          domain.CraftStatusActive,
+			WorktreePath:    wtPath,
+			SourceSessionID: strings.TrimSpace(req.SourceSessionID),
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		if verr := cs.Validate(); verr != nil {
+			writeBoundaryError(w, verr)
+			return
+		}
+
+		entryID, eErr := randomHexID("ce-")
+		if eErr != nil {
+			writeBoundaryError(w, eErr)
+			return
+		}
+		entryPayload := map[string]any{
+			"text":             prompt,
+			"author":           actor,
+			"delivery":         "initial",
+			"interaction_mode": string(interactionMode),
+			"fanout_id":        fanoutID,
+			"benchmark_id":     benchID,
+		}
+		if arm.effort != "" {
+			entryPayload["effort"] = arm.effort
+		}
+		if arm.harnessAlias != "" {
+			entryPayload["harness_alias"] = arm.harnessAlias
+		}
+		payloadRaw, _ := json.Marshal(entryPayload)
+		entry := domain.CraftEntry{
+			ID:          entryID,
+			SessionID:   sid,
+			Kind:        domain.CraftEntryUser,
+			PayloadJSON: string(payloadRaw),
+			CreatedAt:   now,
+		}
+
+		var triageState *domain.SessionTriageState
+		if len(req.PinnedSkills) > 0 {
+			ts := domain.SessionTriageState{
+				SessionID:    sid,
+				PinnedSkills: req.PinnedSkills,
+				UpdatedAt:    now,
+			}
+			if verr := ts.Validate(); verr != nil {
+				writeBoundaryError(w, verr)
+				return
+			}
+			triageState = &ts
+		}
+
+		variantName := "arm-" + strconv.Itoa(idx+1) + "-" + arm.display
+		v := domain.BenchVariantResult{
+			Variant:  variantName,
+			RunID:    sid,
+			Harness:  arm.display,
+			Provider: arm.harnessAlias,
+			Model:    arm.model,
+			Status:   domain.RunStatusRunning,
+			Verdict:  domain.VerdictAmbiguous,
+			Summary:  "Fan-out comparison arm (" + arm.display + ")",
+		}
+		variants = append(variants, v)
+		prepared = append(prepared, preparedArm{cs: cs, entry: entry, triage: triageState, variant: v})
+	}
+
+	benchBaseCommit := baseCommit
+	if !isHexCommitSHA(benchBaseCommit) {
+		benchBaseCommit = "0000000"
+	}
+	sourceID := prepared[0].cs.ID
+	if strings.TrimSpace(req.SourceSessionID) != "" {
+		sourceID = strings.TrimSpace(req.SourceSessionID)
+	}
+	report := domain.BenchReport{
+		ID:             benchID,
+		SourceRunID:    sourceID,
+		Repo:           repo,
+		BaseCommit:     benchBaseCommit,
+		CreatedAt:      now,
+		Variants:       variants,
+		OverallVerdict: domain.VerdictAmbiguous,
+		Summary:        "Multi-harness fan-out comparison across " + strconv.Itoa(len(arms)) + " arms (" + fanoutID + ")",
+	}
+	if verr := report.Validate(); verr != nil {
+		writeBoundaryError(w, verr)
+		return
+	}
+
+	createdSessions := make([]domain.UnifiedSession, 0, len(prepared))
+	for _, p := range prepared {
+		cs := p.cs
+		if err := s.store.CreateCraftSession(r.Context(), cs); err != nil {
+			writeBoundaryError(w, err)
+			return
+		}
+		appended, aerr := s.store.AppendCraftEntry(r.Context(), p.entry)
+		if aerr != nil {
+			writeBoundaryError(w, aerr)
+			return
+		}
+		cs.HeadEntryID = appended.ID
+
+		if p.triage != nil {
+			if terr := s.store.UpsertSessionTriage(r.Context(), *p.triage); terr != nil {
+				writeBoundaryError(w, terr)
+				return
+			}
+		}
+
+		unified, uerr := s.assembleUnifiedSession(r.Context(), sessionTarget{kind: domain.SessionKindCraft, craft: &cs})
+		if uerr != nil {
+			writeBoundaryError(w, uerr)
+			return
+		}
+		createdSessions = append(createdSessions, unified)
+	}
+
+	if err := s.store.SaveBenchReport(r.Context(), report); err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+
+	for _, cs := range createdSessions {
+		s.notifySSE(cs.ID)
+	}
+	s.publishSessionUpdated(sourceID, "fanout")
+	s.recordAudit(sourceID, actor, "control.sessions.fanout", "allow", benchID)
+	writeControlJSON(w, http.StatusCreated, map[string]any{
+		"fanout_id":    fanoutID,
+		"benchmark_id": benchID,
+		"benchmark":    report,
+		"sessions":     createdSessions,
+	})
 }

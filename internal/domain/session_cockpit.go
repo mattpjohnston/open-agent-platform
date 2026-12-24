@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -191,6 +192,62 @@ func (t SessionTriageState) Validate() error {
 	return nil
 }
 
+// InteractionMode toggles between autonomous build edits and read-only planning.
+type InteractionMode string
+
+const (
+	InteractionModeBuild InteractionMode = "build"
+	InteractionModePlan  InteractionMode = "plan"
+)
+
+// Valid reports whether m is a recognized InteractionMode.
+func (m InteractionMode) Valid() bool {
+	return m == InteractionModeBuild || m == InteractionModePlan
+}
+
+// ParseInteractionMode parses and validates an interaction mode string (empty defaults to build).
+func ParseInteractionMode(raw string) (InteractionMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", string(InteractionModeBuild):
+		return InteractionModeBuild, nil
+	case string(InteractionModePlan):
+		return InteractionModePlan, nil
+	default:
+		return "", errors.New("invalid interaction mode")
+	}
+}
+
+// ParseEffortLevel validates a selectable reasoning effort level (empty clears explicit override).
+func ParseEffortLevel(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "low", "medium", "high", "xhigh":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", errors.New("invalid effort level")
+	}
+}
+
+// QueuedTurnSummary represents a pending queued follow-up turn editable before delivery.
+type QueuedTurnSummary struct {
+	ID        string    `json:"id"`
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// RestackResult summarizes a host-verified commit reorganization operation.
+type RestackResult struct {
+	SessionID     string `json:"session_id"`
+	Status        string `json:"status"`
+	TreeVerified  bool   `json:"tree_verified"`
+	BeforeTree    string `json:"before_tree,omitempty"`
+	AfterTree     string `json:"after_tree,omitempty"`
+	CommitsBefore int    `json:"commits_before"`
+	CommitsAfter  int    `json:"commits_after"`
+	Message       string `json:"message"`
+}
+
 // UnifiedSession presents a canonical cockpit record unifying tree-structured CraftSessions
 // and legacy one-shot Runs behind a single session tree API.
 type UnifiedSession struct {
@@ -198,19 +255,24 @@ type UnifiedSession struct {
 	Kind              SessionKind          `json:"kind"`
 	TriageBucket      TriageBucket         `json:"triage_bucket"`
 	ManualTriage      TriageBucket         `json:"manual_triage,omitempty"`
+	SnoozeUntil       string               `json:"snooze_until,omitempty"`
 	Status            string               `json:"status"`
 	Mode              RunMode              `json:"mode"`
+	InteractionMode   InteractionMode      `json:"interaction_mode,omitempty"`
+	Effort            string               `json:"effort,omitempty"`
 	TrustMode         CraftTrustMode       `json:"trust_mode"`
 	BillingSource     string               `json:"billing_source"`
 	Repo              string               `json:"repo"`
 	Branch            string               `json:"branch,omitempty"`
 	WorktreePath      string               `json:"worktree_path,omitempty"`
 	Harness           string               `json:"harness"`
+	HarnessAlias      string               `json:"harness_alias,omitempty"`
 	Model             string               `json:"model,omitempty"`
 	Provider          string               `json:"provider,omitempty"`
 	RoutingDecision   *RoutingDecision     `json:"routing_decision,omitempty"`
 	Summary           string               `json:"summary,omitempty"`
 	PinnedSkills      []string             `json:"pinned_skills,omitempty"`
+	QueuedTurns       []QueuedTurnSummary  `json:"queued_turns,omitempty"`
 	PendingApprovals  int                  `json:"pending_approvals"`
 	PendingSecrets    int                  `json:"pending_secrets"`
 	PendingGates      int                  `json:"pending_gates"`
@@ -428,6 +490,8 @@ type ReviewGuideItem struct {
 	Removed  int    `json:"removed"`
 	Hunks    int    `json:"hunks"`
 	Category string `json:"category"`
+	Priority int    `json:"priority,omitempty"`
+	Muted    bool   `json:"muted,omitempty"`
 }
 
 type patchFileSection struct {
@@ -607,6 +671,17 @@ func extractGitDiffPath(header string) string {
 // host-derived baseDriftPaths or exact equality with baselinePatch from a prior checkpoint.
 // Patch body content is never inspected for sentinel markers so untrusted diffs cannot hide themselves.
 func FilterTurnOnlyPatch(fullPatch, baselinePatch string, baseDriftPaths map[string]bool) (filteredPatch string, excludedPaths []string) {
+	return FilterTurnOnlyPatchWithConflicts(fullPatch, baselinePatch, baseDriftPaths, nil)
+}
+
+// FilterTurnOnlyPatchWithConflicts applies --diff-merges=remerge turn-only filtering semantics:
+// clean upstream pull/merge/rebase base-drift paths are excluded while any path with authored
+// edits or merge-conflict resolutions in conflictResolvedPaths is always retained.
+func FilterTurnOnlyPatchWithConflicts(
+	fullPatch, baselinePatch string,
+	baseDriftPaths map[string]bool,
+	conflictResolvedPaths map[string]bool,
+) (filteredPatch string, excludedPaths []string) {
 	sections := splitUnifiedPatchByFile(fullPatch)
 	if len(sections) == 0 {
 		return "", nil
@@ -621,12 +696,15 @@ func FilterTurnOnlyPatch(fullPatch, baselinePatch string, baseDriftPaths map[str
 	var kept []string
 	seenExcluded := make(map[string]bool)
 	for _, sec := range sections {
+		isConflictResolution := sec.path != "" && conflictResolvedPaths[sec.path]
 		isDrift := false
-		switch {
-		case sec.path != "" && baseDriftPaths[sec.path]:
-			isDrift = true
-		case sec.path != "" && baselineByPath[sec.path] != "" && baselineByPath[sec.path] == strings.TrimSpace(sec.content):
-			isDrift = true
+		if !isConflictResolution {
+			switch {
+			case sec.path != "" && baseDriftPaths[sec.path]:
+				isDrift = true
+			case sec.path != "" && baselineByPath[sec.path] != "" && baselineByPath[sec.path] == strings.TrimSpace(sec.content):
+				isDrift = true
+			}
 		}
 		if isDrift {
 			if sec.path != "" && !seenExcluded[sec.path] {
@@ -700,20 +778,51 @@ func BuildReviewGuide(patch string) []ReviewGuideItem {
 				remNew = nc
 			}
 		}
+		category := classifyReviewFileCategory(sec.path)
+		priority, muted := reviewCategoryOrder(category)
 		items = append(items, ReviewGuideItem{
 			FilePath: sec.path,
 			Added:    added,
 			Removed:  removed,
 			Hunks:    hunks,
-			Category: classifyReviewFileCategory(sec.path),
+			Category: category,
+			Priority: priority,
+			Muted:    muted,
 		})
 	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].Priority != items[j].Priority {
+			return items[i].Priority < items[j].Priority
+		}
+		return items[i].FilePath < items[j].FilePath
+	})
 	return items
+}
+
+func reviewCategoryOrder(category string) (priority int, muted bool) {
+	switch category {
+	case "security":
+		return 1, false
+	case "core":
+		return 2, false
+	case "ui":
+		return 3, false
+	case "tests":
+		return 4, true
+	case "docs":
+		return 5, true
+	case "generated":
+		return 6, true
+	default:
+		return 3, false
+	}
 }
 
 func classifyReviewFileCategory(filePath string) string {
 	low := strings.ToLower(filePath)
 	switch {
+	case strings.HasSuffix(low, ".lock") || strings.HasSuffix(low, "lock.yaml") || strings.HasSuffix(low, "go.sum") || strings.Contains(low, "/dist/"):
+		return "generated"
 	case strings.Contains(low, "security") || strings.Contains(low, "auth") || strings.Contains(low, "smt2"):
 		return "security"
 	case strings.HasSuffix(low, "_test.go") || strings.Contains(low, ".test.") || strings.Contains(low, ".spec."):

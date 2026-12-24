@@ -1,23 +1,51 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
 import type {
+  FanOutSessionArmRequest,
   GateRecord,
+  InteractionMode,
+  QueuedTurnSummaryRecord,
+  RoutingOptionsResponse,
   RunEventRecord,
   SecretPromptRequestRecord,
+  SessionConfigUpdateRequest,
   SessionReviewCommentRecord,
   ToolPermissionRequestRecord,
+  UnifiedSessionRecord,
 } from "../api";
+import { foldToolOutput } from "../diffRelocate";
 import { matchesQuery, stripAnsi } from "../text";
+import { RoutingPicker } from "./RoutingPicker";
 
 export type ActivityVerbosity = "all" | "hide_successful" | "zen";
 
 export interface ThreadPaneProps {
   sessionId: string;
+  session?: UnifiedSessionRecord;
   events: RunEventRecord[];
   permissions: ToolPermissionRequestRecord[];
   secretPrompts: SecretPromptRequestRecord[];
   gates: GateRecord[];
   comments: SessionReviewCommentRecord[];
   attachedCommentIds: string[];
+  queuedTurns?: QueuedTurnSummaryRecord[];
+  interactionMode?: InteractionMode;
+  routingOptions?: RoutingOptionsResponse | null;
+  routingPickerOpen?: boolean;
+  onSetRoutingPickerOpen?: (open: boolean) => void;
+  draftText?: string;
+  deliveryMode?: "steer" | "queue";
+  promptHistory?: string[];
+  onDraftChange?: (text: string) => void;
+  onDeliveryChange?: (mode: "steer" | "queue") => void;
+  onToggleInteractionMode?: () => void;
+  onUpdateConfig?: (req: SessionConfigUpdateRequest) => Promise<boolean>;
+  onInterrupt?: () => Promise<boolean>;
+  onQueueAction?: (
+    queueId: string,
+    action: "steer" | "edit" | "cancel",
+    content?: string,
+  ) => Promise<boolean>;
+  onFanOut?: (prompt: string, arms: FanOutSessionArmRequest[]) => Promise<boolean>;
   canMutate: boolean;
   busy: boolean;
   onToggleAttachedComment: (id: string) => void;
@@ -33,9 +61,32 @@ export interface ThreadPaneProps {
   hasNextApproval: boolean;
 }
 
+const FANOUT_HARNESS_OPTIONS: ReadonlyArray<{ readonly id: string; readonly model: string }> = [
+  { id: "agy", model: "gemini-4-neon" },
+  { id: "claude", model: "claude-sonnet-4-6" },
+  { id: "codex", model: "gpt-5-codex" },
+  { id: "pi", model: "claude-sonnet-4-6" },
+  { id: "opencode", model: "claude-sonnet-4-6" },
+  { id: "native", model: "claude-sonnet-4-6" },
+];
+
+function isRunningToolEvent(ev: RunEventRecord): boolean {
+  const status = (ev.metadata?.status ?? "").toLowerCase();
+  return (
+    status === "running" ||
+    status === "starting" ||
+    status === "in_progress" ||
+    status === "pending"
+  );
+}
+
 function isSuccessfulRoutineEvent(ev: RunEventRecord): boolean {
   const status = (ev.metadata?.status ?? "").toLowerCase();
   const kind = ev.type.toLowerCase();
+  if (isRunningToolEvent(ev)) {
+    // T3 rule: show tool calls while running, collapse only once they succeed.
+    return false;
+  }
   if (
     kind === "tool_result" ||
     kind === "tool_call" ||
@@ -60,19 +111,73 @@ function isZenVisibleEvent(ev: RunEventRecord): boolean {
   );
 }
 
+function isShellOrVerifyEvent(ev: RunEventRecord): boolean {
+  const tool = (ev.metadata?.tool_name ?? "").toLowerCase();
+  const kind = ev.type.toLowerCase();
+  return (
+    kind === "verify" ||
+    tool.includes("bash") ||
+    tool.includes("shell") ||
+    tool.includes("exec") ||
+    tool.includes("test") ||
+    tool.includes("verify")
+  );
+}
+
 export function ThreadPane(props: ThreadPaneProps) {
   const [verbosity, setVerbosity] = createSignal<ActivityVerbosity>("all");
   const [filterQuery, setFilterQuery] = createSignal("");
-  const [delivery, setDelivery] = createSignal<"steer" | "queue">("steer");
-  const [draft, setDraft] = createSignal("");
+  const [localDelivery, setLocalDelivery] = createSignal<"steer" | "queue">("steer");
+  const [localDraft, setLocalDraft] = createSignal("");
   const [atTail, setAtTail] = createSignal(true);
   const [unseenCount, setUnseenCount] = createSignal(0);
   const [secretInputs, setSecretInputs] = createSignal<Record<string, string>>({});
   const [gateNotes, setGateNotes] = createSignal<Record<string, string>>({});
+  const [expandedOutputs, setExpandedOutputs] = createSignal<Record<string, boolean>>({});
+  const [historyCursor, setHistoryCursor] = createSignal(-1);
+  const [editingQueueId, setEditingQueueId] = createSignal<string | null>(null);
+  const [editingQueueText, setEditingQueueText] = createSignal("");
+  const [fanoutOpen, setFanoutOpen] = createSignal(false);
+  const [fanoutArms, setFanoutArms] = createSignal<string[]>(["claude", "codex"]);
+  const [localRoutingOpen, setLocalRoutingOpen] = createSignal(false);
+  const [escHintVisible, setEscHintVisible] = createSignal(false);
 
   let streamEl: HTMLDivElement | undefined;
+  let composerEl: HTMLTextAreaElement | undefined;
   let lastSessionId = "";
   let prevEventCount = 0;
+  let lastEscAt = 0;
+  let escHintTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const currentDraft = () => (props.draftText !== undefined ? props.draftText : localDraft());
+  const setCurrentDraft = (next: string): void => {
+    if (props.onDraftChange) {
+      props.onDraftChange(next);
+    } else {
+      setLocalDraft(next);
+    }
+  };
+  const currentDelivery = () =>
+    props.deliveryMode !== undefined ? props.deliveryMode : localDelivery();
+  const setCurrentDelivery = (next: "steer" | "queue"): void => {
+    if (props.onDeliveryChange) {
+      props.onDeliveryChange(next);
+    } else {
+      setLocalDelivery(next);
+    }
+  };
+  const routingOpen = () =>
+    props.routingPickerOpen !== undefined ? props.routingPickerOpen : localRoutingOpen();
+  const setRoutingOpen = (next: boolean): void => {
+    if (props.onSetRoutingPickerOpen) {
+      props.onSetRoutingPickerOpen(next);
+    } else {
+      setLocalRoutingOpen(next);
+    }
+  };
+  const currentMode = (): InteractionMode =>
+    props.interactionMode ?? props.session?.interaction_mode ?? "build";
+  const queuedList = () => props.queuedTurns ?? props.session?.queued_turns ?? [];
 
   const visibleEvents = createMemo(() => {
     const mode = verbosity();
@@ -114,6 +219,9 @@ export function ThreadPane(props: ThreadPaneProps) {
         prevEventCount = count;
         // Clear any unsent typed secrets immediately on session switch so plaintext never lingers.
         setSecretInputs({});
+        setHistoryCursor(-1);
+        setEditingQueueId(null);
+        setFanoutOpen(false);
         setAtTail(true);
         setUnseenCount(0);
         if (streamEl) {
@@ -136,10 +244,71 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
+  // Prune any typed secret buffer as soon as its prompt card is resolved/cancelled
+  // (including remote cross-device dismissal via serverRequest/resolved).
+  createEffect(
+    () =>
+      pendingSecrets()
+        .map((s) => s.id)
+        .join("\0"),
+    (joined) => {
+      const activeIds = new Set(joined ? joined.split("\0") : []);
+      setSecretInputs((prev) => {
+        const keys = Object.keys(prev);
+        let changed = false;
+        const next: Record<string, string> = {};
+        for (const k of keys) {
+          if (activeIds.has(k)) {
+            next[k] = prev[k];
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+  );
+
   onSettled(() => {
     if (untrack(() => atTail()) && streamEl) {
       streamEl.scrollTop = streamEl.scrollHeight;
     }
+    const onWindowKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) {
+        return;
+      }
+      const target = ev.target as HTMLElement | null;
+      const tag = target?.tagName ?? "";
+      const inOtherInput =
+        target !== composerEl &&
+        (tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          Boolean(target?.isContentEditable));
+      if (inOtherInput) {
+        return;
+      }
+      if (
+        untrack(() => routingOpen()) ||
+        untrack(() => fanoutOpen()) ||
+        lastEscAt > 0 ||
+        (props.onInterrupt && props.canMutate)
+      ) {
+        ev.preventDefault();
+        triggerEscLogic();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown);
+      setSecretInputs({});
+      if (escHintTimer !== undefined) {
+        clearTimeout(escHintTimer);
+      }
+    };
   });
 
   const handleScroll = (): void => {
@@ -162,21 +331,139 @@ export function ThreadPane(props: ThreadPaneProps) {
     setUnseenCount(0);
   };
 
-  const submitTurn = async (goNextApproval: boolean): Promise<void> => {
-    const text = draft().trim();
+  const submitTurn = async (
+    goNextApproval: boolean,
+    overrideDelivery?: "steer" | "queue",
+  ): Promise<void> => {
+    const text = currentDraft().trim();
     if (!text || !props.canMutate || props.busy) {
       return;
     }
-    const ok = await props.onSendTurn(delivery(), text, goNextApproval);
+    const originSid = props.sessionId;
+    const deliv = overrideDelivery ?? currentDelivery();
+    const ok = await props.onSendTurn(deliv, text, goNextApproval);
     if (ok) {
-      setDraft("");
+      // Only clear controlled draft if still on the originating session so Send & Next Approval
+      // never wipes the destination session's unsent draft.
+      if (!props.onDraftChange || props.sessionId === originSid) {
+        setCurrentDraft("");
+      }
+      setHistoryCursor(-1);
     }
   };
 
+  const triggerEscLogic = (): void => {
+    if (routingOpen()) {
+      lastEscAt = 0;
+      setEscHintVisible(false);
+      setRoutingOpen(false);
+      return;
+    }
+    if (fanoutOpen()) {
+      lastEscAt = 0;
+      setEscHintVisible(false);
+      setFanoutOpen(false);
+      return;
+    }
+    const now = Date.now();
+    if (lastEscAt > 0 && now - lastEscAt <= 800 && props.onInterrupt && props.canMutate) {
+      lastEscAt = 0;
+      setEscHintVisible(false);
+      if (escHintTimer !== undefined) {
+        clearTimeout(escHintTimer);
+        escHintTimer = undefined;
+      }
+      void props.onInterrupt();
+      return;
+    }
+    lastEscAt = now;
+    composerEl?.blur();
+    setEscHintVisible(true);
+    if (escHintTimer !== undefined) {
+      clearTimeout(escHintTimer);
+    }
+    escHintTimer = setTimeout(() => {
+      lastEscAt = 0;
+      setEscHintVisible(false);
+      escHintTimer = undefined;
+    }, 850);
+  };
+
   const handleComposerKeyDown = (ev: KeyboardEvent): void => {
-    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+    if (ev.isComposing) {
+      return;
+    }
+    // Shift+Tab toggles Build / Plan mode cleanly when operator can mutate.
+    if (ev.key === "Tab" && ev.shiftKey) {
+      if (props.canMutate && props.onToggleInteractionMode) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        props.onToggleInteractionMode();
+      }
+      return;
+    }
+    // Cmd/Ctrl+S opens inline Harness / Model / Effort / Billing / Pace Selector
+    // (stopPropagation prevents App's global Ctrl+S listener from double-toggling).
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
       ev.preventDefault();
-      void submitTurn(ev.shiftKey);
+      ev.stopPropagation();
+      setRoutingOpen(!routingOpen());
+      return;
+    }
+    // Single Esc parks focus / closes popovers; Esc Esc interrupts active turn.
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      triggerEscLogic();
+      return;
+    }
+    // ArrowUp on empty composer (or while stepping through recalled history) recalls previous prompts.
+    if (ev.key === "ArrowUp" && (currentDraft() === "" || historyCursor() >= 0)) {
+      const hist = props.promptHistory ?? [];
+      const canStep =
+        historyCursor() >= 0 || (composerEl !== undefined && composerEl.selectionStart === 0);
+      if (hist.length > 0 && canStep) {
+        ev.preventDefault();
+        const nextIdx = historyCursor() < 0 ? hist.length - 1 : Math.max(0, historyCursor() - 1);
+        setHistoryCursor(nextIdx);
+        setCurrentDraft(hist[nextIdx] ?? "");
+        queueMicrotask(() => {
+          composerEl?.setSelectionRange(0, 0);
+        });
+        return;
+      }
+    }
+    if (ev.key === "ArrowDown" && historyCursor() >= 0) {
+      const hist = props.promptHistory ?? [];
+      ev.preventDefault();
+      const nextIdx = historyCursor() + 1;
+      if (nextIdx >= hist.length) {
+        setHistoryCursor(-1);
+        setCurrentDraft("");
+      } else {
+        setHistoryCursor(nextIdx);
+        setCurrentDraft(hist[nextIdx] ?? "");
+        queueMicrotask(() => {
+          composerEl?.setSelectionRange(0, 0);
+        });
+      }
+      return;
+    }
+    // Amp Sep-2026 default: Enter sends Steer; Shift+Enter inserts newline;
+    // Cmd/Ctrl+Enter sends Queued; Cmd/Ctrl+Shift+Enter sends & jumps to Next Approval.
+    if (ev.key === "Enter") {
+      if (ev.metaKey || ev.ctrlKey) {
+        ev.preventDefault();
+        if (ev.shiftKey) {
+          void submitTurn(true, currentDelivery());
+        } else {
+          void submitTurn(false, "queue");
+        }
+        return;
+      }
+      if (!ev.shiftKey) {
+        ev.preventDefault();
+        void submitTurn(false, "steer");
+      }
     }
   };
 
@@ -194,6 +481,41 @@ export function ThreadPane(props: ThreadPaneProps) {
   const copyText = (value: string): void => {
     void navigator.clipboard?.writeText(value).catch(() => undefined);
   };
+
+  const toggleFanoutArm = (id: string): void => {
+    setFanoutArms((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const launchFanout = async (): Promise<void> => {
+    const prompt = currentDraft().trim();
+    const chosen = fanoutArms();
+    if (!prompt || chosen.length < 2 || !props.onFanOut) {
+      return;
+    }
+    const arms: FanOutSessionArmRequest[] = chosen.map((id) => {
+      const opt =
+        props.routingOptions?.harnesses?.find((h) => h.id === id) ??
+        FANOUT_HARNESS_OPTIONS.find((h) => h.id === id);
+      return {
+        harness: id,
+        model: opt && "default_model" in opt ? opt.default_model : opt?.model,
+        effort: "high",
+      };
+    });
+    const originSid = props.sessionId;
+    const ok = await props.onFanOut(prompt, arms);
+    if (ok) {
+      if (!props.onDraftChange || props.sessionId === originSid) {
+        setCurrentDraft("");
+      }
+      setFanoutOpen(false);
+    }
+  };
+
+  const displayHarness = () =>
+    props.session ? props.session.harness_alias || props.session.harness : "native";
 
   return (
     <>
@@ -246,46 +568,60 @@ export function ThreadPane(props: ThreadPaneProps) {
         data-testid="thread-stream"
       >
         <For each={pendingPermissions()}>
-          {(perm) => (
-            <section
-              class="attention-card"
-              aria-label={`Tool permission request: ${perm.tool_name}`}
-              data-testid={`permission-card-${perm.id}`}
-            >
-              <div class="attention-header">
-                <div>
-                  <span class="pill pill-warn">Permission Required</span>{" "}
-                  <strong class="mono">{perm.tool_name}</strong>
+          {(perm, idx) => {
+            const approveKey = () => idx() * 2 + 1;
+            const rejectKey = () => idx() * 2 + 2;
+            return (
+              <section
+                class="attention-card"
+                aria-label={`Tool permission request: ${perm.tool_name}`}
+                data-testid={`permission-card-${perm.id}`}
+              >
+                <div class="attention-header">
+                  <div>
+                    <span class="pill pill-warn">Permission Required</span>{" "}
+                    <strong class="mono">{perm.tool_name}</strong>
+                  </div>
+                  <span class="mono muted">{perm.id}</span>
                 </div>
-                <span class="mono muted">{perm.id}</span>
-              </div>
-              <p class="event-body">{perm.summary}</p>
-              <Show when={perm.arguments_redacted}>
-                <pre class="mono-pre">{perm.arguments_redacted}</pre>
-              </Show>
-              <div class="topbar-group">
-                <button
-                  type="button"
-                  class="btn btn-approve btn-compact"
-                  disabled={!props.canMutate || props.busy}
-                  onClick={() => void props.onResolvePermission(perm.id, "approve")}
-                >
-                  Approve Tool
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-danger btn-compact"
-                  disabled={!props.canMutate || props.busy}
-                  onClick={() => void props.onResolvePermission(perm.id, "reject")}
-                >
-                  Reject Tool
-                </button>
-                <Show when={!props.canMutate}>
-                  <span class="muted">Read-only viewer role</span>
+                <p class="event-body">{perm.summary}</p>
+                <Show when={perm.arguments_redacted}>
+                  <pre class="mono-pre">{perm.arguments_redacted}</pre>
                 </Show>
-              </div>
-            </section>
-          )}
+                <div class="topbar-group">
+                  <button
+                    type="button"
+                    class="btn btn-approve btn-compact"
+                    disabled={!props.canMutate || props.busy}
+                    onClick={() => void props.onResolvePermission(perm.id, "approve")}
+                  >
+                    <Show when={approveKey() <= 9}>
+                      <kbd class="kbd-hint" aria-hidden="true">
+                        {approveKey()}
+                      </kbd>
+                    </Show>
+                    Approve Tool
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-compact"
+                    disabled={!props.canMutate || props.busy}
+                    onClick={() => void props.onResolvePermission(perm.id, "reject")}
+                  >
+                    <Show when={rejectKey() <= 9}>
+                      <kbd class="kbd-hint" aria-hidden="true">
+                        {rejectKey()}
+                      </kbd>
+                    </Show>
+                    Reject Tool
+                  </button>
+                  <Show when={!props.canMutate}>
+                    <span class="muted">Read-only viewer role</span>
+                  </Show>
+                </div>
+              </section>
+            );
+          }}
         </For>
 
         <For each={pendingSecrets()}>
@@ -351,54 +687,73 @@ export function ThreadPane(props: ThreadPaneProps) {
         </For>
 
         <For each={pendingGates()}>
-          {(gate) => (
-            <section class="attention-card" aria-label={`Governance gate ${gate.id}`}>
-              <div class="attention-header">
-                <div>
-                  <span class="pill pill-warn">Gate: {gate.kind}</span>{" "}
-                  <span class="mono muted">{gate.id}</span>
+          {(gate, idx) => {
+            const baseIdx = () => pendingPermissions().length * 2 + idx() * 2;
+            const approveKey = () => baseIdx() + 1;
+            const rejectKey = () => baseIdx() + 2;
+            return (
+              <section
+                class="attention-card"
+                aria-label={`Governance gate ${gate.id}`}
+                data-testid={`gate-card-${gate.id}`}
+              >
+                <div class="attention-header">
+                  <div>
+                    <span class="pill pill-warn">Gate: {gate.kind}</span>{" "}
+                    <span class="mono muted">{gate.id}</span>
+                  </div>
+                  <span class="muted">{gate.assignee || "unassigned"}</span>
                 </div>
-                <span class="muted">{gate.assignee || "unassigned"}</span>
-              </div>
-              <p class="event-body">{gate.reason || "Human adjudication requested"}</p>
-              <div class="topbar-group">
-                <label class="sr-only" for={`gate-note-${gate.id}`}>
-                  Resolution note
-                </label>
-                <input
-                  id={`gate-note-${gate.id}`}
-                  class="field-input"
-                  type="text"
-                  placeholder="Optional note…"
-                  value={gateNotes()[gate.id] ?? ""}
-                  onInput={(ev) => {
-                    const val = ev.currentTarget.value;
-                    setGateNotes((prev) => ({ ...prev, [gate.id]: val }));
-                  }}
-                />
-                <button
-                  type="button"
-                  class="btn btn-approve btn-compact"
-                  disabled={!props.canMutate || props.busy}
-                  onClick={() =>
-                    void props.onResolveGate(gate.id, "approve", gateNotes()[gate.id] ?? "")
-                  }
-                >
-                  Approve
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-danger btn-compact"
-                  disabled={!props.canMutate || props.busy}
-                  onClick={() =>
-                    void props.onResolveGate(gate.id, "reject", gateNotes()[gate.id] ?? "")
-                  }
-                >
-                  Reject
-                </button>
-              </div>
-            </section>
-          )}
+                <p class="event-body">{gate.reason || "Human adjudication requested"}</p>
+                <div class="topbar-group">
+                  <label class="sr-only" for={`gate-note-${gate.id}`}>
+                    Resolution note
+                  </label>
+                  <input
+                    id={`gate-note-${gate.id}`}
+                    class="field-input"
+                    type="text"
+                    placeholder="Optional note…"
+                    value={gateNotes()[gate.id] ?? ""}
+                    onInput={(ev) => {
+                      const val = ev.currentTarget.value;
+                      setGateNotes((prev) => ({ ...prev, [gate.id]: val }));
+                    }}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-approve btn-compact"
+                    disabled={!props.canMutate || props.busy}
+                    onClick={() =>
+                      void props.onResolveGate(gate.id, "approve", gateNotes()[gate.id] ?? "")
+                    }
+                  >
+                    <Show when={approveKey() <= 9}>
+                      <kbd class="kbd-hint" aria-hidden="true">
+                        {approveKey()}
+                      </kbd>
+                    </Show>
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-compact"
+                    disabled={!props.canMutate || props.busy}
+                    onClick={() =>
+                      void props.onResolveGate(gate.id, "reject", gateNotes()[gate.id] ?? "")
+                    }
+                  >
+                    <Show when={rejectKey() <= 9}>
+                      <kbd class="kbd-hint" aria-hidden="true">
+                        {rejectKey()}
+                      </kbd>
+                    </Show>
+                    Reject
+                  </button>
+                </div>
+              </section>
+            );
+          }}
         </For>
 
         <Show
@@ -411,6 +766,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                 ev.type === "tool_call" || ev.type === "tool_result" || ev.type === "verify";
               const outputText = () => stripAnsi(ev.metadata?.output ?? "");
               const cleanSummary = () => stripAnsi(ev.summary ?? "");
+              const isShell = () => isShellOrVerifyEvent(ev);
+              const folded = () => foldToolOutput(outputText(), isShell());
+              const isExpanded = () => Boolean(expandedOutputs()[`${ev.id}:${ev.seq}`]);
+              const isFailed = () =>
+                (ev.metadata?.status ?? "").toLowerCase() === "failed" ||
+                (ev.metadata?.status ?? "").toLowerCase() === "rejected";
               return (
                 <article class="event-row" data-event-seq={ev.seq} data-event-type={ev.type}>
                   <div class="event-meta">
@@ -422,9 +783,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <Show when={ev.metadata?.status}>
                       <span
                         class={`pill pill-mono ${
-                          ev.metadata?.status === "failed" || ev.metadata?.status === "rejected"
-                            ? "pill-danger"
-                            : ""
+                          isFailed() ? "pill-danger" : isRunningToolEvent(ev) ? "pill-accent" : ""
                         }`}
                       >
                         {ev.metadata?.status}
@@ -434,7 +793,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </div>
 
                   <Show when={isTool()} fallback={<p class="event-body">{cleanSummary()}</p>}>
-                    <details class="tool-details">
+                    <details class="tool-details" open={isFailed() || isRunningToolEvent(ev)}>
                       <summary>
                         <span>
                           <strong class="mono">{ev.metadata?.tool_name || ev.type}</strong>{" "}
@@ -454,7 +813,25 @@ export function ThreadPane(props: ThreadPaneProps) {
                         </Show>
                       </summary>
                       <Show when={outputText()}>
-                        <pre class="mono-pre">{outputText()}</pre>
+                        <pre class="mono-pre" data-fold-mode={folded().mode}>
+                          {isExpanded() || !folded().truncated ? outputText() : folded().preview}
+                        </pre>
+                        <Show when={folded().truncated}>
+                          <button
+                            type="button"
+                            class="btn btn-compact"
+                            onClick={() =>
+                              setExpandedOutputs((prev) => ({
+                                ...prev,
+                                [`${ev.id}:${ev.seq}`]: !isExpanded(),
+                              }))
+                            }
+                          >
+                            {isExpanded()
+                              ? `Fold (${folded().mode === "tail" ? "keep tail" : "keep head"})`
+                              : `Show all (+${folded().hiddenLines} lines)`}
+                          </button>
+                        </Show>
                       </Show>
                     </details>
                   </Show>
@@ -482,6 +859,22 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </Show>
 
+      <Show when={props.session}>
+        {(sess) => (
+          <RoutingPicker
+            open={routingOpen()}
+            session={sess()}
+            options={props.routingOptions ?? null}
+            canMutate={props.canMutate}
+            busy={props.busy}
+            onApply={(req) =>
+              props.onUpdateConfig ? props.onUpdateConfig(req) : Promise.resolve(false)
+            }
+            onClose={() => setRoutingOpen(false)}
+          />
+        )}
+      </Show>
+
       <form
         class="composer"
         onSubmit={(ev) => {
@@ -489,6 +882,112 @@ export function ThreadPane(props: ThreadPaneProps) {
           void submitTurn(false);
         }}
       >
+        <Show when={escHintVisible()}>
+          <div class="pill pill-warn" role="status" data-testid="esc-interrupt-hint">
+            Press Esc again to interrupt active turn
+          </div>
+        </Show>
+
+        <Show when={queuedList().length > 0}>
+          <div
+            class="queued-strip"
+            aria-label="Queued follow-up turns"
+            data-testid="queued-chips-strip"
+          >
+            <For each={queuedList()}>
+              {(item) => (
+                <div class="queued-chip" data-queued-id={item.id}>
+                  <span class="pill pill-accent pill-mono">Queued</span>
+                  <Show
+                    when={editingQueueId() === item.id}
+                    fallback={<span class="queued-chip-text">{item.content}</span>}
+                  >
+                    <input
+                      class="field-input queued-edit-input"
+                      type="text"
+                      aria-label="Edit queued turn"
+                      value={editingQueueText()}
+                      onInput={(ev) => setEditingQueueText(ev.currentTarget.value)}
+                      onKeyDown={(ev) => {
+                        if (ev.key === "Enter") {
+                          ev.preventDefault();
+                          const next = editingQueueText().trim();
+                          if (next && props.onQueueAction) {
+                            void props.onQueueAction(item.id, "edit", next).then((ok) => {
+                              if (ok) setEditingQueueId(null);
+                            });
+                          }
+                        } else if (ev.key === "Escape") {
+                          ev.preventDefault();
+                          setEditingQueueId(null);
+                        }
+                      }}
+                    />
+                  </Show>
+                  <div class="topbar-group">
+                    <Show
+                      when={editingQueueId() === item.id}
+                      fallback={
+                        <>
+                          <button
+                            type="button"
+                            class="btn btn-compact btn-primary"
+                            disabled={!props.canMutate || props.busy}
+                            onClick={() => void props.onQueueAction?.(item.id, "steer")}
+                          >
+                            Steer now
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-compact"
+                            disabled={!props.canMutate || props.busy}
+                            onClick={() => {
+                              setEditingQueueId(item.id);
+                              setEditingQueueText(item.content);
+                            }}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-compact btn-danger"
+                            disabled={!props.canMutate || props.busy}
+                            onClick={() => void props.onQueueAction?.(item.id, "cancel")}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      }
+                    >
+                      <button
+                        type="button"
+                        class="btn btn-compact btn-primary"
+                        onClick={() => {
+                          const next = editingQueueText().trim();
+                          if (next && props.onQueueAction) {
+                            void props.onQueueAction(item.id, "edit", next).then((ok) => {
+                              if (ok) setEditingQueueId(null);
+                            });
+                          }
+                        }}
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-compact"
+                        onClick={() => setEditingQueueId(null)}
+                      >
+                        Cancel
+                      </button>
+                    </Show>
+                  </div>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+
         <Show when={attachedComments().length > 0}>
           <div
             class="chip-row"
@@ -516,41 +1015,113 @@ export function ThreadPane(props: ThreadPaneProps) {
           </div>
         </Show>
 
+        <Show when={fanoutOpen()}>
+          <div class="fanout-panel" data-testid="fanout-picker">
+            <div class="rail-header-row">
+              <strong>Multi-Harness Fan-Out (2–8 parallel arms → Benchmarks)</strong>
+              <button type="button" class="btn btn-compact" onClick={() => setFanoutOpen(false)}>
+                Close
+              </button>
+            </div>
+            <div class="chip-row">
+              <For each={FANOUT_HARNESS_OPTIONS}>
+                {(arm) => (
+                  <label class="pill pill-mono pill-interactive">
+                    <input
+                      type="checkbox"
+                      checked={fanoutArms().includes(arm.id)}
+                      onChange={() => toggleFanoutArm(arm.id)}
+                    />
+                    <span>{arm.id}</span>
+                  </label>
+                )}
+              </For>
+            </div>
+            <div class="composer-footer">
+              <span class="muted">{fanoutArms().length} harness(es) selected</span>
+              <button
+                type="button"
+                class="btn btn-primary btn-compact"
+                disabled={
+                  !props.canMutate ||
+                  props.busy ||
+                  !currentDraft().trim() ||
+                  fanoutArms().length < 2
+                }
+                onClick={() => void launchFanout()}
+                data-testid="launch-fanout-btn"
+              >
+                Launch {fanoutArms().length} Arms
+              </button>
+            </div>
+          </div>
+        </Show>
+
         <label class="sr-only" for="turn-composer-input">
           Send message or steer active session
         </label>
         <textarea
+          ref={(el) => {
+            composerEl = el;
+          }}
           id="turn-composer-input"
           class="field-textarea"
           placeholder={
             props.canMutate
-              ? "Steer or queue next turn… (Cmd/Ctrl+Enter sends; Shift adds Go Next Approval)"
+              ? "Enter steers · Cmd/Ctrl+Enter queues · Shift+Tab Build/Plan · Ctrl+S model · Esc Esc interrupts"
               : "Sign in as an operator to send turns"
           }
           disabled={!props.canMutate || props.busy}
-          value={draft()}
-          onInput={(ev) => setDraft(ev.currentTarget.value)}
+          value={currentDraft()}
+          onInput={(ev) => {
+            setHistoryCursor(-1);
+            setCurrentDraft(ev.currentTarget.value);
+          }}
           onKeyDown={handleComposerKeyDown}
         />
 
         <div class="composer-footer">
           <div class="topbar-group">
+            <button
+              type="button"
+              class={`btn btn-compact ${currentMode() === "plan" ? "btn-primary" : ""}`}
+              disabled={!props.canMutate || props.busy}
+              onClick={() => props.onToggleInteractionMode?.()}
+              title="Toggle Build / Plan mode (Shift+Tab)"
+              data-testid="composer-mode-toggle"
+            >
+              {currentMode() === "plan" ? "Plan (Read-Only)" : "Build"}
+            </button>
+
+            <Show when={props.session}>
+              <button
+                type="button"
+                class="btn btn-compact mono"
+                onClick={() => setRoutingOpen(!routingOpen())}
+                title="Model / Harness / Effort / Pace Selector (Ctrl/Cmd+S)"
+                data-testid="composer-routing-btn"
+              >
+                {displayHarness()}
+                {props.session?.effort ? ` · ${props.session.effort}` : ""} ▾
+              </button>
+            </Show>
+
             <div class="nav-tabs" role="radiogroup" aria-label="Delivery mode">
               <button
                 type="button"
                 role="radio"
-                aria-checked={delivery() === "steer" ? "true" : "false"}
-                class={`nav-tab${delivery() === "steer" ? " active" : ""}`}
-                onClick={() => setDelivery("steer")}
+                aria-checked={currentDelivery() === "steer" ? "true" : "false"}
+                class={`nav-tab${currentDelivery() === "steer" ? " active" : ""}`}
+                onClick={() => setCurrentDelivery("steer")}
               >
                 Steer
               </button>
               <button
                 type="button"
                 role="radio"
-                aria-checked={delivery() === "queue" ? "true" : "false"}
-                class={`nav-tab${delivery() === "queue" ? " active" : ""}`}
-                onClick={() => setDelivery("queue")}
+                aria-checked={currentDelivery() === "queue" ? "true" : "false"}
+                class={`nav-tab${currentDelivery() === "queue" ? " active" : ""}`}
+                onClick={() => setCurrentDelivery("queue")}
               >
                 Queue
               </button>
@@ -566,11 +1137,23 @@ export function ThreadPane(props: ThreadPaneProps) {
           </div>
 
           <div class="topbar-group">
+            <Show when={props.onFanOut}>
+              <button
+                type="button"
+                class="btn btn-compact"
+                disabled={!props.canMutate || props.busy}
+                onClick={() => setFanoutOpen((v) => !v)}
+                title="Multi-harness fan-out comparison (or Shift-click Send)"
+                data-testid="toggle-fanout-btn"
+              >
+                Fan-out
+              </button>
+            </Show>
             <Show when={props.hasNextApproval}>
               <button
                 type="button"
                 class="btn btn-compact"
-                disabled={!props.canMutate || props.busy || !draft().trim()}
+                disabled={!props.canMutate || props.busy || !currentDraft().trim()}
                 onClick={() => void submitTurn(true)}
               >
                 Send &amp; Next Approval
@@ -579,10 +1162,16 @@ export function ThreadPane(props: ThreadPaneProps) {
             <button
               type="submit"
               class="btn btn-primary btn-compact"
-              disabled={!props.canMutate || props.busy || !draft().trim()}
+              disabled={!props.canMutate || props.busy || !currentDraft().trim()}
+              onClick={(ev) => {
+                if (ev.shiftKey && props.onFanOut) {
+                  ev.preventDefault();
+                  setFanoutOpen(true);
+                }
+              }}
               data-testid="send-turn-btn"
             >
-              Send {delivery() === "steer" ? "Steer" : "Queued"}
+              Send {currentDelivery() === "steer" ? "Steer" : "Queued"}
             </button>
           </div>
         </div>

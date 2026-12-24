@@ -44,6 +44,70 @@ export interface RoutingDecisionRecord {
 export type TriageBucket = "needs_approval" | "working" | "verified" | "snoozed" | "archived";
 export type DiffScope = "turn" | "uncommitted" | "branch";
 export type CraftTrustMode = "native_local" | "vault_sandbox";
+export type InteractionMode = "build" | "plan";
+export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+
+export interface QueuedTurnSummaryRecord {
+  id: string;
+  content: string;
+  created_at: string;
+}
+
+export interface RestackResultRecord {
+  session_id: string;
+  status: "restacked" | "no_multi_commit_history" | string;
+  tree_verified: boolean;
+  before_tree?: string;
+  after_tree?: string;
+  commits_before: number;
+  commits_after: number;
+  message: string;
+}
+
+export interface RoutingHarnessOptionRecord {
+  id: string;
+  label: string;
+  adapter: string;
+  available: boolean;
+  models: string[];
+  default_model: string;
+  efforts: EffortLevel[];
+  default_effort: EffortLevel;
+  trust_modes: CraftTrustMode[];
+  billing_source: string;
+  pace_provider_id?: string;
+  pace?: PaceProviderReadingRecord;
+}
+
+export interface RoutingTrustModeOptionRecord {
+  id: CraftTrustMode;
+  label: string;
+  billing_source: string;
+}
+
+export interface RoutingOptionsResponse {
+  checked_at: string;
+  effort_levels: EffortLevel[];
+  trust_modes: RoutingTrustModeOptionRecord[];
+  harnesses: RoutingHarnessOptionRecord[];
+  roles: string[];
+  pace: PaceAllowanceSnapshotRecord;
+  cache_invalidation_warning: string;
+}
+
+export interface GlobalSSEEvent {
+  type: "server.connected" | "session/updated" | "serverRequest/resolved" | string;
+  session_id?: string;
+  reason?: string;
+  request_kind?: "permission" | "secret" | "gate" | string;
+  request_id?: string;
+  decision?: string;
+  actor?: string;
+  connected_at?: string;
+  updated_at?: string;
+  resolved_at?: string;
+  counts?: Record<TriageBucket, number>;
+}
 
 export interface BaroIncidentSummaryRecord {
   schema: "baro.incident_report.v1";
@@ -60,19 +124,24 @@ export interface UnifiedSessionRecord {
   kind: "craft" | "run";
   triage_bucket: TriageBucket;
   manual_triage?: TriageBucket;
+  snooze_until?: string;
   status: string;
   mode: "craft" | "chore";
+  interaction_mode?: InteractionMode;
+  effort?: EffortLevel | string;
   trust_mode: CraftTrustMode;
   billing_source: string;
   repo: string;
   branch?: string;
   worktree_path?: string;
   harness: string;
+  harness_alias?: string;
   model?: string;
   provider?: string;
   routing_decision?: RoutingDecisionRecord;
   summary?: string;
   pinned_skills?: string[];
+  queued_turns?: QueuedTurnSummaryRecord[];
   pending_approvals: number;
   pending_secrets: number;
   pending_gates: number;
@@ -166,6 +235,8 @@ export interface ReviewGuideItemRecord {
   removed: number;
   hunks: number;
   category: string;
+  priority?: number;
+  muted?: boolean;
 }
 
 export interface SessionDiffResponse {
@@ -185,12 +256,48 @@ export interface CreateSessionRequest {
   prompt?: string;
   harness?: string;
   model?: string;
+  effort?: EffortLevel;
+  interaction_mode?: InteractionMode;
   role?: string;
   trust_mode?: CraftTrustMode;
   worktree_isolate?: boolean;
   pinned_skills?: string[];
   mode?: "craft" | "chore";
   command?: string[];
+}
+
+export interface SessionConfigUpdateRequest {
+  interaction_mode?: InteractionMode;
+  harness?: string;
+  model?: string;
+  effort?: EffortLevel | "";
+  trust_mode?: CraftTrustMode;
+}
+
+export interface FanOutSessionArmRequest {
+  harness: string;
+  model?: string;
+  effort?: EffortLevel;
+}
+
+export interface FanOutSessionRequest {
+  repo: string;
+  branch?: string;
+  base_commit?: string;
+  prompt: string;
+  interaction_mode?: InteractionMode;
+  trust_mode?: CraftTrustMode;
+  worktree_isolate?: boolean;
+  pinned_skills?: string[];
+  source_session_id?: string;
+  arms: FanOutSessionArmRequest[];
+}
+
+export interface FanOutSessionResponse {
+  fanout_id: string;
+  benchmark_id: string;
+  benchmark: BenchReportRecord;
+  sessions: UnifiedSessionRecord[];
 }
 
 export interface SendTurnRequest {
@@ -647,6 +754,19 @@ export function fetchRoutingStatus(
   );
 }
 
+export function fetchRoutingOptions(
+  token?: string,
+  signal?: AbortSignal,
+): Promise<RoutingOptionsResponse> {
+  return apiFetch<RoutingOptionsResponse>(
+    "/api/v1/routing/options",
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+}
+
 export function listSessions(
   params?: { bucket?: TriageBucket; q?: string },
   token?: string,
@@ -742,12 +862,85 @@ export function sendSessionTurn(
 
 export function updateSessionTriage(
   sessionId: string,
-  req: { bucket?: "auto" | "snoozed" | "archived"; pinned_skills?: string[] },
+  req: {
+    bucket?: "auto" | "snoozed" | "archived";
+    pinned_skills?: string[];
+    snooze_until?: string;
+  },
   token?: string,
   csrfToken?: string,
 ): Promise<UnifiedSessionRecord> {
   return apiFetch<UnifiedSessionRecord>(
     `/api/v1/sessions/${encodeURIComponent(sessionId)}/triage`,
+    { method: "POST", body: JSON.stringify(req) },
+    token,
+    csrfToken,
+  );
+}
+
+export function updateSessionConfig(
+  sessionId: string,
+  req: SessionConfigUpdateRequest,
+  token?: string,
+  csrfToken?: string,
+): Promise<UnifiedSessionRecord> {
+  return apiFetch<UnifiedSessionRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/config`,
+    { method: "POST", body: JSON.stringify(req) },
+    token,
+    csrfToken,
+  );
+}
+
+export function interruptSession(
+  sessionId: string,
+  token?: string,
+  csrfToken?: string,
+): Promise<{ session_id: string; status: string }> {
+  return apiFetch<{ session_id: string; status: string }>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/interrupt`,
+    { method: "POST" },
+    token,
+    csrfToken,
+  );
+}
+
+export function mutateQueuedTurn(
+  sessionId: string,
+  queueId: string,
+  req: { action: "steer" | "edit" | "cancel"; content?: string },
+  token?: string,
+  csrfToken?: string,
+): Promise<UnifiedSessionRecord> {
+  return apiFetch<UnifiedSessionRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queueId)}`,
+    { method: "POST", body: JSON.stringify(req) },
+    token,
+    csrfToken,
+  );
+}
+
+export function restackSession(
+  sessionId: string,
+  req?: { base_commit?: string; message?: string },
+  token?: string,
+  csrfToken?: string,
+): Promise<RestackResultRecord> {
+  return apiFetch<RestackResultRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/restack`,
+    { method: "POST", body: req ? JSON.stringify(req) : undefined },
+    token,
+    csrfToken,
+  );
+}
+
+export function fanOutSessions(
+  req: FanOutSessionRequest,
+  token?: string,
+  csrfToken?: string,
+): Promise<FanOutSessionResponse> {
+  return apiFetch<FanOutSessionResponse>(
+    "/api/v1/sessions/fanout",
     { method: "POST", body: JSON.stringify(req) },
     token,
     csrfToken,
@@ -1038,38 +1231,56 @@ export async function getBenchVariantDiff(
   );
 }
 
-export async function streamSessionEvents(
-  sessionId: string,
-  afterSeq: number,
+const SSE_WATCHDOG_TIMEOUT_MS = 45_000;
+
+async function readSSEStream(
+  url: string,
   token: string | undefined,
-  onEvent: (ev: RunEventRecord) => void,
+  onPayload: (payload: unknown) => void,
   signal: AbortSignal,
   onOpen?: () => void,
+  onActivity?: () => void,
+  watchdogMs = SSE_WATCHDOG_TIMEOUT_MS,
 ): Promise<void> {
   const headers = new Headers();
   headers.set("Accept", "text/event-stream");
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const url = `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?stream=1&after_seq=${encodeURIComponent(String(afterSeq))}`;
-  const connectCtrl = new AbortController();
+  const streamCtrl = new AbortController();
   const onOuterAbort = (): void => {
-    connectCtrl.abort();
+    streamCtrl.abort();
   };
   if (signal.aborted) {
-    connectCtrl.abort();
+    streamCtrl.abort();
   } else {
     signal.addEventListener("abort", onOuterAbort, { once: true });
   }
   let connectTimedOut = false;
+  let watchdogTimedOut = false;
   let connectTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
     connectTimedOut = true;
-    connectCtrl.abort();
+    streamCtrl.abort();
   }, API_READ_TIMEOUT_MS);
+  let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const armWatchdog = (): void => {
+    onActivity?.();
+    if (watchdogTimer !== undefined) {
+      clearTimeout(watchdogTimer);
+    }
+    if (watchdogMs > 0) {
+      watchdogTimer = setTimeout(() => {
+        watchdogTimedOut = true;
+        streamCtrl.abort();
+      }, watchdogMs);
+    }
+  };
+
   try {
     let resp: Response;
     try {
-      resp = await fetch(url, { credentials: "same-origin", headers, signal: connectCtrl.signal });
+      resp = await fetch(url, { credentials: "same-origin", headers, signal: streamCtrl.signal });
     } catch (err) {
       if (connectTimedOut) {
         throw new Error(`request timed out after ${API_READ_TIMEOUT_MS}ms`);
@@ -1088,6 +1299,7 @@ export async function streamSessionEvents(
       throw new Error("missing response body for event stream");
     }
     onOpen?.();
+    armWatchdog();
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -1110,32 +1322,100 @@ export async function streamSessionEvents(
       if (eventName !== "oap-event" || dataLines.length === 0) {
         return;
       }
-      const parsed = JSON.parse(dataLines.join("\n")) as RunEventRecord;
-      onEvent(parsed);
+      const parsed = JSON.parse(dataLines.join("\n")) as unknown;
+      onPayload(parsed);
     };
 
-    let chunk = await reader.read();
-    while (!chunk.done) {
-      buffer += decoder.decode(chunk.value, { stream: true });
-      let splitMatch = /\r?\n\r?\n/.exec(buffer);
-      while (splitMatch !== null) {
-        const block = buffer.slice(0, splitMatch.index);
-        buffer = buffer.slice(splitMatch.index + splitMatch[0].length);
-        if (block.trim() !== "") {
-          processBlock(block);
+    try {
+      let chunk = await reader.read();
+      while (!chunk.done) {
+        if (chunk.value && chunk.value.byteLength > 0) {
+          armWatchdog();
+          buffer += decoder.decode(chunk.value, { stream: true });
+          let splitMatch = /\r?\n\r?\n/.exec(buffer);
+          while (splitMatch !== null) {
+            const block = buffer.slice(0, splitMatch.index);
+            buffer = buffer.slice(splitMatch.index + splitMatch[0].length);
+            if (block.trim() !== "") {
+              processBlock(block);
+            }
+            splitMatch = /\r?\n\r?\n/.exec(buffer);
+          }
         }
-        splitMatch = /\r?\n\r?\n/.exec(buffer);
+        chunk = await reader.read();
       }
-      chunk = await reader.read();
-    }
-    buffer += decoder.decode();
-    if (buffer.trim() !== "") {
-      processBlock(buffer);
+      buffer += decoder.decode();
+      if (buffer.trim() !== "") {
+        processBlock(buffer);
+      }
+    } catch (err) {
+      void reader.cancel().catch(() => {});
+      if (watchdogTimedOut) {
+        throw new Error(`SSE keepalive watchdog expired after ${watchdogMs}ms`);
+      }
+      throw err;
+    } finally {
+      reader.releaseLock();
     }
   } finally {
     if (connectTimer !== undefined) {
       clearTimeout(connectTimer);
     }
+    if (watchdogTimer !== undefined) {
+      clearTimeout(watchdogTimer);
+    }
     signal.removeEventListener("abort", onOuterAbort);
   }
+}
+
+export async function streamGlobalEvents(
+  token: string | undefined,
+  onEvent: (ev: GlobalSSEEvent) => void,
+  signal: AbortSignal,
+  onOpen?: () => void,
+  onActivity?: () => void,
+): Promise<void> {
+  return readSSEStream(
+    "/api/v1/events/stream",
+    token,
+    (payload) => {
+      if (payload && typeof payload === "object" && "type" in payload) {
+        onEvent(payload as GlobalSSEEvent);
+      }
+    },
+    signal,
+    onOpen,
+    onActivity,
+  );
+}
+
+export async function streamSessionEvents(
+  sessionId: string,
+  afterSeq: number,
+  token: string | undefined,
+  onEvent: (ev: RunEventRecord) => void,
+  signal: AbortSignal,
+  onOpen?: () => void,
+  onControlEvent?: (ev: GlobalSSEEvent) => void,
+  onActivity?: () => void,
+): Promise<void> {
+  const url = `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?stream=1&after_seq=${encodeURIComponent(String(afterSeq))}`;
+  return readSSEStream(
+    url,
+    token,
+    (payload) => {
+      if (!payload || typeof payload !== "object") {
+        return;
+      }
+      const obj = payload as Record<string, unknown>;
+      if (obj.type === "serverRequest/resolved" || obj.type === "session/updated") {
+        onControlEvent?.(obj as unknown as GlobalSSEEvent);
+        return;
+      }
+      onEvent(obj as unknown as RunEventRecord);
+    },
+    signal,
+    onOpen,
+    onActivity,
+  );
 }

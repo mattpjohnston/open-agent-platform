@@ -1,11 +1,13 @@
-import { Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, flush, onSettled, untrack } from "solid-js";
 import {
   attachBaroReport,
   createSession,
   createSessionComment,
   deleteSchedule,
   deleteSessionComment,
+  fanOutSessions,
   fetchHealth,
+  fetchRoutingOptions,
   fetchRoutingStatus,
   fetchSystemStatus,
   getAuthMe,
@@ -13,6 +15,7 @@ import {
   getSessionDetail,
   getSessionDiff,
   handoffSession,
+  interruptSession,
   listBenchmarks,
   listPushSubscriptions,
   listRunsPage,
@@ -21,16 +24,20 @@ import {
   listSessions,
   listWorkers,
   logoutSession,
+  mutateQueuedTurn,
   publishSession,
   resolveGate,
   resolveSessionPermission,
   resolveSessionSecret,
+  restackSession,
   sendSessionTurn,
   setScheduleEnabled,
   setWorkerDraining,
+  streamGlobalEvents,
   streamSessionEvents,
   subscribePush,
   unsubscribePush,
+  updateSessionConfig,
   updateSessionTriage,
   upsertSchedule,
   type AuthMeRecord,
@@ -38,13 +45,18 @@ import {
   type BenchReportRecord,
   type CreateSessionRequest,
   type DiffScope,
+  type FanOutSessionArmRequest,
+  type GlobalSSEEvent,
   type HandoffRequest,
   type HealthRecord,
   type PushSubscriptionsResponse,
+  type RestackResultRecord,
+  type RoutingOptionsResponse,
   type RoutingStatusResponse,
   type RunEventRecord,
   type RunRecord,
   type ScheduleRecord,
+  type SessionConfigUpdateRequest,
   type SessionDetailResponse,
   type SessionDiffResponse,
   type SystemCompanionStatusRecord,
@@ -53,6 +65,7 @@ import {
   type UpsertScheduleRequest,
   type WorkerRecord,
 } from "./api";
+import { CommandPalette, type PaletteActionItem } from "./components/CommandPalette";
 import { DiffWorkspace } from "./components/DiffWorkspace";
 import { MobileTabBar, type MobilePane } from "./components/MobileTabBar";
 import { BaroAttachModal, HandoffModal, NewSessionModal } from "./components/Modals";
@@ -65,16 +78,29 @@ import {
 import { SessionHeader } from "./components/SessionHeader";
 import { SessionRail } from "./components/SessionRail";
 import { ThreadPane } from "./components/ThreadPane";
-import { TopBar, type PrimarySection, type ThemeChoice } from "./components/TopBar";
+import {
+  TopBar,
+  type PrimarySection,
+  type TabletMainPane,
+  type ThemeChoice,
+} from "./components/TopBar";
 import {
   extractAndStripPairInviteFromLocation,
   loadPairWasm,
   type FragmentExtractResult,
   type PairWasmLoadResult,
 } from "./pair";
+import { computeSnoozeUntilISO, readVisitedMap, writeVisitedMap } from "./store/attention";
+import { CockpitDraftStore, EMPTY_DRAFT, type SessionDraftState } from "./store/drafts";
+import { SessionLRUCache } from "./store/sessionCache";
 
 const TOKEN_STORAGE_KEY = "oap_control_token";
 const THEME_STORAGE_KEY = "oap_cockpit_theme";
+const LAYOUT_STORAGE_KEY = "oap_cockpit_layout";
+const SSE_BATCH_MS = 10;
+const FOREGROUND_RESYNC_THRESHOLD_MS = 15_000;
+
+type RailSizePreset = "compact" | "default" | "wide";
 
 const EMPTY_COUNTS: Record<TriageBucket, number> = {
   needs_approval: 0,
@@ -104,6 +130,18 @@ function readInitialTheme(): ThemeChoice {
   return "system";
 }
 
+function readInitialRailSize(): RailSizePreset {
+  try {
+    const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (raw === "compact" || raw === "default" || raw === "wide") {
+      return raw;
+    }
+  } catch {
+    // Ignore storage restriction.
+  }
+  return "default";
+}
+
 function parseInitialRouteSessionId(): string {
   try {
     const path = window.location.pathname;
@@ -119,11 +157,6 @@ function parseInitialRouteSessionId(): string {
   return "";
 }
 
-/**
- * Reuses existing object references whenever an item with the same key has identical JSON
- * content, preventing Solid <For> from tearing down DOM inputs, focus, or open <details>
- * during periodic refreshes.
- */
 function reconcileByKey<T>(prev: T[], next: T[], keyOf: (item: T) => string): T[] {
   if (prev.length === 0) {
     return next;
@@ -174,27 +207,35 @@ export function App(props: AppProps) {
   const fragmentResult: FragmentExtractResult =
     props.initialFragmentResult ?? extractAndStripPairInviteFromLocation();
 
+  const draftStore = new CockpitDraftStore();
+  const sessionCache = new SessionLRUCache(16);
+
   const [token, setToken] = createSignal(readInitialToken());
   const [theme, setTheme] = createSignal<ThemeChoice>(readInitialTheme());
   const [section, setSection] = createSignal<PrimarySection>("cockpit");
   const [mobilePane, setMobilePane] = createSignal<MobilePane>("thread");
+  const [tabletRailOpen, setTabletRailOpen] = createSignal(false);
+  const [tabletPane, setTabletPane] = createSignal<TabletMainPane>("split");
+  const [railSize, setRailSize] = createSignal<RailSizePreset>(readInitialRailSize());
+  const [diffViewMode, setDiffViewMode] = createSignal<"unified" | "split">("unified");
 
   const [auth, setAuth] = createSignal<AuthMeRecord | null>(null);
   const [health, setHealth] = createSignal<HealthRecord | null>(null);
   const [systemStatus, setSystemStatus] = createSignal<SystemCompanionStatusRecord | null>(null);
   const [routingStatus, setRoutingStatus] = createSignal<RoutingStatusResponse | null>(null);
+  const [routingOptions, setRoutingOptions] = createSignal<RoutingOptionsResponse | null>(null);
 
   const [sessions, setSessions] = createSignal<UnifiedSessionRecord[]>([]);
   const [counts, setCounts] = createSignal<Record<TriageBucket, number>>({ ...EMPTY_COUNTS });
   const [searchQuery, setSearchQuery] = createSignal("");
   const [selectedSessionId, setSelectedSessionId] = createSignal(parseInitialRouteSessionId());
+  const [visitedMap, setVisitedMap] = createSignal<Record<string, string>>(readVisitedMap());
   const [detail, setDetail] = createSignal<SessionDetailResponse | null>(null);
   const [events, setEvents] = createSignal<RunEventRecord[]>([]);
   const [diffScope, setDiffScope] = createSignal<DiffScope>("turn");
   const [diffData, setDiffData] = createSignal<SessionDiffResponse | null>(null);
   const [diffBlocked, setDiffBlocked] = createSignal(false);
-  const [attachedCommentIds, setAttachedCommentIds] = createSignal<string[]>([]);
-  const [detachedCommentIds, setDetachedCommentIds] = createSignal<string[]>([]);
+  const [draftRev, setDraftRev] = createSignal(0);
 
   const [workers, setWorkers] = createSignal<WorkerRecord[]>([]);
   const [schedules, setSchedules] = createSignal<ScheduleRecord[]>([]);
@@ -209,7 +250,9 @@ export function App(props: AppProps) {
   const [pairWasmState, setPairWasmState] = createSignal<PairWasmLoadResult | null>(null);
 
   const [staleOffline, setStaleOffline] = createSignal(false);
-  const [streamDisconnected, setStreamDisconnected] = createSignal(false);
+  const [globalStreamDisconnected, setGlobalStreamDisconnected] = createSignal(false);
+  const [sessionStreamDisconnected, setSessionStreamDisconnected] = createSignal(false);
+  const streamDisconnected = () => globalStreamDisconnected() || sessionStreamDisconnected();
   const [streamGen, setStreamGen] = createSignal(0);
   const [lastSyncedAt, setLastSyncedAt] = createSignal<string>("");
   const [notice, setNotice] = createSignal("");
@@ -219,6 +262,21 @@ export function App(props: AppProps) {
   const [newSessionOpen, setNewSessionOpen] = createSignal(false);
   const [handoffOpen, setHandoffOpen] = createSignal(false);
   const [baroOpen, setBaroOpen] = createSignal(false);
+  const [paletteOpen, setPaletteOpen] = createSignal(false);
+  const [routingPickerOpen, setRoutingPickerOpen] = createSignal(false);
+  const [showJumpHints, setShowJumpHints] = createSignal(false);
+
+  let lastSSEActivityAt = Date.now();
+  let globalResyncTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingListRefresh = false;
+  let pendingActiveRefreshSid = "";
+  let refreshCtrl: AbortController | null = null;
+  let listRefreshCtrl: AbortController | null = null;
+  let sessionRefreshCtrl: AbortController | null = null;
+  let scopeDiffCtrl: AbortController | null = null;
+  let sessionRefreshGen = 0;
+  let authGen = 0;
+  let jumpHintTimer: ReturnType<typeof setTimeout> | undefined;
 
   const canMutate = createMemo(() => {
     const a = auth();
@@ -236,15 +294,59 @@ export function App(props: AppProps) {
     return sessions().find((s) => s.id === selectedSessionId()) ?? null;
   });
 
+  const currentDraft = createMemo<SessionDraftState>(() => {
+    // Track draftRev so external storage/tab edits reactively update the active draft.
+    void draftRev();
+    const sid = selectedSessionId();
+    return sid ? draftStore.get(sid) : { ...EMPTY_DRAFT };
+  });
+
+  const promptHistory = createMemo<string[]>(() => {
+    void draftRev();
+    const sid = selectedSessionId();
+    return sid ? draftStore.getHistory(sid) : [];
+  });
+
+  const orderedRailSessions = createMemo<UnifiedSessionRecord[]>(() => {
+    const order: TriageBucket[] = ["needs_approval", "working", "verified", "snoozed", "archived"];
+    const q = searchQuery().trim().toLowerCase();
+    const out: UnifiedSessionRecord[] = [];
+    for (const bucket of order) {
+      for (const s of sessions()) {
+        if (s.triage_bucket !== bucket) continue;
+        if (q) {
+          const hay =
+            `${s.id} ${s.repo} ${s.harness} ${s.harness_alias ?? ""} ${s.model ?? ""} ${s.summary ?? ""} ${(s.pinned_skills ?? []).join(" ")}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        out.push(s);
+      }
+    }
+    return out;
+  });
+
+  const needsApprovalSessions = createMemo(() =>
+    sessions().filter((s) => s.triage_bucket === "needs_approval"),
+  );
+
   const nextApprovalSession = createMemo<UnifiedSessionRecord | null>(() => {
     const curId = selectedSessionId();
-    return sessions().find((s) => s.triage_bucket === "needs_approval" && s.id !== curId) ?? null;
+    return needsApprovalSessions().find((s) => s.id !== curId) ?? null;
   });
 
   const currentCsrf = (): string | undefined => auth()?.csrf_token;
   const currentBearer = (overrideToken?: string): string | undefined => {
     const raw = overrideToken !== undefined ? overrideToken : token();
     return raw.trim() || undefined;
+  };
+
+  const markSessionVisited = (sessionId: string): void => {
+    if (!sessionId) return;
+    setVisitedMap((prev) => {
+      const next = { ...prev, [sessionId]: new Date().toISOString() };
+      writeVisitedMap(next);
+      return next;
+    });
   };
 
   const applyThemeAttribute = (choice: ThemeChoice): void => {
@@ -274,7 +376,29 @@ export function App(props: AppProps) {
     setTheme((prev) => (prev === "system" ? "dark" : prev === "dark" ? "light" : "system"));
   };
 
-  let refreshCtrl: AbortController | null = null;
+  const cycleRailSize = (): void => {
+    setRailSize((prev) => {
+      const next: RailSizePreset =
+        prev === "compact" ? "default" : prev === "default" ? "wide" : "compact";
+      try {
+        window.localStorage.setItem(LAYOUT_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage error.
+      }
+      return next;
+    });
+  };
+
+  const syncAttachedCommentsFromDetail = (sessionId: string, det: SessionDetailResponse): void => {
+    const draft = draftStore.get(sessionId);
+    const detached = new Set(draft.detachedCommentIds);
+    const unconsumed = det.comments
+      .filter((c) => !c.consumed_by_entry_id && !detached.has(c.id))
+      .map((c) => c.id);
+    if (JSON.stringify(unconsumed) !== JSON.stringify(draft.attachedCommentIds)) {
+      draftStore.patch(sessionId, { attachedCommentIds: unconsumed });
+    }
+  };
 
   const refreshSelectedSession = async (
     sessionId: string,
@@ -284,55 +408,96 @@ export function App(props: AppProps) {
     if (!sessionId) {
       return;
     }
+    // Abort any older in-flight session or scope diff refresh and stamp a monotonic generation so
+    // slow out-of-order responses can never resurrect resolved approvals or leak pre-logout data.
+    sessionRefreshCtrl?.abort();
+    scopeDiffCtrl?.abort();
+    const ctrl = new AbortController();
+    sessionRefreshCtrl = ctrl;
+    const gen = ++sessionRefreshGen;
+    const reqAuthGen = authGen;
     const tok = currentBearer(overrideToken);
-    const [det, evList, diffOutcome] = await Promise.all([
-      getSessionDetail(sessionId, tok),
-      listSessionEvents(sessionId, 0, tok),
-      getSessionDiff(sessionId, scope, tok)
-        .then((val) => ({ ok: true as const, val }))
-        .catch((err: unknown) => ({ ok: false as const, err })),
-    ]);
-    // Guard against stale async completion after switching sessions.
-    if (selectedSessionId() !== sessionId) {
+    const cached = sessionCache.get(sessionId);
+    const afterSeq = cached ? cached.lastSeq : 0;
+
+    let det: SessionDetailResponse;
+    let evList: RunEventRecord[];
+    let diffOutcome: { ok: true; val: SessionDiffResponse } | { ok: false; err: unknown };
+    try {
+      [det, evList, diffOutcome] = await Promise.all([
+        getSessionDetail(sessionId, tok, ctrl.signal),
+        listSessionEvents(sessionId, afterSeq, tok, ctrl.signal),
+        getSessionDiff(sessionId, scope, tok, ctrl.signal)
+          .then((val) => ({ ok: true as const, val }))
+          .catch((err: unknown) => ({ ok: false as const, err })),
+      ]);
+    } catch (err) {
+      if (ctrl.signal.aborted || gen !== sessionRefreshGen) {
+        return;
+      }
+      throw err;
+    }
+
+    if (
+      ctrl.signal.aborted ||
+      gen !== sessionRefreshGen ||
+      reqAuthGen !== authGen ||
+      selectedSessionId() !== sessionId
+    ) {
       return;
     }
-    setDetail((prev) => reconcileSessionDetail(prev, det));
-    setEvents((prev) => {
-      const bySeq = new Map<number, RunEventRecord>();
-      for (const e of prev) {
-        if (e.run_id === sessionId) {
-          bySeq.set(e.seq, e);
-        }
-      }
-      for (const e of evList) {
-        bySeq.set(e.seq, e);
-      }
-      const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-      return reconcileByKey(prev, merged, (e) => `${e.id}:${e.seq}`);
-    });
 
-    if (diffScope() === scope) {
-      if (diffOutcome.ok) {
+    const updatedCache = sessionCache.setDetail(sessionId, det);
+    sessionCache.mergeEvents(sessionId, evList);
+
+    setDetail((prev) => reconcileSessionDetail(prev, det));
+    setEvents((prev) => reconcileByKey(prev, updatedCache.events, (e) => `${e.id}:${e.seq}`));
+    syncAttachedCommentsFromDetail(sessionId, det);
+
+    if (diffOutcome.ok) {
+      sessionCache.setDiff(sessionId, scope, diffOutcome.val, false);
+      if (diffScope() === scope) {
         setDiffBlocked(false);
         setDiffData(diffOutcome.val);
-      } else {
-        const msg = diffOutcome.err instanceof Error ? diffOutcome.err.message : "";
-        if (msg.includes("HTTP 403")) {
-          // Blocked run diffs fail closed with 403 without breaking detail/events or flagging offline.
+      }
+    } else {
+      const msg = diffOutcome.err instanceof Error ? diffOutcome.err.message : "";
+      if (msg.includes("HTTP 403")) {
+        sessionCache.setDiff(sessionId, scope, null, true);
+        if (diffScope() === scope) {
           setDiffBlocked(true);
           setDiffData(null);
-        } else {
-          throw diffOutcome.err;
         }
+      } else {
+        setNotice(msg || "Diff refresh failed transiently");
       }
     }
+  };
 
-    // Preserve any comments the operator explicitly detached while attaching newly added ones.
-    const detached = new Set(detachedCommentIds());
-    const unconsumed = det.comments
-      .filter((c) => !c.consumed_by_entry_id && !detached.has(c.id))
-      .map((c) => c.id);
-    setAttachedCommentIds(unconsumed);
+  const refreshSessionList = async (overrideToken?: string): Promise<void> => {
+    const tok = currentBearer(overrideToken);
+    if (!auth()?.authenticated) {
+      return;
+    }
+    listRefreshCtrl?.abort();
+    const ctrl = new AbortController();
+    listRefreshCtrl = ctrl;
+    const reqAuthGen = authGen;
+    try {
+      const sessRes = await listSessions(undefined, tok, ctrl.signal);
+      if (ctrl.signal.aborted || reqAuthGen !== authGen) {
+        return;
+      }
+      setSessions((prev) => reconcileByKey(prev, sessRes.sessions, (s) => s.id));
+      setCounts(sessRes.counts);
+      setStaleOffline(false);
+      setLastSyncedAt(new Date().toLocaleTimeString());
+    } catch {
+      if (ctrl.signal.aborted || reqAuthGen !== authGen) {
+        return;
+      }
+      setStaleOffline(true);
+    }
   };
 
   const refreshAll = async (overrideToken?: string, overrideSessionId?: string): Promise<void> => {
@@ -359,11 +524,11 @@ export function App(props: AppProps) {
       setStaleOffline(false);
       setLastSyncedAt(new Date().toLocaleTimeString());
 
-      // Preserve current active selection stably across updates.
       let targetId = overrideSessionId !== undefined ? overrideSessionId : selectedSessionId();
       if (!targetId && sessRes.sessions.length > 0) {
         targetId = sessRes.sessions[0].id;
         setSelectedSessionId(targetId);
+        markSessionVisited(targetId);
       }
       if (targetId) {
         await refreshSelectedSession(targetId, diffScope(), overrideToken);
@@ -372,13 +537,13 @@ export function App(props: AppProps) {
       void Promise.allSettled([
         fetchSystemStatus(tok, ctrl.signal).then((st) => setSystemStatus(st)),
         fetchRoutingStatus(tok, ctrl.signal).then((rt) => setRoutingStatus(rt)),
+        fetchRoutingOptions(tok, ctrl.signal).then((ro) => setRoutingOptions(ro)),
         listPushSubscriptions(tok, ctrl.signal).then((ps) => setPushSubs(ps)),
       ]);
     } catch (err) {
       if (ctrl.signal.aborted) {
         return;
       }
-      // Retain last known sessions, transcript events, and diff while flagging stale offline state.
       setStaleOffline(true);
       setNotice(err instanceof Error ? err.message : "Control server unreachable");
     }
@@ -421,6 +586,139 @@ export function App(props: AppProps) {
     }
   };
 
+  const applyControlEventsBatch = (batchEvents: GlobalSSEEvent[]): void => {
+    let needsListRefresh = false;
+    let needsActiveRefresh = false;
+    const curSid = untrack(() => selectedSessionId());
+
+    for (const ev of batchEvents) {
+      if (ev.counts) {
+        setCounts(ev.counts);
+      }
+      if (
+        ev.type === "serverRequest/resolved" &&
+        ev.session_id &&
+        ev.request_kind &&
+        ev.request_id
+      ) {
+        const decision = ev.decision ?? "approved";
+        const updatedCached = sessionCache.applyServerRequestResolved(
+          ev.session_id,
+          ev.request_kind,
+          ev.request_id,
+          decision,
+        );
+        if (ev.session_id === curSid) {
+          if (updatedCached) {
+            setDetail(updatedCached);
+          } else {
+            setDetail((prev) => {
+              if (!prev || prev.session.id !== ev.session_id) return prev;
+              if (ev.request_kind === "permission") {
+                const nextPerms = prev.permissions.map((p) =>
+                  p.id === ev.request_id
+                    ? {
+                        ...p,
+                        decision: (decision === "rejected" ? "rejected" : "approved") as
+                          | "approved"
+                          | "rejected",
+                      }
+                    : p,
+                );
+                return {
+                  ...prev,
+                  permissions: nextPerms,
+                  session: {
+                    ...prev.session,
+                    pending_approvals: nextPerms.filter((p) => p.decision === "pending").length,
+                  },
+                };
+              }
+              if (ev.request_kind === "secret") {
+                const nextSec = prev.secret_prompts.map((s) =>
+                  s.id === ev.request_id
+                    ? {
+                        ...s,
+                        status: (decision === "cancelled" ? "cancelled" : "provided") as
+                          | "provided"
+                          | "cancelled",
+                      }
+                    : s,
+                );
+                return {
+                  ...prev,
+                  secret_prompts: nextSec,
+                  session: {
+                    ...prev.session,
+                    pending_secrets: nextSec.filter((s) => s.status === "pending").length,
+                  },
+                };
+              }
+              if (ev.request_kind === "gate") {
+                const nextGates = prev.gates.map((g) =>
+                  g.id === ev.request_id
+                    ? {
+                        ...g,
+                        decision: (decision === "rejected" ? "rejected" : "approved") as
+                          | "approved"
+                          | "rejected",
+                      }
+                    : g,
+                );
+                return {
+                  ...prev,
+                  gates: nextGates,
+                  session: {
+                    ...prev.session,
+                    pending_gates: nextGates.filter((g) => g.decision === "pending").length,
+                  },
+                };
+              }
+              return prev;
+            });
+          }
+          needsActiveRefresh = true;
+        }
+        needsListRefresh = true;
+      } else if (ev.type === "session/updated") {
+        needsListRefresh = true;
+        if (ev.session_id && ev.session_id === curSid) {
+          needsActiveRefresh = true;
+        }
+      }
+    }
+
+    setStaleOffline(false);
+    setGlobalStreamDisconnected(false);
+    setLastSyncedAt(new Date().toLocaleTimeString());
+    flush();
+
+    if (needsListRefresh) {
+      pendingListRefresh = true;
+    }
+    if (needsActiveRefresh && curSid) {
+      pendingActiveRefreshSid = curSid;
+    }
+    if (pendingListRefresh || pendingActiveRefreshSid) {
+      if (globalResyncTimer !== undefined) {
+        clearTimeout(globalResyncTimer);
+      }
+      globalResyncTimer = setTimeout(() => {
+        globalResyncTimer = undefined;
+        const doList = pendingListRefresh;
+        const activeSid = pendingActiveRefreshSid;
+        pendingListRefresh = false;
+        pendingActiveRefreshSid = "";
+        if (doList) {
+          void refreshSessionList();
+        }
+        if (activeSid && selectedSessionId() === activeSid) {
+          void refreshSelectedSession(activeSid, diffScope()).catch(() => {});
+        }
+      }, 60);
+    }
+  };
+
   const isAuthed = createMemo(() => auth()?.authenticated ?? false);
   const isTerminalLegacyRun = (sess: UnifiedSessionRecord | null): boolean =>
     sess !== null &&
@@ -429,6 +727,104 @@ export function App(props: AppProps) {
       sess.status === "failed" ||
       sess.status === "cancelled" ||
       sess.status === "blocked");
+
+  const globalStreamKey = createMemo(() => {
+    if (!isAuthed()) {
+      return "";
+    }
+    return `${token()}\0${streamGen()}`;
+  });
+
+  // Global cockpit SSE stream (GET /api/v1/events/stream) with 10ms micro-batching & 45s keepalive watchdog.
+  createEffect(
+    () => globalStreamKey(),
+    (key) => {
+      if (!key) {
+        return;
+      }
+      const curTok = untrack(() => token());
+      let cancelled = false;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let flushTimer: ReturnType<typeof setTimeout> | undefined;
+      let localCtrl: AbortController | null = null;
+      let backoffMs = 1000;
+      let pendingControl: GlobalSSEEvent[] = [];
+
+      const enqueueControl = (ev: GlobalSSEEvent): void => {
+        pendingControl.push(ev);
+        if (flushTimer !== undefined) {
+          return;
+        }
+        flushTimer = setTimeout(() => {
+          flushTimer = undefined;
+          const batch = pendingControl;
+          pendingControl = [];
+          if (!cancelled && batch.length > 0) {
+            applyControlEventsBatch(batch);
+          }
+        }, SSE_BATCH_MS);
+      };
+
+      const connectGlobal = (): void => {
+        if (cancelled) return;
+        const ctrl = new AbortController();
+        localCtrl = ctrl;
+        let openedAt = 0;
+
+        void (async () => {
+          try {
+            await streamGlobalEvents(
+              curTok.trim() || undefined,
+              (ev) => {
+                if (cancelled) return;
+                lastSSEActivityAt = Date.now();
+                backoffMs = 1000;
+                enqueueControl(ev);
+              },
+              ctrl.signal,
+              () => {
+                openedAt = Date.now();
+                lastSSEActivityAt = Date.now();
+                setStaleOffline(false);
+                setGlobalStreamDisconnected(false);
+              },
+              () => {
+                lastSSEActivityAt = Date.now();
+              },
+            );
+            if (!cancelled && !ctrl.signal.aborted) {
+              if (openedAt > 0 && Date.now() - openedAt >= 2000) {
+                backoffMs = 1000;
+              }
+              setStaleOffline(true);
+              setGlobalStreamDisconnected(true);
+              const delay = backoffMs;
+              backoffMs = Math.min(backoffMs * 2, 10_000);
+              retryTimer = setTimeout(connectGlobal, delay);
+            }
+          } catch {
+            if (!cancelled && !ctrl.signal.aborted) {
+              setStaleOffline(true);
+              setGlobalStreamDisconnected(true);
+              const delay = backoffMs;
+              backoffMs = Math.min(backoffMs * 2, 10_000);
+              retryTimer = setTimeout(connectGlobal, delay);
+            }
+          }
+        })();
+      };
+
+      connectGlobal();
+
+      return () => {
+        cancelled = true;
+        if (retryTimer !== undefined) clearTimeout(retryTimer);
+        if (flushTimer !== undefined) clearTimeout(flushTimer);
+        localCtrl?.abort();
+        localCtrl = null;
+      };
+    },
+  );
 
   const streamKey = createMemo(() => {
     const sid = selectedSessionId();
@@ -441,21 +837,37 @@ export function App(props: AppProps) {
     return `${sid}\0${token()}\0${streamGen()}`;
   });
 
-  // Start live SSE stream for the currently selected non-terminal session with bounded backoff reconnect.
-  // Solid 2.0 createEffect registers cleanup exclusively via the returned function from apply.
+  // Per-session SSE stream with 10ms micro-batching, 45s keepalive watchdog, and bounded backoff reconnect.
   createEffect(
     () => streamKey(),
     (key) => {
       if (!key) {
-        setStreamDisconnected(false);
+        setSessionStreamDisconnected(false);
         return;
       }
       const sid = untrack(() => selectedSessionId());
       const curTok = untrack(() => token());
       let cancelled = false;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let flushTimer: ReturnType<typeof setTimeout> | undefined;
       let localCtrl: AbortController | null = null;
       let backoffMs = 1000;
+      let pendingEvents: RunEventRecord[] = [];
+
+      const flushSessionEvents = (): void => {
+        flushTimer = undefined;
+        const batch = pendingEvents;
+        pendingEvents = [];
+        if (cancelled || batch.length === 0 || untrack(() => selectedSessionId()) !== sid) {
+          return;
+        }
+        const entry = sessionCache.mergeEvents(sid, batch);
+        setEvents(entry.events);
+        setStaleOffline(false);
+        setSessionStreamDisconnected(false);
+        setLastSyncedAt(new Date().toLocaleTimeString());
+        flush();
+      };
 
       const connectStream = (): void => {
         if (cancelled) {
@@ -463,9 +875,13 @@ export function App(props: AppProps) {
         }
         const ctrl = new AbortController();
         localCtrl = ctrl;
-        const startAfter = untrack(() =>
-          events().reduce((max, e) => (e.run_id === sid && e.seq > max ? e.seq : max), 0),
-        );
+        const startAfter = untrack(() => {
+          const cached = sessionCache.get(sid);
+          if (cached && cached.lastSeq > 0) {
+            return cached.lastSeq;
+          }
+          return events().reduce((max, e) => (e.run_id === sid && e.seq > max ? e.seq : max), 0);
+        });
         let openedAt = 0;
         let receivedEvent = false;
 
@@ -480,49 +896,49 @@ export function App(props: AppProps) {
                   return;
                 }
                 receivedEvent = true;
+                lastSSEActivityAt = Date.now();
                 backoffMs = 1000;
-                setEvents((prev) => {
-                  if (prev.some((p) => p.seq === ev.seq && p.id === ev.id)) {
-                    return prev;
-                  }
-                  return [...prev, ev];
-                });
-                setStaleOffline(false);
-                setStreamDisconnected(false);
-                setLastSyncedAt(new Date().toLocaleTimeString());
+                pendingEvents.push(ev);
+                if (flushTimer === undefined) {
+                  flushTimer = setTimeout(flushSessionEvents, SSE_BATCH_MS);
+                }
               },
               ctrl.signal,
               () => {
                 openedAt = Date.now();
+                lastSSEActivityAt = Date.now();
                 setStaleOffline(false);
-                setStreamDisconnected(false);
+                setSessionStreamDisconnected(false);
+              },
+              (ctrlEv) => {
+                if (!cancelled) {
+                  applyControlEventsBatch([ctrlEv]);
+                }
+              },
+              () => {
+                lastSSEActivityAt = Date.now();
               },
             );
-            // Stream closed cleanly (EOF). Terminal legacy runs finish naturally; live streams retry with backoff.
             if (!cancelled && !ctrl.signal.aborted) {
               if (untrack(() => isTerminalLegacyRun(activeSession()))) {
-                setStreamDisconnected(false);
+                setSessionStreamDisconnected(false);
                 return;
               }
               if (receivedEvent || (openedAt > 0 && Date.now() - openedAt >= 2000)) {
                 backoffMs = 1000;
               }
-              setStreamDisconnected(true);
+              setSessionStreamDisconnected(true);
               const delay = backoffMs;
               backoffMs = Math.min(backoffMs * 2, 10_000);
-              retryTimer = setTimeout(() => {
-                connectStream();
-              }, delay);
+              retryTimer = setTimeout(connectStream, delay);
             }
           } catch {
             if (!cancelled && !ctrl.signal.aborted) {
               setStaleOffline(true);
-              setStreamDisconnected(true);
+              setSessionStreamDisconnected(true);
               const delay = backoffMs;
               backoffMs = Math.min(backoffMs * 2, 10_000);
-              retryTimer = setTimeout(() => {
-                connectStream();
-              }, delay);
+              retryTimer = setTimeout(connectStream, delay);
             }
           }
         })();
@@ -532,36 +948,38 @@ export function App(props: AppProps) {
 
       return () => {
         cancelled = true;
-        if (retryTimer !== undefined) {
-          clearTimeout(retryTimer);
-        }
+        if (retryTimer !== undefined) clearTimeout(retryTimer);
+        if (flushTimer !== undefined) clearTimeout(flushTimer);
         localCtrl?.abort();
         localCtrl = null;
       };
     },
   );
 
-  onSettled(() => {
-    void refreshAll();
-    const pollId = window.setInterval(() => {
-      void refreshAll();
-    }, 5000);
-    return () => {
-      window.clearInterval(pollId);
-      refreshCtrl?.abort();
-    };
-  });
-
+  // Instant cached session switch (0ms hydration from 16-entry LRU, zero flicker, background after_seq sync).
   const selectSession = (id: string): void => {
+    sessionRefreshCtrl?.abort();
+    ++sessionRefreshGen;
+    draftStore.flush();
+    markSessionVisited(id);
+    setTabletRailOpen(false);
+    setRoutingPickerOpen(false);
+
     if (id !== selectedSessionId()) {
-      // Clear stale detail/diff/events immediately so session A's diff never pairs with session B's actions.
-      setDetail(null);
-      setDiffData(null);
-      setDiffBlocked(false);
-      setEvents([]);
-      setDetachedCommentIds([]);
-      setAttachedCommentIds([]);
+      const cached = sessionCache.get(id);
+      if (cached) {
+        setDetail(cached.detail);
+        setEvents(cached.events);
+        setDiffBlocked(cached.diffBlocked);
+        setDiffData(cached.diffByScope[diffScope()] ?? null);
+      } else {
+        setDetail(null);
+        setDiffData(null);
+        setDiffBlocked(false);
+        setEvents([]);
+      }
     }
+
     setSelectedSessionId(id);
     setMobilePane("thread");
     try {
@@ -574,25 +992,75 @@ export function App(props: AppProps) {
     });
   };
 
+  const jumpToNeedsApproval = (direction: 1 | -1): void => {
+    const list = needsApprovalSessions();
+    if (list.length === 0) {
+      setNotice("No sessions awaiting approval.");
+      return;
+    }
+    const curIdx = list.findIndex((s) => s.id === selectedSessionId());
+    const nextIdx =
+      curIdx < 0
+        ? direction > 0
+          ? 0
+          : list.length - 1
+        : (curIdx + direction + list.length) % list.length;
+    setSection("cockpit");
+    selectSession(list[nextIdx].id);
+  };
+
+  const handleToggleInteractionMode = (): void => {
+    const sess = activeSession();
+    if (!sess || !canMutate()) return;
+    const nextMode = sess.interaction_mode === "plan" ? "build" : "plan";
+    void handleUpdateConfig({ interaction_mode: nextMode });
+  };
+
   const handleScopeChange = (nextScope: DiffScope): void => {
     setDiffScope(nextScope);
     const reqSid = selectedSessionId();
     if (!reqSid) {
       return;
     }
-    void getSessionDiff(reqSid, nextScope, currentBearer())
+    scopeDiffCtrl?.abort();
+    const ctrl = new AbortController();
+    scopeDiffCtrl = ctrl;
+    const reqSessionGen = sessionRefreshGen;
+    const reqAuthGen = authGen;
+    const cachedDiff = sessionCache.get(reqSid)?.diffByScope[nextScope];
+    if (cachedDiff) {
+      setDiffBlocked(false);
+      setDiffData(cachedDiff);
+    }
+    void getSessionDiff(reqSid, nextScope, currentBearer(), ctrl.signal)
       .then((d) => {
-        if (selectedSessionId() === reqSid && diffScope() === nextScope) {
+        if (
+          ctrl.signal.aborted ||
+          reqAuthGen !== authGen ||
+          reqSessionGen !== sessionRefreshGen ||
+          selectedSessionId() !== reqSid
+        ) {
+          return;
+        }
+        sessionCache.setDiff(reqSid, nextScope, d, false);
+        if (diffScope() === nextScope) {
           setDiffBlocked(false);
           setDiffData(d);
         }
       })
       .catch((err: unknown) => {
-        if (selectedSessionId() !== reqSid || diffScope() !== nextScope) {
+        if (
+          ctrl.signal.aborted ||
+          reqAuthGen !== authGen ||
+          reqSessionGen !== sessionRefreshGen ||
+          selectedSessionId() !== reqSid ||
+          diffScope() !== nextScope
+        ) {
           return;
         }
         const msg = err instanceof Error ? err.message : "";
         if (msg.includes("HTTP 403")) {
+          sessionCache.setDiff(reqSid, nextScope, null, true);
           setDiffBlocked(true);
           setDiffData(null);
         } else {
@@ -622,9 +1090,8 @@ export function App(props: AppProps) {
       setDiffData(null);
       setDiffBlocked(false);
       setEvents([]);
-      setDetachedCommentIds([]);
-      setAttachedCommentIds([]);
       setSelectedSessionId(created.id);
+      markSessionVisited(created.id);
       setSection("cockpit");
       setMobilePane("thread");
       await refreshAll(undefined, created.id);
@@ -640,18 +1107,20 @@ export function App(props: AppProps) {
     if (!sid) {
       return Promise.resolve(false);
     }
+    const attachedIds = draftStore.get(sid).attachedCommentIds;
     return withMutation(async () => {
       await sendSessionTurn(
         sid,
         {
           delivery,
           content,
-          attach_comment_ids: attachedCommentIds(),
+          attach_comment_ids: attachedIds,
         },
         currentBearer(),
         currentCsrf(),
       );
-      setAttachedCommentIds([]);
+      draftStore.pushHistory(sid, content);
+      draftStore.patch(sid, { text: "", attachedCommentIds: [] }, true);
       await refreshAll(undefined, sid);
       if (goNextApproval) {
         const next = nextApprovalSession();
@@ -662,11 +1131,99 @@ export function App(props: AppProps) {
     });
   };
 
-  const handleUpdateTriage = (bucket: "auto" | "snoozed" | "archived"): void => {
+  const handleUpdateConfig = (req: SessionConfigUpdateRequest): Promise<boolean> => {
+    const sid = selectedSessionId();
+    if (!sid) return Promise.resolve(false);
+    return withMutation(async () => {
+      const updated = await updateSessionConfig(sid, req, currentBearer(), currentCsrf());
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      setDetail((prev) =>
+        prev && prev.session.id === updated.id ? { ...prev, session: updated } : prev,
+      );
+      await refreshSelectedSession(sid, diffScope());
+      setNotice(
+        req.interaction_mode
+          ? `Switched session mode to ${req.interaction_mode === "plan" ? "Plan (Read-Only)" : "Build"}`
+          : `Updated session config (${updated.harness_alias || updated.harness}${updated.model ? ` · ${updated.model}` : ""}${updated.effort ? ` · ${updated.effort}` : ""})`,
+      );
+    });
+  };
+
+  const handleInterrupt = (): Promise<boolean> => {
+    const sid = selectedSessionId();
+    if (!sid) return Promise.resolve(false);
+    return withMutation(async () => {
+      await interruptSession(sid, currentBearer(), currentCsrf());
+      setNotice("Interrupted active turn (Esc Esc)");
+      await refreshSelectedSession(sid, diffScope());
+    });
+  };
+
+  const handleQueueAction = (
+    queueId: string,
+    action: "steer" | "edit" | "cancel",
+    content?: string,
+  ): Promise<boolean> => {
+    const sid = selectedSessionId();
+    if (!sid) return Promise.resolve(false);
+    return withMutation(async () => {
+      const updated = await mutateQueuedTurn(
+        sid,
+        queueId,
+        { action, content },
+        currentBearer(),
+        currentCsrf(),
+      );
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      await refreshSelectedSession(sid, diffScope());
+    });
+  };
+
+  const handleFanOut = (prompt: string, arms: FanOutSessionArmRequest[]): Promise<boolean> => {
+    const sess = activeSession();
+    const originSid = selectedSessionId();
+    const repo = sess?.repo || "local/workspace";
+    return withMutation(async () => {
+      const res = await fanOutSessions(
+        {
+          repo,
+          prompt,
+          interaction_mode: sess?.interaction_mode ?? "build",
+          trust_mode: sess?.trust_mode ?? "native_local",
+          worktree_isolate: true,
+          source_session_id: sess?.id,
+          arms,
+        },
+        currentBearer(),
+        currentCsrf(),
+      );
+      if (originSid) {
+        draftStore.pushHistory(originSid, prompt);
+        draftStore.patch(originSid, { text: "" }, true);
+      }
+      setNotice(
+        `Launched ${res.sessions.length} parallel fan-out arms linked to benchmark ${res.benchmark_id}`,
+      );
+      await refreshSessionList();
+      if (res.sessions.length > 0) {
+        selectSession(res.sessions[0].id);
+      }
+    });
+  };
+
+  const handleUpdateTriage = (
+    bucket: "auto" | "snoozed" | "archived",
+    snoozeUntil?: string,
+  ): void => {
     const sid = selectedSessionId();
     if (!sid) return;
     void withMutation(async () => {
-      await updateSessionTriage(sid, { bucket }, currentBearer(), currentCsrf());
+      await updateSessionTriage(
+        sid,
+        { bucket, snooze_until: snoozeUntil },
+        currentBearer(),
+        currentCsrf(),
+      );
       await refreshAll(undefined, sid);
     });
   };
@@ -696,9 +1253,49 @@ export function App(props: AppProps) {
         currentBearer(),
         currentCsrf(),
       );
-      setDetachedCommentIds((prev) => prev.filter((id) => id !== created.id));
-      setAttachedCommentIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+      const cur = draftStore.get(sid);
+      draftStore.patch(
+        sid,
+        {
+          detachedCommentIds: cur.detachedCommentIds.filter((id) => id !== created.id),
+          attachedCommentIds: cur.attachedCommentIds.includes(created.id)
+            ? cur.attachedCommentIds
+            : [...cur.attachedCommentIds, created.id],
+        },
+        true,
+      );
       await refreshSelectedSession(sid, diffScope());
+    });
+  };
+
+  const handleSendCommentImmediately = (payload: {
+    file_path: string;
+    line_start: number;
+    line_end: number;
+    hunk_header: string;
+    body: string;
+  }): Promise<boolean> => {
+    const sid = selectedSessionId();
+    if (!sid) return Promise.resolve(false);
+    return withMutation(async () => {
+      const created = await createSessionComment(
+        sid,
+        { ...payload, diff_scope: diffScope() },
+        currentBearer(),
+        currentCsrf(),
+      );
+      await sendSessionTurn(
+        sid,
+        {
+          delivery: "steer",
+          content: `Address review comment on ${payload.file_path}:L${payload.line_start}`,
+          attach_comment_ids: [created.id],
+        },
+        currentBearer(),
+        currentCsrf(),
+      );
+      await refreshSelectedSession(sid, diffScope());
+      setNotice(`Sent inline review comment on ${payload.file_path}:L${payload.line_start}`);
     });
   };
 
@@ -707,8 +1304,15 @@ export function App(props: AppProps) {
     if (!sid) return Promise.resolve(false);
     return withMutation(async () => {
       await deleteSessionComment(sid, commentId, currentBearer(), currentCsrf());
-      setDetachedCommentIds((prev) => prev.filter((id) => id !== commentId));
-      setAttachedCommentIds((prev) => prev.filter((id) => id !== commentId));
+      const cur = draftStore.get(sid);
+      draftStore.patch(
+        sid,
+        {
+          detachedCommentIds: cur.detachedCommentIds.filter((id) => id !== commentId),
+          attachedCommentIds: cur.attachedCommentIds.filter((id) => id !== commentId),
+        },
+        true,
+      );
       await refreshSelectedSession(sid, diffScope());
     });
   };
@@ -771,11 +1375,12 @@ export function App(props: AppProps) {
       setDiffData(null);
       setDiffBlocked(false);
       setEvents([]);
-      setDetachedCommentIds([]);
-      setAttachedCommentIds([]);
       setSelectedSessionId(child.id);
+      markSessionVisited(child.id);
       await refreshAll(undefined, child.id);
-      setNotice(`Handed off to child session ${child.id} (${child.harness})`);
+      setNotice(
+        `Handed off to child session ${child.id} (${child.harness_alias || child.harness})`,
+      );
     });
   };
 
@@ -797,6 +1402,18 @@ export function App(props: AppProps) {
     });
   };
 
+  const handleRestack = async (): Promise<RestackResultRecord | null> => {
+    const sid = selectedSessionId();
+    if (!sid) return null;
+    let out: RestackResultRecord | null = null;
+    await withMutation(async () => {
+      out = await restackSession(sid, undefined, currentBearer(), currentCsrf());
+      setNotice(out.message);
+      await refreshSelectedSession(sid, diffScope());
+    });
+    return out;
+  };
+
   const handleAttachBaro = (report: BaroIncidentSummaryRecord): Promise<boolean> => {
     const sid = selectedSessionId();
     if (!sid) return Promise.resolve(false);
@@ -807,7 +1424,52 @@ export function App(props: AppProps) {
     });
   };
 
+  const clearAuthenticatedState = (): void => {
+    refreshCtrl?.abort();
+    listRefreshCtrl?.abort();
+    sessionRefreshCtrl?.abort();
+    scopeDiffCtrl?.abort();
+    if (globalResyncTimer !== undefined) {
+      clearTimeout(globalResyncTimer);
+      globalResyncTimer = undefined;
+    }
+    pendingListRefresh = false;
+    pendingActiveRefreshSid = "";
+    ++sessionRefreshGen;
+    ++authGen;
+    sessionCache.clear();
+    setAuth(null);
+    setHealth(null);
+    setSystemStatus(null);
+    setRoutingStatus(null);
+    setRoutingOptions(null);
+    setSelectedSessionId("");
+    setSessions([]);
+    setCounts({ ...EMPTY_COUNTS });
+    setDetail(null);
+    setEvents([]);
+    setDiffData(null);
+    setDiffBlocked(false);
+    setWorkers([]);
+    setSchedules([]);
+    setLegacyRuns([]);
+    setRunsCursorStack([""]);
+    setRunsNextCursor("");
+    setRunsHasMore(false);
+    setBenchmarks([]);
+    setBenchDiffText("");
+    setBenchDiffLabel("");
+    setPushSubs(null);
+    setRoutingPickerOpen(false);
+    setPaletteOpen(false);
+    setNewSessionOpen(false);
+    setHandoffOpen(false);
+    setBaroOpen(false);
+    setSection("cockpit");
+  };
+
   const handleSaveToken = (nextToken: string): void => {
+    clearAuthenticatedState();
     setToken(nextToken);
     try {
       if (nextToken) {
@@ -818,32 +1480,19 @@ export function App(props: AppProps) {
     } catch {
       // Ignore storage error.
     }
-    if (!nextToken) {
-      setSessions([]);
-      setDetail(null);
-      setEvents([]);
-      setDiffData(null);
-      setDiffBlocked(false);
-    }
-    setSection("cockpit");
-    // Pass nextToken explicitly so Solid 2.0 batched signal updates never delay auth/clear requests.
     void refreshAll(nextToken);
   };
 
   const handleLogout = (): void => {
     void withMutation(async () => {
       await logoutSession(currentCsrf(), currentBearer());
+      clearAuthenticatedState();
       setToken("");
       try {
         window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
       } catch {
         // Ignore storage error.
       }
-      setSessions([]);
-      setDetail(null);
-      setEvents([]);
-      setDiffData(null);
-      setDiffBlocked(false);
       await refreshAll("");
     });
   };
@@ -866,6 +1515,365 @@ export function App(props: AppProps) {
     }
   };
 
+  const paletteActions = createMemo<PaletteActionItem[]>(() => {
+    const hasSess = activeSession() !== null;
+    return [
+      {
+        id: "action:new-session",
+        label: "New Session",
+        group: "Actions",
+        shortcut: "⌘N",
+        disabled: !canMutate(),
+        onSelect: () => setNewSessionOpen(true),
+      },
+      {
+        id: "action:next-approval",
+        label: "Jump to Next Needs Approval",
+        group: "Actions",
+        shortcut: "Alt+Shift+↓",
+        onSelect: () => jumpToNeedsApproval(1),
+      },
+      {
+        id: "action:routing-picker",
+        label: "Model / Harness / Effort / Pace Selector",
+        group: "Actions",
+        shortcut: "Ctrl+S",
+        disabled: !hasSess,
+        onSelect: () => {
+          setSection("cockpit");
+          setRoutingPickerOpen(true);
+        },
+      },
+      {
+        id: "action:toggle-mode",
+        label: "Toggle Plan / Build Mode",
+        group: "Actions",
+        shortcut: "Shift+Tab",
+        disabled: !hasSess || !canMutate(),
+        onSelect: () => handleToggleInteractionMode(),
+      },
+      {
+        id: "action:handoff",
+        label: "Curated /handoff",
+        group: "Actions",
+        disabled: !hasSess || !canMutate(),
+        onSelect: () => setHandoffOpen(true),
+      },
+      {
+        id: "action:restack",
+        label: "Restack Branch Commits (Host-Verified)",
+        group: "Actions",
+        disabled: !hasSess || !canMutate(),
+        onSelect: () => void handleRestack(),
+      },
+      {
+        id: "action:publish",
+        label: "Publish Verified Diff",
+        group: "Actions",
+        disabled: !hasSess || !canMutate() || diffBlocked(),
+        onSelect: () => void handlePublish(),
+      },
+      {
+        id: "action:snooze-1h",
+        label: "Snooze Session (1 hour)",
+        group: "Actions",
+        disabled: !hasSess || !canMutate(),
+        onSelect: () => handleUpdateTriage("snoozed", computeSnoozeUntilISO("1h")),
+      },
+      {
+        id: "action:snooze-tomorrow",
+        label: "Snooze Session (Tomorrow 9:00)",
+        group: "Actions",
+        disabled: !hasSess || !canMutate(),
+        onSelect: () => handleUpdateTriage("snoozed", computeSnoozeUntilISO("tomorrow")),
+      },
+      {
+        id: "action:snooze-needed",
+        label: "Snooze Session (Until needed)",
+        group: "Actions",
+        disabled: !hasSess || !canMutate(),
+        onSelect: () => handleUpdateTriage("snoozed", computeSnoozeUntilISO("until_needed")),
+      },
+      {
+        id: "action:archive",
+        label: "Archive Session",
+        group: "Actions",
+        disabled: !hasSess || !canMutate(),
+        onSelect: () => handleUpdateTriage("archived"),
+      },
+      {
+        id: "action:toggle-diff-view",
+        label: `Toggle Diff Mode (${diffViewMode() === "unified" ? "Unified → Split" : "Split → Unified"})`,
+        group: "Actions",
+        shortcut: "v",
+        onSelect: () => setDiffViewMode((m) => (m === "unified" ? "split" : "unified")),
+      },
+      {
+        id: "action:pair",
+        label: "Pair Phone / iPad (Remote PWA)",
+        group: "Actions",
+        onSelect: () => handleSelectSection("pairing"),
+      },
+      {
+        id: "action:fleet",
+        label: "Fleet & Schedules",
+        group: "Actions",
+        onSelect: () => handleSelectSection("fleet"),
+      },
+      {
+        id: "action:benchmarks",
+        label: "Benchmarks & Fan-Out Comparisons",
+        group: "Actions",
+        onSelect: () => handleSelectSection("benchmarks"),
+      },
+    ];
+  });
+
+  // Initial load, draft store cross-tab sync, visibilitychange/online immediate SSE resync,
+  // global keyboard shortcuts, and Tauri 2 desktop shell custom event listeners.
+  onSettled(() => {
+    void refreshAll();
+    const unsubDraft = draftStore.subscribe(() => {
+      setDraftRev((n) => n + 1);
+    });
+
+    // Immediate half-open SSE resync on foreground return or network reconnect (skipping backoff!).
+    const triggerImmediateResync = (): void => {
+      const authed = untrack(() => isAuthed());
+      const coldOffline = untrack(() => auth()) === null && untrack(() => staleOffline());
+      if (!authed && !coldOffline) {
+        return;
+      }
+      const silentMs = Date.now() - lastSSEActivityAt;
+      if (
+        coldOffline ||
+        untrack(() => staleOffline()) ||
+        untrack(() => streamDisconnected()) ||
+        silentMs >= FOREGROUND_RESYNC_THRESHOLD_MS
+      ) {
+        lastSSEActivityAt = Date.now();
+        setStreamGen((n) => n + 1);
+        void refreshAll();
+      }
+    };
+
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === "visible") {
+        triggerImmediateResync();
+      }
+    };
+    const onOnline = (): void => {
+      lastSSEActivityAt = 0;
+      triggerImmediateResync();
+    };
+    const onBeforeUnload = (): void => {
+      draftStore.flush();
+    };
+
+    const onGlobalKeyDown = (ev: KeyboardEvent): void => {
+      const target = ev.target as HTMLElement | null;
+      const tag = target?.tagName ?? "";
+      const isTextField =
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(target?.isContentEditable);
+
+      // Show Mod+1..9 jump badges when holding Cmd/Ctrl/Alt briefly.
+      if (ev.key === "Meta" || ev.key === "Control" || ev.key === "Alt") {
+        if (jumpHintTimer === undefined && !showJumpHints()) {
+          jumpHintTimer = setTimeout(() => {
+            jumpHintTimer = undefined;
+            setShowJumpHints(true);
+          }, 180);
+        }
+      }
+
+      const anyModalOpen = newSessionOpen() || handoffOpen() || baroOpen();
+
+      // Cmd/Ctrl+K -> Universal Command Palette (blocked while another modal dialog owns focus).
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+        if (!anyModalOpen) {
+          ev.preventDefault();
+          setPaletteOpen((v) => !v);
+        }
+        return;
+      }
+
+      // Cmd/Ctrl+S -> Inline Model/Harness/Effort/Billing/Pace Selector.
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
+        if (!anyModalOpen && !paletteOpen() && activeSession()) {
+          ev.preventDefault();
+          setSection("cockpit");
+          setRoutingPickerOpen((v) => !v);
+        }
+        return;
+      }
+
+      // Alt+Shift+ArrowUp / ArrowDown -> Next / Prev Needs Approval session!
+      if (ev.altKey && ev.shiftKey && (ev.key === "ArrowDown" || ev.key === "ArrowUp")) {
+        if (!anyModalOpen && !paletteOpen()) {
+          ev.preventDefault();
+          jumpToNeedsApproval(ev.key === "ArrowDown" ? 1 : -1);
+        }
+        return;
+      }
+
+      // Mod+1..9 or Alt+1..9 -> Instant session rail jump.
+      if ((ev.metaKey || ev.ctrlKey || ev.altKey) && !ev.shiftKey && /^[1-9]$/.test(ev.key)) {
+        if (anyModalOpen || paletteOpen()) {
+          return;
+        }
+        const idx = Number(ev.key) - 1;
+        const targetSess = orderedRailSessions()[idx];
+        if (targetSess) {
+          ev.preventDefault();
+          setShowJumpHints(false);
+          setSection("cockpit");
+          selectSession(targetSess.id);
+        }
+        return;
+      }
+
+      // Alt+M -> Toggle Plan / Build mode outside text inputs without hijacking WCAG Shift+Tab focus navigation.
+      if (
+        ev.altKey &&
+        !ev.metaKey &&
+        !ev.ctrlKey &&
+        ev.key.toLowerCase() === "m" &&
+        !ev.isComposing &&
+        !paletteOpen() &&
+        !newSessionOpen() &&
+        !handoffOpen() &&
+        !baroOpen() &&
+        !routingPickerOpen()
+      ) {
+        if (!isTextField && section() === "cockpit" && activeSession() && canMutate()) {
+          ev.preventDefault();
+          handleToggleInteractionMode();
+        }
+        return;
+      }
+
+      // Grok-style inline 1-9 quick-approve/reject ONLY when on the Cockpit with the Thread pane
+      // actually visible and no modal/palette/routing picker covering the approval cards.
+      const vw = window.innerWidth;
+      const threadVisible =
+        section() === "cockpit" &&
+        !(vw <= 767 && mobilePane() !== "thread") &&
+        !(vw >= 768 && vw <= 1080 && tabletPane() === "diff");
+      if (
+        threadVisible &&
+        !isTextField &&
+        !ev.isComposing &&
+        !ev.metaKey &&
+        !ev.ctrlKey &&
+        !ev.altKey &&
+        !paletteOpen() &&
+        !newSessionOpen() &&
+        !handoffOpen() &&
+        !baroOpen() &&
+        !routingPickerOpen() &&
+        /^[1-9]$/.test(ev.key) &&
+        canMutate() &&
+        !busy()
+      ) {
+        const det = detail();
+        if (!det) return;
+        const pendingPerms = det.permissions.filter((p) => p.decision === "pending");
+        const pendingGates = det.gates.filter((g) => g.decision === "pending");
+        const slot = Number(ev.key) - 1;
+        const permSlots = pendingPerms.length * 2;
+        if (slot < permSlots) {
+          ev.preventDefault();
+          const p = pendingPerms[Math.floor(slot / 2)];
+          void handleResolvePermission(p.id, slot % 2 === 0 ? "approve" : "reject");
+        } else if (slot < permSlots + pendingGates.length * 2) {
+          ev.preventDefault();
+          const gIdx = Math.floor((slot - permSlots) / 2);
+          const g = pendingGates[gIdx];
+          void handleResolveGate(g.id, (slot - permSlots) % 2 === 0 ? "approve" : "reject", "");
+        }
+      }
+    };
+
+    const clearJumpHints = (): void => {
+      if (jumpHintTimer !== undefined) {
+        clearTimeout(jumpHintTimer);
+        jumpHintTimer = undefined;
+      }
+      setShowJumpHints(false);
+    };
+
+    const onGlobalKeyUp = (ev: KeyboardEvent): void => {
+      if (ev.key === "Meta" || ev.key === "Control" || ev.key === "Alt") {
+        clearJumpHints();
+      }
+    };
+
+    // Bridge events emitted by the thin Tauri 2 native desktop shell menu/deep links.
+    const onDesktopCommandPalette = (): void => {
+      setPaletteOpen((v) => !v);
+    };
+    const onDesktopNewSession = (): void => {
+      if (canMutate()) setNewSessionOpen(true);
+    };
+    const onDesktopNextApproval = (): void => jumpToNeedsApproval(1);
+    const onDesktopOpenSession = (ev: Event): void => {
+      const id = (ev as CustomEvent<{ id?: string }>).detail?.id;
+      if (id) {
+        setSection("cockpit");
+        selectSession(id);
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("keydown", onGlobalKeyDown);
+    window.addEventListener("keyup", onGlobalKeyUp);
+    window.addEventListener("blur", clearJumpHints);
+    window.addEventListener("oap:command-palette", onDesktopCommandPalette);
+    window.addEventListener("oap:new-session", onDesktopNewSession);
+    window.addEventListener("oap:next-approval", onDesktopNextApproval);
+    window.addEventListener("oap:open-session", onDesktopOpenSession);
+
+    // Lightweight companion/health refresh only every 60s (never polling listSessionEvents(sid, 0)!).
+    const healthTimer = window.setInterval(() => {
+      if (untrack(() => isAuthed()) && document.visibilityState === "visible") {
+        const tok = currentBearer();
+        void fetchHealth(tok)
+          .then((h) => setHealth(h))
+          .catch(() => setStaleOffline(true));
+        void fetchRoutingOptions(tok)
+          .then((ro) => setRoutingOptions(ro))
+          .catch(() => {});
+      }
+    }, 60_000);
+
+    return () => {
+      unsubDraft();
+      draftStore.flush();
+      window.clearInterval(healthTimer);
+      if (globalResyncTimer !== undefined) clearTimeout(globalResyncTimer);
+      if (jumpHintTimer !== undefined) clearTimeout(jumpHintTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("keydown", onGlobalKeyDown);
+      window.removeEventListener("keyup", onGlobalKeyUp);
+      window.removeEventListener("blur", clearJumpHints);
+      window.removeEventListener("oap:command-palette", onDesktopCommandPalette);
+      window.removeEventListener("oap:new-session", onDesktopNewSession);
+      window.removeEventListener("oap:next-approval", onDesktopNextApproval);
+      window.removeEventListener("oap:open-session", onDesktopOpenSession);
+      refreshCtrl?.abort();
+      listRefreshCtrl?.abort();
+      sessionRefreshCtrl?.abort();
+      scopeDiffCtrl?.abort();
+    };
+  });
+
   return (
     <div class="cockpit-shell">
       <TopBar
@@ -880,6 +1888,11 @@ export function App(props: AppProps) {
         onCycleTheme={cycleTheme}
         onLogout={handleLogout}
         onOpenNewSession={() => setNewSessionOpen(true)}
+        onOpenCommandPalette={() => setPaletteOpen(true)}
+        tabletRailOpen={tabletRailOpen()}
+        onToggleTabletRail={() => setTabletRailOpen((v) => !v)}
+        tabletPane={tabletPane()}
+        onSelectTabletPane={setTabletPane}
         canMutate={canMutate()}
       />
 
@@ -930,7 +1943,9 @@ export function App(props: AppProps) {
         </div>
       </Show>
 
-      <Show when={auth() && !auth()?.authenticated && section() === "cockpit"}>
+      <Show
+        when={auth() && !auth()?.authenticated && section() !== "auth" && section() !== "pairing"}
+      >
         <AuthSection
           auth={auth()}
           tokenValue={token()}
@@ -941,12 +1956,18 @@ export function App(props: AppProps) {
       </Show>
 
       <Show when={section() === "cockpit" && (!auth() || auth()?.authenticated)}>
-        <main class="cockpit-main">
+        <main
+          class={`cockpit-main rail-size-${railSize()} tablet-view-${tabletPane()}`}
+          data-testid="cockpit-main"
+        >
           <SessionRail
             sessions={sessions()}
             counts={counts()}
             selectedId={selectedSessionId()}
             searchQuery={searchQuery()}
+            visitedMap={visitedMap()}
+            showJumpHints={showJumpHints()}
+            tabletOpen={tabletRailOpen()}
             onSearchChange={setSearchQuery}
             onSelectSession={selectSession}
             onOpenNewSession={() => setNewSessionOpen(true)}
@@ -954,8 +1975,16 @@ export function App(props: AppProps) {
             mobileVisible={mobilePane() === "sessions"}
           />
 
+          <button
+            type="button"
+            class="pane-resize-handle"
+            aria-label={`Resize session rail (currently ${railSize()})`}
+            title="Cycle session rail width"
+            onClick={cycleRailSize}
+          />
+
           <section
-            class={`thread-pane${mobilePane() === "thread" ? "" : " pane-mobile-hidden"}`}
+            class={`thread-pane${mobilePane() === "thread" ? "" : " pane-mobile-hidden"}${tabletPane() === "diff" ? " tablet-pane-hidden" : ""}`}
             aria-label="Active session thread"
           >
             <Show
@@ -965,7 +1994,8 @@ export function App(props: AppProps) {
                   <section class="section-box">
                     <h1 class="session-heading">Select or start a session</h1>
                     <p class="empty-note">
-                      Pick a session from the triage rail or launch a new isolated Craft session.
+                      Pick a session from the triage rail, press <kbd class="kbd-hint">⌘K</kbd> for
+                      the Command Palette, or launch a new isolated Craft session.
                     </p>
                     <Show when={canMutate()}>
                       <div class="topbar-group">
@@ -989,29 +2019,60 @@ export function App(props: AppProps) {
                     canMutate={canMutate()}
                     onUpdateTriage={handleUpdateTriage}
                     onUpdateSkills={handleUpdateSkills}
+                    onToggleInteractionMode={handleToggleInteractionMode}
+                    onOpenRoutingPicker={() => setRoutingPickerOpen(true)}
                     onOpenHandoff={() => setHandoffOpen(true)}
                     onOpenBaroModal={() => setBaroOpen(true)}
                   />
                   <ThreadPane
                     sessionId={sess().id}
+                    session={sess()}
                     events={events()}
                     permissions={detail()?.permissions ?? []}
                     secretPrompts={detail()?.secret_prompts ?? []}
                     gates={detail()?.gates ?? []}
                     comments={detail()?.comments ?? []}
-                    attachedCommentIds={attachedCommentIds()}
+                    attachedCommentIds={currentDraft().attachedCommentIds}
+                    queuedTurns={sess().queued_turns ?? []}
+                    interactionMode={sess().interaction_mode ?? "build"}
+                    routingOptions={routingOptions()}
+                    routingPickerOpen={routingPickerOpen()}
+                    onSetRoutingPickerOpen={setRoutingPickerOpen}
+                    draftText={currentDraft().text}
+                    deliveryMode={currentDraft().delivery}
+                    promptHistory={promptHistory()}
+                    onDraftChange={(text) => draftStore.patch(sess().id, { text })}
+                    onDeliveryChange={(delivery) => draftStore.patch(sess().id, { delivery }, true)}
+                    onToggleInteractionMode={handleToggleInteractionMode}
+                    onUpdateConfig={handleUpdateConfig}
+                    onInterrupt={handleInterrupt}
+                    onQueueAction={handleQueueAction}
+                    onFanOut={handleFanOut}
                     canMutate={canMutate()}
                     busy={busy()}
                     onToggleAttachedComment={(cid) => {
-                      const isAttached = attachedCommentIds().includes(cid);
+                      const cur = draftStore.get(sess().id);
+                      const isAttached = cur.attachedCommentIds.includes(cid);
                       if (isAttached) {
-                        setAttachedCommentIds((prev) => prev.filter((x) => x !== cid));
-                        setDetachedCommentIds((prev) =>
-                          prev.includes(cid) ? prev : [...prev, cid],
+                        draftStore.patch(
+                          sess().id,
+                          {
+                            attachedCommentIds: cur.attachedCommentIds.filter((x) => x !== cid),
+                            detachedCommentIds: cur.detachedCommentIds.includes(cid)
+                              ? cur.detachedCommentIds
+                              : [...cur.detachedCommentIds, cid],
+                          },
+                          true,
                         );
                       } else {
-                        setDetachedCommentIds((prev) => prev.filter((x) => x !== cid));
-                        setAttachedCommentIds((prev) => [...prev, cid]);
+                        draftStore.patch(
+                          sess().id,
+                          {
+                            detachedCommentIds: cur.detachedCommentIds.filter((x) => x !== cid),
+                            attachedCommentIds: [...cur.attachedCommentIds, cid],
+                          },
+                          true,
+                        );
                       }
                     }}
                     onSendTurn={handleSendTurn}
@@ -1037,9 +2098,14 @@ export function App(props: AppProps) {
             canMutate={canMutate()}
             busy={busy()}
             onAddComment={handleAddComment}
+            onSendCommentImmediately={handleSendCommentImmediately}
             onDeleteComment={handleDeleteComment}
             onPublish={handlePublish}
+            onRestack={handleRestack}
+            viewMode={diffViewMode()}
+            onViewModeChange={setDiffViewMode}
             mobileVisible={mobilePane() === "diff"}
+            tabletHidden={tabletPane() === "thread"}
           />
         </main>
       </Show>
@@ -1073,7 +2139,7 @@ export function App(props: AppProps) {
         </nav>
       </Show>
 
-      <Show when={section() === "fleet"}>
+      <Show when={section() === "fleet" && (!auth() || auth()?.authenticated)}>
         <FleetSection
           workers={workers()}
           schedules={schedules()}
@@ -1126,7 +2192,7 @@ export function App(props: AppProps) {
         />
       </Show>
 
-      <Show when={section() === "benchmarks"}>
+      <Show when={section() === "benchmarks" && (!auth() || auth()?.authenticated)}>
         <BenchmarksSection
           benchmarks={benchmarks()}
           selectedVariantDiff={benchDiffText()}
@@ -1178,6 +2244,17 @@ export function App(props: AppProps) {
         active={mobilePane()}
         needsApprovalCount={counts().needs_approval}
         onSelect={handleMobileSelect}
+      />
+
+      <CommandPalette
+        open={paletteOpen()}
+        sessions={orderedRailSessions()}
+        actions={paletteActions()}
+        onSelectSession={(id) => {
+          setSection("cockpit");
+          selectSession(id);
+        }}
+        onClose={() => setPaletteOpen(false)}
       />
 
       <NewSessionModal

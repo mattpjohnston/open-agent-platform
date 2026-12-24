@@ -198,6 +198,8 @@ type Server struct {
 	paceCacheAt    time.Time
 	paceCacheValid bool
 	paceCacheTTL   time.Duration
+	paceInFlight   *paceFlight
+	sysStatusCache companionStatusCache
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -214,6 +216,7 @@ type Server struct {
 	leaseTimerCancel map[string]*workerTimerHandle
 	expiryCancel     map[string]*workerTimerHandle
 	sseWake          map[string]map[chan struct{}]struct{}
+	sseHub           *sseHub
 	cancelWaiters    map[string]map[chan struct{}]struct{}
 	eventSeq         map[string]int64
 	ephemeralSecrets *ephemeralSecretSink
@@ -392,6 +395,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		leaseTimerCancel:    make(map[string]*workerTimerHandle),
 		expiryCancel:        make(map[string]*workerTimerHandle),
 		sseWake:             make(map[string]map[chan struct{}]struct{}),
+		sseHub:              newSSEHub(defaultSSEKeepaliveInterval, defaultSSEClientQueueCap),
 		cancelWaiters:       make(map[string]map[chan struct{}]struct{}),
 		eventSeq:            make(map[string]int64),
 		ephemeralSecrets:    newEphemeralSecretSink(defaultEphemeralSecretTTL, maxEphemeralSecrets),
@@ -515,6 +519,9 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() {
 		s.baseCancel()
+		if s.sseHub != nil {
+			s.sseHub.close()
+		}
 		s.mu.Lock()
 		s.wsShuttingDown = true
 		for wid, h := range s.leaseTimerCancel {
@@ -595,13 +602,20 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("GET /metrics", s.withMetricsAuth(s.handleMetrics))
 	mux.HandleFunc("GET /api/v1/health", s.withAPIAuth(s.handleHealth))
 	mux.HandleFunc("GET /api/v1/routing/status", s.withAPIAuth(s.handleRoutingStatus))
+	mux.HandleFunc("GET /api/v1/routing/options", s.withAPIAuth(s.handleRoutingOptions))
+	mux.HandleFunc("GET /api/v1/events/stream", s.withAPIAuth(s.handleGlobalEventsStream))
 	mux.HandleFunc("GET /api/v1/system/status", s.withAPIAuth(s.handleSystemStatus))
 	mux.HandleFunc("GET /api/v1/sessions", s.withAPIAuth(s.handleListSessions))
 	mux.HandleFunc("POST /api/v1/sessions", s.withOperatorAPIAuth(s.handleCreateSession))
+	mux.HandleFunc("POST /api/v1/sessions/fanout", s.withOperatorAPIAuth(s.handleSessionFanOut))
 	mux.HandleFunc("GET /api/v1/sessions/{id}", s.withAPIAuth(s.handleGetSession))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/events", s.withAPIAuth(s.handleSessionEvents))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/diff", s.withAPIAuth(s.handleSessionDiff))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/turns", s.withOperatorAPIAuth(s.handleSessionTurn))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/config", s.withOperatorAPIAuth(s.handleSessionConfig))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/interrupt", s.withOperatorAPIAuth(s.handleSessionInterrupt))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/queue/{qid}", s.withOperatorAPIAuth(s.handleSessionQueueAction))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/restack", s.withOperatorAPIAuth(s.handleSessionRestack))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/triage", s.withOperatorAPIAuth(s.handleSessionTriage))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/comments", s.withOperatorAPIAuth(s.handleCreateSessionComment))
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}/comments/{cid}", s.withOperatorAPIAuth(s.handleDeleteSessionComment))
@@ -1943,12 +1957,24 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	keepaliveInterval := defaultSSEKeepaliveInterval
+	if s.sseHub != nil && s.sseHub.keepaliveInterval > 0 {
+		keepaliveInterval = s.sseHub.keepaliveInterval
+	}
+	keepalive := time.NewTicker(keepaliveInterval)
+	defer keepalive.Stop()
+
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-s.baseCtx.Done():
 			return
+		case <-keepalive.C:
+			if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
+				return
+			}
+			flusher.Flush()
 		case <-wakeCh:
 			if !drainEvents() {
 				return
@@ -2451,6 +2477,7 @@ func (s *Server) handleGateResolve(w http.ResponseWriter, r *http.Request, appro
 		s.notifyCancelWaiters(resolved.RunID)
 	}
 	s.notifySSE(resolved.RunID)
+	s.publishServerRequestResolved(resolved.RunID, "gate", resolved.ID, string(decision), actor)
 	detail := resolved.ID
 	if digest := strings.TrimSpace(resolved.Metadata["intent_digest"]); len(digest) >= 12 {
 		detail = resolved.ID + ":" + digest[:12]

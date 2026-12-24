@@ -5,8 +5,10 @@ package ui_test
 import (
 	"bytes"
 	"context"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -109,5 +111,34 @@ func TestEmbeddedUIServesCockpitAssetsPWAManifestAndStrictCSP(t *testing.T) {
 	handler.ServeHTTP(postRec, postReq)
 	if postRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for POST /, got %d", postRec.Code)
+	}
+}
+
+func TestEmbeddedUIDistHasZeroSourceMapsAndLeanFootprint(t *testing.T) {
+	t.Parallel()
+	var totalBytes int64
+	err := fs.WalkDir(os.DirFS("dist"), ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(p), ".map") {
+			t.Errorf("production internal/ui/dist must not contain source map file: %s", p)
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
+		}
+		totalBytes += info.Size()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/ui/dist: %v", err)
+	}
+	const maxDistBytes = 2 << 20 // 2 MiB budget for embedded cockpit + fonts
+	if totalBytes <= 0 || totalBytes > maxDistBytes {
+		t.Fatalf("embedded dist footprint %d bytes outside expected (0, %d]", totalBytes, maxDistBytes)
 	}
 }

@@ -8,6 +8,7 @@ import type {
 
 export type PrimarySection = "cockpit" | "fleet" | "benchmarks" | "pairing" | "auth";
 export type ThemeChoice = "system" | "light" | "dark";
+export type TabletMainPane = "thread" | "diff" | "split";
 
 export interface TopBarProps {
   section: PrimarySection;
@@ -21,6 +22,11 @@ export interface TopBarProps {
   onCycleTheme: () => void;
   onLogout: () => void;
   onOpenNewSession: () => void;
+  onOpenCommandPalette?: () => void;
+  tabletRailOpen?: boolean;
+  onToggleTabletRail?: () => void;
+  tabletPane?: TabletMainPane;
+  onSelectTabletPane?: (pane: TabletMainPane) => void;
   canMutate: boolean;
 }
 
@@ -72,6 +78,18 @@ export function TopBar(props: TopBarProps) {
   return (
     <header class="topbar">
       <div class="topbar-group">
+        <Show when={props.section === "cockpit" && props.onToggleTabletRail}>
+          <button
+            type="button"
+            class="btn btn-compact tablet-only-ctrl"
+            aria-expanded={props.tabletRailOpen ? "true" : "false"}
+            onClick={() => props.onToggleTabletRail?.()}
+            data-testid="tablet-rail-toggle"
+          >
+            {props.tabletRailOpen ? "Hide Rail" : "Sessions"}
+          </button>
+        </Show>
+
         <div class="brand">
           <span class="brand-mark">OAP</span>
           <span>Open Agent Platform</span>
@@ -97,9 +115,49 @@ export function TopBar(props: TopBarProps) {
             </button>
           ))}
         </nav>
+
+        <Show when={props.section === "cockpit" && props.onSelectTabletPane}>
+          <div
+            class="nav-tabs tablet-only-ctrl"
+            role="tablist"
+            aria-label="Tablet split pane view"
+            data-testid="tablet-pane-toggle"
+          >
+            {(
+              [
+                ["thread", "Thread"],
+                ["diff", "Diff"],
+                ["split", "Split"],
+              ] as const
+            ).map(([mode, label]) => (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={(props.tabletPane ?? "split") === mode ? "true" : "false"}
+                class="nav-tab"
+                onClick={() => props.onSelectTabletPane?.(mode)}
+                data-tablet-pane={mode}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </Show>
       </div>
 
       <div class="topbar-group">
+        <Show when={props.onOpenCommandPalette}>
+          <button
+            type="button"
+            class="btn btn-compact"
+            onClick={() => props.onOpenCommandPalette?.()}
+            title="Open Command Palette (Cmd/Ctrl+K)"
+            data-testid="open-palette-btn"
+          >
+            Command <kbd class="kbd-hint">⌘K</kbd>
+          </button>
+        </Show>
+
         <Show when={props.needsApprovalCount > 0}>
           <span class="pill pill-warn pill-mono" data-testid="topbar-approval-count">
             Needs Approval: {props.needsApprovalCount}

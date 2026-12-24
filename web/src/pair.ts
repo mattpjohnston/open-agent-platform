@@ -66,6 +66,7 @@ export interface HistoryLike {
 }
 
 export const PAIR_WASM_ASSET_PATH = "/assets/pair_wasm.js";
+export const DEFAULT_PAIR_RELAY_URL = "https://pair.mattpjohnston.com";
 
 const PAIR_INVITE_PREFIX = "pair-invite/1:";
 const INVITE_VERSION_V1 = 1;
@@ -120,22 +121,48 @@ function bytesToLowerHex(bytes: Uint8Array): string {
   return out;
 }
 
-function validateInviteUrl(raw: string, requireHttps: boolean): boolean {
-  if (!raw || raw.length > MAX_URL_LEN) {
+function isLoopbackHostname(hostname: string): boolean {
+  const norm = hostname.toLowerCase();
+  return norm === "localhost" || norm === "127.0.0.1" || norm === "[::1]" || norm === "::1";
+}
+
+function hasUnsafeUrlChars(raw: string): boolean {
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return /[`$&;|<>()'"\\]/.test(raw);
+}
+
+export function validateInviteUrl(raw: string, requireHttps: boolean): boolean {
+  if (!raw || raw.length > MAX_URL_LEN || hasUnsafeUrlChars(raw)) {
     return false;
   }
   try {
     const parsed = new URL(raw);
-    if (!parsed.host) {
+    if (!parsed.host || parsed.username || parsed.password) {
       return false;
     }
-    if (requireHttps) {
-      return parsed.protocol === "https:";
+    if (parsed.protocol === "https:") {
+      return true;
     }
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    if (!requireHttps && parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname)) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
+}
+
+export function formatSafeShellRelayArg(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!validateInviteUrl(trimmed, false)) {
+    return null;
+  }
+  return `'${trimmed.replace(/'/g, "'\\''")}'`;
 }
 
 function decodeBinaryInvite(bytes: Uint8Array, rawInvite: string): ParsedPairInvite | null {
