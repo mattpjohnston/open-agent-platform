@@ -160,5 +160,24 @@ type Store interface {
 	ReleaseRoutingClaim(ctx context.Context, claimID string) error
 	ReleaseRunRoutingClaims(ctx context.Context, runID string) error
 	ListActiveRoutingClaims(ctx context.Context, now time.Time) ([]domain.RoutingClaim, error)
+	UpsertSessionTriage(ctx context.Context, state domain.SessionTriageState) error
+	UpdateSessionTriageFields(ctx context.Context, sessionID string, manualBucket *domain.TriageBucket, pinnedSkills *[]string, at time.Time) (domain.SessionTriageState, error)
+	UpdateSessionBaroReport(ctx context.Context, sessionID string, report domain.BaroIncidentSummary, at time.Time) (domain.SessionTriageState, error)
+	GetSessionTriage(ctx context.Context, sessionID string) (domain.SessionTriageState, bool, error)
+	ListSessionTriages(ctx context.Context) (map[string]domain.SessionTriageState, error)
+	AppendCraftTurnAtomic(ctx context.Context, entry domain.CraftEntry, consumeCommentIDs []string, cp *domain.CraftCheckpoint) (domain.CraftEntry, error)
+	CreateSessionReviewComment(ctx context.Context, comment domain.SessionReviewComment) error
+	ListSessionReviewComments(ctx context.Context, sessionID string) ([]domain.SessionReviewComment, error)
+	DeleteSessionReviewComment(ctx context.Context, sessionID, commentID string) (bool, error)
+	MarkSessionReviewCommentsConsumed(ctx context.Context, sessionID string, commentIDs []string, entryID string) error
+	CreateToolPermission(ctx context.Context, req domain.ToolPermissionRequest) error
+	ListToolPermissions(ctx context.Context, sessionID string) ([]domain.ToolPermissionRequest, error)
+	ResolveToolPermission(ctx context.Context, sessionID, permID string, decision domain.ToolPermissionDecision, decidedBy string, at time.Time) (domain.ToolPermissionRequest, bool, error)
+	CreateSecretPrompt(ctx context.Context, req domain.SecretPromptRequest) error
+	ListSecretPrompts(ctx context.Context, sessionID string) ([]domain.SecretPromptRequest, error)
+	ResolveSecretPrompt(ctx context.Context, sessionID, secretID string, status domain.SecretPromptStatus, at time.Time) (domain.SecretPromptRequest, bool, error)
+	UpsertPushSubscription(ctx context.Context, sub domain.PushSubscriptionRecord) error
+	ListPushSubscriptions(ctx context.Context) ([]domain.PushSubscriptionRecord, error)
+	DeletePushSubscriptionByHash(ctx context.Context, endpointHash string) (bool, error)
 	Close() error
 }

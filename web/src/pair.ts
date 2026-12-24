@@ -21,7 +21,12 @@ export interface PairWasmModule {
   default?: () => Promise<unknown> | unknown;
   generate_identity_seed_hex: () => string;
   derive_endpoint_id_hex: (secretKeyHex: string) => string;
-  sign_relay_token_proof?: (secretKeyHex: string, tsUnix: bigint, nonce: string, region: string) => string;
+  sign_relay_token_proof?: (
+    secretKeyHex: string,
+    tsUnix: bigint,
+    nonce: string,
+    region: string,
+  ) => string;
   parse_pair_invite: (input: string) => string;
   PairWasmClient: unknown;
 }
@@ -93,7 +98,8 @@ function decodeBase64UrlNoPad(input: string): Uint8Array | null {
   if (mod === 1) {
     return null;
   }
-  const padded = input.replace(/-/g, "+").replace(/_/g, "/") + (mod === 0 ? "" : "=".repeat(4 - mod));
+  const padded =
+    input.replace(/-/g, "+").replace(/_/g, "/") + (mod === 0 ? "" : "=".repeat(4 - mod));
   try {
     const bin = atob(padded);
     const out = new Uint8Array(bin.length);

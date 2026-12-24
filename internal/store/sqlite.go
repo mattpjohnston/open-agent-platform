@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 9
+	currentSQLiteSchemaVersion = 10
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -318,6 +318,59 @@ CREATE TABLE IF NOT EXISTS routing_claims (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routing_claims_provider_expires ON routing_claims(provider_key, expires_at);
+`
+
+	sqliteMigrationV10 = `
+CREATE TABLE IF NOT EXISTS session_triage (
+	session_id TEXT PRIMARY KEY,
+	manual_bucket TEXT NOT NULL DEFAULT '',
+	pinned_skills_json TEXT NOT NULL DEFAULT '[]',
+	baro_report_json TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_review_comments (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	diff_scope TEXT NOT NULL,
+	file_path TEXT NOT NULL,
+	line_start INTEGER NOT NULL,
+	line_end INTEGER NOT NULL,
+	hunk_header TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	consumed_by_entry_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_review_comments_session ON session_review_comments(session_id, created_at ASC, id ASC);
+CREATE TABLE IF NOT EXISTS session_permissions (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	tool_name TEXT NOT NULL,
+	summary TEXT NOT NULL,
+	arguments_redacted TEXT NOT NULL DEFAULT '',
+	decision TEXT NOT NULL,
+	decided_by TEXT NOT NULL DEFAULT '',
+	decided_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_permissions_session ON session_permissions(session_id, created_at ASC, id ASC);
+CREATE TABLE IF NOT EXISTS session_secret_prompts (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	key_name TEXT NOT NULL,
+	purpose TEXT NOT NULL,
+	status TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	resolved_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_session_secret_prompts_session ON session_secret_prompts(session_id, created_at ASC, id ASC);
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+	id TEXT PRIMARY KEY,
+	endpoint_hash TEXT NOT NULL UNIQUE,
+	endpoint TEXT NOT NULL,
+	p256dh TEXT NOT NULL,
+	auth TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
 `
 )
 
@@ -792,6 +845,15 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 			return true, err
 		}
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 9`); err != nil {
+			return true, err
+		}
+		userVersion = 9
+	}
+	if userVersion < 10 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV10); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 10`); err != nil {
 			return true, err
 		}
 	}

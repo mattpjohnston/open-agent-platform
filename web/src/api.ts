@@ -7,6 +7,291 @@ export interface UsageSummaryRecord {
   last_model?: string;
 }
 
+export interface RoleChoiceRecord {
+  id: string;
+  harness: string;
+  model?: string;
+  model_family?: string;
+  provider?: string;
+  pace_provider_id?: string;
+  trust_mode?: string;
+  billing_source?: string;
+}
+
+export interface SkippedChoiceRecord {
+  choice_id: string;
+  harness: string;
+  model?: string;
+  model_family?: string;
+  pace_provider_id?: string;
+  reason: string;
+}
+
+export interface RoutingDecisionRecord {
+  role: string;
+  mode: "craft" | "chore";
+  selected: RoleChoiceRecord;
+  skipped?: SkippedChoiceRecord[];
+  manual_override?: boolean;
+  excluded_family?: string;
+  pace_status: "healthy" | "exhausted" | "unknown" | "not_applicable";
+  pace_observed_at?: string;
+  note?: string;
+  claim_id?: string;
+  decided_at: string;
+}
+
+export type TriageBucket = "needs_approval" | "working" | "verified" | "snoozed" | "archived";
+export type DiffScope = "turn" | "uncommitted" | "branch";
+export type CraftTrustMode = "native_local" | "vault_sandbox";
+
+export interface BaroIncidentSummaryRecord {
+  schema: "baro.incident_report.v1";
+  incident_id?: string;
+  host?: string;
+  workload?: string;
+  summary: string;
+  observed_at?: string;
+  metrics?: Record<string, string>;
+}
+
+export interface UnifiedSessionRecord {
+  id: string;
+  kind: "craft" | "run";
+  triage_bucket: TriageBucket;
+  manual_triage?: TriageBucket;
+  status: string;
+  mode: "craft" | "chore";
+  trust_mode: CraftTrustMode;
+  billing_source: string;
+  repo: string;
+  branch?: string;
+  worktree_path?: string;
+  harness: string;
+  model?: string;
+  provider?: string;
+  routing_decision?: RoutingDecisionRecord;
+  summary?: string;
+  pinned_skills?: string[];
+  pending_approvals: number;
+  pending_secrets: number;
+  pending_gates: number;
+  turn_count: number;
+  usage?: UsageSummaryRecord;
+  baro_report_summary?: BaroIncidentSummaryRecord;
+  source_session_id?: string;
+  head_entry_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionsListResponse {
+  sessions: UnifiedSessionRecord[];
+  counts: Record<TriageBucket, number>;
+}
+
+export interface CraftEntryRecord {
+  id: string;
+  session_id: string;
+  parent_id?: string;
+  seq: number;
+  kind: string;
+  payload_json: string;
+  context_edit_target_id?: string;
+  created_at: string;
+}
+
+export interface CraftCheckpointRecord {
+  id: string;
+  session_id: string;
+  entry_id: string;
+  base_commit: string;
+  diff_sha256: string;
+  diff_bytes: number;
+  verify_status: string;
+  stagnation_fp?: string;
+  created_at: string;
+}
+
+export interface SessionReviewCommentRecord {
+  id: string;
+  session_id: string;
+  diff_scope: DiffScope;
+  file_path: string;
+  line_start: number;
+  line_end: number;
+  hunk_header?: string;
+  body: string;
+  consumed_by_entry_id?: string;
+  created_at: string;
+}
+
+export interface ToolPermissionRequestRecord {
+  id: string;
+  session_id: string;
+  tool_name: string;
+  summary: string;
+  arguments_redacted?: string;
+  decision: "pending" | "approved" | "rejected";
+  decided_by?: string;
+  decided_at?: string;
+  created_at: string;
+}
+
+export interface SecretPromptRequestRecord {
+  id: string;
+  session_id: string;
+  key_name: string;
+  purpose: string;
+  status: "pending" | "provided" | "cancelled";
+  created_at: string;
+  resolved_at?: string;
+}
+
+export interface SessionDetailResponse {
+  session: UnifiedSessionRecord;
+  entries: CraftEntryRecord[];
+  checkpoints: CraftCheckpointRecord[];
+  comments: SessionReviewCommentRecord[];
+  permissions: ToolPermissionRequestRecord[];
+  secret_prompts: SecretPromptRequestRecord[];
+  gates: GateRecord[];
+  publications: PublicationRecord[];
+  ephemeral_secrets_present?: number;
+}
+
+export interface ReviewGuideItemRecord {
+  file_path: string;
+  added: number;
+  removed: number;
+  hunks: number;
+  category: string;
+}
+
+export interface SessionDiffResponse {
+  session_id: string;
+  scope: DiffScope;
+  base_commit: string;
+  verify_status: string;
+  patch: string;
+  excluded_base_drift_files: string[];
+  review_guide: ReviewGuideItemRecord[];
+}
+
+export interface CreateSessionRequest {
+  kind?: "craft" | "run";
+  repo: string;
+  branch?: string;
+  prompt?: string;
+  harness?: string;
+  model?: string;
+  role?: string;
+  trust_mode?: CraftTrustMode;
+  worktree_isolate?: boolean;
+  pinned_skills?: string[];
+  mode?: "craft" | "chore";
+  command?: string[];
+}
+
+export interface SendTurnRequest {
+  delivery: "steer" | "queue";
+  content: string;
+  attach_comment_ids?: string[];
+}
+
+export interface CreateReviewCommentRequest {
+  diff_scope: DiffScope;
+  file_path: string;
+  line_start: number;
+  line_end: number;
+  hunk_header?: string;
+  body: string;
+}
+
+export interface HandoffRequest {
+  harness: string;
+  model?: string;
+  trust_mode?: CraftTrustMode;
+  summary?: string;
+}
+
+export interface PublishSessionRequest {
+  base_branch?: string;
+  head_branch?: string;
+  title?: string;
+  draft?: boolean;
+  publisher?: string;
+}
+
+export interface SecretResolveResponse {
+  id: string;
+  status: "provided" | "cancelled";
+  stored_in_transcript: false;
+}
+
+export interface PushSubscriptionSummary {
+  id: string;
+  endpoint_hash: string;
+  created_at: string;
+}
+
+export interface PushSubscriptionsResponse {
+  count: number;
+  subscriptions: PushSubscriptionSummary[];
+}
+
+export interface CompanionToolStatusRecord {
+  name: string;
+  status: "available" | "unavailable" | "degraded" | string;
+  version?: string;
+  detail?: string;
+}
+
+export interface PaceProviderReadingRecord {
+  provider_id: string;
+  display_name?: string;
+  short_code?: string;
+  source_health: string;
+  state_status: string;
+  status: "healthy" | "exhausted" | "unknown" | "not_applicable";
+  reason?: string;
+  plan_label?: string;
+  exhausted: boolean;
+  min_remaining?: number;
+  min_headroom?: number;
+  observed_at?: string;
+  stale?: boolean;
+}
+
+export interface PaceAllowanceSnapshotRecord {
+  available: boolean;
+  checked_at: string;
+  max_age_sec: number;
+  reason?: string;
+  providers?: Record<string, PaceProviderReadingRecord>;
+}
+
+export interface SystemCompanionStatusRecord {
+  checked_at: string;
+  pace: CompanionToolStatusRecord;
+  pace_allowance?: PaceAllowanceSnapshotRecord;
+  baro: CompanionToolStatusRecord;
+  cede: CompanionToolStatusRecord;
+}
+
+export interface RoutingStatusResponse {
+  checked_at: string;
+  pace: PaceAllowanceSnapshotRecord;
+  active_claims: Array<{
+    claim_id: string;
+    provider_key: string;
+    run_id?: string;
+    role: string;
+    expires_at: string;
+    created_at: string;
+  }>;
+}
+
 export interface RunRecord {
   id: string;
   parent_run_id?: string;
@@ -50,16 +335,6 @@ export interface GateRecord {
   resolved_by?: string;
 }
 
-export interface GateStatsRecord {
-  total: number;
-  pending: number;
-  approved: number;
-  rejected: number;
-  by_kind: Record<string, number>;
-  meat_proxy_count: number;
-  meat_proxy_ratio: number;
-}
-
 export interface WorkerRecord {
   id: string;
   labels?: Record<string, string>;
@@ -83,34 +358,6 @@ export interface RunsPageRecord {
   runs: RunRecord[];
   next_cursor: string;
   has_more: boolean;
-}
-
-export interface PublicationsPageQuery {
-  limit?: number;
-  cursor?: string;
-}
-
-export interface PublicationsPageRecord {
-  publications: PublicationRecord[];
-  next_cursor: string;
-  has_more: boolean;
-}
-
-export interface CreateRunsRequest {
-  repos: string[];
-  mode: "craft" | "chore";
-  harness: string;
-  command: string[];
-  prompt?: string;
-  required_labels?: Record<string, string>;
-  labels?: Record<string, string>;
-  trigger_source?: string;
-}
-
-export interface CreateRunsResponse {
-  run?: RunRecord;
-  batch_id?: string;
-  runs: RunRecord[];
 }
 
 export interface UpsertScheduleRequest {
@@ -221,7 +468,7 @@ export interface ScheduleRecord {
 
 export interface AuthMeRecord {
   authenticated: boolean;
-  auth_method: "none" | "bearer" | "session";
+  auth_method: "none" | "bearer" | "session" | "pair";
   oidc_login_enabled: boolean;
   role?: "operator" | "viewer";
   subject?: string;
@@ -268,7 +515,6 @@ async function fetchReadWithIdleTimeout<T>(
     }, timeoutMs);
   };
   const raceTimeout = <R>(p: Promise<R>): Promise<R> => {
-    // Prevent unhandled rejections if the underlying fetch/read rejects after timeout wins.
     p.catch(() => {});
     return Promise.race([p, timeoutPromise]);
   };
@@ -321,7 +567,13 @@ async function fetchReadWithIdleTimeout<T>(
   }
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit, authToken?: string, csrfToken?: string, signal?: AbortSignal): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  init?: RequestInit,
+  authToken?: string,
+  csrfToken?: string,
+  signal?: AbortSignal,
+): Promise<T> {
   const headers = new Headers(init?.headers ?? {});
   if (authToken) {
     headers.set("Authorization", `Bearer ${authToken}`);
@@ -336,11 +588,25 @@ async function apiFetch<T>(path: string, init?: RequestInit, authToken?: string,
   if (!isRead) {
     const resp = await fetch(path, { ...init, credentials: "same-origin", headers, signal });
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const errBody = (await resp.json()) as { error?: { message?: string } };
+        if (errBody?.error?.message) {
+          detail = `${detail}: ${errBody.error.message}`;
+        }
+      } catch {
+        // Keep HTTP status fallback.
+      }
+      throw new Error(detail);
     }
     return (await resp.json()) as T;
   }
-  return fetchReadWithIdleTimeout<T>(path, { ...init, credentials: "same-origin", headers }, signal, "json");
+  return fetchReadWithIdleTimeout<T>(
+    path,
+    { ...init, credentials: "same-origin", headers },
+    signal,
+    "json",
+  );
 }
 
 export function getAuthMe(token?: string, signal?: AbortSignal): Promise<AuthMeRecord> {
@@ -348,184 +614,283 @@ export function getAuthMe(token?: string, signal?: AbortSignal): Promise<AuthMeR
 }
 
 export function logoutSession(csrfToken?: string, token?: string): Promise<{ ok: boolean }> {
-  return apiFetch<{ ok: boolean }>(
-    "/auth/logout",
-    {
-      method: "POST",
-    },
-    token,
-    csrfToken,
-  );
+  return apiFetch<{ ok: boolean }>("/auth/logout", { method: "POST" }, token, csrfToken);
 }
 
 export function fetchHealth(token?: string, signal?: AbortSignal): Promise<HealthRecord> {
   return apiFetch<HealthRecord>("/api/v1/health", undefined, token, undefined, signal);
 }
 
-export function listRuns(limit = 50, token?: string, signal?: AbortSignal): Promise<RunRecord[]> {
-  return apiFetch<RunRecord[]>(`/api/v1/runs?limit=${encodeURIComponent(String(limit))}`, undefined, token, undefined, signal);
-}
-
-export async function listRunsPage(query: RunsPageQuery = {}, token?: string, signal?: AbortSignal): Promise<RunsPageRecord> {
-  const params = new URLSearchParams();
-  params.set("limit", String(query.limit ?? 50));
-  params.set("paginated", "1");
-  if (query.status) {
-    params.set("status", query.status);
-  }
-  if (query.mode) {
-    params.set("mode", query.mode);
-  }
-  if (query.repo) {
-    params.set("repo", query.repo);
-  }
-  if (query.cursor) {
-    params.set("cursor", query.cursor);
-  }
-  const raw = await apiFetch<RunRecord[] | Partial<RunsPageRecord>>(`/api/v1/runs?${params.toString()}`, undefined, token, undefined, signal);
-  if (Array.isArray(raw)) {
-    if (query.status || query.mode || query.repo || query.cursor) {
-      throw new Error("control server does not support run filtering or keyset pagination");
-    }
-    return { runs: raw, next_cursor: "", has_more: false };
-  }
-  return {
-    runs: Array.isArray(raw?.runs) ? raw.runs : [],
-    next_cursor: typeof raw?.next_cursor === "string" ? raw.next_cursor : "",
-    has_more: Boolean(raw?.has_more),
-  };
-}
-
-export function createRuns(req: CreateRunsRequest, token?: string, csrfToken?: string): Promise<CreateRunsResponse> {
-  return apiFetch<CreateRunsResponse>(
-    "/api/v1/runs",
-    {
-      method: "POST",
-      body: JSON.stringify(req),
-    },
-    token,
-    csrfToken,
-  );
-}
-
-export function getRun(runId: string, token?: string, signal?: AbortSignal): Promise<RunRecord> {
-  return apiFetch<RunRecord>(`/api/v1/runs/${encodeURIComponent(runId)}`, undefined, token, undefined, signal);
-}
-
-export function listRunEvents(runId: string, afterSeq = 0, token?: string, signal?: AbortSignal): Promise<RunEventRecord[]> {
-  return apiFetch<RunEventRecord[]>(
-    `/api/v1/runs/${encodeURIComponent(runId)}/events?after_seq=${encodeURIComponent(String(afterSeq))}`,
-    undefined,
-    token,
-    undefined,
-    signal,
-  );
-}
-
-export async function getRunDiff(runId: string, token?: string, signal?: AbortSignal): Promise<string> {
-  const headers = new Headers();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  return fetchReadWithIdleTimeout<string>(
-    `/api/v1/runs/${encodeURIComponent(runId)}/diff`,
-    { credentials: "same-origin", headers },
-    signal,
-    "text",
-    { value: "" },
-  );
-}
-
-export function sendSteer(runId: string, author: string, content: string, token?: string, csrfToken?: string): Promise<unknown> {
-  return apiFetch(
-    `/api/v1/runs/${encodeURIComponent(runId)}/steer`,
-    {
-      method: "POST",
-      body: JSON.stringify({ author, content }),
-    },
-    token,
-    csrfToken,
-  );
-}
-
-export type CancelRunResponse = Partial<RunRecord> & {
-  run?: RunRecord;
-  cancel_requested?: boolean;
-  http_status?: number;
-};
-
-export async function cancelRun(runId: string, token?: string, csrfToken?: string): Promise<CancelRunResponse> {
-  const headers = new Headers();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  if (csrfToken) {
-    headers.set("X-OAP-CSRF", csrfToken);
-  }
-  const resp = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers,
-  });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`);
-  }
-  const body = (await resp.json()) as CancelRunResponse;
-  return {
-    ...body,
-    http_status: resp.status,
-    cancel_requested: resp.status === 202,
-  };
-}
-
-export async function listRunPublications(runId: string, token?: string, signal?: AbortSignal): Promise<PublicationRecord[]> {
-  const page = await listRunPublicationsPage(runId, {}, token, signal);
-  return page.publications;
-}
-
-export async function listRunPublicationsPage(
-  runId: string,
-  query: PublicationsPageQuery = {},
+export function fetchSystemStatus(
   token?: string,
   signal?: AbortSignal,
-): Promise<PublicationsPageRecord> {
-  const headers = new Headers();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  const params = new URLSearchParams();
-  params.set("limit", String(query.limit ?? 20));
-  params.set("paginated", "1");
-  if (query.cursor) {
-    params.set("cursor", query.cursor);
-  }
-  const raw = await fetchReadWithIdleTimeout<PublicationRecord[] | Partial<PublicationsPageRecord>>(
-    `/api/v1/runs/${encodeURIComponent(runId)}/publications?${params.toString()}`,
-    { credentials: "same-origin", headers },
+): Promise<SystemCompanionStatusRecord> {
+  return apiFetch<SystemCompanionStatusRecord>(
+    "/api/v1/system/status",
+    undefined,
+    token,
+    undefined,
     signal,
-    "json",
-    { value: [] },
   );
-  if (Array.isArray(raw)) {
-    if (query.cursor) {
-      throw new Error("control server does not support keyset publication pagination");
-    }
-    return { publications: raw, next_cursor: "", has_more: false };
+}
+
+export function fetchRoutingStatus(
+  token?: string,
+  signal?: AbortSignal,
+): Promise<RoutingStatusResponse> {
+  return apiFetch<RoutingStatusResponse>(
+    "/api/v1/routing/status",
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+}
+
+export function listSessions(
+  params?: { bucket?: TriageBucket; q?: string },
+  token?: string,
+  signal?: AbortSignal,
+): Promise<SessionsListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.bucket) {
+    qs.set("bucket", params.bucket);
   }
-  return {
-    publications: Array.isArray(raw?.publications) ? raw.publications : [],
-    next_cursor: typeof raw?.next_cursor === "string" ? raw.next_cursor : "",
-    has_more: Boolean(raw?.has_more),
-  };
+  if (params?.q) {
+    qs.set("q", params.q);
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiFetch<SessionsListResponse>(
+    `/api/v1/sessions${suffix}`,
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
 }
 
-export function listGates(runId?: string, token?: string, signal?: AbortSignal): Promise<GateRecord[]> {
-  const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
-  return apiFetch<GateRecord[]>(`/api/v1/gates${query}`, undefined, token, undefined, signal);
+export function createSession(
+  req: CreateSessionRequest,
+  token?: string,
+  csrfToken?: string,
+): Promise<UnifiedSessionRecord> {
+  return apiFetch<UnifiedSessionRecord>(
+    "/api/v1/sessions",
+    { method: "POST", body: JSON.stringify(req) },
+    token,
+    csrfToken,
+  );
 }
 
-export function getGateStats(token?: string, signal?: AbortSignal): Promise<GateStatsRecord> {
-  return apiFetch<GateStatsRecord>("/api/v1/gates/stats", undefined, token, undefined, signal);
+export function getSessionDetail(
+  sessionId: string,
+  token?: string,
+  signal?: AbortSignal,
+): Promise<SessionDetailResponse> {
+  return apiFetch<SessionDetailResponse>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+}
+
+export function listSessionEvents(
+  sessionId: string,
+  afterSeq = 0,
+  token?: string,
+  signal?: AbortSignal,
+): Promise<RunEventRecord[]> {
+  return apiFetch<RunEventRecord[]>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?after_seq=${encodeURIComponent(String(afterSeq))}`,
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+}
+
+export function getSessionDiff(
+  sessionId: string,
+  scope: DiffScope = "turn",
+  token?: string,
+  signal?: AbortSignal,
+): Promise<SessionDiffResponse> {
+  return apiFetch<SessionDiffResponse>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/diff?scope=${encodeURIComponent(scope)}`,
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+}
+
+export function sendSessionTurn(
+  sessionId: string,
+  req: SendTurnRequest,
+  token?: string,
+  csrfToken?: string,
+): Promise<unknown> {
+  return apiFetch(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/turns`,
+    { method: "POST", body: JSON.stringify(req) },
+    token,
+    csrfToken,
+  );
+}
+
+export function updateSessionTriage(
+  sessionId: string,
+  req: { bucket?: "auto" | "snoozed" | "archived"; pinned_skills?: string[] },
+  token?: string,
+  csrfToken?: string,
+): Promise<UnifiedSessionRecord> {
+  return apiFetch<UnifiedSessionRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/triage`,
+    { method: "POST", body: JSON.stringify(req) },
+    token,
+    csrfToken,
+  );
+}
+
+export function createSessionComment(
+  sessionId: string,
+  req: CreateReviewCommentRequest,
+  token?: string,
+  csrfToken?: string,
+): Promise<SessionReviewCommentRecord> {
+  return apiFetch<SessionReviewCommentRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/comments`,
+    { method: "POST", body: JSON.stringify(req) },
+    token,
+    csrfToken,
+  );
+}
+
+export function deleteSessionComment(
+  sessionId: string,
+  commentId: string,
+  token?: string,
+  csrfToken?: string,
+): Promise<{ deleted: string }> {
+  return apiFetch<{ deleted: string }>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/comments/${encodeURIComponent(commentId)}`,
+    { method: "DELETE" },
+    token,
+    csrfToken,
+  );
+}
+
+export function resolveSessionPermission(
+  sessionId: string,
+  permId: string,
+  action: "approve" | "reject",
+  token?: string,
+  csrfToken?: string,
+): Promise<ToolPermissionRequestRecord> {
+  return apiFetch<ToolPermissionRequestRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(permId)}/${action}`,
+    { method: "POST" },
+    token,
+    csrfToken,
+  );
+}
+
+export function resolveSessionSecret(
+  sessionId: string,
+  secretId: string,
+  payload: { value?: string; action?: "cancel" },
+  token?: string,
+  csrfToken?: string,
+): Promise<SecretResolveResponse> {
+  return apiFetch<SecretResolveResponse>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/secrets/${encodeURIComponent(secretId)}`,
+    { method: "POST", body: JSON.stringify(payload) },
+    token,
+    csrfToken,
+  );
+}
+
+export function handoffSession(
+  sessionId: string,
+  req: HandoffRequest,
+  token?: string,
+  csrfToken?: string,
+): Promise<UnifiedSessionRecord> {
+  return apiFetch<UnifiedSessionRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/handoff`,
+    { method: "POST", body: JSON.stringify(req) },
+    token,
+    csrfToken,
+  );
+}
+
+export function publishSession(
+  sessionId: string,
+  req: PublishSessionRequest,
+  token?: string,
+  csrfToken?: string,
+): Promise<PublicationRecord> {
+  return apiFetch<PublicationRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/publish`,
+    { method: "POST", body: JSON.stringify(req) },
+    token,
+    csrfToken,
+  );
+}
+
+export function attachBaroReport(
+  sessionId: string,
+  report: BaroIncidentSummaryRecord,
+  token?: string,
+  csrfToken?: string,
+): Promise<UnifiedSessionRecord> {
+  return apiFetch<UnifiedSessionRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/attachments/baro`,
+    { method: "POST", body: JSON.stringify(report) },
+    token,
+    csrfToken,
+  );
+}
+
+export function listPushSubscriptions(
+  token?: string,
+  signal?: AbortSignal,
+): Promise<PushSubscriptionsResponse> {
+  return apiFetch<PushSubscriptionsResponse>(
+    "/api/v1/push/subscriptions",
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+}
+
+export function subscribePush(
+  payload: { endpoint: string; keys: { p256dh: string; auth: string } },
+  token?: string,
+  csrfToken?: string,
+): Promise<{ id: string; endpoint_hash: string; subscribed: boolean }> {
+  return apiFetch(
+    "/api/v1/push/subscribe",
+    { method: "POST", body: JSON.stringify(payload) },
+    token,
+    csrfToken,
+  );
+}
+
+export function unsubscribePush(
+  endpointHash: string,
+  token?: string,
+  csrfToken?: string,
+): Promise<{ endpoint_hash: string; deleted: boolean }> {
+  return apiFetch(
+    `/api/v1/push/subscribe?endpoint_hash=${encodeURIComponent(endpointHash)}`,
+    { method: "DELETE" },
+    token,
+    csrfToken,
+  );
 }
 
 export function resolveGate(
@@ -538,73 +903,85 @@ export function resolveGate(
 ): Promise<GateRecord> {
   return apiFetch<GateRecord>(
     `/api/v1/gates/${encodeURIComponent(gateId)}/${action}`,
-    {
-      method: "POST",
-      body: JSON.stringify({ actor, note }),
-    },
+    { method: "POST", body: JSON.stringify({ actor, note }) },
     token,
     csrfToken,
   );
 }
 
-export async function listAllPublications(token?: string, signal?: AbortSignal): Promise<PublicationRecord[]> {
-  const page = await listAllPublicationsPage({}, token, signal);
-  return page.publications;
-}
-
-export async function listAllPublicationsPage(
-  query: PublicationsPageQuery = {},
+export async function listRunsPage(
+  query: RunsPageQuery = {},
   token?: string,
   signal?: AbortSignal,
-): Promise<PublicationsPageRecord> {
+): Promise<RunsPageRecord> {
   const params = new URLSearchParams();
-  params.set("limit", String(query.limit ?? 20));
+  params.set("limit", String(query.limit ?? 25));
   params.set("paginated", "1");
-  if (query.cursor) {
-    params.set("cursor", query.cursor);
-  }
-  const raw = await apiFetch<PublicationRecord[] | Partial<PublicationsPageRecord>>(
-    `/api/v1/publications?${params.toString()}`,
+  if (query.status) params.set("status", query.status);
+  if (query.mode) params.set("mode", query.mode);
+  if (query.repo) params.set("repo", query.repo);
+  if (query.cursor) params.set("cursor", query.cursor);
+  const raw = await apiFetch<RunRecord[] | Partial<RunsPageRecord>>(
+    `/api/v1/runs?${params.toString()}`,
     undefined,
     token,
     undefined,
     signal,
   );
   if (Array.isArray(raw)) {
-    if (query.cursor) {
-      throw new Error("control server does not support keyset publication pagination");
-    }
-    return { publications: raw, next_cursor: "", has_more: false };
+    return { runs: raw, next_cursor: "", has_more: false };
   }
   return {
-    publications: Array.isArray(raw?.publications) ? raw.publications : [],
+    runs: Array.isArray(raw?.runs) ? raw.runs : [],
     next_cursor: typeof raw?.next_cursor === "string" ? raw.next_cursor : "",
     has_more: Boolean(raw?.has_more),
   };
+}
+
+export function listWorkers(token?: string, signal?: AbortSignal): Promise<WorkerRecord[]> {
+  return apiFetch<WorkerRecord[]>("/api/v1/workers", undefined, token, undefined, signal);
+}
+
+export function setWorkerDraining(
+  workerId: string,
+  draining: boolean,
+  token?: string,
+  csrfToken?: string,
+): Promise<WorkerRecord> {
+  const action = draining ? "drain" : "undrain";
+  return apiFetch<WorkerRecord>(
+    `/api/v1/workers/${encodeURIComponent(workerId)}/${action}`,
+    { method: "POST" },
+    token,
+    csrfToken,
+  );
 }
 
 export function listSchedules(token?: string, signal?: AbortSignal): Promise<ScheduleRecord[]> {
   return apiFetch<ScheduleRecord[]>("/api/v1/schedules", undefined, token, undefined, signal);
 }
 
-export function upsertSchedule(sched: UpsertScheduleRequest, token?: string, csrfToken?: string): Promise<ScheduleRecord> {
+export function upsertSchedule(
+  sched: UpsertScheduleRequest,
+  token?: string,
+  csrfToken?: string,
+): Promise<ScheduleRecord> {
   return apiFetch<ScheduleRecord>(
     "/api/v1/schedules",
-    {
-      method: "POST",
-      body: JSON.stringify(sched),
-    },
+    { method: "POST", body: JSON.stringify(sched) },
     token,
     csrfToken,
   );
 }
 
-export function deleteSchedule(scheduleId: string, token?: string, csrfToken?: string): Promise<{ deleted: string }> {
+export function deleteSchedule(
+  scheduleId: string,
+  token?: string,
+  csrfToken?: string,
+): Promise<{ deleted: string }> {
   return apiFetch<{ deleted: string }>(
     `/api/v1/schedules/${encodeURIComponent(scheduleId)}`,
-    {
-      method: "DELETE",
-    },
+    { method: "DELETE" },
     token,
     csrfToken,
   );
@@ -618,45 +995,36 @@ export function setScheduleEnabled(
 ): Promise<ScheduleRecord> {
   return apiFetch<ScheduleRecord>(
     `/api/v1/schedules/${encodeURIComponent(scheduleId)}/enabled`,
-    {
-      method: "POST",
-      body: JSON.stringify({ enabled }),
-    },
+    { method: "POST", body: JSON.stringify({ enabled }) },
     token,
     csrfToken,
   );
 }
 
-export function listWorkers(token?: string, signal?: AbortSignal): Promise<WorkerRecord[]> {
-  return apiFetch<WorkerRecord[]>("/api/v1/workers", undefined, token, undefined, signal);
-}
-
-export function setWorkerDraining(workerId: string, draining: boolean, token?: string, csrfToken?: string): Promise<WorkerRecord> {
-  const action = draining ? "drain" : "undrain";
-  return apiFetch<WorkerRecord>(
-    `/api/v1/workers/${encodeURIComponent(workerId)}/${action}`,
-    {
-      method: "POST",
-    },
-    token,
-    csrfToken,
-  );
-}
-
-export function listBenchmarks(runId?: string, limit = 50, token?: string, signal?: AbortSignal): Promise<BenchReportRecord[]> {
+export function listBenchmarks(
+  runId?: string,
+  limit = 50,
+  token?: string,
+  signal?: AbortSignal,
+): Promise<BenchReportRecord[]> {
   const params = new URLSearchParams();
   params.set("limit", String(limit));
-  if (runId) {
-    params.set("run_id", runId);
-  }
-  return apiFetch<BenchReportRecord[]>(`/api/v1/benchmarks?${params.toString()}`, undefined, token, undefined, signal);
+  if (runId) params.set("run_id", runId);
+  return apiFetch<BenchReportRecord[]>(
+    `/api/v1/benchmarks?${params.toString()}`,
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
 }
 
-export function getBenchmark(benchId: string, token?: string, signal?: AbortSignal): Promise<BenchReportRecord> {
-  return apiFetch<BenchReportRecord>(`/api/v1/benchmarks/${encodeURIComponent(benchId)}`, undefined, token, undefined, signal);
-}
-
-export async function getBenchVariantDiff(benchId: string, variant: string, token?: string, signal?: AbortSignal): Promise<string> {
+export async function getBenchVariantDiff(
+  benchId: string,
+  variant: string,
+  token?: string,
+  signal?: AbortSignal,
+): Promise<string> {
   const headers = new Headers();
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
@@ -670,13 +1038,12 @@ export async function getBenchVariantDiff(benchId: string, variant: string, toke
   );
 }
 
-export async function streamRunEvents(
-  runId: string,
+export async function streamSessionEvents(
+  sessionId: string,
   afterSeq: number,
   token: string | undefined,
   onEvent: (ev: RunEventRecord) => void,
   signal: AbortSignal,
-  baseUrl = "",
   onOpen?: () => void,
 ): Promise<void> {
   const headers = new Headers();
@@ -684,7 +1051,7 @@ export async function streamRunEvents(
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const url = `${baseUrl}/api/v1/runs/${encodeURIComponent(runId)}/events?stream=1&after_seq=${encodeURIComponent(String(afterSeq))}`;
+  const url = `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?stream=1&after_seq=${encodeURIComponent(String(afterSeq))}`;
   const connectCtrl = new AbortController();
   const onOuterAbort = (): void => {
     connectCtrl.abort();
@@ -761,7 +1128,6 @@ export async function streamRunEvents(
       }
       chunk = await reader.read();
     }
-
     buffer += decoder.decode();
     if (buffer.trim() !== "") {
       processBlock(buffer);

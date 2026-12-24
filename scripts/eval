@@ -140,7 +140,7 @@ def run_deterministic(repo_root: Path, cases: list[dict]) -> int:
 
     with tempfile.TemporaryDirectory(prefix="oap-eval-") as tmp:
         ws = Path(tmp) / "repo"
-        shutil.copytree(repo_root, ws, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(repo_root, ws, ignore=shutil.ignore_patterns(".git", "node_modules", "target", "test-results", "playwright-report"))
 
         workers = min(resolve_workers(), len(cases))
         child_env = {"GOMAXPROCS": "1"} if workers > 1 else None
@@ -199,7 +199,7 @@ def run_agent_eval(repo_root: Path, cases: list[dict], agent_cmd: str) -> int:
         cid = case["id"]
         with tempfile.TemporaryDirectory(prefix=f"oap-agent-eval-{cid}-") as tmp:
             ws = Path(tmp) / "repo"
-            shutil.copytree(repo_root, ws, ignore=shutil.ignore_patterns(".git"))
+            shutil.copytree(repo_root, ws, ignore=shutil.ignore_patterns(".git", "node_modules", "target", "test-results", "playwright-report"))
             inject_negative_control(case["negative_control"], ws)
             pre_ok, _ = grade_case(case, ws)
             if pre_ok:

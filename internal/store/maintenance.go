@@ -34,12 +34,17 @@ var requiredSQLiteTablesV5 = []string{
 	"outbound_events",
 	"publications",
 	"publish_reservations",
+	"push_subscriptions",
 	"queued_jobs",
 	"routing_claims",
 	"run_snapshots",
 	"runs",
 	"schedule_claims",
 	"schedules",
+	"session_permissions",
+	"session_review_comments",
+	"session_secret_prompts",
+	"session_triage",
 	"steer_messages",
 	"webhook_deliveries",
 	"worker_states",
@@ -94,6 +99,9 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 	"publish_reservations": {
 		"id", "run_id", "channel", "intent_digest", "status", "created_at_ns", "updated_at_ns",
 	},
+	"push_subscriptions": {
+		"id", "endpoint_hash", "endpoint", "p256dh", "auth", "created_at",
+	},
 	"queued_jobs": {
 		"run_id", "mode", "repo", "harness", "command_json", "prompt",
 		"required_labels_json", "env_json", "state", "lease_id", "worker_id",
@@ -118,6 +126,20 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 	"schedules": {
 		"id", "cron", "repos_json", "mode", "harness", "command_json",
 		"labels_json", "enabled", "last_run_at_ns", "created_at_ns",
+	},
+	"session_permissions": {
+		"id", "session_id", "tool_name", "summary", "arguments_redacted",
+		"decision", "decided_by", "decided_at", "created_at",
+	},
+	"session_review_comments": {
+		"id", "session_id", "diff_scope", "file_path", "line_start", "line_end",
+		"hunk_header", "body", "consumed_by_entry_id", "created_at",
+	},
+	"session_secret_prompts": {
+		"id", "session_id", "key_name", "purpose", "status", "created_at", "resolved_at",
+	},
+	"session_triage": {
+		"session_id", "manual_bucket", "pinned_skills_json", "baro_report_json", "updated_at",
 	},
 	"steer_messages": {
 		"id", "run_id", "seq", "author", "content", "created_at_ns",

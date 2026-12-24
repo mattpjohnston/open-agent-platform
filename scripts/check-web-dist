@@ -4,21 +4,15 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist_dir="${repo_root}/internal/ui/dist"
 
-if [[ -n "${TSC_BIN:-}" ]]; then
-  tsc_bin="${TSC_BIN}"
-elif [[ -x "${repo_root}/web/node_modules/.bin/tsc" ]]; then
-  tsc_bin="${repo_root}/web/node_modules/.bin/tsc"
-elif command -v tsc >/dev/null 2>&1; then
-  tsc_bin="tsc"
-else
-  echo "ERROR: tsc not found. Install pinned TypeScript (typescript@7.1.2) to verify internal/ui/dist freshness." >&2
+if ! command -v pnpm >/dev/null 2>&1; then
+  echo "ERROR: pnpm is required to verify internal/ui/dist freshness." >&2
   exit 1
 fi
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT
 
-OAP_WEB_DIST_DIR="${tmpdir}/dist" TSC_BIN="${tsc_bin}" "${repo_root}/scripts/build-web" >/dev/null
+OAP_WEB_DIST_DIR="${tmpdir}/dist" "${repo_root}/scripts/build-web" >/dev/null
 if ! diff -ru "${dist_dir}" "${tmpdir}/dist"; then
   echo "ERROR: internal/ui/dist is stale relative to web/. Run ./scripts/build-web and stage updated assets." >&2
   exit 1

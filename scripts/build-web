@@ -5,14 +5,13 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist_dir="${OAP_WEB_DIST_DIR:-${repo_root}/internal/ui/dist}"
 dist_parent="$(dirname "${dist_dir}")"
 
-if [[ -n "${TSC_BIN:-}" ]]; then
-  tsc_bin="${TSC_BIN}"
-elif [[ -x "${repo_root}/web/node_modules/.bin/tsc" ]]; then
-  tsc_bin="${repo_root}/web/node_modules/.bin/tsc"
-elif command -v tsc >/dev/null 2>&1; then
-  tsc_bin="tsc"
-else
-  echo "ERROR: tsc not found. Install pinned TypeScript (typescript@7.1.2) or set TSC_BIN." >&2
+if ! command -v pnpm >/dev/null 2>&1; then
+  echo "ERROR: pnpm is required to build the Solid 2.0 cockpit web bundle." >&2
+  exit 1
+fi
+
+if [[ ! -d "${repo_root}/web/node_modules" ]]; then
+  echo "ERROR: web/node_modules not found. Run 'pnpm --dir web install --frozen-lockfile' first." >&2
   exit 1
 fi
 
@@ -28,25 +27,19 @@ cleanup() {
 trap cleanup EXIT
 
 stage_dist="${stage_root}/dist"
-stage_assets="${stage_dist}/assets"
-mkdir -p "${stage_assets}"
-
-cp "${repo_root}/web/public/index.html" "${stage_dist}/index.html"
-cp "${repo_root}/web/public/styles.css" "${stage_assets}/styles.css"
-cp "${repo_root}/web/public/fonts/paper.woff2" "${stage_assets}/paper.woff2"
-cp "${repo_root}/web/public/fonts/OFL.txt" "${stage_assets}/OFL.txt"
-
-"${tsc_bin}" -p "${repo_root}/web/tsconfig.json" --outDir "${stage_assets}"
+OAP_WEB_DIST_DIR="${stage_dist}" pnpm --dir "${repo_root}/web" build >/dev/null
 
 for req in \
   "${stage_dist}/index.html" \
-  "${stage_assets}/app.js" \
-  "${stage_assets}/api.js" \
-  "${stage_assets}/pair.js" \
-  "${stage_assets}/text.js" \
-  "${stage_assets}/styles.css" \
-  "${stage_assets}/paper.woff2" \
-  "${stage_assets}/OFL.txt"; do
+  "${stage_dist}/manifest.webmanifest" \
+  "${stage_dist}/sw.js" \
+  "${stage_dist}/assets/cockpit.js" \
+  "${stage_dist}/assets/cockpit.css" \
+  "${stage_dist}/assets/paper.woff2" \
+  "${stage_dist}/assets/OFL.txt" \
+  "${stage_dist}/assets/sans.woff2" \
+  "${stage_dist}/assets/sans-license.txt" \
+  "${stage_dist}/assets/icon.svg"; do
   if [[ ! -s "${req}" ]]; then
     echo "ERROR: staged web output missing required file: ${req}" >&2
     exit 1

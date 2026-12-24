@@ -293,8 +293,8 @@ func TestM13WorkerDrainStatePersistenceAndV6Upgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.SchemaVersion != 9 || !info.IntegrityOK || !info.SchemaCompatible {
-		t.Fatalf("expected schema v9 healthy after upgrade, got %+v", info)
+	if info.SchemaVersion != 10 || !info.IntegrityOK || !info.SchemaCompatible {
+		t.Fatalf("expected schema v10 healthy after upgrade, got %+v", info)
 	}
 
 	// Atomic SetScheduleEnabled toggles only enabled without resurrecting missing schedules.

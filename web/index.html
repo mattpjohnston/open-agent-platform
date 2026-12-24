@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="description" content="Open Agent Platform embedded coding cockpit" />
+    <meta name="theme-color" content="#111318" />
+    <title>Open Agent Platform — Cockpit</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/assets/icon.svg" />
+  </head>
+  <body>
+    <noscript>
+      <main class="noscript-shell">
+        <h1>Open Agent Platform</h1>
+        <p>The embedded coding cockpit requires JavaScript. Inspect sessions directly from the CLI:</p>
+        <pre>oap craft list
+oap runs
+oap logs &lt;id&gt;
+oap diff &lt;id&gt;
+oap gate list</pre>
+      </main>
+    </noscript>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

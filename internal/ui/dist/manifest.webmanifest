@@ -1,0 +1,18 @@
+{
+  "name": "Open Agent Platform Cockpit",
+  "short_name": "OAP Cockpit",
+  "description": "Local-first coding cockpit for reviewing diffs, approvals, and sessions",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#111318",
+  "theme_color": "#111318",
+  "icons": [
+    {
+      "src": "/assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
