@@ -19,6 +19,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/pairclient"
+	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
@@ -27,6 +28,7 @@ import (
 type serverOptions struct {
 	listenAddr             string
 	stateDir               string
+	configPath             string
 	authTokenEnv           string
 	metricsTokenEnv        string
 	oidcIssuer             string
@@ -78,6 +80,7 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 
 	cmd.Flags().StringVar(&opts.listenAddr, "listen", "127.0.0.1:8080", "HTTP listen address")
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and artifact directory")
+	cmd.Flags().StringVar(&opts.configPath, "config", "", "optional path to host oap.yaml configuration (routing policy)")
 	cmd.Flags().StringVar(&opts.authTokenEnv, "auth-token-env", "", "host env var holding operator control API bearer token")
 	cmd.Flags().StringVar(&opts.metricsTokenEnv, "metrics-token-env", "", "optional host env var holding read-only Prometheus /metrics scrape bearer token")
 	cmd.Flags().StringVar(&opts.oidcIssuer, "oidc-issuer", "", "optional OpenID Connect issuer URL for bearer JWT operator auth (defaults to OAP_OIDC_ISSUER)")
@@ -339,6 +342,21 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		browserAuth = flow
 	}
 
+	var routingPol *domain.RoleRoutingPolicy
+	if cmd.Flags().Changed("config") || strings.TrimSpace(opts.configPath) != "" {
+		if strings.TrimSpace(opts.configPath) == "" {
+			return security.InvalidInputError("server --config must not be empty")
+		}
+		cfg, cerr := proxy.LoadConfig(opts.configPath)
+		if cerr != nil {
+			return cerr
+		}
+		if cfg.Routing != nil && !cfg.Routing.IsEmpty() {
+			cloned := cfg.Routing.Clone()
+			routingPol = &cloned
+		}
+	}
+
 	spawnPol := domain.SpawnPolicy{
 		MaxDepth:        opts.maxSpawnDepth,
 		MaxChildren:     opts.maxSpawnChildren,
@@ -348,6 +366,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		Store:                  st,
 		AuthToken:              authToken,
 		MetricsAuthToken:       metricsToken,
+		RoutingPolicy:          routingPol,
 		OIDCVerifier:           oidcVerifier,
 		BrowserAuth:            browserAuth,
 		WorkerAuthToken:        workerAuthToken,

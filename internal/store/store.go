@@ -156,5 +156,9 @@ type Store interface {
 	RewindCraftSession(ctx context.Context, sessionID, toEntryID string, at time.Time) (domain.CraftSession, error)
 	SaveCraftCheckpoint(ctx context.Context, cp domain.CraftCheckpoint) error
 	ListCraftCheckpoints(ctx context.Context, sessionID string) ([]domain.CraftCheckpoint, error)
+	AcquireRoutingClaim(ctx context.Context, claim domain.RoutingClaim, maxActive int, now time.Time) (acquired bool, activeCount int, err error)
+	ReleaseRoutingClaim(ctx context.Context, claimID string) error
+	ReleaseRunRoutingClaims(ctx context.Context, runID string) error
+	ListActiveRoutingClaims(ctx context.Context, now time.Time) ([]domain.RoutingClaim, error)
 	Close() error
 }

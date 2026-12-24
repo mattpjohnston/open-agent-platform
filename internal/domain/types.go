@@ -164,21 +164,22 @@ func (u *UsageSummary) Add(other UsageSummary) {
 
 // Run captures top-level metadata for an agent execution.
 type Run struct {
-	ID          string            `json:"id"`
-	ParentRunID string            `json:"parent_run_id,omitempty"`
-	Depth       int               `json:"depth,omitempty"`
-	WorkerID    string            `json:"worker_id,omitempty"`
-	Mode        RunMode           `json:"mode"`
-	Status      RunStatus         `json:"status"`
-	Repo        string            `json:"repo"`
-	Harness     string            `json:"harness"`
-	Runner      string            `json:"runner,omitempty"`
-	ExitCode    int               `json:"exit_code,omitempty"`
-	Summary     string            `json:"summary,omitempty"`
-	Usage       *UsageSummary     `json:"usage,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-	Labels      map[string]string `json:"labels,omitempty"`
+	ID              string            `json:"id"`
+	ParentRunID     string            `json:"parent_run_id,omitempty"`
+	Depth           int               `json:"depth,omitempty"`
+	WorkerID        string            `json:"worker_id,omitempty"`
+	Mode            RunMode           `json:"mode"`
+	Status          RunStatus         `json:"status"`
+	Repo            string            `json:"repo"`
+	Harness         string            `json:"harness"`
+	Runner          string            `json:"runner,omitempty"`
+	ExitCode        int               `json:"exit_code,omitempty"`
+	Summary         string            `json:"summary,omitempty"`
+	Usage           *UsageSummary     `json:"usage,omitempty"`
+	RoutingDecision *RoutingDecision  `json:"routing_decision,omitempty"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
+	Labels          map[string]string `json:"labels,omitempty"`
 }
 
 // Validate checks structural invariants for a Run value.
@@ -213,6 +214,11 @@ func (r Run) Validate() error {
 	}
 	if r.Usage != nil {
 		if err := r.Usage.Validate(); err != nil {
+			return err
+		}
+	}
+	if r.RoutingDecision != nil {
+		if err := r.RoutingDecision.Validate(); err != nil {
 			return err
 		}
 	}

@@ -24,6 +24,7 @@ type Config struct {
 	Providers  map[string]ProviderConfig  `yaml:"providers,omitempty"`
 	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
 	Pricing    *domain.PricingTable       `yaml:"pricing,omitempty"`
+	Routing    *domain.RoleRoutingPolicy  `yaml:"routing,omitempty"`
 }
 
 // MCPServerConfig declaratively describes a host-mediated MCP backend in oap.yaml.
@@ -217,6 +218,7 @@ type yamlConfig struct {
 	Providers  map[string]ProviderConfig  `yaml:"providers,omitempty"`
 	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
 	Pricing    *yamlPricingTable          `yaml:"pricing,omitempty"`
+	Routing    *domain.RoleRoutingPolicy  `yaml:"routing,omitempty"`
 }
 
 func resolveYAMLAlias(node *yaml.Node) *yaml.Node {
@@ -337,6 +339,14 @@ func ParseConfig(raw []byte) (*Config, error) {
 	cfg := Config{
 		Providers:  rawCfg.Providers,
 		MCPServers: rawCfg.MCPServers,
+		Routing:    rawCfg.Routing,
+	}
+	if cfg.Routing != nil {
+		if err := cfg.Routing.Validate(); err != nil {
+			return nil, security.InvalidInputError("invalid routing configuration")
+		}
+		cloned := cfg.Routing.Clone()
+		cfg.Routing = &cloned
 	}
 	if rawCfg.Pricing != nil {
 		tbl := &domain.PricingTable{}
@@ -362,7 +372,7 @@ func ParseConfig(raw []byte) (*Config, error) {
 		}
 		cfg.Pricing = tbl
 	}
-	if len(cfg.Providers) == 0 && len(cfg.MCPServers) == 0 && (cfg.Pricing == nil || cfg.Pricing.IsEmpty()) {
+	if len(cfg.Providers) == 0 && len(cfg.MCPServers) == 0 && (cfg.Pricing == nil || cfg.Pricing.IsEmpty()) && (cfg.Routing == nil || cfg.Routing.IsEmpty()) {
 		return nil, security.InvalidInputError("proxy config defines no providers")
 	}
 	return &cfg, nil

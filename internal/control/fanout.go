@@ -21,6 +21,8 @@ type FanOutRequest struct {
 	Repos          []string          `json:"repos"`
 	Mode           domain.RunMode    `json:"mode"`
 	Harness        string            `json:"harness"`
+	Role           string            `json:"role,omitempty"`
+	ExcludeFamily  string            `json:"exclude_family,omitempty"`
 	Command        []string          `json:"command"`
 	Prompt         string            `json:"prompt,omitempty"`
 	RequiredLabels map[string]string `json:"required_labels,omitempty"`

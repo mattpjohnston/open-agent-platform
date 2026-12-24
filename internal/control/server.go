@@ -21,6 +21,7 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/gate"
+	"github.com/mattpjohnston/open-agent-platform/internal/routing"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
@@ -96,6 +97,11 @@ type ServerConfig struct {
 	GitHubWebhookPolicy    *domain.WebhookRoutingPolicy
 	GenericWebhookSecret   string
 	SpawnPolicy            *domain.SpawnPolicy
+	RoutingPolicy          *domain.RoleRoutingPolicy
+	PaceReader             *routing.PaceReader
+	CompanionInspector     *routing.CompanionInspector
+	RoutingAvailability    routing.AvailabilityChecker
+	PaceCacheTTL           time.Duration
 	GateQueue              *gate.Queue
 	UIHandler              http.Handler
 	Backstop               *security.SecretBackstop
@@ -175,6 +181,8 @@ type Server struct {
 	queue               *PriorityQueue
 	gates               *gate.Queue
 	scheduler           *CronScheduler
+	router              *routing.Router
+	companions          *routing.CompanionInspector
 	spawnPolicy         domain.SpawnPolicy
 	githubWebhookPolicy *domain.WebhookRoutingPolicy
 	backstop            *security.SecretBackstop
@@ -183,6 +191,12 @@ type Server struct {
 	uiHandler           http.Handler
 	handler             http.Handler
 	telemetry           *telemetry.OTLPExporter
+
+	paceCacheMu    sync.Mutex
+	paceCacheSnap  domain.PaceAllowanceSnapshot
+	paceCacheAt    time.Time
+	paceCacheValid bool
+	paceCacheTTL   time.Duration
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -293,6 +307,36 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 		ghWebhookPol = cloneWebhookPolicy(cfg.GitHubWebhookPolicy)
 	}
+	routingPol := domain.DefaultRoleRoutingPolicy()
+	if cfg.RoutingPolicy != nil && !cfg.RoutingPolicy.IsEmpty() {
+		if err := cfg.RoutingPolicy.Validate(); err != nil {
+			return nil, security.InvalidInputError("invalid routing policy")
+		}
+		routingPol = cfg.RoutingPolicy.Clone()
+	}
+	paceReader := cfg.PaceReader
+	if paceReader == nil {
+		paceReader = routing.NewPaceReader(routingPol.EffectivePaceMaxAge(), backstop)
+	}
+	availChecker := cfg.RoutingAvailability
+	if availChecker == nil {
+		availChecker = defaultControlAvailability
+	}
+	roleRouter, err := routing.NewRouter(routingPol, cfg.Store, paceReader, availChecker)
+	if err != nil {
+		return nil, err
+	}
+	roleRouter.Now = nowFn
+	companions := cfg.CompanionInspector
+	if companions == nil {
+		companions = routing.NewCompanionInspector(paceReader, backstop)
+		companions.Now = nowFn
+	}
+	paceCacheTTL := cfg.PaceCacheTTL
+	if paceCacheTTL == 0 {
+		paceCacheTTL = defaultControlPaceCacheTTL
+	}
+
 	gateQueue := cfg.GateQueue
 	if gateQueue == nil {
 		gateQueue = gate.NewQueue(cfg.Store, backstop, nowFn)
@@ -327,6 +371,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		store:               cfg.Store,
 		queue:               q,
 		gates:               gateQueue,
+		router:              roleRouter,
+		companions:          companions,
+		paceCacheTTL:        paceCacheTTL,
 		spawnPolicy:         spawnPol,
 		githubWebhookPolicy: ghWebhookPol,
 		backstop:            backstop,
@@ -541,6 +588,8 @@ func (s *Server) buildMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /metrics", s.withMetricsAuth(s.handleMetrics))
 	mux.HandleFunc("GET /api/v1/health", s.withAPIAuth(s.handleHealth))
+	mux.HandleFunc("GET /api/v1/routing/status", s.withAPIAuth(s.handleRoutingStatus))
+	mux.HandleFunc("GET /api/v1/system/status", s.withAPIAuth(s.handleSystemStatus))
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	mux.HandleFunc("GET /auth/login", s.handleAuthLogin)
 	mux.HandleFunc("GET /auth/callback", s.handleAuthCallback)
@@ -1008,7 +1057,7 @@ func (s *Server) handleCreateRuns(w http.ResponseWriter, r *http.Request) {
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed run request")
 		return
 	}
-	batchID, runs, err := FanOutRepos(r.Context(), s.store, s.queue, s.backstop, body, s.now())
+	batchID, runs, err := s.fanOutWithRouting(r.Context(), body)
 	if err != nil {
 		writeBoundaryError(w, err)
 		return
