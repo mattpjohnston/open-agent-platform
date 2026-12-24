@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/auth"
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/pairclient"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 	"github.com/mattpjohnston/open-agent-platform/internal/telemetry"
@@ -52,6 +56,13 @@ type serverOptions struct {
 	workerHeartbeatTimeout time.Duration
 	workerLeaseGrace       time.Duration
 	auditLogPath           string
+	enablePairing          bool
+	pairSock               string
+	pairPolicyPath         string
+	pairRelayURL           string
+	pairRelayTokenEnv      string
+	pairRelayCACertDER     string
+	pairRelayOnly          bool
 }
 
 func newServerCmd(rootOpts *rootOptions) *cobra.Command {
@@ -96,6 +107,13 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().DurationVar(&opts.workerHeartbeatTimeout, "worker-heartbeat-timeout", 35*time.Second, "worker liveness timeout before evicting stalled workers (>=30s)")
 	cmd.Flags().DurationVar(&opts.workerLeaseGrace, "worker-lease-grace", 2*time.Minute, "grace period preserving active worker leases across transient disconnects and restarts")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
+	cmd.Flags().BoolVar(&opts.enablePairing, "enable-pairing", false, "enable process-isolated post-quantum pairing bridge via oap-net-pair")
+	cmd.Flags().StringVar(&opts.pairSock, "pair-sock", "", "optional oap-net-pair local UDS socket path (defaults to <state-dir>/pair/helper.sock)")
+	cmd.Flags().StringVar(&opts.pairPolicyPath, "pair-policy", pairclient.DefaultPolicyPath(), "optional OS-protected device-policy.jsonc path")
+	cmd.Flags().StringVar(&opts.pairRelayURL, "pair-relay-url", "", "optional blind relay URL passed to oap-net-pair")
+	cmd.Flags().StringVar(&opts.pairRelayTokenEnv, "pair-relay-token-env", "", "optional env var holding rat_v1 relay authorization token for oap-net-pair")
+	cmd.Flags().StringVar(&opts.pairRelayCACertDER, "pair-relay-ca-cert", "", "optional DER-encoded CA root cert for self-hosted/local pair-relay")
+	cmd.Flags().BoolVar(&opts.pairRelayOnly, "pair-relay-only", false, "force 100% of pairing QUIC packets through --pair-relay-url")
 
 	return cmd
 }
@@ -350,17 +368,196 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		return err
 	}
 
+	sigCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pairStateDir := defaultPairStateDir(opts.stateDir)
+	pairSockPath := resolvePairSocketPath(opts.stateDir, opts.pairSock)
+	pairPolicyPath := resolvePairPolicyPath(opts.pairPolicyPath)
+	pairRelayTok, err := readOptionalEnvToken(opts.pairRelayTokenEnv)
+	if err != nil {
+		_ = ln.Close()
+		return err
+	}
+
+	var (
+		pairBridge     *control.PairBridge
+		pairHelperMgr  *pairclient.HelperManager
+		pairingEnabled bool
+		pairingStatus  string
+		pairEndpointID string
+	)
+	probeMgr := pairclient.NewHelperManager(pairclient.HelperConfig{
+		SocketPath: pairSockPath,
+		StateDir:   pairStateDir,
+		PolicyPath: pairPolicyPath,
+	})
+	if opts.enablePairing || probeMgr.HasActivePeers() {
+		pol, polErr := pairclient.LoadOptionalDevicePolicy(pairPolicyPath)
+		if polErr != nil || !pol.RemotePairingEnabled {
+			pairingStatus = "policy_disabled"
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "[pairing] remote pairing disabled by device-policy.jsonc (fail-closed); local/OIDC modes unaffected")
+		} else {
+			bridgeDir := filepath.Join(pairStateDir, "bridge")
+			bridgeDirCleanup := ""
+			if len(filepath.Join(bridgeDir, "operator.sock")) > 96 {
+				if shortDir, merr := os.MkdirTemp("", "oap-pb-*"); merr == nil {
+					bridgeDir = shortDir
+					bridgeDirCleanup = shortDir
+				}
+			}
+			pb, pbErr := control.StartPairBridge(sigCtx, srv, control.PairBridgeConfig{
+				BridgeDir:         bridgeDir,
+				PolicyPath:        pairPolicyPath,
+				EnableLoopbackTCP: true,
+			})
+			if pbErr != nil {
+				if bridgeDirCleanup != "" {
+					_ = os.RemoveAll(bridgeDirCleanup)
+				}
+				pairingStatus = "bridge_error"
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[pairing] failed to start loopback bridge: %v\n", pbErr)
+			} else {
+				mgr := pairclient.NewHelperManager(pairclient.HelperConfig{
+					SocketPath:     pairSockPath,
+					StateDir:       pairStateDir,
+					PolicyPath:     pairPolicyPath,
+					RelayURL:       strings.TrimSpace(opts.pairRelayURL),
+					RelayAuthToken: pairRelayTok,
+					RelayCACertDER: strings.TrimSpace(opts.pairRelayCACertDER),
+					RelayOnly:      opts.pairRelayOnly,
+					KillWithParent: true,
+					ErrorLog:       cmd.ErrOrStderr(),
+					Services:       pb.ServiceRegistrations(),
+				})
+				_, eid, startErr := mgr.EnsureStarted(sigCtx)
+				if startErr != nil {
+					shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = pb.Shutdown(shutCtx)
+					cancel()
+					if bridgeDirCleanup != "" {
+						_ = os.RemoveAll(bridgeDirCleanup)
+					}
+					switch {
+					case errors.Is(startErr, pairclient.ErrNotSupported):
+						pairingStatus = "not_supported"
+						_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "[pairing] oap-net-pair not installed (not_supported); continuing in local/OIDC mode")
+					case errors.Is(startErr, pairclient.ErrPolicyDisabled):
+						pairingStatus = "policy_disabled"
+						_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "[pairing] remote pairing disabled by device-policy.jsonc; continuing in local/OIDC mode")
+					default:
+						pairingStatus = "error"
+						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[pairing] oap-net-pair unavailable (%v); continuing in local/OIDC mode\n", startErr)
+					}
+				} else {
+					pairBridge = pb
+					pairHelperMgr = mgr
+					pairingEnabled = true
+					pairingStatus = "enabled"
+					pairEndpointID = eid
+
+					// Supervise the spawned oap-net-pair process so an unexpected crash/OOM is
+					// logged and restarted with backoff against the still-live PairBridge ports.
+					supCtx, supCancel := context.WithCancel(sigCtx)
+					supDone := make(chan struct{})
+					go supervisePairHelper(supCtx, supDone, pairHelperMgr, cmd.ErrOrStderr(), 500*time.Millisecond, 5*time.Second, 10*time.Second)
+
+					defer func() {
+						supCancel()
+						<-supDone
+						_ = pairHelperMgr.Close()
+						shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						defer cancel()
+						_ = pairBridge.Shutdown(shutCtx)
+						if bridgeDirCleanup != "" {
+							_ = os.RemoveAll(bridgeDirCleanup)
+						}
+					}()
+				}
+			}
+		}
+	}
+
 	if rootOpts.jsonOutput {
-		_ = writeJSON(cmd.OutOrStdout(), map[string]any{
+		startupOut := map[string]any{
 			"listen":    ln.Addr().String(),
 			"state_dir": opts.stateDir,
 			"ui":        true,
-		})
+		}
+		if pairingStatus != "" {
+			startupOut["pairing_enabled"] = pairingEnabled
+			startupOut["pairing_status"] = pairingStatus
+			if pairingEnabled {
+				startupOut["pair_endpoint_id"] = pairEndpointID
+				startupOut["pair_sock"] = pairSockPath
+				startupOut["pair_bridge_worker_sock"] = pairBridge.SocketPath(control.PairScopeWorker)
+			}
+		}
+		_ = writeJSON(cmd.OutOrStdout(), startupOut)
 	} else {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "oap server listening on http://%s\n", ln.Addr().String())
+		if pairingEnabled {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "oap pairing bridge ready (endpoint=%s, uds=%s)\n", pairEndpointID, pairSockPath)
+		}
 	}
 
-	sigCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	return srv.Start(sigCtx, ln, opts.tickInterval)
+}
+
+func supervisePairHelper(
+	ctx context.Context,
+	done chan<- struct{},
+	mgr *pairclient.HelperManager,
+	errOut io.Writer,
+	initialBackoff, maxBackoff, stableResetWindow time.Duration,
+) {
+	defer close(done)
+	backoff := initialBackoff
+	lastStart := time.Now()
+	lastAttemptSucceeded := true
+	for {
+		exitCh := mgr.WaitExit()
+		if exitCh == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-exitCh:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if lastAttemptSucceeded && time.Since(lastStart) >= stableResetWindow {
+			backoff = initialBackoff
+		}
+		waitDur := backoff
+		if errOut != nil {
+			_, _ = fmt.Fprintf(errOut, "[pairing] oap-net-pair exited unexpectedly; restarting in %s\n", waitDur)
+		}
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, maxBackoff)
+		_, _, rerr := mgr.EnsureStarted(ctx)
+		lastStart = time.Now()
+		if rerr != nil {
+			lastAttemptSucceeded = false
+			if ctx.Err() != nil {
+				return
+			}
+			if errOut != nil {
+				_, _ = fmt.Fprintf(errOut, "[pairing] failed to restart oap-net-pair: %v\n", rerr)
+			}
+			continue
+		}
+		lastAttemptSucceeded = true
+		if errOut != nil {
+			_, _ = fmt.Fprintln(errOut, "[pairing] oap-net-pair restarted cleanly")
+		}
+	}
 }

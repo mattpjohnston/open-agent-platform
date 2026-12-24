@@ -22,6 +22,7 @@ import {
   upsertSchedule,
 } from "../../internal/ui/dist/assets/api.js";
 import {
+  getPendingPairInvite,
   init,
   parseCommandArgs,
   refreshAll,
@@ -29,6 +30,13 @@ import {
   selectBenchmark,
   selectRun,
 } from "../../internal/ui/dist/assets/app.js";
+import {
+  extractAndStripPairInviteFromLocation,
+  loadPairWasm,
+  PAIR_WASM_ASSET_PATH,
+  PairReplayCursor,
+  parsePairInviteFragment,
+} from "../../internal/ui/dist/assets/pair.js";
 import { createViewerTextEngine } from "../../internal/ui/dist/assets/text.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -6861,6 +6869,226 @@ test("M13 Web UI: run filters, run/publication keyset pagination, and operator-g
     assert.equal(typeof setScheduleEnabled, "function");
     assert.equal(typeof deleteSchedule, "function");
     assert.equal(typeof setWorkerDraining, "function");
+  } finally {
+    resetDashboardState();
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.sessionStorage = origSession;
+    globalThis.fetch = origFetch;
+  }
+});
+
+function buildBinaryPairInviteBase64Url({
+  scopeByte = 3,
+  hostEidHex = "ab".repeat(32),
+  relayUrl = "https://eu1.relay.example.com/",
+  tailscaleUrl = "",
+  hostLabel = "ws-oap",
+  expiresAtUnix = 2_000_000_000,
+} = {}) {
+  const encoder = new TextEncoder();
+  const relayBytes = encoder.encode(relayUrl);
+  const tsBytes = tailscaleUrl ? encoder.encode(tailscaleUrl) : new Uint8Array(0);
+  const labelBytes = hostLabel ? encoder.encode(hostLabel) : new Uint8Array(0);
+  let flags = 0;
+  if (tailscaleUrl) flags |= 0x01;
+  if (hostLabel) flags |= 0x02;
+
+  const totalLen =
+    3 +
+    32 +
+    32 +
+    8 +
+    2 +
+    relayBytes.length +
+    (tailscaleUrl ? 2 + tsBytes.length : 0) +
+    (hostLabel ? 1 + labelBytes.length : 0);
+  const buf = new Uint8Array(totalLen);
+  const view = new DataView(buf.buffer);
+  buf[0] = 1;
+  buf[1] = flags;
+  buf[2] = scopeByte;
+  for (let i = 0; i < 32; i++) {
+    buf[3 + i] = parseInt(hostEidHex.slice(i * 2, i * 2 + 2), 16);
+  }
+  for (let i = 0; i < 32; i++) {
+    buf[35 + i] = (i + 7) & 0xff;
+  }
+  view.setBigUint64(67, BigInt(expiresAtUnix), false);
+  let cursor = 75;
+  view.setUint16(cursor, relayBytes.length, false);
+  cursor += 2;
+  buf.set(relayBytes, cursor);
+  cursor += relayBytes.length;
+  if (tailscaleUrl) {
+    view.setUint16(cursor, tsBytes.length, false);
+    cursor += 2;
+    buf.set(tsBytes, cursor);
+    cursor += tsBytes.length;
+  }
+  if (hostLabel) {
+    buf[cursor] = labelBytes.length;
+    cursor += 1;
+    buf.set(labelBytes, cursor);
+  }
+  let bin = "";
+  for (const b of buf) {
+    bin += String.fromCharCode(b);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+test("Web PWA pair.ts parses #fragment invite, strips history BEFORE any network request, degrades pair-wasm cleanly, and tracks (seq, eventLogId)", async () => {
+  const hostEid = "12".repeat(32);
+  const fragB64 = buildBinaryPairInviteBase64Url({
+    scopeByte: 2,
+    hostEidHex: hostEid,
+    relayUrl: "https://eu1.relay.example.com/",
+    tailscaleUrl: "https://ws.tailnet.ts.net",
+    hostLabel: "workstation",
+  });
+
+  // Parses both bare #<base64url> and #pair-invite/1:<base64url>, ignoring #seq=42.
+  const bareParsed = parsePairInviteFragment(`#${fragB64}`);
+  assert.ok(bareParsed);
+  assert.equal(bareParsed.hostEid, hostEid);
+  assert.equal(bareParsed.scope, "oap_viewer");
+  assert.equal(bareParsed.relayUrl, "https://eu1.relay.example.com/");
+  assert.equal(bareParsed.tailscaleUrl, "https://ws.tailnet.ts.net");
+  assert.equal(bareParsed.hostLabel, "workstation");
+
+  const prefixedParsed = parsePairInviteFragment(`#pair-invite/1:${fragB64}`);
+  assert.ok(prefixedParsed);
+  assert.equal(prefixedParsed.hostEid, hostEid);
+  assert.equal(parsePairInviteFragment("#seq=42"), null);
+
+  // Immediately strips #fragment via history.replaceState; leaves #seq=42 intact.
+  const replacedUrls = [];
+  const fakeLoc = { pathname: "/runs/r1", search: "?tab=1", hash: `#${fragB64}` };
+  const fakeHist = {
+    replaceState(_d, _u, nextUrl) {
+      replacedUrls.push(String(nextUrl));
+      fakeLoc.hash = "";
+    },
+  };
+  const extracted = extractAndStripPairInviteFromLocation(fakeLoc, fakeHist);
+  assert.equal(extracted.found, true);
+  assert.equal(extracted.stripped, true);
+  assert.equal(extracted.invite?.hostEid, hostEid);
+  assert.deepEqual(replacedUrls, ["/runs/r1?tab=1"]);
+  assert.equal(fakeLoc.hash, "");
+
+  // Malformed #pair-invite/1:... is STILL stripped so secrets never linger in history.
+  const badLoc = { pathname: "/", search: "", hash: "#pair-invite/1:not-valid" };
+  let badStripped = false;
+  const badRes = extractAndStripPairInviteFromLocation(badLoc, {
+    replaceState() {
+      badStripped = true;
+      badLoc.hash = "";
+    },
+  });
+  assert.equal(badRes.found, true);
+  assert.equal(badRes.stripped, true);
+  assert.equal(badStripped, true);
+  assert.equal(badLoc.hash, "");
+  assert.ok(badRes.error);
+
+  // #seq=42 anchor is never stripped.
+  const seqLoc = { pathname: "/runs/r1", search: "", hash: "#seq=42" };
+  let seqTouched = false;
+  const seqRes = extractAndStripPairInviteFromLocation(seqLoc, {
+    replaceState() {
+      seqTouched = true;
+    },
+  });
+  assert.equal(seqRes.found, false);
+  assert.equal(seqTouched, false);
+
+  // Lazy pair-wasm loader degrades cleanly to not_supported when /assets/pair_wasm.js is absent.
+  const missing = await loadPairWasm(async (spec) => {
+    assert.equal(spec, PAIR_WASM_ASSET_PATH);
+    throw new Error("404 Not Found");
+  });
+  assert.equal(missing.status, "not_supported");
+  assert.equal(missing.assetPath, "/assets/pair_wasm.js");
+
+  // Lazy pair-wasm loader initializes cleanly when optional module is present.
+  let wasmInitCalled = false;
+  const present = await loadPairWasm(async () => ({
+    default: async () => {
+      wasmInitCalled = true;
+    },
+    generate_identity_seed_hex: () => "00".repeat(32),
+    derive_endpoint_id_hex: () => hostEid,
+    parse_pair_invite: () => "{}",
+    PairWasmClient: class {},
+  }));
+  assert.equal(present.status, "ready");
+  assert.equal(wasmInitCalled, true);
+
+  // (seq, eventLogId) replay cursor preserves monotonic progress and detects log rotation.
+  const cursor = new PairReplayCursor();
+  assert.deepEqual(cursor.advance(10, "log-1"), {
+    advanced: true,
+    rotated: false,
+    cursor: { seq: 10, eventLogId: "log-1" },
+  });
+  assert.equal(cursor.advance(8, "log-1").advanced, false);
+  assert.equal(cursor.toQueryString(), "after_seq=10&event_log_id=log-1");
+  const rotated = cursor.advance(1, "log-2");
+  assert.equal(rotated.rotated, true);
+  assert.equal(rotated.previousEventLogId, "log-1");
+  assert.deepEqual(rotated.cursor, { seq: 1, eventLogId: "log-2" });
+
+  // Verify init() strips #fragment BEFORE the very first fetch() call!
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origSession = globalThis.sessionStorage;
+  const origFetch = globalThis.fetch;
+  const callOrder = [];
+  const storage = new Map();
+  try {
+    const winLoc = { pathname: "/", search: "", hash: `#pair-invite/1:${fragB64}` };
+    globalThis.window = {
+      location: winLoc,
+      history: {
+        replaceState(_d, _u, url) {
+          callOrder.push(`replaceState:${String(url)}`);
+          winLoc.hash = "";
+        },
+      },
+      addEventListener() {},
+    };
+    globalThis.document = {
+      getElementById() {
+        return null;
+      },
+    };
+    globalThis.sessionStorage = {
+      getItem: (k) => storage.get(k) ?? null,
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    };
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      callOrder.push(`fetch:${u}`);
+      assert.equal(winLoc.hash, "", "URL #fragment must already be stripped before any fetch()");
+      if (u.startsWith("/api/v1/auth/me")) {
+        return new Response(JSON.stringify({ authenticated: false, auth_method: "none", oidc_login_enabled: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { code: "unauthorized" } }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    await init();
+    assert.ok(callOrder.length >= 2, `expected replaceState followed by fetch, got ${JSON.stringify(callOrder)}`);
+    assert.equal(callOrder[0], "replaceState:/");
+    assert.ok(callOrder[1].startsWith("fetch:"));
+    assert.equal(getPendingPairInvite()?.hostEid, hostEid);
   } finally {
     resetDashboardState();
     globalThis.window = origWindow;
