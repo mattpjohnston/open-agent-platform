@@ -59,7 +59,7 @@ func TestCraftRefinementsModesAndValidation(t *testing.T) {
 		t.Fatal("invalid trust mode should not validate")
 	}
 
-	for _, h := range []string{"native", "claude", "codex", "pi", "acp", "exec"} {
+	for _, h := range []string{"native", "claude", "codex", "pi", "agy", "opencode", "acp", "exec"} {
 		if !domain.ValidCraftHarnessName(h) {
 			t.Fatalf("expected harness %q to be valid", h)
 		}

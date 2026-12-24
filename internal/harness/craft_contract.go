@@ -58,9 +58,10 @@ type HarnessInfo struct {
 
 // ContextEditOp represents one host-owned append-only context projection edit.
 type ContextEditOp struct {
-	Op      string `json:"op"`
-	EntryID string `json:"entry_id"`
-	Summary string `json:"summary,omitempty"`
+	Op              string `json:"op"`
+	EntryID         string `json:"entry_id"`
+	Summary         string `json:"summary,omitempty"`
+	ReplacementJSON string `json:"replacement_json,omitempty"`
 }
 
 // ContextEditRecorder persists immutable entries and branch-relative context_edit overlays
@@ -132,7 +133,7 @@ type CraftSessionHandle interface {
 	Close(ctx context.Context) error
 }
 
-// CraftRegistry maps Craft harness names ("claude", "codex", "pi", "acp", "exec") to implementations.
+// CraftRegistry maps Craft harness names ("claude", "codex", "pi", "agy", "opencode", "acp", "exec") to implementations.
 type CraftRegistry struct {
 	mu        sync.RWMutex
 	harnesses map[string]CraftHarness
@@ -152,9 +153,27 @@ func DefaultCraftRegistry() *CraftRegistry {
 	_ = reg.Register(&ClaudeCraftHarness{})
 	_ = reg.Register(&CodexCraftHarness{})
 	_ = reg.Register(&PiCraftHarness{})
+	_ = reg.Register(&AgyCraftHarness{})
+	_ = reg.Register(&OpenCodeCraftHarness{})
 	_ = reg.Register(&ACPCraftHarness{})
 	_ = reg.Register(&ExecCraftHarness{})
 	return reg
+}
+
+// List returns all registered CraftHarness adapters in deterministic registration order.
+func (r *CraftRegistry) List() []CraftHarness {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]CraftHarness, 0, len(r.order))
+	for _, name := range r.order {
+		if h, ok := r.harnesses[name]; ok {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // Register adds a CraftHarness by its non-empty Name().

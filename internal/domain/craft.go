@@ -249,7 +249,7 @@ func (p NativeProfile) Valid() bool {
 // ValidCraftHarnessName reports whether name is a recognized Craft harness adapter.
 func ValidCraftHarnessName(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "native", "claude", "codex", "pi", "acp", "exec":
+	case "native", "claude", "codex", "pi", "agy", "opencode", "acp", "exec":
 		return true
 	default:
 		return false

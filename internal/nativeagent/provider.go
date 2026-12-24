@@ -8,12 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -22,27 +27,40 @@ import (
 )
 
 const (
-	providerRequestTimeout   = 5 * time.Minute
+	defaultStreamIdleTimeout = 90 * time.Second
+	defaultMaxRequestRetries = 4
+	defaultMaxStreamRetries  = 5
+	defaultRetryBaseDelay    = 500 * time.Millisecond
+	loopbackRetryBaseDelay   = 20 * time.Millisecond
+	defaultRetryMaxDelay     = 30 * time.Second
+	maxRetryAfterDelay       = 60 * time.Second
 	maxProviderResponseBytes = 8 << 20
 	maxProviderStreamBytes   = 32 << 20
 	maxSSELineBytes          = 2 << 20
 	streamDeltaHoldBytes     = 512
 	defaultAnthropicVersion  = "2023-06-01"
-	defaultAnthropicMaxToks  = 4096
+	fallbackModelMaxOutToks  = 64000
 )
 
 // ProviderSpec defines a host-only inference provider endpoint and credential source.
 // Credentials remain strictly on the trusted host and never cross the UDS boundary.
 type ProviderSpec struct {
-	Name        string // "anthropic" | "openai" | "gemini" | "openai-compat"
-	Kind        string // wire protocol: "anthropic" | "openai" | "gemini" | "openai-compat"
-	BaseURL     string
-	Model       string
-	APIKey      string
-	AuthHeader  string
-	AllowEmpty  bool
-	HTTPClient  *http.Client
-	PricingYAML *proxy.Config
+	Name              string // "anthropic" | "openai" | "gemini" | "openai-compat"
+	Kind              string // wire protocol: "anthropic" | "openai" | "gemini" | "openai-compat"
+	BaseURL           string
+	Model             string
+	APIKey            string
+	AuthHeader        string
+	AllowEmpty        bool
+	ReasoningEffort   string // "" | "off" | "none" | "low" | "medium" | "high" | "max"
+	ModelOverrides    map[string]ModelCapabilities
+	StreamIdleTimeout time.Duration
+	MaxRequestRetries int // 0 uses default (4); <0 disables request retries
+	MaxStreamRetries  int // 0 uses default (5); <0 disables stream retries
+	RetryBaseDelay    time.Duration
+	RetryMaxDelay     time.Duration
+	HTTPClient        *http.Client
+	PricingYAML       *proxy.Config
 }
 
 // ProviderUsage captures normalized token counts including prompt-cache hits and writes.
@@ -55,22 +73,27 @@ type ProviderUsage struct {
 
 // ProviderTurnRequest holds one host-brain inference turn payload.
 type ProviderTurnRequest struct {
-	SessionID    string
-	SystemPrompt string
-	Tools        []ToolDef
-	Messages     []TranscriptEntry
-	MaxTokens    int
-	OnTextDelta  func(delta string)
+	SessionID        string
+	SystemPrompt     string
+	Tools            []ToolDef
+	Messages         []TranscriptEntry
+	MaxTokens        int
+	ReasoningEffort  string
+	CacheBreakpoints []int // message end indices (request_ends[-3:]) for rolling Anthropic caching
+	OnTextDelta      func(delta string)
+	OnFirstChunk     func()
 }
 
 // ProviderTurnResponse holds the assembled streaming or JSON provider turn output.
 type ProviderTurnResponse struct {
-	AssistantText   string
-	ToolCalls       []ToolCall
-	ReasoningBlocks []ReasoningBlock
-	StopReason      string
-	Usage           ProviderUsage
-	Redacted        bool
+	AssistantText       string
+	TextBlocks          []TextBlock
+	ToolCalls           []ToolCall
+	ReasoningBlocks     []ReasoningBlock
+	StopReason          string
+	IncompleteMaxTokens bool
+	Usage               ProviderUsage
+	Redacted            bool
 }
 
 // ProviderStructuralError marks a 4xx payload rejection (e.g. after context_edit)
@@ -82,6 +105,24 @@ type ProviderStructuralError struct {
 func (e *ProviderStructuralError) Error() string {
 	return fmt.Sprintf("provider rejected structured request (http %d)", e.StatusCode)
 }
+
+// ProviderOverflowError marks an HTTP 413 or context_length_exceeded rejection so
+// the host brain can trigger automatic emergency compaction in both frontier and assisted modes.
+type ProviderOverflowError struct {
+	StatusCode int
+}
+
+func (e *ProviderOverflowError) Error() string {
+	return fmt.Sprintf("provider context window exceeded (http %d)", e.StatusCode)
+}
+
+type retryableStreamError struct {
+	reason string
+	cause  error
+}
+
+func (e *retryableStreamError) Error() string { return e.cause.Error() }
+func (e *retryableStreamError) Unwrap() error { return e.cause }
 
 // ResolveProviderSpec resolves host-side provider config from oap.yaml or commercial API
 // env vars without ever touching consumer OAuth token files.
@@ -195,7 +236,7 @@ func inferProviderKind(name string) string {
 }
 
 func inferProviderFromModel(model string) string {
-	m := strings.ToLower(strings.TrimSpace(model))
+	m := normalizeModelSlug(model)
 	switch {
 	case strings.HasPrefix(m, "claude"):
 		return "anthropic"
@@ -203,6 +244,8 @@ func inferProviderFromModel(model string) string {
 		return "openai"
 	case strings.HasPrefix(m, "gemini"):
 		return "gemini"
+	case strings.HasPrefix(m, "deepseek"), strings.HasPrefix(m, "kimi"), strings.HasPrefix(m, "glm"), strings.HasPrefix(m, "grok"):
+		return "openai-compat"
 	default:
 		return ""
 	}
@@ -245,7 +288,7 @@ func defaultModelIfEmpty(kind, model string) string {
 	}
 	switch kind {
 	case "anthropic":
-		return "claude-sonnet-4-5"
+		return "claude-sonnet-4-6"
 	case "openai":
 		return "gpt-5"
 	case "gemini":
@@ -255,13 +298,26 @@ func defaultModelIfEmpty(kind, model string) string {
 	}
 }
 
+func isProviderLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 // ProviderClient sends host-side inference requests over pure Go net/http SSE/JSON with
-// SecretBackstop and Canary scanning on every outbound request and inbound chunk.
+// keepalive-immune stall watchdog, 2-layer retries, and SecretBackstop/Canary guards.
 type ProviderClient struct {
-	spec     ProviderSpec
-	client   *http.Client
-	backstop *security.SecretBackstop
-	canary   *security.Canary
+	spec            ProviderSpec
+	client          *http.Client
+	isLoopback      bool
+	backstop        *security.SecretBackstop
+	canary          *security.Canary
+	nextSynthCallID atomic.Int64
 }
 
 // NewProviderClient validates spec and builds a host-only ProviderClient.
@@ -278,6 +334,8 @@ func NewProviderClient(spec ProviderSpec, backstop *security.SecretBackstop, can
 	}
 	hc := spec.HTTPClient
 	if hc == nil {
+		// Deliberately NO flat http.Client.Timeout: long reasoning turns are guarded by the
+		// keepalive-immune stall watchdog instead of a fixed 5-minute wall cap.
 		hc = &http.Client{
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,
@@ -286,18 +344,147 @@ func NewProviderClient(spec ProviderSpec, backstop *security.SecretBackstop, can
 				ResponseHeaderTimeout: 90 * time.Second,
 				IdleConnTimeout:       90 * time.Second,
 			},
-			Timeout:       providerRequestTimeout,
+			Timeout:       0,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
 	}
 	if spec.Kind == "" {
 		spec.Kind = inferProviderKind(spec.Name)
 	}
-	return &ProviderClient{spec: spec, client: hc, backstop: backstop, canary: canary}, nil
+	return &ProviderClient{
+		spec:       spec,
+		client:     hc,
+		isLoopback: isProviderLoopbackHost(parsed.Hostname()),
+		backstop:   backstop,
+		canary:     canary,
+	}, nil
+}
+
+func (c *ProviderClient) effectiveStreamIdleTimeout() time.Duration {
+	if c.spec.StreamIdleTimeout > 0 {
+		return c.spec.StreamIdleTimeout
+	}
+	return defaultStreamIdleTimeout
+}
+
+func (c *ProviderClient) effectiveRetryConfig() (maxReq, maxStream int, baseDelay, maxDelay time.Duration) {
+	maxReq = defaultMaxRequestRetries
+	if c.spec.MaxRequestRetries < 0 {
+		maxReq = 0
+	} else if c.spec.MaxRequestRetries > 0 {
+		maxReq = c.spec.MaxRequestRetries
+	}
+	maxStream = defaultMaxStreamRetries
+	if c.spec.MaxStreamRetries < 0 {
+		maxStream = 0
+	} else if c.spec.MaxStreamRetries > 0 {
+		maxStream = c.spec.MaxStreamRetries
+	}
+	baseDelay = c.spec.RetryBaseDelay
+	if baseDelay <= 0 {
+		if c.isLoopback {
+			baseDelay = loopbackRetryBaseDelay
+		} else {
+			baseDelay = defaultRetryBaseDelay
+		}
+	}
+	maxDelay = c.spec.RetryMaxDelay
+	if maxDelay <= 0 {
+		maxDelay = defaultRetryMaxDelay
+	}
+	return maxReq, maxStream, baseDelay, maxDelay
+}
+
+func (c *ProviderClient) modelCaps() ModelCapabilities {
+	return LookupModelCapabilities(c.spec.Model, c.spec.ModelOverrides)
+}
+
+func (c *ProviderClient) effectiveEffort(req ProviderTurnRequest) string {
+	eff := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+	if eff == "" {
+		eff = strings.ToLower(strings.TrimSpace(c.spec.ReasoningEffort))
+	}
+	return eff
+}
+
+// IsCacheWarmingReplayable reports whether c's provider/model safely supports Anthropic
+// max_tokens: 0 cache keepalive pings without mutating budget_tokens cache keys.
+func (c *ProviderClient) IsCacheWarmingReplayable() bool {
+	if c == nil || c.spec.Kind != "anthropic" {
+		return false
+	}
+	caps := c.modelCaps()
+	eff := strings.ToLower(strings.TrimSpace(c.spec.ReasoningEffort))
+	return caps.AdaptiveThinking || eff == "off" || eff == "none"
+}
+
+// SendCacheKeepalive sends a non-streaming Anthropic max_tokens: 0 cache-warming ping
+// using the exact request prefix so Anthropic's 5-minute cache TTL stays hot during long bash calls.
+func (c *ProviderClient) SendCacheKeepalive(ctx context.Context, req ProviderTurnRequest) (ProviderUsage, error) {
+	if !c.IsCacheWarmingReplayable() {
+		return ProviderUsage{}, security.InvalidInputError("cache keepalive is only supported on replayable anthropic models")
+	}
+	endpoint, bodyObj, headers, err := c.buildWireRequest(req)
+	if err != nil {
+		return ProviderUsage{}, err
+	}
+	payload, ok := bodyObj.(map[string]any)
+	if !ok {
+		return ProviderUsage{}, security.InvalidInputError("cannot prepare anthropic keepalive payload")
+	}
+	payload["max_tokens"] = 0
+	payload["stream"] = false
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return ProviderUsage{}, security.InvalidInputError("cannot encode keepalive payload")
+	}
+	if c.canary != nil {
+		if cerr := c.canary.Scan(rawBody); cerr != nil {
+			return ProviderUsage{}, cerr
+		}
+	}
+	if berr := c.backstop.Check(rawBody); berr != nil {
+		return ProviderUsage{}, berr
+	}
+
+	pingTimeout := min(c.effectiveStreamIdleTimeout(), 30*time.Second)
+	pingCtx, pingCancel := context.WithTimeout(ctx, pingTimeout)
+	defer pingCancel()
+
+	httpReq, err := http.NewRequestWithContext(pingCtx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return ProviderUsage{}, security.InvalidInputError("cannot construct keepalive request")
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	for k, v := range headers {
+		httpReq.Header.Set(k, v)
+	}
+	resp, err := c.client.Do(httpReq) //nolint:gosec // intentional host-side Anthropic cache keepalive ping (2026-12-24)
+	if err != nil {
+		return ProviderUsage{}, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ProviderUsage{}, security.UpstreamFailedError("cache keepalive ping returned non-2xx")
+	}
+	raw, err := readBoundedBody(resp.Body, c.canary)
+	if err != nil {
+		return ProviderUsage{}, err
+	}
+	var parsed struct {
+		Usage anthropicUsageWire `json:"usage"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	return parsed.Usage.toUsage(), nil
 }
 
 // StreamTurn executes one inference turn strictly on the host with prompt-cache hints,
-// SSE streaming (with JSON fallback), and SecretBackstop/Canary guards.
+// keepalive-immune stall watchdog, 2-layer retry ladder, SSE streaming (with JSON fallback),
+// and SecretBackstop/Canary guards.
 func (c *ProviderClient) StreamTurn(ctx context.Context, req ProviderTurnRequest) (ProviderTurnResponse, error) {
 	endpoint, bodyObj, headers, err := c.buildWireRequest(req)
 	if err != nil {
@@ -316,9 +503,82 @@ func (c *ProviderClient) StreamTurn(ctx context.Context, req ProviderTurnRequest
 		return ProviderTurnResponse{}, berr
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	maxReqRetries, maxStreamRetries, baseDelay, maxDelay := c.effectiveRetryConfig()
+	reqRetriesUsed := 0
+	streamRetriesUsed := 0
+	loopbackRefused := 0
+
+	for {
+		if ctx.Err() != nil {
+			return ProviderTurnResponse{}, ctx.Err()
+		}
+		res, retryKind, retryAfter, attemptErr := c.streamTurnOnce(ctx, endpoint, rawBody, headers, req)
+		if attemptErr == nil {
+			return res, nil
+		}
+		// Never retry fail-closed security violations or parent context cancellation.
+		if errors.Is(attemptErr, security.ErrCanaryLeak) ||
+			errors.Is(attemptErr, security.ErrSecretDetected) ||
+			errors.Is(attemptErr, security.ErrUnauthorized) {
+			return ProviderTurnResponse{}, attemptErr
+		}
+		if ctx.Err() != nil {
+			return ProviderTurnResponse{}, ctx.Err()
+		}
+		var structErr *ProviderStructuralError
+		var overflowErr *ProviderOverflowError
+		if errors.As(attemptErr, &structErr) || errors.As(attemptErr, &overflowErr) {
+			return ProviderTurnResponse{}, attemptErr
+		}
+
+		switch retryKind {
+		case "loopback_refused":
+			loopbackRefused++
+			// Fast-fail on loopback connection refused (1 quick retry max).
+			if loopbackRefused > 1 || reqRetriesUsed >= maxReqRetries {
+				return ProviderTurnResponse{}, attemptErr
+			}
+			reqRetriesUsed++
+			if err := sleepWithContext(ctx, min(baseDelay, 25*time.Millisecond)); err != nil {
+				return ProviderTurnResponse{}, err
+			}
+		case "request":
+			if reqRetriesUsed >= maxReqRetries {
+				return ProviderTurnResponse{}, attemptErr
+			}
+			delay := computeBackoffDelay(baseDelay, maxDelay, reqRetriesUsed, retryAfter)
+			reqRetriesUsed++
+			if err := sleepWithContext(ctx, delay); err != nil {
+				return ProviderTurnResponse{}, err
+			}
+		case "stream":
+			if streamRetriesUsed >= maxStreamRetries {
+				return ProviderTurnResponse{}, attemptErr
+			}
+			delay := computeBackoffDelay(baseDelay, maxDelay, streamRetriesUsed, retryAfter)
+			streamRetriesUsed++
+			if err := sleepWithContext(ctx, delay); err != nil {
+				return ProviderTurnResponse{}, err
+			}
+		default:
+			return ProviderTurnResponse{}, attemptErr
+		}
+	}
+}
+
+func (c *ProviderClient) streamTurnOnce(
+	ctx context.Context,
+	endpoint string,
+	rawBody []byte,
+	headers map[string]string,
+	req ProviderTurnRequest,
+) (res ProviderTurnResponse, retryKind string, retryAfter time.Duration, err error) {
+	attemptCtx, attemptCancel := context.WithCancel(ctx)
+	defer attemptCancel()
+
+	httpReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, bytes.NewReader(rawBody))
 	if err != nil {
-		return ProviderTurnResponse{}, security.InvalidInputError("cannot construct provider http request")
+		return ProviderTurnResponse{}, "", 0, security.InvalidInputError("cannot construct provider http request")
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream, application/json")
@@ -326,12 +586,15 @@ func (c *ProviderClient) StreamTurn(ctx context.Context, req ProviderTurnRequest
 		httpReq.Header.Set(k, v)
 	}
 
-	resp, err := c.client.Do(httpReq) //nolint:gosec // intentional host-side LLM provider request (2026-12-23)
+	resp, err := c.client.Do(httpReq) //nolint:gosec // intentional host-side LLM provider request (2026-12-24)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ProviderTurnResponse{}, ctx.Err()
+			return ProviderTurnResponse{}, "", 0, ctx.Err()
 		}
-		return ProviderTurnResponse{}, security.UpstreamFailedError("provider inference request failed")
+		if c.isLoopback && isConnRefusedErr(err) {
+			return ProviderTurnResponse{}, "loopback_refused", 0, security.UpstreamFailedError("provider loopback connection refused")
+		}
+		return ProviderTurnResponse{}, "request", 0, security.UpstreamFailedError("provider inference request failed")
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -339,51 +602,274 @@ func (c *ProviderClient) StreamTurn(ctx context.Context, req ProviderTurnRequest
 	}()
 
 	switch {
+	case resp.StatusCode == http.StatusRequestEntityTooLarge:
+		return ProviderTurnResponse{}, "", 0, &ProviderOverflowError{StatusCode: resp.StatusCode}
 	case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity:
-		return ProviderTurnResponse{}, &ProviderStructuralError{StatusCode: resp.StatusCode}
+		// Peek bounded error body purely to classify context overflow (never echoed into BoundaryError!).
+		errPeek, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		if looksLikeContextOverflowBody(errPeek) {
+			return ProviderTurnResponse{}, "", 0, &ProviderOverflowError{StatusCode: resp.StatusCode}
+		}
+		return ProviderTurnResponse{}, "", 0, &ProviderStructuralError{StatusCode: resp.StatusCode}
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return ProviderTurnResponse{}, security.AuthDeniedError("provider rejected host credentials")
+		return ProviderTurnResponse{}, "", 0, security.AuthDeniedError("provider rejected host credentials")
+	case isRetryableHTTPStatus(resp.StatusCode):
+		ra := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+		return ProviderTurnResponse{}, "request", ra, security.UpstreamFailedError("provider returned retryable status")
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		return ProviderTurnResponse{}, security.UpstreamFailedError("provider returned non-2xx status")
+		return ProviderTurnResponse{}, "", 0, security.UpstreamFailedError("provider returned non-2xx status")
+	}
+
+	var firstChunkOnce sync.Once
+	notifyFirstChunk := func() {
+		if req.OnFirstChunk != nil {
+			firstChunkOnce.Do(req.OnFirstChunk)
+		}
 	}
 
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	watch := newStallWatch(c.effectiveStreamIdleTimeout(), func() {
+		attemptCancel()
+		_ = resp.Body.Close()
+	})
+	defer watch.Stop()
+
+	var bodyReader io.Reader = resp.Body
+	if !isSSE {
+		bodyReader = &activityReader{r: resp.Body, onRead: watch.Touch}
+	}
+
+	var emittedDelta bool
+	var wrappedDelta func(string)
+	if req.OnTextDelta != nil {
+		wrappedDelta = func(delta string) {
+			if delta != "" {
+				emittedDelta = true
+			}
+			req.OnTextDelta(delta)
+		}
+	}
+
+	onActivity := func() {
+		notifyFirstChunk()
+		watch.Touch()
+	}
+
 	var parsed ProviderTurnResponse
 	switch c.spec.Kind {
 	case "anthropic":
-		parsed, err = c.decodeAnthropic(resp.Body, isSSE, req.OnTextDelta)
+		parsed, err = c.decodeAnthropic(bodyReader, isSSE, wrappedDelta, onActivity)
 	case "openai":
-		parsed, err = c.decodeOpenAIResponses(resp.Body, isSSE, req.OnTextDelta)
+		parsed, err = c.decodeOpenAIResponses(bodyReader, isSSE, wrappedDelta, onActivity)
 	case "gemini":
-		parsed, err = c.decodeGemini(resp.Body, isSSE, req.OnTextDelta)
+		parsed, err = c.decodeGemini(bodyReader, isSSE, wrappedDelta, onActivity)
 	case "openai-compat":
-		parsed, err = c.decodeOpenAICompat(resp.Body, isSSE, req.OnTextDelta)
+		parsed, err = c.decodeOpenAICompat(bodyReader, isSSE, wrappedDelta, onActivity)
 	default:
-		return ProviderTurnResponse{}, security.InvalidInputError("unsupported provider wire protocol")
+		return ProviderTurnResponse{}, "", 0, security.InvalidInputError("unsupported provider wire protocol")
 	}
 	if err != nil {
-		return ProviderTurnResponse{}, err
+		// Fail-closed security violations always take priority over stall/retry classification.
+		if errors.Is(err, security.ErrCanaryLeak) || errors.Is(err, security.ErrSecretDetected) {
+			return ProviderTurnResponse{}, "", 0, err
+		}
+		// Never silently retry after partial text was already emitted to downstream subscribers.
+		if emittedDelta {
+			return ProviderTurnResponse{}, "", 0, err
+		}
+		if watch.Triggered() {
+			return ProviderTurnResponse{}, "stream", 0, security.UpstreamFailedError("provider stream stalled without payload")
+		}
+		var rse *retryableStreamError
+		if errors.As(err, &rse) {
+			return ProviderTurnResponse{}, "stream", 0, err
+		}
+		return ProviderTurnResponse{}, "", 0, err
 	}
-	return c.scrubTurnResponse(parsed)
+	notifyFirstChunk()
+	scrubbed, serr := c.scrubTurnResponse(parsed)
+	if serr != nil {
+		return ProviderTurnResponse{}, "", 0, serr
+	}
+	return scrubbed, "", 0, nil
+}
+
+// stallWatch closes/cancels an idle SSE stream if no real payload/delta chunks arrive
+// within timeout (explicitly ignoring keepalive comments and ping frames!).
+type stallWatch struct {
+	timeout   time.Duration
+	onStall   func()
+	timer     *time.Timer
+	mu        sync.Mutex
+	stopped   bool
+	triggered bool
+}
+
+func newStallWatch(timeout time.Duration, onStall func()) *stallWatch {
+	if timeout <= 0 {
+		timeout = defaultStreamIdleTimeout
+	}
+	sw := &stallWatch{timeout: timeout, onStall: onStall}
+	sw.timer = time.AfterFunc(timeout, func() {
+		sw.mu.Lock()
+		if sw.stopped {
+			sw.mu.Unlock()
+			return
+		}
+		sw.triggered = true
+		sw.mu.Unlock()
+		if sw.onStall != nil {
+			sw.onStall()
+		}
+	})
+	return sw
+}
+
+func (sw *stallWatch) Touch() {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if !sw.stopped && !sw.triggered && sw.timer != nil {
+		sw.timer.Reset(sw.timeout)
+	}
+}
+
+func (sw *stallWatch) Stop() {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	sw.stopped = true
+	if sw.timer != nil {
+		sw.timer.Stop()
+	}
+}
+
+func (sw *stallWatch) Triggered() bool {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.triggered
+}
+
+func isRetryableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, // 408
+		http.StatusConflict,            // 409
+		http.StatusTooManyRequests,     // 429
+		http.StatusInternalServerError, // 500
+		http.StatusBadGateway,          // 502
+		http.StatusServiceUnavailable,  // 503
+		http.StatusGatewayTimeout,      // 504
+		529:                            // Anthropic overloaded
+		return true
+	default:
+		return false
+	}
+}
+
+type activityReader struct {
+	r      io.Reader
+	onRead func()
+}
+
+func (a *activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 && a.onRead != nil {
+		a.onRead()
+	}
+	return n, err
+}
+
+func parseRetryAfterHeader(raw string) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs > 0 {
+		if secs >= maxRetryAfterDelay.Seconds() {
+			return maxRetryAfterDelay
+		}
+		return time.Duration(secs * float64(time.Second))
+	}
+	if t, err := http.ParseTime(trimmed); err == nil {
+		d := time.Until(t)
+		if d > 0 {
+			return min(d, maxRetryAfterDelay)
+		}
+	}
+	return 0
+}
+
+func computeBackoffDelay(base, maxD time.Duration, attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		return min(retryAfter, maxRetryAfterDelay)
+	}
+	d := base
+	for i := 0; i < attempt && d < maxD; i++ {
+		d *= 2
+	}
+	if d > maxD {
+		d = maxD
+	}
+	return d
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func isConnRefusedErr(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func looksLikeContextOverflowBody(body []byte) bool {
+	low := strings.ToLower(string(body))
+	for _, needle := range []string{
+		"context_length_exceeded",
+		"prompt is too long",
+		"maximum context length",
+		"exceeds the maximum number of tokens",
+		"input is too long",
+		"token limit exceeded",
+		"too many input tokens",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *ProviderClient) buildWireRequest(req ProviderTurnRequest) (string, any, map[string]string, error) {
 	base := strings.TrimRight(c.spec.BaseURL, "/")
 	headers := make(map[string]string)
+	caps := c.modelCaps()
+	effort := c.effectiveEffort(req)
+
 	switch c.spec.Kind {
 	case "anthropic":
 		headers["anthropic-version"] = defaultAnthropicVersion
 		setHeaderAuth(headers, c.spec.AuthHeader, "x-api-key", c.spec.APIKey, false)
-		return joinEndpoint(base, "/v1/messages"), buildAnthropicRequest(c.spec.Model, req), headers, nil
+		return joinEndpoint(base, "/v1/messages"), buildAnthropicRequest(c.spec.Model, caps, effort, req), headers, nil
 	case "openai":
 		setHeaderAuth(headers, c.spec.AuthHeader, "Authorization", c.spec.APIKey, true)
-		return joinEndpoint(base, "/v1/responses"), buildOpenAIResponsesRequest(c.spec.Model, req), headers, nil
+		if sid := strings.TrimSpace(req.SessionID); sid != "" {
+			headers["session_id"] = "oap-native-" + sid
+		}
+		return joinEndpoint(base, "/v1/responses"), buildOpenAIResponsesRequest(c.spec.Model, caps, effort, req), headers, nil
 	case "gemini":
 		setHeaderAuth(headers, c.spec.AuthHeader, "x-goog-api-key", c.spec.APIKey, false)
-		return fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", base, url.PathEscape(c.spec.Model)), buildGeminiRequest(req), headers, nil
+		return fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", base, url.PathEscape(c.spec.Model)), buildGeminiRequest(c.spec.Model, caps, effort, req), headers, nil
 	case "openai-compat":
 		setHeaderAuth(headers, c.spec.AuthHeader, "Authorization", c.spec.APIKey, true)
-		return joinEndpoint(base, "/v1/chat/completions"), buildOpenAICompatRequest(c.spec.Model, req), headers, nil
+		return joinEndpoint(base, "/v1/chat/completions"), buildOpenAICompatRequest(c.spec.Model, caps, req), headers, nil
 	default:
 		return "", nil, nil, security.InvalidInputError("unsupported provider wire protocol")
 	}
@@ -431,6 +917,11 @@ func (c *ProviderClient) scrubTurnResponse(res ProviderTurnResponse) (ProviderTu
 		if err := c.canary.Scan([]byte(res.AssistantText)); err != nil {
 			return ProviderTurnResponse{}, err
 		}
+		for _, tb := range res.TextBlocks {
+			if err := c.canary.Scan([]byte(tb.Text)); err != nil {
+				return ProviderTurnResponse{}, err
+			}
+		}
 		for _, tc := range res.ToolCalls {
 			if err := c.canary.Scan([]byte(tc.Name)); err != nil {
 				return ProviderTurnResponse{}, err
@@ -438,9 +929,17 @@ func (c *ProviderClient) scrubTurnResponse(res ProviderTurnResponse) (ProviderTu
 			if err := c.canary.Scan(tc.Arguments); err != nil {
 				return ProviderTurnResponse{}, err
 			}
+			if tc.ThoughtSignature != "" {
+				if err := c.canary.Scan([]byte(tc.ThoughtSignature)); err != nil {
+					return ProviderTurnResponse{}, err
+				}
+			}
 		}
 		for _, rb := range res.ReasoningBlocks {
 			if err := c.canary.Scan([]byte(rb.Text)); err != nil {
+				return ProviderTurnResponse{}, err
+			}
+			if err := c.canary.Scan([]byte(rb.Signature)); err != nil {
 				return ProviderTurnResponse{}, err
 			}
 			if err := c.canary.Scan([]byte(rb.Encrypted)); err != nil {
@@ -448,13 +947,78 @@ func (c *ProviderClient) scrubTurnResponse(res ProviderTurnResponse) (ProviderTu
 			}
 		}
 	}
+
+	// Track the earliest modified or dropped wire block order. Anthropic's signed-thinking
+	// prefix-check rejects requests where text before a thinking block changed or where a
+	// middle thinking block was dropped while a later one was kept.
+	mutatedOrder := math.MaxInt
+	markMutated := func(order int) {
+		if order <= 0 {
+			mutatedOrder = 0
+			return
+		}
+		if order < mutatedOrder {
+			mutatedOrder = order
+		}
+	}
+
+	if len(res.TextBlocks) > 0 {
+		anyBlockRedacted := false
+		var joined strings.Builder
+		for i := range res.TextBlocks {
+			if red, _ := c.checkChunkSecurity([]byte(res.TextBlocks[i].Text)); red {
+				res.TextBlocks[i].Text = redactLines(res.TextBlocks[i].Text, c.backstop, c.spec.APIKey)
+				res.Redacted = true
+				anyBlockRedacted = true
+				markMutated(res.TextBlocks[i].BlockOrder)
+			}
+			joined.WriteString(res.TextBlocks[i].Text)
+		}
+		if anyBlockRedacted {
+			res.AssistantText = joined.String()
+		}
+	}
 	if red, _ := c.checkChunkSecurity([]byte(res.AssistantText)); red {
 		res.AssistantText = redactLines(res.AssistantText, c.backstop, c.spec.APIKey)
+		// Secret spanned across split text blocks or no TextBlocks existed; clear split blocks
+		// and invalidate all thinking blocks in this turn.
+		res.TextBlocks = nil
 		res.Redacted = true
+		markMutated(0)
 	}
-	for _, tc := range res.ToolCalls {
-		if red, _ := c.checkChunkSecurity(tc.Arguments); red {
+
+	// Drop any signed/encrypted reasoning block containing a secret pattern AND every
+	// reasoning block at or after the earliest mutated/dropped block in this response so
+	// outbound backstop.Check and Anthropic's prefix-check / unbroken-run rules both hold.
+	if len(res.ReasoningBlocks) > 0 {
+		for _, rb := range res.ReasoningBlocks {
+			redText, _ := c.checkChunkSecurity([]byte(rb.Text))
+			redSig, _ := c.checkChunkSecurity([]byte(rb.Signature))
+			redEnc, _ := c.checkChunkSecurity([]byte(rb.Encrypted))
+			if redText || redSig || redEnc {
+				res.Redacted = true
+				markMutated(rb.BlockOrder)
+			}
+		}
+		if mutatedOrder != math.MaxInt {
+			cleanBlocks := make([]ReasoningBlock, 0, len(res.ReasoningBlocks))
+			for _, rb := range res.ReasoningBlocks {
+				if rb.BlockOrder > 0 && rb.BlockOrder < mutatedOrder {
+					cleanBlocks = append(cleanBlocks, rb)
+				}
+			}
+			res.ReasoningBlocks = cleanBlocks
+		}
+	}
+	for i := range res.ToolCalls {
+		if red, _ := c.checkChunkSecurity(res.ToolCalls[i].Arguments); red {
 			return ProviderTurnResponse{}, security.SecretBlockedError("provider_tool_call_secret", "raw")
+		}
+		if res.ToolCalls[i].ThoughtSignature != "" {
+			if red, _ := c.checkChunkSecurity([]byte(res.ToolCalls[i].ThoughtSignature)); red {
+				res.ToolCalls[i].ThoughtSignature = ""
+				res.Redacted = true
+			}
 		}
 	}
 	return res, nil
@@ -518,66 +1082,154 @@ func (u openAIUsageWire) toUsage() ProviderUsage {
 	return ProviderUsage{InputTokens: max(inTok, 0), CachedInputTokens: min(cached, max(inTok, 0)), OutputTokens: max(outTok, 0)}
 }
 
-// --- Anthropic /v1/messages (cache_control: ephemeral) ---
-
-func buildAnthropicRequest(model string, req ProviderTurnRequest) map[string]any {
-	maxTok := req.MaxTokens
-	if maxTok <= 0 {
-		maxTok = defaultAnthropicMaxToks
+func effectiveMaxOutputTokens(reqMax int, caps ModelCapabilities) int {
+	if reqMax > 0 {
+		return reqMax
 	}
+	if caps.MaxOutputTokens > 0 {
+		return caps.MaxOutputTokens
+	}
+	return fallbackModelMaxOutToks
+}
+
+// --- Anthropic /v1/messages (128k/64k caps, adaptive thinking, eager_input_streaming, rolling breakpoints) ---
+
+func buildAnthropicRequest(model string, caps ModelCapabilities, effort string, req ProviderTurnRequest) map[string]any {
+	maxTok := effectiveMaxOutputTokens(req.MaxTokens, caps)
 	ephemeral := map[string]string{"type": "ephemeral"}
+
 	tools := make([]map[string]any, 0, len(req.Tools))
-	for i, td := range req.Tools {
-		item := map[string]any{"name": td.Name, "description": td.Description, "input_schema": td.InputSchema}
-		if i == len(req.Tools)-1 {
-			item["cache_control"] = ephemeral
+	for _, td := range req.Tools {
+		item := map[string]any{
+			"name":                  td.Name,
+			"description":           td.Description,
+			"input_schema":          td.InputSchema,
+			"eager_input_streaming": true,
 		}
 		tools = append(tools, item)
 	}
+
 	messages := make([]map[string]any, 0, len(req.Messages))
-	appendCoalesced := func(role string, blocks []map[string]any) {
+	rawToWireIdx := make([]int, len(req.Messages))
+	appendCoalesced := func(role string, blocks []map[string]any) int {
 		if len(blocks) == 0 {
-			return
+			return max(len(messages)-1, 0)
 		}
 		if n := len(messages); n > 0 && messages[n-1]["role"] == role {
 			existing := messages[n-1]["content"].([]map[string]any)
 			messages[n-1]["content"] = append(existing, blocks...)
-			return
+			return n - 1
 		}
 		messages = append(messages, map[string]any{"role": role, "content": blocks})
+		return len(messages) - 1
 	}
-	for _, m := range req.Messages {
+
+	for i, m := range req.Messages {
 		switch m.Role {
 		case "assistant":
-			blocks := make([]map[string]any, 0, 1+len(m.ToolCalls)+len(m.ReasoningBlocks))
+			type orderedAnthropicBlock struct {
+				order int
+				blk   map[string]any
+			}
+			ordered := make([]orderedAnthropicBlock, 0, max(1, len(m.TextBlocks))+len(m.ToolCalls)+len(m.ReasoningBlocks))
+			hasExplicitOrder := false
 			for _, rb := range m.ReasoningBlocks {
+				if rb.BlockOrder > 0 {
+					hasExplicitOrder = true
+				}
 				if rb.Type == "redacted_thinking" && rb.Encrypted != "" {
-					blocks = append(blocks, map[string]any{"type": "redacted_thinking", "data": rb.Encrypted})
-				} else if rb.Text != "" {
-					blk := map[string]any{"type": "thinking", "thinking": rb.Text}
-					if rb.Signature != "" {
-						blk["signature"] = rb.Signature
-					}
-					blocks = append(blocks, blk)
+					ordered = append(ordered, orderedAnthropicBlock{
+						order: rb.BlockOrder,
+						blk:   map[string]any{"type": "redacted_thinking", "data": rb.Encrypted},
+					})
+				} else if rb.Signature != "" {
+					// Preserve signed thinking blocks even when thinking text is empty (Opus 4.7+/5.x/Fable
+					// return thinking:"" + signature by default); filter unsigned/cut-off thinking blocks.
+					ordered = append(ordered, orderedAnthropicBlock{
+						order: rb.BlockOrder,
+						blk:   map[string]any{"type": "thinking", "thinking": rb.Text, "signature": rb.Signature},
+					})
 				}
 			}
-			if m.Text != "" {
-				blocks = append(blocks, map[string]any{"type": "text", "text": m.Text})
+			if len(m.TextBlocks) > 0 {
+				for _, tb := range m.TextBlocks {
+					if tb.BlockOrder > 0 {
+						hasExplicitOrder = true
+					}
+					if tb.Text != "" {
+						ordered = append(ordered, orderedAnthropicBlock{
+							order: tb.BlockOrder,
+							blk:   map[string]any{"type": "text", "text": tb.Text},
+						})
+					}
+				}
+			} else if m.Text != "" {
+				ordered = append(ordered, orderedAnthropicBlock{
+					order: 0,
+					blk:   map[string]any{"type": "text", "text": m.Text},
+				})
 			}
 			for _, tc := range m.ToolCalls {
+				if tc.BlockOrder > 0 {
+					hasExplicitOrder = true
+				}
 				var input any = map[string]any{}
 				if len(tc.Arguments) > 0 {
 					_ = json.Unmarshal(tc.Arguments, &input)
 				}
-				blocks = append(blocks, map[string]any{"type": "tool_use", "id": tc.ID, "name": tc.Name, "input": input})
+				ord := tc.BlockOrder
+				if ord == 0 {
+					ord = math.MaxInt
+				}
+				ordered = append(ordered, orderedAnthropicBlock{
+					order: ord,
+					blk:   map[string]any{"type": "tool_use", "id": tc.ID, "name": tc.Name, "input": input},
+				})
 			}
-			appendCoalesced("assistant", blocks)
+			if hasExplicitOrder {
+				// Preserve exact interleaved wire order (e.g., [think1, tool1, think2, tool2])
+				// required by Opus 5.5+/Sonnet 5.5+/Fable signed-thinking position validation.
+				sort.SliceStable(ordered, func(a, b int) bool {
+					return ordered[a].order < ordered[b].order
+				})
+			}
+			blocks := make([]map[string]any, len(ordered))
+			for idx, ob := range ordered {
+				blocks[idx] = ob.blk
+			}
+			rawToWireIdx[i] = appendCoalesced("assistant", blocks)
 		case "tool_result":
 			blk := map[string]any{"type": "tool_result", "tool_use_id": m.ToolCallID, "content": m.Text}
 			if m.IsToolError {
 				blk["is_error"] = true
 			}
-			appendCoalesced("user", []map[string]any{blk})
+			rawToWireIdx[i] = appendCoalesced("user", []map[string]any{blk})
+		case "system":
+			// Mid-conversation role:"system" on supported Claude models is only accepted at tail or
+			// immediately before an assistant turn that actually emits wire blocks (system -> user
+			// returns HTTP 400). Skip consecutive system notes and empty assistant entries (such as
+			// empty content refusals) when checking what follows on the wire!
+			nextWireIsAssistantOrTail := true
+			for k := i + 1; k < len(req.Messages); k++ {
+				nxt := req.Messages[k]
+				if nxt.Role == "system" {
+					continue
+				}
+				if nxt.Role == "assistant" {
+					if !hasAnthropicAssistantWireBlocks(nxt) {
+						continue
+					}
+					nextWireIsAssistantOrTail = true
+					break
+				}
+				nextWireIsAssistantOrTail = false
+				break
+			}
+			role := "user"
+			if caps.SupportsSystemNotes && nextWireIsAssistantOrTail {
+				role = "system"
+			}
+			rawToWireIdx[i] = appendCoalesced(role, []map[string]any{{"type": "text", "text": m.Text}})
 		default:
 			blocks := make([]map[string]any, 0, 1+len(m.Images))
 			if m.Text != "" {
@@ -592,33 +1244,131 @@ func buildAnthropicRequest(model string, req ProviderTurnRequest) map[string]any
 			if len(blocks) == 0 {
 				blocks = append(blocks, map[string]any{"type": "text", "text": " "})
 			}
-			appendCoalesced("user", blocks)
+			rawToWireIdx[i] = appendCoalesced("user", blocks)
+		}
+	}
+
+	// Place rolling Anthropic cache_control breakpoints (request_ends[-3:] + tail), keeping
+	// total explicit breakpoints <= 4 (1 on system[0], up to 3 across tools + messages).
+	markMsgIdx := func(wireIdx int) bool {
+		if wireIdx < 0 || wireIdx >= len(messages) {
+			return false
+		}
+		blocks, ok := messages[wireIdx]["content"].([]map[string]any)
+		if !ok {
+			return false
+		}
+		for j := len(blocks) - 1; j >= 0; j-- {
+			bt, _ := blocks[j]["type"].(string)
+			if bt != "image" && bt != "thinking" && bt != "redacted_thinking" {
+				if blocks[j]["cache_control"] != nil {
+					return false
+				}
+				blocks[j]["cache_control"] = ephemeral
+				return true
+			}
+		}
+		return false
+	}
+
+	msgBreakpointTargets := make([]int, 0, 4)
+	seenTarget := make(map[int]bool)
+	addTarget := func(wIdx int) {
+		if wIdx < 0 || wIdx >= len(messages) || seenTarget[wIdx] {
+			return
+		}
+		seenTarget[wIdx] = true
+		msgBreakpointTargets = append(msgBreakpointTargets, wIdx)
+	}
+	// Take last 3 prior request ends mapped to wire message indices.
+	startBP := max(len(req.CacheBreakpoints)-3, 0)
+	for _, endCount := range req.CacheBreakpoints[startBP:] {
+		rawIdx := endCount - 1
+		if rawIdx >= 0 && rawIdx < len(rawToWireIdx) {
+			addTarget(rawToWireIdx[rawIdx])
 		}
 	}
 	if len(messages) >= 2 {
-		last := messages[len(messages)-1]
-		if last["role"] == "user" {
-			blocks := last["content"].([]map[string]any)
-			for i := len(blocks) - 1; i >= 0; i-- {
-				if blocks[i]["type"] != "image" {
-					blocks[i]["cache_control"] = ephemeral
-					break
-				}
+		// Always ensure trailing non-assistant message carries a breakpoint too.
+		for k := len(messages) - 1; k >= 0; k-- {
+			if messages[k]["role"] == "user" || messages[k]["role"] == "system" {
+				addTarget(k)
+				break
 			}
 		}
 	}
+	// Keep at most 3 message breakpoints (most recent 3) so system[0] + messages <= 4 total.
+	if len(msgBreakpointTargets) > 3 {
+		msgBreakpointTargets = msgBreakpointTargets[len(msgBreakpointTargets)-3:]
+	}
+	markedMsgs := 0
+	for _, idx := range msgBreakpointTargets {
+		if markMsgIdx(idx) {
+			markedMsgs++
+		}
+	}
+	// If budget remains (< 3 message breakpoints), mark last tool too (total <= 4).
+	if len(tools) > 0 && markedMsgs < 3 {
+		tools[len(tools)-1]["cache_control"] = ephemeral
+	}
+
 	payload := map[string]any{
-		"model": model, "max_tokens": maxTok, "stream": true,
-		"system":   []map[string]any{{"type": "text", "text": req.SystemPrompt, "cache_control": ephemeral}},
-		"messages": messages,
+		"model":      model,
+		"max_tokens": maxTok,
+		"stream":     true,
+		"system":     []map[string]any{{"type": "text", "text": req.SystemPrompt, "cache_control": ephemeral}},
+		"messages":   messages,
 	}
 	if len(tools) > 0 {
 		payload["tools"] = tools
 	}
+
+	// Adaptive thinking + output_config.effort (only emitted on models that support thinking;
+	// models with ThinkingAlwaysOn reject {type:"disabled"} with HTTP 400 so use effort:"low").
+	switch effort {
+	case "off", "none":
+		if caps.AdaptiveThinking {
+			if caps.ThinkingAlwaysOn {
+				payload["output_config"] = map[string]any{"effort": "low"}
+			} else {
+				payload["thinking"] = map[string]any{"type": "disabled"}
+			}
+		}
+	default:
+		if caps.AdaptiveThinking {
+			payload["thinking"] = map[string]any{"type": "adaptive"}
+			outEff := effort
+			if outEff == "" {
+				outEff = "high"
+			}
+			payload["output_config"] = map[string]any{"effort": outEff}
+		}
+	}
 	return payload
 }
 
-func (c *ProviderClient) decodeAnthropic(r io.Reader, isSSE bool, onDelta func(string)) (ProviderTurnResponse, error) {
+func hasAnthropicAssistantWireBlocks(m TranscriptEntry) bool {
+	if m.Text != "" || len(m.ToolCalls) > 0 {
+		return true
+	}
+	for _, tb := range m.TextBlocks {
+		if tb.Text != "" {
+			return true
+		}
+	}
+	for _, rb := range m.ReasoningBlocks {
+		if (rb.Type == "redacted_thinking" && rb.Encrypted != "") || rb.Signature != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isCutOffStopReason(stopReason string) bool {
+	return stopReason == "max_tokens" || stopReason == "refusal"
+}
+
+func (c *ProviderClient) decodeAnthropic(r io.Reader, isSSE bool, onDelta func(string), onActivity func()) (ProviderTurnResponse, error) {
 	if !isSSE {
 		raw, err := readBoundedBody(r, c.canary)
 		if err != nil {
@@ -638,24 +1388,52 @@ func (c *ProviderClient) decodeAnthropic(r io.Reader, isSSE bool, onDelta func(s
 			return ProviderTurnResponse{}, security.UpstreamFailedError("malformed anthropic json response")
 		}
 		if body.Type == "error" || isNonNullJSON(body.Error) {
-			return ProviderTurnResponse{}, security.UpstreamFailedError("anthropic json response reported error")
+			return ProviderTurnResponse{}, classifyAnthropicStreamError(body.Error)
 		}
-		res := ProviderTurnResponse{StopReason: body.StopReason, Usage: body.Usage.toUsage()}
+		res := ProviderTurnResponse{
+			StopReason:          body.StopReason,
+			IncompleteMaxTokens: body.StopReason == "max_tokens",
+			Usage:               body.Usage.toUsage(),
+		}
 		var text strings.Builder
-		for _, b := range body.Content {
+		droppedThinkOrder := math.MaxInt
+		for idx, b := range body.Content {
+			blockOrd := idx + 1
 			switch b.Type {
 			case "text":
-				text.WriteString(b.Text)
+				if b.Text != "" {
+					res.TextBlocks = append(res.TextBlocks, TextBlock{Text: b.Text, BlockOrder: blockOrd})
+					text.WriteString(b.Text)
+				}
 			case "tool_use":
 				args, aerr := validateToolArgs(b.Input)
 				if aerr != nil {
+					if isCutOffStopReason(body.StopReason) {
+						res.ToolCalls = append(res.ToolCalls, ToolCall{
+							ID: b.ID, Name: b.Name, Arguments: json.RawMessage("{}"),
+							BlockOrder: blockOrd, Truncated: true, TruncatedReason: body.StopReason,
+						})
+						continue
+					}
 					return ProviderTurnResponse{}, aerr
 				}
-				res.ToolCalls = append(res.ToolCalls, ToolCall{ID: b.ID, Name: b.Name, Arguments: args})
+				res.ToolCalls = append(res.ToolCalls, ToolCall{ID: b.ID, Name: b.Name, Arguments: args, BlockOrder: blockOrd})
 			case "thinking":
-				res.ReasoningBlocks = append(res.ReasoningBlocks, ReasoningBlock{Type: "thinking", Text: b.Thinking, Signature: b.Signature})
+				if b.Signature != "" && blockOrd < droppedThinkOrder {
+					res.ReasoningBlocks = append(res.ReasoningBlocks, ReasoningBlock{
+						Type: "thinking", Text: b.Thinking, Signature: b.Signature, BlockOrder: blockOrd,
+					})
+				} else if blockOrd < droppedThinkOrder {
+					droppedThinkOrder = blockOrd
+				}
 			case "redacted_thinking":
-				res.ReasoningBlocks = append(res.ReasoningBlocks, ReasoningBlock{Type: "redacted_thinking", Encrypted: b.Data})
+				if b.Data != "" && blockOrd < droppedThinkOrder {
+					res.ReasoningBlocks = append(res.ReasoningBlocks, ReasoningBlock{
+						Type: "redacted_thinking", Encrypted: b.Data, BlockOrder: blockOrd,
+					})
+				} else if blockOrd < droppedThinkOrder {
+					droppedThinkOrder = blockOrd
+				}
 			}
 		}
 		res.AssistantText = text.String()
@@ -663,14 +1441,52 @@ func (c *ProviderClient) decodeAnthropic(r io.Reader, isSSE bool, onDelta func(s
 	}
 
 	var (
-		res         ProviderTurnResponse
-		textBuf     strings.Builder
-		gate        = newStreamingDeltaGate(c, &textBuf, &res.Redacted, onDelta)
-		toolBlocks  = make(map[int]*toolAccum)
-		thinkBlocks = make(map[int]*ReasoningBlock)
-		toolOrder   []int
-		thinkOrder  []int
+		res             ProviderTurnResponse
+		textBuf         strings.Builder
+		gate            = newStreamingDeltaGate(c, &textBuf, &res.Redacted, onDelta)
+		textBlocks      = make(map[int]*strings.Builder)
+		toolBlocks      = make(map[int]*toolAccum)
+		thinkBlocks     = make(map[int]*ReasoningBlock)
+		textOrder       []int
+		toolOrder       []int
+		thinkOrder      []int
+		activeTextIdx   = -1
+		sseMutatedOrder = math.MaxInt
+		sawStopEvt      bool
 	)
+	recordRedaction := func(prevRed, blockIdx int) {
+		if gate.redactions > prevRed && blockIdx >= 0 {
+			if ord := blockIdx + 1; ord < sseMutatedOrder {
+				sseMutatedOrder = ord
+			}
+		}
+	}
+	flushActiveText := func() error {
+		if activeTextIdx < 0 {
+			return nil
+		}
+		prev := gate.redactions
+		idx := activeTextIdx
+		err := gate.endBlock()
+		recordRedaction(prev, idx)
+		activeTextIdx = -1
+		return err
+	}
+	selectTextBlock := func(idx int) error {
+		if activeTextIdx == idx {
+			return nil
+		}
+		if err := flushActiveText(); err != nil {
+			return err
+		}
+		if _, seen := textBlocks[idx]; !seen {
+			textOrder = append(textOrder, idx)
+			textBlocks[idx] = &strings.Builder{}
+		}
+		activeTextIdx = idx
+		gate.blockBuf = textBlocks[idx]
+		return nil
+	}
 	err := readSSEDataLines(r, c.canary, func(data []byte) error {
 		if _, fatal := c.checkChunkSecurity(data); fatal != nil {
 			return fatal
@@ -698,8 +1514,15 @@ func (c *ProviderClient) decodeAnthropic(r io.Reader, isSSE bool, onDelta func(s
 		if !decodeJSON(data, &ev) {
 			return nil
 		}
+		// Ignore keepalive/ping frames so stallWatch is keepalive-immune!
+		if ev.Type == "ping" || ev.Type == "keepalive" {
+			return nil
+		}
 		if ev.Type == "error" || isNonNullJSON(ev.Error) {
-			return security.UpstreamFailedError("anthropic sse stream reported error")
+			return classifyAnthropicStreamError(ev.Error)
+		}
+		if onActivity != nil {
+			onActivity()
 		}
 		switch ev.Type {
 		case "message_start":
@@ -708,7 +1531,16 @@ func (c *ProviderClient) decodeAnthropic(r io.Reader, isSSE bool, onDelta func(s
 			}
 		case "content_block_start":
 			if ev.ContentBlock != nil {
+				if ev.ContentBlock.Type != "text" && activeTextIdx >= 0 && ev.Index != activeTextIdx {
+					if err := flushActiveText(); err != nil {
+						return err
+					}
+				}
 				switch ev.ContentBlock.Type {
+				case "text":
+					if err := selectTextBlock(ev.Index); err != nil {
+						return err
+					}
 				case "tool_use":
 					if _, seen := toolBlocks[ev.Index]; !seen {
 						toolOrder = append(toolOrder, ev.Index)
@@ -718,21 +1550,26 @@ func (c *ProviderClient) decodeAnthropic(r io.Reader, isSSE bool, onDelta func(s
 					if _, seen := thinkBlocks[ev.Index]; !seen {
 						thinkOrder = append(thinkOrder, ev.Index)
 					}
-					thinkBlocks[ev.Index] = &ReasoningBlock{Type: "thinking"}
+					thinkBlocks[ev.Index] = &ReasoningBlock{Type: "thinking", BlockOrder: ev.Index + 1}
 				case "redacted_thinking":
 					if _, seen := thinkBlocks[ev.Index]; !seen {
 						thinkOrder = append(thinkOrder, ev.Index)
 					}
-					thinkBlocks[ev.Index] = &ReasoningBlock{Type: "redacted_thinking", Encrypted: ev.ContentBlock.Data}
+					thinkBlocks[ev.Index] = &ReasoningBlock{Type: "redacted_thinking", Encrypted: ev.ContentBlock.Data, BlockOrder: ev.Index + 1}
 				}
 			}
 		case "content_block_delta":
 			if ev.Delta != nil {
 				switch ev.Delta.Type {
 				case "text_delta":
+					if err := selectTextBlock(ev.Index); err != nil {
+						return err
+					}
+					prev := gate.redactions
 					if err := gate.Push(ev.Delta.Text); err != nil {
 						return err
 					}
+					recordRedaction(prev, ev.Index)
 				case "input_json_delta":
 					if acc, ok := toolBlocks[ev.Index]; ok {
 						acc.args.WriteString(ev.Delta.PartialJSON)
@@ -747,33 +1584,73 @@ func (c *ProviderClient) decodeAnthropic(r io.Reader, isSSE bool, onDelta func(s
 					}
 				}
 			}
+		case "content_block_stop":
+			if ev.Index == activeTextIdx {
+				if err := flushActiveText(); err != nil {
+					return err
+				}
+			}
 		case "message_delta":
 			if ev.Delta != nil && ev.Delta.StopReason != "" {
 				res.StopReason = ev.Delta.StopReason
+				sawStopEvt = true
 			}
 			if ev.Usage != nil && ev.Usage.OutputTokens > 0 {
 				res.Usage.OutputTokens = ev.Usage.OutputTokens
 			}
+		case "message_stop":
+			sawStopEvt = true
 		}
 		return nil
 	})
 	if err != nil {
 		return ProviderTurnResponse{}, err
 	}
-	if err := gate.Flush(); err != nil {
+	if err := flushActiveText(); err != nil {
 		return ProviderTurnResponse{}, err
 	}
+	for _, idx := range textOrder {
+		if s := textBlocks[idx].String(); s != "" {
+			res.TextBlocks = append(res.TextBlocks, TextBlock{Text: s, BlockOrder: idx + 1})
+		}
+	}
 	res.AssistantText = textBuf.String()
+	res.IncompleteMaxTokens = res.StopReason == "max_tokens"
+
 	for _, idx := range toolOrder {
 		acc := toolBlocks[idx]
 		args, aerr := validateToolArgs([]byte(acc.args.String()))
 		if aerr != nil {
+			if isCutOffStopReason(res.StopReason) {
+				res.ToolCalls = append(res.ToolCalls, ToolCall{
+					ID: acc.id, Name: acc.name, Arguments: json.RawMessage("{}"),
+					BlockOrder: idx + 1, Truncated: true, TruncatedReason: res.StopReason,
+				})
+				continue
+			}
 			return ProviderTurnResponse{}, aerr
 		}
-		res.ToolCalls = append(res.ToolCalls, ToolCall{ID: acc.id, Name: acc.name, Arguments: args})
+		res.ToolCalls = append(res.ToolCalls, ToolCall{ID: acc.id, Name: acc.name, Arguments: args, BlockOrder: idx + 1})
 	}
 	for _, idx := range thinkOrder {
-		res.ReasoningBlocks = append(res.ReasoningBlocks, *thinkBlocks[idx])
+		tb := thinkBlocks[idx]
+		if tb.BlockOrder >= sseMutatedOrder {
+			continue
+		}
+		switch {
+		case tb.Type == "redacted_thinking" && tb.Encrypted != "":
+			res.ReasoningBlocks = append(res.ReasoningBlocks, *tb)
+		case tb.Type == "thinking" && tb.Signature != "":
+			res.ReasoningBlocks = append(res.ReasoningBlocks, *tb)
+		case tb.BlockOrder < sseMutatedOrder:
+			sseMutatedOrder = tb.BlockOrder
+		}
+	}
+	if !sawStopEvt && res.StopReason == "" {
+		return ProviderTurnResponse{}, &retryableStreamError{
+			reason: "missing_stop_reason",
+			cause:  security.UpstreamFailedError("anthropic sse stream ended without stop_reason"),
+		}
 	}
 	if res.StopReason == "" {
 		res.StopReason = "end_turn"
@@ -781,9 +1658,29 @@ func (c *ProviderClient) decodeAnthropic(r io.Reader, isSSE bool, onDelta func(s
 	return res, nil
 }
 
-// --- OpenAI /v1/responses (prompt_cache_key) ---
+func classifyAnthropicStreamError(errRaw json.RawMessage) error {
+	var parsed struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(errRaw, &parsed)
+	if looksLikeContextOverflowBody(errRaw) {
+		return &ProviderOverflowError{StatusCode: http.StatusRequestEntityTooLarge}
+	}
+	switch strings.ToLower(strings.TrimSpace(parsed.Type)) {
+	case "overloaded_error", "rate_limit_error", "api_error":
+		return &retryableStreamError{
+			reason: parsed.Type,
+			cause:  security.UpstreamFailedError("anthropic sse stream reported transient error"),
+		}
+	default:
+		return security.UpstreamFailedError("anthropic sse stream reported error")
+	}
+}
 
-func buildOpenAIResponsesRequest(model string, req ProviderTurnRequest) map[string]any {
+// --- OpenAI /v1/responses (session_id header, prompt_cache_key, store:false, encrypted reasoning, strip replay IDs) ---
+
+func buildOpenAIResponsesRequest(model string, caps ModelCapabilities, effort string, req ProviderTurnRequest) map[string]any {
 	tools := make([]map[string]any, 0, len(req.Tools))
 	for _, td := range req.Tools {
 		tools = append(tools, map[string]any{"type": "function", "name": td.Name, "description": td.Description, "parameters": td.InputSchema})
@@ -792,19 +1689,29 @@ func buildOpenAIResponsesRequest(model string, req ProviderTurnRequest) map[stri
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "assistant":
+			// Strip any replay item "id" fields and filter unsigned/cut-off reasoning items!
+			// OpenAI /v1/responses strictly requires "summary": [] on replayed reasoning input items.
 			for _, rb := range m.ReasoningBlocks {
 				if rb.Encrypted != "" {
-					input = append(input, map[string]any{"type": "reasoning", "encrypted_content": rb.Encrypted})
+					input = append(input, map[string]any{"type": "reasoning", "summary": []any{}, "encrypted_content": rb.Encrypted})
 				}
 			}
 			if m.Text != "" {
-				input = append(input, map[string]any{"type": "message", "role": "assistant", "content": []map[string]any{{"type": "output_text", "text": m.Text}}})
+				input = append(input, map[string]any{
+					"type": "message", "role": "assistant",
+					"content": []map[string]any{{"type": "output_text", "text": m.Text}},
+				})
 			}
 			for _, tc := range m.ToolCalls {
 				input = append(input, map[string]any{"type": "function_call", "call_id": tc.ID, "name": tc.Name, "arguments": string(tc.Arguments)})
 			}
 		case "tool_result":
 			input = append(input, map[string]any{"type": "function_call_output", "call_id": m.ToolCallID, "output": m.Text})
+		case "system":
+			input = append(input, map[string]any{
+				"type": "message", "role": "developer",
+				"content": []map[string]any{{"type": "input_text", "text": m.Text}},
+			})
 		default:
 			parts := make([]map[string]any, 0, 1+len(m.Images))
 			if m.Text != "" || len(m.Images) == 0 {
@@ -817,8 +1724,23 @@ func buildOpenAIResponsesRequest(model string, req ProviderTurnRequest) map[stri
 		}
 	}
 	payload := map[string]any{
-		"model": model, "instructions": req.SystemPrompt, "input": input,
-		"stream": true, "prompt_cache_key": "oap-native-" + req.SessionID,
+		"model":               model,
+		"instructions":        req.SystemPrompt,
+		"input":               input,
+		"stream":              true,
+		"store":               false,
+		"parallel_tool_calls": true,
+		"prompt_cache_key":    "oap-native-" + req.SessionID,
+		"max_output_tokens":   effectiveMaxOutputTokens(req.MaxTokens, caps),
+	}
+	if effort != "off" && effort != "none" && (caps.AdaptiveThinking || effort != "") {
+		eff := effort
+		switch eff {
+		case "", "max":
+			eff = "high"
+		}
+		payload["include"] = []string{"reasoning.encrypted_content"}
+		payload["reasoning"] = map[string]any{"effort": eff}
 	}
 	if len(tools) > 0 {
 		payload["tools"] = tools
@@ -836,25 +1758,36 @@ type openAIResponseItemWire struct {
 	Content          []struct{ Type, Text string } `json:"content"`
 }
 
-func (c *ProviderClient) decodeOpenAIResponses(r io.Reader, isSSE bool, onDelta func(string)) (ProviderTurnResponse, error) {
+func (c *ProviderClient) decodeOpenAIResponses(r io.Reader, isSSE bool, onDelta func(string), onActivity func()) (ProviderTurnResponse, error) {
 	if !isSSE {
 		raw, err := readBoundedBody(r, c.canary)
 		if err != nil {
 			return ProviderTurnResponse{}, err
 		}
 		var body struct {
-			Status string                   `json:"status"`
-			Error  json.RawMessage          `json:"error"`
-			Output []openAIResponseItemWire `json:"output"`
-			Usage  *openAIUsageWire         `json:"usage"`
+			Status            string                   `json:"status"`
+			Error             json.RawMessage          `json:"error"`
+			IncompleteDetails *struct{ Reason string } `json:"incomplete_details"`
+			Output            []openAIResponseItemWire `json:"output"`
+			Usage             *openAIUsageWire         `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &body); err != nil {
 			return ProviderTurnResponse{}, security.UpstreamFailedError("malformed openai responses json")
 		}
-		if isNonNullJSON(body.Error) || body.Status == "failed" || body.Status == "incomplete" {
+		if isNonNullJSON(body.Error) || body.Status == "failed" {
+			if looksLikeContextOverflowBody(body.Error) || looksLikeContextOverflowBody(raw) {
+				return ProviderTurnResponse{}, &ProviderOverflowError{StatusCode: http.StatusRequestEntityTooLarge}
+			}
 			return ProviderTurnResponse{}, security.UpstreamFailedError("openai responses json reported failure")
 		}
-		res := ProviderTurnResponse{StopReason: body.Status}
+		isMaxTokIncomplete := body.Status == "incomplete" && body.IncompleteDetails != nil && body.IncompleteDetails.Reason == "max_output_tokens"
+		if body.Status == "incomplete" && !isMaxTokIncomplete {
+			return ProviderTurnResponse{}, security.UpstreamFailedError("openai responses json reported failure")
+		}
+		res := ProviderTurnResponse{StopReason: body.Status, IncompleteMaxTokens: isMaxTokIncomplete}
+		if isMaxTokIncomplete {
+			res.StopReason = "max_tokens"
+		}
 		var text strings.Builder
 		for _, item := range body.Output {
 			switch item.Type {
@@ -865,6 +1798,13 @@ func (c *ProviderClient) decodeOpenAIResponses(r io.Reader, isSSE bool, onDelta 
 			case "function_call":
 				args, aerr := validateToolArgs([]byte(item.Arguments))
 				if aerr != nil {
+					if isMaxTokIncomplete {
+						res.ToolCalls = append(res.ToolCalls, ToolCall{
+							ID: item.CallID, Name: item.Name, Arguments: json.RawMessage("{}"),
+							Truncated: true, TruncatedReason: "max_tokens",
+						})
+						continue
+					}
 					return ProviderTurnResponse{}, aerr
 				}
 				res.ToolCalls = append(res.ToolCalls, ToolCall{ID: item.CallID, Name: item.Name, Arguments: args})
@@ -882,11 +1822,12 @@ func (c *ProviderClient) decodeOpenAIResponses(r io.Reader, isSSE bool, onDelta 
 	}
 
 	var (
-		res      ProviderTurnResponse
-		textBuf  strings.Builder
-		gate     = newStreamingDeltaGate(c, &textBuf, &res.Redacted, onDelta)
-		fnByItem = make(map[string]*toolAccum)
-		fnOrder  []string
+		res          ProviderTurnResponse
+		textBuf      strings.Builder
+		gate         = newStreamingDeltaGate(c, &textBuf, &res.Redacted, onDelta)
+		fnByItem     = make(map[string]*toolAccum)
+		fnOrder      []string
+		sawCompleted bool
 	)
 	err := readSSEDataLines(r, c.canary, func(data []byte) error {
 		if _, fatal := c.checkChunkSecurity(data); fatal != nil {
@@ -899,19 +1840,50 @@ func (c *ProviderClient) decodeOpenAIResponses(r io.Reader, isSSE bool, onDelta 
 			Delta    string                  `json:"delta"`
 			Item     *openAIResponseItemWire `json:"item"`
 			Response *struct {
-				Status string           `json:"status"`
-				Usage  *openAIUsageWire `json:"usage"`
+				Status            string                   `json:"status"`
+				Error             json.RawMessage          `json:"error"`
+				IncompleteDetails *struct{ Reason string } `json:"incomplete_details"`
+				Usage             *openAIUsageWire         `json:"usage"`
 			} `json:"response"`
 		}
 		if !decodeJSON(data, &ev) {
 			return nil
 		}
+		if ev.Type == "ping" || ev.Type == "keepalive" || ev.Type == "" {
+			return nil
+		}
 		if isNonNullJSON(ev.Error) {
+			if looksLikeContextOverflowBody(ev.Error) {
+				return &ProviderOverflowError{StatusCode: http.StatusRequestEntityTooLarge}
+			}
 			return security.UpstreamFailedError("openai responses sse stream reported failure")
 		}
 		switch ev.Type {
-		case "error", "response.failed", "response.incomplete":
+		case "error", "response.failed":
+			if (ev.Response != nil && isNonNullJSON(ev.Response.Error) && looksLikeContextOverflowBody(ev.Response.Error)) ||
+				looksLikeContextOverflowBody(data) {
+				return &ProviderOverflowError{StatusCode: http.StatusRequestEntityTooLarge}
+			}
 			return security.UpstreamFailedError("openai responses sse stream reported failure")
+		case "response.incomplete":
+			if ev.Response != nil && ev.Response.IncompleteDetails != nil && ev.Response.IncompleteDetails.Reason == "max_output_tokens" {
+				if onActivity != nil {
+					onActivity()
+				}
+				res.StopReason = "max_tokens"
+				res.IncompleteMaxTokens = true
+				sawCompleted = true
+				if ev.Response.Usage != nil {
+					res.Usage = ev.Response.Usage.toUsage()
+				}
+				return nil
+			}
+			return security.UpstreamFailedError("openai responses sse stream reported failure")
+		}
+		if onActivity != nil {
+			onActivity()
+		}
+		switch ev.Type {
 		case "response.output_text.delta":
 			if err := gate.Push(ev.Delta); err != nil {
 				return err
@@ -949,6 +1921,7 @@ func (c *ProviderClient) decodeOpenAIResponses(r io.Reader, isSSE bool, onDelta 
 				}
 			}
 		case "response.completed":
+			sawCompleted = true
 			if ev.Response != nil {
 				res.StopReason = ev.Response.Status
 				if ev.Response.Usage != nil {
@@ -969,9 +1942,22 @@ func (c *ProviderClient) decodeOpenAIResponses(r io.Reader, isSSE bool, onDelta 
 		acc := fnByItem[key]
 		args, aerr := validateToolArgs([]byte(acc.args.String()))
 		if aerr != nil {
+			if res.IncompleteMaxTokens {
+				res.ToolCalls = append(res.ToolCalls, ToolCall{
+					ID: acc.id, Name: acc.name, Arguments: json.RawMessage("{}"),
+					Truncated: true, TruncatedReason: "max_tokens",
+				})
+				continue
+			}
 			return ProviderTurnResponse{}, aerr
 		}
 		res.ToolCalls = append(res.ToolCalls, ToolCall{ID: acc.id, Name: acc.name, Arguments: args})
+	}
+	if !sawCompleted && res.StopReason == "" {
+		return ProviderTurnResponse{}, &retryableStreamError{
+			reason: "missing_response_completed",
+			cause:  security.UpstreamFailedError("openai responses sse stream ended without completion"),
+		}
 	}
 	if res.StopReason == "" {
 		res.StopReason = "completed"
@@ -979,9 +1965,9 @@ func (c *ProviderClient) decodeOpenAIResponses(r io.Reader, isSSE bool, onDelta 
 	return res, nil
 }
 
-// --- Gemini streamGenerateContent / generateContent ---
+// --- Gemini streamGenerateContent / generateContent (with thinkingConfig) ---
 
-func buildGeminiRequest(req ProviderTurnRequest) map[string]any {
+func buildGeminiRequest(model string, caps ModelCapabilities, effort string, req ProviderTurnRequest) map[string]any {
 	contents := make([]map[string]any, 0, len(req.Messages))
 	appendCoalesced := func(role string, parts []map[string]any) {
 		if len(parts) == 0 {
@@ -1006,7 +1992,11 @@ func buildGeminiRequest(req ProviderTurnRequest) map[string]any {
 				if len(tc.Arguments) > 0 {
 					_ = json.Unmarshal(tc.Arguments, &args)
 				}
-				parts = append(parts, map[string]any{"functionCall": map[string]any{"name": tc.Name, "args": args}})
+				part := map[string]any{"functionCall": map[string]any{"name": tc.Name, "args": args}}
+				if tc.ThoughtSignature != "" {
+					part["thoughtSignature"] = tc.ThoughtSignature
+				}
+				parts = append(parts, part)
 			}
 			appendCoalesced("model", parts)
 		case "tool_result":
@@ -1027,9 +2017,49 @@ func buildGeminiRequest(req ProviderTurnRequest) map[string]any {
 			appendCoalesced("user", parts)
 		}
 	}
+
+	genCfg := map[string]any{
+		"maxOutputTokens": effectiveMaxOutputTokens(req.MaxTokens, caps),
+	}
+	slug := normalizeModelSlug(model)
+	isGemini34 := strings.HasPrefix(slug, "gemini-3") || strings.HasPrefix(slug, "gemini-4")
+	switch effort {
+	case "off", "none":
+		// Gemini 2.5 Pro, Gemini 3/4, and non-thinking models (e.g. gemini-2.0-flash, gemini-1.5-*)
+		// reject thinkingBudget: 0 with HTTP 400; only emit on Gemini 2.5 Flash/Lite.
+		if caps.AdaptiveThinking && !isGemini34 && !strings.HasPrefix(slug, "gemini-2.5-pro") {
+			genCfg["thinkingConfig"] = map[string]any{"thinkingBudget": 0}
+		}
+	default:
+		if caps.AdaptiveThinking || effort != "" {
+			tc := map[string]any{"includeThoughts": true}
+			if isGemini34 {
+				lvl := strings.ToUpper(effort)
+				switch lvl {
+				case "", "MAX":
+					lvl = "HIGH"
+				}
+				tc["thinkingLevel"] = lvl
+			} else {
+				budget := 8192
+				switch effort {
+				case "low":
+					budget = 2048
+				case "medium":
+					budget = 8192
+				case "high", "max":
+					budget = 16384
+				}
+				tc["thinkingBudget"] = budget
+			}
+			genCfg["thinkingConfig"] = tc
+		}
+	}
+
 	payload := map[string]any{
 		"systemInstruction": map[string]any{"parts": []map[string]any{{"text": req.SystemPrompt}}},
 		"contents":          contents,
+		"generationConfig":  genCfg,
 	}
 	if len(req.Tools) > 0 {
 		decls := make([]map[string]any, 0, len(req.Tools))
@@ -1041,11 +2071,10 @@ func buildGeminiRequest(req ProviderTurnRequest) map[string]any {
 	return payload
 }
 
-func (c *ProviderClient) decodeGemini(r io.Reader, isSSE bool, onDelta func(string)) (ProviderTurnResponse, error) {
+func (c *ProviderClient) decodeGemini(r io.Reader, isSSE bool, onDelta func(string), onActivity func()) (ProviderTurnResponse, error) {
 	var (
 		res     ProviderTurnResponse
 		textBuf strings.Builder
-		callSeq int
 	)
 	if !isSSE {
 		raw, err := readBoundedBody(r, c.canary)
@@ -1053,13 +2082,14 @@ func (c *ProviderClient) decodeGemini(r io.Reader, isSSE bool, onDelta func(stri
 			return ProviderTurnResponse{}, err
 		}
 		gate := newStreamingDeltaGate(c, &textBuf, &res.Redacted, nil)
-		if err := mergeGeminiChunk(raw, true, &res, gate, &callSeq); err != nil {
+		if err := mergeGeminiChunk(raw, true, &res, gate, &c.nextSynthCallID, nil); err != nil {
 			return ProviderTurnResponse{}, err
 		}
 		if err := gate.Flush(); err != nil {
 			return ProviderTurnResponse{}, err
 		}
 		res.AssistantText = textBuf.String()
+		res.IncompleteMaxTokens = res.StopReason == "MAX_TOKENS"
 		return res, nil
 	}
 	gate := newStreamingDeltaGate(c, &textBuf, &res.Redacted, onDelta)
@@ -1067,7 +2097,7 @@ func (c *ProviderClient) decodeGemini(r io.Reader, isSSE bool, onDelta func(stri
 		if _, fatal := c.checkChunkSecurity(data); fatal != nil {
 			return fatal
 		}
-		return mergeGeminiChunk(data, false, &res, gate, &callSeq)
+		return mergeGeminiChunk(data, false, &res, gate, &c.nextSynthCallID, onActivity)
 	})
 	if err != nil {
 		return ProviderTurnResponse{}, err
@@ -1076,22 +2106,27 @@ func (c *ProviderClient) decodeGemini(r io.Reader, isSSE bool, onDelta func(stri
 		return ProviderTurnResponse{}, err
 	}
 	res.AssistantText = textBuf.String()
+	res.IncompleteMaxTokens = res.StopReason == "MAX_TOKENS"
 	if res.StopReason == "" {
-		res.StopReason = "STOP"
+		return ProviderTurnResponse{}, &retryableStreamError{
+			reason: "missing_finish_reason",
+			cause:  security.UpstreamFailedError("gemini sse stream ended without finishReason"),
+		}
 	}
 	return res, nil
 }
 
-func mergeGeminiChunk(raw []byte, strictJSON bool, res *ProviderTurnResponse, gate *streamingDeltaGate, callSeq *int) error {
+func mergeGeminiChunk(raw []byte, strictJSON bool, res *ProviderTurnResponse, gate *streamingDeltaGate, callSeq *atomic.Int64, onActivity func()) error {
 	var chunk struct {
 		Error      json.RawMessage `json:"error"`
 		Candidates []struct {
 			FinishReason string `json:"finishReason"`
 			Content      struct {
 				Parts []struct {
-					Text         string `json:"text"`
-					Thought      bool   `json:"thought"`
-					FunctionCall *struct {
+					Text             string `json:"text"`
+					Thought          bool   `json:"thought"`
+					ThoughtSignature string `json:"thoughtSignature"`
+					FunctionCall     *struct {
 						Name string          `json:"name"`
 						Args json.RawMessage `json:"args"`
 					} `json:"functionCall"`
@@ -1112,7 +2147,13 @@ func mergeGeminiChunk(raw []byte, strictJSON bool, res *ProviderTurnResponse, ga
 		return nil
 	}
 	if isNonNullJSON(chunk.Error) {
+		if looksLikeContextOverflowBody(chunk.Error) {
+			return &ProviderOverflowError{StatusCode: http.StatusRequestEntityTooLarge}
+		}
 		return security.UpstreamFailedError("gemini stream reported error")
+	}
+	if onActivity != nil && (len(chunk.Candidates) > 0 || chunk.UsageMetadata != nil) {
+		onActivity()
 	}
 	for _, cand := range chunk.Candidates {
 		if cand.FinishReason != "" {
@@ -1133,9 +2174,12 @@ func mergeGeminiChunk(raw []byte, strictJSON bool, res *ProviderTurnResponse, ga
 				if aerr != nil {
 					return aerr
 				}
-				*callSeq++
+				seq := callSeq.Add(1)
 				res.ToolCalls = append(res.ToolCalls, ToolCall{
-					ID: fmt.Sprintf("gem-call-%d", *callSeq), Name: p.FunctionCall.Name, Arguments: args,
+					ID:               fmt.Sprintf("gem-call-%d", seq),
+					Name:             p.FunctionCall.Name,
+					Arguments:        args,
+					ThoughtSignature: p.ThoughtSignature,
 				})
 			}
 		}
@@ -1150,12 +2194,15 @@ func mergeGeminiChunk(raw []byte, strictJSON bool, res *ProviderTurnResponse, ga
 
 // --- OpenAI-Compat /v1/chat/completions (Bedrock/Vertex/OpenRouter/vLLM) ---
 
-func buildOpenAICompatRequest(model string, req ProviderTurnRequest) map[string]any {
+func buildOpenAICompatRequest(model string, caps ModelCapabilities, req ProviderTurnRequest) map[string]any {
 	msgs := make([]map[string]any, 0, len(req.Messages)+1)
 	msgs = append(msgs, map[string]any{"role": "system", "content": req.SystemPrompt})
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "assistant":
+			if m.Text == "" && len(m.ToolCalls) == 0 {
+				continue
+			}
 			msg := map[string]any{"role": "assistant"}
 			if m.Text != "" {
 				msg["content"] = m.Text
@@ -1189,7 +2236,10 @@ func buildOpenAICompatRequest(model string, req ProviderTurnRequest) map[string]
 		}
 	}
 	payload := map[string]any{
-		"model": model, "messages": msgs, "stream": true,
+		"model":          model,
+		"messages":       msgs,
+		"max_tokens":     effectiveMaxOutputTokens(req.MaxTokens, caps),
+		"stream":         true,
 		"stream_options": map[string]bool{"include_usage": true},
 	}
 	if len(req.Tools) > 0 {
@@ -1214,7 +2264,7 @@ type compatToolCallWire struct {
 	} `json:"function"`
 }
 
-func (c *ProviderClient) decodeOpenAICompat(r io.Reader, isSSE bool, onDelta func(string)) (ProviderTurnResponse, error) {
+func (c *ProviderClient) decodeOpenAICompat(r io.Reader, isSSE bool, onDelta func(string), onActivity func()) (ProviderTurnResponse, error) {
 	if !isSSE {
 		raw, err := readBoundedBody(r, c.canary)
 		if err != nil {
@@ -1235,19 +2285,31 @@ func (c *ProviderClient) decodeOpenAICompat(r io.Reader, isSSE bool, onDelta fun
 			return ProviderTurnResponse{}, security.UpstreamFailedError("malformed openai-compat json response")
 		}
 		if isNonNullJSON(body.Error) {
+			if looksLikeContextOverflowBody(body.Error) {
+				return ProviderTurnResponse{}, &ProviderOverflowError{StatusCode: http.StatusRequestEntityTooLarge}
+			}
 			return ProviderTurnResponse{}, security.UpstreamFailedError("openai-compat json response reported error")
 		}
 		var res ProviderTurnResponse
 		if len(body.Choices) > 0 {
 			ch := body.Choices[0]
 			res.StopReason = ch.FinishReason
+			res.IncompleteMaxTokens = ch.FinishReason == "length"
 			res.AssistantText = ch.Message.Content
-			for i, tc := range ch.Message.ToolCalls {
+			for _, tc := range ch.Message.ToolCalls {
 				args, aerr := validateToolArgs([]byte(tc.Function.Arguments))
 				if aerr != nil {
+					if ch.FinishReason == "length" {
+						id := firstNonEmpty(tc.ID, fmt.Sprintf("compat-call-%d", c.nextSynthCallID.Add(1)))
+						res.ToolCalls = append(res.ToolCalls, ToolCall{
+							ID: id, Name: tc.Function.Name, Arguments: json.RawMessage("{}"),
+							Truncated: true, TruncatedReason: "max_tokens",
+						})
+						continue
+					}
 					return ProviderTurnResponse{}, aerr
 				}
-				id := firstNonEmpty(tc.ID, fmt.Sprintf("compat-call-%d", i+1))
+				id := firstNonEmpty(tc.ID, fmt.Sprintf("compat-call-%d", c.nextSynthCallID.Add(1)))
 				res.ToolCalls = append(res.ToolCalls, ToolCall{ID: id, Name: tc.Function.Name, Arguments: args})
 			}
 		}
@@ -1258,14 +2320,16 @@ func (c *ProviderClient) decodeOpenAICompat(r io.Reader, isSSE bool, onDelta fun
 	}
 
 	var (
-		res     ProviderTurnResponse
-		textBuf strings.Builder
-		gate    = newStreamingDeltaGate(c, &textBuf, &res.Redacted, onDelta)
-		tcByIdx = make(map[int]*toolAccum)
-		tcOrder []int
+		res             ProviderTurnResponse
+		textBuf         strings.Builder
+		gate            = newStreamingDeltaGate(c, &textBuf, &res.Redacted, onDelta)
+		tcByIdx         = make(map[int]*toolAccum)
+		tcOrder         []int
+		sawDoneOrFinish bool
 	)
 	err := readSSEDataLines(r, c.canary, func(data []byte) error {
 		if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+			sawDoneOrFinish = true
 			return nil
 		}
 		if _, fatal := c.checkChunkSecurity(data); fatal != nil {
@@ -1286,11 +2350,18 @@ func (c *ProviderClient) decodeOpenAICompat(r io.Reader, isSSE bool, onDelta fun
 			return nil
 		}
 		if isNonNullJSON(ev.Error) {
+			if looksLikeContextOverflowBody(ev.Error) {
+				return &ProviderOverflowError{StatusCode: http.StatusRequestEntityTooLarge}
+			}
 			return security.UpstreamFailedError("openai-compat sse stream reported error")
+		}
+		if onActivity != nil && (len(ev.Choices) > 0 || ev.Usage != nil) {
+			onActivity()
 		}
 		for _, ch := range ev.Choices {
 			if ch.FinishReason != "" {
 				res.StopReason = ch.FinishReason
+				sawDoneOrFinish = true
 			}
 			if ch.Delta.Content != "" {
 				if err := gate.Push(ch.Delta.Content); err != nil {
@@ -1327,18 +2398,32 @@ func (c *ProviderClient) decodeOpenAICompat(r io.Reader, isSSE bool, onDelta fun
 		return ProviderTurnResponse{}, err
 	}
 	res.AssistantText = textBuf.String()
+	res.IncompleteMaxTokens = res.StopReason == "length"
 	sort.Ints(tcOrder)
 	for _, idx := range tcOrder {
 		acc := tcByIdx[idx]
 		args, aerr := validateToolArgs([]byte(acc.args.String()))
 		if aerr != nil {
+			if res.IncompleteMaxTokens {
+				res.ToolCalls = append(res.ToolCalls, ToolCall{
+					ID: firstNonEmpty(acc.id, fmt.Sprintf("compat-call-%d", c.nextSynthCallID.Add(1))), Name: acc.name,
+					Arguments: json.RawMessage("{}"), Truncated: true, TruncatedReason: "max_tokens",
+				})
+				continue
+			}
 			return ProviderTurnResponse{}, aerr
 		}
 		res.ToolCalls = append(res.ToolCalls, ToolCall{
-			ID:        firstNonEmpty(acc.id, fmt.Sprintf("compat-call-%d", idx+1)),
+			ID:        firstNonEmpty(acc.id, fmt.Sprintf("compat-call-%d", c.nextSynthCallID.Add(1))),
 			Name:      acc.name,
 			Arguments: args,
 		})
+	}
+	if !sawDoneOrFinish && res.StopReason == "" {
+		return ProviderTurnResponse{}, &retryableStreamError{
+			reason: "missing_finish_reason",
+			cause:  security.UpstreamFailedError("openai-compat sse stream ended prematurely without finish_reason or [DONE]"),
+		}
 	}
 	if res.StopReason == "" {
 		res.StopReason = "stop"
@@ -1357,7 +2442,9 @@ type toolAccum struct {
 type streamingDeltaGate struct {
 	client       *ProviderClient
 	buf          *strings.Builder
+	blockBuf     *strings.Builder
 	redacted     *bool
+	redactions   int
 	onDelta      func(string)
 	pending      string
 	canaryTail   string
@@ -1373,9 +2460,19 @@ func (g *streamingDeltaGate) emit(chunk string) {
 		return
 	}
 	g.buf.WriteString(chunk)
+	if g.blockBuf != nil {
+		g.blockBuf.WriteString(chunk)
+	}
 	if g.onDelta != nil {
 		g.onDelta(chunk)
 	}
+}
+
+func (g *streamingDeltaGate) endBlock() error {
+	err := g.Flush()
+	g.suppressLine = false
+	g.blockBuf = nil
+	return err
 }
 
 func (g *streamingDeltaGate) Push(chunk string) error {
@@ -1413,6 +2510,7 @@ func (g *streamingDeltaGate) Push(chunk string) error {
 	}
 	if red {
 		*g.redacted = true
+		g.redactions++
 		lines := strings.Split(g.pending, "\n")
 		out := make([]string, 0, len(lines))
 		anyRedacted := false
@@ -1472,6 +2570,7 @@ func (g *streamingDeltaGate) Flush() error {
 	}
 	if red {
 		*g.redacted = true
+		g.redactions++
 		g.emit(redactLines(g.pending, g.client.backstop, g.client.spec.APIKey))
 	} else {
 		g.emit(g.pending)
@@ -1518,36 +2617,49 @@ func readSSEDataLines(r io.Reader, canary *security.Canary, onData func([]byte) 
 		}
 		return onData(payload)
 	}
+	scanBufferedCanary := func(extra []byte) error {
+		if canary == nil {
+			return nil
+		}
+		if dataBuf.Len() > 0 {
+			if cerr := canary.Scan(dataBuf.Bytes()); cerr != nil {
+				return cerr
+			}
+		}
+		if len(extra) > 0 {
+			if cerr := canary.Scan(extra); cerr != nil {
+				return cerr
+			}
+		}
+		return nil
+	}
 	for {
 		line, err := br.ReadSlice('\n')
 		if lr.N <= 0 {
-			if canary != nil {
-				if cerr := canary.Scan(line); cerr != nil {
-					return cerr
-				}
+			if cerr := scanBufferedCanary(line); cerr != nil {
+				return cerr
 			}
 			return security.UpstreamFailedError("provider sse stream exceeded maximum size")
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
-			if canary != nil {
-				if cerr := canary.Scan(line); cerr != nil {
-					return cerr
-				}
+			if cerr := scanBufferedCanary(line); cerr != nil {
+				return cerr
 			}
 			return security.UpstreamFailedError("provider sse line exceeded maximum size")
 		}
 		trimmed := bytes.TrimRight(line, "\r\n")
-		if len(trimmed) == 0 {
+		switch {
+		case len(trimmed) == 0:
 			if ferr := flush(); ferr != nil {
 				return ferr
 			}
-		} else if bytes.HasPrefix(trimmed, []byte("data:")) {
+		case bytes.HasPrefix(trimmed, []byte(":")):
+			// SSE comment / keepalive ping line — intentionally ignored by stall watchdog.
+		case bytes.HasPrefix(trimmed, []byte("data:")):
 			val := bytes.TrimSpace(trimmed[len("data:"):])
 			if dataBuf.Len()+len(val)+1 > maxSSELineBytes {
-				if canary != nil {
-					if cerr := canary.Scan(val); cerr != nil {
-						return cerr
-					}
+				if cerr := scanBufferedCanary(val); cerr != nil {
+					return cerr
 				}
 				return security.UpstreamFailedError("provider sse event exceeded maximum size")
 			}
@@ -1560,23 +2672,32 @@ func readSSEDataLines(r io.Reader, canary *security.Canary, onData func([]byte) 
 			if errors.Is(err, io.EOF) {
 				return flush()
 			}
-			return security.UpstreamFailedError("provider sse stream interrupted")
+			if cerr := scanBufferedCanary(line); cerr != nil {
+				return cerr
+			}
+			return &retryableStreamError{
+				reason: "sse_read_interrupted",
+				cause:  security.UpstreamFailedError("provider sse stream interrupted"),
+			}
 		}
 	}
 }
 
 func readBoundedBody(r io.Reader, canary *security.Canary) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, maxProviderResponseBytes+1))
-	if err != nil {
-		return nil, security.UpstreamFailedError("cannot read provider response body")
-	}
-	if len(raw) > maxProviderResponseBytes {
-		return nil, security.UpstreamFailedError("provider response exceeded size limit")
-	}
-	if canary != nil {
+	if canary != nil && len(raw) > 0 {
 		if cerr := canary.Scan(raw); cerr != nil {
 			return nil, cerr
 		}
+	}
+	if err != nil {
+		return nil, &retryableStreamError{
+			reason: "body_read_error",
+			cause:  security.UpstreamFailedError("cannot read provider response body"),
+		}
+	}
+	if len(raw) > maxProviderResponseBytes {
+		return nil, security.UpstreamFailedError("provider response exceeded size limit")
 	}
 	return raw, nil
 }

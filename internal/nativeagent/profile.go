@@ -23,16 +23,17 @@ type ToolDef struct {
 	InputSchema map[string]any `json:"input_schema"`
 }
 
-// ResolveProfile selects frontier or assisted based on explicit profile override or model
-// capability tier (implementing the capability-conditioned profile boundary).
-func ResolveProfile(requested domain.NativeProfile, model string) domain.NativeProfile {
+// ResolveProfile selects frontier or assisted based on explicit profile override or the
+// embedded declarative model capability catalog (with optional caller overrides).
+func ResolveProfile(requested domain.NativeProfile, model string, overrides ...map[string]ModelCapabilities) domain.NativeProfile {
 	switch requested {
 	case domain.NativeProfileFrontier:
 		return domain.NativeProfileFrontier
 	case domain.NativeProfileAssisted:
 		return domain.NativeProfileAssisted
 	case "", domain.NativeProfileAuto:
-		if isFrontierModel(model) {
+		caps := LookupModelCapabilities(model, overrides...)
+		if strings.EqualFold(strings.TrimSpace(caps.Tier), "frontier") {
 			return domain.NativeProfileFrontier
 		}
 		return domain.NativeProfileAssisted
@@ -41,58 +42,17 @@ func ResolveProfile(requested domain.NativeProfile, model string) domain.NativeP
 	}
 }
 
-func isFrontierModel(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	if m == "" {
-		return false
+// DefaultContextWindow returns the context window budget for a model/profile pair
+// derived from the declarative model capability catalog.
+func DefaultContextWindow(profile domain.NativeProfile, model string, overrides ...map[string]ModelCapabilities) int {
+	caps := LookupModelCapabilities(model, overrides...)
+	if caps.ContextWindow > 0 {
+		return caps.ContextWindow
 	}
-	// Strip optional provider prefix (e.g. "anthropic/claude-opus-4-6" or "openai/gpt-5.2").
-	if idx := strings.LastIndexByte(m, '/'); idx >= 0 && idx+1 < len(m) {
-		m = m[idx+1:]
-	}
-	// Tokenize on separators so e.g. "gemini" never false-matches the lower-tier token "mini".
-	tokens := strings.FieldsFunc(m, func(r rune) bool {
-		return r == '-' || r == '_' || r == '.' || r == ':'
-	})
-	lowerTierTokens := map[string]bool{
-		"haiku": true, "mini": true, "nano": true, "flash": true, "lite": true,
-		"small": true, "tiny": true, "micro": true,
-		"7b": true, "8b": true, "9b": true, "12b": true, "14b": true, "24b": true, "32b": true,
-		"llama": true, "qwen": true, "qwen2": true, "mistral": true, "gemma": true,
-	}
-	for _, tok := range tokens {
-		if lowerTierTokens[tok] {
-			return false
-		}
-	}
-	if strings.HasPrefix(m, "claude-3") || strings.HasPrefix(m, "gpt-3.5") || strings.HasPrefix(m, "gpt-4o-mini") {
-		return false
-	}
-	for _, frontierPrefix := range []string{
-		"claude-opus-4", "claude-sonnet-4", "claude-opus-5", "claude-sonnet-5", "claude-4", "claude-5",
-		"gpt-5", "gpt-6", "o3", "o4", "codex",
-		"gemini-2.5-pro", "gemini-3",
-	} {
-		if strings.HasPrefix(m, frontierPrefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// DefaultContextWindow returns the context window budget for a model/profile pair.
-func DefaultContextWindow(profile domain.NativeProfile, model string) int {
-	m := strings.ToLower(strings.TrimSpace(model))
-	switch {
-	case strings.Contains(m, "gemini-2.5"), strings.Contains(m, "gemini-3"):
-		return 1_000_000
-	case strings.Contains(m, "gpt-5"), strings.Contains(m, "gpt-6"):
-		return 256_000
-	case profile == domain.NativeProfileFrontier:
+	if profile == domain.NativeProfileFrontier {
 		return defaultFrontierContextWindow
-	default:
-		return defaultAssistedContextWindow
 	}
+	return defaultAssistedContextWindow
 }
 
 // BuildSystemPrompt returns a strictly static, append-only-safe system prompt whose top
@@ -119,19 +79,23 @@ func BuildSystemPrompt(profile domain.NativeProfile, hasMCP, readOnly bool) stri
 const frontierReadOnlyPrompt = `You are a read-only code review agent operating inside an isolated, credential-free workspace managed by Open Agent Platform (oap).
 
 Tools:
-1. read(path, offset?, limit?): Read numbered lines from files inside the workspace without modifying anything.
+1. read(path, offset?, limit?): Read numbered lines and a 4-hex Hashline v2 tag [PATH#TAG] from files inside the workspace without modifying anything.
 2. context_edit(ops): Append non-destructive omit/replace projection edits targeting earlier [entry_id=...] observations without mutating immutable host SQLite history.
+3. view_image(path, caption?): Attach a workspace PNG/JPEG/WebP image at the conversation tail for visual inspection.
+4. view_media(path, goal): Summarize a workspace image or media asset in an isolated host-side vision context.
 
 Inspect the diff and code carefully. Report real defects on separate lines prefixed with 'FINDING: ', or reply with 'VERDICT: CLEAN' when zero defects remain.`
 
 const assistedReadOnlyPrompt = `You are a read-only code review agent operating inside an isolated, credential-free workspace managed by Open Agent Platform (oap).
 
 Tools:
-1. read(path, offset?, limit?): Read numbered lines from files inside the workspace without modifying anything.
+1. read(path, offset?, limit?): Read numbered lines and a 4-hex Hashline v2 tag [PATH#TAG] from files inside the workspace without modifying anything.
+2. view_image(path, caption?): Attach a workspace PNG/JPEG/WebP image at the conversation tail for visual inspection.
+3. view_media(path, goal): Summarize a workspace image or media asset in an isolated host-side vision context.
 
 Inspect the diff and code carefully. Report real defects on separate lines prefixed with 'FINDING: ', or reply with 'VERDICT: CLEAN' when zero defects remain.`
 
-// Purely descriptive ~220-word static frontier prompt (FreeHand x Pi synthesis).
+// Purely descriptive static frontier prompt (~230 words, cache-stable).
 const frontierBasePrompt = `You are a software engineering agent operating inside an isolated, credential-free workspace managed by Open Agent Platform (oap).
 
 Environment and boundaries:
@@ -139,12 +103,14 @@ Environment and boundaries:
 - All file modifications live inside the current working directory. Independent host verification runs after your turn completes.
 
 Tools:
-1. bash(command, timeout_s?): Run any POSIX shell command in the workspace. Choose timeout_s according to the workload (default 120s, bounded by host policy). Outputs larger than 32 KiB keep the head and tail inline and save the full log under /tmp/oap-out/<call_id>.log so you can inspect slices selectively.
-2. context_edit(ops): Manage your active context window without altering immutable host audit logs. Pass ops entries of {"op": "omit"|"replace", "entry_id": "...", "summary": "..."} referencing earlier [entry_id=...] observations to drop noisy outputs or condense completed investigations into brief summaries.
+1. bash(command, timeout_s?): Run bash commands (bash --noprofile --norc -c, falling back to sh -c) in the workspace. Choose timeout_s according to the workload (default 120s, bounded by host policy). For background jobs that should keep running, detach and redirect output so pipes close: nohup CMD > LOG 2>&1 &. Outputs over 32 KiB keep head+tail inline and save a head+tail bounded log under /tmp/oap-out/<call_id>.log.
+2. context_edit(ops): Manage your active context window without altering immutable host audit logs. Pass ops entries of {"op": "omit"|"replace", "entry_id": "...", "summary": "..."} referencing earlier [entry_id=...] observations.
+3. view_image(path, caption?): Attach a workspace PNG/JPEG/WebP image at the conversation tail (cache-preserving append_view).
+4. view_media(path, goal): Distill a workspace image in a separate host-side vision context without bloating the main transcript.
 
 Telemetry:
-- Each observation ends with a single live meter line: [oap] turn N | ctx X/Y (Z% cached) | $cost | elapsed | diff +A/-D | verify: <status>.
-- Use the meter to pace context size, cache hit rate, and verification status. Produce clean, minimal, verified changes and state concrete evidence when finished.`
+- Once per turn the harness appends a single live meter line: [oap] turn N | ctx X/Y (Z% cached) | $cost | elapsed | diff +A/-D | verify: <status>.
+- Produce clean, minimal, verified changes and state concrete evidence when finished.`
 
 // Concise static structural prompt for assisted profile (mid/lower-tier/open-weights models).
 const assistedBasePrompt = `You are a software engineering agent working inside an isolated, credential-free workspace managed by Open Agent Platform (oap).
@@ -154,16 +120,18 @@ Environment:
 - Never attempt to access paths outside the working directory or modify .git or .mcp.json files.
 
 Tools:
-1. read(path, offset?, limit?): Read numbered lines from a file inside the workspace.
+1. read(path, offset?, limit?): Read numbered lines plus a 4-hex Hashline v2 file tag [PATH#TAG] from a workspace file.
 2. write(path, content): Atomically create or replace a file inside the workspace.
-3. apply_patch(patch): Apply a unified diff patch (--- a/path, +++ b/path, @@ hunks) atomically across one or more workspace files.
-4. bash(command, timeout_s?): Run build, test, search, or inspection commands in the workspace (default timeout 120s, policy-capped; outputs over 32 KiB spill full logs to /tmp/oap-out/<call_id>.log).
+3. edit(script | path+edits): Apply Hashline v2 edits ([PATH#TAG] with PUT N.=M:, PUT <N:, PUT >N:, CUT N.=M [@reg], PUT @reg, REM N.=M) OR multi-edit replacements (path + edits:[{old_text,new_text}]) with exact-to-fuzzy line-widening fallback and BOM/CRLF preservation.
+4. apply_patch(patch): Apply a unified diff patch (--- a/path, +++ b/path, @@ hunks) atomically with offset/fuzzy fallback across workspace files.
+5. bash(command, timeout_s?): Run build, test, or inspection commands (bash --noprofile --norc -c). Detach long-running jobs with: nohup CMD > LOG 2>&1 &.
+6. view_image(path, caption?) / view_media(path, goal): Inspect or distill workspace PNG/JPEG/WebP images safely.
 
 Workflow:
-- Inspect relevant files with read or bash before editing.
-- Prefer surgical apply_patch edits for existing files and write for new files.
+- Inspect relevant files with read first (recording the [PATH#TAG] and line numbers).
+- Prefer surgical edit (Hashline v2 or multi-edit) or apply_patch for existing files and write for new files.
 - Run targeted local checks via bash to confirm changes compile and pass tests.
-- Monitor the trailing [oap] turn meter for context usage, diff size, and verification status. Older history auto-compacts cleanly near context capacity.`
+- Monitor the trailing once-per-turn [oap] meter for context usage, diff size, and verification status.`
 
 const mcpBridgeNote = `Deferred MCP bridge:
 - Host-allowlisted MCP tools are available on demand via shell commands so tool schemas do not bloat context:
@@ -171,18 +139,18 @@ const mcpBridgeNote = `Deferred MCP bridge:
   oap-mcp call <server> <tool> '<json-args>'`
 
 // ToolDefsForProfile returns the deterministic static tool schema list for profile.
-// frontier exposes exactly 2 tools (bash, context_edit); assisted exposes the 4 Pi-style
-// tools (read, write, apply_patch, bash). In read-only review mode mutating tools are omitted.
+// Frontier exposes [bash, context_edit, view_image, view_media]; assisted exposes
+// [read, write, edit, apply_patch, bash, view_image, view_media]. Read-only omits mutations.
 func ToolDefsForProfile(profile domain.NativeProfile, readOnly bool) []ToolDef {
 	bashTool := ToolDef{
 		Name:        "bash",
-		Description: "Execute a shell command in the isolated workspace with optional timeout_s (bounded by host policy). Large outputs (>32 KiB) keep head+tail inline and save full output to /tmp/oap-out/<call_id>.log.",
+		Description: "Execute a bash command (bash --noprofile --norc -c; fallback sh -c) in the isolated workspace with optional timeout_s (bounded by host policy). For background jobs that should keep running, detach and close pipes: nohup CMD > LOG 2>&1 & then inspect LOG later. Outputs >32 KiB keep head+tail inline and save a bounded head+tail log to /tmp/oap-out/<call_id>.log.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"command": map[string]any{
 					"type":        "string",
-					"description": "POSIX shell command to execute in the workspace.",
+					"description": "Bash command to execute in the workspace. Detach background jobs with: nohup CMD > LOG 2>&1 &.",
 				},
 				"timeout_s": map[string]any{
 					"type":        "integer",
@@ -227,7 +195,7 @@ func ToolDefsForProfile(profile domain.NativeProfile, readOnly bool) []ToolDef {
 
 	readTool := ToolDef{
 		Name:        "read",
-		Description: "Read numbered lines from a file strictly inside the workspace.",
+		Description: "Read numbered lines plus the 4-hex Hashline v2 tag [PATH#TAG] from a file strictly inside the workspace.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -267,9 +235,39 @@ func ToolDefsForProfile(profile domain.NativeProfile, readOnly bool) []ToolDef {
 		},
 	}
 
+	editTool := ToolDef{
+		Name:        "edit",
+		Description: "Edit workspace files using Hashline v2 script ([PATH#TAG] with PUT N.=M:, PUT <N:, PUT >N:, PUT >$:, CUT N.=M [@reg], PUT @reg, REM N.=M) OR multi-edit fallback (path + edits:[{old_text, new_text}]) with exact-to-fuzzy line-widening and BOM/CRLF preservation.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"script": map[string]any{
+					"type":        "string",
+					"description": "Hashline v2 edit script starting with [PATH#TAG] sections.",
+				},
+				"path": map[string]any{
+					"type":        "string",
+					"description": "Workspace-relative file path for multi-edit fallback mode.",
+				},
+				"edits": map[string]any{
+					"type":        "array",
+					"description": "List of {old_text, new_text} replacements for multi-edit fallback mode.",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"old_text": map[string]any{"type": "string"},
+							"new_text": map[string]any{"type": "string"},
+						},
+						"required": []string{"old_text", "new_text"},
+					},
+				},
+			},
+		},
+	}
+
 	applyPatchTool := ToolDef{
 		Name:        "apply_patch",
-		Description: "Apply a unified diff patch atomically across one or more files strictly inside the workspace.",
+		Description: "Apply a unified diff patch atomically across one or more files strictly inside the workspace with offset and fuzzy fallback.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -282,21 +280,59 @@ func ToolDefsForProfile(profile domain.NativeProfile, readOnly bool) []ToolDef {
 		},
 	}
 
+	viewImageTool := ToolDef{
+		Name:        "view_image",
+		Description: "Attach a workdir-confined PNG, JPEG, or WebP image (verified by binary framing) at the conversation tail so you can inspect it on the next turn without busting the cached prefix.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path": map[string]any{
+					"type":        "string",
+					"description": "Workspace-relative path to a PNG, JPEG, or WebP image.",
+				},
+				"caption": map[string]any{
+					"type":        "string",
+					"description": "Optional brief caption describing what is being inspected.",
+				},
+			},
+			"required": []string{"path"},
+		},
+	}
+
+	viewMediaTool := ToolDef{
+		Name:        "view_media",
+		Description: "Inspect a workdir-confined image or visual artifact in a separate host-side vision context and return a concise distilled answer for goal.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path": map[string]any{
+					"type":        "string",
+					"description": "Workspace-relative path to a PNG, JPEG, or WebP image.",
+				},
+				"goal": map[string]any{
+					"type":        "string",
+					"description": "Specific visual question or detail to extract from the image.",
+				},
+			},
+			"required": []string{"path", "goal"},
+		},
+	}
+
 	switch profile {
 	case domain.NativeProfileFrontier:
 		if readOnly {
-			return []ToolDef{readTool, contextEditTool}
+			return []ToolDef{readTool, contextEditTool, viewImageTool, viewMediaTool}
 		}
-		return []ToolDef{bashTool, contextEditTool}
+		return []ToolDef{bashTool, contextEditTool, viewImageTool, viewMediaTool}
 	case domain.NativeProfileAuto, domain.NativeProfileAssisted:
 		if readOnly {
-			return []ToolDef{readTool}
+			return []ToolDef{readTool, viewImageTool, viewMediaTool}
 		}
-		return []ToolDef{readTool, writeTool, applyPatchTool, bashTool}
+		return []ToolDef{readTool, writeTool, editTool, applyPatchTool, bashTool, viewImageTool, viewMediaTool}
 	default:
 		if readOnly {
-			return []ToolDef{readTool}
+			return []ToolDef{readTool, viewImageTool, viewMediaTool}
 		}
-		return []ToolDef{readTool, writeTool, applyPatchTool, bashTool}
+		return []ToolDef{readTool, writeTool, editTool, applyPatchTool, bashTool, viewImageTool, viewMediaTool}
 	}
 }

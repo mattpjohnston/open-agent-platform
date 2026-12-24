@@ -673,3 +673,239 @@ func TestCraftEngineNativeReadOnlyReviewInVaultSandbox(t *testing.T) {
 		t.Fatal("expected --review-model gpt-5 to route to openai provider instead of primary anthropic provider")
 	}
 }
+
+func TestCraftEngineNativeLiveDiffStatTelemetryMidTurn(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestGitRepo(t, map[string]string{
+		"value.txt":         "initial\n",
+		"scripts/test-fast": "#!/bin/sh\ngrep -q '^line3$' value.txt\n",
+	})
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var (
+		step         atomic.Int32
+		sawLiveDiff  atomic.Bool
+		sawOnceMeter atomic.Int32
+	)
+	mockProv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		cur := step.Add(1)
+		if cur == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id":       "b1",
+							"function": map[string]string{"name": "bash", "arguments": `{"command":"printf 'line1\\nline2\\nline3\\n' >> value.txt"}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		for i, m := range req.Messages {
+			if i == 0 {
+				continue // skip system prompt instructions
+			}
+			s, _ := m.Content.(string)
+			if strings.HasPrefix(s, "[oap] turn ") {
+				sawOnceMeter.Add(1)
+				if strings.Contains(s, "diff +3/-0") {
+					sawLiveDiff.Store(true)
+				}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "updated value.txt"},
+			}},
+		})
+	}))
+	defer mockProv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "oap.yaml")
+	if err := os.WriteFile(cfgPath, []byte("providers:\n  mockprov:\n    kind: openai-compat\n    base_url: "+mockProv.URL+"\n    allow_empty_key: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proxyDir, err := os.MkdirTemp("/tmp", "oap-craft-diff-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(proxyDir) }()
+	fakeProxySock := filepath.Join(proxyDir, "proxy.sock")
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "unix", fakeProxySock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	direct := &sandbox.DirectRunner{}
+	eng := &craft.Engine{
+		Store:         st,
+		Harnesses:     craft.DefaultRegistry(st),
+		VerifyRunner:  direct,
+		SandboxRunner: direct,
+		StateDir:      t.TempDir(),
+	}
+	out, err := eng.Start(ctx, craft.StartRequest{
+		RepoDir:     repo,
+		Goal:        "append three lines to value.txt",
+		Mode:        domain.CraftTrustModeVaultSandbox,
+		HarnessName: "native",
+		Provider:    "mockprov",
+		Model:       "claude-opus-4-6",
+		ConfigPath:  cfgPath,
+		ProxySocket: fakeProxySock,
+	})
+	if err != nil {
+		t.Fatalf("native Start failed: %v", err)
+	}
+	if out.Session.Status != domain.CraftStatusCompleted || out.VerifyStatus != domain.CraftVerifyPassed {
+		t.Fatalf("expected completed+passed, got status=%s verify=%s", out.Session.Status, out.VerifyStatus)
+	}
+	if !sawLiveDiff.Load() {
+		t.Fatal("expected live DiffStatProvider in craft.Engine to inject 'diff +3/-0' into [oap] meter mid-turn")
+	}
+	if sawOnceMeter.Load() != 1 {
+		t.Fatalf("expected exactly one [oap] meter note after step 1, got %d", sawOnceMeter.Load())
+	}
+}
+
+func TestCraftEngineNativeContextEditReplacePreservesToolPairingInSQLite(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestGitRepo(t, map[string]string{"a.txt": "hello\n"})
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var step atomic.Int32
+	mockProv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role       string `json:"role"`
+				ToolCallID string `json:"tool_call_id"`
+				Content    any    `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch step.Add(1) {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id":       "tc-orig-1",
+							"function": map[string]string{"name": "bash", "arguments": `{"command":"printf verbose_output"}`},
+						}},
+					},
+				}},
+			})
+		case 2:
+			var entryID string
+			for _, m := range req.Messages {
+				if m.Role == "tool" {
+					if s, ok := m.Content.(string); ok {
+						if idx := strings.Index(s, "[entry_id="); idx >= 0 {
+							rest := s[idx+len("[entry_id="):]
+							if end := strings.IndexByte(rest, ']'); end > 0 {
+								entryID = rest[:end]
+							}
+						}
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id":       "tc-ce-2",
+							"function": map[string]string{"name": "context_edit", "arguments": `{"ops":[{"op":"replace","entry_id":"` + entryID + `","summary":"shortened output"}]}`},
+						}},
+					},
+				}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"content": "done"},
+				}},
+			})
+		}
+	}))
+	defer mockProv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "oap.yaml")
+	if err := os.WriteFile(cfgPath, []byte("providers:\n  mockprov:\n    kind: openai-compat\n    base_url: "+mockProv.URL+"\n    allow_empty_key: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proxyDir, err := os.MkdirTemp("/tmp", "oap-craft-ce-sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(proxyDir) }()
+	fakeProxySock := filepath.Join(proxyDir, "proxy.sock")
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "unix", fakeProxySock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	direct := &sandbox.DirectRunner{}
+	eng := &craft.Engine{
+		Store:         st,
+		Harnesses:     craft.DefaultRegistry(st),
+		VerifyRunner:  direct,
+		SandboxRunner: direct,
+		StateDir:      t.TempDir(),
+	}
+	out, err := eng.Start(ctx, craft.StartRequest{
+		RepoDir:     repo,
+		Goal:        "replace tool_result via context_edit and verify SQLite branch preserves tool_call_id",
+		Mode:        domain.CraftTrustModeVaultSandbox,
+		HarnessName: "native",
+		Provider:    "mockprov",
+		Model:       "claude-opus-4-6",
+		ConfigPath:  cfgPath,
+		ProxySocket: fakeProxySock,
+		SkipVerify:  true,
+	})
+	if err != nil {
+		t.Fatalf("native Start failed: %v", err)
+	}
+	branch, err := st.GetCraftBranch(ctx, out.Session.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPreserved := false
+	for _, ce := range branch {
+		if ce.Kind == domain.CraftEntryToolResult && strings.Contains(ce.PayloadJSON, "shortened output") {
+			var p struct {
+				ToolCallID string `json:"tool_call_id"`
+				ToolName   string `json:"tool_name"`
+			}
+			_ = json.Unmarshal([]byte(ce.PayloadJSON), &p)
+			if p.ToolCallID == "tc-orig-1" && p.ToolName == "bash" {
+				foundPreserved = true
+			}
+		}
+	}
+	if !foundPreserved {
+		t.Fatalf("expected engineContextEditRecorder to preserve tool_call_id/tool_name via replacement_json in SQLite branch: %+v", branch)
+	}
+}
