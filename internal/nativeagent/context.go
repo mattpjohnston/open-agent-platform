@@ -2,9 +2,15 @@ package nativeagent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,15 +23,17 @@ import (
 const (
 	maxImageAttachmentBytes = 4 << 20
 	assistedTailKeepEntries = 6
+	emergencyTailKeep       = 2
 )
 
 // ReasoningBlock carries an opaque provider-specific encrypted or signed reasoning blob.
 // Foreign blocks are automatically stripped on mid-session /model or provider switches.
 type ReasoningBlock struct {
-	Type      string `json:"type"`
-	Text      string `json:"text,omitempty"`
-	Signature string `json:"signature,omitempty"`
-	Encrypted string `json:"encrypted_content,omitempty"`
+	Type       string `json:"type"`
+	Text       string `json:"text,omitempty"`
+	Signature  string `json:"signature,omitempty"`
+	Encrypted  string `json:"encrypted_content,omitempty"`
+	BlockOrder int    `json:"block_order,omitempty"`
 }
 
 // ImageAttachment carries a validated image appended strictly at the conversation tail
@@ -34,22 +42,37 @@ type ImageAttachment struct {
 	MediaType  string `json:"media_type"`
 	DataBase64 string `json:"data_base64"`
 	Caption    string `json:"caption,omitempty"`
+	BlobSHA256 string `json:"blob_sha256,omitempty"`
+	BlobPath   string `json:"blob_path,omitempty"`
 }
 
 // ToolCall represents one model-requested tool invocation.
 type ToolCall struct {
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments"`
+	ID               string          `json:"id"`
+	Name             string          `json:"name"`
+	Arguments        json.RawMessage `json:"arguments"`
+	ThoughtSignature string          `json:"thought_signature,omitempty"`
+	BlockOrder       int             `json:"block_order,omitempty"`
+	Truncated        bool            `json:"truncated,omitempty"`
+	TruncatedReason  string          `json:"truncated_reason,omitempty"`
+}
+
+// TextBlock captures one ordered assistant text content block so interleaved
+// [text1, thinking, text2, tool_use] turns replay in exact wire order without
+// mutating text that precedes a signed thinking block.
+type TextBlock struct {
+	Text       string `json:"text"`
+	BlockOrder int    `json:"block_order,omitempty"`
 }
 
 // TranscriptEntry is one immutable host-owned node in the native agent transcript.
 // Raw entries are strictly append-only and never mutated or deleted by context_edit
-// or assisted auto-compaction.
+// or compaction.
 type TranscriptEntry struct {
 	ID              string            `json:"id"`
-	Role            string            `json:"role"` // "user" | "assistant" | "tool_result"
+	Role            string            `json:"role"` // "user" | "assistant" | "tool_result" | "system"
 	Text            string            `json:"text,omitempty"`
+	TextBlocks      []TextBlock       `json:"text_blocks,omitempty"`
 	ToolCalls       []ToolCall        `json:"tool_calls,omitempty"`
 	ToolCallID      string            `json:"tool_call_id,omitempty"`
 	ToolName        string            `json:"tool_name,omitempty"`
@@ -59,17 +82,21 @@ type TranscriptEntry struct {
 	ModelOrigin     string            `json:"model_origin,omitempty"`
 	ReasoningBlocks []ReasoningBlock  `json:"reasoning_blocks,omitempty"`
 	Pinned          bool              `json:"pinned,omitempty"`
-	CreatedAt       time.Time         `json:"created_at"`
+	Ephemeral       bool              `json:"ephemeral,omitempty"`
+	prefixGen       int
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // ContextEditRecord records one append-only projection edit over an earlier raw entry.
 type ContextEditRecord struct {
-	EditID    string `json:"edit_id"`
-	TargetID  string `json:"target_id"`
-	Op        string `json:"op"` // "omit" | "replace"
-	Summary   string `json:"summary,omitempty"`
-	CreatedAt time.Time
-	persisted bool
+	EditID             string `json:"edit_id"`
+	TargetID           string `json:"target_id"`
+	Op                 string `json:"op"` // "omit" | "replace"
+	Summary            string `json:"summary,omitempty"`
+	replacementJSON    string
+	appliedAfterRawLen int
+	CreatedAt          time.Time
+	persisted          bool
 }
 
 // ContextEditSnapshot marks the edit overlay watermark before a batch so invalid API
@@ -78,14 +105,20 @@ type ContextEditSnapshot struct {
 	editCount int
 }
 
-// CompactionResult summarizes an assisted-profile threshold auto-compaction pass.
+// CompactionResult summarizes a structured threshold or emergency overflow compaction pass.
 type CompactionResult struct {
 	Applied          bool
 	CompactedEntries int
 	TokensBefore     int
 	TokensAfter      int
 	SummaryEntryID   string
+	Trigger          string // "threshold" | "overflow_413"
+	UsedLLM          bool
+	FatalErr         error
 }
+
+// CompactionSummarizer synthesizes a structured checkpoint summary from entries being compacted.
+type CompactionSummarizer func(ctx context.Context, prevSummary string, entries []TranscriptEntry, readFiles, modifiedFiles []string) (string, error)
 
 // ProjectionResult holds the projected message stream ready for provider dispatch.
 type ProjectionResult struct {
@@ -97,7 +130,7 @@ type ProjectionResult struct {
 }
 
 // Transcript manages immutable host-owned history, append-only context_edit overlays
-// with rollback snapshots, tail image attachments, assisted compaction, and cross-model
+// with rollback snapshots, tail image attachments, structured compaction, and cross-model
 // foreign reasoning stripping.
 type Transcript struct {
 	mu           sync.Mutex
@@ -105,12 +138,16 @@ type Transcript struct {
 	recorder     harness.ContextEditRecorder
 	backstop     *security.SecretBackstop
 	canary       *security.Canary
+	blobDir      string
 	seq          int
 	raw          []TranscriptEntry
 	edits        []ContextEditRecord
 	compactedUp  int
+	prefixGen    int
 	compactText  string
 	compactEntry string
+	readFiles    map[string]bool
+	modFiles     map[string]bool
 }
 
 // NewTranscript initializes an empty immutable Transcript optionally synced to host SQLite.
@@ -118,7 +155,20 @@ func NewTranscript(sessionID string, recorder harness.ContextEditRecorder, backs
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
 	}
-	return &Transcript{sessionID: sessionID, recorder: recorder, backstop: backstop, canary: canary}
+	return &Transcript{
+		sessionID: sessionID,
+		recorder:  recorder,
+		backstop:  backstop,
+		canary:    canary,
+		readFiles: make(map[string]bool),
+		modFiles:  make(map[string]bool),
+	}
+}
+
+func (t *Transcript) setImageBlobDir(dir string) {
+	t.mu.Lock()
+	t.blobDir = strings.TrimSpace(dir)
+	t.mu.Unlock()
 }
 
 func (t *Transcript) nextLocalID(prefix string) string {
@@ -126,11 +176,7 @@ func (t *Transcript) nextLocalID(prefix string) string {
 	return fmt.Sprintf("%s-%04d", prefix, t.seq)
 }
 
-// Append persists an immutable raw entry (to host SQLite via recorder when attached).
-func (t *Transcript) Append(ctx context.Context, kind domain.CraftEntryKind, entry TranscriptEntry) (TranscriptEntry, error) {
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = time.Now().UTC()
-	}
+func buildEntryPayloadObject(entry TranscriptEntry) map[string]any {
 	payloadObj := map[string]any{"role": entry.Role, "text": entry.Text}
 	if entry.ToolCallID != "" {
 		payloadObj["tool_call_id"] = entry.ToolCallID
@@ -141,8 +187,23 @@ func (t *Transcript) Append(ctx context.Context, kind domain.CraftEntryKind, ent
 	}
 	if len(entry.Images) > 0 {
 		payloadObj["images_count"] = len(entry.Images)
+		if entry.Images[0].BlobSHA256 != "" {
+			payloadObj["image_sha256"] = entry.Images[0].BlobSHA256
+		}
 	}
-	rawJSON, err := json.Marshal(payloadObj)
+	return payloadObj
+}
+
+// Append persists an immutable raw entry (to host SQLite via recorder when attached),
+// scrubbing any detected secret from BOTH SQLite payload and in-memory transcript while
+// preserving tool_call_id/tool_name/tool_calls structure.
+func (t *Transcript) Append(ctx context.Context, kind domain.CraftEntryKind, entry TranscriptEntry) (TranscriptEntry, error) {
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = time.Now().UTC()
+	}
+	entry = cloneTranscriptEntry(entry)
+
+	rawJSON, err := json.Marshal(buildEntryPayloadObject(entry))
 	if err != nil {
 		return TranscriptEntry{}, security.InvalidInputError("cannot encode native transcript entry")
 	}
@@ -151,12 +212,73 @@ func (t *Transcript) Append(ctx context.Context, kind domain.CraftEntryKind, ent
 			return TranscriptEntry{}, cerr
 		}
 	}
-	if t.backstop.HasSecret(rawJSON) {
-		rawJSON = []byte(`{"redacted":true}`)
+	if t.backstop != nil && t.backstop.HasSecret(rawJSON) {
+		hasMut := false
+		minMutOrder := 0
+		markAppendMut := func(ord int) {
+			if !hasMut || ord < minMutOrder {
+				hasMut = true
+				minMutOrder = ord
+			}
+		}
+		if len(entry.TextBlocks) > 0 {
+			var joined strings.Builder
+			blockRedacted := false
+			for i := range entry.TextBlocks {
+				if t.backstop.HasSecret([]byte(entry.TextBlocks[i].Text)) {
+					entry.TextBlocks[i].Text = redactLines(entry.TextBlocks[i].Text, t.backstop, "")
+					blockRedacted = true
+					markAppendMut(entry.TextBlocks[i].BlockOrder)
+				}
+				joined.WriteString(entry.TextBlocks[i].Text)
+			}
+			if blockRedacted {
+				entry.Text = joined.String()
+			}
+		}
+		if entry.Text != "" && t.backstop.HasSecret([]byte(entry.Text)) {
+			entry.Text = redactLines(entry.Text, t.backstop, "")
+			entry.TextBlocks = nil
+			markAppendMut(0)
+		}
+		for i := range entry.ToolCalls {
+			if t.backstop.HasSecret(entry.ToolCalls[i].Arguments) {
+				entry.ToolCalls[i].Arguments = json.RawMessage(`{"redacted":true}`)
+			}
+			if entry.ToolCalls[i].ThoughtSignature != "" && t.backstop.HasSecret([]byte(entry.ToolCalls[i].ThoughtSignature)) {
+				entry.ToolCalls[i].ThoughtSignature = ""
+			}
+		}
+		rawJSON, err = json.Marshal(buildEntryPayloadObject(entry))
+		if err != nil {
+			return TranscriptEntry{}, security.InvalidInputError("cannot encode native transcript entry")
+		}
+		if t.backstop.HasSecret(rawJSON) {
+			entry.Text = "[REDACTED: secret pattern detected]"
+			entry.TextBlocks = nil
+			markAppendMut(0)
+			for i := range entry.ToolCalls {
+				entry.ToolCalls[i].Arguments = json.RawMessage(`{"redacted":true}`)
+				entry.ToolCalls[i].ThoughtSignature = ""
+			}
+			rawJSON, err = json.Marshal(buildEntryPayloadObject(entry))
+			if err != nil {
+				return TranscriptEntry{}, security.InvalidInputError("cannot encode native transcript entry")
+			}
+		}
+		if hasMut && len(entry.ReasoningBlocks) > 0 {
+			kept := make([]ReasoningBlock, 0, len(entry.ReasoningBlocks))
+			for _, rb := range entry.ReasoningBlocks {
+				if minMutOrder > 0 && rb.BlockOrder > 0 && rb.BlockOrder < minMutOrder {
+					kept = append(kept, rb)
+				}
+			}
+			entry.ReasoningBlocks = kept
+		}
 	}
 
 	var assignedID string
-	if t.recorder != nil {
+	if t.recorder != nil && !entry.Ephemeral {
 		rid, rerr := t.recorder.RecordEntry(ctx, t.sessionID, kind, string(rawJSON))
 		if rerr != nil {
 			return TranscriptEntry{}, rerr
@@ -170,16 +292,40 @@ func (t *Transcript) Append(ctx context.Context, kind domain.CraftEntryKind, ent
 		assignedID = t.nextLocalID("ent")
 	}
 	entry.ID = assignedID
+	entry.prefixGen = t.prefixGen
 	t.raw = append(t.raw, cloneTranscriptEntry(entry))
 	return entry, nil
 }
 
+// AppendSystemNote appends an ephemeral once-per-turn harness telemetry note (e.g. [oap] meter)
+// without polluting immutable SQLite craft_entries.
+func (t *Transcript) AppendSystemNote(text string) TranscriptEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry := TranscriptEntry{
+		ID:        t.nextLocalID("sys"),
+		Role:      "system",
+		Text:      text,
+		Ephemeral: true,
+		CreatedAt: time.Now().UTC(),
+	}
+	t.raw = append(t.raw, entry)
+	return entry
+}
+
 // AppendImageView validates and appends an image strictly at the conversation tail
-// so earlier cached prompt prefix bytes never shift.
+// so earlier cached prompt prefix bytes never shift, persisting a SHA-256 content-addressed
+// blob on the host when a blob directory is configured.
 func (t *Transcript) AppendImageView(ctx context.Context, mediaType string, rawBytes []byte, caption string) (TranscriptEntry, error) {
 	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	var ext string
 	switch mt {
-	case "image/png", "image/jpeg", "image/webp":
+	case "image/png":
+		ext = ".png"
+	case "image/jpeg":
+		ext = ".jpg"
+	case "image/webp":
+		ext = ".webp"
 	default:
 		return TranscriptEntry{}, security.InvalidInputError("append_view supports only image/png, image/jpeg, or image/webp")
 	}
@@ -197,14 +343,60 @@ func (t *Transcript) AppendImageView(ctx context.Context, mediaType string, rawB
 	if err := t.backstop.Check([]byte(caption)); err != nil {
 		return TranscriptEntry{}, err
 	}
+	if err := t.backstop.Check(rawBytes); err != nil {
+		return TranscriptEntry{}, err
+	}
+
+	sum := sha256.Sum256(rawBytes)
+	digest := hex.EncodeToString(sum[:])
+
+	t.mu.Lock()
+	blobDir := t.blobDir
+	t.mu.Unlock()
+
+	blobPath := ""
+	if blobDir != "" {
+		if mkErr := os.MkdirAll(blobDir, 0o700); mkErr == nil {
+			if dirInfo, lerr := os.Lstat(blobDir); lerr == nil && dirInfo.Mode()&os.ModeSymlink == 0 && dirInfo.IsDir() {
+				if root, rerr := os.OpenRoot(blobDir); rerr == nil {
+					fileName := digest + ext
+					if info, serr := root.Lstat(fileName); serr == nil && info.Mode().IsRegular() {
+						blobPath = filepath.Join(blobDir, fileName)
+					} else if os.IsNotExist(serr) {
+						tmpName := fmt.Sprintf(".tmp-%s-%d", digest[:12], time.Now().UnixNano())
+						if tf, oerr := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); oerr == nil {
+							if _, werr := tf.Write(rawBytes); werr == nil && tf.Close() == nil {
+								if rerr := root.Rename(tmpName, fileName); rerr == nil {
+									blobPath = filepath.Join(blobDir, fileName)
+								} else {
+									_ = root.Remove(tmpName)
+								}
+							} else {
+								_ = tf.Close()
+								_ = root.Remove(tmpName)
+							}
+						}
+					}
+					_ = root.Close()
+				}
+			}
+		}
+	}
+
 	label := strings.TrimSpace(caption)
 	if label == "" {
 		label = "Attached visual observation (append_view)"
 	}
 	return t.Append(ctx, domain.CraftEntryUser, TranscriptEntry{
-		Role:      "user",
-		Text:      label,
-		Images:    []ImageAttachment{{MediaType: mt, DataBase64: base64.StdEncoding.EncodeToString(rawBytes), Caption: label}},
+		Role: "user",
+		Text: label,
+		Images: []ImageAttachment{{
+			MediaType:  mt,
+			DataBase64: base64.StdEncoding.EncodeToString(rawBytes),
+			Caption:    label,
+			BlobSHA256: digest,
+			BlobPath:   blobPath,
+		}},
 		CreatedAt: time.Now().UTC(),
 	})
 }
@@ -270,17 +462,20 @@ func (t *Transcript) RehydrateFromBranch(branch []domain.CraftEntry) {
 			// Already projected or metadata-only on branch load.
 		}
 	}
+	t.raw = append(t.raw, repairToolPairingLocked(t, rehydrated)...)
+}
 
-	// Repair tool_use / tool_result pairing across persisted context_edit omissions/replacements
-	// so providers never reject resumed branches with orphaned tool_use or tool_result blocks.
+func repairToolPairingLocked(t *Transcript, entries []TranscriptEntry) []TranscriptEntry {
+	out := make([]TranscriptEntry, 0, len(entries))
 	var pendingCalls []ToolCall
 	matched := make(map[string]bool)
 	flushPending := func(at time.Time) {
 		for _, tc := range pendingCalls {
 			if !matched[tc.ID] {
-				t.raw = append(t.raw, TranscriptEntry{
+				out = append(out, TranscriptEntry{
 					ID: t.nextLocalID("omitted"), Role: "tool_result",
-					ToolCallID: tc.ID, ToolName: tc.Name, Text: "[omitted entry]", CreatedAt: at,
+					ToolCallID: tc.ID, ToolName: tc.Name, Text: "[omitted entry]",
+					Ephemeral: true, CreatedAt: at,
 				})
 			}
 		}
@@ -288,15 +483,14 @@ func (t *Transcript) RehydrateFromBranch(branch []domain.CraftEntry) {
 		clear(matched)
 	}
 
-	for _, e := range rehydrated {
+	for _, e := range entries {
 		if e.Role == "tool_result" {
 			if len(pendingCalls) == 0 {
 				if e.Text != "" {
-					t.raw = append(t.raw, TranscriptEntry{ID: e.ID, Role: "user", Text: "[tool_result] " + e.Text, CreatedAt: e.CreatedAt})
+					out = append(out, TranscriptEntry{ID: e.ID, Role: "user", Text: "[tool_result] " + e.Text, CreatedAt: e.CreatedAt})
 				}
 				continue
 			}
-			// Match explicitly by ToolCallID or fall back positionally when SQLite replace cleared metadata.
 			callID, callName := e.ToolCallID, e.ToolName
 			found := false
 			if callID != "" {
@@ -320,16 +514,16 @@ func (t *Transcript) RehydrateFromBranch(branch []domain.CraftEntry) {
 			if found {
 				matched[callID] = true
 				e.ToolCallID, e.ToolName = callID, callName
-				t.raw = append(t.raw, e)
+				out = append(out, e)
 			} else if e.Text != "" {
-				t.raw = append(t.raw, TranscriptEntry{ID: e.ID, Role: "user", Text: "[tool_result] " + e.Text, CreatedAt: e.CreatedAt})
+				out = append(out, TranscriptEntry{ID: e.ID, Role: "user", Text: "[tool_result] " + e.Text, CreatedAt: e.CreatedAt})
 			}
 			continue
 		}
-		if len(pendingCalls) > 0 {
+		if len(pendingCalls) > 0 && e.Role != "system" {
 			flushPending(e.CreatedAt)
 		}
-		t.raw = append(t.raw, e)
+		out = append(out, e)
 		if e.Role == "assistant" && len(e.ToolCalls) > 0 {
 			pendingCalls = append([]ToolCall(nil), e.ToolCalls...)
 			clear(matched)
@@ -338,6 +532,7 @@ func (t *Transcript) RehydrateFromBranch(branch []domain.CraftEntry) {
 	if len(pendingCalls) > 0 {
 		flushPending(time.Now().UTC())
 	}
+	return out
 }
 
 // ApplyContextEdits validates and stages host-owned non-destructive omit/replace edits
@@ -366,8 +561,8 @@ func (t *Transcript) ApplyContextEdits(_ context.Context, ops []harness.ContextE
 		if !exists {
 			return nil, security.InvalidInputError("context_edit target entry_id not found")
 		}
-		if target.Pinned {
-			return nil, security.InvalidInputError("context_edit cannot modify pinned entry")
+		if target.Pinned || target.Ephemeral {
+			return nil, security.InvalidInputError("context_edit cannot modify pinned or ephemeral entry")
 		}
 		if kind == "replace" && summary == "" {
 			return nil, security.InvalidInputError("context_edit replace requires non-empty summary")
@@ -382,20 +577,31 @@ func (t *Transcript) ApplyContextEdits(_ context.Context, ops []harness.ContextE
 				return nil, err
 			}
 		}
-		normalized = append(normalized, harness.ContextEditOp{Op: kind, EntryID: targetID, Summary: summary})
+		var replJSON string
+		if kind == "replace" {
+			merged := cloneTranscriptEntry(target)
+			merged.Text = summary
+			if enc, merr := json.Marshal(buildEntryPayloadObject(merged)); merr == nil {
+				replJSON = string(enc)
+			}
+		}
+		normalized = append(normalized, harness.ContextEditOp{Op: kind, EntryID: targetID, Summary: summary, ReplacementJSON: replJSON})
 	}
 
 	applied := make([]ContextEditRecord, 0, len(normalized))
 	now := time.Now().UTC()
 	t.mu.Lock()
+	curRawLen := len(t.raw)
 	for _, op := range normalized {
 		rec := ContextEditRecord{
-			EditID:    t.nextLocalID("cedit"),
-			TargetID:  op.EntryID,
-			Op:        op.Op,
-			Summary:   op.Summary,
-			CreatedAt: now,
-			persisted: false,
+			EditID:             t.nextLocalID("cedit"),
+			TargetID:           op.EntryID,
+			Op:                 op.Op,
+			Summary:            op.Summary,
+			replacementJSON:    op.ReplacementJSON,
+			appliedAfterRawLen: curRawLen,
+			CreatedAt:          now,
+			persisted:          false,
 		}
 		t.edits = append(t.edits, rec)
 		applied = append(applied, rec)
@@ -421,7 +627,12 @@ func (t *Transcript) CommitContextEdits(ctx context.Context) error {
 	for i, rec := range t.edits {
 		if !rec.persisted {
 			pendingIdx = append(pendingIdx, i)
-			pendingOps = append(pendingOps, harness.ContextEditOp{Op: rec.Op, EntryID: rec.TargetID, Summary: rec.Summary})
+			pendingOps = append(pendingOps, harness.ContextEditOp{
+				Op:              rec.Op,
+				EntryID:         rec.TargetID,
+				Summary:         rec.Summary,
+				ReplacementJSON: rec.replacementJSON,
+			})
 		}
 	}
 	t.mu.Unlock()
@@ -444,60 +655,142 @@ func (t *Transcript) CommitContextEdits(ctx context.Context) error {
 	return nil
 }
 
-// CompactAssisted compacts older prefix entries into a concise projection summary when
-// projected tokens exceed windowTokens - reserveTokens, preserving recent tail entries
+// CompactAssisted compacts older prefix entries into a structured checkpoint summary
+// when projected tokens exceed windowTokens - reserveTokens, preserving recent tail entries
 // and NEVER splitting a tool_call assistant message from its tool_result pair(s).
 func (t *Transcript) CompactAssisted(windowTokens, reserveTokens int) CompactionResult {
+	return t.compactStructured(context.Background(), windowTokens, reserveTokens, false, "threshold", nil)
+}
+
+// CompactStructured performs split-turn-safe structured checkpoint compaction preserving
+// Goal, Constraints, Progress, Decisions, Next Steps, and cumulative Read/Modified Files.
+// When force is true (e.g. HTTP 413 / context_length_exceeded emergency overflow in either
+// frontier or assisted mode), it compacts aggressively even below the soft threshold.
+func (t *Transcript) CompactStructured(
+	ctx context.Context,
+	windowTokens, reserveTokens int,
+	force bool,
+	trigger string,
+	summarizer CompactionSummarizer,
+) CompactionResult {
+	return t.compactStructured(ctx, windowTokens, reserveTokens, force, trigger, summarizer)
+}
+
+func (t *Transcript) compactStructured(
+	ctx context.Context,
+	windowTokens, reserveTokens int,
+	force bool,
+	trigger string,
+	summarizer CompactionSummarizer,
+) CompactionResult {
 	if windowTokens <= 0 {
 		windowTokens = defaultAssistedContextWindow
 	}
 	if reserveTokens <= 0 {
 		reserveTokens = defaultAssistedReserveTokens
 	}
+	if trigger == "" {
+		trigger = "threshold"
+	}
 	threshold := max(windowTokens-reserveTokens, 1024)
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	before := t.projectLocked("", "").EstimatedTokens
-	if before <= threshold || len(t.raw) <= assistedTailKeepEntries+1 {
-		return CompactionResult{Applied: false, TokensBefore: before, TokensAfter: before}
+	tailKeep := assistedTailKeepEntries
+	if force {
+		tailKeep = emergencyTailKeep
 	}
-	splitIdx := len(t.raw) - assistedTailKeepEntries
+	if (!force && before <= threshold) || len(t.raw) <= tailKeep+1 {
+		t.mu.Unlock()
+		return CompactionResult{Applied: false, TokensBefore: before, TokensAfter: before, Trigger: trigger}
+	}
+
+	splitIdx := len(t.raw) - tailKeep
 	for splitIdx > t.compactedUp {
 		cur := t.raw[splitIdx]
 		prev := t.raw[splitIdx-1]
-		if cur.Role == "tool_result" || (prev.Role == "assistant" && len(prev.ToolCalls) > 0) {
+		if cur.Role == "tool_result" || cur.Role == "system" || (prev.Role == "assistant" && len(prev.ToolCalls) > 0) {
 			splitIdx--
 			continue
 		}
 		break
 	}
 	if splitIdx <= t.compactedUp {
-		return CompactionResult{Applied: false, TokensBefore: before, TokensAfter: before}
+		t.mu.Unlock()
+		return CompactionResult{Applied: false, TokensBefore: before, TokensAfter: before, Trigger: trigger}
 	}
 
-	var summary strings.Builder
-	summary.WriteString("[oap compacted history summary — raw audit entries preserved in host SQLite]\n")
+	toCompact := make([]TranscriptEntry, splitIdx-t.compactedUp)
+	for i := t.compactedUp; i < splitIdx; i++ {
+		toCompact[i-t.compactedUp] = cloneTranscriptEntry(t.raw[i])
+	}
+	allUpToSplit := make([]TranscriptEntry, splitIdx)
 	for i := 0; i < splitIdx; i++ {
-		e := t.raw[i]
-		snippet := strings.TrimSpace(e.Text)
-		if len(snippet) > 160 {
-			snippet = snippet[:160] + "..."
-		}
-		if snippet == "" && len(e.ToolCalls) > 0 {
-			names := make([]string, 0, len(e.ToolCalls))
-			for _, tc := range e.ToolCalls {
-				names = append(names, tc.Name)
+		allUpToSplit[i] = cloneTranscriptEntry(t.raw[i])
+	}
+	prevSummary := t.compactText
+	readSet := make(map[string]bool, len(t.readFiles))
+	for f := range t.readFiles {
+		readSet[f] = true
+	}
+	modSet := make(map[string]bool, len(t.modFiles))
+	for f := range t.modFiles {
+		modSet[f] = true
+	}
+	t.mu.Unlock()
+
+	extractTouchedFiles(toCompact, readSet, modSet)
+	readList := sortedKeys(readSet)
+	modList := sortedKeys(modSet)
+
+	var (
+		checkpoint string
+		usedLLM    bool
+	)
+	if summarizer != nil {
+		llmSum, err := summarizer(ctx, prevSummary, toCompact, readList, modList)
+		if err != nil {
+			if errors.Is(err, security.ErrCanaryLeak) {
+				return CompactionResult{Applied: false, TokensBefore: before, TokensAfter: before, Trigger: trigger, FatalErr: err}
 			}
-			snippet = "called " + strings.Join(names, ",")
+			if ctx.Err() != nil {
+				return CompactionResult{Applied: false, TokensBefore: before, TokensAfter: before, Trigger: trigger, FatalErr: ctx.Err()}
+			}
+		} else {
+			trimmed := strings.TrimSpace(llmSum)
+			if t.canary != nil && trimmed != "" {
+				if cerr := t.canary.Scan([]byte(trimmed)); cerr != nil {
+					return CompactionResult{Applied: false, TokensBefore: before, TokensAfter: before, Trigger: trigger, FatalErr: cerr}
+				}
+			}
+			if trimmed != "" && !t.backstop.HasSecret([]byte(trimmed)) {
+				if !strings.Contains(trimmed, "## Goal") {
+					trimmed = "## Goal\n" + extractGoalText(allUpToSplit) + "\n\n" + trimmed
+				}
+				checkpoint = "[oap structured compaction checkpoint — raw audit entries preserved in host SQLite]\n" + trimmed
+				usedLLM = true
+			}
 		}
-		_, _ = fmt.Fprintf(&summary, "- (%s %s): %s\n", e.ID, e.Role, strings.ReplaceAll(snippet, "\n", " "))
+	}
+	if ctx.Err() != nil {
+		return CompactionResult{Applied: false, TokensBefore: before, TokensAfter: before, Trigger: trigger, FatalErr: ctx.Err()}
+	}
+	if checkpoint == "" {
+		checkpoint = synthesizeDeterministicCheckpoint(prevSummary, allUpToSplit, toCompact, readList, modList)
 	}
 
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if splitIdx <= t.compactedUp {
+		cur := t.projectLocked("", "").EstimatedTokens
+		return CompactionResult{Applied: false, TokensBefore: before, TokensAfter: cur, Trigger: trigger}
+	}
 	compactedCount := splitIdx - t.compactedUp
 	t.compactedUp = splitIdx
-	t.compactText = strings.TrimSpace(summary.String())
+	t.prefixGen++
+	t.compactText = checkpoint
+	t.readFiles = readSet
+	t.modFiles = modSet
 	if t.compactEntry == "" {
 		t.compactEntry = t.nextLocalID("compact")
 	}
@@ -508,11 +801,184 @@ func (t *Transcript) CompactAssisted(windowTokens, reserveTokens int) Compaction
 		TokensBefore:     before,
 		TokensAfter:      after,
 		SummaryEntryID:   t.compactEntry,
+		Trigger:          trigger,
+		UsedLLM:          usedLLM,
 	}
 }
 
+func extractGoalText(entries []TranscriptEntry) string {
+	for _, e := range entries {
+		if e.Role == "user" && strings.TrimSpace(e.Text) != "" {
+			goal := strings.TrimSpace(e.Text)
+			if len(goal) > 800 {
+				return goal[:800] + "..."
+			}
+			return goal
+		}
+	}
+	return "(unspecified)"
+}
+
+func extractTouchedFiles(entries []TranscriptEntry, readSet, modSet map[string]bool) {
+	for _, e := range entries {
+		for _, tc := range e.ToolCalls {
+			var args struct {
+				Path   string `json:"path"`
+				Script string `json:"script"`
+				Patch  string `json:"patch"`
+			}
+			_ = json.Unmarshal(tc.Arguments, &args)
+			switch tc.Name {
+			case "read", "view_image", "view_media":
+				if p := strings.TrimSpace(args.Path); p != "" {
+					readSet[p] = true
+				}
+			case "write":
+				if p := strings.TrimSpace(args.Path); p != "" {
+					modSet[p] = true
+				}
+			case "edit":
+				if p := strings.TrimSpace(args.Path); p != "" {
+					modSet[p] = true
+				}
+				for _, ln := range strings.Split(args.Script, "\n") {
+					tr := strings.TrimSpace(ln)
+					if strings.HasPrefix(tr, "[") && strings.HasSuffix(tr, "]") {
+						inner := tr[1 : len(tr)-1]
+						if idx := strings.LastIndexByte(inner, '#'); idx > 0 {
+							modSet[strings.TrimSpace(inner[:idx])] = true
+						}
+					}
+				}
+			case "apply_patch":
+				for _, ln := range strings.Split(args.Patch, "\n") {
+					if strings.HasPrefix(ln, "+++ ") {
+						p := strings.TrimPrefix(strings.TrimSpace(ln[4:]), "b/")
+						if p != "" && p != "/dev/null" {
+							modSet[p] = true
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func synthesizeDeterministicCheckpoint(prevSummary string, allEntries, newlyCompacted []TranscriptEntry, readFiles, modFiles []string) string {
+	var b strings.Builder
+	b.WriteString("[oap structured compaction checkpoint — raw audit entries preserved in host SQLite]\n")
+	b.WriteString("## Goal\n")
+	b.WriteString(extractGoalText(allEntries))
+	b.WriteString("\n\n## Constraints\n")
+	var constraints []string
+	for _, e := range allEntries {
+		if e.Role == "user" && (strings.Contains(e.Text, "[steer]") || strings.Contains(e.Text, "[verify]")) {
+			c := strings.TrimSpace(e.Text)
+			if len(c) > 240 {
+				c = c[:240] + "..."
+			}
+			constraints = append(constraints, "- "+strings.ReplaceAll(c, "\n", " "))
+		}
+	}
+	if len(constraints) == 0 {
+		b.WriteString("- Preserve workdir confinement, host verification, and minimal clean diffs.\n")
+	} else {
+		if len(constraints) > 6 {
+			constraints = constraints[len(constraints)-6:]
+		}
+		b.WriteString(strings.Join(constraints, "\n") + "\n")
+	}
+
+	b.WriteString("\n## Progress\n")
+	var progress []string
+	var decisions []string
+	for _, e := range newlyCompacted {
+		if e.Ephemeral || e.Role == "system" {
+			continue
+		}
+		switch e.Role {
+		case "assistant":
+			if len(e.ToolCalls) > 0 {
+				names := make([]string, 0, len(e.ToolCalls))
+				for _, tc := range e.ToolCalls {
+					names = append(names, tc.Name)
+				}
+				progress = append(progress, fmt.Sprintf("- (%s) executed %s", e.ID, strings.Join(names, ", ")))
+			}
+			if txt := strings.TrimSpace(e.Text); txt != "" {
+				if len(txt) > 280 {
+					txt = txt[:280] + "..."
+				}
+				decisions = append(decisions, fmt.Sprintf("- (%s) %s", e.ID, strings.ReplaceAll(txt, "\n", " ")))
+			}
+		case "tool_result":
+			if e.IsToolError {
+				snippet := strings.TrimSpace(e.Text)
+				if len(snippet) > 200 {
+					snippet = snippet[:200] + "..."
+				}
+				progress = append(progress, fmt.Sprintf("- (%s %s error) %s", e.ID, e.ToolName, strings.ReplaceAll(snippet, "\n", " ")))
+			}
+		}
+	}
+	if len(progress) > 10 {
+		progress = progress[len(progress)-10:]
+	}
+	if len(progress) == 0 {
+		if prevSummary != "" {
+			b.WriteString("- Continued from earlier compacted checkpoint.\n")
+		} else {
+			b.WriteString("- Completed initial exploration steps.\n")
+		}
+	} else {
+		b.WriteString(strings.Join(progress, "\n") + "\n")
+	}
+
+	b.WriteString("\n## Decisions\n")
+	if len(decisions) > 6 {
+		decisions = decisions[len(decisions)-6:]
+	}
+	if len(decisions) == 0 {
+		b.WriteString("- Continuing active workspace edits based on prior tool outputs.\n")
+	} else {
+		b.WriteString(strings.Join(decisions, "\n") + "\n")
+	}
+
+	b.WriteString("\n## Next Steps\n")
+	b.WriteString("- Continue from the recent uncompacted tail observations and verify changes.\n")
+
+	b.WriteString("\n## Read Files\n")
+	if len(readFiles) == 0 {
+		b.WriteString("- (none recorded)\n")
+	} else {
+		for _, f := range readFiles {
+			b.WriteString("- " + f + "\n")
+		}
+	}
+
+	b.WriteString("\n## Modified Files\n")
+	if len(modFiles) == 0 {
+		b.WriteString("- (none recorded)\n")
+	} else {
+		for _, f := range modFiles {
+			b.WriteString("- " + f + "\n")
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // ProjectForModel projects entries for (targetProvider, targetModel), applying append-only
-// context_edit overlays, assisted compaction, and stripping foreign opaque reasoning blocks.
+// context_edit overlays, deterministic [entry_id=...] observation headers, structured
+// compaction, and stripping foreign opaque reasoning blocks.
 func (t *Transcript) ProjectForModel(targetProvider, targetModel string) ProjectionResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -541,6 +1007,11 @@ func (t *Transcript) projectLocked(targetProvider, targetModel string) Projectio
 		out = append(out, TranscriptEntry{ID: t.compactEntry, Role: "user", Text: t.compactText})
 	}
 
+	rawIdxByID := make(map[string]int, len(t.raw))
+	for i, e := range t.raw {
+		rawIdxByID[e.ID] = i
+	}
+
 	var res ProjectionResult
 	for i := t.compactedUp; i < len(t.raw); i++ {
 		e := cloneTranscriptEntry(t.raw[i])
@@ -549,22 +1020,51 @@ func (t *Transcript) projectLocked(targetProvider, targetModel string) Projectio
 			if e.Role == "tool_result" || (e.Role == "assistant" && len(e.ToolCalls) > 0) {
 				// Keep tool_call/tool_result pairing valid while shrinking text payload.
 				e.Text = fmt.Sprintf("[omitted entry %s]", e.ID)
+				e.TextBlocks = nil
 				e.Images = nil
+				e.ReasoningBlocks = nil
 			} else {
 				continue
 			}
 		} else if summary, ok := replaced[e.ID]; ok {
 			res.ReplacedEntries++
 			e.Text = fmt.Sprintf("[entry_id=%s summary] %s", e.ID, summary)
+			e.TextBlocks = nil
 			e.Images = nil
+			e.ReasoningBlocks = nil
+		} else if e.Role == "tool_result" && e.ID != "" && !strings.HasPrefix(e.Text, "[entry_id=") {
+			// Deterministic projection of [entry_id=...] guarantees SQLite == in-memory!
+			e.Text = fmt.Sprintf("[entry_id=%s]\n%s", e.ID, e.Text)
 		}
 
-		if len(e.ReasoningBlocks) > 0 && normProv != "" {
+		// Drop thinking blocks ONLY if they were computed BEFORE a compaction or context_edit
+		// that mutated their own prefix (preserving reasoning blocks created AFTER compaction/edit!).
+		if len(e.ReasoningBlocks) > 0 {
+			stalePrefix := e.prefixGen < t.prefixGen
+			if !stalePrefix {
+				for _, rec := range t.edits {
+					if tIdx, ok := rawIdxByID[rec.TargetID]; ok && tIdx <= i && rec.appliedAfterRawLen > i {
+						stalePrefix = true
+						break
+					}
+				}
+			}
+			if stalePrefix {
+				e.ReasoningBlocks = nil
+			}
+		}
+
+		if normProv != "" {
 			origProv := strings.ToLower(strings.TrimSpace(e.ProviderOrigin))
 			origModel := strings.ToLower(strings.TrimSpace(e.ModelOrigin))
 			if origProv != normProv || (normModel != "" && origModel != "" && origModel != normModel) {
-				res.ReasoningBlocksDropped += len(e.ReasoningBlocks)
-				e.ReasoningBlocks = nil
+				if len(e.ReasoningBlocks) > 0 {
+					res.ReasoningBlocksDropped += len(e.ReasoningBlocks)
+					e.ReasoningBlocks = nil
+				}
+				for k := range e.ToolCalls {
+					e.ToolCalls[k].ThoughtSignature = ""
+				}
 			}
 		}
 		out = append(out, e)
@@ -585,17 +1085,6 @@ func (t *Transcript) RawEntries() []TranscriptEntry {
 	return out
 }
 
-func (t *Transcript) setObservationText(entryID, decorated string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for i := len(t.raw) - 1; i >= 0; i-- {
-		if t.raw[i].ID == entryID {
-			t.raw[i].Text = decorated
-			return
-		}
-	}
-}
-
 func estimateEntriesTokens(entries []TranscriptEntry) int {
 	total := 0
 	for _, e := range entries {
@@ -612,10 +1101,15 @@ func estimateEntriesTokens(entries []TranscriptEntry) int {
 
 func cloneTranscriptEntry(e TranscriptEntry) TranscriptEntry {
 	cp := e
+	if len(e.TextBlocks) > 0 {
+		cp.TextBlocks = append([]TextBlock(nil), e.TextBlocks...)
+	}
 	if len(e.ToolCalls) > 0 {
 		cp.ToolCalls = make([]ToolCall, len(e.ToolCalls))
 		for i, tc := range e.ToolCalls {
-			cp.ToolCalls[i] = ToolCall{ID: tc.ID, Name: tc.Name, Arguments: append(json.RawMessage(nil), tc.Arguments...)}
+			cpTC := tc
+			cpTC.Arguments = append(json.RawMessage(nil), tc.Arguments...)
+			cp.ToolCalls[i] = cpTC
 		}
 	}
 	if len(e.Images) > 0 {

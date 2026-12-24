@@ -714,3 +714,46 @@ func TestCompanionInspectorReadOnlyAvailabilityAndSanitization(t *testing.T) {
 		t.Fatalf("expected all missing companions unavailable, got %+v", stMiss)
 	}
 }
+
+func TestAgyAndOpenCodeAvailabilityAndCrossFamilyRouting(t *testing.T) {
+	ctx := context.Background()
+	fakeBin := t.TempDir()
+	for _, name := range []string{"agy", "opencode"} {
+		if err := os.WriteFile(filepath.Join(fakeBin, name), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Restrict PATH strictly to fakeBin so ONLY agy and opencode (not claude/codex/pi) are installed.
+	t.Setenv("PATH", fakeBin)
+
+	avail := routing.NewAvailabilityChecker(nil, nil)
+	if !avail(ctx, domain.RoleChoice{Harness: "agy"}) {
+		t.Fatal("expected agy to be detected as available on PATH")
+	}
+	if !avail(ctx, domain.RoleChoice{Harness: "opencode"}) {
+		t.Fatal("expected opencode to be detected as available on PATH")
+	}
+	if avail(ctx, domain.RoleChoice{Harness: "claude"}) {
+		t.Fatal("expected missing claude to be unavailable")
+	}
+
+	missingPace := routing.NewPaceReader(300*time.Second, nil)
+	missingPace.Binary = filepath.Join(t.TempDir(), "no-pace")
+
+	router, err := routing.NewRouter(domain.DefaultRoleRoutingPolicy(), nil, missingPace, avail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := router.Resolve(ctx, routing.ResolveRequest{
+		Role:          "reviewer",
+		Mode:          domain.RunModeCraft,
+		TrustMode:     domain.CraftTrustModeNativeLocal,
+		ExcludeFamily: domain.ModelFamilyClaude,
+	})
+	if err != nil {
+		t.Fatalf("Resolve cross-family reviewer with agy on PATH failed: %v", err)
+	}
+	if dec.Selected.Harness != "agy" || dec.Selected.ModelFamily != domain.ModelFamilyGemini {
+		t.Fatalf("expected cross-family reviewer to route to agy (gemini), got %+v", dec.Selected)
+	}
+}

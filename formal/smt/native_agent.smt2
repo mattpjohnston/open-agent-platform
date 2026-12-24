@@ -1,11 +1,14 @@
-; Formal SMT-LIB2 proofs for M10 Host-Brain / Sandbox-Hands native reference harness (#105):
+; Formal SMT-LIB2 proofs for M10 / M10.1 Host-Brain / Sandbox-Hands native reference harness (#105, #120):
 ;   1. Zero host credentials or API keys cross the UDS boundary into oap-execd.
 ;   2. Append-only context_edit (omit/replace) and projection rollback never mutate or delete
 ;      underlying immutable craft_entries.
 ;   3. Both frontier and assisted profiles enforce strict workdir confinement, policy-capped
-;      timeout_s (1 <= effective_timeout_s <= max_cmd_timeout), and profile tool allowlists.
+;      timeout_s (1 <= effective_timeout_s <= max_cmd_timeout), profile tool allowlists
+;      (including Hashline v2 edit, view_image, view_media), and binary image framing validation.
 ;   4. Mid-session cross-model / cross-provider switches strip all opaque foreign reasoning
 ;      blocks before provider dispatch.
+;   5. Hashline v2 seen-line guard + stale-tag anchor relocation reject unseen/ambiguous edits.
+;   6. PromptCacheFanout single-flight coordination admits at most one cold-prefix leader at a time.
 ; Every (check-sat) asserts the NEGATION of a safety invariant and must return unsat.
 
 (declare-sort HostSecret 0)
@@ -16,7 +19,7 @@
 
 (declare-datatypes () (
   (NativeProfile (ProfileFrontier) (ProfileAssisted))
-  (NativeTool (ToolBash) (ToolContextEdit) (ToolRead) (ToolWrite) (ToolApplyPatch))
+  (NativeTool (ToolBash) (ToolContextEdit) (ToolRead) (ToolWrite) (ToolEdit) (ToolApplyPatch) (ToolViewImage) (ToolViewMedia))
   (ContextEditOp (OpOmit) (OpReplace))
 ))
 
@@ -44,9 +47,6 @@
   (and sanitized_strips_host_keys (not host_key_injected)))
 
 ; Obligation 1 (Zero Credentials Cross UDS Boundary into oap-execd):
-; Even when the host holds active provider credential k and an untrusted payload raw attempts
-; to carry k, neither the UDS-transmitted RPC payload nor the admitted oap-execd environment
-; can expose host secret k across the sandbox boundary.
 (push)
 (declare-const k HostSecret)
 (declare-const raw Payload)
@@ -79,8 +79,6 @@
     (= (raw_after_rollback e) (raw_after_edit e))))
 
 ; Obligation 2 (Append-Only context_edit & Rollback Immutability):
-; Applying omit/replace context_edit (and optionally rolling back a rejected projection)
-; NEVER mutates or deletes any underlying persisted craft_entries row.
 (push)
 (declare-const edit_id EntryID)
 (declare-const target_id EntryID)
@@ -116,19 +114,17 @@
        (not touches_mcp_json)
        (not writes_git_dir)))
 
-; Models profile tool allowlist (frontier: bash + host-only context_edit; assisted: read/write/apply_patch/bash).
+; Models profile tool allowlist (frontier: bash + host-only context_edit + view_image + view_media;
+; assisted: read/write/edit/apply_patch/bash/view_image/view_media).
 (define-fun tool_allowed_for_profile ((p NativeProfile) (t NativeTool)) Bool
   (ite (= p ProfileFrontier)
-       (or (= t ToolBash) (= t ToolContextEdit))
-       (or (= t ToolRead) (= t ToolWrite) (= t ToolApplyPatch) (= t ToolBash))))
+       (or (= t ToolBash) (= t ToolContextEdit) (= t ToolViewImage) (= t ToolViewMedia))
+       (or (= t ToolRead) (= t ToolWrite) (= t ToolEdit) (= t ToolApplyPatch) (= t ToolBash) (= t ToolViewImage) (= t ToolViewMedia))))
 
 (define-fun tool_crosses_uds ((t NativeTool)) Bool
   (not (= t ToolContextEdit)))
 
 ; Obligation 3a (Policy-Capped timeout_s Bounds):
-; For EVERY valid host policy max_cmd_timeout >= 1, EVERY default_s, and EVERY model-requested
-; timeout_s (negative, zero, normal, or arbitrarily huge), the effective bash timeout ALWAYS
-; satisfies 1 <= effective_timeout_s <= max_cmd_timeout.
 (push)
 (declare-const requested_s Int)
 (declare-const default_s Int)
@@ -141,9 +137,6 @@
 (pop)
 
 ; Obligation 3b (Dual-Profile Workdir Confinement & Host-Only context_edit):
-; Under both frontier and assisted profiles, no admitted file/patch operation can escape
-; workdir via absolute path, "..", symlink escape, .mcp.json, or .git write; AND context_edit
-; NEVER crosses the UDS boundary into oap-execd.
 (push)
 (declare-const prof NativeProfile)
 (declare-const tool NativeTool)
@@ -168,15 +161,11 @@
 (define-fun same_origin ((ep ProviderID) (em ModelID) (tp ProviderID) (tm ModelID)) Bool
   (and (= ep tp) (= em tm)))
 
-; Models Transcript.ProjectForModel(targetProvider, targetModel):
-; Retains opaque encrypted reasoning block ONLY when (entry_provider, entry_model) == (target_provider, target_model).
 (define-fun dispatched_has_reasoning
   ((entry_has_reasoning Bool) (ep ProviderID) (em ModelID) (tp ProviderID) (tm ModelID)) Bool
   (and entry_has_reasoning (same_origin ep em tp tm)))
 
 ; Obligation 4 (Foreign Reasoning Stripping Before Provider Dispatch):
-; Whenever a mid-session /model switch changes either provider OR model (ep != tp or em != tm),
-; NO opaque foreign reasoning block is ever present in the dispatched request.
 (push)
 (declare-const entry_has_reasoning Bool)
 (declare-const ep ProviderID)
@@ -185,5 +174,64 @@
 (declare-const tm ModelID)
 (assert (or (not (= ep tp)) (not (= em tm))))
 (assert (dispatched_has_reasoning entry_has_reasoning ep em tp tm))
+(check-sat)
+(pop)
+
+; --- Model 5: Hashline v2 Seen-Line Guard & Safe Anchor Relocation + Image Framing ---
+
+(define-fun hashline_edit_admitted
+  ((path_ok Bool) (all_anchors_seen Bool) (tag_matches Bool) (relocation_safe Bool)) Bool
+  (and path_ok
+       all_anchors_seen
+       (or tag_matches relocation_safe)))
+
+(define-fun view_image_admitted
+  ((path_ok Bool) (framing_valid Bool) (within_size_cap Bool) (canary_clean Bool) (backstop_clean Bool)) Bool
+  (and path_ok framing_valid within_size_cap canary_clean backstop_clean))
+
+; Obligation 5a (Hashline v2 Never Mutates Unseen or Unsafely Relocated Lines):
+(push)
+(declare-const path_ok Bool)
+(declare-const all_anchors_seen Bool)
+(declare-const tag_matches Bool)
+(declare-const relocation_safe Bool)
+(assert (hashline_edit_admitted path_ok all_anchors_seen tag_matches relocation_safe))
+(assert (or (not path_ok)
+            (not all_anchors_seen)
+            (and (not tag_matches) (not relocation_safe))))
+(check-sat)
+(pop)
+
+; Obligation 5b (view_image Rejects Malformed Framing, Oversized Blobs, Escaped Paths, Canary Leaks, or Secrets):
+(push)
+(declare-const path_ok Bool)
+(declare-const framing_valid Bool)
+(declare-const within_size_cap Bool)
+(declare-const canary_clean Bool)
+(declare-const backstop_clean Bool)
+(assert (view_image_admitted path_ok framing_valid within_size_cap canary_clean backstop_clean))
+(assert (or (not path_ok) (not framing_valid) (not within_size_cap) (not canary_clean) (not backstop_clean)))
+(check-sat)
+(pop)
+
+; --- Model 6: PromptCacheFanout Single-Flight Cold-Prefix Leader Exclusivity ---
+
+; Two concurrent workers (w1, w2) acquire a cold key under mutex: if w1 holds leadership,
+; w2 cannot also be granted leadership until w1 marks warm or releases on failure.
+(define-fun fanout_admit_leader ((leader_active_before Bool) (is_warm Bool)) Bool
+  (and (not leader_active_before) (not is_warm)))
+
+(define-fun fanout_active_after ((leader_active_before Bool) (is_warm Bool)) Bool
+  (or leader_active_before (fanout_admit_leader leader_active_before is_warm)))
+
+; Obligation 6 (Single-Flight Leader Exclusivity):
+(push)
+(declare-const active0 Bool)
+(declare-const warm0 Bool)
+(declare-const w1_leader Bool)
+(declare-const w2_leader Bool)
+(assert (= w1_leader (fanout_admit_leader active0 warm0)))
+(assert (= w2_leader (fanout_admit_leader (fanout_active_after active0 warm0) warm0)))
+(assert (and w1_leader w2_leader))
 (check-sat)
 (pop)

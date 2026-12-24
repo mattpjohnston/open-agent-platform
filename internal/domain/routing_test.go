@@ -113,6 +113,18 @@ func TestModelFamilyNormalizationAndInference(t *testing.T) {
 	if got := domain.InferModelFamily("codex", "anthropic", ""); got != domain.ModelFamilyOpenAI {
 		t.Fatalf("expected codex CLI to stay ModelFamilyOpenAI despite ignored provider=anthropic, got %q", got)
 	}
+	if got := domain.InferModelFamily("agy", "", ""); got != domain.ModelFamilyGemini {
+		t.Fatalf("expected agy CLI to default to ModelFamilyGemini, got %q", got)
+	}
+	if got := domain.InferModelFamily("agy", "openai", ""); got != domain.ModelFamilyGemini {
+		t.Fatalf("expected agy CLI to stay ModelFamilyGemini despite ignored provider=openai, got %q", got)
+	}
+	if got := domain.InferModelFamily("opencode", "anthropic", "claude-sonnet-4-6"); got != domain.ModelFamilyClaude {
+		t.Fatalf("expected opencode with claude-sonnet-4-6 -> ModelFamilyClaude, got %q", got)
+	}
+	if got := domain.InferModelFamily("opencode", "", "openai/gpt-5"); got != domain.ModelFamilyOpenAI {
+		t.Fatalf("expected opencode with openai/gpt-5 -> ModelFamilyOpenAI, got %q", got)
+	}
 	if domain.ModelFamily("claude\r\n").Valid() || domain.ModelFamily(" claude ").Valid() {
 		t.Fatal("expected ModelFamily.Valid() to reject control chars and surrounding whitespace")
 	}
@@ -151,6 +163,27 @@ func TestRoleChoiceAndPolicyValidationInvariants(t *testing.T) {
 	}
 	if def.IsEmpty() {
 		t.Fatal("default policy should not be empty")
+	}
+	sawAgy, sawOpenCode := false, false
+	for _, rc := range def.Roles {
+		for _, ch := range rc.Choices {
+			if ch.Harness == "agy" {
+				sawAgy = true
+			}
+			if ch.Harness == "opencode" {
+				sawOpenCode = true
+			}
+		}
+	}
+	if !sawAgy || !sawOpenCode {
+		t.Fatalf("expected DefaultRoleRoutingPolicy to include first-class agy and opencode choices (agy=%v opencode=%v)", sawAgy, sawOpenCode)
+	}
+	// Regression (Round 1 A#11): default reviewer choices must never hardcode synthetic ModelFamilyLocal
+	// on unbound multi-vendor opencode (which would weaken fail-closed cross-family review).
+	for _, ch := range def.Roles["reviewer"].Choices {
+		if ch.Harness == "opencode" && ch.Model == "" && ch.ModelFamily == domain.ModelFamilyLocal {
+			t.Fatalf("unbound opencode reviewer choice must not hardcode ModelFamilyLocal: %+v", ch)
+		}
 	}
 	cloned := def.Clone()
 	cloned.Roles["author"].Choices[0].Model = "mutated"

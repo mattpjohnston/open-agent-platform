@@ -94,7 +94,7 @@ func bindCraftStartFlags(cmd *cobra.Command, opts *craftCommonOptions) {
 
 func bindCraftRunFlags(cmd *cobra.Command, opts *craftCommonOptions) {
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and craft artifact directory")
-	cmd.Flags().StringVar(&opts.harnessName, "harness", "auto", "craft harness adapter (auto|native|claude|codex|pi|acp|exec)")
+	cmd.Flags().StringVar(&opts.harnessName, "harness", "auto", "craft harness adapter (auto|native|claude|codex|pi|agy|opencode|acp|exec)")
 	cmd.Flags().StringVar(&opts.profile, "profile", "auto", "native harness capability profile (auto|frontier|assisted)")
 	cmd.Flags().StringVar(&opts.provider, "provider", "", "optional provider override for --harness native (anthropic|openai|gemini|openai-compat)")
 	cmd.Flags().StringArrayVar(&opts.harnessCmd, "harness-cmd", nil, "explicit harness binary/args override")
@@ -708,7 +708,7 @@ func newCraftHandoffCmd(rootOpts *rootOptions) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&stateDir, "state-dir", defaultStateDir(), "host SQLite state directory")
 	cmd.Flags().StringVar(&goal, "goal", "", "next goal for the fresh curated handoff session")
-	cmd.Flags().StringVar(&targetHarness, "harness", "", "optional target harness override (native|claude|codex|pi|acp|exec)")
+	cmd.Flags().StringVar(&targetHarness, "harness", "", "optional target harness override (native|claude|codex|pi|agy|opencode|acp|exec)")
 	cmd.Flags().StringVar(&targetModel, "model", "", "optional target model override")
 	cmd.Flags().StringVar(&targetMode, "mode", "", "optional target trust mode override (native-local|vault-sandbox)")
 	return cmd

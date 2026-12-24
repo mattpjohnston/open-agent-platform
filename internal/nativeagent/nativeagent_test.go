@@ -54,21 +54,21 @@ func TestProfileResolutionPromptsAndToolSurfaces(t *testing.T) {
 		}
 	}
 
-	// Frontier prompt is ~200-280 words, purely descriptive, static prefix, and exposes exactly 2 tools.
+	// Frontier prompt is ~200-280 words, purely descriptive, static prefix, and exposes [bash, context_edit, view_image, view_media].
 	fp := nativeagent.BuildSystemPrompt(domain.NativeProfileFrontier, false, false)
 	wordCount := len(strings.Fields(fp))
-	if wordCount < 140 || wordCount > 320 {
+	if wordCount < 140 || wordCount > 360 {
 		t.Fatalf("unexpected frontier system prompt word count: %d", wordCount)
 	}
 	fTools := nativeagent.ToolDefsForProfile(domain.NativeProfileFrontier, false)
-	if len(fTools) != 2 || fTools[0].Name != "bash" || fTools[1].Name != "context_edit" {
-		t.Fatalf("frontier must expose exactly [bash, context_edit], got %+v", fTools)
+	if len(fTools) != 4 || fTools[0].Name != "bash" || fTools[1].Name != "context_edit" || fTools[2].Name != "view_image" || fTools[3].Name != "view_media" {
+		t.Fatalf("frontier must expose [bash, context_edit, view_image, view_media], got %+v", fTools)
 	}
 
-	// Assisted exposes Pi-style 4-tool surface: read, write, apply_patch, bash.
+	// Assisted exposes Hashline v2 + multi-edit + vision surface: read, write, edit, apply_patch, bash, view_image, view_media.
 	aTools := nativeagent.ToolDefsForProfile(domain.NativeProfileAssisted, false)
-	if len(aTools) != 4 || aTools[0].Name != "read" || aTools[1].Name != "write" || aTools[2].Name != "apply_patch" || aTools[3].Name != "bash" {
-		t.Fatalf("assisted must expose [read, write, apply_patch, bash], got %+v", aTools)
+	if len(aTools) != 7 || aTools[0].Name != "read" || aTools[1].Name != "write" || aTools[2].Name != "edit" || aTools[3].Name != "apply_patch" || aTools[4].Name != "bash" || aTools[5].Name != "view_image" || aTools[6].Name != "view_media" {
+		t.Fatalf("assisted must expose [read, write, edit, apply_patch, bash, view_image, view_media], got %+v", aTools)
 	}
 }
 
@@ -579,7 +579,7 @@ func TestAssistedProfileFourToolsAutoCompactionAndAllFourProviders(t *testing.T)
 	_ = ns.Close(context.Background())
 	<-evDone
 
-	if strings.Join(seenToolNames, ",") != "read,write,apply_patch,bash" {
+	if strings.Join(seenToolNames, ",") != "read,write,edit,apply_patch,bash,view_image,view_media" {
 		t.Fatalf("unexpected assisted tool list: %v", seenToolNames)
 	}
 	gotCalc, _ := os.ReadFile(filepath.Join(workDir, "calc.txt"))

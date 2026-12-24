@@ -3,6 +3,8 @@ package nativeagent
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -24,7 +27,11 @@ import (
 )
 
 const (
-	defaultMaxStepsPerTurn = 64
+	defaultMaxStepsPerTurn = 256
+	maxStepsPerTurnLimit   = 1000
+	maxEmptyReplyRetries   = 3
+	maxMaxTokensCont       = 2
+	maxOverflowCompactions = 2
 	execAgentConnectWait   = 15 * time.Second
 )
 
@@ -32,11 +39,15 @@ const (
 type Config struct {
 	Store                store.Store
 	ProviderSpec         *ProviderSpec
+	VisionProviderSpec   *ProviderSpec // optional fast vision-capable provider for view_media distillation
+	ModelOverrides       map[string]ModelCapabilities
+	ReasoningEffort      string
 	LookupEnv            func(string) string
 	HTTPClient           *http.Client
 	ExecAgentSocketPath  string // optional pre-started standalone oap-execd socket
 	MaxCmdTimeoutSeconds int
 	SpillDir             string
+	ImageBlobDir         string
 	MCPSockPath          string
 	MCPBaseURL           string
 	ContextWindowTokens  int
@@ -44,6 +55,8 @@ type Config struct {
 	MaxStepsPerTurn      int
 	CacheKeepaliveEvery  time.Duration
 	CacheKeepaliveHook   func(context.Context) error
+	CacheFanout          *PromptCacheFanout
+	CompactionSummarizer CompactionSummarizer
 	DiffStatProvider     func(context.Context) (added int, deleted int)
 	VerifyStatusProvider func() string
 	ForceInProcessExecd  bool
@@ -73,7 +86,7 @@ func (h *NativeHarness) Detect(_ context.Context) (harness.HarnessInfo, error) {
 		SupportsResume:    true,
 		SupportsSteer:     true,
 		SupportsInterrupt: true,
-		Protocols:         []string{"native-host-brain", "oap-execd"},
+		Protocols:         []string{"native-host-brain", "oap-execd", "hashline-v2"},
 	}, nil
 }
 
@@ -120,6 +133,17 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 		return nil, err
 	}
 
+	var visionClient *ProviderClient
+	if h.cfg.VisionProviderSpec != nil {
+		vSpec := *h.cfg.VisionProviderSpec
+		if h.cfg.HTTPClient != nil && vSpec.HTTPClient == nil {
+			vSpec.HTTPClient = h.cfg.HTTPClient
+		}
+		if vc, verr := NewProviderClient(vSpec, backstop, cfg.Canary); verr == nil {
+			visionClient = vc
+		}
+	}
+
 	requestedProfile := cfg.Profile
 	if requestedProfile == "" && strings.TrimSpace(envMap["OAP_NATIVE_PROFILE"]) != "" {
 		parsedProf, perr := domain.ParseNativeProfile(envMap["OAP_NATIVE_PROFILE"])
@@ -128,7 +152,7 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 		}
 		requestedProfile = parsedProf
 	}
-	activeProfile := ResolveProfile(requestedProfile, spec.Model)
+	activeProfile := ResolveProfile(requestedProfile, spec.Model, h.cfg.ModelOverrides)
 
 	maxTimeoutS := h.cfg.MaxCmdTimeoutSeconds
 	if cfg.MaxCmdTimeout > 0 {
@@ -181,6 +205,10 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 		recorder = &storeContextEditRecorder{store: h.cfg.Store}
 	}
 	transcript := NewTranscript(cfg.SessionID, recorder, backstop, cfg.Canary)
+	// Keep host-side SHA-256 image blob storage strictly separate from sandbox-writable SpillDir.
+	if blobDir := strings.TrimSpace(h.cfg.ImageBlobDir); blobDir != "" {
+		transcript.setImageBlobDir(blobDir)
+	}
 	if strings.TrimSpace(cfg.ResumeSessionID) != "" && recorder != nil {
 		branch, berr := recorder.LoadBranch(ctx, cfg.SessionID)
 		if berr != nil {
@@ -198,7 +226,7 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 
 	ctxWindow := h.cfg.ContextWindowTokens
 	if ctxWindow <= 0 {
-		ctxWindow = DefaultContextWindow(activeProfile, spec.Model)
+		ctxWindow = DefaultContextWindow(activeProfile, spec.Model, h.cfg.ModelOverrides)
 	}
 	reserveTok := h.cfg.ReserveTokens
 	if reserveTok <= 0 {
@@ -208,36 +236,51 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 	if maxSteps <= 0 {
 		maxSteps = defaultMaxStepsPerTurn
 	}
+	if maxSteps > maxStepsPerTurnLimit {
+		maxSteps = maxStepsPerTurnLimit
+	}
 
 	meter := NewMeterState(cfg.SessionID, ctxWindow, pricingEst, func(ev domain.Event) { managed.Emit(ev) })
+	meter.setModelOverrides(h.cfg.ModelOverrides)
 	if h.cfg.CacheKeepaliveEvery > 0 && h.cfg.CacheKeepaliveHook != nil {
 		meter.StartIdleKeepalive(h.cfg.CacheKeepaliveEvery, h.cfg.CacheKeepaliveHook)
 	}
 
+	fanout := h.cfg.CacheFanout
+	if fanout == nil {
+		fanout = DefaultPromptCacheFanout()
+	}
+
 	ns := &NativeSession{
-		sessionID:      cfg.SessionID,
-		nativeID:       "native-" + cfg.SessionID,
-		cfg:            cfg,
-		harnessCfg:     h.cfg,
-		launchSpec:     launchSpec,
-		profile:        activeProfile,
-		systemPrompt:   BuildSystemPrompt(activeProfile, hasMCP, cfg.ReadOnly),
-		tools:          ToolDefsForProfile(activeProfile, cfg.ReadOnly),
-		ctxWindow:      ctxWindow,
-		reserveTokens:  reserveTok,
-		maxSteps:       maxSteps,
-		providerSpec:   spec,
-		providerClient: provClient,
-		execClient:     execClient,
-		stopExecd:      stopExecd,
-		transcript:     transcript,
-		meter:          meter,
-		baseSess:       baseSess,
-		managed:        managed,
-		sessCtx:        sessCtx,
-		sessCancel:     sessCancel,
-		backstop:       backstop,
-		canary:         cfg.Canary,
+		sessionID:       cfg.SessionID,
+		nativeID:        "native-" + cfg.SessionID,
+		cfg:             cfg,
+		harnessCfg:      h.cfg,
+		launchSpec:      launchSpec,
+		profile:         activeProfile,
+		systemPrompt:    BuildSystemPrompt(activeProfile, hasMCP, cfg.ReadOnly),
+		tools:           ToolDefsForProfile(activeProfile, cfg.ReadOnly),
+		ctxWindow:       ctxWindow,
+		reserveTokens:   reserveTok,
+		maxSteps:        maxSteps,
+		providerSpec:    spec,
+		providerClient:  provClient,
+		visionClient:    visionClient,
+		fanout:          fanout,
+		diffStatFn:      h.cfg.DiffStatProvider,
+		verifyStatusFn:  h.cfg.VerifyStatusProvider,
+		execClient:      execClient,
+		stopExecd:       stopExecd,
+		transcript:      transcript,
+		meter:           meter,
+		baseSess:        baseSess,
+		managed:         managed,
+		sessCtx:         sessCtx,
+		sessCancel:      sessCancel,
+		backstop:        backstop,
+		canary:          cfg.Canary,
+		prefixCold:      true,
+		keepaliveHookFn: h.cfg.CacheKeepaliveHook,
 	}
 
 	managed.Emit(domain.Event{
@@ -263,6 +306,12 @@ func (h *NativeHarness) resolveInitialSpec(provName, modelName, configPath strin
 		if h.cfg.HTTPClient != nil && spec.HTTPClient == nil {
 			spec.HTTPClient = h.cfg.HTTPClient
 		}
+		if h.cfg.ReasoningEffort != "" && spec.ReasoningEffort == "" {
+			spec.ReasoningEffort = h.cfg.ReasoningEffort
+		}
+		if len(h.cfg.ModelOverrides) > 0 && len(spec.ModelOverrides) == 0 {
+			spec.ModelOverrides = h.cfg.ModelOverrides
+		}
 		return spec, nil
 	}
 	spec, err := ResolveProviderSpec(provName, modelName, configPath, lookupEnv)
@@ -271,6 +320,12 @@ func (h *NativeHarness) resolveInitialSpec(provName, modelName, configPath strin
 	}
 	if h.cfg.HTTPClient != nil && spec.HTTPClient == nil {
 		spec.HTTPClient = h.cfg.HTTPClient
+	}
+	if h.cfg.ReasoningEffort != "" && spec.ReasoningEffort == "" {
+		spec.ReasoningEffort = h.cfg.ReasoningEffort
+	}
+	if len(h.cfg.ModelOverrides) > 0 {
+		spec.ModelOverrides = h.cfg.ModelOverrides
 	}
 	return spec, nil
 }
@@ -302,6 +357,12 @@ func instanceWorkDir(inst *sandbox.Instance) string {
 	return strings.TrimSpace(inst.WorkDir)
 }
 
+type pendingImageAttachment struct {
+	mediaType string
+	rawBytes  []byte
+	caption   string
+}
+
 // NativeSession drives one Host-Brain / Sandbox-Hands interactive or benchmark session.
 type NativeSession struct {
 	sessionID     string
@@ -316,24 +377,34 @@ type NativeSession struct {
 	reserveTokens int
 	maxSteps      int
 
-	mu             sync.Mutex
-	providerSpec   ProviderSpec
-	providerClient *ProviderClient
-	execClient     *proxy.ExecClient
-	stopExecd      func()
-	transcript     *Transcript
-	meter          *MeterState
-	baseSess       *harness.Session
-	managed        *harness.ManagedSession
-	sessCtx        context.Context
-	sessCancel     context.CancelFunc
-	turnCancel     context.CancelFunc
-	steered        []string
-	queued         []string
-	closed         bool
-	closeOnce      sync.Once
-	backstop       *security.SecretBackstop
-	canary         *security.Canary
+	mu                sync.Mutex
+	providerSpec      ProviderSpec
+	providerClient    *ProviderClient
+	visionClient      *ProviderClient
+	fanout            *PromptCacheFanout
+	prefixCold        bool
+	requestEnds       []int
+	lastWireReq       *ProviderTurnRequest
+	keepaliveDisabled atomic.Bool
+	keepaliveSpentUSD float64
+	keepaliveHookFn   func(context.Context) error
+	diffStatFn        func(context.Context) (added int, deleted int)
+	verifyStatusFn    func() string
+	execClient        *proxy.ExecClient
+	stopExecd         func()
+	transcript        *Transcript
+	meter             *MeterState
+	baseSess          *harness.Session
+	managed           *harness.ManagedSession
+	sessCtx           context.Context
+	sessCancel        context.CancelFunc
+	turnCancel        context.CancelFunc
+	steered           []string
+	queued            []string
+	closed            bool
+	closeOnce         sync.Once
+	backstop          *security.SecretBackstop
+	canary            *security.Canary
 }
 
 // NativeSessionID returns the host-assigned session identifier.
@@ -362,6 +433,19 @@ func (s *NativeSession) UpdateVerifyStatus(status string) { s.meter.UpdateVerify
 // UpdateDiffStat updates the diff +A/-D counts shown in the live per-turn meter.
 func (s *NativeSession) UpdateDiffStat(added, deleted int) { s.meter.UpdateDiffStat(added, deleted) }
 
+// SetLiveTelemetryProviders wires live mid-turn diff stat and verification status providers
+// (e.g. from internal/craft.Engine) so the once-per-turn [oap] meter reflects real workspace state.
+func (s *NativeSession) SetLiveTelemetryProviders(diffFn func(context.Context) (int, int), verifyFn func() string) {
+	s.mu.Lock()
+	if diffFn != nil {
+		s.diffStatFn = diffFn
+	}
+	if verifyFn != nil {
+		s.verifyStatusFn = verifyFn
+	}
+	s.mu.Unlock()
+}
+
 // AppendImageView attaches a validated image strictly at the conversation tail for cache safety.
 func (s *NativeSession) AppendImageView(ctx context.Context, mediaType string, rawBytes []byte, caption string) (TranscriptEntry, error) {
 	return s.transcript.AppendImageView(ctx, mediaType, rawBytes, caption)
@@ -372,6 +456,9 @@ func (s *NativeSession) AppendImageView(ctx context.Context, mediaType string, r
 func (s *NativeSession) SwitchModel(spec ProviderSpec) error {
 	if s.harnessCfg.HTTPClient != nil && spec.HTTPClient == nil {
 		spec.HTTPClient = s.harnessCfg.HTTPClient
+	}
+	if len(s.harnessCfg.ModelOverrides) > 0 && len(spec.ModelOverrides) == 0 {
+		spec.ModelOverrides = s.harnessCfg.ModelOverrides
 	}
 	client, err := NewProviderClient(spec, s.backstop, s.canary)
 	if err != nil {
@@ -385,6 +472,15 @@ func (s *NativeSession) SwitchModel(spec ProviderSpec) error {
 	oldProv := s.providerSpec.Name
 	s.providerSpec = spec
 	s.providerClient = client
+	s.prefixCold = true
+	s.requestEnds = nil
+	s.lastWireReq = nil
+	s.keepaliveSpentUSD = 0
+	s.keepaliveDisabled.Store(false)
+	if s.harnessCfg.ContextWindowTokens <= 0 {
+		s.ctxWindow = DefaultContextWindow(s.profile, spec.Model, s.harnessCfg.ModelOverrides)
+		s.meter.setContextWindow(s.ctxWindow)
+	}
 	s.mu.Unlock()
 
 	s.managed.Emit(domain.Event{
@@ -481,6 +577,73 @@ func (s *NativeSession) checkOutboundText(text string) error {
 	return s.backstop.Check([]byte(text))
 }
 
+func (s *NativeSession) buildCompactionSummarizer(client *ProviderClient, spec ProviderSpec) CompactionSummarizer {
+	if s.harnessCfg.CompactionSummarizer != nil {
+		return s.harnessCfg.CompactionSummarizer
+	}
+	if client == nil {
+		return nil
+	}
+	return func(ctx context.Context, prevSummary string, entries []TranscriptEntry, readFiles, modifiedFiles []string) (string, error) {
+		var body strings.Builder
+		if prevSummary != "" {
+			body.WriteString("Previous checkpoint:\n")
+			body.WriteString(prevSummary)
+			body.WriteString("\n\n")
+		}
+		body.WriteString("Entries to fold into the updated structured checkpoint:\n")
+		const maxSummarizerInputBytes = 28 * 1024
+		for _, e := range entries {
+			if e.Ephemeral || e.Role == "system" {
+				continue
+			}
+			line := fmt.Sprintf("[%s %s] %s\n", e.ID, e.Role, strings.TrimSpace(e.Text))
+			if len(line) > 1024 {
+				line = line[:1024] + "...\n"
+			}
+			if body.Len()+len(line) > maxSummarizerInputBytes {
+				body.WriteString("...[truncated older detail]\n")
+				break
+			}
+			body.WriteString(line)
+		}
+		if len(readFiles) > 0 {
+			body.WriteString("\nRead files: " + strings.Join(readFiles, ", ") + "\n")
+		}
+		if len(modifiedFiles) > 0 {
+			body.WriteString("Modified files: " + strings.Join(modifiedFiles, ", ") + "\n")
+		}
+		prompt := "Produce a concise structured handoff checkpoint with exact Markdown headings:\n" +
+			"## Goal\n## Constraints\n## Progress\n## Decisions\n## Next Steps\n## Read Files\n## Modified Files\n" +
+			"Do not call any tools.\n\n" + body.String()
+
+		sumCtx, sumCancel := context.WithTimeout(ctx, 45*time.Second)
+		defer sumCancel()
+		resp, err := client.StreamTurn(sumCtx, ProviderTurnRequest{
+			SessionID:       s.sessionID + "-compact",
+			SystemPrompt:    "You synthesize accurate, concise software engineering checkpoints. Never call tools.",
+			Messages:        []TranscriptEntry{{ID: "sum-1", Role: "user", Text: prompt}},
+			MaxTokens:       8192,
+			ReasoningEffort: "off",
+		})
+		if err != nil {
+			if errors.Is(err, security.ErrCanaryLeak) || ctx.Err() != nil {
+				return "", err
+			}
+			return "", security.UpstreamFailedError("llm compaction summary rejected")
+		}
+		if len(resp.ToolCalls) > 0 || resp.IncompleteMaxTokens {
+			return "", security.UpstreamFailedError("llm compaction summary rejected")
+		}
+		out := strings.TrimSpace(resp.AssistantText)
+		if !strings.Contains(out, "## Goal") || (!strings.Contains(out, "## Progress") && !strings.Contains(out, "## Next Steps")) {
+			return "", security.InvalidInputError("llm compaction summary lacked structured sections")
+		}
+		_ = spec
+		return out, nil
+	}
+}
+
 // RunTurn executes one full Host-Brain / Sandbox-Hands agent turn until the model finishes
 // without pending tool calls.
 func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (harness.TurnResult, error) {
@@ -496,9 +659,12 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 	s.queued = nil
 	turnCtx, turnCancel := context.WithCancel(ctx)
 	s.turnCancel = turnCancel
+	sessCtx := s.sessCtx
 	s.mu.Unlock()
 
+	stopSessWatch := context.AfterFunc(sessCtx, turnCancel)
 	defer func() {
+		stopSessWatch()
 		turnCancel()
 		s.mu.Lock()
 		s.turnCancel = nil
@@ -525,8 +691,11 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 		totalUsage       domain.UsageSummary
 		totalToolCalls   int
 		lastAssistantTxt string
+		stitchedText     strings.Builder
 		lastStopReason   string
 		lastEditSnap     *ContextEditSnapshot
+		emptyRetries     int
+		maxTokCont       int
 	)
 	defer func() {
 		if lastEditSnap != nil {
@@ -545,7 +714,7 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 		s.mu.Lock()
 		steered := append([]string(nil), s.steered...)
 		s.steered = nil
-		provClient, provSpec := s.providerClient, s.providerSpec
+		provClient, provSpec, ctxWindow := s.providerClient, s.providerSpec, s.ctxWindow
 		s.mu.Unlock()
 
 		for _, msg := range steered {
@@ -555,15 +724,38 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 		}
 
 		if s.profile == domain.NativeProfileAssisted {
-			if comp := s.transcript.CompactAssisted(s.ctxWindow, s.reserveTokens); comp.Applied {
+			summarizer := s.buildCompactionSummarizer(provClient, provSpec)
+			var comp CompactionResult
+			if summarizer != nil {
+				comp = s.transcript.CompactStructured(turnCtx, ctxWindow, s.reserveTokens, false, "threshold", summarizer)
+			} else {
+				comp = s.transcript.CompactAssisted(ctxWindow, s.reserveTokens)
+			}
+			if comp.FatalErr != nil {
+				if errors.Is(comp.FatalErr, security.ErrCanaryLeak) {
+					s.managed.TriggerCanaryAbort(comp.FatalErr)
+				}
+				return harness.TurnResult{
+					NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+					StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+				}, comp.FatalErr
+			}
+			if comp.Applied {
+				s.resetCacheAnchors()
+				s.meter.InvalidateContextTokens()
 				s.meter.EmitCompactionCost(comp)
 			}
 		}
 
+		if lastEditSnap != nil {
+			// Clear pre-edit cache anchors BEFORE dispatching the newly projected post-edit payload.
+			s.resetCacheAnchors()
+		}
 		resp, err := s.dispatchProviderStep(turnCtx, provClient, provSpec, lastEditSnap)
 		if err != nil {
 			if lastEditSnap != nil {
 				s.transcript.RollbackContextEdits(*lastEditSnap)
+				s.resetCacheAnchors()
 				lastEditSnap = nil
 			}
 			if errors.Is(err, security.ErrCanaryLeak) {
@@ -575,11 +767,15 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 			}, err
 		}
 		// Provider accepted the projected payload: commit staged context_edit rows to host SQLite.
+		hadPendingEdit := lastEditSnap != nil
 		if cerr := s.transcript.CommitContextEdits(turnCtx); cerr != nil {
 			return harness.TurnResult{
 				NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
 				StopReason: "error", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
 			}, cerr
+		}
+		if hadPendingEdit {
+			s.meter.InvalidateContextTokens()
 		}
 		lastEditSnap = nil
 		if resp.Redacted {
@@ -591,10 +787,24 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 			Requests: 1, InputTokens: resp.Usage.InputTokens, OutputTokens: resp.Usage.OutputTokens,
 			EstimatedUSD: usd, Providers: []string{provSpec.Name}, LastModel: provSpec.Model,
 		})
-		lastAssistantTxt, lastStopReason = resp.AssistantText, resp.StopReason
+		lastStopReason = resp.StopReason
+
+		// Empty-reply 3x retry when model returned neither text nor tool calls (excluding refusals).
+		if strings.TrimSpace(resp.AssistantText) == "" && len(resp.ToolCalls) == 0 && resp.StopReason != "refusal" {
+			if emptyRetries < maxEmptyReplyRetries {
+				emptyRetries++
+				s.transcript.AppendSystemNote("[oap] empty response received; continue the task or provide your concise final response.")
+				continue
+			}
+			return harness.TurnResult{
+				NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+				StopReason: "error", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+			}, security.UpstreamFailedError("provider returned consecutive empty responses")
+		}
+		emptyRetries = 0
 
 		if _, err := s.transcript.Append(turnCtx, domain.CraftEntryAssistant, TranscriptEntry{
-			Role: "assistant", Text: resp.AssistantText, ToolCalls: resp.ToolCalls,
+			Role: "assistant", Text: resp.AssistantText, TextBlocks: resp.TextBlocks, ToolCalls: resp.ToolCalls,
 			ProviderOrigin: provSpec.Name, ModelOrigin: provSpec.Model, ReasoningBlocks: resp.ReasoningBlocks,
 		}); err != nil {
 			return harness.TurnResult{IsError: true}, err
@@ -602,7 +812,21 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 
 		if len(resp.ToolCalls) == 0 {
 			if resp.AssistantText != "" {
-				s.managed.Emit(domain.Event{Type: "agent.message", Summary: resp.AssistantText})
+				stitchedText.WriteString(resp.AssistantText)
+				lastAssistantTxt = stitchedText.String()
+			}
+			// Automatic bounded continuation when cut off by max_tokens without tool calls.
+			if resp.IncompleteMaxTokens && resp.AssistantText != "" && maxTokCont < maxMaxTokensCont {
+				maxTokCont++
+				if _, err := s.transcript.Append(turnCtx, domain.CraftEntryUser, TranscriptEntry{
+					Role: "user", Text: "Continue from where your response stopped.",
+				}); err != nil {
+					return harness.TurnResult{IsError: true}, err
+				}
+				continue
+			}
+			if lastAssistantTxt != "" {
+				s.managed.Emit(domain.Event{Type: "agent.message", Summary: lastAssistantTxt})
 			}
 			s.managed.Emit(domain.Event{
 				Type: "turn.completed", Summary: "completed native turn",
@@ -614,24 +838,40 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 			}, nil
 		}
 
+		maxTokCont = 0
+		stitchedText.Reset()
+		lastAssistantTxt = resp.AssistantText
+
+		var pendingImages []pendingImageAttachment
 		for tcIdx, tc := range resp.ToolCalls {
 			totalToolCalls++
-			toolOut, isToolErr, editSnap, fatalErr := s.executeToolCall(turnCtx, tc)
+			var (
+				toolOut   string
+				isToolErr bool
+				editSnap  *ContextEditSnapshot
+				imgAttach *pendingImageAttachment
+				fatalErr  error
+			)
+			if tc.Truncated {
+				toolOut = fmt.Sprintf("tool call %q was truncated due to stop_reason=%s; retry with smaller arguments or split edits", tc.Name, tc.TruncatedReason)
+				isToolErr = true
+			} else {
+				toolOut, isToolErr, editSnap, imgAttach, fatalErr = s.executeToolCall(turnCtx, tc)
+			}
 			if fatalErr != nil {
 				if errors.Is(fatalErr, security.ErrCanaryLeak) {
 					s.managed.TriggerCanaryAbort(fatalErr)
-				}
-				// If interrupted mid-tool-call, record synthetic interrupted tool_result entries
-				// for this and all remaining calls so subsequent turns never see orphaned tool_use.
-				if errors.Is(fatalErr, context.Canceled) || errors.Is(fatalErr, context.DeadlineExceeded) {
-					pairCtx, pairCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-					for _, remTC := range resp.ToolCalls[tcIdx:] {
-						_, _ = s.transcript.Append(pairCtx, domain.CraftEntryToolResult, TranscriptEntry{
-							Role: "tool_result", ToolCallID: remTC.ID, ToolName: remTC.Name,
-							Text: "[interrupted by operator]", IsToolError: true,
-						})
+				} else {
+					// Record synthetic error tool_result entries for this and all remaining calls on
+					// any non-canary early exit (interruption, secret block, etc.) so subsequent turns
+					// never see orphaned tool_use blocks.
+					reasonText := "[tool execution aborted]"
+					if errors.Is(fatalErr, context.Canceled) || errors.Is(fatalErr, context.DeadlineExceeded) {
+						reasonText = "[interrupted by operator]"
+					} else if errors.Is(fatalErr, security.ErrSecretDetected) {
+						reasonText = "[blocked: secret pattern detected]"
 					}
-					pairCancel()
+					s.appendSyntheticToolResults(ctx, resp.ToolCalls[tcIdx:], reasonText)
 				}
 				return harness.TurnResult{
 					NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
@@ -641,22 +881,23 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 			if editSnap != nil && lastEditSnap == nil {
 				lastEditSnap = editSnap
 			}
-			if s.harnessCfg.DiffStatProvider != nil {
-				a, d := s.harnessCfg.DiffStatProvider(turnCtx)
-				s.meter.UpdateDiffStat(a, d)
-			}
-			if s.harnessCfg.VerifyStatusProvider != nil {
-				s.meter.UpdateVerifyStatus(s.harnessCfg.VerifyStatusProvider())
+			if imgAttach != nil {
+				pendingImages = append(pendingImages, *imgAttach)
 			}
 
+			// Persist verbatim tool_result without post-append mutation so SQLite == in-memory;
+			// Transcript.ProjectForModel deterministically renders [entry_id=<id>] headers!
 			storedEntry, aerr := s.transcript.Append(turnCtx, domain.CraftEntryToolResult, TranscriptEntry{
 				Role: "tool_result", ToolCallID: tc.ID, ToolName: tc.Name, Text: toolOut, IsToolError: isToolErr,
 			})
 			if aerr != nil {
+				if errors.Is(aerr, security.ErrCanaryLeak) {
+					s.managed.TriggerCanaryAbort(aerr)
+				} else {
+					s.appendSyntheticToolResults(ctx, resp.ToolCalls[tcIdx:], "[interrupted while persisting tool result]")
+				}
 				return harness.TurnResult{IsError: true}, aerr
 			}
-			meterLine := s.meter.FormatLine(s.ProjectedTokens())
-			s.transcript.setObservationText(storedEntry.ID, fmt.Sprintf("[entry_id=%s]\n%s\n%s", storedEntry.ID, toolOut, meterLine))
 
 			s.managed.Emit(domain.Event{
 				Type:     "tool.result",
@@ -664,6 +905,39 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 				Metadata: map[string]string{"tool": tc.Name, "entry_id": storedEntry.ID, "error": fmt.Sprintf("%t", isToolErr)},
 			})
 		}
+
+		// Append any view_image attachments strictly at the conversation tail after the tool_result batch.
+		for _, img := range pendingImages {
+			if _, ierr := s.transcript.AppendImageView(turnCtx, img.mediaType, img.rawBytes, img.caption); ierr != nil {
+				if errors.Is(ierr, security.ErrCanaryLeak) {
+					s.managed.TriggerCanaryAbort(ierr)
+					return harness.TurnResult{
+						NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+						StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+					}, ierr
+				}
+				s.managed.Emit(domain.Event{
+					Type:     "tool.warning",
+					Summary:  "view_image tail attachment failed",
+					Metadata: map[string]string{"tool": "view_image"},
+				})
+				s.transcript.AppendSystemNote("[oap] warning: view_image tail attachment could not be persisted")
+			}
+		}
+
+		// Refresh live workspace diff & verify status ONCE per turn and append a single [oap] meter note!
+		s.mu.Lock()
+		diffFn, verifyFn := s.diffStatFn, s.verifyStatusFn
+		s.mu.Unlock()
+		if diffFn != nil {
+			a, d := diffFn(turnCtx)
+			s.meter.UpdateDiffStat(a, d)
+		}
+		if verifyFn != nil {
+			s.meter.UpdateVerifyStatus(verifyFn())
+		}
+		meterLine := s.meter.FormatLine(s.ProjectedTokens())
+		s.transcript.AppendSystemNote(meterLine)
 	}
 
 	return harness.TurnResult{
@@ -672,25 +946,132 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 	}, security.PluginFailedError("native turn exceeded maximum step limit")
 }
 
-func (s *NativeSession) dispatchProviderStep(ctx context.Context, client *ProviderClient, spec ProviderSpec, editSnap *ContextEditSnapshot) (ProviderTurnResponse, error) {
-	proj := s.transcript.ProjectForModel(spec.Name, spec.Model)
-	if proj.ReasoningBlocksDropped > 0 {
-		s.meter.EmitReasoningDrop("foreign", spec.Name, spec.Model, proj.ReasoningBlocksDropped)
+func (s *NativeSession) resetCacheAnchors() {
+	s.mu.Lock()
+	s.requestEnds = nil
+	s.lastWireReq = nil
+	s.mu.Unlock()
+}
+
+func (s *NativeSession) appendSyntheticToolResults(ctx context.Context, rem []ToolCall, reason string) {
+	if len(rem) == 0 {
+		return
 	}
-	onDelta := func(delta string) { s.managed.Emit(domain.Event{Type: "agent.delta", Summary: delta}) }
-	resp, err := client.StreamTurn(ctx, ProviderTurnRequest{
-		SessionID: s.sessionID, SystemPrompt: s.systemPrompt, Tools: s.tools, Messages: proj.Messages, OnTextDelta: onDelta,
-	})
-	var structErr *ProviderStructuralError
-	if errors.As(err, &structErr) && editSnap != nil {
-		s.transcript.RollbackContextEdits(*editSnap)
-		s.managed.Emit(domain.Event{Type: "context_edit.rollback", Summary: "rolled back invalid context_edit projection after provider 4xx"})
-		proj = s.transcript.ProjectForModel(spec.Name, spec.Model)
-		return client.StreamTurn(ctx, ProviderTurnRequest{
-			SessionID: s.sessionID, SystemPrompt: s.systemPrompt, Tools: s.tools, Messages: proj.Messages, OnTextDelta: onDelta,
+	pairCtx, pairCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer pairCancel()
+	for _, remTC := range rem {
+		_, _ = s.transcript.Append(pairCtx, domain.CraftEntryToolResult, TranscriptEntry{
+			Role: "tool_result", ToolCallID: remTC.ID, ToolName: remTC.Name,
+			Text: reason, IsToolError: true,
 		})
 	}
-	return resp, err
+}
+
+func (s *NativeSession) dispatchProviderStep(ctx context.Context, client *ProviderClient, spec ProviderSpec, editSnap *ContextEditSnapshot) (ProviderTurnResponse, error) {
+	onDelta := func(delta string) { s.managed.Emit(domain.Event{Type: "agent.delta", Summary: delta}) }
+	overflowAttempts := 0
+	rolledBackEdit := false
+
+	for {
+		proj := s.transcript.ProjectForModel(spec.Name, spec.Model)
+		if proj.ReasoningBlocksDropped > 0 {
+			s.meter.EmitReasoningDrop("foreign", spec.Name, spec.Model, proj.ReasoningBlocksDropped)
+		}
+
+		s.mu.Lock()
+		reqEnds := append([]int(nil), s.requestEnds...)
+		cold := s.prefixCold
+		fanout := s.fanout
+		ctxWindow := s.ctxWindow
+		s.mu.Unlock()
+
+		var lease *CacheFanoutLease
+		if cold && fanout != nil {
+			key := BuildCacheFanoutKey(spec.Name, spec.Model, spec.BaseURL, s.systemPrompt, spec.ReasoningEffort, s.tools)
+			var ferr error
+			lease, ferr = fanout.Acquire(ctx, key)
+			if ferr != nil {
+				return ProviderTurnResponse{}, ferr
+			}
+		}
+
+		resp, err := func() (ProviderTurnResponse, error) {
+			if lease != nil {
+				// Panic-safe release: ReleaseFailed is a no-op once MarkWarmed has settled the lease.
+				defer lease.ReleaseFailed()
+			}
+			var onFirstChunk func()
+			if lease != nil && lease.IsLeader() {
+				onFirstChunk = lease.MarkWarmed
+			}
+			turnReq := ProviderTurnRequest{
+				SessionID:        s.sessionID,
+				SystemPrompt:     s.systemPrompt,
+				Tools:            s.tools,
+				Messages:         proj.Messages,
+				ReasoningEffort:  spec.ReasoningEffort,
+				CacheBreakpoints: reqEnds,
+				OnTextDelta:      onDelta,
+				OnFirstChunk:     onFirstChunk,
+			}
+			r, rerr := client.StreamTurn(ctx, turnReq)
+			if rerr == nil {
+				if lease != nil {
+					lease.MarkWarmed()
+				}
+				s.mu.Lock()
+				// Guard against clobbering a concurrent mid-turn SwitchModel's fresh cache state.
+				if s.providerClient == client {
+					s.prefixCold = false
+					s.keepaliveSpentUSD = 0
+					reqCopy := turnReq
+					reqCopy.OnTextDelta = nil
+					reqCopy.OnFirstChunk = nil
+					s.lastWireReq = &reqCopy
+					if len(proj.Messages) > 0 {
+						s.requestEnds = append(s.requestEnds, len(proj.Messages))
+						if len(s.requestEnds) > 8 {
+							s.requestEnds = s.requestEnds[len(s.requestEnds)-8:]
+						}
+					}
+				}
+				s.mu.Unlock()
+			}
+			return r, rerr
+		}()
+		if err == nil {
+			return resp, nil
+		}
+
+		// Automatic emergency overflow compaction on HTTP 413 / context_length_exceeded (BOTH frontier & assisted!).
+		var overflowErr *ProviderOverflowError
+		if errors.As(err, &overflowErr) && overflowAttempts < maxOverflowCompactions {
+			overflowAttempts++
+			comp := s.transcript.CompactStructured(ctx, ctxWindow, s.reserveTokens, true, "overflow_413", s.buildCompactionSummarizer(client, spec))
+			if comp.FatalErr != nil {
+				return ProviderTurnResponse{}, comp.FatalErr
+			}
+			if comp.Applied {
+				s.resetCacheAnchors()
+				s.meter.InvalidateContextTokens()
+				s.meter.EmitCompactionCost(comp)
+				continue
+			}
+		}
+
+		// Automatic rollback + single retry when a context_edit projection triggered HTTP 400/422.
+		var structErr *ProviderStructuralError
+		if errors.As(err, &structErr) && editSnap != nil && !rolledBackEdit {
+			rolledBackEdit = true
+			s.transcript.RollbackContextEdits(*editSnap)
+			s.resetCacheAnchors()
+			s.meter.InvalidateContextTokens()
+			s.managed.Emit(domain.Event{Type: "context_edit.rollback", Summary: "rolled back invalid context_edit projection after provider 4xx"})
+			continue
+		}
+
+		return ProviderTurnResponse{}, err
+	}
 }
 
 func (s *NativeSession) isToolAllowed(name string) bool {
@@ -727,6 +1108,14 @@ func (s *NativeSession) ensureExecClient(ctx context.Context) (*proxy.ExecClient
 		return nil, err
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = newClient.Close()
+		if newStop != nil {
+			newStop()
+		}
+		return nil, security.InvalidInputError("native session is closed")
+	}
 	oldStop := s.stopExecd
 	s.execClient = newClient
 	s.stopExecd = newStop
@@ -741,13 +1130,143 @@ func decodeJSON(raw []byte, dst any) bool {
 	return json.Unmarshal(raw, dst) == nil
 }
 
-func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (output string, isToolErr bool, editSnap *ContextEditSnapshot, fatalErr error) {
+func (s *NativeSession) startInBashCacheKeepalive(ctx context.Context) func() error {
+	s.mu.Lock()
+	provClient := s.providerClient
+	provSpec := s.providerSpec
+	lastReq := s.lastWireReq
+	hookFn := s.keepaliveHookFn
+	customEvery := s.harnessCfg.CacheKeepaliveEvery
+	s.mu.Unlock()
+
+	if hookFn == nil && (s.keepaliveDisabled.Load() || provClient == nil || !provClient.IsCacheWarmingReplayable() || lastReq == nil) {
+		return func() error { return nil }
+	}
+
+	interval := customEvery
+	if interval <= 0 {
+		caps := LookupModelCapabilities(provSpec.Model, s.harnessCfg.ModelOverrides)
+		ttl := time.Duration(caps.CacheTTLS) * time.Second
+		if ttl <= 0 {
+			ttl = 300 * time.Second
+		}
+		interval = min(time.Duration(float64(ttl)*0.8), ttl-10*time.Second)
+		if interval <= 0 {
+			return func() error { return nil }
+		}
+	}
+
+	kaCtx, kaCancel := context.WithCancel(ctx)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		fatalErr error
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-kaCtx.Done():
+				return
+			case <-ticker.C:
+				if hookFn != nil {
+					_ = hookFn(kaCtx)
+					continue
+				}
+				if s.keepaliveDisabled.Load() {
+					return
+				}
+				s.mu.Lock()
+				if s.providerClient != provClient {
+					s.mu.Unlock()
+					return
+				}
+				spent := s.keepaliveSpentUSD
+				s.mu.Unlock()
+
+				dec := EvaluateCacheKeepalive(provSpec.Model, s.meter.LastCachedTokens(), spent, 1.0, s.harnessCfg.ModelOverrides)
+				if !dec.ShouldWarm {
+					s.managed.Emit(domain.Event{
+						Type:     "cache_keepalive",
+						Summary:  "skipped in-bash cache keepalive: " + dec.Reason,
+						Metadata: map[string]string{"status": dec.Reason},
+					})
+					return
+				}
+				u, perr := provClient.SendCacheKeepalive(kaCtx, *lastReq)
+				if perr != nil {
+					if errors.Is(perr, security.ErrCanaryLeak) {
+						errMu.Lock()
+						fatalErr = perr
+						errMu.Unlock()
+						s.managed.TriggerCanaryAbort(perr)
+						return
+					}
+					if kaCtx.Err() != nil {
+						return
+					}
+					s.managed.Emit(domain.Event{
+						Type:     "cache_keepalive",
+						Summary:  "in-bash cache keepalive ping failed",
+						Metadata: map[string]string{"status": "error"},
+					})
+					continue
+				}
+				s.mu.Lock()
+				if s.providerClient != provClient {
+					s.mu.Unlock()
+					return
+				}
+				if u.CacheWriteInputTokens > 0 || u.CachedInputTokens == 0 {
+					// Auto-disable keepalive immediately if a ping triggers a cache write or misses cache!
+					s.keepaliveDisabled.Store(true)
+					s.mu.Unlock()
+					status := "disabled_cache_write"
+					summary := "disabled cache keepalive after ping triggered a cache write"
+					if u.CacheWriteInputTokens == 0 {
+						status = "disabled_cache_miss"
+						summary = "disabled cache keepalive after ping returned zero cached tokens"
+					}
+					s.managed.Emit(domain.Event{
+						Type:    "cache_keepalive",
+						Summary: summary,
+						Metadata: map[string]string{
+							"status":             status,
+							"cache_write_tokens": fmt.Sprintf("%d", u.CacheWriteInputTokens),
+							"cached_tokens":      fmt.Sprintf("%d", u.CachedInputTokens),
+						},
+					})
+					return
+				}
+				s.keepaliveSpentUSD += dec.RefreshCostUSD
+				s.mu.Unlock()
+				s.managed.Emit(domain.Event{
+					Type:     "cache_keepalive",
+					Summary:  fmt.Sprintf("warmed prompt cache during bash (cached=%d)", u.CachedInputTokens),
+					Metadata: map[string]string{"status": "ok", "cached_tokens": fmt.Sprintf("%d", u.CachedInputTokens)},
+				})
+			}
+		}
+	}()
+	return func() error {
+		kaCancel()
+		wg.Wait()
+		errMu.Lock()
+		defer errMu.Unlock()
+		return fatalErr
+	}
+}
+
+func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (output string, isToolErr bool, editSnap *ContextEditSnapshot, imgAttach *pendingImageAttachment, fatalErr error) {
 	s.managed.Emit(domain.Event{
 		Type: "tool.call", Summary: "tool call: " + tc.Name,
 		Metadata: map[string]string{"tool": tc.Name, "call_id": tc.ID},
 	})
 	if !s.isToolAllowed(tc.Name) {
-		return fmt.Sprintf("tool %q is not enabled in %s profile", tc.Name, s.profile), true, nil, nil
+		return fmt.Sprintf("tool %q is not enabled in %s profile", tc.Name, s.profile), true, nil, nil, nil
 	}
 
 	// Host-owned append-only context_edit NEVER crosses the UDS boundary into oap-execd.
@@ -756,48 +1275,52 @@ func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (outpu
 			Ops []harness.ContextEditOp `json:"ops"`
 		}
 		if !decodeJSON(tc.Arguments, &params) {
-			return "invalid context_edit arguments", true, nil, nil
+			return "invalid context_edit arguments", true, nil, nil, nil
 		}
 		snap := s.transcript.SnapshotContextEdits()
 		applied, err := s.transcript.ApplyContextEdits(ctx, params.Ops)
 		if err != nil {
 			msg, ferr := classifyToolErr("context_edit rejected", err)
-			return msg, true, nil, ferr
+			return msg, true, nil, nil, ferr
 		}
-		return fmt.Sprintf("applied %d host-owned context_edit op(s); immutable raw history preserved", len(applied)), false, &snap, nil
+		return fmt.Sprintf("applied %d host-owned context_edit op(s); immutable raw history preserved", len(applied)), false, &snap, nil, nil
 	}
 
-	if s.cfg.ReadOnly && tc.Name != "read" {
-		return "permission denied: read-only session blocks tool execution", true, nil, nil
+	if s.cfg.ReadOnly && tc.Name != "read" && tc.Name != "view_image" && tc.Name != "view_media" {
+		return "permission denied: read-only session blocks tool execution", true, nil, nil, nil
 	}
 	if s.cfg.OnPermission != nil {
 		dec, perr := s.cfg.OnPermission(ctx, buildPermissionRequest(tc))
 		if perr != nil {
 			msg, ferr := classifyToolErr("permission denied by host hook", perr)
-			return msg, true, nil, ferr
+			return msg, true, nil, nil, ferr
 		}
 		if !dec.Allow {
-			return "permission denied: " + firstNonEmpty(strings.TrimSpace(dec.Reason), "denied by host policy"), true, nil, nil
+			return "permission denied: " + firstNonEmpty(strings.TrimSpace(dec.Reason), "denied by host policy"), true, nil, nil, nil
 		}
 	}
 
 	execClient, err := s.ensureExecClient(ctx)
 	if err != nil {
 		msg, ferr := classifyToolErr("exec-agent unavailable", err)
-		return msg, true, nil, ferr
+		return msg, true, nil, nil, ferr
 	}
 
 	switch tc.Name {
 	case "bash":
 		var params proxy.ExecBashParams
 		if !decodeJSON(tc.Arguments, &params) {
-			return "invalid bash arguments", true, nil, nil
+			return "invalid bash arguments", true, nil, nil, nil
 		}
 		params.CallID = tc.ID
+		stopKeepalive := s.startInBashCacheKeepalive(ctx)
 		res, err := execClient.Bash(ctx, params)
+		if kaErr := stopKeepalive(); kaErr != nil {
+			return "", true, nil, nil, kaErr
+		}
 		if err != nil {
 			msg, ferr := classifyToolErr("bash execution error", err)
-			return msg, true, nil, ferr
+			return msg, true, nil, nil, ferr
 		}
 		if res.Redacted {
 			s.managed.Emit(domain.Event{Type: "security.redacted", Summary: "bash tool output redacted: secret pattern detected"})
@@ -806,56 +1329,222 @@ func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (outpu
 		if res.TimedOut {
 			hdr += " timed_out=true"
 		}
+		if res.ShellExitedEarly {
+			hdr += fmt.Sprintf(" shell_exited_early=true shell_exit_ms=%d", res.ShellExitMS)
+		}
 		if res.TimeoutClamped {
 			hdr += " timeout_clamped=true"
 		}
 		if res.Truncated && res.SpillPath != "" {
 			hdr += " spill_path=" + res.SpillPath
 		}
-		return hdr + "\n" + res.Output, res.ExitCode != 0, nil, nil
+		return hdr + "\n" + res.Output, res.ExitCode != 0, nil, nil, nil
 
 	case "read":
 		var params proxy.ExecReadParams
 		if !decodeJSON(tc.Arguments, &params) {
-			return "invalid read arguments", true, nil, nil
+			return "invalid read arguments", true, nil, nil, nil
 		}
 		res, err := execClient.Read(ctx, params)
 		if err != nil {
 			msg, ferr := classifyToolErr("read error", err)
-			return msg, true, nil, ferr
+			return msg, true, nil, nil, ferr
 		}
 		if res.Redacted {
 			s.managed.Emit(domain.Event{Type: "security.redacted", Summary: "read tool output redacted: secret pattern detected"})
 		}
-		return fmt.Sprintf("file=%s lines=%d..%d/%d\n%s", res.Path, res.StartLine, res.EndLine, res.TotalLines, res.Content), false, nil, nil
+		header := fmt.Sprintf("[%s#%s] lines=%d..%d/%d", res.Path, res.Tag, res.StartLine, res.EndLine, res.TotalLines)
+		if res.Tag == "" {
+			header = fmt.Sprintf("file=%s lines=%d..%d/%d", res.Path, res.StartLine, res.EndLine, res.TotalLines)
+		}
+		return header + "\n" + res.Content, false, nil, nil, nil
 
 	case "write":
 		var params proxy.ExecWriteParams
 		if !decodeJSON(tc.Arguments, &params) {
-			return "invalid write arguments", true, nil, nil
+			return "invalid write arguments", true, nil, nil, nil
 		}
 		res, err := execClient.Write(ctx, params)
 		if err != nil {
 			msg, ferr := classifyToolErr("write error", err)
-			return msg, true, nil, ferr
+			return msg, true, nil, nil, ferr
 		}
-		return fmt.Sprintf("wrote %d bytes to %s", res.BytesWritten, res.Path), false, nil, nil
+		return fmt.Sprintf("wrote %d bytes to %s", res.BytesWritten, res.Path), false, nil, nil, nil
+
+	case "edit":
+		var params proxy.ExecEditParams
+		if !decodeJSON(tc.Arguments, &params) {
+			return "invalid edit arguments", true, nil, nil, nil
+		}
+		res, err := execClient.Edit(ctx, params)
+		if err != nil {
+			msg, ferr := classifyToolErr("edit error", err)
+			return msg, true, nil, nil, ferr
+		}
+		if res.Redacted {
+			s.managed.Emit(domain.Event{Type: "security.redacted", Summary: "edit tool diagnostics redacted: secret pattern detected"})
+		}
+		if !res.Applied {
+			return firstNonEmpty(res.Diagnostics, "edit was not applied"), true, nil, nil, nil
+		}
+		parts := make([]string, 0, len(res.FilesEdited))
+		for _, f := range res.FilesEdited {
+			if tag := res.Tags[f]; tag != "" {
+				parts = append(parts, fmt.Sprintf("[%s#%s]", f, tag))
+			} else {
+				parts = append(parts, f)
+			}
+		}
+		msg := fmt.Sprintf("edited %d file(s): %s", len(res.FilesEdited), strings.Join(parts, ", "))
+		if res.Fuzzy {
+			msg += " (fuzzy line-widening fallback)"
+		}
+		if res.Relocated && res.Diagnostics != "" {
+			msg += " (" + res.Diagnostics + ")"
+		}
+		return msg, false, nil, nil, nil
 
 	case "apply_patch":
 		var params proxy.ExecApplyPatchParams
 		if !decodeJSON(tc.Arguments, &params) {
-			return "invalid apply_patch arguments", true, nil, nil
+			return "invalid apply_patch arguments", true, nil, nil, nil
 		}
 		res, err := execClient.ApplyPatch(ctx, params)
 		if err != nil {
 			msg, ferr := classifyToolErr("apply_patch error", err)
-			return msg, true, nil, ferr
+			return msg, true, nil, nil, ferr
 		}
-		return fmt.Sprintf("patched %d file(s) (%s), hunks=%d", len(res.FilesPatched), strings.Join(res.FilesPatched, ","), res.HunksApplied), false, nil, nil
+		return fmt.Sprintf("patched %d file(s) (%s), hunks=%d", len(res.FilesPatched), strings.Join(res.FilesPatched, ","), res.HunksApplied), false, nil, nil, nil
+
+	case "view_image":
+		var params struct {
+			Path    string `json:"path"`
+			Caption string `json:"caption"`
+		}
+		if !decodeJSON(tc.Arguments, &params) || strings.TrimSpace(params.Path) == "" {
+			return "invalid view_image arguments: path is required", true, nil, nil, nil
+		}
+		if err := s.checkOutboundText(params.Caption); err != nil {
+			msg, ferr := classifyToolErr("view_image caption blocked", err)
+			return msg, true, nil, nil, ferr
+		}
+		res, err := execClient.ReadImage(ctx, proxy.ExecReadImageParams{Path: params.Path})
+		if err != nil {
+			msg, ferr := classifyToolErr("view_image error", err)
+			return msg, true, nil, nil, ferr
+		}
+		rawBytes, derr := base64.StdEncoding.DecodeString(res.DataBase64)
+		if derr != nil {
+			msg, ferr := classifyToolErr("view_image malformed image bytes", derr)
+			return msg, true, nil, nil, ferr
+		}
+		if len(rawBytes) == 0 || len(rawBytes) > maxImageAttachmentBytes {
+			return "view_image error: image payload is empty or exceeds size limit", true, nil, nil, nil
+		}
+		sum := sha256.Sum256(rawBytes)
+		shortSHA := hex.EncodeToString(sum[:])[:12]
+		caption := strings.TrimSpace(params.Caption)
+		if caption == "" {
+			caption = fmt.Sprintf("Image %s (%s, %dx%d, sha256=%s)", res.Path, res.MediaType, res.Width, res.Height, shortSHA)
+		}
+		if err := s.checkOutboundText(caption); err != nil {
+			msg, ferr := classifyToolErr("view_image caption blocked", err)
+			return msg, true, nil, nil, ferr
+		}
+		attach := &pendingImageAttachment{mediaType: res.MediaType, rawBytes: rawBytes, caption: caption}
+		return fmt.Sprintf("queued %s (%s, %dx%d, %d bytes, sha256=%s) at tail (append_view)", res.Path, res.MediaType, res.Width, res.Height, res.SizeBytes, shortSHA), false, nil, attach, nil
+
+	case "view_media":
+		var params struct {
+			Path string `json:"path"`
+			Goal string `json:"goal"`
+		}
+		if !decodeJSON(tc.Arguments, &params) || strings.TrimSpace(params.Path) == "" || strings.TrimSpace(params.Goal) == "" {
+			return "invalid view_media arguments: path and goal are required", true, nil, nil, nil
+		}
+		if err := s.checkOutboundText(params.Goal); err != nil {
+			msg, ferr := classifyToolErr("view_media goal blocked", err)
+			return msg, true, nil, nil, ferr
+		}
+		res, err := execClient.ReadImage(ctx, proxy.ExecReadImageParams{Path: params.Path})
+		if err != nil {
+			msg, ferr := classifyToolErr("view_media error", err)
+			return msg, true, nil, nil, ferr
+		}
+		rawBytes, derr := base64.StdEncoding.DecodeString(res.DataBase64)
+		if derr != nil {
+			msg, ferr := classifyToolErr("view_media malformed image bytes", derr)
+			return msg, true, nil, nil, ferr
+		}
+		sum := sha256.Sum256(rawBytes)
+		shortSHA := hex.EncodeToString(sum[:])[:12]
+		out, ferr := s.distillMediaSeparateContext(ctx, res, rawBytes, shortSHA, params.Goal)
+		if ferr != nil {
+			return "", true, nil, nil, ferr
+		}
+		return out, false, nil, nil, nil
 
 	default:
-		return "unsupported tool", true, nil, nil
+		return "unsupported tool", true, nil, nil, nil
 	}
+}
+
+func (s *NativeSession) distillMediaSeparateContext(ctx context.Context, img proxy.ExecReadImageResult, rawBytes []byte, shortSHA, goal string) (string, error) {
+	s.mu.Lock()
+	vc := s.visionClient
+	if vc == nil {
+		vc = s.providerClient
+	}
+	s.mu.Unlock()
+
+	fallbackMeta := fmt.Sprintf("media=%s type=%s size=%dB dimensions=%dx%d sha256=%s (vision distillation unavailable; call view_image to inspect directly)",
+		img.Path, img.MediaType, img.SizeBytes, img.Width, img.Height, shortSHA)
+	if vc == nil {
+		return fallbackMeta, nil
+	}
+
+	distillCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	resp, err := vc.StreamTurn(distillCtx, ProviderTurnRequest{
+		SessionID:    s.sessionID + "-media-" + shortSHA,
+		SystemPrompt: "You inspect visual artifacts in an isolated context and answer the caller's goal accurately and concisely. Never call tools.",
+		Messages: []TranscriptEntry{{
+			ID:   "media-1",
+			Role: "user",
+			Text: "Goal: " + strings.TrimSpace(goal),
+			Images: []ImageAttachment{{
+				MediaType:  img.MediaType,
+				DataBase64: base64.StdEncoding.EncodeToString(rawBytes),
+				Caption:    img.Path,
+				BlobSHA256: shortSHA,
+			}},
+		}},
+		MaxTokens:       8192,
+		ReasoningEffort: "off",
+	})
+	if err != nil {
+		if errors.Is(err, security.ErrCanaryLeak) || ctx.Err() != nil {
+			return "", err
+		}
+		return fallbackMeta, nil
+	}
+	if resp.Redacted {
+		s.managed.Emit(domain.Event{Type: "security.redacted", Summary: "view_media distilled output redacted: secret pattern detected"})
+	}
+	txt := strings.TrimSpace(resp.AssistantText)
+	if txt == "" {
+		return fallbackMeta, nil
+	}
+	if s.canary != nil {
+		if cerr := s.canary.Scan([]byte(txt)); cerr != nil {
+			return "", cerr
+		}
+	}
+	if s.backstop.HasSecret([]byte(txt)) {
+		s.managed.Emit(domain.Event{Type: "security.redacted", Summary: "view_media distilled output redacted: secret pattern detected"})
+		txt = redactLines(txt, s.backstop, "")
+	}
+	return fmt.Sprintf("[view_media %s (%s %dx%d sha256=%s)]\n%s", img.Path, img.MediaType, img.Width, img.Height, shortSHA, txt), nil
 }
 
 func buildPermissionRequest(tc ToolCall) harness.PermissionRequest {
@@ -994,8 +1683,6 @@ func launchSandboxExecd(ctx context.Context, spec execdLaunchSpec) (*proxy.ExecC
 		}, spec.backstop, spec.canary)
 
 		cleanupAll := func() {
-			// Close pipes first so oap-execd exits cleanly on EOF without triggering
-			// DockerRunner.Exec's ctx-cancel SIGKILL against the container!
 			_ = client.Close()
 			waitWGWithGrace(&agentWG, 2*time.Second, agentCancel)
 			agentCancel()
@@ -1121,7 +1808,11 @@ func (r *storeContextEditRecorder) RecordContextEdit(ctx context.Context, sessio
 	if err != nil {
 		return "", err
 	}
-	payload, err := json.Marshal(map[string]string{"op": op.Op, "text": op.Summary})
+	body := map[string]string{"op": op.Op, "text": op.Summary}
+	if op.ReplacementJSON != "" {
+		body["replacement_json"] = op.ReplacementJSON
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return "", security.InvalidInputError("cannot encode context_edit payload")
 	}

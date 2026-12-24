@@ -1107,10 +1107,14 @@ func (r *engineContextEditRecorder) RecordEntry(ctx context.Context, _ string, k
 }
 
 func (r *engineContextEditRecorder) RecordContextEdit(ctx context.Context, _ string, op harness.ContextEditOp) (string, error) {
-	payload, err := json.Marshal(map[string]string{
+	body := map[string]string{
 		"op":   op.Op,
 		"text": op.Summary,
-	})
+	}
+	if op.ReplacementJSON != "" {
+		body["replacement_json"] = op.ReplacementJSON
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return "", security.InvalidInputError("cannot encode context_edit payload")
 	}
@@ -1247,6 +1251,44 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 	hookMu.Lock()
 	handleRef = handle
 	hookMu.Unlock()
+
+	var (
+		verifyStateMu   sync.RWMutex
+		curVerifyStatus = string(domain.CraftVerifyPending)
+		lastDiffAdded   int
+		lastDiffDeleted int
+	)
+	if ns, ok := handle.(*nativeagent.NativeSession); ok {
+		ns.SetLiveTelemetryProviders(
+			func(dctx context.Context) (int, int) {
+				probeCtx, probeCancel := context.WithTimeout(dctx, 2*time.Second)
+				defer probeCancel()
+				snap := p.snap
+				if snap == nil && p.sbInst != nil {
+					snap = p.sbInst.Workspace
+				}
+				var (
+					livePatch []byte
+					derr      error
+				)
+				if snap != nil {
+					// Read-only host-confined snapshot diff without quiescing/pausing Docker containers.
+					livePatch, derr = sandbox.ExtractSnapshotDiff(probeCtx, snap, backstop, e.Canary)
+				}
+				verifyStateMu.Lock()
+				defer verifyStateMu.Unlock()
+				if derr == nil {
+					lastDiffAdded, lastDiffDeleted = nativeagent.DiffStatFromPatch(livePatch)
+				}
+				return lastDiffAdded, lastDiffDeleted
+			},
+			func() string {
+				verifyStateMu.RLock()
+				defer verifyStateMu.RUnlock()
+				return curVerifyStatus
+			},
+		)
+	}
 
 	var (
 		evWG    sync.WaitGroup
@@ -1395,6 +1437,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		outcome.DiffBytes = len(patch)
 		if ns, ok := handle.(*nativeagent.NativeSession); ok {
 			added, deleted := nativeagent.DiffStatFromPatch(patch)
+			verifyStateMu.Lock()
+			lastDiffAdded, lastDiffDeleted = added, deleted
+			verifyStateMu.Unlock()
 			ns.UpdateDiffStat(added, deleted)
 		}
 
@@ -1498,11 +1543,14 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		}
 
 		if ns, ok := handle.(*nativeagent.NativeSession); ok {
+			statusLabel := "failed"
 			if vOut.Passed {
-				ns.UpdateVerifyStatus("passed")
-			} else {
-				ns.UpdateVerifyStatus("failed")
+				statusLabel = "passed"
 			}
+			verifyStateMu.Lock()
+			curVerifyStatus = statusLabel
+			verifyStateMu.Unlock()
+			ns.UpdateVerifyStatus(statusLabel)
 		}
 
 		if vOut.Passed {

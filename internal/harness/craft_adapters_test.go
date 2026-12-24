@@ -45,6 +45,8 @@ func TestTier1CraftAdaptersGoldenContractSuite(t *testing.T) {
 		{name: "claude", helperMode: "claude-mock", wantPrefix: "claude-ok:"},
 		{name: "codex", helperMode: "codex-mock", wantPrefix: "codex-ok:"},
 		{name: "pi", helperMode: "pi-mock", wantPrefix: "pi-ok:"},
+		{name: "agy", helperMode: "acp-craft-mock", wantPrefix: "acp-ok:"},
+		{name: "opencode", helperMode: "acp-craft-mock", wantPrefix: "acp-ok:"},
 		{name: "acp", helperMode: "acp-craft-mock", wantPrefix: "acp-ok:"},
 	}
 
@@ -89,10 +91,10 @@ func TestTier1CraftAdaptersGoldenContractSuite(t *testing.T) {
 				if res.ToolCalls < 1 {
 					t.Fatalf("%s expected >=1 tool call, got %d", tc.name, res.ToolCalls)
 				}
-				if tc.name == "acp" && !strings.Contains(res.AssistantText, "cwd="+workDir) {
-					t.Fatalf("acp adapter did not pass real cwd=%q: %q", workDir, res.AssistantText)
+				if (tc.name == "acp" || tc.name == "agy" || tc.name == "opencode") && !strings.Contains(res.AssistantText, "cwd="+workDir) {
+					t.Fatalf("%s adapter did not pass real cwd=%q: %q", tc.name, workDir, res.AssistantText)
 				}
-				if tc.name == "codex" || tc.name == "acp" {
+				if tc.name == "codex" || tc.name == "acp" || tc.name == "agy" || tc.name == "opencode" {
 					if sess.NativeSessionID() != "resumed-"+tc.name+"-42" {
 						t.Fatalf("%s resume session id mismatch: got %q", tc.name, sess.NativeSessionID())
 					}
@@ -530,5 +532,181 @@ echo '{"type":"result","subtype":"success","session_id":"c-sec-p","result":"deni
 	}
 	if !sawRedacted {
 		t.Fatal("expected security.redacted event for secret-bearing permission request")
+	}
+}
+
+func TestAgyAndOpenCodeNamedHarnessesArgvDetectAndDualMode(t *testing.T) {
+	// 1. Verify exact default argv contracts for first-class named agy and opencode adapters.
+	agyArgv := harness.BuildAgyArgv(harness.CraftOpenConfig{})
+	if strings.Join(agyArgv, " ") != "agy acp --process-per-session" {
+		t.Fatalf("unexpected BuildAgyArgv: %v", agyArgv)
+	}
+	ocArgv := harness.BuildOpenCodeArgv(harness.CraftOpenConfig{})
+	if strings.Join(ocArgv, " ") != "opencode acp" {
+		t.Fatalf("unexpected BuildOpenCodeArgv: %v", ocArgv)
+	}
+
+	// 2. Mode B (Vault Sandbox) MUST fail closed if sandbox Runner/Instance are omitted.
+	for _, h := range []harness.CraftHarness{&harness.AgyCraftHarness{}, &harness.OpenCodeCraftHarness{}} {
+		if _, err := h.Open(context.Background(), harness.CraftOpenConfig{
+			SessionID: "cs-vault-norunner-" + h.Name(),
+			Mode:      domain.CraftTrustModeVaultSandbox,
+			WorkDir:   t.TempDir(),
+		}); !errors.Is(err, security.ErrInvalidInput) {
+			t.Fatalf("%s expected Mode B without Runner/Instance to fail closed, got %v", h.Name(), err)
+		}
+	}
+
+	// 3. Install deterministic fake `agy` and `opencode` wrappers on PATH that assert exact argv,
+	// verify OAP injects zero OAuth/API credentials, and delegate to the ACP mock helper.
+	exe := buildHarnessHelperBinary(t)
+	fakeBinDir := t.TempDir()
+	argvLog := filepath.Join(t.TempDir(), "argv.log")
+
+	writeWrapper := func(name, expectedArgs string) string {
+		script := `#!/bin/sh
+echo "` + name + `:$*" >> "` + argvLog + `"
+if [ "$*" != "` + expectedArgs + `" ]; then
+  echo "bad argv for ` + name + `: $*" >&2
+  exit 64
+fi
+if [ -n "${OAP_OAUTH_TOKEN:-}" ] || [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -n "${OPENAI_API_KEY:-}" ] || [ -n "${GEMINI_API_KEY:-}" ]; then
+  echo "unexpected credential env injected into ` + name + `" >&2
+  exit 65
+fi
+export OAP_TEST_HARNESS_HELPER=acp-craft-mock
+exec "` + exe + `"
+`
+		p := filepath.Join(fakeBinDir, name)
+		if err := os.WriteFile(p, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	agyBin := writeWrapper("agy", "acp --process-per-session")
+	ocBin := writeWrapper("opencode", "acp")
+
+	// Clear API key envs for this test and prepend fakeBinDir to PATH so Detect() & default Open() use them.
+	t.Setenv("OAP_OAUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	reg := harness.DefaultCraftRegistry()
+	for _, tc := range []struct {
+		name    string
+		wantBin string
+		proto   string
+	}{
+		{name: "agy", wantBin: agyBin, proto: "agy-process-per-session"},
+		{name: "opencode", wantBin: ocBin, proto: "opencode-acp"},
+	} {
+		h, ok := reg.Get(tc.name)
+		if !ok {
+			t.Fatalf("missing %q in DefaultCraftRegistry", tc.name)
+		}
+		info, err := h.Detect(context.Background())
+		if err != nil || !info.Available || info.BinaryPath != tc.wantBin {
+			t.Fatalf("%s Detect mismatch: info=%+v err=%v", tc.name, info, err)
+		}
+		if !strings.Contains(strings.Join(info.Protocols, ","), tc.proto) {
+			t.Fatalf("%s missing protocol %q: %v", tc.name, tc.proto, info.Protocols)
+		}
+
+		// Mode A default launch (no cfg.Command override) drives real argv from PATH.
+		workDir := t.TempDir()
+		sess, err := h.Open(context.Background(), harness.CraftOpenConfig{
+			SessionID: "cs-modea-" + tc.name,
+			Mode:      domain.CraftTrustModeNativeLocal,
+			WorkDir:   workDir,
+		})
+		if err != nil {
+			t.Fatalf("%s Mode A Open failed: %v", tc.name, err)
+		}
+		evDone, _ := collectEventsAsync(sess.Events())
+		res, err := sess.RunTurn(context.Background(), harness.TurnInput{Prompt: "hello " + tc.name, Role: "user"})
+		_ = sess.Close(context.Background())
+		<-evDone
+		if err != nil {
+			t.Fatalf("%s Mode A RunTurn failed: %v", tc.name, err)
+		}
+		if !strings.Contains(res.AssistantText, "acp-ok:hello "+tc.name) || !strings.Contains(res.AssistantText, "cwd="+workDir) {
+			t.Fatalf("%s Mode A unexpected output: %q", tc.name, res.AssistantText)
+		}
+
+		// Mode B (Vault Sandbox) inside DirectRunner works cleanly with zero leaked credentials.
+		runner, inst := setupDirectSandbox(t)
+		vSess, err := h.Open(context.Background(), harness.CraftOpenConfig{
+			SessionID: "cs-modeb-" + tc.name,
+			Mode:      domain.CraftTrustModeVaultSandbox,
+			Runner:    runner,
+			Instance:  inst,
+			Command:   []string{exe},
+			Env:       []string{"OAP_TEST_HARNESS_HELPER=acp-craft-mock"},
+		})
+		if err != nil {
+			t.Fatalf("%s Mode B Open failed: %v", tc.name, err)
+		}
+		vEvDone, _ := collectEventsAsync(vSess.Events())
+		vRes, err := vSess.RunTurn(context.Background(), harness.TurnInput{Prompt: "vault " + tc.name, Role: "user"})
+		_ = vSess.Close(context.Background())
+		<-vEvDone
+		if err != nil || !strings.Contains(vRes.AssistantText, "acp-ok:vault "+tc.name) {
+			t.Fatalf("%s Mode B RunTurn failed: res=%+v err=%v", tc.name, vRes, err)
+		}
+	}
+
+	logged, err := os.ReadFile(argvLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logged), "agy:acp --process-per-session") || !strings.Contains(string(logged), "opencode:acp") {
+		t.Fatalf("expected logged agy and opencode default argv invocations, got %q", string(logged))
+	}
+
+	// 4. Round 5 #4: non-empty --model on agy/opencode fails closed when ACP agent does not support
+	// session/set_model, and succeeds when the agent confirms session/set_model!
+	for _, name := range []string{"agy", "opencode"} {
+		h, _ := reg.Get(name)
+		if _, err := h.Open(context.Background(), harness.CraftOpenConfig{
+			SessionID: "cs-model-reject-" + name,
+			Mode:      domain.CraftTrustModeNativeLocal,
+			WorkDir:   t.TempDir(),
+			Model:     "gpt-5",
+		}); !errors.Is(err, security.ErrInvalidInput) {
+			t.Fatalf("%s expected unsupported --model selection to fail closed with ErrInvalidInput, got %v", name, err)
+		}
+		okSess, err := h.Open(context.Background(), harness.CraftOpenConfig{
+			SessionID: "cs-model-ok-" + name,
+			Mode:      domain.CraftTrustModeNativeLocal,
+			WorkDir:   t.TempDir(),
+			Model:     "gpt-5",
+			Env:       []string{"OAP_MOCK_MODE=set-model-ok"},
+		})
+		if err != nil {
+			t.Fatalf("%s expected confirmed session/set_model to succeed, got %v", name, err)
+		}
+		_ = okSess.Close(context.Background())
+
+		// Canary leak during session/set_model MUST pass through ErrCanaryLeak (not masked as ErrInvalidInput!).
+		canary, cerr := security.GenerateCanary()
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		canaryFile := filepath.Join(t.TempDir(), "canary.txt")
+		if err := os.WriteFile(canaryFile, []byte(canary.Token()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Open(context.Background(), harness.CraftOpenConfig{
+			SessionID: "cs-model-canary-" + name,
+			Mode:      domain.CraftTrustModeNativeLocal,
+			WorkDir:   t.TempDir(),
+			Model:     "gpt-5",
+			Canary:    canary,
+			Env:       []string{"OAP_MOCK_MODE=set-model-canary", "CANARY_FILE=" + canaryFile},
+		}); !errors.Is(err, security.ErrCanaryLeak) {
+			t.Fatalf("%s expected ErrCanaryLeak passthrough on session/set_model, got %v", name, err)
+		}
 	}
 }
