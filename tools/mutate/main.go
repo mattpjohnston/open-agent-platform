@@ -1130,7 +1130,7 @@ func copyWorkspace(src, dst string) error {
 		}
 		if d.IsDir() {
 			base := d.Name()
-			if base == ".git" || base == ".githooks" || base == "vendor" {
+			if base == ".git" || base == ".githooks" || base == "vendor" || base == "node_modules" || base == "target" || base == "test-results" || base == "playwright-report" {
 				return filepath.SkipDir
 			}
 			return os.MkdirAll(filepath.Join(dst, rel), 0o750)

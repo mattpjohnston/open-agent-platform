@@ -1,6 +1,6 @@
 # Agent instructions for open-agent-platform
 
-Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED=0` binary from `cmd/oap` with embedded `web/` TS+WASM assets (`internal/ui`).
+Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED=0` binary from `cmd/oap` with embedded Solid 2.0 cockpit assets (`internal/ui`).
 
 ## Layout
 
@@ -20,7 +20,7 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 - `internal/auth`: Zero-dep OIDC RS256/ES256/EdDSA JWT/JWKS verifier and delegated GitHub App / OAuth token exchange providers.
 - `internal/telemetry`: Pure stdlib OTLP/HTTP GenAI trace span exporter with SecretBackstop and Canary scrubbing.
 - `internal/bench`: Clean-room `BaseCommit` detached A/B replay engine and three-way (`PASS`/`AMBIGUOUS`/`FAIL`) `verify` + `oap.plugin.v1` scorers.
-- `internal/ui` & `web/`: Rust `wasm32-unknown-unknown` (`web/wasm`) + strict TypeScript session viewer built via `./scripts/build-web` and embedded with `//go:embed`.
+- `internal/ui`, `web/`, & `apps/desktop`: Solid 2.0 + Vite 8 embedded coding cockpit & responsive PWA (`./scripts/build-web` -> `//go:embed`) plus optional thin Tauri 2 desktop shell.
 - `tools/`, `formal/smt/`, `evals/`: AST checks (`archcheck`, `codemod`, `mutate`), Z3 SMT-LIB2 proofs (`./scripts/verify-formal`), and eval suite (`./scripts/eval`).
 
 ## Hard invariants (enforced in code & CI)

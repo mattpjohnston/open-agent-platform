@@ -233,6 +233,10 @@ __marimo__/
 # Web UI build intermediates (embedded assets live in internal/ui/dist/)
 web/node_modules/
 web/.cache/
+web/test-results/
+web/playwright-report/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
 !internal/ui/dist/
 !internal/ui/dist/*
 !internal/ui/dist/assets/

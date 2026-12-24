@@ -1,6 +1,6 @@
 //go:build !headless
 
-// Package ui embeds the static TypeScript session viewer assets and bundled Paper Mono font into the oap binary.
+// Package ui embeds the compiled Solid 2.0 coding cockpit, PWA assets, and self-hosted fonts into the oap binary.
 package ui
 
 import (
@@ -14,7 +14,7 @@ import (
 //go:embed dist
 var embeddedAssets embed.FS
 
-// NewHandler serves the embedded session viewer UI assets with strict security headers.
+// NewHandler serves the embedded coding cockpit UI assets with strict security headers.
 func NewHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w.Header())
@@ -33,6 +33,17 @@ func NewHandler() http.Handler {
 		reqPath := r.URL.Path
 		switch {
 		case reqPath == "" || reqPath == "/" || reqPath == "/index.html":
+			serveEmbeddedFile(w, r, "dist/index.html", "text/html; charset=utf-8")
+		case reqPath == "/manifest.webmanifest":
+			serveEmbeddedFile(w, r, "dist/manifest.webmanifest", "application/manifest+json; charset=utf-8")
+		case reqPath == "/sw.js":
+			serveEmbeddedFile(w, r, "dist/sw.js", "application/javascript; charset=utf-8")
+		case strings.HasPrefix(reqPath, "/sessions/"):
+			sessID := strings.TrimPrefix(reqPath, "/sessions/")
+			if !isSafeSingleSegment(sessID) {
+				http.NotFound(w, r)
+				return
+			}
 			serveEmbeddedFile(w, r, "dist/index.html", "text/html; charset=utf-8")
 		case strings.HasPrefix(reqPath, "/runs/"):
 			runID := strings.TrimPrefix(reqPath, "/runs/")
@@ -91,13 +102,17 @@ func contentTypeForAsset(assetPath string) string {
 		return "text/html; charset=utf-8"
 	case ".json":
 		return "application/json"
+	case ".svg":
+		return "image/svg+xml"
+	case ".webmanifest":
+		return "application/manifest+json; charset=utf-8"
 	default:
 		return "application/octet-stream"
 	}
 }
 
 func setSecurityHeaders(h http.Header) {
-	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")

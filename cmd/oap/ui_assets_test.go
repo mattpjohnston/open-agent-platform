@@ -48,7 +48,7 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 		ts.Close()
 	}()
 
-	for _, retired := range []string{"/assets/viewer.wasm", "/assets/wasm.js"} {
+	for _, retired := range []string{"/assets/viewer.wasm", "/assets/wasm.js", "/assets/app.js"} {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+retired, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -82,29 +82,23 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 		wantCT string
 		needle string
 	}{
-		{path: "/", wantCT: "text/html", needle: "oidc-login-link"},
-		{path: "/", wantCT: "text/html", needle: "workers-list"},
-		{path: "/", wantCT: "text/html", needle: "schedules-list"},
-		{path: "/", wantCT: "text/html", needle: "pub-scope-toggle"},
-		{path: "/", wantCT: "text/html", needle: "run-filter-form"},
-		{path: "/", wantCT: "text/html", needle: "launch-run-form"},
-		{path: "/", wantCT: "text/html", needle: "schedule-form"},
-		{path: "/", wantCT: "text/html", needle: "runs-next-btn"},
-		{path: "/", wantCT: "text/html", needle: "pubs-next-btn"},
-		{path: "/runs/run-1", wantCT: "text/html", needle: "active-run-title"},
-		{path: "/benchmarks/bench-1", wantCT: "text/html", needle: "bench-compare"},
-		{path: "/assets/styles.css", wantCT: "text/css", needle: "@font-face"},
-		{path: "/assets/styles.css", wantCT: "text/css", needle: "[hidden]"},
+		{path: "/", wantCT: "text/html", needle: "/assets/cockpit.js"},
+		{path: "/", wantCT: "text/html", needle: "/manifest.webmanifest"},
+		{path: "/sessions/craft-1", wantCT: "text/html", needle: "/assets/cockpit.js"},
+		{path: "/runs/run-1", wantCT: "text/html", needle: "/assets/cockpit.js"},
+		{path: "/benchmarks/bench-1", wantCT: "text/html", needle: "/assets/cockpit.js"},
+		{path: "/manifest.webmanifest", wantCT: "application/manifest+json", needle: "Open Agent Platform Cockpit"},
+		{path: "/sw.js", wantCT: "application/javascript", needle: "oap-cockpit-shell"},
+		{path: "/assets/cockpit.css", wantCT: "text/css", needle: "@font-face"},
+		{path: "/assets/cockpit.css", wantCT: "text/css", needle: "Instrument Sans"},
+		{path: "/assets/cockpit.css", wantCT: "text/css", needle: "Paper Mono"},
 		{path: "/assets/OFL.txt", wantCT: "text/plain", needle: "SIL OPEN FONT LICENSE"},
-		{path: "/assets/text.js", wantCT: "application/javascript", needle: "classifyDiff"},
-		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/auth/me"},
-		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/benchmarks"},
-		{path: "/assets/api.js", wantCT: "application/javascript", needle: "/api/v1/schedules"},
-		{path: "/assets/api.js", wantCT: "application/javascript", needle: "setWorkerDraining"},
-		{path: "/assets/api.js", wantCT: "application/javascript", needle: "listRunsPage"},
-		{path: "/assets/app.js", wantCT: "application/javascript", needle: "selectBenchmark"},
-		{path: "/assets/app.js", wantCT: "application/javascript", needle: "resetDashboardState"},
-		{path: "/assets/app.js", wantCT: "application/javascript", needle: "parseCommandArgs"},
+		{path: "/assets/sans-license.txt", wantCT: "text/plain", needle: "SIL OPEN FONT LICENSE"},
+		{path: "/assets/icon.svg", wantCT: "image/svg+xml", needle: "<svg"},
+		{path: "/assets/cockpit.js", wantCT: "application/javascript", needle: "/api/v1/sessions"},
+		{path: "/assets/cockpit.js", wantCT: "application/javascript", needle: "/api/v1/auth/me"},
+		{path: "/assets/cockpit.js", wantCT: "application/javascript", needle: "/api/v1/benchmarks"},
+		{path: "/assets/cockpit.js", wantCT: "application/javascript", needle: "/api/v1/schedules"},
 	} {
 		greq, gerr := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+tc.path, nil)
 		if gerr != nil {
@@ -122,7 +116,8 @@ func TestControlServerServesEmbeddedUI(t *testing.T) {
 		csp := gresp.Header.Get("Content-Security-Policy")
 		if gresp.Header.Get("X-Content-Type-Options") != "nosniff" || gresp.Header.Get("X-Frame-Options") != "DENY" ||
 			gresp.Header.Get("Referrer-Policy") != "no-referrer" || !strings.Contains(csp, "script-src 'self'") ||
-			!strings.Contains(csp, "font-src 'self'") || strings.Contains(csp, "wasm-unsafe-eval") {
+			!strings.Contains(csp, "font-src 'self'") || !strings.Contains(csp, "manifest-src 'self'") ||
+			!strings.Contains(csp, "worker-src 'self'") || strings.Contains(csp, "unsafe-eval") {
 			t.Fatalf("missing required security headers on %s: %+v", tc.path, gresp.Header)
 		}
 	}

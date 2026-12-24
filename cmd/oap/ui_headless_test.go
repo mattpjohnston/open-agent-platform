@@ -36,7 +36,7 @@ func TestControlServerHeadlessDisablesUIAssets(t *testing.T) {
 		ts.Close()
 	}()
 
-	for _, assetPath := range []string{"/assets/app.js", "/assets/paper.woff2"} {
+	for _, assetPath := range []string{"/assets/cockpit.js", "/assets/paper.woff2", "/assets/sans.woff2", "/manifest.webmanifest", "/sw.js"} {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ts.URL+assetPath, nil)
 		if err != nil {
 			t.Fatal(err)

@@ -6,6 +6,10 @@ on:
     branches:
       - main
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -88,12 +92,21 @@ jobs:
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
           "${HOME}/.local/bin/z3" --version
 
-      - name: Install pinned TypeScript compiler
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 12.30.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
         shell: bash
-        run: |
-          set -euo pipefail
-          npm install --no-audit --no-fund -g typescript@7.1.2
-          tsc --version
+        run: pnpm --dir web install --frozen-lockfile
 
       - name: Run static, formal, web, and 1MB SecretBackstop SLA gates
         shell: bash
@@ -116,9 +129,68 @@ jobs:
           ./scripts/verify-formal
           go vet ./...
           golangci-lint run
+          pnpm --dir web format:check
+          pnpm --dir web lint
+          pnpm --dir web typecheck
           ./scripts/check-web-dist
-          node --test web/test/viewer.test.mjs
+          pnpm --dir web test
           go test -count=1 ./internal/security -run TestSecretBackstopAdversarial1MBTiming
+
+  web-e2e:
+    name: web-e2e
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 12.30.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        shell: bash
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Cache Playwright headless Chromium shell
+        id: pw-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-shell-${{ runner.os }}-${{ hashFiles('web/pnpm-lock.yaml') }}
+
+      - name: Install Playwright headless Chromium shell
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: pnpm --dir web exec playwright install --only-shell chromium
+
+      - name: Run real Playwright Chromium cockpit E2E suite
+        shell: bash
+        run: pnpm --dir web test:e2e
+
+      - name: Upload Playwright failure traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: web-e2e-traces
+          path: web/test-results/
+          retention-days: 3
 
   test-race:
     name: test-race
@@ -270,6 +342,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - static-and-formal
+      - web-e2e
       - test-race
       - mutate-and-evals
       - reproducible-build
@@ -281,6 +354,7 @@ jobs:
         shell: bash
         env:
           RES_STATIC: ${{ needs.static-and-formal.result }}
+          RES_WEB_E2E: ${{ needs.web-e2e.result }}
           RES_RACE: ${{ needs.test-race.result }}
           RES_MUTATE: ${{ needs.mutate-and-evals.result }}
           RES_REPRO: ${{ needs.reproducible-build.result }}
@@ -288,6 +362,7 @@ jobs:
           set -euo pipefail
           for pair in \
             "static-and-formal=${RES_STATIC}" \
+            "web-e2e=${RES_WEB_E2E}" \
             "test-race=${RES_RACE}" \
             "mutate-and-evals=${RES_MUTATE}" \
             "reproducible-build=${RES_REPRO}"; do

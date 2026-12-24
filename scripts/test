@@ -38,9 +38,12 @@ golangci-lint run
 echo "[8/13] Running go test -race..."
 go test -race -count=1 ./...
 
-echo "[9/13] Checking Web UI dist freshness and running JS tests..."
+echo "[9/13] Checking Web UI format, lint, typecheck, dist freshness, and Vitest suite..."
+pnpm --dir web format:check
+pnpm --dir web lint
+pnpm --dir web typecheck
 ./scripts/check-web-dist
-node --test web/test/viewer.test.mjs
+pnpm --dir web test
 
 echo "[10/13] Running 1 MB SecretBackstop timing SLA (<50ms)..."
 go test -count=1 ./internal/security -run TestSecretBackstopAdversarial1MBTiming

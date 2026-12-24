@@ -107,6 +107,7 @@ type ServerConfig struct {
 	Backstop               *security.SecretBackstop
 	AuditLog               *security.AuditLog
 	Telemetry              *telemetry.OTLPExporter
+	SecretConsumer         func(sessionID, secretID, keyName string, value []byte)
 	WorkerHeartbeatTimeout time.Duration
 	WorkerLeaseGrace       time.Duration
 	Now                    func() time.Time
@@ -215,6 +216,7 @@ type Server struct {
 	sseWake          map[string]map[chan struct{}]struct{}
 	cancelWaiters    map[string]map[chan struct{}]struct{}
 	eventSeq         map[string]int64
+	ephemeralSecrets *ephemeralSecretSink
 	steerMu          sync.Mutex
 	leaseStoreMu     sync.Mutex
 	workerDrainMu    sync.Mutex
@@ -392,6 +394,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		sseWake:             make(map[string]map[chan struct{}]struct{}),
 		cancelWaiters:       make(map[string]map[chan struct{}]struct{}),
 		eventSeq:            make(map[string]int64),
+		ephemeralSecrets:    newEphemeralSecretSink(defaultEphemeralSecretTTL, maxEphemeralSecrets),
 	}
 	srv.scheduler = NewCronScheduler(cfg.Store, q, backstop, nowFn, srv.tryDispatch)
 	srv.handler = srv.buildMux()
@@ -555,6 +558,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.wsWG.Wait()
 	s.wg.Wait()
+	if s.ephemeralSecrets != nil {
+		s.ephemeralSecrets.close()
+	}
 	if s.telemetry != nil {
 		_ = s.telemetry.Flush(ctx)
 	}
@@ -590,6 +596,26 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", s.withAPIAuth(s.handleHealth))
 	mux.HandleFunc("GET /api/v1/routing/status", s.withAPIAuth(s.handleRoutingStatus))
 	mux.HandleFunc("GET /api/v1/system/status", s.withAPIAuth(s.handleSystemStatus))
+	mux.HandleFunc("GET /api/v1/sessions", s.withAPIAuth(s.handleListSessions))
+	mux.HandleFunc("POST /api/v1/sessions", s.withOperatorAPIAuth(s.handleCreateSession))
+	mux.HandleFunc("GET /api/v1/sessions/{id}", s.withAPIAuth(s.handleGetSession))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/events", s.withAPIAuth(s.handleSessionEvents))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/diff", s.withAPIAuth(s.handleSessionDiff))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/turns", s.withOperatorAPIAuth(s.handleSessionTurn))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/triage", s.withOperatorAPIAuth(s.handleSessionTriage))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/comments", s.withOperatorAPIAuth(s.handleCreateSessionComment))
+	mux.HandleFunc("DELETE /api/v1/sessions/{id}/comments/{cid}", s.withOperatorAPIAuth(s.handleDeleteSessionComment))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/permissions", s.withOperatorAPIAuth(s.handleCreateSessionPermission))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/permissions/{pid}/approve", s.withOperatorAPIAuth(s.handleApproveSessionPermission))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/permissions/{pid}/reject", s.withOperatorAPIAuth(s.handleRejectSessionPermission))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/secrets", s.withOperatorAPIAuth(s.handleCreateSessionSecretPrompt))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/secrets/{sid}", s.withOperatorAPIAuth(s.handleResolveSessionSecret))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/handoff", s.withOperatorAPIAuth(s.handleSessionHandoff))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/publish", s.withOperatorAPIAuth(s.handleSessionPublish))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/attachments/baro", s.withOperatorAPIAuth(s.handleAttachSessionBaro))
+	mux.HandleFunc("GET /api/v1/push/subscriptions", s.withAPIAuth(s.handleListPushSubscriptions))
+	mux.HandleFunc("POST /api/v1/push/subscribe", s.withOperatorAPIAuth(s.handleSubscribePush))
+	mux.HandleFunc("DELETE /api/v1/push/subscribe", s.withOperatorAPIAuth(s.handleUnsubscribePush))
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	mux.HandleFunc("GET /auth/login", s.handleAuthLogin)
 	mux.HandleFunc("GET /auth/callback", s.handleAuthCallback)
@@ -882,6 +908,13 @@ func sanitizeViewerReturnTarget(rawNext, rawSeq string) string {
 			}
 		}
 		return "/runs/" + rid.String()
+	case strings.HasPrefix(pathPart, "/sessions/"):
+		id := strings.TrimPrefix(pathPart, "/sessions/")
+		sid, err := domain.NewCraftSessionID(id)
+		if err != nil {
+			return "/"
+		}
+		return "/sessions/" + sid.String()
 	case strings.HasPrefix(pathPart, "/benchmarks/"):
 		id := strings.TrimPrefix(pathPart, "/benchmarks/")
 		bid, err := domain.NewBenchID(id)
@@ -1987,6 +2020,24 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	msg, auditDetail, statusCode, code, errMsg, boundaryErr := s.appendAndPumpRunSteer(r.Context(), runID, author, req.Content, nil)
+	if boundaryErr != nil {
+		writeBoundaryError(w, boundaryErr)
+		return
+	}
+	if statusCode != 0 {
+		writeControlError(w, statusCode, code, errMsg)
+		return
+	}
+	s.recordAudit(runID, author, "control.run.steer", "allow", auditDetail)
+	writeControlJSON(w, http.StatusOK, msg)
+}
+
+func (s *Server) appendAndPumpRunSteer(
+	ctx context.Context,
+	runID, author, content string,
+	extraMeta map[string]string,
+) (msg domain.SteerMessage, auditDetail string, errStatus int, errCode, errMsg string, boundaryErr error) {
 	s.steerMu.Lock()
 	s.beginRunEventWrite(runID)
 	unlockSteer := func() {
@@ -1996,28 +2047,24 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 			s.notifySSE(runID)
 		}
 	}
-	run, found, err := s.store.GetRun(r.Context(), runID)
+	run, found, err := s.store.GetRun(ctx, runID)
 	if err != nil {
 		unlockSteer()
-		writeBoundaryError(w, err)
-		return
+		return domain.SteerMessage{}, "", 0, "", "", err
 	}
 	if !found {
 		unlockSteer()
-		writeControlError(w, http.StatusNotFound, "not_found", "run not found")
-		return
+		return domain.SteerMessage{}, "", http.StatusNotFound, "not_found", "run not found", nil
 	}
 	if run.Status.IsTerminal() {
 		unlockSteer()
-		writeControlError(w, http.StatusConflict, "invalid_state", "cannot steer a finished run")
-		return
+		return domain.SteerMessage{}, "", http.StatusConflict, "invalid_state", "cannot steer a finished run", nil
 	}
 
-	existingSteers, err := s.store.ListSteer(r.Context(), runID, 0)
+	existingSteers, err := s.store.ListSteer(ctx, runID, 0)
 	if err != nil {
 		unlockSteer()
-		writeBoundaryError(w, err)
-		return
+		return domain.SteerMessage{}, "", 0, "", "", err
 	}
 	var maxSteerSeq int64
 	for _, m := range existingSteers {
@@ -2028,35 +2075,36 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 	steerID, err := randomHexID("steer-")
 	if err != nil {
 		unlockSteer()
-		writeBoundaryError(w, err)
-		return
+		return domain.SteerMessage{}, "", 0, "", "", err
 	}
-	msg := domain.SteerMessage{
+	msg = domain.SteerMessage{
 		ID:        steerID,
 		RunID:     runID,
 		Seq:       maxSteerSeq + 1,
 		Author:    author,
-		Content:   req.Content,
+		Content:   content,
 		CreatedAt: s.now(),
 	}
-	if err := s.store.AppendSteer(r.Context(), msg); err != nil {
+	if err := s.store.AppendSteer(ctx, msg); err != nil {
 		unlockSteer()
-		writeBoundaryError(w, err)
-		return
+		return domain.SteerMessage{}, "", 0, "", "", err
 	}
 	evID, err := randomHexID("ev-")
 	if err != nil {
 		unlockSteer()
-		writeBoundaryError(w, err)
-		return
+		return domain.SteerMessage{}, "", 0, "", "", err
 	}
-	evErr := s.appendSequentialEventLocked(r.Context(), domain.Event{
+	meta := map[string]string{"steer_id": steerID}
+	for k, v := range extraMeta {
+		meta[k] = v
+	}
+	evErr := s.appendSequentialEventLocked(ctx, domain.Event{
 		ID:        evID,
 		RunID:     runID,
 		Type:      "steer",
 		Timestamp: s.now(),
-		Summary:   author + ": " + req.Content,
-		Metadata:  map[string]string{"steer_id": steerID},
+		Summary:   author + ": " + content,
+		Metadata:  meta,
 	})
 	s.mu.Lock()
 	workerID := s.runWorker[runID]
@@ -2068,7 +2116,7 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		closing = wc.closing
 	}
 	s.mu.Unlock()
-	auditDetail := "queued_offline"
+	auditDetail = "queued_offline"
 	var closeOnPumpErr *workerConn
 	if wc != nil && !closing && leaseID != "" && leaseID != "reserving" {
 		if perr := s.pumpWorkerSteersLocked(wc.ctx, wc, runID, leaseID); perr == nil {
@@ -2088,8 +2136,7 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 	if evErr == nil {
 		s.notifySSE(runID)
 	}
-	s.recordAudit(runID, author, "control.run.steer", "allow", auditDetail)
-	writeControlJSON(w, http.StatusOK, msg)
+	return msg, auditDetail, 0, "", "", nil
 }
 
 func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
