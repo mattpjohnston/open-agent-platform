@@ -16,12 +16,14 @@ use tauri::{
     LogicalPosition, Manager, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WindowEvent,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    webview::WebviewWindowBuilder,
+    webview::{PageLoadEvent, WebviewWindowBuilder},
 };
 
 const HEALTH_POLL_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_RECONNECT_BASE: Duration = Duration::from_secs(1);
 const SSE_RECONNECT_MAX: Duration = Duration::from_secs(5);
+const SSE_STALE_DISCONNECT_RESET: Duration = Duration::from_secs(15);
+const SSE_STALE_FAILURE_THRESHOLD: u32 = 4;
 const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(8);
 const LOOPBACK_HOST: &str = "127.0.0.1";
 const MAX_HTTP_RESPONSE_BYTES: u64 = 64 * 1024;
@@ -35,6 +37,91 @@ enum DeepLinkAction {
     NeedsApproval,
     OpenDir(String),
     Focus,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct DeepLinkEventPayload {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dir: Option<String>,
+}
+
+impl DeepLinkAction {
+    fn to_event_payload(&self) -> Option<DeepLinkEventPayload> {
+        match self {
+            Self::Focus => None,
+            Self::NeedsApproval => Some(DeepLinkEventPayload {
+                kind: "next-approval",
+                id: None,
+                dir: None,
+            }),
+            Self::Session(id) => Some(DeepLinkEventPayload {
+                kind: "open-session",
+                id: Some(id.clone()),
+                dir: None,
+            }),
+            Self::OpenDir(dir) => Some(DeepLinkEventPayload {
+                kind: "new-session",
+                id: None,
+                dir: Some(dir.clone()),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct DeepLinkQueue {
+    ready: bool,
+    pending: Vec<DeepLinkAction>,
+}
+
+impl DeepLinkQueue {
+    fn enqueue_or_dispatch(&mut self, action: DeepLinkAction) -> Option<DeepLinkAction> {
+        if self.ready {
+            Some(action)
+        } else {
+            self.pending.push(action);
+            None
+        }
+    }
+
+    fn mark_ready_and_drain(&mut self) -> Vec<DeepLinkAction> {
+        self.ready = true;
+        std::mem::take(&mut self.pending)
+    }
+
+    fn reset_not_ready(&mut self) {
+        self.ready = false;
+    }
+}
+
+#[derive(Debug, Default)]
+struct SseConnectionTracker {
+    disconnected_since: Option<Instant>,
+    consecutive_failures: u32,
+    stale_reset_applied: bool,
+}
+
+impl SseConnectionTracker {
+    fn record_connected(&mut self) {
+        self.disconnected_since = None;
+        self.consecutive_failures = 0;
+        self.stale_reset_applied = false;
+    }
+
+    fn record_disconnect_or_failure(&mut self, now: Instant) -> bool {
+        let since = *self.disconnected_since.get_or_insert(now);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let sustained = now.saturating_duration_since(since) >= SSE_STALE_DISCONNECT_RESET
+            || self.consecutive_failures >= SSE_STALE_FAILURE_THRESHOLD;
+        if sustained && !self.stale_reset_applied {
+            self.stale_reset_applied = true;
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -227,6 +314,9 @@ fn spawn_sleep_inhibitor() -> Option<InhibitorProcess> {
 struct RuntimeState {
     child: Mutex<Option<Child>>,
     daemon_file: Mutex<Option<PathBuf>>,
+    daemon_addr: SocketAddr,
+    daemon_token: String,
+    daemon_state_path: PathBuf,
     detach_on_exit: AtomicBool,
     exit_approved: AtomicBool,
     stop_flag: Arc<AtomicBool>,
@@ -238,6 +328,7 @@ struct RuntimeState {
     keep_awake: KeepAwakeGuard,
     ipc_socket_path: Option<PathBuf>,
     allowed_origin: String,
+    deep_links: Mutex<DeepLinkQueue>,
 }
 
 impl RuntimeState {
@@ -250,6 +341,12 @@ impl RuntimeState {
 
     fn set_detach_on_exit(&self, detach: bool) {
         self.detach_on_exit.store(detach, Ordering::Release);
+    }
+
+    fn reset_stale_counts(&self) {
+        self.working_count.store(0, Ordering::Release);
+        self.needs_approval_count.store(0, Ordering::Release);
+        self.keep_awake.sync(0);
     }
 
     fn shutdown(&self) {
@@ -646,6 +743,64 @@ fn tcp_http_get(addr: SocketAddr, path: &str, token: &str) -> Result<(u16, Strin
     Ok((status_code, body.to_string()))
 }
 
+fn build_loopback_shutdown_request(addr: SocketAddr, token: &str) -> Result<String, String> {
+    if !addr.ip().is_loopback() {
+        return Err("refusing non-loopback shutdown HTTP request".to_string());
+    }
+    let trimmed_tok = token.trim();
+    if trimmed_tok.is_empty() || has_ascii_control(trimmed_tok) {
+        return Err("shutdown requires a valid non-empty operator bearer token".to_string());
+    }
+    let host_hdr = http_host_header(addr);
+    Ok(format!(
+        "POST /api/v1/system/shutdown HTTP/1.0\r\nHost: {host_hdr}\r\nAuthorization: Bearer {trimmed_tok}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ))
+}
+
+fn tcp_http_post_shutdown(addr: SocketAddr, token: &str) -> Result<u16, String> {
+    let req = build_loopback_shutdown_request(addr, token)?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+        .map_err(|err| format!("connect failed: {err}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| format!("write failed: {err}"))?;
+    let mut raw = String::new();
+    stream
+        .take(MAX_HTTP_RESPONSE_BYTES)
+        .read_to_string(&mut raw)
+        .map_err(|err| format!("read failed: {err}"))?;
+    let head = raw
+        .split_once("\r\n\r\n")
+        .map(|(h, _)| h)
+        .unwrap_or(raw.as_str());
+    head.lines()
+        .next()
+        .and_then(parse_http_status_code)
+        .ok_or_else(|| "missing http status code".to_string())
+}
+
+fn quit_menu_label(owns_sidecar: bool) -> &'static str {
+    if owns_sidecar {
+        "Quit Open Agent Platform"
+    } else {
+        "Quit UI (Daemon Keeps Running)"
+    }
+}
+
+fn tray_quit_menu_label(owns_sidecar: bool) -> &'static str {
+    if owns_sidecar {
+        "Quit OAP"
+    } else {
+        "Quit UI (Daemon Keeps Running)"
+    }
+}
+
+fn detached_quit_notice() -> &'static str {
+    "Cockpit UI closed. The attached oap daemon continues running in the background — reopen OAP and choose \"Stop Daemon & Quit\" to stop it."
+}
+
 fn wait_for_health(addr: SocketAddr, token: &str) -> Result<(), String> {
     let deadline = Instant::now() + HEALTH_POLL_TIMEOUT;
     while Instant::now() < deadline {
@@ -714,6 +869,7 @@ fn resolve_or_spawn_daemon(state_dir: &Path) -> Result<DaemonConnection, String>
             &listen_addr,
             "--auth-token-env",
             "OAP_DESKTOP_TOKEN",
+            "--allow-local-shutdown",
         ])
         .env("OAP_DESKTOP_TOKEN", &token)
         .stdin(Stdio::null())
@@ -819,11 +975,10 @@ fn start_single_instance_loop(
     listener: std::os::unix::net::UnixListener,
     socket_path: PathBuf,
     app_handle: tauri::AppHandle,
-    stop_flag: Arc<AtomicBool>,
-    allowed_origin: String,
+    runtime: Arc<RuntimeState>,
 ) {
     thread::spawn(move || {
-        while !stop_flag.load(Ordering::Acquire) {
+        while !runtime.stop_flag.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     // On macOS/BSD, accepted streams inherit O_NONBLOCK from the listener;
@@ -836,7 +991,7 @@ fn start_single_instance_loop(
                     if read_bounded_line(&mut reader, &mut line, MAX_IPC_LINE_BYTES).is_ok()
                         && let Some(action) = parse_deep_link(&line)
                     {
-                        apply_deep_link(&app_handle, &allowed_origin, action);
+                        route_deep_link(&app_handle, &runtime, action);
                     }
                     let _ = writeln!(stream, "OK");
                 }
@@ -883,8 +1038,7 @@ fn dispatch_cockpit_event(
     }
 }
 
-fn apply_deep_link(app: &tauri::AppHandle, allowed_origin: &str, action: DeepLinkAction) {
-    show_main_window(app);
+fn dispatch_deep_link_action(app: &tauri::AppHandle, allowed_origin: &str, action: DeepLinkAction) {
     match action {
         DeepLinkAction::Focus => {}
         DeepLinkAction::NeedsApproval => {
@@ -901,6 +1055,34 @@ fn apply_deep_link(app: &tauri::AppHandle, allowed_origin: &str, action: DeepLin
             }
         }
     }
+}
+
+fn route_deep_link(app: &tauri::AppHandle, runtime: &RuntimeState, action: DeepLinkAction) {
+    show_main_window(app);
+    if matches!(action, DeepLinkAction::Focus) {
+        return;
+    }
+    let immediate = if let Ok(mut queue) = runtime.deep_links.lock() {
+        queue.enqueue_or_dispatch(action)
+    } else {
+        None
+    };
+    if let Some(act) = immediate {
+        dispatch_deep_link_action(app, &runtime.allowed_origin, act);
+    }
+}
+
+#[tauri::command]
+fn cockpit_ready(runtime: tauri::State<'_, Arc<RuntimeState>>) -> Vec<DeepLinkEventPayload> {
+    let drained = if let Ok(mut queue) = runtime.deep_links.lock() {
+        queue.mark_ready_and_drain()
+    } else {
+        Vec::new()
+    };
+    drained
+        .iter()
+        .filter_map(DeepLinkAction::to_event_payload)
+        .collect()
 }
 
 fn send_desktop_notice(title: &str, body: &str) {
@@ -1032,7 +1214,14 @@ fn spawn_sse_watcher(
     thread::spawn(move || {
         let mut backoff = SSE_RECONNECT_BASE;
         let mut connected_once = false;
+        let mut tracker = SseConnectionTracker::default();
         let host_hdr = http_host_header(addr);
+        let note_disconnect = |tracker: &mut SseConnectionTracker| {
+            if tracker.record_disconnect_or_failure(Instant::now()) {
+                runtime.reset_stale_counts();
+                update_attention_indicators(&app_handle, &approval_item, &runtime, 0, 0, "", false);
+            }
+        };
         while !runtime.stop_flag.load(Ordering::Acquire) {
             match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
                 Ok(mut stream) => {
@@ -1048,6 +1237,7 @@ fn spawn_sse_watcher(
                         "GET /api/v1/events/stream HTTP/1.0\r\nHost: {host_hdr}\r\nAccept: text/event-stream\r\n{auth_header}\r\n"
                     );
                     if stream.write_all(req.as_bytes()).is_err() {
+                        note_disconnect(&mut tracker);
                         thread::sleep(backoff);
                         backoff = (backoff * 2).min(SSE_RECONNECT_MAX);
                         continue;
@@ -1057,6 +1247,7 @@ fn spawn_sse_watcher(
                     if read_bounded_line(&mut reader, &mut status_line, MAX_SSE_LINE_BYTES).is_err()
                         || parse_http_status_code(&status_line) != Some(200)
                     {
+                        note_disconnect(&mut tracker);
                         thread::sleep(backoff);
                         backoff = (backoff * 2).min(SSE_RECONNECT_MAX);
                         continue;
@@ -1075,6 +1266,7 @@ fn spawn_sse_watcher(
                         }
                     }
                     if !headers_complete {
+                        note_disconnect(&mut tracker);
                         thread::sleep(backoff);
                         backoff = (backoff * 2).min(SSE_RECONNECT_MAX);
                         continue;
@@ -1089,6 +1281,7 @@ fn spawn_sse_watcher(
                                 if !saw_body_line {
                                     saw_body_line = true;
                                     backoff = SSE_RECONNECT_BASE;
+                                    tracker.record_connected();
                                 }
                                 if let Some(payload) = parse_sse_line_payload(&line)
                                     && let Some(counts) = payload.counts
@@ -1110,11 +1303,13 @@ fn spawn_sse_watcher(
                         }
                     }
                     if !runtime.stop_flag.load(Ordering::Acquire) {
+                        note_disconnect(&mut tracker);
                         thread::sleep(backoff);
                         backoff = (backoff * 2).min(SSE_RECONNECT_MAX);
                     }
                 }
                 Err(_) => {
+                    note_disconnect(&mut tracker);
                     thread::sleep(backoff);
                     backoff = (backoff * 2).min(SSE_RECONNECT_MAX);
                 }
@@ -1125,6 +1320,9 @@ fn spawn_sse_watcher(
 
 fn handle_guarded_quit(app_handle: &tauri::AppHandle, runtime: &RuntimeState, force_detach: bool) {
     if force_detach || !runtime.owns_sidecar() {
+        if !force_detach && !runtime.owns_sidecar() {
+            send_desktop_notice("Open Agent Platform — Daemon Still Running", detached_quit_notice());
+        }
         runtime.set_detach_on_exit(true);
         runtime.exit_approved.store(true, Ordering::Release);
         runtime.save_window_state();
@@ -1172,6 +1370,54 @@ fn handle_guarded_quit(app_handle: &tauri::AppHandle, runtime: &RuntimeState, fo
     app_handle.exit(0);
 }
 
+fn handle_stop_daemon_and_quit(app_handle: &tauri::AppHandle, runtime: &RuntimeState) {
+    let running = runtime.working_count.load(Ordering::Acquire);
+    if running > 0 {
+        let confirmed = if let Ok(mut guard) = runtime.last_quit_attempt.lock() {
+            let now = Instant::now();
+            if let Some(prev) = *guard
+                && now.duration_since(prev) <= QUIT_CONFIRM_WINDOW
+            {
+                *guard = None;
+                true
+            } else {
+                *guard = Some(now);
+                false
+            }
+        } else {
+            true
+        };
+        if !confirmed {
+            show_main_window(app_handle);
+            send_desktop_notice(
+                "Open Agent Platform — Active Agents Running",
+                &format!(
+                    "{running} agent session(s) active. Choose Stop Daemon & Quit again within 8s to shut down the daemon."
+                ),
+            );
+            return;
+        }
+    }
+
+    let shutdown_ok = tcp_http_post_shutdown(runtime.daemon_addr, &runtime.daemon_token)
+        .map(|code| code == 200 || code == 202)
+        .unwrap_or(false);
+    if shutdown_ok {
+        let _ = fs::remove_file(&runtime.daemon_state_path);
+    } else if !runtime.owns_sidecar() {
+        send_desktop_notice(
+            "Open Agent Platform — External Daemon Not Stopped",
+            "Could not stop the attached daemon (it was not started with local shutdown enabled).",
+        );
+    }
+
+    runtime.set_detach_on_exit(false);
+    runtime.exit_approved.store(true, Ordering::Release);
+    runtime.save_window_state();
+    runtime.shutdown();
+    app_handle.exit(0);
+}
+
 fn position_is_on_any_monitor(win: &tauri::WebviewWindow, x: i32, y: i32) -> bool {
     let Ok(monitors) = win.available_monitors() else {
         return false;
@@ -1194,6 +1440,7 @@ fn position_is_on_any_monitor(win: &tauri::WebviewWindow, x: i32, y: i32) -> boo
 fn build_app_menu(
     app: &tauri::App,
     initial_keep_awake: bool,
+    owns_sidecar: bool,
 ) -> tauri::Result<(Menu<tauri::Wry>, CheckMenuItem<tauri::Wry>)> {
     let new_session =
         MenuItem::with_id(app, "menu-new-session", "New Session", true, Some("CmdOrCtrl+N"))?;
@@ -1218,10 +1465,17 @@ fn build_app_menu(
         true,
         None::<&str>,
     )?;
+    let stop_daemon_quit = MenuItem::with_id(
+        app,
+        "menu-stop-daemon-quit",
+        "Stop Daemon & Quit",
+        true,
+        None::<&str>,
+    )?;
     let quit_app = MenuItem::with_id(
         app,
         "menu-quit",
-        "Quit Open Agent Platform",
+        quit_menu_label(owns_sidecar),
         true,
         Some("CmdOrCtrl+Q"),
     )?;
@@ -1236,6 +1490,7 @@ fn build_app_menu(
             &next_approval,
             &PredefinedMenuItem::separator(app)?,
             &detach_daemon,
+            &stop_daemon_quit,
             &quit_app,
         ],
     )?;
@@ -1389,9 +1644,18 @@ fn main() {
     #[cfg(not(unix))]
     let owned_socket: Option<PathBuf> = None;
 
+    let mut initial_queue = DeepLinkQueue::default();
+    if let Some(action) = initial_deep_link {
+        let _ = initial_queue.enqueue_or_dispatch(action);
+    }
+
+    let owns_sidecar = daemon.child.is_some();
     let runtime = Arc::new(RuntimeState {
         child: Mutex::new(daemon.child),
         daemon_file: Mutex::new(daemon.daemon_file),
+        daemon_addr: daemon.addr,
+        daemon_token: daemon.token.clone(),
+        daemon_state_path: state_dir.join("daemon.json"),
         detach_on_exit: AtomicBool::new(false),
         exit_approved: AtomicBool::new(false),
         stop_flag: Arc::new(AtomicBool::new(false)),
@@ -1403,6 +1667,7 @@ fn main() {
         keep_awake: KeepAwakeGuard::new(initial_keep_awake),
         ipc_socket_path: owned_socket,
         allowed_origin: allowed_origin.clone(),
+        deep_links: Mutex::new(initial_queue),
     });
 
     let bootstrap_token_json = match serde_json::to_string(&daemon.token) {
@@ -1436,8 +1701,11 @@ fn main() {
     let sse_token = daemon.token;
 
     let app_result = tauri::Builder::default()
+        .manage(Arc::clone(&runtime))
+        .invoke_handler(tauri::generate_handler![cockpit_ready])
         .setup(move |app| {
-            let (app_menu, keep_awake_menu_item) = build_app_menu(app, initial_keep_awake)?;
+            let (app_menu, keep_awake_menu_item) =
+                build_app_menu(app, initial_keep_awake, owns_sidecar)?;
             app.set_menu(app_menu)?;
 
             let open_item =
@@ -1464,7 +1732,20 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
-            let quit_item = MenuItem::with_id(app, "tray-quit", "Quit OAP", true, None::<&str>)?;
+            let stop_daemon_item = MenuItem::with_id(
+                app,
+                "tray-stop-daemon-quit",
+                "Stop Daemon & Quit",
+                true,
+                None::<&str>,
+            )?;
+            let quit_item = MenuItem::with_id(
+                app,
+                "tray-quit",
+                tray_quit_menu_label(owns_sidecar),
+                true,
+                None::<&str>,
+            )?;
             let tray_menu = Menu::with_items(
                 app,
                 &[
@@ -1472,6 +1753,7 @@ fn main() {
                     &approval_item,
                     &tray_keep_awake,
                     &detach_item,
+                    &stop_daemon_item,
                     &quit_item,
                 ],
             )?;
@@ -1495,6 +1777,7 @@ fn main() {
             let _tray = tray_builder.build(app)?;
 
             let nav_origin_guard = expected_nav_origin.clone();
+            let runtime_page_load = Arc::clone(&runtime_setup);
             let main_win =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::External(cockpit_url))
                     .title("Open Agent Platform — Cockpit")
@@ -1502,6 +1785,13 @@ fn main() {
                     .min_inner_size(390.0, 600.0)
                     .initialization_script(&init_script)
                     .on_navigation(move |nav_url| nav_url.origin() == nav_origin_guard)
+                    .on_page_load(move |_win, payload| {
+                        if matches!(payload.event(), PageLoadEvent::Started)
+                            && let Ok(mut queue) = runtime_page_load.deep_links.lock()
+                        {
+                            queue.reset_not_ready();
+                        }
+                    })
                     .build()?;
 
             if let (Some(x), Some(y)) = (loaded_window_state.x, loaded_window_state.y)
@@ -1566,6 +1856,9 @@ fn main() {
                 "menu-detach-daemon" | "tray-detach" => {
                     handle_guarded_quit(app_handle, &runtime_menu, true);
                 }
+                "menu-stop-daemon-quit" | "tray-stop-daemon-quit" => {
+                    handle_stop_daemon_and_quit(app_handle, &runtime_menu);
+                }
                 "menu-quit" | "tray-quit" => {
                     handle_guarded_quit(app_handle, &runtime_menu, false);
                 }
@@ -1579,8 +1872,7 @@ fn main() {
                     listener,
                     ipc_socket_path,
                     app.handle().clone(),
-                    Arc::clone(&runtime_setup.stop_flag),
-                    runtime_setup.allowed_origin.clone(),
+                    Arc::clone(&runtime_setup),
                 );
             }
 
@@ -1592,15 +1884,6 @@ fn main() {
                 sse_addr,
                 sse_token,
             );
-
-            if let Some(action) = initial_deep_link {
-                let handle = app.handle().clone();
-                let dl_origin = runtime_setup.allowed_origin.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(500));
-                    apply_deep_link(&handle, &dl_origin, action);
-                });
-            }
 
             Ok(())
         })
@@ -1646,7 +1929,7 @@ fn main() {
                 if let tauri::RunEvent::Opened { urls } = &event {
                     for url in urls {
                         if let Some(action) = parse_deep_link(url.as_str()) {
-                            apply_deep_link(handle, &runtime_exit.allowed_origin, action);
+                            route_deep_link(handle, &runtime_exit, action);
                         }
                     }
                 }
@@ -1776,5 +2059,130 @@ mod tests {
         assert!(clamped.width >= 390.0);
         assert!(clamped.height >= 600.0);
         assert_eq!(clamped.x, None);
+    }
+
+    #[test]
+    fn resets_stale_counts_and_keep_awake_after_sustained_sse_disconnect() {
+        let mut tracker = SseConnectionTracker::default();
+        let t0 = Instant::now();
+
+        // Single brief failure does not prematurely reset counts.
+        assert!(!tracker.record_disconnect_or_failure(t0));
+        assert!(!tracker.record_disconnect_or_failure(t0 + Duration::from_secs(5)));
+
+        // Sustained disconnect (>15s) triggers a single reset until reconnected.
+        assert!(tracker.record_disconnect_or_failure(t0 + Duration::from_secs(16)));
+        assert!(!tracker.record_disconnect_or_failure(t0 + Duration::from_secs(20)));
+
+        // Reconnect clears tracker state; consecutive failures >= threshold also trigger reset.
+        tracker.record_connected();
+        let t1 = t0 + Duration::from_secs(30);
+        assert!(!tracker.record_disconnect_or_failure(t1));
+        assert!(!tracker.record_disconnect_or_failure(t1 + Duration::from_secs(1)));
+        assert!(!tracker.record_disconnect_or_failure(t1 + Duration::from_secs(2)));
+        assert!(tracker.record_disconnect_or_failure(t1 + Duration::from_secs(3)));
+
+        // Verify RuntimeState::reset_stale_counts zeroes working & needs_approval and releases sleep inhibit.
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4173);
+        let dir = std::env::temp_dir().join(format!("oap-desktop-f8-{}", std::process::id()));
+        let rt = RuntimeState {
+            child: Mutex::new(None),
+            daemon_file: Mutex::new(None),
+            daemon_addr: addr,
+            daemon_token: "tok".to_string(),
+            daemon_state_path: dir.join("daemon.json"),
+            detach_on_exit: AtomicBool::new(false),
+            exit_approved: AtomicBool::new(false),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            working_count: AtomicUsize::new(3),
+            needs_approval_count: AtomicUsize::new(2),
+            last_quit_attempt: Mutex::new(None),
+            window_state: Mutex::new(WindowState::default()),
+            window_state_path: dir.join("window-state.json"),
+            keep_awake: KeepAwakeGuard::new(false),
+            ipc_socket_path: None,
+            allowed_origin: "http://127.0.0.1:4173".to_string(),
+            deep_links: Mutex::new(DeepLinkQueue::default()),
+        };
+        rt.reset_stale_counts();
+        assert_eq!(rt.working_count.load(Ordering::Acquire), 0);
+        assert_eq!(rt.needs_approval_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn builds_loopback_shutdown_request_and_detached_quit_messaging() {
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4173);
+        let built = build_loopback_shutdown_request(loopback, "oapdesk_abc123");
+        assert!(built.is_ok());
+        if let Ok(req) = built {
+            assert!(req.starts_with("POST /api/v1/system/shutdown HTTP/1.0\r\n"));
+            assert!(req.contains("Host: 127.0.0.1:4173\r\n"));
+            assert!(req.contains("Authorization: Bearer oapdesk_abc123\r\n"));
+        }
+
+        // Non-loopback address, empty token, and CRLF token injection are rejected fail-closed.
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 4173);
+        assert!(build_loopback_shutdown_request(remote, "oapdesk_abc123").is_err());
+        assert!(build_loopback_shutdown_request(loopback, "").is_err());
+        assert!(build_loopback_shutdown_request(loopback, "tok\r\nX-Injected: 1").is_err());
+
+        // Quit labels and detached messaging clearly differentiate owned vs detached daemons.
+        assert_eq!(quit_menu_label(true), "Quit Open Agent Platform");
+        assert!(quit_menu_label(false).contains("Daemon Keeps Running"));
+        assert_eq!(tray_quit_menu_label(true), "Quit OAP");
+        assert!(tray_quit_menu_label(false).contains("Daemon Keeps Running"));
+        assert!(detached_quit_notice().contains("Stop Daemon & Quit"));
+    }
+
+    #[test]
+    fn queues_cold_start_deep_links_in_order_and_dispatches_live_after_ready() {
+        let mut q = DeepLinkQueue::default();
+        assert_eq!(
+            q.enqueue_or_dispatch(DeepLinkAction::OpenDir("/repo/alpha".to_string())),
+            None
+        );
+        assert_eq!(
+            q.enqueue_or_dispatch(DeepLinkAction::Session("craft-42".to_string())),
+            None
+        );
+        assert_eq!(q.enqueue_or_dispatch(DeepLinkAction::NeedsApproval), None);
+
+        let drained = q.mark_ready_and_drain();
+        assert_eq!(
+            drained,
+            vec![
+                DeepLinkAction::OpenDir("/repo/alpha".to_string()),
+                DeepLinkAction::Session("craft-42".to_string()),
+                DeepLinkAction::NeedsApproval,
+            ]
+        );
+        let payloads: Vec<DeepLinkEventPayload> = drained
+            .iter()
+            .filter_map(DeepLinkAction::to_event_payload)
+            .collect();
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(payloads[0].kind, "new-session");
+        assert_eq!(payloads[0].dir.as_deref(), Some("/repo/alpha"));
+        assert_eq!(payloads[1].kind, "open-session");
+        assert_eq!(payloads[1].id.as_deref(), Some("craft-42"));
+        assert_eq!(payloads[2].kind, "next-approval");
+
+        // Live links after ready dispatch immediately instead of buffering.
+        assert_eq!(
+            q.enqueue_or_dispatch(DeepLinkAction::OpenDir("/repo/live".to_string())),
+            Some(DeepLinkAction::OpenDir("/repo/live".to_string()))
+        );
+        assert!(q.mark_ready_and_drain().is_empty());
+
+        // Resetting on page reload re-enables buffering until cockpit_ready fires again.
+        q.reset_not_ready();
+        assert_eq!(
+            q.enqueue_or_dispatch(DeepLinkAction::OpenDir("/repo/reloaded".to_string())),
+            None
+        );
+        assert_eq!(
+            q.mark_ready_and_drain(),
+            vec![DeepLinkAction::OpenDir("/repo/reloaded".to_string())]
+        );
     }
 }

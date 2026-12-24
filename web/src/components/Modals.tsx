@@ -73,6 +73,7 @@ function useModalDialogBehavior(
 export interface NewSessionModalProps {
   open: boolean;
   busy: boolean;
+  initialRepo?: string;
   onClose: () => void;
   onCreate: (req: CreateSessionRequest) => Promise<boolean>;
 }
@@ -89,6 +90,15 @@ export function NewSessionModal(props: NewSessionModalProps) {
   const [worktreeIsolate, setWorktreeIsolate] = createSignal(true);
   const [skillsRaw, setSkillsRaw] = createSignal("");
   let panelEl: HTMLFormElement | undefined;
+
+  createEffect(
+    () => [props.open, props.initialRepo ?? ""] as const,
+    ([open, initial]) => {
+      if (open && initial.trim()) {
+        setRepo(initial.trim());
+      }
+    },
+  );
 
   useModalDialogBehavior(
     () => props.open,
@@ -236,6 +246,10 @@ export function NewSessionModal(props: NewSessionModalProps) {
                 <option value="build">Build (edits enabled)</option>
                 <option value="plan">Plan (read-only planning)</option>
               </select>
+              <span class="muted">
+                Plan enforces host read-only tool mediation; mode or config edits during an active
+                turn apply on the next turn or resume.
+              </span>
             </div>
 
             <div class="field-group">

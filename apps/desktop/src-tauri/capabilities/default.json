@@ -3,6 +3,9 @@
   "identifier": "default",
   "description": "Default window, menu, badge, and system tray capabilities for the thin OAP cockpit shell",
   "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*", "http://localhost:*"]
+  },
   "permissions": [
     "core:default",
     "core:window:allow-show",

@@ -1,5 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -614,12 +614,24 @@ test("7. offline stale-state preserves last known evidence and recovers on recon
       "Preserved evidence line before disconnect",
     );
 
-    // Restart server on the same port and SQLite state dir, then reconnect.
+    // Restart server on the same port and SQLite state dir, write a post-restart turn,
+    // and verify automatic SSE server.connected recovery (or manual Reconnect click) restores both.
     restarted = await startOAPServer({ port: srv.port, stateDir: srv.stateDir });
-    await page.getByTestId("reconnect-btn").click();
+    await apiPost(restarted.baseURL, `/api/v1/sessions/${sid}/turns`, {
+      delivery: "steer",
+      kind: "assistant",
+      content: "Recovered evidence line after reconnect",
+    });
+    const reconnectBtn = page.getByTestId("reconnect-btn");
+    if (await reconnectBtn.isVisible().catch(() => false)) {
+      await reconnectBtn.click().catch(() => undefined);
+    }
     await expect(page.getByTestId("stale-offline-banner")).toHaveCount(0);
     await expect(page.getByTestId("thread-stream")).toContainText(
       "Preserved evidence line before disconnect",
+    );
+    await expect(page.getByTestId("thread-stream")).toContainText(
+      "Recovered evidence line after reconnect",
     );
 
     // Note: intentionally stopping the backend triggers browser network fetch console error;
@@ -826,12 +838,21 @@ test("10. desktop 1440x900: Enter steer vs Ctrl+Enter editable queued chips, Esc
     await expect(queueStrip).toHaveCount(0);
     await expect(page.getByTestId("thread-stream")).toContainText("Queued follow-up edited");
 
-    // Esc Esc interrupts active turn.
+    // Esc Esc interrupts an active pending run cleanly (while idle craft sessions require a live engine).
+    const runSess = await apiPost(srv.baseURL, "/api/v1/sessions", {
+      kind: "run",
+      repo: "org/interrupt-run",
+      prompt: "Interruptible queued run",
+      harness: "exec",
+    });
+    const runID = String(runSess.id);
+    await page.locator(`[data-session-id="${runID}"]`).click();
+    await expect(page.getByTestId("session-header")).toContainText("org/interrupt-run");
     await reloadedComposer.focus();
     await page.keyboard.press("Escape");
     await expect(page.getByTestId("esc-interrupt-hint")).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(page.getByTestId("thread-stream")).toContainText("Active turn interrupted");
+    await expect(page.getByTestId("status-notice")).toContainText("Interrupted active turn");
 
     // Multi-harness fan-out launches parallel arms linked into Benchmarks!
     await reloadedComposer.fill("Compare claude and codex arms");
@@ -907,14 +928,44 @@ test("12. Diff v2 (relocateDiffReviewComment, mark-reviewed, collapsible tree, R
   page,
 }) => {
   const srv = await startOAPServer();
+  const gitRepo = mkdtempSync(join(tmpdir(), "oap-e2e-restack-"));
+  const runGit = (dir: string, args: string[]): string =>
+    execFileSync("git", ["-C", dir, ...args], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTHOR_NAME: "E2E User",
+        GIT_AUTHOR_EMAIL: "e2e@example.com",
+        GIT_COMMITTER_NAME: "E2E User",
+        GIT_COMMITTER_EMAIL: "e2e@example.com",
+      },
+      encoding: "utf8",
+    }).trim();
   try {
+    runGit(gitRepo, ["init", "-b", "main"]);
+    writeFileSync(join(gitRepo, "app.txt"), "base\n");
+    runGit(gitRepo, ["add", "."]);
+    runGit(gitRepo, ["commit", "-m", "base"]);
+    const baseSHA = runGit(gitRepo, ["rev-parse", "HEAD"]);
+
     const created = await apiPost(srv.baseURL, "/api/v1/sessions", {
-      repo: "org/diff-v2-repo",
+      repo: gitRepo,
+      base_commit: baseSHA,
+      worktree_isolate: true,
       prompt: "Upgrade diff workspace",
       harness: "native",
       trust_mode: "native_local",
     });
     const sid = String(created.id);
+    const wtAbs = join(gitRepo, String(created.worktree_path));
+    runGit(gitRepo, ["worktree", "add", "-b", "e2e-restack-wt", wtAbs, baseSHA]);
+    writeFileSync(join(wtAbs, "app.txt"), "step1\n");
+    runGit(wtAbs, ["add", "."]);
+    runGit(wtAbs, ["commit", "-m", "step 1"]);
+    writeFileSync(join(wtAbs, "app.txt"), "step2\n");
+    runGit(wtAbs, ["add", "."]);
+    runGit(wtAbs, ["commit", "-m", "step 2"]);
 
     const patchV1 = [
       "diff --git a/web/src/alpha.ts b/web/src/alpha.ts",
@@ -1009,11 +1060,11 @@ test("12. Diff v2 (relocateDiffReviewComment, mark-reviewed, collapsible tree, R
     await page.keyboard.press("v");
     await expect(page.getByTestId("split-diff-table").first()).toBeVisible();
 
-    // Restack reports honest status on virtual/non-git session.
+    // Restack consolidates the isolated linked git worktree (2 -> 1) while leaving primary main untouched!
     await page.getByTestId("restack-session-btn").click();
-    await expect(page.getByTestId("restack-status-banner")).toContainText(
-      "no_multi_commit_history",
-    );
+    await expect(page.getByTestId("restack-status-banner")).toContainText("restacked");
+    expect(runGit(wtAbs, ["rev-list", "--count", `${baseSHA}..HEAD`])).toBe("1");
+    expect(runGit(gitRepo, ["rev-parse", "HEAD"])).toBe(baseSHA);
 
     // iPad 1024x768 remote PWA verification: collapsible rail + Thread/Diff/Split toggle + zero horizontal overflow!
     await page.setViewportSize({ width: 1024, height: 768 });
@@ -1047,5 +1098,6 @@ test("12. Diff v2 (relocateDiffReviewComment, mark-reviewed, collapsible tree, R
   } finally {
     await srv.stop();
     rmSync(srv.stateDir, { recursive: true, force: true });
+    rmSync(gitRepo, { recursive: true, force: true });
   }
 });

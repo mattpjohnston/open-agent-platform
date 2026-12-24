@@ -606,19 +606,28 @@ func TestCockpitV2RoutingOptionsConfigQueueRestackAndFanout(t *testing.T) {
 		t.Fatalf("expected 0 remaining queued turns, got %+v", afterQueue.QueuedTurns)
 	}
 
-	// Interrupt endpoint works cleanly.
-	intStatus, intRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/interrupt", opToken, nil)
-	if intStatus != http.StatusOK || !strings.Contains(string(intRaw), `"interrupted"`) {
-		t.Fatalf("interrupt failed: %d %s", intStatus, string(intRaw))
+	// Interrupt on an idle Craft session (no live engine heartbeat) MUST fail closed with 409;
+	// once a live Craft engine heartbeat is recorded, it returns 202 Accepted with interrupt_requested.
+	idleIntStatus, idleIntRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/interrupt", opToken, nil)
+	if idleIntStatus != http.StatusConflict || !strings.Contains(string(idleIntRaw), `"session_not_running"`) {
+		t.Fatalf("expected 409 session_not_running on idle craft interrupt, got %d %s", idleIntStatus, string(idleIntRaw))
 	}
+	if err := st.RecordCraftEngineHeartbeat(context.Background(), sess.ID, true, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	intStatus, intRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/interrupt", opToken, nil)
+	if intStatus != http.StatusAccepted || !strings.Contains(string(intRaw), `"interrupt_requested"`) {
+		t.Fatalf("expected 202 interrupt_requested on live craft interrupt, got %d %s", intStatus, string(intRaw))
+	}
+	_ = st.RecordCraftEngineHeartbeat(context.Background(), sess.ID, false, time.Now().UTC())
 
-	// 3. Restack: non-git session returns honest no_multi_commit_history; real 3-commit git worktree restacks with verified tree equality!
+	// 3. Restack: non-worktree session returns 409 Conflict; real 3-commit isolated linked git worktree restacks with verified tree equality!
 	if stCode, _ := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/restack", viewerToken, nil); stCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for viewer /restack, got %d", stCode)
 	}
-	noHistStatus, noHistRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/restack", opToken, nil)
-	if noHistStatus != http.StatusOK || !strings.Contains(string(noHistRaw), `"no_multi_commit_history"`) {
-		t.Fatalf("expected honest no_multi_commit_history, got %d %s", noHistStatus, string(noHistRaw))
+	noWTStatus, noWTRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/restack", opToken, nil)
+	if noWTStatus != http.StatusConflict || !strings.Contains(string(noWTRaw), `"worktree_required"`) {
+		t.Fatalf("expected 409 worktree_required without isolated linked worktree, got %d %s", noWTStatus, string(noWTRaw))
 	}
 
 	gitRepo := t.TempDir()
@@ -630,23 +639,26 @@ func TestCockpitV2RoutingOptionsConfigQueueRestackAndFanout(t *testing.T) {
 	runTestGit(t, gitRepo, "commit", "-m", "base commit")
 	baseSHA := runTestGit(t, gitRepo, "rev-parse", "HEAD")
 
-	for i := 1; i <= 3; i++ {
-		if err := os.WriteFile(filepath.Join(gitRepo, "app.txt"), []byte(strings.Repeat("line\n", i)), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		runTestGit(t, gitRepo, "add", ".")
-		runTestGit(t, gitRepo, "commit", "-m", "wip step")
-	}
-	expectedTree := runTestGit(t, gitRepo, "rev-parse", "HEAD^{tree}")
-
 	_, gitSessRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions", opToken, map[string]any{
-		"repo":        gitRepo,
-		"base_commit": baseSHA,
-		"prompt":      "Restack test repo",
-		"harness":     "native",
+		"repo":             gitRepo,
+		"base_commit":      baseSHA,
+		"worktree_isolate": true,
+		"prompt":           "Restack test repo",
+		"harness":          "native",
 	})
 	var gitSess domain.UnifiedSession
 	_ = json.Unmarshal(gitSessRaw, &gitSess)
+	wtAbs := filepath.Join(gitRepo, gitSess.WorktreePath)
+	runTestGit(t, gitRepo, "worktree", "add", "-b", "craft-restack-test", wtAbs, baseSHA)
+
+	for i := 1; i <= 3; i++ {
+		if err := os.WriteFile(filepath.Join(wtAbs, "app.txt"), []byte(strings.Repeat("line\n", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, wtAbs, "add", ".")
+		runTestGit(t, wtAbs, "commit", "-m", "wip step")
+	}
+	expectedTree := runTestGit(t, wtAbs, "rev-parse", "HEAD^{tree}")
 
 	restackStatus, restackRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+gitSess.ID+"/restack", opToken, nil)
 	if restackStatus != http.StatusOK {
@@ -657,8 +669,12 @@ func TestCockpitV2RoutingOptionsConfigQueueRestackAndFanout(t *testing.T) {
 	if restackRes.Status != "restacked" || !restackRes.TreeVerified || restackRes.BeforeTree != expectedTree || restackRes.AfterTree != expectedTree || restackRes.CommitsBefore != 3 || restackRes.CommitsAfter != 1 {
 		t.Fatalf("unexpected restack result: %+v", restackRes)
 	}
-	if countAfter := runTestGit(t, gitRepo, "rev-list", "--count", baseSHA+"..HEAD"); countAfter != "1" {
+	if countAfter := runTestGit(t, wtAbs, "rev-list", "--count", baseSHA+"..HEAD"); countAfter != "1" {
 		t.Fatalf("expected 1 commit after restack, got %s", countAfter)
+	}
+	// Primary checkout main branch must remain completely untouched at baseSHA!
+	if primaryHead := runTestGit(t, gitRepo, "rev-parse", "HEAD"); primaryHead != baseSHA {
+		t.Fatalf("primary checkout mutated during linked worktree restack: got %s want %s", primaryHead, baseSHA)
 	}
 
 	// 4. Multi-harness fan-out creates parallel sessions AND persists linked /api/v1/benchmarks report!
@@ -692,13 +708,16 @@ func TestCockpitV2RoutingOptionsConfigQueueRestackAndFanout(t *testing.T) {
 	// 5. Security & safety regressions from adversarial review:
 	// (a) Restack with default base_commit="HEAD" refuses to squash branch to root commit.
 	_, headSessRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions", opToken, map[string]any{
-		"repo":    gitRepo,
-		"prompt":  "Session without explicit base_commit",
-		"harness": "native",
+		"repo":             gitRepo,
+		"worktree_isolate": true,
+		"prompt":           "Session without explicit base_commit",
+		"harness":          "native",
 	})
 	var headSess domain.UnifiedSession
 	_ = json.Unmarshal(headSessRaw, &headSess)
-	headBefore := runTestGit(t, gitRepo, "rev-parse", "HEAD")
+	headWT := filepath.Join(gitRepo, headSess.WorktreePath)
+	runTestGit(t, gitRepo, "worktree", "add", "-b", "craft-head-base-test", headWT, baseSHA)
+	headBefore := runTestGit(t, headWT, "rev-parse", "HEAD")
 	rsHeadStatus, rsHeadRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+headSess.ID+"/restack", opToken, nil)
 	if rsHeadStatus != http.StatusOK {
 		t.Fatalf("expected 200 no_multi_commit_history for HEAD base_commit, got %d %s", rsHeadStatus, string(rsHeadRaw))
@@ -708,7 +727,7 @@ func TestCockpitV2RoutingOptionsConfigQueueRestackAndFanout(t *testing.T) {
 	if rsHeadRes.Status != "no_multi_commit_history" {
 		t.Fatalf("expected no_multi_commit_history for HEAD base_commit, got %+v", rsHeadRes)
 	}
-	if headAfter := runTestGit(t, gitRepo, "rev-parse", "HEAD"); headAfter != headBefore {
+	if headAfter := runTestGit(t, headWT, "rev-parse", "HEAD"); headAfter != headBefore {
 		t.Fatalf("HEAD was mutated unexpectedly when base_commit was HEAD: %s -> %s", headBefore, headAfter)
 	}
 
@@ -720,7 +739,7 @@ func TestCockpitV2RoutingOptionsConfigQueueRestackAndFanout(t *testing.T) {
 		t.Fatalf("expected 400 for flag-like base_commit, got %d", rsFlagStatus)
 	}
 
-	// (c) Restack with configured missing relative worktree MUST NOT fall back to mutating repoRoot.
+	// (c) Restack with configured missing relative worktree MUST fail closed (409) and NOT fall back to mutating repoRoot.
 	_, wtSessRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions", opToken, map[string]any{
 		"repo":             gitRepo,
 		"base_commit":      baseSHA,
@@ -731,8 +750,8 @@ func TestCockpitV2RoutingOptionsConfigQueueRestackAndFanout(t *testing.T) {
 	var wtSess domain.UnifiedSession
 	_ = json.Unmarshal(wtSessRaw, &wtSess)
 	rsWtStatus, rsWtRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+wtSess.ID+"/restack", opToken, nil)
-	if rsWtStatus != http.StatusOK || !strings.Contains(string(rsWtRaw), "no_multi_commit_history") {
-		t.Fatalf("missing isolated worktree must not mutate repoRoot: %d %s", rsWtStatus, string(rsWtRaw))
+	if rsWtStatus != http.StatusConflict {
+		t.Fatalf("missing isolated worktree must return 409 Conflict without mutating repoRoot: %d %s", rsWtStatus, string(rsWtRaw))
 	}
 
 	// (d) Config change attempting to switch trust_mode fails closed (409 handoff_required), and clearing effort persists.
@@ -836,34 +855,37 @@ func TestCockpitV2RoutingOptionsConfigQueueRestackAndFanout(t *testing.T) {
 	runTestGit(t, sibRepo, "commit", "-m", "sibling commit")
 	sibSHA := runTestGit(t, sibRepo, "rev-parse", "HEAD")
 
-	// Return to default branch and add 2 commits.
-	runTestGit(t, sibRepo, "checkout", "-q", "-")
-	for i := 1; i <= 2; i++ {
-		if err := os.WriteFile(filepath.Join(sibRepo, "f.txt"), []byte(strings.Repeat("x\n", i)), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		runTestGit(t, sibRepo, "add", ".")
-		runTestGit(t, sibRepo, "commit", "-m", "main step")
-	}
-	mainBefore := runTestGit(t, sibRepo, "rev-parse", "HEAD")
+	// Create an isolated linked git worktree on a branch with 2 commits ahead of root.
 	_, sibSessRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions", opToken, map[string]any{
-		"repo":        sibRepo,
-		"base_commit": sibSHA,
-		"prompt":      "Sibling base test",
-		"harness":     "native",
+		"repo":             sibRepo,
+		"base_commit":      sibSHA,
+		"worktree_isolate": true,
+		"prompt":           "Sibling base test",
+		"harness":          "native",
 	})
 	var sibSess domain.UnifiedSession
 	_ = json.Unmarshal(sibSessRaw, &sibSess)
+	sibWT := filepath.Join(sibRepo, sibSess.WorktreePath)
+	runTestGit(t, sibRepo, "worktree", "add", "-b", "craft-sib-wt", sibWT, rootSHA)
+	for i := 1; i <= 2; i++ {
+		if err := os.WriteFile(filepath.Join(sibWT, "f.txt"), []byte(strings.Repeat("x\n", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, sibWT, "add", ".")
+		runTestGit(t, sibWT, "commit", "-m", "wt step")
+	}
+	wtBefore := runTestGit(t, sibWT, "rev-parse", "HEAD")
+
 	rsSibStatus, rsSibRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sibSess.ID+"/restack", opToken, nil)
 	if rsSibStatus != http.StatusOK || !strings.Contains(string(rsSibRaw), "no_multi_commit_history") {
 		t.Fatalf("non-ancestor base_commit must skip restack cleanly, got %d %s", rsSibStatus, string(rsSibRaw))
 	}
-	if mainAfter := runTestGit(t, sibRepo, "rev-parse", "HEAD"); mainAfter != mainBefore {
-		t.Fatalf("non-ancestor restack mutated HEAD: %s -> %s", mainBefore, mainAfter)
+	if wtAfter := runTestGit(t, sibWT, "rev-parse", "HEAD"); wtAfter != wtBefore {
+		t.Fatalf("non-ancestor restack mutated HEAD: %s -> %s", wtBefore, wtAfter)
 	}
 
-	// Merge sibling into main -> restacking from rootSHA across a merge commit must return 409 restack_blocked.
-	runTestGit(t, sibRepo, "merge", "--no-ff", "-m", "merge sibling", "sibling")
+	// Merge sibling into linked worktree -> restacking from rootSHA across a merge commit must return 409 restack_blocked.
+	runTestGit(t, sibWT, "merge", "--no-ff", "-m", "merge sibling", "sibling")
 	rsMergeStatus, rsMergeRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sibSess.ID+"/restack", opToken, map[string]any{
 		"base_commit": rootSHA,
 	})

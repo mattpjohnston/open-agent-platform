@@ -260,11 +260,19 @@ export function App(props: AppProps) {
   const [busy, setBusy] = createSignal(false);
 
   const [newSessionOpen, setNewSessionOpen] = createSignal(false);
+  const [newSessionInitialRepo, setNewSessionInitialRepo] = createSignal("");
   const [handoffOpen, setHandoffOpen] = createSignal(false);
   const [baroOpen, setBaroOpen] = createSignal(false);
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   const [routingPickerOpen, setRoutingPickerOpen] = createSignal(false);
   const [showJumpHints, setShowJumpHints] = createSignal(false);
+  const [pendingDeepLinks, setPendingDeepLinks] = createSignal<
+    Array<
+      | { kind: "new-session"; dir?: string }
+      | { kind: "open-session"; id: string }
+      | { kind: "next-approval" }
+    >
+  >([]);
 
   let lastSSEActivityAt = Date.now();
   let globalResyncTimer: ReturnType<typeof setTimeout> | undefined;
@@ -680,9 +688,16 @@ export function App(props: AppProps) {
           needsActiveRefresh = true;
         }
         needsListRefresh = true;
+      } else if (ev.type === "server.connected") {
+        // Refresh both the session list and the active session detail/diff on every
+        // server.connected handshake (including SSE reconnects) so missed events never stay stale.
+        needsListRefresh = true;
+        if (curSid) {
+          needsActiveRefresh = true;
+        }
       } else if (ev.type === "session/updated") {
         needsListRefresh = true;
-        if (ev.session_id && ev.session_id === curSid) {
+        if (!ev.session_id || ev.session_id === curSid) {
           needsActiveRefresh = true;
         }
       }
@@ -1153,8 +1168,12 @@ export function App(props: AppProps) {
     const sid = selectedSessionId();
     if (!sid) return Promise.resolve(false);
     return withMutation(async () => {
-      await interruptSession(sid, currentBearer(), currentCsrf());
-      setNotice("Interrupted active turn (Esc Esc)");
+      const res = await interruptSession(sid, currentBearer(), currentCsrf());
+      setNotice(
+        res.status === "interrupt_requested"
+          ? "Interrupt requested — waiting for active engine acknowledgement"
+          : "Interrupted active turn (Esc Esc)",
+      );
       await refreshSelectedSession(sid, diffScope());
     });
   };
@@ -1629,6 +1648,48 @@ export function App(props: AppProps) {
     ];
   });
 
+  const applyDesktopDeepLink = (
+    item:
+      | { kind: "new-session"; dir?: string }
+      | { kind: "open-session"; id: string }
+      | { kind: "next-approval" },
+  ): void => {
+    if (!untrack(() => isAuthed())) {
+      setPendingDeepLinks((prev) => [...prev, item]);
+      return;
+    }
+    if (item.kind === "new-session") {
+      if (untrack(() => canMutate())) {
+        setSection("cockpit");
+        if (item.dir) {
+          setNewSessionInitialRepo(item.dir);
+        }
+        setNewSessionOpen(true);
+      }
+      return;
+    }
+    if (item.kind === "open-session") {
+      setSection("cockpit");
+      selectSession(item.id);
+      return;
+    }
+    jumpToNeedsApproval(1);
+  };
+
+  createEffect(
+    () => [isAuthed(), canMutate(), pendingDeepLinks().length] as const,
+    ([authed, _canMut, pendingLen]) => {
+      if (!authed || pendingLen === 0) {
+        return;
+      }
+      const queued = untrack(() => pendingDeepLinks());
+      setPendingDeepLinks([]);
+      for (const item of queued) {
+        applyDesktopDeepLink(item);
+      }
+    },
+  );
+
   // Initial load, draft store cross-tab sync, visibilitychange/online immediate SSE resync,
   // global keyboard shortcuts, and Tauri 2 desktop shell custom event listeners.
   onSettled(() => {
@@ -1693,7 +1754,7 @@ export function App(props: AppProps) {
 
       // Cmd/Ctrl+K -> Universal Command Palette (blocked while another modal dialog owns focus).
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
-        if (!anyModalOpen) {
+        if (!ev.repeat && !anyModalOpen) {
           ev.preventDefault();
           setPaletteOpen((v) => !v);
         }
@@ -1702,7 +1763,7 @@ export function App(props: AppProps) {
 
       // Cmd/Ctrl+S -> Inline Model/Harness/Effort/Billing/Pace Selector.
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
-        if (!anyModalOpen && !paletteOpen() && activeSession()) {
+        if (!ev.repeat && !anyModalOpen && !paletteOpen() && activeSession()) {
           ev.preventDefault();
           setSection("cockpit");
           setRoutingPickerOpen((v) => !v);
@@ -1712,7 +1773,7 @@ export function App(props: AppProps) {
 
       // Alt+Shift+ArrowUp / ArrowDown -> Next / Prev Needs Approval session!
       if (ev.altKey && ev.shiftKey && (ev.key === "ArrowDown" || ev.key === "ArrowUp")) {
-        if (!anyModalOpen && !paletteOpen()) {
+        if (!ev.repeat && !anyModalOpen && !paletteOpen()) {
           ev.preventDefault();
           jumpToNeedsApproval(ev.key === "ArrowDown" ? 1 : -1);
         }
@@ -1721,7 +1782,7 @@ export function App(props: AppProps) {
 
       // Mod+1..9 or Alt+1..9 -> Instant session rail jump.
       if ((ev.metaKey || ev.ctrlKey || ev.altKey) && !ev.shiftKey && /^[1-9]$/.test(ev.key)) {
-        if (anyModalOpen || paletteOpen()) {
+        if (ev.repeat || anyModalOpen || paletteOpen()) {
           return;
         }
         const idx = Number(ev.key) - 1;
@@ -1741,6 +1802,7 @@ export function App(props: AppProps) {
         !ev.metaKey &&
         !ev.ctrlKey &&
         ev.key.toLowerCase() === "m" &&
+        !ev.repeat &&
         !ev.isComposing &&
         !paletteOpen() &&
         !newSessionOpen() &&
@@ -1755,16 +1817,19 @@ export function App(props: AppProps) {
         return;
       }
 
-      // Grok-style inline 1-9 quick-approve/reject ONLY when on the Cockpit with the Thread pane
-      // actually visible and no modal/palette/routing picker covering the approval cards.
+      // Inline 1-9 quick-approve/reject ONLY when focus is explicitly inside an approval card
+      // or approval queue container, ignoring held key repeats (never from document.body).
       const vw = window.innerWidth;
       const threadVisible =
         section() === "cockpit" &&
         !(vw <= 767 && mobilePane() !== "thread") &&
         !(vw >= 768 && vw <= 1080 && tabletPane() === "diff");
+      const inApprovalContainer = Boolean(target?.closest?.('[data-approval-container="true"]'));
       if (
         threadVisible &&
+        inApprovalContainer &&
         !isTextField &&
+        !ev.repeat &&
         !ev.isComposing &&
         !ev.metaKey &&
         !ev.ctrlKey &&
@@ -1815,15 +1880,15 @@ export function App(props: AppProps) {
     const onDesktopCommandPalette = (): void => {
       setPaletteOpen((v) => !v);
     };
-    const onDesktopNewSession = (): void => {
-      if (canMutate()) setNewSessionOpen(true);
+    const onDesktopNewSession = (ev: Event): void => {
+      const dir = (ev as CustomEvent<{ dir?: string }>).detail?.dir?.trim();
+      applyDesktopDeepLink({ kind: "new-session", dir: dir || undefined });
     };
-    const onDesktopNextApproval = (): void => jumpToNeedsApproval(1);
+    const onDesktopNextApproval = (): void => applyDesktopDeepLink({ kind: "next-approval" });
     const onDesktopOpenSession = (ev: Event): void => {
-      const id = (ev as CustomEvent<{ id?: string }>).detail?.id;
+      const id = (ev as CustomEvent<{ id?: string }>).detail?.id?.trim();
       if (id) {
-        setSection("cockpit");
-        selectSession(id);
+        applyDesktopDeepLink({ kind: "open-session", id });
       }
     };
 
@@ -1837,6 +1902,31 @@ export function App(props: AppProps) {
     window.addEventListener("oap:new-session", onDesktopNewSession);
     window.addEventListener("oap:next-approval", onDesktopNextApproval);
     window.addEventListener("oap:open-session", onDesktopOpenSession);
+
+    // Readiness handshake with the Tauri 2 desktop shell so cold-start oap:// deep links
+    // queued before mount are drained deterministically instead of racing a fixed sleep.
+    const tauriInvoke = (
+      window as unknown as {
+        __TAURI_INTERNALS__?: { invoke?: (cmd: string) => Promise<unknown> };
+      }
+    ).__TAURI_INTERNALS__?.invoke;
+    if (typeof tauriInvoke === "function") {
+      void tauriInvoke("cockpit_ready")
+        .then((queued) => {
+          if (!Array.isArray(queued)) return;
+          for (const raw of queued) {
+            const item = raw as { kind?: string; id?: string; dir?: string };
+            if (item.kind === "new-session") {
+              applyDesktopDeepLink({ kind: "new-session", dir: item.dir?.trim() || undefined });
+            } else if (item.kind === "open-session" && item.id?.trim()) {
+              applyDesktopDeepLink({ kind: "open-session", id: item.id.trim() });
+            } else if (item.kind === "next-approval") {
+              applyDesktopDeepLink({ kind: "next-approval" });
+            }
+          }
+        })
+        .catch(() => {});
+    }
 
     // Lightweight companion/health refresh only every 60s (never polling listSessionEvents(sid, 0)!).
     const healthTimer = window.setInterval(() => {
@@ -2260,7 +2350,11 @@ export function App(props: AppProps) {
       <NewSessionModal
         open={newSessionOpen()}
         busy={busy()}
-        onClose={() => setNewSessionOpen(false)}
+        initialRepo={newSessionInitialRepo()}
+        onClose={() => {
+          setNewSessionOpen(false);
+          setNewSessionInitialRepo("");
+        }}
         onCreate={handleCreateSession}
       />
       <HandoffModal

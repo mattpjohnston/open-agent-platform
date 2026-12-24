@@ -49,58 +49,62 @@ type Engine struct {
 
 // StartRequest configures starting a new Craft session.
 type StartRequest struct {
-	RepoDir        string
-	Goal           string
-	Mode           domain.CraftTrustMode
-	Role           string
-	ReviewRole     string
-	HarnessName    string
-	Profile        domain.NativeProfile
-	Provider       string
-	ConfigPath     string
-	HarnessCommand []string
-	HarnessEnv     []string
-	Model          string
-	BillingSource  string
-	VerifyCommand  string
-	SkipVerify     bool
-	MaxRepairTurns int
-	VerifyTimeout  time.Duration
-	ReviewHarness  string
-	ReviewCommand  []string
-	ReviewEnv      []string
-	ReviewModel    string
-	ProxySocket    string
-	ShimBinary     string
-	Placeholder    string
-	OnPermission   harness.PermissionMediator
-	PermissionMode string
+	RepoDir         string
+	Goal            string
+	Mode            domain.CraftTrustMode
+	Role            string
+	ReviewRole      string
+	HarnessName     string
+	Profile         domain.NativeProfile
+	Provider        string
+	ConfigPath      string
+	HarnessCommand  []string
+	HarnessEnv      []string
+	Model           string
+	BillingSource   string
+	VerifyCommand   string
+	SkipVerify      bool
+	MaxRepairTurns  int
+	VerifyTimeout   time.Duration
+	ReviewHarness   string
+	ReviewCommand   []string
+	ReviewEnv       []string
+	ReviewModel     string
+	ProxySocket     string
+	ShimBinary      string
+	Placeholder     string
+	OnPermission    harness.PermissionMediator
+	PermissionMode  string
+	InteractionMode domain.InteractionMode
+	Effort          string
 }
 
 // ResumeRequest configures continuing an existing persistent Craft session.
 type ResumeRequest struct {
-	SessionID      string
-	Prompt         string
-	HarnessName    string
-	Profile        domain.NativeProfile
-	Provider       string
-	ConfigPath     string
-	HarnessCommand []string
-	HarnessEnv     []string
-	Model          string
-	VerifyCommand  string
-	SkipVerify     bool
-	MaxRepairTurns int
-	VerifyTimeout  time.Duration
-	ReviewHarness  string
-	ReviewCommand  []string
-	ReviewEnv      []string
-	ReviewModel    string
-	ProxySocket    string
-	ShimBinary     string
-	Placeholder    string
-	OnPermission   harness.PermissionMediator
-	PermissionMode string
+	SessionID       string
+	Prompt          string
+	HarnessName     string
+	Profile         domain.NativeProfile
+	Provider        string
+	ConfigPath      string
+	HarnessCommand  []string
+	HarnessEnv      []string
+	Model           string
+	VerifyCommand   string
+	SkipVerify      bool
+	MaxRepairTurns  int
+	VerifyTimeout   time.Duration
+	ReviewHarness   string
+	ReviewCommand   []string
+	ReviewEnv       []string
+	ReviewModel     string
+	ProxySocket     string
+	ShimBinary      string
+	Placeholder     string
+	OnPermission    harness.PermissionMediator
+	PermissionMode  string
+	InteractionMode domain.InteractionMode
+	Effort          string
 }
 
 // HandoffRequest configures distilling a Craft session into a curated fresh session.
@@ -125,19 +129,21 @@ type ReviewSummary struct {
 
 // RunOutcome summarizes the result of a Craft Start or Resume invocation.
 type RunOutcome struct {
-	Session       domain.CraftSession      `json:"session"`
-	TrustHeader   string                   `json:"trust_header"`
-	VerifyCommand string                   `json:"verify_command,omitempty"`
-	VerifyStatus  domain.CraftVerifyStatus `json:"verify_status"`
-	TurnsExecuted int                      `json:"turns_executed"`
-	RepairTurns   int                      `json:"repair_turns"`
-	DiffSHA256    string                   `json:"diff_sha256,omitempty"`
-	DiffBytes     int                      `json:"diff_bytes"`
-	StagnationFP  string                   `json:"stagnation_fp,omitempty"`
-	HookBlocked   bool                     `json:"hook_blocked,omitempty"`
-	HookReason    string                   `json:"hook_reason,omitempty"`
-	Review        *ReviewSummary           `json:"review,omitempty"`
-	Checkpoints   []domain.CraftCheckpoint `json:"checkpoints,omitempty"`
+	Session         domain.CraftSession      `json:"session"`
+	TrustHeader     string                   `json:"trust_header"`
+	InteractionMode domain.InteractionMode   `json:"interaction_mode,omitempty"`
+	Effort          string                   `json:"effort,omitempty"`
+	VerifyCommand   string                   `json:"verify_command,omitempty"`
+	VerifyStatus    domain.CraftVerifyStatus `json:"verify_status"`
+	TurnsExecuted   int                      `json:"turns_executed"`
+	RepairTurns     int                      `json:"repair_turns"`
+	DiffSHA256      string                   `json:"diff_sha256,omitempty"`
+	DiffBytes       int                      `json:"diff_bytes"`
+	StagnationFP    string                   `json:"stagnation_fp,omitempty"`
+	HookBlocked     bool                     `json:"hook_blocked,omitempty"`
+	HookReason      string                   `json:"hook_reason,omitempty"`
+	Review          *ReviewSummary           `json:"review,omitempty"`
+	Checkpoints     []domain.CraftCheckpoint `json:"checkpoints,omitempty"`
 }
 
 // HandoffOutcome summarizes a newly created curated /handoff session.
@@ -490,33 +496,47 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 		verifyCmd = det.VerifyCommand
 	}
 
+	interactionMode := req.InteractionMode
+	if interactionMode == "" {
+		interactionMode = domain.InteractionModeBuild
+	}
+	if !interactionMode.Valid() {
+		return RunOutcome{}, security.InvalidInputError("invalid craft interaction mode")
+	}
+	effort, err := domain.ParseEffortLevel(req.Effort)
+	if err != nil {
+		return RunOutcome{}, security.InvalidInputError("invalid craft effort level")
+	}
+
 	return e.runCraftSession(ctx, sessionLoopParams{
-		sess:           sess,
-		repoCfg:        det.RepoConfig,
-		snap:           snap,
-		sbRunner:       sbRunner,
-		sbInst:         sbInst,
-		h:              h,
-		profile:        req.Profile,
-		provider:       providerName,
-		configPath:     req.ConfigPath,
-		proxySocket:    req.ProxySocket,
-		shimBinary:     req.ShimBinary,
-		placeholder:    req.Placeholder,
-		prompt:         goal,
-		harnessCommand: req.HarnessCommand,
-		harnessEnv:     req.HarnessEnv,
-		verifyCmd:      verifyCmd,
-		maxRepairTurns: req.MaxRepairTurns,
-		verifyTimeout:  req.VerifyTimeout,
-		reviewHarness:  reviewHarness,
-		reviewCommand:  req.ReviewCommand,
-		reviewEnv:      req.ReviewEnv,
-		reviewModel:    reviewModel,
-		reviewProvider: reviewProvider,
-		reviewDecision: reviewDecision,
-		onPermission:   req.OnPermission,
-		permissionMode: req.PermissionMode,
+		sess:            sess,
+		repoCfg:         det.RepoConfig,
+		snap:            snap,
+		sbRunner:        sbRunner,
+		sbInst:          sbInst,
+		h:               h,
+		profile:         req.Profile,
+		provider:        providerName,
+		configPath:      req.ConfigPath,
+		proxySocket:     req.ProxySocket,
+		shimBinary:      req.ShimBinary,
+		placeholder:     req.Placeholder,
+		prompt:          goal,
+		harnessCommand:  req.HarnessCommand,
+		harnessEnv:      req.HarnessEnv,
+		verifyCmd:       verifyCmd,
+		maxRepairTurns:  req.MaxRepairTurns,
+		verifyTimeout:   req.VerifyTimeout,
+		reviewHarness:   reviewHarness,
+		reviewCommand:   req.ReviewCommand,
+		reviewEnv:       req.ReviewEnv,
+		reviewModel:     reviewModel,
+		reviewProvider:  reviewProvider,
+		reviewDecision:  reviewDecision,
+		onPermission:    req.OnPermission,
+		permissionMode:  req.PermissionMode,
+		interactionMode: interactionMode,
+		effort:          effort,
 	})
 }
 
@@ -553,7 +573,16 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 		return RunOutcome{}, security.InvalidInputError("craft session not found")
 	}
 
+	entries, err := e.Store.ListCraftEntries(ctx, sess.ID)
+	if err != nil {
+		return RunOutcome{}, err
+	}
+	ctrlCfg := resolveEffectiveSessionControl(entries, sess)
+
 	harnessName := strings.TrimSpace(req.HarnessName)
+	if harnessName == "" {
+		harnessName = ctrlCfg.Harness
+	}
 	if harnessName == "" {
 		harnessName = sess.Harness
 	}
@@ -568,6 +597,23 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 	}
 	if strings.TrimSpace(req.Model) != "" {
 		sess.Model = strings.TrimSpace(req.Model)
+	} else if ctrlCfg.ModelSet {
+		sess.Model = ctrlCfg.Model
+	}
+	interactionMode := ctrlCfg.InteractionMode
+	if req.InteractionMode != "" {
+		if !req.InteractionMode.Valid() {
+			return RunOutcome{}, security.InvalidInputError("invalid craft interaction mode")
+		}
+		interactionMode = req.InteractionMode
+	}
+	effort := ctrlCfg.Effort
+	if strings.TrimSpace(req.Effort) != "" {
+		parsedEff, eerr := domain.ParseEffortLevel(req.Effort)
+		if eerr != nil {
+			return RunOutcome{}, security.InvalidInputError("invalid craft effort level")
+		}
+		effort = parsedEff
 	}
 
 	repoCfg, _, err := sandbox.LoadRepoConfig(sess.RepoRoot, backstop)
@@ -679,31 +725,33 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 	}
 
 	return e.runCraftSession(ctx, sessionLoopParams{
-		sess:           sess,
-		repoCfg:        repoCfg,
-		snap:           snap,
-		sbRunner:       sbRunner,
-		sbInst:         sbInst,
-		h:              h,
-		profile:        req.Profile,
-		provider:       req.Provider,
-		configPath:     req.ConfigPath,
-		proxySocket:    req.ProxySocket,
-		shimBinary:     req.ShimBinary,
-		placeholder:    req.Placeholder,
-		prompt:         fullPrompt,
-		userDisplay:    prompt,
-		harnessCommand: req.HarnessCommand,
-		harnessEnv:     req.HarnessEnv,
-		verifyCmd:      verifyCmd,
-		maxRepairTurns: req.MaxRepairTurns,
-		verifyTimeout:  req.VerifyTimeout,
-		reviewHarness:  req.ReviewHarness,
-		reviewCommand:  req.ReviewCommand,
-		reviewEnv:      req.ReviewEnv,
-		reviewModel:    req.ReviewModel,
-		onPermission:   req.OnPermission,
-		permissionMode: req.PermissionMode,
+		sess:            sess,
+		repoCfg:         repoCfg,
+		snap:            snap,
+		sbRunner:        sbRunner,
+		sbInst:          sbInst,
+		h:               h,
+		profile:         req.Profile,
+		provider:        req.Provider,
+		configPath:      req.ConfigPath,
+		proxySocket:     req.ProxySocket,
+		shimBinary:      req.ShimBinary,
+		placeholder:     req.Placeholder,
+		prompt:          fullPrompt,
+		userDisplay:     prompt,
+		harnessCommand:  req.HarnessCommand,
+		harnessEnv:      req.HarnessEnv,
+		verifyCmd:       verifyCmd,
+		maxRepairTurns:  req.MaxRepairTurns,
+		verifyTimeout:   req.VerifyTimeout,
+		reviewHarness:   req.ReviewHarness,
+		reviewCommand:   req.ReviewCommand,
+		reviewEnv:       req.ReviewEnv,
+		reviewModel:     req.ReviewModel,
+		onPermission:    req.OnPermission,
+		permissionMode:  req.PermissionMode,
+		interactionMode: interactionMode,
+		effort:          effort,
 	})
 }
 
@@ -1067,33 +1115,35 @@ func (e *Engine) RunPrePublish(ctx context.Context, sessionID string) (HookResul
 }
 
 type sessionLoopParams struct {
-	sess           domain.CraftSession
-	repoCfg        domain.RepoConfig
-	snap           *sandbox.Snapshot
-	sbRunner       sandbox.Runner
-	sbInst         *sandbox.Instance
-	h              harness.CraftHarness
-	profile        domain.NativeProfile
-	provider       string
-	configPath     string
-	proxySocket    string
-	shimBinary     string
-	placeholder    string
-	prompt         string
-	userDisplay    string
-	harnessCommand []string
-	harnessEnv     []string
-	verifyCmd      string
-	maxRepairTurns int
-	verifyTimeout  time.Duration
-	reviewHarness  string
-	reviewCommand  []string
-	reviewEnv      []string
-	reviewModel    string
-	reviewProvider string
-	reviewDecision *domain.RoutingDecision
-	onPermission   harness.PermissionMediator
-	permissionMode string
+	sess            domain.CraftSession
+	repoCfg         domain.RepoConfig
+	snap            *sandbox.Snapshot
+	sbRunner        sandbox.Runner
+	sbInst          *sandbox.Instance
+	h               harness.CraftHarness
+	profile         domain.NativeProfile
+	provider        string
+	configPath      string
+	proxySocket     string
+	shimBinary      string
+	placeholder     string
+	prompt          string
+	userDisplay     string
+	harnessCommand  []string
+	harnessEnv      []string
+	verifyCmd       string
+	maxRepairTurns  int
+	verifyTimeout   time.Duration
+	reviewHarness   string
+	reviewCommand   []string
+	reviewEnv       []string
+	reviewModel     string
+	reviewProvider  string
+	reviewDecision  *domain.RoutingDecision
+	onPermission    harness.PermissionMediator
+	permissionMode  string
+	interactionMode domain.InteractionMode
+	effort          string
 }
 
 type engineContextEditRecorder struct {
@@ -1125,11 +1175,17 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 	backstop := e.backstop()
 	var sessMu sync.Mutex
 	sess := p.sess
+	effectiveMode := p.interactionMode
+	if !effectiveMode.Valid() {
+		effectiveMode = domain.InteractionModeBuild
+	}
 	outcome := RunOutcome{
-		Session:       sess,
-		TrustHeader:   sess.Mode.HeaderLabel(),
-		VerifyCommand: p.verifyCmd,
-		VerifyStatus:  domain.CraftVerifyPending,
+		Session:         sess,
+		TrustHeader:     sess.Mode.HeaderLabel(),
+		InteractionMode: effectiveMode,
+		Effort:          p.effort,
+		VerifyCommand:   p.verifyCmd,
+		VerifyStatus:    domain.CraftVerifyPending,
 	}
 
 	if p.sbInst != nil && p.sbRunner != nil {
@@ -1159,6 +1215,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		handleRef      harness.CraftSessionHandle
 	)
 	mediator := func(mctx context.Context, req harness.PermissionRequest) (harness.PermissionDecision, error) {
+		if blocked, dec := applyPlanModePermission(effectiveMode, req); blocked {
+			return dec, nil
+		}
 		if len(e.Hooks.PreToolUse) > 0 {
 			sessMu.Lock()
 			sid := sess.ID
@@ -1227,7 +1286,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		ShimBinary:         p.shimBinary,
 		Placeholder:        p.placeholder,
 		Command:            p.harnessCommand,
-		Env:                p.harnessEnv,
+		Env:                withEffortEnv(p.harnessEnv, p.effort),
 		ResumeSessionID:    sess.NativeSessionID,
 		Runner:             p.sbRunner,
 		Instance:           p.sbInst,
@@ -1270,12 +1329,15 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		evWG.Wait()
 	}()
 
+	ctrlWatcher := e.startSessionControl(ctx, &sessMu, &sess, &hookMu, &handleRef)
+	defer ctrlWatcher.Stop()
+
 	maxRepairs := p.maxRepairTurns
 	if maxRepairs < 0 {
 		maxRepairs = defaultMaxRepairTurns
 	}
 
-	currentPrompt := p.prompt
+	currentPrompt := prependPlanModeContext(effectiveMode, p.prompt)
 	currentRole := "user"
 	seenFPs := make(map[string]bool)
 	prevFailed := false
@@ -1285,7 +1347,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 	prevReviewFindings := 0
 
 	for turnIdx := 0; ; turnIdx++ {
-		turnRes, turnErr := handle.RunTurn(ctx, harness.TurnInput{
+		turnRes, turnErr := handle.RunTurn(ctrlWatcher.TurnContext(), harness.TurnInput{
 			Prompt: currentPrompt,
 			Role:   currentRole,
 		})
@@ -1349,11 +1411,14 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, retErr)
 		}
 
-		if turnErr != nil {
+		if turnErr != nil || ctrlWatcher.WasInterrupted() {
+			if turnErr == nil {
+				turnErr = context.Canceled
+			}
 			status := domain.CraftStatusFailed
 			if isCraftSecurityErr(turnErr) {
 				status = domain.CraftStatusBlocked
-			} else if errors.Is(turnErr, context.Canceled) {
+			} else if ctrlWatcher.WasInterrupted() || errors.Is(turnErr, context.Canceled) {
 				status = domain.CraftStatusCancelled
 			}
 			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, turnErr)

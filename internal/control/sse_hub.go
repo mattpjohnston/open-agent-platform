@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	defaultSSEKeepaliveInterval = 15 * time.Second
-	defaultSSEClientQueueCap    = 256
+	defaultSSEKeepaliveInterval     = 15 * time.Second
+	defaultSSEClientQueueCap        = 256
+	defaultSSEPublishCoalesceWindow = 50 * time.Millisecond
+	defaultDataVersionPollInterval  = 1 * time.Second
 )
 
 type sseFrame struct {
@@ -57,6 +59,7 @@ type sseHub struct {
 	closed            bool
 	keepaliveInterval time.Duration
 	queueCap          int
+	subWake           chan struct{}
 }
 
 func newSSEHub(keepalive time.Duration, queueCap int) *sseHub {
@@ -71,7 +74,34 @@ func newSSEHub(keepalive time.Duration, queueCap int) *sseHub {
 		sessionSubs:       make(map[string]map[*sseSubscriber]struct{}),
 		keepaliveInterval: keepalive,
 		queueCap:          queueCap,
+		subWake:           make(chan struct{}, 1),
 	}
+}
+
+func (h *sseHub) signalSubscriberAdded() {
+	if h == nil || h.subWake == nil {
+		return
+	}
+	select {
+	case h.subWake <- struct{}{}:
+	default:
+	}
+}
+
+func (h *sseHub) subscriberCount() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.closed {
+		return 0
+	}
+	total := len(h.globalSubs)
+	for _, subs := range h.sessionSubs {
+		total += len(subs)
+	}
+	return total
 }
 
 func formatSSEFrame(id int64, payload any) (string, error) {
@@ -90,12 +120,14 @@ func (h *sseHub) subscribeGlobal() (*sseSubscriber, bool) {
 		return nil, false
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return nil, false
 	}
 	sub := newSSESubscriber(h.queueCap)
 	h.globalSubs[sub] = struct{}{}
+	h.mu.Unlock()
+	h.signalSubscriberAdded()
 	return sub, true
 }
 
@@ -114,8 +146,8 @@ func (h *sseHub) subscribeSession(sessionID string) (*sseSubscriber, bool) {
 		return nil, false
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return nil, false
 	}
 	sub := newSSESubscriber(h.queueCap)
@@ -123,6 +155,8 @@ func (h *sseHub) subscribeSession(sessionID string) (*sseSubscriber, bool) {
 		h.sessionSubs[sessionID] = make(map[*sseSubscriber]struct{})
 	}
 	h.sessionSubs[sessionID][sub] = struct{}{}
+	h.mu.Unlock()
+	h.signalSubscriberAdded()
 	return sub, true
 }
 
@@ -284,7 +318,97 @@ func (h *sseHub) hasSessionSubscribers(sessionID string) bool {
 	return !closed && n > 0
 }
 
+type ssePublishCoalescer struct {
+	mu        sync.Mutex
+	closed    bool
+	pending   bool
+	sessionID string
+	reason    string
+	timer     *time.Timer
+	window    time.Duration
+}
+
+func newSSEPublishCoalescer(window time.Duration) *ssePublishCoalescer {
+	if window <= 0 {
+		window = defaultSSEPublishCoalesceWindow
+	}
+	return &ssePublishCoalescer{window: window}
+}
+
+func (c *ssePublishCoalescer) stop() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.pending = false
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	c.mu.Unlock()
+}
+
 func (s *Server) publishSessionUpdated(sessionID, reason string) {
+	if s == nil || s.sseHub == nil || !s.sseHub.hasGlobalSubscribers() {
+		return
+	}
+	c := s.sseCoalescer
+	if c == nil {
+		s.emitSessionUpdatedNow(sessionID, reason)
+		return
+	}
+	c.mu.Lock()
+	if c.closed || s.baseCtx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	if !c.pending {
+		c.pending = true
+		c.sessionID = sessionID
+		c.reason = reason
+		window := c.window
+		c.timer = time.AfterFunc(window, func() {
+			s.flushCoalescedSessionUpdated()
+		})
+	} else {
+		if c.sessionID != sessionID {
+			// Multiple sessions changed during the coalescing window -> broadcast wildcard refresh.
+			c.sessionID = ""
+		}
+		if reason != "" {
+			c.reason = reason
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (s *Server) flushCoalescedSessionUpdated() {
+	c := s.sseCoalescer
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed || !c.pending {
+		c.timer = nil
+		c.mu.Unlock()
+		return
+	}
+	sid := c.sessionID
+	reason := c.reason
+	c.pending = false
+	c.sessionID = ""
+	c.reason = ""
+	c.timer = nil
+	c.mu.Unlock()
+
+	if s.baseCtx.Err() != nil {
+		return
+	}
+	s.emitSessionUpdatedNow(sid, reason)
+}
+
+func (s *Server) emitSessionUpdatedNow(sessionID, reason string) {
 	if s == nil || s.sseHub == nil || !s.sseHub.hasGlobalSubscribers() {
 		return
 	}
@@ -294,7 +418,7 @@ func (s *Server) publishSessionUpdated(sessionID, reason string) {
 		"reason":     reason,
 		"updated_at": s.now().UTC().Format(time.RFC3339Nano),
 	}
-	if counts, err := s.computeSessionTriageCounts(s.baseCtx); err == nil {
+	if counts, err := s.computeStreamTriageCounts(s.baseCtx); err == nil {
 		payload["counts"] = counts
 	}
 	s.sseHub.publishGlobal(payload)
@@ -319,7 +443,7 @@ func (s *Server) publishServerRequestResolved(sessionID, requestKind, requestID,
 		"resolved_at":  s.now().UTC().Format(time.RFC3339Nano),
 	}
 	if hasGlobal {
-		if counts, err := s.computeSessionTriageCounts(s.baseCtx); err == nil {
+		if counts, err := s.computeStreamTriageCounts(s.baseCtx); err == nil {
 			payload["counts"] = counts
 		}
 	}
@@ -329,6 +453,63 @@ func (s *Server) publishServerRequestResolved(sessionID, requestKind, requestID,
 	if hasGlobal {
 		s.sseHub.publishGlobal(payload)
 	}
+}
+
+func (s *Server) startDataVersionWatcher() {
+	if s == nil || s.sseHub == nil || s.store == nil {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for {
+			// Zero timers and zero SQLite queries when idle (no active SSE subscribers).
+			for s.sseHub.subscriberCount() == 0 && s.sseWakeCount() == 0 {
+				select {
+				case <-s.baseCtx.Done():
+					return
+				case <-s.sseHub.subWake:
+				}
+			}
+
+			lastVer, err := s.store.DataVersion(s.baseCtx)
+			hasBaseline := err == nil
+
+			pollInterval := s.dataVersionPollInterval
+			if pollInterval <= 0 {
+				pollInterval = defaultDataVersionPollInterval
+			}
+			ticker := time.NewTicker(pollInterval)
+			active := true
+			for active {
+				select {
+				case <-s.baseCtx.Done():
+					ticker.Stop()
+					return
+				case <-ticker.C:
+					if s.sseHub.subscriberCount() == 0 && s.sseWakeCount() == 0 {
+						active = false
+						continue
+					}
+					ver, verr := s.store.DataVersion(s.baseCtx)
+					if verr != nil {
+						continue
+					}
+					if !hasBaseline {
+						lastVer = ver
+						hasBaseline = true
+						continue
+					}
+					if ver != lastVer {
+						lastVer = ver
+						s.notifyAllSSE()
+						s.publishSessionUpdated("", "external.db_change")
+					}
+				}
+			}
+			ticker.Stop()
+		}
+	}()
 }
 
 // handleGlobalEventsStream streams global cockpit notifications (server.connected, session/updated,
@@ -352,7 +533,7 @@ func (s *Server) handleGlobalEventsStream(w http.ResponseWriter, r *http.Request
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	counts, _ := s.computeSessionTriageCounts(r.Context())
+	counts, _ := s.computeStreamTriageCounts(r.Context())
 	handshake, merr := formatSSEFrame(0, map[string]any{
 		"type":         "server.connected",
 		"connected_at": s.now().UTC().Format(time.RFC3339Nano),

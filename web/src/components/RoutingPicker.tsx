@@ -297,7 +297,8 @@ export function RoutingPicker(props: RoutingPickerProps) {
           data-testid="routing-cache-warning"
         >
           {props.options?.cache_invalidation_warning ||
-            "Switching harness or model mid-thread invalidates the provider prompt cache on the next turn."}
+            "Switching harness or model mid-thread invalidates the provider prompt cache on the next turn."}{" "}
+          Changes made while a turn is already running take effect on the next turn or resume.
         </div>
       </section>
     </Show>

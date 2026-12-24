@@ -1026,3 +1026,196 @@ func (s *SQLiteStore) DeletePushSubscriptionByHash(ctx context.Context, endpoint
 	}
 	return n > 0, nil
 }
+
+const craftEngineWorkerStatePrefix = "craft-engine:"
+
+// ListRunControlMetaEvents fetches strictly control_meta review events for the given run IDs
+// using the partial index on events(run_id, seq) WHERE type='review', avoiding full-table
+// scans across non-meta stdout/tool events.
+func (s *SQLiteStore) ListRunControlMetaEvents(ctx context.Context, runIDs []string) (map[string][]domain.Event, error) {
+	if s == nil || s.db == nil {
+		return nil, security.InvalidInputError("store is not initialized")
+	}
+	out := make(map[string][]domain.Event)
+	if len(runIDs) == 0 {
+		return out, nil
+	}
+	cleanIDs := make([]string, 0, len(runIDs))
+	seen := make(map[string]bool, len(runIDs))
+	for _, id := range runIDs {
+		if seen[id] {
+			continue
+		}
+		if err := validateRunID(id); err != nil {
+			return nil, err
+		}
+		seen[id] = true
+		cleanIDs = append(cleanIDs, id)
+	}
+
+	const q = `SELECT id, run_id, seq, type, ts_ns, summary, metadata_json
+		FROM events
+		WHERE type = 'review'
+		  AND run_id IN (SELECT value FROM json_each(?))
+		  AND instr(metadata_json, '"control_meta":"true"') > 0
+		ORDER BY run_id ASC, seq ASC`
+	const batchSize = 200
+	for start := 0; start < len(cleanIDs); start += batchSize {
+		end := min(start+batchSize, len(cleanIDs))
+		idsJSON, merr := json.Marshal(cleanIDs[start:end])
+		if merr != nil {
+			return nil, security.InvalidInputError("cannot encode run ids")
+		}
+		rows, err := s.db.QueryContext(ctx, q, string(idsJSON))
+		if err != nil {
+			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query run control metadata events")
+		}
+		for rows.Next() {
+			var (
+				ev       domain.Event
+				tsNs     int64
+				metaJSON string
+			)
+			if scanErr := rows.Scan(&ev.ID, &ev.RunID, &ev.Seq, &ev.Type, &tsNs, &ev.Summary, &metaJSON); scanErr != nil {
+				_ = rows.Close()
+				return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode run control metadata event")
+			}
+			ev.Timestamp = time.Unix(0, tsNs).UTC()
+			if metaJSON != "" {
+				if uerr := json.Unmarshal([]byte(metaJSON), &ev.Metadata); uerr != nil {
+					_ = rows.Close()
+					return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "corrupt run control metadata")
+				}
+			}
+			if _, serr := s.checkEventSecrets(ev); serr != nil {
+				_ = rows.Close()
+				return nil, serr
+			}
+			out[ev.RunID] = append(out[ev.RunID], ev)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate run control metadata events")
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+// RecordCraftEngineHeartbeat records or clears a live Craft engine turn heartbeat in SQLite so
+// cross-process control servers can distinguish actively executing Craft sessions from idle ones.
+func (s *SQLiteStore) RecordCraftEngineHeartbeat(ctx context.Context, sessionID string, active bool, at time.Time) error {
+	if s == nil || s.db == nil {
+		return security.InvalidInputError("store is not initialized")
+	}
+	if err := validateCraftSessionID(sessionID); err != nil {
+		return err
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	key := craftEngineWorkerStatePrefix + sessionID
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !active {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM worker_states WHERE worker_id=?`, key); err != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot clear craft engine heartbeat")
+		}
+		return nil
+	}
+	const q = `INSERT INTO worker_states (worker_id, draining, updated_at_ns) VALUES (?, 0, ?)
+		ON CONFLICT(worker_id) DO UPDATE SET draining=0, updated_at_ns=excluded.updated_at_ns`
+	if _, err := s.db.ExecContext(ctx, q, key, at.UTC().UnixNano()); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot persist craft engine heartbeat")
+	}
+	return nil
+}
+
+// IsCraftEngineActive reports whether sessionID has a live Craft engine heartbeat at or after since.
+func (s *SQLiteStore) IsCraftEngineActive(ctx context.Context, sessionID string, since time.Time) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateCraftSessionID(sessionID); err != nil {
+		return false, err
+	}
+	key := craftEngineWorkerStatePrefix + sessionID
+	var count int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM worker_states WHERE worker_id=? AND draining=0 AND updated_at_ns>=?`,
+		key, since.UTC().UnixNano(),
+	).Scan(&count); err != nil {
+		return false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot check craft engine heartbeat")
+	}
+	return count > 0, nil
+}
+
+// ListActiveCraftEngineSessions returns the set of Craft session IDs with fresh live engine heartbeats.
+func (s *SQLiteStore) ListActiveCraftEngineSessions(ctx context.Context, since time.Time) (map[string]bool, error) {
+	if s == nil || s.db == nil {
+		return nil, security.InvalidInputError("store is not initialized")
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT worker_id FROM worker_states WHERE worker_id LIKE 'craft-engine:%' AND draining=0 AND updated_at_ns>=?`,
+		since.UTC().UnixNano(),
+	)
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query active craft engine heartbeats")
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var wid string
+		if scanErr := rows.Scan(&wid); scanErr != nil {
+			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode active craft engine heartbeat")
+		}
+		if sid, ok := strings.CutPrefix(wid, craftEngineWorkerStatePrefix); ok && sid != "" {
+			out[sid] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate active craft engine heartbeats")
+	}
+	return out, nil
+}
+
+// ListActiveLeasedRunIDs returns run IDs currently held by an unexpired active worker lease.
+func (s *SQLiteStore) ListActiveLeasedRunIDs(ctx context.Context, now time.Time) (map[string]bool, error) {
+	if s == nil || s.db == nil {
+		return nil, security.InvalidInputError("store is not initialized")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT j.run_id
+		 FROM queued_jobs j
+		 JOIN runs r ON r.id = j.run_id
+		 WHERE j.state = 'leased'
+		   AND (j.lease_expires_at_ns = 0 OR j.lease_expires_at_ns > ?)
+		   AND r.status IN ('pending', 'running')`,
+		now.UTC().UnixNano(),
+	)
+	if err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query active leased runs")
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var runID string
+		if scanErr := rows.Scan(&runID); scanErr != nil {
+			return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot decode active leased run id")
+		}
+		if runID != "" {
+			out[runID] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot iterate active leased runs")
+	}
+	return out, nil
+}

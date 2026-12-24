@@ -148,6 +148,8 @@ export function ThreadPane(props: ThreadPaneProps) {
   let prevEventCount = 0;
   let lastEscAt = 0;
   let escHintTimer: ReturnType<typeof setTimeout> | undefined;
+  let restoreComposerFocus = false;
+  let prevBusy = false;
 
   const currentDraft = () => (props.draftText !== undefined ? props.draftText : localDraft());
   const setCurrentDraft = (next: string): void => {
@@ -241,6 +243,30 @@ export function ThreadPane(props: ThreadPaneProps) {
       } else {
         prevEventCount = count;
       }
+    },
+  );
+
+  // Restore composer focus when busy clears after submitting a turn if focus was on the
+  // composer and fell back to document.body while the textarea was disabled.
+  createEffect(
+    () => props.busy,
+    (isBusy) => {
+      if (prevBusy && !isBusy && restoreComposerFocus) {
+        restoreComposerFocus = false;
+        queueMicrotask(() => {
+          if (!composerEl || composerEl.disabled) {
+            return;
+          }
+          if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) {
+            return;
+          }
+          const active = document.activeElement;
+          if (!active || active === document.body || active === document.documentElement) {
+            composerEl.focus();
+          }
+        });
+      }
+      prevBusy = isBusy;
     },
   );
 
@@ -339,6 +365,9 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (!text || !props.canMutate || props.busy) {
       return;
     }
+    if (composerEl && document.activeElement === composerEl) {
+      restoreComposerFocus = true;
+    }
     const originSid = props.sessionId;
     const deliv = overrideDelivery ?? currentDelivery();
     const ok = await props.onSendTurn(deliv, text, goNextApproval);
@@ -349,6 +378,22 @@ export function ThreadPane(props: ThreadPaneProps) {
         setCurrentDraft("");
       }
       setHistoryCursor(-1);
+    }
+    // Also handle synchronous/mocked sends where props.busy did not toggle true -> false.
+    if (restoreComposerFocus && !props.busy) {
+      restoreComposerFocus = false;
+      queueMicrotask(() => {
+        if (!composerEl || composerEl.disabled) {
+          return;
+        }
+        if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) {
+          return;
+        }
+        const active = document.activeElement;
+        if (!active || active === document.body || active === document.documentElement) {
+          composerEl.focus();
+        }
+      });
     }
   };
 
@@ -567,62 +612,145 @@ export function ThreadPane(props: ThreadPaneProps) {
         onScroll={handleScroll}
         data-testid="thread-stream"
       >
-        <For each={pendingPermissions()}>
-          {(perm, idx) => {
-            const approveKey = () => idx() * 2 + 1;
-            const rejectKey = () => idx() * 2 + 2;
-            return (
-              <section
-                class="attention-card"
-                aria-label={`Tool permission request: ${perm.tool_name}`}
-                data-testid={`permission-card-${perm.id}`}
-              >
-                <div class="attention-header">
-                  <div>
-                    <span class="pill pill-warn">Permission Required</span>{" "}
-                    <strong class="mono">{perm.tool_name}</strong>
-                  </div>
-                  <span class="mono muted">{perm.id}</span>
-                </div>
-                <p class="event-body">{perm.summary}</p>
-                <Show when={perm.arguments_redacted}>
-                  <pre class="mono-pre">{perm.arguments_redacted}</pre>
-                </Show>
-                <div class="topbar-group">
-                  <button
-                    type="button"
-                    class="btn btn-approve btn-compact"
-                    disabled={!props.canMutate || props.busy}
-                    onClick={() => void props.onResolvePermission(perm.id, "approve")}
+        <Show when={pendingPermissions().length > 0 || pendingGates().length > 0}>
+          <div
+            class="approval-queue"
+            data-approval-container="true"
+            data-testid="approval-queue"
+            tabindex="-1"
+          >
+            <For each={pendingPermissions()}>
+              {(perm, idx) => {
+                const approveKey = () => idx() * 2 + 1;
+                const rejectKey = () => idx() * 2 + 2;
+                return (
+                  <section
+                    class="attention-card"
+                    aria-label={`Tool permission request: ${perm.tool_name}`}
+                    data-testid={`permission-card-${perm.id}`}
+                    data-approval-container="true"
+                    tabindex="-1"
                   >
-                    <Show when={approveKey() <= 9}>
-                      <kbd class="kbd-hint" aria-hidden="true">
-                        {approveKey()}
-                      </kbd>
+                    <div class="attention-header">
+                      <div>
+                        <span class="pill pill-warn">Permission Required</span>{" "}
+                        <strong class="mono">{perm.tool_name}</strong>
+                      </div>
+                      <span class="mono muted">{perm.id}</span>
+                    </div>
+                    <p class="event-body">{perm.summary}</p>
+                    <Show when={perm.arguments_redacted}>
+                      <pre class="mono-pre">{perm.arguments_redacted}</pre>
                     </Show>
-                    Approve Tool
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-danger btn-compact"
-                    disabled={!props.canMutate || props.busy}
-                    onClick={() => void props.onResolvePermission(perm.id, "reject")}
+                    <div class="topbar-group">
+                      <button
+                        type="button"
+                        class="btn btn-approve btn-compact"
+                        disabled={!props.canMutate || props.busy}
+                        onClick={() => void props.onResolvePermission(perm.id, "approve")}
+                      >
+                        <Show when={approveKey() <= 9}>
+                          <kbd class="kbd-hint" aria-hidden="true">
+                            {approveKey()}
+                          </kbd>
+                        </Show>
+                        Approve Tool
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-compact"
+                        disabled={!props.canMutate || props.busy}
+                        onClick={() => void props.onResolvePermission(perm.id, "reject")}
+                      >
+                        <Show when={rejectKey() <= 9}>
+                          <kbd class="kbd-hint" aria-hidden="true">
+                            {rejectKey()}
+                          </kbd>
+                        </Show>
+                        Reject Tool
+                      </button>
+                      <Show when={!props.canMutate}>
+                        <span class="muted">Read-only viewer role</span>
+                      </Show>
+                    </div>
+                  </section>
+                );
+              }}
+            </For>
+
+            <For each={pendingGates()}>
+              {(gate, idx) => {
+                const baseIdx = () => pendingPermissions().length * 2 + idx() * 2;
+                const approveKey = () => baseIdx() + 1;
+                const rejectKey = () => baseIdx() + 2;
+                return (
+                  <section
+                    class="attention-card"
+                    aria-label={`Governance gate ${gate.id}`}
+                    data-testid={`gate-card-${gate.id}`}
+                    data-approval-container="true"
+                    tabindex="-1"
                   >
-                    <Show when={rejectKey() <= 9}>
-                      <kbd class="kbd-hint" aria-hidden="true">
-                        {rejectKey()}
-                      </kbd>
-                    </Show>
-                    Reject Tool
-                  </button>
-                  <Show when={!props.canMutate}>
-                    <span class="muted">Read-only viewer role</span>
-                  </Show>
-                </div>
-              </section>
-            );
-          }}
-        </For>
+                    <div class="attention-header">
+                      <div>
+                        <span class="pill pill-warn">Gate: {gate.kind}</span>{" "}
+                        <span class="mono muted">{gate.id}</span>
+                      </div>
+                      <span class="muted">{gate.assignee || "unassigned"}</span>
+                    </div>
+                    <p class="event-body">{gate.reason || "Human adjudication requested"}</p>
+                    <div class="topbar-group">
+                      <label class="sr-only" for={`gate-note-${gate.id}`}>
+                        Resolution note
+                      </label>
+                      <input
+                        id={`gate-note-${gate.id}`}
+                        class="field-input"
+                        type="text"
+                        placeholder="Optional note…"
+                        value={gateNotes()[gate.id] ?? ""}
+                        onInput={(ev) => {
+                          const val = ev.currentTarget.value;
+                          setGateNotes((prev) => ({ ...prev, [gate.id]: val }));
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-approve btn-compact"
+                        disabled={!props.canMutate || props.busy}
+                        onClick={() =>
+                          void props.onResolveGate(gate.id, "approve", gateNotes()[gate.id] ?? "")
+                        }
+                      >
+                        <Show when={approveKey() <= 9}>
+                          <kbd class="kbd-hint" aria-hidden="true">
+                            {approveKey()}
+                          </kbd>
+                        </Show>
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-compact"
+                        disabled={!props.canMutate || props.busy}
+                        onClick={() =>
+                          void props.onResolveGate(gate.id, "reject", gateNotes()[gate.id] ?? "")
+                        }
+                      >
+                        <Show when={rejectKey() <= 9}>
+                          <kbd class="kbd-hint" aria-hidden="true">
+                            {rejectKey()}
+                          </kbd>
+                        </Show>
+                        Reject
+                      </button>
+                    </div>
+                  </section>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
 
         <For each={pendingSecrets()}>
           {(sp) => (
@@ -684,76 +812,6 @@ export function ThreadPane(props: ThreadPaneProps) {
               </form>
             </section>
           )}
-        </For>
-
-        <For each={pendingGates()}>
-          {(gate, idx) => {
-            const baseIdx = () => pendingPermissions().length * 2 + idx() * 2;
-            const approveKey = () => baseIdx() + 1;
-            const rejectKey = () => baseIdx() + 2;
-            return (
-              <section
-                class="attention-card"
-                aria-label={`Governance gate ${gate.id}`}
-                data-testid={`gate-card-${gate.id}`}
-              >
-                <div class="attention-header">
-                  <div>
-                    <span class="pill pill-warn">Gate: {gate.kind}</span>{" "}
-                    <span class="mono muted">{gate.id}</span>
-                  </div>
-                  <span class="muted">{gate.assignee || "unassigned"}</span>
-                </div>
-                <p class="event-body">{gate.reason || "Human adjudication requested"}</p>
-                <div class="topbar-group">
-                  <label class="sr-only" for={`gate-note-${gate.id}`}>
-                    Resolution note
-                  </label>
-                  <input
-                    id={`gate-note-${gate.id}`}
-                    class="field-input"
-                    type="text"
-                    placeholder="Optional note…"
-                    value={gateNotes()[gate.id] ?? ""}
-                    onInput={(ev) => {
-                      const val = ev.currentTarget.value;
-                      setGateNotes((prev) => ({ ...prev, [gate.id]: val }));
-                    }}
-                  />
-                  <button
-                    type="button"
-                    class="btn btn-approve btn-compact"
-                    disabled={!props.canMutate || props.busy}
-                    onClick={() =>
-                      void props.onResolveGate(gate.id, "approve", gateNotes()[gate.id] ?? "")
-                    }
-                  >
-                    <Show when={approveKey() <= 9}>
-                      <kbd class="kbd-hint" aria-hidden="true">
-                        {approveKey()}
-                      </kbd>
-                    </Show>
-                    Approve
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-danger btn-compact"
-                    disabled={!props.canMutate || props.busy}
-                    onClick={() =>
-                      void props.onResolveGate(gate.id, "reject", gateNotes()[gate.id] ?? "")
-                    }
-                  >
-                    <Show when={rejectKey() <= 9}>
-                      <kbd class="kbd-hint" aria-hidden="true">
-                        {rejectKey()}
-                      </kbd>
-                    </Show>
-                    Reject
-                  </button>
-                </div>
-              </section>
-            );
-          }}
         </For>
 
         <Show
@@ -1087,7 +1145,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               class={`btn btn-compact ${currentMode() === "plan" ? "btn-primary" : ""}`}
               disabled={!props.canMutate || props.busy}
               onClick={() => props.onToggleInteractionMode?.()}
-              title="Toggle Build / Plan mode (Shift+Tab)"
+              title="Toggle Build / Plan (read-only) mode (Shift+Tab; applies on next turn or resume if a turn is already running)"
               data-testid="composer-mode-toggle"
             >
               {currentMode() === "plan" ? "Plan (Read-Only)" : "Build"}

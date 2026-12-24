@@ -78,7 +78,9 @@ type Store interface {
 	AppendEvent(ctx context.Context, event domain.Event) error
 	ListEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.Event, error)
 	ListEventsPage(ctx context.Context, runID string, afterSeq int64, limit int) ([]domain.Event, error)
+	ListRunControlMetaEvents(ctx context.Context, runIDs []string) (map[string][]domain.Event, error)
 	LatestEventSeq(ctx context.Context, runID string) (int64, error)
+	DataVersion(ctx context.Context) (int64, error)
 	SaveDiff(ctx context.Context, runID string, patch []byte) error
 	GetDiff(ctx context.Context, runID string) ([]byte, bool, error)
 	CreateGate(ctx context.Context, gate domain.Gate) error
@@ -179,5 +181,9 @@ type Store interface {
 	UpsertPushSubscription(ctx context.Context, sub domain.PushSubscriptionRecord) error
 	ListPushSubscriptions(ctx context.Context) ([]domain.PushSubscriptionRecord, error)
 	DeletePushSubscriptionByHash(ctx context.Context, endpointHash string) (bool, error)
+	RecordCraftEngineHeartbeat(ctx context.Context, sessionID string, active bool, at time.Time) error
+	IsCraftEngineActive(ctx context.Context, sessionID string, since time.Time) (bool, error)
+	ListActiveCraftEngineSessions(ctx context.Context, since time.Time) (map[string]bool, error)
+	ListActiveLeasedRunIDs(ctx context.Context, now time.Time) (map[string]bool, error)
 	Close() error
 }
