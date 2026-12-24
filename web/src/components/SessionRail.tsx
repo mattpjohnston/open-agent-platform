@@ -1,11 +1,15 @@
 import { For, Show, createMemo } from "solid-js";
 import type { TriageBucket, UnifiedSessionRecord } from "../api";
+import { formatSnoozeLabel, hasUnseenCompletion, shouldRecedeSessionRow } from "../store/attention";
 
 export interface SessionRailProps {
   sessions: UnifiedSessionRecord[];
   counts: Record<TriageBucket, number>;
   selectedId: string;
   searchQuery: string;
+  visitedMap?: Record<string, string>;
+  showJumpHints?: boolean;
+  tabletOpen?: boolean;
   onSearchChange: (q: string) => void;
   onSelectSession: (id: string) => void;
   onOpenNewSession: () => void;
@@ -34,7 +38,7 @@ export function SessionRail(props: SessionRailProps) {
     for (const sess of props.sessions) {
       if (q) {
         const hay =
-          `${sess.id} ${sess.repo} ${sess.harness} ${sess.model ?? ""} ${sess.summary ?? ""} ${(sess.pinned_skills ?? []).join(" ")}`.toLowerCase();
+          `${sess.id} ${sess.repo} ${sess.harness} ${sess.harness_alias ?? ""} ${sess.model ?? ""} ${sess.summary ?? ""} ${(sess.pinned_skills ?? []).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) {
           continue;
         }
@@ -44,9 +48,25 @@ export function SessionRail(props: SessionRailProps) {
     return map;
   });
 
+  // Compute deterministic Mod+1..9 jump numbers across visible buckets in display order.
+  const jumpIndexById = createMemo(() => {
+    const g = grouped();
+    const indexMap = new Map<string, number>();
+    let n = 1;
+    for (const bucket of BUCKET_ORDER) {
+      for (const sess of g[bucket.key]) {
+        if (n <= 9) {
+          indexMap.set(sess.id, n);
+          n++;
+        }
+      }
+    }
+    return indexMap;
+  });
+
   return (
     <aside
-      class={`rail-pane${props.mobileVisible ? "" : " pane-mobile-hidden"}`}
+      class={`rail-pane${props.mobileVisible ? "" : " pane-mobile-hidden"}${props.tabletOpen ? " tablet-rail-open" : ""}`}
       aria-label="Session triage rail"
       data-testid="session-rail"
     >
@@ -99,42 +119,74 @@ export function SessionRail(props: SessionRailProps) {
                   }
                 >
                   <For each={items()}>
-                    {(sess) => (
-                      <button
-                        type="button"
-                        class={`session-row${props.selectedId === sess.id ? " selected" : ""}`}
-                        aria-current={props.selectedId === sess.id ? "true" : undefined}
-                        onClick={() => props.onSelectSession(sess.id)}
-                        data-session-id={sess.id}
-                      >
-                        <div class="session-row-top">
-                          <span class="session-title">{sess.repo}</span>
-                          <span class="pill pill-mono">{sess.harness}</span>
-                        </div>
-                        <div class="session-sub">{sess.summary || sess.id}</div>
-                        <div class="meta-strip">
-                          <span class="mono muted">{sess.id}</span>
-                          <Show when={sess.worktree_path}>
-                            <span class="pill pill-mono" title={sess.worktree_path}>
-                              WT
+                    {(sess) => {
+                      const isSelected = () => props.selectedId === sess.id;
+                      const unread = () =>
+                        hasUnseenCompletion(sess, props.visitedMap ?? {}, props.selectedId);
+                      const receded = () => shouldRecedeSessionRow(sess, isSelected(), unread());
+                      const jumpNum = () => jumpIndexById().get(sess.id);
+                      const harnessLabel = () => sess.harness_alias || sess.harness;
+                      return (
+                        <button
+                          type="button"
+                          class={`session-row${isSelected() ? " selected" : ""}${receded() ? " session-row-receded" : ""}`}
+                          aria-current={isSelected() ? "true" : undefined}
+                          onClick={() => props.onSelectSession(sess.id)}
+                          data-session-id={sess.id}
+                        >
+                          <div class="session-row-top">
+                            <span class="session-title-wrap">
+                              <Show when={props.showJumpHints && jumpNum() !== undefined}>
+                                <kbd class="jump-badge" data-testid={`jump-badge-${jumpNum()}`}>
+                                  {jumpNum()}
+                                </kbd>
+                              </Show>
+                              <Show when={unread()}>
+                                <span
+                                  class="unread-dot"
+                                  title="Unseen completion"
+                                  data-unread-dot="true"
+                                />
+                              </Show>
+                              <span class="session-title">{sess.repo}</span>
                             </span>
-                          </Show>
-                          <Show when={sess.pending_approvals > 0}>
-                            <span class="pill pill-warn pill-mono">
-                              Perm {sess.pending_approvals}
-                            </span>
-                          </Show>
-                          <Show when={sess.pending_secrets > 0}>
-                            <span class="pill pill-accent pill-mono">
-                              Secret {sess.pending_secrets}
-                            </span>
-                          </Show>
-                          <Show when={sess.pending_gates > 0}>
-                            <span class="pill pill-warn pill-mono">Gate {sess.pending_gates}</span>
-                          </Show>
-                        </div>
-                      </button>
-                    )}
+                            <span class="pill pill-mono">{harnessLabel()}</span>
+                          </div>
+                          <div class="session-sub">{sess.summary || sess.id}</div>
+                          <div class="meta-strip">
+                            <span class="mono muted">{sess.id}</span>
+                            <Show when={sess.interaction_mode === "plan"}>
+                              <span class="pill pill-accent pill-mono">Plan</span>
+                            </Show>
+                            <Show when={sess.worktree_path}>
+                              <span class="pill pill-mono" title={sess.worktree_path}>
+                                WT
+                              </span>
+                            </Show>
+                            <Show when={sess.snooze_until}>
+                              <span class="pill pill-mono">
+                                {formatSnoozeLabel(sess.snooze_until)}
+                              </span>
+                            </Show>
+                            <Show when={sess.pending_approvals > 0}>
+                              <span class="pill pill-warn pill-mono">
+                                Perm {sess.pending_approvals}
+                              </span>
+                            </Show>
+                            <Show when={sess.pending_secrets > 0}>
+                              <span class="pill pill-accent pill-mono">
+                                Secret {sess.pending_secrets}
+                              </span>
+                            </Show>
+                            <Show when={sess.pending_gates > 0}>
+                              <span class="pill pill-warn pill-mono">
+                                Gate {sess.pending_gates}
+                              </span>
+                            </Show>
+                          </div>
+                        </button>
+                      );
+                    }}
                   </For>
                 </Show>
               </section>

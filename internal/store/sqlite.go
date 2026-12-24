@@ -353,6 +353,7 @@ CREATE TABLE IF NOT EXISTS session_permissions (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_permissions_session ON session_permissions(session_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_events_review_run_seq ON events(run_id, seq ASC) WHERE type = 'review';
 CREATE TABLE IF NOT EXISTS session_secret_prompts (
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL,
@@ -525,6 +526,8 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 		_ = db.Close()
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot initialize sqlite schema")
 	}
+	// Ensure targeted control_meta partial index exists even on pre-existing v10 databases.
+	_, _ = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_events_review_run_seq ON events(run_id, seq ASC) WHERE type = 'review'`)
 
 	return &SQLiteStore{
 		db:       db,
@@ -1825,6 +1828,19 @@ func (s *SQLiteStore) LatestEventSeq(ctx context.Context, runID string) (int64, 
 		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query latest event seq")
 	}
 	return latest, nil
+}
+
+// DataVersion returns SQLite's PRAGMA data_version integer, which increments whenever
+// another connection or process commits changes to the database file.
+func (s *SQLiteStore) DataVersion(ctx context.Context) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, security.InvalidInputError("store is not initialized")
+	}
+	var ver int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&ver); err != nil {
+		return 0, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot query sqlite data_version")
+	}
+	return ver, nil
 }
 
 // SaveDiff checks patch against SecretBackstop, stores it in SQLite, and writes

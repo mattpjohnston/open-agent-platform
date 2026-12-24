@@ -1,15 +1,79 @@
-import { Show, createSignal } from "solid-js";
+import { Show, createEffect, createSignal } from "solid-js";
 import type {
   BaroIncidentSummaryRecord,
   CraftTrustMode,
   CreateSessionRequest,
+  EffortLevel,
   HandoffRequest,
+  InteractionMode,
   UnifiedSessionRecord,
 } from "../api";
+
+const FOCUSABLE_SELECTOR =
+  'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function useModalDialogBehavior(
+  isOpen: () => boolean,
+  getPanel: () => HTMLElement | undefined,
+  onClose: () => void,
+): void {
+  createEffect(
+    () => isOpen(),
+    (open) => {
+      if (!open) return;
+      const previousActive = document.activeElement as HTMLElement | null;
+      queueMicrotask(() => {
+        const panel = getPanel();
+        if (!panel) return;
+        const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+        const firstField =
+          focusables.find(
+            (el) => el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT",
+          ) ?? focusables[0];
+        firstField?.focus();
+      });
+      const onWindowKeyDown = (ev: KeyboardEvent): void => {
+        if (ev.isComposing) return;
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          onClose();
+          return;
+        }
+        if (ev.key === "Tab") {
+          const panel = getPanel();
+          if (!panel) return;
+          const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+          if (focusables.length === 0) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const active = document.activeElement as HTMLElement | null;
+          if (ev.shiftKey) {
+            if (!active || active === first || !panel.contains(active)) {
+              ev.preventDefault();
+              last.focus();
+            }
+          } else if (!active || active === last || !panel.contains(active)) {
+            ev.preventDefault();
+            first.focus();
+          }
+        }
+      };
+      window.addEventListener("keydown", onWindowKeyDown, true);
+      return () => {
+        window.removeEventListener("keydown", onWindowKeyDown, true);
+        if (previousActive && previousActive.isConnected) {
+          previousActive.focus();
+        }
+      };
+    },
+  );
+}
 
 export interface NewSessionModalProps {
   open: boolean;
   busy: boolean;
+  initialRepo?: string;
   onClose: () => void;
   onCreate: (req: CreateSessionRequest) => Promise<boolean>;
 }
@@ -19,10 +83,28 @@ export function NewSessionModal(props: NewSessionModalProps) {
   const [prompt, setPrompt] = createSignal("");
   const [harness, setHarness] = createSignal("native");
   const [model, setModel] = createSignal("");
+  const [effort, setEffort] = createSignal<EffortLevel>("high");
+  const [interactionMode, setInteractionMode] = createSignal<InteractionMode>("build");
   const [role, setRole] = createSignal("");
   const [trustMode, setTrustMode] = createSignal<CraftTrustMode>("native_local");
   const [worktreeIsolate, setWorktreeIsolate] = createSignal(true);
   const [skillsRaw, setSkillsRaw] = createSignal("");
+  let panelEl: HTMLFormElement | undefined;
+
+  createEffect(
+    () => [props.open, props.initialRepo ?? ""] as const,
+    ([open, initial]) => {
+      if (open && initial.trim()) {
+        setRepo(initial.trim());
+      }
+    },
+  );
+
+  useModalDialogBehavior(
+    () => props.open,
+    () => panelEl,
+    () => props.onClose(),
+  );
 
   const submit = async (ev?: SubmitEvent): Promise<void> => {
     ev?.preventDefault();
@@ -39,6 +121,8 @@ export function NewSessionModal(props: NewSessionModalProps) {
       prompt: prompt().trim() || undefined,
       harness: harness().trim() || undefined,
       model: model().trim() || undefined,
+      effort: effort(),
+      interaction_mode: interactionMode(),
       role: role().trim() || undefined,
       trust_mode: trustMode(),
       worktree_isolate: worktreeIsolate(),
@@ -51,9 +135,8 @@ export function NewSessionModal(props: NewSessionModalProps) {
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
-    if (ev.key === "Escape") {
-      props.onClose();
-    } else if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+    if (ev.isComposing) return;
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
       ev.preventDefault();
       void submit();
     }
@@ -69,7 +152,13 @@ export function NewSessionModal(props: NewSessionModalProps) {
         onKeyDown={onKeyDown}
         data-testid="new-session-modal"
       >
-        <form class="modal-panel" onSubmit={(ev) => void submit(ev)}>
+        <form
+          ref={(el) => {
+            panelEl = el;
+          }}
+          class="modal-panel"
+          onSubmit={(ev) => void submit(ev)}
+        >
           <div class="rail-header-row">
             <h2 id="new-session-title" class="session-heading">
               New Session
@@ -134,11 +223,49 @@ export function NewSessionModal(props: NewSessionModalProps) {
                 onChange={(ev) => setHarness(ev.currentTarget.value)}
               >
                 <option value="native">native</option>
+                <option value="agy">agy (Antigravity)</option>
                 <option value="claude">claude</option>
                 <option value="codex">codex</option>
                 <option value="pi">pi</option>
+                <option value="opencode">opencode</option>
                 <option value="acp">acp</option>
                 <option value="exec">exec</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="new-session-mode">
+                Mode
+              </label>
+              <select
+                id="new-session-mode"
+                class="field-select"
+                value={interactionMode()}
+                onChange={(ev) => setInteractionMode(ev.currentTarget.value as InteractionMode)}
+              >
+                <option value="build">Build (edits enabled)</option>
+                <option value="plan">Plan (read-only planning)</option>
+              </select>
+              <span class="muted">
+                Plan enforces host read-only tool mediation; mode or config edits during an active
+                turn apply on the next turn or resume.
+              </span>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="new-session-effort">
+                Effort
+              </label>
+              <select
+                id="new-session-effort"
+                class="field-select"
+                value={effort()}
+                onChange={(ev) => setEffort(ev.currentTarget.value as EffortLevel)}
+              >
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
               </select>
             </div>
 
@@ -229,6 +356,13 @@ export function HandoffModal(props: HandoffModalProps) {
   const [model, setModel] = createSignal("gpt-5-codex");
   const [trustMode, setTrustMode] = createSignal<CraftTrustMode>("vault_sandbox");
   const [summary, setSummary] = createSignal("");
+  let panelEl: HTMLFormElement | undefined;
+
+  useModalDialogBehavior(
+    () => Boolean(props.open && props.session),
+    () => panelEl,
+    () => props.onClose(),
+  );
 
   const submit = async (ev: SubmitEvent): Promise<void> => {
     ev.preventDefault();
@@ -254,12 +388,15 @@ export function HandoffModal(props: HandoffModalProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="handoff-modal-title"
-        onKeyDown={(ev) => {
-          if (ev.key === "Escape") props.onClose();
-        }}
         data-testid="handoff-modal"
       >
-        <form class="modal-panel" onSubmit={(ev) => void submit(ev)}>
+        <form
+          ref={(el) => {
+            panelEl = el;
+          }}
+          class="modal-panel"
+          onSubmit={(ev) => void submit(ev)}
+        >
           <div class="rail-header-row">
             <h2 id="handoff-modal-title" class="session-heading">
               Curated /handoff
@@ -286,6 +423,8 @@ export function HandoffModal(props: HandoffModalProps) {
               >
                 <option value="codex">codex</option>
                 <option value="claude">claude</option>
+                <option value="agy">agy (Antigravity)</option>
+                <option value="opencode">opencode</option>
                 <option value="native">native</option>
                 <option value="pi">pi</option>
                 <option value="acp">acp</option>
@@ -378,6 +517,13 @@ const BARO_PLACEHOLDER = JSON.stringify(
 export function BaroAttachModal(props: BaroAttachModalProps) {
   const [rawJSON, setRawJSON] = createSignal("");
   const [parseErr, setParseErr] = createSignal("");
+  let panelEl: HTMLFormElement | undefined;
+
+  useModalDialogBehavior(
+    () => props.open,
+    () => panelEl,
+    () => props.onClose(),
+  );
 
   const submit = async (ev: SubmitEvent): Promise<void> => {
     ev.preventDefault();
@@ -409,11 +555,14 @@ export function BaroAttachModal(props: BaroAttachModalProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="baro-modal-title"
-        onKeyDown={(ev) => {
-          if (ev.key === "Escape") props.onClose();
-        }}
       >
-        <form class="modal-panel" onSubmit={(ev) => void submit(ev)}>
+        <form
+          ref={(el) => {
+            panelEl = el;
+          }}
+          class="modal-panel"
+          onSubmit={(ev) => void submit(ev)}
+        >
           <div class="rail-header-row">
             <h2 id="baro-modal-title" class="session-heading">
               Attach Redacted Baro Report

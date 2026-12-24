@@ -710,3 +710,58 @@ exec "` + exe + `"
 		}
 	}
 }
+
+func TestCodexResumeReadOnlyEnforcesSandbox(t *testing.T) {
+	t.Parallel()
+
+	argv := harness.BuildCodexArgv(harness.CraftOpenConfig{ReadOnly: true})
+	if !strings.Contains(strings.Join(argv, " "), "-c sandbox_mode=read-only") {
+		t.Fatalf("expected BuildCodexArgv(ReadOnly:true) to include -c sandbox_mode=read-only, got %v", argv)
+	}
+
+	exe := buildHarnessHelperBinary(t)
+	h := &harness.CodexCraftHarness{}
+
+	// Resuming an existing Codex thread in ReadOnly (Plan) mode MUST pass sandbox="read-only" in thread/resume.
+	sess, err := h.Open(context.Background(), harness.CraftOpenConfig{
+		SessionID:       "cs-codex-ro-resume",
+		Mode:            domain.CraftTrustModeNativeLocal,
+		WorkDir:         t.TempDir(),
+		ResumeSessionID: "thr-existing-build",
+		ReadOnly:        true,
+		Command:         []string{exe},
+		Env: []string{
+			"OAP_TEST_HARNESS_HELPER=codex-mock",
+			"OAP_MOCK_MODE=require-readonly-resume",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Codex Open(ReadOnly:true, ResumeSessionID) failed: %v", err)
+	}
+	evDone, _ := collectEventsAsync(sess.Events())
+	res, err := sess.RunTurn(context.Background(), harness.TurnInput{Prompt: "plan only", Role: "user"})
+	_ = sess.Close(context.Background())
+	<-evDone
+	if err != nil {
+		t.Fatalf("Codex RunTurn failed: %v", err)
+	}
+	if !strings.Contains(res.AssistantText, "codex-ok:plan only") {
+		t.Fatalf("unexpected assistant text: %q", res.AssistantText)
+	}
+
+	// Control check: resuming with ReadOnly:false fails the require-readonly-resume guard (proving the mock checks sandbox!).
+	if _, rerr := h.Open(context.Background(), harness.CraftOpenConfig{
+		SessionID:       "cs-codex-rw-resume",
+		Mode:            domain.CraftTrustModeNativeLocal,
+		WorkDir:         t.TempDir(),
+		ResumeSessionID: "thr-existing-build",
+		ReadOnly:        false,
+		Command:         []string{exe},
+		Env: []string{
+			"OAP_TEST_HARNESS_HELPER=codex-mock",
+			"OAP_MOCK_MODE=require-readonly-resume",
+		},
+	}); rerr == nil {
+		t.Fatal("expected require-readonly-resume mock to reject ReadOnly:false resume")
+	}
+}

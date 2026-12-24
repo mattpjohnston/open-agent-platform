@@ -515,6 +515,16 @@ func runMockCodex(mode string) int {
 			if tid, ok := req.Params["threadId"].(string); ok && tid != "" {
 				threadID = tid
 			}
+			if mode == "require-readonly-resume" {
+				sb, _ := req.Params["sandbox"].(string)
+				if sb != "read-only" {
+					writeNDJSON(map[string]any{
+						"id":    req.ID,
+						"error": map[string]any{"code": -32602, "message": "expected read-only sandbox on thread/resume, got " + sb},
+					})
+					continue
+				}
+			}
 			writeNDJSON(map[string]any{
 				"id":     req.ID,
 				"result": map[string]any{"threadId": threadID},

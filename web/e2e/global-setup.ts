@@ -64,7 +64,7 @@ async function measureColdStartupOnce(binPath: string): Promise<number> {
       "0s",
     ],
     {
-      env: { ...process.env, OAP_E2E_BENCH_TOKEN: BENCH_TOKEN },
+      env: { ...process.env, PATH: "/usr/bin:/bin", OAP_E2E_BENCH_TOKEN: BENCH_TOKEN },
       stdio: "ignore",
     },
   );
@@ -106,7 +106,13 @@ export default async function globalSetup(): Promise<() => void> {
       ["build", "-trimpath", "-buildvcs=false", "-o", binPath, "./cmd/oap"],
       {
         cwd: REPO_ROOT,
-        env: { ...process.env, CGO_ENABLED: "0", TMPDIR: "/tmp", GOTMPDIR: "/tmp" },
+        env: {
+          ...process.env,
+          CGO_ENABLED: "0",
+          GOMAXPROCS: process.env.GOMAXPROCS ?? "2",
+          TMPDIR: "/tmp",
+          GOTMPDIR: "/tmp",
+        },
         encoding: "utf-8",
       },
     );

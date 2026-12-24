@@ -110,6 +110,7 @@ type ServerConfig struct {
 	SecretConsumer         func(sessionID, secretID, keyName string, value []byte)
 	WorkerHeartbeatTimeout time.Duration
 	WorkerLeaseGrace       time.Duration
+	AllowLocalShutdown     bool
 	Now                    func() time.Time
 }
 
@@ -198,29 +199,37 @@ type Server struct {
 	paceCacheAt    time.Time
 	paceCacheValid bool
 	paceCacheTTL   time.Duration
+	paceInFlight   *paceFlight
+	sysStatusCache companionStatusCache
 
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	stopOnce   sync.Once
-	wg         sync.WaitGroup
-	wsWG       sync.WaitGroup
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
+	stopOnce     sync.Once
+	shutdownDone chan struct{}
+	shutdownMu   sync.Mutex
+	shutdownErr  error
+	wg           sync.WaitGroup
+	wsWG         sync.WaitGroup
 
-	mu               sync.Mutex
-	wsShuttingDown   bool
-	workers          map[string]*workerConn
-	runWorker        map[string]string
-	finalizingRuns   map[string]int
-	eventWriters     map[string]int
-	leaseTimerCancel map[string]*workerTimerHandle
-	expiryCancel     map[string]*workerTimerHandle
-	sseWake          map[string]map[chan struct{}]struct{}
-	cancelWaiters    map[string]map[chan struct{}]struct{}
-	eventSeq         map[string]int64
-	ephemeralSecrets *ephemeralSecretSink
-	steerMu          sync.Mutex
-	leaseStoreMu     sync.Mutex
-	workerDrainMu    sync.Mutex
-	httpServer       *http.Server
+	mu                      sync.Mutex
+	wsShuttingDown          bool
+	workers                 map[string]*workerConn
+	runWorker               map[string]string
+	finalizingRuns          map[string]int
+	eventWriters            map[string]int
+	leaseTimerCancel        map[string]*workerTimerHandle
+	expiryCancel            map[string]*workerTimerHandle
+	sseWake                 map[string]map[chan struct{}]struct{}
+	sseHub                  *sseHub
+	sseCoalescer            *ssePublishCoalescer
+	dataVersionPollInterval time.Duration
+	cancelWaiters           map[string]map[chan struct{}]struct{}
+	eventSeq                map[string]int64
+	ephemeralSecrets        *ephemeralSecretSink
+	steerMu                 sync.Mutex
+	leaseStoreMu            sync.Mutex
+	workerDrainMu           sync.Mutex
+	httpServer              *http.Server
 }
 
 func hasDistinctWorkerCreds(cfg ServerConfig) (bool, error) {
@@ -369,32 +378,36 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	srv := &Server{
-		cfg:                 cfg,
-		store:               cfg.Store,
-		queue:               q,
-		gates:               gateQueue,
-		router:              roleRouter,
-		companions:          companions,
-		paceCacheTTL:        paceCacheTTL,
-		spawnPolicy:         spawnPol,
-		githubWebhookPolicy: ghWebhookPol,
-		backstop:            backstop,
-		telemetry:           cfg.Telemetry,
-		now:                 nowFn,
-		startedAt:           nowFn(),
-		uiHandler:           uiHandler,
-		baseCtx:             baseCtx,
-		baseCancel:          baseCancel,
-		workers:             make(map[string]*workerConn),
-		runWorker:           make(map[string]string),
-		finalizingRuns:      make(map[string]int),
-		eventWriters:        make(map[string]int),
-		leaseTimerCancel:    make(map[string]*workerTimerHandle),
-		expiryCancel:        make(map[string]*workerTimerHandle),
-		sseWake:             make(map[string]map[chan struct{}]struct{}),
-		cancelWaiters:       make(map[string]map[chan struct{}]struct{}),
-		eventSeq:            make(map[string]int64),
-		ephemeralSecrets:    newEphemeralSecretSink(defaultEphemeralSecretTTL, maxEphemeralSecrets),
+		cfg:                     cfg,
+		store:                   cfg.Store,
+		queue:                   q,
+		gates:                   gateQueue,
+		router:                  roleRouter,
+		companions:              companions,
+		paceCacheTTL:            paceCacheTTL,
+		spawnPolicy:             spawnPol,
+		githubWebhookPolicy:     ghWebhookPol,
+		backstop:                backstop,
+		telemetry:               cfg.Telemetry,
+		now:                     nowFn,
+		startedAt:               nowFn(),
+		uiHandler:               uiHandler,
+		baseCtx:                 baseCtx,
+		baseCancel:              baseCancel,
+		shutdownDone:            make(chan struct{}),
+		workers:                 make(map[string]*workerConn),
+		runWorker:               make(map[string]string),
+		finalizingRuns:          make(map[string]int),
+		eventWriters:            make(map[string]int),
+		leaseTimerCancel:        make(map[string]*workerTimerHandle),
+		expiryCancel:            make(map[string]*workerTimerHandle),
+		sseWake:                 make(map[string]map[chan struct{}]struct{}),
+		sseHub:                  newSSEHub(defaultSSEKeepaliveInterval, defaultSSEClientQueueCap),
+		sseCoalescer:            newSSEPublishCoalescer(defaultSSEPublishCoalesceWindow),
+		dataVersionPollInterval: defaultDataVersionPollInterval,
+		cancelWaiters:           make(map[string]map[chan struct{}]struct{}),
+		eventSeq:                make(map[string]int64),
+		ephemeralSecrets:        newEphemeralSecretSink(defaultEphemeralSecretTTL, maxEphemeralSecrets),
 	}
 	srv.scheduler = NewCronScheduler(cfg.Store, q, backstop, nowFn, srv.tryDispatch)
 	srv.handler = srv.buildMux()
@@ -405,6 +418,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			return srv.baseCtx
 		},
 	}
+	srv.startDataVersionWatcher()
 	return srv, nil
 }
 
@@ -434,6 +448,10 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 		return security.InvalidInputError("server listener must not be nil")
 	}
 	if !isLoopbackNetAddr(ln.Addr()) {
+		if s.cfg.AllowLocalShutdown {
+			_ = ln.Close()
+			return security.AuthDeniedError("local shutdown endpoint is only permitted on loopback listeners")
+		}
 		hasWorker, _ := hasDistinctWorkerCreds(s.cfg)
 		hasOperatorAuth := strings.TrimSpace(s.cfg.AuthToken) != "" || s.cfg.OIDCVerifier != nil || s.cfg.BrowserAuth != nil
 		if !hasOperatorAuth || !hasWorker {
@@ -463,7 +481,9 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 				case <-s.baseCtx.Done():
 					return
 				case now := <-ticker.C:
-					_, _ = s.scheduler.Tick(s.baseCtx, now)
+					if triggered, terr := s.scheduler.Tick(s.baseCtx, now); terr == nil && len(triggered) > 0 {
+						s.publishSessionUpdated(triggered[0].ID, "schedule.triggered")
+					}
 				}
 			}
 		}()
@@ -505,6 +525,9 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 		return err
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.Shutdown(shutCtx)
 			return nil
 		}
 		return err
@@ -514,7 +537,14 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 // Shutdown closes active worker WebSockets and the HTTP listener cleanly.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopOnce.Do(func() {
+		defer close(s.shutdownDone)
 		s.baseCancel()
+		if s.sseCoalescer != nil {
+			s.sseCoalescer.stop()
+		}
+		if s.sseHub != nil {
+			s.sseHub.close()
+		}
 		s.mu.Lock()
 		s.wsShuttingDown = true
 		for wid, h := range s.leaseTimerCancel {
@@ -549,21 +579,28 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			case <-ctx.Done():
 			}
 		}
-	})
-	var err error
-	if s.httpServer != nil {
-		if serr := s.httpServer.Shutdown(ctx); serr != nil {
-			err = errors.Join(err, serr, s.httpServer.Close())
+		var err error
+		if s.httpServer != nil {
+			if serr := s.httpServer.Shutdown(ctx); serr != nil {
+				err = errors.Join(err, serr, s.httpServer.Close())
+			}
 		}
-	}
-	s.wsWG.Wait()
-	s.wg.Wait()
-	if s.ephemeralSecrets != nil {
-		s.ephemeralSecrets.close()
-	}
-	if s.telemetry != nil {
-		_ = s.telemetry.Flush(ctx)
-	}
+		s.wsWG.Wait()
+		s.wg.Wait()
+		if s.ephemeralSecrets != nil {
+			s.ephemeralSecrets.close()
+		}
+		if s.telemetry != nil {
+			_ = s.telemetry.Flush(ctx)
+		}
+		s.shutdownMu.Lock()
+		s.shutdownErr = err
+		s.shutdownMu.Unlock()
+	})
+	<-s.shutdownDone
+	s.shutdownMu.Lock()
+	err := s.shutdownErr
+	s.shutdownMu.Unlock()
 	return err
 }
 
@@ -595,13 +632,21 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("GET /metrics", s.withMetricsAuth(s.handleMetrics))
 	mux.HandleFunc("GET /api/v1/health", s.withAPIAuth(s.handleHealth))
 	mux.HandleFunc("GET /api/v1/routing/status", s.withAPIAuth(s.handleRoutingStatus))
+	mux.HandleFunc("GET /api/v1/routing/options", s.withAPIAuth(s.handleRoutingOptions))
+	mux.HandleFunc("GET /api/v1/events/stream", s.withAPIAuth(s.handleGlobalEventsStream))
 	mux.HandleFunc("GET /api/v1/system/status", s.withAPIAuth(s.handleSystemStatus))
+	mux.HandleFunc("POST /api/v1/system/shutdown", s.withOperatorAPIAuth(s.handleSystemShutdown))
 	mux.HandleFunc("GET /api/v1/sessions", s.withAPIAuth(s.handleListSessions))
 	mux.HandleFunc("POST /api/v1/sessions", s.withOperatorAPIAuth(s.handleCreateSession))
+	mux.HandleFunc("POST /api/v1/sessions/fanout", s.withOperatorAPIAuth(s.handleSessionFanOut))
 	mux.HandleFunc("GET /api/v1/sessions/{id}", s.withAPIAuth(s.handleGetSession))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/events", s.withAPIAuth(s.handleSessionEvents))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/diff", s.withAPIAuth(s.handleSessionDiff))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/turns", s.withOperatorAPIAuth(s.handleSessionTurn))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/config", s.withOperatorAPIAuth(s.handleSessionConfig))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/interrupt", s.withOperatorAPIAuth(s.handleSessionInterrupt))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/queue/{qid}", s.withOperatorAPIAuth(s.handleSessionQueueAction))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/restack", s.withOperatorAPIAuth(s.handleSessionRestack))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/triage", s.withOperatorAPIAuth(s.handleSessionTriage))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/comments", s.withOperatorAPIAuth(s.handleCreateSessionComment))
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}/comments/{cid}", s.withOperatorAPIAuth(s.handleDeleteSessionComment))
@@ -1097,6 +1142,7 @@ func (s *Server) handleCreateRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	s.recordAudit(runs[0].ID, auditActorForRequest(r), "control.runs.create", "allow", "enqueued")
 	s.tryDispatch()
+	s.publishSessionUpdated(runs[0].ID, "run.created")
 	if len(runs) == 1 && batchID == "" {
 		writeControlJSON(w, http.StatusCreated, map[string]any{"run": runs[0], "runs": runs})
 		return
@@ -1474,6 +1520,8 @@ func (s *Server) handleRecordPublication(w http.ResponseWriter, r *http.Request)
 	if !s.checkJSONPayloadBackstop(w, stored) {
 		return
 	}
+	s.notifySSE(stored.RunID)
+	s.publishSessionUpdated(stored.RunID, "publication.recorded")
 	s.recordAudit(stored.RunID, auditActorForRequest(r), "control.publications.record", "allow", string(stored.State))
 	status := http.StatusOK
 	if created {
@@ -1695,6 +1743,10 @@ func (s *Server) handleUploadBenchmark(w http.ResponseWriter, r *http.Request) {
 	actor := "operator"
 	if p, ok := apiPrincipalFromContext(r.Context()); ok && strings.TrimSpace(p.Subject) != "" {
 		actor = p.Subject
+	}
+	if len(pendingGates) > 0 {
+		s.notifySSE(sourceRun.ID)
+		s.publishSessionUpdated(sourceRun.ID, "benchmark.gates")
 	}
 	s.recordAudit(req.Report.SourceRunID, actor, "control.benchmarks.create", "allow", req.Report.ID)
 	writeControlJSON(w, http.StatusCreated, req.Report)
@@ -1943,12 +1995,24 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	keepaliveInterval := defaultSSEKeepaliveInterval
+	if s.sseHub != nil && s.sseHub.keepaliveInterval > 0 {
+		keepaliveInterval = s.sseHub.keepaliveInterval
+	}
+	keepalive := time.NewTicker(keepaliveInterval)
+	defer keepalive.Stop()
+
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-s.baseCtx.Done():
 			return
+		case <-keepalive.C:
+			if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
+				return
+			}
+			flusher.Flush()
 		case <-wakeCh:
 			if !drainEvents() {
 				return
@@ -2135,6 +2199,7 @@ func (s *Server) appendAndPumpRunSteer(
 	}
 	if evErr == nil {
 		s.notifySSE(runID)
+		s.publishSessionUpdated(runID, "run.steered")
 	}
 	return msg, auditDetail, 0, "", "", nil
 }
@@ -2289,6 +2354,8 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 
 	actor := auditActorForRequest(r)
 	if gateObj != nil {
+		s.notifySSE(child.ID)
+		s.publishSessionUpdated(child.ID, "run.spawn_paused")
 		s.recordAudit(child.ID, actor, "control.run.spawn", "pause", "awaiting_gate")
 		writeControlJSON(w, http.StatusAccepted, map[string]any{
 			"run":    child,
@@ -2303,6 +2370,8 @@ func (s *Server) handleSpawnRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.tryDispatch()
+	s.notifySSE(child.ID)
+	s.publishSessionUpdated(child.ID, "run.spawned")
 	s.recordAudit(child.ID, actor, "control.run.spawn", "allow", "enqueued")
 	writeControlJSON(w, http.StatusCreated, map[string]any{
 		"run":    child,
@@ -2332,6 +2401,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if cancelled || run.Status.IsTerminal() {
 		s.notifySSE(runID)
+		s.publishSessionUpdated(runID, "run.cancelled")
 		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(run.Status))
 		writeControlJSON(w, http.StatusOK, run)
 		return
@@ -2358,6 +2428,7 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 
 	cur, curFound, gerr := s.store.GetRun(context.Background(), runID)
 	if gerr != nil || !curFound {
+		s.publishSessionUpdated(runID, "run.cancel_requested")
 		s.recordAudit(runID, actor, "control.run.cancel", "allow", "cancel_requested")
 		writeControlJSON(w, http.StatusAccepted, run)
 		return
@@ -2365,10 +2436,12 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 	if cur.Status.IsTerminal() {
 		s.pruneEventSeq(runID)
 		s.notifySSE(runID)
+		s.publishSessionUpdated(runID, "run.cancelled")
 		s.recordAudit(runID, actor, "control.run.cancel", "allow", string(cur.Status))
 		writeControlJSON(w, http.StatusOK, cur)
 		return
 	}
+	s.publishSessionUpdated(runID, "run.cancel_pending")
 	s.recordAudit(runID, actor, "control.run.cancel", "allow", "cancel_pending")
 	writeControlJSON(w, http.StatusAccepted, cur)
 }
@@ -2451,6 +2524,7 @@ func (s *Server) handleGateResolve(w http.ResponseWriter, r *http.Request, appro
 		s.notifyCancelWaiters(resolved.RunID)
 	}
 	s.notifySSE(resolved.RunID)
+	s.publishServerRequestResolved(resolved.RunID, "gate", resolved.ID, string(decision), actor)
 	detail := resolved.ID
 	if digest := strings.TrimSpace(resolved.Metadata["intent_digest"]); len(digest) >= 12 {
 		detail = resolved.ID + ":" + digest[:12]
@@ -2670,6 +2744,9 @@ func (s *Server) handleRunDueSchedules(w http.ResponseWriter, r *http.Request) {
 	if runs == nil {
 		runs = []domain.Run{}
 	}
+	if len(runs) > 0 {
+		s.publishSessionUpdated(runs[0].ID, "schedule.triggered")
+	}
 	s.recordAudit("", actor, "control.schedule.run_due", "allow", "triggered="+strconv.Itoa(len(runs)))
 	writeControlJSON(w, http.StatusOK, runs)
 }
@@ -2761,6 +2838,7 @@ func (s *Server) handleDeclarativeGitHubWebhook(w http.ResponseWriter, r *http.R
 		_ = s.queue.Enqueue(job)
 	}
 	s.tryDispatch()
+	s.publishSessionUpdated(runs[0].ID, "webhook.triggered")
 	s.recordAudit(runs[0].ID, "webhook-github", "control.webhook.trigger", "allow", "rule="+decision.RuleID)
 	writeControlJSON(w, http.StatusAccepted, map[string]any{
 		"delivery_id": deliveryID,
@@ -2894,6 +2972,7 @@ func (s *Server) handleSignedWebhook(
 		_ = s.queue.Enqueue(job)
 	}
 	s.tryDispatch()
+	s.publishSessionUpdated(runs[0].ID, "webhook.triggered")
 	s.recordAudit(runs[0].ID, "webhook-"+source, "control.webhook.trigger", "allow", "enqueued")
 	writeControlJSON(w, http.StatusAccepted, map[string]any{"delivery_id": triggerID, "runs": runs})
 }
@@ -3128,6 +3207,7 @@ func (s *Server) reconcileWorkerLeases(ctx context.Context, wc *workerConn, clai
 	for _, runID := range finalizedRunIDs {
 		s.pruneEventSeq(runID)
 		s.notifySSE(runID)
+		s.publishSessionUpdated(runID, "lease.finalized")
 		s.notifyCancelWaiters(runID)
 	}
 	if sendAck {
@@ -3345,6 +3425,7 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 			Ack:     &JobAck{RunID: msg.RunID, LeaseID: msg.LeaseID, StartAcked: true},
 		})
 		s.notifySSE(msg.RunID)
+		s.publishSessionUpdated(msg.RunID, "run.started")
 
 	case wsMsgJobAck:
 		if msg.Ack == nil || (msg.Ack.SteerSeq <= 0 && msg.Ack.SteerDoneSeq <= 0) {
@@ -3590,6 +3671,7 @@ func (s *Server) handleWorkerMessage(ctx context.Context, wc *workerConn, msg WS
 		s.mu.Unlock()
 		s.steerMu.Unlock()
 		s.notifySSE(res.RunID)
+		s.publishSessionUpdated(res.RunID, "run.finished")
 
 		_ = wc.send(ctx, WSMessage{
 			Type:    wsMsgJobAck,
@@ -3651,6 +3733,7 @@ func (s *Server) blockLeasedWorkerRun(ctx context.Context, wc *workerConn, runID
 	s.mu.Unlock()
 	s.steerMu.Unlock()
 	s.notifySSE(runID)
+	s.publishSessionUpdated(runID, "run.blocked")
 	s.recordAudit(runID, wc.info.ID, "control.worker.secret_blocked", "deny", auditReason)
 	_ = wc.send(ctx, WSMessage{Type: wsMsgJobCancel, RunID: runID, LeaseID: leaseID})
 	_ = wc.send(ctx, WSMessage{
@@ -3784,9 +3867,11 @@ func (s *Server) reapExpiredLeases() {
 	for _, runID := range expiredRunIDs {
 		s.pruneEventSeq(runID)
 		s.notifySSE(runID)
+		s.publishSessionUpdated(runID, "lease.expired")
 		s.notifyCancelWaiters(runID)
 	}
 	if len(requeued) > 0 {
+		s.publishSessionUpdated(requeued[0].RunID, "lease.requeued")
 		s.tryDispatch()
 	}
 }
@@ -3798,6 +3883,7 @@ func (s *Server) releaseDispatchedLease(runID, workerID, leaseID string) error {
 	}
 	if rok {
 		_ = s.queue.Enqueue(recordToQueuedJob(released))
+		s.publishSessionUpdated(runID, "lease.released")
 		return nil
 	}
 	// ReleaseJobLease returns rok=false without error when cancel_requested finalized the run
@@ -3805,6 +3891,7 @@ func (s *Server) releaseDispatchedLease(runID, workerID, leaseID string) error {
 	// directly without depending on a follow-up GetRun lookup.
 	s.pruneEventSeq(runID)
 	s.notifySSE(runID)
+	s.publishSessionUpdated(runID, "lease.released")
 	s.notifyCancelWaiters(runID)
 	return nil
 }
@@ -4070,7 +4157,20 @@ func (s *Server) subscribeSSEWake(runID string) chan struct{} {
 	}
 	s.sseWake[runID][ch] = struct{}{}
 	s.mu.Unlock()
+	if s.sseHub != nil {
+		s.sseHub.signalSubscriberAdded()
+	}
 	return ch
+}
+
+func (s *Server) sseWakeCount() int {
+	s.mu.Lock()
+	total := 0
+	for _, subs := range s.sseWake {
+		total += len(subs)
+	}
+	s.mu.Unlock()
+	return total
 }
 
 func (s *Server) unsubscribeSSEWake(runID string, ch chan struct{}) {
@@ -4093,6 +4193,74 @@ func (s *Server) notifySSE(runID string) {
 		}
 	}
 	s.mu.Unlock()
+}
+
+func (s *Server) notifyAllSSE() {
+	s.mu.Lock()
+	for _, subs := range s.sseWake {
+		for ch := range subs {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return false
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func hasProxyForwardingHeaders(r *http.Request) bool {
+	for _, hdr := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP", "CF-Connecting-IP", "True-Client-IP"} {
+		if strings.TrimSpace(r.Header.Get(hdr)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleSystemShutdown(w http.ResponseWriter, r *http.Request) {
+	actor := auditActorForRequest(r)
+	if !s.cfg.AllowLocalShutdown {
+		s.recordAudit("", actor, "control.system.shutdown", "deny", "disabled")
+		writeControlError(w, http.StatusForbidden, "shutdown_disabled", "local shutdown endpoint is disabled")
+		return
+	}
+	if _, hasPairScope := pairScopeFromContext(r.Context()); hasPairScope {
+		s.recordAudit("", actor, "control.system.shutdown", "deny", "pair_bridge_rejected")
+		writeControlError(w, http.StatusForbidden, "forbidden", "shutdown requires direct loopback operator request")
+		return
+	}
+	if hasProxyForwardingHeaders(r) || !isLoopbackRemoteAddr(r.RemoteAddr) {
+		s.recordAudit("", actor, "control.system.shutdown", "deny", "non_loopback_or_proxied")
+		writeControlError(w, http.StatusForbidden, "forbidden", "shutdown is restricted to direct loopback requests")
+		return
+	}
+
+	s.recordAudit("", actor, "control.system.shutdown", "allow", "loopback_requested")
+	writeControlJSON(w, http.StatusAccepted, map[string]any{
+		"status": "shutting_down",
+	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	shutdownParent := context.WithoutCancel(r.Context())
+	go func(parent context.Context) {
+		shutCtx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
+		_ = s.Shutdown(shutCtx)
+	}(shutdownParent)
 }
 
 func (s *Server) registerCancelWaiter(runID string) chan struct{} {

@@ -65,6 +65,7 @@ type serverOptions struct {
 	pairRelayTokenEnv      string
 	pairRelayCACertDER     string
 	pairRelayOnly          bool
+	allowLocalShutdown     bool
 }
 
 func newServerCmd(rootOpts *rootOptions) *cobra.Command {
@@ -117,6 +118,7 @@ func newServerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.pairRelayTokenEnv, "pair-relay-token-env", "", "optional env var holding rat_v1 relay authorization token for oap-net-pair")
 	cmd.Flags().StringVar(&opts.pairRelayCACertDER, "pair-relay-ca-cert", "", "optional DER-encoded CA root cert for self-hosted/local pair-relay")
 	cmd.Flags().BoolVar(&opts.pairRelayOnly, "pair-relay-only", false, "force 100% of pairing QUIC packets through --pair-relay-url")
+	cmd.Flags().BoolVar(&opts.allowLocalShutdown, "allow-local-shutdown", false, "enable authenticated loopback-only POST /api/v1/system/shutdown for local desktop daemon management")
 
 	return cmd
 }
@@ -188,6 +190,9 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		return security.InvalidInputError("metrics token must differ from oidc client secret")
 	}
 
+	if opts.allowLocalShutdown && !isLoopbackListenSpec(opts.listenAddr) {
+		return security.AuthDeniedError("server --allow-local-shutdown is only permitted on loopback listeners")
+	}
 	if !isLoopbackListenSpec(opts.listenAddr) && strings.TrimSpace(authToken) == "" && oidcIssuer == "" {
 		return security.AuthDeniedError("non-loopback server listen requires --auth-token-env or --oidc-issuer")
 	}
@@ -381,6 +386,7 @@ func runServerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts serverOptions)
 		Telemetry:              otlpExp,
 		WorkerHeartbeatTimeout: opts.workerHeartbeatTimeout,
 		WorkerLeaseGrace:       opts.workerLeaseGrace,
+		AllowLocalShutdown:     opts.allowLocalShutdown,
 	})
 	if err != nil {
 		_ = ln.Close()

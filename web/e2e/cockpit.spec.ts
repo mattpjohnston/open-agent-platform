@@ -1,5 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -50,19 +50,31 @@ interface RunningOAP {
 
 function probeHealthOnce(port: number): Promise<boolean> {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
     const req = http.get(
       {
         host: "127.0.0.1",
         port,
         path: "/api/v1/health",
         headers: { Authorization: `Bearer ${OP_TOKEN}` },
+        timeout: 1500,
       },
       (res) => {
         res.resume();
-        resolve(res.statusCode === 200);
+        finish(res.statusCode === 200);
       },
     );
-    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on("error", () => finish(false));
   });
 }
 
@@ -86,25 +98,41 @@ async function startOAPServer(opts?: { port?: number; stateDir?: string }): Prom
       "0s",
     ],
     {
-      env: { ...process.env, OAP_E2E_TOKEN: OP_TOKEN },
+      env: { ...process.env, PATH: "/usr/bin:/bin", OAP_E2E_TOKEN: OP_TOKEN },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
 
+  let stderrBuf = "";
+  let stdoutBuf = "";
+  proc.stdout?.on("data", (chunk: Buffer | string) => {
+    stdoutBuf = (stdoutBuf + String(chunk)).slice(-4096);
+  });
+  proc.stderr?.on("data", (chunk: Buffer | string) => {
+    stderrBuf = (stderrBuf + String(chunk)).slice(-4096);
+  });
+
   let startupMs = 0;
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + 15_000;
   let healthy = false;
   while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(
+        `oap server exited prematurely (code=${proc.exitCode}) on ${baseURL}\nstderr: ${stderrBuf}\nstdout: ${stdoutBuf}`,
+      );
+    }
     if (await probeHealthOnce(port)) {
       startupMs = performance.now() - t0;
       healthy = true;
       break;
     }
-    await new Promise((r) => setTimeout(r, 2));
+    await new Promise((r) => setTimeout(r, 25));
   }
   if (!healthy) {
     proc.kill("SIGKILL");
-    throw new Error(`oap server failed to become healthy on ${baseURL}`);
+    throw new Error(
+      `oap server failed to become healthy on ${baseURL}\nstderr: ${stderrBuf}\nstdout: ${stdoutBuf}`,
+    );
   }
 
   const stop = async (): Promise<void> => {
@@ -179,10 +207,10 @@ async function attachStrictBrowserGuards(page: Page, allowedOrigin: string): Pro
     const url = route.request().url();
     if (!url.startsWith(allowedOrigin) && !url.startsWith("data:") && !url.startsWith("about:")) {
       guard.outboundUrls.push(url);
-      await route.abort();
+      await route.abort().catch(() => undefined);
       return;
     }
-    await route.continue();
+    await route.continue().catch(() => undefined);
   });
   return guard;
 }
@@ -586,12 +614,24 @@ test("7. offline stale-state preserves last known evidence and recovers on recon
       "Preserved evidence line before disconnect",
     );
 
-    // Restart server on the same port and SQLite state dir, then reconnect.
+    // Restart server on the same port and SQLite state dir, write a post-restart turn,
+    // and verify automatic SSE server.connected recovery (or manual Reconnect click) restores both.
     restarted = await startOAPServer({ port: srv.port, stateDir: srv.stateDir });
-    await page.getByTestId("reconnect-btn").click();
+    await apiPost(restarted.baseURL, `/api/v1/sessions/${sid}/turns`, {
+      delivery: "steer",
+      kind: "assistant",
+      content: "Recovered evidence line after reconnect",
+    });
+    const reconnectBtn = page.getByTestId("reconnect-btn");
+    if (await reconnectBtn.isVisible().catch(() => false)) {
+      await reconnectBtn.click().catch(() => undefined);
+    }
     await expect(page.getByTestId("stale-offline-banner")).toHaveCount(0);
     await expect(page.getByTestId("thread-stream")).toContainText(
       "Preserved evidence line before disconnect",
+    );
+    await expect(page.getByTestId("thread-stream")).toContainText(
+      "Recovered evidence line after reconnect",
     );
 
     // Note: intentionally stopping the backend triggers browser network fetch console error;
@@ -672,5 +712,392 @@ test("8. accessibility, reduced motion, forced colors, #fragment strip, and 390x
   } finally {
     await srv.stop();
     rmSync(srv.stateDir, { recursive: true, force: true });
+  }
+});
+
+test("9. desktop 1440x900: instant cached session switch preserving per-session drafts, Cmd+K palette, and Ctrl+S routing selector", async ({
+  page,
+}) => {
+  const srv = await startOAPServer();
+  try {
+    const sessA = await apiPost(srv.baseURL, "/api/v1/sessions", {
+      repo: "org/draft-alpha",
+      prompt: "Session Alpha task",
+      harness: "claude",
+      model: "claude-sonnet-4-6",
+      trust_mode: "native_local",
+    });
+    const sessB = await apiPost(srv.baseURL, "/api/v1/sessions", {
+      repo: "org/draft-beta",
+      prompt: "Session Beta task",
+      harness: "codex",
+      model: "gpt-5-codex",
+      trust_mode: "vault_sandbox",
+    });
+    const idA = String(sessA.id);
+    const idB = String(sessB.id);
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const guard = await attachStrictBrowserGuards(page, srv.baseURL);
+    await signInOperator(page, srv.baseURL);
+
+    // Select Alpha, type unsaved draft, switch to Beta, type different draft, switch back to Alpha -> instant draft preservation!
+    await page.locator(`[data-session-id="${idA}"]`).click();
+    const composer = page.getByLabel("Send message or steer active session");
+    await expect(page.getByTestId("thread-stream")).toContainText("Session Alpha task");
+    await composer.fill("Unsaved draft strictly for Alpha");
+
+    await page.locator(`[data-session-id="${idB}"]`).click();
+    await expect(page.getByTestId("thread-stream")).toContainText("Session Beta task");
+    await expect(composer).toHaveValue("");
+    await composer.fill("Unsaved draft strictly for Beta");
+
+    await page.locator(`[data-session-id="${idA}"]`).click();
+    await expect(composer).toHaveValue("Unsaved draft strictly for Alpha");
+    await expect(page.getByTestId("thread-stream")).toContainText("Session Alpha task");
+
+    // Open Cmd/Ctrl+K Command Palette and jump to Beta via fuzzy search.
+    await page.keyboard.press("Control+k");
+    await expect(page.getByTestId("command-palette")).toBeVisible();
+    await page.getByTestId("command-palette-input").fill("draft-beta");
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("session-header")).toContainText("org/draft-beta");
+    await expect(composer).toHaveValue("Unsaved draft strictly for Beta");
+
+    // Open Ctrl+S inline Model/Harness/Effort/Billing/Pace selector listing agy, claude, codex, pi, opencode, native.
+    await page.keyboard.press("Control+s");
+    const picker = page.getByTestId("routing-picker");
+    await expect(picker).toBeVisible();
+    for (const h of ["agy", "claude", "codex", "pi", "opencode", "native"]) {
+      await expect(picker.locator(`[data-routing-harness="${h}"]`)).toBeVisible();
+    }
+    await expect(page.getByTestId("routing-cache-warning")).toContainText("prompt cache");
+    await picker.locator('[data-routing-harness="agy"]').click();
+    await picker.locator('[data-routing-effort="xhigh"]').click();
+    await page.getByTestId("routing-picker-apply").click();
+    await expect(picker).toHaveCount(0);
+    await expect(page.getByTestId("harness-model-badge")).toContainText("agy");
+    await expect(page.getByTestId("harness-model-badge")).toContainText("xhigh");
+
+    await assertGuardsClean(page, guard);
+  } finally {
+    await srv.stop();
+    rmSync(srv.stateDir, { recursive: true, force: true });
+  }
+});
+
+test("10. desktop 1440x900: Enter steer vs Ctrl+Enter editable queued chips, Esc Esc interrupt, Shift+Tab Plan/Build, and fan-out", async ({
+  page,
+}) => {
+  const srv = await startOAPServer();
+  try {
+    await apiPost(srv.baseURL, "/api/v1/sessions", {
+      repo: "org/composer-craft",
+      prompt: "Initial craft turn",
+      harness: "native",
+      trust_mode: "native_local",
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const guard = await attachStrictBrowserGuards(page, srv.baseURL);
+    await signInOperator(page, srv.baseURL);
+
+    const composer = page.getByLabel("Send message or steer active session");
+    await expect(composer).toBeVisible();
+
+    // Shift+Tab toggles Build -> Plan and persists across reload!
+    await expect(page.getByTestId("composer-mode-toggle")).toHaveText("Build");
+    await composer.focus();
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.getByTestId("composer-mode-toggle")).toHaveText("Plan (Read-Only)");
+    await expect(page.getByTestId("interaction-mode-badge")).toContainText("Mode: Plan");
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("composer-mode-toggle")).toHaveText("Plan (Read-Only)");
+
+    // Enter sends Steer immediately.
+    const reloadedComposer = page.getByLabel("Send message or steer active session");
+    await reloadedComposer.fill("Immediate steer via Enter");
+    await reloadedComposer.press("Enter");
+    await expect(page.getByTestId("thread-stream")).toContainText("Immediate steer via Enter");
+
+    // Ctrl+Enter queues an editable chip above the composer.
+    await reloadedComposer.fill("Queued follow-up one");
+    await reloadedComposer.press("Control+Enter");
+    const queueStrip = page.getByTestId("queued-chips-strip");
+    await expect(queueStrip).toContainText("Queued follow-up one");
+
+    // Edit queued chip inline, then Steer now!
+    await queueStrip.getByRole("button", { name: "Edit" }).click();
+    const editInput = queueStrip.getByLabel("Edit queued turn");
+    await editInput.fill("Queued follow-up edited");
+    await queueStrip.getByRole("button", { name: "Save" }).click();
+    await expect(queueStrip).toContainText("Queued follow-up edited");
+
+    await queueStrip.getByRole("button", { name: "Steer now" }).click();
+    await expect(queueStrip).toHaveCount(0);
+    await expect(page.getByTestId("thread-stream")).toContainText("Queued follow-up edited");
+
+    // Esc Esc interrupts an active pending run cleanly (while idle craft sessions require a live engine).
+    const runSess = await apiPost(srv.baseURL, "/api/v1/sessions", {
+      kind: "run",
+      repo: "org/interrupt-run",
+      prompt: "Interruptible queued run",
+      harness: "exec",
+    });
+    const runID = String(runSess.id);
+    await page.locator(`[data-session-id="${runID}"]`).click();
+    await expect(page.getByTestId("session-header")).toContainText("org/interrupt-run");
+    await reloadedComposer.focus();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("esc-interrupt-hint")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("status-notice")).toContainText("Interrupted active turn");
+
+    // Multi-harness fan-out launches parallel arms linked into Benchmarks!
+    await reloadedComposer.fill("Compare claude and codex arms");
+    await page.getByTestId("toggle-fanout-btn").click();
+    await expect(page.getByTestId("fanout-picker")).toBeVisible();
+    await page.getByTestId("launch-fanout-btn").click();
+    await expect(page.getByTestId("status-notice")).toContainText("parallel fan-out arms");
+
+    await page.getByRole("tab", { name: "Benchmarks" }).click();
+    await expect(page.getByTestId("benchmarks-section")).toContainText("arm-1-claude");
+    await expect(page.getByTestId("benchmarks-section")).toContainText("arm-2-codex");
+
+    await assertGuardsClean(page, guard);
+  } finally {
+    await srv.stop();
+    rmSync(srv.stateDir, { recursive: true, force: true });
+  }
+});
+
+test("11. cross-client SSE serverRequest/resolved: approve in Phone context clears Desktop approval card instantly", async ({
+  browser,
+}) => {
+  const srv = await startOAPServer();
+  const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  let desktopPage: Page | null = null;
+  let phonePage: Page | null = null;
+  try {
+    const created = await apiPost(srv.baseURL, "/api/v1/sessions", {
+      repo: "org/cross-device-sync",
+      prompt: "Cross-device approval test",
+      harness: "native",
+      trust_mode: "vault_sandbox",
+    });
+    const sid = String(created.id);
+    const perm = await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/permissions`, {
+      tool_name: "release_publish",
+      summary: "Approve release from phone",
+    });
+    const pid = String(perm.id);
+
+    desktopPage = await desktopCtx.newPage();
+    phonePage = await phoneCtx.newPage();
+    const desktopGuard = await attachStrictBrowserGuards(desktopPage, srv.baseURL);
+    const phoneGuard = await attachStrictBrowserGuards(phonePage, srv.baseURL);
+
+    await signInOperator(desktopPage, srv.baseURL);
+    await signInOperator(phonePage, srv.baseURL);
+
+    const desktopCard = desktopPage.getByTestId(`permission-card-${pid}`);
+    const phoneCard = phonePage.getByTestId(`permission-card-${pid}`);
+    await expect(desktopCard).toBeVisible();
+    await expect(phoneCard).toBeVisible();
+
+    // Approve on Phone context -> Desktop context dismisses card automatically via SSE serverRequest/resolved!
+    await phoneCard.getByRole("button", { name: "Approve Tool" }).click();
+    await expect(phoneCard).toHaveCount(0);
+    await expect(desktopCard).toHaveCount(0, { timeout: 3000 });
+
+    await assertGuardsClean(desktopPage, desktopGuard);
+    await assertGuardsClean(phonePage, phoneGuard);
+  } finally {
+    await desktopPage?.unrouteAll({ behavior: "ignoreErrors" }).catch(() => undefined);
+    await phonePage?.unrouteAll({ behavior: "ignoreErrors" }).catch(() => undefined);
+    await srv.stop();
+    await desktopCtx.close().catch(() => undefined);
+    await phoneCtx.close().catch(() => undefined);
+    rmSync(srv.stateDir, { recursive: true, force: true });
+  }
+});
+
+test("12. Diff v2 (relocateDiffReviewComment, mark-reviewed, collapsible tree, Restack, Vim nav) and iPad 1024x768 remote PWA", async ({
+  page,
+}) => {
+  const srv = await startOAPServer();
+  const gitRepo = mkdtempSync(join(tmpdir(), "oap-e2e-restack-"));
+  const runGit = (dir: string, args: string[]): string =>
+    execFileSync("git", ["-C", dir, ...args], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTHOR_NAME: "E2E User",
+        GIT_AUTHOR_EMAIL: "e2e@example.com",
+        GIT_COMMITTER_NAME: "E2E User",
+        GIT_COMMITTER_EMAIL: "e2e@example.com",
+      },
+      encoding: "utf8",
+    }).trim();
+  try {
+    runGit(gitRepo, ["init", "-b", "main"]);
+    writeFileSync(join(gitRepo, "app.txt"), "base\n");
+    runGit(gitRepo, ["add", "."]);
+    runGit(gitRepo, ["commit", "-m", "base"]);
+    const baseSHA = runGit(gitRepo, ["rev-parse", "HEAD"]);
+
+    const created = await apiPost(srv.baseURL, "/api/v1/sessions", {
+      repo: gitRepo,
+      base_commit: baseSHA,
+      worktree_isolate: true,
+      prompt: "Upgrade diff workspace",
+      harness: "native",
+      trust_mode: "native_local",
+    });
+    const sid = String(created.id);
+    const wtAbs = join(gitRepo, String(created.worktree_path));
+    runGit(gitRepo, ["worktree", "add", "-b", "e2e-restack-wt", wtAbs, baseSHA]);
+    writeFileSync(join(wtAbs, "app.txt"), "step1\n");
+    runGit(wtAbs, ["add", "."]);
+    runGit(wtAbs, ["commit", "-m", "step 1"]);
+    writeFileSync(join(wtAbs, "app.txt"), "step2\n");
+    runGit(wtAbs, ["add", "."]);
+    runGit(wtAbs, ["commit", "-m", "step 2"]);
+
+    const patchV1 = [
+      "diff --git a/web/src/alpha.ts b/web/src/alpha.ts",
+      "--- a/web/src/alpha.ts",
+      "+++ b/web/src/alpha.ts",
+      "@@ -1,2 +1,3 @@",
+      " export const version = 1;",
+      "+export const guardToken = 'strict';",
+      " export const done = true;",
+      "diff --git a/web/tests/alpha.test.ts b/web/tests/alpha.test.ts",
+      "--- a/web/tests/alpha.test.ts",
+      "+++ b/web/tests/alpha.test.ts",
+      "@@ -1,1 +1,2 @@",
+      " test('ok', () => {});",
+      "+test('guard', () => {});",
+      "",
+    ].join("\n");
+
+    const patchV2Shifted = [
+      "diff --git a/web/src/alpha.ts b/web/src/alpha.ts",
+      "--- a/web/src/alpha.ts",
+      "+++ b/web/src/alpha.ts",
+      "@@ -1,2 +1,5 @@",
+      "+// added line 1",
+      "+// added line 2",
+      " export const version = 1;",
+      "+export const guardToken = 'strict';",
+      " export const done = true;",
+      "diff --git a/web/tests/alpha.test.ts b/web/tests/alpha.test.ts",
+      "--- a/web/tests/alpha.test.ts",
+      "+++ b/web/tests/alpha.test.ts",
+      "@@ -1,1 +1,3 @@",
+      " test('ok', () => {});",
+      "+test('guard', () => {});",
+      "+test('guard shifted', () => {});",
+      "",
+    ].join("\n");
+
+    await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/turns`, {
+      delivery: "steer",
+      kind: "assistant",
+      content: "First patch snapshot",
+      checkpoint: { patch: patchV1, verify_status: "passed" },
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const guard = await attachStrictBrowserGuards(page, srv.baseURL);
+    await signInOperator(page, srv.baseURL);
+
+    const diffPane = page.getByTestId("diff-workspace");
+    await expect(page.getByTestId("diff-file-tree")).toBeVisible();
+    // Pure-TS syntax highlighting tokens render with zero inline styles.
+    await expect(diffPane.locator(".tok-kw").first()).toBeVisible();
+
+    // Add inline review comment on line 2 (export const guardToken = 'strict';)
+    await page.getByLabel("Comment on web/src/alpha.ts new line 2").click();
+    await page.getByLabel("Review comment body").fill("Preserve strict guard token.");
+    await page.getByRole("button", { name: "Attach Comment" }).click();
+
+    // Refresh diff with shifted lines -> comment pin relocates automatically to line 4!
+    await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/turns`, {
+      delivery: "steer",
+      kind: "assistant",
+      content: "Shifted lines in alpha.ts",
+      checkpoint: { patch: patchV2Shifted, verify_status: "passed" },
+    });
+    await expect(page.getByTestId("relocated-comment-badge")).toContainText("relocated from L2");
+
+    // Mark file reviewed, toggle Hide tests, Single file vs All files, Tree collapse (b), Vim v split toggle, and Restack.
+    await page.locator('[data-mark-reviewed="web/src/alpha.ts"]').click();
+    await expect(diffPane.locator('[data-diff-file="web/src/alpha.ts"]')).toHaveAttribute(
+      "data-file-reviewed",
+      "true",
+    );
+
+    await page.getByTestId("toggle-hide-tests-btn").click();
+    await expect(diffPane.locator('[data-diff-file="web/tests/alpha.test.ts"]')).toHaveCount(0);
+    await page.getByTestId("toggle-hide-tests-btn").click();
+    await expect(diffPane.locator('[data-diff-file="web/tests/alpha.test.ts"]')).toBeVisible();
+
+    await page.locator('[data-diff-scroll="single"]').click();
+    await expect(diffPane.locator("article.diff-file")).toHaveCount(1);
+    await page.locator('[data-diff-scroll="all"]').click();
+    await expect(diffPane.locator("article.diff-file")).toHaveCount(2);
+
+    // Vim keys inside DiffWorkspace: 'b' toggles file tree, 'v' toggles split view.
+    await diffPane.focus();
+    await page.keyboard.press("b");
+    await expect(page.getByTestId("diff-file-tree")).toHaveCount(0);
+    await page.keyboard.press("b");
+    await expect(page.getByTestId("diff-file-tree")).toBeVisible();
+    await page.keyboard.press("v");
+    await expect(page.getByTestId("split-diff-table").first()).toBeVisible();
+
+    // Restack consolidates the isolated linked git worktree (2 -> 1) while leaving primary main untouched!
+    await page.getByTestId("restack-session-btn").click();
+    await expect(page.getByTestId("restack-status-banner")).toContainText("restacked");
+    expect(runGit(wtAbs, ["rev-list", "--count", `${baseSHA}..HEAD`])).toBe("1");
+    expect(runGit(gitRepo, ["rev-parse", "HEAD"])).toBe(baseSHA);
+
+    // iPad 1024x768 remote PWA verification: collapsible rail + Thread/Diff/Split toggle + zero horizontal overflow!
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await expect(page.getByTestId("tablet-rail-toggle")).toBeVisible();
+    await expect(page.getByTestId("tablet-pane-toggle")).toBeVisible();
+    await page.getByTestId("tablet-rail-toggle").click();
+    await expect(page.getByTestId("session-rail")).toBeVisible();
+    await page.getByTestId("tablet-rail-toggle").click();
+
+    for (const mode of ["thread", "diff", "split"] as const) {
+      await page.locator(`[data-tablet-pane="${mode}"]`).click();
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow, `horizontal overflow on iPad 1024x768 mode ${mode}`).toBeLessThanOrEqual(0);
+    }
+
+    // Pairing & Remote PWA section: default relay hint + direct #fragment paste parse.
+    await page.getByRole("tab", { name: "Pairing & Alerts" }).click();
+    await expect(page.getByTestId("pair-relay-input")).toHaveValue(
+      "https://pair.mattpjohnston.com",
+    );
+    await page.getByTestId("pair-invite-paste-input").fill(buildValidPairInviteHash());
+    await page.getByTestId("pair-invite-apply-btn").click();
+    await expect(page.getByTestId("parsed-pair-invite-card")).toContainText("e2e-host");
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+    ).toBeLessThanOrEqual(0);
+
+    await assertGuardsClean(page, guard);
+  } finally {
+    await srv.stop();
+    rmSync(srv.stateDir, { recursive: true, force: true });
+    rmSync(gitRepo, { recursive: true, force: true });
   }
 });

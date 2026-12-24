@@ -8,7 +8,14 @@ import type {
   UpsertScheduleRequest,
   WorkerRecord,
 } from "../api";
-import type { FragmentExtractResult, PairWasmLoadResult } from "../pair";
+import {
+  DEFAULT_PAIR_RELAY_URL,
+  formatSafeShellRelayArg,
+  parsePairInviteFragment,
+  type FragmentExtractResult,
+  type PairWasmLoadResult,
+  type ParsedPairInvite,
+} from "../pair";
 import { parseShellCommandArgs } from "../text";
 
 export interface FleetSectionProps {
@@ -363,8 +370,73 @@ export interface PairingSectionProps {
 export function PairingSection(props: PairingSectionProps) {
   const [subJSON, setSubJSON] = createSignal("");
   const [pushErr, setPushErr] = createSignal("");
+  const [relayOverride, setRelayOverride] = createSignal(DEFAULT_PAIR_RELAY_URL);
+  const [pastedInviteRaw, setPastedInviteRaw] = createSignal("");
+  const [pastedInvite, setPastedInvite] = createSignal<ParsedPairInvite | null>(null);
+  const [inviteErr, setInviteErr] = createSignal("");
+  const [copyNotice, setCopyNotice] = createSignal("");
   const browserPushSupported =
     typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window;
+
+  const activeInvite = () => pastedInvite() ?? props.fragmentResult.invite ?? null;
+
+  const parsePastedInvite = (ev: SubmitEvent): void => {
+    ev.preventDefault();
+    setInviteErr("");
+    const raw = pastedInviteRaw().trim();
+    if (!raw) {
+      setInviteErr("Paste a #pair-invite/1:... fragment or full invite URL.");
+      return;
+    }
+    const hashPart = raw.includes("#") ? raw.slice(raw.indexOf("#")) : raw;
+    const parsed = parsePairInviteFragment(hashPart);
+    if (!parsed) {
+      setInviteErr("Invalid pairing invite format. Expected pair-invite/1:<base64url>.");
+      return;
+    }
+    setPastedInvite(parsed);
+    setRelayOverride(parsed.relayUrl || DEFAULT_PAIR_RELAY_URL);
+    setPastedInviteRaw("");
+  };
+
+  const pairingCommand = (): string | null => {
+    const raw = relayOverride().trim() || DEFAULT_PAIR_RELAY_URL;
+    const quoted = formatSafeShellRelayArg(raw);
+    if (!quoted) {
+      return null;
+    }
+    return `oap pair --scope oap_operator --relay ${quoted}`;
+  };
+
+  const copyPairingCommand = (): void => {
+    const cmd = pairingCommand();
+    if (!cmd) {
+      setCopyNotice(
+        "Invalid relay URL — must be https:// (or http:// on localhost) without credentials or shell characters.",
+      );
+      return;
+    }
+    void navigator.clipboard
+      ?.writeText(cmd)
+      .then(() => setCopyNotice("Copied host pairing command"))
+      .catch(() => setCopyNotice(cmd));
+  };
+
+  const enableOneTapPush = async (): Promise<void> => {
+    setPushErr("");
+    if (typeof window !== "undefined" && "Notification" in window) {
+      try {
+        const perm = await Notification.requestPermission();
+        if (perm === "denied") {
+          setPushErr("Browser notification permission was denied.");
+          return;
+        }
+      } catch {
+        // Proceed to PushManager check.
+      }
+    }
+    await registerFromBrowser();
+  };
 
   const registerFromBrowser = async (): Promise<void> => {
     setPushErr("");
@@ -373,7 +445,21 @@ export function PairingSection(props: PairingSectionProps) {
       return;
     }
     try {
-      const reg = await navigator.serviceWorker.ready;
+      const existingReg = await navigator.serviceWorker.getRegistration();
+      if (!existingReg) {
+        setPushErr(
+          "No Service Worker is registered on this origin (requires HTTPS or localhost). Paste a PushSubscription JSON below instead.",
+        );
+        return;
+      }
+      const reg = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+      ]);
+      if (!reg) {
+        setPushErr("Timed out waiting for Service Worker activation.");
+        return;
+      }
       const existing = await reg.pushManager.getSubscription();
       if (!existing) {
         setPushErr(
@@ -424,33 +510,120 @@ export function PairingSection(props: PairingSectionProps) {
   return (
     <div class="secondary-shell" data-testid="pairing-section">
       <section class="section-box">
-        <h2 class="session-heading">Post-Quantum Pairing</h2>
+        <div class="rail-header-row">
+          <h2 class="session-heading">
+            Remote Server &amp; Post-Quantum Pairing (iPad / Phone PWA)
+          </h2>
+          <span class={`pill pill-mono ${activeInvite() ? "pill-ok" : ""}`}>
+            {activeInvite() ? "Invite loaded" : "Local loopback"}
+          </span>
+        </div>
         <p class="empty-note">
-          Pairing invite URL <span class="mono">#fragment</span> tokens are stripped synchronously
-          via <span class="mono">history.replaceState</span> before any network request occurs.
+          Pair your iPad or phone directly to a home server running{" "}
+          <span class="mono">oap server</span>. Invite <span class="mono">#fragment</span> tokens
+          are stripped synchronously via <span class="mono">history.replaceState</span> before any
+          network request occurs.
         </p>
-        <Show
-          when={props.fragmentResult.found}
-          fallback={<span class="pill">No invite fragment detected on load</span>}
-        >
-          <Show
-            when={props.fragmentResult.invite}
-            fallback={<span class="pill pill-danger">{props.fragmentResult.error}</span>}
-          >
-            {(inv) => (
-              <div class="meta-strip">
-                <span class="pill pill-ok">Invite extracted &amp; stripped</span>
-                <span class="pill pill-mono">Scope: {inv().scope}</span>
-                <span class="pill pill-mono">
-                  Host: {inv().hostLabel || inv().hostEid.slice(0, 12)}
-                </span>
-              </div>
-            )}
-          </Show>
+
+        <div class="form-grid">
+          <div class="field-group">
+            <label class="field-label" for="pair-relay-url-input">
+              Relay URL (default or self-hosted)
+            </label>
+            <input
+              id="pair-relay-url-input"
+              class="field-input mono"
+              type="url"
+              value={relayOverride()}
+              onInput={(ev) => setRelayOverride(ev.currentTarget.value)}
+              placeholder={DEFAULT_PAIR_RELAY_URL}
+              data-testid="pair-relay-input"
+            />
+          </div>
+          <div class="field-group">
+            <span class="field-label">Host Onboarding Command</span>
+            <div class="topbar-group">
+              <code class="pill pill-mono" data-testid="pair-cli-preview">
+                {pairingCommand() ?? "Invalid relay URL"}
+              </code>
+              <button
+                type="button"
+                class="btn btn-compact"
+                disabled={!pairingCommand()}
+                onClick={copyPairingCommand}
+                data-testid="copy-pair-cmd-btn"
+              >
+                Copy CLI
+              </button>
+            </div>
+          </div>
+        </div>
+        <Show when={copyNotice()}>
+          <span class="pill pill-ok">{copyNotice()}</span>
         </Show>
 
+        <Show
+          when={activeInvite()}
+          fallback={
+            <Show
+              when={props.fragmentResult.error}
+              fallback={<span class="pill">No invite fragment detected on load</span>}
+            >
+              <span class="pill pill-danger">{props.fragmentResult.error}</span>
+            </Show>
+          }
+        >
+          {(inv) => (
+            <div class="meta-strip" data-testid="parsed-pair-invite-card">
+              <span class="pill pill-ok">Invite extracted &amp; stripped</span>
+              <span class="pill pill-mono">Scope: {inv().scope}</span>
+              <span class="pill pill-mono">
+                Host: {inv().hostLabel || inv().hostEid.slice(0, 12)}
+              </span>
+              <span class="pill pill-mono">Relay: {inv().relayUrl}</span>
+              <Show when={inv().tailscaleUrl}>
+                <span class="pill pill-mono">Tailscale: {inv().tailscaleUrl}</span>
+              </Show>
+            </div>
+          )}
+        </Show>
+
+        <form class="field-group" onSubmit={parsePastedInvite}>
+          <label class="field-label" for="pair-invite-paste-input">
+            Paste QR Invite / #fragment Directly
+          </label>
+          <div class="topbar-group">
+            <input
+              id="pair-invite-paste-input"
+              class="field-input mono"
+              type="password"
+              autocomplete="off"
+              placeholder="#pair-invite/1:… or https://…/#pair-invite/1:…"
+              value={pastedInviteRaw()}
+              onInput={(ev) => setPastedInviteRaw(ev.currentTarget.value)}
+              data-testid="pair-invite-paste-input"
+            />
+            <button
+              type="submit"
+              class="btn btn-primary btn-compact"
+              disabled={!pastedInviteRaw().trim()}
+              data-testid="pair-invite-apply-btn"
+            >
+              Parse Invite
+            </button>
+          </div>
+          <Show when={inviteErr()}>
+            <span class="pill pill-danger">{inviteErr()}</span>
+          </Show>
+        </form>
+
         <div class="topbar-group">
-          <button type="button" class="btn btn-compact" onClick={() => void props.onLoadPairWasm()}>
+          <button
+            type="button"
+            class="btn btn-compact"
+            onClick={() => void props.onLoadPairWasm()}
+            data-testid="load-pair-wasm-btn"
+          >
             Check / Load pair-wasm Hook
           </button>
           <Show when={props.pairWasmState}>
@@ -462,7 +635,10 @@ export function PairingSection(props: PairingSectionProps) {
                   : cur.status;
               };
               return (
-                <span class={`pill pill-mono ${st().status === "ready" ? "pill-ok" : ""}`}>
+                <span
+                  class={`pill pill-mono ${st().status === "ready" ? "pill-ok" : ""}`}
+                  data-testid="pair-wasm-status"
+                >
                   pair-wasm: {info()}
                 </span>
               );
@@ -489,6 +665,14 @@ export function PairingSection(props: PairingSectionProps) {
 
         <Show when={props.canMutate}>
           <div class="topbar-group">
+            <button
+              type="button"
+              class="btn btn-primary btn-compact"
+              onClick={() => void enableOneTapPush()}
+              data-testid="enable-push-btn"
+            >
+              Enable Push Notifications
+            </button>
             <button
               type="button"
               class="btn btn-compact"

@@ -211,3 +211,55 @@ func TestFilterTurnOnlyPatchExcludesBaseDriftAndBuildsReviewGuide(t *testing.T) 
 		t.Fatalf("expected accurate hunk-scoped guide for internal/security/auth.go (+2/-1), got %+v", spoofGuide)
 	}
 }
+
+func TestFilterTurnOnlyPatchWithConflictsAndReviewOrdering(t *testing.T) {
+	t.Parallel()
+
+	if m, err := domain.ParseInteractionMode(""); err != nil || m != domain.InteractionModeBuild {
+		t.Fatalf("expected default build interaction mode, got %q err=%v", m, err)
+	}
+	if m, err := domain.ParseInteractionMode("plan"); err != nil || m != domain.InteractionModePlan {
+		t.Fatalf("expected plan interaction mode, got %q err=%v", m, err)
+	}
+	if _, err := domain.ParseInteractionMode("yolo"); err == nil {
+		t.Fatal("expected invalid interaction mode rejected")
+	}
+	if eff, err := domain.ParseEffortLevel("xhigh"); err != nil || eff != "xhigh" {
+		t.Fatalf("expected xhigh effort accepted, got %q err=%v", eff, err)
+	}
+	if _, err := domain.ParseEffortLevel("infinite"); err == nil {
+		t.Fatal("expected invalid effort rejected")
+	}
+
+	upstreamOnly := "diff --git a/docs/readme.md b/docs/readme.md\n--- a/docs/readme.md\n+++ b/docs/readme.md\n@@ -1,1 +1,2 @@\n title\n+upstream note\n"
+	conflictFile := "diff --git a/internal/security/guard.go b/internal/security/guard.go\n--- a/internal/security/guard.go\n+++ b/internal/security/guard.go\n@@ -1,1 +1,2 @@\n package security\n+func ResolvedConflict() {}\n"
+	testFile := "diff --git a/internal/control/sessions_test.go b/internal/control/sessions_test.go\n--- a/internal/control/sessions_test.go\n+++ b/internal/control/sessions_test.go\n@@ -1,1 +1,2 @@\n package control_test\n+func TestAdded() {}\n"
+	fullPatch := testFile + upstreamOnly + conflictFile
+
+	drift := map[string]bool{
+		"docs/readme.md":             true,
+		"internal/security/guard.go": true,
+	}
+	conflicts := map[string]bool{
+		"internal/security/guard.go": true,
+	}
+	filtered, excluded := domain.FilterTurnOnlyPatchWithConflicts(fullPatch, "", drift, conflicts)
+	if len(excluded) != 1 || excluded[0] != "docs/readme.md" {
+		t.Fatalf("expected only clean upstream docs/readme.md excluded, got %v", excluded)
+	}
+	if !strings.Contains(filtered, "ResolvedConflict") {
+		t.Fatalf("expected conflict-resolved file preserved in turn-only diff, got:\n%s", filtered)
+	}
+
+	guide := domain.BuildReviewGuide(filtered)
+	if len(guide) != 2 {
+		t.Fatalf("expected 2 guide items, got %+v", guide)
+	}
+	// Security files sort ahead of tests, and tests are visually muted.
+	if guide[0].FilePath != "internal/security/guard.go" || guide[0].Muted {
+		t.Fatalf("expected unmuted security file first, got %+v", guide[0])
+	}
+	if guide[1].FilePath != "internal/control/sessions_test.go" || !guide[1].Muted {
+		t.Fatalf("expected muted test file second, got %+v", guide[1])
+	}
+}
