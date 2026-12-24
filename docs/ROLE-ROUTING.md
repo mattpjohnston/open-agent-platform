@@ -81,15 +81,19 @@ When `oap.yaml` omits `routing:`, OAP uses built-in safe defaults covering `auth
 ## CLI and Control-Plane Endpoints
 
 - Inspect routing decisions without acquiring claims:
+
   ```bash
   oap routing check --mode chore --config oap.yaml --json
   oap routing check --role reviewer --exclude-family claude --json
   ```
+
 - Route local or remote runs:
+
   ```bash
   oap run --role chore --chore-mode --config oap.yaml --runner direct -- sh -c "echo ok"
   oap craft start --role author --review-role reviewer "Fix parser edge case"
   ```
+
 - Read-only control-plane inspection (accessible to both Viewer and Operator roles):
   - `GET /api/v1/routing/status` — active role routing policy, sanitized read-only Pace allowance snapshot, and active concurrent claims.
   - `GET /api/v1/system/status` — read-only companion CLI availability (`pace`, `baro`, `cede`), degrading cleanly to `"unavailable"` when binaries are absent.
