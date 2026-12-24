@@ -146,9 +146,10 @@ func (f ModelFamily) Valid() bool {
 }
 
 // InferModelFamily infers a canonical ModelFamily from harness, provider, and model hints.
-// Single-vendor CLI harnesses (claude, codex) always map to their fixed vendor family regardless
-// of ignored provider overrides. For multi-vendor harnesses, unrecognized model identifiers fall
-// through to provider and fail closed to ModelFamilyUnknown rather than inventing synthetic names.
+// Single-vendor CLI harnesses (claude, codex, agy) always map to their fixed vendor family
+// regardless of ignored provider overrides. For multi-vendor harnesses, unrecognized model
+// identifiers fall through to provider and fail closed to ModelFamilyUnknown rather than
+// inventing synthetic names.
 func InferModelFamily(harnessName, provider, model string) ModelFamily {
 	hLow := strings.ToLower(strings.TrimSpace(harnessName))
 	switch hLow {
@@ -156,6 +157,8 @@ func InferModelFamily(harnessName, provider, model string) ModelFamily {
 		return ModelFamilyClaude
 	case "codex":
 		return ModelFamilyOpenAI
+	case "agy":
+		return ModelFamilyGemini
 	}
 	if m := strings.TrimSpace(model); m != "" && !hasASCIIControlChars(m) {
 		parts := strings.Split(m, "/")
@@ -411,6 +414,21 @@ func DefaultRoleRoutingPolicy() RoleRoutingPolicy {
 						BillingSource:  "local_auth",
 					},
 					{
+						ID:             "author-agy-native",
+						Harness:        "agy",
+						ModelFamily:    ModelFamilyGemini,
+						PaceProviderID: "google_ultra",
+						TrustMode:      CraftTrustModeNativeLocal,
+						BillingSource:  "local_auth",
+					},
+					{
+						ID:            "author-opencode-native",
+						Harness:       "opencode",
+						ModelFamily:   ModelFamilyLocal,
+						TrustMode:     CraftTrustModeNativeLocal,
+						BillingSource: "local_auth",
+					},
+					{
 						ID:            "author-pi-native",
 						Harness:       "pi",
 						ModelFamily:   ModelFamilyLocal,
@@ -458,6 +476,14 @@ func DefaultRoleRoutingPolicy() RoleRoutingPolicy {
 						Harness:        "claude",
 						ModelFamily:    ModelFamilyClaude,
 						PaceProviderID: "claude_pro",
+						TrustMode:      CraftTrustModeNativeLocal,
+						BillingSource:  "local_auth",
+					},
+					{
+						ID:             "reviewer-agy-native",
+						Harness:        "agy",
+						ModelFamily:    ModelFamilyGemini,
+						PaceProviderID: "google_ultra",
 						TrustMode:      CraftTrustModeNativeLocal,
 						BillingSource:  "local_auth",
 					},
@@ -513,6 +539,14 @@ func DefaultRoleRoutingPolicy() RoleRoutingPolicy {
 						BillingSource:  "local_auth",
 					},
 					{
+						ID:             "planner-agy-native",
+						Harness:        "agy",
+						ModelFamily:    ModelFamilyGemini,
+						PaceProviderID: "google_ultra",
+						TrustMode:      CraftTrustModeNativeLocal,
+						BillingSource:  "local_auth",
+					},
+					{
 						ID:            "planner-native-anthropic",
 						Harness:       "native",
 						Provider:      "anthropic",
@@ -545,6 +579,14 @@ func DefaultRoleRoutingPolicy() RoleRoutingPolicy {
 						Harness:        "claude",
 						ModelFamily:    ModelFamilyClaude,
 						PaceProviderID: "claude_pro",
+						TrustMode:      CraftTrustModeNativeLocal,
+						BillingSource:  "local_auth",
+					},
+					{
+						ID:             "chore-agy-native",
+						Harness:        "agy",
+						ModelFamily:    ModelFamilyGemini,
+						PaceProviderID: "google_ultra",
 						TrustMode:      CraftTrustModeNativeLocal,
 						BillingSource:  "local_auth",
 					},

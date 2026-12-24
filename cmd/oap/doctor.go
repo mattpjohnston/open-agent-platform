@@ -18,7 +18,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/mattpjohnston/open-agent-platform/internal/craft"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/harness"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
@@ -93,6 +95,9 @@ func runDoctorCmd(cmd *cobra.Command, rootOpts *rootOptions, opts doctorOptions)
 	// 4. State directory / existing SQLite health
 	checks = append(checks, checkDoctorStateDir(ctx, opts.stateDir, backstop))
 
+	// 5. Craft harness readiness table (native, claude, codex, pi, agy, opencode, acp, exec)
+	checks = append(checks, checkDoctorHarnesses(ctx))
+
 	// 5. Optional oap.yaml proxy configuration validation (value-free)
 	if cfgPath := strings.TrimSpace(opts.configPath); cfgPath != "" {
 		checks = append(checks, checkDoctorProxyConfig(cfgPath))
@@ -143,12 +148,77 @@ func runDoctorCmd(cmd *cobra.Command, rootOpts *rootOptions, opts doctorOptions)
 			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", strings.ToUpper(c.Status), c.Name, detail)
 		}
 		_ = tw.Flush()
+		printDoctorHarnessTable(cmd.OutOrStdout(), report.Checks)
 	}
 
 	if !report.OK {
 		return exitError{code: 1}
 	}
 	return nil
+}
+
+func checkDoctorHarnesses(ctx context.Context) doctorCheck {
+	reg := craft.DefaultRegistry(nil)
+	adapters := reg.List()
+	infos := make([]harness.HarnessInfo, 0, len(adapters))
+	available := make([]string, 0, len(adapters))
+	missing := make([]string, 0, len(adapters))
+	for _, adapter := range adapters {
+		info, err := adapter.Detect(ctx)
+		if err != nil {
+			info = harness.HarnessInfo{Name: adapter.Name(), Available: false}
+		}
+		infos = append(infos, info)
+		if info.Available {
+			available = append(available, info.Name)
+		} else {
+			missing = append(missing, info.Name)
+		}
+	}
+	detail := fmt.Sprintf("%d/%d harnesses ready (%s)", len(available), len(infos), strings.Join(available, ", "))
+	hint := ""
+	if len(missing) > 0 {
+		hint = "optional BYO CLIs not installed on PATH: " + strings.Join(missing, ", ")
+	}
+	return doctorCheck{
+		Name:   "harnesses",
+		Status: "pass",
+		Detail: detail,
+		Hint:   hint,
+		Metadata: map[string]any{
+			"available": available,
+			"missing":   missing,
+			"harnesses": infos,
+		},
+	}
+}
+
+func printDoctorHarnessTable(out io.Writer, checks []doctorCheck) {
+	for _, c := range checks {
+		if c.Name != "harnesses" || c.Metadata == nil {
+			continue
+		}
+		infos, ok := c.Metadata["harnesses"].([]harness.HarnessInfo)
+		if !ok || len(infos) == 0 {
+			return
+		}
+		_, _ = fmt.Fprintln(out)
+		tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "HARNESS\tSTATUS\tPROTOCOLS\tBINARY")
+		for _, info := range infos {
+			st := "missing"
+			if info.Available {
+				st = "ready"
+			}
+			bin := info.BinaryPath
+			if bin == "" {
+				bin = "-"
+			}
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", info.Name, st, strings.Join(info.Protocols, ","), bin)
+		}
+		_ = tw.Flush()
+		return
+	}
 }
 
 func checkDoctorDocker(ctx context.Context, required bool) (doctorCheck, bool) {

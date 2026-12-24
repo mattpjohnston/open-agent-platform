@@ -11,35 +11,93 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 )
 
+const minKeepaliveExpectedSavingsUSD = 0.05
+
+// CacheKeepaliveDecision reports the break-even economic decision for a cache keepalive ping.
+type CacheKeepaliveDecision struct {
+	ShouldWarm      bool
+	RefreshCostUSD  float64
+	ExpectedSavings float64
+	Reason          string
+}
+
+// EvaluateCacheKeepalive decides whether warming cachedTokens on model is economically
+// net-positive (Pi/FreeHand break-even model: refresh cost < write-minus-read savings
+// and expected savings >= $0.05, accounting for cumulative pings already spent).
+func EvaluateCacheKeepalive(
+	model string,
+	cachedTokens int64,
+	cumulativeSpentUSD float64,
+	continuationProb float64,
+	overrides ...map[string]ModelCapabilities,
+) CacheKeepaliveDecision {
+	if cachedTokens <= 0 {
+		return CacheKeepaliveDecision{ShouldWarm: false, Reason: "no_cached_tokens"}
+	}
+	if continuationProb <= 0 {
+		continuationProb = 1.0
+	}
+	caps := LookupModelCapabilities(model, overrides...)
+	writeRate := caps.CacheWriteInputPer1M
+	readRate := caps.CachedInputPer1M
+	if writeRate <= readRate {
+		return CacheKeepaliveDecision{ShouldWarm: false, Reason: "no_write_premium"}
+	}
+	refreshCost := (float64(cachedTokens) * readRate) / 1_000_000.0
+	writeMinusRead := (float64(cachedTokens) * (writeRate - readRate)) / 1_000_000.0
+	if cumulativeSpentUSD+refreshCost >= writeMinusRead {
+		return CacheKeepaliveDecision{
+			ShouldWarm:      false,
+			RefreshCostUSD:  refreshCost,
+			ExpectedSavings: writeMinusRead - (cumulativeSpentUSD + refreshCost),
+			Reason:          "breakeven_exceeded",
+		}
+	}
+	expectedSavings := continuationProb*writeMinusRead - refreshCost
+	if expectedSavings < minKeepaliveExpectedSavingsUSD {
+		return CacheKeepaliveDecision{
+			ShouldWarm:      false,
+			RefreshCostUSD:  refreshCost,
+			ExpectedSavings: expectedSavings,
+			Reason:          "below_min_savings",
+		}
+	}
+	return CacheKeepaliveDecision{
+		ShouldWarm:      true,
+		RefreshCostUSD:  refreshCost,
+		ExpectedSavings: expectedSavings,
+		Reason:          "economically_positive",
+	}
+}
+
 // MeterState tracks live per-turn context, prompt-cache, cost, diff, and verify telemetry.
 type MeterState struct {
-	mu                sync.Mutex
-	turn              int
-	contextTokens     int64
-	contextWindow     int64
-	lastCachedTokens  int64
-	lastInputTokens   int64
-	totalCostUSD      float64
-	startedAt         time.Time
-	diffAdded         int
-	diffDeleted       int
-	verifyStatus      string
-	prevCachedReadTok int64
-	pricing           *proxy.PricingEstimator
-	emitEvent         func(domain.Event)
-	sessionID         string
-	lastActivity      time.Time
-	keepaliveStop     context.CancelFunc
-	keepaliveWG       sync.WaitGroup
+	mu                   sync.Mutex
+	turn                 int
+	contextTokens        int64
+	contextWindow        int64
+	lastCachedTokens     int64
+	lastCacheWriteTokens int64
+	lastInputTokens      int64
+	totalCostUSD         float64
+	startedAt            time.Time
+	diffAdded            int
+	diffDeleted          int
+	verifyStatus         string
+	prevCachedReadTok    int64
+	pricing              *proxy.PricingEstimator
+	modelOverrides       map[string]ModelCapabilities
+	emitEvent            func(domain.Event)
+	sessionID            string
+	lastActivity         time.Time
+	keepaliveStop        context.CancelFunc
+	keepaliveWG          sync.WaitGroup
 }
 
 // NewMeterState initializes live per-turn telemetry and cache observability tracking.
 func NewMeterState(sessionID string, contextWindow int, pricing *proxy.PricingEstimator, emit func(domain.Event)) *MeterState {
 	if contextWindow <= 0 {
 		contextWindow = defaultFrontierContextWindow
-	}
-	if pricing == nil {
-		pricing = &proxy.PricingEstimator{}
 	}
 	now := time.Now().UTC()
 	return &MeterState{
@@ -53,6 +111,43 @@ func NewMeterState(sessionID string, contextWindow int, pricing *proxy.PricingEs
 	}
 }
 
+func (m *MeterState) setModelOverrides(ov map[string]ModelCapabilities) {
+	m.mu.Lock()
+	m.modelOverrides = ov
+	m.mu.Unlock()
+}
+
+func (m *MeterState) setContextWindow(contextWindow int) {
+	if m == nil || contextWindow <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.contextWindow = int64(contextWindow)
+	m.mu.Unlock()
+}
+
+// InvalidateContextTokens clears cached provider input-token count immediately after
+// compaction or context_edit so FormatLine reflects the newly projected context size.
+func (m *MeterState) InvalidateContextTokens() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.contextTokens = 0
+	m.mu.Unlock()
+}
+
+// LastCachedTokens returns the most recently observed cached prefix token count
+// (cache read + cache write tokens), strictly excluding uncached input tokens.
+func (m *MeterState) LastCachedTokens() int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastCachedTokens + m.lastCacheWriteTokens
+}
+
 // RecordProviderUsage updates cost, context fill, and cache hit ratio and emits a
 // structured cache_miss event if prompt-cache hit ratio drops abruptly mid-session.
 func (m *MeterState) RecordProviderUsage(provider, model string, u ProviderUsage) float64 {
@@ -64,13 +159,21 @@ func (m *MeterState) RecordProviderUsage(provider, model string, u ProviderUsage
 		m.lastInputTokens = u.InputTokens
 	}
 	m.lastCachedTokens = u.CachedInputTokens
-	usd, _ := m.pricing.Estimate(provider, proxy.Usage{
-		InputTokens:           u.InputTokens,
-		CachedInputTokens:     u.CachedInputTokens,
-		CacheWriteInputTokens: u.CacheWriteInputTokens,
-		OutputTokens:          u.OutputTokens,
-		Model:                 model,
-	})
+	m.lastCacheWriteTokens = u.CacheWriteInputTokens
+
+	var usd float64
+	if m.pricing != nil {
+		est, _ := m.pricing.Estimate(provider, proxy.Usage{
+			InputTokens:           u.InputTokens,
+			CachedInputTokens:     u.CachedInputTokens,
+			CacheWriteInputTokens: u.CacheWriteInputTokens,
+			OutputTokens:          u.OutputTokens,
+			Model:                 model,
+		})
+		usd = est
+	} else {
+		usd = estimateCatalogCostUSD(LookupModelCapabilities(model, m.modelOverrides), u)
+	}
 	m.totalCostUSD += usd
 
 	prevCached := m.prevCachedReadTok
@@ -120,21 +223,26 @@ func (m *MeterState) EmitReasoningDrop(fromProvider, toProvider, toModel string,
 	})
 }
 
-// EmitCompactionCost records a structured compaction_cost event when assisted mode
-// compacts older history near the context threshold.
+// EmitCompactionCost records a structured compaction_cost event when assisted or emergency
+// overflow compaction compacts older history.
 func (m *MeterState) EmitCompactionCost(res CompactionResult) {
 	if !res.Applied || m == nil || m.emitEvent == nil {
 		return
+	}
+	trigger := res.Trigger
+	if trigger == "" {
+		trigger = "threshold"
 	}
 	m.emitEvent(domain.Event{
 		RunID:     m.sessionID,
 		Type:      "compaction_cost",
 		Timestamp: time.Now().UTC(),
-		Summary:   fmt.Sprintf("compacted %d entries (%d -> %d est tokens)", res.CompactedEntries, res.TokensBefore, res.TokensAfter),
+		Summary:   fmt.Sprintf("compacted %d entries (%d -> %d est tokens, trigger=%s)", res.CompactedEntries, res.TokensBefore, res.TokensAfter, trigger),
 		Metadata: map[string]string{
 			"compacted_entries": fmt.Sprintf("%d", res.CompactedEntries),
 			"tokens_before":     fmt.Sprintf("%d", res.TokensBefore),
 			"tokens_after":      fmt.Sprintf("%d", res.TokensAfter),
+			"trigger":           trigger,
 		},
 	})
 }
@@ -158,7 +266,7 @@ func (m *MeterState) UpdateVerifyStatus(status string) {
 	m.mu.Unlock()
 }
 
-// FormatLine renders the single-line resource meter appended at the tail of each observation:
+// FormatLine renders the single-line resource meter appended once per turn:
 // [oap] turn N | ctx X/Y (Z% cached) | $cost | elapsed | diff +A/-D | verify: <status>
 func (m *MeterState) FormatLine(fallbackCtxTokens int) string {
 	m.mu.Lock()

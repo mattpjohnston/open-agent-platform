@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +36,8 @@ const (
 	execInlineHeadBytes        = 16 * 1024
 	execInlineTailBytes        = 16 * 1024
 	execSpillMaxBytes          = 16 * 1024 * 1024
+	execSpillHeadBytes         = 3 * 1024 * 1024
+	execSpillTailBytes         = 13 * 1024 * 1024
 	execReadDefaultLimit       = 200
 	execReadMaxLines           = 2000
 	execMaxRPCFrameBytes       = 4 << 20
@@ -48,6 +52,7 @@ type ExecAgentConfig struct {
 	DefaultCmdTimeoutSeconds int
 	MaxCmdTimeoutSeconds     int
 	SpillDir                 string
+	SpillMaxBytes            int // optional cap for on-disk spill log (defaults to 16 MiB head+tail)
 	MCPSockPath              string
 	MCPBaseURL               string
 	PlaceholderToken         string
@@ -79,6 +84,9 @@ type ExecBashResult struct {
 	ExitCode          int    `json:"exit_code"`
 	Output            string `json:"output"`
 	TimedOut          bool   `json:"timed_out,omitempty"`
+	ShellExitedEarly  bool   `json:"shell_exited_early,omitempty"`
+	ShellExitMS       int64  `json:"shell_exit_ms,omitempty"`
+	ShellExitCode     int    `json:"shell_exit_code,omitempty"`
 	Truncated         bool   `json:"truncated,omitempty"`
 	TotalBytes        int    `json:"total_bytes"`
 	SpillPath         string `json:"spill_path,omitempty"`
@@ -95,9 +103,11 @@ type ExecReadParams struct {
 	Limit  int    `json:"limit,omitempty"`
 }
 
-// ExecReadResult reports bounded lines read from a confined workdir file.
+// ExecReadResult reports bounded lines read from a confined workdir file along with its
+// 4-hex Hashline v2 snapshot tag ([PATH#TAG]).
 type ExecReadResult struct {
 	Path       string `json:"path"`
+	Tag        string `json:"tag,omitempty"`
 	Content    string `json:"content"`
 	TotalLines int    `json:"total_lines"`
 	StartLine  int    `json:"start_line"`
@@ -241,6 +251,7 @@ type execAgentRuntime struct {
 	defaultTimeoutS  int
 	maxTimeoutS      int
 	spillDir         string
+	spillMaxBytes    int
 	tmpDir           string
 	mcpBinDir        string
 	mcpSock          string
@@ -248,6 +259,44 @@ type execAgentRuntime struct {
 	placeholder      string
 	backstop         *security.SecretBackstop
 	canary           *security.Canary
+	editStore        *hashlineStore
+	fileMu           sync.Mutex
+	fileLocks        map[string]*sync.Mutex
+}
+
+func (rt *execAgentRuntime) lockFiles(relPaths ...string) func() {
+	if len(relPaths) == 0 {
+		return func() {}
+	}
+	uniq := make([]string, 0, len(relPaths))
+	seen := make(map[string]bool, len(relPaths))
+	for _, p := range relPaths {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		uniq = append(uniq, p)
+	}
+	sort.Strings(uniq)
+	locks := make([]*sync.Mutex, 0, len(uniq))
+	rt.fileMu.Lock()
+	for _, p := range uniq {
+		mu, ok := rt.fileLocks[p]
+		if !ok {
+			mu = &sync.Mutex{}
+			rt.fileLocks[p] = mu
+		}
+		locks = append(locks, mu)
+	}
+	rt.fileMu.Unlock()
+	for _, mu := range locks {
+		mu.Lock()
+	}
+	return func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].Unlock()
+		}
+	}
 }
 
 func prepareExecAgentRuntime(cfg ExecAgentConfig) (*execAgentRuntime, func(), error) {
@@ -282,10 +331,25 @@ func prepareExecAgentRuntime(cfg ExecAgentConfig) (*execAgentRuntime, func(), er
 
 	spillDir := strings.TrimSpace(cfg.SpillDir)
 	if spillDir == "" {
-		spillDir = DefaultExecSpillDir
+		if info, lerr := os.Lstat(DefaultExecSpillDir); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				tmpSpill, terr := os.MkdirTemp("", "oap-out-*")
+				if terr != nil {
+					return nil, nil, security.InvalidInputError("exec-agent cannot prepare spill directory")
+				}
+				spillDir = tmpSpill
+			} else {
+				spillDir = DefaultExecSpillDir
+			}
+		} else {
+			spillDir = DefaultExecSpillDir
+		}
 	}
 	if err := os.MkdirAll(spillDir, 0o700); err != nil {
 		return nil, nil, security.InvalidInputError("exec-agent cannot prepare spill directory")
+	}
+	if sinfo, lerr := os.Lstat(spillDir); lerr != nil || sinfo.Mode()&os.ModeSymlink != 0 || !sinfo.IsDir() {
+		return nil, nil, security.InvalidInputError("exec-agent spill directory must not be a symlink")
 	}
 
 	backstop := cfg.Backstop
@@ -298,11 +362,16 @@ func prepareExecAgentRuntime(cfg ExecAgentConfig) (*execAgentRuntime, func(), er
 		return nil, nil, err
 	}
 
+	spillMax := cfg.SpillMaxBytes
+	if spillMax <= 0 {
+		spillMax = execSpillMaxBytes
+	}
 	return &execAgentRuntime{
 		canonicalWorkDir: canonWork,
 		defaultTimeoutS:  defS,
 		maxTimeoutS:      maxS,
 		spillDir:         spillDir,
+		spillMaxBytes:    spillMax,
 		tmpDir:           filepath.Dir(spillDir),
 		mcpBinDir:        mcpBinDir,
 		mcpSock:          strings.TrimSpace(cfg.MCPSockPath),
@@ -310,6 +379,8 @@ func prepareExecAgentRuntime(cfg ExecAgentConfig) (*execAgentRuntime, func(), er
 		placeholder:      strings.TrimSpace(cfg.PlaceholderToken),
 		backstop:         backstop,
 		canary:           cfg.Canary,
+		editStore:        newHashlineStore(),
+		fileLocks:        make(map[string]*sync.Mutex),
 	}, cleanupMCPBin, nil
 }
 
@@ -580,12 +651,24 @@ func (rt *execAgentRuntime) handleRequest(ctx context.Context, raw []byte) execR
 			return execRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &execRPCError{Code: -32602, Message: "invalid write params"}}
 		}
 		res, err = rt.execWrite(p)
+	case "edit":
+		var p ExecEditParams
+		if uerr := json.Unmarshal(req.Params, &p); uerr != nil {
+			return execRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &execRPCError{Code: -32602, Message: "invalid edit params"}}
+		}
+		res, err = rt.execEdit(p)
 	case "apply_patch":
 		var p ExecApplyPatchParams
 		if uerr := json.Unmarshal(req.Params, &p); uerr != nil {
 			return execRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &execRPCError{Code: -32602, Message: "invalid apply_patch params"}}
 		}
 		res, err = rt.execApplyPatch(p)
+	case "read_image":
+		var p ExecReadImageParams
+		if uerr := json.Unmarshal(req.Params, &p); uerr != nil {
+			return execRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &execRPCError{Code: -32602, Message: "invalid read_image params"}}
+		}
+		res, err = rt.execReadImage(p)
 	default:
 		return execRPCResponse{
 			JSONRPC: "2.0",
@@ -648,6 +731,26 @@ func sanitizeCallID(raw string) string {
 	return "call-" + hex.EncodeToString(buf[:])
 }
 
+func resolveBashShell() (shellBin string, shellArgs []string) {
+	if bashPath, err := exec.LookPath("bash"); err == nil && strings.TrimSpace(bashPath) != "" {
+		// Use --noprofile --norc -c so bashisms work without sourcing /etc/profile
+		// (which clobbers SanitizeExecAgentEnv PATH/oap-mcp) or untrusted repo .profile files.
+		return bashPath, []string{"--noprofile", "--norc", "-c"}
+	}
+	return "sh", []string{"-c"}
+}
+
+func exitCodeFromWaitErr(waitErr error) int {
+	if waitErr == nil {
+		return 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) && exitErr.ExitCode() >= 0 {
+		return exitErr.ExitCode()
+	}
+	return 1
+}
+
 func (rt *execAgentRuntime) execBash(ctx context.Context, p ExecBashParams) (ExecBashResult, error) {
 	if strings.TrimSpace(p.Command) == "" {
 		return ExecBashResult{}, security.InvalidInputError("bash command must not be empty")
@@ -685,14 +788,25 @@ func (rt *execAgentRuntime) execBash(ctx context.Context, p ExecBashParams) (Exe
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(effectiveS)*time.Second)
 	defer cancel()
 
-	capture := newBoundedSpillCapture(rt.spillDir, callID)
+	capture := newBoundedSpillCapture(rt.spillDir, callID, rt.spillMaxBytes)
 	defer capture.Close()
 
-	cmd := exec.CommandContext(runCtx, "sh", "-c", p.Command) //nolint:gosec // intentional sandboxed bash tool execution inside isolated workdir (2026-12-23)
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return ExecBashResult{}, security.PluginFailedError("bash tool failed to open output pipe")
+	}
+	defer func() { _ = pr.Close() }()
+
+	cmdCtx, cmdCancel := context.WithCancel(context.Background())
+	defer cmdCancel()
+
+	shellBin, shellArgs := resolveBashShell()
+	shellArgs = append(shellArgs, p.Command)
+	cmd := exec.CommandContext(cmdCtx, shellBin, shellArgs...) //nolint:gosec // intentional sandboxed bash tool execution inside isolated workdir (2026-12-24)
 	cmd.Dir = rt.canonicalWorkDir
 	cmd.Env = env
-	cmd.Stdout = capture
-	cmd.Stderr = capture
+	cmd.Stdout = pw
+	cmd.Stderr = pw
 	cmd.Cancel = func() error {
 		signalChildProcessGroup(cmd, syscall.SIGTERM)
 		return nil
@@ -702,32 +816,95 @@ func (rt *execAgentRuntime) execBash(ctx context.Context, p ExecBashParams) (Exe
 
 	started := time.Now()
 	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
 		return ExecBashResult{}, security.PluginFailedError("bash tool failed to start shell")
 	}
+	// Close parent's write end immediately so pipe EOF coincides with all child writers exiting.
+	_ = pw.Close()
 
-	waitErr := cmd.Wait()
-	timedOut := waitErr != nil && errors.Is(runCtx.Err(), context.DeadlineExceeded)
-	killChildProcessGroup(cmd)
-	durationMS := max(time.Since(started).Milliseconds(), 0)
+	copyDone := make(chan struct{})
+	go func() {
+		defer close(copyDone)
+		_, _ = io.Copy(capture, pr)
+	}()
 
-	exitCode := 0
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() >= 0 {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = 1
+	type waitRes struct {
+		err      error
+		exitedAt time.Time
+	}
+	waitCh := make(chan waitRes, 1)
+	go func() {
+		werr := cmd.Wait()
+		waitCh <- waitRes{err: werr, exitedAt: time.Now()}
+	}()
+
+	var (
+		waitErr          error
+		timedOut         bool
+		shellExitedEarly bool
+		shellExitMS      int64
+		shellExitCode    int
+	)
+
+	select {
+	case wr := <-waitCh:
+		waitErr = wr.err
+		shellExitCode = exitCodeFromWaitErr(wr.err)
+		// Shell process exited; wait for pipe EOF or timeout (detecting detached pipe holders!).
+		select {
+		case <-copyDone:
+		case <-runCtx.Done():
+			timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
+			shellExitedEarly = true
+			shellExitMS = max(wr.exitedAt.Sub(started).Milliseconds(), 0)
+			killChildProcessGroup(cmd)
+			_ = pr.Close()
+			<-copyDone
+		}
+	case <-runCtx.Done():
+		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
+		cmdCancel()
+		signalChildProcessGroup(cmd, syscall.SIGTERM)
+		select {
+		case wr := <-waitCh:
+			waitErr = wr.err
+		case <-time.After(250 * time.Millisecond):
+			killChildProcessGroup(cmd)
+			wr := <-waitCh
+			waitErr = wr.err
+		}
+		killChildProcessGroup(cmd)
+		select {
+		case <-copyDone:
+		case <-time.After(250 * time.Millisecond):
+			_ = pr.Close()
+			<-copyDone
 		}
 	}
-	if timedOut && exitCode == 0 {
-		exitCode = 124
+
+	durationMS := max(time.Since(started).Milliseconds(), 0)
+	exitCode := exitCodeFromWaitErr(waitErr)
+	if timedOut {
+		if exitCode == 0 {
+			exitCode = 124
+		}
 	}
 
 	outText, truncated, spillPath, totalBytes := capture.Finalize()
+	if shellExitedEarly && timedOut {
+		diag := fmt.Sprintf(
+			"\n[oap] shell exited after %.1fs (code %d) while background process held output pipes open; detach long-running jobs with: nohup CMD > LOG 2>&1 &",
+			float64(shellExitMS)/1000.0, shellExitCode,
+		)
+		outText += diag
+	}
 	return ExecBashResult{
 		ExitCode:          exitCode,
 		Output:            outText,
 		TimedOut:          timedOut,
+		ShellExitedEarly:  shellExitedEarly,
+		ShellExitMS:       shellExitMS,
+		ShellExitCode:     shellExitCode,
 		Truncated:         truncated,
 		TotalBytes:        totalBytes,
 		SpillPath:         spillPath,
@@ -738,24 +915,49 @@ func (rt *execAgentRuntime) execBash(ctx context.Context, p ExecBashParams) (Exe
 }
 
 type boundedSpillCapture struct {
-	mu           sync.Mutex
-	spillDir     string
-	callID       string
-	head         []byte
-	tail         []byte
-	totalBytes   int
-	spilledBytes int
-	spillPath    string
-	spillFile    *os.File
-	spilled      bool
-	closed       bool
+	mu              sync.Mutex
+	spillDir        string
+	callID          string
+	spillMaxBytes   int
+	spillHeadBytes  int
+	spillTailBytes  int
+	head            []byte
+	tail            []byte
+	totalBytes      int
+	spilledBytes    int
+	spillPath       string
+	spillFile       *os.File
+	spillOverflowed bool
+	tailFiles       [2]*os.File
+	tailPaths       [2]string
+	tailCurIdx      int
+	tailCurLen      int
+	tailPrevLen     int
+	spilled         bool
+	closed          bool
 }
 
-func newBoundedSpillCapture(spillDir, callID string) *boundedSpillCapture {
+func newBoundedSpillCapture(spillDir, callID string, spillMax int) *boundedSpillCapture {
+	if spillMax <= 0 {
+		spillMax = execSpillMaxBytes
+	}
+	headB := execSpillHeadBytes
+	tailB := execSpillTailBytes
+	if spillMax != execSpillMaxBytes {
+		headB = max((spillMax*3)/16, 1024)
+		tailB = max(spillMax-headB, 1024)
+		if headB+tailB > spillMax && spillMax >= 2048 {
+			headB = spillMax / 4
+			tailB = spillMax - headB
+		}
+	}
 	return &boundedSpillCapture{
-		spillDir: spillDir,
-		callID:   callID,
-		head:     make([]byte, 0, 4096),
+		spillDir:       spillDir,
+		callID:         callID,
+		spillMaxBytes:  spillMax,
+		spillHeadBytes: headB,
+		spillTailBytes: tailB,
+		head:           make([]byte, 0, 4096),
 	}
 }
 
@@ -803,26 +1005,173 @@ func (c *boundedSpillCapture) openSpillFileLocked() {
 	if err := os.MkdirAll(c.spillDir, 0o700); err != nil {
 		return
 	}
-	path := filepath.Join(c.spillDir, c.callID+".log")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) //nolint:gosec // sanitized callID under private spillDir (2026-12-23)
+	if info, err := os.Lstat(c.spillDir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	root, err := os.OpenRoot(c.spillDir)
+	if err != nil {
+		return
+	}
+	defer func() { _ = root.Close() }()
+	name := c.callID + ".log"
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return
 	}
 	c.spillFile = f
-	c.spillPath = path
+	c.spillPath = filepath.Join(c.spillDir, name)
+}
+
+func (c *boundedSpillCapture) ensureTailFileLocked(idx int) *os.File {
+	if c.tailFiles[idx] != nil {
+		return c.tailFiles[idx]
+	}
+	if info, err := os.Lstat(c.spillDir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	f, err := os.CreateTemp(c.spillDir, fmt.Sprintf(".%s.tail.%d.*", c.callID, idx))
+	if err != nil {
+		return nil
+	}
+	c.tailFiles[idx] = f
+	c.tailPaths[idx] = f.Name()
+	return f
+}
+
+func (c *boundedSpillCapture) writeRollingTailLocked(chunk []byte) {
+	if c.spillTailBytes <= 0 || len(chunk) == 0 {
+		return
+	}
+	// If single chunk >= spillTailBytes, only its last spillTailBytes matter.
+	if len(chunk) >= c.spillTailBytes {
+		chunk = chunk[len(chunk)-c.spillTailBytes:]
+		c.tailPrevLen = 0
+		f := c.ensureTailFileLocked(c.tailCurIdx)
+		if f == nil {
+			return
+		}
+		_ = f.Truncate(0)
+		c.tailCurLen = 0
+		_, _ = f.Seek(0, io.SeekStart)
+		if n, err := f.Write(chunk); err == nil {
+			c.tailCurLen = n
+		}
+		return
+	}
+	rem := chunk
+	for len(rem) > 0 {
+		if c.tailCurLen >= c.spillTailBytes {
+			// Rotate active tail file so tailPrev holds the previous full window and tailCur resets.
+			c.tailPrevLen = c.tailCurLen
+			c.tailCurIdx = 1 - c.tailCurIdx
+			c.tailCurLen = 0
+			f := c.ensureTailFileLocked(c.tailCurIdx)
+			if f == nil {
+				return
+			}
+			_ = f.Truncate(0)
+			_, _ = f.Seek(0, io.SeekStart)
+		}
+		f := c.ensureTailFileLocked(c.tailCurIdx)
+		if f == nil {
+			return
+		}
+		space := c.spillTailBytes - c.tailCurLen
+		take := min(len(rem), space)
+		if n, err := f.Write(rem[:take]); err == nil {
+			c.tailCurLen += n
+		}
+		rem = rem[take:]
+	}
 }
 
 func (c *boundedSpillCapture) writeSpillLocked(chunk []byte) {
-	if c.spillFile == nil || c.spilledBytes >= execSpillMaxBytes {
+	if c.spillFile == nil || len(chunk) == 0 {
 		return
 	}
-	rem := execSpillMaxBytes - c.spilledBytes
-	toWrite := chunk
-	if len(toWrite) > rem {
-		toWrite = toWrite[:rem]
+	if !c.spillOverflowed {
+		if c.spilledBytes+len(chunk) <= c.spillMaxBytes {
+			if n, err := c.spillFile.Write(chunk); err == nil {
+				c.spilledBytes += n
+			}
+			return
+		}
+		// Transition cleanly to head + rolling tail mode so final traceback is never lost!
+		c.spillOverflowed = true
+		keepTailFromExisting := min(c.spilledBytes, c.spillTailBytes)
+		if keepTailFromExisting > 0 {
+			startOff := int64(c.spilledBytes - keepTailFromExisting)
+			if _, err := c.spillFile.Seek(startOff, io.SeekStart); err == nil {
+				buf := make([]byte, 32*1024)
+				rem := keepTailFromExisting
+				for rem > 0 {
+					n, rerr := c.spillFile.Read(buf[:min(len(buf), rem)])
+					if n > 0 {
+						c.writeRollingTailLocked(buf[:n])
+						rem -= n
+					}
+					if rerr != nil {
+						break
+					}
+				}
+			}
+		}
+		if c.spilledBytes > c.spillHeadBytes {
+			_ = c.spillFile.Truncate(int64(c.spillHeadBytes))
+			_, _ = c.spillFile.Seek(int64(c.spillHeadBytes), io.SeekStart)
+			c.spilledBytes = c.spillHeadBytes
+		} else {
+			_, _ = c.spillFile.Seek(int64(c.spilledBytes), io.SeekStart)
+		}
+		// Also top up head bytes if existing file had fewer than spillHeadBytes before this huge chunk.
+		if c.spilledBytes < c.spillHeadBytes {
+			needHead := min(c.spillHeadBytes-c.spilledBytes, len(chunk))
+			if n, err := c.spillFile.Write(chunk[:needHead]); err == nil {
+				c.spilledBytes += n
+			}
+		}
 	}
-	if n, err := c.spillFile.Write(toWrite); err == nil {
-		c.spilledBytes += n
+	c.writeRollingTailLocked(chunk)
+}
+
+func (c *boundedSpillCapture) finalizeOverflowSpillLocked() {
+	if !c.spillOverflowed || c.spillFile == nil {
+		return
+	}
+	prevIdx := 1 - c.tailCurIdx
+	totalTailAvail := c.tailPrevLen + c.tailCurLen
+	takeTail := min(totalTailAvail, c.spillTailBytes)
+	omitted := max(c.totalBytes-c.spilledBytes-takeTail, 0)
+	_, _ = c.spillFile.Seek(int64(c.spilledBytes), io.SeekStart)
+	_, _ = fmt.Fprintf(c.spillFile, "\n... [oap: spill log truncated %d bytes of %d total; keeping head + final tail] ...\n",
+		omitted, c.totalBytes)
+
+	fromPrev := max(takeTail-c.tailCurLen, 0)
+	if fromPrev > 0 && c.tailFiles[prevIdx] != nil {
+		startOff := int64(c.tailPrevLen - fromPrev)
+		if _, err := c.tailFiles[prevIdx].Seek(startOff, io.SeekStart); err == nil {
+			_, _ = io.CopyN(c.spillFile, c.tailFiles[prevIdx], int64(fromPrev))
+		}
+	}
+	if c.tailCurLen > 0 && c.tailFiles[c.tailCurIdx] != nil {
+		fromCur := min(c.tailCurLen, takeTail)
+		startOff := int64(c.tailCurLen - fromCur)
+		if _, err := c.tailFiles[c.tailCurIdx].Seek(startOff, io.SeekStart); err == nil {
+			_, _ = io.CopyN(c.spillFile, c.tailFiles[c.tailCurIdx], int64(fromCur))
+		}
+	}
+}
+
+func (c *boundedSpillCapture) cleanupTailFilesLocked() {
+	for i := range c.tailFiles {
+		if c.tailFiles[i] != nil {
+			_ = c.tailFiles[i].Close()
+			c.tailFiles[i] = nil
+		}
+		if c.tailPaths[i] != "" {
+			_ = os.Remove(c.tailPaths[i])
+			c.tailPaths[i] = ""
+		}
 	}
 }
 
@@ -843,9 +1192,11 @@ func (c *boundedSpillCapture) Finalize() (output string, truncated bool, spillPa
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.spillFile != nil {
+		c.finalizeOverflowSpillLocked()
 		_ = c.spillFile.Close()
 		c.spillFile = nil
 	}
+	c.cleanupTailFilesLocked()
 	c.closed = true
 	if !c.spilled {
 		return string(c.head), false, "", c.totalBytes
@@ -863,6 +1214,7 @@ func (c *boundedSpillCapture) Close() {
 		_ = c.spillFile.Close()
 		c.spillFile = nil
 	}
+	c.cleanupTailFilesLocked()
 	c.closed = true
 }
 
@@ -937,8 +1289,57 @@ func resolveConfinedPath(canonicalWorkDir, relPath string, allowMissingLeaf, for
 		if verr := security.VerifyPathWithinRoot(canonicalWorkDir, cleanRel); verr != nil {
 			return "", "", verr
 		}
+		absTarget := filepath.Join(canonicalWorkDir, filepath.FromSlash(cleanRel))
+		resolved, rerr := filepath.EvalSymlinks(absTarget)
+		if rerr != nil {
+			return "", "", security.PathDeniedError("target path does not exist inside workdir")
+		}
+		relResolved, relErr := filepath.Rel(canonicalWorkDir, resolved)
+		if relErr != nil || relResolved == ".." || strings.HasPrefix(relResolved, ".."+string(filepath.Separator)) {
+			return "", "", security.SymlinkBlockedError("symlink_escape")
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(relResolved), "/") {
+			if strings.EqualFold(seg, ".mcp.json") {
+				return "", "", security.MCPDeniedError(".mcp.json is forbidden")
+			}
+			if forbidGit && strings.EqualFold(seg, ".git") {
+				return "", "", security.PathDeniedError("access to .git is forbidden")
+			}
+		}
+		return resolved, cleanRel, nil
 	}
 	return filepath.Join(canonicalWorkDir, filepath.FromSlash(cleanRel)), cleanRel, nil
+}
+
+func readConfinedRegularFile(absPath string, maxBytes int) ([]byte, error) {
+	info, err := os.Stat(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, os.ErrNotExist
+		}
+		return nil, security.PathDeniedError("cannot stat target file inside workdir")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, security.PathDeniedError("target must be a regular file inside workdir")
+	}
+	f, err := os.Open(absPath) //nolint:gosec // regular file strictly confined inside canonicalWorkDir (2026-12-24)
+	if err != nil {
+		return nil, security.PathDeniedError("cannot open target file")
+	}
+	defer func() { _ = f.Close() }()
+	// Re-check opened fd to close TOCTOU window against FIFO swaps.
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() {
+		return nil, security.PathDeniedError("target must be a regular file inside workdir")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	if err != nil {
+		return nil, security.PathDeniedError("cannot read target file")
+	}
+	if len(raw) > maxBytes {
+		return nil, security.InvalidInputError("target file exceeds size limit")
+	}
+	return raw, nil
 }
 
 func (rt *execAgentRuntime) execRead(p ExecReadParams) (ExecReadResult, error) {
@@ -946,28 +1347,16 @@ func (rt *execAgentRuntime) execRead(p ExecReadParams) (ExecReadResult, error) {
 	if err != nil {
 		return ExecReadResult{}, err
 	}
-	info, err := os.Stat(absPath)
-	if err != nil || info.IsDir() {
-		return ExecReadResult{}, security.PathDeniedError("read target must be a regular file inside workdir")
-	}
-	f, err := os.Open(absPath) //nolint:gosec // path strictly confined inside canonicalWorkDir (2026-12-23)
+	raw, err := readConfinedRegularFile(absPath, execSpillMaxBytes)
 	if err != nil {
-		return ExecReadResult{}, security.PathDeniedError("cannot open target file")
-	}
-	defer func() { _ = f.Close() }()
-
-	raw, err := io.ReadAll(io.LimitReader(f, execSpillMaxBytes+1))
-	if err != nil {
-		return ExecReadResult{}, security.PathDeniedError("cannot read target file")
-	}
-	if len(raw) > execSpillMaxBytes {
-		return ExecReadResult{}, security.InvalidInputError("read target exceeds size limit")
+		if os.IsNotExist(err) {
+			return ExecReadResult{}, security.PathDeniedError("read target must be a regular file inside workdir")
+		}
+		return ExecReadResult{}, err
 	}
 
-	lines := strings.Split(string(raw), "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
+	tag := ComputeHashlineTag(raw)
+	lines, _, _ := decodeFileForEdit(raw)
 	total := len(lines)
 	offset := p.Offset
 	if offset < 1 {
@@ -981,8 +1370,10 @@ func (rt *execAgentRuntime) execRead(p ExecReadParams) (ExecReadResult, error) {
 		limit = execReadMaxLines
 	}
 	if offset > total {
+		rt.editStore.recordRead(cleanRel, tag, lines, 0, -1)
 		return ExecReadResult{
 			Path:       cleanRel,
+			Tag:        tag,
 			Content:    "",
 			TotalLines: total,
 			StartLine:  offset,
@@ -1002,13 +1393,41 @@ func (rt *execAgentRuntime) execRead(p ExecReadParams) (ExecReadResult, error) {
 		b.WriteString(lineText)
 		lastIncluded = i + 1
 	}
+	rt.editStore.recordRead(cleanRel, tag, lines, offset, lastIncluded)
 	return ExecReadResult{
 		Path:       cleanRel,
+		Tag:        tag,
 		Content:    b.String(),
 		TotalLines: total,
 		StartLine:  offset,
 		EndLine:    lastIncluded,
 		Truncated:  truncated,
+	}, nil
+}
+
+func (rt *execAgentRuntime) execReadImage(p ExecReadImageParams) (ExecReadImageResult, error) {
+	absPath, cleanRel, err := resolveConfinedPath(rt.canonicalWorkDir, p.Path, false, false)
+	if err != nil {
+		return ExecReadImageResult{}, err
+	}
+	raw, err := readConfinedRegularFile(absPath, maxConfinedImageBytes)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ExecReadImageResult{}, security.PathDeniedError("image target must be a regular file inside workdir")
+		}
+		return ExecReadImageResult{}, err
+	}
+	mediaType, w, h, verr := ValidateImageFraming(raw)
+	if verr != nil {
+		return ExecReadImageResult{}, verr
+	}
+	return ExecReadImageResult{
+		Path:       cleanRel,
+		MediaType:  mediaType,
+		DataBase64: base64.StdEncoding.EncodeToString(raw),
+		SizeBytes:  len(raw),
+		Width:      w,
+		Height:     h,
 	}, nil
 }
 
@@ -1054,13 +1473,23 @@ func (rt *execAgentRuntime) execWrite(p ExecWriteParams) (ExecWriteResult, error
 	if len(p.Content) > execSpillMaxBytes {
 		return ExecWriteResult{}, security.InvalidInputError("write content exceeds size limit")
 	}
-	cleanRel, err := atomicWriteConfinedFile(rt.canonicalWorkDir, p.Path, []byte(p.Content))
+	_, cleanRel, err := resolveConfinedPath(rt.canonicalWorkDir, p.Path, true, true)
 	if err != nil {
 		return ExecWriteResult{}, err
 	}
+	unlock := rt.lockFiles(cleanRel)
+	defer unlock()
+
+	data := []byte(p.Content)
+	cleanRel, err = atomicWriteConfinedFile(rt.canonicalWorkDir, cleanRel, data)
+	if err != nil {
+		return ExecWriteResult{}, err
+	}
+	lines, _, _ := decodeFileForEdit(data)
+	rt.editStore.recordFullSeen(cleanRel, ComputeHashlineTag(data), lines)
 	return ExecWriteResult{
 		Path:         cleanRel,
-		BytesWritten: len(p.Content),
+		BytesWritten: len(data),
 	}, nil
 }
 
@@ -1088,15 +1517,36 @@ func (rt *execAgentRuntime) execApplyPatch(p ExecApplyPatchParams) (ExecApplyPat
 	}
 
 	type stagedMutation struct {
-		relPath  string
-		absPath  string
-		deleteOp bool
-		content  []byte
-		hunks    int
+		relPath   string
+		absPath   string
+		deleteOp  bool
+		isCreate  bool
+		prevTag   string
+		content   []byte
+		lines     []string
+		endings   []string
+		meta      fileEncodingMeta
+		seenLines map[int]bool
+		hunks     int
 	}
-	staged := make([]stagedMutation, 0, len(filePatches))
+	lockPaths := make([]string, 0, len(filePatches))
+	for _, fp := range filePatches {
+		targetRaw := fp.newPath
+		if fp.newPath == "/dev/null" {
+			targetRaw = fp.oldPath
+		}
+		if _, rel, perr := resolveConfinedPath(rt.canonicalWorkDir, targetRaw, true, true); perr == nil {
+			lockPaths = append(lockPaths, rel)
+		}
+	}
+	unlock := rt.lockFiles(lockPaths...)
+	defer unlock()
 
-	// Validate every file path and apply all hunks in memory before mutating disk.
+	stagedByPath := make(map[string]*stagedMutation, len(filePatches))
+	stagedOrder := make([]string, 0, len(filePatches))
+
+	// Validate every file path and apply all hunks in memory before mutating disk,
+	// chaining multiple patch sections targeting the same file onto staged content.
 	for _, fp := range filePatches {
 		isCreate := fp.oldPath == "/dev/null"
 		isDelete := fp.newPath == "/dev/null"
@@ -1117,40 +1567,88 @@ func (rt *execAgentRuntime) execApplyPatch(p ExecApplyPatchParams) (ExecApplyPat
 			}
 		}
 
-		var origLines []string
-		hasTrailingNL := true
-		if !isCreate {
-			raw, rerr := os.ReadFile(absPath) //nolint:gosec // path strictly confined inside canonicalWorkDir (2026-12-23)
-			if rerr != nil {
-				return ExecApplyPatchResult{}, security.PathDeniedError("patch target file does not exist")
+		var (
+			origLines []string
+			origEnds  []string
+			prevTag   string
+			baseSeen  map[int]bool
+			meta      = fileEncodingMeta{dominantEnding: "\n", hasTrailingNL: true}
+		)
+		prevStage := stagedByPath[cleanRel]
+		switch {
+		case prevStage != nil:
+			if isCreate && !prevStage.deleteOp {
+				return ExecApplyPatchResult{}, security.InvalidInputError("patch attempts to recreate an existing staged file")
 			}
-			origLines, hasTrailingNL = splitFileLines(string(raw))
+			if !isCreate && prevStage.deleteOp {
+				return ExecApplyPatchResult{}, security.PathDeniedError("patch target file was deleted by an earlier section")
+			}
+			if !isCreate {
+				origLines = prevStage.lines
+				origEnds = prevStage.endings
+				meta = prevStage.meta
+				baseSeen = prevStage.seenLines
+			}
+		case !isCreate:
+			raw, rerr := readConfinedRegularFile(absPath, execSpillMaxBytes)
+			if rerr != nil {
+				if os.IsNotExist(rerr) {
+					return ExecApplyPatchResult{}, security.PathDeniedError("patch target file does not exist")
+				}
+				return ExecApplyPatchResult{}, rerr
+			}
+			prevTag = ComputeHashlineTag(raw)
+			origLines, origEnds, meta = decodeFileForEdit(raw)
+			if snap, _ := rt.editStore.lookup(cleanRel, prevTag); snap != nil {
+				baseSeen = snap.seenLines
+			}
 		}
 
-		nextLines, nextTrailingNL, aerr := applyHunksToLines(origLines, hasTrailingNL, fp.hunks)
+		nextLines, nextEnds, nextMeta, spanEdits, aerr := applyHunksWithFallback(origLines, origEnds, meta, fp.hunks)
 		if aerr != nil {
 			return ExecApplyPatchResult{}, aerr
 		}
 		var joined []byte
 		if len(nextLines) > 0 {
-			text := strings.Join(nextLines, "\n")
-			if nextTrailingNL {
-				text += "\n"
-			}
-			joined = []byte(text)
+			joined = encodeFileAfterEdit(nextLines, nextEnds, nextMeta)
 		}
-		staged = append(staged, stagedMutation{
-			relPath:  cleanRel,
-			absPath:  absPath,
-			deleteOp: isDelete,
-			content:  joined,
-			hunks:    len(fp.hunks),
-		})
+		if len(joined) > execSpillMaxBytes {
+			return ExecApplyPatchResult{}, security.InvalidInputError("patched file exceeds size limit")
+		}
+		var nextSeen map[int]bool
+		if isCreate {
+			nextSeen = make(map[int]bool, len(nextLines))
+			for ln := 1; ln <= len(nextLines); ln++ {
+				nextSeen[ln] = true
+			}
+		} else {
+			nextSeen = propagateSeenLines(baseSeen, len(nextLines), spanEdits)
+		}
+		totalHunks := len(fp.hunks)
+		if prevStage == nil {
+			stagedOrder = append(stagedOrder, cleanRel)
+		} else {
+			totalHunks += prevStage.hunks
+		}
+		stagedByPath[cleanRel] = &stagedMutation{
+			relPath:   cleanRel,
+			absPath:   absPath,
+			deleteOp:  isDelete,
+			isCreate:  isCreate,
+			prevTag:   prevTag,
+			content:   joined,
+			lines:     nextLines,
+			endings:   nextEnds,
+			meta:      nextMeta,
+			seenLines: nextSeen,
+			hunks:     totalHunks,
+		}
 	}
 
-	patched := make([]string, 0, len(staged))
+	patched := make([]string, 0, len(stagedOrder))
 	totalHunks := 0
-	for _, m := range staged {
+	for _, rel := range stagedOrder {
+		m := stagedByPath[rel]
 		if m.deleteOp {
 			if err := os.Remove(m.absPath); err != nil {
 				return ExecApplyPatchResult{}, security.PathDeniedError("cannot delete patched file")
@@ -1159,6 +1657,8 @@ func (rt *execAgentRuntime) execApplyPatch(p ExecApplyPatchParams) (ExecApplyPat
 			if _, err := atomicWriteConfinedFile(rt.canonicalWorkDir, m.relPath, m.content); err != nil {
 				return ExecApplyPatchResult{}, err
 			}
+			newTag := ComputeHashlineTag(m.content)
+			rt.editStore.commitSnapshot(m.relPath, newTag, m.lines, m.seenLines)
 		}
 		patched = append(patched, m.relPath)
 		totalHunks += m.hunks
@@ -1332,27 +1832,121 @@ func parseUnifiedDiff(patchText string) ([]parsedFilePatch, error) {
 	return files, nil
 }
 
-func applyHunksToLines(orig []string, origTrailingNL bool, hunks []parsedPatchHunk) ([]string, bool, error) {
+func matchHunkAtOffset(orig []string, start int, h parsedPatchHunk, fuzzy bool) bool {
+	cursor := start
+	for _, hl := range h.lines {
+		if strings.HasPrefix(hl, `\ `) {
+			continue
+		}
+		op := hl[0]
+		body := hl[1:]
+		if op == ' ' || op == '-' {
+			if cursor >= len(orig) {
+				return false
+			}
+			if fuzzy {
+				if normalizeLineForFuzzy(orig[cursor]) != normalizeLineForFuzzy(body) {
+					return false
+				}
+			} else if orig[cursor] != body {
+				return false
+			}
+			cursor++
+		}
+	}
+	return true
+}
+
+func locateHunkStart(orig []string, minCursor int, h parsedPatchHunk) (startIdx int, fuzzy bool, ok bool) {
+	if h.oldStart == 0 && h.oldCount == 0 {
+		if minCursor == 0 {
+			return 0, false, true
+		}
+		return minCursor, false, true
+	}
+	preferred := h.oldStart - 1
+	if preferred >= minCursor && preferred <= len(orig) && matchHunkAtOffset(orig, preferred, h, false) {
+		return preferred, false, true
+	}
+	// Exact offset search across [minCursor..len(orig)] preferring closest offset to preferred.
+	var exactMatches []int
+	for cand := minCursor; cand <= len(orig); cand++ {
+		if matchHunkAtOffset(orig, cand, h, false) {
+			exactMatches = append(exactMatches, cand)
+		}
+	}
+	if len(exactMatches) == 1 {
+		return exactMatches[0], false, true
+	}
+	if len(exactMatches) > 1 {
+		best := exactMatches[0]
+		bestDist := absInt(best - preferred)
+		tie := false
+		for _, cand := range exactMatches[1:] {
+			d := absInt(cand - preferred)
+			if d < bestDist {
+				best = cand
+				bestDist = d
+				tie = false
+			} else if d == bestDist {
+				tie = true
+			}
+		}
+		if !tie {
+			return best, false, true
+		}
+		return 0, false, false
+	}
+	// Fuzzy line-widening fallback (whitespace/smart-quote/dash normalization) requiring a unique match.
+	var fuzzyMatches []int
+	for cand := minCursor; cand <= len(orig); cand++ {
+		if matchHunkAtOffset(orig, cand, h, true) {
+			fuzzyMatches = append(fuzzyMatches, cand)
+		}
+	}
+	if len(fuzzyMatches) == 1 {
+		return fuzzyMatches[0], true, true
+	}
+	return 0, false, false
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func applyHunksWithFallback(orig, origEnds []string, meta fileEncodingMeta, hunks []parsedPatchHunk) ([]string, []string, fileEncodingMeta, []lineSpanEdit, error) {
 	out := make([]string, 0, len(orig)+16)
+	outEnds := make([]string, 0, len(orig)+16)
+	var spanEdits []lineSpanEdit
 	cursor := 0
-	trailingNL := origTrailingNL
 
 	for _, h := range hunks {
-		startIdx := h.oldStart - 1
-		if h.oldStart == 0 && h.oldCount == 0 {
-			startIdx = 0
-		}
-		if startIdx < cursor || startIdx > len(orig) {
-			return nil, false, security.InvalidInputError("patch hunk line offset out of bounds")
+		startIdx, _, ok := locateHunkStart(orig, cursor, h)
+		if !ok || startIdx < cursor || startIdx > len(orig) {
+			return nil, nil, meta, nil, security.InvalidInputError("patch context or deletion line mismatch")
 		}
 		out = append(out, orig[cursor:startIdx]...)
+		outEnds = append(outEnds, origEnds[cursor:startIdx]...)
 		cursor = startIdx
 
+		localEnd := meta.dominantEnding
+		if cursor < len(origEnds) && origEnds[cursor] != "" {
+			localEnd = origEnds[cursor]
+		}
+
+		hunkStart := cursor
+		hunkRepStart := len(out)
 		lastOp := byte(0)
 		for _, hl := range h.lines {
 			if strings.HasPrefix(hl, `\ `) {
 				if lastOp == '+' {
-					trailingNL = false
+					meta.hasTrailingNL = false
+					if len(outEnds) > 0 {
+						outEnds[len(outEnds)-1] = ""
+					}
 				}
 				continue
 			}
@@ -1360,27 +1954,39 @@ func applyHunksToLines(orig []string, origTrailingNL bool, hunks []parsedPatchHu
 			body := hl[1:]
 			switch op {
 			case ' ':
-				if cursor >= len(orig) || orig[cursor] != body {
-					return nil, false, security.InvalidInputError("patch context line mismatch")
+				// Preserve exact original line bytes & line ending on untouched context lines!
+				out = append(out, orig[cursor])
+				end := localEnd
+				if cursor < len(origEnds) {
+					end = origEnds[cursor]
 				}
-				out = append(out, body)
+				outEnds = append(outEnds, end)
 				cursor++
 				lastOp = ' '
 			case '-':
-				if cursor >= len(orig) || orig[cursor] != body {
-					return nil, false, security.InvalidInputError("patch deletion line mismatch")
+				if cursor < len(origEnds) && origEnds[cursor] != "" {
+					localEnd = origEnds[cursor]
 				}
 				cursor++
 				lastOp = '-'
 			case '+':
 				out = append(out, body)
-				trailingNL = true
+				outEnds = append(outEnds, localEnd)
+				if cursor == len(orig) {
+					meta.hasTrailingNL = true
+				}
 				lastOp = '+'
 			}
 		}
+		spanEdits = append(spanEdits, lineSpanEdit{
+			startLine: hunkStart,
+			endLine:   cursor,
+			repLines:  append([]string(nil), out[hunkRepStart:]...),
+		})
 	}
 	out = append(out, orig[cursor:]...)
-	return out, trailingNL, nil
+	outEnds = append(outEnds, origEnds[cursor:]...)
+	return out, outEnds, meta, spanEdits, nil
 }
 
 // ExecServer is the host-side Unix domain socket listener that accepts a reverse
@@ -1728,6 +2334,65 @@ func (c *ExecClient) Write(ctx context.Context, p ExecWriteParams) (ExecWriteRes
 	var res ExecWriteResult
 	_, err := c.call(ctx, "write", p, &res)
 	return res, err
+}
+
+// Edit executes a workdir-confined Hashline v2 or Pi-style multi-edit fallback inside oap-execd,
+// scanning any returned diagnostics through Canary and SecretBackstop.
+func (c *ExecClient) Edit(ctx context.Context, p ExecEditParams) (ExecEditResult, error) {
+	var res ExecEditResult
+	redacted, err := c.call(ctx, "edit", p, &res)
+	if err != nil {
+		return ExecEditResult{}, err
+	}
+	if c.canary != nil {
+		if cerr := c.canary.Scan([]byte(res.Diagnostics)); cerr != nil {
+			return ExecEditResult{}, cerr
+		}
+	}
+	if redacted || c.backstop.HasSecret([]byte(res.Diagnostics)) {
+		res.Diagnostics = redactSecretLines(res.Diagnostics, c.backstop)
+		res.Redacted = true
+	}
+	return res, nil
+}
+
+// ReadImage reads a workdir-confined, binary-framing-verified PNG/JPEG/WebP image from oap-execd
+// and enforces Canary + SecretBackstop + host-side binary framing validation before returning.
+func (c *ExecClient) ReadImage(ctx context.Context, p ExecReadImageParams) (ExecReadImageResult, error) {
+	var res ExecReadImageResult
+	redacted, err := c.call(ctx, "read_image", p, &res)
+	if err != nil {
+		return ExecReadImageResult{}, err
+	}
+	if redacted {
+		return ExecReadImageResult{}, security.SecretBlockedError("exec_read_image", "image rpc response contained secret pattern")
+	}
+	raw, derr := base64.StdEncoding.DecodeString(res.DataBase64)
+	if derr != nil {
+		return ExecReadImageResult{}, security.UpstreamFailedError("exec-agent returned malformed image base64")
+	}
+	if c.canary != nil {
+		if cerr := c.canary.Scan(raw); cerr != nil {
+			return ExecReadImageResult{}, cerr
+		}
+	}
+	if c.backstop != nil {
+		if berr := c.backstop.Check(raw); berr != nil {
+			return ExecReadImageResult{}, berr
+		}
+		if berr := c.backstop.Check([]byte(res.Path)); berr != nil {
+			return ExecReadImageResult{}, berr
+		}
+	}
+	mediaType, w, h, verr := ValidateImageFraming(raw)
+	if verr != nil {
+		return ExecReadImageResult{}, verr
+	}
+	res.MediaType = mediaType
+	res.Width = w
+	res.Height = h
+	res.SizeBytes = len(raw)
+	return res, nil
 }
 
 // ApplyPatch executes a workdir-confined unified diff patch inside oap-execd (assisted profile).

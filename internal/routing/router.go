@@ -106,6 +106,18 @@ func NewAvailabilityChecker(configuredProviders map[string]bool, harnessCheck fu
 			}
 			_, err := exec.LookPath("pi")
 			return err == nil
+		case "agy":
+			if harnessCheck != nil {
+				return true
+			}
+			_, err := exec.LookPath("agy")
+			return err == nil
+		case "opencode":
+			if harnessCheck != nil {
+				return true
+			}
+			_, err := exec.LookPath("opencode")
+			return err == nil
 		case "acp":
 			if harnessCheck != nil {
 				return true

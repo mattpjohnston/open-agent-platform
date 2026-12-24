@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os/exec"
 	"strings"
 	"sync"
@@ -31,7 +32,7 @@ type acpCandidate struct {
 var defaultACPCandidates = []acpCandidate{
 	{bin: "opencode", argv: []string{"opencode", "acp"}},
 	{bin: "copilot", argv: []string{"copilot", "--acp"}},
-	{bin: "agy", argv: []string{"agy", "acp"}},
+	{bin: "agy", argv: []string{"agy", "acp", "--process-per-session"}},
 	{bin: "freehand", argv: []string{"freehand", "acp"}},
 }
 
@@ -73,6 +74,75 @@ func BuildACPArgv(cfg CraftOpenConfig) ([]string, error) {
 	return nil, security.InvalidInputError("no acp agent binary found in PATH (install opencode, copilot, agy, or freehand)")
 }
 
+// AgyCraftHarness is a first-class named BYO CraftHarness driving Google Antigravity
+// (`agy acp --process-per-session`) over strict ACP JSON-RPC 2.0 with Mode A local auth
+// (never reading or proxying OAuth credentials) and full Mode B sandbox support.
+type AgyCraftHarness struct{}
+
+// Name returns "agy".
+func (h *AgyCraftHarness) Name() string { return "agy" }
+
+// Detect probes PATH for the local agy binary.
+func (h *AgyCraftHarness) Detect(_ context.Context) (HarnessInfo, error) {
+	binPath, err := exec.LookPath("agy")
+	return HarnessInfo{
+		Name:              h.Name(),
+		Available:         err == nil,
+		BinaryPath:        binPath,
+		SupportsResume:    true,
+		SupportsSteer:     true,
+		SupportsInterrupt: true,
+		Protocols:         []string{"acp-jsonrpc-2.0", "agy-process-per-session"},
+	}, nil
+}
+
+// BuildAgyArgv constructs the safe agy ACP command line (`agy acp --process-per-session`).
+func BuildAgyArgv(cfg CraftOpenConfig) []string {
+	if len(cfg.Command) > 0 {
+		return append([]string(nil), cfg.Command...)
+	}
+	return []string{"agy", "acp", "--process-per-session"}
+}
+
+// Open launches `agy acp --process-per-session` over ACP JSON-RPC 2.0.
+func (h *AgyCraftHarness) Open(ctx context.Context, cfg CraftOpenConfig) (CraftSessionHandle, error) {
+	return openACPCraftSession(ctx, h.Name(), BuildAgyArgv(cfg), cfg)
+}
+
+// OpenCodeCraftHarness is a first-class named BYO CraftHarness driving OpenCode
+// (`opencode acp`) over strict ACP JSON-RPC 2.0.
+type OpenCodeCraftHarness struct{}
+
+// Name returns "opencode".
+func (h *OpenCodeCraftHarness) Name() string { return "opencode" }
+
+// Detect probes PATH for the local opencode binary.
+func (h *OpenCodeCraftHarness) Detect(_ context.Context) (HarnessInfo, error) {
+	binPath, err := exec.LookPath("opencode")
+	return HarnessInfo{
+		Name:              h.Name(),
+		Available:         err == nil,
+		BinaryPath:        binPath,
+		SupportsResume:    true,
+		SupportsSteer:     true,
+		SupportsInterrupt: true,
+		Protocols:         []string{"acp-jsonrpc-2.0", "opencode-acp"},
+	}, nil
+}
+
+// BuildOpenCodeArgv constructs the safe opencode ACP command line (`opencode acp`).
+func BuildOpenCodeArgv(cfg CraftOpenConfig) []string {
+	if len(cfg.Command) > 0 {
+		return append([]string(nil), cfg.Command...)
+	}
+	return []string{"opencode", "acp"}
+}
+
+// Open launches `opencode acp` over ACP JSON-RPC 2.0.
+func (h *OpenCodeCraftHarness) Open(ctx context.Context, cfg CraftOpenConfig) (CraftSessionHandle, error) {
+	return openACPCraftSession(ctx, h.Name(), BuildOpenCodeArgv(cfg), cfg)
+}
+
 // Open launches an ACP agent, performs initialize + session/load (or session/new) with
 // real cwd, and mediates permissions and _meta.steering over stdio JSON-RPC 2.0.
 func (h *ACPCraftHarness) Open(ctx context.Context, cfg CraftOpenConfig) (CraftSessionHandle, error) {
@@ -80,8 +150,12 @@ func (h *ACPCraftHarness) Open(ctx context.Context, cfg CraftOpenConfig) (CraftS
 	if err != nil {
 		return nil, err
 	}
+	return openACPCraftSession(ctx, h.Name(), argv, cfg)
+}
+
+func openACPCraftSession(ctx context.Context, harnessName string, argv []string, cfg CraftOpenConfig) (CraftSessionHandle, error) {
 	extraEnv := []string{"OAP_TRUST_MODE=" + string(cfg.Mode)}
-	cp, err := startCraftProcess(h.Name(), cfg, argv, extraEnv)
+	cp, err := startCraftProcess(harnessName, cfg, argv, extraEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +204,10 @@ func (h *ACPCraftHarness) Open(ctx context.Context, cfg CraftOpenConfig) (CraftS
 	s.steeringSupported = steerCap
 	cwd := resolveACPCwd(cfg.WorkDir, cfg.Instance)
 
-	var sessionID string
+	var (
+		sessionID    string
+		sessionRawJS json.RawMessage
+	)
 	if resumeID := strings.TrimSpace(cfg.ResumeSessionID); resumeID != "" && loadCap {
 		loadResp, lerr := s.callRPC(hsCtx, "session/load", map[string]any{
 			"sessionId":  resumeID,
@@ -146,6 +223,7 @@ func (h *ACPCraftHarness) Open(ctx context.Context, cfg CraftOpenConfig) (CraftS
 			return nil, serr
 		}
 		sessionID = resumeID
+		sessionRawJS = loadResp.Result
 	} else {
 		newResp, nerr := s.callRPC(hsCtx, "session/new", map[string]any{
 			"cwd":        cwd,
@@ -165,13 +243,77 @@ func (h *ACPCraftHarness) Open(ctx context.Context, cfg CraftOpenConfig) (CraftS
 			return nil, security.PluginFailedError("acp session/new missing sessionId")
 		}
 		sessionID = strings.TrimSpace(newRes.SessionID)
+		sessionRawJS = newResp.Result
 	}
 	if serr := cp.sess.scanSecurity([]byte(sessionID)); serr != nil {
 		_ = s.Close(context.Background())
 		return nil, serr
 	}
+
+	// Never silently ignore --model on ACP / agy / opencode sessions (which could violate
+	// cross-family review guarantees): negotiate via ACP session/set_model and fail closed
+	// if the agent does not support or confirm the requested model!
+	if reqModel := strings.TrimSpace(cfg.Model); reqModel != "" {
+		if err := applyACPModelSelection(hsCtx, s, cp.sess, sessionID, reqModel, sessionRawJS); err != nil {
+			_ = s.Close(context.Background())
+			return nil, err
+		}
+	}
+
 	s.turns.setNativeSessionID(sessionID)
 	return s, nil
+}
+
+func applyACPModelSelection(
+	ctx context.Context,
+	s *acpCraftSession,
+	sess *Session,
+	sessionID, reqModel string,
+	sessionResult json.RawMessage,
+) error {
+	var initModels struct {
+		Models *struct {
+			CurrentModelID string `json:"currentModelId"`
+		} `json:"models"`
+		ModelID string `json:"modelId"`
+	}
+	if len(sessionResult) > 0 && json.Unmarshal(sessionResult, &initModels) == nil {
+		cur := strings.TrimSpace(initModels.ModelID)
+		if initModels.Models != nil && strings.TrimSpace(initModels.Models.CurrentModelID) != "" {
+			cur = strings.TrimSpace(initModels.Models.CurrentModelID)
+		}
+		if cur != "" && strings.EqualFold(cur, reqModel) {
+			return nil
+		}
+	}
+	resp, err := s.callRPC(ctx, "session/set_model", map[string]any{
+		"sessionId": sessionID,
+		"modelId":   reqModel,
+	})
+	if err != nil {
+		if errors.Is(err, security.ErrCanaryLeak) || errors.Is(err, security.ErrSecretDetected) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return security.InvalidInputError("acp harness does not support requested --model selection")
+	}
+	if serr := scanDecodedJSONSecurity(sess, resp.Result); serr != nil {
+		return serr
+	}
+	var setRes struct {
+		CurrentModelID string `json:"currentModelId"`
+		ModelID        string `json:"modelId"`
+	}
+	if len(resp.Result) > 0 && json.Unmarshal(resp.Result, &setRes) == nil {
+		got := strings.TrimSpace(setRes.CurrentModelID)
+		if got == "" {
+			got = strings.TrimSpace(setRes.ModelID)
+		}
+		if got != "" && !strings.EqualFold(got, reqModel) {
+			return security.InvalidInputError("acp harness did not switch to requested --model")
+		}
+	}
+	return nil
 }
 
 type acpCraftSession struct {

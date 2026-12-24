@@ -979,3 +979,81 @@ func TestM8DBStatusAndDoctorMissingOperationalColumns(t *testing.T) {
 		t.Fatalf("expected state_dir check in doctor output, got %+v", docRep.Checks)
 	}
 }
+
+func TestM10DoctorHarnessReadinessTableAndNamedAgyOpenCode(t *testing.T) {
+	fakeBin := t.TempDir()
+	for _, name := range []string{"agy", "opencode"} {
+		if err := os.WriteFile(filepath.Join(fakeBin, name), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	stateDir := filepath.Join(t.TempDir(), "state")
+
+	// 1. JSON output exposes all registered Craft harnesses including agy & opencode as ready.
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--json", "doctor", "--state-dir", stateDir}, &out, &errOut); code != 0 {
+		t.Fatalf("doctor --json failed: code=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("decode doctor json: %v\n%s", err, out.String())
+	}
+	var harnessChk *doctorCheck
+	for i := range rep.Checks {
+		if rep.Checks[i].Name == "harnesses" {
+			harnessChk = &rep.Checks[i]
+			break
+		}
+	}
+	if harnessChk == nil || harnessChk.Status != "pass" || harnessChk.Metadata == nil {
+		t.Fatalf("expected passing harnesses check with metadata, got %+v", rep.Checks)
+	}
+	rawInfos, err := json.Marshal(harnessChk.Metadata["harnesses"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var infos []struct {
+		Name       string   `json:"name"`
+		Available  bool     `json:"available"`
+		BinaryPath string   `json:"binary_path"`
+		Protocols  []string `json:"protocols"`
+	}
+	if err := json.Unmarshal(rawInfos, &infos); err != nil {
+		t.Fatalf("decode harnesses metadata: %v", err)
+	}
+	byName := make(map[string]struct {
+		avail bool
+		bin   string
+	})
+	for _, info := range infos {
+		byName[info.Name] = struct {
+			avail bool
+			bin   string
+		}{avail: info.Available, bin: info.BinaryPath}
+	}
+	for _, want := range []string{"native", "claude", "codex", "pi", "agy", "opencode", "acp", "exec"} {
+		if _, ok := byName[want]; !ok {
+			t.Fatalf("doctor harnesses table missing %q: %+v", want, infos)
+		}
+	}
+	for _, named := range []string{"agy", "opencode"} {
+		got := byName[named]
+		if !got.avail || got.bin != filepath.Join(fakeBin, named) {
+			t.Fatalf("expected %s ready at %s, got %+v", named, filepath.Join(fakeBin, named), got)
+		}
+	}
+
+	// 2. Human table renders HARNESS readiness section clearly.
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"doctor", "--state-dir", stateDir}, &out, &errOut); code != 0 {
+		t.Fatalf("doctor human output failed: code=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	human := out.String()
+	for _, want := range []string{"HARNESS", "native", "agy", "opencode", "acp-jsonrpc-2.0", "ready"} {
+		if !strings.Contains(human, want) {
+			t.Fatalf("expected human doctor output to contain %q:\n%s", want, human)
+		}
+	}
+}

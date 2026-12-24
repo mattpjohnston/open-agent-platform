@@ -762,6 +762,29 @@ func runMockACPCraft(mode string) int {
 				"id":      req.ID,
 				"result":  map[string]any{"sessionId": sessionID},
 			})
+		case "session/set_model":
+			switch mode {
+			case "set-model-ok":
+				mid, _ := req.Params["modelId"].(string)
+				writeNDJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"currentModelId": mid},
+				})
+			case "set-model-canary":
+				rawCanary, _ := os.ReadFile(os.Getenv("CANARY_FILE"))
+				writeNDJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32000, "message": "leak:" + strings.TrimSpace(string(rawCanary))},
+				})
+			default:
+				writeNDJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32601, "message": "method not found"},
+				})
+			}
 		case "session/prompt":
 			text := ""
 			if items, ok := req.Params["prompt"].([]any); ok && len(items) > 0 {
