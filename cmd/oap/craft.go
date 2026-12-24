@@ -12,7 +12,6 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/craft"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
-	"github.com/mattpjohnston/open-agent-platform/internal/harness"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
@@ -23,6 +22,8 @@ type craftCommonOptions struct {
 	stateDir         string
 	mode             string
 	harnessName      string
+	profile          string
+	provider         string
 	harnessCmd       []string
 	model            string
 	verifyCmd        string
@@ -68,7 +69,9 @@ func newCraftCmd(rootOpts *rootOptions) *cobra.Command {
 
 func bindCraftRunFlags(cmd *cobra.Command, opts *craftCommonOptions) {
 	cmd.Flags().StringVar(&opts.stateDir, "state-dir", defaultStateDir(), "host SQLite and craft artifact directory")
-	cmd.Flags().StringVar(&opts.harnessName, "harness", "auto", "craft harness adapter (auto|claude|codex|pi|acp|exec)")
+	cmd.Flags().StringVar(&opts.harnessName, "harness", "auto", "craft harness adapter (auto|native|claude|codex|pi|acp|exec)")
+	cmd.Flags().StringVar(&opts.profile, "profile", "auto", "native harness capability profile (auto|frontier|assisted)")
+	cmd.Flags().StringVar(&opts.provider, "provider", "", "optional provider override for --harness native (anthropic|openai|gemini|openai-compat)")
 	cmd.Flags().StringArrayVar(&opts.harnessCmd, "harness-cmd", nil, "explicit harness binary/args override")
 	cmd.Flags().StringVar(&opts.model, "model", "", "optional model override")
 	cmd.Flags().StringVar(&opts.verifyCmd, "verify", "", "explicit offline verification command (defaults to auto-detect)")
@@ -159,6 +162,10 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 	if err != nil {
 		return security.InvalidInputError("craft --mode must be native-local or vault-sandbox")
 	}
+	profile, err := domain.ParseNativeProfile(opts.profile)
+	if err != nil {
+		return security.InvalidInputError("craft --profile must be auto, frontier, or assisted")
+	}
 	backstop := security.NewSecretBackstop()
 	canary, err := security.GenerateCanary()
 	if err != nil {
@@ -202,7 +209,7 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 
 	eng := &craft.Engine{
 		Store:         st,
-		Harnesses:     harness.DefaultCraftRegistry(),
+		Harnesses:     craft.DefaultRegistry(st),
 		VerifyRunner:  runner,
 		SandboxRunner: sandboxRun,
 		StateDir:      absState,
@@ -221,6 +228,9 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 		Goal:           goal,
 		Mode:           mode,
 		HarnessName:    opts.harnessName,
+		Profile:        profile,
+		Provider:       opts.provider,
+		ConfigPath:     opts.configPath,
 		HarnessCommand: opts.harnessCmd,
 		Model:          opts.model,
 		VerifyCommand:  opts.verifyCmd,
@@ -467,13 +477,18 @@ func newCraftResumeCmd(rootOpts *rootOptions) *cobra.Command {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s (billing: %s)\n", existing.Mode.HeaderLabel(), existing.BillingSource)
 			}
 
+			profile, err := domain.ParseNativeProfile(opts.profile)
+			if err != nil {
+				return security.InvalidInputError("craft --profile must be auto, frontier, or assisted")
+			}
+
 			harnessName := opts.harnessName
 			if !cmd.Flags().Changed("harness") {
 				harnessName = ""
 			}
 			eng := &craft.Engine{
 				Store:         st,
-				Harnesses:     harness.DefaultCraftRegistry(),
+				Harnesses:     craft.DefaultRegistry(st),
 				VerifyRunner:  runner,
 				SandboxRunner: sandboxRun,
 				StateDir:      absState,
@@ -485,6 +500,9 @@ func newCraftResumeCmd(rootOpts *rootOptions) *cobra.Command {
 				SessionID:      args[0],
 				Prompt:         args[1],
 				HarnessName:    harnessName,
+				Profile:        profile,
+				Provider:       opts.provider,
+				ConfigPath:     opts.configPath,
 				HarnessCommand: opts.harnessCmd,
 				Model:          opts.model,
 				VerifyCommand:  opts.verifyCmd,
@@ -640,7 +658,7 @@ func newCraftHandoffCmd(rootOpts *rootOptions) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&stateDir, "state-dir", defaultStateDir(), "host SQLite state directory")
 	cmd.Flags().StringVar(&goal, "goal", "", "next goal for the fresh curated handoff session")
-	cmd.Flags().StringVar(&targetHarness, "harness", "", "optional target harness override (claude|codex|pi|acp|exec)")
+	cmd.Flags().StringVar(&targetHarness, "harness", "", "optional target harness override (native|claude|codex|pi|acp|exec)")
 	cmd.Flags().StringVar(&targetModel, "model", "", "optional target model override")
 	cmd.Flags().StringVar(&targetMode, "mode", "", "optional target trust mode override (native-local|vault-sandbox)")
 	return cmd

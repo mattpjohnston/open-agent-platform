@@ -16,6 +16,7 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
+	"github.com/mattpjohnston/open-agent-platform/internal/nativeagent"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
@@ -50,6 +51,9 @@ type StartRequest struct {
 	Goal           string
 	Mode           domain.CraftTrustMode
 	HarnessName    string
+	Profile        domain.NativeProfile
+	Provider       string
+	ConfigPath     string
 	HarnessCommand []string
 	HarnessEnv     []string
 	Model          string
@@ -74,6 +78,9 @@ type ResumeRequest struct {
 	SessionID      string
 	Prompt         string
 	HarnessName    string
+	Profile        domain.NativeProfile
+	Provider       string
+	ConfigPath     string
 	HarnessCommand []string
 	HarnessEnv     []string
 	Model          string
@@ -158,7 +165,11 @@ func (e *Engine) registry() *harness.CraftRegistry {
 	if e != nil && e.Harnesses != nil {
 		return e.Harnesses
 	}
-	return harness.DefaultCraftRegistry()
+	var st store.Store
+	if e != nil {
+		st = e.Store
+	}
+	return DefaultRegistry(st)
 }
 
 func (e *Engine) verifyRunner() sandbox.Runner {
@@ -273,6 +284,10 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 		return RunOutcome{}, security.InvalidInputError("invalid craft trust mode")
 	}
 
+	if req.Profile != "" && !req.Profile.Valid() {
+		return RunOutcome{}, security.InvalidInputError("invalid native profile")
+	}
+
 	det, err := DetectRepo(ctx, req.RepoDir, backstop)
 	if err != nil {
 		return RunOutcome{}, err
@@ -371,6 +386,12 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 		sbRunner:       sbRunner,
 		sbInst:         sbInst,
 		h:              h,
+		profile:        req.Profile,
+		provider:       req.Provider,
+		configPath:     req.ConfigPath,
+		proxySocket:    req.ProxySocket,
+		shimBinary:     req.ShimBinary,
+		placeholder:    req.Placeholder,
 		prompt:         goal,
 		harnessCommand: req.HarnessCommand,
 		harnessEnv:     req.HarnessEnv,
@@ -405,6 +426,10 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 	}
 	if err := backstop.Check([]byte(prompt)); err != nil {
 		return RunOutcome{}, err
+	}
+
+	if req.Profile != "" && !req.Profile.Valid() {
+		return RunOutcome{}, security.InvalidInputError("invalid native profile")
 	}
 
 	sess, found, err := e.Store.GetCraftSession(ctx, req.SessionID)
@@ -547,6 +572,12 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 		sbRunner:       sbRunner,
 		sbInst:         sbInst,
 		h:              h,
+		profile:        req.Profile,
+		provider:       req.Provider,
+		configPath:     req.ConfigPath,
+		proxySocket:    req.ProxySocket,
+		shimBinary:     req.ShimBinary,
+		placeholder:    req.Placeholder,
 		prompt:         fullPrompt,
 		userDisplay:    prompt,
 		harnessCommand: req.HarnessCommand,
@@ -929,6 +960,12 @@ type sessionLoopParams struct {
 	sbRunner       sandbox.Runner
 	sbInst         *sandbox.Instance
 	h              harness.CraftHarness
+	profile        domain.NativeProfile
+	provider       string
+	configPath     string
+	proxySocket    string
+	shimBinary     string
+	placeholder    string
 	prompt         string
 	userDisplay    string
 	harnessCommand []string
@@ -942,6 +979,31 @@ type sessionLoopParams struct {
 	reviewModel    string
 	onPermission   harness.PermissionMediator
 	permissionMode string
+}
+
+type engineContextEditRecorder struct {
+	engine *Engine
+	sessMu *sync.Mutex
+	sess   *domain.CraftSession
+}
+
+func (r *engineContextEditRecorder) RecordEntry(ctx context.Context, _ string, kind domain.CraftEntryKind, payloadJSON string) (string, error) {
+	return r.engine.appendRawEntry(ctx, r.sessMu, r.sess, kind, payloadJSON, "")
+}
+
+func (r *engineContextEditRecorder) RecordContextEdit(ctx context.Context, _ string, op harness.ContextEditOp) (string, error) {
+	payload, err := json.Marshal(map[string]string{
+		"op":   op.Op,
+		"text": op.Summary,
+	})
+	if err != nil {
+		return "", security.InvalidInputError("cannot encode context_edit payload")
+	}
+	return r.engine.appendRawEntry(ctx, r.sessMu, r.sess, domain.CraftEntryContextEdit, string(payload), op.EntryID)
+}
+
+func (r *engineContextEditRecorder) LoadBranch(ctx context.Context, sessionID string) ([]domain.CraftEntry, error) {
+	return r.engine.Store.GetCraftBranch(ctx, sessionID, "")
 }
 
 func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunOutcome, error) {
@@ -961,14 +1023,17 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		}()
 	}
 
-	userText := p.userDisplay
-	if userText == "" {
-		userText = p.prompt
-	}
-	if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryUser, map[string]any{
-		"text": userText,
-	}); err != nil {
-		return outcome, err
+	isNativeHarness := p.h.Name() == "native"
+	if !isNativeHarness {
+		userText := p.userDisplay
+		if userText == "" {
+			userText = p.prompt
+		}
+		if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryUser, map[string]any{
+			"text": userText,
+		}); err != nil {
+			return outcome, err
+		}
 	}
 
 	var (
@@ -1030,20 +1095,32 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		return harness.PermissionDecision{Allow: true, Scope: "once"}, nil
 	}
 
+	var ceRecorder harness.ContextEditRecorder
+	if isNativeHarness {
+		ceRecorder = &engineContextEditRecorder{engine: e, sessMu: &sessMu, sess: &sess}
+	}
+
 	handle, err := p.h.Open(ctx, harness.CraftOpenConfig{
-		SessionID:       sess.ID,
-		Mode:            sess.Mode,
-		WorkDir:         p.snap.WorkDir,
-		Model:           sess.Model,
-		Command:         p.harnessCommand,
-		Env:             p.harnessEnv,
-		ResumeSessionID: sess.NativeSessionID,
-		Runner:          p.sbRunner,
-		Instance:        p.sbInst,
-		Backstop:        backstop,
-		Canary:          e.Canary,
-		OnPermission:    mediator,
-		PermissionMode:  p.permissionMode,
+		SessionID:          sess.ID,
+		Mode:               sess.Mode,
+		WorkDir:            p.snap.WorkDir,
+		Model:              sess.Model,
+		Profile:            p.profile,
+		Provider:           p.provider,
+		ProviderConfigPath: p.configPath,
+		ProxySocket:        p.proxySocket,
+		ShimBinary:         p.shimBinary,
+		Placeholder:        p.placeholder,
+		Command:            p.harnessCommand,
+		Env:                p.harnessEnv,
+		ResumeSessionID:    sess.NativeSessionID,
+		Runner:             p.sbRunner,
+		Instance:           p.sbInst,
+		Backstop:           backstop,
+		Canary:             e.Canary,
+		OnPermission:       mediator,
+		ContextEdits:       ceRecorder,
+		PermissionMode:     p.permissionMode,
 	})
 	if err != nil {
 		status := domain.CraftStatusFailed
@@ -1115,25 +1192,28 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 			}
 		}
 
-		// Flush observed tool_call / tool_result events into immutable craft_entries.
+		// Flush observed tool_call / tool_result events into immutable craft_entries
+		// (native harness already persists them in real time via ContextEditRecorder).
 		toolMu.Lock()
 		flushed := append([]domain.Event(nil), toolEvs...)
 		toolEvs = nil
 		toolMu.Unlock()
-		for _, tev := range flushed {
-			kind := domain.CraftEntryToolCall
-			if tev.Type == "tool.result" {
-				kind = domain.CraftEntryToolResult
-			}
-			if aerr := e.appendJSONEntry(ctx, &sessMu, &sess, kind, map[string]any{
-				"summary":  tev.Summary,
-				"metadata": tev.Metadata,
-			}); aerr != nil {
-				status := domain.CraftStatusFailed
-				if isCraftSecurityErr(aerr) {
-					status = domain.CraftStatusBlocked
+		if !isNativeHarness {
+			for _, tev := range flushed {
+				kind := domain.CraftEntryToolCall
+				if tev.Type == "tool.result" {
+					kind = domain.CraftEntryToolResult
 				}
-				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, aerr)
+				if aerr := e.appendJSONEntry(ctx, &sessMu, &sess, kind, map[string]any{
+					"summary":  tev.Summary,
+					"metadata": tev.Metadata,
+				}); aerr != nil {
+					status := domain.CraftStatusFailed
+					if isCraftSecurityErr(aerr) {
+						status = domain.CraftStatusBlocked
+					}
+					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, aerr)
+				}
 			}
 		}
 
@@ -1164,13 +1244,15 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, turnErr)
 		}
 
-		if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryAssistant, map[string]any{
-			"text":        turnRes.AssistantText,
-			"stop_reason": turnRes.StopReason,
-			"tool_calls":  turnRes.ToolCalls,
-			"is_error":    turnRes.IsError,
-		}); err != nil {
-			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, err)
+		if !isNativeHarness {
+			if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryAssistant, map[string]any{
+				"text":        turnRes.AssistantText,
+				"stop_reason": turnRes.StopReason,
+				"tool_calls":  turnRes.ToolCalls,
+				"is_error":    turnRes.IsError,
+			}); err != nil {
+				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, err)
+			}
 		}
 
 		// Extract host-trusted diff (NEVER invoking host git against untrusted WorkDir/.git).
@@ -1196,6 +1278,10 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		diffSHA := hex.EncodeToString(sum[:])
 		outcome.DiffSHA256 = diffSHA
 		outcome.DiffBytes = len(patch)
+		if ns, ok := handle.(*nativeagent.NativeSession); ok {
+			added, deleted := nativeagent.DiffStatFromPatch(patch)
+			ns.UpdateDiffStat(added, deleted)
+		}
 
 		if p.verifyCmd == "" {
 			outcome.VerifyStatus = domain.CraftVerifySkipped
@@ -1294,6 +1380,14 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, cpErr)
 			}
 			return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, security.GateBlockedError("craft turn blocked by PostVerify hook"))
+		}
+
+		if ns, ok := handle.(*nativeagent.NativeSession); ok {
+			if vOut.Passed {
+				ns.UpdateVerifyStatus("passed")
+			} else {
+				ns.UpdateVerifyStatus("failed")
+			}
 		}
 
 		if vOut.Passed {
@@ -1403,19 +1497,29 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 		p.prompt, vOut.Command, diffText,
 	)
 
+	revProvider, revModel := resolveReviewProviderAndModel(p.provider, p.reviewModel)
 	revSess, err := revH.Open(ctx, harness.CraftOpenConfig{
-		SessionID: sessionID + "-rev",
-		Mode:      sessionMode,
-		WorkDir:   p.snap.WorkDir,
-		Model:     p.reviewModel,
-		Command:   p.reviewCommand,
-		Env:       p.reviewEnv,
-		Runner:    p.sbRunner,
-		Instance:  p.sbInst,
-		Backstop:  e.backstop(),
-		Canary:    e.Canary,
-		ReadOnly:  true,
-		OnPermission: func(_ context.Context, _ harness.PermissionRequest) (harness.PermissionDecision, error) {
+		SessionID:          sessionID + "-rev",
+		Mode:               sessionMode,
+		WorkDir:            p.snap.WorkDir,
+		Model:              revModel,
+		Profile:            p.profile,
+		Provider:           revProvider,
+		ProviderConfigPath: p.configPath,
+		ProxySocket:        p.proxySocket,
+		ShimBinary:         p.shimBinary,
+		Placeholder:        p.placeholder,
+		Command:            p.reviewCommand,
+		Env:                p.reviewEnv,
+		Runner:             p.sbRunner,
+		Instance:           p.sbInst,
+		Backstop:           e.backstop(),
+		Canary:             e.Canary,
+		ReadOnly:           true,
+		OnPermission: func(_ context.Context, req harness.PermissionRequest) (harness.PermissionDecision, error) {
+			if strings.EqualFold(strings.TrimSpace(req.Tool), "read") {
+				return harness.PermissionDecision{Allow: true, Scope: "once"}, nil
+			}
 			return harness.PermissionDecision{Allow: false, Reason: "read-only reviewer denies mutations", Scope: "deny"}, nil
 		},
 	})
@@ -1459,6 +1563,34 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 	}, nil
 }
 
+func resolveReviewProviderAndModel(primaryProvider, reviewModel string) (provider, model string) {
+	prov := strings.ToLower(strings.TrimSpace(primaryProvider))
+	mod := strings.TrimSpace(reviewModel)
+	if mod == "" {
+		return prov, ""
+	}
+	if prefix, rest, ok := strings.Cut(mod, "/"); ok && strings.TrimSpace(rest) != "" {
+		switch strings.ToLower(strings.TrimSpace(prefix)) {
+		case "anthropic", "openai", "gemini", "openai-compat":
+			return strings.ToLower(strings.TrimSpace(prefix)), strings.TrimSpace(rest)
+		}
+	}
+	inferred := ""
+	low := strings.ToLower(mod)
+	switch {
+	case strings.HasPrefix(low, "claude"):
+		inferred = "anthropic"
+	case strings.HasPrefix(low, "gpt-"), strings.HasPrefix(low, "o3"), strings.HasPrefix(low, "o4"), strings.HasPrefix(low, "codex"):
+		inferred = "openai"
+	case strings.HasPrefix(low, "gemini"):
+		inferred = "gemini"
+	}
+	if inferred != "" && (prov == "anthropic" || prov == "openai" || prov == "gemini") && prov != inferred {
+		return "", mod
+	}
+	return prov, mod
+}
+
 func parseReviewFindings(text string) (findings []string, clean bool) {
 	explicitClean := false
 	for _, ln := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
@@ -1493,9 +1625,15 @@ func (e *Engine) appendJSONEntry(ctx context.Context, sessMu *sync.Mutex, sess *
 	if err != nil {
 		return security.InvalidInputError("cannot encode craft entry payload")
 	}
+	_, err = e.appendRawEntry(ctx, sessMu, sess, kind, string(raw), "")
+	return err
+}
+
+func (e *Engine) appendRawEntry(ctx context.Context, sessMu *sync.Mutex, sess *domain.CraftSession, kind domain.CraftEntryKind, payloadJSON, targetID string) (string, error) {
+	raw := []byte(payloadJSON)
 	if e.Canary != nil {
 		if cerr := e.Canary.Scan(raw); cerr != nil {
-			return cerr
+			return "", cerr
 		}
 	}
 	if e.backstop().HasSecret(raw) {
@@ -1503,24 +1641,25 @@ func (e *Engine) appendJSONEntry(ctx context.Context, sessMu *sync.Mutex, sess *
 	}
 	entryID, err := newCraftID("ent")
 	if err != nil {
-		return err
+		return "", err
 	}
 	sessMu.Lock()
 	defer sessMu.Unlock()
 	stored, err := e.Store.AppendCraftEntry(ctx, domain.CraftEntry{
-		ID:          entryID,
-		SessionID:   sess.ID,
-		ParentID:    sess.HeadEntryID,
-		Kind:        kind,
-		PayloadJSON: string(raw),
-		CreatedAt:   e.now(),
+		ID:                  entryID,
+		SessionID:           sess.ID,
+		ParentID:            sess.HeadEntryID,
+		Kind:                kind,
+		PayloadJSON:         string(raw),
+		ContextEditTargetID: targetID,
+		CreatedAt:           e.now(),
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	sess.HeadEntryID = stored.ID
 	sess.UpdatedAt = stored.CreatedAt
-	return nil
+	return stored.ID, nil
 }
 
 func (e *Engine) appendHookBlockEntry(ctx context.Context, sessMu *sync.Mutex, sess *domain.CraftSession, ev domain.CraftHookEvent, res HookResult) error {

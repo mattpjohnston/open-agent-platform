@@ -211,6 +211,10 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "missing or invalid mcp server route", "", "")
 		return
 	}
+	if serverName == "_search" {
+		p.handleSearch(w, r)
+		return
+	}
 	entry, exists := p.servers[serverName]
 	if !exists {
 		p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp server is not allowlisted", "[UNKNOWN_MCP_SERVER]", "")
@@ -344,6 +348,122 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(respBytes)
+}
+
+func (p *MCPProxy) handleSearch(w http.ResponseWriter, r *http.Request) {
+	rawReq, err := io.ReadAll(io.LimitReader(r.Body, p.maxBodyBytes+1))
+	_ = r.Body.Close()
+	if err != nil {
+		p.writeDeniedAudit(w, http.StatusBadRequest, "invalid_input", "cannot read mcp search request body", "_search", "tools/search")
+		return
+	}
+	if int64(len(rawReq)) > p.maxBodyBytes {
+		p.writeDeniedAudit(w, http.StatusRequestEntityTooLarge, "invalid_input", "mcp search request exceeds size limit", "_search", "tools/search")
+		return
+	}
+	if err := p.checkByteSliceSecrets(rawReq, nil); err != nil {
+		code := "secret_detected"
+		msg := "mcp search request blocked by host secret guard"
+		if errors.Is(err, security.ErrCanaryLeak) {
+			code = "canary_leak"
+			msg = "mcp search request blocked by canary guard"
+		}
+		p.writeDeniedAudit(w, http.StatusForbidden, code, msg, "_search", "tools/search")
+		return
+	}
+
+	var reqBody struct {
+		Query string `json:"query"`
+	}
+	if len(bytes.TrimSpace(rawReq)) > 0 {
+		if uerr := json.Unmarshal(rawReq, &reqBody); uerr != nil {
+			p.writeDeniedAudit(w, http.StatusBadRequest, "invalid_input", "mcp search request must be valid json", "_search", "tools/search")
+			return
+		}
+	}
+	query := strings.ToLower(strings.TrimSpace(reqBody.Query))
+
+	serverNames := make([]string, 0, len(p.servers))
+	for name := range p.servers {
+		serverNames = append(serverNames, name)
+	}
+	sort.Strings(serverNames)
+
+	listReq := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	matches := make([]MCPToolMatch, 0)
+	for _, srvName := range serverNames {
+		entry := p.servers[srvName]
+		ctx, cancel := context.WithTimeout(r.Context(), p.timeout)
+		var respBytes []byte
+		var callErr error
+		switch entry.spec.Transport {
+		case "stdio":
+			respBytes, callErr = p.invokeStdio(ctx, entry.spec, listReq)
+		case "http":
+			respBytes, callErr = p.invokeHTTP(ctx, entry.spec, listReq)
+		default:
+			callErr = security.MCPDeniedError("unsupported mcp server transport")
+		}
+		cancel()
+		if callErr != nil {
+			continue
+		}
+		knownSecrets := p.collectKnownSecrets(entry)
+		if err := p.checkOutboundResponse(respBytes, knownSecrets); err != nil {
+			code := "secret_detected"
+			msg := "mcp search response blocked by host secret guard"
+			if errors.Is(err, security.ErrCanaryLeak) {
+				code = "canary_leak"
+				msg = "mcp search response blocked by canary guard"
+			}
+			p.writeDeniedAudit(w, http.StatusBadGateway, code, msg, srvName, "tools/list")
+			return
+		}
+		filtered, ferr := filterMCPToolsResponse(respBytes, entry.allowedTools)
+		if ferr != nil {
+			continue
+		}
+		var env struct {
+			Result struct {
+				Tools []struct {
+					Name        string          `json:"name"`
+					Description string          `json:"description"`
+					InputSchema json.RawMessage `json:"inputSchema"`
+				} `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(filtered, &env); err != nil {
+			continue
+		}
+		for _, t := range env.Result.Tools {
+			if query != "" &&
+				!strings.Contains(strings.ToLower(srvName), query) &&
+				!strings.Contains(strings.ToLower(t.Name), query) &&
+				!strings.Contains(strings.ToLower(t.Description), query) {
+				continue
+			}
+			matches = append(matches, MCPToolMatch{
+				Server:      srvName,
+				Name:        t.Name,
+				Description: t.Description,
+				InputSchema: t.InputSchema,
+			})
+		}
+	}
+
+	outBytes, err := json.Marshal(mcpSearchResponse{Tools: matches})
+	if err != nil {
+		p.writeDeniedAudit(w, http.StatusInternalServerError, "invalid_input", "cannot encode mcp search response", "_search", "tools/search")
+		return
+	}
+	if err := p.checkOutboundResponse(outBytes, p.collectKnownSecrets(mcpServerEntry{})); err != nil {
+		p.writeDeniedAudit(w, http.StatusBadGateway, "secret_detected", "mcp search response blocked by host secret guard", "_search", "tools/search")
+		return
+	}
+	p.recordAudit("_search", "tools/search", http.StatusOK, "allow", "ok")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(outBytes)
 }
 
 func extractMCPServerName(reqPath string) (string, bool) {

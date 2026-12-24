@@ -83,7 +83,7 @@ func validateVariants(variants []domain.BenchVariant, backstop *security.SecretB
 		seen[v.Name] = struct{}{}
 
 		if backstop != nil {
-			for _, field := range []string{v.Name, v.Harness, v.Provider, v.Model, v.ConfigPath, v.RepoPatch} {
+			for _, field := range []string{v.Name, v.Harness, v.Profile, v.Provider, v.Model, v.ConfigPath, v.RepoPatch} {
 				if field == "" {
 					continue
 				}

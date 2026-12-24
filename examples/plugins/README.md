@@ -43,3 +43,16 @@ providers:
       command: ["python3", "./examples/plugins/auth-signer/signer.py"]
       timeout: 5s
 ```
+
+## 4. ProofRig `PR-01..03` held-out fault scorer (`oap-score-proofrig/oap-score-proofrig.py`)
+
+Invokes `proofrig eval` strictly offline (`--network=none --pull=never`) against withheld fault-schedule packs (`PR-01..03`), validates the emitted `run-record/v1` schema, and maps results fail-closed to `PASS`, `AMBIGUOUS` (routing to an accountability gate), or `FAIL`:
+
+```bash
+oap bench replay \
+  --run <run-id> \
+  --variants variants.yaml \
+  --scorer-cmd python3 \
+  --scorer-cmd ./examples/plugins/oap-score-proofrig/oap-score-proofrig.py \
+  --scorer-pass-env PROOFRIG_BIN,PROOFRIG_PACK,PROOFRIG_SCENARIO_ID,PROOFRIG_TIMEOUT_S
+```

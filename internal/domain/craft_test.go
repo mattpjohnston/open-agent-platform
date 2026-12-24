@@ -59,13 +59,39 @@ func TestCraftRefinementsModesAndValidation(t *testing.T) {
 		t.Fatal("invalid trust mode should not validate")
 	}
 
-	for _, h := range []string{"claude", "codex", "pi", "acp", "exec"} {
+	for _, h := range []string{"native", "claude", "codex", "pi", "acp", "exec"} {
 		if !domain.ValidCraftHarnessName(h) {
 			t.Fatalf("expected harness %q to be valid", h)
 		}
 	}
 	if domain.ValidCraftHarnessName("unknown") {
 		t.Fatal("unknown harness must be rejected")
+	}
+
+	for _, tc := range []struct {
+		raw     string
+		want    domain.NativeProfile
+		wantErr bool
+	}{
+		{"", domain.NativeProfileAuto, false},
+		{"auto", domain.NativeProfileAuto, false},
+		{"frontier", domain.NativeProfileFrontier, false},
+		{"ASSISTED", domain.NativeProfileAssisted, false},
+		{"invalid", "", true},
+	} {
+		got, err := domain.ParseNativeProfile(tc.raw)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("ParseNativeProfile(%q) expected error", tc.raw)
+			}
+			continue
+		}
+		if err != nil || got != tc.want || !got.Valid() {
+			t.Fatalf("ParseNativeProfile(%q) = %q (%v), want %q", tc.raw, got, err, tc.want)
+		}
+	}
+	if domain.NativeProfile("invalid").Valid() {
+		t.Fatal("invalid native profile should not validate")
 	}
 
 	for _, e := range []domain.CraftHookEvent{domain.CraftHookPreToolUse, domain.CraftHookPostVerify, domain.CraftHookPrePublish} {
