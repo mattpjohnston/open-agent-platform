@@ -72,6 +72,7 @@ func TestEmbeddedUIServesViewerAssetsAndSecurityHeaders(t *testing.T) {
 		ct   string
 	}{
 		{"/assets/app.js", "application/javascript"},
+		{"/assets/pair.js", "application/javascript"},
 		{"/assets/text.js", "application/javascript"},
 		{"/assets/api.js", "application/javascript"},
 		{"/assets/styles.css", "text/css"},

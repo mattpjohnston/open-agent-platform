@@ -575,6 +575,8 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("POST /api/v1/schedules/{id}/enabled", s.withOperatorAPIAuth(s.handleSetScheduleEnabled))
 	mux.HandleFunc("POST /api/v1/webhooks/github", s.handleGitHubWebhook)
 	mux.HandleFunc("POST /api/v1/webhooks/generic", s.handleGenericWebhook)
+	mux.HandleFunc("/api/v1/pairing", s.handleRemotePairingForbidden)
+	mux.HandleFunc("/api/v1/pairing/", s.handleRemotePairingForbidden)
 	mux.HandleFunc("GET /ws/worker", s.withWorkerAuth(s.handleWorkerWS))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") || strings.HasPrefix(r.URL.Path, "/auth/") {
@@ -591,6 +593,18 @@ func (s *Server) authenticateAPIRequest(r *http.Request) (principal domain.Princ
 }
 
 func (s *Server) authenticateRequest(r *http.Request, allowRevokedLogout bool) (principal domain.Principal, authMethod, csrfToken string, ok bool) {
+	if scope, hasPairScope := pairScopeFromContext(r.Context()); hasPairScope {
+		switch scope {
+		case PairScopeViewer:
+			return domain.Principal{Subject: "pair:viewer", Role: domain.PrincipalRoleViewer}, "pair", "", true
+		case PairScopeOperator:
+			return domain.Principal{Subject: "pair:operator", Role: domain.PrincipalRoleOperator}, "pair", "", true
+		case PairScopeWorker:
+			return domain.Principal{}, "", "", false
+		default:
+			return domain.Principal{}, "", "", false
+		}
+	}
 	hdr := r.Header.Get("Authorization")
 	if strings.TrimSpace(hdr) != "" {
 		if metricsTok := strings.TrimSpace(s.cfg.MetricsAuthToken); metricsTok != "" && validBearerToken(hdr, metricsTok) {
@@ -905,6 +919,15 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) withWorkerAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if scope, hasPairScope := pairScopeFromContext(r.Context()); hasPairScope {
+			if scope != PairScopeWorker {
+				s.recordAudit("", "pair:"+string(scope), "control.worker.auth_deny", "deny", "paired_scope_not_worker")
+				writeControlError(w, http.StatusForbidden, "forbidden", "paired scope cannot connect to worker endpoint")
+				return
+			}
+			next(w, r)
+			return
+		}
 		hdr := r.Header.Get("Authorization")
 		if len(s.cfg.WorkerTokens) > 0 {
 			matchedWorker := ""
@@ -2830,6 +2853,18 @@ func (s *Server) handleWorkerWS(w http.ResponseWriter, r *http.Request) {
 	if boundID := boundWorkerIDFromContext(r.Context()); boundID != "" && info.ID != boundID {
 		_ = conn.Close(websocket.StatusPolicyViolation, "worker identity does not match credential")
 		return
+	}
+	if pairScope, hasPair := pairScopeFromContext(r.Context()); hasPair && pairScope == PairScopeWorker {
+		if _, reservedTok := s.cfg.WorkerTokens[info.ID]; reservedTok {
+			s.recordAudit("", "pair:worker", "control.worker.id_denied", "deny", "reserved_worker_token_id")
+			_ = conn.Close(websocket.StatusPolicyViolation, "paired worker cannot claim reserved worker identity")
+			return
+		}
+		if _, reservedLbl := s.cfg.WorkerLabels[info.ID]; reservedLbl {
+			s.recordAudit("", "pair:worker", "control.worker.id_denied", "deny", "reserved_worker_label_id")
+			_ = conn.Close(websocket.StatusPolicyViolation, "paired worker cannot claim reserved worker label identity")
+			return
+		}
 	}
 	info.Labels = s.resolvedWorkerLabels(info.ID, info.Labels)
 	if info.MaxConcurrent <= 0 {
