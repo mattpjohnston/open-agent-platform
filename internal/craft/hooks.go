@@ -120,6 +120,7 @@ func RunHooks(ctx context.Context, cfg HookConfig, input HookInput, backstop *se
 		}
 		hookCtx, cancel := context.WithTimeout(ctx, timeout)
 		cmd := exec.CommandContext(hookCtx, spec.Command[0], spec.Command[1:]...) //nolint:gosec // intentional host-configured lifecycle hook command (2026-12-23)
+		configureHookProcessGroup(cmd)
 		if strings.TrimSpace(input.RepoRoot) != "" {
 			cmd.Dir = input.RepoRoot
 		}

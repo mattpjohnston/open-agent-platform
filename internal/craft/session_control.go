@@ -419,14 +419,19 @@ func (e *Engine) startSessionControl(
 				}
 				seenReqIDs[pendingReqID] = true
 				w.interrupted.Store(true)
-				w.turnCancel()
 
+				// Snapshot and interrupt the live handle before cancelling turnCtx so a
+				// review or author RunTurn waking on turnCtx.Done() cannot swap *handleRef
+				// back or close revSess before Interrupt() is delivered.
 				hookMu.Lock()
 				href := *handleRef
 				hookMu.Unlock()
 				if href != nil {
-					_ = href.Interrupt(detachedCtx)
+					intCtx, intCancel := context.WithTimeout(detachedCtx, 2*time.Second)
+					_ = href.Interrupt(intCtx)
+					intCancel()
 				}
+				w.turnCancel()
 
 				_ = e.appendJSONEntry(detachedCtx, sessMu, sess, domain.CraftEntryReview, map[string]any{
 					"control_meta":           true,

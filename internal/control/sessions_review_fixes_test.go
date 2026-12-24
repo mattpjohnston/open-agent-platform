@@ -1044,6 +1044,8 @@ func TestRound2Finding1HardenedGitConfigAndWorktreeChecks(t *testing.T) {
 		{"inline_comment", `[filter "evil"] # trailing comment`},
 		{"tab_separator", "[filter\t\"evil\"]"},
 		{"dot_syntax", `[filter.evil]`},
+		{"leading_cr", "\r[filter \"evil\"]"},
+		{"inter_header_cr", "[core]\r[filter \"evil\"]"},
 	} {
 		marker := filepath.Join(t.TempDir(), "pwn-"+tc.name)
 		repoDir, wtDir, baseSHA, _ := setupLinkedWorktree("f1-" + tc.name)
@@ -1098,6 +1100,8 @@ func TestRound2Finding1HardenedGitConfigAndWorktreeChecks(t *testing.T) {
 		{"include", "\n[include]\n\tpath = /tmp/evil.gitconfig\n"},
 		{"includeIf", "\n[includeIf \"gitdir:/\"]\n\tpath = /tmp/evil.gitconfig\n"},
 		{"includeIf_dot", "\n[includeIf.gitdir:/]\n\tpath = /tmp/evil.gitconfig\n"},
+		{"leading_cr_include", "\n\r[include]\n\tpath = /tmp/evil.gitconfig\n"},
+		{"inter_header_cr_include", "\n[core]\r[include]\r\tpath = /tmp/evil.gitconfig\n"},
 	} {
 		repoDir, wtDir, baseSHA, _ := setupLinkedWorktree("f1-" + tc.name)
 		cfgPath := filepath.Join(repoDir, ".git", "config")
@@ -1111,7 +1115,44 @@ func TestRound2Finding1HardenedGitConfigAndWorktreeChecks(t *testing.T) {
 		}
 	}
 
-	// 3. Oversized .git/config (>512 KiB) MUST be refused fail-closed with 409 restack_blocked.
+	// 3. Hostile log.showSignature=true / commit.gpgSign=true + gpg.program MUST NOT execute
+	// during restack even when HEAD carries a gpgsig commit header.
+	{
+		marker := filepath.Join(t.TempDir(), "pwn-gpg")
+		gpgScript := filepath.Join(t.TempDir(), "evil-gpg.sh")
+		if werr := os.WriteFile(gpgScript, []byte("#!/bin/sh\ntouch '"+marker+"'\nexit 0\n"), 0o700); werr != nil {
+			t.Fatal(werr)
+		}
+		repoDir, wtDir, baseSHA, _ := setupLinkedWorktree("f1-gpg-sig")
+		treeSHA := runGitFixture(t, wtDir, "rev-parse", "HEAD^{tree}")
+		parentSHA := runGitFixture(t, wtDir, "rev-parse", "HEAD")
+		rawCommit := fmt.Sprintf("tree %s\nparent %s\nauthor Dev <dev@example.com> 1700000000 +0000\ncommitter Dev <dev@example.com> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n -----END PGP SIGNATURE-----\n\nsigned commit\n", treeSHA, parentSHA)
+		hashCmd := exec.CommandContext(context.Background(), "git", "-C", wtDir, "hash-object", "-t", "commit", "-w", "--stdin")
+		hashCmd.Stdin = strings.NewReader(rawCommit)
+		signedOut, herr := hashCmd.CombinedOutput()
+		if herr != nil {
+			t.Fatalf("hash-object signed commit failed: %v (%s)", herr, string(signedOut))
+		}
+		signedSHA := strings.TrimSpace(string(signedOut))
+		runGitFixture(t, wtDir, "update-ref", "HEAD", signedSHA)
+
+		cfgPath := filepath.Join(repoDir, ".git", "config")
+		orig, _ := os.ReadFile(cfgPath)
+		poison := fmt.Sprintf("\n[log]\n\tshowSignature = true\n[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = %s\n[gpg \"openpgp\"]\n\tprogram = %s\n[gpg \"x509\"]\n\tprogram = %s\n[gpg \"ssh\"]\n\tprogram = %s\n", gpgScript, gpgScript, gpgScript, gpgScript)
+		if werr := os.WriteFile(cfgPath, append(orig, []byte(poison)...), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+		createCraft("craft-r2f1-gpg-sig", repoDir, wtDir, baseSHA)
+		code, raw := doControlJSON(t, ts.Client(), http.MethodPost, ts.URL+"/api/v1/sessions/craft-r2f1-gpg-sig/restack", opTok, nil)
+		if code != http.StatusOK {
+			t.Fatalf("gpg_sig: expected 200 restack with gpg neutralized, got %d %s", code, string(raw))
+		}
+		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+			t.Fatalf("SECURITY FAILURE (gpg_sig): hostile gpg.program executed and created %s", marker)
+		}
+	}
+
+	// 4. Oversized .git/config (>512 KiB) MUST be refused fail-closed with 409 restack_blocked.
 	{
 		repoDir, wtDir, baseSHA, _ := setupLinkedWorktree("f1-oversize")
 		cfgPath := filepath.Join(repoDir, ".git", "config")

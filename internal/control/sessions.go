@@ -3528,14 +3528,14 @@ func findGitConfigHeaderEnd(line string) int {
 }
 
 func parseGitConfigSectionHeader(header string) (section, subsection string, hasSub, ok bool) {
-	trimmed := strings.Trim(header, " \t")
+	trimmed := strings.Trim(header, " \t\r")
 	if trimmed == "" {
 		return "", "", false, false
 	}
 	idx := 0
 	for idx < len(trimmed) {
 		c := trimmed[idx]
-		if c == ' ' || c == '\t' || c == '.' {
+		if c == ' ' || c == '\t' || c == '\r' || c == '.' {
 			break
 		}
 		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
@@ -3552,13 +3552,13 @@ func parseGitConfigSectionHeader(header string) (section, subsection string, has
 		return section, "", false, true
 	}
 	if rest[0] == '.' {
-		sub := strings.ToLower(strings.Trim(rest[1:], " \t"))
+		sub := strings.ToLower(strings.Trim(rest[1:], " \t\r"))
 		if sub == "" || strings.ContainsAny(sub, " \t\"\r\n\x00") {
 			return "", "", false, false
 		}
 		return section, sub, true, true
 	}
-	subTrim := strings.TrimLeft(rest, " \t")
+	subTrim := strings.TrimLeft(rest, " \t\r")
 	if subTrim == "" {
 		return section, "", false, true
 	}
@@ -3587,7 +3587,7 @@ func parseGitConfigSectionHeader(header string) (section, subsection string, has
 		}
 		b.WriteByte(ch)
 	}
-	if !closed || strings.Trim(subTrim[endIdx:], " \t") != "" {
+	if !closed || strings.Trim(subTrim[endIdx:], " \t\r") != "" {
 		return "", "", false, false
 	}
 	return section, b.String(), true, true
@@ -3614,6 +3614,12 @@ func collectHardenedGitConfigOverrides(configPath string) (overrides []string, e
 		"-c", "core.pager=cat",
 		"-c", "core.quotePath=false",
 		"-c", "status.showUntrackedFiles=all",
+		"-c", "log.showSignature=false",
+		"-c", "commit.gpgSign=false",
+		"-c", "gpg.program=false",
+		"-c", "gpg.openpgp.program=false",
+		"-c", "gpg.x509.program=false",
+		"-c", "gpg.ssh.program=false",
 	}
 	cleanCfgPath := strings.TrimSpace(configPath)
 	if cleanCfgPath == "" {
@@ -3650,7 +3656,7 @@ func collectHardenedGitConfigOverrides(configPath string) (overrides []string, e
 	seenRemote := make(map[string]bool)
 	for _, rawLine := range strings.Split(string(raw), "\n") {
 		line := strings.TrimSuffix(rawLine, "\r")
-		line = strings.Trim(stripGitConfigComment(line), " \t")
+		line = strings.Trim(stripGitConfigComment(line), " \t\r")
 		for strings.HasPrefix(line, "[") {
 			closeIdx := findGitConfigHeaderEnd(line)
 			if closeIdx < 0 {
@@ -3689,7 +3695,7 @@ func collectHardenedGitConfigOverrides(configPath string) (overrides []string, e
 					)
 				}
 			}
-			line = strings.Trim(line[closeIdx+1:], " \t")
+			line = strings.Trim(line[closeIdx+1:], " \t\r")
 		}
 	}
 	return overrides, "", ""
@@ -3730,7 +3736,7 @@ func headCommitIdentityEnv(ctx context.Context, gitDir string, gitOverrides []st
 	authorEmail := "oap@localhost"
 	committerName := "OAP Operator"
 	committerEmail := "oap@localhost"
-	raw, err := runGitCommand(ctx, gitDir, gitOverrides, "log", "-1", "--format=%an%n%ae%n%cn%n%ce", "HEAD")
+	raw, err := runGitCommand(ctx, gitDir, gitOverrides, "log", "-1", "--no-show-signature", "--format=%an%n%ae%n%cn%n%ce", "HEAD")
 	if err == nil {
 		lines := strings.Split(raw, "\n")
 		if len(lines) >= 4 {
