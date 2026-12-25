@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Baseline measured 2026-12-25 on internal/ui/dist:
+#   JS gzip:  61,830 B  (ceiling: 76,000 B, ~20% headroom)
+#   CSS gzip:  5,460 B  (ceiling:  8,000 B)
+#   Total:    67,290 B  (ceiling: 84,000 B, ~20% headroom)
+python3 - <<'PY'
+import gzip
+import pathlib
+import sys
+
+dist = pathlib.Path("internal/ui/dist")
+if not dist.is_dir():
+    sys.exit("internal/ui/dist missing; run `./scripts/build-web` first.")
+
+limits = {".js": 76_000, ".css": 8_000}
+total_limit = 84_000
+totals: dict[str, int] = {}
+
+for ext, limit in limits.items():
+    files = sorted(dist.rglob(f"*{ext}"))
+    if not files:
+        sys.exit(f"No {ext} files found in {dist}.")
+    gz = sum(len(gzip.compress(f.read_bytes(), compresslevel=9)) for f in files)
+    totals[ext] = gz
+    print(f"ui {ext} gzip: {gz} B (limit {limit} B)")
+    if gz > limit:
+        sys.exit(f"ui {ext} gzip size {gz} B exceeds budget {limit} B.")
+
+total = sum(totals.values())
+print(f"ui total JS+CSS gzip: {total} B (limit {total_limit} B)")
+if total > total_limit:
+    sys.exit(f"ui total JS+CSS gzip size {total} B exceeds budget {total_limit} B.")
+PY

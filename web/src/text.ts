@@ -611,12 +611,3 @@ export function parseShellCommandArgs(input: string): { args: string[]; error?: 
   }
   return { args };
 }
-
-export function createViewerTextEngine(): ViewerTextEngine {
-  return {
-    stripAnsi,
-    classifyDiff,
-    countMatches,
-    matchesQuery,
-  };
-}

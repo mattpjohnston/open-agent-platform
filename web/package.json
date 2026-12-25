@@ -11,6 +11,7 @@
     "lint": "oxlint src tests e2e",
     "format": "oxfmt --write src tests e2e vite.config.ts vitest.config.ts playwright.config.ts",
     "format:check": "oxfmt --check src tests e2e vite.config.ts vitest.config.ts playwright.config.ts",
+    "knip": "knip --exclude types",
     "test": "vitest run",
     "test:e2e": "playwright test"
   },
@@ -24,6 +25,7 @@
     "@solidjs/vite-plugin": "^3.0.1",
     "@types/node": "^26.6.12",
     "jsdom": "^31.3.0",
+    "knip": "^6.58.0",
     "oxfmt": "^0.84.0",
     "oxlint": "^1.99.0",
     "typescript": "^7.1.2",

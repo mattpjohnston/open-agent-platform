@@ -2,6 +2,8 @@
 
 Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED=0` binary from `cmd/oap` with embedded Solid 2.0 cockpit assets (`internal/ui`).
 
+Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/SECURITY.md](docs/SECURITY.md) for product scope, UI/UX bar, and threat model.
+
 ## Layout
 
 - `cmd/oap`: Cobra CLI (`version`, `proxy`, `shim`, `run`, `craft`, `runs`, `logs`, `diff`, `gate`, `publish`, `server`, `worker`, `workers`, `cancel`, `schedule`, `spawn`, `steer`, `bench`, `routing`, `doctor`, `db`, `--json`).
@@ -46,6 +48,6 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 ./scripts/install-hooks   # one-time local hook install (.githooks)
 ./scripts/build-web       # rebuild TS + WASM assets into internal/ui/dist
 ./scripts/test-fast       # pre-commit fast check (<10s)
-./scripts/test            # authoritative 13-gate pre-push / CI suite
+./scripts/test            # authoritative 13-gate pre-push suite (CI also runs gitleaks, govulncheck, go mod tidy -diff, knip, pnpm audit, size budgets)
 ./scripts/test-deep       # fuzzing + 200-seed DST + extended mutation sweep
 ```
