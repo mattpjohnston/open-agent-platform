@@ -138,6 +138,19 @@ const mcpBridgeNote = `Deferred MCP bridge:
   oap-mcp search <query>
   oap-mcp call <server> <tool> '<json-args>'`
 
+// ToolDefsForSession returns ToolDefsForProfile plus host-mediated cross-session memory
+// tools (find_session, read_session) in deterministic static order when hasMemoryStore is true.
+func ToolDefsForSession(profile domain.NativeProfile, readOnly, hasMemoryStore bool) []ToolDef {
+	base := ToolDefsForProfile(profile, readOnly)
+	if !hasMemoryStore {
+		return base
+	}
+	out := make([]ToolDef, 0, len(base)+2)
+	out = append(out, base...)
+	out = append(out, MemoryToolDefs()...)
+	return out
+}
+
 // ToolDefsForProfile returns the deterministic static tool schema list for profile.
 // Frontier exposes [bash, context_edit, view_image, view_media]; assisted exposes
 // [read, write, edit, apply_patch, bash, view_image, view_media]. Read-only omits mutations.

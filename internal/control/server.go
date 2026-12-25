@@ -105,9 +105,13 @@ type ServerConfig struct {
 	GateQueue              *gate.Queue
 	UIHandler              http.Handler
 	Backstop               *security.SecretBackstop
+	Canary                 *security.Canary
 	AuditLog               *security.AuditLog
 	Telemetry              *telemetry.OTLPExporter
 	SecretConsumer         func(sessionID, secretID, keyName string, value []byte)
+	UserSkillsDir          string
+	AllowedMCPServers      []string
+	HandoffSynthesizer     HandoffDraftSynthesizer
 	WorkerHeartbeatTimeout time.Duration
 	WorkerLeaseGrace       time.Duration
 	AllowLocalShutdown     bool
@@ -656,6 +660,9 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("POST /api/v1/sessions/{id}/secrets", s.withOperatorAPIAuth(s.handleCreateSessionSecretPrompt))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/secrets/{sid}", s.withOperatorAPIAuth(s.handleResolveSessionSecret))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/handoff", s.withOperatorAPIAuth(s.handleSessionHandoff))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/handoff/draft", s.withOperatorAPIAuth(s.handleSessionHandoffDraft))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/handoff/launch", s.withOperatorAPIAuth(s.handleSessionHandoffLaunch))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/guidance", s.withAPIAuth(s.handleSessionGuidance))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/publish", s.withOperatorAPIAuth(s.handleSessionPublish))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/attachments/baro", s.withOperatorAPIAuth(s.handleAttachSessionBaro))
 	mux.HandleFunc("GET /api/v1/push/subscriptions", s.withAPIAuth(s.handleListPushSubscriptions))
@@ -1830,7 +1837,7 @@ func (s *Server) handleGetBenchVariantDiff(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) checkJSONPayloadBackstop(w http.ResponseWriter, v any) bool {
-	if s.backstop == nil {
+	if s.backstop == nil && s.cfg.Canary == nil {
 		return true
 	}
 	raw, err := json.Marshal(v)
@@ -1838,9 +1845,17 @@ func (s *Server) checkJSONPayloadBackstop(w http.ResponseWriter, v any) bool {
 		writeControlError(w, http.StatusInternalServerError, "encode_failed", "cannot encode control response")
 		return false
 	}
-	if err := s.backstop.Check(raw); err != nil {
-		writeBoundaryError(w, err)
-		return false
+	if s.cfg.Canary != nil {
+		if err := s.cfg.Canary.Scan(raw); err != nil {
+			writeBoundaryError(w, err)
+			return false
+		}
+	}
+	if s.backstop != nil {
+		if err := s.backstop.Check(raw); err != nil {
+			writeBoundaryError(w, err)
+			return false
+		}
 	}
 	return true
 }
@@ -4355,6 +4370,10 @@ func writeBoundaryError(w http.ResponseWriter, err error) {
 		writeControlError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 	case errors.Is(err, security.ErrSecretDetected):
 		writeControlError(w, http.StatusForbidden, "secret_detected", "request blocked by host secret guard")
+	case errors.Is(err, security.ErrCanaryLeak):
+		writeControlError(w, http.StatusForbidden, "canary_leak", "request blocked by host canary guard")
+	case errors.Is(err, security.ErrSymlinkEscape):
+		writeControlError(w, http.StatusForbidden, "symlink_escape", "path blocked by symlink confinement guard")
 	case errors.Is(err, security.ErrPathDenied):
 		writeControlError(w, http.StatusForbidden, "path_denied", "path denied by policy")
 	case errors.Is(err, security.ErrSpawnBlocked):

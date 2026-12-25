@@ -36,32 +36,34 @@ type PublishPipeline struct {
 
 // PublishRequest provides target run, repository, governance, and PR options.
 type PublishRequest struct {
-	RunID               string
-	ResumePublicationID string
-	Repo                string
-	Remote              string
-	Branch              string
-	BaseBranch          string
-	Title               string
-	Body                string
-	Draft               bool
-	Mode                domain.RunMode
-	RepoConfig          domain.RepoConfig
-	VerifyCommand       string
-	VerifyCommands      []string
-	VerifyRunner        string
-	VerifyRunnerCmd     []string
-	VerifyTimeout       time.Duration
-	ResourceCeilings    domain.SandboxResourceCaps
-	AllowedPaths        []string
-	DeniedPaths         []string
-	PacingBudget        *domain.PacingBudget
-	PublishWindow       *domain.PublishWindow
-	Assignee            string
-	Channel             string
-	RequireApprovedGate bool
-	GateKind            domain.GateKind
-	GateReason          string
+	RunID                 string
+	SessionID             string
+	DisableSessionTrailer bool
+	ResumePublicationID   string
+	Repo                  string
+	Remote                string
+	Branch                string
+	BaseBranch            string
+	Title                 string
+	Body                  string
+	Draft                 bool
+	Mode                  domain.RunMode
+	RepoConfig            domain.RepoConfig
+	VerifyCommand         string
+	VerifyCommands        []string
+	VerifyRunner          string
+	VerifyRunnerCmd       []string
+	VerifyTimeout         time.Duration
+	ResourceCeilings      domain.SandboxResourceCaps
+	AllowedPaths          []string
+	DeniedPaths           []string
+	PacingBudget          *domain.PacingBudget
+	PublishWindow         *domain.PublishWindow
+	Assignee              string
+	Channel               string
+	RequireApprovedGate   bool
+	GateKind              domain.GateKind
+	GateReason            string
 }
 
 const publicationLockTTL = 5 * time.Minute
@@ -199,6 +201,20 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 	if title == "" {
 		title = "oap: changes from " + run.ID
 	}
+	trailerDisabled := IsSessionTrailerDisabled(req.DisableSessionTrailer, os.Getenv)
+	trailerSessionID := strings.TrimSpace(req.SessionID)
+	if trailerSessionID != "" {
+		if _, err := domain.NewCraftSessionID(trailerSessionID); err != nil {
+			return PublishResult{}, security.InvalidInputError("invalid publish session_id")
+		}
+	} else {
+		trailerSessionID = run.ID
+	}
+	commitMessage := FormatCommitMessageWithSessionTrailer(
+		title,
+		trailerSessionID,
+		trailerDisabled,
+	)
 	effectiveRepo := strings.TrimSpace(req.Repo)
 	if effectiveRepo == "" {
 		effectiveRepo = run.Repo
@@ -218,6 +234,8 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 	for _, raw := range [][]byte{
 		patch,
 		[]byte(title),
+		[]byte(trailerSessionID),
+		[]byte(commitMessage),
 		[]byte(req.Body),
 		[]byte(branch),
 		[]byte(req.BaseBranch),
@@ -478,6 +496,21 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 		bindSuffix, verifyBindingStable = verifyRunnerPolicyBinding(verifyRunner, verifyPrepCfg, effectiveVerifyCaps)
 		policyCanonical += bindSuffix
 	}
+	// Bind non-default OAP-Session-ID trailer policy (explicit opt-out or custom
+	// SessionID != run.ID) into policyCanonical so toggling OAP_DISABLE_SESSION_TRAILER
+	// or changing SessionID invalidates gate approvals and blocks mismatched --resume.
+	// Default M11.1 publishes (trailer enabled with run.ID) are a pure deterministic
+	// function of PublishIntent.RunID + PublishIntent.Title, preserving compatibility
+	// with canonical imported receipts and pre-M11.1 recovery.
+	if trailerDisabled {
+		var cb strings.Builder
+		writeQuotedPolicyKV(&cb, "commit.trailer", "disabled")
+		policyCanonical += cb.String()
+	} else if trailerSessionID != run.ID {
+		var cb strings.Builder
+		writeQuotedPolicyKV(&cb, "commit.trailer.session_id", trailerSessionID)
+		policyCanonical += cb.String()
+	}
 	policySum := sha256.Sum256([]byte(policyCanonical))
 	policyDigest := hex.EncodeToString(policySum[:])
 
@@ -507,13 +540,14 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 	legacyIntentSum := sha256.Sum256([]byte(legacyIntent.CanonicalString()))
 	legacyIntentDigest := hex.EncodeToString(legacyIntentSum[:])
 
+	allowLegacyV5Resume := !trailerDisabled && trailerSessionID == run.ID
 	activeIntentDigest := intentDigest
 	activePolicyDigest := policyDigest
 	isLegacyIntentResume := false
 	if hasResumePub {
 		switch {
 		case resumePub.IntentDigest == intentDigest:
-		case legacyIntentDigest != intentDigest && resumePub.IntentDigest == legacyIntentDigest && isRecoverableLegacyState(resumePub.State):
+		case allowLegacyV5Resume && legacyIntentDigest != intentDigest && resumePub.IntentDigest == legacyIntentDigest && isRecoverableLegacyState(resumePub.State):
 			isLegacyIntentResume = true
 			activeIntentDigest = legacyIntentDigest
 			activePolicyDigest = legacyPolicyDigest
@@ -532,7 +566,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 	if err != nil {
 		return PublishResult{}, err
 	}
-	if !hasResumePub && !hasExistingPub && legacyIntentDigest != intentDigest {
+	if !hasResumePub && !hasExistingPub && allowLegacyV5Resume && legacyIntentDigest != intentDigest {
 		legacyPub, hasLegacyPub, lerr := p.Store.GetPublicationByIntent(ctx, legacyIntentDigest)
 		if lerr != nil {
 			return PublishResult{}, lerr
@@ -547,6 +581,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 			}
 		}
 	}
+	effectiveCommitMsg := commitMessage
 	if hasExistingPub && !recordsDirMatchesForResume(existingPub, recordsDir) {
 		p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 		return PublishResult{}, security.GateBlockedError("publish records_dir does not match existing publication")
@@ -660,7 +695,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 			RequireExistingRecoverable: true,
 			ConflictingIntentDigest:    intentDigest,
 		})
-	} else if legacyIntentDigest != intentDigest {
+	} else if allowLegacyV5Resume && legacyIntentDigest != intentDigest {
 		beginOpts = append(beginOpts, store.BeginPublicationOptions{
 			ConflictingIntentDigest: legacyIntentDigest,
 		})
@@ -906,11 +941,20 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 			return "", security.GateBlockedError("publication has invalid commit_timestamp; cannot verify remote commit")
 		}
-		reconstructedSHA, reason, rerr := p.reconstructExpectedCommit(opCtx, mirror.Dir, branch, patch, title, commitTimestamp)
+		reconstructedSHA, reason, rerr := p.reconstructExpectedCommit(opCtx, mirror.Dir, branch, patch, effectiveCommitMsg, commitTimestamp)
 		if rerr != nil {
 			_ = transitionPub(domain.PublicationStateReconciliationRequired, reason)
 			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 			return "", rerr
+		}
+		if reconstructedSHA != remoteSHA && allowLegacyV5Resume && effectiveCommitMsg != title {
+			// Support deterministic crash recovery of pre-M11.1 in-flight publications
+			// whose remote commit was created with raw title (before OAP-Session-ID trailers).
+			if _, derr := runIsolatedGitCmd(opCtx, mirror.Dir, nil, "checkout", "-q", "--detach", baseCommit); derr == nil {
+				if legacySHA, _, lerr := p.reconstructExpectedCommit(opCtx, mirror.Dir, branch, patch, title, commitTimestamp); lerr == nil && legacySHA == remoteSHA {
+					reconstructedSHA = legacySHA
+				}
+			}
 		}
 		if reconstructedSHA != remoteSHA {
 			_ = transitionPub(domain.PublicationStateReconciliationRequired, "remote branch tip does not match expected commit")
@@ -1207,14 +1251,28 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 			return PublishResult{}, security.GateBlockedError("publication missing commit_timestamp; cannot reconstruct pinned commit")
 		}
-		expectedSHA, reason, err := p.reconstructExpectedCommit(opCtx, mirror.Dir, branch, patch, title, commitTimestamp)
+		expectedSHA, reason, err := p.reconstructExpectedCommit(opCtx, mirror.Dir, branch, patch, effectiveCommitMsg, commitTimestamp)
 		if err != nil {
 			if reason == "gitignore_divergence" {
 				p.recordAudit(now, run.ID, prRepo, branch, "deny", p.Publisher.Name())
 			}
 			return PublishResult{}, errors.Join(err, markPreEffectFailed(reason))
 		}
-		if hasPinnedCommit && ((pinnedExpected != "" && expectedSHA != pinnedExpected) || (pinnedCommit != "" && expectedSHA != pinnedCommit)) {
+		pinnedMismatch := hasPinnedCommit && ((pinnedExpected != "" && expectedSHA != pinnedExpected) || (pinnedCommit != "" && expectedSHA != pinnedCommit))
+		if pinnedMismatch && allowLegacyV5Resume && effectiveCommitMsg != title {
+			// Support deterministic crash recovery of pre-M11.1 push_pending publications
+			// pinned to the raw title commit SHA prior to OAP-Session-ID trailers.
+			if _, derr := runIsolatedGitCmd(opCtx, mirror.Dir, nil, "checkout", "-q", "--detach", baseCommit); derr == nil {
+				if legacySHA, _, lerr := p.reconstructExpectedCommit(opCtx, mirror.Dir, branch, patch, title, commitTimestamp); lerr == nil {
+					if (pinnedExpected == "" || legacySHA == pinnedExpected) && (pinnedCommit == "" || legacySHA == pinnedCommit) {
+						expectedSHA = legacySHA
+						effectiveCommitMsg = title
+						pinnedMismatch = false
+					}
+				}
+			}
+		}
+		if pinnedMismatch {
 			_ = transitionPub(domain.PublicationStateReconciliationRequired, "reconstructed_commit_mismatch")
 			p.recordAudit(now, run.ID, effectiveRepo, branch, "deny", p.Publisher.Name())
 			return PublishResult{}, security.GateBlockedError("reconstructed commit does not match pinned publication commit")
@@ -1302,7 +1360,7 @@ func (p *PublishPipeline) Execute(ctx context.Context, req PublishRequest) (resu
 			Remote:        pushRemote,
 			Branch:        branch,
 			BaseBranch:    baseBranch,
-			CommitMessage: title,
+			CommitMessage: effectiveCommitMsg,
 		})
 		if err != nil {
 			_ = transitionPub(domain.PublicationStatePushPending, "push_branch_failed")

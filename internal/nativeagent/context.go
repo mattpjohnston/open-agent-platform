@@ -313,6 +313,49 @@ func (t *Transcript) AppendSystemNote(text string) TranscriptEntry {
 	return entry
 }
 
+// HasActiveGuidanceNote reports whether an uncompacted, unomitted "[guidance]" system note
+// is currently present in the active model projection window.
+func (t *Transcript) HasActiveGuidanceNote() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	omitted := make(map[string]bool)
+	for _, ed := range t.edits {
+		switch ed.Op {
+		case "omit":
+			omitted[ed.TargetID] = true
+		case "replace":
+			delete(omitted, ed.TargetID)
+		}
+	}
+	for i := t.compactedUp; i < len(t.raw); i++ {
+		e := t.raw[i]
+		if e.Role == "system" && strings.HasPrefix(e.Text, "[guidance]\n") && !omitted[e.ID] {
+			return true
+		}
+	}
+	return false
+}
+
+// GuidanceEditedSince reports whether any context_edit added after snap targeted a guidance note.
+func (t *Transcript) GuidanceEditedSince(snap ContextEditSnapshot) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	start := snap.editCount
+	if start < 0 || start >= len(t.edits) {
+		return false
+	}
+	rawByID := make(map[string]TranscriptEntry, len(t.raw))
+	for _, e := range t.raw {
+		rawByID[e.ID] = e
+	}
+	for _, ed := range t.edits[start:] {
+		if e, ok := rawByID[ed.TargetID]; ok && strings.HasPrefix(e.Text, "[guidance]\n") {
+			return true
+		}
+	}
+	return false
+}
+
 // AppendImageView validates and appends an image strictly at the conversation tail
 // so earlier cached prompt prefix bytes never shift, persisting a SHA-256 content-addressed
 // blob on the host when a blob directory is configured.
@@ -1082,6 +1125,40 @@ func (t *Transcript) RawEntries() []TranscriptEntry {
 	for i, e := range t.raw {
 		out[i] = cloneTranscriptEntry(e)
 	}
+	return out
+}
+
+// TouchedPaths returns unique sorted safe repository-relative paths inspected or modified
+// during this session for progressive subtree guidance and glob-scoped skill activation.
+func (t *Transcript) TouchedPaths() []string {
+	t.mu.Lock()
+	readSet := make(map[string]bool, len(t.readFiles))
+	modSet := make(map[string]bool, len(t.modFiles))
+	for f := range t.readFiles {
+		readSet[f] = true
+	}
+	for f := range t.modFiles {
+		modSet[f] = true
+	}
+	extractTouchedFiles(t.raw, readSet, modSet)
+	t.mu.Unlock()
+
+	seen := make(map[string]bool, len(readSet)+len(modSet))
+	var out []string
+	for _, m := range []map[string]bool{readSet, modSet} {
+		for raw := range m {
+			safe, err := domain.NewSafeRelPath(strings.TrimSpace(raw))
+			if err != nil {
+				continue
+			}
+			p := safe.String()
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 

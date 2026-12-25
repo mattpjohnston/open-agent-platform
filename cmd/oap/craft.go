@@ -66,6 +66,7 @@ func newCraftCmd(rootOpts *rootOptions) *cobra.Command {
 		newCraftForkCmd(rootOpts),
 		newCraftRewindCmd(rootOpts),
 		newCraftHandoffCmd(rootOpts),
+		newCraftImportCmd(rootOpts),
 	)
 	return cmd
 }
@@ -144,13 +145,13 @@ func startCraftVaultProxy(
 	runner sandbox.Runner,
 	backstop *security.SecretBackstop,
 	canary *security.Canary,
-) (sockPath string, cleanup func(), err error) {
+) (sockPath string, mcpProxy *proxy.MCPProxy, mcpNames []string, mcpUnenforceable bool, cleanup func(), err error) {
 	breaker, err := proxy.NewBreaker(domain.RunModeCraft, proxy.BreakerConfig{})
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, false, nil, err
 	}
 	auditPath := filepath.Join(stateDir, "craft", "vault-proxy-audit.jsonl")
-	sp, stopFn, err := startRunProxy(
+	sp, mp, mn, unenforceable, stopFn, err := startRunProxy(
 		ctx,
 		runOptions{
 			configPath:       configPath,
@@ -166,9 +167,9 @@ func startCraftVaultProxy(
 		canary,
 	)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, false, nil, err
 	}
-	return sp, func() { _ = stopFn() }, nil
+	return sp, mp, mn, unenforceable, func() { _ = stopFn() }, nil
 }
 
 func resolveCraftRunners(runnerName string) (sandbox.Runner, string, error) {
@@ -215,13 +216,16 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 	defer stopSig()
 
 	var (
-		proxySock  string
-		stopProxy  func()
-		sandboxRun sandbox.Runner
+		proxySock        string
+		mcpProxy         *proxy.MCPProxy
+		mcpNames         []string
+		mcpUnenforceable bool
+		stopProxy        func()
+		sandboxRun       sandbox.Runner
 	)
 	if mode == domain.CraftTrustModeVaultSandbox {
 		sandboxRun = runner
-		proxySock, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
+		proxySock, mcpProxy, mcpNames, mcpUnenforceable, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
 		if err != nil {
 			return err
 		}
@@ -255,17 +259,20 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 	}
 
 	eng := &craft.Engine{
-		Store:         st,
-		Harnesses:     craftReg,
-		Router:        roleRouter,
-		VerifyRunner:  runner,
-		SandboxRunner: sandboxRun,
-		StateDir:      absState,
-		Backstop:      backstop,
-		Canary:        canary,
-		Hooks:         buildCraftHookConfig(opts),
+		Store:             st,
+		Harnesses:         craftReg,
+		Router:            roleRouter,
+		VerifyRunner:      runner,
+		SandboxRunner:     sandboxRun,
+		StateDir:          absState,
+		Backstop:          backstop,
+		Canary:            canary,
+		AllowedMCPServers: mcpNames,
+		MCPProxy:          mcpProxy,
+		MCPUnenforceable:  mcpUnenforceable,
+		Hooks:             buildCraftHookConfig(opts),
 		EventSink: func(ev domain.Event) {
-			if !rootOpts.jsonOutput && (ev.Type == "agent.message" || ev.Type == "security.redacted" || ev.Type == "security.blocked" || ev.Type == "permission.resolved") {
+			if !rootOpts.jsonOutput && (ev.Type == "agent.message" || ev.Type == "guidance.warning" || ev.Type == "security.redacted" || ev.Type == "security.blocked" || ev.Type == "permission.resolved") {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[%s] %s\n", ev.Type, ev.Summary)
 			}
 		},
@@ -341,6 +348,22 @@ func renderCraftRunOutcome(cmd *cobra.Command, rootOpts *rootOptions, out craft.
 		if out.Review != nil {
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "review harness=%s rounds=%d clean=%t findings=%d\n",
 				out.Review.Harness, out.Review.Rounds, out.Review.Clean, len(out.Review.Findings))
+		}
+		for _, chk := range out.CheckResults {
+			switch {
+			case chk.Skipped:
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "check name=%s severity=%s status=NOT RUN reason=%s\n",
+					chk.CheckName, chk.Severity, chk.SkipReason)
+			case chk.Error != "":
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "check name=%s severity=%s status=ERROR error=%s\n",
+					chk.CheckName, chk.Severity, chk.Error)
+			case chk.Clean:
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "check name=%s severity=%s status=CLEAN\n",
+					chk.CheckName, chk.Severity)
+			default:
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "check name=%s severity=%s status=FINDINGS count=%d\n",
+					chk.CheckName, chk.Severity, len(chk.Findings))
+			}
 		}
 	}
 	if runErr != nil {
@@ -510,13 +533,16 @@ func newCraftResumeCmd(rootOpts *rootOptions) *cobra.Command {
 			defer stopSig()
 
 			var (
-				proxySock  string
-				stopProxy  func()
-				sandboxRun sandbox.Runner
+				proxySock        string
+				mcpProxy         *proxy.MCPProxy
+				mcpNames         []string
+				mcpUnenforceable bool
+				stopProxy        func()
+				sandboxRun       sandbox.Runner
 			)
 			if existing.Mode == domain.CraftTrustModeVaultSandbox {
 				sandboxRun = runner
-				proxySock, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
+				proxySock, mcpProxy, mcpNames, mcpUnenforceable, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
 				if err != nil {
 					return err
 				}
@@ -537,14 +563,22 @@ func newCraftResumeCmd(rootOpts *rootOptions) *cobra.Command {
 				harnessName = ""
 			}
 			eng := &craft.Engine{
-				Store:         st,
-				Harnesses:     craft.DefaultRegistry(st),
-				VerifyRunner:  runner,
-				SandboxRunner: sandboxRun,
-				StateDir:      absState,
-				Backstop:      backstop,
-				Canary:        canary,
-				Hooks:         buildCraftHookConfig(opts),
+				Store:             st,
+				Harnesses:         craft.DefaultRegistry(st),
+				VerifyRunner:      runner,
+				SandboxRunner:     sandboxRun,
+				StateDir:          absState,
+				Backstop:          backstop,
+				Canary:            canary,
+				AllowedMCPServers: mcpNames,
+				MCPProxy:          mcpProxy,
+				MCPUnenforceable:  mcpUnenforceable,
+				Hooks:             buildCraftHookConfig(opts),
+				EventSink: func(ev domain.Event) {
+					if !rootOpts.jsonOutput && (ev.Type == "agent.message" || ev.Type == "guidance.warning" || ev.Type == "security.redacted" || ev.Type == "security.blocked" || ev.Type == "permission.resolved") {
+						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[%s] %s\n", ev.Type, ev.Summary)
+					}
+				},
 			}
 			out, runErr := eng.Resume(sigCtx, craft.ResumeRequest{
 				SessionID:      args[0],

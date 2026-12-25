@@ -50,6 +50,11 @@ type Config struct {
 	ImageBlobDir         string
 	MCPSockPath          string
 	MCPBaseURL           string
+	MCPProxy             *proxy.MCPProxy
+	// MCPUnenforceable marks sessions whose host config enables MCP servers on a
+	// subprocess proxy without an in-process MCP broker, causing skill MCP narrowing
+	// to fail closed instead of silently bypassing enforcement.
+	MCPUnenforceable     bool
 	ContextWindowTokens  int
 	ReserveTokens        int
 	MaxStepsPerTurn      int
@@ -60,6 +65,9 @@ type Config struct {
 	DiffStatProvider     func(context.Context) (added int, deleted int)
 	VerifyStatusProvider func() string
 	ForceInProcessExecd  bool
+	UserSkillsDir        string
+	AllowedMCPServers    []string
+	AllowCrossRepoMemory bool
 }
 
 // NativeHarness implements harness.CraftHarness for --harness native.
@@ -251,36 +259,54 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 		fanout = DefaultPromptCacheFanout()
 	}
 
+	memoryRepo := strings.TrimSpace(envMap["OAP_REPO_ROOT"])
+	if memoryRepo == "" && h.cfg.Store != nil {
+		if sessRec, found, serr := h.cfg.Store.GetCraftSession(ctx, cfg.SessionID); serr == nil && found && strings.TrimSpace(sessRec.RepoRoot) != "" {
+			memoryRepo = strings.TrimSpace(sessRec.RepoRoot)
+		}
+	}
+	if memoryRepo == "" {
+		memoryRepo = workDir
+	}
+	pinnedSkills := parsePinnedSkillsCSV(envMap["OAP_PINNED_SKILLS"])
+
 	ns := &NativeSession{
-		sessionID:       cfg.SessionID,
-		nativeID:        "native-" + cfg.SessionID,
-		cfg:             cfg,
-		harnessCfg:      h.cfg,
-		launchSpec:      launchSpec,
-		profile:         activeProfile,
-		systemPrompt:    BuildSystemPrompt(activeProfile, hasMCP, cfg.ReadOnly),
-		tools:           ToolDefsForProfile(activeProfile, cfg.ReadOnly),
-		ctxWindow:       ctxWindow,
-		reserveTokens:   reserveTok,
-		maxSteps:        maxSteps,
-		providerSpec:    spec,
-		providerClient:  provClient,
-		visionClient:    visionClient,
-		fanout:          fanout,
-		diffStatFn:      h.cfg.DiffStatProvider,
-		verifyStatusFn:  h.cfg.VerifyStatusProvider,
-		execClient:      execClient,
-		stopExecd:       stopExecd,
-		transcript:      transcript,
-		meter:           meter,
-		baseSess:        baseSess,
-		managed:         managed,
-		sessCtx:         sessCtx,
-		sessCancel:      sessCancel,
-		backstop:        backstop,
-		canary:          cfg.Canary,
-		prefixCold:      true,
-		keepaliveHookFn: h.cfg.CacheKeepaliveHook,
+		sessionID:          cfg.SessionID,
+		nativeID:           "native-" + cfg.SessionID,
+		cfg:                cfg,
+		harnessCfg:         h.cfg,
+		launchSpec:         launchSpec,
+		profile:            activeProfile,
+		systemPrompt:       BuildSystemPrompt(activeProfile, hasMCP, cfg.ReadOnly),
+		tools:              ToolDefsForSession(activeProfile, cfg.ReadOnly, h.cfg.Store != nil),
+		ctxWindow:          ctxWindow,
+		reserveTokens:      reserveTok,
+		maxSteps:           maxSteps,
+		providerSpec:       spec,
+		providerClient:     provClient,
+		visionClient:       visionClient,
+		fanout:             fanout,
+		diffStatFn:         h.cfg.DiffStatProvider,
+		verifyStatusFn:     h.cfg.VerifyStatusProvider,
+		execClient:         execClient,
+		stopExecd:          stopExecd,
+		transcript:         transcript,
+		meter:              meter,
+		baseSess:           baseSess,
+		managed:            managed,
+		sessCtx:            sessCtx,
+		sessCancel:         sessCancel,
+		backstop:           backstop,
+		canary:             cfg.Canary,
+		prefixCold:         true,
+		keepaliveHookFn:    h.cfg.CacheKeepaliveHook,
+		memoryRepo:         memoryRepo,
+		pinnedSkills:       pinnedSkills,
+		allowedMCPServers:  append([]string(nil), h.cfg.AllowedMCPServers...),
+		allowedMCPExplicit: h.cfg.AllowedMCPServers != nil,
+		mcpBroker:          h.cfg.MCPProxy,
+		mcpUnenforceable:   h.cfg.MCPUnenforceable,
+		userSkillsDir:      h.cfg.UserSkillsDir,
 	}
 
 	managed.Emit(domain.Event{
@@ -377,34 +403,44 @@ type NativeSession struct {
 	reserveTokens int
 	maxSteps      int
 
-	mu                sync.Mutex
-	providerSpec      ProviderSpec
-	providerClient    *ProviderClient
-	visionClient      *ProviderClient
-	fanout            *PromptCacheFanout
-	prefixCold        bool
-	requestEnds       []int
-	lastWireReq       *ProviderTurnRequest
-	keepaliveDisabled atomic.Bool
-	keepaliveSpentUSD float64
-	keepaliveHookFn   func(context.Context) error
-	diffStatFn        func(context.Context) (added int, deleted int)
-	verifyStatusFn    func() string
-	execClient        *proxy.ExecClient
-	stopExecd         func()
-	transcript        *Transcript
-	meter             *MeterState
-	baseSess          *harness.Session
-	managed           *harness.ManagedSession
-	sessCtx           context.Context
-	sessCancel        context.CancelFunc
-	turnCancel        context.CancelFunc
-	steered           []string
-	queued            []string
-	closed            bool
-	closeOnce         sync.Once
-	backstop          *security.SecretBackstop
-	canary            *security.Canary
+	mu                     sync.Mutex
+	providerSpec           ProviderSpec
+	providerClient         *ProviderClient
+	visionClient           *ProviderClient
+	fanout                 *PromptCacheFanout
+	prefixCold             bool
+	requestEnds            []int
+	lastWireReq            *ProviderTurnRequest
+	keepaliveDisabled      atomic.Bool
+	keepaliveSpentUSD      float64
+	keepaliveHookFn        func(context.Context) error
+	diffStatFn             func(context.Context) (added int, deleted int)
+	verifyStatusFn         func() string
+	execClient             *proxy.ExecClient
+	stopExecd              func()
+	transcript             *Transcript
+	meter                  *MeterState
+	baseSess               *harness.Session
+	managed                *harness.ManagedSession
+	sessCtx                context.Context
+	sessCancel             context.CancelFunc
+	turnCancel             context.CancelFunc
+	steered                []string
+	queued                 []string
+	closed                 bool
+	closeOnce              sync.Once
+	backstop               *security.SecretBackstop
+	canary                 *security.Canary
+	memoryRepo             string
+	pinnedSkills           []string
+	allowedMCPServers      []string
+	allowedMCPExplicit     bool
+	mcpBroker              *proxy.MCPProxy
+	mcpUnenforceable       bool
+	userSkillsDir          string
+	effectiveMCPServers    []string
+	lastGuidanceDigest     string
+	lastGuidanceWarnDigest string
 }
 
 // NativeSessionID returns the host-assigned session identifier.
@@ -444,6 +480,54 @@ func (s *NativeSession) SetLiveTelemetryProviders(diffFn func(context.Context) (
 		s.verifyStatusFn = verifyFn
 	}
 	s.mu.Unlock()
+}
+
+// SetGuidanceContext configures the canonical repo root for cross-session memory and
+// host-trusted guidance loading, cockpit pinned_skills, optional host-allowlisted MCP
+// servers, and optional host-user skills directory.
+func (s *NativeSession) SetGuidanceContext(memoryRepoRoot string, pinnedSkills, allowedMCPServers []string, userSkillsDir string) {
+	s.mu.Lock()
+	if trimmed := strings.TrimSpace(memoryRepoRoot); trimmed != "" {
+		s.memoryRepo = trimmed
+	}
+	s.pinnedSkills = mergeUniqueStrings(pinnedSkills)
+	if allowedMCPServers != nil {
+		s.allowedMCPServers = append([]string(nil), allowedMCPServers...)
+		s.allowedMCPExplicit = true
+	}
+	if trimmed := strings.TrimSpace(userSkillsDir); trimmed != "" {
+		s.userSkillsDir = trimmed
+	}
+	s.mu.Unlock()
+}
+
+// SetMCPBroker attaches the live host MCPProxy broker so guidance refreshes enforce
+// skill-scoped mcp_servers narrowing at runtime call and search boundaries.
+func (s *NativeSession) SetMCPBroker(broker *proxy.MCPProxy) {
+	s.mu.Lock()
+	s.mcpBroker = broker
+	s.mu.Unlock()
+}
+
+// SetMCPUnenforceable records whether host MCP servers are enabled on a subprocess
+// proxy without an in-process broker, requiring skill narrowing to fail closed.
+func (s *NativeSession) SetMCPUnenforceable(mcpConfigured bool) {
+	s.mu.Lock()
+	s.mcpUnenforceable = mcpConfigured
+	s.mu.Unlock()
+}
+
+func (s *NativeSession) clearGuidanceDigest() {
+	s.mu.Lock()
+	s.lastGuidanceDigest = ""
+	s.mu.Unlock()
+}
+
+// EffectiveMCPServers returns the active skill-narrowed subset of host-allowlisted MCP servers.
+func (s *NativeSession) EffectiveMCPServers() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.effectiveMCPServers...)
 }
 
 // AppendImageView attaches a validated image strictly at the conversation tail for cache safety.
@@ -686,6 +770,16 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 	}); err != nil {
 		return harness.TurnResult{IsError: true}, err
 	}
+	if gerr := s.refreshGuidanceTail(turnCtx); gerr != nil {
+		if errors.Is(gerr, security.ErrCanaryLeak) {
+			s.managed.TriggerCanaryAbort(gerr)
+		}
+		return harness.TurnResult{
+			NativeSessionID: s.nativeID,
+			StopReason:      "blocked",
+			IsError:         true,
+		}, gerr
+	}
 
 	var (
 		totalUsage       domain.UsageSummary
@@ -744,12 +838,34 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 				s.resetCacheAnchors()
 				s.meter.InvalidateContextTokens()
 				s.meter.EmitCompactionCost(comp)
+				s.clearGuidanceDigest()
+				if gerr := s.refreshGuidanceTail(turnCtx); gerr != nil {
+					if errors.Is(gerr, security.ErrCanaryLeak) {
+						s.managed.TriggerCanaryAbort(gerr)
+					}
+					return harness.TurnResult{
+						NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+						StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+					}, gerr
+				}
 			}
 		}
 
 		if lastEditSnap != nil {
 			// Clear pre-edit cache anchors BEFORE dispatching the newly projected post-edit payload.
 			s.resetCacheAnchors()
+			if s.transcript.GuidanceEditedSince(*lastEditSnap) || !s.transcript.HasActiveGuidanceNote() {
+				s.clearGuidanceDigest()
+				if gerr := s.refreshGuidanceTail(turnCtx); gerr != nil {
+					if errors.Is(gerr, security.ErrCanaryLeak) {
+						s.managed.TriggerCanaryAbort(gerr)
+					}
+					return harness.TurnResult{
+						NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+						StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+					}, gerr
+				}
+			}
 		}
 		resp, err := s.dispatchProviderStep(turnCtx, provClient, provSpec, lastEditSnap)
 		if err != nil {
@@ -938,6 +1054,15 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 		}
 		meterLine := s.meter.FormatLine(s.ProjectedTokens())
 		s.transcript.AppendSystemNote(meterLine)
+		if gerr := s.refreshGuidanceTail(turnCtx); gerr != nil {
+			if errors.Is(gerr, security.ErrCanaryLeak) {
+				s.managed.TriggerCanaryAbort(gerr)
+			}
+			return harness.TurnResult{
+				NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+				StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+			}, gerr
+		}
 	}
 
 	return harness.TurnResult{
@@ -1055,6 +1180,10 @@ func (s *NativeSession) dispatchProviderStep(ctx context.Context, client *Provid
 				s.resetCacheAnchors()
 				s.meter.InvalidateContextTokens()
 				s.meter.EmitCompactionCost(comp)
+				s.clearGuidanceDigest()
+				if gerr := s.refreshGuidanceTail(ctx); gerr != nil {
+					return ProviderTurnResponse{}, gerr
+				}
 				continue
 			}
 		}
@@ -1269,8 +1398,10 @@ func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (outpu
 		return fmt.Sprintf("tool %q is not enabled in %s profile", tc.Name, s.profile), true, nil, nil, nil
 	}
 
-	// Host-owned append-only context_edit NEVER crosses the UDS boundary into oap-execd.
-	if tc.Name == "context_edit" {
+	// Host-owned append-only context_edit and read-only cross-session memory tools NEVER cross
+	// the UDS boundary into oap-execd.
+	switch tc.Name {
+	case "context_edit":
 		var params struct {
 			Ops []harness.ContextEditOp `json:"ops"`
 		}
@@ -1284,6 +1415,12 @@ func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (outpu
 			return msg, true, nil, nil, ferr
 		}
 		return fmt.Sprintf("applied %d host-owned context_edit op(s); immutable raw history preserved", len(applied)), false, &snap, nil, nil
+	case "find_session":
+		out, isErr, ferr := s.executeFindSession(ctx, tc.Arguments)
+		return out, isErr, nil, nil, ferr
+	case "read_session":
+		out, isErr, ferr := s.executeReadSession(ctx, tc.Arguments)
+		return out, isErr, nil, nil, ferr
 	}
 
 	if s.cfg.ReadOnly && tc.Name != "read" && tc.Name != "view_image" && tc.Name != "view_media" {

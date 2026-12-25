@@ -94,7 +94,7 @@ func NewSecretBackstop() *SecretBackstop {
 			requireSubstr: []byte("gh"),
 			hints:         [][]byte{[]byte("ghp_"), []byte("gho_"), []byte("ghu_"), []byte("ghs_"), []byte("ghr_")},
 			scanAt: func(buf []byte, pos int, _ []byte) (int, int, bool) {
-				if pos > 0 && isWordByte(buf[pos-1]) {
+				if !isTokenStartBoundary(buf, pos) {
 					return 0, 0, false
 				}
 				if pos+24 > len(buf) || !hasNClassBytes(buf[pos+4:], 20, ccAlphaNum) {
@@ -112,7 +112,7 @@ func NewSecretBackstop() *SecretBackstop {
 			ruleID: ruleGithubFine,
 			hints:  [][]byte{[]byte("github_pat_")},
 			scanAt: func(buf []byte, pos int, _ []byte) (int, int, bool) {
-				if pos > 0 && isWordByte(buf[pos-1]) {
+				if !isTokenStartBoundary(buf, pos) {
 					return 0, 0, false
 				}
 				if pos+33 > len(buf) || !hasNClassBytes(buf[pos+11:], 22, ccWord) {
@@ -130,7 +130,7 @@ func NewSecretBackstop() *SecretBackstop {
 			ruleID: ruleAPISK,
 			hints:  [][]byte{[]byte("sk-")},
 			scanAt: func(buf []byte, pos int, _ []byte) (int, int, bool) {
-				if pos > 0 && isWordByte(buf[pos-1]) {
+				if !isTokenStartBoundary(buf, pos) {
 					return 0, 0, false
 				}
 				if pos+23 > len(buf) || !hasNClassBytes(buf[pos+3:], 20, ccURLSafeB64) {
@@ -158,7 +158,7 @@ func NewSecretBackstop() *SecretBackstop {
 					return 0, 0, false
 				}
 				pos := hit - 2
-				if pos > 0 && isWordByte(buf[pos-1]) {
+				if !isTokenStartBoundary(buf, pos) {
 					return 0, 0, false
 				}
 				if pos+24 > len(buf) || !hasNClassBytes(buf[pos+8:], 16, ccAlphaNum) {
@@ -176,7 +176,7 @@ func NewSecretBackstop() *SecretBackstop {
 			ruleID: ruleAWSAccess,
 			hints:  [][]byte{[]byte("AKIA"), []byte("ASIA")},
 			scanAt: func(buf []byte, pos int, _ []byte) (int, int, bool) {
-				if pos > 0 && isWordByte(buf[pos-1]) {
+				if !isTokenStartBoundary(buf, pos) {
 					return 0, 0, false
 				}
 				if pos+20 > len(buf) || !hasNClassBytes(buf[pos+4:], 16, ccUpperNum) {
@@ -197,7 +197,7 @@ func NewSecretBackstop() *SecretBackstop {
 			ruleID: ruleGoogleAPI,
 			hints:  [][]byte{[]byte("AIza")},
 			scanAt: func(buf []byte, pos int, _ []byte) (int, int, bool) {
-				if pos > 0 && isWordByte(buf[pos-1]) {
+				if !isTokenStartBoundary(buf, pos) {
 					return 0, 0, false
 				}
 				if pos+39 > len(buf) || !hasNClassBytes(buf[pos+4:], 35, ccURLSafeB64) {
@@ -215,7 +215,7 @@ func NewSecretBackstop() *SecretBackstop {
 			ruleID: ruleGoogleOAuth,
 			hints:  [][]byte{[]byte("ya29.")},
 			scanAt: func(buf []byte, pos int, _ []byte) (int, int, bool) {
-				if pos > 0 && isWordByte(buf[pos-1]) {
+				if !isTokenStartBoundary(buf, pos) {
 					return 0, 0, false
 				}
 				if pos+25 > len(buf) || !hasNClassBytes(buf[pos+5:], 20, ccURLSafeB64) {
@@ -241,7 +241,7 @@ func NewSecretBackstop() *SecretBackstop {
 				default:
 					return 0, 0, false
 				}
-				if pos > 0 && isWordByte(buf[pos-1]) {
+				if !isTokenStartBoundary(buf, pos) {
 					return 0, 0, false
 				}
 				if !hasNClassBytes(buf[pos+5:], 10, ccSlackBody) {
@@ -279,6 +279,15 @@ func NewSecretBackstop() *SecretBackstop {
 				seg1Start := -1
 				if buf[seg1Floor] == 'e' && buf[seg1Floor+1] == 'y' && buf[seg1Floor+2] == 'J' {
 					seg1Start = seg1Floor
+				} else if seg1Floor+1 < pos &&
+					(buf[seg1Floor] == 'n' || buf[seg1Floor] == 'r' || buf[seg1Floor] == 't') &&
+					buf[seg1Floor+1] == 'e' && buf[seg1Floor+2] == 'y' && buf[seg1Floor+3] == 'J' &&
+					isTokenStartBoundary(buf, seg1Floor+1) && pos-(seg1Floor+1) >= 13 {
+					seg1Start = seg1Floor + 1
+				} else if seg1Floor+5 < pos &&
+					buf[seg1Floor+5] == 'e' && buf[seg1Floor+6] == 'y' && buf[seg1Floor+7] == 'J' &&
+					isTokenStartBoundary(buf, seg1Floor+5) && pos-(seg1Floor+5) >= 13 {
+					seg1Start = seg1Floor + 5
 				} else if rel := bytes.Index(buf[seg1Floor:pos], []byte("-eyJ")); rel >= 0 {
 					cand := seg1Floor + rel + 1
 					if pos-cand >= 13 {
@@ -811,12 +820,12 @@ func extractFormPlusWindows(buf []byte) []byteWindow {
 		if p > 0 {
 			prev := buf[p-1]
 			switch {
-			case hasAuth && (prev|0x20) == 'r' && p >= 6 && equalFoldASCII(buf[p-6:p], []byte("bearer")) && (p == 6 || !isWordByte(buf[p-7])):
+			case hasAuth && (prev|0x20) == 'r' && p >= 6 && equalFoldASCII(buf[p-6:p], []byte("bearer")) && isTokenStartBoundary(buf, p-6):
 				// Case 1: "Bearer+" (handles query strings with '+' instead of ' ').
 				wins = appendMergedWindow(wins, max(0, p-6), min(n, p+4104))
 				i = p + 1
 				continue
-			case hasAuth && (prev|0x20) == 'c' && p >= 5 && equalFoldASCII(buf[p-5:p], []byte("basic")) && (p == 5 || !isWordByte(buf[p-6])):
+			case hasAuth && (prev|0x20) == 'c' && p >= 5 && equalFoldASCII(buf[p-5:p], []byte("basic")) && isTokenStartBoundary(buf, p-5):
 				// Case 1b: "Basic+".
 				wins = appendMergedWindow(wins, max(0, p-5), min(n, p+1032))
 				i = p + 1
@@ -1009,7 +1018,7 @@ func (s *SecretBackstop) scanAuthHeaderLinear(dst []Match, seen *uint64, buf []b
 			break
 		}
 		i = pos
-		if i > 0 && isWordByte(buf[i-1]) {
+		if !isTokenStartBoundary(buf, i) {
 			i++
 			continue
 		}
@@ -1187,7 +1196,7 @@ func (s *SecretBackstop) scanURLUserinfoLinear(dst []Match, seen *uint64, buf []
 			}
 			start--
 		}
-		if sep-start >= 2 && isAlphaByte(buf[start]) && (start == 0 || !isWordByte(buf[start-1])) {
+		if sep-start >= 2 && isAlphaByte(buf[start]) && isTokenStartBoundary(buf, start) {
 			matchEnd, pass, atPos, ok := parseURLUserinfoAt(buf, sep)
 			if ok {
 				if isKnownPlaceholder(pass) {
@@ -1268,7 +1277,7 @@ func (s *SecretBackstop) scanKVLinear(dst []Match, seen *uint64, buf []byte, enc
 				i = pos + 1
 				continue
 			}
-		case keyStart > 0 && isWordByte(buf[keyStart-1]):
+		case !isTokenStartBoundary(buf, keyStart):
 			i = pos + 1
 			continue
 		}
@@ -1515,10 +1524,41 @@ func isBasicB64Byte(b byte) bool      { return charClass[b]&ccBasicB64 != 0 }
 func isTokenByteNoEq(b byte) bool     { return charClass[b]&ccTokenNoEq != 0 }
 func isTokenByte(b byte) bool         { return charClass[b]&ccToken != 0 }
 func isWordByte(b byte) bool          { return charClass[b]&ccWord != 0 }
-func isSchemeByte(b byte) bool        { return charClass[b]&ccScheme != 0 }
-func isKVKeyByte(b byte) bool         { return charClass[b]&ccKVKey != 0 }
-func isAlphaByte(b byte) bool         { return charClass[b]&ccAlpha != 0 }
-func isURLHostDelim(b byte) bool      { return charClass[b]&ccURLHostDelim != 0 }
+
+func hasOddLeadingBackslashes(buf []byte, backslashPos int) bool {
+	count := 0
+	for i := backslashPos; i >= 0 && buf[i] == '\\'; i-- {
+		count++
+	}
+	return count&1 == 1
+}
+
+// isTokenStartBoundary treats start-of-buffer, non-word bytes, and literal \n, \r, \t,
+// or \uXXXX escape sequences (odd preceding backslash count) as token boundaries so
+// escaped secrets inside non-pure-JSON logs, JSONL, curl args, or fenced blocks match.
+func isTokenStartBoundary(buf []byte, pos int) bool {
+	if pos <= 0 || !isWordByte(buf[pos-1]) {
+		return true
+	}
+	prev := buf[pos-1]
+	if pos >= 2 && (prev == 'n' || prev == 'r' || prev == 't') && buf[pos-2] == '\\' {
+		if hasOddLeadingBackslashes(buf, pos-2) {
+			return true
+		}
+	}
+	if pos >= 6 && buf[pos-6] == '\\' && buf[pos-5] == 'u' &&
+		hexValTable[buf[pos-4]] != 0xFF &&
+		hexValTable[buf[pos-3]] != 0xFF &&
+		hexValTable[buf[pos-2]] != 0xFF &&
+		hexValTable[buf[pos-1]] != 0xFF {
+		return hasOddLeadingBackslashes(buf, pos-6)
+	}
+	return false
+}
+func isSchemeByte(b byte) bool   { return charClass[b]&ccScheme != 0 }
+func isKVKeyByte(b byte) bool    { return charClass[b]&ccKVKey != 0 }
+func isAlphaByte(b byte) bool    { return charClass[b]&ccAlpha != 0 }
+func isURLHostDelim(b byte) bool { return charClass[b]&ccURLHostDelim != 0 }
 
 func isURLUserDisallowed(b byte) bool {
 	return charClass[b]&(ccURLHostDelim|ccSlash) != 0 || b == ':' || b == '@'

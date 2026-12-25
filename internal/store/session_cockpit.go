@@ -279,6 +279,9 @@ func (s *SQLiteStore) AppendCraftTurnAtomic(
 	}
 	if cp != nil {
 		cpCopy := *cp
+		if cpCopy.SessionID != entry.SessionID {
+			return domain.CraftEntry{}, security.InvalidInputError("craft checkpoint session_id must match entry session_id")
+		}
 		if cpCopy.CreatedAt.IsZero() {
 			cpCopy.CreatedAt = entry.CreatedAt
 		}
@@ -303,8 +306,11 @@ func (s *SQLiteStore) AppendCraftTurnAtomic(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var headID string
-	if err := tx.QueryRowContext(ctx, `SELECT head_entry_id FROM craft_sessions WHERE id=?`, entry.SessionID).Scan(&headID); err != nil {
+	var (
+		headID   string
+		repoRoot string
+	)
+	if err := tx.QueryRowContext(ctx, `SELECT head_entry_id, repo_root FROM craft_sessions WHERE id=?`, entry.SessionID).Scan(&headID, &repoRoot); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.CraftEntry{}, security.InvalidInputError("craft session not found")
 		}
@@ -333,6 +339,9 @@ func (s *SQLiteStore) AppendCraftTurnAtomic(
 	); err != nil {
 		return domain.CraftEntry{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot advance craft session head")
 	}
+	if err := indexCraftEntryMemoryExec(ctx, tx, entry.SessionID, entry.ID, repoRoot, string(entry.Kind), entry.PayloadJSON, s.backstop); err != nil {
+		return domain.CraftEntry{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot index craft entry memory")
+	}
 	for _, cid := range consumeCommentIDs {
 		res, uerr := tx.ExecContext(ctx,
 			`UPDATE session_review_comments SET consumed_by_entry_id=? WHERE session_id=? AND id=? AND consumed_by_entry_id=''`,
@@ -358,6 +367,13 @@ func (s *SQLiteStore) AppendCraftTurnAtomic(
 			cp.CreatedAt.UTC().UnixNano(),
 		); cerr != nil {
 			return domain.CraftEntry{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot save craft checkpoint")
+		}
+		if len(patchBytes) > 0 && repoRoot != "" {
+			if files, ferr := security.ExtractSafeDiffFiles(string(patchBytes)); ferr == nil && len(files) > 0 {
+				if terr := upsertSessionTouchedFilesExec(ctx, tx, cp.SessionID, repoRoot, cp.BaseCommit, files, cp.CreatedAt); terr != nil {
+					return domain.CraftEntry{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot index session touched files")
+				}
+			}
 		}
 	}
 

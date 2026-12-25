@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 10
+	currentSQLiteSchemaVersion = 11
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -373,6 +373,35 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 	created_at TEXT NOT NULL
 );
 `
+
+	sqliteMigrationV11 = `
+CREATE VIRTUAL TABLE IF NOT EXISTS session_memory_fts USING fts5(
+	session_id UNINDEXED,
+	entry_id UNINDEXED,
+	repo_root UNINDEXED,
+	kind UNINDEXED,
+	content
+);
+CREATE TABLE IF NOT EXISTS session_touched_files (
+	session_id TEXT NOT NULL,
+	repo_root TEXT NOT NULL,
+	file_path TEXT NOT NULL,
+	commit_sha TEXT NOT NULL DEFAULT '',
+	touched_at INTEGER NOT NULL,
+	PRIMARY KEY (session_id, file_path)
+);
+CREATE INDEX IF NOT EXISTS idx_session_touched_files_repo_path
+	ON session_touched_files(repo_root, file_path, touched_at DESC);
+CREATE INDEX IF NOT EXISTS idx_session_touched_files_session
+	ON session_touched_files(session_id, touched_at DESC);
+CREATE TABLE IF NOT EXISTS session_memory_backfill (
+	scope TEXT PRIMARY KEY,
+	last_rowid INTEGER NOT NULL DEFAULT 0,
+	target_rowid INTEGER NOT NULL DEFAULT 0,
+	done INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
+`
 )
 
 // SQLiteStore implements Store using pure-Go SQLite WAL plus per-run JSONL
@@ -528,14 +557,29 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	}
 	// Ensure targeted control_meta partial index exists even on pre-existing v10 databases.
 	_, _ = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_events_review_run_seq ON events(run_id, seq ASC) WHERE type = 'review'`)
+	// Ensure resumable backfill cursor table exists even on databases created at v11 before this table was added.
+	_, _ = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS session_memory_backfill (
+		scope TEXT PRIMARY KEY,
+		last_rowid INTEGER NOT NULL DEFAULT 0,
+		target_rowid INTEGER NOT NULL DEFAULT 0,
+		done INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL DEFAULT 0
+	)`)
 
-	return &SQLiteStore{
+	st := &SQLiteStore{
 		db:       db,
 		stateDir: absState,
 		dbPath:   dbPath,
 		runsDir:  runsDir,
 		backstop: backstop,
-	}, nil
+	}
+	// Run resumable keyset-batched FTS5/touched-files backfill strictly OUTSIDE the
+	// 10s schema open transaction with per-batch timeouts and bounded memory.
+	if err := st.runPendingSessionMemoryBackfill(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot backfill session memory index")
+	}
+	return st, nil
 }
 
 // OpenSQLiteExisting opens an existing SQLite store under stateDir strictly in mode=rw
@@ -857,6 +901,18 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 			return true, err
 		}
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 10`); err != nil {
+			return true, err
+		}
+		userVersion = 10
+	}
+	if userVersion < 11 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV11); err != nil {
+			return true, err
+		}
+		if err := initSessionMemoryBackfillCursorConn(ctx, conn); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 11`); err != nil {
 			return true, err
 		}
 	}
