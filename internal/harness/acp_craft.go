@@ -291,6 +291,9 @@ func applyACPModelSelection(
 		"modelId":   reqModel,
 	})
 	if err != nil {
+		if ferr := s.fatalErr(); ferr != nil {
+			return ferr
+		}
 		if errors.Is(err, security.ErrCanaryLeak) || errors.Is(err, security.ErrSecretDetected) ||
 			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
@@ -361,6 +364,9 @@ func (s *acpCraftSession) callRPC(ctx context.Context, method string, params any
 	select {
 	case <-s.stdoutCh:
 		s.pendingMu.Unlock()
+		if ferr := s.fatalErr(); ferr != nil {
+			return acpRPCEnvelope{}, ferr
+		}
 		return acpRPCEnvelope{}, security.PluginFailedError("acp stdout stream closed")
 	default:
 		s.pending[id] = ch
@@ -376,6 +382,9 @@ func (s *acpCraftSession) callRPC(ctx context.Context, method string, params any
 		s.pendingMu.Lock()
 		delete(s.pending, id)
 		s.pendingMu.Unlock()
+		if ferr := s.fatalErr(); ferr != nil {
+			return acpRPCEnvelope{}, ferr
+		}
 		return acpRPCEnvelope{}, err
 	}
 
