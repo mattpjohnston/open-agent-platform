@@ -968,15 +968,19 @@ func TestMemoryReadSessionRedactsEscapedNonJSONAndDeepNesting(t *testing.T) {
 	tok3 := "gh" + "p_ReadSessHttpUnicode123456789012"
 	tok4 := "gh" + "p_ReadSessDeepNestSecret123456789"
 	tok5 := "gh" + "p_ReadSessDeepEscaped123456789012"
+	tok6 := "gh" + "p_ReadSessDeepLitBackN12345678901"
 
 	deepPlain := map[string]any{"secret": tok4}
 	deepEscaped := map[string]any{"secret": "x\n" + tok5}
+	deepLiteral := map[string]any{"secret": `log x\n` + tok6}
 	for i := 0; i < 20; i++ {
 		deepPlain = map[string]any{"l": deepPlain}
 		deepEscaped = map[string]any{"l": deepEscaped}
+		deepLiteral = map[string]any{"l": deepLiteral}
 	}
 	dpRaw, _ := json.Marshal(deepPlain)
 	deRaw, _ := json.Marshal(deepEscaped)
+	dlRaw, _ := json.Marshal(deepLiteral)
 
 	now := time.Now().UTC()
 	if err := st.CreateCraftSession(ctx, domain.CraftSession{
@@ -999,6 +1003,7 @@ func TestMemoryReadSessionRedactsEscapedNonJSONAndDeepNesting(t *testing.T) {
 		mustJSON(map[string]any{"text": "HTTP 200 OK\n{\"k\":\"\\u000a" + tok3 + "\"}"}),
 		mustJSON(map[string]any{"arguments": string(dpRaw)}),
 		mustJSON(map[string]any{"arguments": string(deRaw)}),
+		mustJSON(map[string]any{"arguments": string(dlRaw)}),
 	}
 	rawEntries := make([]domain.CraftEntry, 0, len(entries))
 	for i, pj := range entries {
@@ -1068,7 +1073,7 @@ func TestMemoryReadSessionRedactsEscapedNonJSONAndDeepNesting(t *testing.T) {
 	if len(seen) < 2 {
 		t.Fatalf("expected >=2 provider requests after read_session tool call, got %d", len(seen))
 	}
-	for _, tok := range []string{tok1, tok2, tok3, tok4, tok5} {
+	for _, tok := range []string{tok1, tok2, tok3, tok4, tok5, tok6} {
 		if strings.Contains(seen[1], tok) {
 			t.Fatalf("raw secret %q leaked into read_session output sent to model", tok)
 		}

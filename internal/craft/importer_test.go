@@ -526,19 +526,27 @@ func TestImportForeignSessionEscapedNonJSONAndDeepNesting(t *testing.T) {
 	tok5 := "gh" + "p_HttpUnicodeEscapedSecret12345678"
 	tok6 := "gh" + "p_DeepNestPlainSecretToken123456789"
 	tok7 := "gh" + "p_DeepNestNewlineSecret123456789012"
+	tok8 := "gh" + "p_DeepNestLiteralBackN123456789012"
 
-	// Build a 20-level-deep nested JSON object containing secrets at depth 20.
+	// Build a 20-level-deep nested JSON object containing secrets at depth 20, including
+	// a literal backslash-n ("log x\nghp_...") string leaf that must never be double-escaped.
 	deepPlain := map[string]any{"secret": tok6, "note": "deepneedle"}
 	deepEscaped := map[string]any{"secret": "prefix\n" + tok7}
+	deepLiteral := map[string]any{"secret": `log x\n` + tok8}
 	for i := 0; i < 20; i++ {
 		deepPlain = map[string]any{"lvl": deepPlain}
 		deepEscaped = map[string]any{"lvl": deepEscaped}
+		deepLiteral = map[string]any{"lvl": deepLiteral}
 	}
 	deepPlainJSON, err := json.Marshal(deepPlain)
 	if err != nil {
 		t.Fatal(err)
 	}
 	deepEscapedJSON, err := json.Marshal(deepEscaped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deepLiteralJSON, err := json.Marshal(deepLiteral)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,6 +560,7 @@ func TestImportForeignSessionEscapedNonJSONAndDeepNesting(t *testing.T) {
 		`{"type":"user","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"user","content":` + mustJSONQuote("HTTP 200 OK\n{\"k\":\"\\u000a"+tok5+"\"}") + `}}`,
 		`{"type":"assistant","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"d1","name":"Write","input":` + string(deepPlainJSON) + `}]}}`,
 		`{"type":"assistant","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"d2","name":"Write","input":` + string(deepEscapedJSON) + `}]}}`,
+		`{"type":"assistant","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"d3","name":"Write","input":` + string(deepLiteralJSON) + `}]}}`,
 	}, "\n") + "\n"
 	srcPath := filepath.Join(t.TempDir(), "escaped.jsonl")
 	if err := os.WriteFile(srcPath, []byte(lines), 0o600); err != nil {
@@ -570,7 +579,7 @@ func TestImportForeignSessionEscapedNonJSONAndDeepNesting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	allTokens := []string{tok1, tok2, tok3, tok4, tok5, tok6, tok7}
+	allTokens := []string{tok1, tok2, tok3, tok4, tok5, tok6, tok7, tok8}
 	var joined strings.Builder
 	for _, e := range entries {
 		joined.WriteString(e.PayloadJSON)
@@ -604,6 +613,26 @@ func TestImportForeignSessionEscapedNonJSONAndDeepNesting(t *testing.T) {
 		Canary:     canary,
 	}); !errors.Is(err, security.ErrCanaryLeak) {
 		t.Fatalf("expected ErrCanaryLeak for unicode-escaped canary in non-JSON text, got %v", err)
+	}
+
+	// Verify unicode-escaped canary at depth 20 fails closed with ErrCanaryLeak.
+	deepCanary := map[string]any{"secret": "log x\\n" + escCanary}
+	for i := 0; i < 20; i++ {
+		deepCanary = map[string]any{"lvl": deepCanary}
+	}
+	deepCanaryJSON, _ := json.Marshal(deepCanary)
+	deepCanaryLine := `{"type":"assistant","sessionId":"deep-canary","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"dc1","name":"Write","input":` + string(deepCanaryJSON) + `}]}}` + "\n"
+	deepCanaryPath := filepath.Join(t.TempDir(), "deep_canary.jsonl")
+	if err := os.WriteFile(deepCanaryPath, []byte(deepCanaryLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := craft.ImportForeignSession(ctx, st, craft.ImportRequest{
+		Format:     "claude",
+		SourcePath: deepCanaryPath,
+		RepoDir:    repoDir,
+		Canary:     canary,
+	}); !errors.Is(err, security.ErrCanaryLeak) {
+		t.Fatalf("expected ErrCanaryLeak for depth-20 unicode-escaped canary, got %v", err)
 	}
 }
 

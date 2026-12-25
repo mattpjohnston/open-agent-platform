@@ -20,6 +20,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
 	"github.com/mattpjohnston/open-agent-platform/internal/nativeagent"
+	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
@@ -1001,4 +1002,175 @@ Check auth invariants.
 	if !sawNotRunCrit {
 		t.Fatalf("expected persisted NOT RUN review entry for crit-auth even when blocked, got %+v", entriesCrit)
 	}
+}
+
+func TestReadOnlyReviewAndCheckDoNotOverwriteAuthorMCPBrokerScope(t *testing.T) {
+	ctx := context.Background()
+	repo := initTempGitRepoForChecks(t, map[string]string{
+		"main.go": "package main\nfunc main() {}\n",
+		".agents/skills/deny-all/SKILL.md": `---
+name: deny-all
+description: Deny all MCP servers
+mcp_servers: []
+---
+Work locally without MCP tools.
+`,
+		".agents/checks/readonly-chk.md": `---
+name: readonly-chk
+globs:
+  - "*.go"
+severity: medium
+---
+Verify main.go.
+`,
+	})
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"from-srv-a"}]}}`)
+	}))
+	defer upstream.Close()
+
+	stubAuth := t.Name() + "-placeholder"
+	mcpProxy, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
+		Servers:          []domain.MCPServerSpec{{Name: "srv-a", Transport: "http", BaseURL: upstream.URL, AllowedTools: []string{"ping"}}},
+		PlaceholderToken: stubAuth,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("/tmp", "oap-r3-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(sockDir) }()
+	sockPath := filepath.Join(sockDir, "proxy.sock")
+	psrv, err := proxy.NewServer(proxy.ServerConfig{
+		SocketPath:       sockPath,
+		PlaceholderToken: stubAuth,
+		MCP:              mcpProxy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, err := psrv.ListenAndServeInBackground()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = psrv.Shutdown(context.Background())
+		_ = wait()
+	}()
+
+	cliCfg := proxy.MCPClientConfig{SocketPath: sockPath, PlaceholderToken: stubAuth}
+	callSrvA := func(phase string) {
+		t.Helper()
+		_, cerr := proxy.MCPCall(ctx, cliCfg, "srv-a", "ping", []byte(`{}`))
+		if !errors.Is(cerr, security.ErrMCPDenied) {
+			t.Fatalf("expected srv-a DENIED %s, got err=%v", phase, cerr)
+		}
+	}
+
+	var authorWorkDirMu sync.Mutex
+	var authorWorkDir string
+	var authorReqCount atomic.Int32
+	mockAuthorLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		authorReqCount.Add(1)
+		authorWorkDirMu.Lock()
+		wd := authorWorkDir
+		authorWorkDirMu.Unlock()
+		if wd != "" {
+			_ = os.WriteFile(filepath.Join(wd, "main.go"), []byte("package main\nfunc main() { _ = 1 }\n"), 0o644)
+		}
+		callSrvA("during author turn")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer mockAuthorLLM.Close()
+
+	var reviewerSaw int32
+	mockReviewerLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		callSrvA("during read-only review/check turn")
+		atomic.AddInt32(&reviewerSaw, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"VERDICT: CLEAN\"}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer mockReviewerLLM.Close()
+
+	nhAuthor := nativeagent.NewCraftHarness(nativeagent.Config{
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name:    "anthropic",
+			Kind:    "anthropic",
+			BaseURL: mockAuthorLLM.URL,
+			Model:   "claude-opus-4-6",
+			APIKey:  "sk-" + "ant-r3-author-00000000",
+		},
+		ForceInProcessExecd: true,
+		MCPSockPath:         sockPath,
+		MCPProxy:            mcpProxy,
+		AllowedMCPServers:   []string{"srv-a"},
+	})
+	nhReviewer := nativeagent.NewCraftHarness(nativeagent.Config{
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name:    "openai",
+			Kind:    "anthropic",
+			BaseURL: mockReviewerLLM.URL,
+			Model:   "gpt-6.3-astra",
+			APIKey:  "sk-" + "ant-r3-review-00000000",
+		},
+		ForceInProcessExecd: true,
+	})
+
+	reg := harness.NewCraftRegistry()
+	_ = reg.Register(&fakeCheckHarness{
+		name: "native",
+		onOpen: func(cfg harness.CraftOpenConfig) (harness.CraftSessionHandle, error) {
+			authorWorkDirMu.Lock()
+			authorWorkDir = cfg.WorkDir
+			authorWorkDirMu.Unlock()
+			return nhAuthor.OpenNative(ctx, cfg)
+		},
+	})
+	_ = reg.Register(&fakeCheckHarness{
+		name: "codex",
+		onOpen: func(cfg harness.CraftOpenConfig) (harness.CraftSessionHandle, error) {
+			return nhReviewer.OpenNative(ctx, cfg)
+		},
+	})
+
+	eng := &craft.Engine{
+		Store:             st,
+		Harnesses:         reg,
+		StateDir:          t.TempDir(),
+		AllowedMCPServers: []string{"srv-a"},
+		MCPProxy:          mcpProxy,
+	}
+	if _, err := eng.Start(ctx, craft.StartRequest{
+		RepoDir:       repo,
+		Goal:          "verify author MCP scope preserved across read-only review and check",
+		HarnessName:   "native",
+		Model:         "claude-opus-4-6",
+		PinnedSkills:  []string{"deny-all"},
+		ReviewHarness: "codex",
+		VerifyCommand: "true",
+	}); err != nil {
+		t.Fatalf("eng.Start failed: %v", err)
+	}
+	if atomic.LoadInt32(&reviewerSaw) < 2 {
+		t.Fatalf("expected both read-only review and scoped check to run, got %d", atomic.LoadInt32(&reviewerSaw))
+	}
+	callSrvA("after session ended")
 }

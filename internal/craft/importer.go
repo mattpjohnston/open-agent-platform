@@ -1133,22 +1133,23 @@ func scrubJSONOrString(raw string, scrub func(string) (string, error), depth int
 	return scrub(raw)
 }
 
+const maxDeepScrubNodes = 4096
+
 func scrubJSONValue(v any, scrub func(string) (string, error), depth int) (any, bool, error) {
 	if depth > 16 {
-		switch v.(type) {
-		case string, []any, map[string]any:
-			raw, merr := json.Marshal(v)
-			if merr != nil {
-				return nil, false, security.InvalidInputError("cannot serialize deeply nested imported JSON")
-			}
-			clean, serr := scrub(string(raw))
+		switch val := v.(type) {
+		case string:
+			// Scrub string leaves directly instead of marshalling so literal "\n<token>"
+			// escapes are not double-escaped into "\\n<token>" past the boundary check.
+			clean, serr := scrub(val)
 			if serr != nil {
 				return nil, false, serr
 			}
-			if clean == string(raw) {
-				return v, false, nil
-			}
-			return clean, true, nil
+			return clean, clean != val, nil
+		case []any, map[string]any:
+			// Walk nested containers iteratively and scrub keys/string leaves directly
+			// so nested literal "\n<token>" strings are never double-escaped by json.Marshal.
+			return scrubDeepContainerIterative(v, scrub)
 		default:
 			return v, false, nil
 		}
@@ -1198,6 +1199,57 @@ func scrubJSONValue(v any, scrub func(string) (string, error), depth int) (any, 
 	default:
 		return v, false, nil
 	}
+}
+
+func scrubDeepContainerIterative(root any, scrub func(string) (string, error)) (any, bool, error) {
+	type frame struct{ val any }
+	stack := []frame{{val: root}}
+	nodes := 0
+	changed := false
+	var leaves []string
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1].val
+		stack = stack[:len(stack)-1]
+		nodes++
+		if nodes > maxDeepScrubNodes {
+			return nil, false, security.InvalidInputError("deeply nested imported JSON exceeds node limit")
+		}
+		switch node := cur.(type) {
+		case string:
+			clean, serr := scrub(node)
+			if serr != nil {
+				return nil, false, serr
+			}
+			if clean != node {
+				changed = true
+			}
+			if clean != "" {
+				leaves = append(leaves, clean)
+			}
+		case []any:
+			for i := len(node) - 1; i >= 0; i-- {
+				stack = append(stack, frame{val: node[i]})
+			}
+		case map[string]any:
+			for k, item := range node {
+				ck, serr := scrub(k)
+				if serr != nil {
+					return nil, false, serr
+				}
+				if ck != k {
+					changed = true
+				}
+				if ck != "" {
+					leaves = append(leaves, ck)
+				}
+				stack = append(stack, frame{val: item})
+			}
+		}
+	}
+	if !changed {
+		return root, false, nil
+	}
+	return strings.Join(leaves, " "), true, nil
 }
 
 // resolveExistingPathSymlinks resolves symlinks on path, falling back to resolving

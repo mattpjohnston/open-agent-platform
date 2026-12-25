@@ -585,32 +585,23 @@ func extractQueryTokens(raw string) []string {
 	return out
 }
 
+const maxMemoryDeepScrubNodes = 4096
+
 func scrubMemoryJSONValue(v any, backstop *security.SecretBackstop, canary *security.Canary, depth int) (any, bool, error) {
 	if depth > 12 {
-		switch v.(type) {
-		case string, []any, map[string]any:
-			raw, merr := json.Marshal(v)
-			if merr != nil {
-				return nil, false, security.InvalidInputError("cannot serialize deeply nested memory JSON")
-			}
-			if canary != nil {
-				if cerr := canary.Scan(raw); cerr != nil {
-					return nil, false, cerr
-				}
-			}
-			clean, red, err := backstop.Redact(string(raw))
+		switch val := v.(type) {
+		case string:
+			// Scrub string leaves directly instead of marshalling so literal "\n<token>"
+			// escapes are not double-escaped into "\\n<token>" past the boundary check.
+			clean, ch, err := scrubMemoryLeaf(val, backstop, canary)
 			if err != nil {
 				return nil, false, err
 			}
-			if canary != nil {
-				if cerr := canary.Scan([]byte(clean)); cerr != nil {
-					return nil, false, cerr
-				}
-			}
-			if !red && clean == string(raw) {
-				return v, false, nil
-			}
-			return clean, true, nil
+			return clean, ch, nil
+		case []any, map[string]any:
+			// Walk nested containers iteratively and scrub keys/string leaves directly
+			// so nested literal "\n<token>" strings are never double-escaped by json.Marshal.
+			return scrubMemoryDeepContainer(v, backstop, canary)
 		default:
 			return v, false, nil
 		}
@@ -657,6 +648,75 @@ func scrubMemoryJSONValue(v any, backstop *security.SecretBackstop, canary *secu
 	default:
 		return v, false, nil
 	}
+}
+
+func scrubMemoryLeaf(val string, backstop *security.SecretBackstop, canary *security.Canary) (string, bool, error) {
+	if canary != nil {
+		if cerr := canary.Scan([]byte(val)); cerr != nil {
+			return "", false, cerr
+		}
+	}
+	clean, red, err := backstop.Redact(val)
+	if err != nil {
+		return "", false, err
+	}
+	if canary != nil {
+		if cerr := canary.Scan([]byte(clean)); cerr != nil {
+			return "", false, cerr
+		}
+	}
+	return clean, red || clean != val, nil
+}
+
+func scrubMemoryDeepContainer(root any, backstop *security.SecretBackstop, canary *security.Canary) (any, bool, error) {
+	type frame struct{ val any }
+	stack := []frame{{val: root}}
+	nodes := 0
+	changed := false
+	var leaves []string
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1].val
+		stack = stack[:len(stack)-1]
+		nodes++
+		if nodes > maxMemoryDeepScrubNodes {
+			return nil, false, security.InvalidInputError("deeply nested memory JSON exceeds node limit")
+		}
+		switch node := cur.(type) {
+		case string:
+			clean, ch, err := scrubMemoryLeaf(node, backstop, canary)
+			if err != nil {
+				return nil, false, err
+			}
+			if ch {
+				changed = true
+			}
+			if clean != "" {
+				leaves = append(leaves, clean)
+			}
+		case []any:
+			for i := len(node) - 1; i >= 0; i-- {
+				stack = append(stack, frame{val: node[i]})
+			}
+		case map[string]any:
+			for k, item := range node {
+				ck, kch, err := scrubMemoryLeaf(k, backstop, canary)
+				if err != nil {
+					return nil, false, err
+				}
+				if kch {
+					changed = true
+				}
+				if ck != "" {
+					leaves = append(leaves, ck)
+				}
+				stack = append(stack, frame{val: item})
+			}
+		}
+	}
+	if !changed {
+		return root, false, nil
+	}
+	return strings.Join(leaves, " "), true, nil
 }
 
 func scrubMemoryJSONOrString(raw string, backstop *security.SecretBackstop, canary *security.Canary, depth int) (string, bool, error) {

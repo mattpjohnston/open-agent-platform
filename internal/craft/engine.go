@@ -1917,9 +1917,9 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 	}
 	if ns, ok := revSess.(*nativeagent.NativeSession); ok {
 		ns.SetGuidanceContext(repoRoot, nil, e.AllowedMCPServers, e.UserSkillsDir)
-		if e.MCPProxy != nil {
-			ns.SetMCPBroker(e.MCPProxy)
-		}
+		// Do not attach the author's shared MCPProxy to read-only review sessions:
+		// reviewers have no MCP tools, and refreshing without the author's pinned skills
+		// would widen or overwrite the author session's skill MCP allowlist on the broker.
 		ns.SetMCPUnenforceable(e.MCPUnenforceable)
 	}
 	hookMu.Lock()
