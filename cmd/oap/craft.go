@@ -66,6 +66,7 @@ func newCraftCmd(rootOpts *rootOptions) *cobra.Command {
 		newCraftForkCmd(rootOpts),
 		newCraftRewindCmd(rootOpts),
 		newCraftHandoffCmd(rootOpts),
+		newCraftImportCmd(rootOpts),
 	)
 	return cmd
 }

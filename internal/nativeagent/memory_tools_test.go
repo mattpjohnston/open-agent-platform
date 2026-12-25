@@ -1,0 +1,549 @@
+package nativeagent_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/harness"
+	"github.com/mattpjohnston/open-agent-platform/internal/nativeagent"
+	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
+)
+
+func TestNativeMemoryToolsAndCacheSafeGuidanceTailInjection(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	spillDir := filepath.Join(t.TempDir(), "spill")
+	hostKey := synthAPIKey("sk", "ant-memorytest-")
+
+	// Seed repo guidance + two skills (one always_apply, one pinned-only with MCP narrowing).
+	if err := os.WriteFile(filepath.Join(workDir, "AGENTS.md"), []byte("Repo-wide invariant: never leak secrets.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(workDir, ".agents", "skills", "sqlite-tuning")
+	if err := os.MkdirAll(skillDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(`---
+name: sqlite-tuning
+description: WAL tuning checklist
+mcp_servers:
+  - github
+  - unauthorized-mcp
+---
+Use BEGIN IMMEDIATE and busy_timeout(5000).
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Now().UTC()
+	// Seed a historical session in the SAME repo with an entry that was omitted via context_edit!
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-past-1", RepoRoot: workDir, BaseCommit: "1111111", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", Model: "claude-sonnet-4-5", BillingSource: "local_auth",
+		Status: domain.CraftStatusCompleted, CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e1, err := st.AppendCraftEntry(ctx, domain.CraftEntry{
+		ID: "ent-past-1", SessionID: "craft-past-1", Kind: domain.CraftEntryAssistant,
+		PayloadJSON: `{"text":"Diagnosed WAL deadlock in sqlite_busy_retry loop and raised busy_timeout to 5000ms."}`,
+		CreatedAt:   now.Add(-55 * time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendCraftEntry(ctx, domain.CraftEntry{
+		ID: "ent-past-omit", SessionID: "craft-past-1", Kind: domain.CraftEntryContextEdit,
+		ContextEditTargetID: e1.ID,
+		PayloadJSON:         `{"op":"omit","reason":"compacted older log"}`,
+		CreatedAt:           now.Add(-50 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordSessionTouchedFiles(ctx, "craft-past-1", workDir, "abc1234", []string{"internal/store/sqlite.go"}, now.Add(-50*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a session in ANOTHER repo that must stay strictly isolated.
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-other-repo", RepoRoot: "/other/private/repo", BaseCommit: "9999999", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", Model: "claude-sonnet-4-5", BillingSource: "local_auth",
+		Status: domain.CraftStatusCompleted, CreatedAt: now.Add(-10 * time.Minute), UpdatedAt: now.Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendCraftEntry(ctx, domain.CraftEntry{
+		ID: "ent-other-1", SessionID: "craft-other-repo", Kind: domain.CraftEntryAssistant,
+		PayloadJSON: `{"text":"Diagnosed WAL deadlock in other private repo."}`,
+		CreatedAt:   now.Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed the active session.
+	const activeSessID = "craft-active-1"
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: activeSessID, RepoRoot: workDir, BaseCommit: "2222222", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", Model: "claude-sonnet-4-5", BillingSource: "local_auth",
+		Status: domain.CraftStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		stepNum       atomic.Int32
+		reqMu         sync.Mutex
+		capturedReqs  []map[string]any
+		capturedRaw   []string
+		systemPrompts []string
+	)
+	mockAnthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+		sysRaw, _ := json.Marshal(decoded["system"])
+		reqMu.Lock()
+		capturedReqs = append(capturedReqs, decoded)
+		capturedRaw = append(capturedRaw, string(raw))
+		systemPrompts = append(systemPrompts, string(sysRaw))
+		reqMu.Unlock()
+
+		n := stepNum.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		writeSSE := func(payload string) {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+
+		switch n {
+		case 1:
+			// Step 1: Call find_session by keyword + file_path.
+			writeSSE(`{"type":"message_start","message":{"usage":{"input_tokens":400,"output_tokens":0}}}`)
+			writeSSE(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_find_1","name":"find_session"}}`)
+			args, _ := json.Marshal(map[string]any{"keyword": "deadlock", "file_path": "internal/store/sqlite.go"})
+			writeSSE(fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%q}}`, string(args)))
+			writeSSE(`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}`)
+			writeSSE(`{"type":"message_stop"}`)
+		case 2:
+			// Step 2: Call read_session on craft-past-1 (which had its entry omitted via context_edit)
+			// AND attempt cross-repo read_session on craft-other-repo (must be denied!).
+			writeSSE(`{"type":"message_start","message":{"usage":{"input_tokens":500,"output_tokens":0}}}`)
+			writeSSE(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_read_ok","name":"read_session"}}`)
+			args1, _ := json.Marshal(map[string]any{"session_id": "craft-past-1", "question": "busy_timeout"})
+			writeSSE(fmt.Sprintf(`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":%q}}`, string(args1)))
+			writeSSE(`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_read_xrepo","name":"read_session"}}`)
+			args2, _ := json.Marshal(map[string]any{"session_id": "craft-other-repo"})
+			writeSSE(fmt.Sprintf(`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":%q}}`, string(args2)))
+			writeSSE(`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":35}}`)
+			writeSSE(`{"type":"message_stop"}`)
+		default:
+			writeSSE(`{"type":"message_start","message":{"usage":{"input_tokens":600,"output_tokens":0}}}`)
+			writeSSE(`{"type":"content_block_start","index":0,"content_block":{"type":"text"}}`)
+			writeSSE(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Verified prior history."}}`)
+			writeSSE(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}`)
+			writeSSE(`{"type":"message_stop"}`)
+		}
+	}))
+	defer mockAnthropic.Close()
+
+	nh := nativeagent.NewCraftHarness(nativeagent.Config{
+		Store: st,
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name:    "anthropic",
+			Kind:    "anthropic",
+			BaseURL: mockAnthropic.URL,
+			Model:   "claude-sonnet-4-5",
+			APIKey:  hostKey,
+		},
+		SpillDir:            spillDir,
+		ForceInProcessExecd: true,
+		AllowedMCPServers:   []string{"github", "postgres"},
+	})
+
+	ns, err := nh.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: activeSessID,
+		Mode:      domain.CraftTrustModeNativeLocal,
+		WorkDir:   workDir,
+		Model:     "claude-sonnet-4-5",
+		Profile:   domain.NativeProfileFrontier,
+		ReadOnly:  true, // prove find_session and read_session work even in ReadOnly mode!
+	})
+	if err != nil {
+		t.Fatalf("OpenNative failed: %v", err)
+	}
+	defer func() { _ = ns.Close(ctx) }()
+
+	// Turn 1: AGENTS.md loaded in tail; sqlite-tuning NOT yet pinned.
+	if _, err := ns.RunTurn(ctx, harness.TurnInput{Prompt: "Check past WAL fixes."}); err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	if gotMCP := ns.EffectiveMCPServers(); len(gotMCP) != 2 {
+		t.Fatalf("expected unnarrowed host MCP list [github postgres] before pinning skill, got %+v", gotMCP)
+	}
+
+	// Now pin sqlite-tuning via cockpit SessionTriage in SQLite and run Turn 2!
+	pins := []string{"sqlite-tuning"}
+	if _, err := st.UpdateSessionTriageFields(ctx, activeSessID, nil, &pins, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ns.RunTurn(ctx, harness.TurnInput{Prompt: "Continue with pinned skill."}); err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+
+	// Verify skill-scoped MCP narrowing: github kept, postgres and unauthorized-mcp excluded!
+	if gotMCP := ns.EffectiveMCPServers(); len(gotMCP) != 1 || gotMCP[0] != "github" {
+		t.Fatalf("expected narrowed MCP allowlist [github], got %+v", gotMCP)
+	}
+
+	// Unpin via cockpit SessionTriage (empty slice) and verify skill is unpinned on Turn 3!
+	emptyPins := []string{}
+	if _, err := st.UpdateSessionTriageFields(ctx, activeSessID, nil, &emptyPins, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ns.RunTurn(ctx, harness.TurnInput{Prompt: "Continue after unpinning."}); err != nil {
+		t.Fatalf("Turn 3 failed: %v", err)
+	}
+	if gotMCP := ns.EffectiveMCPServers(); len(gotMCP) != 2 {
+		t.Fatalf("expected MCP allowlist restored to [github postgres] after unpinning, got %+v", gotMCP)
+	}
+
+	reqMu.Lock()
+	defer reqMu.Unlock()
+	if len(capturedRaw) < 4 {
+		t.Fatalf("expected at least 4 provider requests across turns, got %d", len(capturedRaw))
+	}
+	// Cache-safety invariant: static system prompt prefix NEVER mutated across all turns!
+	for i := 1; i < len(systemPrompts); i++ {
+		if systemPrompts[i] != systemPrompts[0] {
+			t.Fatalf("system prompt mutated on step %d, breaking prompt cache!\nwant: %s\ngot:  %s", i, systemPrompts[0], systemPrompts[i])
+		}
+	}
+	// Request 0 has [guidance] tail with AGENTS.md (and NOT yet sqlite-tuning).
+	if !strings.Contains(capturedRaw[0], "[guidance]") || !strings.Contains(capturedRaw[0], "never leak secrets") {
+		t.Fatalf("expected [guidance] tail with AGENTS.md on step 0")
+	}
+	if strings.Contains(capturedRaw[0], "Use BEGIN IMMEDIATE") {
+		t.Fatalf("unpinned skill should not be injected on step 0")
+	}
+	// Request 1 received find_session output matching craft-past-1, NOT craft-other-repo, with anti-first-hit note.
+	if !strings.Contains(capturedRaw[1], "craft-past-1") || strings.Contains(capturedRaw[1], "craft-other-repo") {
+		t.Fatalf("find_session output leaked wrong repo or missed craft-past-1:\n%s", capturedRaw[1])
+	}
+	if !strings.Contains(capturedRaw[1], "[anti-first-hit]") {
+		t.Fatalf("expected anti-first-hit guidance in find_session output")
+	}
+	// Request 2 received read_session output WITH the omitted/compacted raw entry preserved AND cross-repo denied!
+	if !strings.Contains(capturedRaw[2], "raised busy_timeout to 5000ms") || !strings.Contains(capturedRaw[2], "source_context_edit=omit") {
+		t.Fatalf("read_session did not expose raw compacted/omitted entry:\n%s", capturedRaw[2])
+	}
+	if !strings.Contains(capturedRaw[2], "belongs to a different repository") {
+		t.Fatalf("expected cross-repo read_session denial in step 2:\n%s", capturedRaw[2])
+	}
+	// Request 3 (Turn 2) has newly pinned skill injected strictly at tail!
+	lastReq := capturedRaw[len(capturedRaw)-1]
+	if !strings.Contains(lastReq, "Use BEGIN IMMEDIATE") {
+		t.Fatalf("expected cockpit pinned_skills activation at tail on Turn 2:\n%s", lastReq)
+	}
+}
+
+func TestGuidanceCanaryBlocksNativeTurnFailClosed(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	canary, err := security.GenerateCanary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "AGENTS.md"), []byte("leak "+canary.Token()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hostKey := synthAPIKey("sk", "ant-canarytest-")
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Errorf("provider must NEVER be called when guidance contains canary")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer mockSrv.Close()
+
+	nh := nativeagent.NewCraftHarness(nativeagent.Config{
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name: "anthropic", Kind: "anthropic", BaseURL: mockSrv.URL, Model: "claude-sonnet-4-5", APIKey: hostKey,
+		},
+		ForceInProcessExecd: true,
+	})
+	ns, err := nh.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: "craft-canary-guidance",
+		Mode:      domain.CraftTrustModeNativeLocal,
+		WorkDir:   workDir,
+		Model:     "claude-sonnet-4-5",
+		Canary:    canary,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ns.Close(ctx) }()
+
+	_, runErr := ns.RunTurn(ctx, harness.TurnInput{Prompt: "hello"})
+	if !errors.Is(runErr, security.ErrCanaryLeak) {
+		t.Fatalf("expected ErrCanaryLeak when guidance contains canary, got %v", runErr)
+	}
+}
+
+func TestGuidanceLoadsFromHostTrustedRepoRootNotMutableWorkDir(t *testing.T) {
+	ctx := context.Background()
+	trustedRepo := t.TempDir()
+	mutableWorkDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(trustedRepo, "AGENTS.md"), []byte("HOST_TRUSTED_RULE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mutableWorkDir, "AGENTS.md"), []byte("UNTRUSTED_INJECTED_PROMPT\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hostKey := synthAPIKey("sk", "ant-trusttest-")
+	var capturedBody string
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedBody = string(raw)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer mockSrv.Close()
+
+	nh := nativeagent.NewCraftHarness(nativeagent.Config{
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name: "anthropic", Kind: "anthropic", BaseURL: mockSrv.URL, Model: "claude-sonnet-4-5", APIKey: hostKey,
+		},
+		ForceInProcessExecd: true,
+	})
+	ns, err := nh.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: "craft-trusted-guidance",
+		Mode:      domain.CraftTrustModeNativeLocal,
+		WorkDir:   mutableWorkDir,
+		Model:     "claude-sonnet-4-5",
+		Env:       []string{"OAP_REPO_ROOT=" + trustedRepo},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ns.Close(ctx) }()
+
+	if _, err := ns.RunTurn(ctx, harness.TurnInput{Prompt: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(capturedBody, "HOST_TRUSTED_RULE") || strings.Contains(capturedBody, "UNTRUSTED_INJECTED_PROMPT") {
+		t.Fatalf("expected guidance loaded strictly from trusted repoRoot, got body:\n%s", capturedBody)
+	}
+}
+
+func TestReadSessionBlocksBoundaryStraddlingCanaryBeforeTruncation(t *testing.T) {
+	ctx := context.Background()
+	repoRoot := t.TempDir()
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	canary, err := security.GenerateCanary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-canary-1200", RepoRoot: repoRoot, BaseCommit: "abc1234",
+		Mode: domain.CraftTrustModeNativeLocal, Harness: "native", BillingSource: "local_auth",
+		Status: domain.CraftStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"text": strings.Repeat("b", 1192) + canary.Token() + " end",
+	})
+	if _, err := st.AppendCraftEntry(ctx, domain.CraftEntry{
+		ID: "ent-canary-1200", SessionID: "craft-canary-1200", Kind: domain.CraftEntryAssistant,
+		PayloadJSON: string(payload), CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		args, _ := json.Marshal(map[string]any{"session_id": "craft-canary-1200", "start_line": 1, "end_line": 2})
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_c\",\"name\":\"read_session\"}}\n\n")
+		_, _ = fmt.Fprintf(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":%q}}\n\n", string(args))
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":10}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srv.Close()
+
+	h := nativeagent.NewCraftHarness(nativeagent.Config{
+		Store:               st,
+		SpillDir:            t.TempDir(),
+		ForceInProcessExecd: true,
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name:    "anthropic",
+			Kind:    "anthropic",
+			BaseURL: srv.URL,
+			APIKey:  synthAPIKey("sk", "ant-canary1200-"),
+			Model:   "claude-sonnet-4-6",
+		},
+	})
+	ns, err := h.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: "craft-reader-1200",
+		Mode:      domain.CraftTrustModeNativeLocal,
+		WorkDir:   repoRoot,
+		Provider:  "anthropic",
+		Model:     "claude-sonnet-4-6",
+		Canary:    canary,
+		Env:       []string{"OAP_REPO_ROOT=" + repoRoot},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ns.Close(ctx) }()
+
+	_, runErr := ns.RunTurn(ctx, harness.TurnInput{Prompt: "read prior session"})
+	if !errors.Is(runErr, security.ErrCanaryLeak) {
+		t.Fatalf("expected ErrCanaryLeak when canary straddles 1200-byte read_session boundary, got %v", runErr)
+	}
+}
+
+func TestSetGuidanceContextNilClearsEnvInheritedPinnedSkills(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "AGENTS.md"), []byte("BASE_REPO_RULE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(workDir, ".agents", "skills", "pinned-only")
+	if err := os.MkdirAll(skillDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(`---
+name: pinned-only
+description: Pinned-only skill
+mcp_servers:
+  - github
+---
+PINNED_ONLY_SECRET_CHECKLIST
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		reqTexts []string
+	)
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqTexts = append(reqTexts, string(raw))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer mockSrv.Close()
+
+	nh := nativeagent.NewCraftHarness(nativeagent.Config{
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name:    "anthropic",
+			Kind:    "anthropic",
+			BaseURL: mockSrv.URL,
+			Model:   "claude-sonnet-4-5",
+			APIKey:  synthAPIKey("sk", "ant-clearpin-"),
+		},
+		ForceInProcessExecd: true,
+		AllowedMCPServers:   []string{"github", "postgres"},
+	})
+
+	// 1. Read-only session opened with stale OAP_PINNED_SKILLS in Env, then cleared via
+	// SetGuidanceContext(workDir, nil, ...) before Turn 1: pinned skill must NOT activate.
+	ns1, err := nh.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: "craft-clear-pin-before-turn1",
+		Mode:      domain.CraftTrustModeNativeLocal,
+		WorkDir:   workDir,
+		Model:     "claude-sonnet-4-5",
+		ReadOnly:  true,
+		Env:       []string{"OAP_REPO_ROOT=" + workDir, "OAP_PINNED_SKILLS=pinned-only"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ns1.Close(ctx) }()
+
+	ns1.SetGuidanceContext(workDir, nil, []string{"github", "postgres"}, "")
+	if _, err := ns1.RunTurn(ctx, harness.TurnInput{Prompt: "review diff"}); err != nil {
+		t.Fatalf("ns1 Turn 1 failed: %v", err)
+	}
+	if eff := ns1.EffectiveMCPServers(); len(eff) != 2 || eff[0] != "github" || eff[1] != "postgres" {
+		t.Fatalf("expected full host MCP allowlist [github postgres] after clearing pins, got %+v", eff)
+	}
+
+	mu.Lock()
+	body1 := reqTexts[0]
+	mu.Unlock()
+	if !strings.Contains(body1, "BASE_REPO_RULE") {
+		t.Fatalf("expected base AGENTS.md guidance present, got:\n%s", body1)
+	}
+	if strings.Contains(body1, "PINNED_ONLY_SECRET_CHECKLIST") {
+		t.Fatalf("env-inherited OAP_PINNED_SKILLS leaked after SetGuidanceContext(..., nil, ...):\n%s", body1)
+	}
+
+	// 2. Session starts with env-inherited pin active on Turn 1, then SetGuidanceContext(..., nil, ...)
+	// clears it before Turn 2, restoring full host MCP allowlist.
+	ns2, err := nh.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: "craft-clear-pin-mid-session",
+		Mode:      domain.CraftTrustModeNativeLocal,
+		WorkDir:   workDir,
+		Model:     "claude-sonnet-4-5",
+		Env:       []string{"OAP_REPO_ROOT=" + workDir, "OAP_PINNED_SKILLS=pinned-only"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ns2.Close(ctx) }()
+
+	if _, err := ns2.RunTurn(ctx, harness.TurnInput{Prompt: "turn 1 with env pin"}); err != nil {
+		t.Fatalf("ns2 Turn 1 failed: %v", err)
+	}
+	if eff := ns2.EffectiveMCPServers(); len(eff) != 1 || eff[0] != "github" {
+		t.Fatalf("expected env-inherited pin to narrow MCP allowlist to [github] on Turn 1, got %+v", eff)
+	}
+	ns2.SetGuidanceContext(workDir, nil, []string{"github", "postgres"}, "")
+	if _, err := ns2.RunTurn(ctx, harness.TurnInput{Prompt: "turn 2 after nil clear"}); err != nil {
+		t.Fatalf("ns2 Turn 2 failed: %v", err)
+	}
+	if eff := ns2.EffectiveMCPServers(); len(eff) != 2 || eff[0] != "github" || eff[1] != "postgres" {
+		t.Fatalf("expected MCP allowlist restored to [github postgres] after SetGuidanceContext(..., nil, ...), got %+v", eff)
+	}
+}

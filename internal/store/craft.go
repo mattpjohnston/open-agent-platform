@@ -369,8 +369,11 @@ func (s *SQLiteStore) AppendCraftEntry(ctx context.Context, entry domain.CraftEn
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var curHead string
-	if err := tx.QueryRowContext(ctx, `SELECT head_entry_id FROM craft_sessions WHERE id=?`, entry.SessionID).Scan(&curHead); err != nil {
+	var (
+		curHead  string
+		repoRoot string
+	)
+	if err := tx.QueryRowContext(ctx, `SELECT head_entry_id, repo_root FROM craft_sessions WHERE id=?`, entry.SessionID).Scan(&curHead, &repoRoot); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.CraftEntry{}, security.InvalidInputError("craft session not found")
 		}
@@ -428,6 +431,10 @@ func (s *SQLiteStore) AppendCraftEntry(ctx context.Context, entry domain.CraftEn
 		entry.ID, entry.CreatedAt.UTC().UnixNano(), entry.SessionID,
 	); err != nil {
 		return domain.CraftEntry{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot advance craft session head")
+	}
+
+	if err := indexCraftEntryMemoryExec(ctx, tx, entry.SessionID, entry.ID, repoRoot, string(entry.Kind), entry.PayloadJSON, s.backstop); err != nil {
+		return domain.CraftEntry{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot index craft entry memory")
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -721,6 +728,9 @@ func (s *SQLiteStore) ForkCraftSession(ctx context.Context, sourceSessionID, atE
 		); err != nil {
 			return domain.CraftSession{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot copy ancestor entry into fork")
 		}
+		if err := indexCraftEntryMemoryExec(ctx, tx, forked.ID, e.ID, forked.RepoRoot, string(e.Kind), e.PayloadJSON, s.backstop); err != nil {
+			return domain.CraftSession{}, security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot index forked craft entry memory")
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -808,6 +818,12 @@ func (s *SQLiteStore) SaveCraftCheckpoint(ctx context.Context, cp domain.CraftCh
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot begin craft checkpoint transaction")
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	patchBytes := cp.Patch
 	if patchBytes == nil {
 		patchBytes = []byte{}
@@ -816,7 +832,7 @@ func (s *SQLiteStore) SaveCraftCheckpoint(ctx context.Context, cp domain.CraftCh
 		id, session_id, entry_id, base_commit, diff_sha256, diff_bytes, patch,
 		verify_status, stagnation_fp, created_at
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	if _, err := s.db.ExecContext(ctx, q,
+	if _, err := tx.ExecContext(ctx, q,
 		cp.ID,
 		cp.SessionID,
 		cp.EntryID,
@@ -829,6 +845,22 @@ func (s *SQLiteStore) SaveCraftCheckpoint(ctx context.Context, cp domain.CraftCh
 		cp.CreatedAt.UTC().UnixNano(),
 	); err != nil {
 		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot insert craft checkpoint")
+	}
+	if len(patchBytes) > 0 {
+		var repoRoot string
+		if qerr := tx.QueryRowContext(ctx, `SELECT repo_root FROM craft_sessions WHERE id=?`, cp.SessionID).Scan(&repoRoot); qerr != nil {
+			return security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot load craft session repo_root for checkpoint")
+		}
+		if repoRoot != "" {
+			if files, ferr := security.ExtractSafeDiffFiles(string(patchBytes)); ferr == nil && len(files) > 0 {
+				if terr := upsertSessionTouchedFilesExec(ctx, tx, cp.SessionID, repoRoot, cp.BaseCommit, files, cp.CreatedAt); terr != nil {
+					return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot index session touched files")
+				}
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return security.NewBoundaryError(security.ErrInvalidInput, "store_write_failed", "cannot commit craft checkpoint")
 	}
 	return nil
 }

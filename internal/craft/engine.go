@@ -32,17 +32,21 @@ const (
 // Engine coordinates persistent tree-structured Craft sessions, offline verify-and-repair,
 // deterministic lifecycle hooks, curated /handoff, and bounded cross-family review.
 type Engine struct {
-	Store         store.Store
-	Harnesses     *harness.CraftRegistry
-	Router        *routing.Router
-	VerifyRunner  sandbox.Runner
-	SandboxRunner sandbox.Runner
-	StateDir      string
-	Backstop      *security.SecretBackstop
-	Canary        *security.Canary
-	Hooks         HookConfig
-	EventSink     func(domain.Event)
-	Now           func() time.Time
+	Store             store.Store
+	Harnesses         *harness.CraftRegistry
+	Router            *routing.Router
+	VerifyRunner      sandbox.Runner
+	SandboxRunner     sandbox.Runner
+	StateDir          string
+	Backstop          *security.SecretBackstop
+	Canary            *security.Canary
+	Hooks             HookConfig
+	EventSink         func(domain.Event)
+	Now               func() time.Time
+	MaxParallelChecks int
+	CheckTimeout      time.Duration
+	AllowedMCPServers []string
+	UserSkillsDir     string
 
 	eventMu sync.Mutex
 }
@@ -77,6 +81,7 @@ type StartRequest struct {
 	PermissionMode  string
 	InteractionMode domain.InteractionMode
 	Effort          string
+	PinnedSkills    []string
 }
 
 // ResumeRequest configures continuing an existing persistent Craft session.
@@ -105,6 +110,7 @@ type ResumeRequest struct {
 	PermissionMode  string
 	InteractionMode domain.InteractionMode
 	Effort          string
+	PinnedSkills    []string
 }
 
 // HandoffRequest configures distilling a Craft session into a curated fresh session.
@@ -129,21 +135,23 @@ type ReviewSummary struct {
 
 // RunOutcome summarizes the result of a Craft Start or Resume invocation.
 type RunOutcome struct {
-	Session         domain.CraftSession      `json:"session"`
-	TrustHeader     string                   `json:"trust_header"`
-	InteractionMode domain.InteractionMode   `json:"interaction_mode,omitempty"`
-	Effort          string                   `json:"effort,omitempty"`
-	VerifyCommand   string                   `json:"verify_command,omitempty"`
-	VerifyStatus    domain.CraftVerifyStatus `json:"verify_status"`
-	TurnsExecuted   int                      `json:"turns_executed"`
-	RepairTurns     int                      `json:"repair_turns"`
-	DiffSHA256      string                   `json:"diff_sha256,omitempty"`
-	DiffBytes       int                      `json:"diff_bytes"`
-	StagnationFP    string                   `json:"stagnation_fp,omitempty"`
-	HookBlocked     bool                     `json:"hook_blocked,omitempty"`
-	HookReason      string                   `json:"hook_reason,omitempty"`
-	Review          *ReviewSummary           `json:"review,omitempty"`
-	Checkpoints     []domain.CraftCheckpoint `json:"checkpoints,omitempty"`
+	Session             domain.CraftSession      `json:"session"`
+	TrustHeader         string                   `json:"trust_header"`
+	InteractionMode     domain.InteractionMode   `json:"interaction_mode,omitempty"`
+	Effort              string                   `json:"effort,omitempty"`
+	VerifyCommand       string                   `json:"verify_command,omitempty"`
+	VerifyStatus        domain.CraftVerifyStatus `json:"verify_status"`
+	TurnsExecuted       int                      `json:"turns_executed"`
+	RepairTurns         int                      `json:"repair_turns"`
+	DiffSHA256          string                   `json:"diff_sha256,omitempty"`
+	DiffBytes           int                      `json:"diff_bytes"`
+	StagnationFP        string                   `json:"stagnation_fp,omitempty"`
+	HookBlocked         bool                     `json:"hook_blocked,omitempty"`
+	HookReason          string                   `json:"hook_reason,omitempty"`
+	Review              *ReviewSummary           `json:"review,omitempty"`
+	CheckResults        []CheckOutcome           `json:"check_results,omitempty"`
+	EffectiveMCPServers []string                 `json:"effective_mcp_servers,omitempty"`
+	Checkpoints         []domain.CraftCheckpoint `json:"checkpoints,omitempty"`
 }
 
 // HandoffOutcome summarizes a newly created curated /handoff session.
@@ -317,6 +325,10 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 
 	if req.Profile != "" && !req.Profile.Valid() {
 		return RunOutcome{}, security.InvalidInputError("invalid native profile")
+	}
+	pinnedSkills, err := validatePinnedSkillsInput(req.PinnedSkills, backstop, e.Canary)
+	if err != nil {
+		return RunOutcome{}, err
 	}
 
 	det, err := DetectRepo(ctx, req.RepoDir, backstop)
@@ -507,6 +519,17 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 	if err != nil {
 		return RunOutcome{}, security.InvalidInputError("invalid craft effort level")
 	}
+	if len(pinnedSkills) > 0 {
+		skillsCopy := append([]string(nil), pinnedSkills...)
+		if _, terr := e.Store.UpdateSessionTriageFields(ctx, sess.ID, nil, &skillsCopy, e.now()); terr != nil {
+			if sbInst != nil && sbRunner != nil {
+				_ = sbRunner.Destroy(context.Background(), sbInst)
+			} else if snap != nil {
+				_ = snap.Cleanup()
+			}
+			return RunOutcome{}, terr
+		}
+	}
 
 	return e.runCraftSession(ctx, sessionLoopParams{
 		sess:            sess,
@@ -527,6 +550,7 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 		verifyCmd:       verifyCmd,
 		maxRepairTurns:  req.MaxRepairTurns,
 		verifyTimeout:   req.VerifyTimeout,
+		reviewRole:      strings.TrimSpace(req.ReviewRole),
 		reviewHarness:   reviewHarness,
 		reviewCommand:   req.ReviewCommand,
 		reviewEnv:       req.ReviewEnv,
@@ -537,6 +561,7 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 		permissionMode:  req.PermissionMode,
 		interactionMode: interactionMode,
 		effort:          effort,
+		pinnedSkills:    pinnedSkills,
 		isInitialStart:  true,
 	})
 }
@@ -564,6 +589,10 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 
 	if req.Profile != "" && !req.Profile.Valid() {
 		return RunOutcome{}, security.InvalidInputError("invalid native profile")
+	}
+	reqPinnedSkills, err := validatePinnedSkillsInput(req.PinnedSkills, backstop, e.Canary)
+	if err != nil {
+		return RunOutcome{}, err
 	}
 
 	sess, found, err := e.Store.GetCraftSession(ctx, req.SessionID)
@@ -732,6 +761,25 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 		}
 	}
 
+	var pinnedSkills []string
+	if len(reqPinnedSkills) > 0 {
+		pinnedSkills = reqPinnedSkills
+		skillsCopy := append([]string(nil), pinnedSkills...)
+		if _, terr := e.Store.UpdateSessionTriageFields(ctx, sess.ID, nil, &skillsCopy, e.now()); terr != nil {
+			if sbInst != nil && sbRunner != nil {
+				_ = sbRunner.Destroy(context.Background(), sbInst)
+			} else if createdSnap && snap != nil {
+				_ = snap.Cleanup()
+			}
+			return RunOutcome{}, terr
+		}
+	} else if triage, tfound, terr := e.Store.GetSessionTriage(ctx, sess.ID); terr == nil && tfound {
+		// Persisted triage state is authoritative once created (including explicit unpinning).
+		pinnedSkills = mergePinnedSkillLists(triage.PinnedSkills)
+	} else {
+		pinnedSkills = extractPinnedSkillsFromEntries(entries)
+	}
+
 	return e.runCraftSession(ctx, sessionLoopParams{
 		sess:               sess,
 		repoCfg:            repoCfg,
@@ -760,6 +808,7 @@ func (e *Engine) Resume(ctx context.Context, req ResumeRequest) (RunOutcome, err
 		permissionMode:     req.PermissionMode,
 		interactionMode:    interactionMode,
 		effort:             effort,
+		pinnedSkills:       pinnedSkills,
 		persistControlMeta: persistControlMeta,
 	})
 }
@@ -1143,6 +1192,7 @@ type sessionLoopParams struct {
 	verifyCmd          string
 	maxRepairTurns     int
 	verifyTimeout      time.Duration
+	reviewRole         string
 	reviewHarness      string
 	reviewCommand      []string
 	reviewEnv          []string
@@ -1153,6 +1203,7 @@ type sessionLoopParams struct {
 	permissionMode     string
 	interactionMode    domain.InteractionMode
 	effort             string
+	pinnedSkills       []string
 	isInitialStart     bool
 	persistControlMeta bool
 }
@@ -1340,7 +1391,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		ShimBinary:         p.shimBinary,
 		Placeholder:        p.placeholder,
 		Command:            p.harnessCommand,
-		Env:                withEffortEnv(p.harnessEnv, p.effort),
+		Env:                withGuidanceEnv(withEffortEnv(p.harnessEnv, p.effort), sess.RepoRoot, p.pinnedSkills),
 		ResumeSessionID:    sess.NativeSessionID,
 		Runner:             p.sbRunner,
 		Instance:           p.sbInst,
@@ -1369,6 +1420,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		lastDiffDeleted int
 	)
 	if ns, ok := handle.(*nativeagent.NativeSession); ok {
+		ns.SetGuidanceContext(sess.RepoRoot, p.pinnedSkills, e.AllowedMCPServers, e.UserSkillsDir)
 		ns.SetLiveTelemetryProviders(
 			func(dctx context.Context) (int, int) {
 				probeCtx, probeCancel := context.WithTimeout(dctx, 2*time.Second)
@@ -1553,6 +1605,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		outcome.DiffSHA256 = diffSHA
 		outcome.DiffBytes = len(patch)
 		if ns, ok := handle.(*nativeagent.NativeSession); ok {
+			outcome.EffectiveMCPServers = ns.EffectiveMCPServers()
 			added, deleted := nativeagent.DiffStatFromPatch(patch)
 			verifyStateMu.Lock()
 			lastDiffAdded, lastDiffDeleted = added, deleted
@@ -1689,6 +1742,23 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusFailed, cpErr)
 			}
 
+			// Run scoped .agents/checks/*.md parallel read-only cross-family review checks
+			// whenever checks intersect changed files (cancelled immediately on operator interrupt).
+			if !ctrlWatcher.WasInterrupted() {
+				chkOutcomes, chkErr := e.runParallelChecks(ctrlWatcher.TurnContext(), &sessMu, &sess, p, patch)
+				outcome.CheckResults = chkOutcomes
+				if ctrlWatcher.WasInterrupted() && !errors.Is(chkErr, security.ErrCanaryLeak) {
+					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusCancelled, context.Canceled)
+				}
+				if chkErr != nil {
+					status := domain.CraftStatusFailed
+					if isCraftSecurityErr(chkErr) || errors.Is(chkErr, security.ErrGateBlocked) {
+						status = domain.CraftStatusBlocked
+					}
+					return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, status, chkErr)
+				}
+			}
+
 			// Optional bounded cross-family read-only review loop (max 2 rounds).
 			if strings.TrimSpace(p.reviewHarness) != "" {
 				revRes, revErr := e.runReadOnlyReview(ctrlWatcher.TurnContext(), &sessMu, &sess, &hookMu, &handleRef, p, patch, vOut)
@@ -1785,6 +1855,7 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 	sessMu.Lock()
 	sessionMode := sess.Mode
 	sessionID := sess.ID
+	repoRoot := sess.RepoRoot
 	sessMu.Unlock()
 
 	if sessionMode == domain.CraftTrustModeVaultSandbox && (p.sbRunner == nil || p.sbInst == nil) {
@@ -1819,7 +1890,7 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 		ShimBinary:         p.shimBinary,
 		Placeholder:        p.placeholder,
 		Command:            p.reviewCommand,
-		Env:                p.reviewEnv,
+		Env:                withGuidanceEnv(p.reviewEnv, repoRoot, nil),
 		Runner:             p.sbRunner,
 		Instance:           p.sbInst,
 		Backstop:           e.backstop(),
@@ -1834,6 +1905,9 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 	})
 	if err != nil {
 		return singleReviewResult{}, err
+	}
+	if ns, ok := revSess.(*nativeagent.NativeSession); ok {
+		ns.SetGuidanceContext(repoRoot, nil, e.AllowedMCPServers, e.UserSkillsDir)
 	}
 	hookMu.Lock()
 	prevHandle := *handleRef

@@ -1085,6 +1085,40 @@ func (t *Transcript) RawEntries() []TranscriptEntry {
 	return out
 }
 
+// TouchedPaths returns unique sorted safe repository-relative paths inspected or modified
+// during this session for progressive subtree guidance and glob-scoped skill activation.
+func (t *Transcript) TouchedPaths() []string {
+	t.mu.Lock()
+	readSet := make(map[string]bool, len(t.readFiles))
+	modSet := make(map[string]bool, len(t.modFiles))
+	for f := range t.readFiles {
+		readSet[f] = true
+	}
+	for f := range t.modFiles {
+		modSet[f] = true
+	}
+	extractTouchedFiles(t.raw, readSet, modSet)
+	t.mu.Unlock()
+
+	seen := make(map[string]bool, len(readSet)+len(modSet))
+	var out []string
+	for _, m := range []map[string]bool{readSet, modSet} {
+		for raw := range m {
+			safe, err := domain.NewSafeRelPath(strings.TrimSpace(raw))
+			if err != nil {
+				continue
+			}
+			p := safe.String()
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func estimateEntriesTokens(entries []TranscriptEntry) int {
 	total := 0
 	for _, e := range entries {

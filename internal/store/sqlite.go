@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	currentSQLiteSchemaVersion = 10
+	currentSQLiteSchemaVersion = 11
 
 	sqliteSchema = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -373,6 +373,28 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 	created_at TEXT NOT NULL
 );
 `
+
+	sqliteMigrationV11 = `
+CREATE VIRTUAL TABLE IF NOT EXISTS session_memory_fts USING fts5(
+	session_id UNINDEXED,
+	entry_id UNINDEXED,
+	repo_root UNINDEXED,
+	kind UNINDEXED,
+	content
+);
+CREATE TABLE IF NOT EXISTS session_touched_files (
+	session_id TEXT NOT NULL,
+	repo_root TEXT NOT NULL,
+	file_path TEXT NOT NULL,
+	commit_sha TEXT NOT NULL DEFAULT '',
+	touched_at INTEGER NOT NULL,
+	PRIMARY KEY (session_id, file_path)
+);
+CREATE INDEX IF NOT EXISTS idx_session_touched_files_repo_path
+	ON session_touched_files(repo_root, file_path, touched_at DESC);
+CREATE INDEX IF NOT EXISTS idx_session_touched_files_session
+	ON session_touched_files(session_id, touched_at DESC);
+`
 )
 
 // SQLiteStore implements Store using pure-Go SQLite WAL plus per-run JSONL
@@ -522,7 +544,7 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := execSchemaInitTxWithRetry(ctx, db); err != nil {
+	if err := execSchemaInitTxWithRetry(ctx, db, backstop); err != nil {
 		_ = db.Close()
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot initialize sqlite schema")
 	}
@@ -709,7 +731,7 @@ func (s *SQLiteStore) withReadOnlyConn(ctx context.Context, allowVacuum bool, fn
 	return fn(db)
 }
 
-func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB) error {
+func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB, backstop *security.SecretBackstop) error {
 	for {
 		conn, err := db.Conn(ctx)
 		if err != nil {
@@ -722,7 +744,7 @@ func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 
-		retry, initErr := runSchemaInitOnConn(ctx, conn)
+		retry, initErr := runSchemaInitOnConn(ctx, conn, backstop)
 		_ = conn.Close()
 		if initErr == nil {
 			return nil
@@ -737,7 +759,7 @@ func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB) error {
 	}
 }
 
-func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
+func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn, backstop *security.SecretBackstop) (bool, error) {
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return true, err
 	}
@@ -857,6 +879,18 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 			return true, err
 		}
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 10`); err != nil {
+			return true, err
+		}
+		userVersion = 10
+	}
+	if userVersion < 11 {
+		if _, err := conn.ExecContext(ctx, sqliteMigrationV11); err != nil {
+			return true, err
+		}
+		if err := backfillSessionMemoryV11Conn(ctx, conn, backstop); err != nil {
+			return true, err
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 11`); err != nil {
 			return true, err
 		}
 	}
