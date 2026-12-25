@@ -528,6 +528,10 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	}
 	// Ensure targeted control_meta partial index exists even on pre-existing v10 databases.
 	_, _ = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_events_review_run_seq ON events(run_id, seq ASC) WHERE type = 'review'`)
+	if err := ensureWave2Tables(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot initialize wave2 sqlite tables")
+	}
 
 	return &SQLiteStore{
 		db:       db,

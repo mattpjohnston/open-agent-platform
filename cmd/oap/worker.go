@@ -33,6 +33,10 @@ type workerOptions struct {
 	maxConcurrent      int
 	runnerName         string
 	repoRoot           string
+	discoverDirs       []string
+	discoveredRepos    []string
+	discoverMaxDepth   int
+	discoverOnly       bool
 	allowAnyRepo       bool
 	workRoot           string
 	proxySock          string
@@ -70,6 +74,9 @@ func bindWorkerRuntimeFlags(cmd *cobra.Command, opts *workerOptions) {
 	cmd.Flags().IntVar(&opts.maxConcurrent, "max-concurrent", 1, "maximum concurrent jobs executed by this worker")
 	cmd.Flags().StringVar(&opts.runnerName, "runner", "docker", "sandbox runner backend for worker jobs (docker|direct)")
 	cmd.Flags().StringVar(&opts.repoRoot, "repo-root", "", "base directory for resolving relative repository slugs")
+	cmd.Flags().StringSliceVar(&opts.discoverDirs, "discover-dirs", nil, "comma-separated or repeatable root directories to scan for local git repositories")
+	cmd.Flags().IntVar(&opts.discoverMaxDepth, "discover-max-depth", defaultDiscoverMaxDepth, "maximum directory depth when scanning --discover-dirs")
+	cmd.Flags().BoolVar(&opts.discoverOnly, "discover-only", false, "print discovered repositories from --discover-dirs and exit without connecting")
 	cmd.Flags().BoolVar(&opts.allowAnyRepo, "allow-any-repo", false, "allow absolute repository paths without a configured --repo-root")
 	cmd.Flags().StringVar(&opts.workRoot, "work-root", filepath.Join(defaultStateDir(), "worker-sandboxes"), "host snapshot workspace root")
 	cmd.Flags().StringVar(&opts.proxySock, "proxy-sock", "", "optional host inference/MCP UDS proxy socket")
@@ -285,8 +292,15 @@ func runWorkerJoinCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOpti
 	if nowUnix > 0 && uint64(nowUnix) >= parsed.ExpiresAtUnix {
 		return security.AuthDeniedError("worker pairing invite has expired")
 	}
-	if !joinOnly && !noWait && strings.TrimSpace(opts.repoRoot) == "" && !opts.allowAnyRepo {
-		return security.PathDeniedError("worker requires --repo-root unless --allow-any-repo is set")
+	if !joinOnly && !noWait {
+		if handled, derr := applyWorkerDiscovery(cmd, rootOpts, &opts); derr != nil {
+			return derr
+		} else if handled {
+			return nil
+		}
+		if strings.TrimSpace(opts.repoRoot) == "" && len(opts.discoveredRepos) == 0 && !opts.allowAnyRepo {
+			return security.PathDeniedError("worker requires --repo-root or --discover-dirs unless --allow-any-repo is set")
+		}
 	}
 
 	relayToken, err := readOptionalEnvToken(opts.pairRelayTokenEnv)
@@ -442,7 +456,44 @@ func waitForPairedWorkerApproval(ctx context.Context, client *pairclient.Client,
 	}
 }
 
+func applyWorkerDiscovery(cmd *cobra.Command, rootOpts *rootOptions, opts *workerOptions) (bool, error) {
+	if len(opts.discoverDirs) == 0 {
+		return false, nil
+	}
+	discovered, derr := discoverLocalGitRepos(opts.discoverDirs, opts.discoverMaxDepth)
+	if derr != nil {
+		return false, derr
+	}
+	if opts.discoverOnly {
+		if rootOpts.jsonOutput {
+			return true, writeJSON(cmd.OutOrStdout(), map[string]any{
+				"count": len(discovered),
+				"repos": discovered,
+			})
+		}
+		for _, repo := range discovered {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", repo.Name, repo.Path)
+		}
+		return true, nil
+	}
+	if len(discovered) == 0 {
+		return false, security.PathDeniedError("worker --discover-dirs found no git repositories")
+	}
+	opts.labels = append(opts.labels, fmt.Sprintf("discovered_repos=%d", len(discovered)))
+	paths := make([]string, 0, len(discovered))
+	for _, repo := range discovered {
+		paths = append(paths, repo.Path)
+	}
+	opts.discoveredRepos = paths
+	return false, nil
+}
+
 func runWorkerCmd(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions) error {
+	if handled, derr := applyWorkerDiscovery(cmd, rootOpts, &opts); derr != nil {
+		return derr
+	} else if handled {
+		return nil
+	}
 	var (
 		pairClient *pairclient.Client
 		pairMgr    *pairclient.HelperManager
@@ -497,8 +548,8 @@ func executeWorker(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(opts.repoRoot) == "" && !opts.allowAnyRepo {
-		return security.PathDeniedError("worker requires --repo-root unless --allow-any-repo is set")
+	if strings.TrimSpace(opts.repoRoot) == "" && len(opts.discoveredRepos) == 0 && !opts.allowAnyRepo {
+		return security.PathDeniedError("worker requires --repo-root or --discover-dirs unless --allow-any-repo is set")
 	}
 	labelMap, err := parseKeyValuePairs(opts.labels)
 	if err != nil {
@@ -591,6 +642,7 @@ func executeWorker(cmd *cobra.Command, rootOpts *rootOptions, opts workerOptions
 		Executor: &control.LocalSandboxExecutor{
 			WorkRoot:         opts.workRoot,
 			RepoRoot:         opts.repoRoot,
+			AllowedRepos:     opts.discoveredRepos,
 			AllowAnyRepo:     opts.allowAnyRepo,
 			ProxySocketPath:  effectiveProxySock,
 			ProviderKinds:    providerKinds,

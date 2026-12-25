@@ -93,6 +93,7 @@ type MCPProxyConfig struct {
 	Backstop         *security.SecretBackstop
 	Canary           *security.Canary
 	Transport        http.RoundTripper
+	ToolPolicy       *MCPToolPolicy
 }
 
 type mcpServerEntry struct {
@@ -112,6 +113,7 @@ type MCPProxy struct {
 	backstop         *security.SecretBackstop
 	canary           *security.Canary
 	client           *http.Client
+	toolPolicy       *MCPToolPolicy
 }
 
 // NewMCPProxy validates cfg and constructs a fail-closed host MCP proxy handler.
@@ -176,6 +178,7 @@ func NewMCPProxy(cfg MCPProxyConfig) (*MCPProxy, error) {
 		auditLog:         cfg.AuditLog,
 		backstop:         backstop,
 		canary:           cfg.Canary,
+		toolPolicy:       cfg.ToolPolicy,
 		client: &http.Client{
 			Transport: transport,
 			Timeout:   timeout,
@@ -213,6 +216,10 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if serverName == "_search" {
 		p.handleSearch(w, r)
+		return
+	}
+	if serverName == "_batch" {
+		p.handleBatch(w, r)
 		return
 	}
 	entry, exists := p.servers[serverName]
@@ -277,6 +284,18 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !rpcReq.HasToolName || !entry.allowedTools[rpcReq.ToolName] {
 			p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp tool is not allowlisted", serverName, rpcReq.Method)
 			return
+		}
+		if p.toolPolicy != nil {
+			switch p.toolPolicy.Evaluate(serverName, rpcReq.ToolName) {
+			case domain.MCPToolPolicyDeny:
+				p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp tool denied by host per-tool policy", serverName, rpcReq.Method)
+				return
+			case domain.MCPToolPolicyAsk:
+				p.writeDeniedAudit(w, http.StatusForbidden, "mcp_elicitation_required", "mcp tool requires operator approval under host policy", serverName, rpcReq.Method)
+				return
+			case domain.MCPToolPolicyAllow:
+				// Explicitly allowed by host per-tool policy.
+			}
 		}
 	}
 

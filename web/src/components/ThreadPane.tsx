@@ -1,7 +1,9 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
 import type {
+  ComposerContextChip,
   FanOutSessionArmRequest,
   GateRecord,
+  HumanPromptRequestRecord,
   InteractionMode,
   QueuedTurnSummaryRecord,
   RoutingOptionsResponse,
@@ -24,9 +26,21 @@ export interface ThreadPaneProps {
   events: RunEventRecord[];
   permissions: ToolPermissionRequestRecord[];
   secretPrompts: SecretPromptRequestRecord[];
+  humanPrompts?: HumanPromptRequestRecord[];
   gates: GateRecord[];
   comments: SessionReviewCommentRecord[];
   attachedCommentIds: string[];
+  contextChips?: ComposerContextChip[];
+  onRemoveContextChip?: (chipId: string) => void;
+  onRespondHumanPrompt?: (
+    promptId: string,
+    payload: {
+      action?: "respond" | "cancel";
+      selected?: string[];
+      other_text?: string;
+      values?: Record<string, string>;
+    },
+  ) => Promise<boolean>;
   queuedTurns?: QueuedTurnSummaryRecord[];
   interactionMode?: InteractionMode;
   routingOptions?: RoutingOptionsResponse | null;
@@ -133,6 +147,9 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [unseenCount, setUnseenCount] = createSignal(0);
   const [secretInputs, setSecretInputs] = createSignal<Record<string, string>>({});
   const [gateNotes, setGateNotes] = createSignal<Record<string, string>>({});
+  const [promptChoices, setPromptChoices] = createSignal<Record<string, string[]>>({});
+  const [promptOther, setPromptOther] = createSignal<Record<string, string>>({});
+  const [promptFields, setPromptFields] = createSignal<Record<string, Record<string, string>>>({});
   const [expandedOutputs, setExpandedOutputs] = createSignal<Record<string, boolean>>({});
   const [historyCursor, setHistoryCursor] = createSignal(-1);
   const [editingQueueId, setEditingQueueId] = createSignal<string | null>(null);
@@ -204,6 +221,9 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
   const pendingSecrets = createMemo(() =>
     props.secretPrompts.filter((s) => s.status === "pending"),
+  );
+  const pendingHumanPrompts = createMemo(() =>
+    (props.humanPrompts ?? []).filter((p) => p.status === "pending"),
   );
   const pendingGates = createMemo(() => props.gates.filter((g) => g.decision === "pending"));
   const attachedComments = createMemo(() =>
@@ -814,6 +834,197 @@ export function ThreadPane(props: ThreadPaneProps) {
           )}
         </For>
 
+        <For each={pendingHumanPrompts()}>
+          {(hp) => {
+            const selected = () => promptChoices()[hp.id] ?? [];
+            const otherVal = () => promptOther()[hp.id] ?? "";
+            const fieldVals = () => promptFields()[hp.id] ?? {};
+            const setFieldVal = (fid: string, val: string): void => {
+              setPromptFields((prev) => ({
+                ...prev,
+                [hp.id]: { ...prev[hp.id], [fid]: val },
+              }));
+            };
+            const toggleChoice = (optId: string): void => {
+              if (!hp.multi_select) {
+                setPromptOther((prev) => ({ ...prev, [hp.id]: "" }));
+              }
+              setPromptChoices((prev) => {
+                const cur = prev[hp.id] ?? [];
+                if (hp.multi_select) {
+                  return {
+                    ...prev,
+                    [hp.id]: cur.includes(optId) ? cur.filter((x) => x !== optId) : [...cur, optId],
+                  };
+                }
+                return { ...prev, [hp.id]: [optId] };
+              });
+            };
+            const submitPrompt = async (ev: SubmitEvent): Promise<void> => {
+              ev.preventDefault();
+              if (!props.onRespondHumanPrompt) return;
+              if (hp.kind === "ask_user_choice") {
+                await props.onRespondHumanPrompt(hp.id, {
+                  selected: selected(),
+                  other_text: otherVal().trim() || undefined,
+                });
+                return;
+              }
+              const merged: Record<string, string> = {};
+              for (const f of hp.fields ?? []) {
+                const v =
+                  fieldVals()[f.id] ?? f.default_value ?? (f.type === "boolean" ? "false" : "");
+                if (v !== "") merged[f.id] = v;
+              }
+              await props.onRespondHumanPrompt(hp.id, { values: merged });
+            };
+            return (
+              <section
+                class="attention-card attention-card-prompt"
+                aria-label={`Human prompt: ${hp.title}`}
+                data-testid="human-prompt-card"
+                data-prompt-id={hp.id}
+              >
+                <div class="attention-header">
+                  <div>
+                    <span class="pill pill-accent">
+                      {hp.kind === "mcp_elicitation"
+                        ? "MCP Elicitation"
+                        : hp.kind === "confirm_form"
+                          ? "Confirmation Form"
+                          : "Choice Requested"}
+                    </span>{" "}
+                    <strong>{hp.title}</strong>
+                  </div>
+                  <span class="mono muted">{hp.source || hp.id}</span>
+                </div>
+                <Show when={hp.description}>
+                  <p class="event-body">{hp.description}</p>
+                </Show>
+
+                <form class="human-prompt-form" onSubmit={(ev) => void submitPrompt(ev)}>
+                  <Show when={hp.kind === "ask_user_choice"}>
+                    <div class="human-prompt-options">
+                      <For each={hp.options ?? []}>
+                        {(opt) => (
+                          <label class="human-prompt-option">
+                            <input
+                              type={hp.multi_select ? "checkbox" : "radio"}
+                              name={`hp-choice-${hp.id}`}
+                              checked={selected().includes(opt.id)}
+                              disabled={!props.canMutate || props.busy}
+                              onChange={() => toggleChoice(opt.id)}
+                            />
+                            <span>
+                              <strong>{opt.label}</strong>
+                              <Show when={opt.description}>
+                                <span class="muted"> — {opt.description}</span>
+                              </Show>
+                            </span>
+                          </label>
+                        )}
+                      </For>
+                      <Show when={hp.allow_other}>
+                        <input
+                          class="field-input"
+                          type="text"
+                          aria-label="Other response"
+                          placeholder="Other (free-text)…"
+                          disabled={!props.canMutate || props.busy}
+                          value={otherVal()}
+                          onInput={(ev) => {
+                            const v = ev.currentTarget.value;
+                            setPromptOther((prev) => ({ ...prev, [hp.id]: v }));
+                            if (!hp.multi_select && v.trim() !== "") {
+                              setPromptChoices((prev) => ({ ...prev, [hp.id]: [] }));
+                            }
+                          }}
+                        />
+                      </Show>
+                    </div>
+                  </Show>
+
+                  <Show when={hp.kind !== "ask_user_choice"}>
+                    <div class="form-grid">
+                      <For each={hp.fields ?? []}>
+                        {(f) => (
+                          <div class="field-group">
+                            <label class="field-label" for={`hp-field-${hp.id}-${f.id}`}>
+                              {f.label}
+                              {f.required ? " *" : ""}
+                            </label>
+                            <Show when={f.type === "select"}>
+                              <select
+                                id={`hp-field-${hp.id}-${f.id}`}
+                                class="field-select"
+                                required={f.required}
+                                disabled={!props.canMutate || props.busy}
+                                value={fieldVals()[f.id] ?? f.default_value ?? ""}
+                                onChange={(ev) => setFieldVal(f.id, ev.currentTarget.value)}
+                              >
+                                <option value="">Select…</option>
+                                <For each={f.options ?? []}>
+                                  {(o) => <option value={o}>{o}</option>}
+                                </For>
+                              </select>
+                            </Show>
+                            <Show when={f.type === "boolean"}>
+                              <label class="topbar-group">
+                                <input
+                                  id={`hp-field-${hp.id}-${f.id}`}
+                                  type="checkbox"
+                                  disabled={!props.canMutate || props.busy}
+                                  checked={(fieldVals()[f.id] ?? f.default_value) === "true"}
+                                  onChange={(ev) =>
+                                    setFieldVal(f.id, ev.currentTarget.checked ? "true" : "false")
+                                  }
+                                />
+                                <span>{f.description || "Enabled"}</span>
+                              </label>
+                            </Show>
+                            <Show when={f.type === "text" || f.type === "number"}>
+                              <input
+                                id={`hp-field-${hp.id}-${f.id}`}
+                                class="field-input"
+                                type={f.type === "number" ? "number" : "text"}
+                                step={f.type === "number" ? "any" : undefined}
+                                required={f.required}
+                                disabled={!props.canMutate || props.busy}
+                                placeholder={f.description || ""}
+                                value={fieldVals()[f.id] ?? f.default_value ?? ""}
+                                onInput={(ev) => setFieldVal(f.id, ev.currentTarget.value)}
+                              />
+                            </Show>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+
+                  <div class="topbar-group">
+                    <button
+                      type="submit"
+                      class="btn btn-primary btn-compact"
+                      disabled={!props.canMutate || props.busy}
+                      data-testid={`prompt-submit-${hp.id}`}
+                    >
+                      Submit Response
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-compact"
+                      disabled={!props.canMutate || props.busy}
+                      onClick={() => void props.onRespondHumanPrompt?.(hp.id, { action: "cancel" })}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              </section>
+            );
+          }}
+        </For>
+
         <Show
           when={visibleEvents().length > 0}
           fallback={<p class="empty-note">No activity items match the current verbosity filter.</p>}
@@ -1041,6 +1252,31 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </Show>
                   </div>
                 </div>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={(props.contextChips?.length ?? 0) > 0}>
+          <div
+            class="chip-row"
+            aria-label="Attached workspace context chips"
+            data-testid="composer-context-chips"
+          >
+            <For each={props.contextChips ?? []}>
+              {(chip) => (
+                <span class="comment-chip context-chip" data-chip-kind={chip.kind}>
+                  <span class="pill pill-accent pill-mono">{chip.kind}</span>
+                  <span class="mono">{chip.label}</span>
+                  <button
+                    type="button"
+                    class="btn btn-compact"
+                    aria-label={`Remove context chip ${chip.label}`}
+                    onClick={() => props.onRemoveContextChip?.(chip.id)}
+                  >
+                    ×
+                  </button>
+                </span>
               )}
             </For>
           </div>

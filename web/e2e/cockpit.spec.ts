@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -624,7 +624,7 @@ test("7. offline stale-state preserves last known evidence and recovers on recon
     });
     const reconnectBtn = page.getByTestId("reconnect-btn");
     if (await reconnectBtn.isVisible().catch(() => false)) {
-      await reconnectBtn.click().catch(() => undefined);
+      await reconnectBtn.click({ timeout: 1000 }).catch(() => undefined);
     }
     await expect(page.getByTestId("stale-offline-banner")).toHaveCount(0);
     await expect(page.getByTestId("thread-stream")).toContainText(
@@ -683,6 +683,11 @@ test("8. accessibility, reduced motion, forced colors, #fragment strip, and 390x
 
     for (const tab of ["sessions", "thread", "diff", "more"] as const) {
       await page.locator(`[data-mobile-tab="${tab}"]`).click();
+      if (tab === "sessions" || tab === "thread") {
+        await expect(page.getByTestId("right-workspace-shell")).toBeHidden();
+      } else if (tab === "diff") {
+        await expect(page.getByTestId("right-workspace-shell")).toBeVisible();
+      }
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
       );
@@ -1099,5 +1104,269 @@ test("12. Diff v2 (relocateDiffReviewComment, mark-reviewed, collapsible tree, R
     await srv.stop();
     rmSync(srv.stateDir, { recursive: true, force: true });
     rmSync(gitRepo, { recursive: true, force: true });
+  }
+});
+
+test("13. Preview Portal + <5 KB Visual Feedback Widget captures DOM/bbox into composer chip under strict CSP & opaque sandbox", async ({
+  page,
+}) => {
+  const repoDir = mkdtempSync(join(tmpdir(), "oap-e2e-portal-repo-"));
+  const devSrv = http.createServer((req, res) => {
+    if (req.url === "/probe.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      res.end(
+        'let parentBlocked=false,storageBlocked=false;try{void window.parent.document.title;}catch{parentBlocked=true;}try{void window.sessionStorage.getItem("oap_control_token");}catch{storageBlocked=true;}document.getElementById("iso-probe").textContent=JSON.stringify({origin:window.origin,parentBlocked,storageBlocked});',
+      );
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": "default-src 'self'",
+    });
+    res.end(
+      '<!doctype html><html><body><main><button id="cta-btn" class="hero-cta">Deploy Preview</button><div id="iso-probe"></div></main><script src="probe.js"></script></body></html>',
+    );
+  });
+  await new Promise<void>((resolve) => devSrv.listen(0, "127.0.0.1", resolve));
+  const devAddr = devSrv.address();
+  const devPort = typeof devAddr === "object" && devAddr ? devAddr.port : 0;
+
+  mkdirSync(join(repoDir, ".oap"), { recursive: true });
+  writeFileSync(
+    join(repoDir, ".oap", "services.yaml"),
+    `services:\n  - name: web\n    url: http://127.0.0.1:${devPort}\n    description: Local preview app\n`,
+  );
+
+  const srv = await startOAPServer();
+  try {
+    await apiPost(srv.baseURL, "/api/v1/sessions", {
+      kind: "craft",
+      repo: repoDir,
+      harness: "native",
+      trust_mode: "native_local",
+      prompt: "Preview portal check",
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const guard = await attachStrictBrowserGuards(page, srv.baseURL);
+    await signInOperator(page, srv.baseURL);
+
+    await page.getByTestId("workspace-tab-portals").click();
+    await expect(page.getByTestId("portals-workspace")).toBeVisible();
+    const iframeEl = page.getByTestId("portal-iframe");
+    await expect(iframeEl).toHaveAttribute("sandbox", "allow-scripts allow-forms");
+    const portalFrame = page.frameLocator('[data-testid="portal-iframe"]');
+    await expect(portalFrame.locator("#cta-btn")).toBeVisible();
+    // Prove previewed local dev app is isolated in an opaque null origin with zero parent DOM / token access!
+    await expect(portalFrame.locator("#iso-probe")).toContainText(
+      '"origin":"null","parentBlocked":true,"storageBlocked":true',
+    );
+
+    // Pressing Escape while Annotating exits annotate mode without triggering ThreadPane's interrupt hint!
+    await page.getByTestId("portal-annotate-toggle").click();
+    await expect(page.getByTestId("portal-annotate-toggle")).toContainText("Annotating");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("portal-annotate-toggle")).toContainText("Annotate (");
+    await expect(page.getByTestId("esc-interrupt-hint")).toHaveCount(0);
+
+    // Toggle annotation mode via cockpit toolbar, click button inside proxied iframe, attach note.
+    await page.getByTestId("portal-annotate-toggle").click();
+    await portalFrame.locator("#cta-btn").click();
+    await portalFrame.getByLabel("Visual feedback note").fill("Make primary contrast sharper");
+    await portalFrame.getByRole("button", { name: "Attach" }).click();
+
+    const chips = page.getByTestId("composer-context-chips");
+    await expect(chips).toBeVisible();
+    await expect(chips).toContainText("#cta-btn");
+    await expect(chips).toContainText("Make primary contrast sharper");
+
+    await assertGuardsClean(page, guard);
+  } finally {
+    devSrv.close();
+    await srv.stop();
+    rmSync(srv.stateDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("14. Sandboxed HTML Prototype Viewer isolates origin/DOM/storage and enforces connect-src none", async ({
+  page,
+}) => {
+  const srv = await startOAPServer();
+  try {
+    const created = await apiPost(srv.baseURL, "/api/v1/sessions", {
+      kind: "craft",
+      repo: "org/proto-repo",
+      harness: "native",
+      trust_mode: "native_local",
+      prompt: "Prototype sandbox check",
+    });
+    const sid = String(created.id);
+
+    const protoHtml = [
+      "<main><div id='probe'>pending</div><button id='net-btn'>Test Egress</button><div id='net-out'>idle</div></main>",
+      "<script>",
+      "let parentBlocked=false, lsBlocked=false, cookieBlocked=false;",
+      "try { void window.parent.document.title; } catch { parentBlocked = true; }",
+      "try { void window.localStorage.getItem('k'); } catch { lsBlocked = true; }",
+      "try { void document.cookie; } catch { cookieBlocked = true; }",
+      "document.getElementById('probe').textContent = JSON.stringify({origin: window.origin, parentBlocked, lsBlocked, cookieBlocked});",
+      "document.getElementById('net-btn').onclick = () => {",
+      "  fetch('https://example.invalid/ping').then(() => {",
+      "    document.getElementById('net-out').textContent = 'LEAKED';",
+      "  }).catch(() => {",
+      "    document.getElementById('net-out').textContent = 'BLOCKED';",
+      "  });",
+      "};",
+      "</script>",
+    ].join("");
+
+    await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/artifacts`, {
+      title: "Billing Card Prototype",
+      kind: "html_prototype",
+      content: protoHtml,
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const guard = await attachStrictBrowserGuards(page, srv.baseURL);
+    await signInOperator(page, srv.baseURL);
+
+    await page.getByTestId("workspace-tab-artifacts").click();
+    await expect(page.getByTestId("prototype-security-badge")).toContainText(
+      "Sandboxed · No network · No origin access",
+    );
+
+    const iframeEl = page.getByTestId("prototype-iframe");
+    await expect(iframeEl).toHaveAttribute("sandbox", "allow-scripts");
+    const protoFrame = page.frameLocator('[data-testid="prototype-iframe"]');
+    await expect(protoFrame.locator("#probe")).toContainText(
+      '"origin":"null","parentBlocked":true,"lsBlocked":true,"cookieBlocked":true',
+    );
+    await assertGuardsClean(page, guard);
+
+    // Actively prove connect-src 'none' blocks outbound fetch without leaking any network request.
+    await protoFrame.locator("#net-btn").click();
+    await expect(protoFrame.locator("#net-out")).toHaveText("BLOCKED");
+    expect(guard.outboundUrls).toEqual([]);
+
+    // ALSO prove opening the prototype preview URL directly in a top-level tab stays strictly
+    // sandboxed via HTTP `Content-Security-Policy: sandbox allow-scripts; ...` (opaque null origin!).
+    const directSrc = await iframeEl.getAttribute("src");
+    expect(directSrc).toBeTruthy();
+    const directPage = await page.context().newPage();
+    try {
+      await directPage.goto(`${srv.baseURL}${directSrc}`, { waitUntil: "domcontentloaded" });
+      await expect(directPage.locator("#probe")).toContainText(
+        '"origin":"null","parentBlocked":false,"lsBlocked":true,"cookieBlocked":true',
+      );
+    } finally {
+      await directPage.close();
+    }
+  } finally {
+    await srv.stop();
+    rmSync(srv.stateDir, { recursive: true, force: true });
+  }
+});
+
+test("15. Collaborative Artifacts CAS conflict + selection comment + clickable Mermaid + HumanPromptRequest + Smart Snooze", async ({
+  page,
+}) => {
+  const srv = await startOAPServer();
+  try {
+    const created = await apiPost(srv.baseURL, "/api/v1/sessions", {
+      kind: "craft",
+      repo: "org/collab-repo",
+      harness: "native",
+      trust_mode: "native_local",
+      prompt: "Wave 2 authoring session",
+    });
+    const sid = String(created.id);
+
+    const art = await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/artifacts`, {
+      title: "Architecture RFC",
+      kind: "markdown",
+      content:
+        "# Architecture\nline A\nline B\n\n```mermaid\nflowchart LR\n  API[Control API] --> Store[SQLite WAL]\n```",
+    });
+    const aid = String(art.id);
+
+    await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/prompts`, {
+      kind: "ask_user_choice",
+      title: "Select rollout strategy",
+      allow_other: true,
+      options: [
+        { id: "canary", label: "Canary 10%", description: "Progressive rollout" },
+        { id: "full", label: "Full rollout", description: "Immediate deploy" },
+      ],
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const guard = await attachStrictBrowserGuards(page, srv.baseURL);
+    await signInOperator(page, srv.baseURL);
+
+    // 1. HumanPromptRequest card renders in ThreadPane & resolves cleanly.
+    const promptCard = page.getByTestId("human-prompt-card");
+    await expect(promptCard).toBeVisible();
+    await promptCard.getByLabel(/Canary 10%/).check();
+    await promptCard.getByRole("button", { name: "Submit Response" }).click();
+    await expect(page.getByTestId("human-prompt-card")).toHaveCount(0);
+
+    // 2. Open Artifacts tab: click Mermaid node inside Markdown preview -> attaches composer chip!
+    await page.getByTestId("workspace-tab-artifacts").click();
+    await expect(page.getByTestId("mermaid-view")).toBeVisible();
+    await page.locator('[data-mermaid-node="Store"]').click();
+    await expect(page.getByTestId("composer-context-chips")).toContainText("SQLite WAL");
+
+    // 3. Edit locally FIRST (marks editor dirty on rev 1), then simulate concurrent server edit (rev 1 -> 2),
+    // so SSE artifact/updated never races ahead of dirty=true and Save deterministically hits 409 CAS conflict!
+    const editor = page.getByTestId("artifact-editor");
+    await editor.fill(
+      "# Architecture\nline A\nline B client\n\n```mermaid\nflowchart LR\n  API[Control API] --> Store[SQLite WAL]\n```",
+    );
+
+    const putResp = await fetch(`${srv.baseURL}/api/v1/sessions/${sid}/artifacts/${aid}`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${OP_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        expected_revision: 1,
+        content:
+          "# Architecture\nline A server\nline B\n\n```mermaid\nflowchart LR\n  API[Control API] --> Store[SQLite WAL]\n```",
+      }),
+    });
+    expect(putResp.ok).toBe(true);
+
+    await page.getByTestId("save-artifact-btn").click();
+    await expect(page.getByTestId("artifact-conflict-bar")).toBeVisible();
+    // Filter only the intentional HTTP 409 Conflict browser resource log triggered above.
+    guard.consoleErrors = guard.consoleErrors.filter((m) => !m.includes("409 (Conflict)"));
+    await page.getByTestId("artifact-apply-merge-btn").click();
+    await expect(editor).toHaveValue(/line A server/);
+    await expect(editor).toHaveValue(/line B client/);
+    await page.getByTestId("save-artifact-btn").click();
+    await expect(page.getByTestId("artifact-revision-pill")).toContainText("v3");
+
+    // 4. Add selection comment & attach to composer.
+    await page.getByTestId("artifact-comment-input").fill("Double-check WAL contention");
+    await page.getByTestId("artifact-comment-submit").click();
+    await expect(page.getByTestId("artifact-comments-list")).toContainText(
+      "Double-check WAL contention",
+    );
+    await page.getByRole("button", { name: "Attach to Composer" }).first().click();
+    await expect(page.getByTestId("composer-context-chips")).toContainText(
+      "Double-check WAL contention",
+    );
+
+    // 5. Smart "Snooze Until Needed" moves clean no-op session into Snoozed bucket.
+    await page.getByTestId("snooze-menu-btn").click();
+    await page.getByRole("menuitem", { name: "Until needed" }).click();
+    await expect(page.locator('[data-triage-bucket="snoozed"]')).toContainText("org/collab-repo");
+
+    await assertGuardsClean(page, guard);
+  } finally {
+    await srv.stop();
+    rmSync(srv.stateDir, { recursive: true, force: true });
   }
 });

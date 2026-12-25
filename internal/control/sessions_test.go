@@ -335,6 +335,26 @@ func TestUnifiedSessionCockpitAPILifecycleSecretIsolationAndRBAC(t *testing.T) {
 		t.Fatalf("expected snoozed bucket preserved after baro attach, got %+v ok=%v err=%v", triageAfterBaro, okTriage, err)
 	}
 
+	// Regression: invalid pinned_skills on handoff must fail 400 before creating any orphan child craft session.
+	beforeCrafts, err := st.ListCraftSessions(context.Background(), 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badHOStatus, _ := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/handoff", opToken, map[string]any{
+		"harness":       "codex",
+		"pinned_skills": []string{""},
+	})
+	if badHOStatus != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid handoff pinned_skills, got %d", badHOStatus)
+	}
+	afterCrafts, err := st.ListCraftSessions(context.Background(), 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterCrafts) != len(beforeCrafts) {
+		t.Fatalf("expected no orphan craft session on invalid pinned_skills: before=%d after=%d", len(beforeCrafts), len(afterCrafts))
+	}
+
 	hoStatus, hoRaw := doJSONReq(t, client, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/handoff", opToken, map[string]any{
 		"harness":    "codex",
 		"model":      "gpt-5-codex",
