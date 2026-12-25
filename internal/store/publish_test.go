@@ -2100,17 +2100,17 @@ func TestBeginPublicationAttemptLegacyRaceAndMutexWaitLockExpiry(t *testing.T) {
 	waitStartNow := time.Now().UTC()
 	doneCh := make(chan error, 1)
 	go func() {
-		_, _, berr := st.BeginPublicationAttempt(ctx, waitSeed, "res-wait-1", "owner-wait-1", 80*time.Millisecond, nil, waitStartNow)
+		_, _, berr := st.BeginPublicationAttempt(ctx, waitSeed, "res-wait-1", "owner-wait-1", 500*time.Millisecond, nil, waitStartNow)
 		doneCh <- berr
 	}()
-	time.Sleep(130 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		t.Fatal(err)
 	}
 	if berr := <-doneCh; berr != nil {
 		t.Fatalf("expected BeginPublicationAttempt to succeed after write lock released, got %v", berr)
 	}
-	if _, _, err := st.BeginPublicationAttempt(ctx, waitSeed, "res-wait-rival", "owner-wait-rival", 80*time.Millisecond, nil, time.Now().UTC()); !errors.Is(err, security.ErrGateBlocked) {
+	if _, _, err := st.BeginPublicationAttempt(ctx, waitSeed, "res-wait-rival", "owner-wait-rival", 500*time.Millisecond, nil, time.Now().UTC()); !errors.Is(err, security.ErrGateBlocked) {
 		t.Fatalf("expected rival owner blocked immediately after wait-adjusted lock acquisition, got %v", err)
 	}
 
@@ -2125,16 +2125,16 @@ func TestBeginPublicationAttemptLegacyRaceAndMutexWaitLockExpiry(t *testing.T) {
 	renewStartNow := time.Now().UTC()
 	renewDoneCh := make(chan error, 1)
 	go func() {
-		renewDoneCh <- st.RenewPublicationLock(ctx, waitPub.ID, "owner-wait-1", 80*time.Millisecond, renewStartNow)
+		renewDoneCh <- st.RenewPublicationLock(ctx, waitPub.ID, "owner-wait-1", 500*time.Millisecond, renewStartNow)
 	}()
-	time.Sleep(130 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		t.Fatal(err)
 	}
 	if rerr := <-renewDoneCh; rerr != nil {
 		t.Fatalf("expected RenewPublicationLock to succeed after write lock released, got %v", rerr)
 	}
-	if _, _, err := st.BeginPublicationAttempt(ctx, waitSeed, "res-wait-rival-2", "owner-wait-rival-2", 80*time.Millisecond, nil, time.Now().UTC()); !errors.Is(err, security.ErrGateBlocked) {
+	if _, _, err := st.BeginPublicationAttempt(ctx, waitSeed, "res-wait-rival-2", "owner-wait-rival-2", 500*time.Millisecond, nil, time.Now().UTC()); !errors.Is(err, security.ErrGateBlocked) {
 		t.Fatalf("expected rival owner blocked immediately after wait-adjusted lock renewal, got %v", err)
 	}
 }
