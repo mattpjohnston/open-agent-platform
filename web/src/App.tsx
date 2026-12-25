@@ -1697,6 +1697,7 @@ export function App(props: AppProps) {
   const handleHandoff = (
     req: HandoffRequest & {
       goal?: string;
+      draft_markdown?: string;
       pinned_skills?: string[];
       use_launch_endpoint?: boolean;
     },

@@ -319,11 +319,18 @@ export interface ComposerContextChip {
 }
 
 export interface HandoffDraftResponse {
-  draft_markdown: string;
+  source_session_id?: string;
   goal?: string;
+  summary?: string;
+  touched_files?: string[];
+  open_questions?: string[];
   pinned_skills?: string[];
+  recommended_harness?: string;
+  recommended_model?: string;
   target_harness?: string;
   target_model?: string;
+  effort?: string;
+  draft_markdown: string;
   fallback?: boolean;
 }
 
@@ -1711,18 +1718,38 @@ export async function draftSessionHandoff(
 
 export async function launchSessionHandoff(
   sessionId: string,
-  payload: HandoffRequest & { goal?: string; pinned_skills?: string[] },
+  payload: HandoffRequest & {
+    goal?: string;
+    draft_markdown?: string;
+    effort?: string;
+    pinned_skills?: string[];
+    touched_files?: string[];
+    open_questions?: string[];
+  },
   token?: string,
   csrf?: string,
 ): Promise<UnifiedSessionRecord> {
   const headers = new Headers({ "Content-Type": "application/json" });
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (csrf) headers.set("X-OAP-CSRF", csrf);
+  const draftMD = (payload.draft_markdown || payload.summary || "").trim();
+  const goal = (payload.goal || payload.summary || "Continue session").trim();
   const resp = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/handoff/launch`, {
     method: "POST",
     credentials: "same-origin",
     headers,
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      goal,
+      summary: payload.summary,
+      draft_markdown: draftMD,
+      harness: payload.harness,
+      model: payload.model,
+      effort: payload.effort,
+      trust_mode: payload.trust_mode,
+      pinned_skills: payload.pinned_skills,
+      touched_files: payload.touched_files,
+      open_questions: payload.open_questions,
+    }),
   });
   if (resp.status === 404 || resp.status === 405) {
     return handoffSession(sessionId, payload, token, csrf);
@@ -1731,5 +1758,11 @@ export async function launchSessionHandoff(
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}: ${raw}`);
   }
-  return JSON.parse(raw) as UnifiedSessionRecord;
+  const parsed = JSON.parse(raw) as
+    | UnifiedSessionRecord
+    | { session?: UnifiedSessionRecord; session_id?: string };
+  if ("session" in parsed && parsed.session && parsed.session.id) {
+    return parsed.session;
+  }
+  return parsed as UnifiedSessionRecord;
 }

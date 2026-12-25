@@ -439,7 +439,7 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 	defer stopSig()
 
 	auditPath := filepath.Join(resolved.stateDir, "runs", runID, "audit.jsonl")
-	sockPath, stopProxy, err := startRunProxy(sigCtx, opts, resolved, auditPath, backstop, canary)
+	sockPath, _, _, _, stopProxy, err := startRunProxy(sigCtx, opts, resolved, auditPath, backstop, canary)
 	if err != nil {
 		recordEvent(domain.Event{Type: "run.failed", Summary: "proxy startup failed"})
 		return finalizeFailure(domain.RunStatusFailed, "proxy startup failed", err)
@@ -865,18 +865,44 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	}, nil
 }
 
-func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop, canary *security.Canary) (string, func() domain.UsageSummary, error) {
+func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop, canary *security.Canary) (string, *proxy.MCPProxy, []string, bool, func() domain.UsageSummary, error) {
 	sockDir, err := os.MkdirTemp("/tmp", "oap-run-*")
 	if err != nil {
-		return "", nil, security.InvalidInputError("cannot create proxy socket directory")
+		return "", nil, nil, false, nil, security.InvalidInputError("cannot create proxy socket directory")
 	}
 	sockPath := filepath.Join(sockDir, "proxy.sock")
 
 	if setup.runner.Name() == "docker" && needsSELinuxSPCProxy() {
+		var (
+			mcpNames         []string
+			mcpUnenforceable bool
+		)
+		if strings.TrimSpace(opts.configPath) != "" {
+			cfg, cerr := proxy.LoadConfig(opts.configPath)
+			if cerr != nil {
+				_ = os.RemoveAll(sockDir)
+				return "", nil, nil, false, nil, cerr
+			}
+			if len(cfg.MCPServers) > 0 {
+				mcpSpecs, serr := proxy.BuildMCPSpecs(cfg)
+				if serr != nil {
+					_ = os.RemoveAll(sockDir)
+					return "", nil, nil, false, nil, serr
+				}
+				mcpUnenforceable = true
+				mcpNames = make([]string, 0, len(mcpSpecs))
+				for _, sp := range mcpSpecs {
+					if backstop != nil && backstop.HasSecret([]byte(sp.Name)) {
+						continue
+					}
+					mcpNames = append(mcpNames, sp.Name)
+				}
+			}
+		}
 		usageDir, uerr := os.MkdirTemp("", "oap-run-usage-")
 		if uerr != nil {
 			_ = os.RemoveAll(sockDir)
-			return "", nil, security.InvalidInputError("cannot create proxy usage directory")
+			return "", nil, nil, false, nil, security.InvalidInputError("cannot create proxy usage directory")
 		}
 		usagePath := filepath.Join(usageDir, "usage.json")
 		sp, stopChild, serr := startSELinuxProxySubprocess(ctx, selinuxProxySpec{
@@ -892,9 +918,9 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 		}, sockDir, sockPath)
 		if serr != nil {
 			_ = os.RemoveAll(usageDir)
-			return "", nil, serr
+			return "", nil, nil, false, nil, serr
 		}
-		return sp, func() domain.UsageSummary {
+		return sp, nil, mcpNames, mcpUnenforceable, func() domain.UsageSummary {
 			stopChild()
 			u, _ := proxy.ReadUsageSummaryFile(usagePath, backstop)
 			_ = os.RemoveAll(usageDir)
@@ -905,13 +931,13 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 	auditLog, err := security.OpenAuditLog(auditPath, backstop)
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
-		return "", nil, err
+		return "", nil, nil, false, nil, err
 	}
 
-	reg, mcpProxy, _, pricingEstimator, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
+	reg, mcpProxy, mcpNames, pricingEstimator, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
-		return "", nil, err
+		return "", nil, nil, false, nil, err
 	}
 
 	srv, err := proxy.NewServer(proxy.ServerConfig{
@@ -926,12 +952,12 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 	})
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
-		return "", nil, err
+		return "", nil, nil, false, nil, err
 	}
 	wait, err := srv.ListenAndServeInBackground()
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
-		return "", nil, err
+		return "", nil, nil, false, nil, err
 	}
 
 	cleanup := func() domain.UsageSummary {
@@ -943,7 +969,7 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 		_ = os.RemoveAll(sockDir)
 		return u
 	}
-	return sockPath, cleanup, nil
+	return sockPath, mcpProxy, mcpNames, false, cleanup, nil
 }
 
 type selinuxProxySpec struct {

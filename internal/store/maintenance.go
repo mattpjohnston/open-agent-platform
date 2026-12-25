@@ -41,9 +41,12 @@ var requiredSQLiteTablesV5 = []string{
 	"runs",
 	"schedule_claims",
 	"schedules",
+	"session_memory_backfill",
+	"session_memory_fts",
 	"session_permissions",
 	"session_review_comments",
 	"session_secret_prompts",
+	"session_touched_files",
 	"session_triage",
 	"steer_messages",
 	"webhook_deliveries",
@@ -127,6 +130,12 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 		"id", "cron", "repos_json", "mode", "harness", "command_json",
 		"labels_json", "enabled", "last_run_at_ns", "created_at_ns",
 	},
+	"session_memory_backfill": {
+		"scope", "last_rowid", "target_rowid", "done", "updated_at",
+	},
+	"session_memory_fts": {
+		"session_id", "entry_id", "repo_root", "kind", "content",
+	},
 	"session_permissions": {
 		"id", "session_id", "tool_name", "summary", "arguments_redacted",
 		"decision", "decided_by", "decided_at", "created_at",
@@ -137,6 +146,9 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 	},
 	"session_secret_prompts": {
 		"id", "session_id", "key_name", "purpose", "status", "created_at", "resolved_at",
+	},
+	"session_touched_files": {
+		"session_id", "repo_root", "file_path", "commit_sha", "touched_at",
 	},
 	"session_triage": {
 		"session_id", "manual_bucket", "pinned_skills_json", "baro_report_json", "updated_at",

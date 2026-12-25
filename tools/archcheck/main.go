@@ -57,6 +57,10 @@ var (
 		"internal/security": {
 			"internal/domain": true,
 		},
+		"internal/guidance": {
+			"internal/domain":   true,
+			"internal/security": true,
+		},
 		"internal/store": {
 			"internal/domain":   true,
 			"internal/security": true,
@@ -88,6 +92,7 @@ var (
 		"internal/nativeagent": {
 			"internal/domain":   true,
 			"internal/security": true,
+			"internal/guidance": true,
 			"internal/store":    true,
 			"internal/proxy":    true,
 			"internal/sandbox":  true,
@@ -105,6 +110,7 @@ var (
 		"internal/control": {
 			"internal/domain":     true,
 			"internal/security":   true,
+			"internal/guidance":   true,
 			"internal/store":      true,
 			"internal/proxy":      true,
 			"internal/sandbox":    true,
@@ -137,6 +143,7 @@ var (
 		"internal/craft": {
 			"internal/domain":      true,
 			"internal/security":    true,
+			"internal/guidance":    true,
 			"internal/store":       true,
 			"internal/proxy":       true,
 			"internal/sandbox":     true,
@@ -147,6 +154,7 @@ var (
 		"cmd/oap": {
 			"internal/domain":      true,
 			"internal/security":    true,
+			"internal/guidance":    true,
 			"internal/store":       true,
 			"internal/proxy":       true,
 			"internal/sandbox":     true,
@@ -171,6 +179,9 @@ var (
 	allowedExternalImports = map[string]map[string]bool{
 		"internal/domain":   {},
 		"internal/security": {},
+		"internal/guidance": {
+			"gopkg.in/yaml.v3": true,
+		},
 		"internal/store": {
 			"modernc.org/sqlite": true,
 		},
@@ -273,6 +284,9 @@ var (
 		"Detect": true, "Open": true, "NativeSessionID": true, "RunTurn": true,
 		"Steer": true, "Queue": true, "Interrupt": true,
 		"RecordEntry": true, "RecordContextEdit": true, "LoadBranch": true,
+		"RecordSessionTouchedFiles": true, "ListSessionTouchedFiles": true, "SearchSessionMemory": true,
+		"CreateCraftSessionWithEntriesAtomic": true,
+		"UnmarshalYAML":                       true,
 	}
 
 	// Production code must never extract raw canary tokens; Token() is intentionally scoped to test fixtures.

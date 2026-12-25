@@ -50,6 +50,42 @@ type BeginPublicationOptions struct {
 // MaxDiffBytes caps persisted and transmitted diff patch size at 16 MiB.
 const MaxDiffBytes = 16 << 20
 
+// SessionTouchedFile records a repository-relative file touched during a Craft session.
+type SessionTouchedFile struct {
+	SessionID string    `json:"session_id"`
+	RepoRoot  string    `json:"repo_root"`
+	FilePath  string    `json:"file_path"`
+	CommitSHA string    `json:"commit_sha,omitempty"`
+	TouchedAt time.Time `json:"touched_at"`
+}
+
+// MemorySearchQuery configures cross-session FTS5 keyword and file-blame lookups.
+type MemorySearchQuery struct {
+	RepoRoot         string
+	Keyword          string
+	FilePath         string
+	ExcludeSessionID string
+	AllowCrossRepo   bool
+	Limit            int
+}
+
+// SessionMemoryHit summarizes one compact redacted historical session match.
+type SessionMemoryHit struct {
+	SessionID      string    `json:"session_id"`
+	RepoRoot       string    `json:"repo_root"`
+	Harness        string    `json:"harness"`
+	Model          string    `json:"model,omitempty"`
+	Status         string    `json:"status"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	MatchedFiles   []string  `json:"matched_files,omitempty"`
+	CommitSHAs     []string  `json:"commit_shas,omitempty"`
+	Snippet        string    `json:"snippet,omitempty"`
+	MatchedEntryID string    `json:"matched_entry_id,omitempty"`
+	MatchReason    string    `json:"match_reason"`
+	Score          float64   `json:"score"`
+}
+
 // QueuedJobRecord persists a queued, paused, or leased job spec across restarts.
 type QueuedJobRecord struct {
 	RunID          string
@@ -185,5 +221,9 @@ type Store interface {
 	IsCraftEngineActive(ctx context.Context, sessionID string, since time.Time) (bool, error)
 	ListActiveCraftEngineSessions(ctx context.Context, since time.Time) (map[string]bool, error)
 	ListActiveLeasedRunIDs(ctx context.Context, now time.Time) (map[string]bool, error)
+	RecordSessionTouchedFiles(ctx context.Context, sessionID, repoRoot, commitSHA string, files []string, at time.Time) error
+	ListSessionTouchedFiles(ctx context.Context, sessionID string) ([]SessionTouchedFile, error)
+	SearchSessionMemory(ctx context.Context, query MemorySearchQuery) ([]SessionMemoryHit, error)
+	CreateCraftSessionWithEntriesAtomic(ctx context.Context, sess domain.CraftSession, entries []domain.CraftEntry, pinnedSkills []string, touchedFiles []string, commitSHA string) (domain.CraftSession, []domain.CraftEntry, error)
 	Close() error
 }

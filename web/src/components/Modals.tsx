@@ -357,6 +357,7 @@ export interface HandoffModalProps {
   onHandoff: (
     req: HandoffRequest & {
       goal?: string;
+      draft_markdown?: string;
       pinned_skills?: string[];
       use_launch_endpoint?: boolean;
     },
@@ -421,6 +422,12 @@ export function HandoffModal(props: HandoffModalProps) {
       if (serverDraft) {
         setSummary(serverDraft.draft_markdown);
         if (serverDraft.goal) setGoal(serverDraft.goal);
+        if (serverDraft.recommended_harness || serverDraft.target_harness) {
+          setHarness(serverDraft.recommended_harness || serverDraft.target_harness || harness());
+        }
+        if (serverDraft.recommended_model || serverDraft.target_model) {
+          setModel(serverDraft.recommended_model || serverDraft.target_model || model());
+        }
         if (serverDraft.pinned_skills?.length) {
           setSkillsRaw(serverDraft.pinned_skills.join(", "));
         }
@@ -465,6 +472,7 @@ export function HandoffModal(props: HandoffModalProps) {
       model: model().trim() || undefined,
       trust_mode: trustMode(),
       summary: summary().trim() || undefined,
+      draft_markdown: summary().trim() || undefined,
       goal: goal().trim() || undefined,
       pinned_skills: pinned.length > 0 ? pinned : undefined,
       use_launch_endpoint: usedServerDraft(),

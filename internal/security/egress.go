@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 const maxSymlinkHops = 40
@@ -247,8 +248,55 @@ func (c *Canary) Scan(data []byte) error {
 			return CanaryBlockedError("percent")
 		}
 	}
+	if decoded, changed := decodeUnicodeEscapesLinear(data); changed && bytes.Contains(decoded, []byte(c.token)) {
+		return CanaryBlockedError("unicode_escape")
+	}
 	if decoded, _ := decodeBase64RunsLinear(data); len(decoded) > 0 && bytes.Contains(decoded, []byte(c.token)) {
 		return CanaryBlockedError("base64_embedded")
 	}
 	return nil
+}
+
+func decodeUnicodeEscapesLinear(src []byte) ([]byte, bool) {
+	if !bytes.Contains(src, []byte(`\u`)) {
+		return nil, false
+	}
+	var out []byte
+	changed := false
+	n := len(src)
+	for i := 0; i < n; {
+		if src[i] == '\\' && i+1 < n {
+			if src[i+1] == '\\' {
+				if changed {
+					out = append(out, '\\', '\\')
+				}
+				i += 2
+				continue
+			}
+			if src[i+1] == 'u' && i+6 <= n {
+				h0, ok0 := hexNibble(src[i+2])
+				h1, ok1 := hexNibble(src[i+3])
+				h2, ok2 := hexNibble(src[i+4])
+				h3, ok3 := hexNibble(src[i+5])
+				if ok0 && ok1 && ok2 && ok3 {
+					r := rune(h0)<<12 | rune(h1)<<8 | rune(h2)<<4 | rune(h3)
+					if r < 0xD800 || r > 0xDFFF {
+						if !changed {
+							out = make([]byte, 0, len(src))
+							out = append(out, src[:i]...)
+							changed = true
+						}
+						out = utf8.AppendRune(out, r)
+						i += 6
+						continue
+					}
+				}
+			}
+		}
+		if changed {
+			out = append(out, src[i])
+		}
+		i++
+	}
+	return out, changed
 }
