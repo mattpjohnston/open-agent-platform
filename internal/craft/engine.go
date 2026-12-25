@@ -17,6 +17,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
 	"github.com/mattpjohnston/open-agent-platform/internal/nativeagent"
+	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/routing"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
@@ -46,6 +47,7 @@ type Engine struct {
 	MaxParallelChecks int
 	CheckTimeout      time.Duration
 	AllowedMCPServers []string
+	MCPProxy          *proxy.MCPProxy
 	UserSkillsDir     string
 
 	eventMu sync.Mutex
@@ -1421,6 +1423,9 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 	)
 	if ns, ok := handle.(*nativeagent.NativeSession); ok {
 		ns.SetGuidanceContext(sess.RepoRoot, p.pinnedSkills, e.AllowedMCPServers, e.UserSkillsDir)
+		if e.MCPProxy != nil {
+			ns.SetMCPBroker(e.MCPProxy)
+		}
 		ns.SetLiveTelemetryProviders(
 			func(dctx context.Context) (int, int) {
 				probeCtx, probeCancel := context.WithTimeout(dctx, 2*time.Second)

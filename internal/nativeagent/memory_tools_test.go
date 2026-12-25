@@ -19,6 +19,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/harness"
 	"github.com/mattpjohnston/open-agent-platform/internal/nativeagent"
+	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
@@ -545,5 +546,297 @@ PINNED_ONLY_SECRET_CHECKLIST
 	}
 	if eff := ns2.EffectiveMCPServers(); len(eff) != 2 || eff[0] != "github" || eff[1] != "postgres" {
 		t.Fatalf("expected MCP allowlist restored to [github postgres] after SetGuidanceContext(..., nil, ...), got %+v", eff)
+	}
+}
+
+func TestGuidanceReinjectedAfterAssistedAnd413CompactionAndWarningEmitted(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "AGENTS.md"), []byte("SURVIVE_COMPACTION_RULE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badSkillDir := filepath.Join(workDir, ".agents", "skills", "bad-yaml")
+	if err := os.MkdirAll(badSkillDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badSkillDir, "SKILL.md"), []byte("---\nname: bad-yaml\ndescription: Use when: you deploy\n---\nBROKEN\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu        sync.Mutex
+		bodies    []string
+		reqCount  atomic.Int32
+		return413 atomic.Bool
+	)
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+		n := reqCount.Add(1)
+		if return413.CompareAndSwap(true, false) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = fmt.Fprint(w, `{"error":{"type":"request_too_large","message":"prompt is too long"}}`)
+			return
+		}
+		_ = n
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":0}}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer mockSrv.Close()
+
+	// 1. Assisted compaction re-injects AGENTS.md guidance + emits guidance.warning for malformed skill.
+	nhAssisted := nativeagent.NewCraftHarness(nativeagent.Config{
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name:    "anthropic",
+			Kind:    "anthropic",
+			BaseURL: mockSrv.URL,
+			Model:   "claude-sonnet-4-5",
+			APIKey:  synthAPIKey("sk", "ant-compact-"),
+		},
+		ForceInProcessExecd: true,
+		ContextWindowTokens: 1600,
+		ReserveTokens:       400,
+	})
+	nsA, err := nhAssisted.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: "craft-h2-assisted",
+		Mode:      domain.CraftTrustModeNativeLocal,
+		Profile:   domain.NativeProfileAssisted,
+		WorkDir:   workDir,
+		Model:     "claude-sonnet-4-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nsA.Close(ctx) }()
+
+	var warns []string
+	var evWG sync.WaitGroup
+	evWG.Add(1)
+	go func() {
+		defer evWG.Done()
+		for ev := range nsA.Events() {
+			if ev.Type == "guidance.warning" {
+				mu.Lock()
+				warns = append(warns, ev.Summary)
+				mu.Unlock()
+			}
+		}
+	}()
+
+	// Turn 1 injects guidance + warning.
+	if _, err := nsA.RunTurn(ctx, harness.TurnInput{Prompt: "turn1 " + strings.Repeat("a", 800)}); err != nil {
+		t.Fatalf("assisted Turn 1 failed: %v", err)
+	}
+	// Additional turns push projected tokens past threshold (1600 - 400 = 1200) and trigger assisted compaction.
+	for i := 2; i <= 10; i++ {
+		if _, err := nsA.RunTurn(ctx, harness.TurnInput{Prompt: fmt.Sprintf("turn%d %s", i, strings.Repeat("b", 1200))}); err != nil {
+			t.Fatalf("assisted Turn %d failed: %v", i, err)
+		}
+	}
+	mu.Lock()
+	lastAssistedBody := bodies[len(bodies)-1]
+	gotWarns := append([]string(nil), warns...)
+	mu.Unlock()
+	if !strings.Contains(lastAssistedBody, "SURVIVE_COMPACTION_RULE") {
+		t.Fatalf("expected SURVIVE_COMPACTION_RULE present after assisted compaction, got:\n%s", lastAssistedBody)
+	}
+	if len(gotWarns) == 0 || !strings.Contains(gotWarns[0], "bad-yaml/SKILL.md") {
+		t.Fatalf("expected guidance.warning naming bad-yaml/SKILL.md, got %+v", gotWarns)
+	}
+	_ = nsA.Close(ctx)
+	evWG.Wait()
+
+	// 2. HTTP 413 emergency overflow compaction in frontier mode re-injects guidance before retry!
+	nhFrontier := nativeagent.NewCraftHarness(nativeagent.Config{
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name:    "anthropic",
+			Kind:    "anthropic",
+			BaseURL: mockSrv.URL,
+			Model:   "claude-sonnet-4-5",
+			APIKey:  synthAPIKey("sk", "ant-413-"),
+		},
+		ForceInProcessExecd: true,
+		ContextWindowTokens: 100000,
+		ReserveTokens:       4000,
+	})
+	nsF, err := nhFrontier.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: "craft-h2-413",
+		Mode:      domain.CraftTrustModeNativeLocal,
+		Profile:   domain.NativeProfileFrontier,
+		WorkDir:   workDir,
+		Model:     "claude-sonnet-4-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nsF.Close(ctx) }()
+
+	for i := 1; i <= 8; i++ {
+		if _, err := nsF.RunTurn(ctx, harness.TurnInput{Prompt: fmt.Sprintf("f%d %s", i, strings.Repeat("c", 500))}); err != nil {
+			t.Fatalf("frontier Turn %d failed: %v", i, err)
+		}
+	}
+	return413.Store(true)
+	if _, err := nsF.RunTurn(ctx, harness.TurnInput{Prompt: "trigger 413 overflow"}); err != nil {
+		t.Fatalf("frontier 413 recovery turn failed: %v", err)
+	}
+	mu.Lock()
+	retryBody := bodies[len(bodies)-1]
+	mu.Unlock()
+	if !strings.Contains(retryBody, "SURVIVE_COMPACTION_RULE") {
+		t.Fatalf("expected SURVIVE_COMPACTION_RULE re-injected after 413 emergency overflow compaction, got:\n%s", retryBody)
+	}
+
+	// 3. context_edit omitting a guidance entry reports GuidanceEditedSince=true and HasActiveGuidanceNote=false.
+	tr := nativeagent.NewTranscript("sess-ce", nil, security.NewSecretBackstop(), nil)
+	gEntry, err := tr.Append(ctx, domain.CraftEntryUser, nativeagent.TranscriptEntry{
+		Role: "user", Text: "[guidance]\nOLD_GUIDANCE",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := tr.SnapshotContextEdits()
+	if _, err := tr.ApplyContextEdits(ctx, []harness.ContextEditOp{{Op: "omit", EntryID: gEntry.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	if !tr.GuidanceEditedSince(snap) {
+		t.Fatal("expected GuidanceEditedSince=true when context_edit omits guidance entry")
+	}
+	if tr.HasActiveGuidanceNote() {
+		t.Fatal("expected HasActiveGuidanceNote=false when only guidance entry was omitted")
+	}
+}
+
+func TestSkillMCPNarrowingEnforcedAtMCPBrokerRuntime(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "AGENTS.md"), []byte("MCP broker test.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillADir := filepath.Join(workDir, ".agents", "skills", "only-a")
+	skillEmptyDir := filepath.Join(workDir, ".agents", "skills", "deny-all")
+	if err := os.MkdirAll(skillADir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(skillEmptyDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillADir, "SKILL.md"), []byte("---\nname: only-a\nmcp_servers:\n  - srv-a\n---\nAllow only srv-a.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillEmptyDir, "SKILL.md"), []byte("---\nname: deny-all\nmcp_servers: []\n---\nDeny all MCP servers.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	makeBackend := func(label string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"from-%s"}]}}`, label)
+		}))
+	}
+	srvA := makeBackend("a")
+	defer srvA.Close()
+	srvB := makeBackend("b")
+	defer srvB.Close()
+
+	mcpProxy, err := proxy.NewMCPProxy(proxy.MCPProxyConfig{
+		Servers: []domain.MCPServerSpec{
+			{Name: "srv-a", Transport: "http", BaseURL: srvA.URL, AllowedTools: []string{"ping"}},
+			{Name: "srv-b", Transport: "http", BaseURL: srvB.URL, AllowedTools: []string{"ping"}},
+		},
+		PlaceholderToken: "tok-h4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "oap-h4-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(sockDir) }()
+	sockPath := filepath.Join(sockDir, "proxy.sock")
+	psrv, err := proxy.NewServer(proxy.ServerConfig{
+		SocketPath:       sockPath,
+		PlaceholderToken: "tok-h4",
+		MCP:              mcpProxy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, err := psrv.ListenAndServeInBackground()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = psrv.Shutdown(context.Background())
+		_ = wait()
+	}()
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer mockLLM.Close()
+
+	nh := nativeagent.NewCraftHarness(nativeagent.Config{
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name:    "anthropic",
+			Kind:    "anthropic",
+			BaseURL: mockLLM.URL,
+			Model:   "claude-sonnet-4-5",
+			APIKey:  synthAPIKey("sk", "ant-h4-"),
+		},
+		ForceInProcessExecd: true,
+		MCPSockPath:         sockPath,
+		MCPProxy:            mcpProxy,
+		AllowedMCPServers:   []string{"srv-a", "srv-b"},
+	})
+	ns, err := nh.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: "craft-h4-broker",
+		Mode:      domain.CraftTrustModeNativeLocal,
+		WorkDir:   workDir,
+		Model:     "claude-sonnet-4-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ns.Close(ctx) }()
+
+	cliCfg := proxy.MCPClientConfig{SocketPath: sockPath, PlaceholderToken: "tok-h4"}
+
+	// 1. Pin "only-a": srv-a allowed, srv-b DENIED at broker!
+	ns.SetGuidanceContext(workDir, []string{"only-a"}, []string{"srv-a", "srv-b"}, "")
+	if _, err := ns.RunTurn(ctx, harness.TurnInput{Prompt: "apply only-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if respA, err := proxy.MCPCall(ctx, cliCfg, "srv-a", "ping", []byte(`{}`)); err != nil || !strings.Contains(string(respA), "from-a") {
+		t.Fatalf("expected srv-a allowed under only-a, got resp=%s err=%v", string(respA), err)
+	}
+	if _, err := proxy.MCPCall(ctx, cliCfg, "srv-b", "ping", []byte(`{}`)); !errors.Is(err, security.ErrMCPDenied) {
+		t.Fatalf("expected srv-b denied at broker under only-a, got %v", err)
+	}
+
+	// 2. Pin "deny-all" (mcp_servers: []): BOTH srv-a and srv-b DENIED at broker!
+	ns.SetGuidanceContext(workDir, []string{"deny-all"}, []string{"srv-a", "srv-b"}, "")
+	if _, err := ns.RunTurn(ctx, harness.TurnInput{Prompt: "apply deny-all"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxy.MCPCall(ctx, cliCfg, "srv-a", "ping", []byte(`{}`)); !errors.Is(err, security.ErrMCPDenied) {
+		t.Fatalf("expected srv-a denied at broker under mcp_servers:[], got %v", err)
+	}
+	if _, err := proxy.MCPCall(ctx, cliCfg, "srv-b", "ping", []byte(`{}`)); !errors.Is(err, security.ErrMCPDenied) {
+		t.Fatalf("expected srv-b denied at broker under mcp_servers:[], got %v", err)
 	}
 }

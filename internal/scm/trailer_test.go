@@ -234,6 +234,29 @@ func TestFormatCommitMessageWithSessionTrailer(t *testing.T) {
 		}
 	})
 
+	t.Run("subject_starting_with_hash_preserved_and_parsed_by_git", func(t *testing.T) {
+		got := scm.FormatCommitMessageWithSessionTrailer("#122: fix retry race", "run-1", false)
+		want := "#122: fix retry race\n\nOAP-Session-ID: run-1"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		again := scm.FormatCommitMessageWithSessionTrailer(got, "run-other", false)
+		if again != got {
+			t.Fatalf("expected idempotency:\nfirst:  %q\nsecond: %q", got, again)
+		}
+		if gitBin, err := exec.LookPath("git"); err == nil {
+			cmd := exec.CommandContext(context.Background(), gitBin, "interpret-trailers", "--parse")
+			cmd.Stdin = strings.NewReader(got + "\n")
+			out, cerr := cmd.CombinedOutput()
+			if cerr != nil {
+				t.Fatalf("git interpret-trailers --parse failed: %v\n%s", cerr, string(out))
+			}
+			if strings.TrimSpace(string(out)) != "OAP-Session-ID: run-1" {
+				t.Fatalf("expected git interpret-trailers to parse 'OAP-Session-ID: run-1', got %q", string(out))
+			}
+		}
+	})
+
 	t.Run("env_opt_out", func(t *testing.T) {
 		if !scm.IsSessionTrailerDisabled(true, nil) {
 			t.Fatal("expected explicitDisabled=true to disable trailer")

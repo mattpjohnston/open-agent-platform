@@ -353,4 +353,58 @@ Ensure all queries are parameterized.
 	if recStraddle.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 canary_leak when canary straddles 240-byte snippet boundary, got %d: %s", recStraddle.Code, recStraddle.Body.String())
 	}
+
+	// 9. Server MUST accept its own unedited handoff draft even when review comments are 6,000 bytes
+	// and total rendered draft markdown exceeds 64 KiB!
+	bigSessID := "craft-big-draft"
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: bigSessID, RepoRoot: repo, BaseCommit: "abc1234",
+		Mode: domain.CraftTrustModeNativeLocal, Harness: "native", BillingSource: "local_auth",
+		Status: domain.CraftStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 18; i++ {
+		if err := st.CreateSessionReviewComment(ctx, domain.SessionReviewComment{
+			ID:         "rc-big-" + string(rune('a'+i)),
+			SessionID:  bigSessID,
+			DiffScope:  domain.DiffScopeTurn,
+			FilePath:   "internal/auth/verify.go",
+			LineStart:  10 + i,
+			LineEnd:    10 + i,
+			HunkHeader: "@@ -10,1 +10,1 @@",
+			Body:       strings.Repeat("é", 3000), // 6,000 UTF-8 bytes (>4,096 byte handoff open_questions limit)
+			CreatedAt:  now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bigDraftRec := doReq(http.MethodPost, "/api/v1/sessions/"+bigSessID+"/handoff/draft", operatorTok, nil)
+	if bigDraftRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on large handoff draft, got %d: %s", bigDraftRec.Code, bigDraftRec.Body.String())
+	}
+	var bigDraft control.HandoffDraft
+	if err := json.Unmarshal(bigDraftRec.Body.Bytes(), &bigDraft); err != nil {
+		t.Fatal(err)
+	}
+	if len(bigDraft.OpenQuestions) == 0 || len(bigDraft.OpenQuestions[0]) > 4096 {
+		t.Fatalf("expected open_questions truncated <= 4096 bytes, got count=%d len0=%d", len(bigDraft.OpenQuestions), len(bigDraft.OpenQuestions[0]))
+	}
+	if len(bigDraft.DraftMarkdown) > 64<<10 {
+		t.Fatalf("expected draft_markdown truncated <= 65536 bytes, got %d", len(bigDraft.DraftMarkdown))
+	}
+	bigLaunchRec := doReq(http.MethodPost, "/api/v1/sessions/"+bigSessID+"/handoff/launch", operatorTok, map[string]any{
+		"goal":           bigDraft.Goal,
+		"summary":        bigDraft.Summary,
+		"draft_markdown": bigDraft.DraftMarkdown,
+		"harness":        bigDraft.RecommendedHarness,
+		"model":          bigDraft.RecommendedModel,
+		"effort":         bigDraft.Effort,
+		"pinned_skills":  bigDraft.PinnedSkills,
+		"touched_files":  bigDraft.TouchedFiles,
+		"open_questions": bigDraft.OpenQuestions,
+	})
+	if bigLaunchRec.Code != http.StatusCreated {
+		t.Fatalf("expected server to accept its own unedited large handoff draft (201), got %d: %s", bigLaunchRec.Code, bigLaunchRec.Body.String())
+	}
 }

@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	maxHandoffGoalBytes     = 4096
-	maxHandoffMarkdownBytes = 64 << 10
-	maxHandoffSummaryBytes  = 4096
-	maxHandoffQuestions     = 32
-	maxHandoffTouchedFiles  = 128
+	maxHandoffGoalBytes          = 4096
+	maxHandoffOpenQuestionBytes  = 4096
+	maxHandoffDraftMarkdownBytes = 64 << 10
+	maxHandoffSummaryBytes       = 4096
+	maxHandoffQuestions          = 32
+	maxHandoffTouchedFiles       = 128
 )
 
 // HandoffDraft is the structured, operator-editable handoff payload returned by
@@ -103,8 +104,14 @@ func (s *Server) scrubHandoffDraft(d HandoffDraft) (HandoffDraft, error) {
 	if d.Goal, err = s.scrubDraftString(d.Goal); err != nil {
 		return HandoffDraft{}, err
 	}
+	if len(d.Goal) > maxHandoffGoalBytes {
+		d.Goal = strings.TrimSpace(guidance.TruncateUTF8(d.Goal, maxHandoffGoalBytes))
+	}
 	if d.Summary, err = s.scrubDraftString(d.Summary); err != nil {
 		return HandoffDraft{}, err
+	}
+	if len(d.Summary) > maxHandoffSummaryBytes {
+		d.Summary = strings.TrimSpace(guidance.TruncateUTF8(d.Summary, maxHandoffSummaryBytes))
 	}
 	if d.RecommendedHarness, err = s.scrubDraftString(d.RecommendedHarness); err != nil {
 		return HandoffDraft{}, err
@@ -115,19 +122,44 @@ func (s *Server) scrubHandoffDraft(d HandoffDraft) (HandoffDraft, error) {
 	if d.Effort, err = s.scrubDraftString(d.Effort); err != nil {
 		return HandoffDraft{}, err
 	}
-	if d.DraftMarkdown, err = s.scrubDraftString(d.DraftMarkdown); err != nil {
-		return HandoffDraft{}, err
-	}
 	if d.TouchedFiles, err = s.scrubDraftSlice(d.TouchedFiles, maxHandoffTouchedFiles); err != nil {
 		return HandoffDraft{}, err
 	}
-	if d.OpenQuestions, err = s.scrubDraftSlice(d.OpenQuestions, maxHandoffQuestions); err != nil {
+	rawQuestions, err := s.scrubDraftSlice(d.OpenQuestions, maxHandoffQuestions)
+	if err != nil {
 		return HandoffDraft{}, err
 	}
+	d.OpenQuestions = truncateAndDedupeUTF8(rawQuestions, maxHandoffOpenQuestionBytes, maxHandoffQuestions)
 	if d.PinnedSkills, err = s.scrubDraftSlice(d.PinnedSkills, 32); err != nil {
 		return HandoffDraft{}, err
 	}
+	if d.DraftMarkdown, err = s.scrubDraftString(d.DraftMarkdown); err != nil {
+		return HandoffDraft{}, err
+	}
+	if len(d.DraftMarkdown) > maxHandoffDraftMarkdownBytes {
+		d.DraftMarkdown = strings.TrimSpace(guidance.TruncateUTF8(d.DraftMarkdown, maxHandoffDraftMarkdownBytes))
+	}
 	return d, nil
+}
+
+func truncateAndDedupeUTF8(items []string, maxBytes, maxItems int) []string {
+	if len(items) == 0 {
+		return items
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, s := range items {
+		t := strings.TrimSpace(guidance.TruncateUTF8(s, maxBytes))
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+		if len(out) >= maxItems {
+			break
+		}
+	}
+	return out
 }
 
 func (s *Server) collectSessionTouchedFiles(ctx context.Context, target sessionTarget, sessionID string) []string {
@@ -501,7 +533,7 @@ func (s *Server) handleSessionHandoffLaunch(w http.ResponseWriter, r *http.Reque
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "handoff launch requires non-empty goal within size limit")
 		return
 	}
-	if draftMD == "" || len(draftMD) > maxHandoffMarkdownBytes || strings.ContainsRune(draftMD, '\x00') {
+	if draftMD == "" || len(draftMD) > maxHandoffDraftMarkdownBytes || strings.ContainsRune(draftMD, '\x00') {
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "handoff launch requires non-empty draft_markdown within size limit")
 		return
 	}
@@ -552,7 +584,7 @@ func (s *Server) handleSessionHandoffLaunch(w http.ResponseWriter, r *http.Reque
 	}
 
 	for _, q := range req.OpenQuestions {
-		if len(q) > maxHandoffSummaryBytes || strings.ContainsRune(q, '\x00') {
+		if len(q) > maxHandoffOpenQuestionBytes || strings.ContainsRune(q, '\x00') {
 			writeControlError(w, http.StatusBadRequest, "invalid_input", "handoff launch open_questions entry is invalid")
 			return
 		}
@@ -838,7 +870,13 @@ func (s *Server) handleSessionGuidance(w http.ResponseWriter, r *http.Request) {
 		resp["active_skills"] = bundle.ActiveSkills
 		resp["checks"] = bundle.Checks
 		resp["matched_checks"] = bundle.MatchedChecks
-		resp["effective_mcp_servers"] = guidance.FilterAllowedMCPServers(s.cfg.AllowedMCPServers, bundle.ActiveSkills)
+		resp["effective_mcp_servers"] = guidance.FilterBundleMCPServers(s.cfg.AllowedMCPServers, bundle)
+		if len(bundle.Warnings) > 0 {
+			resp["warnings"] = bundle.Warnings
+		}
+		if bundle.MCPFailClosed {
+			resp["mcp_fail_closed"] = true
+		}
 		resp["total_bytes"] = bundle.TotalBytes
 		resp["redacted"] = bundle.Redacted
 	}

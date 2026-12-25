@@ -448,3 +448,106 @@ func TestGuidanceSecurityRejectsMCPJSONSymlinksCanaryAndRedactsSecrets(t *testin
 		}
 	})
 }
+
+func TestGuidanceTouchedSymlinkAndENOTDIRGracefulWhileFilesFailClosed(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(repo, "AGENTS.md"), "ROOT_SAFE_GUIDANCE\n")
+	writeFile(t, filepath.Join(repo, "README.md"), "# readme\n")
+	writeFile(t, filepath.Join(repo, "packages", "shared", "app.tsx"), "export {};\n")
+	writeFile(t, filepath.Join(repo, "packages", "AGENTS.md"), "PACKAGES_PARENT_GUIDANCE\n")
+	if err := os.Symlink(filepath.Join(repo, "packages", "shared"), filepath.Join(repo, "packages", "ui")); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Symlinked parent directory inside repo + (b) ENOTDIR path "README.md/foo.go" load safely across repeated calls.
+	for i := 0; i < 2; i++ {
+		b, err := guidance.Load(guidance.LoadOptions{
+			RepoRoot:     repo,
+			TouchedPaths: []string{"packages/ui/app.tsx", "README.md/foo.go"},
+		})
+		if err != nil {
+			t.Fatalf("pass %d: expected graceful load for symlinked parent dir and ENOTDIR, got %v", i, err)
+		}
+		if len(b.Docs) != 2 || b.Docs[0].Path != "AGENTS.md" || b.Docs[1].Path != "packages/AGENTS.md" {
+			t.Fatalf("pass %d: expected root and packages guidance docs, got %+v", i, b.Docs)
+		}
+	}
+
+	// (c) Symlinked AGENTS.md, symlinked .agents/skills/x/SKILL.md, and .mcp.json MUST still fail closed!
+	t.Run("symlinked_agents_md_fails_closed", func(t *testing.T) {
+		r := t.TempDir()
+		ext := filepath.Join(t.TempDir(), "ext.md")
+		writeFile(t, ext, "external")
+		if err := os.Symlink(ext, filepath.Join(r, "AGENTS.md")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := guidance.Load(guidance.LoadOptions{RepoRoot: r}); !errors.Is(err, security.ErrSymlinkEscape) {
+			t.Fatalf("expected ErrSymlinkEscape for symlinked AGENTS.md, got %v", err)
+		}
+	})
+	t.Run("symlinked_skill_fails_closed", func(t *testing.T) {
+		r := t.TempDir()
+		ext := filepath.Join(t.TempDir(), "ext.md")
+		writeFile(t, ext, "external")
+		skDir := filepath.Join(r, ".agents", "skills", "x")
+		if err := os.MkdirAll(skDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ext, filepath.Join(skDir, "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := guidance.Load(guidance.LoadOptions{RepoRoot: r}); !errors.Is(err, security.ErrSymlinkEscape) {
+			t.Fatalf("expected ErrSymlinkEscape for symlinked SKILL.md, got %v", err)
+		}
+	})
+	t.Run("mcp_json_fails_closed", func(t *testing.T) {
+		r := t.TempDir()
+		writeFile(t, filepath.Join(r, ".mcp.json"), `{}`)
+		if _, err := guidance.Load(guidance.LoadOptions{RepoRoot: r}); !errors.Is(err, security.ErrMCPDenied) {
+			t.Fatalf("expected ErrMCPDenied for .mcp.json, got %v", err)
+		}
+	})
+}
+
+func TestGuidanceMalformedSkillSkipsWithWarningAndFailClosesMCP(t *testing.T) {
+	// 1. Malformed skill without MCP keywords: AGENTS.md + valid skill A load; warning names broken skill B.
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(repo, "AGENTS.md"), "HEALTHY_AGENTS\n")
+	writeFile(t, filepath.Join(repo, ".agents", "skills", "skill-a", "SKILL.md"), "---\nname: skill-a\nalways_apply: true\n---\nSKILL_A_OK\n")
+	writeFile(t, filepath.Join(repo, ".agents", "skills", "skill-b", "SKILL.md"), "---\nname: skill-b\ndescription: Use when: you deploy\n---\nBROKEN\n")
+
+	b, err := guidance.Load(guidance.LoadOptions{RepoRoot: repo})
+	if err != nil {
+		t.Fatalf("expected healthy guidance to survive malformed skill B, got %v", err)
+	}
+	if len(b.Docs) != 1 || !strings.Contains(b.Docs[0].Content, "HEALTHY_AGENTS") {
+		t.Fatalf("expected AGENTS.md loaded, got %+v", b.Docs)
+	}
+	if len(b.ActiveSkills) != 1 || b.ActiveSkills[0].Name != "skill-a" {
+		t.Fatalf("expected skill-a loaded, got %+v", b.ActiveSkills)
+	}
+	if len(b.Warnings) != 1 || !strings.Contains(b.Warnings[0], ".agents/skills/skill-b/SKILL.md") {
+		t.Fatalf("expected warning naming skill-b/SKILL.md, got %+v", b.Warnings)
+	}
+	if b.MCPFailClosed {
+		t.Fatal("did not expect MCPFailClosed for non-MCP malformed skill")
+	}
+
+	// 2. Malformed skill mentioning mcp_servers MUST fail closed on MCP allowlist narrowing!
+	repoMCP := t.TempDir()
+	writeFile(t, filepath.Join(repoMCP, "AGENTS.md"), "HEALTHY_AGENTS\n")
+	writeFile(t, filepath.Join(repoMCP, ".agents", "skills", "skill-bad-mcp", "SKILL.md"), "---\nname: skill-bad-mcp\ndescription: Use when: deploying\nmcp_servers: [github]\n---\nBROKEN\n")
+	bMCP, err := guidance.Load(guidance.LoadOptions{RepoRoot: repoMCP})
+	if err != nil {
+		t.Fatalf("expected malformed MCP skill to degrade cleanly with fail-closed MCP, got %v", err)
+	}
+	if !bMCP.MCPFailClosed {
+		t.Fatalf("expected MCPFailClosed=true when malformed skill mentions mcp_servers, got %+v", bMCP)
+	}
+	if len(bMCP.Warnings) != 1 || !strings.Contains(bMCP.Warnings[0], "skill-bad-mcp/SKILL.md") {
+		t.Fatalf("expected warning naming skill-bad-mcp/SKILL.md, got %+v", bMCP.Warnings)
+	}
+	if eff := guidance.FilterBundleMCPServers([]string{"github", "postgres"}, bMCP); len(eff) != 0 {
+		t.Fatalf("expected empty fail-closed MCP allowlist, got %+v", eff)
+	}
+}

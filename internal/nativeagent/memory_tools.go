@@ -140,9 +140,16 @@ func (s *NativeSession) refreshGuidanceTail(ctx context.Context) error {
 	s.mu.Lock()
 	pinnedBase := append([]string(nil), s.pinnedSkills...)
 	hostAllowlist := append([]string(nil), s.allowedMCPServers...)
+	hostAllowlistExplicit := s.allowedMCPExplicit
+	mcpBroker := s.mcpBroker
 	userSkillsDir := s.userSkillsDir
 	lastDigest := s.lastGuidanceDigest
+	lastWarnDigest := s.lastGuidanceWarnDigest
 	s.mu.Unlock()
+
+	if !hostAllowlistExplicit && len(hostAllowlist) == 0 && mcpBroker != nil {
+		hostAllowlist = mcpBroker.ServerNames()
+	}
 
 	if userSkillsDir == "" {
 		userSkillsDir = s.harnessCfg.UserSkillsDir
@@ -173,14 +180,43 @@ func (s *NativeSession) refreshGuidanceTail(ctx context.Context) error {
 			errors.Is(err, security.ErrSymlinkEscape) ||
 			errors.Is(err, security.ErrSecretDetected) ||
 			errors.Is(err, security.ErrPathDenied) {
+			if mcpBroker != nil {
+				mcpBroker.SetSkillMCPAllowlist(nil, true)
+			}
 			return err
 		}
 		return nil
 	}
 
-	effectiveMCP := guidance.FilterAllowedMCPServers(hostAllowlist, bundle.ActiveSkills)
+	effectiveMCP := guidance.FilterBundleMCPServers(hostAllowlist, bundle)
+	// Always enforce computed effective allowlist on the live MCP broker so skill-scoped
+	// narrowing (including empty mcp_servers: [] and malformed-skill fail-closed) denies
+	// disallowed servers at call and search time.
+	if mcpBroker != nil {
+		mcpBroker.SetSkillMCPAllowlist(effectiveMCP, true)
+	}
 	tail := guidance.FormatGuidanceTail(bundle)
 
+	var newWarnings []string
+	if len(bundle.Warnings) > 0 {
+		wsum := sha256.Sum256([]byte(strings.Join(bundle.Warnings, "\n")))
+		wdig := hex.EncodeToString(wsum[:])
+		if wdig != lastWarnDigest {
+			newWarnings = append([]string(nil), bundle.Warnings...)
+			s.mu.Lock()
+			s.lastGuidanceWarnDigest = wdig
+			s.mu.Unlock()
+		}
+	}
+	for _, warn := range newWarnings {
+		s.managed.Emit(domain.Event{
+			Type:     "guidance.warning",
+			Summary:  warn,
+			Metadata: map[string]string{"warning": warn},
+		})
+	}
+
+	hasActiveGuidance := s.transcript.HasActiveGuidanceNote()
 	s.mu.Lock()
 	s.effectiveMCPServers = effectiveMCP
 	if tail == "" {
@@ -189,7 +225,7 @@ func (s *NativeSession) refreshGuidanceTail(ctx context.Context) error {
 	}
 	sum := sha256.Sum256([]byte(tail))
 	digest := hex.EncodeToString(sum[:])
-	if digest == lastDigest {
+	if digest == lastDigest && hasActiveGuidance {
 		s.mu.Unlock()
 		return nil
 	}
@@ -409,7 +445,7 @@ func (s *NativeSession) executeReadSession(ctx context.Context, rawArgs json.Raw
 		if op, wasEdited := editedOpByTarget[e.ID]; wasEdited {
 			note = fmt.Sprintf(" [source_context_edit=%s; raw preserved]", op)
 		}
-		text, cerr := summarizeRawCraftEntry(e, s.canary)
+		text, cerr := summarizeRawCraftEntry(e, s.backstop, s.canary)
 		if cerr != nil {
 			return "", true, cerr
 		}
@@ -522,36 +558,146 @@ func extractQueryTokens(raw string) []string {
 	return out
 }
 
-func summarizeRawCraftEntry(e domain.CraftEntry, canary *security.Canary) (string, error) {
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(e.PayloadJSON), &payload); err != nil || payload == nil {
-		raw := strings.TrimSpace(e.PayloadJSON)
-		if canary != nil {
-			if err := canary.Scan([]byte(raw)); err != nil {
-				return "", err
+func scrubMemoryJSONValue(v any, backstop *security.SecretBackstop, canary *security.Canary, depth int) (any, bool, error) {
+	if depth > 12 {
+		return v, false, nil
+	}
+	switch val := v.(type) {
+	case string:
+		clean, ch, err := scrubMemoryJSONOrString(val, backstop, canary, depth)
+		if err != nil {
+			return nil, false, err
+		}
+		return clean, ch, nil
+	case []any:
+		changed := false
+		out := make([]any, len(val))
+		for i, item := range val {
+			c, ch, err := scrubMemoryJSONValue(item, backstop, canary, depth+1)
+			if err != nil {
+				return nil, false, err
+			}
+			out[i] = c
+			if ch {
+				changed = true
 			}
 		}
-		return raw, nil
+		return out, changed, nil
+	case map[string]any:
+		changed := false
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			ck, kch, err := scrubMemoryJSONOrString(k, backstop, canary, depth+1)
+			if err != nil {
+				return nil, false, err
+			}
+			cv, vch, err := scrubMemoryJSONValue(item, backstop, canary, depth+1)
+			if err != nil {
+				return nil, false, err
+			}
+			out[ck] = cv
+			if kch || vch {
+				changed = true
+			}
+		}
+		return out, changed, nil
+	default:
+		return v, false, nil
+	}
+}
+
+func scrubMemoryJSONOrString(raw string, backstop *security.SecretBackstop, canary *security.Canary, depth int) (string, bool, error) {
+	if canary != nil {
+		if err := canary.Scan([]byte(raw)); err != nil {
+			return "", false, err
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if depth < 6 && len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid([]byte(trimmed)) {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var decoded any
+		if err := dec.Decode(&decoded); err == nil {
+			if _, ok := decoded.(map[string]any); ok {
+				cv, ch, serr := scrubMemoryJSONValue(decoded, backstop, canary, depth+1)
+				if serr != nil {
+					return "", false, serr
+				}
+				if !ch {
+					return raw, false, nil
+				}
+				enc, merr := json.Marshal(cv)
+				if merr != nil {
+					return "", false, security.InvalidInputError("cannot re-encode scrubbed memory JSON")
+				}
+				return string(enc), true, nil
+			}
+			if _, ok := decoded.([]any); ok {
+				cv, ch, serr := scrubMemoryJSONValue(decoded, backstop, canary, depth+1)
+				if serr != nil {
+					return "", false, serr
+				}
+				if !ch {
+					return raw, false, nil
+				}
+				enc, merr := json.Marshal(cv)
+				if merr != nil {
+					return "", false, security.InvalidInputError("cannot re-encode scrubbed memory JSON")
+				}
+				return string(enc), true, nil
+			}
+		}
+	}
+	clean, red, err := backstop.Redact(raw)
+	if err != nil {
+		return "", false, err
+	}
+	if canary != nil {
+		if cerr := canary.Scan([]byte(clean)); cerr != nil {
+			return "", false, cerr
+		}
+	}
+	return clean, red || clean != raw, nil
+}
+
+func summarizeRawCraftEntry(e domain.CraftEntry, backstop *security.SecretBackstop, canary *security.Canary) (string, error) {
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(e.PayloadJSON), &payload); err != nil || payload == nil {
+		raw, _, serr := scrubMemoryJSONOrString(strings.TrimSpace(e.PayloadJSON), backstop, canary, 0)
+		return raw, serr
 	}
 	var parts []string
 	for _, key := range []string{"text", "goal", "draft_markdown", "summary", "output", "command", "reason"} {
 		if v, ok := payload[key].(string); ok && strings.TrimSpace(v) != "" {
-			parts = append(parts, strings.TrimSpace(v))
+			clean, _, serr := scrubMemoryJSONOrString(strings.TrimSpace(v), backstop, canary, 0)
+			if serr != nil {
+				return "", serr
+			}
+			parts = append(parts, clean)
 		}
+	}
+	if args, ok := payload["arguments"].(string); ok && strings.TrimSpace(args) != "" {
+		cleanArgs, _, serr := scrubMemoryJSONOrString(strings.TrimSpace(args), backstop, canary, 0)
+		if serr != nil {
+			return "", serr
+		}
+		parts = append(parts, "args="+cleanArgs)
 	}
 	if len(parts) == 0 {
 		if tn, ok := payload["tool_name"].(string); ok && tn != "" {
-			parts = append(parts, "tool="+tn)
+			cleanTN, _, serr := scrubMemoryJSONOrString(tn, backstop, canary, 0)
+			if serr != nil {
+				return "", serr
+			}
+			parts = append(parts, "tool="+cleanTN)
 		}
 	}
 	if len(parts) == 0 {
-		raw := strings.TrimSpace(e.PayloadJSON)
-		if canary != nil {
-			if err := canary.Scan([]byte(raw)); err != nil {
-				return "", err
-			}
-		}
-		return raw, nil
+		raw, _, serr := scrubMemoryJSONOrString(strings.TrimSpace(e.PayloadJSON), backstop, canary, 0)
+		return raw, serr
 	}
 	joined := strings.Join(parts, "\n")
 	if canary != nil {

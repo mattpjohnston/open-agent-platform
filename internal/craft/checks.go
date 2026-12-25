@@ -45,6 +45,7 @@ type CheckOutcome struct {
 	Findings        []CheckFinding `json:"findings,omitempty"`
 	CommentIDs      []string       `json:"comment_ids,omitempty"`
 	Skipped         bool           `json:"skipped,omitempty"`
+	SkipReason      string         `json:"skip_reason,omitempty"`
 	Error           string         `json:"error,omitempty"`
 }
 
@@ -247,11 +248,31 @@ func (e *Engine) runParallelChecks(
 		return outcomes, ctx.Err()
 	}
 
-	// Persist findings deterministically in check order so craft_entries and inline
-	// SessionReviewComment chips are reproducible and free of concurrent interleaving.
+	// Persist findings (and NOT RUN audit records for skipped checks) deterministically
+	// in check order so craft_entries and inline SessionReviewComment chips are reproducible
+	// and free of concurrent interleaving.
+	var skipBlockErr error
 	for i := range outcomes {
 		out := &outcomes[i]
 		if out.Skipped {
+			skipPayload := map[string]any{
+				"control_meta": true,
+				"check_review": true,
+				"check_name":   out.CheckName,
+				"check_path":   out.CheckPath,
+				"severity":     out.Severity,
+				"clean":        false,
+				"skipped":      true,
+				"status":       "NOT RUN",
+				"skip_reason":  firstNonEmptyStr(out.SkipReason, "no cross-family reviewer available"),
+				"text":         formatCheckEntrySummary(*out),
+			}
+			if aerr := e.appendJSONEntry(ctx, sessMu, sess, domain.CraftEntryReview, skipPayload); aerr != nil {
+				return outcomes, aerr
+			}
+			if skipBlockErr == nil && (out.Severity == "critical" || out.Severity == "high") {
+				skipBlockErr = security.GateBlockedError("high/critical scoped check was NOT RUN: cross-family reviewer unavailable")
+			}
 			continue
 		}
 
@@ -312,7 +333,7 @@ func (e *Engine) runParallelChecks(
 		}
 	}
 
-	return outcomes, nil
+	return outcomes, skipBlockErr
 }
 
 func violatesCheckCrossFamily(authorFamily, revFamily domain.ModelFamily) bool {
@@ -478,6 +499,11 @@ func (e *Engine) runSingleCheck(
 	}
 	if !rev.available || rev.harness == nil {
 		out.Skipped = true
+		if authorFamily == domain.ModelFamilyUnknown {
+			out.SkipReason = "author model family is unknown; cross-family reviewer cannot be verified"
+		} else {
+			out.SkipReason = "no cross-family reviewer available"
+		}
 		return out, nil
 	}
 	defer rev.release()
@@ -858,6 +884,9 @@ func formatCheckCommentBody(checkName string, f CheckFinding) string {
 }
 
 func formatCheckEntrySummary(out CheckOutcome) string {
+	if out.Skipped {
+		return fmt.Sprintf("Scoped check %s [%s]: NOT RUN (%s)", out.CheckName, out.Severity, firstNonEmptyStr(out.SkipReason, "no cross-family reviewer available"))
+	}
 	if out.Error != "" {
 		return fmt.Sprintf("Scoped check %s (%s): ERROR (%s)", out.CheckName, out.ReviewerHarness, out.Error)
 	}

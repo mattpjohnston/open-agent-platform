@@ -162,15 +162,43 @@ func ImportForeignSession(ctx context.Context, st store.Store, req ImportRequest
 		return strings.ReplaceAll(clean, "\x00", ""), nil
 	}
 
-	repoRoot := strings.TrimSpace(req.RepoDir)
+	rawCWD := strings.TrimSpace(parsed.cwd)
+	if rawCWD != "" && !security.HasASCIIControlBytes(rawCWD) {
+		if absCWD, aerr := filepath.Abs(rawCWD); aerr == nil {
+			rawCWD = filepath.Clean(absCWD)
+		}
+	}
+
+	explicitRepoDir := strings.TrimSpace(req.RepoDir)
+	repoRoot := explicitRepoDir
 	if repoRoot == "" {
-		repoRoot = strings.TrimSpace(parsed.cwd)
+		repoRoot = rawCWD
 	}
 	if repoRoot == "" {
 		repoRoot = "."
 	}
 	if absRepo, aerr := filepath.Abs(repoRoot); aerr == nil {
-		repoRoot = absRepo
+		repoRoot = filepath.Clean(absRepo)
+	}
+	if explicitRepoDir == "" && rawCWD != "" && !security.HasASCIIControlBytes(rawCWD) {
+		if info, serr := os.Stat(rawCWD); serr == nil && info.IsDir() {
+			if top, gerr := isolatedGitOutput(ctx, "-C", rawCWD, "rev-parse", "--show-toplevel"); gerr == nil {
+				top = strings.TrimSpace(top)
+				if top != "" && !security.HasASCIIControlBytes(top) {
+					if absTop, aerr := filepath.Abs(top); aerr == nil {
+						repoRoot = filepath.Clean(absTop)
+					} else {
+						repoRoot = filepath.Clean(top)
+					}
+				}
+			}
+		}
+	}
+	if rawCWD != "" {
+		rawCWD, err = scrub(rawCWD)
+		if err != nil {
+			return ImportOutcome{}, err
+		}
 	}
 	repoRoot, err = scrub(repoRoot)
 	if err != nil {
@@ -253,7 +281,7 @@ func ImportForeignSession(ctx context.Context, st store.Store, req ImportRequest
 		if err != nil {
 			return ImportOutcome{}, err
 		}
-		txt, err := scrub(pe.text)
+		txt, err := scrubJSONOrString(pe.text, scrub, 0)
 		if err != nil {
 			return ImportOutcome{}, err
 		}
@@ -265,7 +293,7 @@ func ImportForeignSession(ctx context.Context, st store.Store, req ImportRequest
 		if err != nil {
 			return ImportOutcome{}, err
 		}
-		tArgs, err := scrub(pe.arguments)
+		tArgs, err := scrubJSONOrString(pe.arguments, scrub, 0)
 		if err != nil {
 			return ImportOutcome{}, err
 		}
@@ -340,7 +368,7 @@ func ImportForeignSession(ctx context.Context, st store.Store, req ImportRequest
 		if serr != nil {
 			return ImportOutcome{}, serr
 		}
-		rel := normalizeImportedFilePath(cleanP, repoRoot)
+		rel := normalizeImportedFilePath(cleanP, repoRoot, rawCWD)
 		if rel == "" {
 			continue
 		}
@@ -1070,7 +1098,93 @@ func collectFilePathsFromAny(v any, out *parsedForeignSession) {
 	}
 }
 
-func normalizeImportedFilePath(raw, repoRoot string) string {
+// scrubJSONOrString recursively decodes JSON objects/arrays (including JSON-encoded strings
+// such as Codex function_call arguments) and runs scrub on every decoded key and string leaf
+// BEFORE re-marshalling so JSON-escaped "\n<token>" and "\uXXXX" canaries never evade detection.
+func scrubJSONOrString(raw string, scrub func(string) (string, error), depth int) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if depth < 6 && len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid([]byte(trimmed)) {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		var decoded any
+		if err := dec.Decode(&decoded); err == nil {
+			if err := dec.Decode(&struct{}{}); errors.Is(err, io.EOF) {
+				switch decoded.(type) {
+				case map[string]any, []any:
+					cleanVal, changed, serr := scrubJSONValue(decoded, scrub, depth+1)
+					if serr != nil {
+						return "", serr
+					}
+					if !changed {
+						return raw, nil
+					}
+					reencoded, merr := json.Marshal(cleanVal)
+					if merr != nil {
+						return "", security.InvalidInputError("cannot re-encode scrubbed imported JSON")
+					}
+					return string(reencoded), nil
+				}
+			}
+		}
+	}
+	return scrub(raw)
+}
+
+func scrubJSONValue(v any, scrub func(string) (string, error), depth int) (any, bool, error) {
+	if depth > 16 {
+		return v, false, nil
+	}
+	switch val := v.(type) {
+	case string:
+		clean, err := scrubJSONOrString(val, scrub, depth)
+		if err != nil {
+			return nil, false, err
+		}
+		return clean, clean != val, nil
+	case []any:
+		changed := false
+		out := make([]any, len(val))
+		for i, item := range val {
+			c, ch, err := scrubJSONValue(item, scrub, depth+1)
+			if err != nil {
+				return nil, false, err
+			}
+			out[i] = c
+			if ch {
+				changed = true
+			}
+		}
+		return out, changed, nil
+	case map[string]any:
+		changed := false
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			ck, err := scrub(k)
+			if err != nil {
+				return nil, false, err
+			}
+			if ck != k {
+				changed = true
+			}
+			cv, ch, err := scrubJSONValue(item, scrub, depth+1)
+			if err != nil {
+				return nil, false, err
+			}
+			out[ck] = cv
+			if ch {
+				changed = true
+			}
+		}
+		return out, changed, nil
+	default:
+		return v, false, nil
+	}
+}
+
+func normalizeImportedFilePath(raw, repoRoot, rawCWD string) string {
 	if raw == "" {
 		return ""
 	}
@@ -1080,6 +1194,18 @@ func normalizeImportedFilePath(raw, repoRoot string) string {
 			return filepath.ToSlash(rel)
 		}
 		return ""
+	}
+	if rawCWD != "" && repoRoot != "" && rawCWD != repoRoot {
+		if cwdRel, err := filepath.Rel(repoRoot, rawCWD); err == nil && cwdRel != "." && !strings.HasPrefix(cwdRel, "..") {
+			fromCWD := filepath.Join(rawCWD, cleaned)
+			if relFromCWD, rerr := filepath.Rel(repoRoot, fromCWD); rerr == nil && relFromCWD != "." && !strings.HasPrefix(relFromCWD, "..") {
+				_, errCWD := os.Stat(fromCWD)
+				_, errRoot := os.Stat(filepath.Join(repoRoot, cleaned))
+				if errCWD == nil || errRoot != nil {
+					return filepath.ToSlash(relFromCWD)
+				}
+			}
+		}
 	}
 	return filepath.ToSlash(strings.TrimPrefix(cleaned, "./"))
 }

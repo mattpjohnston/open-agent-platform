@@ -50,6 +50,7 @@ type Config struct {
 	ImageBlobDir         string
 	MCPSockPath          string
 	MCPBaseURL           string
+	MCPProxy             *proxy.MCPProxy
 	ContextWindowTokens  int
 	ReserveTokens        int
 	MaxStepsPerTurn      int
@@ -266,39 +267,41 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 	pinnedSkills := parsePinnedSkillsCSV(envMap["OAP_PINNED_SKILLS"])
 
 	ns := &NativeSession{
-		sessionID:         cfg.SessionID,
-		nativeID:          "native-" + cfg.SessionID,
-		cfg:               cfg,
-		harnessCfg:        h.cfg,
-		launchSpec:        launchSpec,
-		profile:           activeProfile,
-		systemPrompt:      BuildSystemPrompt(activeProfile, hasMCP, cfg.ReadOnly),
-		tools:             ToolDefsForSession(activeProfile, cfg.ReadOnly, h.cfg.Store != nil),
-		ctxWindow:         ctxWindow,
-		reserveTokens:     reserveTok,
-		maxSteps:          maxSteps,
-		providerSpec:      spec,
-		providerClient:    provClient,
-		visionClient:      visionClient,
-		fanout:            fanout,
-		diffStatFn:        h.cfg.DiffStatProvider,
-		verifyStatusFn:    h.cfg.VerifyStatusProvider,
-		execClient:        execClient,
-		stopExecd:         stopExecd,
-		transcript:        transcript,
-		meter:             meter,
-		baseSess:          baseSess,
-		managed:           managed,
-		sessCtx:           sessCtx,
-		sessCancel:        sessCancel,
-		backstop:          backstop,
-		canary:            cfg.Canary,
-		prefixCold:        true,
-		keepaliveHookFn:   h.cfg.CacheKeepaliveHook,
-		memoryRepo:        memoryRepo,
-		pinnedSkills:      pinnedSkills,
-		allowedMCPServers: append([]string(nil), h.cfg.AllowedMCPServers...),
-		userSkillsDir:     h.cfg.UserSkillsDir,
+		sessionID:          cfg.SessionID,
+		nativeID:           "native-" + cfg.SessionID,
+		cfg:                cfg,
+		harnessCfg:         h.cfg,
+		launchSpec:         launchSpec,
+		profile:            activeProfile,
+		systemPrompt:       BuildSystemPrompt(activeProfile, hasMCP, cfg.ReadOnly),
+		tools:              ToolDefsForSession(activeProfile, cfg.ReadOnly, h.cfg.Store != nil),
+		ctxWindow:          ctxWindow,
+		reserveTokens:      reserveTok,
+		maxSteps:           maxSteps,
+		providerSpec:       spec,
+		providerClient:     provClient,
+		visionClient:       visionClient,
+		fanout:             fanout,
+		diffStatFn:         h.cfg.DiffStatProvider,
+		verifyStatusFn:     h.cfg.VerifyStatusProvider,
+		execClient:         execClient,
+		stopExecd:          stopExecd,
+		transcript:         transcript,
+		meter:              meter,
+		baseSess:           baseSess,
+		managed:            managed,
+		sessCtx:            sessCtx,
+		sessCancel:         sessCancel,
+		backstop:           backstop,
+		canary:             cfg.Canary,
+		prefixCold:         true,
+		keepaliveHookFn:    h.cfg.CacheKeepaliveHook,
+		memoryRepo:         memoryRepo,
+		pinnedSkills:       pinnedSkills,
+		allowedMCPServers:  append([]string(nil), h.cfg.AllowedMCPServers...),
+		allowedMCPExplicit: h.cfg.AllowedMCPServers != nil,
+		mcpBroker:          h.cfg.MCPProxy,
+		userSkillsDir:      h.cfg.UserSkillsDir,
 	}
 
 	managed.Emit(domain.Event{
@@ -395,40 +398,43 @@ type NativeSession struct {
 	reserveTokens int
 	maxSteps      int
 
-	mu                  sync.Mutex
-	providerSpec        ProviderSpec
-	providerClient      *ProviderClient
-	visionClient        *ProviderClient
-	fanout              *PromptCacheFanout
-	prefixCold          bool
-	requestEnds         []int
-	lastWireReq         *ProviderTurnRequest
-	keepaliveDisabled   atomic.Bool
-	keepaliveSpentUSD   float64
-	keepaliveHookFn     func(context.Context) error
-	diffStatFn          func(context.Context) (added int, deleted int)
-	verifyStatusFn      func() string
-	execClient          *proxy.ExecClient
-	stopExecd           func()
-	transcript          *Transcript
-	meter               *MeterState
-	baseSess            *harness.Session
-	managed             *harness.ManagedSession
-	sessCtx             context.Context
-	sessCancel          context.CancelFunc
-	turnCancel          context.CancelFunc
-	steered             []string
-	queued              []string
-	closed              bool
-	closeOnce           sync.Once
-	backstop            *security.SecretBackstop
-	canary              *security.Canary
-	memoryRepo          string
-	pinnedSkills        []string
-	allowedMCPServers   []string
-	userSkillsDir       string
-	effectiveMCPServers []string
-	lastGuidanceDigest  string
+	mu                     sync.Mutex
+	providerSpec           ProviderSpec
+	providerClient         *ProviderClient
+	visionClient           *ProviderClient
+	fanout                 *PromptCacheFanout
+	prefixCold             bool
+	requestEnds            []int
+	lastWireReq            *ProviderTurnRequest
+	keepaliveDisabled      atomic.Bool
+	keepaliveSpentUSD      float64
+	keepaliveHookFn        func(context.Context) error
+	diffStatFn             func(context.Context) (added int, deleted int)
+	verifyStatusFn         func() string
+	execClient             *proxy.ExecClient
+	stopExecd              func()
+	transcript             *Transcript
+	meter                  *MeterState
+	baseSess               *harness.Session
+	managed                *harness.ManagedSession
+	sessCtx                context.Context
+	sessCancel             context.CancelFunc
+	turnCancel             context.CancelFunc
+	steered                []string
+	queued                 []string
+	closed                 bool
+	closeOnce              sync.Once
+	backstop               *security.SecretBackstop
+	canary                 *security.Canary
+	memoryRepo             string
+	pinnedSkills           []string
+	allowedMCPServers      []string
+	allowedMCPExplicit     bool
+	mcpBroker              *proxy.MCPProxy
+	userSkillsDir          string
+	effectiveMCPServers    []string
+	lastGuidanceDigest     string
+	lastGuidanceWarnDigest string
 }
 
 // NativeSessionID returns the host-assigned session identifier.
@@ -479,12 +485,27 @@ func (s *NativeSession) SetGuidanceContext(memoryRepoRoot string, pinnedSkills, 
 		s.memoryRepo = trimmed
 	}
 	s.pinnedSkills = mergeUniqueStrings(pinnedSkills)
-	if len(allowedMCPServers) > 0 {
+	if allowedMCPServers != nil {
 		s.allowedMCPServers = append([]string(nil), allowedMCPServers...)
+		s.allowedMCPExplicit = true
 	}
 	if trimmed := strings.TrimSpace(userSkillsDir); trimmed != "" {
 		s.userSkillsDir = trimmed
 	}
+	s.mu.Unlock()
+}
+
+// SetMCPBroker attaches the live host MCPProxy broker so guidance refreshes enforce
+// skill-scoped mcp_servers narrowing at runtime call and search boundaries.
+func (s *NativeSession) SetMCPBroker(broker *proxy.MCPProxy) {
+	s.mu.Lock()
+	s.mcpBroker = broker
+	s.mu.Unlock()
+}
+
+func (s *NativeSession) clearGuidanceDigest() {
+	s.mu.Lock()
+	s.lastGuidanceDigest = ""
 	s.mu.Unlock()
 }
 
@@ -803,12 +824,34 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 				s.resetCacheAnchors()
 				s.meter.InvalidateContextTokens()
 				s.meter.EmitCompactionCost(comp)
+				s.clearGuidanceDigest()
+				if gerr := s.refreshGuidanceTail(turnCtx); gerr != nil {
+					if errors.Is(gerr, security.ErrCanaryLeak) {
+						s.managed.TriggerCanaryAbort(gerr)
+					}
+					return harness.TurnResult{
+						NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+						StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+					}, gerr
+				}
 			}
 		}
 
 		if lastEditSnap != nil {
 			// Clear pre-edit cache anchors BEFORE dispatching the newly projected post-edit payload.
 			s.resetCacheAnchors()
+			if s.transcript.GuidanceEditedSince(*lastEditSnap) || !s.transcript.HasActiveGuidanceNote() {
+				s.clearGuidanceDigest()
+				if gerr := s.refreshGuidanceTail(turnCtx); gerr != nil {
+					if errors.Is(gerr, security.ErrCanaryLeak) {
+						s.managed.TriggerCanaryAbort(gerr)
+					}
+					return harness.TurnResult{
+						NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+						StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+					}, gerr
+				}
+			}
 		}
 		resp, err := s.dispatchProviderStep(turnCtx, provClient, provSpec, lastEditSnap)
 		if err != nil {
@@ -1123,6 +1166,10 @@ func (s *NativeSession) dispatchProviderStep(ctx context.Context, client *Provid
 				s.resetCacheAnchors()
 				s.meter.InvalidateContextTokens()
 				s.meter.EmitCompactionCost(comp)
+				s.clearGuidanceDigest()
+				if gerr := s.refreshGuidanceTail(ctx); gerr != nil {
+					return ProviderTurnResponse{}, gerr
+				}
 				continue
 			}
 		}

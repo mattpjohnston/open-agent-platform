@@ -38,51 +38,67 @@
        (host_allowed_mcp s)
        (ite any_skill_specifies_mcp (skill_requests_mcp s) true)))
 
+; Runtime MCP broker admission predicate enforced by proxy.MCPProxy.ServeHTTP/handleSearch.
+(define-fun mcp_call_admitted
+  ((s ServerID) (repo_has_mcp_json Bool) (any_skill_specifies_mcp Bool) (from_repo_mcp_json Bool)) Bool
+  (and (not from_repo_mcp_json)
+       (not repo_has_mcp_json)
+       (host_allowed_mcp s)
+       (effective_mcp s repo_has_mcp_json any_skill_specifies_mcp)))
+
 ; Obligation 1 (Repo .mcp.json Fail-Closed): If any server is declared by a repository
 ; .mcp.json file (implying repo_has_mcp_json), guidance loading fails closed and zero MCP
-; servers are trusted or enabled regardless of skill, check, or host allowlists.
+; calls are admitted regardless of skill, check, or host allowlists.
 (push)
 (declare-const s ServerID)
 (declare-const repo_has_mcp_json Bool)
 (declare-const any_skill_specifies Bool)
 (declare-const has_symlink Bool)
 (declare-const has_canary Bool)
+(declare-const from_repo_mcp_json Bool)
 (assert (forall ((x ServerID)) (=> (repo_mcp_json_declares x) repo_has_mcp_json)))
 (assert (repo_mcp_json_declares s))
 (assert (or (guidance_load_admitted repo_has_mcp_json has_symlink has_canary)
-            (effective_mcp s repo_has_mcp_json any_skill_specifies)))
+            (effective_mcp s repo_has_mcp_json any_skill_specifies)
+            (mcp_call_admitted s repo_has_mcp_json any_skill_specifies from_repo_mcp_json)))
 (check-sat)
 (pop)
 
-; Obligation 2 (Skill-Scoped MCP Subset Invariant): For every server s, effective_mcp(s)
-; strictly implies host_allowed_mcp(s); skills and repo files can NEVER expand privilege.
+; Obligation 2 (Skill-Scoped MCP Subset & Broker Admission Invariant): Every admitted MCP call
+; strictly implies host_allowed_mcp(s), in_effective_set, and !from_repo_mcp_json.
 (push)
 (declare-const s ServerID)
 (declare-const repo_has_mcp_json Bool)
 (declare-const any_skill_specifies Bool)
-(assert (effective_mcp s repo_has_mcp_json any_skill_specifies))
-(assert (not (host_allowed_mcp s)))
+(declare-const from_repo_mcp_json Bool)
+(assert (mcp_call_admitted s repo_has_mcp_json any_skill_specifies from_repo_mcp_json))
+(assert (or (not (host_allowed_mcp s))
+            (not (effective_mcp s repo_has_mcp_json any_skill_specifies))
+            from_repo_mcp_json))
 (check-sat)
 (pop)
 
-; Obligation 3a (Skill Narrowing Exclusion): When active skills explicitly scope mcp_servers,
-; any server NOT requested by active skills is excluded even if host_allowed_mcp(s) is true.
+; Obligation 3a (Skill Narrowing Exclusion at Broker): When active skills explicitly scope
+; mcp_servers, any call to a server NOT requested by active skills is denied by the broker
+; even if host_allowed_mcp(s) is true.
 (push)
 (declare-const s ServerID)
 (declare-const repo_has_mcp_json Bool)
+(declare-const from_repo_mcp_json Bool)
 (assert (host_allowed_mcp s))
 (assert (not (skill_requests_mcp s)))
-(assert (effective_mcp s repo_has_mcp_json true))
+(assert (mcp_call_admitted s repo_has_mcp_json true from_repo_mcp_json))
 (check-sat)
 (pop)
 
-; Obligation 3b (Empty Skill MCP Scope Denies All): When an active skill explicitly sets
-; mcp_servers: [] (any_skill_specifies=true and no server requested), zero MCP servers pass.
+; Obligation 3b (Empty Skill MCP Scope Denies All at Broker): When an active skill explicitly
+; sets mcp_servers: [] (any_skill_specifies=true and no server requested), zero MCP calls pass.
 (push)
 (declare-const s ServerID)
 (declare-const repo_has_mcp_json Bool)
+(declare-const from_repo_mcp_json Bool)
 (assert (forall ((x ServerID)) (not (skill_requests_mcp x))))
-(assert (effective_mcp s repo_has_mcp_json true))
+(assert (mcp_call_admitted s repo_has_mcp_json true from_repo_mcp_json))
 (check-sat)
 (pop)
 

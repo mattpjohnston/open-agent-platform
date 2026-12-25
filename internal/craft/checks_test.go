@@ -902,3 +902,103 @@ Verify main.go.
 		t.Fatalf("expected unrelated resumed author env preserved, got %v", keep)
 	}
 }
+
+func TestScopedChecksSkippedPersistNotRunAndBlockCritical(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	makeAuthorOnlyReg := func() *harness.CraftRegistry {
+		r := harness.NewCraftRegistry()
+		_ = r.Register(&fakeCheckHarness{
+			name: "claude",
+			onOpen: func(cfg harness.CraftOpenConfig) (harness.CraftSessionHandle, error) {
+				return newFakeCheckSession("a-skip", func(_ context.Context, _ harness.TurnInput) (harness.TurnResult, error) {
+					_ = os.WriteFile(filepath.Join(cfg.WorkDir, "main.go"), []byte("package main\nfunc main() { _ = 1 }\n"), 0o644)
+					return harness.TurnResult{AssistantText: "edited", StopReason: "end_turn"}, nil
+				}), nil
+			},
+		})
+		return r
+	}
+
+	// 1. Low-severity check skipped (no cross-family reviewer available): persists NOT RUN review entry, does not block.
+	repoLow := initTempGitRepoForChecks(t, map[string]string{
+		"main.go": "package main\nfunc main() {}\n",
+		".agents/checks/low-style.md": `---
+name: low-style
+globs:
+  - "*.go"
+severity: low
+---
+Check style.
+`,
+	})
+	engLow := &craft.Engine{Store: st, Harnesses: makeAuthorOnlyReg(), StateDir: t.TempDir()}
+	outLow, errLow := engLow.Start(ctx, craft.StartRequest{
+		RepoDir:       repoLow,
+		Goal:          "update main",
+		HarnessName:   "claude",
+		Model:         "claude-opus-4-6",
+		VerifyCommand: "true",
+	})
+	if errLow != nil {
+		t.Fatalf("expected low-severity skipped check not to block, got %v", errLow)
+	}
+	if len(outLow.CheckResults) != 1 || !outLow.CheckResults[0].Skipped || outLow.CheckResults[0].SkipReason == "" {
+		t.Fatalf("expected 1 skipped CheckResult with SkipReason, got %+v", outLow.CheckResults)
+	}
+	entriesLow, err := st.ListCraftEntries(ctx, outLow.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawNotRunLow := false
+	for _, e := range entriesLow {
+		if strings.Contains(e.PayloadJSON, "NOT RUN") && strings.Contains(e.PayloadJSON, "low-style") && strings.Contains(e.PayloadJSON, `"control_meta":true`) {
+			sawNotRunLow = true
+		}
+	}
+	if !sawNotRunLow {
+		t.Fatalf("expected persisted NOT RUN control_meta review entry for low-style, got %+v", entriesLow)
+	}
+
+	// 2. Critical-severity check skipped: persists NOT RUN review entry AND blocks fail-closed!
+	repoCrit := initTempGitRepoForChecks(t, map[string]string{
+		"main.go": "package main\nfunc main() {}\n",
+		".agents/checks/crit-auth.md": `---
+name: crit-auth
+globs:
+  - "*.go"
+severity: critical
+---
+Check auth invariants.
+`,
+	})
+	engCrit := &craft.Engine{Store: st, Harnesses: makeAuthorOnlyReg(), StateDir: t.TempDir()}
+	outCrit, errCrit := engCrit.Start(ctx, craft.StartRequest{
+		RepoDir:       repoCrit,
+		Goal:          "update main critical",
+		HarnessName:   "claude",
+		Model:         "claude-opus-4-6",
+		VerifyCommand: "true",
+	})
+	if !errors.Is(errCrit, security.ErrGateBlocked) || outCrit.Session.Status != domain.CraftStatusBlocked {
+		t.Fatalf("expected ErrGateBlocked + Blocked status for skipped critical check, err=%v status=%s", errCrit, outCrit.Session.Status)
+	}
+	entriesCrit, err := st.ListCraftEntries(ctx, outCrit.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawNotRunCrit := false
+	for _, e := range entriesCrit {
+		if strings.Contains(e.PayloadJSON, "NOT RUN") && strings.Contains(e.PayloadJSON, "crit-auth") && strings.Contains(e.PayloadJSON, `"severity":"critical"`) {
+			sawNotRunCrit = true
+		}
+	}
+	if !sawNotRunCrit {
+		t.Fatalf("expected persisted NOT RUN review entry for crit-auth even when blocked, got %+v", entriesCrit)
+	}
+}

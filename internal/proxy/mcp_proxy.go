@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
@@ -112,6 +113,62 @@ type MCPProxy struct {
 	backstop         *security.SecretBackstop
 	canary           *security.Canary
 	client           *http.Client
+
+	mu              sync.RWMutex
+	narrowedActive  bool
+	narrowedAllowed map[string]bool
+}
+
+// ServerNames returns the sorted list of host-configured allowlisted MCP server names.
+func (p *MCPProxy) ServerNames() []string {
+	if p == nil {
+		return nil
+	}
+	names := make([]string, 0, len(p.servers))
+	for name := range p.servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// SetSkillMCPAllowlist applies fail-closed dynamic skill-scoped MCP narrowing on top of
+// the host oap.yaml server allowlist. It can ONLY narrow p.servers (effective ⊆ host);
+// passing active=true with an empty slice denies every MCP server at call and search time.
+func (p *MCPProxy) SetSkillMCPAllowlist(allowed []string, active bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !active {
+		p.narrowedActive = false
+		p.narrowedAllowed = nil
+		return
+	}
+	set := make(map[string]bool, len(allowed))
+	for _, raw := range allowed {
+		key := strings.ToLower(strings.TrimSpace(raw))
+		if key != "" && key != ".mcp.json" {
+			set[key] = true
+		}
+	}
+	p.narrowedActive = true
+	p.narrowedAllowed = set
+}
+
+func (p *MCPProxy) isServerEffective(name string) bool {
+	if _, exists := p.servers[name]; !exists {
+		return false
+	}
+	p.mu.RLock()
+	active := p.narrowedActive
+	allowed := p.narrowedAllowed
+	p.mu.RUnlock()
+	if !active {
+		return true
+	}
+	return allowed[strings.ToLower(name)]
 }
 
 // NewMCPProxy validates cfg and constructs a fail-closed host MCP proxy handler.
@@ -218,6 +275,10 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	entry, exists := p.servers[serverName]
 	if !exists {
 		p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp server is not allowlisted", "[UNKNOWN_MCP_SERVER]", "")
+		return
+	}
+	if !p.isServerEffective(serverName) {
+		p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp server is denied by active skill scope", serverName, "")
 		return
 	}
 
@@ -385,6 +446,9 @@ func (p *MCPProxy) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 	serverNames := make([]string, 0, len(p.servers))
 	for name := range p.servers {
+		if !p.isServerEffective(name) {
+			continue
+		}
 		serverNames = append(serverNames, name)
 	}
 	sort.Strings(serverNames)

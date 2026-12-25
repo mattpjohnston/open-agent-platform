@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"gopkg.in/yaml.v3"
 
@@ -88,6 +89,8 @@ type Bundle struct {
 	ActiveSkills    []SkillDoc    `json:"active_skills"`
 	Checks          []CheckDoc    `json:"checks"`
 	MatchedChecks   []CheckDoc    `json:"matched_checks"`
+	Warnings        []string      `json:"warnings,omitempty"`
+	MCPFailClosed   bool          `json:"mcp_fail_closed,omitempty"`
 	TotalBytes      int           `json:"total_bytes"`
 	Redacted        bool          `json:"redacted,omitempty"`
 }
@@ -216,7 +219,10 @@ func Load(opts LoadOptions) (Bundle, error) {
 		pinnedSet[strings.ToLower(trimmed)] = true
 	}
 
-	dirs := collectGuidanceDirs(normTargetDir, normTouched)
+	dirs, err := safeGuidanceDirs(root, normTargetDir, normTouched)
+	if err != nil {
+		return Bundle{}, err
+	}
 	if err := checkNoMCPJSONInDirs(root, dirs); err != nil {
 		return Bundle{}, err
 	}
@@ -251,12 +257,17 @@ func Load(opts LoadOptions) (Bundle, error) {
 		bundle.Docs = append(bundle.Docs, doc)
 	}
 
-	repoSkills, repoRedacted, err := loadSkillsFromRoot(root, ".agents/skills", "repo", maxFile, backstop, opts.Canary)
+	repoSkillRes, err := loadSkillsFromRoot(root, ".agents/skills", "repo", pinnedSet, maxFile, backstop, opts.Canary)
 	if err != nil {
 		return Bundle{}, err
 	}
-	if repoRedacted {
+	repoSkills := repoSkillRes.skills
+	if repoSkillRes.redacted {
 		bundle.Redacted = true
+	}
+	bundle.Warnings = append(bundle.Warnings, repoSkillRes.warnings...)
+	if repoSkillRes.mcpFailClosed {
+		bundle.MCPFailClosed = true
 	}
 
 	allSkillsByKey := make(map[string]SkillDoc, len(repoSkills))
@@ -265,14 +276,18 @@ func Load(opts LoadOptions) (Bundle, error) {
 	}
 
 	if userDir := strings.TrimSpace(opts.UserSkillsDir); userDir != "" {
-		userSkills, userRedacted, uerr := loadUserSkills(userDir, maxFile, backstop, opts.Canary)
+		userSkillRes, uerr := loadUserSkills(userDir, pinnedSet, maxFile, backstop, opts.Canary)
 		if uerr != nil {
 			return Bundle{}, uerr
 		}
-		if userRedacted {
+		if userSkillRes.redacted {
 			bundle.Redacted = true
 		}
-		for _, sk := range userSkills {
+		bundle.Warnings = append(bundle.Warnings, userSkillRes.warnings...)
+		if userSkillRes.mcpFailClosed {
+			bundle.MCPFailClosed = true
+		}
+		for _, sk := range userSkillRes.skills {
 			key := strings.ToLower(sk.Name)
 			if _, exists := allSkillsByKey[key]; !exists {
 				allSkillsByKey[key] = sk
@@ -391,6 +406,15 @@ func FormatGuidanceTail(b Bundle) string {
 		return ""
 	}
 	return trimmed
+}
+
+// FilterBundleMCPServers narrows hostAllowlist for a loaded Bundle, failing closed
+// (returning empty slice = deny all) when any malformed skill required MCP fail-closed.
+func FilterBundleMCPServers(hostAllowlist []string, b Bundle) []string {
+	if b.MCPFailClosed {
+		return []string{}
+	}
+	return FilterAllowedMCPServers(hostAllowlist, b.ActiveSkills)
 }
 
 // FilterAllowedMCPServers narrows the host oap.yaml MCP server allowlist according to
@@ -522,22 +546,57 @@ func normalizeTouchedPaths(paths []string) ([]string, error) {
 	return out, nil
 }
 
-func collectGuidanceDirs(targetDir string, touched []string) []string {
+// safeGuidanceDirs walks downward segment-by-segment for directories derived from targetDir
+// and touched paths. It stops gracefully at the first symlink or non-directory (ENOTDIR) so
+// symlinked monorepo subtrees or accidental "README.md/foo.go" touched paths never brick a
+// session, while preserving strict fail-closed checks on root, .agents/**, guidance files,
+// and .mcp.json.
+func safeGuidanceDirs(root *os.Root, targetDir string, touched []string) ([]string, error) {
 	dirSet := map[string]bool{".": true}
-	addChain := func(d string) {
-		if d == "" || d == "." {
-			return
+	walkChain := func(relDir string) error {
+		if relDir == "" || relDir == "." {
+			return nil
 		}
-		parts := strings.Split(d, "/")
-		for i := 1; i <= len(parts); i++ {
-			dirSet[strings.Join(parts[:i], "/")] = true
+		parts := strings.Split(relDir, "/")
+		cur := ""
+		for _, seg := range parts {
+			if seg == "" || seg == "." {
+				continue
+			}
+			if seg == ".." {
+				return security.PathDeniedError("path traversal segment forbidden")
+			}
+			if strings.EqualFold(seg, ".mcp.json") {
+				return security.MCPDeniedError("repository .mcp.json configuration is blocked by host policy")
+			}
+			if cur == "" {
+				cur = seg
+			} else {
+				cur = cur + "/" + seg
+			}
+			info, err := root.Lstat(cur)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+					return nil
+				}
+				return security.SymlinkBlockedError("cannot inspect path inside confined guidance root")
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return nil
+			}
+			dirSet[cur] = true
 		}
+		return nil
 	}
-	addChain(targetDir)
+	if err := walkChain(targetDir); err != nil {
+		return nil, err
+	}
 	for _, f := range touched {
 		parent := path.Dir(f)
 		if parent != "." && parent != "" {
-			addChain(parent)
+			if err := walkChain(parent); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -553,7 +612,7 @@ func collectGuidanceDirs(targetDir string, touched []string) []string {
 		}
 		return dirs[i] < dirs[j]
 	})
-	return dirs
+	return dirs, nil
 }
 
 func dirDepth(d string) int {
@@ -944,69 +1003,86 @@ func loadDirGuidanceDoc(
 	return GuidanceDoc{}, false, nil
 }
 
-func loadUserSkills(userSkillsDir string, maxFile int, backstop *security.SecretBackstop, canary *security.Canary) ([]SkillDoc, bool, error) {
+type loadedSkillsResult struct {
+	skills        []SkillDoc
+	redacted      bool
+	warnings      []string
+	mcpFailClosed bool
+}
+
+func malformedSkillTriggersMCPFailClosed(raw []byte, dirName string, pinnedSet map[string]bool) bool {
+	if pinnedSet[strings.ToLower(strings.TrimSpace(dirName))] {
+		return true
+	}
+	low := strings.ToLower(string(raw))
+	return strings.Contains(low, "mcp_servers") ||
+		strings.Contains(low, "allowed_tools") ||
+		strings.Contains(low, "always_apply")
+}
+
+func loadUserSkills(userSkillsDir string, pinnedSet map[string]bool, maxFile int, backstop *security.SecretBackstop, canary *security.Canary) (loadedSkillsResult, error) {
 	trimmed := strings.TrimSpace(userSkillsDir)
 	if trimmed == "" {
-		return nil, false, nil
+		return loadedSkillsResult{}, nil
 	}
 	absDir, err := filepath.Abs(trimmed)
 	if err != nil {
-		return nil, false, security.PathDeniedError("cannot resolve user skills directory")
+		return loadedSkillsResult{}, security.PathDeniedError("cannot resolve user skills directory")
 	}
 	if _, serr := os.Stat(absDir); errors.Is(serr, os.ErrNotExist) {
-		return nil, false, nil
+		return loadedSkillsResult{}, nil
 	}
 	root, _, err := openConfinedRoot(absDir)
 	if err != nil {
-		return nil, false, err
+		return loadedSkillsResult{}, err
 	}
 	defer func() { _ = root.Close() }()
 	if err := checkDirHasNoMCPJSON(root, "."); err != nil {
-		return nil, false, err
+		return loadedSkillsResult{}, err
 	}
-	return loadSkillsFromRoot(root, ".", "user", maxFile, backstop, canary)
+	return loadSkillsFromRoot(root, ".", "user", pinnedSet, maxFile, backstop, canary)
 }
 
 func loadSkillsFromRoot(
 	root *os.Root,
 	skillsDirRel string,
 	origin string,
+	pinnedSet map[string]bool,
 	maxFile int,
 	backstop *security.SecretBackstop,
 	canary *security.Canary,
-) ([]SkillDoc, bool, error) {
+) (loadedSkillsResult, error) {
+	var res loadedSkillsResult
 	if skillsDirRel != "." && skillsDirRel != "" {
 		if err := checkNoSymlinkPathSegments(root, skillsDirRel); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return nil, false, nil
+				return res, nil
 			}
-			return nil, false, err
+			return res, err
 		}
 	}
 	f, err := root.Open(skillsDirRel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
+			return res, nil
 		}
-		return nil, false, security.PathDeniedError("cannot open skills directory")
+		return res, security.PathDeniedError("cannot open skills directory")
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || !info.IsDir() {
-		return nil, false, nil
+		return res, nil
 	}
 	entries, err := f.ReadDir(-1)
 	if err != nil {
-		return nil, false, security.PathDeniedError("cannot list skills directory")
+		return res, security.PathDeniedError("cannot list skills directory")
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
-	var skills []SkillDoc
-	anyRedacted := false
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.EqualFold(name, ".mcp.json") {
-			return nil, anyRedacted, security.MCPDeniedError("repository .mcp.json configuration is blocked by host policy")
+			return res, security.MCPDeniedError("repository .mcp.json configuration is blocked by host policy")
 		}
 		if strings.HasPrefix(name, ".") {
 			continue
@@ -1017,28 +1093,46 @@ func loadSkillsFromRoot(
 		}
 		linfo, lerr := root.Lstat(entryRel)
 		if lerr != nil {
-			return nil, anyRedacted, security.PathDeniedError("cannot inspect skill entry")
+			return res, security.PathDeniedError("cannot inspect skill entry")
 		}
 		if linfo.Mode()&os.ModeSymlink != 0 {
-			return nil, anyRedacted, security.SymlinkBlockedError("symlink rejected inside skills directory")
+			return res, security.SymlinkBlockedError("symlink rejected inside skills directory")
 		}
 		if !linfo.IsDir() {
 			continue
 		}
 		if err := checkDirHasNoMCPJSON(root, entryRel); err != nil {
-			return nil, anyRedacted, err
+			return res, err
 		}
 		skillRel := entryRel + "/SKILL.md"
 		raw, found, truncated, fileRed, rerr := readRegularFileConfined(root, skillRel, maxFile, backstop, canary)
 		if rerr != nil {
-			return nil, anyRedacted, rerr
+			return res, rerr
 		}
 		if !found {
 			continue
 		}
+		if fileRed {
+			res.redacted = true
+		}
+		displayPath := skillRel
+		if origin == "user" {
+			displayPath = "user:" + name + "/SKILL.md"
+		}
 		fm, body, perr := parseFrontmatterAndBody(raw)
 		if perr != nil {
-			return nil, anyRedacted, perr
+			cleanWarnPath, pathRed, werr := scrubGuidanceText(displayPath, backstop, canary)
+			if werr != nil {
+				return res, werr
+			}
+			if pathRed {
+				res.redacted = true
+			}
+			res.warnings = append(res.warnings, fmt.Sprintf("skipped malformed skill %s: %s", cleanWarnPath, perr.Error()))
+			if malformedSkillTriggersMCPFailClosed(raw, name, pinnedSet) {
+				res.mcpFailClosed = true
+			}
+			continue
 		}
 		skillName := strings.TrimSpace(string(fm.Name))
 		if skillName == "" {
@@ -1046,20 +1140,20 @@ func loadSkillsFromRoot(
 		}
 		cleanName, nameRed, err := scrubGuidanceText(skillName, backstop, canary)
 		if err != nil {
-			return nil, anyRedacted, err
+			return res, err
 		}
 		cleanDesc, descRed, err := scrubGuidanceText(strings.TrimSpace(string(fm.Description)), backstop, canary)
 		if err != nil {
-			return nil, anyRedacted, err
+			return res, err
 		}
 		cleanBody, bodyRed, err := scrubGuidanceText(body, backstop, canary)
 		if err != nil {
-			return nil, anyRedacted, err
+			return res, err
 		}
 		globs := mergeGlobs(fm.Globs, fm.Paths)
 		cleanGlobs, globRed, err := scrubStringList(globs, backstop, canary)
 		if err != nil {
-			return nil, anyRedacted, err
+			return res, err
 		}
 		var mcpServers []string
 		mcpSpecified := fm.MCPServers != nil
@@ -1067,23 +1161,19 @@ func loadSkillsFromRoot(
 		if fm.MCPServers != nil {
 			mcpServers, mcpRed, err = scrubStringList(*fm.MCPServers, backstop, canary)
 			if err != nil {
-				return nil, anyRedacted, err
+				return res, err
 			}
 		}
 		cleanTools, toolsRed, err := scrubStringList(fm.AllowedTools, backstop, canary)
 		if err != nil {
-			return nil, anyRedacted, err
+			return res, err
 		}
 		red := fileRed || nameRed || descRed || bodyRed || globRed || mcpRed || toolsRed
 		if red {
-			anyRedacted = true
+			res.redacted = true
 		}
 
-		displayPath := skillRel
-		if origin == "user" {
-			displayPath = "user:" + name + "/SKILL.md"
-		}
-		skills = append(skills, SkillDoc{
+		res.skills = append(res.skills, SkillDoc{
 			Name:                cleanName,
 			Description:         cleanDesc,
 			Path:                displayPath,
@@ -1098,11 +1188,11 @@ func loadSkillsFromRoot(
 			Truncated:           truncated,
 			Redacted:            red,
 		})
-		if len(skills) >= maxSkillsPerSource {
+		if len(res.skills) >= maxSkillsPerSource {
 			break
 		}
 	}
-	return skills, anyRedacted, nil
+	return res, nil
 }
 
 func matchesScopedGlobs(scopeDir string, globs []string, targetDir string, touched []string) bool {

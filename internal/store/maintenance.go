@@ -41,6 +41,7 @@ var requiredSQLiteTablesV5 = []string{
 	"runs",
 	"schedule_claims",
 	"schedules",
+	"session_memory_backfill",
 	"session_memory_fts",
 	"session_permissions",
 	"session_review_comments",
@@ -128,6 +129,9 @@ var requiredSQLiteColumnsV6 = map[string][]string{
 	"schedules": {
 		"id", "cron", "repos_json", "mode", "harness", "command_json",
 		"labels_json", "enabled", "last_run_at_ns", "created_at_ns",
+	},
+	"session_memory_backfill": {
+		"scope", "last_rowid", "target_rowid", "done", "updated_at",
 	},
 	"session_memory_fts": {
 		"session_id", "entry_id", "repo_root", "kind", "content",

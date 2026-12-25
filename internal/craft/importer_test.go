@@ -1,9 +1,12 @@
 package craft_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -286,4 +289,229 @@ func TestImportForeignSessionHostileSecurityBoundaries(t *testing.T) {
 			t.Fatalf("expected entries capped strictly at 5000, got %d", out.EntriesImported)
 		}
 	})
+}
+
+func TestImportForeignSessionRedactsNewlineEscapedToolArgsAndCanary(t *testing.T) {
+	ctx := context.Background()
+	stateDir := t.TempDir()
+	st, err := store.OpenSQLite(stateDir, security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	repoDir := t.TempDir()
+	ghTok := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+
+	// 1. Claude Write tool_use with secret token immediately after newline inside input.content.
+	claudeLine, _ := json.Marshal(map[string]any{
+		"type":      "assistant",
+		"sessionId": "claude-c1",
+		"cwd":       repoDir,
+		"message": map[string]any{
+			"role": "assistant",
+			"content": []any{
+				map[string]any{
+					"type": "tool_use",
+					"id":   "tu-1",
+					"name": "Write",
+					"input": map[string]any{
+						"file_path": "cfg.txt",
+						"content":   "header line\n" + ghTok + "\nfooter c1needle",
+					},
+				},
+			},
+		},
+	})
+	claudePath := filepath.Join(t.TempDir(), "claude-secret.jsonl")
+	if err := os.WriteFile(claudePath, append(claudeLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cOut, err := craft.ImportForeignSession(ctx, st, craft.ImportRequest{
+		Format:     "claude",
+		SourcePath: claudePath,
+		RepoDir:    repoDir,
+	})
+	if err != nil {
+		t.Fatalf("claude import failed: %v", err)
+	}
+	if cOut.RedactedCount == 0 {
+		t.Fatalf("expected RedactedCount > 0 for newline-prefixed secret in Claude Write args, got 0")
+	}
+
+	// 2. Codex function_call with string-encoded arguments containing "\nghp_...".
+	codexArgs, _ := json.Marshal(map[string]any{
+		"file_path": "env.txt",
+		"content":   "line1\n" + ghTok + "\ncodexneedle",
+	})
+	codexLine, _ := json.Marshal(map[string]any{
+		"type": "response_item",
+		"payload": map[string]any{
+			"type":      "function_call",
+			"call_id":   "call-1",
+			"name":      "write_file",
+			"arguments": string(codexArgs),
+		},
+	})
+	codexPath := filepath.Join(t.TempDir(), "codex-secret.jsonl")
+	if err := os.WriteFile(codexPath, append(codexLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	xOut, err := craft.ImportForeignSession(ctx, st, craft.ImportRequest{
+		Format:     "codex",
+		SourcePath: codexPath,
+		RepoDir:    repoDir,
+	})
+	if err != nil {
+		t.Fatalf("codex import failed: %v", err)
+	}
+	if xOut.RedactedCount == 0 {
+		t.Fatalf("expected RedactedCount > 0 for newline-prefixed secret in Codex string-encoded args, got 0")
+	}
+
+	// Verify raw token is absent from craft_entries, SearchSessionMemory snippets, AND raw SQLite/WAL bytes (covering session_memory_fts).
+	for _, sessID := range []string{cOut.Session.ID, xOut.Session.ID} {
+		entries, eerr := st.ListCraftEntries(ctx, sessID)
+		if eerr != nil {
+			t.Fatal(eerr)
+		}
+		for _, ent := range entries {
+			if strings.Contains(ent.PayloadJSON, ghTok) || strings.Contains(ent.PayloadJSON, "ghp_") {
+				t.Fatalf("expected 0 occurrences of raw token in craft_entries (%s), got %q", sessID, ent.PayloadJSON)
+			}
+		}
+	}
+	for _, name := range []string{"oap.db", "oap.db-wal"} {
+		data, rerr := os.ReadFile(filepath.Join(stateDir, name))
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			t.Fatal(rerr)
+		}
+		if bytes.Contains(data, []byte(ghTok)) {
+			t.Fatalf("expected raw token absent from %s (covering craft_entries and session_memory_fts)", name)
+		}
+	}
+	for _, kw := range []string{"c1needle", "codexneedle"} {
+		hits, err := st.SearchSessionMemory(ctx, store.MemorySearchQuery{
+			RepoRoot: repoDir,
+			Keyword:  kw,
+		})
+		if err != nil {
+			t.Fatalf("SearchSessionMemory(%s) failed: %v", kw, err)
+		}
+		if len(hits) != 1 {
+			t.Fatalf("expected 1 hit for %s, got %+v", kw, hits)
+		}
+		if strings.Contains(hits[0].Snippet, ghTok) || strings.Contains(hits[0].Snippet, "ghp_") {
+			t.Fatalf("unredacted secret returned in SearchSessionMemory(%s) snippet: %q", kw, hits[0].Snippet)
+		}
+	}
+
+	// 3. Codex string-encoded arguments containing JSON-escaped canary ("\u006fap_canary_...") aborts fail-closed!
+	canary, err := security.GenerateCanary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	escCanary := `\u006f` + canary.Token()[1:]
+	codexCanaryLine := `{"type":"response_item","payload":{"type":"function_call","call_id":"call-c","name":"write","arguments":"{\"content\":\"` + escCanary + `\"}"}}` + "\n"
+	codexCanaryPath := filepath.Join(t.TempDir(), "codex-canary.jsonl")
+	if err := os.WriteFile(codexCanaryPath, []byte(codexCanaryLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	beforeSess, err := st.ListCraftSessions(ctx, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := craft.ImportForeignSession(ctx, st, craft.ImportRequest{
+		Format:     "codex",
+		SourcePath: codexCanaryPath,
+		RepoDir:    repoDir,
+		Canary:     canary,
+	}); !errors.Is(err, security.ErrCanaryLeak) {
+		t.Fatalf("expected ErrCanaryLeak for JSON-escaped canary in Codex string-encoded arguments, got %v", err)
+	}
+	afterSess, err := st.ListCraftSessions(ctx, 50)
+	if err != nil || len(afterSess) != len(beforeSess) {
+		t.Fatalf("expected zero new sessions on canary abort: before=%d after=%d err=%v", len(beforeSess), len(afterSess), err)
+	}
+}
+
+func TestImportForeignSessionFromSubdirNormalizesToGitRoot(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@local",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@local",
+		)
+		if out, cerr := cmd.CombinedOutput(); cerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, cerr, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	subDir := filepath.Join(repoDir, "sub")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "a.go"), []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "init")
+
+	lines := strings.Join([]string{
+		`{"type":"user","sessionId":"sub-1","cwd":` + mustJSONQuote(subDir) + `,"message":{"role":"user","content":"Fix subdir bug subdirneedle"}}`,
+		`{"type":"assistant","sessionId":"sub-1","cwd":` + mustJSONQuote(subDir) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"a.go"}}]}}`,
+	}, "\n") + "\n"
+	srcPath := filepath.Join(t.TempDir(), "subdir.jsonl")
+	if err := os.WriteFile(srcPath, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := craft.ImportForeignSession(ctx, st, craft.ImportRequest{
+		Format:     "claude",
+		SourcePath: srcPath,
+	})
+	if err != nil {
+		t.Fatalf("ImportForeignSession from subdir failed: %v", err)
+	}
+	wantRepo := filepath.Clean(repoDir)
+	if out.Session.RepoRoot != wantRepo {
+		t.Fatalf("expected session.RepoRoot == %q, got %q", wantRepo, out.Session.RepoRoot)
+	}
+	if len(out.TouchedFiles) != 1 || out.TouchedFiles[0] != "sub/a.go" {
+		t.Fatalf("expected TouchedFiles [sub/a.go], got %+v", out.TouchedFiles)
+	}
+
+	hits, err := st.SearchSessionMemory(ctx, store.MemorySearchQuery{
+		RepoRoot: wantRepo,
+		Keyword:  "subdirneedle",
+		FilePath: "sub/a.go",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].SessionID != out.Session.ID {
+		t.Fatalf("expected SearchSessionMemory from repo root to find subdir-imported session, got %+v", hits)
+	}
+}
+
+func mustJSONQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

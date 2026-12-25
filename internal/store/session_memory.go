@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"io"
 	"math"
 	"sort"
 	"strings"
@@ -16,89 +18,296 @@ import (
 )
 
 const (
-	maxMemoryIndexEntryBytes = 32 << 10
-	maxMemorySnippetBytes    = 320
-	defaultMemorySearchLimit = 10
-	maxMemorySearchLimit     = 50
-	maxMemoryFTSTokens       = 12
+	maxMemoryIndexEntryBytes    = 32 << 10
+	maxMemorySnippetBytes       = 320
+	defaultMemorySearchLimit    = 10
+	maxMemorySearchLimit        = 50
+	maxMemoryFTSTokens          = 12
+	defaultBackfillBatchSize    = 250
+	maxBackfillBatchBufferBytes = 4 << 20
+	perBackfillBatchTimeout     = 15 * time.Second
+	backfillScopeEntries        = "entries"
+	backfillScopeCheckpoints    = "checkpoints"
 )
 
 type sqlExecer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
-func backfillSessionMemoryV11Conn(ctx context.Context, conn *sql.Conn, backstop *security.SecretBackstop) error {
+// initSessionMemoryBackfillCursorConn runs inside the O(1) v11 schema migration transaction.
+// It snapshots MAX(rowid) for craft_entries and craft_checkpoints so newly appended post-v11
+// rows (which are indexed synchronously by AppendCraftEntry / CreateCraftSessionWithEntriesAtomic)
+// strictly lie above target_rowid and are never double-indexed by resumable backfill batches.
+func initSessionMemoryBackfillCursorConn(ctx context.Context, conn *sql.Conn) error {
+	var maxEntryRowID, maxCPRowID int64
+	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid), 0) FROM craft_entries`).Scan(&maxEntryRowID); err != nil {
+		return err
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid), 0) FROM craft_checkpoints`).Scan(&maxCPRowID); err != nil {
+		return err
+	}
+	nowNs := time.Now().UTC().UnixNano()
+	entriesDone := 0
+	if maxEntryRowID == 0 {
+		entriesDone = 1
+	}
+	cpsDone := 0
+	if maxCPRowID == 0 {
+		cpsDone = 1
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT OR REPLACE INTO session_memory_backfill (scope, last_rowid, target_rowid, done, updated_at) VALUES (?, 0, ?, ?, ?)`,
+		backfillScopeEntries, maxEntryRowID, entriesDone, nowNs,
+	); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT OR REPLACE INTO session_memory_backfill (scope, last_rowid, target_rowid, done, updated_at) VALUES (?, 0, ?, ?, ?)`,
+		backfillScopeCheckpoints, maxCPRowID, cpsDone, nowNs,
+	); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *SQLiteStore) runPendingSessionMemoryBackfill(ctx context.Context) error {
+	for {
+		batchCtx, cancel := context.WithTimeout(ctx, perBackfillBatchTimeout)
+		processed, done, err := s.BackfillSessionMemoryBatch(batchCtx, defaultBackfillBatchSize)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if done || processed == 0 {
+			return nil
+		}
+	}
+}
+
+// BackfillSessionMemoryBatch processes up to batchSize (and ~4 MiB) of pending pre-v11
+// craft_entries or craft_checkpoints rows strictly by keyset (rowid > last_rowid AND
+// rowid <= target_rowid), committing cursor progress atomically after every batch so
+// interruptions resume idempotently with zero duplicates and bounded memory.
+func (s *SQLiteStore) BackfillSessionMemoryBatch(ctx context.Context, batchSize int) (int, bool, error) {
+	if s == nil || s.db == nil {
+		return 0, false, security.InvalidInputError("store is not initialized")
+	}
+	if s.readOnly {
+		return 0, true, nil
+	}
+	if batchSize <= 0 {
+		batchSize = defaultBackfillBatchSize
+	}
+	if batchSize > 1000 {
+		batchSize = 1000
+	}
+	backstop := s.backstop
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+
+	processed, done, err := s.backfillEntriesBatchLocked(ctx, batchSize, backstop)
+	if err != nil {
+		return processed, false, err
+	}
+	if !done {
+		return processed, false, nil
+	}
+	cpProcessed, cpDone, err := s.backfillCheckpointsBatchLocked(ctx, batchSize, backstop)
+	if err != nil {
+		return processed + cpProcessed, false, err
+	}
+	return processed + cpProcessed, cpDone, nil
+}
+
+func (s *SQLiteStore) readBackfillCursorLocked(ctx context.Context, scope string) (lastRowID, targetRowID int64, done bool, exists bool, err error) {
+	var doneInt int
+	err = s.db.QueryRowContext(ctx,
+		`SELECT last_rowid, target_rowid, done FROM session_memory_backfill WHERE scope = ?`,
+		scope,
+	).Scan(&lastRowID, &targetRowID, &doneInt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, true, false, nil
+	}
+	if err != nil {
+		return 0, 0, false, false, err
+	}
+	return lastRowID, targetRowID, doneInt != 0, true, nil
+}
+
+func (s *SQLiteStore) backfillEntriesBatchLocked(ctx context.Context, batchSize int, backstop *security.SecretBackstop) (int, bool, error) {
+	lastRowID, targetRowID, done, exists, err := s.readBackfillCursorLocked(ctx, backfillScopeEntries)
+	if err != nil {
+		return 0, false, err
+	}
+	if !exists || done {
+		return 0, true, nil
+	}
+
 	type entryRow struct {
+		rowID       int64
 		sessionID   string
 		entryID     string
 		repoRoot    string
 		kind        string
 		payloadJSON string
 	}
-	rows, err := conn.QueryContext(ctx, `
-		SELECT e.session_id, e.id, s.repo_root, e.kind, e.payload_json
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT e.rowid, e.session_id, e.id, s.repo_root, e.kind, e.payload_json
 		FROM craft_entries e
 		JOIN craft_sessions s ON s.id = e.session_id
-		ORDER BY e.created_at ASC, e.seq ASC`)
+		WHERE e.rowid > ? AND e.rowid <= ?
+		ORDER BY e.rowid ASC
+		LIMIT ?`, lastRowID, targetRowID, batchSize)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
-	var entries []entryRow
+	var batch []entryRow
+	batchBytes := 0
 	for rows.Next() {
 		var r entryRow
-		if scanErr := rows.Scan(&r.sessionID, &r.entryID, &r.repoRoot, &r.kind, &r.payloadJSON); scanErr != nil {
+		if scanErr := rows.Scan(&r.rowID, &r.sessionID, &r.entryID, &r.repoRoot, &r.kind, &r.payloadJSON); scanErr != nil {
 			_ = rows.Close()
-			return scanErr
+			return 0, false, scanErr
 		}
-		entries = append(entries, r)
+		batch = append(batch, r)
+		batchBytes += len(r.payloadJSON)
+		if batchBytes >= maxBackfillBatchBufferBytes {
+			break
+		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return err
+		return 0, false, err
 	}
 	_ = rows.Close()
 
-	for _, r := range entries {
-		if err := indexCraftEntryMemoryExec(ctx, conn, r.sessionID, r.entryID, r.repoRoot, r.kind, r.payloadJSON, backstop); err != nil {
-			return err
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowNs := time.Now().UTC().UnixNano()
+	if len(batch) == 0 {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE session_memory_backfill SET last_rowid = target_rowid, done = 1, updated_at = ? WHERE scope = ?`,
+			nowNs, backfillScopeEntries,
+		); err != nil {
+			return 0, false, err
 		}
+		if err := tx.Commit(); err != nil {
+			return 0, false, err
+		}
+		return 0, true, nil
+	}
+
+	nextLast := lastRowID
+	for _, r := range batch {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		if err := indexCraftEntryMemoryExec(ctx, tx, r.sessionID, r.entryID, r.repoRoot, r.kind, r.payloadJSON, backstop); err != nil {
+			return 0, false, err
+		}
+		nextLast = r.rowID
+	}
+	scopeDone := 0
+	if nextLast >= targetRowID || (len(batch) < batchSize && batchBytes < maxBackfillBatchBufferBytes) {
+		scopeDone = 1
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE session_memory_backfill SET last_rowid = ?, done = ?, updated_at = ? WHERE scope = ?`,
+		nextLast, scopeDone, nowNs, backfillScopeEntries,
+	); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return len(batch), scopeDone != 0, nil
+}
+
+func (s *SQLiteStore) backfillCheckpointsBatchLocked(ctx context.Context, batchSize int, backstop *security.SecretBackstop) (int, bool, error) {
+	lastRowID, targetRowID, done, exists, err := s.readBackfillCursorLocked(ctx, backfillScopeCheckpoints)
+	if err != nil {
+		return 0, false, err
+	}
+	if !exists || done {
+		return 0, true, nil
 	}
 
 	type cpRow struct {
+		rowID      int64
 		sessionID  string
 		repoRoot   string
 		baseCommit string
 		patch      []byte
 		createdNs  int64
 	}
-	cpRows, err := conn.QueryContext(ctx, `
-		SELECT c.session_id, s.repo_root, c.base_commit, c.patch, c.created_at
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT c.rowid, c.session_id, s.repo_root, c.base_commit, c.patch, c.created_at
 		FROM craft_checkpoints c
 		JOIN craft_sessions s ON s.id = c.session_id
-		WHERE length(c.patch) > 0`)
+		WHERE c.rowid > ? AND c.rowid <= ? AND length(c.patch) > 0
+		ORDER BY c.rowid ASC
+		LIMIT ?`, lastRowID, targetRowID, batchSize)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
-	var cps []cpRow
-	for cpRows.Next() {
+	var batch []cpRow
+	batchBytes := 0
+	for rows.Next() {
 		var r cpRow
-		if scanErr := cpRows.Scan(&r.sessionID, &r.repoRoot, &r.baseCommit, &r.patch, &r.createdNs); scanErr != nil {
-			_ = cpRows.Close()
-			return scanErr
+		if scanErr := rows.Scan(&r.rowID, &r.sessionID, &r.repoRoot, &r.baseCommit, &r.patch, &r.createdNs); scanErr != nil {
+			_ = rows.Close()
+			return 0, false, scanErr
 		}
-		cps = append(cps, r)
+		batch = append(batch, r)
+		batchBytes += len(r.patch)
+		if batchBytes >= maxBackfillBatchBufferBytes {
+			break
+		}
 	}
-	if err := cpRows.Err(); err != nil {
-		_ = cpRows.Close()
-		return err
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, false, err
 	}
-	_ = cpRows.Close()
+	_ = rows.Close()
 
-	for _, r := range cps {
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowNs := time.Now().UTC().UnixNano()
+	if len(batch) == 0 {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE session_memory_backfill SET last_rowid = target_rowid, done = 1, updated_at = ? WHERE scope = ?`,
+			nowNs, backfillScopeCheckpoints,
+		); err != nil {
+			return 0, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, false, err
+		}
+		return 0, true, nil
+	}
+
+	nextLast := lastRowID
+	for _, r := range batch {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		nextLast = r.rowID
 		if backstop.HasSecret([]byte(r.repoRoot)) {
 			continue
 		}
@@ -120,54 +329,130 @@ func backfillSessionMemoryV11Conn(ctx context.Context, conn *sql.Conn, backstop 
 		if len(cleanFiles) == 0 {
 			continue
 		}
-		if err := upsertSessionTouchedFilesExec(ctx, conn, r.sessionID, r.repoRoot, commitSHA, cleanFiles, time.Unix(0, r.createdNs).UTC()); err != nil {
-			return err
+		if err := upsertSessionTouchedFilesExec(ctx, tx, r.sessionID, r.repoRoot, commitSHA, cleanFiles, time.Unix(0, r.createdNs).UTC()); err != nil {
+			return 0, false, err
 		}
 	}
-	return nil
+	scopeDone := 0
+	if nextLast >= targetRowID || (len(batch) < batchSize && batchBytes < maxBackfillBatchBufferBytes) {
+		scopeDone = 1
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE session_memory_backfill SET last_rowid = ?, done = ?, updated_at = ? WHERE scope = ?`,
+		nextLast, scopeDone, nowNs, backfillScopeCheckpoints,
+	); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return len(batch), scopeDone != 0, nil
 }
 
-func extractSearchableEntryText(payloadJSON string) string {
+func redactJSONAwareText(raw string, backstop *security.SecretBackstop) string {
+	if raw == "" {
+		return ""
+	}
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	clean, _, err := backstop.Redact(raw)
+	if err != nil {
+		return "[REDACTED]"
+	}
+	// Decode JSON string escapes if raw contains escaped JSON segments (e.g. "\nghp_...").
+	if strings.Contains(clean, `\`) {
+		trimmed := strings.TrimSpace(clean)
+		if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid([]byte(trimmed)) {
+			var decoded any
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			dec.UseNumber()
+			if derr := dec.Decode(&decoded); derr == nil {
+				var parts []string
+				collectScrubbedJSONLeaves(decoded, backstop, 0, &parts)
+				return strings.TrimSpace(strings.Join(parts, "\n"))
+			}
+		}
+		// Handle snippet fragments containing escaped \n, \r, \t, or \" without outer JSON braces.
+		unesc := strings.NewReplacer(`\n`, "\n", `\r`, "\r", `\t`, "\t", `\"`, `"`).Replace(clean)
+		if unesc != clean {
+			redactedUnesc, red, rerr := backstop.Redact(unesc)
+			if rerr != nil {
+				return "[REDACTED]"
+			}
+			if red {
+				return redactedUnesc
+			}
+		}
+	}
+	return clean
+}
+
+func collectScrubbedJSONLeaves(v any, backstop *security.SecretBackstop, depth int, parts *[]string) {
+	if depth > 12 {
+		return
+	}
+	switch val := v.(type) {
+	case string:
+		t := strings.TrimSpace(val)
+		if t == "" {
+			return
+		}
+		if depth < 6 && len(t) >= 2 && (t[0] == '{' || t[0] == '[') && json.Valid([]byte(t)) {
+			dec := json.NewDecoder(strings.NewReader(t))
+			dec.UseNumber()
+			var nested any
+			if err := dec.Decode(&nested); err == nil {
+				if err := dec.Decode(&struct{}{}); errors.Is(err, io.EOF) {
+					switch nested.(type) {
+					case map[string]any, []any:
+						collectScrubbedJSONLeaves(nested, backstop, depth+1, parts)
+						return
+					}
+				}
+			}
+		}
+		clean, _, err := backstop.Redact(t)
+		if err != nil {
+			clean = "[REDACTED]"
+		}
+		*parts = append(*parts, clean)
+	case []any:
+		for _, item := range val {
+			collectScrubbedJSONLeaves(item, backstop, depth+1, parts)
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			switch k {
+			case "control_meta", "delivery", "is_error", "stop_reason", "tool_call_id", "diff_sha256", "stagnation_fp":
+				continue
+			}
+			collectScrubbedJSONLeaves(val[k], backstop, depth+1, parts)
+		}
+	}
+}
+
+func extractSearchableEntryText(payloadJSON string, backstop *security.SecretBackstop) string {
 	trimmed := strings.TrimSpace(payloadJSON)
 	if trimmed == "" || trimmed == "{}" {
 		return ""
 	}
+	if backstop == nil {
+		backstop = security.NewSecretBackstop()
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
 	var decoded any
-	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
+	if err := dec.Decode(&decoded); err != nil {
 		return ""
 	}
 	var parts []string
-	var collect func(v any, depth int)
-	collect = func(v any, depth int) {
-		if depth > 6 {
-			return
-		}
-		switch val := v.(type) {
-		case string:
-			t := strings.TrimSpace(val)
-			if t != "" {
-				parts = append(parts, t)
-			}
-		case []any:
-			for _, item := range val {
-				collect(item, depth+1)
-			}
-		case map[string]any:
-			keys := make([]string, 0, len(val))
-			for k := range val {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				switch k {
-				case "control_meta", "delivery", "is_error", "stop_reason", "tool_call_id", "diff_sha256", "stagnation_fp":
-					continue
-				}
-				collect(val[k], depth+1)
-			}
-		}
-	}
-	collect(decoded, 0)
+	collectScrubbedJSONLeaves(decoded, backstop, 0, &parts)
 	// Return full extracted text BEFORE truncation so SecretBackstop.Redact sees complete
 	// secret tokens even when a secret straddles the 32 KiB index budget boundary.
 	return strings.TrimSpace(strings.Join(parts, "\n"))
@@ -179,12 +464,12 @@ func indexCraftEntryMemoryExec(
 	sessionID, entryID, repoRoot, kind, payloadJSON string,
 	backstop *security.SecretBackstop,
 ) error {
-	content := extractSearchableEntryText(payloadJSON)
-	if content == "" {
-		return nil
-	}
 	if backstop == nil {
 		backstop = security.NewSecretBackstop()
+	}
+	content := extractSearchableEntryText(payloadJSON, backstop)
+	if content == "" {
+		return nil
 	}
 	// Redact full text BEFORE truncating to maxMemoryIndexEntryBytes so a token straddling
 	// byte 32768 cannot be cut into an undetectable partial secret prefix.
@@ -690,10 +975,7 @@ func (s *SQLiteStore) SearchSessionMemory(ctx context.Context, query MemorySearc
 			MatchReason: reason,
 		}
 		if kw, ok := kwBySession[sid]; ok {
-			cleanSnip, _, rerr := s.backstop.Redact(kw.snippet)
-			if rerr != nil {
-				cleanSnip = "[REDACTED]"
-			}
+			cleanSnip := redactJSONAwareText(kw.snippet, s.backstop)
 			if len(cleanSnip) > maxMemorySnippetBytes {
 				cleanSnip = trimUTF8Prefix(cleanSnip, maxMemorySnippetBytes) + "..."
 			}

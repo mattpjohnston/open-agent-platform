@@ -380,3 +380,141 @@ func TestSessionMemoryRedactsStraddling32KiBNoStarvationAndAtomicCreate(t *testi
 		t.Fatalf("expected ONLY craft-case-lower on combined keyword+FilePath=docs, got %+v", caseCombHits)
 	}
 }
+
+func TestV11BackfillBatchedResumableAndJSONEscapedSecretRedaction(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(dir, security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	repo := "/repos/batched"
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-batch", RepoRoot: repo, BaseCommit: "abc", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", BillingSource: "local_auth", Status: domain.CraftStatusCompleted,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	dbPath := filepath.Join(dir, "oap.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Downgrade to v10 and insert 650 entries (>2 batches of 250), including one with a JSON-escaped "\nghp_..." token inside arguments.
+	if _, err := rawDB.ExecContext(ctx, `DROP TABLE IF EXISTS session_memory_fts; DROP TABLE IF EXISTS session_touched_files; DROP TABLE IF EXISTS session_memory_backfill; PRAGMA user_version = 10;`); err != nil {
+		t.Fatal(err)
+	}
+	escapedSecret := "ghp_" + "EscapedBackfillSecret1234567890abcd"
+	tx, err := rawDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 650; i++ {
+		payload := fmt.Sprintf(`{"text":"batchitem-%03d searchtoken"}`, i)
+		if i == 300 {
+			payload = fmt.Sprintf(`{"tool_name":"Write","arguments":"{\"content\":\"line1\\n%s\\nbatchitem-300 escapedneedle\"}"}`, escapedSecret)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO craft_entries (id, session_id, parent_id, seq, kind, payload_json, context_edit_target_id, created_at) VALUES (?, 'craft-batch', '', ?, 'assistant', ?, '', ?)`,
+			fmt.Sprintf("ent-b-%03d", i), i, payload, now.UnixNano(),
+		); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	// Reopening runs O(1) v11 migration tx then streams resumable 250-row batches cleanly.
+	upgraded, err := store.OpenSQLite(dir, security.NewSecretBackstop())
+	if err != nil {
+		t.Fatalf("OpenSQLite v10->v11 with 650 entries failed: %v", err)
+	}
+	defer func() { _ = upgraded.Close() }()
+
+	checkDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = checkDB.Close() }()
+	var ftsCount, leakCount int
+	if err := checkDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_memory_fts WHERE session_id = 'craft-batch'`).Scan(&ftsCount); err != nil {
+		t.Fatal(err)
+	}
+	if ftsCount != 650 {
+		t.Fatalf("expected exactly 650 backfilled FTS5 rows, got %d", ftsCount)
+	}
+	if err := checkDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_memory_fts WHERE content LIKE ?`, "%"+escapedSecret+"%").Scan(&leakCount); err != nil {
+		t.Fatal(err)
+	}
+	if leakCount != 0 {
+		t.Fatalf("expected 0 unredacted JSON-escaped secrets in session_memory_fts, got %d", leakCount)
+	}
+	hits, err := upgraded.SearchSessionMemory(ctx, store.MemorySearchQuery{RepoRoot: repo, Keyword: "escapedneedle"})
+	if err != nil || len(hits) != 1 || strings.Contains(hits[0].Snippet, escapedSecret) {
+		t.Fatalf("expected redacted hit for escapedneedle, hits=%+v err=%v", hits, err)
+	}
+
+	// Simulate an interrupted backfill midway at last_rowid=250 (done=0) with a post-migration row
+	// appended at rowid=651 already indexed. Cancelled ctx MUST preserve cursor; subsequent batch
+	// and reopen MUST finish at exact count 651 with zero duplicates!
+	if _, err := checkDB.ExecContext(ctx, `DELETE FROM session_memory_fts WHERE entry_id > 'ent-b-250'`); err != nil {
+		t.Fatal(err)
+	}
+	var row250, row650 int64
+	if err := checkDB.QueryRowContext(ctx, `SELECT rowid FROM craft_entries WHERE id = 'ent-b-250'`).Scan(&row250); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDB.QueryRowContext(ctx, `SELECT rowid FROM craft_entries WHERE id = 'ent-b-650'`).Scan(&row650); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkDB.ExecContext(ctx,
+		`UPDATE session_memory_backfill SET last_rowid = ?, target_rowid = ?, done = 0 WHERE scope = 'entries'`,
+		row250, row650,
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Append row 651 synchronously (indexed immediately, rowid > target_rowid).
+	if _, err := upgraded.AppendCraftEntry(ctx, domain.CraftEntry{
+		ID: "ent-b-651", SessionID: "craft-batch", Kind: domain.CraftEntryAssistant,
+		PayloadJSON: `{"text":"post-migration live entry"}`, CreatedAt: now.Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancelled context stops cleanly without advancing or duplicating rows.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, cerr := upgraded.BackfillSessionMemoryBatch(cancelCtx, 100); !errors.Is(cerr, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cancelled batch, got %v", cerr)
+	}
+
+	// Advance one batch of 150 rows (251..400), confirm not done yet.
+	n1, done1, err := upgraded.BackfillSessionMemoryBatch(ctx, 150)
+	if err != nil || n1 != 150 || done1 {
+		t.Fatalf("expected first resumed batch of 150 rows (done=false), got n=%d done=%v err=%v", n1, done1, err)
+	}
+	_ = upgraded.Close()
+
+	// Reopening resumes seamlessly from row 400 -> 650 without duplicating 1..400 or 651.
+	reopened, err := store.OpenSQLite(dir, security.NewSecretBackstop())
+	if err != nil {
+		t.Fatalf("reopen to resume backfill failed: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	var totalFTS, distinctFTS int
+	if err := checkDB.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(DISTINCT entry_id) FROM session_memory_fts WHERE session_id = 'craft-batch'`).Scan(&totalFTS, &distinctFTS); err != nil {
+		t.Fatal(err)
+	}
+	if totalFTS != 651 || distinctFTS != 651 {
+		t.Fatalf("expected exact 651 unique FTS5 rows after resumed backfill, got total=%d distinct=%d", totalFTS, distinctFTS)
+	}
+}

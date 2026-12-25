@@ -394,6 +394,13 @@ CREATE INDEX IF NOT EXISTS idx_session_touched_files_repo_path
 	ON session_touched_files(repo_root, file_path, touched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_session_touched_files_session
 	ON session_touched_files(session_id, touched_at DESC);
+CREATE TABLE IF NOT EXISTS session_memory_backfill (
+	scope TEXT PRIMARY KEY,
+	last_rowid INTEGER NOT NULL DEFAULT 0,
+	target_rowid INTEGER NOT NULL DEFAULT 0,
+	done INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
 `
 )
 
@@ -544,20 +551,35 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := execSchemaInitTxWithRetry(ctx, db, backstop); err != nil {
+	if err := execSchemaInitTxWithRetry(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot initialize sqlite schema")
 	}
 	// Ensure targeted control_meta partial index exists even on pre-existing v10 databases.
 	_, _ = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_events_review_run_seq ON events(run_id, seq ASC) WHERE type = 'review'`)
+	// Ensure resumable backfill cursor table exists even on databases created at v11 before this table was added.
+	_, _ = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS session_memory_backfill (
+		scope TEXT PRIMARY KEY,
+		last_rowid INTEGER NOT NULL DEFAULT 0,
+		target_rowid INTEGER NOT NULL DEFAULT 0,
+		done INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL DEFAULT 0
+	)`)
 
-	return &SQLiteStore{
+	st := &SQLiteStore{
 		db:       db,
 		stateDir: absState,
 		dbPath:   dbPath,
 		runsDir:  runsDir,
 		backstop: backstop,
-	}, nil
+	}
+	// Run resumable keyset-batched FTS5/touched-files backfill strictly OUTSIDE the
+	// 10s schema open transaction with per-batch timeouts and bounded memory.
+	if err := st.runPendingSessionMemoryBackfill(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot backfill session memory index")
+	}
+	return st, nil
 }
 
 // OpenSQLiteExisting opens an existing SQLite store under stateDir strictly in mode=rw
@@ -731,7 +753,7 @@ func (s *SQLiteStore) withReadOnlyConn(ctx context.Context, allowVacuum bool, fn
 	return fn(db)
 }
 
-func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB, backstop *security.SecretBackstop) error {
+func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB) error {
 	for {
 		conn, err := db.Conn(ctx)
 		if err != nil {
@@ -744,7 +766,7 @@ func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB, backstop *securi
 			return err
 		}
 
-		retry, initErr := runSchemaInitOnConn(ctx, conn, backstop)
+		retry, initErr := runSchemaInitOnConn(ctx, conn)
 		_ = conn.Close()
 		if initErr == nil {
 			return nil
@@ -759,7 +781,7 @@ func execSchemaInitTxWithRetry(ctx context.Context, db *sql.DB, backstop *securi
 	}
 }
 
-func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn, backstop *security.SecretBackstop) (bool, error) {
+func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn) (bool, error) {
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return true, err
 	}
@@ -887,7 +909,7 @@ func runSchemaInitOnConn(ctx context.Context, conn *sql.Conn, backstop *security
 		if _, err := conn.ExecContext(ctx, sqliteMigrationV11); err != nil {
 			return true, err
 		}
-		if err := backfillSessionMemoryV11Conn(ctx, conn, backstop); err != nil {
+		if err := initSessionMemoryBackfillCursorConn(ctx, conn); err != nil {
 			return true, err
 		}
 		if _, err := conn.ExecContext(ctx, `PRAGMA user_version = 11`); err != nil {

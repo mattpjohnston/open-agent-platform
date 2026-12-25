@@ -88,8 +88,22 @@ func FormatCommitMessageWithSessionTrailer(msg, sessionID string, disabled bool)
 }
 
 func splitCommitMessageSuffix(lines []string) (head, suffix []string) {
+	firstNonBlank := -1
+	for i, ln := range lines {
+		if strings.TrimSpace(ln) != "" {
+			firstNonBlank = i
+			break
+		}
+	}
+	if firstNonBlank < 0 {
+		return nil, nil
+	}
 	suffixStart := len(lines)
 	for i, ln := range lines {
+		// Never treat the commit subject/title (first non-blank line) as a trailing divider/scissor.
+		if i <= firstNonBlank {
+			continue
+		}
 		if isGitScissorLine(ln) || isGitPatchDividerLine(ln) {
 			suffixStart = i
 			break
@@ -99,15 +113,15 @@ func splitCommitMessageSuffix(lines []string) (head, suffix []string) {
 		// Trim trailing blank and whitespace-only lines at end of message when there is
 		// no trailing patch divider or scissor block.
 		end := len(lines)
-		for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
+		for end > firstNonBlank+1 && strings.TrimSpace(lines[end-1]) == "" {
 			end--
 		}
 		lines = lines[:end]
 		suffixStart = end
 	}
 	// Preserve any trailing "#" comment block and blank/whitespace lines directly preceding
-	// the trailing comment or divider/scissor suffix.
-	for suffixStart > 0 {
+	// the trailing comment or divider/scissor suffix, NEVER peeling the commit subject/title.
+	for suffixStart > firstNonBlank+1 {
 		prev := lines[suffixStart-1]
 		if strings.HasPrefix(prev, "#") || strings.TrimSpace(prev) == "" {
 			suffixStart--
