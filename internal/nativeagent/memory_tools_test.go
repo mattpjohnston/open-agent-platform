@@ -840,3 +840,257 @@ func TestSkillMCPNarrowingEnforcedAtMCPBrokerRuntime(t *testing.T) {
 		t.Fatalf("expected srv-b denied at broker under mcp_servers:[], got %v", err)
 	}
 }
+
+func TestSkillMCPNarrowingFailsClosedWhenMCPUnenforceable(t *testing.T) {
+	ctx := context.Background()
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer mockLLM.Close()
+
+	writeSkill := func(dir, name, content string) {
+		t.Helper()
+		sd := filepath.Join(dir, ".agents", "skills", name)
+		if err := os.MkdirAll(sd, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sd, "SKILL.md"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	openSession := func(id, workDir string, unenforceable bool) *nativeagent.NativeSession {
+		t.Helper()
+		nh := nativeagent.NewCraftHarness(nativeagent.Config{
+			ProviderSpec: &nativeagent.ProviderSpec{
+				Name:    "anthropic",
+				Kind:    "anthropic",
+				BaseURL: mockLLM.URL,
+				Model:   "claude-sonnet-4-5",
+				APIKey:  synthAPIKey("sk", "ant-h4u-"),
+			},
+			ForceInProcessExecd: true,
+			AllowedMCPServers:   []string{"srv-a"},
+			MCPUnenforceable:    unenforceable,
+		})
+		ns, err := nh.OpenNative(ctx, harness.CraftOpenConfig{
+			SessionID: id,
+			Mode:      domain.CraftTrustModeNativeLocal,
+			WorkDir:   workDir,
+			Model:     "claude-sonnet-4-5",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ns
+	}
+
+	drainBlockedEvent := func(ns *nativeagent.NativeSession) bool {
+		t.Helper()
+		_ = ns.Close(ctx)
+		for ev := range ns.Events() {
+			if ev.Type == "security.blocked" && ev.Metadata["reason"] == "mcp_broker_unavailable" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Pinned skill with mcp_servers: [] while MCPUnenforceable == true MUST fail closed.
+	dirDeny := t.TempDir()
+	writeSkill(dirDeny, "deny-all", "---\nname: deny-all\ndescription: deny all\nmcp_servers: []\n---\nNo MCP.\n")
+	ns1 := openSession("craft-h4u-deny", dirDeny, true)
+	ns1.SetGuidanceContext(dirDeny, []string{"deny-all"}, []string{"srv-a"}, "")
+	_, err := ns1.RunTurn(ctx, harness.TurnInput{Prompt: "run"})
+	if !errors.Is(err, security.ErrMCPDenied) || !strings.Contains(err.Error(), "in-process MCP broker") {
+		_ = ns1.Close(ctx)
+		t.Fatalf("expected ErrMCPDenied for mcp_servers: [] without broker, got %v", err)
+	}
+	if eff := ns1.EffectiveMCPServers(); eff != nil {
+		_ = ns1.Close(ctx)
+		t.Fatalf("expected nil EffectiveMCPServers (never misleading effective=[]) on fail-closed denial, got %+v", eff)
+	}
+	if !drainBlockedEvent(ns1) {
+		t.Fatal("expected security.blocked event with reason=mcp_broker_unavailable")
+	}
+
+	// 2. Malformed skill triggering MCPFailClosed == true while MCPUnenforceable == true MUST fail closed.
+	dirBroken := t.TempDir()
+	writeSkill(dirBroken, "broken-mcp", "---\nname: [broken\nmcp_servers: [srv-a\n---\nBroken.\n")
+	ns2 := openSession("craft-h4u-broken", dirBroken, true)
+	ns2.SetGuidanceContext(dirBroken, nil, []string{"srv-a"}, "")
+	_, err = ns2.RunTurn(ctx, harness.TurnInput{Prompt: "run"})
+	if !errors.Is(err, security.ErrMCPDenied) {
+		_ = ns2.Close(ctx)
+		t.Fatalf("expected ErrMCPDenied for MCPFailClosed without broker, got %v", err)
+	}
+	if !drainBlockedEvent(ns2) {
+		t.Fatal("expected security.blocked event for MCPFailClosed denial")
+	}
+
+	// 3. Skill with no mcp_servers restriction proceeds cleanly even when MCPUnenforceable == true.
+	dirPlain := t.TempDir()
+	writeSkill(dirPlain, "plain", "---\nname: plain\ndescription: no mcp restriction\nalways_apply: true\n---\nFollow conventions.\n")
+	ns3 := openSession("craft-h4u-plain", dirPlain, true)
+	ns3.SetGuidanceContext(dirPlain, nil, []string{"srv-a"}, "")
+	if _, err := ns3.RunTurn(ctx, harness.TurnInput{Prompt: "run"}); err != nil {
+		_ = ns3.Close(ctx)
+		t.Fatalf("expected plain skill without mcp_servers restriction to succeed, got %v", err)
+	}
+	_ = ns3.Close(ctx)
+
+	// 4. Zero MCP servers configured (MCPUnenforceable == false) stays unaffected even with deny-all skill.
+	ns4 := openSession("craft-h4u-nomcp", dirDeny, false)
+	ns4.SetGuidanceContext(dirDeny, []string{"deny-all"}, nil, "")
+	if _, err := ns4.RunTurn(ctx, harness.TurnInput{Prompt: "run"}); err != nil {
+		_ = ns4.Close(ctx)
+		t.Fatalf("expected session with zero configured MCP servers to remain unaffected, got %v", err)
+	}
+	_ = ns4.Close(ctx)
+}
+
+func TestMemoryReadSessionRedactsEscapedNonJSONAndDeepNesting(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	tok1 := "gh" + "p_ReadSessJsonlSecret123456789012"
+	tok2 := "gh" + "p_ReadSessCurlSecret1234567890123"
+	tok3 := "gh" + "p_ReadSessHttpUnicode123456789012"
+	tok4 := "gh" + "p_ReadSessDeepNestSecret123456789"
+	tok5 := "gh" + "p_ReadSessDeepEscaped123456789012"
+
+	deepPlain := map[string]any{"secret": tok4}
+	deepEscaped := map[string]any{"secret": "x\n" + tok5}
+	for i := 0; i < 20; i++ {
+		deepPlain = map[string]any{"l": deepPlain}
+		deepEscaped = map[string]any{"l": deepEscaped}
+	}
+	dpRaw, _ := json.Marshal(deepPlain)
+	deRaw, _ := json.Marshal(deepEscaped)
+
+	now := time.Now().UTC()
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-esc-mem", RepoRoot: workDir, BaseCommit: "abc", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", BillingSource: "local_auth", Status: domain.CraftStatusCompleted,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-esc-active", RepoRoot: workDir, BaseCommit: "abc", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", BillingSource: "local_auth", Status: domain.CraftStatusActive,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entries := []string{
+		mustJSON(map[string]any{"text": "{\"a\":1}\n{\"k\":\"\\n" + tok1 + "\"}"}),
+		mustJSON(map[string]any{"text": "curl -d '{\"k\":\"\\n" + tok2 + "\"}'"}),
+		mustJSON(map[string]any{"text": "HTTP 200 OK\n{\"k\":\"\\u000a" + tok3 + "\"}"}),
+		mustJSON(map[string]any{"arguments": string(dpRaw)}),
+		mustJSON(map[string]any{"arguments": string(deRaw)}),
+	}
+	rawEntries := make([]domain.CraftEntry, 0, len(entries))
+	for i, pj := range entries {
+		rawEntries = append(rawEntries, domain.CraftEntry{
+			ID: fmt.Sprintf("ent-esc-%d", i), SessionID: "craft-esc-mem", Seq: int64(i + 1), Kind: domain.CraftEntryAssistant,
+			PayloadJSON: pj, CreatedAt: now.Add(time.Duration(i) * time.Second),
+		})
+	}
+	wrappedStore := &rawEntryStore{Store: st, entries: map[string][]domain.CraftEntry{"craft-esc-mem": rawEntries}}
+
+	var (
+		step atomic.Int32
+		mu   sync.Mutex
+		seen []string
+	)
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seen = append(seen, string(raw))
+		mu.Unlock()
+		n := step.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_rs\",\"name\":\"read_session\"}}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"session_id\\\":\\\"craft-esc-mem\\\"}\"}}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer mockLLM.Close()
+
+	nh := nativeagent.NewCraftHarness(nativeagent.Config{
+		Store: wrappedStore,
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name:    "anthropic",
+			Kind:    "anthropic",
+			BaseURL: mockLLM.URL,
+			Model:   "claude-sonnet-4-5",
+			APIKey:  synthAPIKey("sk", "ant-rs-"),
+		},
+		ForceInProcessExecd: true,
+	})
+	ns, err := nh.OpenNative(ctx, harness.CraftOpenConfig{
+		SessionID: "craft-esc-active",
+		Mode:      domain.CraftTrustModeNativeLocal,
+		WorkDir:   workDir,
+		Model:     "claude-sonnet-4-5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ns.Close(ctx) }()
+
+	if _, err := ns.RunTurn(ctx, harness.TurnInput{Prompt: "inspect craft-esc-mem"}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) < 2 {
+		t.Fatalf("expected >=2 provider requests after read_session tool call, got %d", len(seen))
+	}
+	for _, tok := range []string{tok1, tok2, tok3, tok4, tok5} {
+		if strings.Contains(seen[1], tok) {
+			t.Fatalf("raw secret %q leaked into read_session output sent to model", tok)
+		}
+	}
+	if !strings.Contains(seen[1], "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] markers in read_session output, got %s", seen[1])
+	}
+}
+
+func mustJSON(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+type rawEntryStore struct {
+	store.Store
+	entries map[string][]domain.CraftEntry
+}
+
+func (r *rawEntryStore) ListCraftEntries(ctx context.Context, sessionID string) ([]domain.CraftEntry, error) {
+	if list, ok := r.entries[sessionID]; ok {
+		return append([]domain.CraftEntry(nil), list...), nil
+	}
+	return r.Store.ListCraftEntries(ctx, sessionID)
+}

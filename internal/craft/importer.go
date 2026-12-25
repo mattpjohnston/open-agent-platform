@@ -1135,7 +1135,23 @@ func scrubJSONOrString(raw string, scrub func(string) (string, error), depth int
 
 func scrubJSONValue(v any, scrub func(string) (string, error), depth int) (any, bool, error) {
 	if depth > 16 {
-		return v, false, nil
+		switch v.(type) {
+		case string, []any, map[string]any:
+			raw, merr := json.Marshal(v)
+			if merr != nil {
+				return nil, false, security.InvalidInputError("cannot serialize deeply nested imported JSON")
+			}
+			clean, serr := scrub(string(raw))
+			if serr != nil {
+				return nil, false, serr
+			}
+			if clean == string(raw) {
+				return v, false, nil
+			}
+			return clean, true, nil
+		default:
+			return v, false, nil
+		}
 	}
 	switch val := v.(type) {
 	case string:
@@ -1184,23 +1200,57 @@ func scrubJSONValue(v any, scrub func(string) (string, error), depth int) (any, 
 	}
 }
 
+// resolveExistingPathSymlinks resolves symlinks on path, falling back to resolving
+// its longest existing ancestor directory so non-existent leaf paths inside a
+// symlinked checkout still map cleanly to the canonical repository root.
+func resolveExistingPathSymlinks(path string) string {
+	if path == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var suffix []string
+	cur := cleaned
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			parts := make([]string, 0, 1+len(suffix))
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		cur = parent
+	}
+}
+
 func normalizeImportedFilePath(raw, repoRoot, rawCWD string) string {
 	if raw == "" {
 		return ""
 	}
 	cleaned := filepath.Clean(raw)
-	if filepath.IsAbs(cleaned) && repoRoot != "" {
-		if rel, err := filepath.Rel(repoRoot, cleaned); err == nil && !strings.HasPrefix(rel, "..") && rel != "." {
+	canonRepo := resolveExistingPathSymlinks(repoRoot)
+	canonCWD := resolveExistingPathSymlinks(rawCWD)
+	if filepath.IsAbs(cleaned) && canonRepo != "" {
+		canonAbs := resolveExistingPathSymlinks(cleaned)
+		if rel, err := filepath.Rel(canonRepo, canonAbs); err == nil && !strings.HasPrefix(rel, "..") && rel != "." {
 			return filepath.ToSlash(rel)
 		}
 		return ""
 	}
-	if rawCWD != "" && repoRoot != "" && rawCWD != repoRoot {
-		if cwdRel, err := filepath.Rel(repoRoot, rawCWD); err == nil && cwdRel != "." && !strings.HasPrefix(cwdRel, "..") {
-			fromCWD := filepath.Join(rawCWD, cleaned)
-			if relFromCWD, rerr := filepath.Rel(repoRoot, fromCWD); rerr == nil && relFromCWD != "." && !strings.HasPrefix(relFromCWD, "..") {
+	if canonCWD != "" && canonRepo != "" && canonCWD != canonRepo {
+		if cwdRel, err := filepath.Rel(canonRepo, canonCWD); err == nil && cwdRel != "." && !strings.HasPrefix(cwdRel, "..") {
+			fromCWD := filepath.Join(canonCWD, cleaned)
+			if relFromCWD, rerr := filepath.Rel(canonRepo, fromCWD); rerr == nil && relFromCWD != "." && !strings.HasPrefix(relFromCWD, "..") {
 				_, errCWD := os.Stat(fromCWD)
-				_, errRoot := os.Stat(filepath.Join(repoRoot, cleaned))
+				_, errRoot := os.Stat(filepath.Join(canonRepo, cleaned))
 				if errCWD == nil || errRoot != nil {
 					return filepath.ToSlash(relFromCWD)
 				}

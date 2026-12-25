@@ -655,3 +655,66 @@ func TestSecretBackstopRedact(t *testing.T) {
 		t.Fatalf("expected full PEM block redaction preserving surrounding text, got %q", pemOut)
 	}
 }
+
+func TestSecretBackstopEscapedTokenBoundaries(t *testing.T) {
+	backstop := security.NewSecretBackstop()
+	ghTok := "gh" + "p_" + synthChars(t, charsetAlphaNum, 28)
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	pay := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"1234567890","role":"admin"}`))
+	sig := synthChars(t, charsetAlphaNum, 32)
+	jwtTok := hdr + "." + pay + "." + sig
+
+	positive := []struct {
+		name   string
+		prefix string
+		tok    string
+		suffix string
+	}{
+		{"backslash_n_ghp", `\n`, ghTok, `"`},
+		{"backslash_r_ghp", `\r`, ghTok, `"`},
+		{"backslash_t_ghp", `\t`, ghTok, `"`},
+		{"unicode_escape_ghp", `\u000a`, ghTok, `"`},
+		{"triple_backslash_n_ghp", `\\\n`, ghTok, `"`},
+		{"backslash_n_jwt", `\n`, jwtTok, `"`},
+		{"unicode_escape_jwt", `\u000a`, jwtTok, `"`},
+	}
+	for _, tc := range positive {
+		t.Run(tc.name, func(t *testing.T) {
+			in := `curl -d '{"k":"` + tc.prefix + tc.tok + tc.suffix + `}'`
+			if err := backstop.Check([]byte(in)); !errors.Is(err, security.ErrSecretDetected) {
+				t.Fatalf("expected ErrSecretDetected for %s, got %v", tc.name, err)
+			}
+			out, redacted, err := backstop.Redact(in)
+			if err != nil || !redacted {
+				t.Fatalf("expected redaction for %s, got (%q, %v, %v)", tc.name, out, redacted, err)
+			}
+			want := `curl -d '{"k":"` + tc.prefix + `[REDACTED]` + tc.suffix + `}'`
+			if out != want {
+				t.Fatalf("expected escape-preserving redaction %q, got %q", want, out)
+			}
+			if cerr := backstop.Check([]byte(out)); cerr != nil {
+				t.Fatalf("post-redaction Check must pass for %s: %v", tc.name, cerr)
+			}
+		})
+	}
+
+	negative := []struct {
+		name string
+		in   string
+	}{
+		{"escaped_backslash_literal_n_ghp", `{"k":"\\n` + ghTok + `"}`},
+		{"escaped_backslash_literal_u_ghp", `{"k":"\\u000a` + ghTok + `"}`},
+		{"escaped_backslash_literal_n_jwt", `{"k":"\\n` + jwtTok + `"}`},
+	}
+	for _, tc := range negative {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := backstop.Check([]byte(tc.in)); err != nil {
+				t.Fatalf("expected literal escaped backslash boundary to not match for %s, got %v", tc.name, err)
+			}
+			out, redacted, err := backstop.Redact(tc.in)
+			if err != nil || redacted || out != tc.in {
+				t.Fatalf("expected unchanged output for %s, got (%q, %v, %v)", tc.name, out, redacted, err)
+			}
+		})
+	}
+}

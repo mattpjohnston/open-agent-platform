@@ -511,6 +511,177 @@ func TestImportForeignSessionFromSubdirNormalizesToGitRoot(t *testing.T) {
 	}
 }
 
+func TestImportForeignSessionEscapedNonJSONAndDeepNesting(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	tok1 := "gh" + "p_JsonlEscapedSecretToken1234567890"
+	tok2 := "gh" + "p_LineReadEscapedSecret1234567890"
+	tok3 := "gh" + "p_CurlEscapedSecretToken12345678901"
+	tok4 := "gh" + "p_FencedEscapedSecretToken123456789"
+	tok5 := "gh" + "p_HttpUnicodeEscapedSecret12345678"
+	tok6 := "gh" + "p_DeepNestPlainSecretToken123456789"
+	tok7 := "gh" + "p_DeepNestNewlineSecret123456789012"
+
+	// Build a 20-level-deep nested JSON object containing secrets at depth 20.
+	deepPlain := map[string]any{"secret": tok6, "note": "deepneedle"}
+	deepEscaped := map[string]any{"secret": "prefix\n" + tok7}
+	for i := 0; i < 20; i++ {
+		deepPlain = map[string]any{"lvl": deepPlain}
+		deepEscaped = map[string]any{"lvl": deepEscaped}
+	}
+	deepPlainJSON, err := json.Marshal(deepPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deepEscapedJSON, err := json.Marshal(deepEscaped)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repoDir := t.TempDir()
+	lines := strings.Join([]string{
+		`{"type":"user","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"user","content":` + mustJSONQuote(`{"a":1}`+"\n"+`{"k":"\n`+tok1+`"}`) + `}}`,
+		`{"type":"user","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"user","content":` + mustJSONQuote(`42: {"token":"\r`+tok2+`"}`) + `}}`,
+		`{"type":"assistant","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":` + mustJSONQuote(`curl -d '{"k":"\n`+tok3+`"}'`) + `}}]}}`,
+		`{"type":"assistant","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"assistant","content":` + mustJSONQuote("```json\n{\"k\":\"\\t"+tok4+"\"}\n```") + `}}`,
+		`{"type":"user","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"user","content":` + mustJSONQuote("HTTP 200 OK\n{\"k\":\"\\u000a"+tok5+"\"}") + `}}`,
+		`{"type":"assistant","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"d1","name":"Write","input":` + string(deepPlainJSON) + `}]}}`,
+		`{"type":"assistant","sessionId":"esc-1","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"d2","name":"Write","input":` + string(deepEscapedJSON) + `}]}}`,
+	}, "\n") + "\n"
+	srcPath := filepath.Join(t.TempDir(), "escaped.jsonl")
+	if err := os.WriteFile(srcPath, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := craft.ImportForeignSession(ctx, st, craft.ImportRequest{
+		Format:     "claude",
+		SourcePath: srcPath,
+		RepoDir:    repoDir,
+	})
+	if err != nil {
+		t.Fatalf("ImportForeignSession failed: %v", err)
+	}
+	entries, err := st.ListCraftEntries(ctx, out.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allTokens := []string{tok1, tok2, tok3, tok4, tok5, tok6, tok7}
+	var joined strings.Builder
+	for _, e := range entries {
+		joined.WriteString(e.PayloadJSON)
+		joined.WriteByte('\n')
+	}
+	gotAll := joined.String()
+	for _, tok := range allTokens {
+		if strings.Contains(gotAll, tok) {
+			t.Fatalf("raw secret %q survived in craft_entries", tok)
+		}
+	}
+	if !strings.Contains(gotAll, `\n[REDACTED]`) && !strings.Contains(gotAll, `\\n[REDACTED]`) {
+		t.Fatalf("expected newline escape preserved next to [REDACTED], got:\n%s", gotAll)
+	}
+
+	// Verify unicode-escaped canary in non-pure-JSON text fails closed with zero rows persisted.
+	canary, err := security.GenerateCanary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	escCanary := `\u006f` + strings.TrimPrefix(canary.Token(), "o")
+	canaryLine := `{"type":"user","sessionId":"esc-canary","cwd":` + mustJSONQuote(repoDir) + `,"message":{"role":"user","content":` + mustJSONQuote("HTTP 200 OK\n{\"x\":\""+escCanary+"\"}") + `}}` + "\n"
+	canaryPath := filepath.Join(t.TempDir(), "canary_escaped.jsonl")
+	if err := os.WriteFile(canaryPath, []byte(canaryLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := craft.ImportForeignSession(ctx, st, craft.ImportRequest{
+		Format:     "claude",
+		SourcePath: canaryPath,
+		RepoDir:    repoDir,
+		Canary:     canary,
+	}); !errors.Is(err, security.ErrCanaryLeak) {
+		t.Fatalf("expected ErrCanaryLeak for unicode-escaped canary in non-JSON text, got %v", err)
+	}
+}
+
+func TestImportForeignSessionFromSymlinkedCheckout(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	realRepo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = realRepo
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@local",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@local",
+		)
+		if out, cerr := cmd.CombinedOutput(); cerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, cerr, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	subDir := filepath.Join(realRepo, "sub")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "a.go"), []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "init")
+
+	linkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(realRepo, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		cwd      string
+		filePath string
+		wantFile string
+	}{
+		{"abs_under_link_root", linkDir, filepath.Join(linkDir, "sub", "a.go"), "sub/a.go"},
+		{"rel_from_link_subdir", filepath.Join(linkDir, "sub"), "a.go", "sub/a.go"},
+		{"nonexistent_leaf_under_link_subdir", filepath.Join(linkDir, "sub"), filepath.Join(linkDir, "sub", "new.go"), "sub/new.go"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := strings.Join([]string{
+				`{"type":"user","sessionId":"sym-1","cwd":` + mustJSONQuote(tc.cwd) + `,"message":{"role":"user","content":"Symlink import test"}}`,
+				`{"type":"assistant","sessionId":"sym-1","cwd":` + mustJSONQuote(tc.cwd) + `,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":` + mustJSONQuote(tc.filePath) + `}}]}}`,
+			}, "\n") + "\n"
+			srcPath := filepath.Join(t.TempDir(), tc.name+".jsonl")
+			if err := os.WriteFile(srcPath, []byte(lines), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := craft.ImportForeignSession(ctx, st, craft.ImportRequest{
+				Format:     "claude",
+				SourcePath: srcPath,
+			})
+			if err != nil {
+				t.Fatalf("ImportForeignSession failed: %v", err)
+			}
+			if len(out.TouchedFiles) != 1 || out.TouchedFiles[0] != tc.wantFile {
+				t.Fatalf("expected TouchedFiles [%s], got %+v", tc.wantFile, out.TouchedFiles)
+			}
+		})
+	}
+}
+
 func mustJSONQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

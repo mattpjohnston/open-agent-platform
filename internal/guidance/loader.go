@@ -408,6 +408,17 @@ func FormatGuidanceTail(b Bundle) string {
 	return trimmed
 }
 
+// HasExplicitMCPScope reports whether any active skill explicitly declares mcp_servers
+// (including an explicit empty list mcp_servers: []).
+func (b Bundle) HasExplicitMCPScope() bool {
+	for _, sk := range b.ActiveSkills {
+		if sk.Active && (sk.MCPServersSpecified || len(sk.MCPServers) > 0) {
+			return true
+		}
+	}
+	return false
+}
+
 // FilterBundleMCPServers narrows hostAllowlist for a loaded Bundle, failing closed
 // (returning empty slice = deny all) when any malformed skill required MCP fail-closed.
 func FilterBundleMCPServers(hostAllowlist []string, b Bundle) []string {

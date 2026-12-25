@@ -48,7 +48,10 @@ type Engine struct {
 	CheckTimeout      time.Duration
 	AllowedMCPServers []string
 	MCPProxy          *proxy.MCPProxy
-	UserSkillsDir     string
+	// MCPUnenforceable is true when MCP servers are configured on an out-of-process
+	// proxy subprocess (for example SELinux spc_t) without an in-process MCP broker.
+	MCPUnenforceable bool
+	UserSkillsDir    string
 
 	eventMu sync.Mutex
 }
@@ -1426,6 +1429,7 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		if e.MCPProxy != nil {
 			ns.SetMCPBroker(e.MCPProxy)
 		}
+		ns.SetMCPUnenforceable(e.MCPUnenforceable)
 		ns.SetLiveTelemetryProviders(
 			func(dctx context.Context) (int, int) {
 				probeCtx, probeCancel := context.WithTimeout(dctx, 2*time.Second)
@@ -1913,6 +1917,10 @@ func (e *Engine) runReadOnlyReview(ctx context.Context, sessMu *sync.Mutex, sess
 	}
 	if ns, ok := revSess.(*nativeagent.NativeSession); ok {
 		ns.SetGuidanceContext(repoRoot, nil, e.AllowedMCPServers, e.UserSkillsDir)
+		if e.MCPProxy != nil {
+			ns.SetMCPBroker(e.MCPProxy)
+		}
+		ns.SetMCPUnenforceable(e.MCPUnenforceable)
 	}
 	hookMu.Lock()
 	prevHandle := *handleRef

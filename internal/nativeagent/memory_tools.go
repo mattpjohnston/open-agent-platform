@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -142,6 +143,7 @@ func (s *NativeSession) refreshGuidanceTail(ctx context.Context) error {
 	hostAllowlist := append([]string(nil), s.allowedMCPServers...)
 	hostAllowlistExplicit := s.allowedMCPExplicit
 	mcpBroker := s.mcpBroker
+	mcpUnenforceable := s.mcpUnenforceable
 	userSkillsDir := s.userSkillsDir
 	lastDigest := s.lastGuidanceDigest
 	lastWarnDigest := s.lastGuidanceWarnDigest
@@ -182,10 +184,35 @@ func (s *NativeSession) refreshGuidanceTail(ctx context.Context) error {
 			errors.Is(err, security.ErrPathDenied) {
 			if mcpBroker != nil {
 				mcpBroker.SetSkillMCPAllowlist(nil, true)
+			} else if mcpUnenforceable {
+				s.mu.Lock()
+				s.effectiveMCPServers = nil
+				s.mu.Unlock()
+				s.managed.Emit(domain.Event{
+					Type:     "security.blocked",
+					Summary:  "guidance security rejection cannot enforce MCP fail-closed without an in-process MCP broker",
+					Metadata: map[string]string{"reason": "mcp_broker_unavailable"},
+				})
 			}
 			return err
 		}
 		return nil
+	}
+
+	if mcpUnenforceable && mcpBroker == nil && (bundle.MCPFailClosed || bundle.HasExplicitMCPScope()) {
+		s.mu.Lock()
+		s.effectiveMCPServers = nil
+		s.mu.Unlock()
+		s.managed.Emit(domain.Event{
+			Type:    "security.blocked",
+			Summary: "cannot enforce skill mcp_servers narrowing without an in-process MCP broker on this SELinux proxy subprocess; disable MCP servers or remove skill mcp_servers restriction",
+			Metadata: map[string]string{
+				"reason":             "mcp_broker_unavailable",
+				"mcp_fail_closed":    strconv.FormatBool(bundle.MCPFailClosed),
+				"explicit_mcp_scope": strconv.FormatBool(bundle.HasExplicitMCPScope()),
+			},
+		})
+		return security.MCPDeniedError("cannot enforce skill mcp_servers narrowing without an in-process MCP broker on this SELinux proxy subprocess; disable MCP servers or remove skill mcp_servers restriction")
 	}
 
 	effectiveMCP := guidance.FilterBundleMCPServers(hostAllowlist, bundle)
@@ -560,7 +587,33 @@ func extractQueryTokens(raw string) []string {
 
 func scrubMemoryJSONValue(v any, backstop *security.SecretBackstop, canary *security.Canary, depth int) (any, bool, error) {
 	if depth > 12 {
-		return v, false, nil
+		switch v.(type) {
+		case string, []any, map[string]any:
+			raw, merr := json.Marshal(v)
+			if merr != nil {
+				return nil, false, security.InvalidInputError("cannot serialize deeply nested memory JSON")
+			}
+			if canary != nil {
+				if cerr := canary.Scan(raw); cerr != nil {
+					return nil, false, cerr
+				}
+			}
+			clean, red, err := backstop.Redact(string(raw))
+			if err != nil {
+				return nil, false, err
+			}
+			if canary != nil {
+				if cerr := canary.Scan([]byte(clean)); cerr != nil {
+					return nil, false, cerr
+				}
+			}
+			if !red && clean == string(raw) {
+				return v, false, nil
+			}
+			return clean, true, nil
+		default:
+			return v, false, nil
+		}
 	}
 	switch val := v.(type) {
 	case string:

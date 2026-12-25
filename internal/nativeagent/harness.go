@@ -51,6 +51,10 @@ type Config struct {
 	MCPSockPath          string
 	MCPBaseURL           string
 	MCPProxy             *proxy.MCPProxy
+	// MCPUnenforceable marks sessions whose host config enables MCP servers on a
+	// subprocess proxy without an in-process MCP broker, causing skill MCP narrowing
+	// to fail closed instead of silently bypassing enforcement.
+	MCPUnenforceable     bool
 	ContextWindowTokens  int
 	ReserveTokens        int
 	MaxStepsPerTurn      int
@@ -301,6 +305,7 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 		allowedMCPServers:  append([]string(nil), h.cfg.AllowedMCPServers...),
 		allowedMCPExplicit: h.cfg.AllowedMCPServers != nil,
 		mcpBroker:          h.cfg.MCPProxy,
+		mcpUnenforceable:   h.cfg.MCPUnenforceable,
 		userSkillsDir:      h.cfg.UserSkillsDir,
 	}
 
@@ -431,6 +436,7 @@ type NativeSession struct {
 	allowedMCPServers      []string
 	allowedMCPExplicit     bool
 	mcpBroker              *proxy.MCPProxy
+	mcpUnenforceable       bool
 	userSkillsDir          string
 	effectiveMCPServers    []string
 	lastGuidanceDigest     string
@@ -500,6 +506,14 @@ func (s *NativeSession) SetGuidanceContext(memoryRepoRoot string, pinnedSkills, 
 func (s *NativeSession) SetMCPBroker(broker *proxy.MCPProxy) {
 	s.mu.Lock()
 	s.mcpBroker = broker
+	s.mu.Unlock()
+}
+
+// SetMCPUnenforceable records whether host MCP servers are enabled on a subprocess
+// proxy without an in-process broker, requiring skill narrowing to fail closed.
+func (s *NativeSession) SetMCPUnenforceable(mcpConfigured bool) {
+	s.mu.Lock()
+	s.mcpUnenforceable = mcpConfigured
 	s.mu.Unlock()
 }
 

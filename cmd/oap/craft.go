@@ -145,13 +145,13 @@ func startCraftVaultProxy(
 	runner sandbox.Runner,
 	backstop *security.SecretBackstop,
 	canary *security.Canary,
-) (sockPath string, mcpProxy *proxy.MCPProxy, mcpNames []string, cleanup func(), err error) {
+) (sockPath string, mcpProxy *proxy.MCPProxy, mcpNames []string, mcpUnenforceable bool, cleanup func(), err error) {
 	breaker, err := proxy.NewBreaker(domain.RunModeCraft, proxy.BreakerConfig{})
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, false, nil, err
 	}
 	auditPath := filepath.Join(stateDir, "craft", "vault-proxy-audit.jsonl")
-	sp, mp, mn, stopFn, err := startRunProxy(
+	sp, mp, mn, unenforceable, stopFn, err := startRunProxy(
 		ctx,
 		runOptions{
 			configPath:       configPath,
@@ -167,9 +167,9 @@ func startCraftVaultProxy(
 		canary,
 	)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, false, nil, err
 	}
-	return sp, mp, mn, func() { _ = stopFn() }, nil
+	return sp, mp, mn, unenforceable, func() { _ = stopFn() }, nil
 }
 
 func resolveCraftRunners(runnerName string) (sandbox.Runner, string, error) {
@@ -216,15 +216,16 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 	defer stopSig()
 
 	var (
-		proxySock  string
-		mcpProxy   *proxy.MCPProxy
-		mcpNames   []string
-		stopProxy  func()
-		sandboxRun sandbox.Runner
+		proxySock        string
+		mcpProxy         *proxy.MCPProxy
+		mcpNames         []string
+		mcpUnenforceable bool
+		stopProxy        func()
+		sandboxRun       sandbox.Runner
 	)
 	if mode == domain.CraftTrustModeVaultSandbox {
 		sandboxRun = runner
-		proxySock, mcpProxy, mcpNames, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
+		proxySock, mcpProxy, mcpNames, mcpUnenforceable, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
 		if err != nil {
 			return err
 		}
@@ -268,6 +269,7 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 		Canary:            canary,
 		AllowedMCPServers: mcpNames,
 		MCPProxy:          mcpProxy,
+		MCPUnenforceable:  mcpUnenforceable,
 		Hooks:             buildCraftHookConfig(opts),
 		EventSink: func(ev domain.Event) {
 			if !rootOpts.jsonOutput && (ev.Type == "agent.message" || ev.Type == "guidance.warning" || ev.Type == "security.redacted" || ev.Type == "security.blocked" || ev.Type == "permission.resolved") {
@@ -531,15 +533,16 @@ func newCraftResumeCmd(rootOpts *rootOptions) *cobra.Command {
 			defer stopSig()
 
 			var (
-				proxySock  string
-				mcpProxy   *proxy.MCPProxy
-				mcpNames   []string
-				stopProxy  func()
-				sandboxRun sandbox.Runner
+				proxySock        string
+				mcpProxy         *proxy.MCPProxy
+				mcpNames         []string
+				mcpUnenforceable bool
+				stopProxy        func()
+				sandboxRun       sandbox.Runner
 			)
 			if existing.Mode == domain.CraftTrustModeVaultSandbox {
 				sandboxRun = runner
-				proxySock, mcpProxy, mcpNames, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
+				proxySock, mcpProxy, mcpNames, mcpUnenforceable, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
 				if err != nil {
 					return err
 				}
@@ -569,6 +572,7 @@ func newCraftResumeCmd(rootOpts *rootOptions) *cobra.Command {
 				Canary:            canary,
 				AllowedMCPServers: mcpNames,
 				MCPProxy:          mcpProxy,
+				MCPUnenforceable:  mcpUnenforceable,
 				Hooks:             buildCraftHookConfig(opts),
 				EventSink: func(ev domain.Event) {
 					if !rootOpts.jsonOutput && (ev.Type == "agent.message" || ev.Type == "guidance.warning" || ev.Type == "security.redacted" || ev.Type == "security.blocked" || ev.Type == "permission.resolved") {

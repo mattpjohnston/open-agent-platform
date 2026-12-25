@@ -182,13 +182,15 @@ func TestCanaryScanAndValueFreeErrors(t *testing.T) {
 
 	raw := []byte(canary.Token())
 	payloads := map[string][]byte{
-		"raw":            append([]byte("leak: "), raw...),
-		"base64_std":     []byte(base64.StdEncoding.EncodeToString(raw)),
-		"base64_raw_std": []byte(base64.RawStdEncoding.EncodeToString(raw)),
-		"base64_url":     []byte(base64.URLEncoding.EncodeToString(raw)),
-		"base64_raw_url": []byte(base64.RawURLEncoding.EncodeToString(raw)),
-		"embedded_b64":   []byte("wrap " + base64.StdEncoding.EncodeToString(append([]byte("hdr="), raw...))),
-		"percent":        []byte("q=" + url.QueryEscape(canary.Token())),
+		"raw":                       append([]byte("leak: "), raw...),
+		"base64_std":                []byte(base64.StdEncoding.EncodeToString(raw)),
+		"base64_raw_std":            []byte(base64.RawStdEncoding.EncodeToString(raw)),
+		"base64_url":                []byte(base64.URLEncoding.EncodeToString(raw)),
+		"base64_raw_url":            []byte(base64.RawURLEncoding.EncodeToString(raw)),
+		"embedded_b64":              []byte("wrap " + base64.StdEncoding.EncodeToString(append([]byte("hdr="), raw...))),
+		"percent":                   []byte("q=" + url.QueryEscape(canary.Token())),
+		"unicode_escape":            []byte(`\u006f` + strings.TrimPrefix(canary.Token(), "o")),
+		"unicode_escape_in_nonjson": []byte("HTTP 200 OK\n{\"x\":\"\\u006f" + strings.TrimPrefix(canary.Token(), "o") + "\"}"),
 	}
 
 	for name, body := range payloads {

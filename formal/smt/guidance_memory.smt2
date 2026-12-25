@@ -40,15 +40,16 @@
 
 ; Runtime MCP broker admission predicate enforced by proxy.MCPProxy.ServeHTTP/handleSearch.
 (define-fun mcp_call_admitted
-  ((s ServerID) (repo_has_mcp_json Bool) (any_skill_specifies_mcp Bool) (from_repo_mcp_json Bool)) Bool
-  (and (not from_repo_mcp_json)
+  ((s ServerID) (repo_has_mcp_json Bool) (any_skill_specifies_mcp Bool) (from_repo_mcp_json Bool) (broker_enforces_scope Bool)) Bool
+  (and broker_enforces_scope
+       (not from_repo_mcp_json)
        (not repo_has_mcp_json)
        (host_allowed_mcp s)
        (effective_mcp s repo_has_mcp_json any_skill_specifies_mcp)))
 
 ; Obligation 1 (Repo .mcp.json Fail-Closed): If any server is declared by a repository
 ; .mcp.json file (implying repo_has_mcp_json), guidance loading fails closed and zero MCP
-; calls are admitted regardless of skill, check, or host allowlists.
+; calls are admitted regardless of skill, check, broker, or host allowlists.
 (push)
 (declare-const s ServerID)
 (declare-const repo_has_mcp_json Bool)
@@ -56,23 +57,26 @@
 (declare-const has_symlink Bool)
 (declare-const has_canary Bool)
 (declare-const from_repo_mcp_json Bool)
+(declare-const broker_enforces_scope Bool)
 (assert (forall ((x ServerID)) (=> (repo_mcp_json_declares x) repo_has_mcp_json)))
 (assert (repo_mcp_json_declares s))
 (assert (or (guidance_load_admitted repo_has_mcp_json has_symlink has_canary)
             (effective_mcp s repo_has_mcp_json any_skill_specifies)
-            (mcp_call_admitted s repo_has_mcp_json any_skill_specifies from_repo_mcp_json)))
+            (mcp_call_admitted s repo_has_mcp_json any_skill_specifies from_repo_mcp_json broker_enforces_scope)))
 (check-sat)
 (pop)
 
 ; Obligation 2 (Skill-Scoped MCP Subset & Broker Admission Invariant): Every admitted MCP call
-; strictly implies host_allowed_mcp(s), in_effective_set, and !from_repo_mcp_json.
+; strictly implies broker_enforces_scope, host_allowed_mcp(s), in_effective_set, and !from_repo_mcp_json.
 (push)
 (declare-const s ServerID)
 (declare-const repo_has_mcp_json Bool)
 (declare-const any_skill_specifies Bool)
 (declare-const from_repo_mcp_json Bool)
-(assert (mcp_call_admitted s repo_has_mcp_json any_skill_specifies from_repo_mcp_json))
-(assert (or (not (host_allowed_mcp s))
+(declare-const broker_enforces_scope Bool)
+(assert (mcp_call_admitted s repo_has_mcp_json any_skill_specifies from_repo_mcp_json broker_enforces_scope))
+(assert (or (not broker_enforces_scope)
+            (not (host_allowed_mcp s))
             (not (effective_mcp s repo_has_mcp_json any_skill_specifies))
             from_repo_mcp_json))
 (check-sat)
@@ -85,9 +89,10 @@
 (declare-const s ServerID)
 (declare-const repo_has_mcp_json Bool)
 (declare-const from_repo_mcp_json Bool)
+(declare-const broker_enforces_scope Bool)
 (assert (host_allowed_mcp s))
 (assert (not (skill_requests_mcp s)))
-(assert (mcp_call_admitted s repo_has_mcp_json true from_repo_mcp_json))
+(assert (mcp_call_admitted s repo_has_mcp_json true from_repo_mcp_json broker_enforces_scope))
 (check-sat)
 (pop)
 
@@ -97,8 +102,9 @@
 (declare-const s ServerID)
 (declare-const repo_has_mcp_json Bool)
 (declare-const from_repo_mcp_json Bool)
+(declare-const broker_enforces_scope Bool)
 (assert (forall ((x ServerID)) (not (skill_requests_mcp x))))
-(assert (mcp_call_admitted s repo_has_mcp_json true from_repo_mcp_json))
+(assert (mcp_call_admitted s repo_has_mcp_json true from_repo_mcp_json broker_enforces_scope))
 (check-sat)
 (pop)
 

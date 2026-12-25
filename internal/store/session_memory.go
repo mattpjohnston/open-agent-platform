@@ -127,9 +127,9 @@ func (s *SQLiteStore) BackfillSessionMemoryBatch(ctx context.Context, batchSize 
 	return processed + cpProcessed, cpDone, nil
 }
 
-func (s *SQLiteStore) readBackfillCursorLocked(ctx context.Context, scope string) (lastRowID, targetRowID int64, done bool, exists bool, err error) {
+func (s *SQLiteStore) readBackfillCursorTx(ctx context.Context, tx *sql.Tx, scope string) (lastRowID, targetRowID int64, done bool, exists bool, err error) {
 	var doneInt int
-	err = s.db.QueryRowContext(ctx,
+	err = tx.QueryRowContext(ctx,
 		`SELECT last_rowid, target_rowid, done FROM session_memory_backfill WHERE scope = ?`,
 		scope,
 	).Scan(&lastRowID, &targetRowID, &doneInt)
@@ -143,7 +143,15 @@ func (s *SQLiteStore) readBackfillCursorLocked(ctx context.Context, scope string
 }
 
 func (s *SQLiteStore) backfillEntriesBatchLocked(ctx context.Context, batchSize int, backstop *security.SecretBackstop) (int, bool, error) {
-	lastRowID, targetRowID, done, exists, err := s.readBackfillCursorLocked(ctx, backfillScopeEntries)
+	// Acquire the BEGIN IMMEDIATE write lock before reading the cursor and batch rows
+	// so concurrent processes opening a v10 DB never select and double-index the same range.
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	lastRowID, targetRowID, done, exists, err := s.readBackfillCursorTx(ctx, tx, backfillScopeEntries)
 	if err != nil {
 		return 0, false, err
 	}
@@ -159,7 +167,7 @@ func (s *SQLiteStore) backfillEntriesBatchLocked(ctx context.Context, batchSize 
 		kind        string
 		payloadJSON string
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT e.rowid, e.session_id, e.id, s.repo_root, e.kind, e.payload_json
 		FROM craft_entries e
 		JOIN craft_sessions s ON s.id = e.session_id
@@ -187,13 +195,8 @@ func (s *SQLiteStore) backfillEntriesBatchLocked(ctx context.Context, batchSize 
 		_ = rows.Close()
 		return 0, false, err
 	}
+	// Close cursor before issuing writes on the single SQLite transaction connection.
 	_ = rows.Close()
-
-	tx, err := s.beginImmediateTx(ctx)
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	nowNs := time.Now().UTC().UnixNano()
 	if len(batch) == 0 {
@@ -236,7 +239,13 @@ func (s *SQLiteStore) backfillEntriesBatchLocked(ctx context.Context, batchSize 
 }
 
 func (s *SQLiteStore) backfillCheckpointsBatchLocked(ctx context.Context, batchSize int, backstop *security.SecretBackstop) (int, bool, error) {
-	lastRowID, targetRowID, done, exists, err := s.readBackfillCursorLocked(ctx, backfillScopeCheckpoints)
+	tx, err := s.beginImmediateTx(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	lastRowID, targetRowID, done, exists, err := s.readBackfillCursorTx(ctx, tx, backfillScopeCheckpoints)
 	if err != nil {
 		return 0, false, err
 	}
@@ -252,7 +261,7 @@ func (s *SQLiteStore) backfillCheckpointsBatchLocked(ctx context.Context, batchS
 		patch      []byte
 		createdNs  int64
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT c.rowid, c.session_id, s.repo_root, c.base_commit, c.patch, c.created_at
 		FROM craft_checkpoints c
 		JOIN craft_sessions s ON s.id = c.session_id
@@ -281,12 +290,6 @@ func (s *SQLiteStore) backfillCheckpointsBatchLocked(ctx context.Context, batchS
 		return 0, false, err
 	}
 	_ = rows.Close()
-
-	tx, err := s.beginImmediateTx(ctx)
-	if err != nil {
-		return 0, false, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	nowNs := time.Now().UTC().UnixNano()
 	if len(batch) == 0 {

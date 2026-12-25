@@ -556,6 +556,10 @@ func (e *Engine) runSingleCheck(
 	}
 	if ns, ok := revSess.(*nativeagent.NativeSession); ok {
 		ns.SetGuidanceContext(repoRoot, nil, e.AllowedMCPServers, e.UserSkillsDir)
+		if e.MCPProxy != nil {
+			ns.SetMCPBroker(e.MCPProxy)
+		}
+		ns.SetMCPUnenforceable(e.MCPUnenforceable)
 	}
 
 	ah := &activeCheckHandle{handle: revSess}

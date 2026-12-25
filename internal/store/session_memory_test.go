@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -516,5 +517,83 @@ func TestV11BackfillBatchedResumableAndJSONEscapedSecretRedaction(t *testing.T) 
 	}
 	if totalFTS != 651 || distinctFTS != 651 {
 		t.Fatalf("expected exact 651 unique FTS5 rows after resumed backfill, got total=%d distinct=%d", totalFTS, distinctFTS)
+	}
+}
+
+func TestV11BackfillConcurrentOpensNoDuplicateFTSRows(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(dir, security.NewSecretBackstop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-conc", RepoRoot: "/repos/conc", BaseCommit: "abc", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", BillingSource: "local_auth", Status: domain.CraftStatusCompleted,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	dbPath := filepath.Join(dir, "oap.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	if _, err := rawDB.ExecContext(ctx, `DROP TABLE IF EXISTS session_memory_fts; DROP TABLE IF EXISTS session_touched_files; DROP TABLE IF EXISTS session_memory_backfill; PRAGMA user_version = 10;`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := rawDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2000; i++ {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO craft_entries (id, session_id, parent_id, seq, kind, payload_json, context_edit_target_id, created_at) VALUES (?, 'craft-conc', '', ?, 'assistant', ?, '', ?)`,
+			fmt.Sprintf("ent-c-%04d", i), i, fmt.Sprintf(`{"text":"concurrent entry %04d"}`, i), now.UnixNano(),
+		); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 3
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	handles := make([]*store.SQLiteStore, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			h, oerr := store.OpenSQLite(dir, security.NewSecretBackstop())
+			errs[idx] = oerr
+			handles[idx] = h
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, h := range handles {
+		if h != nil {
+			_ = h.Close()
+		}
+		if errs[i] != nil {
+			t.Fatalf("concurrent OpenSQLite worker %d failed: %v", i, errs[i])
+		}
+	}
+
+	var totalFTS, distinctFTS int
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(DISTINCT entry_id) FROM session_memory_fts WHERE session_id = 'craft-conc'`).Scan(&totalFTS, &distinctFTS); err != nil {
+		t.Fatal(err)
+	}
+	if totalFTS != 2000 || distinctFTS != 2000 {
+		t.Fatalf("expected exact 2000 unique FTS5 rows after concurrent opens, got total=%d distinct=%d", totalFTS, distinctFTS)
 	}
 }
