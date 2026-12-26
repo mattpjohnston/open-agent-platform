@@ -1124,20 +1124,6 @@ export function resolveSessionSecret(
   );
 }
 
-function handoffSession(
-  sessionId: string,
-  req: HandoffRequest,
-  token?: string,
-  csrfToken?: string,
-): Promise<UnifiedSessionRecord> {
-  return apiFetch<UnifiedSessionRecord>(
-    `/api/v1/sessions/${encodeURIComponent(sessionId)}/handoff`,
-    { method: "POST", body: JSON.stringify(req) },
-    token,
-    csrfToken,
-  );
-}
-
 export function publishSession(
   sessionId: string,
   req: PublishSessionRequest,
@@ -1738,22 +1724,8 @@ export async function launchSessionHandoff(
     method: "POST",
     credentials: "same-origin",
     headers,
-    body: JSON.stringify({
-      goal,
-      summary: payload.summary,
-      draft_markdown: draftMD,
-      harness: payload.harness,
-      model: payload.model,
-      effort: payload.effort,
-      trust_mode: payload.trust_mode,
-      pinned_skills: payload.pinned_skills,
-      touched_files: payload.touched_files,
-      open_questions: payload.open_questions,
-    }),
+    body: JSON.stringify({ ...payload, goal, draft_markdown: draftMD }),
   });
-  if (resp.status === 404 || resp.status === 405) {
-    return handoffSession(sessionId, payload, token, csrf);
-  }
   const raw = await resp.text();
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}: ${raw}`);
