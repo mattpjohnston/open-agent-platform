@@ -49,6 +49,10 @@ def check_build_freshness() -> dict[str, Any]:
     rebuilt = bool(git_out("status", "--porcelain", "--", "internal/ui/dist"))
     if not rebuilt and w_ct.isdigit() and d_ct.isdigit() and int(w_ct) > int(d_ct):
         stale_web.append("internal/ui/dist (older commit than web/)")
+    if stale_web:
+        # Dates only raise the question: a branch switch or a comment changes them but not the bundle.
+        check = subprocess.run([str(REPO_ROOT / "scripts/check-web-dist")], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+        stale_web = [] if check.returncode == 0 else [*stale_web, (check.stderr.strip().splitlines() or ["scripts/check-web-dist failed"])[-1]]
     return {"fresh": not stale_go and not stale_web, "missing": [], "stale_go": stale_go, "stale_web": sorted(set(stale_web)), "oap_sha256": hashlib.sha256(oap_bin.read_bytes()).hexdigest(), "git_head": git_out("rev-parse", "HEAD") or "unknown"}
 
 
