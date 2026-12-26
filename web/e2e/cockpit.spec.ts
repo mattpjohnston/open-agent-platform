@@ -893,11 +893,16 @@ test("11. cross-client SSE serverRequest/resolved: approve in Phone context clea
       trust_mode: "vault_sandbox",
     });
     const sid = String(created.id);
-    const perm = await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/permissions`, {
+    const perm1 = await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/permissions`, {
       tool_name: "release_publish",
       summary: "Approve release from phone",
     });
-    const pid = String(perm.id);
+    const perm2 = await apiPost(srv.baseURL, `/api/v1/sessions/${sid}/permissions`, {
+      tool_name: "deploy_prod",
+      summary: "Second approval must keep sticky keys 3/4",
+    });
+    const pid1 = String(perm1.id);
+    const pid2 = String(perm2.id);
 
     desktopPage = await desktopCtx.newPage();
     phonePage = await phoneCtx.newPage();
@@ -907,15 +912,33 @@ test("11. cross-client SSE serverRequest/resolved: approve in Phone context clea
     await signInOperator(desktopPage, srv.baseURL);
     await signInOperator(phonePage, srv.baseURL);
 
-    const desktopCard = desktopPage.getByTestId(`permission-card-${pid}`);
-    const phoneCard = phonePage.getByTestId(`permission-card-${pid}`);
-    await expect(desktopCard).toBeVisible();
-    await expect(phoneCard).toBeVisible();
+    const desktopCard1 = desktopPage.getByTestId(`permission-card-${pid1}`);
+    const desktopCard2 = desktopPage.getByTestId(`permission-card-${pid2}`);
+    const phoneCard1 = phonePage.getByTestId(`permission-card-${pid1}`);
+    await expect(desktopCard1).toBeVisible();
+    await expect(desktopCard2).toBeVisible();
+    await expect(phoneCard1).toBeVisible();
+    await expect(desktopPage.getByTestId(`permission-approve-key-${pid1}`)).toHaveText("1");
+    await expect(desktopPage.getByTestId(`permission-approve-key-${pid2}`)).toHaveText("3");
 
-    // Approve on Phone context -> Desktop context dismisses card automatically via SSE serverRequest/resolved!
-    await phoneCard.getByRole("button", { name: "Approve Tool" }).click();
-    await expect(phoneCard).toHaveCount(0);
-    await expect(desktopCard).toHaveCount(0, { timeout: 3000 });
+    // Approve first request on Phone -> Desktop dismisses perm1 via SSE, retires key 1/2,
+    // and keeps perm2 pinned to keys 3/4 so pressing retired key 1 never approves perm2!
+    await phoneCard1.getByRole("button", { name: "Approve Tool" }).click();
+    await expect(phoneCard1).toHaveCount(0);
+    await expect(desktopCard1).toHaveCount(0, { timeout: 3000 });
+    await expect(desktopCard2).toBeVisible();
+    await expect(desktopPage.getByTestId(`permission-approve-key-${pid2}`)).toHaveText("3");
+
+    await desktopCard2.focus();
+    await desktopPage.keyboard.press("1");
+    await expect(desktopCard2).toBeVisible();
+
+    // Pressing sticky key 3 resolves perm2 cleanly across both clients.
+    await desktopPage.keyboard.press("3");
+    await expect(desktopCard2).toHaveCount(0, { timeout: 3000 });
+    await expect(phonePage.getByTestId(`permission-card-${pid2}`)).toHaveCount(0, {
+      timeout: 3000,
+    });
 
     await assertGuardsClean(desktopPage, desktopGuard);
     await assertGuardsClean(phonePage, phoneGuard);

@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
 import type {
   ComposerContextChip,
+  CraftCheckpointRecord,
   FanOutSessionArmRequest,
   GateRecord,
   HumanPromptRequestRecord,
@@ -10,10 +11,18 @@ import type {
   RunEventRecord,
   SecretPromptRequestRecord,
   SessionConfigUpdateRequest,
+  SessionDiffResponse,
   SessionReviewCommentRecord,
   ToolPermissionRequestRecord,
   UnifiedSessionRecord,
 } from "../api";
+import {
+  emptyApprovalKeyMap,
+  getApprovalKeyPair,
+  reconcileApprovalKeyMap,
+  summarizeGateEvidence,
+  type ApprovalKeyMapState,
+} from "../approvalBindings";
 import { foldToolOutput } from "../diffRelocate";
 import { matchesQuery, stripAnsi } from "../text";
 import { RoutingPicker } from "./RoutingPicker";
@@ -28,6 +37,12 @@ export interface ThreadPaneProps {
   secretPrompts: SecretPromptRequestRecord[];
   humanPrompts?: HumanPromptRequestRecord[];
   gates: GateRecord[];
+  checkpoints?: CraftCheckpointRecord[];
+  diff?: SessionDiffResponse | null;
+  diffBlocked?: boolean;
+  approvalKeyMap?: ApprovalKeyMapState;
+  gateNotes?: Readonly<Record<string, string>>;
+  onGateNoteChange?: (gateId: string, note: string) => void;
   comments: SessionReviewCommentRecord[];
   attachedCommentIds: string[];
   contextChips?: ComposerContextChip[];
@@ -146,7 +161,15 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [atTail, setAtTail] = createSignal(true);
   const [unseenCount, setUnseenCount] = createSignal(0);
   const [secretInputs, setSecretInputs] = createSignal<Record<string, string>>({});
-  const [gateNotes, setGateNotes] = createSignal<Record<string, string>>({});
+  const [localGateNotes, setLocalGateNotes] = createSignal<Record<string, string>>({});
+  const currentGateNotes = () => props.gateNotes ?? localGateNotes();
+  const updateGateNote = (gateId: string, note: string): void => {
+    if (props.onGateNoteChange) {
+      props.onGateNoteChange(gateId, note);
+    } else {
+      setLocalGateNotes((prev) => ({ ...prev, [gateId]: note }));
+    }
+  };
   const [promptChoices, setPromptChoices] = createSignal<Record<string, string[]>>({});
   const [promptOther, setPromptOther] = createSignal<Record<string, string>>({});
   const [promptFields, setPromptFields] = createSignal<Record<string, Record<string, string>>>({});
@@ -226,6 +249,15 @@ export function ThreadPane(props: ThreadPaneProps) {
     (props.humanPrompts ?? []).filter((p) => p.status === "pending"),
   );
   const pendingGates = createMemo(() => props.gates.filter((g) => g.decision === "pending"));
+  const fallbackApprovalKeyMap = createMemo<ApprovalKeyMapState>((prev) =>
+    reconcileApprovalKeyMap(
+      prev ?? emptyApprovalKeyMap(),
+      props.sessionId,
+      pendingPermissions().map((p) => p.id),
+      pendingGates().map((g) => g.id),
+    ),
+  );
+  const activeApprovalKeyMap = () => props.approvalKeyMap ?? fallbackApprovalKeyMap();
   const attachedComments = createMemo(() =>
     props.comments.filter(
       (c) => !c.consumed_by_entry_id && props.attachedCommentIds.includes(c.id),
@@ -640,9 +672,11 @@ export function ThreadPane(props: ThreadPaneProps) {
             tabindex="-1"
           >
             <For each={pendingPermissions()}>
-              {(perm, idx) => {
-                const approveKey = () => idx() * 2 + 1;
-                const rejectKey = () => idx() * 2 + 2;
+              {(perm) => {
+                const keyPair = () =>
+                  getApprovalKeyPair(activeApprovalKeyMap(), "permission", perm.id);
+                const approveKey = () => keyPair()?.approveKey ?? null;
+                const rejectKey = () => keyPair()?.rejectKey ?? null;
                 return (
                   <section
                     class="attention-card"
@@ -669,8 +703,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                         disabled={!props.canMutate || props.busy}
                         onClick={() => void props.onResolvePermission(perm.id, "approve")}
                       >
-                        <Show when={approveKey() <= 9}>
-                          <kbd class="kbd-hint" aria-hidden="true">
+                        <Show when={approveKey() !== null}>
+                          <kbd
+                            class="kbd-hint"
+                            aria-hidden="true"
+                            data-testid={`permission-approve-key-${perm.id}`}
+                          >
                             {approveKey()}
                           </kbd>
                         </Show>
@@ -682,8 +720,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                         disabled={!props.canMutate || props.busy}
                         onClick={() => void props.onResolvePermission(perm.id, "reject")}
                       >
-                        <Show when={rejectKey() <= 9}>
-                          <kbd class="kbd-hint" aria-hidden="true">
+                        <Show when={rejectKey() !== null}>
+                          <kbd
+                            class="kbd-hint"
+                            aria-hidden="true"
+                            data-testid={`permission-reject-key-${perm.id}`}
+                          >
                             {rejectKey()}
                           </kbd>
                         </Show>
@@ -699,10 +741,19 @@ export function ThreadPane(props: ThreadPaneProps) {
             </For>
 
             <For each={pendingGates()}>
-              {(gate, idx) => {
-                const baseIdx = () => pendingPermissions().length * 2 + idx() * 2;
-                const approveKey = () => baseIdx() + 1;
-                const rejectKey = () => baseIdx() + 2;
+              {(gate) => {
+                const keyPair = () => getApprovalKeyPair(activeApprovalKeyMap(), "gate", gate.id);
+                const approveKey = () => keyPair()?.approveKey ?? null;
+                const rejectKey = () => keyPair()?.rejectKey ?? null;
+                const evidence = createMemo(() =>
+                  summarizeGateEvidence(
+                    gate,
+                    props.diff,
+                    props.checkpoints,
+                    props.session,
+                    props.diffBlocked,
+                  ),
+                );
                 return (
                   <section
                     class="attention-card"
@@ -719,6 +770,40 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <span class="muted">{gate.assignee || "unassigned"}</span>
                     </div>
                     <p class="event-body">{gate.reason || "Human adjudication requested"}</p>
+                    <dl class="gate-evidence" data-testid={`gate-evidence-${gate.id}`}>
+                      <div class="gate-evidence-row">
+                        <dt>Permits</dt>
+                        <dd>{evidence().consequence}</dd>
+                      </div>
+                      <div class="gate-evidence-row">
+                        <dt>Diff</dt>
+                        <dd class="mono">{evidence().diffSummary}</dd>
+                      </div>
+                      <div class="gate-evidence-row">
+                        <dt>Verification</dt>
+                        <dd>
+                          <span
+                            class={
+                              evidence().verifyState === "passed"
+                                ? "pill pill-ok"
+                                : evidence().verifyState === "failed"
+                                  ? "pill pill-danger"
+                                  : "pill pill-warn"
+                            }
+                          >
+                            {evidence().verifyLabel}
+                          </span>
+                        </dd>
+                      </div>
+                      <Show when={evidence().caveats.length > 0}>
+                        <div class="gate-evidence-row">
+                          <dt>Scope &amp; caveats</dt>
+                          <dd class="gate-evidence-caveats mono">
+                            {evidence().caveats.join(" · ")}
+                          </dd>
+                        </div>
+                      </Show>
+                    </dl>
                     <div class="topbar-group">
                       <label class="sr-only" for={`gate-note-${gate.id}`}>
                         Resolution note
@@ -728,22 +813,27 @@ export function ThreadPane(props: ThreadPaneProps) {
                         class="field-input"
                         type="text"
                         placeholder="Optional note…"
-                        value={gateNotes()[gate.id] ?? ""}
-                        onInput={(ev) => {
-                          const val = ev.currentTarget.value;
-                          setGateNotes((prev) => ({ ...prev, [gate.id]: val }));
-                        }}
+                        value={currentGateNotes()[gate.id] ?? ""}
+                        onInput={(ev) => updateGateNote(gate.id, ev.currentTarget.value)}
                       />
                       <button
                         type="button"
                         class="btn btn-approve btn-compact"
                         disabled={!props.canMutate || props.busy}
                         onClick={() =>
-                          void props.onResolveGate(gate.id, "approve", gateNotes()[gate.id] ?? "")
+                          void props.onResolveGate(
+                            gate.id,
+                            "approve",
+                            currentGateNotes()[gate.id] ?? "",
+                          )
                         }
                       >
-                        <Show when={approveKey() <= 9}>
-                          <kbd class="kbd-hint" aria-hidden="true">
+                        <Show when={approveKey() !== null}>
+                          <kbd
+                            class="kbd-hint"
+                            aria-hidden="true"
+                            data-testid={`gate-approve-key-${gate.id}`}
+                          >
                             {approveKey()}
                           </kbd>
                         </Show>
@@ -754,11 +844,19 @@ export function ThreadPane(props: ThreadPaneProps) {
                         class="btn btn-danger btn-compact"
                         disabled={!props.canMutate || props.busy}
                         onClick={() =>
-                          void props.onResolveGate(gate.id, "reject", gateNotes()[gate.id] ?? "")
+                          void props.onResolveGate(
+                            gate.id,
+                            "reject",
+                            currentGateNotes()[gate.id] ?? "",
+                          )
                         }
                       >
-                        <Show when={rejectKey() <= 9}>
-                          <kbd class="kbd-hint" aria-hidden="true">
+                        <Show when={rejectKey() !== null}>
+                          <kbd
+                            class="kbd-hint"
+                            aria-hidden="true"
+                            data-testid={`gate-reject-key-${gate.id}`}
+                          >
                             {rejectKey()}
                           </kbd>
                         </Show>

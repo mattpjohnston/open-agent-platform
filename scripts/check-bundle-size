@@ -2,10 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Baseline measured 2026-12-25 on internal/ui/dist:
-#   JS gzip:  61,830 B  (ceiling: 76,000 B, ~20% headroom)
-#   CSS gzip:  5,460 B  (ceiling:  8,000 B)
-#   Total:    67,290 B  (ceiling: 84,000 B, ~20% headroom)
+# Baseline re-measured 2026-12-26 on internal/ui/dist after Cockpit v2 + sticky approval shortcuts/gate evidence:
+#   origin/main JS gzip: 75,948 B (52 B under prior 76,000 B ceiling from 2026-12-25)
+#   Current JS gzip:     77,762 B (ceiling: 82,000 B, ~5% headroom)
+#   Current CSS gzip:     5,600 B (ceiling:  8,000 B)
+#   Total:               83,362 B (ceiling: 90,000 B)
 python3 - <<'PY'
 import gzip
 import pathlib
@@ -15,8 +16,8 @@ dist = pathlib.Path("internal/ui/dist")
 if not dist.is_dir():
     sys.exit("internal/ui/dist missing; run `./scripts/build-web` first.")
 
-limits = {".js": 76_000, ".css": 8_000}
-total_limit = 84_000
+limits = {".js": 82_000, ".css": 8_000}
+total_limit = 90_000
 totals: dict[str, int] = {}
 
 for ext, limit in limits.items():
