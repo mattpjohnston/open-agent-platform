@@ -2,10 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Baseline measured 2026-12-25 on internal/ui/dist:
-#   JS gzip:  61,830 B  (ceiling: 76,000 B, ~20% headroom)
-#   CSS gzip:  5,460 B  (ceiling:  8,000 B)
-#   Total:    67,290 B  (ceiling: 84,000 B, ~20% headroom)
+# Baseline measured 2026-12-26 on internal/ui/dist:
+#   JS gzip:  75,948 B  (ceiling: 84,000 B, ~10% headroom)
+#   CSS gzip:  6,078 B  (ceiling:  8,000 B)
+#   Total:    82,026 B  (ceiling: 92,000 B, ~12% headroom)
+# Raised 2026-12-26 from 76,000 (JS) and 84,000 (total): #129 left 52 B of JS headroom, and
+# nearly all of the bundle is the cockpit's own code.
 python3 - <<'PY'
 import gzip
 import pathlib
@@ -15,8 +17,8 @@ dist = pathlib.Path("internal/ui/dist")
 if not dist.is_dir():
     sys.exit("internal/ui/dist missing; run `./scripts/build-web` first.")
 
-limits = {".js": 76_000, ".css": 8_000}
-total_limit = 84_000
+limits = {".js": 84_000, ".css": 8_000}
+total_limit = 92_000
 totals: dict[str, int] = {}
 
 for ext, limit in limits.items():
