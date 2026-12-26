@@ -745,17 +745,17 @@ func TestFinding7ListSessionsAvoidsFullEventScanAndCoalescesSSE(t *testing.T) {
 	for i := range 20 {
 		srv.publishSessionUpdated(fmt.Sprintf("run-perf-%03d", i), "burst")
 	}
-	time.Sleep(120 * time.Millisecond)
-	received := 0
-	for {
+	// Wait as long as a busy machine needs for the first frame, then until the burst goes quiet.
+	received, wait := 0, 5*time.Second
+	for quiet := false; !quiet; {
 		select {
 		case <-sub.ch:
 			received++
-		default:
-			goto doneDrain
+			wait = 120 * time.Millisecond
+		case <-time.After(wait):
+			quiet = true
 		}
 	}
-doneDrain:
 	if received < 1 || received > 3 {
 		t.Fatalf("expected 20 burst publishes to coalesce into 1..3 frames, got %d", received)
 	}
