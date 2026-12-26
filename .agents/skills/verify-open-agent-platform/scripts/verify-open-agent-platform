@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, hashlib, hmac, http.server, json, os, re, secrets, shutil, signal, socket, subprocess, sys, time, urllib.error, urllib.request
+import argparse, hashlib, hmac, http.server, json, os, re, secrets, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -195,7 +195,7 @@ def check_json_assertions(data: Any, exprs: list[str]) -> list[str]:
             expected = json.loads(exp_raw)
         except json.JSONDecodeError:
             expected = exp_raw
-        if (op == "=" and actual != expected) or (op == "!=" and actual == expected) or (op == "~=" and str(expected) not in str(actual)) or (op == ">=" and (not isinstance(actual, (int, float)) or not isinstance(expected, (int, float)) or actual < expected)):
+        if (op == "=" and actual != expected) or (op == "!=" and actual == expected) or (op == "~=" and str(expected) not in str(actual)) or (op == ">=" and (isinstance(actual, bool) or not isinstance(actual, (int, float)) or not isinstance(expected, (int, float)) or actual < expected)):
             failures.append(f"{expr}: got {actual!r}")
     return failures
 
@@ -317,8 +317,7 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
     evidence.mkdir(parents=True, exist_ok=True)
     sock_path, sock_cleanup_dir = scratch / "sock/proxy.sock", ""
     if len(str(sock_path)) > 92:
-        sd = Path(f"/tmp/oap-v-{hashlib.sha256(str(run_dir).encode()).hexdigest()[:10]}")
-        sd.mkdir(parents=True, exist_ok=True)
+        sd = Path(tempfile.mkdtemp(prefix="oap-v-", dir="/tmp"))
         sock_path, sock_cleanup_dir = sd / "p.sock", str(sd)
     repo_a, repo_b = scratch / "repos/demo-repo", scratch / "repos/demo-repo-b"
     init_fixture_repo(repo_a, {"app.txt": ("v0\n", 0o600), "scripts/test-fast": ("#!/bin/sh\ngrep -qx 'v2' app.txt || { echo 'FAIL: expected v2'; exit 1; }\necho 'PASS'\n", 0o700)})
@@ -440,10 +439,14 @@ def finalize_check(run_dir: Path, state: dict[str, Any], raw_s: bytes, failures:
     for spec in getattr(args, "file_not_contains", None) or []:
         fp, needle = spec.split("=", 1)
         p = Path(expand_tokens(fp, state))
-        if p.is_file() and expand_tokens(needle, state) in p.read_text(encoding="utf-8", errors="replace"):
+        if not p.is_file():
+            failures.append(f"file {fp} does not exist")
+        elif expand_tokens(needle, state) in p.read_text(encoding="utf-8", errors="replace"):
             failures.append(f"file {fp} leaked forbidden text")
     if getattr(args, "assert_no_secret_in_db", None):
         nb = args.assert_no_secret_in_db.encode("utf-8")
+        if not (Path(state["state_dir"]) / "oap.db").is_file():
+            failures.append("oap.db does not exist")
         for db in ("oap.db", "oap.db-wal", "oap.db-shm"):
             p = Path(state["state_dir"]) / db
             if p.is_file() and nb in p.read_bytes():
