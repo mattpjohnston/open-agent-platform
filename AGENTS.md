@@ -44,7 +44,7 @@ Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [
 
 ## Verification workflow
 
-Use `.agents/skills/verify-open-agent-platform/SKILL.md` to verify user-facing CLI, proxy/MCP, craft, fleet, benchmark, or cockpit UI changes end to end against a local server and fake model backend.
+Use `.agents/skills/verify-open-agent-platform/SKILL.md` to verify user-facing CLI, proxy/MCP, craft, fleet, benchmark, or cockpit UI changes end to end against a local server and fake model backend. Run it before you open the PR. If the change makes any of its steps wrong, update them in the same PR.
 
 ```bash
 ./scripts/install-hooks   # one-time local hook install (.githooks)
