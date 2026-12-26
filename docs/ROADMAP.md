@@ -24,7 +24,7 @@ This roadmap tracks Open Agent Platform (`oap`) from its shipped M1–M13 govern
 
 ## Active sequence (`v0.7.0` through `v1.0.0`)
 
-Work is sequenced into focused, evidence-gated waves to deliver a complete, calm, zero-telemetry replacement for T3 Code, Amp, and Grok Build—starting with self-hosted multi-harness daily driving (`agy`, `claude`, `codex`, `pi`, `opencode`, `native`) across desktop, iPad, and phone, then expanding into Amp-grade authoring workflows and self-hosted/hosted Enterprise Cloud Agents (Orbs).
+Work is sequenced into focused, evidence-gated waves to deliver a complete, calm replacement for T3 Code, Amp, and Grok Build—starting with self-hosted multi-harness daily driving (`agy`, `claude`, `codex`, `pi`, `opencode`, `native`) across desktop, iPad, and phone, then expanding into Amp-grade authoring workflows and self-hosted/hosted Enterprise Cloud Agents (Orbs).
 
 ### Wave 1 — M10.1 & M10.2 (`v0.7.0`): Native Harness v2, First-Class `agy`/`opencode`, and T3-Replacement Cockpit & Desktop v2
 
@@ -33,7 +33,7 @@ Work is sequenced into focused, evidence-gated waves to deliver a complete, calm
    - Wire rolling Anthropic cache breakpoints + live in-bash `max_tokens: 0` economic keepalive, `view_image` + `view_media`, LLM split-turn compaction + frontier 413 overflow fallback, once-per-turn live `[oap]` meter, `PromptCacheFanout`, and first-class `agy` (`agy acp --process-per-session`) & `opencode` (`opencode acp`) adapters.
 2. **Solid 2.0 Cockpit v2, iPad/Phone PWA, & `apps/desktop` Tauri 2 v2 (`#121`):**
    - Server single-encode SSE fan-out + cross-client `serverRequest/resolved` dismissal; Solid 2.0 10ms `batch()`, 45s keepalive + `visibilitychange` instant resync, LRU instant thread switching, per-session draft store.
-   - `Cmd/Ctrl+K` Command Palette, inline `Ctrl+S` Model/Harness/Effort/Billing/Pace selector, `Enter` Steer vs `Cmd/Ctrl+Enter` Queue editable chips + `Esc Esc` interrupt, inline `1`–`9` quick approval answers, `Shift+Tab` `Build`/`Plan`, `Shift`-click multi-harness fan-out into `Benchmarks`, `DiffWorkspace` v2 (worker-pool syntax diffs, live comment relocation, `--diff-merges=remerge` turn-only diffs, blue-dot smart ordering, host-verified `Restack`, Vim nav), and dedicated desktop/iPad/phone responsive layouts + `pair-wasm` remote onboarding.
+   - `Cmd/Ctrl+K` Command Palette, inline `Ctrl+S` Model/Harness/Effort/Billing/Pace selector, `Enter` Steer vs `Cmd/Ctrl+Enter` Queue editable chips + `Esc Esc` interrupt, sticky request-bound `1`–`9` approval shortcuts (retiring resolved keys across clients) with consequence-scaled gate evidence (diff summary, verification state, and caveats), `Shift+Tab` `Build`/`Plan`, `Shift`-click multi-harness fan-out into a joint-evaluation `Benchmarks` comparison workbench (aligned shared-scale tracks for wall time, verified checks, diff footprint, cache-hit ratio, and Pace impact), `DiffWorkspace` v2 (worker-pool syntax diffs, live comment relocation, `--diff-merges=remerge` turn-only diffs, blue-dot smart ordering, host-verified `Restack`, Vim nav), and dedicated desktop/iPad/phone responsive layouts + `pair-wasm` remote onboarding.
    - Thin Tauri 2 shell v2 (`apps/desktop/`): native macOS App Menu bar + accelerators, SSE + Dock badge + clickable notifications, `oap://` deep links, `window-state.json`, active-run quit guard, shared local daemon attach, opt-in `powerSaveBlocker`, `< 40 MB` bundle gate.
 
 ### Wave 2 — M11.1 & M11.2 (`v0.8.0`): Guidance, Checks, Memory, Toolboxes, Portals, & Artifacts
@@ -64,4 +64,4 @@ All milestones preserve `AGENTS.md` invariants.
 - Host-owned credentials and host-extracted diffs; runner-enforced verification isolation (`--network none` on Docker) with monotonic base-branch `.oap.yaml`.
 - Unlimited Craft Mode inference strictly preempting Chore jobs (`craft > chore`).
 - Outbound-only workers binding zero inbound ports; repository `.mcp.json` ignored and failing closed.
-- Zero default phone-home telemetry, zero retired names, zero real secrets in repos/logs/fixtures, and deterministic CI without paid cloud APIs.
+- Zero source/credential exfiltration in telemetry, zero retired names, zero real secrets in repos/logs/fixtures, and deterministic CI without paid cloud APIs.
