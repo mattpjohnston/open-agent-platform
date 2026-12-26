@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -121,13 +122,21 @@ func listenRestartable(t *testing.T) net.Listener {
 	return listenOn(t, "127.0.0.1:0")
 }
 
+// listenOn retries while the address is in use. When another test starts a subprocess, the new
+// process holds a copy of the closed listener for a few milliseconds, until it runs its program.
 func listenOn(t *testing.T, addr string) net.Listener {
 	t.Helper()
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", addr)
-	if err != nil {
-		t.Fatalf("listen on %s: %v", addr, err)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", addr)
+		if err == nil {
+			return ln
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			t.Fatalf("listen on %s: %v", addr, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	return ln
 }
 
 func TestWorkerLeaseSurvivesServerRestartWithoutDuplicateOrLostEvents(t *testing.T) {

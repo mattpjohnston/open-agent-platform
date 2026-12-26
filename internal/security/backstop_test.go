@@ -447,10 +447,11 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 	if raceEnabled {
 		// Race instrumentation adds ~10-16x overhead on byte scans; the strict 7-run <50ms SLA
 		// runs in the dedicated non-race gate. Inputs are timed one at a time so they don't slow
-		// each other down, then scanned together to check for data races.
+		// each other down, then scanned together below.
 		runs = 1
 		budget = 1500 * time.Millisecond
 	}
+	var oneAtATime time.Duration
 	for _, tc := range adversarialInputs {
 		t.Run(tc.name, func(t *testing.T) {
 			durations := make([]time.Duration, 0, runs)
@@ -459,6 +460,7 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 				matches := backstop.Scan(tc.buf)
 				elapsed := time.Since(start)
 				durations = append(durations, elapsed)
+				oneAtATime += elapsed
 				if tc.wantFind && len(matches) == 0 {
 					t.Fatalf("expected match at tail of 1 MB input %s", tc.name)
 				}
@@ -479,6 +481,9 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 		})
 	}
 	if raceEnabled {
+		// Scanning everything at once checks for data races. It should also take no longer than one
+		// scan after another, so a shared lock or other slowdown between scans still fails here.
+		start := time.Now()
 		var wg sync.WaitGroup
 		for _, tc := range adversarialInputs {
 			wg.Go(func() {
@@ -488,6 +493,9 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 			})
 		}
 		wg.Wait()
+		if elapsed := time.Since(start); elapsed >= oneAtATime+budget {
+			t.Errorf("concurrent scans took %s; one at a time took %s", elapsed, oneAtATime)
+		}
 	}
 }
 

@@ -508,13 +508,6 @@ func TestM13WorkerGracefulSIGTERMDrainIdleAndActiveAndTimeout(t *testing.T) {
 		t.Fatalf("expected active run to finish as succeeded during SIGTERM drain, got %d %s", c, b)
 	}
 
-	// The server rejects a duplicate worker ID until it has cleaned up the old connection, and each
-	// rejection doubles the reconnect delay, so wait for that cleanup before restarting the worker.
-	m13WaitFor(t, 5*time.Second, "old wrk-active-sig connection removed", func() bool {
-		c, _, b := m13HTTPJSON(t, ts.Client(), http.MethodGet, ts.URL+"/api/v1/workers", opTok, nil)
-		return c == http.StatusOK && !strings.Contains(string(b), `"wrk-active-sig"`)
-	})
-
 	// Reconnecting same worker ID after local SIGTERM drain comes back online (not stuck draining!).
 	freshExec := &m13BlockingExecutor{started: make(chan *m13BlockingJob, 2)}
 	freshWorker, err := control.NewWorker(control.WorkerConfig{
@@ -538,6 +531,13 @@ func TestM13WorkerGracefulSIGTERMDrainIdleAndActiveAndTimeout(t *testing.T) {
 			t.Errorf("freshWorker exit: %v", err)
 		}
 	}()
+	// The server rejects the restarted worker as a duplicate until it has cleaned up the old draining
+	// connection, and each rejection doubles the retry delay. Time that cleanup separately, so a slow
+	// one doesn't use up the restarted worker's own five seconds.
+	m13WaitFor(t, 5*time.Second, "draining wrk-active-sig connection removed", func() bool {
+		c, _, b := m13HTTPJSON(t, ts.Client(), http.MethodGet, ts.URL+"/api/v1/workers", opTok, nil)
+		return c == http.StatusOK && !strings.Contains(string(b), `"draining":true`)
+	})
 	// The queued second job should now be dispatched immediately to the restarted worker!
 	select {
 	case j := <-freshExec.started:
