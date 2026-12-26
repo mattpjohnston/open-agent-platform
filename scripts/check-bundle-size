@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 #   JS gzip:  75,948 B  (ceiling: 84,000 B, ~10% headroom)
 #   CSS gzip:  6,078 B  (ceiling:  8,000 B)
 #   Total:    82,026 B  (ceiling: 92,000 B, ~12% headroom)
-# Raised 2026-12-26 from 76,000 (JS) and 84,000 (total): #129 left 52 B of JS headroom, and
-# nearly all of the bundle is the cockpit's own code.
+# Raised 2026-12-26 from 76,000 (JS) and 84,000 (total): #129 put JS 81 B over and #133 trimmed it to
+# 52 B under. Nearly all of the bundle is the cockpit's own code.
 python3 - <<'PY'
 import gzip
 import pathlib
