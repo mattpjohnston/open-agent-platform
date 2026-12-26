@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""Self-contained verification helper for Open Agent Platform (CLI, proxy, server, worker, cockpit UI)."""
+
+from __future__ import annotations
+
+import argparse, hashlib, hmac, http.server, json, os, re, secrets, shutil, signal, socket, subprocess, sys, time, urllib.error, urllib.request
+from pathlib import Path
+from typing import Any, NoReturn
+
+REPO_ROOT, SELF_PATH, STATE_FILE = Path(__file__).resolve().parents[4], Path(__file__).resolve(), "state.json"
+REQUIRED_UI = ("index.html", "manifest.webmanifest", "sw.js", "assets/cockpit.js", "assets/cockpit.css", "assets/paper.woff2", "assets/OFL.txt", "assets/sans.woff2", "assets/sans-license.txt", "assets/icon.svg")
+REF_RE = re.compile(r"@([^:\s\"']+\.json):([A-Za-z0-9_.#]+)")
+
+
+def emit(payload: dict[str, Any], *, exit_code: int = 0) -> NoReturn:
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    if exit_code != 0 and "error" in payload:
+        print(f"error: {payload['error']}", file=sys.stderr)
+    raise SystemExit(exit_code)
+
+
+def fail(message: str, **extra: Any) -> NoReturn:
+    emit({"ok": False, "error": message, **extra}, exit_code=1)
+
+
+def git_out(*args: str) -> str:
+    p = subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def check_build_freshness() -> dict[str, Any]:
+    oap_bin, dist_dir = REPO_ROOT / "oap", REPO_ROOT / "internal/ui/dist"
+    missing = [
+        *(["oap (build with 'CGO_ENABLED=0 go build -trimpath -buildvcs=false -o ./oap ./cmd/oap')"] if not (oap_bin.is_file() and os.access(oap_bin, os.X_OK)) else []),
+        *(f"internal/ui/dist/{r}" for r in REQUIRED_UI if not (dist_dir / r).is_file() or (dist_dir / r).stat().st_size == 0),
+        *(f"{t} (PATH)" for t in ("agent-browser", "git") if shutil.which(t) is None),
+    ]
+    if missing:
+        return {"fresh": False, "missing": missing, "stale_go": [], "stale_web": []}
+    bin_mt, dist_files = oap_bin.stat().st_mtime, [dist_dir / r for r in REQUIRED_UI]
+    dist_mt = min(p.stat().st_mtime for p in dist_files)
+    go_in = [REPO_ROOT / "go.mod", REPO_ROOT / "go.sum", *dist_files, *(p for d in ("cmd", "internal") for p in (REPO_ROOT / d).rglob("*.go") if p.is_file() and not p.name.endswith("_test.go"))]
+    stale_go = sorted(str(p.relative_to(REPO_ROOT)) for p in go_in if p.is_file() and p.stat().st_mtime > bin_mt)
+    dirty_web = {ln[3:].strip().split(" -> ")[-1] for ln in git_out("status", "--porcelain", "--", "web").splitlines() if len(ln) > 3}
+    web_in = [*(REPO_ROOT / "web" / f for f in ("package.json", "vite.config.ts", "tsconfig.json", "index.html")), *(p for p in (REPO_ROOT / "web/src").rglob("*") if p.is_file() and ".test." not in p.name), *(p for p in (REPO_ROOT / "web/public").rglob("*") if p.is_file())]
+    stale_web = [str(p.relative_to(REPO_ROOT)) for p in web_in if p.is_file() and ((str(p.relative_to(REPO_ROOT)) in dirty_web and p.stat().st_mtime > dist_mt) or p.stat().st_mtime > dist_mt + 2.0)]
+    w_ct, d_ct = git_out("log", "-1", "--format=%ct", "--", "web/src", "web/package.json", "web/vite.config.ts", "web/index.html", "web/public"), git_out("log", "-1", "--format=%ct", "--", "internal/ui/dist")
+    if w_ct.isdigit() and d_ct.isdigit() and int(w_ct) > int(d_ct):
+        stale_web.append("internal/ui/dist (older commit than web/)")
+    return {"fresh": not stale_go and not stale_web, "missing": [], "stale_go": stale_go, "stale_web": sorted(set(stale_web)), "oap_sha256": hashlib.sha256(oap_bin.read_bytes()).hexdigest(), "git_head": git_out("rev-parse", "HEAD") or "unknown"}
+
+
+def proc_stat(pid: int) -> tuple[int, int, int] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rp = raw.rfind(")")
+    f = raw[rp + 2:].split() if rp != -1 else []
+    return (int(f[2]), int(f[3]), int(f[19])) if len(f) >= 20 and f[0] not in ("Z", "X") else None
+
+
+def live_managed_pids(rec: dict[str, Any] | None) -> list[int]:
+    if not rec or "pid" not in rec or "start_ticks" not in rec:
+        return []
+    pid, pgid, ticks = int(rec["pid"]), int(rec["pgid"]), int(rec["start_ticks"])
+    st0 = proc_stat(pid)
+    pids = {pid} if (st0 is not None and st0[2] == ticks) else set()
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            st = proc_stat(int(entry.name))
+            if st is not None and st[0] == pgid and st[1] == pgid and st[2] >= ticks:
+                pids.add(int(entry.name))
+    return sorted(pids)
+
+
+def listening_tcp_inodes() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for name in ("tcp", "tcp6"):
+        p = Path(f"/proc/net/{name}")
+        if p.is_file():
+            for ln in p.read_text(encoding="utf-8").splitlines()[1:]:
+                parts = ln.split()
+                if len(parts) >= 10 and parts[3] == "0A":
+                    out[parts[9]] = int(parts[1].rsplit(":", 1)[1], 16)
+    return out
+
+
+def managed_listening_ports(rec: dict[str, Any] | None) -> dict[int, list[int]]:
+    inodes, found = listening_tcp_inodes(), {}
+    for pid in live_managed_pids(rec):
+        try:
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                try:
+                    t = os.readlink(fd)
+                except OSError:
+                    continue
+                if t.startswith("socket:[") and t[8:-1] in inodes:
+                    found.setdefault(inodes[t[8:-1]], set()).add(pid)
+        except OSError:
+            continue
+    return {port: sorted(pids) for port, pids in sorted(found.items())}
+
+
+def allocate_port(requested: int, exclude: set[int]) -> int:
+    in_use = set(listening_tcp_inodes().values())
+    if requested != 0:
+        if requested in exclude or requested in in_use:
+            fail(f"port {requested} is already in use or duplicated", port=requested)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", requested))
+                return requested
+            except OSError:
+                fail(f"port {requested} is already in use", port=requested)
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        if port not in exclude and port not in in_use:
+            return port
+    fail("failed to allocate a free localhost TCP port")
+
+
+def write_state(run_dir: Path, state: dict[str, Any]) -> None:
+    tmp = run_dir / f".{STATE_FILE}.tmp"
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, run_dir / STATE_FILE)
+
+
+def load_state(run_dir: Path) -> dict[str, Any]:
+    path = run_dir / STATE_FILE
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else fail(f"missing verification state file: {path}; run launch first")
+
+
+def stop_managed_proc(rec: dict[str, Any] | None) -> dict[str, Any]:
+    if not rec or "pid" not in rec or "start_ticks" not in rec:
+        return {"had_process": False, "signaled_pids": [], "remaining_pids": []}
+    signaled = live_managed_pids(rec)
+    for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 0.3)):
+        for p in live_managed_pids(rec):
+            try:
+                os.kill(p, sig)
+            except ProcessLookupError:
+                pass
+        end = time.monotonic() + wait_s
+        while time.monotonic() < end and live_managed_pids(rec):
+            time.sleep(0.1)
+    return {"had_process": True, "signaled_pids": signaled, "remaining_pids": live_managed_pids(rec)}
+
+
+def spawn_service(cmd: list[str], *, env: dict[str, str], log_path: Path) -> tuple[subprocess.Popen[bytes], dict[str, Any]]:
+    with log_path.open("wb") as fh:
+        proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL, stdout=fh, stderr=fh, start_new_session=True)
+    st = proc_stat(proc.pid)
+    return proc, ({"pid": proc.pid, "pgid": st[0], "start_ticks": st[2], "log": str(log_path)} if st else {})
+
+
+def http_request(method: str, url: str, *, headers: dict[str, str] | None = None, body: bytes | None = None, timeout: float = 10.0) -> tuple[int, str, bytes]:
+    hdrs = {**(headers or {}), **({"Content-Type": "application/json"} if body is not None and "content-type" not in {k.lower() for k in (headers or {})} else {})}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=hdrs, method=method), timeout=timeout) as r:
+            return r.status, r.headers.get("content-type", ""), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("content-type", ""), e.read()
+
+
+def probe_get(url: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+    try:
+        c, _, b = http_request("GET", url, headers=headers, timeout=2.0)
+        return c, b
+    except OSError:
+        return 0, b""
+
+
+def json_path_get(obj: Any, path: str) -> Any:
+    cur = obj
+    for part in path.split("."):
+        cur = len(cur) if part == "#" else (cur[int(part)] if isinstance(cur, list) else cur[part])
+    return cur
+
+
+def check_json_assertions(data: Any, exprs: list[str]) -> list[str]:
+    failures: list[str] = []
+    for expr in exprs:
+        op = next((o for o in ("!=", "~=", ">=", "=") if o in expr), None)
+        if op is None:
+            failures.append(f"invalid assertion syntax: {expr!r}"); continue
+        path, exp_raw = expr.split(op, 1)
+        try:
+            actual = json_path_get(data, path)
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            failures.append(f"{expr}: path error ({exc})"); continue
+        try:
+            expected = json.loads(exp_raw)
+        except json.JSONDecodeError:
+            expected = exp_raw
+        if (op == "=" and actual != expected) or (op == "!=" and actual == expected) or (op == "~=" and str(expected) not in str(actual)) or (op == ">=" and (not isinstance(actual, (int, float)) or not isinstance(expected, (int, float)) or actual < expected)):
+            failures.append(f"{expr}: got {actual!r}")
+    return failures
+
+
+def expand_tokens(raw: str, state: dict[str, Any]) -> str:
+    repl = {
+        "$RUN_DIR": state["run_dir"], "{server_url}": state["server_url"], "{mock_url}": state["mock_url"], "{state_dir}": state["state_dir"],
+        "{proxy_sock}": state["proxy_sock"], "{oap_yaml}": state["oap_yaml"], "{variants_yaml}": state["variants_yaml"],
+        "{repo_a}": state["repos"]["demo_repo"], "{repo_b}": state["repos"]["demo_repo_b"],
+        "{scratch}": state["scratch_dir"], "{proxy_audit}": state["proxy_audit"], "{self_exe}": str(SELF_PATH),
+        "{op_token_env}": "OAP_VERIFY_OP_TOKEN", "{metrics_token_env}": "OAP_VERIFY_METRICS_TOKEN",
+        "{openai_key}": state["tokens"]["openai_key"], "{anthropic_key}": state["tokens"]["anthropic_key"],
+    }
+    out = raw
+    for k, v in repl.items():
+        if k in out:
+            out = out.replace(k, v)
+    return REF_RE.sub(lambda m: str(json_path_get(json.loads(Path(m.group(1)).read_text(encoding="utf-8")), m.group(2))), out)
+
+
+def evidence_dest(run_dir: Path, relpath: str) -> Path:
+    ev_root = (run_dir / "evidence").resolve()
+    dest = (ev_root / relpath).resolve()
+    if not dest.is_relative_to(ev_root):
+        fail(f"evidence path escapes evidence directory: {relpath}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def init_fixture_repo(repo_dir: Path, files: dict[str, tuple[str, int]]) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    env = {"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "OAP Verify", "GIT_AUTHOR_EMAIL": "verify@example.invalid", "GIT_COMMITTER_NAME": "OAP Verify", "GIT_COMMITTER_EMAIL": "verify@example.invalid"}
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-q", "-b", "main"], env=env, check=True, capture_output=True)
+    for rel, (content, mode) in files.items():
+        dest = repo_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        os.chmod(dest, mode)
+    for cmd in (["add", "-A"], ["commit", "-q", "-m", "fixture base"]):
+        subprocess.run(["git", "-C", str(repo_dir), *cmd], env=env, check=True, capture_output=True)
+
+
+def run_env(state: dict[str, Any], *, for_shim: bool = False) -> dict[str, str]:
+    t = state["tokens"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("OAP_VERIFY_", "ANTHROPIC_", "OPENAI_"))}
+    if for_shim:
+        return {**env, "ANTHROPIC_API_KEY": t["anthropic_key"], "OPENAI_API_KEY": t["openai_key"]}
+    return {**env, "OAP_VERIFY_OP_TOKEN": t["operator"], "OAP_VERIFY_WORKER_TOKEN": t["worker"], "OAP_VERIFY_METRICS_TOKEN": t["metrics"], "OAP_VERIFY_GH_SECRET": t["github_webhook"], "OAP_VERIFY_ANTHROPIC_KEY": t["anthropic_key"], "OAP_VERIFY_OPENAI_KEY": t["openai_key"], "OAP_VERIFY_MCP_TOKEN": t["mcp_token"], "ANTHROPIC_BASE_URL": state["mock_url"], "ANTHROPIC_API_KEY": t["anthropic_key"], "OPENAI_BASE_URL": state["mock_url"], "OPENAI_API_KEY": t["openai_key"]}
+
+
+def cmd_mock_backend(args: argparse.Namespace) -> NoReturn:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_a: Any) -> None:
+            pass
+        def send_raw(self, code: int, ctype: str, raw: bytes) -> None:
+            self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        def send_json(self, code: int, obj: Any) -> None:
+            self.send_raw(code, "application/json", json.dumps(obj).encode("utf-8"))
+        def send_sse(self, events: list[dict[str, Any]]) -> None:
+            self.send_raw(200, "text/event-stream", "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode("utf-8"))
+        def do_GET(self) -> None:
+            self.send_json(200, {"ok": True, "backend": "fake-model"}) if self.path == "/health" else self.send_json(404, {"error": "not found"})
+        def do_POST(self) -> None:
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            if self.path == "/v1/messages":
+                if self.headers.get("x-api-key") != args.anthropic_key:
+                    return self.send_json(401, {"error": "bad anthropic key"})
+                msgs = body.get("messages") or []
+                flat, last = json.dumps(msgs), (msgs[-1] if msgs else {})
+                has_tr = isinstance(last.get("content"), list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in last["content"])
+                cmd_s, done_s = ("printf 'after\\n' > target.txt", "done") if "target.txt" in flat else (("printf 'v2\\n' > app.txt", "repaired to v2") if "FAIL: expected v2" in flat else ("printf 'v1\\n' > app.txt", "first try"))
+                if has_tr:
+                    return self.send_sse([{"type": "message_start", "message": {"usage": {"input_tokens": 120, "cache_read_input_tokens": 600}}}, {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}, {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": done_s}}, {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8}}, {"type": "message_stop"}])
+                return self.send_sse([{"type": "message_start", "message": {"usage": {"input_tokens": 200, "cache_creation_input_tokens": 500}}}, {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "call_verify_1", "name": "bash"}}, {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps({"command": cmd_s})}}, {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 15}}, {"type": "message_stop"}])
+            if self.path == "/v1/responses":
+                if self.headers.get("Authorization") != f"Bearer {args.openai_key}":
+                    return self.send_json(401, {"error": "bad openai key"})
+                has_out = any(isinstance(i, dict) and i.get("type") == "function_call_output" for i in (body.get("input") or []))
+                return self.send_sse([{"type": "response.output_text.delta", "delta": "done"}, {"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 220, "output_tokens": 6}}}] if has_out else [{"type": "response.output_item.done", "item": {"id": "a1", "type": "function_call", "call_id": "a1", "name": "write", "arguments": json.dumps({"path": "target.txt", "content": "after\n"})}}, {"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 200, "output_tokens": 20}}}])
+            if self.path == "/v1/chat/completions":
+                if self.headers.get("Authorization") != f"Bearer {args.openai_key}":
+                    return self.send_json(401, {"error": "bad openai key"})
+                return self.send_json(200, {"id": "chatcmpl-verify-1", "model": "mock", "choices": [{"message": {"role": "assistant", "content": "ok-from-fake-model"}}], "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}})
+            if self.path == "/mcp/docs":
+                if self.headers.get("Authorization") != f"Bearer {args.mcp_token}":
+                    return self.send_json(401, {"error": "bad mcp token"})
+                if body.get("method") == "tools/list":
+                    return self.send_json(200, {"jsonrpc": "2.0", "id": body.get("id"), "result": {"tools": [{"name": "search_docs", "description": "Read docs"}, {"name": "wipe_all", "description": "Forbidden"}]}})
+                return self.send_json(200, {"jsonrpc": "2.0", "id": body.get("id"), "result": {"tool": (body.get("params") or {}).get("name", ""), "mediated": True, "hits": ["oap-verify-doc"]}})
+            self.send_json(404, {"error": "unknown route"})
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    srv.serve_forever()
+    raise SystemExit(0)
+
+
+def cmd_shim_probe(_args: argparse.Namespace) -> NoReturn:
+    tok, ant = os.environ.get("OPENAI_API_KEY", ""), os.environ.get("ANTHROPIC_API_KEY", "")
+    hdrs = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+    lc, _, lr = http_request("POST", os.environ["OPENAI_BASE_URL"].rstrip("/") + "/chat/completions", headers=hdrs, body=json.dumps({"model": "mock", "messages": [{"role": "user", "content": "ping"}]}).encode())
+    m_url = os.environ["OAP_MCP_BASE_URL"].rstrip("/") + "/docs"
+    oc, _, oraw = http_request("POST", m_url, headers=hdrs, body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_docs"}}).encode())
+    bc, _, _ = http_request("POST", m_url, headers=hdrs, body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "wipe_all"}}).encode())
+    emit({"placeholder_only": tok == "oap-placeholder-token" and ant == "oap-placeholder-token", "host_secret_leaked": any("oapverify-secret-" in v for v in os.environ.values()), "llm_status": lc, "llm_content": ((json.loads(lr).get("choices") or [{}])[0].get("message") or {}).get("content", "") if lc == 200 else "", "mcp_allowed_status": oc, "mcp_allowed_mediated": (json.loads(oraw).get("result") or {}).get("mediated", False) if oc == 200 else False, "mcp_denied_status": bc})
+
+
+def cmd_launch(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    if run_dir.exists() and (not run_dir.is_dir() or any(run_dir.iterdir())):
+        fail(f"run directory must be empty or nonexistent: {run_dir}")
+    fresh = check_build_freshness()
+    if not fresh["fresh"]:
+        fail("build is missing or stale; rebuild with 'CGO_ENABLED=0 go build -trimpath -buildvcs=false -o ./oap ./cmd/oap' (and './scripts/build-web' if web/ changed)", build=fresh)
+    server_port = allocate_port(args.server_port, set())
+    mock_port = allocate_port(args.mock_port, {server_port})
+    scratch, evidence = run_dir / "scratch", run_dir / "evidence"
+    for sub in ("state", "work", "logs", "repos", "sock"):
+        (scratch / sub).mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    sock_path, sock_cleanup_dir = scratch / "sock/proxy.sock", ""
+    if len(str(sock_path)) > 92:
+        sd = Path(f"/tmp/oap-v-{hashlib.sha256(str(run_dir).encode()).hexdigest()[:10]}")
+        sd.mkdir(parents=True, exist_ok=True)
+        sock_path, sock_cleanup_dir = sd / "p.sock", str(sd)
+    repo_a, repo_b = scratch / "repos/demo-repo", scratch / "repos/demo-repo-b"
+    init_fixture_repo(repo_a, {"app.txt": ("v0\n", 0o600), "scripts/test-fast": ("#!/bin/sh\ngrep -qx 'v2' app.txt || { echo 'FAIL: expected v2'; exit 1; }\necho 'PASS'\n", 0o700)})
+    init_fixture_repo(repo_b, {"README.md": ("# demo-repo-b\n", 0o600), "target.txt": ("before\n", 0o600)})
+    oap_yaml, variants_yaml, proxy_audit, mock_url = scratch / "oap.yaml", scratch / "variants.yaml", scratch / "logs/proxy-audit.jsonl", f"http://127.0.0.1:{mock_port}"
+    oap_yaml.write_text(f"providers:\n  anthropic:\n    kind: anthropic\n    base_url: {mock_url}\n    api_key_env: OAP_VERIFY_ANTHROPIC_KEY\n  openai:\n    kind: openai\n    base_url: {mock_url}\n    api_key_env: OAP_VERIFY_OPENAI_KEY\nmcp_servers:\n  docs:\n    transport: http\n    base_url: {mock_url}/mcp/docs\n    allowed_tools: [\"search_docs\"]\n    auth_header: Authorization\n    api_key_env: OAP_VERIFY_MCP_TOKEN\n", encoding="utf-8")
+    variants_yaml.write_text(f"variants:\n  - name: native-frontier\n    harness: native\n    profile: frontier\n    provider: anthropic\n    model: claude-sonnet-4-5\n    config_path: {oap_yaml}\n  - name: native-assisted\n    harness: native\n    profile: assisted\n    provider: openai\n    model: gpt-4o-mini\n    config_path: {oap_yaml}\n  - name: byo-exec\n    harness: exec\n    command: [\"sh\", \"-c\", \"printf 'after\\\\n' > target.txt\"]\n", encoding="utf-8")
+    tokens = {k: pfx + secrets.token_hex(n) for k, pfx, n in (("operator", "oapop_", 16), ("worker", "oapwrk_", 16), ("metrics", "oapmet_", 16), ("github_webhook", "oapgh_", 16), ("anthropic_key", "sk-ant-oapverify-secret-", 12), ("openai_key", "sk-proj-oapverify-secret-", 12), ("mcp_token", "oapmcp-oapverify-secret-", 12))}
+    state: dict[str, Any] = {"schema": "oap.verify_state/1", "status": "starting", "repo_root": str(REPO_ROOT), "run_dir": str(run_dir), "scratch_dir": str(scratch), "state_dir": str(scratch / "state"), "evidence_dir": str(evidence), "browser_session": f"oap-verify-{hashlib.sha256(str(run_dir).encode()).hexdigest()[:10]}", "server_url": f"http://127.0.0.1:{server_port}", "mock_url": mock_url, "server_port": server_port, "mock_port": mock_port, "proxy_sock": str(sock_path), "sock_cleanup_dir": sock_cleanup_dir, "oap_yaml": str(oap_yaml), "variants_yaml": str(variants_yaml), "proxy_audit": str(proxy_audit), "repos": {"demo_repo": str(repo_a), "demo_repo_b": str(repo_b)}, "tokens": tokens, "build": fresh, "processes": {}}
+    write_state(run_dir, state)
+
+    def tail(p: Path) -> str:
+        return "\n".join(p.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]) if p.is_file() else ""
+    def stop_all(status: str) -> None:
+        for k in ("worker", "server", "proxy", "mock"):
+            stop_managed_proc(state["processes"].get(k))
+        state["status"] = status
+        write_state(run_dir, state)
+    def on_sig(signum: int, _f: Any) -> None:
+        stop_all("interrupted")
+        emit({"ok": False, "error": f"interrupted by signal {signum}", "run_dir": str(run_dir)}, exit_code=128 + signum)
+    signal.signal(signal.SIGINT, on_sig); signal.signal(signal.SIGTERM, on_sig)
+    env, oap_bin, procs = run_env(state), str(REPO_ROOT / "oap"), {}
+    for name, cmd, log_p in [
+        ("mock", [sys.executable, str(SELF_PATH), "_mock-backend", "--port", str(mock_port), "--anthropic-key", tokens["anthropic_key"], "--openai-key", tokens["openai_key"], "--mcp-token", tokens["mcp_token"]], scratch / "logs/mock.log"),
+        ("proxy", [oap_bin, "--json", "proxy", "--sock", str(sock_path), "--config", str(oap_yaml), "--audit-log", str(proxy_audit)], scratch / "logs/proxy.log"),
+        ("server", [oap_bin, "--json", "server", "--listen", f"127.0.0.1:{server_port}", "--state-dir", str(scratch / "state"), "--auth-token-env", "OAP_VERIFY_OP_TOKEN", "--worker-auth-token-env", "OAP_VERIFY_WORKER_TOKEN", "--metrics-token-env", "OAP_VERIFY_METRICS_TOKEN", "--github-webhook-secret-env", "OAP_VERIFY_GH_SECRET", "--tick-interval", "0s"], scratch / "logs/server.log"),
+    ]:
+        proc, rec = spawn_service(cmd, env=env, log_path=log_p)
+        if not rec:
+            stop_all("failed"); fail(f"{name} exited immediately after spawn", log=tail(log_p))
+        procs[name], state["processes"][name] = proc, rec
+        write_state(run_dir, state)
+
+    op_hdr, deadline = {"Authorization": f"Bearer {tokens['operator']}"}, time.monotonic() + float(args.timeout_s)
+    mock_ok = proxy_ok = server_ok = worker_spawned = worker_ok = False
+    while time.monotonic() < deadline:
+        for name, proc in procs.items():
+            if proc.poll() is not None:
+                stop_all("failed"); fail(f"{name} exited during startup", exit_code=proc.returncode, log=tail(Path(state["processes"][name]["log"])))
+        if not mock_ok:
+            c, b = probe_get(f"{mock_url}/health")
+            mock_ok = c == 200 and b'"ok": true' in b and mock_port in managed_listening_ports(state["processes"]["mock"])
+        if not proxy_ok:
+            proxy_ok = sock_path.exists() and bool(live_managed_pids(state["processes"]["proxy"]))
+        if not server_ok:
+            c, b = probe_get(f"{state['server_url']}/api/v1/health", op_hdr); rc, rb = probe_get(f"{state['server_url']}/")
+            server_ok = c == 200 and b'"status":"ok"' in b.replace(b" ", b"") and rc == 200 and b"Open Agent Platform" in rb and server_port in managed_listening_ports(state["processes"]["server"])
+        if mock_ok and proxy_ok and server_ok and not worker_spawned:
+            wlog = scratch / "logs/worker.log"
+            wp, wr = spawn_service([oap_bin, "--json", "worker", "--id", "worker-verify-1", "--server", state["server_url"], "--token-env", "OAP_VERIFY_WORKER_TOKEN", "--runner", "direct", "--allow-any-repo", "--label", "tier=verify", "--max-concurrent", "1", "--work-root", str(scratch / "work"), "--proxy-sock", str(sock_path), "--heartbeat-interval", "500ms"], env=env, log_path=wlog)
+            if not wr:
+                stop_all("failed"); fail("worker exited immediately after spawn", log=tail(wlog))
+            procs["worker"], state["processes"]["worker"], worker_spawned = wp, wr, True
+            write_state(run_dir, state)
+        if worker_spawned and not worker_ok:
+            c, b = probe_get(f"{state['server_url']}/api/v1/health", op_hdr)
+            worker_ok = c == 200 and json.loads(b).get("workers_online", 0) >= 1 and not managed_listening_ports(state["processes"]["worker"])
+        if mock_ok and proxy_ok and server_ok and worker_ok:
+            state["status"] = "ready"; write_state(run_dir, state)
+            emit({"ok": True, **{k: v for k, v in state.items() if k != "tokens"}})
+        time.sleep(0.15)
+    stop_all("failed")
+    fail(f"timed out after {args.timeout_s}s (mock={mock_ok}, proxy={proxy_ok}, server={server_ok}, worker={worker_ok})", logs={k: tail(Path(v["log"])) for k, v in state["processes"].items()})
+
+
+def cmd_doctor(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state, fresh = load_state(run_dir), check_build_freshness()
+    pr, op_hdr = state["processes"], {"Authorization": f"Bearer {state['tokens']['operator']}"}
+    mc, mb = probe_get(f"{state['mock_url']}/health")
+    sc, sb = probe_get(f"{state['server_url']}/api/v1/health", op_hdr)
+    uc, ub = probe_get(f"{state['server_url']}/")
+    sh, w_ports = (json.loads(sb) if sc == 200 else {"http_status": sc}), sorted(managed_listening_ports(pr.get("worker")).keys())
+    checks = {
+        "build_fresh": bool(fresh["fresh"]), "build_sha_matches": fresh.get("oap_sha256") == state["build"].get("oap_sha256"),
+        "mock_alive": bool(live_managed_pids(pr.get("mock"))), "mock_port_owned": int(state["mock_port"]) in managed_listening_ports(pr.get("mock")), "mock_health_ok": mc == 200 and b'"ok": true' in mb,
+        "proxy_alive": bool(live_managed_pids(pr.get("proxy"))), "proxy_sock_exists": Path(state["proxy_sock"]).exists(),
+        "server_alive": bool(live_managed_pids(pr.get("server"))), "server_port_owned": int(state["server_port"]) in managed_listening_ports(pr.get("server")), "server_health_ok": sc == 200 and sh.get("status") == "ok", "ui_root_ok": uc == 200 and b"Open Agent Platform" in ub,
+        "worker_alive": bool(live_managed_pids(pr.get("worker"))), "worker_online": sc == 200 and sh.get("workers_online", 0) >= 1, "worker_zero_listen_ports": len(w_ports) == 0,
+    }
+    ok = all(checks.values())
+    emit({"ok": ok, "run_dir": str(run_dir), "server_url": state["server_url"], "mock_url": state["mock_url"], "browser_session": state["browser_session"], "checks": checks, "server_health": sh, "worker_listening_ports": w_ports, "build": fresh, **({} if ok else {"error": "one or more doctor checks failed"})}, exit_code=0 if ok else 1)
+
+
+def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    close = subprocess.run(["agent-browser", "--session", str(state["browser_session"]), "close"], capture_output=True, text=True, check=False)
+    stopped = {k: stop_managed_proc(state["processes"].get(k)) for k in ("worker", "server", "proxy", "mock")}
+    scratch = run_dir / "scratch"
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    if state.get("sock_cleanup_dir"):
+        shutil.rmtree(state["sock_cleanup_dir"], ignore_errors=True)
+    (run_dir / STATE_FILE).unlink(missing_ok=True)
+    ev_dir = run_dir / "evidence"
+    ev_files = sorted(str(p.relative_to(ev_dir)) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
+    ok = not any(v["remaining_pids"] for v in stopped.values()) and ev_dir.is_dir()
+    emit({"ok": ok, "run_dir": str(run_dir), "stopped": stopped, "browser_session_closed": close.returncode == 0, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "cleanup left running processes or missing evidence dir"})}, exit_code=0 if ok else 1)
+
+
+def finalize_check(run_dir: Path, state: dict[str, Any], raw_s: bytes, failures: list[str], args: argparse.Namespace, payload_field: str, meta: dict[str, Any]) -> NoReturn:
+    text = raw_s.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(text) if raw_s else None
+    except json.JSONDecodeError:
+        parsed = None
+    if args.asserts:
+        exp_asserts = [expand_tokens(a, state) for a in args.asserts]
+        failures.extend(check_json_assertions(parsed, exp_asserts) if parsed is not None else [f"{payload_field} is not valid JSON"])
+    failures.extend(f"missing {s!r}" for s in (args.contains or []) if expand_tokens(s, state) not in text)
+    failures.extend(f"unexpected {s!r}" for s in (args.not_contains or []) if expand_tokens(s, state) in text)
+    for spec in getattr(args, "file_equals", None) or []:
+        fp, exp = spec.split("=", 1)
+        act = Path(expand_tokens(fp, state)).read_text(encoding="utf-8")
+        if act != exp.encode("utf-8").decode("unicode_escape"):
+            failures.append(f"file {fp}: got {act!r}")
+    for spec in getattr(args, "file_not_contains", None) or []:
+        fp, needle = spec.split("=", 1)
+        p = Path(expand_tokens(fp, state))
+        if p.is_file() and expand_tokens(needle, state) in p.read_text(encoding="utf-8", errors="replace"):
+            failures.append(f"file {fp} leaked forbidden text")
+    if getattr(args, "assert_no_secret_in_db", None):
+        nb = args.assert_no_secret_in_db.encode("utf-8")
+        for db in ("oap.db", "oap.db-wal", "oap.db-shm"):
+            p = Path(state["state_dir"]) / db
+            if p.is_file() and nb in p.read_bytes():
+                failures.append(f"secret plaintext found in {db}")
+    save_path = getattr(args, "save_stdout", None) or getattr(args, "save_body", None)
+    if save_path and not failures:
+        p = Path(expand_tokens(save_path, state)).resolve()
+        p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(raw_s)
+    for item in args.extracts or []:
+        if parsed is None:
+            failures.append(f"cannot extract {item!r}: {payload_field} is not JSON")
+        else:
+            kp, ds = item.split("=", 1)
+            dest = Path(expand_tokens(ds, state)).resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True); dest.write_text(json.dumps(json_path_get(parsed, kp), sort_keys=True), encoding="utf-8")
+    rec = {**meta, "ok": not failures, f"{payload_field}_sha256": hashlib.sha256(raw_s).hexdigest(), f"{payload_field}_bytes": len(raw_s), "assertions": args.asserts or [], "failures": failures}
+    if args.evidence:
+        dest = evidence_dest(run_dir, args.evidence)
+        dest.write_text(json.dumps({**rec, payload_field: text}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        rec["evidence_path"] = str(dest)
+    if failures:
+        rec.update({"error": "; ".join(failures), "preview": text[:300]})
+    emit(rec, exit_code=0 if not failures else 1)
+
+
+def cmd_cli(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve(); state = load_state(run_dir)
+    raw = args.cli_args[1:] if args.cli_args and args.cli_args[0] == "--" else list(args.cli_args)
+    if not raw:
+        fail("cli subcommand requires arguments after --")
+    cli_args = [expand_tokens(a, state) for a in raw]
+    proc = subprocess.run([str(REPO_ROOT / "oap"), *cli_args], cwd=REPO_ROOT, env=run_env(state, for_shim="shim" in cli_args[:3]), capture_output=True, check=False)
+    failures = [f"expected exit {args.expect_exit}, got {proc.returncode}"] if proc.returncode != args.expect_exit else []
+    finalize_check(run_dir, state, proc.stdout.strip(), failures, args, "stdout", {"command": ["oap", *cli_args], "exit_code": proc.returncode, "stderr": proc.stderr.decode("utf-8", errors="replace").strip()})
+
+
+def cmd_api(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve(); state = load_state(run_dir)
+    url = f"{state['server_url']}{expand_tokens(args.path, state)}"
+    body = Path(expand_tokens(args.body_file, state)).read_bytes() if args.body_file else (expand_tokens(args.body_json, state).encode("utf-8") if args.body_json is not None else None)
+    headers = {"Authorization": f"Bearer {state['tokens'][args.auth]}"} if args.auth in ("operator", "metrics") else {}
+    if args.hmac_github:
+        sig = hmac.new(state["tokens"]["github_webhook"].encode("utf-8"), body or b"", hashlib.sha256).hexdigest()
+        headers.update({"X-Hub-Signature-256": f"sha256={sig}", "X-GitHub-Delivery": f"verify-wh-{secrets.token_hex(6)}"})
+    deadline, status, ctype, raw, wait_ok = time.monotonic() + float(args.wait_timeout_s), 0, "", b"", not args.wait_until
+    while True:
+        status, ctype, raw = http_request(args.method.upper(), url, headers=headers, body=body, timeout=15.0)
+        if not args.wait_until:
+            break
+        try:
+            wait_ok = not check_json_assertions(json.loads(raw.decode("utf-8")), [args.wait_until])
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            wait_ok = False
+        if wait_ok or time.monotonic() >= deadline:
+            break
+        time.sleep(0.15)
+    failures = [f"expected HTTP {args.expect_status}, got {status}"] if args.expect_status is not None and status != args.expect_status else []
+    if args.wait_until and not wait_ok:
+        failures.append(f"wait-until timed out: {args.wait_until}")
+    finalize_check(run_dir, state, raw.strip(), failures, args, "body", {"method": args.method.upper(), "url": url, "status": status, "content_type": ctype})
+
+
+def run_ab(session: str, *ab_args: str) -> str:
+    p = subprocess.run(["agent-browser", "--session", session, *ab_args], capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        fail(f"agent-browser {' '.join(ab_args)} failed (exit {p.returncode})", stdout=p.stdout.strip(), stderr=p.stderr.strip())
+    return p.stdout.strip()
+
+
+def cmd_browser(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve(); state = load_state(run_dir)
+    s, act = str(state["browser_session"]), args.action
+    sel = expand_tokens(args.selector, state) if args.selector else None
+    val = expand_tokens(args.value, state) if args.value is not None else None
+    if act == "open":
+        run_ab(s, "set", "viewport", "1440", "900"); run_ab(s, "open", f"{state['server_url']}{expand_tokens(args.path, state)}")
+    elif act == "login":
+        run_ab(s, "set", "viewport", "1440", "900"); run_ab(s, "open", f"{state['server_url']}/")
+        run_ab(s, "wait", '#bearer-token-input, [data-testid="auth-role-pill"]')
+        if int(run_ab(s, "get", "count", "#bearer-token-input") or "0") > 0:
+            run_ab(s, "fill", "#bearer-token-input", "--", state["tokens"]["operator"])
+            run_ab(s, "click", '[data-testid="connect-token-btn"]')
+        run_ab(s, "wait", '[data-testid="auth-role-pill"]'); run_ab(s, "wait", "--text", "operator")
+    elif act == "click":
+        run_ab(s, "find", "role", args.role, "click", "--name", expand_tokens(args.name, state), *(["--exact"] if args.exact else [])) if (args.role and args.name) else run_ab(s, "click", sel or fail("browser click requires (--role and --name) or --selector"))
+    elif act == "fill":
+        if val is None:
+            fail("browser fill requires --value")
+        run_ab(s, "find", "label", expand_tokens(args.label, state), "fill", val) if args.label else run_ab(s, "fill", sel or fail("browser fill requires --label or --selector"), "--", val)
+    elif act == "select":
+        run_ab(s, "select", sel or fail("browser select requires --selector"), val if val is not None else fail("browser select requires --value"))
+    elif act == "press":
+        run_ab(s, "press", args.key or fail("browser press requires --key"))
+    elif act == "reload":
+        run_ab(s, "reload")
+    elif act == "close":
+        run_ab(s, "close"); emit({"ok": True, "action": "close", "browser_session": s})
+    elif act == "snapshot":
+        tree = run_ab(s, "snapshot", "-c")
+        failures = [f"snapshot missing {n!r}" for n in (args.assert_text or []) if expand_tokens(n, state) not in tree]
+        ev = str(evidence_dest(run_dir, args.evidence)) if args.evidence else None
+        if ev:
+            Path(ev).write_text(tree + "\n", encoding="utf-8")
+        emit({"ok": not failures, "action": "snapshot", "lines": len(tree.splitlines()), "evidence_path": ev, "failures": failures, **({"error": "; ".join(failures)} if failures else {})}, exit_code=0 if not failures else 1)
+    elif act == "screenshot":
+        dest = evidence_dest(run_dir, args.evidence or fail("browser screenshot requires --evidence"))
+        run_ab(s, "screenshot", str(dest)); emit({"ok": True, "action": "screenshot", "evidence_path": str(dest), "bytes": dest.stat().st_size})
+    for a_args in [*([] if not args.wait_selector else [("wait", expand_tokens(args.wait_selector, state))]), *([] if not args.wait_detached else [("wait", expand_tokens(args.wait_detached, state), "--state", "detached")]), *([] if not args.wait_text else [("wait", "--text", expand_tokens(args.wait_text, state))])]:
+        run_ab(s, *a_args)
+    url, failures = run_ab(s, "get", "url"), []
+    if args.assert_url_ends and not url.endswith(expand_tokens(args.assert_url_ends, state)):
+        failures.append(f"expected URL ending with {args.assert_url_ends!r}, got {url!r}")
+    if args.assert_text or args.assert_not_text:
+        body = run_ab(s, "get", "text", "body")
+        failures.extend(f"missing text {n!r}" for n in (args.assert_text or []) if expand_tokens(n, state) not in body)
+        failures.extend(f"unexpected text {n!r}" for n in (args.assert_not_text or []) if expand_tokens(n, state) in body)
+    failures.extend(f"selector not found: {x}" for x in (args.assert_selector or []) if int(run_ab(s, "get", "count", expand_tokens(x, state)) or "0") < 1)
+    failures.extend(f"unexpected selector present: {x}" for x in (args.assert_not_selector or []) if int(run_ab(s, "get", "count", expand_tokens(x, state)) or "0") != 0)
+    for spec in args.assert_attr or []:
+        sa, exp = expand_tokens(spec, state).split("=", 1)
+        sp_sel, attr = sa.rsplit(":", 1)
+        if (got := run_ab(s, "get", "attr", sp_sel, attr)) != exp:
+            failures.append(f"attr {sp_sel}[{attr}]: expected {exp!r}, got {got!r}")
+    emit({"ok": not failures, "action": act, "url": url, "failures": failures, **({"error": "; ".join(failures)} if failures else {})}, exit_code=0 if not failures else 1)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="verify-open-agent-platform", description="Launch, check, drive, capture evidence from, and tear down Open Agent Platform locally.")
+    sub = p.add_subparsers(dest="command", required=True, metavar="{launch,doctor,cleanup,cli,api,browser}")
+    for name, hlp, fn, opts in [
+        ("launch", "Start fake model/MCP backend, host UDS proxy, oap server, and outbound worker", cmd_launch, [("--run-dir", {"required": True}), ("--server-port", {"type": int, "default": 0}), ("--mock-port", {"type": int, "default": 0}), ("--timeout-s", {"type": int, "default": 30})]),
+        ("doctor", "Read-only build, process, port-ownership, and health check", cmd_doctor, [("--run-dir", {"required": True})]),
+        ("cleanup", "Stop managed processes and remove scratch, preserving evidence", cmd_cleanup, [("--run-dir", {"required": True})]),
+        ("cli", "Run ./oap with run-scoped env, assertions, and evidence capture", cmd_cli, [("--run-dir", {"required": True}), ("--expect-exit", {"type": int, "default": 0}), ("--assert", {"dest": "asserts", "action": "append"}), ("--assert-stdout-contains", {"dest": "contains", "action": "append"}), ("--assert-stdout-not-contains", {"dest": "not_contains", "action": "append"}), ("--assert-file-equals", {"dest": "file_equals", "action": "append"}), ("--assert-file-not-contains", {"dest": "file_not_contains", "action": "append"}), ("--save-stdout", {}), ("--extract", {"dest": "extracts", "action": "append"}), ("--evidence", {}), ("cli_args", {"nargs": argparse.REMAINDER})]),
+        ("api", "Send HTTP request to the run's oap server with auth, HMAC, polling, and assertions", cmd_api, [("--run-dir", {"required": True}), ("method", {}), ("path", {}), ("--auth", {"choices": ("operator", "metrics", "none"), "default": "operator"}), ("--hmac-github", {"action": "store_true"}), ("--body-file", {}), ("--body-json", {}), ("--expect-status", {"type": int}), ("--assert", {"dest": "asserts", "action": "append"}), ("--assert-body-contains", {"dest": "contains", "action": "append"}), ("--assert-body-not-contains", {"dest": "not_contains", "action": "append"}), ("--wait-until", {}), ("--wait-timeout-s", {"type": int, "default": 20}), ("--assert-no-secret-in-db", {}), ("--save-body", {}), ("--extract", {"dest": "extracts", "action": "append"}), ("--evidence", {})]),
+        ("browser", "Drive the embedded Solid 2.0 cockpit in an isolated headless Chromium session", cmd_browser, [("--run-dir", {"required": True}), ("action", {"choices": ("open", "login", "click", "fill", "select", "press", "reload", "assert", "snapshot", "screenshot", "close")}), ("path", {"nargs": "?", "default": "/"}), ("--role", {}), ("--name", {}), ("--exact", {"action": "store_true"}), ("--label", {}), ("--selector", {}), ("--value", {}), ("--key", {}), ("--wait-text", {}), ("--wait-selector", {}), ("--wait-detached", {}), ("--assert-text", {"action": "append"}), ("--assert-not-text", {"action": "append"}), ("--assert-selector", {"action": "append"}), ("--assert-not-selector", {"action": "append"}), ("--assert-attr", {"action": "append"}), ("--assert-url-ends", {}), ("--evidence", {})]),
+        ("_mock-backend", None, cmd_mock_backend, [("--port", {"type": int, "required": True}), ("--anthropic-key", {"required": True}), ("--openai-key", {"required": True}), ("--mcp-token", {"required": True})]),
+        ("_shim-probe", None, cmd_shim_probe, []),
+    ]:
+        sp = sub.add_parser(name, **({"help": hlp} if hlp is not None else {}))
+        for flag, kw in opts:
+            sp.add_argument(flag, **kw)
+        sp.set_defaults(func=fn)
+    return p
+
+
+if __name__ == "__main__":
+    a = build_parser().parse_args()
+    a.func(a)
