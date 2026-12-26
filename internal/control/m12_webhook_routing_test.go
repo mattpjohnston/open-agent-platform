@@ -20,7 +20,6 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
-	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 const testDeclarativeWebhookYAML = `rules:
@@ -129,7 +128,7 @@ func TestParseAndLoadGitHubWebhookPolicyStrictYAML(t *testing.T) {
 	}
 
 	// NewServer fails closed if GitHubWebhookPolicy is set without GitHubWebhookSecret.
-	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	st, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +150,7 @@ func TestDeclarativeGitHubWebhookRoutingHTTPAndDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	st, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +427,7 @@ func TestDeclarativeGitHubWebhookRoutingHTTPAndDedup(t *testing.T) {
 func TestDeclarativeWebhookMultilinePromptExecutesOnWorker(t *testing.T) {
 	t.Parallel()
 	backstop := security.NewSecretBackstop()
-	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	st, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}

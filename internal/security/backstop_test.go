@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -444,23 +445,22 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 	runs := 7
 	budget := 50 * time.Millisecond
 	if raceEnabled {
-		// Race instrumentation adds ~10-16x overhead on byte scans; strict 7-run <50ms SLA
-		// runs in the dedicated non-race gate, while -race verifies detection and data-race
-		// freedom across all 26 inputs in parallel.
+		// Race instrumentation adds ~10-16x overhead on byte scans; the strict 7-run <50ms SLA
+		// runs in the dedicated non-race gate. Inputs are timed one at a time so they don't slow
+		// each other down, then scanned together below.
 		runs = 1
 		budget = 1500 * time.Millisecond
 	}
+	var oneAtATime time.Duration
 	for _, tc := range adversarialInputs {
 		t.Run(tc.name, func(t *testing.T) {
-			if raceEnabled {
-				t.Parallel()
-			}
 			durations := make([]time.Duration, 0, runs)
 			for i := 0; i < runs; i++ {
 				start := time.Now()
 				matches := backstop.Scan(tc.buf)
 				elapsed := time.Since(start)
 				durations = append(durations, elapsed)
+				oneAtATime += elapsed
 				if tc.wantFind && len(matches) == 0 {
 					t.Fatalf("expected match at tail of 1 MB input %s", tc.name)
 				}
@@ -479,6 +479,23 @@ func TestSecretBackstopAdversarial1MBTiming(t *testing.T) {
 				t.Fatalf("%s max %s exceeded %s budget", tc.name, sorted[len(sorted)-1], budget)
 			}
 		})
+	}
+	if raceEnabled {
+		// Scanning everything at once checks for data races. It should also take no longer than one
+		// scan after another, so a shared lock or other slowdown between scans still fails here.
+		start := time.Now()
+		var wg sync.WaitGroup
+		for _, tc := range adversarialInputs {
+			wg.Go(func() {
+				if found := len(backstop.Scan(tc.buf)) > 0; found != tc.wantFind {
+					t.Errorf("concurrent scan of %s: found=%v, want %v", tc.name, found, tc.wantFind)
+				}
+			})
+		}
+		wg.Wait()
+		if elapsed := time.Since(start); elapsed >= oneAtATime+budget {
+			t.Errorf("concurrent scans took %s; one at a time took %s", elapsed, oneAtATime)
+		}
 	}
 }
 

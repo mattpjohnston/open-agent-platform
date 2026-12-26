@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,10 +20,6 @@ import (
 )
 
 var (
-	controlSQLiteTplOnce  sync.Once
-	controlSQLiteTplBytes []byte
-	errControlSQLiteTpl   error
-
 	controlRSAOnce sync.Once
 	controlRSAKey  *rsa.PrivateKey
 	errControlRSA  error
@@ -32,32 +27,7 @@ var (
 
 func openSeededControlSQLite(t *testing.T, backstop *security.SecretBackstop) *store.SQLiteStore {
 	t.Helper()
-	controlSQLiteTplOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "oap-ctrl-tpl-")
-		if err != nil {
-			errControlSQLiteTpl = err
-			return
-		}
-		defer func() { _ = os.RemoveAll(dir) }()
-		st, err := store.OpenSQLite(dir, nil)
-		if err != nil {
-			errControlSQLiteTpl = err
-			return
-		}
-		if err := st.Close(); err != nil {
-			errControlSQLiteTpl = err
-			return
-		}
-		controlSQLiteTplBytes, errControlSQLiteTpl = os.ReadFile(filepath.Join(dir, "oap.db"))
-	})
-	if errControlSQLiteTpl != nil {
-		t.Fatal(errControlSQLiteTpl)
-	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "oap.db"), controlSQLiteTplBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.OpenSQLite(dir, backstop)
+	st, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}

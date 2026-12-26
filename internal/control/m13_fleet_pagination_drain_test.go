@@ -128,7 +128,7 @@ func m13WaitFor(t *testing.T, timeout time.Duration, desc string, cond func() bo
 
 func TestM13ServerWorkerDrainRBACMetricsAndDispatchExclusion(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestM13ServerWorkerDrainRBACMetricsAndDispatchExclusion(t *testing.T) {
 
 func TestM13WorkerGracefulSIGTERMDrainIdleAndActiveAndTimeout(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,6 +531,13 @@ func TestM13WorkerGracefulSIGTERMDrainIdleAndActiveAndTimeout(t *testing.T) {
 			t.Errorf("freshWorker exit: %v", err)
 		}
 	}()
+	// The server rejects the restarted worker as a duplicate until it has cleaned up the old draining
+	// connection, and each rejection doubles the retry delay. Time that cleanup separately, so a slow
+	// one doesn't use up the restarted worker's own five seconds.
+	m13WaitFor(t, 5*time.Second, "draining wrk-active-sig connection removed", func() bool {
+		c, _, b := m13HTTPJSON(t, ts.Client(), http.MethodGet, ts.URL+"/api/v1/workers", opTok, nil)
+		return c == http.StatusOK && !strings.Contains(string(b), `"draining":true`)
+	})
 	// The queued second job should now be dispatched immediately to the restarted worker!
 	select {
 	case j := <-freshExec.started:
@@ -543,7 +550,7 @@ func TestM13WorkerGracefulSIGTERMDrainIdleAndActiveAndTimeout(t *testing.T) {
 func TestM13ServerSideRunFilteringAndKeysetPaginationAPI(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

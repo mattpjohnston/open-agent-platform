@@ -26,7 +26,7 @@ import (
 func TestControlServerMutationAuditLoggingComplete(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +416,7 @@ func (f *failingRevocationBrowserAuth) SessionMaxAgeSeconds() int { return 3600 
 func TestLogoutFailsClosedWith500WhenRevocationPersistenceFails(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -491,7 +491,7 @@ func runTestGit(t *testing.T, dir string, args ...string) string {
 func TestCockpitV2RoutingOptionsConfigQueueRestackAndFanout(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

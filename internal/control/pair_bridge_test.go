@@ -38,7 +38,7 @@ func randomBridgeToken(t *testing.T, prefix string) string {
 
 func TestRemotePairingEndpointsReturn403AndHeadersUntrusted(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -92,7 +92,7 @@ func doControlJSON(t *testing.T, client *http.Client, method, url, token string,
 func TestFinding1HostileGitConfigNeverExecutesOnDiffOrRestack(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestFinding1HostileGitConfigNeverExecutesOnDiffOrRestack(t *testing.T) {
 func TestFinding2RestackProtectsPrimaryCheckoutRunAndPushedHistory(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +535,7 @@ func TestFinding3RunCancelAndCrossProcessSQLiteEmitGlobalSSE(t *testing.T) {
 func TestFinding5CraftInterrupt409WhenIdleAnd202WhenLive(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -767,7 +767,7 @@ func TestFinding7ListSessionsAvoidsFullEventScanAndCoalescesSSE(t *testing.T) {
 func TestFinding8IdleCraftReportsZeroWorkingOnStreamWhileLiveEngineReportsOne(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -870,7 +870,7 @@ func TestFinding8IdleCraftReportsZeroWorkingOnStreamWhileLiveEngineReportsOne(t 
 func TestFinding9SystemShutdownEnforcesAuthRoleLoopbackOptInAndGracefulExit(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -978,7 +978,7 @@ func TestFinding9SystemShutdownEnforcesAuthRoleLoopbackOptInAndGracefulExit(t *t
 func TestRound2Finding1HardenedGitConfigAndWorktreeChecks(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1279,7 +1279,7 @@ func TestRound2Finding1HardenedGitConfigAndWorktreeChecks(t *testing.T) {
 func TestRound2Finding5RestackFailsClosedOnRemotesGuardError(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1371,7 +1371,7 @@ func TestRound2Finding5RestackFailsClosedOnRemotesGuardError(t *testing.T) {
 func TestRound2Finding6SystemShutdownWaitsForFullDrainBeforeStartReturns(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}

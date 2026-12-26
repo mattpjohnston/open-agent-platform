@@ -12,7 +12,6 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
-	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 func TestMetricsHelpersAndBoundaryGuards(t *testing.T) {
@@ -44,7 +43,7 @@ func TestMetricsHelpersAndBoundaryGuards(t *testing.T) {
 
 	// Verify /metrics auth boundaries, negative clock-skew uptime clamping, and workersActive overflow.
 	backstop := security.NewSecretBackstop()
-	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	st, err := OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +172,7 @@ func TestMetricsHelpersAndBoundaryGuards(t *testing.T) {
 
 func FuzzMetricsAuthAndAggregation(f *testing.F) {
 	backstop := security.NewSecretBackstop()
-	st, err := store.OpenSQLite(f.TempDir(), backstop)
+	st, err := OpenTestSQLite(f.TempDir(), backstop)
 	if err != nil {
 		f.Fatal(err)
 	}

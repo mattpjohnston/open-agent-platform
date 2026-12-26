@@ -16,7 +16,6 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/routing"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
-	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 type staticRoleVerifier struct {
@@ -46,7 +45,7 @@ func TestControlRoutingEndpointsRBACAndClaimRelease(t *testing.T) {
 	nowUnix := int64(1798118907)
 	now := time.Unix(nowUnix, 0).UTC()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := control.OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}

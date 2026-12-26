@@ -153,7 +153,7 @@ func signHex(secret string, body []byte, withPrefix bool) string {
 
 func TestControlServerWorkerSteerSpawnWebhooksCronAndUI(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,7 +533,7 @@ sseWait:
 
 func TestServerSecurityIsolationAndWorkerLeaseEnforcement(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1393,7 +1393,7 @@ func (e *inspectCtxExecutor) StartJob(context.Context, control.QueuedJob) (contr
 
 func TestStalledWorkerHeartbeatEvictionAndNoArtificialSteerTimeout(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2170,7 +2170,7 @@ func TestLocalSandboxExecutorProxyStarterLifecycle(t *testing.T) {
 
 func TestControlBenchmarksAPIAndLinkedGateResolution(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2470,7 +2470,7 @@ func TestControlServerBrowserOIDCLoginCSRFAndLogout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2794,7 +2794,7 @@ func (l *stubNonLoopbackListener) Addr() net.Addr { return l.addr }
 
 func TestControlServerNonLoopbackBrowserOIDCRequiresHTTPSRedirect(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2862,7 +2862,7 @@ func (a stubReturnTargetAuth) SessionMaxAgeSeconds() int    { return 3600 }
 
 func TestControlServerOIDCReturnTargetSanitization(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

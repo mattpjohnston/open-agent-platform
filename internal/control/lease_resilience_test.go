@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -107,6 +108,37 @@ func (r *resilientExecutor) StartJob(ctx context.Context, job control.QueuedJob)
 	return ex, nil
 }
 
+var restartableHosts atomic.Uint32
+
+// listenRestartable listens on an address the test can close and listen on again. Parallel tests
+// and client connections take ports on 127.0.0.1, so one could claim the port during the gap.
+// Each caller gets its own loopback IP instead. macOS only has 127.0.0.1, so it falls back to that.
+func listenRestartable(t *testing.T) net.Listener {
+	t.Helper()
+	host := fmt.Sprintf("127.0.1.%d", 1+restartableHosts.Add(1)%254)
+	if ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", host+":0"); err == nil {
+		return ln
+	}
+	return listenOn(t, "127.0.0.1:0")
+}
+
+// listenOn retries while the address is in use. When another test starts a subprocess, the new
+// process holds a copy of the closed listener for a few milliseconds, until it runs its program.
+func listenOn(t *testing.T, addr string) net.Listener {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", addr)
+		if err == nil {
+			return ln
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			t.Fatalf("listen on %s: %v", addr, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestWorkerLeaseSurvivesServerRestartWithoutDuplicateOrLostEvents(t *testing.T) {
 	t.Parallel()
 	stDir := t.TempDir()
@@ -120,11 +152,8 @@ func TestWorkerLeaseSurvivesServerRestartWithoutDuplicateOrLostEvents(t *testing
 	opTok := synthControlSecret(t, "oapop_")
 	wrkTok := synthControlSecret(t, "oapwrk_")
 
-	// Pick a fixed loopback address so Server 2 restarts on the exact same port.
-	ln1, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Server 2 restarts on this exact address.
+	ln1 := listenRestartable(t)
 	addr := ln1.Addr().String()
 	baseURL := "http://" + addr
 
@@ -219,10 +248,7 @@ func TestWorkerLeaseSurvivesServerRestartWithoutDuplicateOrLostEvents(t *testing
 	time.Sleep(80 * time.Millisecond)
 
 	// Start Server 2 on the EXACT SAME SQLite store and address.
-	ln2, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", addr)
-	if err != nil {
-		t.Fatalf("failed to rebind %s for Server 2: %v", addr, err)
-	}
+	ln2 := listenOn(t, addr)
 	srv2, err := control.NewServer(control.ServerConfig{
 		Store:            st,
 		AuthToken:        opTok,
@@ -294,7 +320,7 @@ func TestWorkerLeaseSurvivesServerRestartWithoutDuplicateOrLostEvents(t *testing
 func TestWorkerLeaseGraceExpiryAndSecretBlockedFrameAndRejectedResume(t *testing.T) {
 	t.Parallel()
 	backstop := security.NewSecretBackstop()
-	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	st, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,7 +587,7 @@ func TestWorkerLeaseGraceExpiryAndSecretBlockedFrameAndRejectedResume(t *testing
 func TestAbruptServerCrashZeroExpiryLeaseSurvivesBootAndLostJobStartAndOfflineSteer(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -821,7 +847,7 @@ func (e *steerTrackExecutor) StartJob(_ context.Context, _ control.QueuedJob) (c
 func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,11 +865,7 @@ func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	var lc net.ListenConfig
-	ln1, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln1 := listenRestartable(t)
 	addr := ln1.Addr().String()
 	baseURL := "http://" + addr
 	srv1Ctx, srv1Cancel := context.WithCancel(ctx)
@@ -975,10 +997,7 @@ func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln2, err := lc.Listen(ctx, "tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln2 := listenOn(t, addr)
 	srv2Ctx, srv2Cancel := context.WithCancel(ctx)
 	srv2Done := make(chan error, 1)
 	go func() { srv2Done <- srv2.Start(srv2Ctx, ln2, time.Hour) }()
@@ -1018,7 +1037,7 @@ func TestPreAssignmentOfflineSteerDeliveryAndExecutorConfirmedContiguousAck(t *t
 func TestPreAssignmentSteerReplayExceedingWorkerChannelCapacity(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1153,7 +1172,7 @@ func TestPreAssignmentSteerReplayExceedingWorkerChannelCapacity(t *testing.T) {
 func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1171,11 +1190,7 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	var lc net.ListenConfig
-	ln1, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln1 := listenRestartable(t)
 	addr := ln1.Addr().String()
 	baseURL := "http://" + addr
 	srv1Ctx, srv1Cancel := context.WithCancel(ctx)
@@ -1282,10 +1297,7 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln2, err := lc.Listen(ctx, "tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln2 := listenOn(t, addr)
 	srv2Ctx, srv2Cancel := context.WithCancel(ctx)
 	srv2Done := make(chan error, 1)
 	go func() { srv2Done <- srv2.Start(srv2Ctx, ln2, time.Hour) }()
@@ -1313,7 +1325,7 @@ func TestTransientSteerFailureDoesNotStallSubsequentSteersBeyondWindow(t *testin
 func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1322,8 +1334,7 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 	opTok := "op-jumpsteer-" + strings.Repeat("v", 8)
 	workerTok := "wk-jumpsteer-" + strings.Repeat("w", 8)
 
-	var lc net.ListenConfig
-	startSrv := func(addr string) (string, func()) {
+	startSrv := func(ln net.Listener) (string, func()) {
 		t.Helper()
 		srv, serr := control.NewServer(control.ServerConfig{
 			Store:            st,
@@ -1333,10 +1344,6 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 		})
 		if serr != nil {
 			t.Fatal(serr)
-		}
-		ln, lerr := lc.Listen(ctx, "tcp", addr)
-		if lerr != nil {
-			t.Fatal(lerr)
 		}
 		actualAddr := ln.Addr().String()
 		sCtx, sCancel := context.WithCancel(ctx)
@@ -1350,7 +1357,7 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 		}
 	}
 
-	addr, stop1 := startSrv("127.0.0.1:0")
+	addr, stop1 := startSrv(listenRestartable(t))
 	baseURL := "http://" + addr
 	httpClient := &http.Client{
 		Timeout:   20 * time.Second,
@@ -1446,7 +1453,7 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 	// Conn 2: restart server. Seq 1 fails a SECOND time while Seqs 2..15 are deduplicated;
 	// new Seqs 16..22 MUST NOT stall behind deduplicated Seqs 2..9!
 	stop1()
-	_, stop2 := startSrv(addr)
+	_, stop2 := startSrv(listenOn(t, addr))
 	postSteers(16, 22)
 	waitDelivered(21) // Seqs 2..22 delivered (Seq 1 still pending)
 
@@ -1454,7 +1461,7 @@ func TestReconnectSteerReplayNeverStallsOrOvercreditsAfterJumpAndRepeatFailure(t
 	// immediately burst 24 new steers (23..46, >16 steerCh cap) — exact inFlight set must
 	// NEVER overcredit the window or emit "steer input queue full"!
 	stop2()
-	_, stop3 := startSrv(addr)
+	_, stop3 := startSrv(listenOn(t, addr))
 	defer stop3()
 	postSteers(23, 46)
 	waitDelivered(46)
@@ -1488,7 +1495,7 @@ func TestAbandonedLeaseResumeWakesSSEAndRejectsLateSteer(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
-	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	st, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1695,7 +1702,7 @@ func TestCancelDuringFailedDispatchWakesSSEAndTransientGetRunClosesSSE(t *testin
 	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
-	baseStore, err := store.OpenSQLite(t.TempDir(), backstop)
+	baseStore, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
