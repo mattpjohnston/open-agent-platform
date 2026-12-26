@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -38,8 +39,27 @@ const (
 	maxScopedIframeAuthEntries = 512
 	maxPortalServicesYAMLBytes = 64 << 10
 	maxPortalHTMLBodyBytes     = 4 << 20
+	maxPortalRequestBodyBytes  = 10 << 20
 	portalProxyTimeout         = 15 * time.Second
 )
+
+type portalMaxBytesReader struct {
+	rc       io.ReadCloser
+	exceeded atomic.Bool
+}
+
+func (m *portalMaxBytesReader) Read(p []byte) (int, error) {
+	n, err := m.rc.Read(p)
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		m.exceeded.Store(true)
+	}
+	return n, err
+}
+
+func (m *portalMaxBytesReader) Close() error {
+	return m.rc.Close()
+}
 
 type scopedIframeAuthEntry struct {
 	kind      string
@@ -627,18 +647,63 @@ func (s *Server) handlePortalProxy(w http.ResponseWriter, r *http.Request) {
 		writeControlError(w, http.StatusForbidden, "path_denied", "unsafe portal sub-path")
 		return
 	}
+
+	allowOpaqueNullCORS := capToken != "" && authed && strings.EqualFold(strings.TrimSpace(r.Header.Get("Origin")), "null")
+	if r.Method == http.MethodOptions && allowOpaqueNullCORS {
+		if rawACRM := strings.TrimSpace(r.Header.Get("Access-Control-Request-Method")); rawACRM != "" {
+			reqMethod := strings.ToUpper(rawACRM)
+			if !isAllowedPortalHTTPMethod(reqMethod) {
+				w.Header().Set("Allow", "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE")
+				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "requested preflight method not allowed on preview portal")
+				return
+			}
+			if isMutatingHTTPMethod(reqMethod) && !role.CanMutate() {
+				s.recordAudit(sessionID, subject, "control.portal.rbac_deny", "deny", "viewer_mutation_denied")
+				writeControlError(w, http.StatusForbidden, "forbidden", "read-only viewer role cannot mutate preview portal")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", "null")
+			if role.CanMutate() {
+				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE")
+			} else {
+				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+			}
+			if allowedHdrs := sanitizeAllowedPortalCORSHeaders(r.Header.Get("Access-Control-Request-Headers")); allowedHdrs != "" {
+				w.Header().Set("Access-Control-Allow-Headers", allowedHdrs)
+			}
+			w.Header().Set("Access-Control-Max-Age", "60")
+			w.Header().Set("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	targetURL := *upstreamBase
 	targetURL.Path = strings.TrimRight(upstreamBase.Path, "/") + "/" + strings.TrimPrefix(subPath, "/")
 	targetURL.RawQuery = r.URL.RawQuery
 
-	var reqBody io.Reader
-	if r.Body != nil {
-		reqBody = io.LimitReader(r.Body, maxControlBodyBytes)
+	if r.ContentLength > maxPortalRequestBodyBytes {
+		writeControlError(w, http.StatusRequestEntityTooLarge, "invalid_input", "portal request body exceeds size limit")
+		return
+	}
+
+	var (
+		reqBody     io.Reader
+		limitedBody *portalMaxBytesReader
+	)
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+		limitedBody = &portalMaxBytesReader{
+			rc: http.MaxBytesReader(w, r.Body, maxPortalRequestBodyBytes),
+		}
+		reqBody = limitedBody
 	}
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), reqBody)
 	if err != nil {
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "cannot build portal upstream request")
 		return
+	}
+	if r.ContentLength > 0 {
+		outReq.ContentLength = r.ContentLength
 	}
 	for k, vals := range r.Header {
 		if isStrippedPortalRequestHeader(k) {
@@ -653,17 +718,25 @@ func (s *Server) handlePortalProxy(w http.ResponseWriter, r *http.Request) {
 
 	client := &http.Client{
 		Transport: s.portalTransport,
-		Timeout:   portalProxyTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 	resp, err := client.Do(outReq) //nolint:gosec // strict loopback-only anti-SSRF transport verified at parse and connect time (2026-12-24)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) || (limitedBody != nil && limitedBody.exceeded.Load()) {
+			writeControlError(w, http.StatusRequestEntityTooLarge, "invalid_input", "portal request body exceeds size limit")
+			return
+		}
 		writeControlError(w, http.StatusBadGateway, "upstream_failed", "loopback portal service unreachable")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if limitedBody != nil && limitedBody.exceeded.Load() {
+		writeControlError(w, http.StatusRequestEntityTooLarge, "invalid_input", "portal request body exceeds size limit")
+		return
+	}
 
 	portalPrefix := fmt.Sprintf("/api/v1/sessions/%s/portals/%s%s", sessionID, serviceName, capPrefix)
 	var rewrittenLocation string
@@ -719,6 +792,24 @@ func (s *Server) handlePortalProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	isHTML := mimeType == "text/html" || mimeType == "application/xhtml+xml"
 
+	// Buffer HTML up front (with overflow detection and bounded read timer) before writing
+	// headers so oversized/stalled HTML returns a clean 502 while non-HTML streams indefinitely.
+	var htmlBytes []byte
+	if isHTML {
+		htmlTimer := time.AfterFunc(portalProxyTimeout, func() { _ = resp.Body.Close() })
+		var rerr error
+		htmlBytes, rerr = io.ReadAll(io.LimitReader(resp.Body, maxPortalHTMLBodyBytes+1))
+		htmlTimer.Stop()
+		if rerr != nil {
+			writeControlError(w, http.StatusBadGateway, "upstream_failed", "cannot read portal html response")
+			return
+		}
+		if len(htmlBytes) > maxPortalHTMLBodyBytes {
+			writeControlError(w, http.StatusBadGateway, "upstream_failed", "portal html response exceeds size limit")
+			return
+		}
+	}
+
 	for k, vals := range resp.Header {
 		if isStrippedPortalResponseHeader(k) {
 			continue
@@ -729,6 +820,12 @@ func (s *Server) handlePortalProxy(w http.ResponseWriter, r *http.Request) {
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
+	}
+	if allowOpaqueNullCORS {
+		// Permit opaque null-origin module scripts and fetch() inside capability-scoped
+		// sandboxed iframes without ever granting Access-Control-Allow-Credentials.
+		w.Header().Set("Access-Control-Allow-Origin", "null")
+		w.Header().Add("Vary", "Origin")
 	}
 	if canonicalCT != "" {
 		w.Header().Set("Content-Type", canonicalCT)
@@ -745,16 +842,10 @@ func (s *Server) handlePortalProxy(w http.ResponseWriter, r *http.Request) {
 		if !isPassivePortalSubresourceMIME(mimeType) {
 			w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'self'")
 		}
-		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, io.LimitReader(resp.Body, maxPortalHTMLBodyBytes))
+		streamPortalResponse(r.Context(), w, resp)
 		return
 	}
 
-	htmlBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, maxPortalHTMLBodyBytes))
-	if rerr != nil {
-		writeControlError(w, http.StatusBadGateway, "upstream_failed", "cannot read portal html response")
-		return
-	}
 	nonce := generateScriptNonce()
 	upstreamCSP := strings.Join(resp.Header.Values("Content-Security-Policy"), ", ")
 	parentOrigin := deriveRequestOrigin(r, s.cookieSecure(r))
@@ -771,6 +862,36 @@ func (s *Server) handlePortalProxy(w http.ResponseWriter, r *http.Request) {
 	injected := injectVisualFeedbackWidget(string(htmlBytes), serviceName, parentOrigin, nonce)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write([]byte(injected)) //nolint:gosec // authenticated sandboxed opaque-origin loopback preview with nonce-gated feedback widget (2026-12-24)
+}
+
+func streamPortalResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response) {
+	w.WriteHeader(resp.StatusCode)
+	flusher, canFlush := w.(http.Flusher)
+	if canFlush {
+		flusher.Flush()
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if rerr == io.EOF {
+			return
+		}
+		if rerr != nil {
+			if ctx.Err() == nil {
+				// Abort the HTTP response so clients observe a transport error rather than a clean EOF.
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
+	}
 }
 
 func isAllowedPortalHTTPMethod(method string) bool {
@@ -881,6 +1002,42 @@ func isStrippedPortalRequestHeader(k string) bool {
 	default:
 		return false
 	}
+}
+
+func isValidPortalHeaderToken(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && !strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeAllowedPortalCORSHeaders(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, 8)
+	for _, part := range strings.Split(raw, ",") {
+		hdr := strings.TrimSpace(part)
+		lower := strings.ToLower(hdr)
+		if !isValidPortalHeaderToken(hdr) || isStrippedPortalRequestHeader(lower) || lower == strings.ToLower(portalLoopHeaderName) {
+			continue
+		}
+		if seen[lower] {
+			continue
+		}
+		seen[lower] = true
+		out = append(out, hdr)
+	}
+	return strings.Join(out, ", ")
 }
 
 func isStrippedPortalResponseHeader(k string) bool {

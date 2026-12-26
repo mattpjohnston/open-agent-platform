@@ -23,6 +23,7 @@ type modelUsageExplanation struct {
 	Requests                int     `json:"requests"`
 	InputTokens             int64   `json:"input_tokens"`
 	CachedInputTokens       int64   `json:"cached_input_tokens"`
+	CacheTelemetryAvailable bool    `json:"cache_telemetry_available"`
 	OutputTokens            int64   `json:"output_tokens"`
 	CacheHitRatio           float64 `json:"cache_hit_ratio"`
 	InputPer1MUSD           float64 `json:"input_per_1m_usd"`
@@ -40,6 +41,7 @@ type usageExplainReport struct {
 	TotalRequests           int                          `json:"total_requests"`
 	InputTokens             int64                        `json:"input_tokens"`
 	CachedInputTokens       int64                        `json:"cached_input_tokens"`
+	CacheTelemetryAvailable bool                         `json:"cache_telemetry_available"`
 	OutputTokens            int64                        `json:"output_tokens"`
 	CacheHitRatio           float64                      `json:"cache_hit_ratio"`
 	EstimatedUSD            float64                      `json:"estimated_usd"`
@@ -126,12 +128,20 @@ func newUsageCmd(rootOpts *rootOptions) *cobra.Command {
 				return writeJSON(cmd.OutOrStdout(), report)
 			}
 
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Usage (%s): runs=%d requests=%d input=%d cached=%d (%.1f%% hit) output=%d est=$%.4f cache_saved=$%.4f pace=%s\n",
-				report.Scope, report.TotalRuns, report.TotalRequests, report.InputTokens, report.CachedInputTokens,
-				report.CacheHitRatio*100.0, report.OutputTokens, report.EstimatedUSD, report.EstimatedCacheSavingUSD, report.PaceStatus)
+			cachedSummary := fmt.Sprintf("%d (%.1f%% hit)", report.CachedInputTokens, report.CacheHitRatio*100.0)
+			if !report.CacheTelemetryAvailable && report.CachedInputTokens == 0 {
+				cachedSummary = "unknown"
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Usage (%s): runs=%d requests=%d input=%d cached=%s output=%d est=$%.4f cache_saved=$%.4f pace=%s\n",
+				report.Scope, report.TotalRuns, report.TotalRequests, report.InputTokens, cachedSummary,
+				report.OutputTokens, report.EstimatedUSD, report.EstimatedCacheSavingUSD, report.PaceStatus)
 			for _, m := range report.Models {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %-28s req=%d in=%d cached=%d (%.1f%%) out=%d rates=$%.2f/$%.2f/$%.2f est=$%.4f saved=$%.4f\n",
-					m.Model, m.Requests, m.InputTokens, m.CachedInputTokens, m.CacheHitRatio*100.0,
+				modelCached := fmt.Sprintf("%d (%.1f%%)", m.CachedInputTokens, m.CacheHitRatio*100.0)
+				if !m.CacheTelemetryAvailable && m.CachedInputTokens == 0 {
+					modelCached = "unknown"
+				}
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %-28s req=%d in=%d cached=%s out=%d rates=$%.2f/$%.2f/$%.2f est=$%.4f saved=$%.4f\n",
+					m.Model, m.Requests, m.InputTokens, modelCached,
 					m.OutputTokens, m.InputPer1MUSD, m.CachedInputPer1MUSD, m.OutputPer1MUSD, m.EstimatedUSD, m.EstimatedCacheSavingUSD)
 			}
 			if explain {
@@ -222,6 +232,7 @@ func buildUsageExplainReport(
 	var totalReqs int
 	var totalIn, totalCached, totalOut int64
 	var totalUSD, totalSavedUSD float64
+	anyCacheTelemetry := false
 
 	for _, r := range records {
 		if r.Requests == 0 && r.InputTokens == 0 && r.OutputTokens == 0 && r.EstimatedUSD == 0 {
@@ -237,6 +248,10 @@ func buildUsageExplainReport(
 		}
 		if cachedTok > r.InputTokens {
 			cachedTok = r.InputTokens
+		}
+		hasCache := r.HasCacheTelemetry || cachedTok > 0 || r.CacheWriteInputTokens > 0
+		if hasCache {
+			anyCacheTelemetry = true
 		}
 
 		inRate, cachedRate, outRate := resolveModelUsageRates(r.Provider, modelName, customPricing)
@@ -273,6 +288,9 @@ func buildUsageExplainReport(
 		agg.Requests += r.Requests
 		agg.InputTokens += r.InputTokens
 		agg.CachedInputTokens += cachedTok
+		if hasCache {
+			agg.CacheTelemetryAvailable = true
+		}
 		agg.OutputTokens += r.OutputTokens
 		agg.EstimatedUSD += estUSD
 		agg.EstimatedCacheSavingUSD += savedUSD
@@ -309,6 +327,7 @@ func buildUsageExplainReport(
 		TotalRequests:           totalReqs,
 		InputTokens:             totalIn,
 		CachedInputTokens:       totalCached,
+		CacheTelemetryAvailable: anyCacheTelemetry,
 		OutputTokens:            totalOut,
 		CacheHitRatio:           overallHit,
 		EstimatedUSD:            round6(totalUSD),
@@ -320,11 +339,20 @@ func buildUsageExplainReport(
 	}
 
 	if explain {
-		lines := []string{
-			fmt.Sprintf("Token accounting across %d run(s): %d input (%d cached, %.1f%% prompt-cache hit ratio) + %d output across %d request(s).",
-				rep.TotalRuns, rep.InputTokens, rep.CachedInputTokens, rep.CacheHitRatio*100.0, rep.OutputTokens, rep.TotalRequests),
-			fmt.Sprintf("Prompt-cache savings: cached input tokens billed at discounted cached rate saved ~$%.4f compared to full input token pricing (source=%s).",
-				rep.EstimatedCacheSavingUSD, pricingSource),
+		var lines []string
+		if !rep.CacheTelemetryAvailable && rep.CachedInputTokens == 0 {
+			lines = []string{
+				fmt.Sprintf("Token accounting across %d run(s): %d input (cached=unknown) + %d output across %d request(s).",
+					rep.TotalRuns, rep.InputTokens, rep.OutputTokens, rep.TotalRequests),
+				"Prompt-cache hit ratio: unknown (no cached-token telemetry recorded).",
+			}
+		} else {
+			lines = []string{
+				fmt.Sprintf("Token accounting across %d run(s): %d input (%d cached, %.1f%% prompt-cache hit ratio) + %d output across %d request(s).",
+					rep.TotalRuns, rep.InputTokens, rep.CachedInputTokens, rep.CacheHitRatio*100.0, rep.OutputTokens, rep.TotalRequests),
+				fmt.Sprintf("Prompt-cache savings: cached input tokens billed at discounted cached rate saved ~$%.4f compared to full input token pricing (source=%s).",
+					rep.EstimatedCacheSavingUSD, pricingSource),
+			}
 		}
 		if paceStatus == "unknown" {
 			lines = append(lines, "Pace allowance status: unknown (pace binary unavailable or snapshot stale; Chore routing treats unknown conservatively while Craft Mode remains unlimited).")

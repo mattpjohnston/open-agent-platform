@@ -774,7 +774,8 @@ func startWorkerJobProxy(
 		pricingEstimator *proxy.PricingEstimator
 	)
 	if upstreamSock == "" {
-		reg, mcpProxy, _, pricingEstimator, err = buildProxyComponents(configPath, spec.PlaceholderToken, nil, backstop, spec.Canary)
+		// Headless worker jobs have no interactive prompt broker, so ask tool policies fail closed here.
+		reg, mcpProxy, _, pricingEstimator, err = buildProxyComponents(configPath, spec.PlaceholderToken, nil, backstop, spec.Canary, nil, "")
 		if err != nil {
 			_ = os.RemoveAll(sockDir)
 			return "", nil, err

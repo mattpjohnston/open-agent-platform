@@ -1732,8 +1732,8 @@ export async function launchSessionHandoff(
   const headers = new Headers({ "Content-Type": "application/json" });
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (csrf) headers.set("X-OAP-CSRF", csrf);
-  const draftMD = (payload.draft_markdown || payload.summary || "").trim();
   const goal = (payload.goal || payload.summary || "Continue session").trim();
+  const draftMD = (payload.draft_markdown || payload.summary || goal).trim();
   const resp = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/handoff/launch`, {
     method: "POST",
     credentials: "same-origin",

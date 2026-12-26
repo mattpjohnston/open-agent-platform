@@ -402,7 +402,13 @@ func TestM8ProxyWorkerAndServerCLIFailFastDiagnostics(t *testing.T) {
 		t.Fatalf("expected explicit worker unix socket limit error, got: %q", errOut.String())
 	}
 
-	missingSock := filepath.Join(t.TempDir(), "missing.sock")
+	sockDir, err := os.MkdirTemp("/tmp", "oap-m8-sock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	missingSock := filepath.Join(sockDir, "missing.sock")
 	out.Reset()
 	errOut.Reset()
 	if code := run([]string{"worker", "--runner", "direct", "--allow-any-repo", "--proxy-sock", missingSock}, &out, &errOut); code == 0 {
@@ -412,7 +418,7 @@ func TestM8ProxyWorkerAndServerCLIFailFastDiagnostics(t *testing.T) {
 		t.Fatalf("expected missing socket error, got: %q", errOut.String())
 	}
 
-	regFile := filepath.Join(t.TempDir(), "not-a-sock")
+	regFile := filepath.Join(sockDir, "not-a-sock")
 	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}

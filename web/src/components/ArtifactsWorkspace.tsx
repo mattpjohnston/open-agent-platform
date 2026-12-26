@@ -127,6 +127,38 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
   const [activatedForSession, setActivatedForSession] = createSignal("");
 
   let editorEl: HTMLTextAreaElement | undefined;
+  const draftsByKey = new Map<string, { title: string; content: string; expectedRev: number }>();
+  const selectedBySession = new Map<string, string>();
+
+  const draftKey = (sid: string, artId: string): string => `${sid}\0${artId}`;
+  const saveLocalDraft = (
+    sid: string,
+    artId: string,
+    title: string,
+    content: string,
+    rev: number,
+  ): void => {
+    if (!sid || !artId) return;
+    draftsByKey.set(draftKey(sid, artId), { title, content, expectedRev: rev });
+  };
+  const clearLocalDraft = (sid: string, artId: string): void => {
+    if (!sid || !artId) return;
+    draftsByKey.delete(draftKey(sid, artId));
+  };
+  const loadArtifactIntoEditor = (sid: string, art: SessionArtifactRecord): void => {
+    const saved = draftsByKey.get(draftKey(sid, art.id));
+    if (saved) {
+      setDraftTitle(saved.title);
+      setDraftContent(saved.content);
+      setExpectedRev(saved.expectedRev);
+      setDirty(true);
+      return;
+    }
+    setDraftTitle(art.title);
+    setDraftContent(art.content);
+    setExpectedRev(art.revision);
+    setDirty(false);
+  };
 
   const isActive = createMemo(() => props.active ?? true);
 
@@ -146,7 +178,14 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
 
   const activeArtifact = createMemo(() => {
     const id = selectedId();
-    return props.artifacts.find((a) => a.id === id) ?? props.artifacts[0] ?? null;
+    const direct = props.artifacts.find((a) => a.id === id);
+    if (direct) return direct;
+    const remembered = selectedBySession.get(props.sessionId);
+    if (remembered) {
+      const hit = props.artifacts.find((a) => a.id === remembered);
+      if (hit) return hit;
+    }
+    return props.artifacts[0] ?? null;
   });
 
   const activeComments = createMemo(() => {
@@ -187,10 +226,11 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
     },
   );
 
-  // Sync local editor when switching sessions or artifacts (without clobbering unsaved edits).
+  // Sync local editor when switching sessions, artifacts, or rehydrating after token changes
+  // without ever discarding unsaved per-(session, artifact) drafts.
   createEffect(
     () => [props.sessionId, activeArtifact()] as const,
-    ([, art]) => {
+    ([sid, art]) => {
       if (!art) {
         setSelectedId("");
         setDraftTitle("");
@@ -201,19 +241,20 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
         resetArtifactAuxiliaryState();
         return;
       }
+      if (sid) {
+        selectedBySession.set(sid, art.id);
+      }
       const curSelected = untrack(() => selectedId());
       if (curSelected !== art.id) {
         setSelectedId(art.id);
-        setDraftTitle(art.title);
-        setDraftContent(art.content);
-        setExpectedRev(art.revision);
-        setDirty(false);
+        loadArtifactIntoEditor(sid, art);
         setConflict(null);
         resetArtifactAuxiliaryState();
         void props.onSelectArtifact(art.id);
         return;
       }
-      if (!untrack(() => dirty())) {
+      const saved = draftsByKey.get(draftKey(sid, art.id));
+      if (!saved && !untrack(() => dirty())) {
         setDraftTitle(art.title);
         setDraftContent(art.content);
         setExpectedRev(art.revision);
@@ -241,6 +282,8 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
       setCreating(false);
       setNewTitle("");
       setNewContent("");
+      selectedBySession.set(createSid, created.id);
+      clearLocalDraft(createSid, created.id);
       setSelectedId(created.id);
       setDraftTitle(created.title);
       setDraftContent(created.content);
@@ -272,12 +315,27 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
       expected_revision: revToUse,
     });
     if (!res) return;
+    if (res.ok) {
+      const savedDraft = draftsByKey.get(draftKey(saveSid, saveArtId));
+      if (!savedDraft || savedDraft.content === sentContent) {
+        clearLocalDraft(saveSid, saveArtId);
+      } else {
+        saveLocalDraft(
+          saveSid,
+          saveArtId,
+          savedDraft.title,
+          savedDraft.content,
+          res.artifact.revision,
+        );
+      }
+    }
     if (props.sessionId !== saveSid || untrack(() => selectedId()) !== saveArtId) {
       return;
     }
     if (res.ok) {
       setExpectedRev(res.artifact.revision);
       if (untrack(() => draftContent()) === sentContent) {
+        clearLocalDraft(saveSid, saveArtId);
         setDraftContent(res.artifact.content);
         setDraftTitle(res.artifact.title);
         setDirty(false);
@@ -335,11 +393,9 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
               const id = ev.currentTarget.value;
               const target = props.artifacts.find((a) => a.id === id);
               if (target) {
+                selectedBySession.set(props.sessionId, id);
                 setSelectedId(id);
-                setDraftTitle(target.title);
-                setDraftContent(target.content);
-                setExpectedRev(target.revision);
-                setDirty(false);
+                loadArtifactIntoEditor(props.sessionId, target);
                 setConflict(null);
                 resetArtifactAuxiliaryState();
                 void props.onSelectArtifact(id);
@@ -399,6 +455,28 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
               <span class="pill pill-mono" data-testid="artifact-revision-pill">
                 v{expectedRev()} (server v{art().revision})
               </span>
+              <Show when={dirty()}>
+                <span class="pill pill-warn" data-testid="artifact-dirty-pill">
+                  Unsaved
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-compact"
+                  disabled={props.busy}
+                  onClick={() => {
+                    clearLocalDraft(props.sessionId, art().id);
+                    setDraftTitle(art().title);
+                    setDraftContent(art().content);
+                    setExpectedRev(art().revision);
+                    setDirty(false);
+                    setConflict(null);
+                    setStatusNote("Discarded unsaved draft.");
+                  }}
+                  data-testid="discard-artifact-draft-btn"
+                >
+                  Discard
+                </button>
+              </Show>
               <Show when={props.canMutate}>
                 <button
                   type="button"
@@ -496,10 +574,20 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
                 type="button"
                 class="btn btn-compact btn-primary"
                 onClick={() => {
+                  const curArt = activeArtifact();
                   setDraftContent(c().merged_content);
                   setExpectedRev(c().server_revision);
                   setConflict(null);
                   setDirty(true);
+                  if (curArt) {
+                    saveLocalDraft(
+                      props.sessionId,
+                      curArt.id,
+                      draftTitle(),
+                      c().merged_content,
+                      c().server_revision,
+                    );
+                  }
                   setStatusNote("Applied 3-way merge into editor — review and Save.");
                 }}
                 data-testid="artifact-apply-merge-btn"
@@ -510,6 +598,10 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
                 type="button"
                 class="btn btn-compact"
                 onClick={() => {
+                  const curArt = activeArtifact();
+                  if (curArt) {
+                    clearLocalDraft(props.sessionId, curArt.id);
+                  }
                   setDraftContent(c().server_content);
                   setExpectedRev(c().server_revision);
                   setConflict(null);
@@ -574,8 +666,10 @@ export function ArtifactsWorkspace(props: ArtifactsWorkspaceProps) {
                     value={draftContent()}
                     disabled={!props.canMutate}
                     onInput={(ev) => {
-                      setDraftContent(ev.currentTarget.value);
+                      const val = ev.currentTarget.value;
+                      setDraftContent(val);
                       setDirty(true);
+                      saveLocalDraft(props.sessionId, art().id, draftTitle(), val, expectedRev());
                     }}
                     onSelect={captureEditorSelection}
                     data-testid="artifact-editor"

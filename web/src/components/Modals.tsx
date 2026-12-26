@@ -373,6 +373,7 @@ export function HandoffModal(props: HandoffModalProps) {
   const [summary, setSummary] = createSignal("");
   const [draftStep, setDraftStep] = createSignal<"draft" | "edit">("draft");
   const [draftSourceNote, setDraftSourceNote] = createSignal("");
+  const [draftError, setDraftError] = createSignal("");
   const [usedServerDraft, setUsedServerDraft] = createSignal(false);
   const [drafting, setDrafting] = createSignal(false);
   let panelEl: HTMLFormElement | undefined;
@@ -389,6 +390,7 @@ export function HandoffModal(props: HandoffModalProps) {
       setGoal("");
       setDraftStep("draft");
       setDraftSourceNote("");
+      setDraftError("");
       setUsedServerDraft(false);
       if (sid) {
         const skills = untrack(() => props.session?.pinned_skills ?? []);
@@ -407,15 +409,27 @@ export function HandoffModal(props: HandoffModalProps) {
     const sess = props.session;
     if (!sess || drafting()) return;
     const targetSid = sess.id;
+    setDraftError("");
+    setDraftSourceNote("");
     setDrafting(true);
     try {
-      const serverDraft = props.onDraftHandoff
-        ? await props.onDraftHandoff({
+      let serverDraft: HandoffDraftResponse | null = null;
+      if (props.onDraftHandoff) {
+        try {
+          serverDraft = await props.onDraftHandoff({
             harness: harness(),
             model: model().trim() || undefined,
             goal: goal().trim() || undefined,
-          })
-        : null;
+          });
+        } catch (err) {
+          if (!untrack(() => props.open) || untrack(() => props.session?.id) !== targetSid) {
+            return;
+          }
+          setUsedServerDraft(false);
+          setDraftError(err instanceof Error ? err.message : "Failed to generate handoff draft");
+          return;
+        }
+      }
       if (!untrack(() => props.open) || untrack(() => props.session?.id) !== targetSid) {
         return;
       }
@@ -474,7 +488,7 @@ export function HandoffModal(props: HandoffModalProps) {
       summary: summary().trim() || undefined,
       draft_markdown: summary().trim() || undefined,
       goal: goal().trim() || undefined,
-      pinned_skills: pinned.length > 0 ? pinned : undefined,
+      pinned_skills: pinned,
       use_launch_endpoint: usedServerDraft(),
     });
     if (ok) {
@@ -616,6 +630,12 @@ export function HandoffModal(props: HandoffModalProps) {
               <span class="muted">{draftSourceNote()}</span>
             </Show>
           </div>
+
+          <Show when={draftError()}>
+            <div class="error-banner" role="alert" data-testid="handoff-draft-error">
+              {draftError()}
+            </div>
+          </Show>
 
           <div class="field-group">
             <label class="field-label" for="handoff-summary">

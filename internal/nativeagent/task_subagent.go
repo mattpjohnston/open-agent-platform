@@ -32,6 +32,8 @@ const (
 	maxStoredAsyncTasks          = 64
 )
 
+var errTaskTokenBudgetExceeded = errors.New("subagent exceeded token budget")
+
 // TaskSubagentParams configures one bounded host-managed Task subagent invocation.
 type TaskSubagentParams struct {
 	Action    string `json:"action,omitempty"` // spawn (default) | status | wait | cancel
@@ -445,6 +447,7 @@ func (m *TaskSubagentManager) executeChildSession(
 	childHarnessCfg := parent.harnessCfg
 	childHarnessCfg.ProviderSpec = &provSpec
 	childHarnessCfg.MaxStepsPerTurn = maxSteps
+	childHarnessCfg.MaxTokensPerTurn = int64(maxTokens)
 	childHarnessCfg.ContextWindowTokens = maxTokens
 	childHarnessCfg.EnableTaskSubagents = true
 	childHarnessCfg.TaskDepth = childDepth
@@ -528,6 +531,18 @@ func (m *TaskSubagentManager) executeChildSession(
 		}, cErr
 	}
 	if err != nil {
+		if errors.Is(err, errTaskTokenBudgetExceeded) {
+			return TaskSubagentResult{
+				TaskID:     taskID,
+				Status:     "failed",
+				ReadOnly:   readOnly,
+				Depth:      childDepth,
+				Output:     strings.TrimSpace(turnRes.AssistantText),
+				StepsUsed:  usage.Requests,
+				TokensUsed: tokensUsed,
+				Error:      fmt.Sprintf("subagent exceeded token budget (%d > %d)", tokensUsed, maxTokens),
+			}, nil
+		}
 		if errors.Is(err, security.ErrCanaryLeak) {
 			parent.recordCanaryAbort(err)
 			return TaskSubagentResult{

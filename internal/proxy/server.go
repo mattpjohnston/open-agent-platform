@@ -1135,17 +1135,21 @@ func (s *Server) recordObservedUsage(providerName string, u Usage) {
 		safeModel = ""
 	}
 	inTok := max(u.InputTokens, 0)
+	cachedTok := max(u.CachedInputTokens, 0)
+	cacheWriteTok := max(u.CacheWriteInputTokens, 0)
 	outTok := max(u.OutputTokens, 0)
 	usd := u.EstimatedUSD
 	if usd < 0 {
 		usd = 0
 	}
 	delta := domain.UsageSummary{
-		Requests:     1,
-		InputTokens:  inTok,
-		OutputTokens: outTok,
-		EstimatedUSD: usd,
-		LastModel:    safeModel,
+		Requests:              1,
+		InputTokens:           inTok,
+		CachedInputTokens:     cachedTok,
+		CacheWriteInputTokens: cacheWriteTok,
+		OutputTokens:          outTok,
+		EstimatedUSD:          usd,
+		LastModel:             safeModel,
 	}
 	if safeProvider != "" {
 		delta.Providers = []string{safeProvider}

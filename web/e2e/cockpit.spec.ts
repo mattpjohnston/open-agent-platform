@@ -1119,12 +1119,24 @@ test("13. Preview Portal + <5 KB Visual Feedback Widget captures DOM/bbox into c
       );
       return;
     }
+    if (req.url === "/mod.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      res.end(
+        'document.getElementById("mod-probe").textContent="MODULE_OK";fetch("api/ping",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ok:true})}).then((r)=>r.json()).then((d)=>{document.getElementById("fetch-probe").textContent=d.status;});',
+      );
+      return;
+    }
+    if (req.url === "/api/ping" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ status: "FETCH_OK" }));
+      return;
+    }
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy": "default-src 'self'",
     });
     res.end(
-      '<!doctype html><html><body><main><button id="cta-btn" class="hero-cta">Deploy Preview</button><div id="iso-probe"></div></main><script src="probe.js"></script></body></html>',
+      '<!doctype html><html><body><main><button id="cta-btn" class="hero-cta">Deploy Preview</button><div id="iso-probe"></div><div id="mod-probe"></div><div id="fetch-probe"></div></main><script src="probe.js"></script><script type="module" src="mod.js"></script></body></html>',
     );
   });
   await new Promise<void>((resolve) => devSrv.listen(0, "127.0.0.1", resolve));
@@ -1157,10 +1169,13 @@ test("13. Preview Portal + <5 KB Visual Feedback Widget captures DOM/bbox into c
     await expect(iframeEl).toHaveAttribute("sandbox", "allow-scripts allow-forms");
     const portalFrame = page.frameLocator('[data-testid="portal-iframe"]');
     await expect(portalFrame.locator("#cta-btn")).toBeVisible();
-    // Prove previewed local dev app is isolated in an opaque null origin with zero parent DOM / token access!
+    // Prove previewed local dev app is isolated in an opaque null origin with zero parent DOM / token access,
+    // while relative ES module scripts and preflighted fetch() POSTs work cleanly via _cap CORS.
     await expect(portalFrame.locator("#iso-probe")).toContainText(
       '"origin":"null","parentBlocked":true,"storageBlocked":true',
     );
+    await expect(portalFrame.locator("#mod-probe")).toHaveText("MODULE_OK");
+    await expect(portalFrame.locator("#fetch-probe")).toHaveText("FETCH_OK");
 
     // Pressing Escape while Annotating exits annotate mode without triggering ThreadPane's interrupt hint!
     await page.getByTestId("portal-annotate-toggle").click();

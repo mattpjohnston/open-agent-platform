@@ -327,8 +327,9 @@ export function PortalsWorkspace(props: PortalsWorkspaceProps) {
               <strong>Declarative Loopback Preview Portals</strong>
               <p class="empty-note">
                 Define loopback-only services in <code class="mono">.oap/services.yaml</code> (for
-                example <code class="mono">url: http://127.0.0.1:3000</code>). OAP proxies them
-                strictly behind auth/PairBridge without exposing public ports and injects the{" "}
+                example <code class="mono">url: http://127.0.0.1:3000</code>) using relative asset
+                paths (such as Vite <code class="mono">base: "./"</code>). OAP proxies them strictly
+                behind auth/PairBridge without exposing public ports and injects the{" "}
                 <code class="mono">&lt;5 KB</code> Visual Feedback Annotation Widget (
                 <kbd class="kbd-hint">⌘⇧.</kbd>).
               </p>

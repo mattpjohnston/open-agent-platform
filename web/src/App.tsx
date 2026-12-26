@@ -18,7 +18,6 @@ import {
   getSessionArtifact,
   getSessionDetail,
   getSessionDiff,
-  handoffSession,
   interruptSession,
   launchSessionHandoff,
   listBenchmarks,
@@ -1680,18 +1679,14 @@ export function App(props: AppProps) {
     });
   };
 
-  const handleDraftHandoff = async (req: {
+  const handleDraftHandoff = (req: {
     harness: string;
     model?: string;
     goal?: string;
   }): Promise<HandoffDraftResponse | null> => {
     const sid = selectedSessionId();
-    if (!sid) return null;
-    try {
-      return await draftSessionHandoff(sid, req, currentBearer(), currentCsrf());
-    } catch {
-      return null;
-    }
+    if (!sid) return Promise.resolve(null);
+    return draftSessionHandoff(sid, req, currentBearer(), currentCsrf());
   };
 
   const handleHandoff = (
@@ -1705,9 +1700,7 @@ export function App(props: AppProps) {
     const sid = selectedSessionId();
     if (!sid) return Promise.resolve(false);
     return withMutation(async () => {
-      const child = req.use_launch_endpoint
-        ? await launchSessionHandoff(sid, req, currentBearer(), currentCsrf())
-        : await handoffSession(sid, req, currentBearer(), currentCsrf());
+      const child = await launchSessionHandoff(sid, req, currentBearer(), currentCsrf());
       setDetail(null);
       setDiffData(null);
       setDiffBlocked(false);

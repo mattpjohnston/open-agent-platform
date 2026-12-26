@@ -46,7 +46,7 @@ func TestHumanPromptsLifecycleSSEBroadcastAndSmartSnooze(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Seed a run with a non-empty diff and snooze it until_needed -> must wake!
+	// Seed a run with a pre-existing non-empty diff and a pre-existing failed run.
 	if err := st.CreateRun(ctx, domain.Run{
 		ID: "run-cron-diff", Mode: domain.RunModeChore, Status: domain.RunStatusSucceeded,
 		Repo: "org/cron-repo", Harness: "native", CreatedAt: now, UpdatedAt: now,
@@ -54,6 +54,39 @@ func TestHumanPromptsLifecycleSSEBroadcastAndSmartSnooze(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := st.SaveDiff(ctx, "run-cron-diff", []byte("diff --git a/a.go b/a.go\n+ok\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, domain.Run{
+		ID: "run-cron-failed", Mode: domain.RunModeChore, Status: domain.RunStatusFailed, ExitCode: 1,
+		Repo: "org/cron-repo", Harness: "native", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a craft session with a pre-existing passing diff checkpoint.
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-old-diff", RepoRoot: t.TempDir(), BaseCommit: "abc123", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", BillingSource: domain.CraftTrustModeNativeLocal.DefaultBillingSource(),
+		Status: domain.CraftStatusCompleted, CreatedAt: now.Add(-48 * time.Hour), UpdatedAt: now.Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendCraftEntry(ctx, domain.CraftEntry{
+		ID: "ent-old-1", SessionID: "craft-old-diff", Kind: domain.CraftEntryUser,
+		PayloadJSON: `{"text":"initial"}`, CreatedAt: now.Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCraftCheckpoint(ctx, domain.CraftCheckpoint{
+		ID: "cp-old-1", SessionID: "craft-old-diff", EntryID: "ent-old-1", BaseCommit: "abc123", DiffSHA256: "deadbeef", DiffBytes: 120,
+		VerifyStatus: domain.CraftVerifyPassed, CreatedAt: now.Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a running run that will transition to failed AFTER being snoozed.
+	if err := st.CreateRun(ctx, domain.Run{
+		ID: "run-become-failed", Mode: domain.RunModeChore, Status: domain.RunStatusRunning,
+		Repo: "org/cron-repo", Harness: "native", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -79,14 +112,69 @@ func TestHumanPromptsLifecycleSSEBroadcastAndSmartSnooze(t *testing.T) {
 		return resp.StatusCode, out
 	}
 
-	// Snooze both runs with snooze_mode: "until_needed".
+	// Snooze all sessions with snooze_mode: "until_needed". Pre-existing diffs/failures MUST stay snoozed!
 	code, noopTriage := doJSON(http.MethodPost, "/api/v1/sessions/run-cron-noop/triage", map[string]any{"snooze_mode": "until_needed"})
 	if code != http.StatusOK || noopTriage["triage_bucket"] != "snoozed" || noopTriage["snooze_until"] != "until_needed" {
 		t.Fatalf("expected no-op cron run to remain snoozed, got code=%d body=%+v", code, noopTriage)
 	}
 	code, diffTriage := doJSON(http.MethodPost, "/api/v1/sessions/run-cron-diff/triage", map[string]any{"snooze_mode": "until_needed"})
-	if code != http.StatusOK || diffTriage["triage_bucket"] == "snoozed" {
-		t.Fatalf("expected run with non-empty diff to wake from until_needed snooze, got code=%d body=%+v", code, diffTriage)
+	if code != http.StatusOK || diffTriage["triage_bucket"] != "snoozed" || diffTriage["snooze_until"] != "until_needed" {
+		t.Fatalf("expected run with pre-existing diff to stay snoozed until newer activity, got code=%d body=%+v", code, diffTriage)
+	}
+	code, failedTriage := doJSON(http.MethodPost, "/api/v1/sessions/run-cron-failed/triage", map[string]any{"snooze_mode": "until_needed"})
+	if code != http.StatusOK || failedTriage["triage_bucket"] != "snoozed" || failedTriage["snooze_until"] != "until_needed" {
+		t.Fatalf("expected already-failed run to stay snoozed until newer activity, got code=%d body=%+v", code, failedTriage)
+	}
+	code, craftTriage := doJSON(http.MethodPost, "/api/v1/sessions/craft-old-diff/triage", map[string]any{"snooze_mode": "until_needed"})
+	if code != http.StatusOK || craftTriage["triage_bucket"] != "snoozed" || craftTriage["snooze_until"] != "until_needed" {
+		t.Fatalf("expected craft session with 48h-old diff to stay snoozed until newer activity, got code=%d body=%+v", code, craftTriage)
+	}
+
+	// Saving a NEW diff after snooze MUST wake run-cron-diff out of snoozed!
+	if err := st.SaveDiff(ctx, "run-cron-diff", []byte("diff --git a/a.go b/a.go\n+after-snooze\n")); err != nil {
+		t.Fatal(err)
+	}
+	code, diffAfter := doJSON(http.MethodGet, "/api/v1/sessions/run-cron-diff", nil)
+	diffSess, _ := diffAfter["session"].(map[string]any)
+	if code != http.StatusOK || diffSess["triage_bucket"] == "snoozed" {
+		t.Fatalf("expected new post-snooze diff to wake run-cron-diff, got code=%d sess=%+v", code, diffSess)
+	}
+
+	// Creating a NEW craft checkpoint with diff/failed verify after snooze MUST wake craft-old-diff!
+	postTime := time.Now().UTC().Add(time.Second)
+	if _, err := st.AppendCraftEntry(ctx, domain.CraftEntry{
+		ID: "ent-new-2", SessionID: "craft-old-diff", Kind: domain.CraftEntryUser,
+		PayloadJSON: `{"text":"follow-up"}`, CreatedAt: postTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveCraftCheckpoint(ctx, domain.CraftCheckpoint{
+		ID: "cp-new-2", SessionID: "craft-old-diff", EntryID: "ent-new-2", BaseCommit: "abc123", DiffSHA256: "cafebabe", DiffBytes: 64,
+		VerifyStatus: domain.CraftVerifyPassed, CreatedAt: postTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, craftAfter := doJSON(http.MethodGet, "/api/v1/sessions/craft-old-diff", nil)
+	craftSess, _ := craftAfter["session"].(map[string]any)
+	if code != http.StatusOK || craftSess["triage_bucket"] == "snoozed" {
+		t.Fatalf("expected new post-snooze checkpoint to wake craft-old-diff, got code=%d sess=%+v", code, craftSess)
+	}
+
+	// Snooze a running run and then transition it to failed after snooze -> MUST wake!
+	code, runSnoozed := doJSON(http.MethodPost, "/api/v1/sessions/run-become-failed/triage", map[string]any{"snooze_mode": "until_needed"})
+	if code != http.StatusOK || runSnoozed["triage_bucket"] != "snoozed" {
+		t.Fatalf("expected running run to stay snoozed initially, got code=%d body=%+v", code, runSnoozed)
+	}
+	if err := st.UpdateRun(ctx, domain.Run{
+		ID: "run-become-failed", Mode: domain.RunModeChore, Status: domain.RunStatusFailed, ExitCode: 2,
+		Repo: "org/cron-repo", Harness: "native", CreatedAt: now, UpdatedAt: time.Now().UTC().Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, failedAfter := doJSON(http.MethodGet, "/api/v1/sessions/run-become-failed", nil)
+	failedSess, _ := failedAfter["session"].(map[string]any)
+	if code != http.StatusOK || failedSess["triage_bucket"] == "snoozed" {
+		t.Fatalf("expected post-snooze failure transition to wake run-become-failed, got code=%d sess=%+v", code, failedSess)
 	}
 
 	// Subscribe to global SSE stream to verify serverRequest/resolved broadcast across clients.

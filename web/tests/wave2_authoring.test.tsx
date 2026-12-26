@@ -443,4 +443,153 @@ describe("Wave 2 Authoring Components (#123)", () => {
       vi.restoreAllMocks();
     }
   });
+
+  it("clears pinned_skills with [] and surfaces /handoff/draft errors without local fallback", async () => {
+    const onDraftErr = vi.fn().mockRejectedValue(new Error("HTTP 403: canary_leak"));
+    const onHandoff = vi.fn().mockResolvedValue(true);
+    render(() => (
+      <HandoffModal
+        open={true}
+        busy={false}
+        session={{
+          id: "craft-err-1",
+          kind: "craft",
+          triage_bucket: "working",
+          status: "active",
+          mode: "craft",
+          trust_mode: "native_local",
+          billing_source: "local_auth",
+          repo: "org/repo",
+          harness: "claude",
+          pinned_skills: ["go-craft"],
+          pending_approvals: 0,
+          pending_secrets: 0,
+          pending_gates: 0,
+          turn_count: 1,
+          created_at: "2026-12-24T00:00:00Z",
+          updated_at: "2026-12-24T00:00:00Z",
+        }}
+        onClose={vi.fn()}
+        onDraftHandoff={onDraftErr}
+        onHandoff={onHandoff}
+      />
+    ));
+
+    fireEvent.click(screen.getByTestId("generate-handoff-draft-btn"));
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+    expect((await screen.findByTestId("handoff-draft-error")).textContent).toContain(
+      "HTTP 403: canary_leak",
+    );
+    const brief = screen.getByLabelText("Handoff Brief") as HTMLTextAreaElement;
+    expect(brief.value).toBe("");
+
+    // Clearing pinned skills sends [] (never undefined, which inherits parent pins).
+    const skillsInput = screen.getByLabelText(/Pinned Skills/i) as HTMLInputElement;
+    fireEvent.input(skillsInput, { target: { value: "" } });
+    flush();
+    fireEvent.click(screen.getByTestId("confirm-handoff-btn"));
+    await Promise.resolve();
+    expect(onHandoff).toHaveBeenCalledWith(expect.objectContaining({ pinned_skills: [] }));
+  });
+
+  it("preserves unsaved artifact drafts across artifact switch, session switch, and token refresh, and supports Discard", () => {
+    const artA1: SessionArtifactRecord = {
+      id: "art-a",
+      session_id: "sess-1",
+      title: "Doc A",
+      kind: "markdown",
+      content: "server A",
+      revision: 1,
+      created_at: "2026-12-24T00:00:00Z",
+      updated_at: "2026-12-24T00:00:00Z",
+    };
+    const artB1: SessionArtifactRecord = {
+      id: "art-b",
+      session_id: "sess-1",
+      title: "Doc B",
+      kind: "markdown",
+      content: "server B",
+      revision: 1,
+      created_at: "2026-12-24T00:00:00Z",
+      updated_at: "2026-12-24T00:00:00Z",
+    };
+    const artS2: SessionArtifactRecord = {
+      id: "art-c",
+      session_id: "sess-2",
+      title: "Doc C",
+      kind: "markdown",
+      content: "server C",
+      revision: 1,
+      created_at: "2026-12-24T00:00:00Z",
+      updated_at: "2026-12-24T00:00:00Z",
+    };
+
+    const [sid, setSid] = createSignal("sess-1");
+    const [arts, setArts] = createSignal<SessionArtifactRecord[]>([artA1, artB1]);
+    const [tok, setTok] = createSignal("tok-1");
+
+    render(() => (
+      <ArtifactsWorkspace
+        sessionId={sid()}
+        artifacts={arts()}
+        commentsByArtifact={{}}
+        canMutate={true}
+        busy={false}
+        bearerToken={tok()}
+        onRefreshArtifacts={vi.fn().mockResolvedValue(undefined)}
+        onSelectArtifact={vi.fn().mockResolvedValue(undefined)}
+        onCreateArtifact={vi.fn().mockResolvedValue(null)}
+        onSaveArtifactCAS={vi.fn().mockResolvedValue(null)}
+        onAddArtifactComment={vi.fn().mockResolvedValue(true)}
+        onAttachComposerChip={vi.fn()}
+      />
+    ));
+    flush();
+
+    const editor = () => screen.getByTestId("artifact-editor") as HTMLTextAreaElement;
+    const select = () => screen.getByTestId("artifact-select") as HTMLSelectElement;
+
+    // 1. Edit A, switch to B (clean), switch back to A (unsaved draft restored).
+    fireEvent.input(editor(), { target: { value: "unsaved A draft" } });
+    flush();
+    expect(screen.getByTestId("artifact-dirty-pill")).toBeTruthy();
+
+    fireEvent.change(select(), { target: { value: "art-b" } });
+    flush();
+    expect(editor().value).toBe("server B");
+    expect(screen.queryByTestId("artifact-dirty-pill")).toBeNull();
+
+    fireEvent.change(select(), { target: { value: "art-a" } });
+    flush();
+    expect(editor().value).toBe("unsaved A draft");
+    expect(screen.getByTestId("artifact-dirty-pill")).toBeTruthy();
+
+    // 2. Switch session to sess-2 and back to sess-1 -> unsaved A draft preserved.
+    setSid("sess-2");
+    setArts([artS2]);
+    flush();
+    expect(editor().value).toBe("server C");
+
+    setSid("sess-1");
+    setArts([artA1, artB1]);
+    flush();
+    expect(editor().value).toBe("unsaved A draft");
+
+    // 3. Transient empty artifacts + bearer token change -> repopulating restores unsaved A draft.
+    setTok("tok-2");
+    setArts([]);
+    flush();
+    setArts([artA1, artB1]);
+    flush();
+    expect(editor().value).toBe("unsaved A draft");
+    expect(screen.getByTestId("artifact-dirty-pill")).toBeTruthy();
+
+    // 4. Explicit Discard reverts to server content and clears Unsaved pill.
+    fireEvent.click(screen.getByTestId("discard-artifact-draft-btn"));
+    flush();
+    expect(editor().value).toBe("server A");
+    expect(screen.queryByTestId("artifact-dirty-pill")).toBeNull();
+  });
 });

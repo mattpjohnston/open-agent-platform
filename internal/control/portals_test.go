@@ -1,6 +1,8 @@
 package control_test
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -731,4 +733,399 @@ func TestNewLoopbackPortalTransportDualStackLocalhost(t *testing.T) {
 
 	dialViaLocalhost("tcp4", "127.0.0.1:0")
 	dialViaLocalhost("tcp6", "[::1]:0")
+}
+
+func TestPortalOpaqueNullCORSAndStreamingAndOversizedHTML(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	bigJS := bytes.Repeat([]byte("a"), 5*1024*1024)
+	bigHTML := "<!doctype html><html><body>" + strings.Repeat("x", 4*1024*1024+1024) + "</body></html>"
+
+	devSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mod.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			w.Header().Set("Access-Control-Allow-Origin", "https://evil.example")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			_, _ = io.WriteString(w, "export const ok = true;")
+		case "/big.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write(bigJS)
+		case "/big.html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, bigHTML)
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, "<!doctype html><html><body>ok</body></html>")
+		}
+	}))
+	defer devSrv.Close()
+
+	repoDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repoDir, ".oap"), 0o700)
+	_ = os.WriteFile(filepath.Join(repoDir, ".oap", "services.yaml"), []byte(fmt.Sprintf("services:\n  - name: web\n    url: %s\n", devSrv.URL)), 0o600)
+
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	const opTok = "oap-portal-cors-op-tok"
+	srv, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: opTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	now := time.Now().UTC()
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-portal-cors", RepoRoot: repoDir, BaseCommit: "abc123", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", BillingSource: domain.CraftTrustModeNativeLocal.DefaultBillingSource(),
+		Status: domain.CraftStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	opBridge := httptest.NewServer(srv.PairScopeHandler(control.PairScopeOperator, ""))
+	defer opBridge.Close()
+	viewerBridge := httptest.NewServer(srv.PairScopeHandler(control.PairScopeViewer, ""))
+	defer viewerBridge.Close()
+
+	mint := func(baseURL string) string {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/sessions/craft-portal-cors/portals/web/session", nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", baseURL)
+		resp, merr := http.DefaultClient.Do(req)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		var out struct {
+			ProxyPath string `json:"proxy_path"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(out.ProxyPath, "/_cap/") {
+			t.Fatalf("mint failed: status=%d path=%q", resp.StatusCode, out.ProxyPath)
+		}
+		return out.ProxyPath
+	}
+
+	opCap := mint(opBridge.URL)
+	viewerCap := mint(viewerBridge.URL)
+
+	// 1. Valid _cap + Origin: null GET returns ACAO: null without ACAC and strips upstream CORS headers.
+	modReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, opBridge.URL+opCap+"mod.js", nil)
+	modReq.Header.Set("Origin", "null")
+	modReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	modResp, err := opBridge.Client().Do(modReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = modResp.Body.Close()
+	if modResp.StatusCode != http.StatusOK || modResp.Header.Get("Access-Control-Allow-Origin") != "null" || modResp.Header.Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatalf("unexpected opaque null CORS response: status=%d ACAO=%q ACAC=%q", modResp.StatusCode, modResp.Header.Get("Access-Control-Allow-Origin"), modResp.Header.Get("Access-Control-Allow-Credentials"))
+	}
+
+	// 2. Operator OPTIONS preflight for POST returns 204 and strips auth/control headers.
+	preReq, _ := http.NewRequestWithContext(ctx, http.MethodOptions, opBridge.URL+opCap+"api/ping", nil)
+	preReq.Header.Set("Origin", "null")
+	preReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	preReq.Header.Set("Access-Control-Request-Method", "POST")
+	preReq.Header.Set("Access-Control-Request-Headers", "Content-Type, Authorization, Cookie, X-OAP-CSRF")
+	preResp, err := opBridge.Client().Do(preReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = preResp.Body.Close()
+	allowHdrs := strings.ToLower(preResp.Header.Get("Access-Control-Allow-Headers"))
+	if preResp.StatusCode != http.StatusNoContent || preResp.Header.Get("Access-Control-Allow-Origin") != "null" ||
+		!strings.Contains(allowHdrs, "content-type") || strings.Contains(allowHdrs, "authorization") ||
+		strings.Contains(allowHdrs, "cookie") || strings.Contains(allowHdrs, "x-oap-csrf") ||
+		preResp.Header.Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatalf("unexpected operator preflight response: status=%d hdrs=%+v", preResp.StatusCode, preResp.Header)
+	}
+
+	// 3. Viewer OPTIONS preflight for POST returns 403 forbidden.
+	vPreReq, _ := http.NewRequestWithContext(ctx, http.MethodOptions, viewerBridge.URL+viewerCap+"api/ping", nil)
+	vPreReq.Header.Set("Origin", "null")
+	vPreReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	vPreReq.Header.Set("Access-Control-Request-Method", "POST")
+	vPreResp, err := viewerBridge.Client().Do(vPreReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = vPreResp.Body.Close()
+	if vPreResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer POST preflight, got %d", vPreResp.StatusCode)
+	}
+
+	// 4. Invalid _cap and non-null untrusted origin never receive ACAO.
+	badCapReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, opBridge.URL+"/api/v1/sessions/craft-portal-cors/portals/web/_cap/bogus/mod.js", nil)
+	badCapReq.Header.Set("Origin", "null")
+	badCapResp, err := opBridge.Client().Do(badCapReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badCapResp.Body.Close()
+	if badCapResp.StatusCode != http.StatusUnauthorized || badCapResp.Header.Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected 401 with empty ACAO for invalid _cap, got %d ACAO=%q", badCapResp.StatusCode, badCapResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	evilReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, opBridge.URL+opCap+"mod.js", nil)
+	evilReq.Header.Set("Origin", "https://evil.example")
+	evilResp, err := opBridge.Client().Do(evilReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = evilResp.Body.Close()
+	if evilResp.StatusCode != http.StatusForbidden || evilResp.Header.Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected 403 with empty ACAO for non-null origin, got %d ACAO=%q", evilResp.StatusCode, evilResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	// 5. 5 MiB JS asset streams intact without 4 MiB truncation.
+	bigJSReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, opBridge.URL+opCap+"big.js", nil)
+	bigJSResp, err := opBridge.Client().Do(bigJSReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotJS, rerr := io.ReadAll(bigJSResp.Body)
+	_ = bigJSResp.Body.Close()
+	if rerr != nil || bigJSResp.StatusCode != http.StatusOK || len(gotJS) != len(bigJS) {
+		t.Fatalf("expected 5 MiB JS intact, got status=%d len=%d want=%d err=%v", bigJSResp.StatusCode, len(gotJS), len(bigJS), rerr)
+	}
+
+	// 6. Oversized >4 MiB HTML returns 502 Bad Gateway instead of silently truncating.
+	bigHTMLReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, opBridge.URL+opCap+"big.html", nil)
+	bigHTMLResp, err := opBridge.Client().Do(bigHTMLReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bigHTMLResp.Body.Close()
+	if bigHTMLResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 for oversized HTML, got %d", bigHTMLResp.StatusCode)
+	}
+}
+
+func TestPortalStreamsSSEUnbufferedAndAbortsOnUpstreamTruncate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	tick1Read := make(chan struct{})
+	devSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, "data: tick-1\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			select {
+			case <-tick1Read:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, "data: tick-2\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		case "/trunc":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, bufrw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = bufrw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\n\r\n0123456789")
+			_ = bufrw.Flush()
+			_ = conn.Close()
+		default:
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, "ok")
+		}
+	}))
+	defer devSrv.Close()
+
+	repoDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repoDir, ".oap"), 0o700)
+	_ = os.WriteFile(filepath.Join(repoDir, ".oap", "services.yaml"), []byte(fmt.Sprintf("services:\n  - name: web\n    url: %s\n", devSrv.URL)), 0o600)
+
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	const streamOpTok = "oap-portal-stream-op-tok"
+	srv, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: streamOpTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	now := time.Now().UTC()
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-portal-stream", RepoRoot: repoDir, BaseCommit: "abc123", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", BillingSource: domain.CraftTrustModeNativeLocal.DefaultBillingSource(),
+		Status: domain.CraftStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opBridge := httptest.NewServer(srv.PairScopeHandler(control.PairScopeOperator, ""))
+	defer opBridge.Close()
+
+	// 1. SSE tick-1 MUST arrive immediately over the wire before upstream emits tick-2 (zero buffering).
+	sseReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, opBridge.URL+"/api/v1/sessions/craft-portal-stream/portals/web/events", nil)
+	sseResp, err := opBridge.Client().Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(sseResp.Body)
+	line1, lerr := br.ReadString('\n')
+	if lerr != nil || strings.TrimSpace(line1) != "data: tick-1" {
+		_ = sseResp.Body.Close()
+		t.Fatalf("expected immediate unbuffered tick-1, got line=%q err=%v", line1, lerr)
+	}
+	close(tick1Read)
+	rest, rerr := io.ReadAll(br)
+	_ = sseResp.Body.Close()
+	if rerr != nil || !strings.Contains(string(rest), "data: tick-2") {
+		t.Fatalf("expected tick-2 after unblocking upstream, got rest=%q err=%v", string(rest), rerr)
+	}
+
+	// 2. Truncated upstream body MUST abort the response so the client observes an error, not a clean EOF.
+	trReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, opBridge.URL+"/api/v1/sessions/craft-portal-stream/portals/web/trunc", nil)
+	trResp, err := opBridge.Client().Do(trReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, terr := io.ReadAll(trResp.Body)
+	_ = trResp.Body.Close()
+	if terr == nil {
+		t.Fatalf("expected read error on truncated upstream portal response, got clean EOF with %d bytes (%q)", len(data), string(data))
+	}
+}
+
+func TestPortalRejectsOversizedRequestBodyWith413(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var (
+		upstreamHits  atomic.Int32
+		upstreamSaved atomic.Int32
+	)
+	devSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/upload" {
+			http.NotFound(w, r)
+			return
+		}
+		upstreamHits.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read failed", http.StatusBadRequest)
+			return
+		}
+		upstreamSaved.Add(1)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprintf(w, "saved:%d", len(body))
+	}))
+	defer devSrv.Close()
+
+	repoDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repoDir, ".oap"), 0o700)
+	_ = os.WriteFile(filepath.Join(repoDir, ".oap", "services.yaml"), []byte(fmt.Sprintf("services:\n  - name: web\n    url: %s\n", devSrv.URL)), 0o600)
+
+	st, err := store.OpenSQLite(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	const uploadOpTok = "oap-portal-upload-op-tok"
+	srv, err := control.NewServer(control.ServerConfig{Store: st, AuthToken: uploadOpTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	now := time.Now().UTC()
+	if err := st.CreateCraftSession(ctx, domain.CraftSession{
+		ID: "craft-portal-upload", RepoRoot: repoDir, BaseCommit: "abc123", Mode: domain.CraftTrustModeNativeLocal,
+		Harness: "native", BillingSource: domain.CraftTrustModeNativeLocal.DefaultBillingSource(),
+		Status: domain.CraftStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opBridge := httptest.NewServer(srv.PairScopeHandler(control.PairScopeOperator, ""))
+	defer opBridge.Close()
+
+	uploadURL := opBridge.URL + "/api/v1/sessions/craft-portal-upload/portals/web/upload"
+
+	// 1. Explicit Content-Length > 10 MiB MUST fail with 413 and 0 upstream hits.
+	oversized := bytes.Repeat([]byte("a"), (10<<20)+1)
+	req1, _ := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(oversized))
+	req1.Header.Set("Content-Type", "application/octet-stream")
+	resp1, err := opBridge.Client().Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(body1), "invalid_input") {
+		t.Fatalf("explicit oversized Content-Length: expected 413 invalid_input, got %d %q", resp1.StatusCode, string(body1))
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("explicit oversized Content-Length: expected 0 upstream hits, got %d", upstreamHits.Load())
+	}
+
+	// 2. Chunked upload (Content-Length: -1) > 10 MiB MUST fail with 413 and upstream MUST NOT report saved.
+	chunkedPayload := bytes.Repeat([]byte("b"), (10<<20)+(64<<10))
+	req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, io.NopCloser(bytes.NewReader(chunkedPayload)))
+	req2.ContentLength = -1
+	req2.Header.Set("Content-Type", "application/octet-stream")
+	resp2, err := opBridge.Client().Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(body2), "invalid_input") {
+		t.Fatalf("chunked oversized upload: expected 413 invalid_input, got %d %q", resp2.StatusCode, string(body2))
+	}
+	if upstreamSaved.Load() != 0 {
+		t.Fatalf("chunked oversized upload: upstream must not save truncated body, saved=%d", upstreamSaved.Load())
+	}
+
+	// 3. Legitimate 2 MiB upload (> old 1 MiB LimitReader cap) succeeds with exact byte count.
+	validPayload := bytes.Repeat([]byte("c"), 2<<20)
+	req3, _ := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(validPayload))
+	req3.Header.Set("Content-Type", "application/octet-stream")
+	resp3, err := opBridge.Client().Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || string(body3) != fmt.Sprintf("saved:%d", 2<<20) {
+		t.Fatalf("2 MiB upload: expected 200 saved:%d, got %d %q", 2<<20, resp3.StatusCode, string(body3))
+	}
 }

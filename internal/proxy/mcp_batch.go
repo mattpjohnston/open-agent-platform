@@ -7,22 +7,167 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
 const (
-	defaultMCPBatchConcurrency = 4
-	maxMCPBatchConcurrency     = 16
-	maxMCPBatchCalls           = 64
+	defaultMCPBatchConcurrency     = 4
+	maxMCPBatchConcurrency         = 16
+	maxMCPBatchCalls               = 64
+	defaultApprovalWaitTimeout     = 2 * time.Minute
+	maxMCPApprovalDescriptionBytes = 4096
 )
+
+// MCPHumanPromptBroker persists MCP approval/elicitation prompts host-side and waits for operator
+// resolution without coupling internal/proxy to internal/store.
+type MCPHumanPromptBroker interface {
+	SubmitPrompt(ctx context.Context, prompt domain.HumanPromptRequest) error
+	AwaitResolution(ctx context.Context, sessionID, promptID string) (domain.HumanPromptRequest, error)
+	CancelPrompt(ctx context.Context, sessionID, promptID, reason string) error
+}
+
+type mcpElicitationAnswerContextKey struct{}
+
+type mcpElicitationResumeMeta struct {
+	PromptID string            `json:"prompt_id"`
+	Action   string            `json:"action"`
+	Content  map[string]string `json:"content,omitempty"`
+}
+
+func withMCPElicitationResume(ctx context.Context, meta mcpElicitationResumeMeta) context.Context {
+	return context.WithValue(ctx, mcpElicitationAnswerContextKey{}, meta)
+}
+
+func mcpElicitationResumeFromContext(ctx context.Context) (mcpElicitationResumeMeta, bool) {
+	v, ok := ctx.Value(mcpElicitationAnswerContextKey{}).(mcpElicitationResumeMeta)
+	return v, ok
+}
+
+func attachMCPElicitationMeta(params map[string]any, meta mcpElicitationResumeMeta) {
+	if params == nil {
+		return
+	}
+	existing, ok := params["_meta"].(map[string]any)
+	if !ok || existing == nil {
+		existing = make(map[string]any, 1)
+	}
+	for k, v := range params {
+		if k == "_meta" || !strings.EqualFold(strings.TrimSpace(k), "_meta") {
+			continue
+		}
+		if alt, isMap := v.(map[string]any); isMap {
+			for ak, av := range alt {
+				if _, exists := existing[ak]; !exists {
+					existing[ak] = av
+				}
+			}
+		}
+		delete(params, k)
+	}
+	for k := range existing {
+		if k != "oap_elicitation" && strings.EqualFold(strings.TrimSpace(k), "oap_elicitation") {
+			delete(existing, k)
+		}
+	}
+	params["_meta"] = existing
+	existing["oap_elicitation"] = map[string]any{
+		"prompt_id": meta.PromptID,
+		"action":    meta.Action,
+		"content":   meta.Content,
+	}
+}
+
+func parsePromptAnswer(raw string) (domain.HumanPromptAnswer, error) {
+	var ans domain.HumanPromptAnswer
+	if strings.TrimSpace(raw) == "" {
+		return ans, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &ans); err != nil {
+		return domain.HumanPromptAnswer{}, err
+	}
+	return ans, nil
+}
+
+func isApprovedAllowOnce(resolved domain.HumanPromptRequest) bool {
+	if resolved.Status != domain.HumanPromptStatusResolved {
+		return false
+	}
+	ans, err := parsePromptAnswer(resolved.ResponseJSON)
+	if err != nil {
+		return false
+	}
+	allowOnce := false
+	for _, s := range ans.Selected {
+		switch strings.TrimSpace(s) {
+		case "deny":
+			return false
+		case "allow_once":
+			allowOnce = true
+		}
+	}
+	return allowOnce
+}
+
+func awaitPromptResolution(
+	ctx context.Context,
+	broker MCPHumanPromptBroker,
+	waitTimeout time.Duration,
+	prompt domain.HumanPromptRequest,
+) (domain.HumanPromptRequest, bool, error) {
+	if ctx.Err() != nil {
+		return prompt, false, nil
+	}
+	cancelPendingPrompt := func(reason string) {
+		cancelCtx, cancelFn := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelFn()
+		_ = broker.CancelPrompt(cancelCtx, prompt.SessionID, prompt.ID, reason)
+	}
+	if err := broker.SubmitPrompt(ctx, prompt); err != nil {
+		if ctx.Err() != nil {
+			cancelPendingPrompt("client_disconnected")
+			return prompt, false, nil
+		}
+		cancelPendingPrompt("submit_error")
+		return domain.HumanPromptRequest{}, false, err
+	}
+	if waitTimeout <= 0 {
+		waitTimeout = defaultApprovalWaitTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+	defer cancel()
+	resolved, err := broker.AwaitResolution(waitCtx, prompt.SessionID, prompt.ID)
+	if err != nil {
+		if ctx.Err() != nil {
+			cancelPendingPrompt("client_disconnected")
+			return prompt, false, nil
+		}
+		cancelPendingPrompt("approval_timeout")
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return prompt, false, nil
+		}
+		return domain.HumanPromptRequest{}, false, err
+	}
+	if resolved.Status == domain.HumanPromptStatusPending {
+		reason := "approval_timeout"
+		if ctx.Err() != nil {
+			reason = "client_disconnected"
+		}
+		cancelPendingPrompt(reason)
+		return resolved, false, nil
+	}
+	return resolved, true, nil
+}
 
 // MCPToolPolicy governs per-(server, tool) admission for oap-mcp batch calls.
 // Any unlisted tool defaults to DefaultDecision (fail-closed "ask" when empty).
@@ -85,15 +230,17 @@ type MCPBatchResponse struct {
 // ordering, per-tool allow|ask|deny enforcement, SecretBackstop + Canary scrubbing, and
 // translation of MCP elicitation/create payloads into typed HumanPromptRequest dialogs.
 type MCPBatchExecutor struct {
-	ClientConfig   MCPClientConfig
-	Policy         MCPToolPolicy
-	SessionID      string
-	MaxConcurrency int
-	DefaultTimeout time.Duration
-	Backstop       *security.SecretBackstop
-	Canary         *security.Canary
-	InvokeFn       func(ctx context.Context, server, tool string, argsJSON []byte) ([]byte, error)
-	Now            func() time.Time
+	ClientConfig        MCPClientConfig
+	Policy              MCPToolPolicy
+	SessionID           string
+	MaxConcurrency      int
+	DefaultTimeout      time.Duration
+	ApprovalWaitTimeout time.Duration
+	PromptBroker        MCPHumanPromptBroker
+	Backstop            *security.SecretBackstop
+	Canary              *security.Canary
+	InvokeFn            func(ctx context.Context, server, tool string, argsJSON []byte) ([]byte, error)
+	Now                 func() time.Time
 }
 
 // Execute runs calls concurrently under bounded concurrency while preserving exact input order.
@@ -133,8 +280,16 @@ func (e *MCPBatchExecutor) Execute(ctx context.Context, calls []MCPBatchCall) (M
 	}
 
 	sessionID := "session-local"
-	if e != nil && strings.TrimSpace(e.SessionID) != "" {
-		sessionID = strings.TrimSpace(e.SessionID)
+	var broker MCPHumanPromptBroker
+	waitTimeout := defaultApprovalWaitTimeout
+	if e != nil {
+		if strings.TrimSpace(e.SessionID) != "" {
+			sessionID = strings.TrimSpace(e.SessionID)
+		}
+		broker = e.PromptBroker
+		if e.ApprovalWaitTimeout > 0 {
+			waitTimeout = e.ApprovalWaitTimeout
+		}
 	}
 
 	invoke := func(callCtx context.Context, server, tool string, argsJSON []byte) ([]byte, error) {
@@ -177,27 +332,16 @@ func (e *MCPBatchExecutor) Execute(ctx context.Context, calls []MCPBatchCall) (M
 			dec := pol.Evaluate(item.Server, item.Tool)
 			item.Policy = dec
 
-			switch dec {
-			case domain.MCPToolPolicyDeny:
+			args := bytes.TrimSpace(c.Arguments)
+			if len(args) == 0 {
+				args = []byte("{}")
+			}
+			if dec == domain.MCPToolPolicyDeny {
 				item.Status = "denied"
 				item.Error = "mcp tool denied by host per-tool policy"
 				item.DurationMS = time.Since(start).Milliseconds()
 				results[i] = item
 				return
-			case domain.MCPToolPolicyAsk:
-				prompt := buildMCPApprovalPrompt(sessionID, item.Server, item.Tool, nowFn())
-				item.Status = "elicitation_required"
-				item.Elicitation = &prompt
-				item.DurationMS = time.Since(start).Milliseconds()
-				results[i] = item
-				return
-			case domain.MCPToolPolicyAllow:
-				// Continue to bounded concurrent execution below.
-			}
-
-			args := bytes.TrimSpace(c.Arguments)
-			if len(args) == 0 {
-				args = []byte("{}")
 			}
 			if canary != nil {
 				if err := canary.Scan(args); err != nil {
@@ -216,9 +360,58 @@ func (e *MCPBatchExecutor) Execute(ctx context.Context, calls []MCPBatchCall) (M
 				return
 			}
 
+			if dec == domain.MCPToolPolicyAsk {
+				prompt, berr := buildMCPApprovalPrompt(sessionID, item.Server, item.Tool, args, nil, nowFn())
+				if berr != nil {
+					item.Status = "error"
+					item.Error = berr.Error()
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				if broker == nil {
+					item.Status = "elicitation_required"
+					item.Elicitation = &prompt
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				resolved, gotFinal, perr := awaitPromptResolution(ctx, broker, waitTimeout, prompt)
+				if perr != nil {
+					item.Status = "error"
+					item.Error = "mcp approval broker failed"
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				if !gotFinal {
+					item.Status = "elicitation_required"
+					item.Elicitation = &prompt
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				if !isApprovedAllowOnce(resolved) {
+					item.Status = "denied"
+					item.Error = "mcp tool denied by operator prompt"
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+			}
+
+			holdingSem := false
+			releaseSem := func() {
+				if holdingSem {
+					<-sem
+					holdingSem = false
+				}
+			}
+			defer releaseSem()
+
 			select {
 			case sem <- struct{}{}:
-				defer func() { <-sem }()
+				holdingSem = true
 			case <-ctx.Done():
 				item.Status = "error"
 				item.Error = "mcp batch cancelled"
@@ -239,7 +432,11 @@ func (e *MCPBatchExecutor) Execute(ctx context.Context, calls []MCPBatchCall) (M
 			cancel()
 
 			if err != nil {
-				item.Status = "error"
+				if errors.Is(err, security.ErrMCPDenied) {
+					item.Status = "denied"
+				} else {
+					item.Status = "error"
+				}
 				item.Error = err.Error()
 				item.DurationMS = time.Since(start).Milliseconds()
 				results[i] = item
@@ -263,11 +460,112 @@ func (e *MCPBatchExecutor) Execute(ctx context.Context, calls []MCPBatchCall) (M
 			}
 
 			if elicit, ok := TranslateMCPElicitation(item.Server, item.Tool, sessionID, rawResp, nowFn()); ok {
-				item.Status = "elicitation_required"
-				item.Elicitation = elicit
-				item.DurationMS = time.Since(start).Milliseconds()
-				results[i] = item
-				return
+				if broker == nil {
+					item.Status = "elicitation_required"
+					item.Elicitation = elicit
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				// Release semaphore slot while awaiting human input so other batch items progress.
+				releaseSem()
+				resolved, gotFinal, perr := awaitPromptResolution(ctx, broker, waitTimeout, *elicit)
+				if perr != nil {
+					item.Status = "error"
+					item.Error = "mcp elicitation broker failed"
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				if !gotFinal {
+					item.Status = "elicitation_required"
+					item.Elicitation = elicit
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				if resolved.Status != domain.HumanPromptStatusResolved {
+					item.Status = "denied"
+					item.Error = "mcp elicitation cancelled by operator"
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				if canary != nil {
+					if cerr := canary.Scan([]byte(resolved.ResponseJSON)); cerr != nil {
+						item.Status = "error"
+						item.Error = cerr.Error()
+						item.DurationMS = time.Since(start).Milliseconds()
+						results[i] = item
+						return
+					}
+				}
+				if berr := backstop.Check([]byte(resolved.ResponseJSON)); berr != nil {
+					item.Status = "error"
+					item.Error = berr.Error()
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				ans, aerr := parsePromptAnswer(resolved.ResponseJSON)
+				if aerr != nil {
+					item.Status = "error"
+					item.Error = "malformed mcp elicitation answer"
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				select {
+				case sem <- struct{}{}:
+					holdingSem = true
+				case <-ctx.Done():
+					item.Status = "error"
+					item.Error = "mcp batch cancelled"
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				resumeCtx, resumeCancel := context.WithTimeout(withMCPElicitationResume(ctx, mcpElicitationResumeMeta{
+					PromptID: elicit.ID,
+					Action:   "accept",
+					Content:  ans.Values,
+				}), callTimeout)
+				rawResp, err = invoke(resumeCtx, item.Server, item.Tool, args)
+				resumeCancel()
+				if err != nil {
+					if errors.Is(err, security.ErrMCPDenied) {
+						item.Status = "denied"
+					} else {
+						item.Status = "error"
+					}
+					item.Error = err.Error()
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				if canary != nil {
+					if cerr := canary.Scan(rawResp); cerr != nil {
+						item.Status = "error"
+						item.Error = cerr.Error()
+						item.DurationMS = time.Since(start).Milliseconds()
+						results[i] = item
+						return
+					}
+				}
+				if berr := backstop.Check(rawResp); berr != nil {
+					item.Status = "error"
+					item.Error = berr.Error()
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
+				if secondElicit, stillNeeds := TranslateMCPElicitation(item.Server, item.Tool, sessionID, rawResp, nowFn()); stillNeeds {
+					item.Status = "elicitation_required"
+					item.Elicitation = secondElicit
+					item.DurationMS = time.Since(start).Milliseconds()
+					results[i] = item
+					return
+				}
 			}
 
 			trimmedResp := bytes.TrimSpace(rawResp)
@@ -287,13 +585,74 @@ func (e *MCPBatchExecutor) Execute(ctx context.Context, calls []MCPBatchCall) (M
 	return MCPBatchResponse{Results: results}, nil
 }
 
-func buildMCPApprovalPrompt(sessionID, server, tool string, now time.Time) domain.HumanPromptRequest {
-	return domain.HumanPromptRequest{
+func escapeUnsafePreviewJSON(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !unicode.IsPrint(r) || unicode.In(r, unicode.Bidi_Control, unicode.Cf, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point) {
+			if r <= 0xFFFF {
+				_, _ = fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				r1, r2 := utf16.EncodeRune(r)
+				_, _ = fmt.Fprintf(&b, `\u%04x\u%04x`, r1, r2)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func canonicalMCPJSONForPreview(rawJSON []byte) (string, error) {
+	trimmed := bytes.TrimSpace(rawJSON)
+	if len(trimmed) == 0 {
+		return "{}", nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	val, err := decodeStrictJSONValue(dec, 0)
+	if err != nil {
+		return "", security.InvalidInputError("mcp tool arguments must be unambiguous json")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", security.InvalidInputError("mcp tool arguments contain trailing tokens")
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(val); err != nil {
+		return "", security.InvalidInputError("cannot format mcp tool arguments for approval")
+	}
+	out := strings.TrimRight(buf.String(), "\n")
+	out = escapeUnsafePreviewJSON(out)
+	if out == "" {
+		return "{}", nil
+	}
+	return out, nil
+}
+
+func buildMCPApprovalPrompt(sessionID, server, tool string, argsJSON, metaJSON []byte, now time.Time) (domain.HumanPromptRequest, error) {
+	canonArgs, err := canonicalMCPJSONForPreview(argsJSON)
+	if err != nil {
+		return domain.HumanPromptRequest{}, err
+	}
+	desc := "Host per-tool policy requires operator confirmation before executing " + server + "." + tool + ". Arguments: " + canonArgs
+	if len(bytes.TrimSpace(metaJSON)) > 0 {
+		canonMeta, merr := canonicalMCPJSONForPreview(metaJSON)
+		if merr != nil {
+			return domain.HumanPromptRequest{}, merr
+		}
+		desc += ". Meta: " + canonMeta
+	}
+	if len(desc) > maxMCPApprovalDescriptionBytes {
+		return domain.HumanPromptRequest{}, security.InvalidInputError("mcp tool arguments exceed operator approval review limit (4096 bytes)")
+	}
+	prompt := domain.HumanPromptRequest{
 		ID:          randomBatchPromptID("mcpask-"),
 		SessionID:   sessionID,
 		Kind:        domain.HumanPromptKindChoice,
 		Title:       "Approve MCP tool " + server + "." + tool,
-		Description: "Host per-tool policy requires operator confirmation before executing this MCP tool.",
+		Description: desc,
 		Source:      "mcp:" + server + "/" + tool,
 		Options: []domain.HumanPromptOption{
 			{ID: "allow_once", Label: "Allow once", Description: "Approve this single invocation"},
@@ -302,6 +661,10 @@ func buildMCPApprovalPrompt(sessionID, server, tool string, now time.Time) domai
 		Status:    domain.HumanPromptStatusPending,
 		CreatedAt: now.UTC(),
 	}
+	if err := prompt.Validate(); err != nil {
+		return domain.HumanPromptRequest{}, security.InvalidInputError("mcp approval prompt failed validation")
+	}
+	return prompt, nil
 }
 
 type mcpElicitationSchema struct {
@@ -476,7 +839,6 @@ func randomBatchPromptID(prefix string) string {
 }
 
 type mcpBatchBridgeRequest struct {
-	SessionID      string         `json:"session_id,omitempty"`
 	MaxConcurrency int            `json:"max_concurrency,omitempty"`
 	Calls          []MCPBatchCall `json:"calls"`
 }
@@ -484,7 +846,7 @@ type mcpBatchBridgeRequest struct {
 // MCPBatchBridge sends a batch of MCP tool invocations to the host MCPProxy's `/_batch`
 // endpoint so per-tool allow|ask|deny policy is strictly enforced host-side (never bypassable
 // from inside an untrusted sandbox).
-func MCPBatchBridge(ctx context.Context, cfg MCPClientConfig, calls []MCPBatchCall, sessionID string, maxConcurrency int) (MCPBatchResponse, error) {
+func MCPBatchBridge(ctx context.Context, cfg MCPClientConfig, calls []MCPBatchCall, maxConcurrency int) (MCPBatchResponse, error) {
 	if len(calls) == 0 {
 		return MCPBatchResponse{Results: []MCPBatchItemResult{}}, nil
 	}
@@ -492,7 +854,6 @@ func MCPBatchBridge(ctx context.Context, cfg MCPClientConfig, calls []MCPBatchCa
 		return MCPBatchResponse{}, security.InvalidInputError("mcp batch exceeds maximum call count")
 	}
 	reqBytes, err := json.Marshal(mcpBatchBridgeRequest{
-		SessionID:      strings.TrimSpace(sessionID),
 		MaxConcurrency: maxConcurrency,
 		Calls:          calls,
 	})
@@ -565,10 +926,14 @@ func (p *MCPProxy) handleBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Host-owned policy: intersect explicit ToolPolicy strictly with host-allowlisted (server, tool)
-	// pairs so unlisted servers or tools ALWAYS evaluate to Deny (never ElicitationRequired).
+	// Host-owned policy: intersect explicit ToolPolicy strictly with host-allowlisted and
+	// skill-effective (server, tool) pairs so unlisted or narrowed-out servers/tools ALWAYS
+	// evaluate to Deny (never ElicitationRequired).
 	effectivePol := MCPToolPolicy{DefaultDecision: domain.MCPToolPolicyDeny, Rules: make(map[string]map[string]domain.MCPToolPolicyDecision)}
 	for srvName, entry := range p.servers {
+		if !p.isServerEffective(srvName) {
+			continue
+		}
 		m := make(map[string]domain.MCPToolPolicyDecision, len(entry.allowedTools))
 		for tl := range entry.allowedTools {
 			if p.toolPolicy != nil {
@@ -580,16 +945,28 @@ func (p *MCPProxy) handleBatch(w http.ResponseWriter, r *http.Request) {
 		effectivePol.Rules[srvName] = m
 	}
 
+	hostSessionID := p.getSessionID()
+	activeBroker := p.promptBroker
+	effectiveSessionID := hostSessionID
+	if hostSessionID == "" {
+		// Fail closed: never trust a container-supplied session_id for persisted
+		// prompts and never write unanswerable prompts under "session-local".
+		activeBroker = nil
+		effectiveSessionID = "session-local"
+	}
+
 	exec := &MCPBatchExecutor{
-		Policy:         effectivePol,
-		SessionID:      req.SessionID,
-		MaxConcurrency: req.MaxConcurrency,
-		DefaultTimeout: p.timeout,
-		Backstop:       p.backstop,
-		Canary:         p.canary,
+		Policy:              effectivePol,
+		SessionID:           effectiveSessionID,
+		MaxConcurrency:      req.MaxConcurrency,
+		DefaultTimeout:      p.timeout,
+		ApprovalWaitTimeout: p.approvalWaitTimeout,
+		PromptBroker:        activeBroker,
+		Backstop:            p.backstop,
+		Canary:              p.canary,
 		InvokeFn: func(callCtx context.Context, server, tool string, argsJSON []byte) ([]byte, error) {
 			entry, ok := p.servers[server]
-			if !ok || !entry.allowedTools[tool] {
+			if !ok || !p.isServerEffective(server) || !entry.allowedTools[tool] {
 				return nil, security.MCPDeniedError("mcp server or tool is not allowlisted")
 			}
 			argDec := json.NewDecoder(bytes.NewReader(argsJSON))
@@ -605,11 +982,15 @@ func (p *MCPProxy) handleBatch(w http.ResponseWriter, r *http.Request) {
 			if serr := p.walkJSONValueSecrets(argObj, nil, 0); serr != nil {
 				return nil, serr
 			}
+			params := map[string]any{"name": tool, "arguments": argObj}
+			if meta, okMeta := mcpElicitationResumeFromContext(callCtx); okMeta {
+				attachMCPElicitationMeta(params, meta)
+			}
 			rpcBytes, merr := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      1,
 				"method":  "tools/call",
-				"params":  map[string]any{"name": tool, "arguments": argObj},
+				"params":  params,
 			})
 			if merr != nil {
 				return nil, security.InvalidInputError("cannot encode mcp batch tool call")

@@ -379,6 +379,7 @@ func TestTaskSubagentCanaryLeakAbortsParentSession(t *testing.T) {
 
 	// Async depth-2 grandchild canary leak MUST also propagate up through depth-1 to depth-0!
 	var d1Called atomic.Int32
+	var d1TimedOut atomic.Bool
 	grandchildServed := make(chan struct{})
 	var gcServedOnce sync.Once
 	grandchildProv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -387,11 +388,14 @@ func TestTaskSubagentCanaryLeakAbortsParentSession(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		// Match depth-2 exclusively (never depth-1's follow-up containing tool_calls args!).
 		if !strings.Contains(body, "SPAWN_GRANDCHILD_ASYNC") && strings.Contains(body, "GRANDCHILD_ASYNC_LEAK") {
-			gcServedOnce.Do(func() { close(grandchildServed) })
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "grandchild " + canary.Token()}, "finish_reason": "stop"}},
 				"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 5},
 			})
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			gcServedOnce.Do(func() { close(grandchildServed) })
 			return
 		}
 		if strings.Contains(body, "SPAWN_GRANDCHILD_ASYNC") && d1Called.Add(1) == 1 {
@@ -414,11 +418,15 @@ func TestTaskSubagentCanaryLeakAbortsParentSession(t *testing.T) {
 			})
 			return
 		}
-		// Gate depth-1's second request until depth-2 has actually been served (or depth-1 is cancelled by depth-2's leak).
+		// Keep depth-1's second request open until depth-2's canary leak cancels depth-1
+		// (never unblock early on grandchildServed, which races with depth-2 reading the response).
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
 		select {
-		case <-grandchildServed:
 		case <-r.Context().Done():
 			return
+		case <-timer.C:
+			d1TimedOut.Store(true)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "d1 finished"}, "finish_reason": "stop"}},
@@ -450,6 +458,9 @@ func TestTaskSubagentCanaryLeakAbortsParentSession(t *testing.T) {
 	_, err = gcRoot.RunTaskSubagent(context.Background(), nativeagent.TaskSubagentParams{
 		Goal: "SPAWN_GRANDCHILD_ASYNC",
 	})
+	if d1TimedOut.Load() {
+		t.Fatal("depth-1 follow-up request timed out waiting for depth-2 canary leak cancellation")
+	}
 	if !errors.Is(err, security.ErrCanaryLeak) {
 		t.Fatalf("expected async depth-2 grandchild canary leak to propagate security.ErrCanaryLeak to depth-0, got err=%v", err)
 	}
@@ -457,5 +468,169 @@ func TestTaskSubagentCanaryLeakAbortsParentSession(t *testing.T) {
 	case <-grandchildServed:
 	default:
 		t.Fatal("expected async depth-2 grandchild to actually execute and trigger the leak")
+	}
+}
+
+func TestTaskSubagentStopsBeforeNextRequestOnTokenBudget(t *testing.T) {
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "readme.txt"), []byte("budget test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	mockProv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			// Consume 45 tokens (> MaxTokens 40) and emit a tool call so the loop tries to take step 2.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   "tc-read-1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read",
+								"arguments": `{"path":"readme.txt"}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+				"usage": map[string]any{"prompt_tokens": 30, "completion_tokens": 15},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "should never run"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 20, "completion_tokens": 10},
+		})
+	}))
+	defer mockProv.Close()
+
+	nh := nativeagent.NewCraftHarness(nativeagent.Config{
+		ProviderSpec: &nativeagent.ProviderSpec{
+			Name: "openai-compat", Kind: "openai-compat", BaseURL: mockProv.URL, Model: "qwen2.5-coder-32b", APIKey: "k",
+		},
+		ForceInProcessExecd: true,
+		EnableTaskSubagents: true,
+	})
+	ns, err := nh.OpenNative(context.Background(), harness.CraftOpenConfig{
+		SessionID: "craft-budget-parent", Mode: domain.CraftTrustModeNativeLocal, WorkDir: workDir, Profile: domain.NativeProfileAssisted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ns.Close(context.Background()) }()
+
+	res, err := ns.RunTaskSubagent(context.Background(), nativeagent.TaskSubagentParams{
+		Goal:      "Read readme repeatedly",
+		MaxSteps:  8,
+		MaxTokens: 40,
+	})
+	if err != nil {
+		t.Fatalf("expected clean budget failure result without fatal error, got err=%v", err)
+	}
+	if res.Status != "failed" || !strings.Contains(res.Error, "token budget") {
+		t.Fatalf("expected failed token budget status, got %+v", res)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("expected subagent to stop BEFORE step 2 request (1 total), got %d requests", requests.Load())
+	}
+}
+
+func TestNativeYAMLConfigActivatesTaskAndLSP(t *testing.T) {
+	workDir := t.TempDir()
+	markerPath := filepath.Join(t.TempDir(), "lsp-invoked")
+	lspScript := filepath.Join(t.TempDir(), "mock-lsp.sh")
+	scriptBody := "#!/bin/sh\n" +
+		"echo invoked >> " + markerPath + "\n" +
+		"exit 0\n"
+	if err := os.WriteFile(lspScript, []byte(scriptBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawTaskTool atomic.Bool
+	var callNum atomic.Int32
+	mockProv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			Tools []struct{ Function struct{ Name string } } `json:"tools"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		for _, td := range req.Tools {
+			if td.Function.Name == "task" {
+				sawTaskTool.Store(true)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if callNum.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []map[string]any{{
+							"id":   "tc-w1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "write",
+								"arguments": `{"path":"hello.txt","content":"hi"}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+				"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "wrote hello"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
+		})
+	}))
+	defer mockProv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "oap.yaml")
+	cfgYAML := "providers:\n" +
+		"  compat:\n" +
+		"    kind: openai-compat\n" +
+		"    base_url: " + mockProv.URL + "\n" +
+		"    allow_empty_key: true\n" +
+		"native:\n" +
+		"  enable_task_subagents: true\n" +
+		"  lsp_servers:\n" +
+		"    - language: text\n" +
+		"      binary: " + lspScript + "\n" +
+		"      extensions: [\".txt\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	nh := nativeagent.NewCraftHarness(nativeagent.Config{
+		ForceInProcessExecd: true,
+	})
+	ns, err := nh.OpenNative(context.Background(), harness.CraftOpenConfig{
+		SessionID:          "craft-yaml-native",
+		Mode:               domain.CraftTrustModeNativeLocal,
+		WorkDir:            workDir,
+		Profile:            domain.NativeProfileAssisted,
+		Provider:           "compat",
+		Model:              "qwen2.5-coder-32b",
+		ProviderConfigPath: cfgPath,
+	})
+	if err != nil {
+		t.Fatalf("OpenNative with oap.yaml native config: %v", err)
+	}
+	defer func() { _ = ns.Close(context.Background()) }()
+
+	if _, err := ns.RunTurn(context.Background(), harness.TurnInput{Prompt: "write hello.txt", Role: "user"}); err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if !sawTaskTool.Load() {
+		t.Fatal("expected native.enable_task_subagents in oap.yaml to expose task tool")
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("expected native.lsp_servers in oap.yaml to invoke mock LSP script on edit: %v", err)
 	}
 }

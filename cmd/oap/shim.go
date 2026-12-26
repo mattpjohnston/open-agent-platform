@@ -134,6 +134,7 @@ type shimMCPOptions struct {
 	sockPath         string
 	mcpURL           string
 	placeholderToken string
+	timeout          time.Duration
 }
 
 func resolveShimMCPConfig(opts shimMCPOptions) proxy.MCPClientConfig {
@@ -153,6 +154,7 @@ func resolveShimMCPConfig(opts shimMCPOptions) proxy.MCPClientConfig {
 		SocketPath:       sock,
 		BaseURL:          baseURL,
 		PlaceholderToken: tok,
+		Timeout:          opts.timeout,
 	}
 }
 
@@ -165,6 +167,7 @@ func newShimMCPCmd() *cobra.Command {
 	cmd.PersistentFlags().StringVar(&opts.sockPath, "sock", "", "host MCP broker UDS path (defaults to OAP_MCP_SOCK)")
 	cmd.PersistentFlags().StringVar(&opts.mcpURL, "mcp-url", "", "loopback MCP shim base URL (defaults to OAP_MCP_BASE_URL)")
 	cmd.PersistentFlags().StringVar(&opts.placeholderToken, "placeholder-token", "", "placeholder token (defaults to OAP_PROXY_TOKEN)")
+	cmd.PersistentFlags().DurationVar(&opts.timeout, "timeout", 0, "optional MCP broker client timeout (0 uses host-safe 5m default covering approval waits)")
 
 	searchCmd := &cobra.Command{
 		Use:   "search [query]",
@@ -201,10 +204,7 @@ func newShimMCPCmd() *cobra.Command {
 		},
 	}
 
-	var (
-		batchMaxConc   int
-		batchSessionID string
-	)
+	var batchMaxConc int
 	batchCmd := &cobra.Command{
 		Use:   "batch [json-calls]",
 		Short: "Execute a bounded concurrent batch of MCP tool calls via the host MCP proxy (host-enforced per-tool policy)",
@@ -230,7 +230,7 @@ func newShimMCPCmd() *cobra.Command {
 				}
 				calls = wrapped.Calls
 			}
-			res, err := proxy.MCPBatchBridge(cmd.Context(), resolveShimMCPConfig(opts), calls, batchSessionID, batchMaxConc)
+			res, err := proxy.MCPBatchBridge(cmd.Context(), resolveShimMCPConfig(opts), calls, batchMaxConc)
 			if err != nil {
 				return err
 			}
@@ -238,7 +238,6 @@ func newShimMCPCmd() *cobra.Command {
 		},
 	}
 	batchCmd.Flags().IntVar(&batchMaxConc, "max-concurrent", 4, "maximum concurrent MCP batch calls (1..16)")
-	batchCmd.Flags().StringVar(&batchSessionID, "session-id", "", "optional session id for elicitation prompts")
 
 	cmd.AddCommand(searchCmd, callCmd, batchCmd)
 	return cmd

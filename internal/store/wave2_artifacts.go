@@ -114,6 +114,8 @@ type Wave2Store interface {
 	UpsertToolboxApproval(ctx context.Context, approval domain.ToolboxApproval) error
 	GetToolboxApproval(ctx context.Context, name string) (domain.ToolboxApproval, bool, error)
 	ListToolboxApprovals(ctx context.Context) ([]domain.ToolboxApproval, error)
+
+	GetDiffMeta(ctx context.Context, runID string) (nonEmpty bool, updatedAt time.Time, found bool, err error)
 }
 
 var _ Wave2Store = (*SQLiteStore)(nil)
@@ -811,15 +813,17 @@ func (s *SQLiteStore) GetToolboxApproval(ctx context.Context, name string) (doma
 
 // UsageQueryRecord aggregates read-only run/session usage and cached-input telemetry.
 type UsageQueryRecord struct {
-	ID                string
-	Kind              string // run | craft
-	Model             string
-	Provider          string
-	Requests          int
-	InputTokens       int64
-	CachedInputTokens int64
-	OutputTokens      int64
-	EstimatedUSD      float64
+	ID                    string
+	Kind                  string // run | craft
+	Model                 string
+	Provider              string
+	Requests              int
+	InputTokens           int64
+	CachedInputTokens     int64
+	CacheWriteInputTokens int64
+	HasCacheTelemetry     bool
+	OutputTokens          int64
+	EstimatedUSD          float64
 }
 
 // ListUsageRecordsReadOnly inspects run and craft session usage strictly through a read-only
@@ -872,6 +876,9 @@ func (s *SQLiteStore) ListUsageRecordsReadOnly(ctx context.Context, sessionID st
 				if strings.TrimSpace(usageJSON) != "" {
 					_ = json.Unmarshal([]byte(usageJSON), &u)
 				}
+				hasCacheTel := u.CachedInputTokens > 0 || u.CacheWriteInputTokens > 0 ||
+					strings.Contains(usageJSON, `"cached_input_tokens"`) ||
+					strings.Contains(usageJSON, `"cache_write_input_tokens"`)
 				lastModel := strings.TrimSpace(u.LastModel)
 				provider := ""
 				if len(u.Providers) > 0 {
@@ -889,14 +896,17 @@ func (s *SQLiteStore) ListUsageRecordsReadOnly(ctx context.Context, sessionID st
 					}
 				}
 				records = append(records, UsageQueryRecord{
-					ID:           id,
-					Kind:         "run",
-					Model:        lastModel,
-					Provider:     provider,
-					Requests:     u.Requests,
-					InputTokens:  u.InputTokens,
-					OutputTokens: u.OutputTokens,
-					EstimatedUSD: u.EstimatedUSD,
+					ID:                    id,
+					Kind:                  "run",
+					Model:                 lastModel,
+					Provider:              provider,
+					Requests:              u.Requests,
+					InputTokens:           u.InputTokens,
+					CachedInputTokens:     u.CachedInputTokens,
+					CacheWriteInputTokens: u.CacheWriteInputTokens,
+					HasCacheTelemetry:     hasCacheTel,
+					OutputTokens:          u.OutputTokens,
+					EstimatedUSD:          u.EstimatedUSD,
 				})
 			}
 			rerr := rows.Err()
@@ -906,8 +916,11 @@ func (s *SQLiteStore) ListUsageRecordsReadOnly(ctx context.Context, sessionID st
 			}
 		}
 
-		// Populate cached_input_tokens from events metadata for loaded runs (after closing rows!).
+		// Populate cached_input_tokens from events metadata only when runs.usage_json lacks it (after closing rows!).
 		for i := range records {
+			if records[i].CachedInputTokens > 0 {
+				continue
+			}
 			evRows, eerr := db.QueryContext(ctx,
 				`SELECT metadata_json FROM events WHERE run_id = ? AND metadata_json != ''`,
 				records[i].ID,
@@ -921,9 +934,14 @@ func (s *SQLiteStore) ListUsageRecordsReadOnly(ctx context.Context, sessionID st
 					var meta map[string]string
 					if json.Unmarshal([]byte(metaJSON), &meta) == nil {
 						for _, k := range []string{"cached_input_tokens", "cache_read_tokens"} {
-							if raw := strings.TrimSpace(meta[k]); raw != "" {
+							raw, present := meta[k]
+							if !present {
+								continue
+							}
+							records[i].HasCacheTelemetry = true
+							if trimmed := strings.TrimSpace(raw); trimmed != "" {
 								var v int64
-								if json.Unmarshal([]byte(raw), &v) == nil && v > 0 {
+								if json.Unmarshal([]byte(trimmed), &v) == nil && v > 0 {
 									records[i].CachedInputTokens += v
 								}
 							}
@@ -995,6 +1013,50 @@ func (s *SQLiteStore) ListUsageRecordsReadOnly(ctx context.Context, sessionID st
 					if ceRows.Scan(&pj) == nil {
 						var pl map[string]any
 						if json.Unmarshal([]byte(pj), &pl) == nil {
+							if nested, ok := pl["usage"].(map[string]any); ok && nested != nil {
+								reqAdded := false
+								if reqV, rok := nested["requests"].(float64); rok && reqV > 0 {
+									rec.Requests += int(reqV)
+									reqAdded = true
+								}
+								if inV, iok := nested["input_tokens"].(float64); iok && inV > 0 {
+									rec.InputTokens += int64(inV)
+									if !reqAdded {
+										rec.Requests++
+									}
+								}
+								if outV, ook := nested["output_tokens"].(float64); ook && outV > 0 {
+									rec.OutputTokens += int64(outV)
+								}
+								if cV, cok := nested["cached_input_tokens"].(float64); cok {
+									rec.HasCacheTelemetry = true
+									if cV > 0 {
+										rec.CachedInputTokens += int64(cV)
+									}
+								}
+								if cwV, cwok := nested["cache_write_input_tokens"].(float64); cwok {
+									rec.HasCacheTelemetry = true
+									if cwV > 0 {
+										rec.CacheWriteInputTokens += int64(cwV)
+									}
+								}
+								if usdV, uok := nested["estimated_usd"].(float64); uok && usdV > 0 {
+									rec.EstimatedUSD += usdV
+								}
+								if rec.Model == "" {
+									if lm, lok := nested["last_model"].(string); lok && strings.TrimSpace(lm) != "" {
+										rec.Model = strings.TrimSpace(lm)
+									}
+								}
+								if rec.Provider == "" {
+									if provs, pok := nested["providers"].([]any); pok && len(provs) > 0 {
+										if p0, sok := provs[0].(string); sok && strings.TrimSpace(p0) != "" {
+											rec.Provider = strings.TrimSpace(p0)
+										}
+									}
+								}
+								continue
+							}
 							if inV, ok := pl["input_tokens"].(float64); ok && inV > 0 {
 								rec.InputTokens += int64(inV)
 								rec.Requests++
@@ -1002,8 +1064,17 @@ func (s *SQLiteStore) ListUsageRecordsReadOnly(ctx context.Context, sessionID st
 							if outV, ok := pl["output_tokens"].(float64); ok && outV > 0 {
 								rec.OutputTokens += int64(outV)
 							}
-							if cV, ok := pl["cached_input_tokens"].(float64); ok && cV > 0 {
-								rec.CachedInputTokens += int64(cV)
+							if cV, ok := pl["cached_input_tokens"].(float64); ok {
+								rec.HasCacheTelemetry = true
+								if cV > 0 {
+									rec.CachedInputTokens += int64(cV)
+								}
+							}
+							if cwV, ok := pl["cache_write_input_tokens"].(float64); ok {
+								rec.HasCacheTelemetry = true
+								if cwV > 0 {
+									rec.CacheWriteInputTokens += int64(cwV)
+								}
 							}
 							if usdV, ok := pl["estimated_usd"].(float64); ok && usdV > 0 {
 								rec.EstimatedUSD += usdV

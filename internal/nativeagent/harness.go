@@ -58,6 +58,7 @@ type Config struct {
 	ContextWindowTokens  int
 	ReserveTokens        int
 	MaxStepsPerTurn      int
+	MaxTokensPerTurn     int64
 	CacheKeepaliveEvery  time.Duration
 	CacheKeepaliveHook   func(context.Context) error
 	CacheFanout          *PromptCacheFanout
@@ -286,6 +287,7 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 		ctxWindow:          ctxWindow,
 		reserveTokens:      reserveTok,
 		maxSteps:           maxSteps,
+		maxTokensPerTurn:   h.cfg.MaxTokensPerTurn,
 		providerSpec:       spec,
 		providerClient:     provClient,
 		visionClient:       visionClient,
@@ -312,7 +314,16 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 		mcpUnenforceable:   h.cfg.MCPUnenforceable,
 		userSkillsDir:      h.cfg.UserSkillsDir,
 	}
-	if h.cfg.EnableTaskSubagents || envMap["OAP_NATIVE_ENABLE_TASKS"] == "1" {
+	enableTasks := h.cfg.EnableTaskSubagents || envMap["OAP_NATIVE_ENABLE_TASKS"] == "1"
+	if spec.PricingYAML != nil && spec.PricingYAML.Native != nil {
+		if spec.PricingYAML.Native.EnableTaskSubagents {
+			enableTasks = true
+		}
+		if len(ns.harnessCfg.LSPServers) == 0 && len(spec.PricingYAML.Native.LSPServers) > 0 {
+			ns.harnessCfg.LSPServers = append([]proxy.LSPServerConfig(nil), spec.PricingYAML.Native.LSPServers...)
+		}
+	}
+	if enableTasks {
 		ns.taskMgr = newTaskSubagentManager(ns, h.cfg.TaskDepth, h.cfg.taskConcurrencySem)
 		if h.cfg.TaskDepth < MaxTaskSubagentDepth {
 			ns.tools = append(ns.tools, TaskToolDef())
@@ -401,17 +412,18 @@ type pendingImageAttachment struct {
 
 // NativeSession drives one Host-Brain / Sandbox-Hands interactive or benchmark session.
 type NativeSession struct {
-	sessionID     string
-	nativeID      string
-	cfg           harness.CraftOpenConfig
-	harnessCfg    Config
-	launchSpec    execdLaunchSpec
-	profile       domain.NativeProfile
-	systemPrompt  string // frozen at session open for prefix cache stability
-	tools         []ToolDef
-	ctxWindow     int
-	reserveTokens int
-	maxSteps      int
+	sessionID        string
+	nativeID         string
+	cfg              harness.CraftOpenConfig
+	harnessCfg       Config
+	launchSpec       execdLaunchSpec
+	profile          domain.NativeProfile
+	systemPrompt     string // frozen at session open for prefix cache stability
+	tools            []ToolDef
+	ctxWindow        int
+	reserveTokens    int
+	maxSteps         int
+	maxTokensPerTurn int64
 
 	mu                     sync.Mutex
 	providerSpec           ProviderSpec
@@ -946,6 +958,15 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 				}
 			}
 		}
+		if s.maxTokensPerTurn > 0 {
+			spent := totalUsage.InputTokens + totalUsage.OutputTokens
+			if spent >= s.maxTokensPerTurn || (step > 0 && spent+int64(s.ProjectedTokens()) > s.maxTokensPerTurn) {
+				return harness.TurnResult{
+					NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+					StopReason: "token_budget_exceeded", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+				}, errTaskTokenBudgetExceeded
+			}
+		}
 		resp, err := s.dispatchProviderStep(turnCtx, provClient, provSpec, lastEditSnap)
 		if err != nil {
 			if lastEditSnap != nil {
@@ -983,10 +1004,17 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 		}
 
 		usd := s.meter.RecordProviderUsage(provSpec.Name, provSpec.Model, resp.Usage)
-		totalUsage.Add(domain.UsageSummary{
-			Requests: 1, InputTokens: resp.Usage.InputTokens, OutputTokens: resp.Usage.OutputTokens,
-			EstimatedUSD: usd, Providers: []string{provSpec.Name}, LastModel: provSpec.Model,
-		})
+		stepUsage := domain.UsageSummary{
+			Requests:              1,
+			InputTokens:           resp.Usage.InputTokens,
+			CachedInputTokens:     resp.Usage.CachedInputTokens,
+			CacheWriteInputTokens: resp.Usage.CacheWriteInputTokens,
+			OutputTokens:          resp.Usage.OutputTokens,
+			EstimatedUSD:          usd,
+			Providers:             []string{provSpec.Name},
+			LastModel:             provSpec.Model,
+		}
+		totalUsage.Add(stepUsage)
 		lastStopReason = resp.StopReason
 
 		// Empty-reply 3x retry when model returned neither text nor tool calls (excluding refusals).
@@ -1006,6 +1034,7 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 		if _, err := s.transcript.Append(turnCtx, domain.CraftEntryAssistant, TranscriptEntry{
 			Role: "assistant", Text: resp.AssistantText, TextBlocks: resp.TextBlocks, ToolCalls: resp.ToolCalls,
 			ProviderOrigin: provSpec.Name, ModelOrigin: provSpec.Model, ReasoningBlocks: resp.ReasoningBlocks,
+			Usage: &stepUsage,
 		}); err != nil {
 			return harness.TurnResult{IsError: true}, err
 		}

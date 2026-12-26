@@ -2010,6 +2010,31 @@ func (s *SQLiteStore) GetDiff(ctx context.Context, runID string) ([]byte, bool, 
 	return patch, true, nil
 }
 
+// GetDiffMeta reports whether runID has a non-empty diff patch and its last update timestamp.
+func (s *SQLiteStore) GetDiffMeta(ctx context.Context, runID string) (bool, time.Time, bool, error) {
+	if s == nil || s.db == nil {
+		return false, time.Time{}, false, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return false, time.Time{}, false, err
+	}
+	var (
+		patch       []byte
+		updatedAtNs int64
+	)
+	err := s.db.QueryRowContext(ctx, `SELECT patch, updated_at_ns FROM diffs WHERE run_id=?`, runID).Scan(&patch, &updatedAtNs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, time.Time{}, false, nil
+	}
+	if err != nil {
+		return false, time.Time{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run diff metadata")
+	}
+	if err := s.backstop.Check(patch); err != nil {
+		return false, time.Time{}, false, err
+	}
+	return len(bytes.TrimSpace(patch)) > 0, time.Unix(0, updatedAtNs).UTC(), true, nil
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
