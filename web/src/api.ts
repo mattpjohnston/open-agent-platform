@@ -1124,7 +1124,7 @@ export function resolveSessionSecret(
   );
 }
 
-export function handoffSession(
+function handoffSession(
   sessionId: string,
   req: HandoffRequest,
   token?: string,
