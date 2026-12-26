@@ -13,7 +13,7 @@ export interface SessionHeaderProps {
   onOpenBaroModal: () => void;
 }
 
-export function trustModeLabel(mode: CraftTrustMode): string {
+function trustModeLabel(mode: CraftTrustMode): string {
   return mode === "native_local"
     ? "Local Auth · Offline Verify"
     : "Credential-Free Sandbox · Zero Egress";

@@ -1,0 +1,24 @@
+title = "Open Agent Platform gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic env-var names and fake secret/canary fixtures in tests (not real credentials)"
+regexes = [
+  '''^OAP_M4_GH_SECRET$''',
+  '''^wk-[ab]=M8_DUP_WK_[12]$''',
+  '''^wk-a=1BAD-ENV$''',
+  '''^E2E_ANTHROPIC_KEY$''',
+  '''^OAP_TEST_E2E_CHILD=1$''',
+  '''^OAP_TEST_EXPLICIT=v1$''',
+  '''^dropped_empty_key$''',
+  '''^ghp_1234567890abcdef1234567890abcdef1234$''',
+  '''^ghp_0123456789abcdef0123456789abcdef0123$''',
+  '''^AbCdEfGh1234567890$''',
+  '''^AbCdEfGh12345678$''',
+  '''^ctx_cancel_01JABCXYZ$''',
+  '''^ey1234567890abcdef$''',
+  '''^tok_01JABCXYZ123456$''',
+  '''^PLACEHOLDER_API_KEY=$''',
+]
