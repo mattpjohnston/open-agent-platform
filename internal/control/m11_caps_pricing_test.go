@@ -21,7 +21,6 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
-	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 func TestM11WorkerPricingPrometheusMetricsChoreCapAndVerifyTimeoutCeiling(t *testing.T) {
@@ -111,7 +110,7 @@ pricing:
 		t.Fatal(err)
 	}
 
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

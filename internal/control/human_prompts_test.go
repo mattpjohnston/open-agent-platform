@@ -13,13 +13,12 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
-	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 func TestHumanPromptsLifecycleSSEBroadcastAndSmartSnooze(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

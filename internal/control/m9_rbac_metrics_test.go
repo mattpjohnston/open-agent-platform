@@ -48,7 +48,7 @@ func TestM9OIDCRBACEnforcementMetricsAndPublicationReceipts(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
-	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	st, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -876,7 +876,7 @@ func TestMetricsWorkerCapacityOverflowFailsClosed(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
-	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	st, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1001,7 +1001,7 @@ func TestRunEventsNonStreamWaitsForFinalizationAndSteerCommit(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
-	baseStore, err := store.OpenSQLite(t.TempDir(), backstop)
+	baseStore, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1238,7 +1238,7 @@ func TestRejectSpawnGateCancelsSteeredChildCleanly(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
-	st, err := store.OpenSQLite(t.TempDir(), backstop)
+	st, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1374,7 +1374,7 @@ func TestMetricsStoreFailureReturnsHTTP500(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
-	baseStore, err := store.OpenSQLite(t.TempDir(), backstop)
+	baseStore, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1432,7 +1432,7 @@ func TestMetricsExcludesReservingDispatchFromActiveRuns(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	backstop := security.NewSecretBackstop()
-	baseStore, err := store.OpenSQLite(t.TempDir(), backstop)
+	baseStore, err := control.OpenTestSQLite(t.TempDir(), backstop)
 	if err != nil {
 		t.Fatal(err)
 	}

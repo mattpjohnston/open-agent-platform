@@ -92,7 +92,7 @@ func TestSSEHubSingleEncodeAndSlowClientIsolation(t *testing.T) {
 func TestGlobalSSEStreamHandshakeAndServerRequestResolved(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func (b *blockingCoalesceStore) ListCraftSessions(ctx context.Context, limit int
 func TestRound2Finding8SSECoalescerStopWaitsForInFlightFlush(t *testing.T) {
 	t.Parallel()
 
-	baseStore, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	baseStore, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestRound2Finding8SSECoalescerStopWaitsForInFlightFlush(t *testing.T) {
 func TestRound2Finding8ReleaseDispatchedLeasePublishesSSE(t *testing.T) {
 	t.Parallel()
 
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -15,7 +15,6 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
-	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 type guidanceTestRoleVerifier struct {
@@ -69,7 +68,7 @@ Ensure all queries are parameterized.
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	st, err := control.OpenTestSQLite(t.TempDir(), security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}

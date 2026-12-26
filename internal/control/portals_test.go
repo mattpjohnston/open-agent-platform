@@ -19,7 +19,6 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/control"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
-	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 func TestVisualFeedbackWidgetScriptUnder5KB(t *testing.T) {
@@ -142,7 +141,7 @@ func TestPortalsLoopbackOnlyAuthHeaderStripWidgetInjectionAndSSRFReject(t *testi
 		t.Fatal(err)
 	}
 
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -554,7 +553,7 @@ func TestPairBridgeCapabilityPortalOpaqueSandboxAndCSRFRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -766,7 +765,7 @@ func TestPortalOpaqueNullCORSAndStreamingAndOversizedHTML(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(repoDir, ".oap"), 0o700)
 	_ = os.WriteFile(filepath.Join(repoDir, ".oap", "services.yaml"), []byte(fmt.Sprintf("services:\n  - name: web\n    url: %s\n", devSrv.URL)), 0o600)
 
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -961,7 +960,7 @@ func TestPortalStreamsSSEUnbufferedAndAbortsOnUpstreamTruncate(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(repoDir, ".oap"), 0o700)
 	_ = os.WriteFile(filepath.Join(repoDir, ".oap", "services.yaml"), []byte(fmt.Sprintf("services:\n  - name: web\n    url: %s\n", devSrv.URL)), 0o600)
 
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1050,7 +1049,7 @@ func TestPortalRejectsOversizedRequestBodyWith413(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(repoDir, ".oap"), 0o700)
 	_ = os.WriteFile(filepath.Join(repoDir, ".oap", "services.yaml"), []byte(fmt.Sprintf("services:\n  - name: web\n    url: %s\n", devSrv.URL)), 0o600)
 
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

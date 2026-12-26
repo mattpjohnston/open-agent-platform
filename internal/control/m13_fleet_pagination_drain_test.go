@@ -128,7 +128,7 @@ func m13WaitFor(t *testing.T, timeout time.Duration, desc string, cond func() bo
 
 func TestM13ServerWorkerDrainRBACMetricsAndDispatchExclusion(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestM13ServerWorkerDrainRBACMetricsAndDispatchExclusion(t *testing.T) {
 
 func TestM13WorkerGracefulSIGTERMDrainIdleAndActiveAndTimeout(t *testing.T) {
 	t.Parallel()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,6 +508,13 @@ func TestM13WorkerGracefulSIGTERMDrainIdleAndActiveAndTimeout(t *testing.T) {
 		t.Fatalf("expected active run to finish as succeeded during SIGTERM drain, got %d %s", c, b)
 	}
 
+	// The server rejects a duplicate worker ID until it has cleaned up the old connection, and each
+	// rejection doubles the reconnect delay, so wait for that cleanup before restarting the worker.
+	m13WaitFor(t, 5*time.Second, "old wrk-active-sig connection removed", func() bool {
+		c, _, b := m13HTTPJSON(t, ts.Client(), http.MethodGet, ts.URL+"/api/v1/workers", opTok, nil)
+		return c == http.StatusOK && !strings.Contains(string(b), `"wrk-active-sig"`)
+	})
+
 	// Reconnecting same worker ID after local SIGTERM drain comes back online (not stuck draining!).
 	freshExec := &m13BlockingExecutor{started: make(chan *m13BlockingJob, 2)}
 	freshWorker, err := control.NewWorker(control.WorkerConfig{
@@ -543,7 +550,7 @@ func TestM13WorkerGracefulSIGTERMDrainIdleAndActiveAndTimeout(t *testing.T) {
 func TestM13ServerSideRunFilteringAndKeysetPaginationAPI(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := store.OpenSQLite(t.TempDir(), nil)
+	st, err := control.OpenTestSQLite(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
