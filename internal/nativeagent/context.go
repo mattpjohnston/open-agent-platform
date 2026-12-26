@@ -69,20 +69,21 @@ type TextBlock struct {
 // Raw entries are strictly append-only and never mutated or deleted by context_edit
 // or compaction.
 type TranscriptEntry struct {
-	ID              string            `json:"id"`
-	Role            string            `json:"role"` // "user" | "assistant" | "tool_result" | "system"
-	Text            string            `json:"text,omitempty"`
-	TextBlocks      []TextBlock       `json:"text_blocks,omitempty"`
-	ToolCalls       []ToolCall        `json:"tool_calls,omitempty"`
-	ToolCallID      string            `json:"tool_call_id,omitempty"`
-	ToolName        string            `json:"tool_name,omitempty"`
-	IsToolError     bool              `json:"is_tool_error,omitempty"`
-	Images          []ImageAttachment `json:"images,omitempty"`
-	ProviderOrigin  string            `json:"provider_origin,omitempty"`
-	ModelOrigin     string            `json:"model_origin,omitempty"`
-	ReasoningBlocks []ReasoningBlock  `json:"reasoning_blocks,omitempty"`
-	Pinned          bool              `json:"pinned,omitempty"`
-	Ephemeral       bool              `json:"ephemeral,omitempty"`
+	ID              string               `json:"id"`
+	Role            string               `json:"role"` // "user" | "assistant" | "tool_result" | "system"
+	Text            string               `json:"text,omitempty"`
+	TextBlocks      []TextBlock          `json:"text_blocks,omitempty"`
+	ToolCalls       []ToolCall           `json:"tool_calls,omitempty"`
+	ToolCallID      string               `json:"tool_call_id,omitempty"`
+	ToolName        string               `json:"tool_name,omitempty"`
+	IsToolError     bool                 `json:"is_tool_error,omitempty"`
+	Images          []ImageAttachment    `json:"images,omitempty"`
+	ProviderOrigin  string               `json:"provider_origin,omitempty"`
+	ModelOrigin     string               `json:"model_origin,omitempty"`
+	ReasoningBlocks []ReasoningBlock     `json:"reasoning_blocks,omitempty"`
+	Usage           *domain.UsageSummary `json:"usage,omitempty"`
+	Pinned          bool                 `json:"pinned,omitempty"`
+	Ephemeral       bool                 `json:"ephemeral,omitempty"`
 	prefixGen       int
 	CreatedAt       time.Time `json:"created_at"`
 }
@@ -190,6 +191,9 @@ func buildEntryPayloadObject(entry TranscriptEntry) map[string]any {
 		if entry.Images[0].BlobSHA256 != "" {
 			payloadObj["image_sha256"] = entry.Images[0].BlobSHA256
 		}
+	}
+	if entry.Usage != nil && !entry.Usage.IsEmpty() {
+		payloadObj["usage"] = *entry.Usage
 	}
 	return payloadObj
 }
@@ -1194,6 +1198,13 @@ func cloneTranscriptEntry(e TranscriptEntry) TranscriptEntry {
 	}
 	if len(e.ReasoningBlocks) > 0 {
 		cp.ReasoningBlocks = append([]ReasoningBlock(nil), e.ReasoningBlocks...)
+	}
+	if e.Usage != nil {
+		uCopy := *e.Usage
+		if len(e.Usage.Providers) > 0 {
+			uCopy.Providers = append([]string(nil), e.Usage.Providers...)
+		}
+		cp.Usage = &uCopy
 	}
 	return cp
 }

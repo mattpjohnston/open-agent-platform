@@ -439,7 +439,7 @@ func runSingleRepoCmd(cmd *cobra.Command, rootOpts *rootOptions, opts runOptions
 	defer stopSig()
 
 	auditPath := filepath.Join(resolved.stateDir, "runs", runID, "audit.jsonl")
-	sockPath, _, _, _, stopProxy, err := startRunProxy(sigCtx, opts, resolved, auditPath, backstop, canary)
+	sockPath, _, _, _, stopProxy, err := startRunProxy(sigCtx, opts, resolved, auditPath, backstop, canary, newMCPPromptBroker(st), resolved.stateDir, runID)
 	if err != nil {
 		recordEvent(domain.Event{Type: "run.failed", Summary: "proxy startup failed"})
 		return finalizeFailure(domain.RunStatusFailed, "proxy startup failed", err)
@@ -865,7 +865,7 @@ func resolveRunSetup(cmd *cobra.Command, opts runOptions, backstop *security.Sec
 	}, nil
 }
 
-func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop, canary *security.Canary) (string, *proxy.MCPProxy, []string, bool, func() domain.UsageSummary, error) {
+func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup, auditPath string, backstop *security.SecretBackstop, canary *security.Canary, promptBroker proxy.MCPHumanPromptBroker, stateDir, sessionID string) (string, *proxy.MCPProxy, []string, bool, func() domain.UsageSummary, error) {
 	sockDir, err := os.MkdirTemp("/tmp", "oap-run-*")
 	if err != nil {
 		return "", nil, nil, false, nil, security.InvalidInputError("cannot create proxy socket directory")
@@ -909,6 +909,8 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 			configPath:       opts.configPath,
 			placeholderToken: opts.placeholderToken,
 			auditLogPath:     auditPath,
+			stateDir:         stateDir,
+			sessionID:        sessionID,
 			usageOutPath:     usagePath,
 			choreMode:        opts.choreMode,
 			maxDuration:      opts.maxDuration,
@@ -934,7 +936,7 @@ func startRunProxy(ctx context.Context, opts runOptions, setup resolvedRunSetup,
 		return "", nil, nil, false, nil, err
 	}
 
-	reg, mcpProxy, mcpNames, pricingEstimator, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
+	reg, mcpProxy, mcpNames, pricingEstimator, err := buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary, promptBroker, sessionID)
 	if err != nil {
 		_ = os.RemoveAll(sockDir)
 		return "", nil, nil, false, nil, err
@@ -978,6 +980,8 @@ type selinuxProxySpec struct {
 	providerKinds       map[string]string
 	placeholderToken    string
 	auditLogPath        string
+	stateDir            string
+	sessionID           string
 	usageOutPath        string
 	choreMode           bool
 	maxDuration         time.Duration
@@ -1025,6 +1029,12 @@ func startSELinuxProxySubprocess(ctx context.Context, spec selinuxProxySpec, soc
 	}
 	if strings.TrimSpace(spec.auditLogPath) != "" {
 		proxyArgs = append(proxyArgs, "--audit-log", spec.auditLogPath)
+	}
+	if strings.TrimSpace(spec.stateDir) != "" {
+		proxyArgs = append(proxyArgs, "--state-dir", spec.stateDir)
+	}
+	if strings.TrimSpace(spec.sessionID) != "" {
+		proxyArgs = append(proxyArgs, "--session-id", spec.sessionID)
 	}
 	if strings.TrimSpace(spec.usageOutPath) != "" {
 		proxyArgs = append(proxyArgs, "--usage-out", spec.usageOutPath)

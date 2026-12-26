@@ -92,6 +92,9 @@ func newRootCmd(out, errOut io.Writer) *cobra.Command {
 		newSteerCmd(opts),
 		newBenchCmd(opts),
 		newRoutingCmd(opts),
+		newToolsCmd(opts),
+		newSyncCmd(opts),
+		newUsageCmd(opts),
 		newDoctorCmd(opts),
 		newDBCmd(opts),
 	)
@@ -133,8 +136,13 @@ func run(args []string, out, errOut io.Writer) int {
 
 func main() {
 	args := os.Args[1:]
-	if len(os.Args) > 0 && filepath.Base(os.Args[0]) == "oap-mcp" {
-		args = append([]string{"shim", "mcp"}, args...)
+	if len(os.Args) > 0 {
+		switch filepath.Base(os.Args[0]) {
+		case "oap-mcp":
+			args = append([]string{"shim", "mcp"}, args...)
+		case "oap-lsp":
+			args = append([]string{"shim", "lsp"}, args...)
+		}
 	}
 	os.Exit(run(args, os.Stdout, os.Stderr))
 }

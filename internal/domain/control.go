@@ -383,14 +383,16 @@ func (s Schedule) Validate() error {
 
 // MCPServerSpec declaratively defines one host-allowlisted MCP backend without exposing secrets to sandboxes.
 type MCPServerSpec struct {
-	Name         string   `json:"name" yaml:"name"`
-	Transport    string   `json:"transport" yaml:"transport"`
-	Command      []string `json:"command,omitempty" yaml:"command,omitempty"`
-	BaseURL      string   `json:"base_url,omitempty" yaml:"base_url,omitempty"`
-	AllowedTools []string `json:"allowed_tools" yaml:"allowed_tools"`
-	AuthHeader   string   `json:"auth_header,omitempty" yaml:"auth_header,omitempty"`
-	APIKeyEnv    string   `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
-	EnvAllowlist []string `json:"env_allowlist,omitempty" yaml:"env_allowlist,omitempty"`
+	Name              string                           `json:"name" yaml:"name"`
+	Transport         string                           `json:"transport" yaml:"transport"`
+	Command           []string                         `json:"command,omitempty" yaml:"command,omitempty"`
+	BaseURL           string                           `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	AllowedTools      []string                         `json:"allowed_tools" yaml:"allowed_tools"`
+	DefaultToolPolicy MCPToolPolicyDecision            `json:"default_tool_policy,omitempty" yaml:"default_tool_policy,omitempty"`
+	ToolPolicies      map[string]MCPToolPolicyDecision `json:"tool_policies,omitempty" yaml:"tool_policies,omitempty"`
+	AuthHeader        string                           `json:"auth_header,omitempty" yaml:"auth_header,omitempty"`
+	APIKeyEnv         string                           `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	EnvAllowlist      []string                         `json:"env_allowlist,omitempty" yaml:"env_allowlist,omitempty"`
 }
 
 // Validate checks strict allowlist and credential-isolation invariants for MCPServerSpec.
@@ -428,10 +430,27 @@ func (s MCPServerSpec) Validate() error {
 	if len(s.AllowedTools) == 0 {
 		return errors.New("mcp server allowed_tools must not be empty")
 	}
+	allowedSet := make(map[string]bool, len(s.AllowedTools))
 	for _, tool := range s.AllowedTools {
 		trimmed := strings.TrimSpace(tool)
 		if trimmed == "" || hasASCIIControlChars(tool) || strings.ContainsRune(trimmed, '*') {
 			return errors.New("mcp server allowed_tools entry is invalid")
+		}
+		allowedSet[trimmed] = true
+	}
+	if s.DefaultToolPolicy != "" && !s.DefaultToolPolicy.Valid() {
+		return errors.New("mcp server default_tool_policy must be allow, ask, or deny")
+	}
+	for tool, dec := range s.ToolPolicies {
+		trimmed := strings.TrimSpace(tool)
+		if trimmed == "" || hasASCIIControlChars(tool) {
+			return errors.New("mcp server tool_policies key is invalid")
+		}
+		if trimmed != "*" && !allowedSet[trimmed] {
+			return errors.New("mcp server tool_policies references tool not in allowed_tools")
+		}
+		if !dec.Valid() {
+			return errors.New("mcp server tool_policies decision must be allow, ask, or deny")
 		}
 	}
 	if hasASCIIControlChars(s.AuthHeader) || strings.ContainsAny(s.AuthHeader, " \t:") {

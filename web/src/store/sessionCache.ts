@@ -160,7 +160,9 @@ export class SessionLRUCache {
             }
           : p,
       );
-      const pendingApprovals = nextPerms.filter((p) => p.decision === "pending").length;
+      const pendingApprovals =
+        nextPerms.filter((p) => p.decision === "pending").length +
+        (d.human_prompts ?? []).filter((hp) => hp.status === "pending").length;
       nextDetail = {
         ...d,
         permissions: nextPerms,
@@ -199,6 +201,25 @@ export class SessionLRUCache {
         ...d,
         gates: nextGates,
         session: { ...d.session, pending_gates: pendingGates },
+      };
+    } else if (requestKind === "human_prompt") {
+      const nextPrompts = (d.human_prompts ?? []).map((p) =>
+        p.id === requestID
+          ? {
+              ...p,
+              status: (decision === "cancelled" ? "cancelled" : "resolved") as
+                | "resolved"
+                | "cancelled",
+            }
+          : p,
+      );
+      const pendingApprovals =
+        d.permissions.filter((p) => p.decision === "pending").length +
+        nextPrompts.filter((p) => p.status === "pending").length;
+      nextDetail = {
+        ...d,
+        human_prompts: nextPrompts,
+        session: { ...d.session, pending_approvals: pendingApprovals },
       };
     }
     hit.detail = nextDetail;

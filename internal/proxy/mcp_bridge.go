@@ -37,10 +37,12 @@ type mcpSearchResponse struct {
 	Tools []MCPToolMatch `json:"tools"`
 }
 
+const defaultMCPBridgeClientTimeout = 2*defaultApprovalWaitTimeout + 2*defaultMCPTimeout + 30*time.Second
+
 func buildMCPBridgeTransport(cfg MCPClientConfig) (*http.Client, string, error) {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
-		timeout = defaultMCPTimeout
+		timeout = defaultMCPBridgeClientTimeout
 	}
 	sock := strings.TrimSpace(cfg.SocketPath)
 	if sock != "" {

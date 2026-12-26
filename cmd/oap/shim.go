@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -54,7 +56,7 @@ func newShimCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.spillDir, "spill-dir", proxy.DefaultExecSpillDir, "spillover directory for >32 KiB bash output in --exec-agent")
 	cmd.Flags().StringVar(&opts.mcpSockPath, "mcp-sock", "", "optional host MCP broker UDS path exposed via oap-mcp inside --exec-agent")
 
-	cmd.AddCommand(newShimMCPCmd())
+	cmd.AddCommand(newShimMCPCmd(), newShimLSPCmd())
 	return cmd
 }
 
@@ -132,6 +134,7 @@ type shimMCPOptions struct {
 	sockPath         string
 	mcpURL           string
 	placeholderToken string
+	timeout          time.Duration
 }
 
 func resolveShimMCPConfig(opts shimMCPOptions) proxy.MCPClientConfig {
@@ -151,6 +154,7 @@ func resolveShimMCPConfig(opts shimMCPOptions) proxy.MCPClientConfig {
 		SocketPath:       sock,
 		BaseURL:          baseURL,
 		PlaceholderToken: tok,
+		Timeout:          opts.timeout,
 	}
 }
 
@@ -163,6 +167,7 @@ func newShimMCPCmd() *cobra.Command {
 	cmd.PersistentFlags().StringVar(&opts.sockPath, "sock", "", "host MCP broker UDS path (defaults to OAP_MCP_SOCK)")
 	cmd.PersistentFlags().StringVar(&opts.mcpURL, "mcp-url", "", "loopback MCP shim base URL (defaults to OAP_MCP_BASE_URL)")
 	cmd.PersistentFlags().StringVar(&opts.placeholderToken, "placeholder-token", "", "placeholder token (defaults to OAP_PROXY_TOKEN)")
+	cmd.PersistentFlags().DurationVar(&opts.timeout, "timeout", 0, "optional MCP broker client timeout (0 uses host-safe 5m default covering approval waits)")
 
 	searchCmd := &cobra.Command{
 		Use:   "search [query]",
@@ -199,6 +204,78 @@ func newShimMCPCmd() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(searchCmd, callCmd)
+	var batchMaxConc int
+	batchCmd := &cobra.Command{
+		Use:   "batch [json-calls]",
+		Short: "Execute a bounded concurrent batch of MCP tool calls via the host MCP proxy (host-enforced per-tool policy)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var rawInput []byte
+			var err error
+			if len(args) == 1 {
+				rawInput = []byte(args[0])
+			} else {
+				rawInput, err = io.ReadAll(io.LimitReader(cmd.InOrStdin(), 1<<20))
+				if err != nil {
+					return security.InvalidInputError("cannot read mcp batch input")
+				}
+			}
+			var calls []proxy.MCPBatchCall
+			if err := json.Unmarshal(rawInput, &calls); err != nil {
+				var wrapped struct {
+					Calls []proxy.MCPBatchCall `json:"calls"`
+				}
+				if werr := json.Unmarshal(rawInput, &wrapped); werr != nil {
+					return security.InvalidInputError("mcp batch expects a JSON array of calls or {\"calls\":[...]}")
+				}
+				calls = wrapped.Calls
+			}
+			res, err := proxy.MCPBatchBridge(cmd.Context(), resolveShimMCPConfig(opts), calls, batchMaxConc)
+			if err != nil {
+				return err
+			}
+			return writeJSON(cmd.OutOrStdout(), res)
+		},
+	}
+	batchCmd.Flags().IntVar(&batchMaxConc, "max-concurrent", 4, "maximum concurrent MCP batch calls (1..16)")
+
+	cmd.AddCommand(searchCmd, callCmd, batchCmd)
+	return cmd
+}
+
+func newShimLSPCmd() *cobra.Command {
+	var (
+		binary   string
+		language string
+		exts     []string
+		workDir  string
+		timeout  time.Duration
+	)
+	cmd := &cobra.Command{
+		Use:   "lsp [files...]",
+		Short: "Run deferred post-edit JSON-RPC LSP diagnostics against a host-configured language server (oap-lsp)",
+		Args:  cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var servers []proxy.LSPServerConfig
+			if strings.TrimSpace(binary) != "" {
+				servers = append(servers, proxy.LSPServerConfig{
+					Language:   language,
+					Binary:     strings.TrimSpace(binary),
+					Extensions: exts,
+					Timeout:    timeout,
+				})
+			}
+			rep, err := proxy.RunLSPDiagnostics(cmd.Context(), servers, workDir, args, security.NewSecretBackstop(), nil)
+			if err != nil {
+				return err
+			}
+			return writeJSON(cmd.OutOrStdout(), rep)
+		},
+	}
+	cmd.Flags().StringVar(&binary, "binary", "", "host language server binary")
+	cmd.Flags().StringVar(&language, "language", "", "LSP languageId")
+	cmd.Flags().StringSliceVar(&exts, "ext", nil, "file extensions handled by the LSP server")
+	cmd.Flags().StringVar(&workDir, "workdir", ".", "workspace directory")
+	cmd.Flags().DurationVar(&timeout, "timeout", 8*time.Second, "LSP diagnostics timeout")
 	return cmd
 }

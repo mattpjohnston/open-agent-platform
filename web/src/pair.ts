@@ -65,7 +65,7 @@ export interface HistoryLike {
   replaceState: (data: unknown, unused: string, url?: string | URL | null) => void;
 }
 
-export const PAIR_WASM_ASSET_PATH = "/assets/pair_wasm.js";
+const PAIR_WASM_ASSET_PATH = "/assets/pair_wasm.js";
 export const DEFAULT_PAIR_RELAY_URL = "https://pair.mattpjohnston.com";
 
 const PAIR_INVITE_PREFIX = "pair-invite/1:";

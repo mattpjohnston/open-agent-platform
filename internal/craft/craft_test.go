@@ -909,3 +909,71 @@ func TestCraftEngineNativeContextEditReplacePreservesToolPairingInSQLite(t *test
 		t.Fatalf("expected engineContextEditRecorder to preserve tool_call_id/tool_name via replacement_json in SQLite branch: %+v", branch)
 	}
 }
+
+func TestCraftStartHonorsPreAllocatedSessionID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	sid, err := craft.NewSessionID()
+	if err != nil {
+		t.Fatalf("NewSessionID failed: %v", err)
+	}
+	if !strings.HasPrefix(sid, "craft-") {
+		t.Fatalf("expected craft- prefix, got %q", sid)
+	}
+	if _, err := domain.NewCraftSessionID(sid); err != nil {
+		t.Fatalf("NewSessionID produced invalid id %q: %v", sid, err)
+	}
+
+	repo := initTestGitRepo(t, map[string]string{"value.txt": "ok\n"})
+	stateDir := t.TempDir()
+	st, err := store.OpenSQLite(stateDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	agentScript := filepath.Join(t.TempDir(), "agent.sh")
+	if err := os.WriteFile(agentScript, []byte("#!/bin/sh\necho done\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	eng := &craft.Engine{
+		Store:     st,
+		Harnesses: harness.DefaultCraftRegistry(),
+		StateDir:  stateDir,
+	}
+
+	// Invalid pre-allocated SessionID fails closed.
+	if _, err := eng.Start(ctx, craft.StartRequest{
+		SessionID:      "../escape",
+		RepoDir:        repo,
+		Goal:           "reject invalid session id",
+		Mode:           domain.CraftTrustModeNativeLocal,
+		HarnessName:    "exec",
+		HarnessCommand: []string{agentScript},
+		SkipVerify:     true,
+	}); err == nil {
+		t.Fatal("expected Start to reject invalid SessionID")
+	}
+
+	// Valid pre-allocated SessionID is persisted unchanged.
+	out, err := eng.Start(ctx, craft.StartRequest{
+		SessionID:      sid,
+		RepoDir:        repo,
+		Goal:           "honor pre-allocated session id",
+		Mode:           domain.CraftTrustModeNativeLocal,
+		HarnessName:    "exec",
+		HarnessCommand: []string{agentScript},
+		SkipVerify:     true,
+	})
+	if err != nil {
+		t.Fatalf("Start with pre-allocated SessionID failed: %v", err)
+	}
+	if out.Session.ID != sid {
+		t.Fatalf("expected persisted session ID %q, got %q", sid, out.Session.ID)
+	}
+	got, found, err := st.GetCraftSession(ctx, sid)
+	if err != nil || !found || got.ID != sid {
+		t.Fatalf("expected GetCraftSession(%q) to find session, found=%v got=%+v err=%v", sid, found, got, err)
+	}
+}

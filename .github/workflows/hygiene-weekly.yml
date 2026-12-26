@@ -1,0 +1,87 @@
+name: Hygiene Weekly
+
+on:
+  schedule:
+    - cron: "25 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  weekly:
+    name: weekly
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 12.30.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Weekly Go vulnerability audit
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./... | tee -a hygiene-report/summary.txt
+
+      - name: Weekly web audit
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          pnpm --dir web audit --prod --audit-level=high | tee -a hygiene-report/summary.txt
+
+      - name: Repeat shuffled Go race tests
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          pkgs="$(go list ./... | grep -Ev '/(internal/sandbox|cmd/oap)$')"
+          # shellcheck disable=SC2086
+          go test -race -count=5 -shuffle=on ${pkgs} | tee -a hygiene-report/summary.txt
+
+      - name: Repeat shuffled web Vitest suite
+        if: always()
+        run: |
+          set -euo pipefail
+          for run in 1 2 3; do
+            echo "=== web vitest run ${run} ===" | tee -a hygiene-report/summary.txt
+            pnpm --dir web exec vitest run --sequence.shuffle | tee -a hygiene-report/summary.txt
+          done
+
+      - name: Upload hygiene summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oap-hygiene-weekly
+          path: hygiene-report/
+          retention-days: 7

@@ -12,6 +12,7 @@ import (
 
 	"github.com/mattpjohnston/open-agent-platform/internal/craft"
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
+	"github.com/mattpjohnston/open-agent-platform/internal/nativeagent"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/routing"
 	"github.com/mattpjohnston/open-agent-platform/internal/sandbox"
@@ -39,6 +40,7 @@ type craftCommonOptions struct {
 	runnerName       string
 	configPath       string
 	placeholderToken string
+	enableTasks      bool
 	preToolHooks     []string
 	postVerifyHooks  []string
 	prePublishHooks  []string
@@ -109,6 +111,7 @@ func bindCraftRunFlags(cmd *cobra.Command, opts *craftCommonOptions) {
 	cmd.Flags().StringVar(&opts.runnerName, "runner", "direct", "offline verify and Mode B sandbox runner (direct|docker)")
 	cmd.Flags().StringVar(&opts.configPath, "config", "", "path to host oap.yaml proxy config (used in vault-sandbox mode)")
 	cmd.Flags().StringVar(&opts.placeholderToken, "placeholder-token", proxy.DefaultPlaceholderToken, "vault-sandbox placeholder token")
+	cmd.Flags().BoolVar(&opts.enableTasks, "enable-tasks", false, "enable bounded host-managed task subagents for --harness native")
 	cmd.Flags().StringArrayVar(&opts.preToolHooks, "hook-pre-tool", nil, "deterministic PreToolUse shell hook command (exit 2 hard-blocks)")
 	cmd.Flags().StringArrayVar(&opts.postVerifyHooks, "hook-post-verify", nil, "deterministic PostVerify shell hook command (exit 2 hard-blocks)")
 	cmd.Flags().StringArrayVar(&opts.prePublishHooks, "hook-pre-publish", nil, "deterministic PrePublish shell hook command (exit 2 hard-blocks)")
@@ -145,6 +148,8 @@ func startCraftVaultProxy(
 	runner sandbox.Runner,
 	backstop *security.SecretBackstop,
 	canary *security.Canary,
+	st store.Store,
+	sessionID string,
 ) (sockPath string, mcpProxy *proxy.MCPProxy, mcpNames []string, mcpUnenforceable bool, cleanup func(), err error) {
 	breaker, err := proxy.NewBreaker(domain.RunModeCraft, proxy.BreakerConfig{})
 	if err != nil {
@@ -165,6 +170,9 @@ func startCraftVaultProxy(
 		auditPath,
 		backstop,
 		canary,
+		newMCPPromptBroker(st),
+		stateDir,
+		sessionID,
 	)
 	if err != nil {
 		return "", nil, nil, false, nil, err
@@ -215,6 +223,10 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 	sigCtx, stopSig := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSig()
 
+	sessionID, err := craft.NewSessionID()
+	if err != nil {
+		return err
+	}
 	var (
 		proxySock        string
 		mcpProxy         *proxy.MCPProxy
@@ -225,7 +237,7 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 	)
 	if mode == domain.CraftTrustModeVaultSandbox {
 		sandboxRun = runner
-		proxySock, mcpProxy, mcpNames, mcpUnenforceable, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
+		proxySock, mcpProxy, mcpNames, mcpUnenforceable, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary, st, sessionID)
 		if err != nil {
 			return err
 		}
@@ -236,7 +248,7 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s (billing: %s)\n", mode.HeaderLabel(), mode.DefaultBillingSource())
 	}
 
-	craftReg := craft.DefaultRegistry(st)
+	craftReg := craft.DefaultRegistryWithNativeConfig(st, nativeagent.Config{EnableTaskSubagents: opts.enableTasks})
 	var roleRouter *routing.Router
 	if strings.TrimSpace(opts.role) != "" || strings.TrimSpace(opts.reviewRole) != "" {
 		policy, configuredProviders, _, perr := loadRoutingPolicyForCLI(opts.configPath)
@@ -279,6 +291,7 @@ func runCraftStartCmd(cmd *cobra.Command, rootOpts *rootOptions, opts craftCommo
 	}
 
 	out, runErr := eng.Start(sigCtx, craft.StartRequest{
+		SessionID:      sessionID,
 		RepoDir:        opts.repoDir,
 		Goal:           goal,
 		Mode:           mode,
@@ -542,7 +555,7 @@ func newCraftResumeCmd(rootOpts *rootOptions) *cobra.Command {
 			)
 			if existing.Mode == domain.CraftTrustModeVaultSandbox {
 				sandboxRun = runner
-				proxySock, mcpProxy, mcpNames, mcpUnenforceable, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary)
+				proxySock, mcpProxy, mcpNames, mcpUnenforceable, stopProxy, err = startCraftVaultProxy(sigCtx, absState, opts.configPath, opts.placeholderToken, runner, backstop, canary, st, existing.ID)
 				if err != nil {
 					return err
 				}
@@ -564,7 +577,7 @@ func newCraftResumeCmd(rootOpts *rootOptions) *cobra.Command {
 			}
 			eng := &craft.Engine{
 				Store:             st,
-				Harnesses:         craft.DefaultRegistry(st),
+				Harnesses:         craft.DefaultRegistryWithNativeConfig(st, nativeagent.Config{EnableTaskSubagents: opts.enableTasks}),
 				VerifyRunner:      runner,
 				SandboxRunner:     sandboxRun,
 				StateDir:          absState,

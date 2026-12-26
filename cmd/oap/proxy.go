@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -14,6 +16,7 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/proxy"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
+	"github.com/mattpjohnston/open-agent-platform/internal/store"
 )
 
 type proxyOptions struct {
@@ -21,6 +24,8 @@ type proxyOptions struct {
 	upstreamSock          string
 	configPath            string
 	auditLogPath          string
+	stateDir              string
+	sessionID             string
 	choreMode             bool
 	maxDuration           time.Duration
 	maxRequests           int
@@ -30,6 +35,68 @@ type proxyOptions struct {
 	canaryEnv             string
 	usageOutPath          string
 	providerKinds         map[string]string
+}
+
+type storeMCPPromptBroker struct {
+	store store.Wave2Store
+}
+
+func (b *storeMCPPromptBroker) SubmitPrompt(ctx context.Context, prompt domain.HumanPromptRequest) error {
+	if b == nil || b.store == nil {
+		return security.InvalidInputError("human prompt broker store is unavailable")
+	}
+	return b.store.CreateHumanPrompt(ctx, prompt)
+}
+
+func (b *storeMCPPromptBroker) AwaitResolution(ctx context.Context, sessionID, promptID string) (domain.HumanPromptRequest, error) {
+	if b == nil || b.store == nil {
+		return domain.HumanPromptRequest{}, security.InvalidInputError("human prompt broker store is unavailable")
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		p, found, err := b.store.GetHumanPrompt(ctx, sessionID, promptID)
+		if err != nil {
+			return domain.HumanPromptRequest{}, err
+		}
+		if !found {
+			return domain.HumanPromptRequest{}, security.InvalidInputError("human prompt not found")
+		}
+		if p.Status != domain.HumanPromptStatusPending {
+			return p, nil
+		}
+		select {
+		case <-ctx.Done():
+			return domain.HumanPromptRequest{}, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (b *storeMCPPromptBroker) CancelPrompt(ctx context.Context, sessionID, promptID, reason string) error {
+	if b == nil || b.store == nil {
+		return security.InvalidInputError("human prompt broker store is unavailable")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"cancelled": true,
+		"reason":    strings.TrimSpace(reason),
+	})
+	_, _, err := b.store.ResolveHumanPrompt(ctx, sessionID, promptID, domain.HumanPromptStatusCancelled, string(payload), "system:timeout", time.Now().UTC())
+	if errors.Is(err, security.ErrGateBlocked) {
+		return nil
+	}
+	return err
+}
+
+func newMCPPromptBroker(st store.Store) proxy.MCPHumanPromptBroker {
+	if st == nil {
+		return nil
+	}
+	w2, ok := st.(store.Wave2Store)
+	if !ok {
+		return nil
+	}
+	return &storeMCPPromptBroker{store: w2}
 }
 
 type proxyStartupInfo struct {
@@ -56,6 +123,8 @@ func newProxyCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.upstreamSock, "upstream-sock", "", "optional upstream Unix domain socket to forward validated traffic to")
 	cmd.Flags().StringVar(&opts.configPath, "config", "", "path to oap.yaml provider configuration")
 	cmd.Flags().StringVar(&opts.auditLogPath, "audit-log", "", "optional append-only JSONL audit log path")
+	cmd.Flags().StringVar(&opts.stateDir, "state-dir", "", "optional host SQLite state directory for persisted MCP human prompts")
+	cmd.Flags().StringVar(&opts.sessionID, "session-id", "", "optional session or run id bound to persisted MCP human prompts")
 	cmd.Flags().BoolVar(&opts.choreMode, "chore-mode", false, "enable unattended chore-mode circuit breakers")
 	cmd.Flags().DurationVar(&opts.maxDuration, "max-duration", 0, "chore-mode wall duration limit")
 	cmd.Flags().IntVar(&opts.maxRequests, "max-requests", 0, "chore-mode request count limit")
@@ -110,13 +179,23 @@ func runProxyCmd(cmd *cobra.Command, rootOpts *rootOptions, opts proxyOptions) e
 		mcpNames         []string
 		pricingEstimator *proxy.PricingEstimator
 	)
+	var promptBroker proxy.MCPHumanPromptBroker
+	if strings.TrimSpace(opts.stateDir) != "" && upstreamSock == "" {
+		st, serr := store.OpenSQLite(strings.TrimSpace(opts.stateDir), backstop)
+		if serr != nil {
+			return serr
+		}
+		defer func() { _ = st.Close() }()
+		promptBroker = newMCPPromptBroker(st)
+	}
+
 	if upstreamSock != "" {
 		pricingEstimator, err = loadForwardingPricingEstimator(strings.TrimSpace(opts.configPath))
 		if err != nil {
 			return err
 		}
 	} else {
-		reg, mcpProxy, mcpNames, pricingEstimator, err = buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary)
+		reg, mcpProxy, mcpNames, pricingEstimator, err = buildProxyComponents(opts.configPath, opts.placeholderToken, auditLog, backstop, canary, promptBroker, opts.sessionID)
 		if err != nil {
 			return err
 		}
@@ -208,7 +287,7 @@ func loadForwardingPricingEstimator(configPath string) (*proxy.PricingEstimator,
 	return proxy.BuildPricingEstimator(cfg)
 }
 
-func buildProxyComponents(configPath, placeholderToken string, auditLog *security.AuditLog, backstop *security.SecretBackstop, canary *security.Canary) (*proxy.Registry, *proxy.MCPProxy, []string, *proxy.PricingEstimator, error) {
+func buildProxyComponents(configPath, placeholderToken string, auditLog *security.AuditLog, backstop *security.SecretBackstop, canary *security.Canary, promptBroker proxy.MCPHumanPromptBroker, sessionID string) (*proxy.Registry, *proxy.MCPProxy, []string, *proxy.PricingEstimator, error) {
 	if configPath == "" {
 		reg, err := proxy.BuildDefaultRegistry(os.Getenv)
 		return reg, nil, nil, nil, err
@@ -232,6 +311,10 @@ func buildProxyComponents(configPath, placeholderToken string, auditLog *securit
 	if len(mcpSpecs) == 0 {
 		return reg, nil, nil, pricingEstimator, nil
 	}
+	toolPolicy, err := proxy.BuildMCPToolPolicy(cfg)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 	mcpNames := make([]string, 0, len(mcpSpecs))
 	for _, sp := range mcpSpecs {
 		mcpNames = append(mcpNames, sp.Name)
@@ -242,6 +325,9 @@ func buildProxyComponents(configPath, placeholderToken string, auditLog *securit
 		AuditLog:         auditLog,
 		Backstop:         backstop,
 		Canary:           canary,
+		ToolPolicy:       toolPolicy,
+		SessionID:        sessionID,
+		PromptBroker:     promptBroker,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, err

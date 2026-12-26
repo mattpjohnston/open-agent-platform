@@ -104,13 +104,31 @@ func TestMain(m *testing.M) {
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
 	restoreEnvs := initStaticTestTokenEnvs()
+	paceStubDir := shadowInstalledPace()
 	code := m.Run()
+	_ = os.RemoveAll(paceStubDir)
 	restoreEnvs()
 	cleanupCachedTestOAPBinary()
 	if sigChildDir != "" {
 		_ = os.RemoveAll(sigChildDir)
 	}
 	os.Exit(code)
+}
+
+// shadowInstalledPace puts a failing `pace` first on PATH. Commands without --pace-bin would
+// otherwise run the developer's real one, and routing would depend on their live allowance.
+func shadowInstalledPace() string {
+	dir, err := os.MkdirTemp("", "oap-pace-stub-")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pace"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
+		panic(err)
+	}
+	return dir
 }
 
 func buildSigChildBinary(t *testing.T) string {

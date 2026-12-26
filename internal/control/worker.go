@@ -1512,6 +1512,7 @@ type WorkerProxySpec struct {
 type LocalSandboxExecutor struct {
 	WorkRoot         string
 	RepoRoot         string
+	AllowedRepos     []string
 	AllowAnyRepo     bool
 	ProxySocketPath  string
 	ProviderKinds    map[string]string
@@ -2010,7 +2011,8 @@ func (e *LocalSandboxExecutor) resolveRepoDir(repo string) (string, error) {
 	if cleaned == "" || strings.ContainsRune(cleaned, '\x00') {
 		return "", security.InvalidInputError("invalid repository target")
 	}
-	if strings.TrimSpace(e.RepoRoot) != "" {
+	switch {
+	case strings.TrimSpace(e.RepoRoot) != "":
 		if filepath.IsAbs(cleaned) {
 			return "", security.PathDeniedError("absolute repository paths are disallowed with configured repo root")
 		}
@@ -2031,7 +2033,30 @@ func (e *LocalSandboxExecutor) resolveRepoDir(repo string) (string, error) {
 			return "", security.PathDeniedError("repository path escapes worker repo root")
 		}
 		cleaned = canonicalTarget
-	} else if !e.AllowAnyRepo {
+	case len(e.AllowedRepos) > 0:
+		matched := ""
+		var baseMatches []string
+		for _, allowed := range e.AllowedRepos {
+			canonAllowed, cerr := filepath.EvalSymlinks(allowed)
+			if cerr != nil {
+				continue
+			}
+			if cleaned == allowed || cleaned == canonAllowed {
+				matched = canonAllowed
+				break
+			}
+			if !filepath.IsAbs(cleaned) && !strings.ContainsAny(cleaned, "/\\") && filepath.Base(canonAllowed) == cleaned {
+				baseMatches = append(baseMatches, canonAllowed)
+			}
+		}
+		if matched == "" && len(baseMatches) == 1 {
+			matched = baseMatches[0]
+		}
+		if matched == "" {
+			return "", security.PathDeniedError("repository path is not in worker discovered allowlist")
+		}
+		cleaned = matched
+	case !e.AllowAnyRepo:
 		return "", security.PathDeniedError("worker requires configured repo root unless allow-any-repo is enabled")
 	}
 	info, err := os.Stat(cleaned)

@@ -127,8 +127,14 @@ func DetectDefaultVerifyCommand(repoRoot string) string {
 // DefaultRegistry returns a CraftRegistry pre-populated with Tier-1 BYO adapters
 // plus the Go-native Host-Brain / Sandbox-Hands reference harness (--harness native).
 func DefaultRegistry(st store.Store) *harness.CraftRegistry {
+	return DefaultRegistryWithNativeConfig(st, nativeagent.Config{})
+}
+
+// DefaultRegistryWithNativeConfig returns a CraftRegistry configured with explicit native harness options.
+func DefaultRegistryWithNativeConfig(st store.Store, nativeCfg nativeagent.Config) *harness.CraftRegistry {
 	reg := harness.DefaultCraftRegistry()
-	_ = reg.Register(nativeagent.NewCraftHarness(nativeagent.Config{Store: st}))
+	nativeCfg.Store = st
+	_ = reg.Register(nativeagent.NewCraftHarness(nativeCfg))
 	return reg
 }
 

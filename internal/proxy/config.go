@@ -19,36 +19,54 @@ import (
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
 )
 
+// NativeConfig configures optional native host-brain harness features in oap.yaml.
+type NativeConfig struct {
+	EnableTaskSubagents bool              `yaml:"enable_task_subagents,omitempty"`
+	LSPServers          []LSPServerConfig `yaml:"lsp_servers,omitempty"`
+}
+
 // Config represents host proxy configuration loaded from oap.yaml.
 type Config struct {
 	Providers  map[string]ProviderConfig  `yaml:"providers,omitempty"`
 	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
 	Pricing    *domain.PricingTable       `yaml:"pricing,omitempty"`
 	Routing    *domain.RoleRoutingPolicy  `yaml:"routing,omitempty"`
+	Native     *NativeConfig              `yaml:"native,omitempty"`
 }
 
 // MCPServerConfig declaratively describes a host-mediated MCP backend in oap.yaml.
 type MCPServerConfig struct {
-	Transport    string   `yaml:"transport"`
-	Command      []string `yaml:"command,omitempty"`
-	BaseURL      string   `yaml:"base_url,omitempty"`
-	AllowedTools []string `yaml:"allowed_tools"`
-	AuthHeader   string   `yaml:"auth_header,omitempty"`
-	APIKeyEnv    string   `yaml:"api_key_env,omitempty"`
-	EnvAllowlist []string `yaml:"env_allowlist,omitempty"`
+	Transport         string                                  `yaml:"transport"`
+	Command           []string                                `yaml:"command,omitempty"`
+	BaseURL           string                                  `yaml:"base_url,omitempty"`
+	AllowedTools      []string                                `yaml:"allowed_tools"`
+	DefaultToolPolicy domain.MCPToolPolicyDecision            `yaml:"default_tool_policy,omitempty"`
+	ToolPolicies      map[string]domain.MCPToolPolicyDecision `yaml:"tool_policies,omitempty"`
+	AuthHeader        string                                  `yaml:"auth_header,omitempty"`
+	APIKeyEnv         string                                  `yaml:"api_key_env,omitempty"`
+	EnvAllowlist      []string                                `yaml:"env_allowlist,omitempty"`
 }
 
 // ToSpec converts c into a named domain.MCPServerSpec.
 func (c MCPServerConfig) ToSpec(name string) domain.MCPServerSpec {
+	var polCopy map[string]domain.MCPToolPolicyDecision
+	if len(c.ToolPolicies) > 0 {
+		polCopy = make(map[string]domain.MCPToolPolicyDecision, len(c.ToolPolicies))
+		for k, v := range c.ToolPolicies {
+			polCopy[k] = v
+		}
+	}
 	return domain.MCPServerSpec{
-		Name:         name,
-		Transport:    c.Transport,
-		Command:      append([]string(nil), c.Command...),
-		BaseURL:      c.BaseURL,
-		AllowedTools: append([]string(nil), c.AllowedTools...),
-		AuthHeader:   c.AuthHeader,
-		APIKeyEnv:    c.APIKeyEnv,
-		EnvAllowlist: append([]string(nil), c.EnvAllowlist...),
+		Name:              name,
+		Transport:         c.Transport,
+		Command:           append([]string(nil), c.Command...),
+		BaseURL:           c.BaseURL,
+		AllowedTools:      append([]string(nil), c.AllowedTools...),
+		DefaultToolPolicy: c.DefaultToolPolicy,
+		ToolPolicies:      polCopy,
+		AuthHeader:        c.AuthHeader,
+		APIKeyEnv:         c.APIKeyEnv,
+		EnvAllowlist:      append([]string(nil), c.EnvAllowlist...),
 	}
 }
 
@@ -219,6 +237,7 @@ type yamlConfig struct {
 	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
 	Pricing    *yamlPricingTable          `yaml:"pricing,omitempty"`
 	Routing    *domain.RoleRoutingPolicy  `yaml:"routing,omitempty"`
+	Native     *NativeConfig              `yaml:"native,omitempty"`
 }
 
 func resolveYAMLAlias(node *yaml.Node) *yaml.Node {
@@ -340,6 +359,30 @@ func ParseConfig(raw []byte) (*Config, error) {
 		Providers:  rawCfg.Providers,
 		MCPServers: rawCfg.MCPServers,
 		Routing:    rawCfg.Routing,
+		Native:     rawCfg.Native,
+	}
+	if cfg.Native != nil {
+		for _, srv := range cfg.Native.LSPServers {
+			if strings.TrimSpace(srv.Binary) == "" || security.HasASCIIControlBytes(srv.Binary) {
+				return nil, security.InvalidInputError("invalid native lsp_servers binary")
+			}
+			if security.HasASCIIControlBytes(srv.Language) {
+				return nil, security.InvalidInputError("invalid native lsp_servers language")
+			}
+			for _, arg := range srv.Args {
+				if security.HasASCIIControlBytes(arg) {
+					return nil, security.InvalidInputError("invalid native lsp_servers argument")
+				}
+			}
+			for _, ext := range srv.Extensions {
+				if security.HasASCIIControlBytes(ext) {
+					return nil, security.InvalidInputError("invalid native lsp_servers extension")
+				}
+			}
+			if srv.Timeout < 0 {
+				return nil, security.InvalidInputError("invalid native lsp_servers timeout")
+			}
+		}
 	}
 	if cfg.Routing != nil {
 		if err := cfg.Routing.Validate(); err != nil {
@@ -372,7 +415,7 @@ func ParseConfig(raw []byte) (*Config, error) {
 		}
 		cfg.Pricing = tbl
 	}
-	if len(cfg.Providers) == 0 && len(cfg.MCPServers) == 0 && (cfg.Pricing == nil || cfg.Pricing.IsEmpty()) && (cfg.Routing == nil || cfg.Routing.IsEmpty()) {
+	if len(cfg.Providers) == 0 && len(cfg.MCPServers) == 0 && (cfg.Pricing == nil || cfg.Pricing.IsEmpty()) && (cfg.Routing == nil || cfg.Routing.IsEmpty()) && cfg.Native == nil {
 		return nil, security.InvalidInputError("proxy config defines no providers")
 	}
 	return &cfg, nil
@@ -486,6 +529,46 @@ func BuildMCPSpecs(cfg *Config) ([]domain.MCPServerSpec, error) {
 		specs = append(specs, spec)
 	}
 	return specs, nil
+}
+
+// BuildMCPToolPolicy constructs a host-owned MCPToolPolicy from oap.yaml mcp_servers
+// default_tool_policy and tool_policies entries. Returns nil when no server sets any
+// per-tool policy override, preserving existing allowlist behavior.
+func BuildMCPToolPolicy(cfg *Config) (*MCPToolPolicy, error) {
+	if cfg == nil {
+		return nil, security.InvalidInputError("config must not be nil")
+	}
+	hasAny := false
+	for _, sc := range cfg.MCPServers {
+		if sc.DefaultToolPolicy != "" || len(sc.ToolPolicies) > 0 {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return nil, nil
+	}
+	pol := &MCPToolPolicy{
+		DefaultDecision: domain.MCPToolPolicyDeny,
+		Rules:           make(map[string]map[string]domain.MCPToolPolicyDecision, len(cfg.MCPServers)),
+	}
+	for name, sc := range cfg.MCPServers {
+		spec := sc.ToSpec(name)
+		if err := spec.Validate(); err != nil {
+			return nil, security.MCPDeniedError("invalid mcp server tool policy configuration")
+		}
+		srvRules := make(map[string]domain.MCPToolPolicyDecision, len(spec.ToolPolicies)+1)
+		def := spec.DefaultToolPolicy
+		if def == "" {
+			def = domain.MCPToolPolicyAllow
+		}
+		srvRules["*"] = def
+		for tool, dec := range spec.ToolPolicies {
+			srvRules[strings.TrimSpace(tool)] = dec
+		}
+		pol.Rules[name] = srvRules
+	}
+	return pol, nil
 }
 
 // BuildRegistryWithLookup builds a validated provider registry using lookupEnv to resolve host secrets.

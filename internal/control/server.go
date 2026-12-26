@@ -230,6 +230,9 @@ type Server struct {
 	cancelWaiters           map[string]map[chan struct{}]struct{}
 	eventSeq                map[string]int64
 	ephemeralSecrets        *ephemeralSecretSink
+	portalAuth              *scopedIframeAuthStore
+	portalTransport         *http.Transport
+	ownedPorts              map[string]struct{}
 	steerMu                 sync.Mutex
 	leaseStoreMu            sync.Mutex
 	workerDrainMu           sync.Mutex
@@ -412,6 +415,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cancelWaiters:           make(map[string]map[chan struct{}]struct{}),
 		eventSeq:                make(map[string]int64),
 		ephemeralSecrets:        newEphemeralSecretSink(defaultEphemeralSecretTTL, maxEphemeralSecrets),
+		portalAuth:              newScopedIframeAuthStore(),
+		portalTransport:         NewLoopbackPortalTransport(),
+		ownedPorts:              make(map[string]struct{}),
 	}
 	srv.scheduler = NewCronScheduler(cfg.Store, q, backstop, nowFn, srv.tryDispatch)
 	srv.handler = srv.buildMux()
@@ -426,8 +432,39 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	return srv, nil
 }
 
+func (s *Server) registerOwnedPort(addr net.Addr) {
+	if s == nil || addr == nil {
+		return
+	}
+	_, port, err := net.SplitHostPort(addr.String())
+	if err != nil || strings.TrimSpace(port) == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.ownedPorts == nil {
+		s.ownedPorts = make(map[string]struct{})
+	}
+	s.ownedPorts[strings.TrimSpace(port)] = struct{}{}
+	s.mu.Unlock()
+}
+
+func (s *Server) isOwnedPort(port string) bool {
+	p := strings.TrimSpace(port)
+	if s == nil || p == "" {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.ownedPorts[p]
+	s.mu.Unlock()
+	return ok
+}
+
 // ServeHTTP dispatches HTTP, SSE, WebSocket, and embedded UI traffic cleanly.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(r.Header.Get(portalLoopHeaderName)) != "" {
+		writeControlError(w, http.StatusLoopDetected, "path_denied", "portal proxy loop detected")
+		return
+	}
 	s.handler.ServeHTTP(w, r)
 }
 
@@ -467,6 +504,7 @@ func (s *Server) Start(ctx context.Context, ln net.Listener, tickInterval time.D
 			return security.AuthDeniedError("non-loopback control server browser oidc login requires https --oidc-redirect-url")
 		}
 	}
+	s.registerOwnedPort(ln.Addr())
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- s.httpServer.Serve(ln)
@@ -659,6 +697,21 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("POST /api/v1/sessions/{id}/permissions/{pid}/reject", s.withOperatorAPIAuth(s.handleRejectSessionPermission))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/secrets", s.withOperatorAPIAuth(s.handleCreateSessionSecretPrompt))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/secrets/{sid}", s.withOperatorAPIAuth(s.handleResolveSessionSecret))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/prompts", s.withAPIAuth(s.handleListSessionPrompts))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/prompts", s.withOperatorAPIAuth(s.handleCreateSessionPrompt))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/prompts/{pid}/respond", s.withOperatorAPIAuth(s.handleRespondSessionPrompt))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/artifacts", s.withAPIAuth(s.handleListSessionArtifacts))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/artifacts", s.withOperatorAPIAuth(s.handleCreateSessionArtifact))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/artifacts/{aid}", s.withAPIAuth(s.handleGetSessionArtifact))
+	mux.HandleFunc("PUT /api/v1/sessions/{id}/artifacts/{aid}", s.withOperatorAPIAuth(s.handleUpdateSessionArtifact))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/artifacts/{aid}/comments", s.withAPIAuth(s.handleListArtifactComments))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/artifacts/{aid}/comments", s.withOperatorAPIAuth(s.handleCreateArtifactComment))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/artifacts/{aid}/preview-session", s.withAPIAuth(s.handleArtifactPreviewSession))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/artifacts/{aid}/preview", s.handleArtifactPreview)
+	mux.HandleFunc("GET /api/v1/sessions/{id}/portals", s.withAPIAuth(s.handleListSessionPortals))
+	mux.HandleFunc("GET /api/v1/sessions/{id}/portals/{service}/session", s.withAPIAuth(s.handlePortalSessionCookie))
+	mux.HandleFunc("/api/v1/sessions/{id}/portals/{service}", s.handlePortalProxy)
+	mux.HandleFunc("/api/v1/sessions/{id}/portals/{service}/{rest...}", s.handlePortalProxy)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/handoff", s.withOperatorAPIAuth(s.handleSessionHandoff))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/handoff/draft", s.withOperatorAPIAuth(s.handleSessionHandoffDraft))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/handoff/launch", s.withOperatorAPIAuth(s.handleSessionHandoffLaunch))
@@ -1046,6 +1099,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		writeControlError(w, http.StatusInternalServerError, "revocation_failed", "cannot persist session revocation")
 		return
 	}
+	s.portalAuth.revokeBySubject(auditActorForRequest(r))
 	s.setOIDCCookie(w, r, oapSessionCookieName, "", "/", -1)
 	s.recordAudit("", auditActorForRequest(r), "control.auth.logout", "allow", "browser session revoked")
 	writeControlJSON(w, http.StatusOK, map[string]bool{"ok": true})

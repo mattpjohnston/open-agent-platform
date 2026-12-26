@@ -97,22 +97,24 @@ func (s RunStatus) Valid() bool {
 // UsageSummary records read-only inference request, token, and estimated spend telemetry
 // observed at the host UDS proxy. Craft Mode remains strictly unlimited.
 type UsageSummary struct {
-	Requests     int      `json:"requests,omitempty"`
-	InputTokens  int64    `json:"input_tokens,omitempty"`
-	OutputTokens int64    `json:"output_tokens,omitempty"`
-	EstimatedUSD float64  `json:"estimated_usd,omitempty"`
-	Providers    []string `json:"providers,omitempty"`
-	LastModel    string   `json:"last_model,omitempty"`
+	Requests              int      `json:"requests,omitempty"`
+	InputTokens           int64    `json:"input_tokens,omitempty"`
+	CachedInputTokens     int64    `json:"cached_input_tokens,omitempty"`
+	CacheWriteInputTokens int64    `json:"cache_write_input_tokens,omitempty"`
+	OutputTokens          int64    `json:"output_tokens,omitempty"`
+	EstimatedUSD          float64  `json:"estimated_usd,omitempty"`
+	Providers             []string `json:"providers,omitempty"`
+	LastModel             string   `json:"last_model,omitempty"`
 }
 
 // IsEmpty reports whether no inference usage has been observed.
 func (u UsageSummary) IsEmpty() bool {
-	return u.Requests == 0 && u.InputTokens == 0 && u.OutputTokens == 0 && u.EstimatedUSD == 0 && len(u.Providers) == 0 && u.LastModel == ""
+	return u.Requests == 0 && u.InputTokens == 0 && u.CachedInputTokens == 0 && u.CacheWriteInputTokens == 0 && u.OutputTokens == 0 && u.EstimatedUSD == 0 && len(u.Providers) == 0 && u.LastModel == ""
 }
 
 // Validate checks structural invariants for a UsageSummary value.
 func (u UsageSummary) Validate() error {
-	if u.Requests < 0 || u.InputTokens < 0 || u.OutputTokens < 0 {
+	if u.Requests < 0 || u.InputTokens < 0 || u.CachedInputTokens < 0 || u.CacheWriteInputTokens < 0 || u.OutputTokens < 0 {
 		return errors.New("usage counters must be non-negative")
 	}
 	if math.IsNaN(u.EstimatedUSD) || math.IsInf(u.EstimatedUSD, 0) || u.EstimatedUSD < 0 {
@@ -136,6 +138,8 @@ func (u *UsageSummary) Add(other UsageSummary) {
 	}
 	u.Requests += other.Requests
 	u.InputTokens += other.InputTokens
+	u.CachedInputTokens += other.CachedInputTokens
+	u.CacheWriteInputTokens += other.CacheWriteInputTokens
 	u.OutputTokens += other.OutputTokens
 	u.EstimatedUSD += other.EstimatedUSD
 	if len(other.Providers) > 0 {

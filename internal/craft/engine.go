@@ -58,6 +58,7 @@ type Engine struct {
 
 // StartRequest configures starting a new Craft session.
 type StartRequest struct {
+	SessionID       string
 	RepoDir         string
 	Goal            string
 	Mode            domain.CraftTrustMode
@@ -232,6 +233,12 @@ func (e *Engine) emitEvent(ev domain.Event) {
 	e.EventSink(ev)
 }
 
+// NewSessionID allocates a fresh validated Craft session identifier so callers
+// (such as SELinux subprocess proxies) can bind to the session before Engine.Start.
+func NewSessionID() (string, error) {
+	return newCraftID("craft")
+}
+
 func newCraftID(prefix string) (string, error) {
 	var b [6]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -341,9 +348,14 @@ func (e *Engine) Start(ctx context.Context, req StartRequest) (RunOutcome, error
 		return RunOutcome{}, err
 	}
 
-	sessionID, err := newCraftID("craft")
-	if err != nil {
-		return RunOutcome{}, err
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		sessionID, err = newCraftID("craft")
+		if err != nil {
+			return RunOutcome{}, err
+		}
+	} else if _, err := domain.NewCraftSessionID(sessionID); err != nil {
+		return RunOutcome{}, security.InvalidInputError("invalid craft session id")
 	}
 
 	harnessName := strings.TrimSpace(req.HarnessName)
@@ -1384,6 +1396,10 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		ceRecorder = &engineContextEditRecorder{engine: e, sessMu: &sessMu, sess: &sess}
 	}
 
+	if e.MCPProxy != nil {
+		e.MCPProxy.SetSessionID(sess.ID)
+	}
+
 	handle, err := p.h.Open(ctx, harness.CraftOpenConfig{
 		SessionID:          sess.ID,
 		Mode:               sess.Mode,
@@ -1580,12 +1596,16 @@ func (e *Engine) runCraftSession(ctx context.Context, p sessionLoopParams) (RunO
 		}
 
 		if !isNativeHarness {
-			if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryAssistant, map[string]any{
+			asstPayload := map[string]any{
 				"text":        turnRes.AssistantText,
 				"stop_reason": turnRes.StopReason,
 				"tool_calls":  turnRes.ToolCalls,
 				"is_error":    turnRes.IsError,
-			}); err != nil {
+			}
+			if !turnRes.Usage.IsEmpty() {
+				asstPayload["usage"] = turnRes.Usage
+			}
+			if err := e.appendJSONEntry(ctx, &sessMu, &sess, domain.CraftEntryAssistant, asstPayload); err != nil {
 				return e.finalizeOutcome(ctx, &sessMu, &sess, outcome, domain.CraftStatusBlocked, err)
 			}
 		}

@@ -188,17 +188,19 @@ func (s *Server) lookupSessionTarget(ctx context.Context, sessionID string) (ses
 }
 
 type craftEntriesSummary struct {
-	turnCount       int
-	summary         string
-	interactionMode domain.InteractionMode
-	effort          string
-	harness         string
-	harnessAlias    string
-	modelSet        bool
-	model           string
-	snoozeUntil     string
-	updatedAt       time.Time
-	queuedTurns     []domain.QueuedTurnSummary
+	turnCount               int
+	summary                 string
+	interactionMode         domain.InteractionMode
+	effort                  string
+	harness                 string
+	harnessAlias            string
+	modelSet                bool
+	model                   string
+	snoozeUntil             string
+	snoozedAt               time.Time
+	lastNonControlUpdatedAt time.Time
+	updatedAt               time.Time
+	queuedTurns             []domain.QueuedTurnSummary
 }
 
 type runControlMetaSummary struct {
@@ -210,6 +212,7 @@ type runControlMetaSummary struct {
 	harnessAlias    string
 	hasHarness      bool
 	snoozeUntil     string
+	snoozedAt       time.Time
 	hasSnooze       bool
 }
 
@@ -239,6 +242,11 @@ func summarizeRunControlEvents(events []domain.Event) runControlMetaSummary {
 		if rawSU, ok := ev.Metadata["oap_snooze_until"]; ok {
 			out.snoozeUntil = strings.TrimSpace(rawSU)
 			out.hasSnooze = true
+			if out.snoozeUntil != "" {
+				out.snoozedAt = ev.Timestamp
+			} else {
+				out.snoozedAt = time.Time{}
+			}
 		}
 	}
 	return out
@@ -285,11 +293,65 @@ func normalizeSelectableHarness(raw string) (craftHarness, harnessAlias string, 
 	}
 }
 
+func (s *Server) sessionNeedsAttentionForSnooze(
+	ctx context.Context,
+	sessionID string,
+	kind domain.SessionKind,
+	status string,
+	exitCode int,
+	activityUpdatedAt time.Time,
+	snoozedAt time.Time,
+) bool {
+	norm := strings.ToLower(strings.TrimSpace(status))
+	isFailureStatus := exitCode != 0 || norm == string(domain.CraftStatusFailed) || norm == string(domain.CraftStatusBlocked) || norm == string(domain.CraftStatusStagnant) || norm == string(domain.RunStatusFailed) || norm == string(domain.RunStatusBlocked)
+	if snoozedAt.IsZero() {
+		if isFailureStatus {
+			return true
+		}
+		switch kind {
+		case domain.SessionKindCraft:
+			if cps, err := s.store.ListCraftCheckpoints(ctx, sessionID); err == nil {
+				for _, cp := range cps {
+					if cp.DiffBytes > 0 || strings.EqualFold(strings.TrimSpace(string(cp.VerifyStatus)), "failed") {
+						return true
+					}
+				}
+			}
+		case domain.SessionKindRun:
+			if patch, ok, err := s.store.GetDiff(ctx, sessionID); err == nil && ok && len(bytes.TrimSpace(patch)) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if isFailureStatus && activityUpdatedAt.After(snoozedAt) {
+		return true
+	}
+	switch kind {
+	case domain.SessionKindCraft:
+		if cps, err := s.store.ListCraftCheckpoints(ctx, sessionID); err == nil {
+			for _, cp := range cps {
+				if cp.CreatedAt.After(snoozedAt) && (cp.DiffBytes > 0 || strings.EqualFold(strings.TrimSpace(string(cp.VerifyStatus)), "failed")) {
+					return true
+				}
+			}
+		}
+	case domain.SessionKindRun:
+		if w2, ok := s.wave2Store(); ok {
+			if nonEmpty, diffUpdatedAt, found, err := w2.GetDiffMeta(ctx, sessionID); err == nil && found && nonEmpty && diffUpdatedAt.After(snoozedAt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func resolveEffectiveManualTriage(
 	manual domain.TriageBucket,
 	snoozeUntil string,
 	pendingApprovals, pendingSecrets, pendingGates int,
 	now time.Time,
+	smartWake ...bool,
 ) (domain.TriageBucket, string) {
 	if manual != domain.TriageSnoozed {
 		return manual, ""
@@ -302,6 +364,11 @@ func resolveEffectiveManualTriage(
 		return "", ""
 	}
 	if strings.EqualFold(trimmed, "until_needed") {
+		for _, w := range smartWake {
+			if w {
+				return "", ""
+			}
+		}
 		return manual, "until_needed"
 	}
 	if deadline, err := time.Parse(time.RFC3339, trimmed); err == nil {
@@ -333,6 +400,16 @@ func (s *Server) buildUnifiedSessionFromCraft(
 			branch = branch[:12]
 		}
 	}
+	snoozedAt := meta.snoozedAt
+	if snoozedAt.IsZero() {
+		snoozedAt = triage.UpdatedAt
+	}
+	activityAt := cs.UpdatedAt
+	if meta.lastNonControlUpdatedAt.After(activityAt) {
+		activityAt = meta.lastNonControlUpdatedAt
+	}
+	smartWake := triage.ManualBucket == domain.TriageSnoozed && strings.EqualFold(strings.TrimSpace(meta.snoozeUntil), "until_needed") &&
+		s.sessionNeedsAttentionForSnooze(s.baseCtx, cs.ID, domain.SessionKindCraft, string(cs.Status), 0, activityAt, snoozedAt)
 	effectiveManual, activeSnoozeUntil := resolveEffectiveManualTriage(
 		triage.ManualBucket,
 		meta.snoozeUntil,
@@ -340,6 +417,7 @@ func (s *Server) buildUnifiedSessionFromCraft(
 		pendingSecrets,
 		pendingGates,
 		s.now().UTC(),
+		smartWake,
 	)
 	bucket := domain.DeriveTriageBucket(effectiveManual, string(cs.Status), pendingApprovals, pendingSecrets, pendingGates)
 	mode := meta.interactionMode
@@ -451,6 +529,12 @@ func (s *Server) buildUnifiedSessionFromRun(
 	if ctrlMeta.hasSnooze {
 		snoozeUntil = ctrlMeta.snoozeUntil
 	}
+	snoozedAt := ctrlMeta.snoozedAt
+	if snoozedAt.IsZero() {
+		snoozedAt = triage.UpdatedAt
+	}
+	smartWake := triage.ManualBucket == domain.TriageSnoozed && strings.EqualFold(strings.TrimSpace(snoozeUntil), "until_needed") &&
+		s.sessionNeedsAttentionForSnooze(s.baseCtx, run.ID, domain.SessionKindRun, string(run.Status), run.ExitCode, run.UpdatedAt, snoozedAt)
 	effectiveManual, activeSnoozeUntil := resolveEffectiveManualTriage(
 		triage.ManualBucket,
 		snoozeUntil,
@@ -458,6 +542,7 @@ func (s *Server) buildUnifiedSessionFromRun(
 		pendingSecrets,
 		pendingGates,
 		s.now().UTC(),
+		smartWake,
 	)
 	bucket := domain.DeriveTriageBucket(effectiveManual, string(run.Status), pendingApprovals, pendingSecrets, pendingGates)
 	return domain.UnifiedSession{
@@ -539,6 +624,11 @@ func summarizeCraftEntries(entries []domain.CraftEntry) craftEntriesSummary {
 			}
 			if rawSnooze, ok := payload["snooze_until"].(string); ok {
 				out.snoozeUntil = strings.TrimSpace(rawSnooze)
+				if out.snoozeUntil != "" {
+					out.snoozedAt = e.CreatedAt
+				} else {
+					out.snoozedAt = time.Time{}
+				}
 			}
 		}
 		if delivery == "queue" && e.Kind == domain.CraftEntryUser {
@@ -565,6 +655,9 @@ func summarizeCraftEntries(entries []domain.CraftEntry) craftEntriesSummary {
 			}
 		}
 		if !isControlMeta {
+			if e.CreatedAt.After(out.lastNonControlUpdatedAt) {
+				out.lastNonControlUpdatedAt = e.CreatedAt
+			}
 			for _, key := range []string{"text", "summary", "content"} {
 				if v, ok := payload[key].(string); ok && strings.TrimSpace(v) != "" {
 					sum := strings.TrimSpace(v)
@@ -649,24 +742,39 @@ func (s *Server) computeStreamTriageCounts(ctx context.Context) (map[string]int,
 		string(domain.TriageArchived):      0,
 	}
 
+	pendingPromptsBySess := s.listPendingHumanPromptCounts(ctx)
 	seenID := make(map[string]bool, len(crafts))
 	for _, cs := range crafts {
 		seenID[cs.ID] = true
 		triage := triages[cs.ID]
 		snoozeUntil := ""
+		var craftMeta craftEntriesSummary
 		if triage.ManualBucket == domain.TriageSnoozed {
 			entries, _ := s.store.ListCraftEntries(ctx, cs.ID)
-			snoozeUntil = summarizeCraftEntries(entries).snoozeUntil
+			craftMeta = summarizeCraftEntries(entries)
+			snoozeUntil = craftMeta.snoozeUntil
 		}
+		snoozedAt := craftMeta.snoozedAt
+		if snoozedAt.IsZero() {
+			snoozedAt = triage.UpdatedAt
+		}
+		activityAt := cs.UpdatedAt
+		if craftMeta.lastNonControlUpdatedAt.After(activityAt) {
+			activityAt = craftMeta.lastNonControlUpdatedAt
+		}
+		pendingApps := pendingPermsBySess[cs.ID] + pendingPromptsBySess[cs.ID]
+		smartWake := triage.ManualBucket == domain.TriageSnoozed && strings.EqualFold(strings.TrimSpace(snoozeUntil), "until_needed") &&
+			s.sessionNeedsAttentionForSnooze(ctx, cs.ID, domain.SessionKindCraft, string(cs.Status), 0, activityAt, snoozedAt)
 		effectiveManual, _ := resolveEffectiveManualTriage(
 			triage.ManualBucket,
 			snoozeUntil,
-			pendingPermsBySess[cs.ID],
+			pendingApps,
 			pendingSecretsBySess[cs.ID],
 			pendingGatesBySess[cs.ID],
 			now,
+			smartWake,
 		)
-		bucket := domain.DeriveTriageBucket(effectiveManual, string(cs.Status), pendingPermsBySess[cs.ID], pendingSecretsBySess[cs.ID], pendingGatesBySess[cs.ID])
+		bucket := domain.DeriveTriageBucket(effectiveManual, string(cs.Status), pendingApps, pendingSecretsBySess[cs.ID], pendingGatesBySess[cs.ID])
 		if bucket == domain.TriageWorking {
 			if activeCraftEngines[cs.ID] {
 				counts[string(domain.TriageWorking)]++
@@ -693,23 +801,32 @@ func (s *Server) computeStreamTriageCounts(ctx context.Context) (map[string]int,
 		}
 		triage := triages[run.ID]
 		snoozeUntil := ""
+		var snoozedAt time.Time
 		if run.Labels != nil {
 			snoozeUntil = run.Labels["oap_snooze_until"]
 		}
 		if evs := snoozedMetaByRun[run.ID]; len(evs) > 0 {
 			if cm := summarizeRunControlEvents(evs); cm.hasSnooze {
 				snoozeUntil = cm.snoozeUntil
+				snoozedAt = cm.snoozedAt
 			}
 		}
+		if snoozedAt.IsZero() {
+			snoozedAt = triage.UpdatedAt
+		}
+		pendingApps := pendingPermsBySess[run.ID] + pendingPromptsBySess[run.ID]
+		smartWake := triage.ManualBucket == domain.TriageSnoozed && strings.EqualFold(strings.TrimSpace(snoozeUntil), "until_needed") &&
+			s.sessionNeedsAttentionForSnooze(ctx, run.ID, domain.SessionKindRun, string(run.Status), run.ExitCode, run.UpdatedAt, snoozedAt)
 		effectiveManual, _ := resolveEffectiveManualTriage(
 			triage.ManualBucket,
 			snoozeUntil,
-			pendingPermsBySess[run.ID],
+			pendingApps,
 			pendingSecretsBySess[run.ID],
 			pendingGatesBySess[run.ID],
 			now,
+			smartWake,
 		)
-		bucket := domain.DeriveTriageBucket(effectiveManual, string(run.Status), pendingPermsBySess[run.ID], pendingSecretsBySess[run.ID], pendingGatesBySess[run.ID])
+		bucket := domain.DeriveTriageBucket(effectiveManual, string(run.Status), pendingApps, pendingSecretsBySess[run.ID], pendingGatesBySess[run.ID])
 		if bucket == domain.TriageWorking {
 			if activeLeasedRuns[run.ID] {
 				counts[string(domain.TriageWorking)]++
@@ -763,6 +880,7 @@ func (s *Server) listAllUnifiedSessions(ctx context.Context) ([]domain.UnifiedSe
 		pendingGatesBySess[g.RunID]++
 	}
 
+	pendingPromptsBySess := s.listPendingHumanPromptCounts(ctx)
 	seenID := make(map[string]bool, len(crafts))
 	all := make([]domain.UnifiedSession, 0, len(crafts)+len(runs))
 	for _, cs := range crafts {
@@ -772,7 +890,7 @@ func (s *Server) listAllUnifiedSessions(ctx context.Context) ([]domain.UnifiedSe
 		all = append(all, s.buildUnifiedSessionFromCraft(
 			cs,
 			triages[cs.ID],
-			pendingPermsBySess[cs.ID],
+			pendingPermsBySess[cs.ID]+pendingPromptsBySess[cs.ID],
 			pendingSecretsBySess[cs.ID],
 			pendingGatesBySess[cs.ID],
 			meta,
@@ -797,7 +915,7 @@ func (s *Server) listAllUnifiedSessions(ctx context.Context) ([]domain.UnifiedSe
 		all = append(all, s.buildUnifiedSessionFromRun(
 			run,
 			triages[run.ID],
-			pendingPermsBySess[run.ID],
+			pendingPermsBySess[run.ID]+pendingPromptsBySess[run.ID],
 			pendingSecretsBySess[run.ID],
 			pendingGatesBySess[run.ID],
 			1,
@@ -847,6 +965,7 @@ func (s *Server) assembleUnifiedSession(ctx context.Context, target sessionTarge
 			pendingApprovals++
 		}
 	}
+	pendingApprovals += s.countPendingHumanPromptsForSession(ctx, id)
 	secrets, err := s.store.ListSecretPrompts(ctx, id)
 	if err != nil {
 		return domain.UnifiedSession{}, err
@@ -1267,6 +1386,17 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	humanPrompts := []domain.HumanPromptRequest{}
+	artifacts := []domain.SessionArtifact{}
+	if w2, ok := s.wave2Store(); ok {
+		if hp, herr := w2.ListHumanPrompts(r.Context(), sessionID); herr == nil && hp != nil {
+			humanPrompts = hp
+		}
+		if arts, aerr := w2.ListSessionArtifacts(r.Context(), sessionID); aerr == nil && arts != nil {
+			artifacts = arts
+		}
+	}
+
 	resp := map[string]any{
 		"session":                   unified,
 		"entries":                   entries,
@@ -1274,6 +1404,8 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		"comments":                  comments,
 		"permissions":               perms,
 		"secret_prompts":            secrets,
+		"human_prompts":             humanPrompts,
+		"artifacts":                 artifacts,
 		"gates":                     gates,
 		"publications":              pubs,
 		"ephemeral_secrets_present": ephemeralActive,
@@ -1882,10 +2014,29 @@ func (s *Server) handleSessionTriage(w http.ResponseWriter, r *http.Request) {
 		Bucket       *string   `json:"bucket,omitempty"`
 		PinnedSkills *[]string `json:"pinned_skills,omitempty"`
 		SnoozeUntil  *string   `json:"snooze_until,omitempty"`
+		SnoozeMode   *string   `json:"snooze_mode,omitempty"`
 	}
 	if err := readJSONBody(w, r, &req); err != nil {
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed triage update request")
 		return
+	}
+	if req.SnoozeMode != nil {
+		modeVal := strings.ToLower(strings.TrimSpace(*req.SnoozeMode))
+		switch modeVal {
+		case "until_needed":
+			snz := string(domain.TriageSnoozed)
+			su := "until_needed"
+			req.Bucket = &snz
+			req.SnoozeUntil = &su
+		case "", "auto":
+			auto := "auto"
+			empty := ""
+			req.Bucket = &auto
+			req.SnoozeUntil = &empty
+		default:
+			writeControlError(w, http.StatusBadRequest, "invalid_input", "snooze_mode must be until_needed or auto")
+			return
+		}
 	}
 	if req.SnoozeUntil != nil {
 		rawSU := strings.TrimSpace(*req.SnoozeUntil)
@@ -2279,18 +2430,46 @@ func (s *Server) handleSessionHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Harness   string `json:"harness"`
-		Model     string `json:"model,omitempty"`
-		TrustMode string `json:"trust_mode,omitempty"`
-		Summary   string `json:"summary,omitempty"`
+		Harness      string    `json:"harness"`
+		Model        string    `json:"model,omitempty"`
+		TrustMode    string    `json:"trust_mode,omitempty"`
+		Summary      string    `json:"summary,omitempty"`
+		Goal         string    `json:"goal,omitempty"`
+		PinnedSkills *[]string `json:"pinned_skills,omitempty"`
 	}
 	if err := readJSONBody(w, r, &req); err != nil {
 		writeControlError(w, http.StatusBadRequest, "invalid_input", "malformed handoff request")
 		return
 	}
-	if err := s.checkStringsBackstop(req.Harness, req.Model, req.TrustMode, req.Summary); err != nil {
+	if err := s.scanControlCanary(req.Harness, req.Model, req.TrustMode, req.Summary, req.Goal); err != nil {
 		writeBoundaryError(w, err)
 		return
+	}
+	if err := s.checkStringsBackstop(req.Harness, req.Model, req.TrustMode, req.Summary, req.Goal); err != nil {
+		writeBoundaryError(w, err)
+		return
+	}
+	if req.PinnedSkills != nil {
+		for _, sk := range *req.PinnedSkills {
+			if err := s.scanControlCanary(sk); err != nil {
+				writeBoundaryError(w, err)
+				return
+			}
+			if err := s.checkStringsBackstop(sk); err != nil {
+				writeBoundaryError(w, err)
+				return
+			}
+		}
+		if len(*req.PinnedSkills) > 0 {
+			triageCheck := domain.SessionTriageState{
+				SessionID:    sessionID,
+				PinnedSkills: *req.PinnedSkills,
+			}
+			if err := triageCheck.Validate(); err != nil {
+				writeControlError(w, http.StatusBadRequest, "invalid_input", err.Error())
+				return
+			}
+		}
 	}
 
 	rawNewHarness := strings.ToLower(strings.TrimSpace(req.Harness))
@@ -2410,6 +2589,16 @@ func (s *Server) handleSessionHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	if newHarnessAlias != "" {
 		hoPayload["harness_alias"] = newHarnessAlias
+	}
+	if goal := strings.TrimSpace(req.Goal); goal != "" {
+		hoPayload["goal"] = goal
+	}
+	if req.PinnedSkills != nil {
+		skillsCopy := append([]string(nil), *req.PinnedSkills...)
+		if _, terr := s.store.UpdateSessionTriageFields(r.Context(), child.ID, nil, &skillsCopy, now); terr != nil {
+			writeBoundaryError(w, terr)
+			return
+		}
 	}
 	payloadRaw, _ := json.Marshal(hoPayload)
 	appended, err := s.store.AppendCraftEntry(r.Context(), domain.CraftEntry{

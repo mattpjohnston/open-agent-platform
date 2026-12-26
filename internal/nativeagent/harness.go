@@ -58,6 +58,7 @@ type Config struct {
 	ContextWindowTokens  int
 	ReserveTokens        int
 	MaxStepsPerTurn      int
+	MaxTokensPerTurn     int64
 	CacheKeepaliveEvery  time.Duration
 	CacheKeepaliveHook   func(context.Context) error
 	CacheFanout          *PromptCacheFanout
@@ -65,6 +66,10 @@ type Config struct {
 	DiffStatProvider     func(context.Context) (added int, deleted int)
 	VerifyStatusProvider func() string
 	ForceInProcessExecd  bool
+	EnableTaskSubagents  bool
+	TaskDepth            int
+	LSPServers           []proxy.LSPServerConfig
+	taskConcurrencySem   chan struct{}
 	UserSkillsDir        string
 	AllowedMCPServers    []string
 	AllowCrossRepoMemory bool
@@ -282,6 +287,7 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 		ctxWindow:          ctxWindow,
 		reserveTokens:      reserveTok,
 		maxSteps:           maxSteps,
+		maxTokensPerTurn:   h.cfg.MaxTokensPerTurn,
 		providerSpec:       spec,
 		providerClient:     provClient,
 		visionClient:       visionClient,
@@ -307,6 +313,21 @@ func (h *NativeHarness) OpenNative(ctx context.Context, cfg harness.CraftOpenCon
 		mcpBroker:          h.cfg.MCPProxy,
 		mcpUnenforceable:   h.cfg.MCPUnenforceable,
 		userSkillsDir:      h.cfg.UserSkillsDir,
+	}
+	enableTasks := h.cfg.EnableTaskSubagents || envMap["OAP_NATIVE_ENABLE_TASKS"] == "1"
+	if spec.PricingYAML != nil && spec.PricingYAML.Native != nil {
+		if spec.PricingYAML.Native.EnableTaskSubagents {
+			enableTasks = true
+		}
+		if len(ns.harnessCfg.LSPServers) == 0 && len(spec.PricingYAML.Native.LSPServers) > 0 {
+			ns.harnessCfg.LSPServers = append([]proxy.LSPServerConfig(nil), spec.PricingYAML.Native.LSPServers...)
+		}
+	}
+	if enableTasks {
+		ns.taskMgr = newTaskSubagentManager(ns, h.cfg.TaskDepth, h.cfg.taskConcurrencySem)
+		if h.cfg.TaskDepth < MaxTaskSubagentDepth {
+			ns.tools = append(ns.tools, TaskToolDef())
+		}
 	}
 
 	managed.Emit(domain.Event{
@@ -391,17 +412,18 @@ type pendingImageAttachment struct {
 
 // NativeSession drives one Host-Brain / Sandbox-Hands interactive or benchmark session.
 type NativeSession struct {
-	sessionID     string
-	nativeID      string
-	cfg           harness.CraftOpenConfig
-	harnessCfg    Config
-	launchSpec    execdLaunchSpec
-	profile       domain.NativeProfile
-	systemPrompt  string // frozen at session open for prefix cache stability
-	tools         []ToolDef
-	ctxWindow     int
-	reserveTokens int
-	maxSteps      int
+	sessionID        string
+	nativeID         string
+	cfg              harness.CraftOpenConfig
+	harnessCfg       Config
+	launchSpec       execdLaunchSpec
+	profile          domain.NativeProfile
+	systemPrompt     string // frozen at session open for prefix cache stability
+	tools            []ToolDef
+	ctxWindow        int
+	reserveTokens    int
+	maxSteps         int
+	maxTokensPerTurn int64
 
 	mu                     sync.Mutex
 	providerSpec           ProviderSpec
@@ -422,6 +444,7 @@ type NativeSession struct {
 	meter                  *MeterState
 	baseSess               *harness.Session
 	managed                *harness.ManagedSession
+	taskMgr                *TaskSubagentManager
 	sessCtx                context.Context
 	sessCancel             context.CancelFunc
 	turnCancel             context.CancelFunc
@@ -429,6 +452,7 @@ type NativeSession struct {
 	queued                 []string
 	closed                 bool
 	closeOnce              sync.Once
+	canaryAbort            error
 	backstop               *security.SecretBackstop
 	canary                 *security.Canary
 	memoryRepo             string
@@ -441,6 +465,33 @@ type NativeSession struct {
 	effectiveMCPServers    []string
 	lastGuidanceDigest     string
 	lastGuidanceWarnDigest string
+}
+
+func (s *NativeSession) recordCanaryAbort(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.canaryAbort == nil {
+		s.canaryAbort = err
+	}
+	s.mu.Unlock()
+	if s.managed != nil {
+		s.managed.TriggerCanaryAbort(err)
+	}
+	if s.sessCancel != nil {
+		s.sessCancel()
+	}
+}
+
+func (s *NativeSession) getCanaryAbort() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	err := s.canaryAbort
+	s.mu.Unlock()
+	return err
 }
 
 // NativeSessionID returns the host-assigned session identifier.
@@ -640,6 +691,9 @@ func (s *NativeSession) Close(_ context.Context) error {
 			turnCancel()
 		}
 		s.sessCancel()
+		if s.taskMgr != nil {
+			s.taskMgr.CancelAndWait()
+		}
 		s.meter.StopIdleKeepalive()
 		if execClient != nil {
 			_ = execClient.Close()
@@ -731,10 +785,25 @@ func (s *NativeSession) buildCompactionSummarizer(client *ProviderClient, spec P
 // RunTurn executes one full Host-Brain / Sandbox-Hands agent turn until the model finishes
 // without pending tool calls.
 func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (harness.TurnResult, error) {
+	if cErr := s.getCanaryAbort(); cErr != nil {
+		return harness.TurnResult{
+			NativeSessionID: s.nativeID, StopReason: "blocked", IsError: true,
+		}, cErr
+	}
 	if err := s.checkOutboundText(input.Prompt); err != nil {
+		if errors.Is(err, security.ErrCanaryLeak) {
+			s.recordCanaryAbort(err)
+		}
 		return harness.TurnResult{IsError: true}, err
 	}
 	s.mu.Lock()
+	if s.canaryAbort != nil {
+		cErr := s.canaryAbort
+		s.mu.Unlock()
+		return harness.TurnResult{
+			NativeSessionID: s.nativeID, StopReason: "blocked", IsError: true,
+		}, cErr
+	}
 	if s.closed {
 		s.mu.Unlock()
 		return harness.TurnResult{IsError: true}, security.InvalidInputError("native session is closed")
@@ -768,6 +837,11 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 	if _, err := s.transcript.Append(turnCtx, domain.CraftEntryUser, TranscriptEntry{
 		Role: "user", Text: prompt, Pinned: len(s.transcript.RawEntries()) == 0,
 	}); err != nil {
+		if cErr := s.getCanaryAbort(); cErr != nil {
+			return harness.TurnResult{
+				NativeSessionID: s.nativeID, StopReason: "blocked", IsError: true,
+			}, cErr
+		}
 		return harness.TurnResult{IsError: true}, err
 	}
 	if gerr := s.refreshGuidanceTail(turnCtx); gerr != nil {
@@ -798,7 +872,19 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 	}()
 
 	for step := 0; step < s.maxSteps; step++ {
+		if cErr := s.getCanaryAbort(); cErr != nil {
+			return harness.TurnResult{
+				NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+				StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+			}, cErr
+		}
 		if turnCtx.Err() != nil {
+			if cErr := s.getCanaryAbort(); cErr != nil {
+				return harness.TurnResult{
+					NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+					StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+				}, cErr
+			}
 			return harness.TurnResult{
 				NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
 				StopReason: "interrupted", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
@@ -827,7 +913,12 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 			}
 			if comp.FatalErr != nil {
 				if errors.Is(comp.FatalErr, security.ErrCanaryLeak) {
-					s.managed.TriggerCanaryAbort(comp.FatalErr)
+					s.recordCanaryAbort(comp.FatalErr)
+				} else if cErr := s.getCanaryAbort(); cErr != nil {
+					return harness.TurnResult{
+						NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+						StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+					}, cErr
 				}
 				return harness.TurnResult{
 					NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
@@ -867,6 +958,15 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 				}
 			}
 		}
+		if s.maxTokensPerTurn > 0 {
+			spent := totalUsage.InputTokens + totalUsage.OutputTokens
+			if spent >= s.maxTokensPerTurn || (step > 0 && spent+int64(s.ProjectedTokens()) > s.maxTokensPerTurn) {
+				return harness.TurnResult{
+					NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+					StopReason: "token_budget_exceeded", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+				}, errTaskTokenBudgetExceeded
+			}
+		}
 		resp, err := s.dispatchProviderStep(turnCtx, provClient, provSpec, lastEditSnap)
 		if err != nil {
 			if lastEditSnap != nil {
@@ -875,7 +975,12 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 				lastEditSnap = nil
 			}
 			if errors.Is(err, security.ErrCanaryLeak) {
-				s.managed.TriggerCanaryAbort(err)
+				s.recordCanaryAbort(err)
+			} else if cErr := s.getCanaryAbort(); cErr != nil {
+				return harness.TurnResult{
+					NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+					StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+				}, cErr
 			}
 			return harness.TurnResult{
 				NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
@@ -899,10 +1004,17 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 		}
 
 		usd := s.meter.RecordProviderUsage(provSpec.Name, provSpec.Model, resp.Usage)
-		totalUsage.Add(domain.UsageSummary{
-			Requests: 1, InputTokens: resp.Usage.InputTokens, OutputTokens: resp.Usage.OutputTokens,
-			EstimatedUSD: usd, Providers: []string{provSpec.Name}, LastModel: provSpec.Model,
-		})
+		stepUsage := domain.UsageSummary{
+			Requests:              1,
+			InputTokens:           resp.Usage.InputTokens,
+			CachedInputTokens:     resp.Usage.CachedInputTokens,
+			CacheWriteInputTokens: resp.Usage.CacheWriteInputTokens,
+			OutputTokens:          resp.Usage.OutputTokens,
+			EstimatedUSD:          usd,
+			Providers:             []string{provSpec.Name},
+			LastModel:             provSpec.Model,
+		}
+		totalUsage.Add(stepUsage)
 		lastStopReason = resp.StopReason
 
 		// Empty-reply 3x retry when model returned neither text nor tool calls (excluding refusals).
@@ -922,6 +1034,7 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 		if _, err := s.transcript.Append(turnCtx, domain.CraftEntryAssistant, TranscriptEntry{
 			Role: "assistant", Text: resp.AssistantText, TextBlocks: resp.TextBlocks, ToolCalls: resp.ToolCalls,
 			ProviderOrigin: provSpec.Name, ModelOrigin: provSpec.Model, ReasoningBlocks: resp.ReasoningBlocks,
+			Usage: &stepUsage,
 		}); err != nil {
 			return harness.TurnResult{IsError: true}, err
 		}
@@ -940,6 +1053,12 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 					return harness.TurnResult{IsError: true}, err
 				}
 				continue
+			}
+			if cErr := s.getCanaryAbort(); cErr != nil {
+				return harness.TurnResult{
+					NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+					StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+				}, cErr
 			}
 			if lastAssistantTxt != "" {
 				s.managed.Emit(domain.Event{Type: "agent.message", Summary: lastAssistantTxt})
@@ -976,7 +1095,12 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 			}
 			if fatalErr != nil {
 				if errors.Is(fatalErr, security.ErrCanaryLeak) {
-					s.managed.TriggerCanaryAbort(fatalErr)
+					s.recordCanaryAbort(fatalErr)
+				} else if cErr := s.getCanaryAbort(); cErr != nil {
+					return harness.TurnResult{
+						NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+						StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+					}, cErr
 				} else {
 					// Record synthetic error tool_result entries for this and all remaining calls on
 					// any non-canary early exit (interruption, secret block, etc.) so subsequent turns
@@ -1008,7 +1132,12 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 			})
 			if aerr != nil {
 				if errors.Is(aerr, security.ErrCanaryLeak) {
-					s.managed.TriggerCanaryAbort(aerr)
+					s.recordCanaryAbort(aerr)
+				} else if cErr := s.getCanaryAbort(); cErr != nil {
+					return harness.TurnResult{
+						NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+						StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+					}, cErr
 				} else {
 					s.appendSyntheticToolResults(ctx, resp.ToolCalls[tcIdx:], "[interrupted while persisting tool result]")
 				}
@@ -1026,7 +1155,7 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 		for _, img := range pendingImages {
 			if _, ierr := s.transcript.AppendImageView(turnCtx, img.mediaType, img.rawBytes, img.caption); ierr != nil {
 				if errors.Is(ierr, security.ErrCanaryLeak) {
-					s.managed.TriggerCanaryAbort(ierr)
+					s.recordCanaryAbort(ierr)
 					return harness.TurnResult{
 						NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
 						StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
@@ -1063,6 +1192,13 @@ func (s *NativeSession) RunTurn(ctx context.Context, input harness.TurnInput) (h
 				StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
 			}, gerr
 		}
+	}
+
+	if cErr := s.getCanaryAbort(); cErr != nil {
+		return harness.TurnResult{
+			NativeSessionID: s.nativeID, AssistantText: lastAssistantTxt,
+			StopReason: "blocked", ToolCalls: totalToolCalls, Usage: totalUsage, IsError: true,
+		}, cErr
 	}
 
 	return harness.TurnResult{
@@ -1331,7 +1467,7 @@ func (s *NativeSession) startInBashCacheKeepalive(ctx context.Context) func() er
 						errMu.Lock()
 						fatalErr = perr
 						errMu.Unlock()
-						s.managed.TriggerCanaryAbort(perr)
+						s.recordCanaryAbort(perr)
 						return
 					}
 					if kaCtx.Err() != nil {
@@ -1423,9 +1559,6 @@ func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (outpu
 		return out, isErr, nil, nil, ferr
 	}
 
-	if s.cfg.ReadOnly && tc.Name != "read" && tc.Name != "view_image" && tc.Name != "view_media" {
-		return "permission denied: read-only session blocks tool execution", true, nil, nil, nil
-	}
 	if s.cfg.OnPermission != nil {
 		dec, perr := s.cfg.OnPermission(ctx, buildPermissionRequest(tc))
 		if perr != nil {
@@ -1435,6 +1568,16 @@ func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (outpu
 		if !dec.Allow {
 			return "permission denied: " + firstNonEmpty(strings.TrimSpace(dec.Reason), "denied by host policy"), true, nil, nil, nil
 		}
+	}
+
+	// Host-owned bounded Task subagent executes on host without exposing credentials to sandbox.
+	if tc.Name == "task" {
+		out, isErr, ferr := s.executeTaskSubagentTool(ctx, tc)
+		return out, isErr, nil, nil, ferr
+	}
+
+	if s.cfg.ReadOnly && tc.Name != "read" && tc.Name != "view_image" && tc.Name != "view_media" {
+		return "permission denied: read-only session blocks tool execution", true, nil, nil, nil
 	}
 
 	execClient, err := s.ensureExecClient(ctx)
@@ -1506,7 +1649,13 @@ func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (outpu
 			msg, ferr := classifyToolErr("write error", err)
 			return msg, true, nil, nil, ferr
 		}
-		return fmt.Sprintf("wrote %d bytes to %s", res.BytesWritten, res.Path), false, nil, nil, nil
+		out := fmt.Sprintf("wrote %d bytes to %s", res.BytesWritten, res.Path)
+		if diagText, derr := s.formatDeferredLSPDiagnostics(ctx, []string{res.Path}); derr != nil {
+			return "", true, nil, nil, derr
+		} else if diagText != "" {
+			out += diagText
+		}
+		return out, false, nil, nil, nil
 
 	case "edit":
 		var params proxy.ExecEditParams
@@ -1539,6 +1688,11 @@ func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (outpu
 		if res.Relocated && res.Diagnostics != "" {
 			msg += " (" + res.Diagnostics + ")"
 		}
+		if diagText, derr := s.formatDeferredLSPDiagnostics(ctx, res.FilesEdited); derr != nil {
+			return "", true, nil, nil, derr
+		} else if diagText != "" {
+			msg += diagText
+		}
 		return msg, false, nil, nil, nil
 
 	case "apply_patch":
@@ -1551,7 +1705,13 @@ func (s *NativeSession) executeToolCall(ctx context.Context, tc ToolCall) (outpu
 			msg, ferr := classifyToolErr("apply_patch error", err)
 			return msg, true, nil, nil, ferr
 		}
-		return fmt.Sprintf("patched %d file(s) (%s), hunks=%d", len(res.FilesPatched), strings.Join(res.FilesPatched, ","), res.HunksApplied), false, nil, nil, nil
+		msg := fmt.Sprintf("patched %d file(s) (%s), hunks=%d", len(res.FilesPatched), strings.Join(res.FilesPatched, ","), res.HunksApplied)
+		if diagText, derr := s.formatDeferredLSPDiagnostics(ctx, res.FilesPatched); derr != nil {
+			return "", true, nil, nil, derr
+		} else if diagText != "" {
+			msg += diagText
+		}
+		return msg, false, nil, nil, nil
 
 	case "view_image":
 		var params struct {
@@ -2074,6 +2234,9 @@ func (a *NativeAdapter) driveSession(runCtx context.Context, cancel context.Canc
 	_ = ns.Close(context.WithoutCancel(runCtx))
 	<-evDone
 
+	if cErr := ns.getCanaryAbort(); cErr != nil {
+		runErr = cErr
+	}
 	code := 0
 	if runErr != nil || res.IsError {
 		code = 1
