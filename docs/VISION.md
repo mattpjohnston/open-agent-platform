@@ -1,6 +1,6 @@
 # Vision
 
-Open Agent Platform (`oap`) is an open-source, zero-telemetry environment where engineers run, inspect, compare, and direct coding agents—locally, across self-hosted VPCs, or over end-to-end encrypted peer links—without giving up host credentials, verification evidence, or publication authority.
+Open Agent Platform (`oap`) is an open-source environment where engineers run, inspect, compare, and direct coding agents—locally, across self-hosted VPCs, or over end-to-end encrypted peer links—without giving up host credentials, verification evidence, or publication authority.
 
 Leave a coding agent working locally or on an outbound worker, return to the exact evidence and event position from a terminal, desktop, or phone, see what was independently verified, and keep explicit authority over what happens next.
 
@@ -24,7 +24,7 @@ What `oap` is building next is daily-driver mastery to replace personal and team
 - **Explicit Dual-Mode execution boundary.** Never gamble with provider OAuth terms or silently downgrade isolation:
   - **Mode A — `Native Local` (`Local Auth · Offline Verify`):** Drives unmodified official CLIs (`claude`, `codex`, `opencode`, `copilot`, `agy`, `pi`) with each engineer's own local login—never reading, hashing, storing, or proxying consumer OAuth tokens—while wrapping the outer loop in isolated worktrees, host-extracted diffs, and offline `--network none` verify-and-repair.
   - **Mode B — `Vault Sandbox` (`Credential-Free Sandbox · Zero Egress`):** Full container containment (`--network none`, host UDS proxy, `SecretBackstop`, honey-token canary, split-credential publishing) strictly for commercial API keys, AWS Bedrock, Google Vertex, Azure Foundry, and self-hosted/air-gapped model gateways.
-- **Zero default telemetry. Full stop.** No phone-home analytics, no external credential-file scanning, no third-party CDNs, and reproducible Apache-2.0 builds that can be audited end to end.
+- **Transparent, boundary-respecting product telemetry.** Product and UX telemetry may be collected when it materially improves reliability and user experience, with clear disclosure and opt-out. Never exfiltrate source code, host credentials, external credential files, or private transcripts; keep reproducible Apache-2.0 builds and zero third-party CDNs.
 - **Preserve intent and evidence across interruptions and devices.** Keep worker assignment, session tree position, changes, verification state, billing-source clarity, and permitted actions consistent across CLI, desktop, phone PWA, and remote workers.
 - **Stay agent-neutral, model-neutral, and empirically accountable.** Support BYO CLI/ACP harnesses as first-class citizens alongside a lean, open-source Go-native reference harness (`--harness native`), letting reproducible `oap bench` evidence—not hype—decide what works best.
 
