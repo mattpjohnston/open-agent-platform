@@ -1,5 +1,11 @@
 import { Show, createEffect, createMemo, createSignal, flush, onSettled, untrack } from "solid-js";
 import {
+  emptyApprovalKeyMap,
+  lookupApprovalShortcut,
+  reconcileApprovalKeyMap,
+  type ApprovalKeyMapState,
+} from "./approvalBindings";
+import {
   attachBaroReport,
   createArtifactComment,
   createSession,
@@ -265,6 +271,24 @@ export function App(props: AppProps) {
   const [diffData, setDiffData] = createSignal<SessionDiffResponse | null>(null);
   const [diffBlocked, setDiffBlocked] = createSignal(false);
   const [draftRev, setDraftRev] = createSignal(0);
+  const [gateNotes, setGateNotes] = createSignal<Record<string, string>>({});
+
+  const approvalKeyMap = createMemo<ApprovalKeyMapState>((prev) => {
+    const sid = selectedSessionId();
+    const det = detail();
+    const pendingPermIds = (det?.permissions ?? [])
+      .filter((p) => p.decision === "pending")
+      .map((p) => p.id);
+    const pendingGateIds = (det?.gates ?? [])
+      .filter((g) => g.decision === "pending")
+      .map((g) => g.id);
+    return reconcileApprovalKeyMap(
+      prev ?? emptyApprovalKeyMap(),
+      sid,
+      pendingPermIds,
+      pendingGateIds,
+    );
+  });
 
   const [workers, setWorkers] = createSignal<WorkerRecord[]>([]);
   const [schedules, setSchedules] = createSignal<ScheduleRecord[]>([]);
@@ -1464,6 +1488,12 @@ export function App(props: AppProps) {
         currentBearer(),
         currentCsrf(),
       );
+      setGateNotes((prev) => {
+        if (!(gateId in prev)) return prev;
+        const next = { ...prev };
+        delete next[gateId];
+        return next;
+      });
       await refreshAll();
     });
 
@@ -1783,6 +1813,7 @@ export function App(props: AppProps) {
     setDetail(null);
     setEvents([]);
     setDiffData(null);
+    setGateNotes({});
     setDiffBlocked(false);
     setArtifacts([]);
     setArtifactCommentsById({});
@@ -2166,19 +2197,22 @@ export function App(props: AppProps) {
       ) {
         const det = detail();
         if (!det) return;
-        const pendingPerms = det.permissions.filter((p) => p.decision === "pending");
-        const pendingGates = det.gates.filter((g) => g.decision === "pending");
-        const slot = Number(ev.key) - 1;
-        const permSlots = pendingPerms.length * 2;
-        if (slot < permSlots) {
+        const binding = lookupApprovalShortcut(approvalKeyMap(), ev.key);
+        if (!binding) return;
+        if (binding.kind === "permission") {
+          const stillPending = det.permissions.some(
+            (p) => p.id === binding.id && p.decision === "pending",
+          );
+          if (!stillPending) return;
           ev.preventDefault();
-          const p = pendingPerms[Math.floor(slot / 2)];
-          void handleResolvePermission(p.id, slot % 2 === 0 ? "approve" : "reject");
-        } else if (slot < permSlots + pendingGates.length * 2) {
+          void handleResolvePermission(binding.id, binding.action);
+        } else {
+          const stillPending = det.gates.some(
+            (g) => g.id === binding.id && g.decision === "pending",
+          );
+          if (!stillPending) return;
           ev.preventDefault();
-          const gIdx = Math.floor((slot - permSlots) / 2);
-          const g = pendingGates[gIdx];
-          void handleResolveGate(g.id, (slot - permSlots) % 2 === 0 ? "approve" : "reject", "");
+          void handleResolveGate(binding.id, binding.action, gateNotes()[binding.id] ?? "");
         }
       }
     };
@@ -2445,6 +2479,14 @@ export function App(props: AppProps) {
                     secretPrompts={detail()?.secret_prompts ?? []}
                     humanPrompts={detail()?.human_prompts ?? []}
                     gates={detail()?.gates ?? []}
+                    checkpoints={detail()?.checkpoints ?? []}
+                    diff={diffData()}
+                    diffBlocked={diffBlocked()}
+                    approvalKeyMap={approvalKeyMap()}
+                    gateNotes={gateNotes()}
+                    onGateNoteChange={(gateId, note) =>
+                      setGateNotes((prev) => ({ ...prev, [gateId]: note }))
+                    }
                     comments={detail()?.comments ?? []}
                     attachedCommentIds={currentDraft().attachedCommentIds}
                     contextChips={activeContextChips()}
