@@ -45,7 +45,9 @@ def check_build_freshness() -> dict[str, Any]:
     web_in = [*(REPO_ROOT / "web" / f for f in ("package.json", "vite.config.ts", "tsconfig.json", "index.html")), *(p for p in (REPO_ROOT / "web/src").rglob("*") if p.is_file() and ".test." not in p.name), *(p for p in (REPO_ROOT / "web/public").rglob("*") if p.is_file())]
     stale_web = [str(p.relative_to(REPO_ROOT)) for p in web_in if p.is_file() and ((str(p.relative_to(REPO_ROOT)) in dirty_web and p.stat().st_mtime > dist_mt) or p.stat().st_mtime > dist_mt + 2.0)]
     w_ct, d_ct = git_out("log", "-1", "--format=%ct", "--", "web/src", "web/package.json", "web/vite.config.ts", "web/index.html", "web/public"), git_out("log", "-1", "--format=%ct", "--", "internal/ui/dist")
-    if w_ct.isdigit() and d_ct.isdigit() and int(w_ct) > int(d_ct):
+    # A rebuild can leave the bundle unchanged, so the commit order only counts when no rebuild happened in this checkout.
+    rebuilt = dist_mt > max(p.stat().st_mtime for p in web_in if p.is_file())
+    if not rebuilt and w_ct.isdigit() and d_ct.isdigit() and int(w_ct) > int(d_ct):
         stale_web.append("internal/ui/dist (older commit than web/)")
     return {"fresh": not stale_go and not stale_web, "missing": [], "stale_go": stale_go, "stale_web": sorted(set(stale_web)), "oap_sha256": hashlib.sha256(oap_bin.read_bytes()).hexdigest(), "git_head": git_out("rev-parse", "HEAD") or "unknown"}
 
@@ -240,7 +242,7 @@ def init_fixture_repo(repo_dir: Path, files: dict[str, tuple[str, int]]) -> None
 
 def run_env(state: dict[str, Any], *, for_shim: bool = False) -> dict[str, str]:
     t = state["tokens"]
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("OAP_VERIFY_", "ANTHROPIC_", "OPENAI_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("OAP_", "OTEL_", "ANTHROPIC_", "OPENAI_"))}
     if for_shim:
         return {**env, "ANTHROPIC_API_KEY": t["anthropic_key"], "OPENAI_API_KEY": t["openai_key"]}
     return {**env, "OAP_VERIFY_OP_TOKEN": t["operator"], "OAP_VERIFY_WORKER_TOKEN": t["worker"], "OAP_VERIFY_METRICS_TOKEN": t["metrics"], "OAP_VERIFY_GH_SECRET": t["github_webhook"], "OAP_VERIFY_ANTHROPIC_KEY": t["anthropic_key"], "OAP_VERIFY_OPENAI_KEY": t["openai_key"], "OAP_VERIFY_MCP_TOKEN": t["mcp_token"], "ANTHROPIC_BASE_URL": state["mock_url"], "ANTHROPIC_API_KEY": t["anthropic_key"], "OPENAI_BASE_URL": state["mock_url"], "OPENAI_API_KEY": t["openai_key"]}
@@ -544,23 +546,16 @@ def cmd_browser(args: argparse.Namespace) -> NoReturn:
         run_ab(s, "reload")
     elif act == "close":
         run_ab(s, "close"); emit({"ok": True, "action": "close", "browser_session": s})
-    elif act == "snapshot":
-        tree = run_ab(s, "snapshot", "-c")
-        failures = [f"snapshot missing {n!r}" for n in (args.assert_text or []) if expand_tokens(n, state) not in tree]
-        ev = str(evidence_dest(run_dir, args.evidence)) if args.evidence else None
-        if ev:
-            Path(ev).write_text(tree + "\n", encoding="utf-8")
-        emit({"ok": not failures, "action": "snapshot", "lines": len(tree.splitlines()), "evidence_path": ev, "failures": failures, **({"error": "; ".join(failures)} if failures else {})}, exit_code=0 if not failures else 1)
-    elif act == "screenshot":
-        dest = evidence_dest(run_dir, args.evidence or fail("browser screenshot requires --evidence"))
-        run_ab(s, "screenshot", str(dest)); emit({"ok": True, "action": "screenshot", "evidence_path": str(dest), "bytes": dest.stat().st_size})
+    elif act == "screenshot" and not args.evidence:
+        fail("browser screenshot requires --evidence")
     for a_args in [*([] if not args.wait_selector else [("wait", expand_tokens(args.wait_selector, state))]), *([] if not args.wait_detached else [("wait", expand_tokens(args.wait_detached, state), "--state", "detached")]), *([] if not args.wait_text else [("wait", "--text", expand_tokens(args.wait_text, state))])]:
         run_ab(s, *a_args)
-    url, failures = run_ab(s, "get", "url"), []
+    url, failures, captured = run_ab(s, "get", "url"), [], {}
+    tree = run_ab(s, "snapshot", "-c") if act == "snapshot" else ""
     if args.assert_url_ends and not url.endswith(expand_tokens(args.assert_url_ends, state)):
         failures.append(f"expected URL ending with {args.assert_url_ends!r}, got {url!r}")
     if args.assert_text or args.assert_not_text:
-        body = run_ab(s, "get", "text", "body")
+        body = tree if act == "snapshot" else run_ab(s, "get", "text", "body")
         failures.extend(f"missing text {n!r}" for n in (args.assert_text or []) if expand_tokens(n, state) not in body)
         failures.extend(f"unexpected text {n!r}" for n in (args.assert_not_text or []) if expand_tokens(n, state) in body)
     failures.extend(f"selector not found: {x}" for x in (args.assert_selector or []) if int(run_ab(s, "get", "count", expand_tokens(x, state)) or "0") < 1)
@@ -570,7 +565,18 @@ def cmd_browser(args: argparse.Namespace) -> NoReturn:
         sp_sel, attr = sa.rsplit(":", 1)
         if (got := run_ab(s, "get", "attr", sp_sel, attr)) != exp:
             failures.append(f"attr {sp_sel}[{attr}]: expected {exp!r}, got {got!r}")
-    emit({"ok": not failures, "action": act, "url": url, "failures": failures, **({"error": "; ".join(failures)} if failures else {})}, exit_code=0 if not failures else 1)
+    if page_errors := run_ab(s, "errors"):
+        failures.append(f"uncaught page errors: {page_errors}")
+    if act in ("snapshot", "screenshot") and args.evidence:
+        dest = evidence_dest(run_dir, args.evidence)
+        if act == "snapshot":
+            dest.write_text(tree + "\n", encoding="utf-8")
+        else:
+            run_ab(s, "screenshot", str(dest))
+        captured = {"evidence_path": str(dest), "bytes": dest.stat().st_size}
+        if captured["bytes"] == 0:
+            failures.append(f"empty capture: {dest}")
+    emit({"ok": not failures, "action": act, "url": url, **captured, "failures": failures, **({"error": "; ".join(failures)} if failures else {})}, exit_code=0 if not failures else 1)
 
 
 def build_parser() -> argparse.ArgumentParser:
