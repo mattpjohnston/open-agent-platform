@@ -1,0 +1,35 @@
+# Native Craft verify-and-repair & session tree
+
+`oap craft` runs persistent tree-structured Craft sessions with the pure-Go native harness (`--harness native`), automatically detects and runs offline repository verification, repairs failed attempts on novel verify errors, supports non-destructive `fork`, `rewind`, and curated cross-family `handoff` reflected in `oap server`, and fails closed on deterministic `exit 2` policy hooks.
+
+## Sub-features
+
+- `craft-native-repair` executes a multi-turn native Anthropic frontier session against the fake SSE backend where turn 1 fails offline verify (`v1`) and repair turn 2 writes `v2` and passes.
+- `craft-tree-inspect` lists persisted sessions (`craft list`) and inspects branch entries and checkpoints (`craft show --raw`).
+- `craft-fork-rewind` forks non-destructively at an earlier entry and rewinds the parent head without deleting raw SQLite history.
+- `craft-handoff-sync` distills a curated cross-family `codex` handoff session visible in both CLI `craft list` and `oap server` `GET /api/v1/sessions`.
+- `craft-hook-block` fails closed with non-zero exit status, `hook_blocked: true`, and `session.status: blocked` when a PostVerify hook exits with code `2`.
+
+## How to get to it (user POV)
+
+- Run `oap craft "<goal>" --repo <repo> --state-dir <state> --harness native --profile frontier --provider anthropic --model <model>` in a terminal.
+- Inspect and manipulate the session tree with `oap craft list`, `oap craft show <id> --raw`, `oap craft fork <id> --at <entry-id>`, `oap craft rewind <id> --to <entry-id>`, and `oap craft handoff <id> --goal "<next>" --harness codex --model <model>`.
+- Inspect the synced sessions via `GET /api/v1/sessions` or the embedded cockpit web UI.
+
+## Driving it with verify-open-agent-platform
+
+Preconditions:
+
+- `VERIFY=.agents/skills/verify-open-agent-platform/scripts/verify-open-agent-platform` and `RUN_DIR` point to a launched verification run with the disposable fixture repo `{repo_a}` (`app.txt` initialized to `v0` and `scripts/test-fast` requiring `v2`).
+- `"$VERIFY" doctor --run-dir "$RUN_DIR"` reports `"ok": true`.
+
+- **Run native Craft verify-and-repair against the local fake Anthropic SSE backend.** Run `"$VERIFY" cli --run-dir "$RUN_DIR" --assert "session.harness=native" --assert "session.status=completed" --assert "verify_command=./scripts/test-fast" --assert "verify_status=passed" --assert "turns_executed=2" --assert "repair_turns=1" --assert "checkpoints.0.verify_status=passed" --assert "checkpoints.1.verify_status=failed" --assert "diff_bytes>=1" --assert-file-equals "{repo_a}/app.txt=v0\n" --save-stdout "$RUN_DIR/scratch/craft_run.json" --evidence craft/native-repair.json -- --json craft "upgrade app.txt to v2" --repo "{repo_a}" --state-dir "{state_dir}" --harness native --profile frontier --provider anthropic --model claude-sonnet-4-5 --max-repair-turns 2`. Exit code is `0`, auto-detected `./scripts/test-fast` fails on turn 1 (`v1`) and passes on repair turn 2 (`v2`) inside the isolated snapshot worktree while keeping `{repo_a}/app.txt` untouched at `v0`.
+- **Inspect persisted session list, raw session tree, and server-side diff.** Run `"$VERIFY" cli --run-dir "$RUN_DIR" --assert "#>=1" --assert-stdout-contains "@$RUN_DIR/scratch/craft_run.json:session.id" --evidence craft/craft-list.json -- --json craft list --state-dir "{state_dir}"`, `"$VERIFY" cli --run-dir "$RUN_DIR" --assert "session.id=@$RUN_DIR/scratch/craft_run.json:session.id" --assert "entries.#>=4" --assert "checkpoints.#>=2" --save-stdout "$RUN_DIR/scratch/craft_show.json" --evidence craft/craft-show.json -- --json craft show "@$RUN_DIR/scratch/craft_run.json:session.id" --raw --state-dir "{state_dir}"`, and `"$VERIFY" api --run-dir "$RUN_DIR" GET "/api/v1/sessions/@$RUN_DIR/scratch/craft_run.json:session.id/diff" --expect-status 200 --assert-body-contains "+v2" --evidence craft/api-session-diff.json`. `craft list`, `craft show --raw`, and `GET /api/v1/sessions/{id}/diff` all confirm the persisted session tree and `+v2` patch.
+- **Fork non-destructively and rewind parent without deleting raw entries.** Run `"$VERIFY" cli --run-dir "$RUN_DIR" --assert "source_session_id=@$RUN_DIR/scratch/craft_run.json:session.id" --assert "head_entry_id=@$RUN_DIR/scratch/craft_show.json:entries.0.id" --evidence craft/craft-fork.json -- --json craft fork "@$RUN_DIR/scratch/craft_run.json:session.id" --at "@$RUN_DIR/scratch/craft_show.json:entries.0.id" --state-dir "{state_dir}"`, then `"$VERIFY" cli --run-dir "$RUN_DIR" --assert "head_entry_id=@$RUN_DIR/scratch/craft_show.json:entries.0.id" --evidence craft/craft-rewind.json -- --json craft rewind "@$RUN_DIR/scratch/craft_run.json:session.id" --to "@$RUN_DIR/scratch/craft_show.json:entries.0.id" --state-dir "{state_dir}"`, and confirm raw history survived via `"$VERIFY" cli --run-dir "$RUN_DIR" --assert "raw_entries.#=@$RUN_DIR/scratch/craft_show.json:raw_entries.#" --evidence craft/craft-show-after-rewind.json -- --json craft show "@$RUN_DIR/scratch/craft_run.json:session.id" --raw --state-dir "{state_dir}"`. The fork points to the chosen parent entry, the parent head rewinds cleanly, and `raw_entries.#` is unchanged.
+- **Create a curated cross-family handoff and verify visibility in `oap server`.** Run `"$VERIFY" cli --run-dir "$RUN_DIR" --assert "source_session_id=@$RUN_DIR/scratch/craft_run.json:session.id" --assert "session.harness=codex" --assert "session.model=gpt-5-codex" --save-stdout "$RUN_DIR/scratch/craft_handoff.json" --evidence craft/craft-handoff.json -- --json craft handoff "@$RUN_DIR/scratch/craft_run.json:session.id" --goal "review release changes" --harness codex --model gpt-5-codex --state-dir "{state_dir}"`, then confirm via a second read-only API view `"$VERIFY" api --run-dir "$RUN_DIR" GET /api/v1/sessions --expect-status 200 --assert "sessions.#>=3" --assert-body-contains "@$RUN_DIR/scratch/craft_handoff.json:session.id" --evidence craft/api-sessions-after-handoff.json`. The distilled `codex` handoff session is returned by both the CLI and `GET /api/v1/sessions`.
+- **Verify fail-closed `exit 2` PostVerify hook enforcement.** Run `"$VERIFY" cli --run-dir "$RUN_DIR" --expect-exit 1 --assert "hook_blocked=true" --assert "session.status=blocked" --evidence craft/hook-exit2-blocked.json -- --json craft "blocked by policy hook" --repo "{repo_a}" --state-dir "{state_dir}" --harness native --profile frontier --provider anthropic --model claude-sonnet-4-5 --hook-post-verify "echo 'denied by post-verify policy'; exit 2"`. Exit code is `1`, `hook_blocked` is `true`, and `session.status` is `blocked`.
+
+## Gotchas
+
+- Live third-party BYO harness CLIs (`claude`, `codex`, `pi`, `opencode`, `agy`), real LLM API accounts, and Docker-backed `--mode vault-sandbox --runner docker` execution are **not covered**; native turns run against the local fake SSE model backend.
+- `oap craft` isolates agent edits inside a session snapshot worktree under `{state_dir}/craft/<session-id>/` so `{repo_a}` remains clean at `HEAD`; inspect the verified patch via `GET /api/v1/sessions/{id}/diff` or the recorded checkpoints.
