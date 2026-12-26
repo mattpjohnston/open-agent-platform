@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -619,7 +620,8 @@ func (c *eventReadCountingStore) ListRunControlMetaEvents(ctx context.Context, r
 func TestFinding7ListSessionsAvoidsFullEventScanAndCoalescesSSE(t *testing.T) {
 	t.Parallel()
 
-	baseStore, err := store.OpenSQLite(t.TempDir(), security.NewSecretBackstop())
+	stateDir := t.TempDir()
+	baseStore, err := store.OpenSQLite(stateDir, security.NewSecretBackstop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -642,18 +644,6 @@ func TestFinding7ListSessionsAvoidsFullEventScanAndCoalescesSSE(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		for s := 1; s <= eventsPerRun; s++ {
-			if err := baseStore.AppendEvent(context.Background(), domain.Event{
-				ID:        fmt.Sprintf("ev-%03d-%03d", i, s),
-				RunID:     runID,
-				Seq:       int64(s),
-				Type:      "output.stdout",
-				Timestamp: now,
-				Summary:   "routine stdout line",
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
 		// Add control_meta review event on 5 runs to prove targeted metadata loading stays accurate.
 		if i < 5 {
 			if err := baseStore.AppendEvent(context.Background(), domain.Event{
@@ -672,6 +662,27 @@ func TestFinding7ListSessionsAvoidsFullEventScanAndCoalescesSSE(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+
+	// Insert the 40,000 routine events in one statement. AppendEvent syncs each one to disk,
+	// which takes longer than the test timeout on slow storage.
+	seedDB, err := sql.Open("sqlite", filepath.Join(stateDir, "oap.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded, err := seedDB.ExecContext(context.Background(), `
+		WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < ?)
+		INSERT INTO events (id, run_id, seq, type, ts_ns, summary)
+		SELECT 'ev-' || runs.id || '-' || n, runs.id, n, 'output.stdout', ?, 'routine stdout line' FROM runs, s`,
+		eventsPerRun, now.UnixNano())
+	if cerr := seedDB.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := seeded.RowsAffected(); err != nil || n != numRuns*eventsPerRun {
+		t.Fatalf("seeded %d events (err %v), expected %d", n, err, numRuns*eventsPerRun)
 	}
 
 	counting := &eventReadCountingStore{Store: baseStore}

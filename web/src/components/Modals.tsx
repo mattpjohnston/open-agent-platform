@@ -359,7 +359,6 @@ export interface HandoffModalProps {
       goal?: string;
       draft_markdown?: string;
       pinned_skills?: string[];
-      use_launch_endpoint?: boolean;
     },
   ) => Promise<boolean>;
 }
@@ -374,7 +373,6 @@ export function HandoffModal(props: HandoffModalProps) {
   const [draftStep, setDraftStep] = createSignal<"draft" | "edit">("draft");
   const [draftSourceNote, setDraftSourceNote] = createSignal("");
   const [draftError, setDraftError] = createSignal("");
-  const [usedServerDraft, setUsedServerDraft] = createSignal(false);
   const [drafting, setDrafting] = createSignal(false);
   let panelEl: HTMLFormElement | undefined;
 
@@ -391,7 +389,6 @@ export function HandoffModal(props: HandoffModalProps) {
       setDraftStep("draft");
       setDraftSourceNote("");
       setDraftError("");
-      setUsedServerDraft(false);
       if (sid) {
         const skills = untrack(() => props.session?.pinned_skills ?? []);
         setSkillsRaw(skills.join(", "));
@@ -425,7 +422,6 @@ export function HandoffModal(props: HandoffModalProps) {
           if (!untrack(() => props.open) || untrack(() => props.session?.id) !== targetSid) {
             return;
           }
-          setUsedServerDraft(false);
           setDraftError(err instanceof Error ? err.message : "Failed to generate handoff draft");
           return;
         }
@@ -445,14 +441,12 @@ export function HandoffModal(props: HandoffModalProps) {
         if (serverDraft.pinned_skills?.length) {
           setSkillsRaw(serverDraft.pinned_skills.join(", "));
         }
-        setUsedServerDraft(!serverDraft.fallback);
         setDraftSourceNote(
           serverDraft.fallback
             ? "Local fallback draft generated (edit before launching)"
             : "Curated server draft loaded (edit before launching)",
         );
       } else {
-        setUsedServerDraft(false);
         const localMd = [
           `# Handoff from ${sess.id}`,
           `- Repository: ${sess.repo}`,
@@ -489,7 +483,6 @@ export function HandoffModal(props: HandoffModalProps) {
       draft_markdown: summary().trim() || undefined,
       goal: goal().trim() || undefined,
       pinned_skills: pinned,
-      use_launch_endpoint: usedServerDraft(),
     });
     if (ok) {
       setSummary("");

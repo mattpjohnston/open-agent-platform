@@ -1694,7 +1694,6 @@ export function App(props: AppProps) {
       goal?: string;
       draft_markdown?: string;
       pinned_skills?: string[];
-      use_launch_endpoint?: boolean;
     },
   ): Promise<boolean> => {
     const sid = selectedSessionId();

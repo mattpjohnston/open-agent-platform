@@ -206,13 +206,15 @@ func TestTaskSubagentReadOnlyDepthCapConcurrencyAndCancel(t *testing.T) {
 	// 4. Parent Close() cleanly tears down running async tasks without goroutine leaks.
 	closeGate := make(chan struct{})
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// net/http only notices a disconnect, and cancels r.Context, once the body is read.
+		_, _ = io.Copy(io.Discard, r.Body)
 		select {
 		case <-closeGate:
 		case <-r.Context().Done():
 		}
 	}))
-	defer close(closeGate)
 	defer slowSrv.Close()
+	defer close(closeGate)
 
 	parentCancelHarness := nativeagent.NewCraftHarness(nativeagent.Config{
 		ProviderSpec: &nativeagent.ProviderSpec{
