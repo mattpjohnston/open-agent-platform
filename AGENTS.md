@@ -42,6 +42,8 @@ Open Agent Platform (`oap`) is a single Go module building a static `CGO_ENABLED
 
 ## Verification workflow
 
+Use `.agents/skills/verify-open-agent-platform/SKILL.md` to verify user-facing CLI, proxy/MCP, craft, fleet, benchmark, or cockpit UI changes end to end against a local server and fake model backend.
+
 ```bash
 ./scripts/install-hooks   # one-time local hook install (.githooks)
 ./scripts/build-web       # rebuild TS + WASM assets into internal/ui/dist
