@@ -45,8 +45,8 @@ def check_build_freshness() -> dict[str, Any]:
     web_in = [*(REPO_ROOT / "web" / f for f in ("package.json", "vite.config.ts", "tsconfig.json", "index.html")), *(p for p in (REPO_ROOT / "web/src").rglob("*") if p.is_file() and ".test." not in p.name), *(p for p in (REPO_ROOT / "web/public").rglob("*") if p.is_file())]
     stale_web = [str(p.relative_to(REPO_ROOT)) for p in web_in if p.is_file() and ((str(p.relative_to(REPO_ROOT)) in dirty_web and p.stat().st_mtime > dist_mt) or p.stat().st_mtime > dist_mt + 2.0)]
     w_ct, d_ct = git_out("log", "-1", "--format=%ct", "--", "web/src", "web/package.json", "web/vite.config.ts", "web/index.html", "web/public"), git_out("log", "-1", "--format=%ct", "--", "internal/ui/dist")
-    # A rebuild can leave the bundle unchanged, so the commit order only counts when no rebuild happened in this checkout.
-    rebuilt = dist_mt > max(p.stat().st_mtime for p in web_in if p.is_file())
+    # Checkout times prove nothing, so only uncommitted bundle changes count as a rebuild made here.
+    rebuilt = bool(git_out("status", "--porcelain", "--", "internal/ui/dist"))
     if not rebuilt and w_ct.isdigit() and d_ct.isdigit() and int(w_ct) > int(d_ct):
         stale_web.append("internal/ui/dist (older commit than web/)")
     return {"fresh": not stale_go and not stale_web, "missing": [], "stale_go": stale_go, "stale_web": sorted(set(stale_web)), "oap_sha256": hashlib.sha256(oap_bin.read_bytes()).hexdigest(), "git_head": git_out("rev-parse", "HEAD") or "unknown"}
@@ -556,6 +556,14 @@ def cmd_browser(args: argparse.Namespace) -> NoReturn:
         failures.append(f"expected URL ending with {args.assert_url_ends!r}, got {url!r}")
     if args.assert_text or args.assert_not_text:
         body = tree if act == "snapshot" else run_ab(s, "get", "text", "body")
+        # The page updates after a click, so give expected text a moment to arrive.
+        deadline = time.monotonic() + 5
+        while any(expand_tokens(n, state) not in body for n in args.assert_text or []) and time.monotonic() < deadline:
+            time.sleep(0.1)
+            if act == "snapshot":
+                body = tree = run_ab(s, "snapshot", "-c")
+            else:
+                body = run_ab(s, "get", "text", "body")
         failures.extend(f"missing text {n!r}" for n in (args.assert_text or []) if expand_tokens(n, state) not in body)
         failures.extend(f"unexpected text {n!r}" for n in (args.assert_not_text or []) if expand_tokens(n, state) in body)
     failures.extend(f"selector not found: {x}" for x in (args.assert_selector or []) if int(run_ab(s, "get", "count", expand_tokens(x, state)) or "0") < 1)
