@@ -41,13 +41,13 @@ Isolation note: two runs can execute side by side as long as each uses a distinc
 
 ## Doctor
 
-Run this read-only check before driving features and whenever anything looks off:
+Run this check before driving features and whenever anything looks off:
 
 ```bash
 .agents/skills/verify-open-agent-platform/scripts/verify-open-agent-platform doctor --run-dir "$RUN_DIR"
 ```
 
-`doctor` writes nothing to disk and exits `0` only when all fourteen invariants pass:
+`doctor` leaves the run and your checkout unchanged. If file dates suggest the web bundle is stale, it rebuilds the bundle in a temporary folder to compare, then deletes that. It exits `0` only when all fourteen invariants pass:
 
 - `build_fresh` and `build_sha_matches` (`./oap` and `internal/ui/dist/` are fresh and match the launched binary SHA-256)
 - `mock_alive`, `mock_port_owned`, and `mock_health_ok`
