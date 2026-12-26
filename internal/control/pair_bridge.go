@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -63,6 +64,11 @@ func (s *Server) handleRemotePairingForbidden(w http.ResponseWriter, r *http.Req
 //   - PairScopeWorker: strictly GET /ws/worker (403 on all other paths)
 func (s *Server) PairScopeHandler(scope PairScope, policyPath string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.Header.Get(portalLoopHeaderName)) != "" {
+			s.recordAudit("", "pair:"+string(scope), "control.pairing.portal_loop_denied", "deny", "portal_hop_rejected")
+			writeControlError(w, http.StatusLoopDetected, "path_denied", "portal proxy hop rejected on pairing bridge")
+			return
+		}
 		if policyPath != "" {
 			pol, err := pairclient.LoadOptionalDevicePolicy(policyPath)
 			if err != nil || !pol.RemotePairingEnabled || !pol.AllowsScope(string(scope)) {
@@ -87,15 +93,26 @@ func (s *Server) PairScopeHandler(scope PairScope, policyPath string) http.Handl
 		}
 
 		// Reject cross-origin browser requests (CSRF) fail-closed.
+		// Opaque-sandboxed preview portal capability paths (/_cap/<tok>) run inside
+		// <iframe sandbox="allow-scripts allow-forms">, so their subresources and form
+		// POSTs legitimately send Sec-Fetch-Site: cross-site and Origin: null.
+		// Ambient PairBridge auth is never used when _cap is present; handlePortalProxy
+		// validates the capability token strictly and non-null untrusted origins remain denied.
+		capPortal := isCleanCapabilityPortalPath(reqPath)
 		if secSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); secSite != "" {
-			if !strings.EqualFold(secSite, "same-origin") && !strings.EqualFold(secSite, "none") {
+			allowedSite := strings.EqualFold(secSite, "same-origin") ||
+				strings.EqualFold(secSite, "none") ||
+				(capPortal && strings.EqualFold(secSite, "cross-site"))
+			if !allowedSite {
 				s.recordAudit("", "pair:"+string(scope), "control.pairing.csrf_denied", "deny", "cross_site_rejected")
 				writeControlError(w, http.StatusForbidden, "csrf_denied", "cross-site request rejected on pairing bridge")
 				return
 			}
 		}
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if !s.isTrustedMutationOrigin(r, origin) {
+			allowedOrigin := s.isTrustedMutationOrigin(r, origin) ||
+				(capPortal && strings.EqualFold(origin, "null"))
+			if !allowedOrigin {
 				s.recordAudit("", "pair:"+string(scope), "control.pairing.csrf_denied", "deny", "untrusted_origin")
 				writeControlError(w, http.StatusForbidden, "csrf_denied", "untrusted origin rejected on pairing bridge")
 				return
@@ -246,6 +263,7 @@ func StartPairBridge(ctx context.Context, srv *Server, cfg PairBridgeConfig) (*P
 			}
 			ep.tcpAddr = rawLn.Addr().String()
 			ep.tcpServer = tcpSrv
+			srv.registerOwnedPort(rawLn.Addr())
 			go func(s *http.Server, l net.Listener) {
 				_ = s.Serve(l)
 			}(tcpSrv, ln)
@@ -331,6 +349,31 @@ func (l *loopbackOnlyListener) Accept() (net.Conn, error) {
 		}
 		_ = conn.Close()
 	}
+}
+
+// isCleanCapabilityPortalPath reports whether reqPath is a canonical, traversal-free
+// capability-scoped portal path matching /api/v1/sessions/{id}/portals/{service}/_cap/{tok}[/...].
+func isCleanCapabilityPortalPath(reqPath string) bool {
+	if reqPath == "" || !strings.HasPrefix(reqPath, "/api/v1/sessions/") {
+		return false
+	}
+	if strings.Contains(reqPath, "..") || strings.Contains(reqPath, "\\") {
+		return false
+	}
+	cleaned := path.Clean(reqPath)
+	if cleaned != reqPath && (!strings.HasSuffix(reqPath, "/") || cleaned+"/" != reqPath) {
+		return false
+	}
+	trimmed := strings.TrimPrefix(reqPath, "/")
+	parts := strings.Split(trimmed, "/")
+	// Expected: api / v1 / sessions / {id} / portals / {service} / _cap / {tok} [/ ...]
+	if len(parts) < 8 {
+		return false
+	}
+	if parts[0] != "api" || parts[1] != "v1" || parts[2] != "sessions" || parts[4] != "portals" || parts[6] != "_cap" {
+		return false
+	}
+	return parts[3] != "" && parts[5] != "" && parts[7] != ""
 }
 
 func isAllowedPairBridgeHost(rawHost string) bool {

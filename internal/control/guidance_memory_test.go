@@ -407,4 +407,41 @@ Ensure all queries are parameterized.
 	if bigLaunchRec.Code != http.StatusCreated {
 		t.Fatalf("expected server to accept its own unedited large handoff draft (201), got %d: %s", bigLaunchRec.Code, bigLaunchRec.Body.String())
 	}
+
+	// 10. Explicit empty pinned_skills: [] on /handoff/launch clears inherited parent skills,
+	// and legacy /handoff rejects canary tokens with 403.
+	skillsArr := []string{"go-craft"}
+	if _, err := st.UpdateSessionTriageFields(ctx, bigSessID, nil, &skillsArr, now); err != nil {
+		t.Fatal(err)
+	}
+	clearLaunchRec := doReq(http.MethodPost, "/api/v1/sessions/"+bigSessID+"/handoff/launch", operatorTok, map[string]any{
+		"goal":           "clear skills",
+		"draft_markdown": "## Goal\nClear pins",
+		"pinned_skills":  []string{},
+	})
+	if clearLaunchRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 clearing pinned skills, got %d: %s", clearLaunchRec.Code, clearLaunchRec.Body.String())
+	}
+	var clearResp struct {
+		Session domain.UnifiedSession `json:"session"`
+	}
+	if err := json.Unmarshal(clearLaunchRec.Body.Bytes(), &clearResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(clearResp.Session.PinnedSkills) != 0 {
+		t.Fatalf("expected empty pinned_skills after explicit [], got %+v", clearResp.Session.PinnedSkills)
+	}
+
+	legacyCanaryBody, _ := json.Marshal(map[string]any{
+		"harness": "native",
+		"summary": "leak " + canary.Token(),
+	})
+	reqLegacyCanary := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/sessions/"+bigSessID+"/handoff", bytes.NewReader(legacyCanaryBody))
+	reqLegacyCanary.Header.Set("Authorization", "Bearer "+operatorTok)
+	reqLegacyCanary.Header.Set("Content-Type", "application/json")
+	recLegacyCanary := httptest.NewRecorder()
+	srv3.ServeHTTP(recLegacyCanary, reqLegacyCanary)
+	if recLegacyCanary.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 canary_leak on legacy /handoff, got %d: %s", recLegacyCanary.Code, recLegacyCanary.Body.String())
+	}
 }

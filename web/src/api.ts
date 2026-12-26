@@ -96,10 +96,17 @@ export interface RoutingOptionsResponse {
 }
 
 export interface GlobalSSEEvent {
-  type: "server.connected" | "session/updated" | "serverRequest/resolved" | string;
+  type:
+    | "server.connected"
+    | "session/updated"
+    | "serverRequest/resolved"
+    | "artifact/updated"
+    | string;
   session_id?: string;
+  artifact_id?: string;
+  revision?: number;
   reason?: string;
-  request_kind?: "permission" | "secret" | "gate" | string;
+  request_kind?: "permission" | "secret" | "gate" | "human_prompt" | string;
   request_id?: string;
   decision?: string;
   actor?: string;
@@ -217,6 +224,116 @@ export interface SecretPromptRequestRecord {
   resolved_at?: string;
 }
 
+export interface HumanPromptOptionRecord {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface HumanPromptFieldRecord {
+  id: string;
+  label: string;
+  type: "text" | "select" | "boolean" | "number";
+  required?: boolean;
+  description?: string;
+  options?: string[];
+  default_value?: string;
+}
+
+export interface HumanPromptRequestRecord {
+  id: string;
+  session_id: string;
+  kind: "ask_user_choice" | "confirm_form" | "mcp_elicitation";
+  title: string;
+  description?: string;
+  source?: string;
+  multi_select?: boolean;
+  allow_other?: boolean;
+  options?: HumanPromptOptionRecord[];
+  fields?: HumanPromptFieldRecord[];
+  status: "pending" | "resolved" | "cancelled";
+  response_json?: string;
+  responded_by?: string;
+  responded_at?: string;
+  created_at: string;
+}
+
+export type ArtifactKind = "markdown" | "html_prototype" | "mermaid";
+
+export interface SessionArtifactRecord {
+  id: string;
+  session_id: string;
+  title: string;
+  kind: ArtifactKind;
+  content: string;
+  revision: number;
+  updated_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ArtifactCommentRecord {
+  id: string;
+  artifact_id: string;
+  session_id: string;
+  start_line: number;
+  end_line: number;
+  quote?: string;
+  body: string;
+  author?: string;
+  resolved: boolean;
+  created_at: string;
+}
+
+export interface ArtifactConflictResponse {
+  error: string;
+  artifact_id: string;
+  expected_revision: number;
+  server_revision: number;
+  server_content: string;
+  base_content: string;
+  merged_content: string;
+  has_conflict: boolean;
+  conflict_blocks: number;
+}
+
+export interface PortalServiceViewRecord {
+  name: string;
+  target_url: string;
+  proxy_path: string;
+  health_path?: string;
+  description?: string;
+}
+
+export interface PortalsListResponse {
+  session_id: string;
+  config_file: boolean;
+  services: PortalServiceViewRecord[];
+}
+
+export interface ComposerContextChip {
+  id: string;
+  kind: "visual_feedback" | "artifact_comment" | "mermaid";
+  label: string;
+  detail: string;
+}
+
+export interface HandoffDraftResponse {
+  source_session_id?: string;
+  goal?: string;
+  summary?: string;
+  touched_files?: string[];
+  open_questions?: string[];
+  pinned_skills?: string[];
+  recommended_harness?: string;
+  recommended_model?: string;
+  target_harness?: string;
+  target_model?: string;
+  effort?: string;
+  draft_markdown: string;
+  fallback?: boolean;
+}
+
 export interface SessionDetailResponse {
   session: UnifiedSessionRecord;
   entries: CraftEntryRecord[];
@@ -224,6 +341,8 @@ export interface SessionDetailResponse {
   comments: SessionReviewCommentRecord[];
   permissions: ToolPermissionRequestRecord[];
   secret_prompts: SecretPromptRequestRecord[];
+  human_prompts?: HumanPromptRequestRecord[];
+  artifacts?: SessionArtifactRecord[];
   gates: GateRecord[];
   publications: PublicationRecord[];
   ephemeral_secrets_present?: number;
@@ -1408,7 +1527,11 @@ export async function streamSessionEvents(
         return;
       }
       const obj = payload as Record<string, unknown>;
-      if (obj.type === "serverRequest/resolved" || obj.type === "session/updated") {
+      if (
+        obj.type === "serverRequest/resolved" ||
+        obj.type === "session/updated" ||
+        obj.type === "artifact/updated"
+      ) {
         onControlEvent?.(obj as unknown as GlobalSSEEvent);
         return;
       }
@@ -1418,4 +1541,228 @@ export async function streamSessionEvents(
     onOpen,
     onActivity,
   );
+}
+
+export async function respondSessionPrompt(
+  sessionId: string,
+  promptId: string,
+  payload: {
+    action?: "respond" | "cancel";
+    selected?: string[];
+    other_text?: string;
+    values?: Record<string, string>;
+  },
+  token?: string,
+  csrf?: string,
+): Promise<HumanPromptRequestRecord> {
+  return apiFetch<HumanPromptRequestRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/prompts/${encodeURIComponent(promptId)}/respond`,
+    { method: "POST", body: JSON.stringify(payload) },
+    token,
+    csrf,
+  );
+}
+
+export async function listSessionArtifacts(
+  sessionId: string,
+  token?: string,
+  signal?: AbortSignal,
+): Promise<SessionArtifactRecord[]> {
+  const res = await apiFetch<{ artifacts: SessionArtifactRecord[] }>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+  return res.artifacts ?? [];
+}
+
+export async function createSessionArtifact(
+  sessionId: string,
+  payload: { title: string; kind: ArtifactKind; content: string },
+  token?: string,
+  csrf?: string,
+): Promise<SessionArtifactRecord> {
+  return apiFetch<SessionArtifactRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+    { method: "POST", body: JSON.stringify(payload) },
+    token,
+    csrf,
+  );
+}
+
+export async function getSessionArtifact(
+  sessionId: string,
+  artifactId: string,
+  token?: string,
+  signal?: AbortSignal,
+): Promise<{ artifact: SessionArtifactRecord; comments: ArtifactCommentRecord[] }> {
+  return apiFetch<{ artifact: SessionArtifactRecord; comments: ArtifactCommentRecord[] }>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}`,
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+}
+
+export async function updateSessionArtifactCAS(
+  sessionId: string,
+  artifactId: string,
+  payload: { title?: string; content: string; expected_revision: number },
+  token?: string,
+  csrf?: string,
+): Promise<
+  { ok: true; artifact: SessionArtifactRecord } | { ok: false; conflict: ArtifactConflictResponse }
+> {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (csrf) headers.set("X-OAP-CSRF", csrf);
+  const resp = await fetch(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}`,
+    {
+      method: "PUT",
+      credentials: "same-origin",
+      headers,
+      body: JSON.stringify(payload),
+    },
+  );
+  const raw = await resp.text();
+  if (resp.status === 409) {
+    return { ok: false, conflict: JSON.parse(raw) as ArtifactConflictResponse };
+  }
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}: ${raw}`);
+  }
+  return { ok: true, artifact: JSON.parse(raw) as SessionArtifactRecord };
+}
+
+export async function createArtifactComment(
+  sessionId: string,
+  artifactId: string,
+  payload: { start_line: number; end_line: number; quote?: string; body: string },
+  token?: string,
+  csrf?: string,
+): Promise<ArtifactCommentRecord> {
+  return apiFetch<ArtifactCommentRecord>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/comments`,
+    { method: "POST", body: JSON.stringify(payload) },
+    token,
+    csrf,
+  );
+}
+
+export async function initArtifactPreviewSession(
+  sessionId: string,
+  artifactId: string,
+  token?: string,
+): Promise<{ preview_url: string; csp: string }> {
+  return apiFetch<{ preview_url: string; csp: string }>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/preview-session`,
+    undefined,
+    token,
+  );
+}
+
+export async function listSessionPortals(
+  sessionId: string,
+  token?: string,
+  signal?: AbortSignal,
+): Promise<PortalsListResponse> {
+  return apiFetch<PortalsListResponse>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/portals`,
+    undefined,
+    token,
+    undefined,
+    signal,
+  );
+}
+
+export async function initPortalSessionCookie(
+  sessionId: string,
+  service: string,
+  token?: string,
+): Promise<{ service: string; proxy_path: string }> {
+  return apiFetch<{ service: string; proxy_path: string }>(
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/portals/${encodeURIComponent(service)}/session`,
+    undefined,
+    token,
+  );
+}
+
+export async function draftSessionHandoff(
+  sessionId: string,
+  payload: { harness?: string; model?: string; goal?: string },
+  token?: string,
+  csrf?: string,
+): Promise<HandoffDraftResponse | null> {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (csrf) headers.set("X-OAP-CSRF", csrf);
+  const resp = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/handoff/draft`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (resp.status === 404 || resp.status === 405) {
+    return null;
+  }
+  const raw = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}: ${raw}`);
+  }
+  return JSON.parse(raw) as HandoffDraftResponse;
+}
+
+export async function launchSessionHandoff(
+  sessionId: string,
+  payload: HandoffRequest & {
+    goal?: string;
+    draft_markdown?: string;
+    effort?: string;
+    pinned_skills?: string[];
+    touched_files?: string[];
+    open_questions?: string[];
+  },
+  token?: string,
+  csrf?: string,
+): Promise<UnifiedSessionRecord> {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (csrf) headers.set("X-OAP-CSRF", csrf);
+  const goal = (payload.goal || payload.summary || "Continue session").trim();
+  const draftMD = (payload.draft_markdown || payload.summary || goal).trim();
+  const resp = await fetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/handoff/launch`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers,
+    body: JSON.stringify({
+      goal,
+      summary: payload.summary,
+      draft_markdown: draftMD,
+      harness: payload.harness,
+      model: payload.model,
+      effort: payload.effort,
+      trust_mode: payload.trust_mode,
+      pinned_skills: payload.pinned_skills,
+      touched_files: payload.touched_files,
+      open_questions: payload.open_questions,
+    }),
+  });
+  if (resp.status === 404 || resp.status === 405) {
+    return handoffSession(sessionId, payload, token, csrf);
+  }
+  const raw = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}: ${raw}`);
+  }
+  const parsed = JSON.parse(raw) as
+    | UnifiedSessionRecord
+    | { session?: UnifiedSessionRecord; session_id?: string };
+  if ("session" in parsed && parsed.session && parsed.session.id) {
+    return parsed.session;
+  }
+  return parsed as UnifiedSessionRecord;
 }

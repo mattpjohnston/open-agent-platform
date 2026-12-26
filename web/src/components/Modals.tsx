@@ -1,9 +1,10 @@
-import { Show, createEffect, createSignal } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, untrack } from "solid-js";
 import type {
   BaroIncidentSummaryRecord,
   CraftTrustMode,
   CreateSessionRequest,
   EffortLevel,
+  HandoffDraftResponse,
   HandoffRequest,
   InteractionMode,
   UnifiedSessionRecord,
@@ -348,35 +349,153 @@ export interface HandoffModalProps {
   session: UnifiedSessionRecord | null;
   busy: boolean;
   onClose: () => void;
-  onHandoff: (req: HandoffRequest) => Promise<boolean>;
+  onDraftHandoff?: (req: {
+    harness: string;
+    model?: string;
+    goal?: string;
+  }) => Promise<HandoffDraftResponse | null>;
+  onHandoff: (
+    req: HandoffRequest & {
+      goal?: string;
+      draft_markdown?: string;
+      pinned_skills?: string[];
+      use_launch_endpoint?: boolean;
+    },
+  ) => Promise<boolean>;
 }
 
 export function HandoffModal(props: HandoffModalProps) {
   const [harness, setHarness] = createSignal("codex");
   const [model, setModel] = createSignal("gpt-5-codex");
   const [trustMode, setTrustMode] = createSignal<CraftTrustMode>("vault_sandbox");
+  const [goal, setGoal] = createSignal("");
+  const [skillsRaw, setSkillsRaw] = createSignal("");
   const [summary, setSummary] = createSignal("");
+  const [draftStep, setDraftStep] = createSignal<"draft" | "edit">("draft");
+  const [draftSourceNote, setDraftSourceNote] = createSignal("");
+  const [draftError, setDraftError] = createSignal("");
+  const [usedServerDraft, setUsedServerDraft] = createSignal(false);
+  const [drafting, setDrafting] = createSignal(false);
   let panelEl: HTMLFormElement | undefined;
 
+  // Primitive memo keys prevent Solid 2.0 createEffect from resetting edited drafts or yanking
+  // dialog focus whenever live SSE session/updated refreshes replace props.session by reference.
+  const modalSessionId = createMemo(() => (props.open && props.session ? props.session.id : ""));
+  const isModalOpen = createMemo(() => modalSessionId() !== "");
+
+  createEffect(
+    () => modalSessionId(),
+    (sid) => {
+      setSummary("");
+      setGoal("");
+      setDraftStep("draft");
+      setDraftSourceNote("");
+      setDraftError("");
+      setUsedServerDraft(false);
+      if (sid) {
+        const skills = untrack(() => props.session?.pinned_skills ?? []);
+        setSkillsRaw(skills.join(", "));
+      }
+    },
+  );
+
   useModalDialogBehavior(
-    () => Boolean(props.open && props.session),
+    () => isModalOpen(),
     () => panelEl,
     () => props.onClose(),
   );
+
+  const generateDraft = async (): Promise<void> => {
+    const sess = props.session;
+    if (!sess || drafting()) return;
+    const targetSid = sess.id;
+    setDraftError("");
+    setDraftSourceNote("");
+    setDrafting(true);
+    try {
+      let serverDraft: HandoffDraftResponse | null = null;
+      if (props.onDraftHandoff) {
+        try {
+          serverDraft = await props.onDraftHandoff({
+            harness: harness(),
+            model: model().trim() || undefined,
+            goal: goal().trim() || undefined,
+          });
+        } catch (err) {
+          if (!untrack(() => props.open) || untrack(() => props.session?.id) !== targetSid) {
+            return;
+          }
+          setUsedServerDraft(false);
+          setDraftError(err instanceof Error ? err.message : "Failed to generate handoff draft");
+          return;
+        }
+      }
+      if (!untrack(() => props.open) || untrack(() => props.session?.id) !== targetSid) {
+        return;
+      }
+      if (serverDraft) {
+        setSummary(serverDraft.draft_markdown);
+        if (serverDraft.goal) setGoal(serverDraft.goal);
+        if (serverDraft.recommended_harness || serverDraft.target_harness) {
+          setHarness(serverDraft.recommended_harness || serverDraft.target_harness || harness());
+        }
+        if (serverDraft.recommended_model || serverDraft.target_model) {
+          setModel(serverDraft.recommended_model || serverDraft.target_model || model());
+        }
+        if (serverDraft.pinned_skills?.length) {
+          setSkillsRaw(serverDraft.pinned_skills.join(", "));
+        }
+        setUsedServerDraft(!serverDraft.fallback);
+        setDraftSourceNote(
+          serverDraft.fallback
+            ? "Local fallback draft generated (edit before launching)"
+            : "Curated server draft loaded (edit before launching)",
+        );
+      } else {
+        setUsedServerDraft(false);
+        const localMd = [
+          `# Handoff from ${sess.id}`,
+          `- Repository: ${sess.repo}`,
+          `- Source harness: ${sess.harness_alias || sess.harness}${sess.model ? ` (${sess.model})` : ""}`,
+          `- Target harness: ${harness()}${model().trim() ? ` (${model().trim()})` : ""}`,
+          goal().trim() ? `- Goal: ${goal().trim()}` : "- Goal: Continue verified work",
+          sess.summary ? `\n## Current State\n${sess.summary}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        setSummary(localMd);
+        setDraftSourceNote("Local fallback draft generated (edit before launching)");
+      }
+      setDraftStep("edit");
+    } finally {
+      setDrafting(false);
+    }
+  };
 
   const submit = async (ev: SubmitEvent): Promise<void> => {
     ev.preventDefault();
     if (props.busy) {
       return;
     }
+    const pinned = skillsRaw()
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     const ok = await props.onHandoff({
       harness: harness(),
       model: model().trim() || undefined,
       trust_mode: trustMode(),
       summary: summary().trim() || undefined,
+      draft_markdown: summary().trim() || undefined,
+      goal: goal().trim() || undefined,
+      pinned_skills: pinned,
+      use_launch_endpoint: usedServerDraft(),
     });
     if (ok) {
       setSummary("");
+      setGoal("");
+      setDraftStep("draft");
+      setDraftSourceNote("");
       props.onClose();
     }
   };
@@ -404,6 +523,15 @@ export function HandoffModal(props: HandoffModalProps) {
             <button type="button" class="btn btn-compact" onClick={() => props.onClose()}>
               Close
             </button>
+          </div>
+          <div class="meta-strip" data-testid="handoff-step-bar">
+            <span class={`pill pill-mono ${draftStep() === "draft" ? "pill-accent" : "pill-ok"}`}>
+              1. Draft
+            </span>
+            <span class={`pill pill-mono ${draftStep() === "edit" ? "pill-accent" : ""}`}>
+              2. Edit Brief
+            </span>
+            <span class="pill pill-mono">3. Launch Child</span>
           </div>
           <p class="empty-note">
             Forks <span class="mono">{props.session?.id}</span> into a clean child session with the
@@ -458,7 +586,56 @@ export function HandoffModal(props: HandoffModalProps) {
                 <option value="vault_sandbox">Credential-Free Sandbox · Zero Egress</option>
               </select>
             </div>
+
+            <div class="field-group">
+              <label class="field-label" for="handoff-goal">
+                Handoff Goal (optional)
+              </label>
+              <input
+                id="handoff-goal"
+                class="field-input"
+                type="text"
+                placeholder="Cross-family review or next milestone"
+                value={goal()}
+                onInput={(ev) => setGoal(ev.currentTarget.value)}
+              />
+            </div>
           </div>
+
+          <div class="field-group">
+            <label class="field-label" for="handoff-skills">
+              Pinned Skills (comma-separated)
+            </label>
+            <input
+              id="handoff-skills"
+              class="field-input"
+              type="text"
+              placeholder="go-craft, frontend-craft"
+              value={skillsRaw()}
+              onInput={(ev) => setSkillsRaw(ev.currentTarget.value)}
+            />
+          </div>
+
+          <div class="topbar-group">
+            <button
+              type="button"
+              class="btn btn-compact"
+              disabled={props.busy || drafting()}
+              onClick={() => void generateDraft()}
+              data-testid="generate-handoff-draft-btn"
+            >
+              {drafting() ? "Drafting…" : "Generate Editable Draft"}
+            </button>
+            <Show when={draftSourceNote()}>
+              <span class="muted">{draftSourceNote()}</span>
+            </Show>
+          </div>
+
+          <Show when={draftError()}>
+            <div class="error-banner" role="alert" data-testid="handoff-draft-error">
+              {draftError()}
+            </div>
+          </Show>
 
           <div class="field-group">
             <label class="field-label" for="handoff-summary">
@@ -466,10 +643,14 @@ export function HandoffModal(props: HandoffModalProps) {
             </label>
             <textarea
               id="handoff-summary"
-              class="field-textarea"
+              class="field-textarea mono"
+              rows={5}
               placeholder="Summarize verified state and remaining review items…"
               value={summary()}
-              onInput={(ev) => setSummary(ev.currentTarget.value)}
+              onInput={(ev) => {
+                setSummary(ev.currentTarget.value);
+                setDraftStep("edit");
+              }}
             />
           </div>
 

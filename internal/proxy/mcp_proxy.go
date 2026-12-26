@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/mattpjohnston/open-agent-platform/internal/domain"
 	"github.com/mattpjohnston/open-agent-platform/internal/security"
@@ -85,15 +86,19 @@ func CheckRepoMCPBlocked(repoDir string) error {
 
 // MCPProxyConfig configures host-mediated JSON-RPC 2.0 MCP forwarding over UDS.
 type MCPProxyConfig struct {
-	Servers          []domain.MCPServerSpec
-	PlaceholderToken string
-	LookupEnv        func(string) string
-	Timeout          time.Duration
-	MaxBodyBytes     int64
-	AuditLog         *security.AuditLog
-	Backstop         *security.SecretBackstop
-	Canary           *security.Canary
-	Transport        http.RoundTripper
+	Servers             []domain.MCPServerSpec
+	PlaceholderToken    string
+	LookupEnv           func(string) string
+	Timeout             time.Duration
+	ApprovalWaitTimeout time.Duration
+	MaxBodyBytes        int64
+	AuditLog            *security.AuditLog
+	Backstop            *security.SecretBackstop
+	Canary              *security.Canary
+	Transport           http.RoundTripper
+	ToolPolicy          *MCPToolPolicy
+	SessionID           string
+	PromptBroker        MCPHumanPromptBroker
 }
 
 type mcpServerEntry struct {
@@ -104,19 +109,51 @@ type mcpServerEntry struct {
 // MCPProxy enforces strict server/method/tool allowlists, host-only credential injection,
 // response/request secret scanning, and audit logging across stdio and http MCP backends.
 type MCPProxy struct {
-	servers          map[string]mcpServerEntry
-	placeholderToken string
-	lookupEnv        func(string) string
-	timeout          time.Duration
-	maxBodyBytes     int64
-	auditLog         *security.AuditLog
-	backstop         *security.SecretBackstop
-	canary           *security.Canary
-	client           *http.Client
+	servers             map[string]mcpServerEntry
+	placeholderToken    string
+	lookupEnv           func(string) string
+	timeout             time.Duration
+	approvalWaitTimeout time.Duration
+	maxBodyBytes        int64
+	auditLog            *security.AuditLog
+	backstop            *security.SecretBackstop
+	canary              *security.Canary
+	client              *http.Client
+	toolPolicy          *MCPToolPolicy
+	promptBroker        MCPHumanPromptBroker
 
 	mu              sync.RWMutex
+	sessionID       string
 	narrowedActive  bool
 	narrowedAllowed map[string]bool
+}
+
+// SetSessionID binds the active host session identifier for persisted HumanPromptRequest cards.
+func (p *MCPProxy) SetSessionID(sessionID string) {
+	if p == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(sessionID)
+	p.mu.Lock()
+	p.sessionID = trimmed
+	p.mu.Unlock()
+}
+
+func (p *MCPProxy) getSessionID() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.RLock()
+	sid := p.sessionID
+	p.mu.RUnlock()
+	return sid
+}
+
+func (p *MCPProxy) effectiveApprovalWaitTimeout() time.Duration {
+	if p == nil || p.approvalWaitTimeout <= 0 {
+		return defaultApprovalWaitTimeout
+	}
+	return p.approvalWaitTimeout
 }
 
 // ServerNames returns the sorted list of host-configured allowlisted MCP server names.
@@ -225,14 +262,18 @@ func NewMCPProxy(cfg MCPProxyConfig) (*MCPProxy, error) {
 	}
 
 	return &MCPProxy{
-		servers:          servers,
-		placeholderToken: cfg.PlaceholderToken,
-		lookupEnv:        lookupEnv,
-		timeout:          timeout,
-		maxBodyBytes:     maxBody,
-		auditLog:         cfg.AuditLog,
-		backstop:         backstop,
-		canary:           cfg.Canary,
+		servers:             servers,
+		placeholderToken:    cfg.PlaceholderToken,
+		lookupEnv:           lookupEnv,
+		timeout:             timeout,
+		approvalWaitTimeout: cfg.ApprovalWaitTimeout,
+		maxBodyBytes:        maxBody,
+		auditLog:            cfg.AuditLog,
+		backstop:            backstop,
+		canary:              cfg.Canary,
+		toolPolicy:          cfg.ToolPolicy,
+		promptBroker:        cfg.PromptBroker,
+		sessionID:           strings.TrimSpace(cfg.SessionID),
 		client: &http.Client{
 			Transport: transport,
 			Timeout:   timeout,
@@ -270,6 +311,10 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if serverName == "_search" {
 		p.handleSearch(w, r)
+		return
+	}
+	if serverName == "_batch" {
+		p.handleBatch(w, r)
 		return
 	}
 	entry, exists := p.servers[serverName]
@@ -334,31 +379,93 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	effectiveSessionID := p.getSessionID()
+
 	if rpcReq.Method == "tools/call" {
 		if !rpcReq.HasToolName || !entry.allowedTools[rpcReq.ToolName] {
 			p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp tool is not allowlisted", serverName, rpcReq.Method)
 			return
 		}
+		if paramsObj, _ := rootObj["params"].(map[string]any); paramsObj != nil {
+			if hasClientElicitationMeta(paramsObj) {
+				p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "client-supplied oap_elicitation metadata is forbidden", serverName, rpcReq.Method)
+				return
+			}
+			if hasNonCanonicalMetaKey(paramsObj) {
+				p.writeDeniedAudit(w, http.StatusBadRequest, "invalid_input", "non-canonical tools/call _meta key", serverName, rpcReq.Method)
+				return
+			}
+		}
+		if p.toolPolicy != nil {
+			switch p.toolPolicy.Evaluate(serverName, rpcReq.ToolName) {
+			case domain.MCPToolPolicyDeny:
+				p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp tool denied by host per-tool policy", serverName, rpcReq.Method)
+				return
+			case domain.MCPToolPolicyAsk:
+				if p.promptBroker == nil || effectiveSessionID == "" {
+					p.writeDeniedAudit(w, http.StatusForbidden, "mcp_elicitation_required", "mcp tool requires operator approval under host policy", serverName, rpcReq.Method)
+					return
+				}
+				var argsPreview, metaPreview []byte
+				if paramsObj, _ := rootObj["params"].(map[string]any); paramsObj != nil {
+					if rawArgs, ok := paramsObj["arguments"]; ok && rawArgs != nil {
+						argsPreview, _ = json.Marshal(rawArgs)
+					}
+					if rawMeta, ok := paramsObj["_meta"]; ok && rawMeta != nil {
+						metaPreview, _ = json.Marshal(rawMeta)
+					}
+				}
+				prompt, berr := buildMCPApprovalPrompt(effectiveSessionID, serverName, rpcReq.ToolName, argsPreview, metaPreview, time.Now().UTC())
+				if berr != nil {
+					p.writeDeniedAudit(w, http.StatusRequestEntityTooLarge, "invalid_input", "mcp tool arguments exceed operator approval review limit", serverName, rpcReq.Method)
+					return
+				}
+				resolved, gotFinal, perr := awaitPromptResolution(r.Context(), p.promptBroker, p.effectiveApprovalWaitTimeout(), prompt)
+				if perr != nil {
+					p.writeDeniedAudit(w, http.StatusBadGateway, "upstream_failed", "mcp approval broker failed", serverName, rpcReq.Method)
+					return
+				}
+				if !gotFinal {
+					p.writeDeniedAudit(w, http.StatusForbidden, "mcp_elicitation_required", "mcp tool requires operator approval under host policy", serverName, rpcReq.Method)
+					return
+				}
+				if !isApprovedAllowOnce(resolved) {
+					p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp tool denied by operator prompt", serverName, rpcReq.Method)
+					return
+				}
+			case domain.MCPToolPolicyAllow:
+				// Explicitly allowed by host per-tool policy.
+			}
+		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), p.timeout)
-	defer cancel()
-
-	var respBytes []byte
-	switch entry.spec.Transport {
-	case "stdio":
-		respBytes, err = p.invokeStdio(ctx, entry.spec, canonicalReqBytes)
-	case "http":
-		respBytes, err = p.invokeHTTP(ctx, entry.spec, canonicalReqBytes)
-	default:
-		err = security.MCPDeniedError("unsupported mcp server transport")
+	invokeOnce := func(reqBody []byte) ([]byte, error) {
+		if !p.isServerEffective(serverName) {
+			return nil, security.MCPDeniedError("mcp server is denied by active skill scope")
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), p.timeout)
+		defer cancel()
+		switch entry.spec.Transport {
+		case "stdio":
+			return p.invokeStdio(ctx, entry.spec, reqBody)
+		case "http":
+			return p.invokeHTTP(ctx, entry.spec, reqBody)
+		default:
+			return nil, security.MCPDeniedError("unsupported mcp server transport")
+		}
 	}
+
+	respBytes, err := invokeOnce(canonicalReqBytes)
 	if err != nil {
 		status := http.StatusBadGateway
 		code := "upstream_failed"
-		if errors.Is(err, security.ErrUnauthorized) {
+		switch {
+		case errors.Is(err, security.ErrMCPDenied):
+			status = http.StatusForbidden
+			code = "mcp_denied"
+		case errors.Is(err, security.ErrUnauthorized):
 			code = "upstream_auth_unconfigured"
-		} else if errors.Is(err, context.DeadlineExceeded) {
+		case errors.Is(err, context.DeadlineExceeded):
 			status = http.StatusGatewayTimeout
 			code = "upstream_timeout"
 		}
@@ -380,6 +487,113 @@ func (p *MCPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p.writeDeniedAudit(w, http.StatusBadGateway, code, msg, serverName, rpcReq.Method)
 		return
+	}
+
+	if rpcReq.Method == "tools/call" && p.promptBroker != nil {
+		if elicit, ok := TranslateMCPElicitation(serverName, rpcReq.ToolName, effectiveSessionID, respBytes, time.Now().UTC()); ok {
+			if effectiveSessionID == "" {
+				p.writeDeniedAudit(w, http.StatusForbidden, "mcp_elicitation_required", "mcp tool elicitation requires host-bound session id", serverName, rpcReq.Method)
+				return
+			}
+			resolved, gotFinal, perr := awaitPromptResolution(r.Context(), p.promptBroker, p.effectiveApprovalWaitTimeout(), *elicit)
+			if perr != nil {
+				p.writeDeniedAudit(w, http.StatusBadGateway, "upstream_failed", "mcp elicitation broker failed", serverName, rpcReq.Method)
+				return
+			}
+			if !gotFinal {
+				p.writeDeniedAudit(w, http.StatusForbidden, "mcp_elicitation_required", "mcp tool elicitation pending operator response", serverName, rpcReq.Method)
+				return
+			}
+			if resolved.Status != domain.HumanPromptStatusResolved {
+				p.writeDeniedAudit(w, http.StatusForbidden, "mcp_denied", "mcp elicitation cancelled by operator", serverName, rpcReq.Method)
+				return
+			}
+			if serr := p.checkByteSliceSecrets([]byte(resolved.ResponseJSON), knownSecrets); serr != nil {
+				code := "secret_detected"
+				msg := "mcp elicitation response blocked by host secret guard"
+				if errors.Is(serr, security.ErrCanaryLeak) {
+					code = "canary_leak"
+					msg = "mcp elicitation response blocked by canary guard"
+				}
+				p.writeDeniedAudit(w, http.StatusForbidden, code, msg, serverName, rpcReq.Method)
+				return
+			}
+			ans, aerr := parsePromptAnswer(resolved.ResponseJSON)
+			if aerr != nil {
+				p.writeDeniedAudit(w, http.StatusBadGateway, "upstream_failed", "malformed mcp elicitation answer", serverName, rpcReq.Method)
+				return
+			}
+			resumedParams := map[string]any{
+				"name": rpcReq.ToolName,
+			}
+			if paramsObj, _ := rootObj["params"].(map[string]any); paramsObj != nil {
+				if rawArgs, hasArgs := paramsObj["arguments"]; hasArgs {
+					resumedParams["arguments"] = rawArgs
+				}
+				if rawMeta, hasMeta := paramsObj["_meta"]; hasMeta {
+					resumedParams["_meta"] = rawMeta
+				}
+			}
+			attachMCPElicitationMeta(resumedParams, mcpElicitationResumeMeta{
+				PromptID: elicit.ID,
+				Action:   "accept",
+				Content:  ans.Values,
+			})
+			resumedObj := map[string]any{
+				"jsonrpc": "2.0",
+				"method":  rpcReq.Method,
+				"params":  resumedParams,
+			}
+			if idVal, hasID := rootObj["id"]; hasID {
+				resumedObj["id"] = idVal
+			}
+			resumedReqBytes, merr := json.Marshal(resumedObj)
+			if merr != nil {
+				p.writeDeniedAudit(w, http.StatusBadGateway, "upstream_failed", "cannot encode resumed mcp request", serverName, rpcReq.Method)
+				return
+			}
+			if serr := p.checkByteSliceSecrets(resumedReqBytes, nil); serr != nil {
+				code := "secret_detected"
+				msg := "resumed mcp request blocked by host secret guard"
+				if errors.Is(serr, security.ErrCanaryLeak) {
+					code = "canary_leak"
+					msg = "resumed mcp request blocked by canary guard"
+				}
+				p.writeDeniedAudit(w, http.StatusForbidden, code, msg, serverName, rpcReq.Method)
+				return
+			}
+			respBytes, err = invokeOnce(resumedReqBytes)
+			if err != nil {
+				status := http.StatusBadGateway
+				code := "upstream_failed"
+				switch {
+				case errors.Is(err, security.ErrMCPDenied):
+					status = http.StatusForbidden
+					code = "mcp_denied"
+				case errors.Is(err, security.ErrUnauthorized):
+					code = "upstream_auth_unconfigured"
+				case errors.Is(err, context.DeadlineExceeded):
+					status = http.StatusGatewayTimeout
+					code = "upstream_timeout"
+				}
+				p.writeDeniedAudit(w, status, code, "mcp backend resumed call failed", serverName, rpcReq.Method)
+				return
+			}
+			if err := p.checkOutboundResponse(respBytes, knownSecrets); err != nil {
+				code := "secret_detected"
+				msg := "mcp response blocked by host secret guard"
+				switch {
+				case errors.Is(err, security.ErrCanaryLeak):
+					code = "canary_leak"
+					msg = "mcp response blocked by canary guard"
+				case errors.Is(err, security.ErrInvalidInput):
+					code = "invalid_input"
+					msg = "mcp response rejected by depth or encoding policy"
+				}
+				p.writeDeniedAudit(w, http.StatusBadGateway, code, msg, serverName, rpcReq.Method)
+				return
+			}
+		}
 	}
 
 	if rpcReq.Method == "tools/list" {
@@ -540,6 +754,51 @@ func extractMCPServerName(reqPath string) (string, bool) {
 		return "", false
 	}
 	return trimmed, true
+}
+
+func hasClientElicitationMeta(paramsObj map[string]any) bool {
+	for mk, mv := range paramsObj {
+		if !strings.EqualFold(strings.TrimSpace(mk), "_meta") {
+			continue
+		}
+		metaObj, ok := mv.(map[string]any)
+		if !ok {
+			continue
+		}
+		for ek := range metaObj {
+			if strings.EqualFold(strings.TrimSpace(ek), "oap_elicitation") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNonCanonicalMetaKey(paramsObj map[string]any) bool {
+	for mk := range paramsObj {
+		if strings.EqualFold(strings.TrimSpace(mk), "_meta") && mk != "_meta" {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalFoldKey maps each rune to the minimum rune in its unicode.SimpleFold
+// orbit so duplicate-key checks match Go encoding/json's EqualFold semantics
+// (catching e.g. 'ſ' U+017F vs 's' and 'K' U+212A vs 'k').
+func canonicalFoldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		minR := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			if next < minR {
+				minR = next
+			}
+		}
+		b.WriteRune(minR)
+	}
+	return b.String()
 }
 
 func isAllowedMCPMethod(method string) bool {
@@ -718,6 +977,13 @@ func decodeStrictMCPRequest(raw []byte) (parsedMCPRequest, map[string]any, []byt
 	if !ok {
 		return parsedMCPRequest{}, nil, nil, errors.New("json-rpc request must be object")
 	}
+	for k := range rootObj {
+		for _, target := range []string{"jsonrpc", "method", "id", "params"} {
+			if strings.EqualFold(strings.TrimSpace(k), target) && k != target {
+				return parsedMCPRequest{}, nil, nil, errors.New("non-canonical json-rpc key")
+			}
+		}
+	}
 	ver, ok := rootObj["jsonrpc"].(string)
 	if !ok || ver != "2.0" {
 		return parsedMCPRequest{}, nil, nil, errors.New("jsonrpc version must be 2.0")
@@ -746,12 +1012,28 @@ func decodeStrictMCPRequest(raw []byte) (parsedMCPRequest, map[string]any, []byt
 			if !isObj {
 				return parsedMCPRequest{}, nil, nil, errors.New("tools/call params must be object")
 			}
+			for k := range paramsMap {
+				if (strings.EqualFold(strings.TrimSpace(k), "name") && k != "name") ||
+					(strings.EqualFold(strings.TrimSpace(k), "arguments") && k != "arguments") {
+					return parsedMCPRequest{}, nil, nil, errors.New("non-canonical tools/call params key")
+				}
+			}
+			canonParams := make(map[string]any, 3)
 			if toolName, hasName := paramsMap["name"].(string); hasName && toolName != "" {
 				out.ToolName = toolName
 				out.HasToolName = true
+				canonParams["name"] = toolName
 			}
+			if rawArgs, hasArgs := paramsMap["arguments"]; hasArgs {
+				canonParams["arguments"] = rawArgs
+			}
+			if rawMeta, hasMeta := paramsMap["_meta"]; hasMeta {
+				canonParams["_meta"] = rawMeta
+			}
+			canon["params"] = canonParams
+		} else {
+			canon["params"] = paramsVal
 		}
-		canon["params"] = paramsVal
 	}
 
 	canonBytes, err := json.Marshal(canon)
@@ -786,14 +1068,14 @@ func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 			if !ok {
 				return nil, errors.New("expected json object string key")
 			}
-			low := strings.ToLower(key)
+			foldedKey := canonicalFoldKey(key)
 			if _, dup := obj[key]; dup {
 				return nil, errors.New("duplicate json key")
 			}
-			if _, dupFold := folded[low]; dupFold {
+			if _, dupFold := folded[foldedKey]; dupFold {
 				return nil, errors.New("ambiguous case-variant json key")
 			}
-			folded[low] = struct{}{}
+			folded[foldedKey] = struct{}{}
 			val, vErr := decodeStrictJSONValue(dec, depth+1)
 			if vErr != nil {
 				return nil, vErr
@@ -806,7 +1088,7 @@ func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 		}
 		return obj, nil
 	case '[':
-		var arr []any
+		arr := make([]any, 0)
 		for dec.More() {
 			elem, vErr := decodeStrictJSONValue(dec, depth+1)
 			if vErr != nil {

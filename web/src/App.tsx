@@ -1,10 +1,13 @@
 import { Show, createEffect, createMemo, createSignal, flush, onSettled, untrack } from "solid-js";
 import {
   attachBaroReport,
+  createArtifactComment,
   createSession,
+  createSessionArtifact,
   createSessionComment,
   deleteSchedule,
   deleteSessionComment,
+  draftSessionHandoff,
   fanOutSessions,
   fetchHealth,
   fetchRoutingOptions,
@@ -12,15 +15,18 @@ import {
   fetchSystemStatus,
   getAuthMe,
   getBenchVariantDiff,
+  getSessionArtifact,
   getSessionDetail,
   getSessionDiff,
-  handoffSession,
   interruptSession,
+  launchSessionHandoff,
   listBenchmarks,
   listPushSubscriptions,
   listRunsPage,
   listSchedules,
+  listSessionArtifacts,
   listSessionEvents,
+  listSessionPortals,
   listSessions,
   listWorkers,
   logoutSession,
@@ -29,6 +35,7 @@ import {
   resolveGate,
   resolveSessionPermission,
   resolveSessionSecret,
+  respondSessionPrompt,
   restackSession,
   sendSessionTurn,
   setScheduleEnabled,
@@ -37,18 +44,25 @@ import {
   streamSessionEvents,
   subscribePush,
   unsubscribePush,
+  updateSessionArtifactCAS,
   updateSessionConfig,
   updateSessionTriage,
   upsertSchedule,
+  type ArtifactCommentRecord,
+  type ArtifactConflictResponse,
+  type ArtifactKind,
   type AuthMeRecord,
   type BaroIncidentSummaryRecord,
   type BenchReportRecord,
+  type ComposerContextChip,
   type CreateSessionRequest,
   type DiffScope,
   type FanOutSessionArmRequest,
   type GlobalSSEEvent,
+  type HandoffDraftResponse,
   type HandoffRequest,
   type HealthRecord,
+  type PortalServiceViewRecord,
   type PushSubscriptionsResponse,
   type RestackResultRecord,
   type RoutingOptionsResponse,
@@ -56,6 +70,7 @@ import {
   type RunEventRecord,
   type RunRecord,
   type ScheduleRecord,
+  type SessionArtifactRecord,
   type SessionConfigUpdateRequest,
   type SessionDetailResponse,
   type SessionDiffResponse,
@@ -65,10 +80,12 @@ import {
   type UpsertScheduleRequest,
   type WorkerRecord,
 } from "./api";
+import { ArtifactsWorkspace } from "./components/ArtifactsWorkspace";
 import { CommandPalette, type PaletteActionItem } from "./components/CommandPalette";
 import { DiffWorkspace } from "./components/DiffWorkspace";
 import { MobileTabBar, type MobilePane } from "./components/MobileTabBar";
 import { BaroAttachModal, HandoffModal, NewSessionModal } from "./components/Modals";
+import { PortalsWorkspace } from "./components/PortalsWorkspace";
 import {
   AuthSection,
   BenchmarksSection,
@@ -192,6 +209,7 @@ function reconcileSessionDetail(
     ...next,
     permissions: reconcileByKey(prev.permissions, next.permissions, (p) => p.id),
     secret_prompts: reconcileByKey(prev.secret_prompts, next.secret_prompts, (s) => s.id),
+    human_prompts: reconcileByKey(prev.human_prompts ?? [], next.human_prompts ?? [], (p) => p.id),
     gates: reconcileByKey(prev.gates, next.gates, (g) => g.id),
     comments: reconcileByKey(prev.comments, next.comments, (c) => c.id),
     publications: reconcileByKey(prev.publications, next.publications, (p) => p.id),
@@ -218,6 +236,17 @@ export function App(props: AppProps) {
   const [tabletPane, setTabletPane] = createSignal<TabletMainPane>("split");
   const [railSize, setRailSize] = createSignal<RailSizePreset>(readInitialRailSize());
   const [diffViewMode, setDiffViewMode] = createSignal<"unified" | "split">("unified");
+  const [rightTab, setRightTab] = createSignal<"diff" | "artifacts" | "portals">("diff");
+  const [artifacts, setArtifacts] = createSignal<SessionArtifactRecord[]>([]);
+  const [artifactCommentsById, setArtifactCommentsById] = createSignal<
+    Record<string, ArtifactCommentRecord[]>
+  >({});
+  const [portalServices, setPortalServices] = createSignal<PortalServiceViewRecord[]>([]);
+  const [portalsConfigPresent, setPortalsConfigPresent] = createSignal(false);
+  const [portalsError, setPortalsError] = createSignal("");
+  const [contextChipsBySession, setContextChipsBySession] = createSignal<
+    Record<string, ComposerContextChip[]>
+  >({});
 
   const [auth, setAuth] = createSignal<AuthMeRecord | null>(null);
   const [health, setHealth] = createSignal<HealthRecord | null>(null);
@@ -283,7 +312,11 @@ export function App(props: AppProps) {
   let listRefreshCtrl: AbortController | null = null;
   let sessionRefreshCtrl: AbortController | null = null;
   let scopeDiffCtrl: AbortController | null = null;
+  let artifactsRefreshCtrl: AbortController | null = null;
+  let portalsRefreshCtrl: AbortController | null = null;
   let sessionRefreshGen = 0;
+  let artifactsRefreshGen = 0;
+  let portalsRefreshGen = 0;
   let authGen = 0;
   let jumpHintTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -648,7 +681,9 @@ export function App(props: AppProps) {
                   permissions: nextPerms,
                   session: {
                     ...prev.session,
-                    pending_approvals: nextPerms.filter((p) => p.decision === "pending").length,
+                    pending_approvals:
+                      nextPerms.filter((p) => p.decision === "pending").length +
+                      (prev.human_prompts ?? []).filter((hp) => hp.status === "pending").length,
                   },
                 };
               }
@@ -692,12 +727,41 @@ export function App(props: AppProps) {
                   },
                 };
               }
+              if (ev.request_kind === "human_prompt") {
+                const nextPrompts = (prev.human_prompts ?? []).map((p) =>
+                  p.id === ev.request_id
+                    ? {
+                        ...p,
+                        status: (decision === "cancelled" ? "cancelled" : "resolved") as
+                          | "resolved"
+                          | "cancelled",
+                      }
+                    : p,
+                );
+                return {
+                  ...prev,
+                  human_prompts: nextPrompts,
+                  session: {
+                    ...prev.session,
+                    pending_approvals:
+                      prev.permissions.filter((p) => p.decision === "pending").length +
+                      nextPrompts.filter((p) => p.status === "pending").length,
+                  },
+                };
+              }
               return prev;
             });
           }
           needsActiveRefresh = true;
         }
         needsListRefresh = true;
+      } else if (ev.type === "artifact/updated") {
+        if (curSid && (!ev.session_id || ev.session_id === curSid)) {
+          void refreshArtifactsForSession(curSid);
+          if (ev.reason === "comment" && ev.artifact_id) {
+            void handleSelectArtifact(ev.artifact_id);
+          }
+        }
       } else if (ev.type === "server.connected") {
         // Refresh both the session list and the active session detail/diff on every
         // server.connected handshake (including SSE reconnects) so missed events never stay stale.
@@ -1133,12 +1197,17 @@ export function App(props: AppProps) {
       return Promise.resolve(false);
     }
     const attachedIds = draftStore.get(sid).attachedCommentIds;
+    const chips = contextChipsBySession()[sid] ?? [];
+    const effectiveContent =
+      chips.length > 0
+        ? `${chips.map((c) => `[${c.kind}] ${c.detail}`).join("\n")}\n\n${content}`
+        : content;
     return withMutation(async () => {
       await sendSessionTurn(
         sid,
         {
           delivery,
-          content,
+          content: effectiveContent,
           attach_comment_ids: attachedIds,
         },
         currentBearer(),
@@ -1146,6 +1215,9 @@ export function App(props: AppProps) {
       );
       draftStore.pushHistory(sid, content);
       draftStore.patch(sid, { text: "", attachedCommentIds: [] }, true);
+      if (chips.length > 0) {
+        setContextChipsBySession((prev) => ({ ...prev, [sid]: [] }));
+      }
       await refreshAll(undefined, sid);
       if (goNextApproval) {
         const next = nextApprovalSession();
@@ -1395,11 +1467,240 @@ export function App(props: AppProps) {
       await refreshAll();
     });
 
-  const handleHandoff = (req: HandoffRequest): Promise<boolean> => {
+  const activeContextChips = createMemo(() => contextChipsBySession()[selectedSessionId()] ?? []);
+
+  const attachContextChip = (chip: ComposerContextChip): void => {
+    const sid = selectedSessionId();
+    if (!sid) return;
+    setContextChipsBySession((prev) => {
+      const cur = prev[sid] ?? [];
+      if (cur.some((c) => c.id === chip.id)) {
+        return prev;
+      }
+      return { ...prev, [sid]: [...cur, chip] };
+    });
+    setNotice(`Attached chip: ${chip.label}`);
+  };
+
+  const removeContextChip = (chipId: string): void => {
+    const sid = selectedSessionId();
+    if (!sid) return;
+    setContextChipsBySession((prev) => ({
+      ...prev,
+      [sid]: (prev[sid] ?? []).filter((c) => c.id !== chipId),
+    }));
+  };
+
+  const refreshArtifactsForSession = async (sid: string, bearer?: string): Promise<void> => {
+    artifactsRefreshCtrl?.abort();
+    const gen = ++artifactsRefreshGen;
+    const reqAuthGen = authGen;
+    if (!sid) {
+      setArtifacts([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    artifactsRefreshCtrl = ctrl;
+    try {
+      const tok = bearer !== undefined ? bearer : untrack(() => currentBearer());
+      const list = await listSessionArtifacts(sid, tok, ctrl.signal);
+      if (
+        ctrl.signal.aborted ||
+        gen !== artifactsRefreshGen ||
+        reqAuthGen !== authGen ||
+        untrack(() => selectedSessionId()) !== sid
+      ) {
+        return;
+      }
+      setArtifacts(list);
+    } catch {
+      // Ignore aborted or transient artifact refresh failures.
+    }
+  };
+
+  const refreshPortalsForSession = async (sid: string, bearer?: string): Promise<void> => {
+    portalsRefreshCtrl?.abort();
+    const gen = ++portalsRefreshGen;
+    const reqAuthGen = authGen;
+    if (!sid) {
+      setPortalServices([]);
+      setPortalsConfigPresent(false);
+      setPortalsError("");
+      return;
+    }
+    const ctrl = new AbortController();
+    portalsRefreshCtrl = ctrl;
+    try {
+      const tok = bearer !== undefined ? bearer : untrack(() => currentBearer());
+      const res = await listSessionPortals(sid, tok, ctrl.signal);
+      if (
+        ctrl.signal.aborted ||
+        gen !== portalsRefreshGen ||
+        reqAuthGen !== authGen ||
+        untrack(() => selectedSessionId()) !== sid
+      ) {
+        return;
+      }
+      setPortalServices(res.services ?? []);
+      setPortalsConfigPresent(Boolean(res.config_file));
+      setPortalsError("");
+    } catch (err) {
+      if (
+        ctrl.signal.aborted ||
+        gen !== portalsRefreshGen ||
+        reqAuthGen !== authGen ||
+        untrack(() => selectedSessionId()) !== sid
+      ) {
+        return;
+      }
+      setPortalServices([]);
+      setPortalsError(err instanceof Error ? err.message : "Failed to load preview portals");
+    }
+  };
+
+  // Primitive memo key ensures Solid 2.0 createEffect ONLY re-runs when session, auth status, or
+  // bearer token actually changes — never wiping unsaved artifact drafts or portal iframes on refreshAll().
+  const workspaceLoadKey = createMemo(() =>
+    isAuthed() && selectedSessionId() ? `${selectedSessionId()}\0${currentBearer() ?? ""}` : "",
+  );
+
+  createEffect(
+    () => workspaceLoadKey(),
+    (key) => {
+      artifactsRefreshCtrl?.abort();
+      portalsRefreshCtrl?.abort();
+      ++artifactsRefreshGen;
+      ++portalsRefreshGen;
+      setArtifacts([]);
+      setArtifactCommentsById({});
+      setPortalServices([]);
+      setPortalsConfigPresent(false);
+      setPortalsError("");
+      if (!key) {
+        return;
+      }
+      const sid = untrack(() => selectedSessionId());
+      const bearer = untrack(() => currentBearer());
+      void refreshArtifactsForSession(sid, bearer);
+      void refreshPortalsForSession(sid, bearer);
+      return () => {
+        artifactsRefreshCtrl?.abort();
+        portalsRefreshCtrl?.abort();
+      };
+    },
+  );
+
+  const handleRespondHumanPrompt = (
+    promptId: string,
+    payload: {
+      action?: "respond" | "cancel";
+      selected?: string[];
+      other_text?: string;
+      values?: Record<string, string>;
+    },
+  ): Promise<boolean> => {
     const sid = selectedSessionId();
     if (!sid) return Promise.resolve(false);
     return withMutation(async () => {
-      const child = await handoffSession(sid, req, currentBearer(), currentCsrf());
+      await respondSessionPrompt(sid, promptId, payload, currentBearer(), currentCsrf());
+      await refreshAll(undefined, sid);
+      setNotice("Submitted human prompt response");
+    });
+  };
+
+  const handleSelectArtifact = async (artifactId: string): Promise<void> => {
+    const sid = selectedSessionId();
+    if (!sid || !artifactId) return;
+    const reqAuthGen = authGen;
+    try {
+      const res = await getSessionArtifact(sid, artifactId, currentBearer());
+      if (reqAuthGen !== authGen || untrack(() => selectedSessionId()) !== sid) {
+        return;
+      }
+      setArtifactCommentsById((prev) => ({ ...prev, [artifactId]: res.comments ?? [] }));
+    } catch {
+      // Ignore transient comment load error.
+    }
+  };
+
+  const handleCreateArtifact = async (payload: {
+    title: string;
+    kind: ArtifactKind;
+    content: string;
+  }): Promise<SessionArtifactRecord | null> => {
+    const sid = selectedSessionId();
+    if (!sid) return null;
+    let created: SessionArtifactRecord | null = null;
+    await withMutation(async () => {
+      created = await createSessionArtifact(sid, payload, currentBearer(), currentCsrf());
+      await refreshArtifactsForSession(sid);
+      setNotice(`Created artifact "${created.title}"`);
+    });
+    return created;
+  };
+
+  const handleSaveArtifactCAS = async (
+    artifactId: string,
+    payload: { title?: string; content: string; expected_revision: number },
+  ): Promise<
+    | { ok: true; artifact: SessionArtifactRecord }
+    | { ok: false; conflict: ArtifactConflictResponse }
+    | null
+  > => {
+    const sid = selectedSessionId();
+    if (!sid) return null;
+    let out:
+      | { ok: true; artifact: SessionArtifactRecord }
+      | { ok: false; conflict: ArtifactConflictResponse }
+      | null = null;
+    await withMutation(async () => {
+      out = await updateSessionArtifactCAS(
+        sid,
+        artifactId,
+        payload,
+        currentBearer(),
+        currentCsrf(),
+      );
+      await refreshArtifactsForSession(sid);
+    });
+    return out;
+  };
+
+  const handleAddArtifactComment = (
+    artifactId: string,
+    payload: { start_line: number; end_line: number; quote: string; body: string },
+  ): Promise<boolean> => {
+    const sid = selectedSessionId();
+    if (!sid) return Promise.resolve(false);
+    return withMutation(async () => {
+      await createArtifactComment(sid, artifactId, payload, currentBearer(), currentCsrf());
+      await handleSelectArtifact(artifactId);
+      setNotice("Added artifact selection comment");
+    });
+  };
+
+  const handleDraftHandoff = (req: {
+    harness: string;
+    model?: string;
+    goal?: string;
+  }): Promise<HandoffDraftResponse | null> => {
+    const sid = selectedSessionId();
+    if (!sid) return Promise.resolve(null);
+    return draftSessionHandoff(sid, req, currentBearer(), currentCsrf());
+  };
+
+  const handleHandoff = (
+    req: HandoffRequest & {
+      goal?: string;
+      draft_markdown?: string;
+      pinned_skills?: string[];
+      use_launch_endpoint?: boolean;
+    },
+  ): Promise<boolean> => {
+    const sid = selectedSessionId();
+    if (!sid) return Promise.resolve(false);
+    return withMutation(async () => {
+      const child = await launchSessionHandoff(sid, req, currentBearer(), currentCsrf());
       setDetail(null);
       setDiffData(null);
       setDiffBlocked(false);
@@ -1458,6 +1759,8 @@ export function App(props: AppProps) {
     listRefreshCtrl?.abort();
     sessionRefreshCtrl?.abort();
     scopeDiffCtrl?.abort();
+    artifactsRefreshCtrl?.abort();
+    portalsRefreshCtrl?.abort();
     if (globalResyncTimer !== undefined) {
       clearTimeout(globalResyncTimer);
       globalResyncTimer = undefined;
@@ -1465,6 +1768,8 @@ export function App(props: AppProps) {
     pendingListRefresh = false;
     pendingActiveRefreshSid = "";
     ++sessionRefreshGen;
+    ++artifactsRefreshGen;
+    ++portalsRefreshGen;
     ++authGen;
     sessionCache.clear();
     setAuth(null);
@@ -1480,6 +1785,12 @@ export function App(props: AppProps) {
     setEvents([]);
     setDiffData(null);
     setDiffBlocked(false);
+    setArtifacts([]);
+    setArtifactCommentsById({});
+    setPortalServices([]);
+    setPortalsConfigPresent(false);
+    setPortalsError("");
+    setContextChipsBySession({});
     setWorkers([]);
     setSchedules([]);
     setLegacyRuns([]);
@@ -1972,6 +2283,8 @@ export function App(props: AppProps) {
       listRefreshCtrl?.abort();
       sessionRefreshCtrl?.abort();
       scopeDiffCtrl?.abort();
+      artifactsRefreshCtrl?.abort();
+      portalsRefreshCtrl?.abort();
     };
   });
 
@@ -2126,24 +2439,34 @@ export function App(props: AppProps) {
                     onOpenBaroModal={() => setBaroOpen(true)}
                   />
                   <ThreadPane
-                    sessionId={sess().id}
-                    session={sess()}
+                    sessionId={selectedSessionId()}
+                    session={activeSession() ?? undefined}
                     events={events()}
                     permissions={detail()?.permissions ?? []}
                     secretPrompts={detail()?.secret_prompts ?? []}
+                    humanPrompts={detail()?.human_prompts ?? []}
                     gates={detail()?.gates ?? []}
                     comments={detail()?.comments ?? []}
                     attachedCommentIds={currentDraft().attachedCommentIds}
-                    queuedTurns={sess().queued_turns ?? []}
-                    interactionMode={sess().interaction_mode ?? "build"}
+                    contextChips={activeContextChips()}
+                    onRemoveContextChip={removeContextChip}
+                    onRespondHumanPrompt={handleRespondHumanPrompt}
+                    queuedTurns={activeSession()?.queued_turns ?? []}
+                    interactionMode={activeSession()?.interaction_mode ?? "build"}
                     routingOptions={routingOptions()}
                     routingPickerOpen={routingPickerOpen()}
                     onSetRoutingPickerOpen={setRoutingPickerOpen}
                     draftText={currentDraft().text}
                     deliveryMode={currentDraft().delivery}
                     promptHistory={promptHistory()}
-                    onDraftChange={(text) => draftStore.patch(sess().id, { text })}
-                    onDeliveryChange={(delivery) => draftStore.patch(sess().id, { delivery }, true)}
+                    onDraftChange={(text) => {
+                      const sid = selectedSessionId();
+                      if (sid) draftStore.patch(sid, { text });
+                    }}
+                    onDeliveryChange={(delivery) => {
+                      const sid = selectedSessionId();
+                      if (sid) draftStore.patch(sid, { delivery }, true);
+                    }}
                     onToggleInteractionMode={handleToggleInteractionMode}
                     onUpdateConfig={handleUpdateConfig}
                     onInterrupt={handleInterrupt}
@@ -2152,11 +2475,13 @@ export function App(props: AppProps) {
                     canMutate={canMutate()}
                     busy={busy()}
                     onToggleAttachedComment={(cid) => {
-                      const cur = draftStore.get(sess().id);
+                      const sid = selectedSessionId();
+                      if (!sid) return;
+                      const cur = draftStore.get(sid);
                       const isAttached = cur.attachedCommentIds.includes(cid);
                       if (isAttached) {
                         draftStore.patch(
-                          sess().id,
+                          sid,
                           {
                             attachedCommentIds: cur.attachedCommentIds.filter((x) => x !== cid),
                             detachedCommentIds: cur.detachedCommentIds.includes(cid)
@@ -2167,7 +2492,7 @@ export function App(props: AppProps) {
                         );
                       } else {
                         draftStore.patch(
-                          sess().id,
+                          sid,
                           {
                             detachedCommentIds: cur.detachedCommentIds.filter((x) => x !== cid),
                             attachedCommentIds: [...cur.attachedCommentIds, cid],
@@ -2188,26 +2513,102 @@ export function App(props: AppProps) {
             </Show>
           </section>
 
-          <DiffWorkspace
-            sessionId={selectedSessionId()}
-            diff={diffData()}
-            diffBlocked={diffBlocked()}
-            scope={diffScope()}
-            onScopeChange={handleScopeChange}
-            comments={detail()?.comments ?? []}
-            publications={detail()?.publications ?? []}
-            canMutate={canMutate()}
-            busy={busy()}
-            onAddComment={handleAddComment}
-            onSendCommentImmediately={handleSendCommentImmediately}
-            onDeleteComment={handleDeleteComment}
-            onPublish={handlePublish}
-            onRestack={handleRestack}
-            viewMode={diffViewMode()}
-            onViewModeChange={setDiffViewMode}
-            mobileVisible={mobilePane() === "diff"}
-            tabletHidden={tabletPane() === "thread"}
-          />
+          <div
+            class={`right-workspace-shell${mobilePane() === "diff" ? "" : " pane-mobile-hidden"}${tabletPane() === "thread" ? " tablet-pane-hidden" : ""}`}
+            data-testid="right-workspace-shell"
+          >
+            <div
+              class="workspace-tab-strip"
+              role="tablist"
+              aria-label="Workspace tools"
+              data-testid="right-workspace-tabs"
+            >
+              <button
+                type="button"
+                role="tab"
+                class={`nav-tab${rightTab() === "diff" ? " active" : ""}`}
+                aria-selected={rightTab() === "diff" ? "true" : "false"}
+                onClick={() => setRightTab("diff")}
+                data-testid="workspace-tab-diff"
+              >
+                Diff
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class={`nav-tab${rightTab() === "artifacts" ? " active" : ""}`}
+                aria-selected={rightTab() === "artifacts" ? "true" : "false"}
+                onClick={() => setRightTab("artifacts")}
+                data-testid="workspace-tab-artifacts"
+              >
+                Artifacts{artifacts().length > 0 ? ` (${artifacts().length})` : ""}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class={`nav-tab${rightTab() === "portals" ? " active" : ""}`}
+                aria-selected={rightTab() === "portals" ? "true" : "false"}
+                onClick={() => setRightTab("portals")}
+                data-testid="workspace-tab-portals"
+              >
+                Portals{portalServices().length > 0 ? ` (${portalServices().length})` : ""}
+              </button>
+            </div>
+
+            <div class="workspace-panel-slot" hidden={rightTab() !== "diff"}>
+              <DiffWorkspace
+                sessionId={selectedSessionId()}
+                diff={diffData()}
+                diffBlocked={diffBlocked()}
+                scope={diffScope()}
+                onScopeChange={handleScopeChange}
+                comments={detail()?.comments ?? []}
+                publications={detail()?.publications ?? []}
+                canMutate={canMutate()}
+                busy={busy()}
+                onAddComment={handleAddComment}
+                onSendCommentImmediately={handleSendCommentImmediately}
+                onDeleteComment={handleDeleteComment}
+                onPublish={handlePublish}
+                onRestack={handleRestack}
+                viewMode={diffViewMode()}
+                onViewModeChange={setDiffViewMode}
+                mobileVisible={true}
+                tabletHidden={false}
+              />
+            </div>
+
+            <div class="workspace-panel-slot" hidden={rightTab() !== "artifacts"}>
+              <ArtifactsWorkspace
+                sessionId={selectedSessionId()}
+                active={section() === "cockpit" && rightTab() === "artifacts"}
+                artifacts={artifacts()}
+                commentsByArtifact={artifactCommentsById()}
+                canMutate={canMutate()}
+                busy={busy()}
+                bearerToken={currentBearer()}
+                onRefreshArtifacts={() => refreshArtifactsForSession(selectedSessionId())}
+                onSelectArtifact={handleSelectArtifact}
+                onCreateArtifact={handleCreateArtifact}
+                onSaveArtifactCAS={handleSaveArtifactCAS}
+                onAddArtifactComment={handleAddArtifactComment}
+                onAttachComposerChip={attachContextChip}
+              />
+            </div>
+
+            <div class="workspace-panel-slot" hidden={rightTab() !== "portals"}>
+              <PortalsWorkspace
+                sessionId={selectedSessionId()}
+                active={section() === "cockpit" && rightTab() === "portals"}
+                services={portalServices()}
+                configPresent={portalsConfigPresent()}
+                error={portalsError()}
+                bearerToken={currentBearer()}
+                onRefreshPortals={() => refreshPortalsForSession(selectedSessionId())}
+                onAttachComposerChip={attachContextChip}
+              />
+            </div>
+          </div>
         </main>
       </Show>
 
@@ -2373,6 +2774,7 @@ export function App(props: AppProps) {
         session={activeSession()}
         busy={busy()}
         onClose={() => setHandoffOpen(false)}
+        onDraftHandoff={handleDraftHandoff}
         onHandoff={handleHandoff}
       />
       <BaroAttachModal

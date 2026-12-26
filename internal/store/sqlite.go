@@ -557,6 +557,10 @@ func OpenSQLite(stateDir string, backstop *security.SecretBackstop) (*SQLiteStor
 	}
 	// Ensure targeted control_meta partial index exists even on pre-existing v10 databases.
 	_, _ = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_events_review_run_seq ON events(run_id, seq ASC) WHERE type = 'review'`)
+	if err := ensureWave2Tables(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, security.NewBoundaryError(security.ErrInvalidInput, "store_open_failed", "cannot initialize wave2 sqlite tables")
+	}
 	// Ensure resumable backfill cursor table exists even on databases created at v11 before this table was added.
 	_, _ = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS session_memory_backfill (
 		scope TEXT PRIMARY KEY,
@@ -2004,6 +2008,31 @@ func (s *SQLiteStore) GetDiff(ctx context.Context, runID string) ([]byte, bool, 
 		return nil, false, err
 	}
 	return patch, true, nil
+}
+
+// GetDiffMeta reports whether runID has a non-empty diff patch and its last update timestamp.
+func (s *SQLiteStore) GetDiffMeta(ctx context.Context, runID string) (bool, time.Time, bool, error) {
+	if s == nil || s.db == nil {
+		return false, time.Time{}, false, security.InvalidInputError("store is not initialized")
+	}
+	if err := validateRunID(runID); err != nil {
+		return false, time.Time{}, false, err
+	}
+	var (
+		patch       []byte
+		updatedAtNs int64
+	)
+	err := s.db.QueryRowContext(ctx, `SELECT patch, updated_at_ns FROM diffs WHERE run_id=?`, runID).Scan(&patch, &updatedAtNs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, time.Time{}, false, nil
+	}
+	if err != nil {
+		return false, time.Time{}, false, security.NewBoundaryError(security.ErrInvalidInput, "store_read_failed", "cannot read run diff metadata")
+	}
+	if err := s.backstop.Check(patch); err != nil {
+		return false, time.Time{}, false, err
+	}
+	return len(bytes.TrimSpace(patch)) > 0, time.Unix(0, updatedAtNs).UTC(), true, nil
 }
 
 type rowScanner interface {
