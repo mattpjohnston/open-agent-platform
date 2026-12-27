@@ -1,0 +1,21 @@
+[package]
+name = "oap-pty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "portable-pty interactive terminal manager and ephemeral CommandOutputHub"
+
+[lints]
+workspace = true
+
+[dependencies]
+data-encoding.workspace = true
+getrandom.workspace = true
+oap-domain.workspace = true
+portable-pty.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

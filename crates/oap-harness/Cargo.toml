@@ -1,0 +1,19 @@
+[package]
+name = "oap-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Capabilities-driven async harness traits, LF-only JSONL framing, MockHarness, and BYO CLI/ACP adapters"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+oap-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

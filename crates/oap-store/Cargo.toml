@@ -1,0 +1,24 @@
+[package]
+name = "oap-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Atomic SQLite WAL EventSink, materialized projections, outbox lanes, and FTS5 search"
+
+[lints]
+workspace = true
+
+[dependencies]
+data-encoding.workspace = true
+getrandom.workspace = true
+oap-domain.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

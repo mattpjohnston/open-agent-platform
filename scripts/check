@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+
+echo "==> [1/7] Z3 SMT-LIB2 formal verification (formal/smt/*.smt2)"
+if ! command -v z3 >/dev/null 2>&1; then
+  echo "error: z3 binary not found on PATH" >&2
+  exit 1
+fi
+shopt -s nullglob
+smt_files=(formal/smt/*.smt2)
+if [[ ${#smt_files[@]} -eq 0 ]]; then
+  echo "error: no formal/smt/*.smt2 files found" >&2
+  exit 1
+fi
+for smt_file in "${smt_files[@]}"; do
+  out="$(z3 "$smt_file")"
+  if [[ -z "$out" ]]; then
+    echo "error: z3 produced empty output for $smt_file" >&2
+    exit 1
+  fi
+  while IFS= read -r line; do
+    if [[ "$line" != "unsat" ]]; then
+      echo "error: $smt_file returned non-unsat output: $line" >&2
+      exit 1
+    fi
+  done <<< "$out"
+done
+echo "    verified ${#smt_files[@]} SMT-LIB2 proof files (all unsat)"
+
+echo "==> [2/7] cargo fmt --check"
+cargo fmt --check
+
+echo "==> [3/7] cargo clippy --workspace --all-targets -- -D warnings"
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "==> [4/7] cargo test --workspace"
+cargo test --workspace
+
+echo "==> [5/7] TypeScript protocol codegen drift check (export-ts --check)"
+cargo run -p oap-protocol --bin export-ts -- --out-dir web/src/generated --check
+
+echo "==> [6/7] Solid 2.0 web typecheck, lint, format:check, test, build"
+pnpm --dir web typecheck
+pnpm --dir web lint
+pnpm --dir web format:check
+pnpm --dir web test
+pnpm --dir web build
+
+echo "==> [7/7] Zero .map files in web/dist/"
+map_files="$(find web/dist -type f -name '*.map' 2>/dev/null || true)"
+if [[ -n "$map_files" ]]; then
+  echo "error: unexpected source map files found in web/dist/:" >&2
+  echo "$map_files" >&2
+  exit 1
+fi
+echo "    0 .map files in web/dist/"
+
+echo "ALL 7 OAP v2 VERIFICATION GATES PASSED."

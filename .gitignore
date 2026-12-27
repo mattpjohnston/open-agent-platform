@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+
+# Web dependencies and build outputs
+web/node_modules/
+web/dist/
+web/.cache/
+web/test-results/
+web/playwright-report/
+
+# Local SQLite databases and secrets
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+.mcp.json
+
+# Logs and OS artifacts
+*.log
+.DS_Store

@@ -1,0 +1,19 @@
+//! Workspace runtime abstraction, Git worktrees, hidden-ref checkpoints, and `--diff-merges=remerge` turn diffs.
+
+pub mod error;
+pub mod git;
+pub mod runtime;
+
+pub use error::WorktreeError;
+pub use git::{
+    CheckpointRef, CommitOptions, CommitResult, DEFAULT_MAX_PATCH_BYTES, DiffOptions, DiffResponse,
+    GitProbe, OpenPrOptions, OpenPrResult, WorktreeInfo, add_worktree, capture_hidden_checkpoint,
+    checkpoint_ref_name, commit_changes, commit_local_changes, current_branch, current_head,
+    delete_checkpoint_ref, extract_diff, is_git_repository, list_worktrees, open_pull_request,
+    probe_git_repo, push_branch, push_commit_sha, remove_worktree, rollback_worktree,
+    scan_commit_ref_bytes, scan_outgoing_push_bytes, scan_workspace_candidate_bytes,
+    validate_commit_sha, validate_ref_name, validate_relative_path, validate_remote_name,
+};
+pub use runtime::{
+    GitWorktreeRuntime, LocalDirRuntime, WorkspaceHandle, WorkspaceRuntime, WorkspaceSpec,
+};

@@ -1,0 +1,1119 @@
+//! Upgraded Agent Client Protocol (ACP) JSON-RPC 2.0 stdio framing and real subprocess adapter
+//! for `agy`, `opencode`, `copilot`, and `freehand`.
+//!
+//! Improvements over legacy ACP:
+//! - Passes real workspace `cwd` and current `oap` package version (never hardcoded `"."`).
+//! - Checks `agentCapabilities.loadSession` to call `session/load` when resuming.
+//! - Supports `_meta.steering: true` mid-turn steering when advertised.
+//! - Mediates server-initiated `session/request_permission` calls via `ApprovalRequested` /
+//!   `encode_acp_permission_response`.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use oap_domain::{
+    ApprovalDecision, ApprovalId, ApprovalKind, HarnessKind, InteractionMode, RpcErrorCode,
+    ToolStatus, TurnCompletionStatus, TurnDeltaChannel, TurnId,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
+
+use crate::framing::LfLineReader;
+use crate::traits::{
+    Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
+    HarnessSessionConfig, TurnRequest, apply_canary_env, extract_jsonrpc_error_summary,
+    probe_binary, wait_exit_summary,
+};
+
+const DEFAULT_ACP_CANCEL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Supported ACP agent CLI variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpAgentVariant {
+    /// Antigravity (`agy acp --process-per-session`).
+    Agy,
+    /// `OpenCode` (`opencode acp`).
+    OpenCode,
+    /// GitHub Copilot (`copilot --acp`).
+    Copilot,
+    /// `FreeHand` (`freehand acp`).
+    FreeHand,
+}
+
+impl AcpAgentVariant {
+    /// Executable binary name on `PATH`.
+    pub const fn binary(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::OpenCode => "opencode",
+            Self::Copilot => "copilot",
+            Self::FreeHand => "freehand",
+        }
+    }
+
+    /// Canonical CLI arguments to start this variant's stdio ACP server (stdin kept open).
+    pub fn args(self) -> Vec<String> {
+        match self {
+            Self::Agy => vec!["acp".to_owned(), "--process-per-session".to_owned()],
+            Self::OpenCode | Self::FreeHand => vec!["acp".to_owned()],
+            Self::Copilot => vec!["--acp".to_owned()],
+        }
+    }
+}
+
+/// Negotiated capabilities parsed from an ACP `initialize` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AcpCapabilitiesSummary {
+    /// Agent supports `session/load` resume.
+    pub load_session: bool,
+    /// Agent supports `_meta.steering: true` mid-turn steering.
+    pub supports_steering: bool,
+}
+
+/// Decoded inbound JSON-RPC 2.0 frame from an ACP server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AcpInboundFrame {
+    /// Response to a client request `id`.
+    Response {
+        /// Request identifier.
+        id: Value,
+        /// Result object if succeeded.
+        result: Option<Value>,
+        /// Error object if failed.
+        error: Option<Value>,
+        /// Extracted negotiated capabilities if this was an `initialize` response.
+        capabilities: Option<AcpCapabilitiesSummary>,
+    },
+    /// Server-initiated request such as `session/request_permission`.
+    ServerRequest {
+        /// Server request correlation ID.
+        id: Value,
+        /// Method name.
+        method: String,
+        /// Mapped approval event when `method == "session/request_permission"`.
+        event: Option<HarnessEvent>,
+    },
+    /// Server notification such as `session/update`.
+    Notification {
+        /// Method name.
+        method: String,
+        /// Mapped harness events.
+        events: Vec<HarnessEvent>,
+    },
+}
+
+/// Encodes ACP `initialize` request with current `oap` version and real `cwd` metadata.
+pub fn encode_acp_initialize(id: u64, cwd: &Path) -> Result<String, HarnessError> {
+    let cwd_str = cwd
+        .to_str()
+        .ok_or(HarnessError::InvalidConfig("workspace cwd is not UTF-8"))?;
+    if cwd_str.trim().is_empty() || cwd_str == "." {
+        return Err(HarnessError::InvalidConfig(
+            "ACP initialize requires a real workspace cwd, not '.'",
+        ));
+    }
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientInfo": {
+                "name": "oap",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "clientCapabilities": {
+                "fs": { "readTextFile": true, "writeTextFile": true },
+                "terminal": true
+            },
+            "_meta": {
+                "cwd": cwd_str,
+                "steering": { "supported": true }
+            }
+        }
+    }))
+    .map_err(|_| HarnessError::Protocol("failed to encode ACP initialize"))
+}
+
+/// Encodes either `session/load` (when resuming with `load_session == true`) or `session/new`
+/// with real workspace `cwd`.
+pub fn encode_acp_session_open(
+    id: u64,
+    cwd: &Path,
+    native_session_id: Option<&str>,
+    caps: AcpCapabilitiesSummary,
+) -> Result<String, HarnessError> {
+    let cwd_str = cwd
+        .to_str()
+        .ok_or(HarnessError::InvalidConfig("workspace cwd is not UTF-8"))?;
+    if cwd_str.trim().is_empty() || cwd_str == "." {
+        return Err(HarnessError::InvalidConfig(
+            "ACP session open requires a real workspace cwd, not '.'",
+        ));
+    }
+    let payload = if let Some(sid) = native_session_id
+        && caps.load_session
+        && !sid.trim().is_empty()
+    {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/load",
+            "params": {
+                "sessionId": sid,
+                "cwd": cwd_str,
+                "mcpServers": []
+            }
+        })
+    } else {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd_str,
+                "mcpServers": []
+            }
+        })
+    };
+    serde_json::to_string(&payload)
+        .map_err(|_| HarnessError::Protocol("failed to encode ACP session open"))
+}
+
+/// Encodes `session/prompt` (optionally tagging `_meta.steering: true` for mid-turn steering).
+pub fn encode_acp_prompt(
+    id: u64,
+    session_id: &str,
+    prompt: &str,
+    is_steering: bool,
+) -> Result<String, HarnessError> {
+    let mut params = json!({
+        "sessionId": session_id,
+        "prompt": [{ "type": "text", "text": prompt }]
+    });
+    if is_steering {
+        params["_meta"] = json!({ "steering": true });
+    }
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/prompt",
+        "params": params
+    }))
+    .map_err(|_| HarnessError::Protocol("failed to encode ACP session/prompt"))
+}
+
+/// Encodes a JSON-RPC 2.0 response to a server-initiated `session/request_permission` request.
+pub fn encode_acp_permission_response(
+    request_id: &Value,
+    decision: ApprovalDecision,
+    feedback: Option<&str>,
+) -> Result<String, HarnessError> {
+    let outcome = match decision {
+        ApprovalDecision::AllowOnce => json!({ "outcome": "selected", "optionId": "allow_once" }),
+        ApprovalDecision::AllowAlways => {
+            json!({ "outcome": "selected", "optionId": "allow_always" })
+        }
+        ApprovalDecision::Reject => json!({
+            "outcome": "cancelled",
+            "reason": feedback.unwrap_or("rejected_by_operator")
+        }),
+    };
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": { "outcome": outcome }
+    }))
+    .map_err(|_| HarnessError::Protocol("failed to encode ACP permission response"))
+}
+
+/// Parses one LF-delimited JSON-RPC 2.0 line emitted by an ACP server.
+pub fn parse_acp_json_line(
+    turn_id: &TurnId,
+    line: &str,
+) -> Result<Option<AcpInboundFrame>, HarnessError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|_| HarnessError::Protocol("invalid ACP JSON"))?;
+
+    let id = val.get("id").cloned();
+    let method = val
+        .get("method")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let params = val.get("params").cloned().unwrap_or(Value::Null);
+
+    match (id, method) {
+        (Some(req_id), Some(method_name)) => {
+            let event = if method_name == "session/request_permission" {
+                map_acp_permission_request(turn_id, &req_id, &params)
+            } else {
+                None
+            };
+            Ok(Some(AcpInboundFrame::ServerRequest {
+                id: req_id,
+                method: method_name,
+                event,
+            }))
+        }
+        (Some(resp_id), None) => {
+            let result = val.get("result").cloned();
+            let capabilities = result.as_ref().and_then(extract_acp_capabilities);
+            Ok(Some(AcpInboundFrame::Response {
+                id: resp_id,
+                result,
+                error: val.get("error").cloned(),
+                capabilities,
+            }))
+        }
+        (None, Some(method_name)) => {
+            let events = if method_name == "session/update" {
+                map_acp_session_update(turn_id, &params)
+            } else {
+                Vec::new()
+            };
+            Ok(Some(AcpInboundFrame::Notification {
+                method: method_name,
+                events,
+            }))
+        }
+        (None, None) => Err(HarnessError::Protocol(
+            "ACP JSON-RPC frame missing both 'id' and 'method'",
+        )),
+    }
+}
+
+fn extract_acp_capabilities(result: &Value) -> Option<AcpCapabilitiesSummary> {
+    let agent_caps = result.get("agentCapabilities")?;
+    let load_session = agent_caps
+        .get("loadSession")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_steering = result
+        .get("_meta")
+        .or_else(|| agent_caps.get("_meta"))
+        .and_then(|m| m.get("steering"))
+        .and_then(|s| s.get("supported"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(AcpCapabilitiesSummary {
+        load_session,
+        supports_steering,
+    })
+}
+
+fn map_acp_permission_request(
+    turn_id: &TurnId,
+    req_id: &Value,
+    params: &Value,
+) -> Option<HarnessEvent> {
+    let suffix = match req_id {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(40)
+            .collect(),
+        _ => turn_id.as_str().to_owned(),
+    };
+    let approval_id = ApprovalId::new(format!("apr_acp_{suffix}"))
+        .ok()
+        .or_else(|| ApprovalId::new(format!("apr_acp_{turn_id}")).ok())?;
+
+    let tool_call = params.get("toolCall");
+    let title = tool_call
+        .and_then(|tc| tc.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("ACP permission request")
+        .to_owned();
+    let kind = match tool_call
+        .and_then(|tc| tc.get("kind"))
+        .and_then(Value::as_str)
+    {
+        Some("edit" | "write") => ApprovalKind::FileEdit,
+        Some("execute" | "shell" | "bash") => ApprovalKind::Command,
+        _ => ApprovalKind::Permission,
+    };
+    let summary = params
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or(&title)
+        .to_owned();
+
+    Some(HarnessEvent::ApprovalRequested {
+        turn_id: turn_id.clone(),
+        approval_id,
+        kind,
+        title,
+        summary,
+        arguments_redacted: None,
+        patch_preview: None,
+        proposed_always_patterns: None,
+    })
+}
+
+fn map_acp_session_update(turn_id: &TurnId, params: &Value) -> Vec<HarnessEvent> {
+    let Some(update) = params.get("update") else {
+        return Vec::new();
+    };
+    let update_type = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match update_type {
+        "agent_message_chunk" => {
+            let text = update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if text.is_empty() {
+                return Vec::new();
+            }
+            vec![HarnessEvent::AssistantDelta {
+                turn_id: turn_id.clone(),
+                item_id: format!("acp_{turn_id}"),
+                channel: TurnDeltaChannel::Text,
+                delta: text.to_owned(),
+            }]
+        }
+        "tool_call" => {
+            let item_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("acp_tool_{turn_id}"), ToOwned::to_owned);
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_owned();
+            vec![HarnessEvent::ToolCall {
+                turn_id: turn_id.clone(),
+                item_id,
+                tool_name: title.clone(),
+                summary: title,
+                arguments_redacted: None,
+            }]
+        }
+        "tool_call_update" => {
+            let status_str = update.get("status").and_then(Value::as_str).unwrap_or("");
+            let status = match status_str {
+                "completed" | "succeeded" => ToolStatus::Succeeded,
+                "failed" | "error" => ToolStatus::Failed,
+                "cancelled" | "blocked" => ToolStatus::Blocked,
+                _ => return Vec::new(),
+            };
+            let item_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("acp_tool_{turn_id}"), ToOwned::to_owned);
+            vec![HarnessEvent::ToolResult {
+                turn_id: turn_id.clone(),
+                item_id,
+                tool_name: "tool".to_owned(),
+                status,
+                summary: format!("ACP tool {status_str}"),
+                output_preview: None,
+                duration_ms: 0,
+            }]
+        }
+        // Uncorrelated `session/update` `turn_completed` notifications are ignored; turn
+        // completion MUST be driven by the matching JSON-RPC `session/prompt` response `id`.
+        _ => Vec::new(),
+    }
+}
+
+/// ACP BYO harness adapter spawning real stdio JSON-RPC 2.0 servers (`opencode`, `agy`, `copilot`, `freehand`).
+#[derive(Debug, Clone)]
+pub struct AcpHarness {
+    variant: AcpAgentVariant,
+    binary_override: Option<String>,
+    cancel_timeout: Duration,
+}
+
+impl Default for AcpHarness {
+    fn default() -> Self {
+        Self::new(AcpAgentVariant::OpenCode)
+    }
+}
+
+impl AcpHarness {
+    /// Creates an [`AcpHarness`] targeting `variant`.
+    pub const fn new(variant: AcpAgentVariant) -> Self {
+        Self {
+            variant,
+            binary_override: None,
+            cancel_timeout: DEFAULT_ACP_CANCEL_TIMEOUT,
+        }
+    }
+
+    /// Creates an [`AcpHarness`] targeting a custom executable path (for offline script tests).
+    pub fn with_binary(variant: AcpAgentVariant, binary: impl Into<String>) -> Self {
+        Self {
+            variant,
+            binary_override: Some(binary.into()),
+            cancel_timeout: DEFAULT_ACP_CANCEL_TIMEOUT,
+        }
+    }
+
+    /// Overrides how long `interrupt()` waits for `session/prompt` cancellation settlement before
+    /// closing and killing the subprocess to prevent delayed `stopReason` leakage.
+    #[must_use]
+    pub const fn with_cancel_timeout(mut self, timeout: Duration) -> Self {
+        self.cancel_timeout = timeout;
+        self
+    }
+
+    /// Returns the configured [`AcpAgentVariant`].
+    pub const fn variant(&self) -> AcpAgentVariant {
+        self.variant
+    }
+
+    fn executable(&self) -> &str {
+        self.binary_override
+            .as_deref()
+            .unwrap_or_else(|| self.variant.binary())
+    }
+}
+
+#[derive(Debug, Default)]
+struct AcpTurnState {
+    closed: bool,
+    active_turn_id: Option<TurnId>,
+    pending_prompt: Option<(u64, TurnId)>,
+}
+
+struct AcpSession {
+    stdin: AsyncMutex<Option<ChildStdin>>,
+    child: Arc<AsyncMutex<Child>>,
+    next_req_id: AtomicU64,
+    turn_state: Arc<StdMutex<AcpTurnState>>,
+    cancel_settled: Arc<Notify>,
+    cancel_timeout: Duration,
+    native_session_id: Arc<StdMutex<String>>,
+    negotiated_caps: AcpCapabilitiesSummary,
+    pending_requests: Arc<StdMutex<HashMap<ApprovalId, Value>>>,
+    interaction_mode: InteractionMode,
+    events_tx: broadcast::Sender<HarnessEvent>,
+    _isolated_xdg: Option<TempDir>,
+}
+
+impl std::fmt::Debug for AcpSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpSession")
+            .field("interaction_mode", &self.interaction_mode)
+            .field("negotiated_caps", &self.negotiated_caps)
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Harness for AcpHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Acp
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            supports_steer: true,
+            supports_resume: true,
+            supports_fork: true,
+            supports_permission_mediation: true,
+            supports_plan_mode: false,
+        }
+    }
+
+    async fn detect(&self) -> HarnessProbe {
+        probe_binary(HarnessKind::Acp, self.executable(), self.capabilities())
+    }
+
+    async fn start(
+        &self,
+        cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let cwd = cfg
+            .workspace_path
+            .canonicalize()
+            .unwrap_or_else(|_| cfg.workspace_path.clone());
+        let init_line = encode_acp_initialize(1, &cwd)?;
+
+        let mut cmd = Command::new(self.executable());
+        cmd.args(self.variant.args())
+            .current_dir(&cwd)
+            .env_remove("OAP_AUTH_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        apply_canary_env(&mut cmd, cfg.canary_token.as_deref());
+        let isolated_xdg = apply_acp_xdg_isolation(&mut cmd)?;
+
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HarnessError::Unavailable("ACP agent binary not found on PATH")
+            } else {
+                HarnessError::Io(err)
+            }
+        })?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or(HarnessError::Protocol("failed to capture ACP stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(HarnessError::Protocol("failed to capture ACP stdout"))?;
+
+        let mut reader = LfLineReader::new(BufReader::new(stdout));
+        let (resolved_session_id, negotiated_caps) = match perform_acp_handshake(
+            &mut stdin,
+            &mut reader,
+            &cwd,
+            &init_line,
+            &cfg.thread_id,
+            cfg.native_session_id.as_deref(),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
+
+        let (events_tx, _) = broadcast::channel(1024);
+        let child_arc = Arc::new(AsyncMutex::new(child));
+        let turn_state = Arc::new(StdMutex::new(AcpTurnState::default()));
+        let cancel_settled = Arc::new(Notify::new());
+        let native_session_id = Arc::new(StdMutex::new(resolved_session_id));
+        let pending_requests = Arc::new(StdMutex::new(HashMap::new()));
+
+        spawn_acp_reader(
+            reader,
+            Arc::clone(&child_arc),
+            Arc::clone(&turn_state),
+            Arc::clone(&cancel_settled),
+            Arc::clone(&pending_requests),
+            events_tx.clone(),
+        );
+
+        Ok(Box::new(AcpSession {
+            stdin: AsyncMutex::new(Some(stdin)),
+            child: child_arc,
+            next_req_id: AtomicU64::new(3),
+            turn_state,
+            cancel_settled,
+            cancel_timeout: self.cancel_timeout,
+            native_session_id,
+            negotiated_caps,
+            pending_requests,
+            interaction_mode: cfg.interaction_mode,
+            events_tx,
+            _isolated_xdg: isolated_xdg,
+        }))
+    }
+}
+
+fn apply_acp_xdg_isolation(cmd: &mut Command) -> Result<Option<TempDir>, HarnessError> {
+    let need_xdg_config = std::env::var_os("XDG_CONFIG_HOME").is_none_or(|v| v.is_empty());
+    let need_xdg_data = std::env::var_os("XDG_DATA_HOME").is_none_or(|v| v.is_empty());
+    if !need_xdg_config && !need_xdg_data {
+        return Ok(None);
+    }
+    let dir = tempfile::Builder::new().prefix("oap-acp-xdg-").tempdir()?;
+    let cfg_dir = dir.path().join("config");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&cfg_dir)?;
+    std::fs::create_dir_all(&data_dir)?;
+    if need_xdg_config {
+        cmd.env("XDG_CONFIG_HOME", &cfg_dir);
+    }
+    if need_xdg_data {
+        cmd.env("XDG_DATA_HOME", &data_dir);
+    }
+    Ok(Some(dir))
+}
+
+async fn perform_acp_handshake(
+    stdin: &mut ChildStdin,
+    reader: &mut LfLineReader<BufReader<tokio::process::ChildStdout>>,
+    cwd: &Path,
+    init_line: &str,
+    thread_id: &oap_domain::ThreadId,
+    native_session_id: Option<&str>,
+) -> Result<(String, AcpCapabilitiesSummary), HarnessError> {
+    // Keep stdin open across initialize -> session/load|new -> session/prompt!
+    stdin.write_all(init_line.as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    stdin.flush().await?;
+
+    let init_turn = TurnId::new("trn_acp_init")
+        .map_err(|_| HarnessError::Protocol("failed to create init turn id"))?;
+
+    let negotiated_caps =
+        match tokio::time::timeout(Duration::from_secs(3), reader.next_line()).await {
+            Ok(Ok(Some(line))) => match parse_acp_json_line(&init_turn, &line) {
+                Ok(Some(AcpInboundFrame::Response { error: Some(_), .. })) => {
+                    return Err(HarnessError::Protocol(
+                        "ACP initialize returned JSON-RPC error",
+                    ));
+                }
+                Ok(Some(AcpInboundFrame::Response {
+                    capabilities: Some(caps),
+                    ..
+                })) => caps,
+                _ => AcpCapabilitiesSummary::default(),
+            },
+            Ok(Ok(None) | Err(_)) => {
+                return Err(HarnessError::Protocol(
+                    "ACP subprocess exited before initialize completed",
+                ));
+            }
+            Err(_) => AcpCapabilitiesSummary::default(),
+        };
+
+    let open_line = encode_acp_session_open(2, cwd, native_session_id, negotiated_caps)?;
+    stdin.write_all(open_line.as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    stdin.flush().await?;
+
+    let mut resolved_session_id =
+        native_session_id.map_or_else(|| format!("acp_{thread_id}"), ToOwned::to_owned);
+    match tokio::time::timeout(Duration::from_secs(3), reader.next_line()).await {
+        Ok(Ok(Some(line))) => match parse_acp_json_line(&init_turn, &line) {
+            Ok(Some(AcpInboundFrame::Response { error: Some(_), .. })) => {
+                return Err(HarnessError::Protocol(
+                    "ACP session open returned JSON-RPC error",
+                ));
+            }
+            Ok(Some(AcpInboundFrame::Response {
+                result: Some(ref res),
+                ..
+            })) => {
+                if let Some(sid) = res.get("sessionId").and_then(Value::as_str)
+                    && !sid.trim().is_empty()
+                {
+                    sid.clone_into(&mut resolved_session_id);
+                }
+            }
+            _ => {}
+        },
+        Ok(Ok(None) | Err(_)) => {
+            return Err(HarnessError::Protocol(
+                "ACP subprocess exited before session open completed",
+            ));
+        }
+        Err(_) => {}
+    }
+
+    Ok((resolved_session_id, negotiated_caps))
+}
+
+fn handle_acp_prompt_response(
+    id: &Value,
+    result: Option<&Value>,
+    error: Option<&Value>,
+    turn_state: &Arc<StdMutex<AcpTurnState>>,
+    cancel_settled: &Arc<Notify>,
+    events_tx: &broadcast::Sender<HarnessEvent>,
+) {
+    let resp_id = id.as_u64();
+    let event_to_emit = {
+        let Ok(mut state) = turn_state.lock() else {
+            return;
+        };
+        let Some(tid) = (match (&state.pending_prompt, resp_id) {
+            (Some((expected_id, tid)), Some(actual_id)) if *expected_id == actual_id => {
+                Some(tid.clone())
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+
+        // Validate `error` / `stopReason` BEFORE clearing `active_turn_id` / `pending_prompt`
+        // or waking cancellation waiters so malformed responses fail cleanly without stranding.
+        let event = if let Some(err) = error {
+            let summary = extract_jsonrpc_error_summary(err, "ACP JSON-RPC error");
+            HarnessEvent::TurnCompleted {
+                turn_id: tid.clone(),
+                status: TurnCompletionStatus::Failed,
+                summary: Some(summary),
+                error_code: Some(RpcErrorCode::InternalError),
+                quiet: false,
+                duration_ms: 0,
+            }
+        } else if let Some(stop_reason) = result
+            .and_then(|res| res.get("stopReason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let status = match stop_reason {
+                "cancelled" | "canceled" | "interrupted" => TurnCompletionStatus::Interrupted,
+                "failed" | "error" => TurnCompletionStatus::Failed,
+                _ => TurnCompletionStatus::Succeeded,
+            };
+            HarnessEvent::TurnCompleted {
+                turn_id: tid.clone(),
+                status,
+                summary: None,
+                error_code: (status == TurnCompletionStatus::Failed)
+                    .then_some(RpcErrorCode::InternalError),
+                quiet: false,
+                duration_ms: 0,
+            }
+        } else {
+            HarnessEvent::TurnCompleted {
+                turn_id: tid.clone(),
+                status: TurnCompletionStatus::Failed,
+                summary: Some("malformed ACP prompt response: missing stopReason".to_owned()),
+                error_code: Some(RpcErrorCode::InternalError),
+                quiet: false,
+                duration_ms: 0,
+            }
+        };
+
+        state.pending_prompt = None;
+        if state.active_turn_id.as_ref() == Some(&tid) {
+            state.active_turn_id = None;
+        }
+        event
+    };
+
+    let _ = events_tx.send(event_to_emit);
+    cancel_settled.notify_waiters();
+}
+
+fn spawn_acp_reader(
+    mut reader: LfLineReader<BufReader<tokio::process::ChildStdout>>,
+    child: Arc<AsyncMutex<Child>>,
+    turn_state: Arc<StdMutex<AcpTurnState>>,
+    cancel_settled: Arc<Notify>,
+    pending_requests: Arc<StdMutex<HashMap<ApprovalId, Value>>>,
+    events_tx: broadcast::Sender<HarnessEvent>,
+) {
+    tokio::spawn(async move {
+        let read_err = loop {
+            let line = match reader.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break None,
+                Err(err) => break Some(err.to_string()),
+            };
+            let turn_opt = turn_state
+                .lock()
+                .ok()
+                .and_then(|g| g.active_turn_id.clone());
+            let Some(turn_id) = turn_opt else {
+                continue;
+            };
+            let Ok(Some(frame)) = parse_acp_json_line(&turn_id, &line) else {
+                continue;
+            };
+            match frame {
+                AcpInboundFrame::Response {
+                    id, result, error, ..
+                } => {
+                    handle_acp_prompt_response(
+                        &id,
+                        result.as_ref(),
+                        error.as_ref(),
+                        &turn_state,
+                        &cancel_settled,
+                        &events_tx,
+                    );
+                }
+                AcpInboundFrame::ServerRequest { id, event, .. } => {
+                    if let Some(ev) = event {
+                        if let HarnessEvent::ApprovalRequested {
+                            ref approval_id, ..
+                        } = ev
+                            && let Ok(mut map) = pending_requests.lock()
+                        {
+                            map.insert(approval_id.clone(), id);
+                        }
+                        let _ = events_tx.send(ev);
+                    }
+                }
+                AcpInboundFrame::Notification { events, .. } => {
+                    for ev in events {
+                        // Never finalize turns, clear `pending_prompt`, or wake cancel waiters on
+                        // uncorrelated notifications; require matching JSON-RPC response `id`.
+                        if matches!(ev, HarnessEvent::TurnCompleted { .. }) {
+                            continue;
+                        }
+                        let _ = events_tx.send(ev);
+                    }
+                }
+            }
+        };
+
+        let stranded = if let Ok(mut state) = turn_state.lock() {
+            state.closed = true;
+            state.pending_prompt = None;
+            state.active_turn_id.take()
+        } else {
+            None
+        };
+        cancel_settled.notify_waiters();
+        if let Some(turn_id) = stranded {
+            let summary = wait_exit_summary(&child, "acp", read_err.as_deref()).await;
+            let _ = events_tx.send(HarnessEvent::TurnCompleted {
+                turn_id,
+                status: TurnCompletionStatus::Failed,
+                summary: Some(summary),
+                error_code: Some(RpcErrorCode::InternalError),
+                quiet: false,
+                duration_ms: 0,
+            });
+        }
+    });
+}
+
+impl AcpSession {
+    async fn write_line(&self, line: &str) -> Result<(), HarnessError> {
+        let mut guard = self.stdin.lock().await;
+        if self.is_closed() {
+            return Err(HarnessError::Closed);
+        }
+        let stdin = guard.as_mut().ok_or(HarnessError::Closed)?;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    fn session_key(&self) -> String {
+        self.native_session_id
+            .lock()
+            .map_or_else(|_| "acp_session".to_owned(), |g| g.clone())
+    }
+
+    async fn await_cancel_settlement(&self, expected_turn_id: &TurnId) -> bool {
+        let deadline = tokio::time::Instant::now() + self.cancel_timeout;
+        let settled_fut = self.cancel_settled.notified();
+        tokio::pin!(settled_fut);
+        settled_fut.as_mut().enable();
+        loop {
+            let still_pending = self.turn_state.lock().is_ok_and(|s| {
+                s.active_turn_id.as_ref() == Some(expected_turn_id)
+                    || s.pending_prompt
+                        .as_ref()
+                        .is_some_and(|(_, tid)| tid == expected_turn_id)
+            });
+            if !still_pending {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, settled_fut.as_mut())
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            settled_fut.set(self.cancel_settled.notified());
+            settled_fut.as_mut().enable();
+        }
+    }
+}
+
+#[async_trait]
+impl HarnessSession for AcpSession {
+    fn native_session_id(&self) -> Option<String> {
+        Some(self.session_key())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.turn_state.lock().map_or(true, |g| g.closed)
+    }
+
+    fn interaction_mode(&self) -> InteractionMode {
+        self.interaction_mode
+    }
+
+    fn supports_steering(&self) -> bool {
+        self.negotiated_caps.supports_steering
+    }
+
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let line = encode_acp_prompt(id, &self.session_key(), &req.prompt, false)?;
+        let mut guard = self.stdin.lock().await;
+        {
+            let mut state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
+            if state.closed || state.pending_prompt.is_some() {
+                return Err(HarnessError::Closed);
+            }
+            state.active_turn_id = Some(req.turn_id.clone());
+            state.pending_prompt = Some((id, req.turn_id.clone()));
+        }
+        let Some(stdin) = guard.as_mut() else {
+            if let Ok(mut state) = self.turn_state.lock()
+                && state.active_turn_id.as_ref() == Some(&req.turn_id)
+            {
+                state.active_turn_id = None;
+                state.pending_prompt = None;
+            }
+            return Err(HarnessError::Closed);
+        };
+        if let Err(err) = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await
+        }
+        .await
+        {
+            if let Ok(mut state) = self.turn_state.lock()
+                && state.active_turn_id.as_ref() == Some(&req.turn_id)
+            {
+                state.active_turn_id = None;
+                state.pending_prompt = None;
+            }
+            return Err(HarnessError::Io(err));
+        }
+        Ok(())
+    }
+
+    async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
+        if !self.supports_steering() {
+            return Err(HarnessError::Unsupported(
+                "ACP agent did not advertise _meta.steering.supported",
+            ));
+        }
+        let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let line = encode_acp_prompt(id, &self.session_key(), &prompt, true)?;
+        self.write_line(&line).await
+    }
+
+    async fn interrupt(
+        &self,
+        expected_turn_id: &TurnId,
+        reason: Option<String>,
+    ) -> Result<bool, HarnessError> {
+        let cancel_msg = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": self.session_key() }
+        }))
+        .map_err(|_| HarnessError::Protocol("failed to encode ACP cancel"))?;
+
+        {
+            let mut stdin_guard = self.stdin.lock().await;
+            let matches = {
+                let state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
+                state.active_turn_id.as_ref() == Some(expected_turn_id)
+            };
+            if !matches {
+                return Ok(false);
+            }
+            if !self.is_closed()
+                && let Some(stdin) = stdin_guard.as_mut()
+            {
+                let _ = stdin.write_all(cancel_msg.as_bytes()).await;
+                let _ = stdin.write_all(b"\n").await;
+                let _ = stdin.flush().await;
+            }
+        }
+
+        if self.await_cancel_settlement(expected_turn_id).await {
+            return Ok(true);
+        }
+
+        // Original `session/prompt` remained unresolved: close and kill subprocess so a delayed
+        // `stopReason` response can NEVER leak into a subsequent turn.
+        let force_emit = {
+            let mut state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
+            let still_matches = state.active_turn_id.as_ref() == Some(expected_turn_id)
+                || state
+                    .pending_prompt
+                    .as_ref()
+                    .is_some_and(|(_, tid)| tid == expected_turn_id);
+            if still_matches {
+                state.closed = true;
+                state.active_turn_id = None;
+                state.pending_prompt = None;
+                true
+            } else {
+                false
+            }
+        };
+
+        if force_emit {
+            {
+                let mut stdin_guard = self.stdin.lock().await;
+                stdin_guard.take();
+            }
+            {
+                let mut child = self.child.lock().await;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+            let _ = self.events_tx.send(HarnessEvent::TurnCompleted {
+                turn_id: expected_turn_id.clone(),
+                status: TurnCompletionStatus::Interrupted,
+                summary: reason,
+                error_code: None,
+                quiet: false,
+                duration_ms: 0,
+            });
+        }
+        Ok(true)
+    }
+
+    async fn resolve_approval(
+        &self,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        feedback: Option<String>,
+    ) -> Result<(), HarnessError> {
+        let req_id = self
+            .pending_requests
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&approval_id));
+        let Some(id) = req_id else {
+            return Ok(());
+        };
+        let line = encode_acp_permission_response(&id, decision, feedback.as_deref())?;
+        self.write_line(&line).await
+    }
+
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn close(&self) -> Result<(), HarnessError> {
+        if let Ok(mut state) = self.turn_state.lock() {
+            state.closed = true;
+            state.active_turn_id = None;
+            state.pending_prompt = None;
+        }
+        self.cancel_settled.notify_waiters();
+        {
+            let mut guard = self.stdin.lock().await;
+            guard.take();
+        }
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        Ok(())
+    }
+}

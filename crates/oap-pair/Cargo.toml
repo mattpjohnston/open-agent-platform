@@ -1,0 +1,19 @@
+[package]
+name = "oap-pair"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "In-process post-quantum remote pairing service wrapping pair-core"
+
+[lints]
+workspace = true
+
+[dependencies]
+oap-domain.workspace = true
+pair-core = { path = "../../../../pair-transport/crates/pair-core" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "oap-domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure zero-I/O domain model, refinement IDs, and synchronous orchestrator for OAP v2"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+ts-rs.workspace = true

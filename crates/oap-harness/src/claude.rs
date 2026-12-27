@@ -1,0 +1,626 @@
+//! Claude Code (`claude --bare -p --input-format stream-json --output-format stream-json --verbose`)
+//! protocol framing and real stdio subprocess adapter.
+//!
+//! Enforces explicit `--permission-mode` on host-direct runs and `--strict-mcp-config` so
+//! untrusted repository `.mcp.json` files are never auto-trusted.
+
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use async_trait::async_trait;
+use oap_domain::{
+    ApprovalDecision, ApprovalId, HarnessKind, InteractionMode, RpcErrorCode, ToolStatus,
+    TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
+
+use crate::framing::LfLineReader;
+use crate::traits::{
+    Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
+    HarnessSessionConfig, SessionTurnState, TurnRequest, apply_canary_env,
+    clear_state_turn_if_match, mark_closed_and_take_turn, probe_binary, wait_exit_summary,
+};
+
+/// Explicit Claude permission mode passed via `--permission-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudePermissionMode {
+    /// Default interactive permission prompting.
+    Default,
+    /// Accept file edits while still mediating commands.
+    AcceptEdits,
+    /// Read-only planning mode.
+    Plan,
+    /// Only permitted inside isolated `VaultSandbox` containers (`--network none`).
+    BypassPermissionsSandboxOnly,
+}
+
+impl ClaudePermissionMode {
+    /// Returns the exact CLI flag value for `--permission-mode`.
+    pub const fn as_flag(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::Plan => "plan",
+            Self::BypassPermissionsSandboxOnly => "bypassPermissions",
+        }
+    }
+}
+
+/// Validated argument builder for `claude` headless streaming invocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeArgsConfig {
+    /// Execution trust boundary (prevents `bypassPermissions` on host-direct runs).
+    pub trust_mode: TrustMode,
+    /// Explicit permission mode.
+    pub permission_mode: ClaudePermissionMode,
+    /// Optional model override.
+    pub model: Option<String>,
+    /// Optional native session ID to resume.
+    pub resume_session_id: Option<String>,
+    /// Include partial streaming messages when true.
+    pub include_partial_messages: bool,
+}
+
+impl ClaudeArgsConfig {
+    /// Builds validated `claude` CLI arguments matching `SPIKE-DAY1-HARNESS-CONTRACT.md`.
+    pub fn build_args(&self) -> Result<Vec<String>, HarnessError> {
+        if self.trust_mode == TrustMode::NativeLocal
+            && self.permission_mode == ClaudePermissionMode::BypassPermissionsSandboxOnly
+        {
+            return Err(HarnessError::InvalidConfig(
+                "bypassPermissions is forbidden on NativeLocal host-direct runs",
+            ));
+        }
+
+        let mut args = vec![
+            "--bare".to_owned(),
+            "-p".to_owned(),
+            "--input-format".to_owned(),
+            "stream-json".to_owned(),
+            "--output-format".to_owned(),
+            "stream-json".to_owned(),
+            "--verbose".to_owned(),
+            "--strict-mcp-config".to_owned(),
+            "--permission-mode".to_owned(),
+            self.permission_mode.as_flag().to_owned(),
+        ];
+
+        if self.include_partial_messages {
+            args.push("--include-partial-messages".to_owned());
+        }
+        if let Some(ref model) = self.model
+            && !model.trim().is_empty()
+        {
+            args.push("--model".to_owned());
+            args.push(model.trim().to_owned());
+        }
+        if let Some(ref sid) = self.resume_session_id
+            && !sid.trim().is_empty()
+        {
+            args.push("--resume".to_owned());
+            args.push(sid.trim().to_owned());
+        }
+        Ok(args)
+    }
+}
+
+/// Encodes a single user prompt frame for `claude --input-format stream-json`.
+pub fn encode_claude_user_turn(prompt: &str) -> Result<String, HarnessError> {
+    let payload = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": prompt,
+        }
+    });
+    serde_json::to_string(&payload)
+        .map_err(|_| HarnessError::Protocol("failed to encode claude turn"))
+}
+
+/// Parses one LF-delimited NDJSON line emitted by `claude --output-format stream-json`.
+pub fn parse_claude_ndjson_line(
+    turn_id: &TurnId,
+    line: &str,
+) -> Result<Vec<HarnessEvent>, HarnessError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|_| HarnessError::Protocol("invalid claude JSON"))?;
+    let event_type = val
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or(HarnessError::Protocol("claude frame missing 'type'"))?;
+
+    match event_type {
+        "system" => {
+            let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
+            if subtype == "init" {
+                let session_id = val
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                return Ok(vec![HarnessEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    native_session_id: session_id,
+                }]);
+            }
+            Ok(Vec::new())
+        }
+        "stream_event" => Ok(parse_stream_event(turn_id, &val)),
+        "assistant" => Ok(parse_assistant_message(turn_id, &val)),
+        "user" => Ok(parse_tool_results_in_user_frame(turn_id, &val)),
+        "result" => Ok(vec![parse_result_frame(turn_id, &val)]),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn parse_stream_event(turn_id: &TurnId, val: &Value) -> Vec<HarnessEvent> {
+    let Some(ev) = val.get("event") else {
+        return Vec::new();
+    };
+    if ev.get("type").and_then(Value::as_str) != Some("content_block_delta") {
+        return Vec::new();
+    }
+    let Some(delta) = ev.get("delta") else {
+        return Vec::new();
+    };
+    let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
+    let (channel, text) = match delta_type {
+        "text_delta" => (
+            TurnDeltaChannel::Text,
+            delta.get("text").and_then(Value::as_str).unwrap_or(""),
+        ),
+        "thinking_delta" => (
+            TurnDeltaChannel::Reasoning,
+            delta.get("thinking").and_then(Value::as_str).unwrap_or(""),
+        ),
+        _ => return Vec::new(),
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let item_id = ev.get("index").and_then(Value::as_u64).map_or_else(
+        || format!("claude_{turn_id}"),
+        |idx| format!("claude_{turn_id}_{idx}"),
+    );
+
+    vec![HarnessEvent::AssistantDelta {
+        turn_id: turn_id.clone(),
+        item_id,
+        channel,
+        delta: text.to_owned(),
+    }]
+}
+
+fn parse_assistant_message(turn_id: &TurnId, val: &Value) -> Vec<HarnessEvent> {
+    let mut events = Vec::new();
+    let item_base = val
+        .get("uuid")
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("claude_msg_{turn_id}"), ToOwned::to_owned);
+
+    let Some(blocks) = val
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return events;
+    };
+
+    let mut text_parts = Vec::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(t) = block.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    text_parts.push(t);
+                }
+            }
+            Some("tool_use") => {
+                let tool_name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                let item_id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("{item_base}_tool_{idx}"), ToOwned::to_owned);
+                events.push(HarnessEvent::ToolCall {
+                    turn_id: turn_id.clone(),
+                    item_id,
+                    summary: format!("Invoke {tool_name}"),
+                    tool_name,
+                    arguments_redacted: None,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if !text_parts.is_empty() {
+        events.push(HarnessEvent::AssistantMessage {
+            turn_id: turn_id.clone(),
+            item_id: item_base,
+            content: text_parts.join("\n"),
+        });
+    }
+
+    events
+}
+
+fn parse_tool_results_in_user_frame(turn_id: &TurnId, val: &Value) -> Vec<HarnessEvent> {
+    let mut events = Vec::new();
+    let Some(blocks) = val
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+    else {
+        return events;
+    };
+    for (idx, block) in blocks.iter().enumerate() {
+        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+            let item_id = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("claude_res_{turn_id}_{idx}"), ToOwned::to_owned);
+            let is_error = block
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let preview = block
+                .get("content")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(240).collect());
+            events.push(HarnessEvent::ToolResult {
+                turn_id: turn_id.clone(),
+                item_id,
+                tool_name: "tool".to_owned(),
+                status: if is_error {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Succeeded
+                },
+                summary: if is_error {
+                    "Tool returned error".to_owned()
+                } else {
+                    "Tool succeeded".to_owned()
+                },
+                output_preview: preview,
+                duration_ms: 0,
+            });
+        }
+    }
+    events
+}
+
+fn parse_result_frame(turn_id: &TurnId, val: &Value) -> HarnessEvent {
+    let is_error = val
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
+    let denials = val
+        .get("permission_denials")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let status = if denials > 0 && is_error {
+        TurnCompletionStatus::Blocked
+    } else if is_error || subtype.starts_with("error") {
+        TurnCompletionStatus::Failed
+    } else {
+        TurnCompletionStatus::Succeeded
+    };
+    let summary = val
+        .get("result")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let duration_ms = val.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+
+    HarnessEvent::TurnCompleted {
+        turn_id: turn_id.clone(),
+        status,
+        summary,
+        error_code: None,
+        quiet: false,
+        duration_ms,
+    }
+}
+
+/// Claude Code BYO harness adapter spawning real stdio `stream-json` subprocesses.
+#[derive(Debug, Clone)]
+pub struct ClaudeHarness {
+    binary: String,
+}
+
+impl Default for ClaudeHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClaudeHarness {
+    /// Creates a new [`ClaudeHarness`] targeting the `"claude"` CLI on `PATH`.
+    pub fn new() -> Self {
+        Self {
+            binary: "claude".to_owned(),
+        }
+    }
+
+    /// Creates a [`ClaudeHarness`] targeting a custom executable path (for offline script tests).
+    pub fn with_binary(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+        }
+    }
+
+    /// Computes validated CLI arguments for a session config.
+    pub fn args_for_session(cfg: &HarnessSessionConfig) -> Result<Vec<String>, HarnessError> {
+        let permission_mode = match cfg.interaction_mode {
+            InteractionMode::Plan => ClaudePermissionMode::Plan,
+            InteractionMode::Build => ClaudePermissionMode::AcceptEdits,
+        };
+        let args_cfg = ClaudeArgsConfig {
+            trust_mode: cfg.trust_mode,
+            permission_mode,
+            model: cfg.model.clone(),
+            resume_session_id: cfg.native_session_id.clone(),
+            include_partial_messages: true,
+        };
+        args_cfg.build_args()
+    }
+}
+
+struct ClaudeSession {
+    stdin: AsyncMutex<Option<ChildStdin>>,
+    child: Arc<AsyncMutex<Child>>,
+    turn_state: Arc<StdMutex<SessionTurnState>>,
+    native_session_id: Arc<StdMutex<Option<String>>>,
+    interaction_mode: InteractionMode,
+    events_tx: broadcast::Sender<HarnessEvent>,
+}
+
+impl std::fmt::Debug for ClaudeSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeSession")
+            .field("interaction_mode", &self.interaction_mode)
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Harness for ClaudeHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Claude
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessCapabilities {
+            supports_steer: false,
+            supports_resume: true,
+            supports_fork: true,
+            supports_permission_mediation: true,
+            supports_plan_mode: true,
+        }
+    }
+
+    async fn detect(&self) -> HarnessProbe {
+        probe_binary(HarnessKind::Claude, &self.binary, self.capabilities())
+    }
+
+    async fn start(
+        &self,
+        cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let args = Self::args_for_session(&cfg)?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&args)
+            .current_dir(&cfg.workspace_path)
+            .env_remove("OAP_AUTH_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        apply_canary_env(&mut cmd, cfg.canary_token.as_deref());
+
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HarnessError::Unavailable("claude CLI not found on PATH")
+            } else {
+                HarnessError::Io(err)
+            }
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or(HarnessError::Protocol("failed to capture claude stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(HarnessError::Protocol("failed to capture claude stdout"))?;
+
+        let (events_tx, _) = broadcast::channel(1024);
+        let child_arc = Arc::new(AsyncMutex::new(child));
+        let turn_state = Arc::new(StdMutex::new(SessionTurnState::default()));
+        let native_session_id = Arc::new(StdMutex::new(cfg.native_session_id));
+
+        let reader_child = Arc::clone(&child_arc);
+        let reader_state = Arc::clone(&turn_state);
+        let reader_native = Arc::clone(&native_session_id);
+        let reader_tx = events_tx.clone();
+        tokio::spawn(async move {
+            let mut reader = LfLineReader::new(BufReader::new(stdout));
+            let read_err = loop {
+                match reader.next_line().await {
+                    Ok(Some(line)) => {
+                        let turn_opt = reader_state
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.active_turn_id.clone());
+                        let Some(turn_id) = turn_opt else {
+                            continue;
+                        };
+                        if let Ok(events) = parse_claude_ndjson_line(&turn_id, &line) {
+                            for ev in events {
+                                if let HarnessEvent::TurnStarted {
+                                    native_session_id: Some(ref sid),
+                                    ..
+                                } = ev
+                                    && let Ok(mut g) = reader_native.lock()
+                                {
+                                    *g = Some(sid.clone());
+                                }
+                                if matches!(ev, HarnessEvent::TurnCompleted { .. }) {
+                                    clear_state_turn_if_match(&reader_state, &turn_id);
+                                }
+                                let _ = reader_tx.send(ev);
+                            }
+                        }
+                    }
+                    Ok(None) => break None,
+                    Err(err) => break Some(err.to_string()),
+                }
+            };
+
+            if let Some(turn_id) = mark_closed_and_take_turn(&reader_state) {
+                let summary = wait_exit_summary(&reader_child, "claude", read_err.as_deref()).await;
+                let _ = reader_tx.send(HarnessEvent::TurnCompleted {
+                    turn_id,
+                    status: TurnCompletionStatus::Failed,
+                    summary: Some(summary),
+                    error_code: Some(RpcErrorCode::InternalError),
+                    quiet: false,
+                    duration_ms: 0,
+                });
+            }
+        });
+
+        Ok(Box::new(ClaudeSession {
+            stdin: AsyncMutex::new(Some(stdin)),
+            child: child_arc,
+            turn_state,
+            native_session_id,
+            interaction_mode: cfg.interaction_mode,
+            events_tx,
+        }))
+    }
+}
+
+#[async_trait]
+impl HarnessSession for ClaudeSession {
+    fn native_session_id(&self) -> Option<String> {
+        self.native_session_id.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.turn_state.lock().map_or(true, |g| g.closed)
+    }
+
+    fn interaction_mode(&self) -> InteractionMode {
+        self.interaction_mode
+    }
+
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let line = encode_claude_user_turn(&req.prompt)?;
+        let mut stdin_guard = self.stdin.lock().await;
+        {
+            let mut state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
+            if state.closed {
+                return Err(HarnessError::Closed);
+            }
+            state.active_turn_id = Some(req.turn_id.clone());
+        }
+        let Some(stdin) = stdin_guard.as_mut() else {
+            clear_state_turn_if_match(&self.turn_state, &req.turn_id);
+            return Err(HarnessError::Closed);
+        };
+        if let Err(err) = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await
+        }
+        .await
+        {
+            clear_state_turn_if_match(&self.turn_state, &req.turn_id);
+            return Err(HarnessError::Io(err));
+        }
+        Ok(())
+    }
+
+    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
+        Err(HarnessError::Unsupported(
+            "claude stream-json does not support live mid-turn steer",
+        ))
+    }
+
+    async fn interrupt(
+        &self,
+        expected_turn_id: &TurnId,
+        reason: Option<String>,
+    ) -> Result<bool, HarnessError> {
+        let matched = {
+            let _stdin_guard = self.stdin.lock().await;
+            let mut state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
+            if state.active_turn_id.as_ref() == Some(expected_turn_id) {
+                state.closed = true;
+                state.active_turn_id.take()
+            } else {
+                None
+            }
+        };
+        let Some(tid) = matched else {
+            return Ok(false);
+        };
+        {
+            let mut child = self.child.lock().await;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        let _ = self.events_tx.send(HarnessEvent::TurnCompleted {
+            turn_id: tid,
+            status: TurnCompletionStatus::Interrupted,
+            summary: reason.or_else(|| Some("Claude subprocess interrupted".to_owned())),
+            error_code: None,
+            quiet: false,
+            duration_ms: 0,
+        });
+        Ok(true)
+    }
+
+    async fn resolve_approval(
+        &self,
+        _approval_id: ApprovalId,
+        _decision: ApprovalDecision,
+        _feedback: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn close(&self) -> Result<(), HarnessError> {
+        let _ = mark_closed_and_take_turn(&self.turn_state);
+        {
+            let mut stdin_guard = self.stdin.lock().await;
+            stdin_guard.take();
+        }
+        let mut child = self.child.lock().await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        Ok(())
+    }
+}

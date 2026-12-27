@@ -1,0 +1,36 @@
+[package]
+name = "oap-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Axum HTTP/WebSocket control plane, single-encode fan-out hub, multi-lane EffectWorker, and static cockpit server"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+data-encoding.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+oap-domain.workspace = true
+oap-harness.workspace = true
+oap-pair.workspace = true
+oap-protocol.workspace = true
+oap-pty.workspace = true
+oap-store.workspace = true
+oap-worktree.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+http.workspace = true
+tempfile.workspace = true
+tokio-tungstenite.workspace = true

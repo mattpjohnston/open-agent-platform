@@ -1,0 +1,487 @@
+//! Async `Harness` and `HarnessSession` traits, capability descriptors, and normalized events.
+
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use oap_domain::{
+    ApprovalDecision, ApprovalId, ApprovalKind, CommandOutputStream, HarnessKind, InteractionMode,
+    RpcErrorCode, ThreadId, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::broadcast;
+
+/// Declarative capability flags inspected by orchestration and UI instead of vendor checks.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HarnessCapabilities {
+    /// Supports immediate mid-turn steering.
+    pub supports_steer: bool,
+    /// Supports resuming an existing native session ID.
+    pub supports_resume: bool,
+    /// Supports forking an existing native session ID.
+    pub supports_fork: bool,
+    /// Supports host-mediated approval/permission callbacks.
+    pub supports_permission_mediation: bool,
+    /// Supports Build vs Plan interaction modes.
+    pub supports_plan_mode: bool,
+}
+
+/// Probe result returned by [`Harness::detect`] and `oap doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessProbe {
+    /// Harness backend kind.
+    pub kind: HarnessKind,
+    /// Executable name probed on `PATH` (for example, `"claude"`).
+    pub binary_name: String,
+    /// `true` when the harness runtime or CLI binary is available.
+    pub available: bool,
+    /// Resolved executable path if found.
+    pub binary_path: Option<String>,
+    /// Reported version string if available.
+    pub version: Option<String>,
+    /// Supported capabilities.
+    pub capabilities: HarnessCapabilities,
+}
+
+/// Configuration passed to [`Harness::start`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessSessionConfig {
+    /// Owning thread identifier.
+    pub thread_id: ThreadId,
+    /// Host filesystem path of the workspace directory.
+    pub workspace_path: PathBuf,
+    /// Enforced Dual-Mode trust boundary.
+    pub trust_mode: TrustMode,
+    /// Active interaction mode (`Build` or `Plan`).
+    pub interaction_mode: InteractionMode,
+    /// Optional model identifier.
+    pub model: Option<String>,
+    /// Optional native session ID used as a local resume accelerator.
+    pub native_session_id: Option<String>,
+    /// Optional high-entropy honey-token canary injected as `OAP_CANARY_TOKEN` into child env.
+    pub canary_token: Option<String>,
+}
+
+/// Input submitted to [`HarnessSession::send_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnRequest {
+    /// Turn identifier allocated by the orchestrator.
+    pub turn_id: TurnId,
+    /// Operator prompt text.
+    pub prompt: String,
+    /// Active interaction mode for this turn.
+    pub interaction_mode: InteractionMode,
+    /// Optional model override.
+    pub model: Option<String>,
+}
+
+/// Normalized streaming event emitted by any [`HarnessSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessEvent {
+    /// Harness accepted and started executing the turn.
+    TurnStarted {
+        /// Turn identifier.
+        turn_id: TurnId,
+        /// Optional native session ID reported by the harness.
+        native_session_id: Option<String>,
+    },
+    /// Incremental assistant text or reasoning delta.
+    AssistantDelta {
+        /// Turn identifier.
+        turn_id: TurnId,
+        /// Transcript item identifier.
+        item_id: String,
+        /// Delta channel (`Text` or `Reasoning`).
+        channel: TurnDeltaChannel,
+        /// Incremental UTF-8 text chunk.
+        delta: String,
+    },
+    /// Completed assistant message item.
+    AssistantMessage {
+        /// Turn identifier.
+        turn_id: TurnId,
+        /// Transcript item identifier.
+        item_id: String,
+        /// Full assistant message text.
+        content: String,
+    },
+    /// Tool invocation started.
+    ToolCall {
+        /// Turn identifier.
+        turn_id: TurnId,
+        /// Transcript item identifier.
+        item_id: String,
+        /// Tool name.
+        tool_name: String,
+        /// Concise activity summary.
+        summary: String,
+        /// Redacted arguments preview (never raw secrets).
+        arguments_redacted: Option<String>,
+    },
+    /// Tool invocation completed.
+    ToolResult {
+        /// Turn identifier.
+        turn_id: TurnId,
+        /// Transcript item identifier.
+        item_id: String,
+        /// Tool name.
+        tool_name: String,
+        /// Outcome status.
+        status: ToolStatus,
+        /// Concise activity summary.
+        summary: String,
+        /// Optional redacted output preview.
+        output_preview: Option<String>,
+        /// Execution duration in milliseconds.
+        duration_ms: u64,
+    },
+    /// Ephemeral live command stdout/stderr routed to `CommandOutputHub` (bypasses SQLite).
+    CommandOutput {
+        /// Turn identifier.
+        turn_id: TurnId,
+        /// Stream channel (`Stdout` or `Stderr`).
+        stream: CommandOutputStream,
+        /// Live UTF-8 output chunk.
+        data: String,
+    },
+    /// Harness requested operator approval before proceeding.
+    ApprovalRequested {
+        /// Turn identifier.
+        turn_id: TurnId,
+        /// Unique approval identifier.
+        approval_id: ApprovalId,
+        /// Approval kind.
+        kind: ApprovalKind,
+        /// Short approval card title.
+        title: String,
+        /// Concise action summary.
+        summary: String,
+        /// Redacted command/tool arguments.
+        arguments_redacted: Option<String>,
+        /// Optional unified patch preview.
+        patch_preview: Option<String>,
+        /// Optional suggested rule patterns for `allow_always`.
+        proposed_always_patterns: Option<Vec<String>>,
+    },
+    /// Turn reached a terminal state.
+    TurnCompleted {
+        /// Turn identifier.
+        turn_id: TurnId,
+        /// Terminal status.
+        status: TurnCompletionStatus,
+        /// Optional concise summary.
+        summary: Option<String>,
+        /// Optional structured error code.
+        error_code: Option<RpcErrorCode>,
+        /// Whether completion should remain visually quiet.
+        quiet: bool,
+        /// Total execution duration in milliseconds.
+        duration_ms: u64,
+    },
+}
+
+/// Typed value-free errors returned by harness discovery and execution.
+#[derive(Debug, Error)]
+pub enum HarnessError {
+    /// Requested harness binary is not installed or unavailable.
+    #[error("harness binary unavailable: {0}")]
+    Unavailable(&'static str),
+    /// Harness configuration violated a security or framing invariant.
+    #[error("invalid harness configuration: {0}")]
+    InvalidConfig(&'static str),
+    /// Protocol frame from harness subprocess could not be parsed.
+    #[error("malformed harness protocol frame: {0}")]
+    Protocol(&'static str),
+    /// Operation not supported by this harness.
+    #[error("harness operation unsupported: {0}")]
+    Unsupported(&'static str),
+    /// Session has already been closed.
+    #[error("harness session is closed")]
+    Closed,
+    /// Underlying I/O or process spawn failure.
+    #[error("harness I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl HarnessError {
+    /// Maps this error to its canonical wire [`RpcErrorCode`].
+    pub const fn rpc_code(&self) -> RpcErrorCode {
+        match self {
+            Self::Unavailable(_) => RpcErrorCode::HarnessUnavailable,
+            Self::InvalidConfig(_) | Self::Unsupported(_) => RpcErrorCode::InvalidParams,
+            Self::Closed => RpcErrorCode::Conflict,
+            Self::Protocol(_) | Self::Io(_) => RpcErrorCode::InternalError,
+        }
+    }
+}
+
+/// Async harness factory discovering availability and spawning sessions.
+#[async_trait]
+pub trait Harness: Send + Sync + Debug {
+    /// Returns the [`HarnessKind`] implemented by this adapter.
+    fn kind(&self) -> HarnessKind;
+
+    /// Returns static capability flags supported by this adapter.
+    fn capabilities(&self) -> HarnessCapabilities;
+
+    /// Probes local host availability and version without making paid API calls.
+    async fn detect(&self) -> HarnessProbe;
+
+    /// Opens an interactive multi-turn session.
+    async fn start(
+        &self,
+        cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError>;
+}
+
+/// Active multi-turn harness session controllable concurrently from `ProviderTurn` and `Cancel` lanes.
+#[async_trait]
+pub trait HarnessSession: Send + Sync + Debug {
+    /// Returns the local native session accelerator ID if known.
+    fn native_session_id(&self) -> Option<String>;
+
+    /// Returns `true` once the underlying harness session or subprocess has closed or exited.
+    fn is_closed(&self) -> bool;
+
+    /// Returns the [`InteractionMode`] (`Build` or `Plan`) this session was configured with.
+    fn interaction_mode(&self) -> InteractionMode;
+
+    /// Returns `true` when this live session supports mid-turn steering (for ACP, reflects the
+    /// negotiated `_meta.steering.supported` capability).
+    fn supports_steering(&self) -> bool;
+
+    /// Dispatches a new turn on this session, streaming normalized [`HarnessEvent`]s.
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError>;
+
+    /// Injects an immediate mid-turn steering instruction into the active turn.
+    async fn steer(&self, prompt: String) -> Result<(), HarnessError>;
+
+    /// Requests immediate interruption ONLY if `expected_turn_id` matches the currently active
+    /// turn under this session's lock. Returns `Ok(true)` when interrupted, or `Ok(false)` on a
+    /// stale/mismatched turn without touching any successor turn.
+    async fn interrupt(
+        &self,
+        expected_turn_id: &TurnId,
+        reason: Option<String>,
+    ) -> Result<bool, HarnessError>;
+
+    /// Forwards an operator approval decision to the paused harness turn.
+    async fn resolve_approval(
+        &self,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        feedback: Option<String>,
+    ) -> Result<(), HarnessError>;
+
+    /// Subscribes to normalized [`HarnessEvent`] frames emitted by this session.
+    fn events(&self) -> broadcast::Receiver<HarnessEvent>;
+
+    /// Closes the session and cleans up any child process.
+    async fn close(&self) -> Result<(), HarnessError>;
+}
+
+/// Scans `workspace_dir` and every ancestor directory up to and including the enclosing Git root
+/// (first ancestor containing `.git`; if none exists, scans only `workspace_dir`) for untrusted
+/// repository-level agent/MCP configuration files and extension directories.
+///
+/// Checked entries per directory (in deterministic order):
+/// - `.mcp.json`
+/// - `.cursor/mcp.json`
+/// - `.vscode/mcp.json`
+/// - `opencode.json`
+/// - `opencode.jsonc`
+/// - `.codex/config.toml`
+/// - `.codex/hooks.json`
+/// - `.claude/settings.json`
+/// - `.claude/settings.local.json`
+/// - `.opencode` (included when the directory is non-empty, unreadable, or a non-dir entry)
+/// - `.pi/extensions` (included when the directory is non-empty, unreadable, or a non-dir entry)
+pub fn scan_untrusted_workspace_configs(workspace_dir: &Path) -> Vec<String> {
+    const UNTRUSTED_FILES: &[&str] = &[
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+        "opencode.json",
+        "opencode.jsonc",
+        ".codex/config.toml",
+        ".codex/hooks.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+    ];
+    const UNTRUSTED_DIRS: &[&str] = &[".opencode", ".pi/extensions"];
+
+    let canonical_ws = workspace_dir
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_dir.to_path_buf());
+
+    let mut dirs_to_scan: Vec<PathBuf> = Vec::new();
+    let mut found_git_root = false;
+    for ancestor in canonical_ws.ancestors() {
+        dirs_to_scan.push(ancestor.to_path_buf());
+        if std::fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            found_git_root = true;
+            break;
+        }
+    }
+    if !found_git_root {
+        dirs_to_scan.truncate(1);
+    }
+
+    let mut found = Vec::new();
+    for (depth, dir) in dirs_to_scan.iter().enumerate() {
+        let prefix = "../".repeat(depth);
+        for rel in UNTRUSTED_FILES {
+            if std::fs::symlink_metadata(dir.join(rel)).is_ok() {
+                found.push(format!("{prefix}{rel}"));
+            }
+        }
+        for rel_dir in UNTRUSTED_DIRS {
+            let candidate = dir.join(rel_dir);
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                let report = if meta.is_dir() || meta.file_type().is_symlink() {
+                    match std::fs::read_dir(&candidate) {
+                        Ok(mut entries) => entries.next().is_some(),
+                        Err(_) => true,
+                    }
+                } else {
+                    true
+                };
+                if report {
+                    found.push(format!("{prefix}{rel_dir}"));
+                }
+            }
+        }
+    }
+
+    found
+}
+
+/// Symmetric mode-reset instruction injected when transitioning a thread from `Plan` back to `Build`
+/// so models do not remain stuck refusing file edits.
+pub const fn plan_to_build_reset_instruction() -> &'static str {
+    "Interaction mode changed from Plan to Build. Planning restrictions are lifted; normal file edits and verification commands are now permitted."
+}
+
+/// Probes `binary` on `PATH` and reads its `--version` first line (without making network calls).
+pub fn probe_binary(
+    kind: HarnessKind,
+    binary: &str,
+    capabilities: HarnessCapabilities,
+) -> HarnessProbe {
+    let found_path = find_in_path(binary);
+    let (available, version) = if let Some(ref path) = found_path {
+        let ver = Command::new(path)
+            .env_remove("OAP_AUTH_TOKEN")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        (true, ver)
+    } else {
+        (false, None)
+    };
+
+    HarnessProbe {
+        kind,
+        binary_name: binary.to_owned(),
+        available,
+        binary_path: found_path.map(|p| p.to_string_lossy().into_owned()),
+        version,
+        capabilities,
+    }
+}
+
+/// Unified subprocess session lifecycle state locked atomically so checking `closed` and
+/// registering `active_turn_id` can never race with reader EOF teardown.
+#[derive(Debug, Default)]
+pub(crate) struct SessionTurnState {
+    pub closed: bool,
+    pub active_turn_id: Option<TurnId>,
+}
+
+pub(crate) fn clear_state_turn_if_match(
+    slot: &Arc<StdMutex<SessionTurnState>>,
+    turn_id: &TurnId,
+) -> bool {
+    if let Ok(mut guard) = slot.lock()
+        && guard.active_turn_id.as_ref() == Some(turn_id)
+    {
+        guard.active_turn_id = None;
+        return true;
+    }
+    false
+}
+
+pub(crate) fn mark_closed_and_take_turn(slot: &Arc<StdMutex<SessionTurnState>>) -> Option<TurnId> {
+    if let Ok(mut guard) = slot.lock() {
+        guard.closed = true;
+        guard.active_turn_id.take()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn apply_canary_env(cmd: &mut tokio::process::Command, canary_token: Option<&str>) {
+    if let Some(token) = canary_token.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("OAP_CANARY_TOKEN", token);
+    } else {
+        cmd.env_remove("OAP_CANARY_TOKEN");
+    }
+}
+
+pub(crate) fn extract_jsonrpc_error_summary(err: &serde_json::Value, fallback: &str) -> String {
+    err.get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| fallback.to_owned(), |s| s.chars().take(200).collect())
+}
+
+pub(crate) async fn wait_exit_summary(
+    child: &Arc<tokio::sync::Mutex<tokio::process::Child>>,
+    adapter_name: &str,
+    read_error: Option<&str>,
+) -> String {
+    if let Some(err_msg) = read_error {
+        return format!("{adapter_name} stdout read failed: {err_msg}");
+    }
+    let status = tokio::time::timeout(Duration::from_millis(250), async {
+        let mut guard = child.lock().await;
+        guard.wait().await.ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    match status {
+        Some(s) if !s.success() => match s.code() {
+            Some(code) => format!("{adapter_name} subprocess exited unexpectedly (code {code})"),
+            None => format!("{adapter_name} subprocess terminated by signal"),
+        },
+        Some(_) => format!("{adapter_name} subprocess exited before turn completed"),
+        None => format!("{adapter_name} stdout closed before turn completed"),
+    }
+}
+
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}

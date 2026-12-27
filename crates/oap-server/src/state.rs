@@ -1,0 +1,629 @@
+//! Shared server state coordinating durable SQLite WAL storage, receipt-first idempotency,
+//! commit-ordered broadcast publication, active harness sessions, PTYs, and outbox lanes.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use data_encoding::HEXLOWER;
+use oap_domain::{
+    CommandId, Decision, DecisionReceipt, DomainCommand, DomainError, DomainEvent, EventEnvelope,
+    EventLogId, HarnessKind, OutboxLane, PriorityClass, RpcErrorCode, ThreadId, TurnId,
+};
+use oap_harness::{HarnessRegistry, HarnessSession};
+use oap_pair::OapPairingService;
+use oap_pty::{CommandOutputHub, PtyManager};
+use oap_store::{
+    CommandReceiptStatus, CommitOutcome, CommitRequest, EventSink, SqliteEventStore, StoreError,
+};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, watch};
+
+use crate::ServerError;
+use crate::config::ServerConfig;
+use crate::hub::BroadcastHub;
+use crate::security::SecretBackstop;
+
+/// Cached active harness session keyed by `ThreadId`, carrying its [`HarnessKind`] (for
+/// automatic replacement on harness switch), its per-session honey-token canary, and its
+/// currently executing [`TurnId`] (for exact turn-specific cancellation matching).
+#[derive(Clone)]
+pub struct ActiveHarnessEntry {
+    /// Harness backend kind backing `session`.
+    pub harness: HarnessKind,
+    /// Active multi-turn harness session handle.
+    pub session: Arc<dyn HarnessSession>,
+    /// Per-session random honey-token canary (`oap_canary_<32hex>`).
+    pub canary: String,
+    /// Turn identifier currently executing on `session`, if any.
+    pub active_turn_id: Option<TurnId>,
+}
+
+impl std::fmt::Debug for ActiveHarnessEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveHarnessEntry")
+            .field("harness", &self.harness)
+            .field("active_turn_id", &self.active_turn_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Shared control-plane state held behind `Arc<AppState>`.
+pub struct AppState {
+    /// Validated server configuration.
+    pub config: ServerConfig,
+    /// Actual live bound socket address (exact port even when configured with port `0`).
+    pub bound_addr: SocketAddr,
+    /// Semver package version string.
+    pub version: String,
+    /// Immutable active event log epoch ID.
+    pub event_log_id: EventLogId,
+    /// Bundled SQLite WAL + FTS5 event sink (brief sync locks only, never held across `.await`).
+    pub store: Mutex<SqliteEventStore>,
+    /// Single-encode WebSocket broadcast fan-out hub.
+    pub hub: Arc<BroadcastHub>,
+    /// Interactive `portable-pty` session manager.
+    pub pty_manager: Arc<PtyManager>,
+    /// Ephemeral live command stdout/stderr broadcast hub (bypasses SQLite).
+    pub command_output_hub: Arc<CommandOutputHub>,
+    /// Harness adapter registry (`mock`, `claude`, `codex`, `pi`, `acp`).
+    pub harnesses: Arc<HarnessRegistry>,
+    /// Active multi-turn harness sessions keyed by `ThreadId`.
+    pub active_sessions: Mutex<HashMap<ThreadId, ActiveHarnessEntry>>,
+    /// Active/most-recent per-thread honey-token canary used for streaming and `diff.get` scanning.
+    pub thread_canaries: Mutex<HashMap<ThreadId, String>>,
+    /// Optional per-thread execution priority override (defaults to [`PriorityClass::Craft`]).
+    pub thread_priorities: Mutex<HashMap<ThreadId, PriorityClass>>,
+    /// Optional in-process post-quantum pairing service (`oap-pair`).
+    pub pairing: Option<Mutex<OapPairingService>>,
+    /// Linear-time secret scanner and canary guard.
+    pub secret_backstop: SecretBackstop,
+    /// High-priority wakeup signal for the `Cancel` outbox lane.
+    pub cancel_notify: Arc<Notify>,
+    /// Wakeup signal for the `ProviderTurn` outbox lane.
+    pub provider_notify: Arc<Notify>,
+    /// Wakeup signal for the `Checkpoint` outbox lane.
+    pub checkpoint_notify: Arc<Notify>,
+    /// Deterministic one-shot fault injection flag for workspace commit rollback tests.
+    fail_next_workspace_commit: AtomicBool,
+    /// Deterministic one-shot fault injection flag for workspace ownership verification tests.
+    fail_next_workspace_ownership_check: AtomicBool,
+    /// Deterministic one-shot fault injection flag for WebSocket subscribe SQLite failure tests.
+    fail_next_subscribe_load: AtomicBool,
+    /// Deterministic one-shot fault injection flag for `git.commit` intermediate checkpoint tests.
+    fail_next_git_commit_intermediate: AtomicBool,
+    /// Deterministic one-shot fault injection flag for `fail_reservation` double-fault tests.
+    fail_next_reservation_fail: AtomicBool,
+    /// Async mutex serializing `workspace.create` provisioning, commit, ownership verification,
+    /// and rollback so concurrent callers can never race rollback against a winning commit.
+    pub(crate) workspace_provision_mu: tokio::sync::Mutex<()>,
+    /// Shutdown signal observed by active WebSocket session tasks so they release `Arc<AppState>`.
+    ws_shutdown_tx: watch::Sender<bool>,
+    /// Active WebSocket handler task count for clean shutdown drain.
+    active_ws_tasks: AtomicUsize,
+    /// Notified whenever `active_ws_tasks` transitions to zero.
+    ws_drained_notify: Notify,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("version", &self.version)
+            .field("event_log_id", &self.event_log_id)
+            .field("bound_addr", &self.bound_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppState {
+    /// Constructs a new [`AppState`] from a validated [`ServerConfig`].
+    pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
+        let bound_addr = config.listen_addr;
+        Self::new_with_bound_addr(config, bound_addr)
+    }
+
+    /// Constructs a new [`AppState`] bound to a live [`SocketAddr`], opening file-backed SQLite
+    /// via [`SqliteEventStore::open_exclusive`] so two live servers can never share one database.
+    pub fn new_with_bound_addr(
+        config: ServerConfig,
+        bound_addr: SocketAddr,
+    ) -> Result<Self, ServerError> {
+        let store = match config.db_path {
+            Some(ref path) => SqliteEventStore::open_exclusive(path)?,
+            None => SqliteEventStore::open_in_memory()?,
+        };
+        let event_log_id = store.event_log_id().clone();
+
+        let pairing = if let Some(ref state_dir) = config.pair_state_dir {
+            let service = match config.pair_policy_path.as_deref() {
+                Some(policy_path) => OapPairingService::open(state_dir, Some(policy_path))?,
+                None => OapPairingService::open_with_default_policy(state_dir)?,
+            };
+            Some(Mutex::new(service))
+        } else {
+            None
+        };
+
+        let harnesses = Arc::new(config.harness_registry.clone().unwrap_or_else(|| {
+            HarnessRegistry::with_mock_config(config.mock_harness_config.clone())
+        }));
+        let hub = Arc::new(BroadcastHub::new(config.per_client_queue_capacity));
+        let (ws_shutdown_tx, _) = watch::channel(false);
+
+        Ok(Self {
+            config,
+            bound_addr,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            event_log_id,
+            store: Mutex::new(store),
+            hub,
+            pty_manager: Arc::new(PtyManager::new()),
+            command_output_hub: Arc::new(CommandOutputHub::default()),
+            harnesses,
+            active_sessions: Mutex::new(HashMap::new()),
+            thread_canaries: Mutex::new(HashMap::new()),
+            thread_priorities: Mutex::new(HashMap::new()),
+            pairing,
+            secret_backstop: SecretBackstop::new(),
+            cancel_notify: Arc::new(Notify::new()),
+            provider_notify: Arc::new(Notify::new()),
+            checkpoint_notify: Arc::new(Notify::new()),
+            fail_next_workspace_commit: AtomicBool::new(false),
+            fail_next_workspace_ownership_check: AtomicBool::new(false),
+            fail_next_subscribe_load: AtomicBool::new(false),
+            fail_next_git_commit_intermediate: AtomicBool::new(false),
+            fail_next_reservation_fail: AtomicBool::new(false),
+            workspace_provision_mu: tokio::sync::Mutex::new(()),
+            ws_shutdown_tx,
+            active_ws_tasks: AtomicUsize::new(0),
+            ws_drained_notify: Notify::new(),
+        })
+    }
+
+    /// Returns the current wall-clock Unix timestamp in milliseconds.
+    pub fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// Returns the latest committed event sequence number.
+    pub fn latest_seq(&self) -> Result<u64, StoreError> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| StoreError::InvalidState("store lock poisoned"))?;
+        guard.latest_seq()
+    }
+
+    /// Sets the execution priority class (`Craft` or `Chore`) for `thread_id`.
+    pub fn set_thread_priority(&self, thread_id: ThreadId, priority: PriorityClass) {
+        if let Ok(mut guard) = self.thread_priorities.lock() {
+            guard.insert(thread_id, priority);
+        }
+    }
+
+    /// Returns the execution priority class for `thread_id` (defaults to [`PriorityClass::Craft`]).
+    pub fn thread_priority(&self, thread_id: &ThreadId) -> PriorityClass {
+        self.thread_priorities
+            .lock()
+            .ok()
+            .and_then(|g| g.get(thread_id).copied())
+            .unwrap_or(PriorityClass::Craft)
+    }
+
+    /// Records the active session honey-token canary for `thread_id`.
+    pub fn set_thread_canary(&self, thread_id: ThreadId, canary: String) {
+        if let Ok(mut guard) = self.thread_canaries.lock() {
+            guard.insert(thread_id, canary);
+        }
+    }
+
+    /// Returns the active or most recent session honey-token canary for `thread_id`, if any.
+    pub fn thread_canary(&self, thread_id: &ThreadId) -> Option<String> {
+        self.thread_canaries
+            .lock()
+            .ok()
+            .and_then(|g| g.get(thread_id).cloned())
+    }
+
+    /// Returns all active and recent session honey-token canaries across threads (deduplicated).
+    pub fn all_active_canaries(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(guard) = self.thread_canaries.lock() {
+            for canary in guard.values() {
+                if !canary.is_empty() && !out.contains(canary) {
+                    out.push(canary.clone());
+                }
+            }
+        }
+        if let Ok(guard) = self.active_sessions.lock() {
+            for entry in guard.values() {
+                if !entry.canary.is_empty() && !out.contains(&entry.canary) {
+                    out.push(entry.canary.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Arms a one-shot simulated SQLite commit failure for `workspace.create` rollback testing.
+    pub fn inject_workspace_commit_failure_once(&self) {
+        self.fail_next_workspace_commit
+            .store(true, Ordering::Release);
+    }
+
+    /// Consumes the one-shot workspace commit fault flag.
+    pub(crate) fn take_workspace_commit_failure(&self) -> bool {
+        self.fail_next_workspace_commit
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Arms a one-shot simulated SQLite read failure during workspace ownership verification.
+    pub fn inject_workspace_ownership_check_failure_once(&self) {
+        self.fail_next_workspace_ownership_check
+            .store(true, Ordering::Release);
+    }
+
+    /// Consumes the one-shot workspace ownership verification fault flag.
+    pub(crate) fn take_workspace_ownership_check_failure(&self) -> bool {
+        self.fail_next_workspace_ownership_check
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Arms a one-shot simulated SQLite read failure during WebSocket `subscribe` replay/snapshot.
+    pub fn inject_subscribe_load_failure_once(&self) {
+        self.fail_next_subscribe_load.store(true, Ordering::Release);
+    }
+
+    /// Consumes the one-shot subscribe load fault flag.
+    pub(crate) fn take_subscribe_load_failure(&self) -> bool {
+        self.fail_next_subscribe_load.swap(false, Ordering::AcqRel)
+    }
+
+    /// Arms a one-shot simulated SQLite failure when persisting `git.commit` `intermediate_json`.
+    pub fn inject_git_commit_intermediate_failure_once(&self) {
+        self.fail_next_git_commit_intermediate
+            .store(true, Ordering::Release);
+    }
+
+    /// Consumes the one-shot `git.commit` intermediate persistence fault flag.
+    pub(crate) fn take_git_commit_intermediate_failure(&self) -> bool {
+        self.fail_next_git_commit_intermediate
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Arms a one-shot simulated SQLite failure inside `fail_reservation` (double-fault testing).
+    pub fn inject_reservation_fail_failure_once(&self) {
+        self.fail_next_reservation_fail
+            .store(true, Ordering::Release);
+    }
+
+    /// Consumes the one-shot `fail_reservation` fault flag.
+    pub(crate) fn take_reservation_fail_failure(&self) -> bool {
+        self.fail_next_reservation_fail
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Subscribes to server shutdown notifications for active WebSocket sessions.
+    pub(crate) fn subscribe_ws_shutdown(&self) -> watch::Receiver<bool> {
+        self.ws_shutdown_tx.subscribe()
+    }
+
+    /// Increments the active WebSocket task count.
+    pub(crate) fn inc_ws_task(&self) {
+        self.active_ws_tasks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Decrements the active WebSocket task count and wakes shutdown waiters once zero.
+    pub(crate) fn dec_ws_task(&self) {
+        if self.active_ws_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.ws_drained_notify.notify_waiters();
+        }
+    }
+
+    /// Signals all WebSocket tasks to close and drains registered broadcast subscribers.
+    pub(crate) fn signal_ws_shutdown(&self) {
+        let _ = self.ws_shutdown_tx.send(true);
+        self.hub.close_all();
+    }
+
+    /// Waits (bounded) for all active WebSocket tasks to drop their `Arc<AppState>` handles.
+    pub(crate) async fn wait_for_ws_drain(&self) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self.active_ws_tasks.load(Ordering::Acquire) > 0 {
+            let notified = self.ws_drained_notify.notified();
+            if self.active_ws_tasks.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Evaluates a [`DomainCommand`] using **durable receipt-first lookup** (`lookup_receipt`
+    /// BEFORE `Orchestrator::decide` under the serialized `store` lock), commits atomically to
+    /// SQLite WAL, publishes committed events to [`BroadcastHub`] WHILE holding the commit guard
+    /// (guaranteeing strict `seq` broadcast ordering), and then wakes affected outbox lanes.
+    pub fn decide_and_commit<F>(
+        &self,
+        cmd: DomainCommand,
+        payload_sha256: String,
+        encode_wire_response: F,
+    ) -> Result<(CommitOutcome, Option<DecisionReceipt>), CommandDispatchError>
+    where
+        F: FnOnce(&DecisionReceipt) -> Result<String, CommandDispatchError>,
+    {
+        self.decide_and_commit_with_outbox_ack(cmd, payload_sha256, None, encode_wire_response)
+    }
+
+    /// Same atomic receipt-first decision and SQLite commit as [`Self::decide_and_commit`],
+    /// optionally acknowledging `complete_outbox_id` inside the exact same `BEGIN IMMEDIATE`
+    /// transaction so outbox completion and domain events can never split across a crash.
+    pub fn decide_and_commit_with_outbox_ack<F>(
+        &self,
+        cmd: DomainCommand,
+        payload_sha256: String,
+        complete_outbox_id: Option<i64>,
+        encode_wire_response: F,
+    ) -> Result<(CommitOutcome, Option<DecisionReceipt>), CommandDispatchError>
+    where
+        F: FnOnce(&DecisionReceipt) -> Result<String, CommandDispatchError>,
+    {
+        let command_id = cmd.command_id().clone();
+        let method = cmd.method();
+        let now_ms = Self::now_ms();
+
+        let (outcome, receipt_opt, lanes) = {
+            let mut store = self
+                .store
+                .lock()
+                .map_err(|_| CommandDispatchError::Internal("store lock poisoned"))?;
+
+            // H1 / M5: Check durable SQLite command_receipts BEFORE Orchestrator::decide!
+            if let Some(existing) = store.lookup_receipt(&command_id)? {
+                if !existing.matches_payload(method, &payload_sha256) {
+                    return Err(CommandDispatchError::Store(StoreError::IdempotencyConflict));
+                }
+                match existing.status {
+                    CommandReceiptStatus::Completed => {
+                        let response_json =
+                            existing
+                                .response_json
+                                .ok_or(CommandDispatchError::Internal(
+                                    "completed receipt missing payload",
+                                ))?;
+                        if let Some(outbox_id) = complete_outbox_id {
+                            store.complete_outbox(outbox_id, now_ms)?;
+                        }
+                        return Ok((
+                            CommitOutcome {
+                                replayed: true,
+                                response_json,
+                                committed_events: Vec::new(),
+                                enqueued_outbox_ids: Vec::new(),
+                            },
+                            None,
+                        ));
+                    }
+                    CommandReceiptStatus::InFlight => {
+                        return Err(CommandDispatchError::Domain(DomainError::Conflict(
+                            "command_id is currently in flight",
+                        )));
+                    }
+                    CommandReceiptStatus::Failed => {
+                        return Err(CommandDispatchError::PreviousFailure(existing.error_json));
+                    }
+                }
+            }
+
+            let mut snapshot = store.load_domain_snapshot()?;
+            if let Ok(priorities) = self.thread_priorities.lock() {
+                for (tid, &prio) in priorities.iter() {
+                    snapshot.thread_priorities.insert(tid.clone(), prio);
+                }
+            }
+            let decision = oap_domain::Orchestrator::decide(&snapshot, cmd, now_ms)?;
+            let receipt = decision.receipt.clone();
+            let lanes: Vec<OutboxLane> = decision.effects.iter().map(|e| e.lane).collect();
+            let response_json = encode_wire_response(&receipt)?;
+            let outcome = store.commit_decision_with_outbox_ack(
+                CommitRequest {
+                    decision,
+                    payload_sha256,
+                    response_json,
+                    now_ms,
+                },
+                complete_outbox_id,
+            )?;
+
+            // H4: Publish to BroadcastHub WHILE holding `store` lock so concurrent committers
+            // can NEVER broadcast events out of `seq` order!
+            for envelope in &outcome.committed_events {
+                self.hub.broadcast_event(envelope);
+            }
+
+            (outcome, Some(receipt), lanes)
+        };
+
+        self.wake_lanes(&lanes);
+        Ok((outcome, receipt_opt))
+    }
+
+    /// Appends a durable streaming [`DomainEvent`] atomically to SQLite WAL and broadcasts it in
+    /// strict commit order while holding the `store` serialization guard.
+    pub fn append_and_broadcast_event(
+        &self,
+        event: DomainEvent,
+    ) -> Result<EventEnvelope, StoreError> {
+        let now_ms = Self::now_ms();
+        let command_id = generate_prefixed_id("cmd_evt")
+            .and_then(|raw| CommandId::new(raw).map_err(|_| StoreError::InvalidState("id")))?;
+        let payload_json = serde_json::to_string(&event)?;
+        let payload_sha256 = sha256_hex(payload_json.as_bytes());
+        let placeholder_turn_id = TurnId::new("trn_evt")?;
+        let placeholder_thread_id = ThreadId::new("thr_evt")?;
+
+        let decision = Decision {
+            command_id,
+            method: "internal.event",
+            events: vec![event],
+            effects: Vec::new(),
+            receipt: DecisionReceipt::TurnCompleted {
+                thread_id: placeholder_thread_id,
+                turn_id: placeholder_turn_id,
+            },
+            replayed: false,
+        };
+
+        let outcome = {
+            let mut store = self
+                .store
+                .lock()
+                .map_err(|_| StoreError::InvalidState("store lock poisoned"))?;
+            let outcome = store.commit_decision(CommitRequest {
+                decision,
+                payload_sha256,
+                response_json: "{}".to_owned(),
+                now_ms,
+            })?;
+            for envelope in &outcome.committed_events {
+                self.hub.broadcast_event(envelope);
+            }
+            outcome
+        };
+
+        outcome
+            .committed_events
+            .into_iter()
+            .next()
+            .ok_or(StoreError::InvalidState(
+                "event commit returned no envelope",
+            ))
+    }
+
+    /// Wakes every affected outbox lane worker.
+    pub fn wake_lanes(&self, lanes: &[OutboxLane]) {
+        for lane in lanes {
+            match lane {
+                OutboxLane::Cancel => self.cancel_notify.notify_one(),
+                OutboxLane::ProviderTurn => self.provider_notify.notify_one(),
+                OutboxLane::Checkpoint => self.checkpoint_notify.notify_one(),
+            }
+        }
+    }
+
+    /// Closes all active harness sessions during graceful shutdown.
+    pub async fn close_all_sessions(&self) {
+        let entries: Vec<ActiveHarnessEntry> = match self.active_sessions.lock() {
+            Ok(mut guard) => guard.drain().map(|(_, entry)| entry).collect(),
+            Err(_) => return,
+        };
+        for entry in entries {
+            let _ = entry.session.close().await;
+        }
+    }
+}
+
+/// Internal dispatch error bridging `DomainError` and `StoreError` cleanly to `RpcErrorCode`.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandDispatchError {
+    /// Domain rule rejected command.
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+    /// Event store failed or detected idempotency conflict.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Matching `CommandId` previously failed terminally.
+    #[error("command_id previously failed")]
+    PreviousFailure(Option<String>),
+    /// JSON serialization error.
+    #[error("serialization failure")]
+    Json(#[from] serde_json::Error),
+    /// Internal server error.
+    #[error("{0}")]
+    Internal(&'static str),
+}
+
+impl CommandDispatchError {
+    /// Maps this error to its value-free wire [`RpcErrorCode`].
+    pub const fn rpc_code(&self) -> RpcErrorCode {
+        match self {
+            Self::Domain(err) => err.rpc_code(),
+            Self::Store(StoreError::IdempotencyConflict) | Self::PreviousFailure(_) => {
+                RpcErrorCode::Conflict
+            }
+            Self::Store(StoreError::Id(_)) => RpcErrorCode::InvalidParams,
+            Self::Store(_) | Self::Json(_) | Self::Internal(_) => RpcErrorCode::InternalError,
+        }
+    }
+}
+
+/// Computes canonical SHA-256 hex digest of `(method, canonical_json_params)`.
+pub fn hash_rpc_payload(method: &str, params: &serde_json::Value) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(method.as_bytes());
+    hasher.update(b"\0");
+    write_canonical_json(&mut hasher, params);
+    HEXLOWER.encode(&hasher.finalize())
+}
+
+fn write_canonical_json(hasher: &mut Sha256, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => hasher.update(b"null"),
+        serde_json::Value::Bool(b) => {
+            hasher.update(if *b {
+                b"true".as_slice()
+            } else {
+                b"false".as_slice()
+            });
+        }
+        serde_json::Value::Number(n) => hasher.update(n.to_string().as_bytes()),
+        serde_json::Value::String(s) => {
+            hasher.update(b"\"");
+            hasher.update(s.as_bytes());
+            hasher.update(b"\"");
+        }
+        serde_json::Value::Array(arr) => {
+            hasher.update(b"[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                write_canonical_json(hasher, item);
+            }
+            hasher.update(b"]");
+        }
+        serde_json::Value::Object(map) => {
+            hasher.update(b"{");
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (idx, key) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                hasher.update(key.as_bytes());
+                hasher.update(b":");
+                if let Some(v) = map.get(key) {
+                    write_canonical_json(hasher, v);
+                }
+            }
+            hasher.update(b"}");
+        }
+    }
+}
+
+/// Computes lowercase hex SHA-256 of arbitrary bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    HEXLOWER.encode(&Sha256::digest(bytes))
+}
+
+/// Generates a random ASCII refinement identifier with `prefix` (e.g. `"thr"` -> `"thr_<hex>"`).
+pub fn generate_prefixed_id(prefix: &str) -> Result<String, StoreError> {
+    let mut entropy = [0u8; 8];
+    getrandom::fill(&mut entropy).map_err(|err| StoreError::RandomFailure(err.to_string()))?;
+    Ok(format!("{prefix}_{}", HEXLOWER.encode(&entropy)))
+}

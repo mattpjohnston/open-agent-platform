@@ -1,0 +1,418 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ClientFrame, SequencedEvent, ServerFrame } from "../src/generated/protocol";
+import {
+  OapConnection,
+  RpcTransportError,
+  type ConnectionState,
+  type SnapshotFrame,
+  type WebSocketLike,
+} from "../src/runtime/connection";
+
+class FakeWebSocket implements WebSocketLike {
+  readyState = 0;
+  readonly url: string;
+  readonly sent: ClientFrame[] = [];
+  closed = false;
+  onopen: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onclose: ((ev: CloseEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as ClientFrame);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 3;
+  }
+
+  emitOpen(): void {
+    this.readyState = 1;
+    this.onopen?.(new Event("open"));
+  }
+
+  emitServerFrame(frame: ServerFrame): void {
+    this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(frame) }));
+  }
+
+  emitClose(code = 1006): void {
+    this.readyState = 3;
+    this.onclose?.(new CloseEvent("close", { code }));
+  }
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+function makeConnected(eventLogId = "log_1", latestSeq = 0): ServerFrame {
+  return {
+    type: "connected",
+    version: "2.0.0",
+    event_log_id: eventLogId,
+    latest_seq: latestSeq,
+    server_time_ms: 1_000,
+  };
+}
+
+function makeSnapshot(eventLogId = "log_1", latestSeq = 0): SnapshotFrame {
+  return {
+    type: "snapshot",
+    event_log_id: eventLogId,
+    latest_seq: latestSeq,
+    projects: [],
+    workspaces: [],
+    threads: [],
+    approvals: [],
+  };
+}
+
+describe("OapConnection runtime supervisor", () => {
+  it("gates liveness on ServerFrame::connected and coalesces events in 10ms micro-batches", async () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const states: ConnectionState[] = [];
+    const batches: Array<readonly SequencedEvent[]> = [];
+
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:4173/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onStateChange: (st) => states.push(st),
+      onEventBatch: (ev) => batches.push(ev),
+    });
+
+    conn.connect();
+    const ws = sockets[0]!;
+    ws.emitOpen();
+
+    // Open alone does NOT transition to connected; RPCs are rejected before handshake.
+    expect(conn.getState()).toBe("connecting");
+    await expect(conn.rpc("system.health", {})).rejects.toBeInstanceOf(RpcTransportError);
+
+    // Receiving `connected` marks live and emits `subscribe`.
+    ws.emitServerFrame(makeConnected("log_1", 0));
+    expect(conn.getState()).toBe("connected");
+    expect(ws.sent[0]).toEqual({ type: "subscribe" });
+
+    // Burst 3 events within < 10ms -> coalesced into a single batch!
+    for (const seq of [1, 2, 3]) {
+      ws.emitServerFrame({
+        type: "event",
+        seq,
+        event_log_id: "log_1",
+        event: {
+          kind: "turn.delta",
+          thread_id: "thr_1",
+          turn_id: "trn_1",
+          item_id: "msg_1",
+          channel: "text",
+          delta: `chunk-${seq}`,
+        },
+      });
+    }
+    expect(batches).toHaveLength(0);
+
+    vi.advanceTimersByTime(10);
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toHaveLength(3);
+    expect(conn.getCursor()).toEqual({ lastSeq: 3, eventLogId: "log_1" });
+    expect(states).toEqual(["connecting", "connected"]);
+
+    conn.dispose();
+  });
+
+  it("resets the 45s stall watchdog on any frame and reconnects after 45s silence", () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:4173/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    conn.connect();
+    const ws1 = sockets[0]!;
+    ws1.emitOpen();
+    ws1.emitServerFrame(makeConnected("log_1", 0));
+
+    // Advance 30s, receive a pong frame -> resets the 45s watchdog.
+    vi.advanceTimersByTime(30_000);
+    ws1.emitServerFrame({ type: "pong", ts_ms: 30_000 });
+    vi.advanceTimersByTime(30_000);
+    expect(ws1.closed).toBe(false);
+    expect(conn.getState()).toBe("connected");
+
+    // 15s more (total 45s since last frame) triggers watchdog teardown & reconnect.
+    vi.advanceTimersByTime(15_000);
+    expect(ws1.closed).toBe(true);
+    expect(conn.getState()).toBe("reconnecting");
+
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+
+    conn.dispose();
+  });
+
+  it("triggers immediate foreground resync after >= 20s silence on visibilitychange/online", () => {
+    vi.useFakeTimers();
+    let nowMs = 1_000;
+    const sockets: FakeWebSocket[] = [];
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:4173/ws",
+      now: () => nowMs,
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    conn.connect();
+    const ws1 = sockets[0]!;
+    ws1.emitOpen();
+    ws1.emitServerFrame(makeConnected("log_1", 0));
+
+    // Under 20s silence: visibilitychange keeps healthy socket intact.
+    nowMs = 15_000;
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(sockets).toHaveLength(1);
+
+    // At 20s+ silence: visibilitychange immediately replaces socket without waiting for backoff.
+    nowMs = 22_000;
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(ws1.closed).toBe(true);
+    expect(sockets).toHaveLength(2);
+
+    // Online event forces immediate resync.
+    window.dispatchEvent(new Event("online"));
+    expect(sockets).toHaveLength(3);
+
+    conn.dispose();
+  });
+
+  it("recovers via snapshot on (seq, event_log_id) mismatch or sequence gap", () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const snapshots: SnapshotFrame[] = [];
+    const batches: Array<readonly SequencedEvent[]> = [];
+
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:4173/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onSnapshot: (snap) => snapshots.push(snap),
+      onEventBatch: (ev) => batches.push(ev),
+    });
+
+    conn.connect();
+    const ws1 = sockets[0]!;
+    ws1.emitOpen();
+    ws1.emitServerFrame(makeConnected("log_old", 10));
+    ws1.emitServerFrame(makeSnapshot("log_old", 10));
+    expect(conn.getCursor()).toEqual({ lastSeq: 10, eventLogId: "log_old" });
+
+    // Sequence gap (10 -> 13) triggers clean snapshot fallback subscribe without cursor.
+    ws1.emitServerFrame({
+      type: "event",
+      seq: 13,
+      event_log_id: "log_old",
+      event: {
+        kind: "turn.delta",
+        thread_id: "thr_1",
+        turn_id: "trn_1",
+        item_id: "m1",
+        channel: "text",
+        delta: "skipped",
+      },
+    });
+    expect(ws1.sent[ws1.sent.length - 1]).toEqual({ type: "subscribe" });
+    ws1.emitServerFrame(makeSnapshot("log_old", 13));
+    expect(conn.getCursor()).toEqual({ lastSeq: 13, eventLogId: "log_old" });
+
+    // Drop socket & reconnect to a restored DB with a different event_log_id!
+    ws1.emitClose(4008);
+    vi.advanceTimersByTime(500);
+    const ws2 = sockets[1]!;
+    ws2.emitOpen();
+    ws2.emitServerFrame(makeConnected("log_restored", 4));
+
+    // Reconnect sends dual cursor so server detects epoch mismatch and emits fresh snapshot.
+    expect(ws2.sent[0]).toEqual({
+      type: "subscribe",
+      last_seq: 13,
+      event_log_id: "log_old",
+    });
+
+    ws2.emitServerFrame(makeSnapshot("log_restored", 4));
+    expect(conn.getCursor()).toEqual({ lastSeq: 4, eventLogId: "log_restored" });
+    expect(snapshots).toHaveLength(3);
+    expect(batches).toHaveLength(0);
+
+    conn.dispose();
+  });
+
+  it("never auto-replays in-flight mutations across reconnect", async () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:4173/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    conn.connect();
+    const ws1 = sockets[0]!;
+    ws1.emitOpen();
+    ws1.emitServerFrame(makeConnected("log_1", 0));
+
+    const sendPromise = conn.rpc("thread.send", {
+      command_id: "cmd_once_1",
+      thread_id: "thr_1",
+      prompt: "Run deploy check",
+    });
+    expect(ws1.sent.some((f) => f.type === "rpc" && f.method === "thread.send")).toBe(true);
+
+    // Socket drops before response arrives -> rejects cleanly!
+    ws1.emitClose(1006);
+    await expect(sendPromise).rejects.toBeInstanceOf(RpcTransportError);
+
+    // Reconnect succeeds -> NEVER re-sends thread.send on the new socket!
+    vi.advanceTimersByTime(500);
+    const ws2 = sockets[1]!;
+    ws2.emitOpen();
+    ws2.emitServerFrame(makeConnected("log_1", 0));
+
+    expect(ws2.sent.filter((f) => f.type === "rpc")).toHaveLength(0);
+    expect(conn.getPendingRpcCount()).toBe(0);
+
+    conn.dispose();
+  });
+
+  it("retains post-snapshot buffered events in ascending seq order and drops stale/mismatched frames (H4)", () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const callOrder: string[] = [];
+    const deliveredSeqs: number[] = [];
+
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:4173/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onSnapshot: (snap) => {
+        callOrder.push(`snapshot:${snap.event_log_id}:${snap.latest_seq}`);
+      },
+      onEventBatch: (evs) => {
+        callOrder.push(`batch:${evs.map((e) => e.seq).join(",")}`);
+        deliveredSeqs.push(...evs.map((e) => e.seq));
+      },
+    });
+
+    conn.connect();
+    const ws = sockets[0]!;
+    ws.emitOpen();
+    ws.emitServerFrame(makeConnected("log_1", 8));
+    ws.emitServerFrame(makeSnapshot("log_1", 8));
+
+    // Buffer seq 9 and 10 (still inside the 10ms micro-batch window), then trigger a gap at seq 12
+    // followed by out-of-order seq 11 and a mismatched epoch event seq 15 before snapshot arrives!
+    const emitDelta = (seq: number, eventLogId: string) => {
+      ws.emitServerFrame({
+        type: "event",
+        seq,
+        event_log_id: eventLogId,
+        event: {
+          kind: "turn.delta",
+          thread_id: "thr_1",
+          turn_id: "trn_1",
+          item_id: "m1",
+          channel: "text",
+          delta: `d-${seq}`,
+        },
+      });
+    };
+
+    emitDelta(9, "log_1");
+    emitDelta(10, "log_1");
+    emitDelta(12, "log_1"); // triggers snapshot recovery & buffers 12 in recoveryBuffer
+    emitDelta(11, "log_1"); // arrives before snapshot while awaitingSnapshotRecovery
+    emitDelta(15, "log_stale"); // mismatched epoch — must be dropped!
+
+    // Snapshot arrives at latest_seq: 10 for log_1.
+    // Expected: snapshot applied first, then seq 11 and 12 applied immediately in ascending order
+    // (dropping seq 9, 10, and mismatched log_stale:15).
+    ws.emitServerFrame(makeSnapshot("log_1", 10));
+
+    expect(callOrder).toEqual(["snapshot:log_1:8", "snapshot:log_1:10", "batch:11,12"]);
+    expect(deliveredSeqs).toEqual([11, 12]);
+    expect(conn.getCursor()).toEqual({ lastSeq: 12, eventLogId: "log_1" });
+
+    conn.dispose();
+  });
+
+  it("routes ServerFrame::pty_error frames cleanly to onPtyError", () => {
+    const sockets: FakeWebSocket[] = [];
+    const errors: Array<{ pty_id: string; operation: string; code: string; message: string }> = [];
+
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onPtyError: (frame) => {
+        errors.push({
+          pty_id: frame.pty_id,
+          operation: frame.operation,
+          code: frame.code,
+          message: frame.message,
+        });
+      },
+    });
+
+    conn.connect();
+    const ws = sockets[0]!;
+    ws.emitOpen();
+    ws.emitServerFrame(makeConnected("log_1", 0));
+    ws.emitServerFrame({
+      type: "pty_error",
+      pty_id: "pty_7",
+      operation: "input",
+      code: "rate_limited",
+      message: "PTY input buffer full",
+    });
+
+    expect(errors).toEqual([
+      {
+        pty_id: "pty_7",
+        operation: "input",
+        code: "rate_limited",
+        message: "PTY input buffer full",
+      },
+    ]);
+
+    conn.dispose();
+  });
+});

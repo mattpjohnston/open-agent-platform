@@ -1,0 +1,254 @@
+//! Axum HTTP/WebSocket control plane, single-encode broadcast hub, and multi-lane `EffectWorker`.
+
+pub mod config;
+pub mod http_routes;
+pub mod hub;
+pub mod rpc;
+pub mod security;
+pub mod state;
+pub mod worker;
+pub mod ws;
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use oap_store::{EventSink, SqliteEventStore};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+pub use config::{DEFAULT_LISTEN_PORT, ServerConfig};
+pub use http_routes::build_router;
+pub use hub::{BroadcastHub, DEFAULT_PER_CLIENT_QUEUE_CAPACITY};
+pub use oap_harness::{HarnessProbe, HarnessRegistry, scan_untrusted_workspace_configs};
+pub use oap_store::StartupReconciliation;
+pub use security::{
+    STRICT_CSP_HEADER, ScanOutcome, SecretBackstop, StreamScanOutcome, StreamingSecretBackstop,
+    generate_canary_token, scan_bytes_for_canary, validate_host_header, validate_ws_origin_header,
+    verify_bearer_token,
+};
+pub use state::{ActiveHarnessEntry, AppState};
+
+/// Typed errors returned when configuring, starting, or running `oap-server`.
+#[derive(Debug, Error)]
+pub enum ServerError {
+    /// Refused to bind a non-loopback interface without an explicit auth token.
+    #[error("non-loopback listen address requires an authentication token")]
+    AuthRequiredForNonLoopback,
+    /// SQLite event store error.
+    #[error("event store error: {0}")]
+    Store(#[from] oap_store::StoreError),
+    /// In-process post-quantum pairing error.
+    #[error("pairing service error: {0}")]
+    Pair(#[from] oap_pair::PairError),
+    /// Network or filesystem I/O error.
+    #[error("server I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Handle to a running [`OapServer`] instance supporting graceful shutdown.
+pub struct RunningServer {
+    local_addr: SocketAddr,
+    state: Arc<AppState>,
+    startup_reconciliation: StartupReconciliation,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for RunningServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningServer")
+            .field("local_addr", &self.local_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RunningServer {
+    /// Returns the actual bound local socket address (useful when binding port `0`).
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns a shared reference to the server's [`AppState`].
+    pub fn state(&self) -> Arc<AppState> {
+        Arc::clone(&self.state)
+    }
+
+    /// Returns the startup crash-reconciliation summary executed before accepting traffic.
+    pub const fn startup_reconciliation(&self) -> &StartupReconciliation {
+        &self.startup_reconciliation
+    }
+
+    /// Initiates graceful shutdown across HTTP/WS, effect lanes, PTYs, and active harness sessions,
+    /// draining active WebSocket tasks so the exclusive SQLite lock is released cleanly before return.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        self.state.signal_ws_shutdown();
+        self.state.pty_manager.close_all();
+        self.state.close_all_sessions().await;
+        for handle in self.tasks {
+            let _ = handle.await;
+        }
+        self.state.wait_for_ws_drain().await;
+    }
+}
+
+/// Entrypoint for launching the OAP v2 control-plane server.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OapServer;
+
+impl OapServer {
+    /// Validates `config`, binds the TCP listener FIRST, opens SQLite via an exclusive writer
+    /// lock (`SqliteEventStore::open_exclusive`), runs atomic startup crash reconciliation BEFORE
+    /// launching workers or accepting HTTP/WS traffic, and serves HTTP/WS.
+    ///
+    /// Fails closed with [`ServerError::AuthRequiredForNonLoopback`] if `listen_addr` is not
+    /// loopback and no authentication token is configured, and fails closed with
+    /// [`oap_store::StoreError::DatabaseLocked`] if another live server holds `db_path`.
+    pub async fn start(config: ServerConfig) -> Result<RunningServer, ServerError> {
+        config.validate()?;
+
+        // Bind TCP listener BEFORE opening SQLite or reconciling so a colliding server
+        // fails fast without touching another live server's database, and so `bound_addr`
+        // captures the exact live port (including when configured with port `0`).
+        let listener = TcpListener::bind(config.listen_addr).await?;
+        let local_addr = listener.local_addr()?;
+
+        let state = Arc::new(AppState::new_with_bound_addr(config, local_addr)?);
+
+        // Reconcile orphaned turns, abandoned provider/cancel outbox rows, retryable
+        // checkpoints, and abandoned/recoverable in-flight commands BEFORE launching workers
+        // or accepting WS traffic.
+        let startup_reconciliation = {
+            let now_ms = AppState::now_ms();
+            let mut store = state.store.lock().map_err(|_| {
+                ServerError::Store(oap_store::StoreError::InvalidState("store lock poisoned"))
+            })?;
+            let rec = store.reconcile_startup(now_ms)?;
+            for failed in &rec.failed_abandoned_commands {
+                eprintln!(
+                    "oap-server startup reconciliation: marked abandoned in-flight command {} ({}) failed",
+                    failed.command_id, failed.method
+                );
+            }
+            for recoverable in &rec.recoverable_in_flight_commands {
+                eprintln!(
+                    "oap-server startup reconciliation: preserved recoverable in-flight command {} ({}) for caller retry",
+                    recoverable.command_id, recoverable.method
+                );
+            }
+            for ev in &rec.committed_events {
+                state.hub.broadcast_event(ev);
+            }
+            rec
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut tasks = worker::spawn_background_workers(Arc::clone(&state), shutdown_rx.clone());
+        if !startup_reconciliation
+            .reset_checkpoint_outbox_ids
+            .is_empty()
+        {
+            state.checkpoint_notify.notify_one();
+        }
+
+        let router = build_router(Arc::clone(&state));
+        let mut http_shutdown = shutdown_rx;
+        let server_task = tokio::spawn(async move {
+            let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
+                while !*http_shutdown.borrow() {
+                    if http_shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let _ = serve.await;
+        });
+        tasks.push(server_task);
+
+        Ok(RunningServer {
+            local_addr,
+            state,
+            startup_reconciliation,
+            shutdown_tx,
+            tasks,
+        })
+    }
+}
+
+/// SQLite health diagnostic returned to `oap doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteHealthReport {
+    /// Whether SQLite WAL, `foreign_keys`, and FTS5 are operational.
+    pub ok: bool,
+    /// Active journal mode reported by SQLite.
+    pub journal_mode: String,
+    /// Whether `PRAGMA foreign_keys = ON` is enforced on this connection.
+    pub foreign_keys: bool,
+    /// Active event log epoch identifier.
+    pub event_log_id: String,
+    /// Latest committed event sequence number.
+    pub latest_seq: u64,
+}
+
+/// Result of rotating a SQLite database's `event_log_id` epoch (`oap db rotate-epoch`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateEpochReport {
+    /// Database file path rotated.
+    pub db_path: String,
+    /// Previous `event_log_id` prior to rotation.
+    pub previous_event_log_id: String,
+    /// Newly active `event_log_id`.
+    pub event_log_id: String,
+    /// Highest committed event sequence number.
+    pub latest_seq: u64,
+}
+
+/// Runs a non-destructive SQLite WAL + FTS5 health probe for `oap doctor`.
+///
+/// Opens existing file-backed databases via non-locking [`SqliteEventStore::open_read_only`] so
+/// diagnostics never contend with a live `oap server` writer lock.
+pub fn check_sqlite_health(db_path: Option<&Path>) -> Result<SqliteHealthReport, ServerError> {
+    let (store, read_only) = match db_path {
+        Some(path) if path.exists() => (SqliteEventStore::open_read_only(path)?, true),
+        Some(path) => (SqliteEventStore::open_exclusive(path)?, false),
+        None => (SqliteEventStore::open_in_memory()?, false),
+    };
+    let pragmas = store.pragmas()?;
+    let latest_seq = store.latest_seq()?;
+    let _ = store.search_threads("health_probe", 1)?;
+    let ok = if read_only {
+        pragmas.journal_mode == "wal"
+    } else {
+        pragmas.foreign_keys
+    };
+    Ok(SqliteHealthReport {
+        ok,
+        journal_mode: pragmas.journal_mode,
+        foreign_keys: pragmas.foreign_keys,
+        event_log_id: store.event_log_id().as_str().to_owned(),
+        latest_seq,
+    })
+}
+
+/// Atomically rotates the active `event_log_id` epoch in `db_path` (e.g. after backup restore),
+/// acquiring an exclusive database writer lock so it refuses to run against a live server DB.
+pub fn rotate_db_epoch(db_path: &Path) -> Result<RotateEpochReport, ServerError> {
+    let mut store = SqliteEventStore::open_exclusive(db_path)?;
+    let previous = store.event_log_id().as_str().to_owned();
+    let new_epoch = store.rotate_event_log_id()?;
+    let latest_seq = store.latest_seq()?;
+    Ok(RotateEpochReport {
+        db_path: db_path.to_string_lossy().into_owned(),
+        previous_event_log_id: previous,
+        event_log_id: new_epoch.as_str().to_owned(),
+        latest_seq,
+    })
+}
+
+/// Probes all Tier-1 BYO CLI harnesses (`claude`, `codex`, `opencode`, `agy`, `pi`, `copilot`).
+pub fn probe_installed_harnesses() -> Vec<HarnessProbe> {
+    HarnessRegistry::probe_installed_clis()
+}

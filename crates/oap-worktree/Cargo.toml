@@ -1,0 +1,17 @@
+[package]
+name = "oap-worktree"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WorkspaceRuntime trait, Git worktrees, hidden-ref checkpoints, and remerge turn diffs"
+
+[lints]
+workspace = true
+
+[dependencies]
+data-encoding.workspace = true
+oap-domain.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true

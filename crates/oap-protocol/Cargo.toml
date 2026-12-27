@@ -1,0 +1,24 @@
+[package]
+name = "oap-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Normative OAP v2 WebSocket and RPC wire contract with ts-rs TypeScript codegen"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "export-ts"
+path = "src/bin/export_ts.rs"
+
+[dependencies]
+oap-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ts-rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

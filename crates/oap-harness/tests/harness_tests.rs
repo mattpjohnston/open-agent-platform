@@ -1,0 +1,2652 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
+
+use std::path::Path;
+use std::time::Duration;
+
+use oap_domain::{
+    ApprovalDecision, ApprovalKind, InteractionMode, RpcErrorCode, ThreadId, ToolStatus, TrustMode,
+    TurnCompletionStatus, TurnId,
+};
+use oap_harness::{
+    AcpAgentVariant, AcpCapabilitiesSummary, AcpInboundFrame, ClaudeArgsConfig, ClaudeHarness,
+    ClaudePermissionMode, CodexInboundFrame, Harness, HarnessError, HarnessEvent,
+    HarnessSessionConfig, LfLineReader, MockHarness, MockHarnessConfig, TurnRequest,
+    codex_app_server_args, encode_acp_initialize, encode_acp_permission_response,
+    encode_acp_prompt, encode_acp_session_open, encode_claude_user_turn,
+    encode_codex_approval_response, encode_codex_initialize, encode_pi_abort, encode_pi_follow_up,
+    encode_pi_prompt, encode_pi_steer, parse_acp_json_line, parse_claude_ndjson_line,
+    parse_codex_line, parse_pi_line, pi_rpc_args, plan_to_build_reset_instruction,
+    scan_untrusted_workspace_configs, split_lf_lines,
+};
+use serde_json::Value;
+use tokio::io::BufReader;
+
+fn turn_id(s: &str) -> TurnId {
+    TurnId::new(s).unwrap()
+}
+
+#[tokio::test]
+async fn lf_only_reader_preserves_literal_u2028_and_u2029_inside_jsonl() {
+    let payload = concat!(
+        "{\"type\":\"message\",\"text\":\"before\u{2028}middle\u{2029}after\"}\n",
+        "{\"type\":\"end\",\"ok\":true}\r\n"
+    );
+
+    // Async LfLineReader check.
+    let mut reader = LfLineReader::new(BufReader::new(payload.as_bytes()));
+    let line1 = reader.next_line().await.unwrap().unwrap();
+    let line2 = reader.next_line().await.unwrap().unwrap();
+    assert!(reader.next_line().await.unwrap().is_none());
+
+    let parsed1: Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(parsed1["text"], "before\u{2028}middle\u{2029}after");
+    let parsed2: Value = serde_json::from_str(&line2).unwrap();
+    assert_eq!(parsed2["ok"], true);
+
+    // Sync split_lf_lines check.
+    let split = split_lf_lines(payload.as_bytes()).unwrap();
+    assert_eq!(split.len(), 2);
+    assert!(split[0].contains('\u{2028}'));
+    assert!(split[0].contains('\u{2029}'));
+}
+
+#[tokio::test]
+async fn mock_harness_streams_turn_supports_steer_interrupt_and_approval() {
+    let harness = MockHarness::new(MockHarnessConfig {
+        step_delay: Duration::from_millis(5),
+        slow_turn_delay: Duration::from_millis(250),
+    });
+    let session = harness
+        .start(oap_harness::HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_mock").unwrap(),
+            workspace_path: Path::new("/tmp").to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: Some("mock-1".to_owned()),
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Standard turn with steer during [slow].
+    let mut rx = session.events();
+    session
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_1"),
+            prompt: "[slow] implement feature".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    session.steer("keep it concise".to_owned()).await.unwrap();
+
+    let mut seen_started = false;
+    let mut seen_delta = false;
+    let mut seen_tool_call = false;
+    let mut seen_cmd_output = false;
+    let mut seen_tool_result = false;
+    let mut seen_steered_msg = false;
+    let mut completed_status = None;
+
+    for _ in 0..32 {
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            HarnessEvent::TurnStarted { .. } => seen_started = true,
+            HarnessEvent::AssistantDelta { .. } => seen_delta = true,
+            HarnessEvent::ToolCall { .. } => seen_tool_call = true,
+            HarnessEvent::CommandOutput { .. } => seen_cmd_output = true,
+            HarnessEvent::ToolResult { status, .. } => {
+                assert_eq!(status, ToolStatus::Succeeded);
+                seen_tool_result = true;
+            }
+            HarnessEvent::AssistantMessage { content, .. } => {
+                if content.contains("keep it concise") {
+                    seen_steered_msg = true;
+                }
+            }
+            HarnessEvent::TurnCompleted { status, .. } => {
+                completed_status = Some(status);
+                break;
+            }
+            HarnessEvent::ApprovalRequested { .. } => {}
+        }
+    }
+    assert!(seen_started && seen_delta && seen_tool_call && seen_cmd_output && seen_tool_result);
+    assert!(seen_steered_msg);
+    assert_eq!(completed_status, Some(TurnCompletionStatus::Succeeded));
+
+    // 2. Interrupt mid-turn (stale turn_id is ignored as Ok(false); matching turn_id interrupts).
+    let trn_2 = turn_id("trn_2");
+    session
+        .send_turn(TurnRequest {
+            turn_id: trn_2.clone(),
+            prompt: "[slow] long task".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !session
+            .interrupt(&turn_id("trn_1"), Some("stale cancel".to_owned()))
+            .await
+            .unwrap(),
+        "stale turn interrupt must return Ok(false)"
+    );
+    assert!(
+        session
+            .interrupt(&trn_2, Some("operator pressed Esc Esc".to_owned()))
+            .await
+            .unwrap(),
+        "matching turn interrupt must return Ok(true)"
+    );
+
+    let mut interrupted = false;
+    for _ in 0..16 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let HarnessEvent::TurnCompleted { status, .. } = ev {
+            assert_eq!(status, TurnCompletionStatus::Interrupted);
+            interrupted = true;
+            break;
+        }
+    }
+    assert!(interrupted);
+
+    // 3. Approval flow (`[approve]` prompt).
+    session
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_3"),
+            prompt: "please [approve] this command".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+
+    let approval_id = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let HarnessEvent::ApprovalRequested { approval_id, .. } = ev {
+            break approval_id;
+        }
+    };
+    session
+        .resolve_approval(approval_id, ApprovalDecision::AllowOnce, None)
+        .await
+        .unwrap();
+
+    let mut approved_done = false;
+    for _ in 0..16 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let HarnessEvent::TurnCompleted { status, .. } = ev {
+            assert_eq!(status, TurnCompletionStatus::Succeeded);
+            approved_done = true;
+            break;
+        }
+    }
+    assert!(approved_done);
+    assert!(!session.is_closed());
+    assert_eq!(session.interaction_mode(), InteractionMode::Build);
+    session.close().await.unwrap();
+    assert!(session.is_closed());
+}
+
+#[test]
+fn claude_golden_ndjson_and_permission_mode_guards() {
+    // Host-direct runs MUST reject bypassPermissions.
+    let bad = ClaudeArgsConfig {
+        trust_mode: TrustMode::NativeLocal,
+        permission_mode: ClaudePermissionMode::BypassPermissionsSandboxOnly,
+        model: None,
+        resume_session_id: None,
+        include_partial_messages: false,
+    };
+    assert!(matches!(
+        bad.build_args(),
+        Err(HarnessError::InvalidConfig(_))
+    ));
+
+    // Safe host-direct args include --bare, stream-json, --strict-mcp-config, explicit --permission-mode.
+    let good = ClaudeArgsConfig {
+        trust_mode: TrustMode::NativeLocal,
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+        model: Some("claude-sonnet-4-6".to_owned()),
+        resume_session_id: Some("sess-123".to_owned()),
+        include_partial_messages: true,
+    };
+    let args = good.build_args().unwrap();
+    assert!(args.contains(&"--bare".to_owned()));
+    assert!(args.contains(&"--strict-mcp-config".to_owned()));
+    assert!(args.contains(&"--permission-mode".to_owned()));
+    assert!(args.contains(&"acceptEdits".to_owned()));
+    assert!(!args.contains(&"none".to_owned()));
+
+    let encoded_turn = encode_claude_user_turn("hello claude").unwrap();
+    assert!(encoded_turn.contains("\"type\":\"user\""));
+
+    // Golden 3-event NDJSON sequence from SPIKE-DAY1-HARNESS-CONTRACT.md.
+    let tid = turn_id("trn_claude");
+    let init = r#"{"type":"system","subtype":"init","session_id":"c-sess-1","permissionMode":"acceptEdits"}"#;
+    let assistant = r#"{"type":"assistant","uuid":"u-1","message":{"content":[{"type":"text","text":"All set."}]}}"#;
+    let result = r#"{"type":"result","subtype":"success","session_id":"c-sess-1","result":"All set.","is_error":false,"permission_denials":[],"duration_ms":420}"#;
+
+    let e1 = parse_claude_ndjson_line(&tid, init).unwrap();
+    assert!(matches!(
+        &e1[0],
+        HarnessEvent::TurnStarted { native_session_id: Some(s), .. } if s == "c-sess-1"
+    ));
+    let e2 = parse_claude_ndjson_line(&tid, assistant).unwrap();
+    assert!(matches!(
+        &e2[0],
+        HarnessEvent::AssistantMessage { content, .. } if content == "All set."
+    ));
+    let e3 = parse_claude_ndjson_line(&tid, result).unwrap();
+    assert!(matches!(
+        &e3[0],
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Succeeded,
+            duration_ms: 420,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn codex_golden_ndjson_tolerates_omitted_jsonrpc_envelope() {
+    let tid = turn_id("trn_codex");
+
+    // Recorded response and notification WITHOUT `"jsonrpc":"2.0"`.
+    let resp_line = r#"{"id":1,"result":{"userAgent":"codex/0.179.0","platformOs":"linux"}}"#;
+    let resp = parse_codex_line(&tid, resp_line).unwrap().unwrap();
+    assert!(matches!(resp, CodexInboundFrame::Response { .. }));
+
+    let delta_line =
+        r#"{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"Hi!"}}"#;
+    let delta = parse_codex_line(&tid, delta_line).unwrap().unwrap();
+    match delta {
+        CodexInboundFrame::Notification { method, events } => {
+            assert_eq!(method, "item/agentMessage/delta");
+            assert!(matches!(
+                &events[0],
+                HarnessEvent::AssistantDelta { delta, .. } if delta == "Hi!"
+            ));
+        }
+        other => panic!("unexpected frame: {other:?}"),
+    }
+
+    let approval_req = r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"command":"cargo test"}}"#;
+    let req = parse_codex_line(&tid, approval_req).unwrap().unwrap();
+    match req {
+        CodexInboundFrame::ServerRequest {
+            id,
+            method,
+            event: Some(HarnessEvent::ApprovalRequested { kind, .. }),
+        } => {
+            assert_eq!(method, "item/commandExecution/requestApproval");
+            assert_eq!(kind, ApprovalKind::Command);
+            let reply =
+                encode_codex_approval_response(&id, ApprovalDecision::AllowOnce, None).unwrap();
+            assert!(reply.contains("\"decision\":\"accept\""));
+        }
+        other => panic!("expected approval server request, got: {other:?}"),
+    }
+
+    let init = encode_codex_initialize(1, "2.0.0-alpha.1").unwrap();
+    assert!(init.contains("\"method\":\"initialize\""));
+
+    // H5: Nested `params.turn.status` is authoritative and failed/interrupted/unknown never map to Succeeded.
+    let nested_failed = r#"{"method":"turn/completed","params":{"turn":{"id":"cdx_t1","status":"failed","error":{"message":"sandbox denied"}}}}"#;
+    match parse_codex_line(&tid, nested_failed).unwrap().unwrap() {
+        CodexInboundFrame::Notification { events, .. } => match &events[0] {
+            HarnessEvent::TurnCompleted {
+                status,
+                summary,
+                error_code,
+                ..
+            } => {
+                assert_eq!(*status, TurnCompletionStatus::Failed);
+                assert_eq!(*error_code, Some(RpcErrorCode::InternalError));
+                assert_eq!(summary.as_deref(), Some("sandbox denied"));
+            }
+            other => panic!("expected TurnCompleted(Failed), got {other:?}"),
+        },
+        other => panic!("expected Notification, got {other:?}"),
+    }
+
+    let nested_interrupted =
+        r#"{"method":"turn/completed","params":{"turn":{"id":"cdx_t2","status":"interrupted"}}}"#;
+    match parse_codex_line(&tid, nested_interrupted).unwrap().unwrap() {
+        CodexInboundFrame::Notification { events, .. } => assert!(matches!(
+            &events[0],
+            HarnessEvent::TurnCompleted {
+                status: TurnCompletionStatus::Interrupted,
+                ..
+            }
+        )),
+        other => panic!("expected Notification, got {other:?}"),
+    }
+
+    let nested_completed =
+        r#"{"method":"turn/completed","params":{"turn":{"id":"cdx_t3","status":"completed"}}}"#;
+    match parse_codex_line(&tid, nested_completed).unwrap().unwrap() {
+        CodexInboundFrame::Notification { events, .. } => assert!(matches!(
+            &events[0],
+            HarnessEvent::TurnCompleted {
+                status: TurnCompletionStatus::Succeeded,
+                ..
+            }
+        )),
+        other => panic!("expected Notification, got {other:?}"),
+    }
+
+    let nested_unknown = r#"{"method":"turn/completed","params":{"turn":{"id":"cdx_t4","status":"unexpected_state"}}}"#;
+    match parse_codex_line(&tid, nested_unknown).unwrap().unwrap() {
+        CodexInboundFrame::Notification { events, .. } => assert!(matches!(
+            &events[0],
+            HarnessEvent::TurnCompleted {
+                status: TurnCompletionStatus::Failed,
+                error_code: Some(RpcErrorCode::InternalError),
+                ..
+            }
+        )),
+        other => panic!("expected Notification, got {other:?}"),
+    }
+}
+
+#[test]
+fn pi_golden_jsonl_preserves_u2028_u2029_and_handles_settled_and_end() {
+    let tid = turn_id("trn_pi");
+    assert!(
+        encode_pi_prompt("hi")
+            .unwrap()
+            .contains("\"type\":\"prompt\"")
+    );
+    assert!(
+        encode_pi_steer("pivot")
+            .unwrap()
+            .contains("\"type\":\"steer\"")
+    );
+    assert!(
+        encode_pi_follow_up("next")
+            .unwrap()
+            .contains("\"type\":\"follow_up\"")
+    );
+    assert!(encode_pi_abort().unwrap().contains("\"type\":\"abort\""));
+
+    let delta_line = "{\"type\":\"message_update\",\"delta\":\"line1\u{2028}line2\u{2029}end\"}";
+    let evs = parse_pi_line(&tid, delta_line).unwrap();
+    assert!(matches!(
+        &evs[0],
+        HarnessEvent::AssistantDelta { delta, .. } if delta == "line1\u{2028}line2\u{2029}end"
+    ));
+
+    let settled = parse_pi_line(&tid, r#"{"type":"agent_settled","durationMs":99}"#).unwrap();
+    assert!(matches!(
+        &settled[0],
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Succeeded,
+            duration_ms: 99,
+            ..
+        }
+    ));
+
+    let fallback = parse_pi_line(&tid, r#"{"type":"agent_end","aborted":true}"#).unwrap();
+    assert!(matches!(
+        &fallback[0],
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Interrupted,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn acp_golden_frames_enforce_real_cwd_session_load_steering_and_permission_mediation() {
+    let tid = turn_id("trn_acp");
+    assert_eq!(
+        AcpAgentVariant::Agy.args(),
+        vec!["acp", "--process-per-session"]
+    );
+    assert_eq!(AcpAgentVariant::OpenCode.args(), vec!["acp"]);
+    assert_eq!(AcpAgentVariant::Copilot.args(), vec!["--acp"]);
+    assert_eq!(AcpAgentVariant::FreeHand.args(), vec!["acp"]);
+
+    // Rejects hardcoded "." cwd.
+    assert!(encode_acp_initialize(1, Path::new(".")).is_err());
+    let init = encode_acp_initialize(1, Path::new("/workspace/repo")).unwrap();
+    assert!(init.contains("/workspace/repo"));
+
+    // Parses initialize capabilities (`loadSession` + `_meta.steering.supported`).
+    let init_resp = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"_meta":{"steering":{"supported":true}}}}"#;
+    let parsed_init = parse_acp_json_line(&tid, init_resp).unwrap().unwrap();
+    let caps = match parsed_init {
+        AcpInboundFrame::Response {
+            capabilities: Some(c),
+            ..
+        } => c,
+        other => panic!("expected capabilities, got {other:?}"),
+    };
+    assert_eq!(
+        caps,
+        AcpCapabilitiesSummary {
+            load_session: true,
+            supports_steering: true,
+        }
+    );
+
+    // Uses session/load when resuming with load_session=true; session/new otherwise.
+    let load_req =
+        encode_acp_session_open(2, Path::new("/workspace/repo"), Some("sess_9"), caps).unwrap();
+    assert!(load_req.contains("\"method\":\"session/load\""));
+    let new_req = encode_acp_session_open(
+        3,
+        Path::new("/workspace/repo"),
+        Some("sess_9"),
+        AcpCapabilitiesSummary::default(),
+    )
+    .unwrap();
+    assert!(new_req.contains("\"method\":\"session/new\""));
+
+    // Steering sets `_meta.steering: true`.
+    let steer = encode_acp_prompt(4, "sess_9", "adjust plan", true).unwrap();
+    assert!(steer.contains("\"steering\":true"));
+
+    // Mediates `session/request_permission`.
+    let perm_line = r#"{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"toolCall":{"title":"Edit src/lib.rs","kind":"edit"}}}"#;
+    let perm = parse_acp_json_line(&tid, perm_line).unwrap().unwrap();
+    match perm {
+        AcpInboundFrame::ServerRequest {
+            id,
+            event: Some(HarnessEvent::ApprovalRequested { kind, .. }),
+            ..
+        } => {
+            assert_eq!(kind, ApprovalKind::FileEdit);
+            let reply =
+                encode_acp_permission_response(&id, ApprovalDecision::AllowAlways, None).unwrap();
+            assert!(reply.contains("allow_always"));
+        }
+        other => panic!("expected permission request, got {other:?}"),
+    }
+
+    assert!(plan_to_build_reset_instruction().contains("Build"));
+}
+
+#[cfg(unix)]
+struct ScriptFixtures {
+    _dir: tempfile::TempDir,
+    scripts: std::collections::HashMap<&'static str, std::path::PathBuf>,
+}
+
+#[cfg(unix)]
+impl ScriptFixtures {
+    fn path(&self, name: &str) -> String {
+        self.scripts
+            .get(name)
+            .unwrap_or_else(|| panic!("missing script fixture: {name}"))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Pre-creates ALL executable test scripts ONCE before any test spawns a subprocess, preventing
+/// Linux parallel-test `ETXTBSY` races between writable script fds and concurrent `fork()`/`exec()`.
+#[cfg(unix)]
+fn script_fixtures() -> &'static ScriptFixtures {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::OnceLock;
+
+    static FIXTURES: OnceLock<ScriptFixtures> = OnceLock::new();
+    FIXTURES.get_or_init(|| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let defs: &[(&str, &str)] = &[
+            (
+                "mock-claude.sh",
+                r#"#!/bin/sh
+printf '%s\n' "$@" > claude_args.txt
+read -r _line
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"c-sub-1","permissionMode":"acceptEdits"}'
+printf '%s\n' '{"type":"assistant","uuid":"u-sub","message":{"content":[{"type":"text","text":"Claude subprocess ok"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"c-sub-1","result":"Claude subprocess ok","is_error":false,"permission_denials":[],"duration_ms":12}'
+"#,
+            ),
+            (
+                "mock-codex.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"codex/0.180.0"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"cdx_thr_1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"Codex ok"}}'
+      printf '%s\n' '{"id":42,"method":"item/commandExecution/requestApproval","params":{"command":"cargo test"}}'
+      ;;
+    *'"decision":"accept"'*)
+      printf '%s\n' '{"method":"turn/completed","params":{"status":"succeeded","durationMs":15}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "mock-pi.sh",
+                "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"message_update\",\"delta\":\"a\\342\\200\\250b\\342\\200\\251c\"}\\n'\nprintf '{\"type\":\"agent_settled\",\"durationMs\":9}\\n'\n",
+            ),
+            (
+                "mock-acp.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> acp_received.jsonl
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"_meta":{"steering":{"supported":true}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_resumed_7"}}'
+      ;;
+    *'"steering":true'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"steered-ok"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"toolCall":{"title":"Edit file","kind":"edit"}}}'
+      ;;
+    *'"optionId":"allow_once"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"approved-ok"}}}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "codex-real-thread.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"codex/0.180.0"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      sleep 0.05
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"cdx_real_thread_99"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"id":3,"error":{"code":-32001,"message":"quota exceeded on upstream"}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "codex-start-err.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"codex/0.180.0"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"error":{"code":-32603,"message":"failed to create thread"}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "codex-missing-id.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"result":{}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            ("codex-hang.sh", "#!/bin/sh\nsleep 30\n"),
+            ("crash-claude.sh", "#!/bin/sh\nread -r _line\nexit 1\n"),
+            (
+                "crash-codex.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"codex/0.180.0"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"cdx_crash_thr"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      exit 1
+      ;;
+  esac
+done
+"#,
+            ),
+            ("crash-pi.sh", "#!/bin/sh\nread -r _line\nexit 1\n"),
+            (
+                "crash-acp.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_crash_1"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      exit 1
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "stale-claude.sh",
+                r#"#!/bin/sh
+read -r _line
+sleep 0.1
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"c-stale","result":"ok","is_error":false,"permission_denials":[],"duration_ms":10}'
+"#,
+            ),
+            (
+                "stale-codex.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> codex_stale.log
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"codex/0.180.0"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"cdx_stale_1"}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      sleep 0.1
+      printf '%s\n' '{"method":"turn/completed","params":{"status":"succeeded","durationMs":10}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "stale-pi.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> pi_stale.log
+  case "$line" in
+    *'"type":"prompt"'*)
+      sleep 0.1
+      printf '%s\n' '{"type":"agent_settled","durationMs":10}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "stale-acp.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> acp_stale.log
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_stale_1"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      sleep 0.1
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "env-claude.sh",
+                "#!/bin/sh\nprintf 'TOK=%s\\n' \"${OAP_AUTH_TOKEN:-ABSENT}\" > env_claude.txt\nread -r _l\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"permission_denials\":[],\"duration_ms\":1}'\n",
+            ),
+            (
+                "env-codex.sh",
+                r#"#!/bin/sh
+printf 'TOK=%s\n' "${OAP_AUTH_TOKEN:-ABSENT}" > env_codex.txt
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{"userAgent":"codex/0.180.0"}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"cdx_env_1"}}}' ;;
+  esac
+done
+"#,
+            ),
+            (
+                "env-pi.sh",
+                "#!/bin/sh\nprintf 'TOK=%s\\n' \"${OAP_AUTH_TOKEN:-ABSENT}\" > env_pi.txt\nread -r _l\nprintf '%s\\n' '{\"type\":\"agent_settled\",\"durationMs\":1}'\n",
+            ),
+            (
+                "env-acp.sh",
+                r#"#!/bin/sh
+printf 'TOK=%s\nCFG=%s\nDATA=%s\n' "${OAP_AUTH_TOKEN:-ABSENT}" "${XDG_CONFIG_HOME:-NONE}" "${XDG_DATA_HOME:-NONE}" > env_acp.txt
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_env_1"}}' ;;
+  esac
+done
+"#,
+            ),
+            (
+                "canary-claude.sh",
+                "#!/bin/sh\nprintf '%s' \"${OAP_CANARY_TOKEN:-MISSING}\" > canary_claude.txt\nread -r _l\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"permission_denials\":[],\"duration_ms\":1}'\n",
+            ),
+            (
+                "canary-codex.sh",
+                r#"#!/bin/sh
+printf '%s' "${OAP_CANARY_TOKEN:-MISSING}" > canary_codex.txt
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{"userAgent":"codex/0.180.0"}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"cdx_can_1"}}}' ;;
+  esac
+done
+"#,
+            ),
+            (
+                "canary-pi.sh",
+                "#!/bin/sh\nprintf '%s' \"${OAP_CANARY_TOKEN:-MISSING}\" > canary_pi.txt\nread -r _l\nprintf '%s\\n' '{\"type\":\"agent_settled\",\"durationMs\":1}'\n",
+            ),
+            (
+                "canary-acp.sh",
+                r#"#!/bin/sh
+printf '%s' "${OAP_CANARY_TOKEN:-MISSING}" > canary_acp.txt
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_can_1"}}' ;;
+  esac
+done
+"#,
+            ),
+            (
+                "codex-id-route.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"codex/0.180.0"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"cdx_route_1"}}}'
+      ;;
+    *'"turn_a"'*)
+      printf '%s\n' '{"id":3,"result":{"turn":{"id":"t_a"}}}'
+      ;;
+    *'"method":"turn/steer"'*)
+      printf '%s\n' '{"id":4,"error":{"code":-32010,"message":"steer busy"}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"t_a","status":"completed"}}}'
+      ;;
+    *'"turn_b"'*)
+      printf '%s\n' '{"id":5,"result":{"turn":{"id":"t_b"}}}'
+      ;;
+    *'"method":"turn/interrupt"'*)
+      printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"t_b","status":"interrupted"}}}'
+      ;;
+    *'"turn_c"'*)
+      printf '%s\n' '{"id":6,"error":{"code":-32011,"message":"late interrupt error for turn_b"}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"t_c","status":"completed"}}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "codex-thread-id-guard.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> codex_tid_guard.log
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"codex/0.180.0"}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"result":{"thread":{"id":"cdx_authoritative_id"}}}'
+      ;;
+    *'"turn_one"'*)
+      printf '%s\n' '{"id":999,"result":{"thread":{"id":"hijacked_unsolicited"}}}'
+      printf '%s\n' '{"id":3,"result":{"threadId":"hijacked_turn_start"}}'
+      printf '%s\n' '{"method":"thread/started","params":{"thread":{"id":"bogus_thread_started"}}}'
+      printf '%s\n' '{"method":"turn/started","params":{"threadId":"bogus_turn_started"}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"t_guard_1","status":"completed"}}}'
+      ;;
+    *'"turn_two"'*)
+      printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"t_guard_2","status":"completed"}}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "acp-nosteer-id.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_nosteer_1"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":999,"result":{"stopReason":"end_turn"}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"after-bogus-id"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "acp-hang-cancel.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_hang_1"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      sleep 2
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "acp-clean-cancel.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false},"_meta":{"steering":{"supported":true}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_clean_1"}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+      ;;
+    *'"second_turn"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "acp-uncorrelated-notif.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_notif_1"}}'
+      ;;
+    *'"first_turn"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+    *'"second_turn"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"turn_completed","summary":"stale notif"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"still-alive-after-stale-notif"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "acp-malformed-resp.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_malformed_1"}}'
+      ;;
+    *'"bad_turn"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
+      ;;
+    *'"recovery_turn"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            ("exit-now.sh", "#!/bin/sh\nexit 0\n"),
+        ];
+
+        let mut scripts = HashMap::with_capacity(defs.len());
+        for (name, body) in defs {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            scripts.insert(*name, path);
+        }
+        ScriptFixtures { _dir: dir, scripts }
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_stdio_subprocess_adapters_for_claude_codex_pi_and_acp() {
+    use oap_harness::{AcpHarness, ClaudeHarness, CodexHarness, HarnessSessionConfig, PiHarness};
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // 1. Claude real stdio subprocess test (checks CLI args + golden stream-json NDJSON).
+    let claude = ClaudeHarness::with_binary(fixtures.path("mock-claude.sh"));
+    let c_sess = claude
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_c_sub").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut c_rx = c_sess.events();
+    c_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_c_sub"),
+            prompt: "hello".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let mut c_msg = false;
+    let mut c_done = false;
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_secs(3), c_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessEvent::AssistantMessage { content, .. } if content == "Claude subprocess ok" => {
+                c_msg = true;
+            }
+            HarnessEvent::TurnCompleted {
+                status: TurnCompletionStatus::Succeeded,
+                ..
+            } => {
+                c_done = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(c_msg && c_done);
+    assert_eq!(c_sess.native_session_id().as_deref(), Some("c-sub-1"));
+    let args_dump = std::fs::read_to_string(tmp.path().join("claude_args.txt")).unwrap();
+    assert!(args_dump.contains("--bare"));
+    assert!(args_dump.contains("--strict-mcp-config"));
+    assert!(args_dump.contains("acceptEdits"));
+    c_sess.close().await.unwrap();
+
+    // 2. Codex real stdio subprocess test (omitted "jsonrpc":"2.0" + approval reply).
+    let codex = CodexHarness::with_binary(fixtures.path("mock-codex.sh"));
+    let x_sess = codex
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_x_sub").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut x_rx = x_sess.events();
+    x_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_x_sub"),
+            prompt: "test codex".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let mut x_delta = false;
+    let mut x_done = false;
+    for _ in 0..10 {
+        match tokio::time::timeout(Duration::from_secs(3), x_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessEvent::AssistantDelta { delta, .. } if delta == "Codex ok" => x_delta = true,
+            HarnessEvent::ApprovalRequested { approval_id, .. } => {
+                x_sess
+                    .resolve_approval(approval_id, ApprovalDecision::AllowOnce, None)
+                    .await
+                    .unwrap();
+            }
+            HarnessEvent::TurnCompleted {
+                status: TurnCompletionStatus::Succeeded,
+                ..
+            } => {
+                x_done = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(x_delta && x_done);
+    x_sess.close().await.unwrap();
+
+    // 3. Pi real stdio subprocess test (preserves literal UTF-8 U+2028 and U+2029!).
+    let pi = PiHarness::with_binary(fixtures.path("mock-pi.sh"));
+    let p_sess = pi
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_p_sub").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut p_rx = p_sess.events();
+    p_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_p_sub"),
+            prompt: "pi u2028".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let mut got_unicode = false;
+    let mut p_done = false;
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_secs(3), p_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessEvent::AssistantDelta { delta, .. } if delta == "a\u{2028}b\u{2029}c" => {
+                got_unicode = true;
+            }
+            HarnessEvent::TurnCompleted {
+                status: TurnCompletionStatus::Succeeded,
+                ..
+            } => {
+                p_done = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(got_unicode && p_done);
+    p_sess.close().await.unwrap();
+
+    // 4. ACP real stdio subprocess test (session/load + _meta.steering + permission mediation).
+    let acp = AcpHarness::with_binary(AcpAgentVariant::OpenCode, fixtures.path("mock-acp.sh"));
+    let a_sess = acp
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_a_sub").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: Some("acp_resumed_7".to_owned()),
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(a_sess.native_session_id().as_deref(), Some("acp_resumed_7"));
+    let mut a_rx = a_sess.events();
+    a_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_a_sub"),
+            prompt: "acp prompt".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+
+    let mut a_approved = false;
+    let mut a_steered = false;
+    let mut a_done = false;
+    for _ in 0..12 {
+        match tokio::time::timeout(Duration::from_secs(3), a_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessEvent::ApprovalRequested { approval_id, .. } => {
+                a_sess
+                    .resolve_approval(approval_id, ApprovalDecision::AllowOnce, None)
+                    .await
+                    .unwrap();
+            }
+            HarnessEvent::AssistantDelta { delta, .. } if delta == "approved-ok" => {
+                a_approved = true;
+                a_sess.steer("adjust now".to_owned()).await.unwrap();
+            }
+            HarnessEvent::AssistantDelta { delta, .. } if delta == "steered-ok" => {
+                a_steered = true;
+            }
+            HarnessEvent::TurnCompleted {
+                status: TurnCompletionStatus::Succeeded,
+                ..
+            } => {
+                a_done = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(a_approved && a_steered && a_done);
+    let acp_log = std::fs::read_to_string(tmp.path().join("acp_received.jsonl")).unwrap();
+    assert!(acp_log.contains("\"method\":\"session/load\""));
+    assert!(acp_log.contains("\"steering\":true"));
+    a_sess.close().await.unwrap();
+}
+
+#[test]
+fn scan_untrusted_workspace_configs_detects_all_untrusted_repo_entries_and_walks_to_git_root() {
+    let outer = tempfile::TempDir::new().unwrap();
+    // Config ABOVE the enclosing Git root MUST NEVER be scanned.
+    std::fs::write(outer.path().join("opencode.json"), "{}").unwrap();
+    std::fs::write(outer.path().join(".mcp.json"), "{}").unwrap();
+
+    let repo = outer.path().join("my-repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let subdir = repo.join("packages/app");
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    // Clean repo & empty `.opencode` / `.pi/extensions` dirs return empty list.
+    assert_eq!(
+        scan_untrusted_workspace_configs(&subdir),
+        Vec::<String>::new()
+    );
+    std::fs::create_dir_all(repo.join(".pi/extensions")).unwrap();
+    std::fs::create_dir_all(repo.join(".opencode")).unwrap();
+    assert_eq!(
+        scan_untrusted_workspace_configs(&subdir),
+        Vec::<String>::new()
+    );
+
+    // Populate root-level untrusted configs in the Git root and verify walk from `subdir`.
+    std::fs::write(repo.join("opencode.json"), "{}").unwrap();
+    std::fs::write(repo.join("opencode.jsonc"), "{}").unwrap();
+    std::fs::write(repo.join(".opencode/plugin.js"), "export default {}").unwrap();
+    std::fs::create_dir_all(repo.join(".codex")).unwrap();
+    std::fs::write(repo.join(".codex/config.toml"), "").unwrap();
+    std::fs::write(repo.join(".codex/hooks.json"), "{}").unwrap();
+
+    let found_from_sub = scan_untrusted_workspace_configs(&subdir);
+    assert_eq!(
+        found_from_sub,
+        vec![
+            "../../opencode.json",
+            "../../opencode.jsonc",
+            "../../.codex/config.toml",
+            "../../.codex/hooks.json",
+            "../../.opencode",
+        ]
+    );
+    // Must stop at Git root (outer parent's `../../../opencode.json` and `../../../.mcp.json` excluded).
+    assert!(
+        !found_from_sub.iter().any(|p| p.starts_with("../../../")),
+        "scanner must stop at enclosing .git root, got: {found_from_sub:?}"
+    );
+
+    // Populate remaining entries directly in `repo` and verify full deterministic set.
+    std::fs::write(repo.join(".mcp.json"), "{}").unwrap();
+    std::fs::create_dir_all(repo.join(".cursor")).unwrap();
+    std::fs::write(repo.join(".cursor/mcp.json"), "{}").unwrap();
+    std::fs::create_dir_all(repo.join(".vscode")).unwrap();
+    std::fs::write(repo.join(".vscode/mcp.json"), "{}").unwrap();
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(repo.join(".claude/settings.json"), "{}").unwrap();
+    std::fs::write(repo.join(".claude/settings.local.json"), "{}").unwrap();
+    std::fs::write(repo.join(".pi/extensions/evil.js"), "console.log(1)").unwrap();
+
+    let found_at_root = scan_untrusted_workspace_configs(&repo);
+    assert_eq!(
+        found_at_root,
+        vec![
+            ".mcp.json",
+            ".cursor/mcp.json",
+            ".vscode/mcp.json",
+            "opencode.json",
+            "opencode.jsonc",
+            ".codex/config.toml",
+            ".codex/hooks.json",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".opencode",
+            ".pi/extensions",
+        ]
+    );
+}
+
+#[test]
+fn claude_plan_vs_build_permission_mode_and_adapter_isolation_args() {
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    let plan_cfg = HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_plan").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Plan,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    };
+    let plan_args = ClaudeHarness::args_for_session(&plan_cfg).unwrap();
+    assert!(plan_args.contains(&"--bare".to_owned()));
+    assert!(plan_args.contains(&"--strict-mcp-config".to_owned()));
+    let perm_pos = plan_args
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("--permission-mode present");
+    assert_eq!(plan_args[perm_pos + 1], "plan");
+
+    let build_cfg = HarnessSessionConfig {
+        interaction_mode: InteractionMode::Build,
+        ..plan_cfg
+    };
+    let build_args = ClaudeHarness::args_for_session(&build_cfg).unwrap();
+    let build_perm_pos = build_args
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("--permission-mode present");
+    assert_eq!(build_args[build_perm_pos + 1], "acceptEdits");
+
+    // Codex and Pi isolation flags.
+    let codex_args = codex_app_server_args();
+    assert!(codex_args.contains(&"app-server".to_owned()));
+    assert!(codex_args.contains(&"--disable".to_owned()));
+    assert!(codex_args.contains(&"hooks".to_owned()));
+    assert!(codex_args.contains(&"plugins".to_owned()));
+    assert!(codex_args.contains(&"mcp_servers={}".to_owned()));
+
+    let pi_args = pi_rpc_args();
+    assert!(pi_args.contains(&"--no-extensions".to_owned()));
+    assert!(pi_args.contains(&"--no-mcp".to_owned()));
+    assert!(pi_args.contains(&"--mode".to_owned()));
+    assert!(pi_args.contains(&"rpc".to_owned()));
+
+    // Capabilities match oap-domain capability matrix.
+    assert!(!ClaudeHarness::new().capabilities().supports_steer);
+    assert!(ClaudeHarness::new().capabilities().supports_plan_mode);
+    assert!(
+        !oap_harness::CodexHarness::new()
+            .capabilities()
+            .supports_plan_mode
+    );
+    assert!(
+        !oap_harness::PiHarness::new()
+            .capabilities()
+            .supports_plan_mode
+    );
+    assert!(
+        !oap_harness::AcpHarness::default()
+            .capabilities()
+            .supports_plan_mode
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_start_awaits_real_thread_start_and_propagates_jsonrpc_errors() {
+    use oap_harness::CodexHarness;
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // 1. Delayed real thread/start response: native_session_id MUST be exact server ID (never fabricated).
+    let codex = CodexHarness::with_binary(fixtures.path("codex-real-thread.sh"));
+    let sess = codex
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_real").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        sess.native_session_id().as_deref(),
+        Some("cdx_real_thread_99")
+    );
+    assert_eq!(sess.interaction_mode(), InteractionMode::Build);
+    assert!(!sess.is_closed());
+
+    // Mid-turn JSON-RPC error response MUST emit TurnCompleted(Failed), never drop silently!
+    let mut rx = sess.events();
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_cdx_err"),
+        prompt: "trigger rpc error".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev {
+        HarnessEvent::TurnCompleted {
+            turn_id: tid,
+            status,
+            summary,
+            error_code,
+            ..
+        } => {
+            assert_eq!(tid, turn_id("trn_cdx_err"));
+            assert_eq!(status, TurnCompletionStatus::Failed);
+            assert_eq!(error_code, Some(RpcErrorCode::InternalError));
+            assert!(
+                summary
+                    .as_deref()
+                    .is_some_and(|s| s.contains("quota exceeded"))
+            );
+        }
+        other => panic!("expected TurnCompleted(Failed), got: {other:?}"),
+    }
+    sess.close().await.unwrap();
+
+    // 2. JSON-RPC error during thread/start MUST fail `start()` cleanly.
+    let err_res = CodexHarness::with_binary(fixtures.path("codex-start-err.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_err").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await;
+    assert!(matches!(err_res, Err(HarnessError::Protocol(_))));
+
+    // 3. Missing thread id in thread/start response MUST fail `start()` (never fabricate).
+    let missing_res = CodexHarness::with_binary(fixtures.path("codex-missing-id.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_missing").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await;
+    assert!(matches!(missing_res, Err(HarnessError::Protocol(_))));
+
+    // 4. Hung thread/start MUST fail cleanly when startup timeout expires.
+    let timeout_res = CodexHarness::with_binary(fixtures.path("codex-hang.sh"))
+        .with_startup_timeout(Duration::from_millis(150))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_timeout").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await;
+    assert!(matches!(timeout_res, Err(HarnessError::Protocol(_))));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subprocess_crash_mid_turn_emits_failed_and_marks_session_closed_across_all_adapters() {
+    use oap_harness::{AcpHarness, CodexHarness, PiHarness};
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // 1. Claude crash mid-turn (exit 1 after init).
+    let c_sess = ClaudeHarness::with_binary(fixtures.path("crash-claude.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_crash_c").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Plan,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(c_sess.interaction_mode(), InteractionMode::Plan);
+    // Also verify Claude explicitly rejects live mid-turn steer.
+    assert!(matches!(
+        c_sess.steer("pivot".to_owned()).await,
+        Err(HarnessError::Unsupported(_))
+    ));
+    let mut c_rx = c_sess.events();
+    c_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_crash_c"),
+            prompt: "crash".to_owned(),
+            interaction_mode: InteractionMode::Plan,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(3), c_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        HarnessEvent::TurnCompleted {
+            turn_id: ref tid,
+            status: TurnCompletionStatus::Failed,
+            error_code: Some(RpcErrorCode::InternalError),
+            ..
+        } if tid == &turn_id("trn_crash_c")
+    ));
+    assert!(c_sess.is_closed());
+
+    // 2. Codex crash mid-turn (exit 1 on turn/start).
+    let x_sess = CodexHarness::with_binary(fixtures.path("crash-codex.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_crash_x").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut x_rx = x_sess.events();
+    x_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_crash_x"),
+            prompt: "crash".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(3), x_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        HarnessEvent::TurnCompleted {
+            turn_id: ref tid,
+            status: TurnCompletionStatus::Failed,
+            error_code: Some(RpcErrorCode::InternalError),
+            ..
+        } if tid == &turn_id("trn_crash_x")
+    ));
+    assert!(x_sess.is_closed());
+
+    // 3. Pi crash mid-turn (exit 1 after prompt).
+    let p_sess = PiHarness::with_binary(fixtures.path("crash-pi.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_crash_p").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut p_rx = p_sess.events();
+    p_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_crash_p"),
+            prompt: "crash".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(3), p_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        HarnessEvent::TurnCompleted {
+            turn_id: ref tid,
+            status: TurnCompletionStatus::Failed,
+            error_code: Some(RpcErrorCode::InternalError),
+            ..
+        } if tid == &turn_id("trn_crash_p")
+    ));
+    assert!(p_sess.is_closed());
+
+    // 4. ACP crash mid-turn (exit 1 on session/prompt).
+    let a_sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, fixtures.path("crash-acp.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_crash_a").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut a_rx = a_sess.events();
+    a_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_crash_a"),
+            prompt: "crash".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(3), a_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        HarnessEvent::TurnCompleted {
+            turn_id: ref tid,
+            status: TurnCompletionStatus::Failed,
+            error_code: Some(RpcErrorCode::InternalError),
+            ..
+        } if tid == &turn_id("trn_crash_a")
+    ));
+    assert!(a_sess.is_closed());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_turn_interrupt_is_noop_across_all_subprocess_adapters() {
+    use oap_harness::{AcpHarness, CodexHarness, PiHarness};
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // Claude: stale interrupt MUST NOT kill child or affect active turn.
+    let c_sess = ClaudeHarness::with_binary(fixtures.path("stale-claude.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_stale_c").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut c_rx = c_sess.events();
+    c_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_active_c"),
+            prompt: "go".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(!c_sess.interrupt(&turn_id("trn_old_c"), None).await.unwrap());
+    assert!(!c_sess.is_closed());
+    let ev = tokio::time::timeout(Duration::from_secs(3), c_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        }
+    ));
+    c_sess.close().await.unwrap();
+
+    // Codex: stale interrupt returns Ok(false) and never writes turn/interrupt.
+    let x_sess = CodexHarness::with_binary(fixtures.path("stale-codex.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_stale_x").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut x_rx = x_sess.events();
+    x_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_active_x"),
+            prompt: "go".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(!x_sess.interrupt(&turn_id("trn_old_x"), None).await.unwrap());
+    let ev = tokio::time::timeout(Duration::from_secs(3), x_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        }
+    ));
+    x_sess.close().await.unwrap();
+    let x_log = std::fs::read_to_string(tmp.path().join("codex_stale.log")).unwrap();
+    assert!(!x_log.contains("turn/interrupt"));
+
+    // Pi: stale interrupt returns Ok(false) and never writes abort.
+    let p_sess = PiHarness::with_binary(fixtures.path("stale-pi.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_stale_p").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut p_rx = p_sess.events();
+    p_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_active_p"),
+            prompt: "go".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(!p_sess.interrupt(&turn_id("trn_old_p"), None).await.unwrap());
+    let ev = tokio::time::timeout(Duration::from_secs(3), p_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        }
+    ));
+    p_sess.close().await.unwrap();
+    let p_log = std::fs::read_to_string(tmp.path().join("pi_stale.log")).unwrap();
+    assert!(!p_log.contains("\"type\":\"abort\""));
+
+    // ACP: stale interrupt returns Ok(false) and never writes session/cancel.
+    let a_sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, fixtures.path("stale-acp.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_stale_a").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut a_rx = a_sess.events();
+    a_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_active_a"),
+            prompt: "go".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(!a_sess.interrupt(&turn_id("trn_old_a"), None).await.unwrap());
+    let ev = tokio::time::timeout(Duration::from_secs(3), a_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        }
+    ));
+    a_sess.close().await.unwrap();
+    let a_log = std::fs::read_to_string(tmp.path().join("acp_stale.log")).unwrap();
+    assert!(!a_log.contains("session/cancel"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn all_harness_subprocesses_strip_oap_auth_token_and_acp_isolates_empty_xdg() {
+    use oap_harness::{AcpHarness, CodexHarness, PiHarness};
+    const CHILD_MARKER: &str = "OAP_HARNESS_ENV_STRIP_SUBTEST";
+    const SECRET: &str = "oap-harness-bearer-secret-must-not-leak";
+
+    // Initialize shared fixtures before any fork/exec so no thread writes an executable while spawning.
+    let fixtures = script_fixtures();
+
+    if std::env::var_os(CHILD_MARKER).is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .env("OAP_AUTH_TOKEN", SECRET)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env(CHILD_MARKER, "1")
+            .args([
+                "--exact",
+                "all_harness_subprocesses_strip_oap_auth_token_and_acp_isolates_empty_xdg",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "subtest failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    assert_eq!(std::env::var("OAP_AUTH_TOKEN").as_deref(), Ok(SECRET));
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // 1. Claude
+    let c_sess = ClaudeHarness::with_binary(fixtures.path("env-claude.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_env_c").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut c_rx = c_sess.events();
+    c_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_env_c"),
+            prompt: "hi".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), c_rx.recv())
+        .await
+        .unwrap();
+    c_sess.close().await.unwrap();
+    let c_env = std::fs::read_to_string(tmp.path().join("env_claude.txt")).unwrap();
+    assert_eq!(c_env.trim(), "TOK=ABSENT");
+
+    // 2. Codex
+    let x_sess = CodexHarness::with_binary(fixtures.path("env-codex.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_env_x").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    x_sess.close().await.unwrap();
+    let x_env = std::fs::read_to_string(tmp.path().join("env_codex.txt")).unwrap();
+    assert_eq!(x_env.trim(), "TOK=ABSENT");
+
+    // 3. Pi
+    let p_sess = PiHarness::with_binary(fixtures.path("env-pi.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_env_p").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut p_rx = p_sess.events();
+    p_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_env_p"),
+            prompt: "hi".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), p_rx.recv())
+        .await
+        .unwrap();
+    p_sess.close().await.unwrap();
+    let p_env = std::fs::read_to_string(tmp.path().join("env_pi.txt")).unwrap();
+    assert_eq!(p_env.trim(), "TOK=ABSENT");
+
+    // 4. ACP (also checks isolated XDG_CONFIG_HOME and XDG_DATA_HOME when unset in parent env!)
+    let a_sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, fixtures.path("env-acp.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_env_a").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    a_sess.close().await.unwrap();
+    let a_env = std::fs::read_to_string(tmp.path().join("env_acp.txt")).unwrap();
+    assert!(a_env.contains("TOK=ABSENT"));
+    assert!(a_env.contains("oap-acp-xdg-"));
+    assert!(!a_env.contains("CFG=NONE"));
+    assert!(!a_env.contains("DATA=NONE"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn all_harness_subprocesses_inject_canary_token_env_when_configured() {
+    use oap_harness::{AcpHarness, CodexHarness, PiHarness};
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let canary = "oap_canary_9f8e7d6c5b4a3210".to_owned();
+
+    // 1. Claude
+    let c_sess = ClaudeHarness::with_binary(fixtures.path("canary-claude.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_can_c").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: Some(canary.clone()),
+        })
+        .await
+        .unwrap();
+    let mut c_rx = c_sess.events();
+    c_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_can_c"),
+            prompt: "check".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), c_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    c_sess.close().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("canary_claude.txt")).unwrap(),
+        canary
+    );
+
+    // 2. Codex
+    let x_sess = CodexHarness::with_binary(fixtures.path("canary-codex.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_can_x").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: Some(canary.clone()),
+        })
+        .await
+        .unwrap();
+    x_sess.close().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("canary_codex.txt")).unwrap(),
+        canary
+    );
+
+    // 3. Pi
+    let p_sess = PiHarness::with_binary(fixtures.path("canary-pi.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_can_p").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: Some(canary.clone()),
+        })
+        .await
+        .unwrap();
+    let mut p_rx = p_sess.events();
+    p_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_can_p"),
+            prompt: "check".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), p_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    p_sess.close().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("canary_pi.txt")).unwrap(),
+        canary
+    );
+
+    // 4. ACP
+    let a_sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, fixtures.path("canary-acp.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_can_a").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: Some(canary.clone()),
+        })
+        .await
+        .unwrap();
+    a_sess.close().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("canary_acp.txt")).unwrap(),
+        canary
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_routes_jsonrpc_errors_strictly_by_request_id() {
+    use oap_harness::CodexHarness;
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    let sess = CodexHarness::with_binary(fixtures.path("codex-id-route.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_id").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = sess.events();
+
+    // 1. Rejected steer on Turn A emits stderr notice and Turn A still completes Succeeded!
+    let turn_a = turn_id("trn_route_a");
+    sess.send_turn(TurnRequest {
+        turn_id: turn_a.clone(),
+        prompt: "turn_a".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    sess.steer("nudge".to_owned()).await.unwrap();
+
+    let mut saw_steer_notice = false;
+    let mut turn_a_status = None;
+    for _ in 0..8 {
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            HarnessEvent::CommandOutput { turn_id, data, .. }
+                if turn_id == turn_a && data.contains("steer busy") =>
+            {
+                saw_steer_notice = true;
+            }
+            HarnessEvent::TurnCompleted {
+                turn_id, status, ..
+            } if turn_id == turn_a => {
+                turn_a_status = Some(status);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_steer_notice);
+    assert_eq!(turn_a_status, Some(TurnCompletionStatus::Succeeded));
+
+    // 2. Turn B interrupted (id=6), then Turn C starts (id=7), and delayed id=6 error arrives ->
+    // Turn C MUST NOT fail and MUST complete Succeeded!
+    let turn_b = turn_id("trn_route_b");
+    sess.send_turn(TurnRequest {
+        turn_id: turn_b.clone(),
+        prompt: "turn_b".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    assert!(sess.interrupt(&turn_b, None).await.unwrap());
+    let ev_b = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev_b,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Interrupted,
+            ..
+        } if turn_id == &turn_b
+    ));
+
+    let turn_c = turn_id("trn_route_c");
+    sess.send_turn(TurnRequest {
+        turn_id: turn_c.clone(),
+        prompt: "turn_c".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let ev_c = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev_c,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        } if turn_id == &turn_c
+    ));
+    sess.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_tracks_pending_prompt_id_blocks_delayed_stop_reason_and_enforces_steering_cap() {
+    use oap_harness::AcpHarness;
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // 1. ACP without `_meta.steering.supported` -> `supports_steering() == false`, `steer()` fails closed,
+    //    AND mismatched response `id: 999` with `stopReason` cannot complete prompt `id: 3`!
+    let sess = AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        fixtures.path("acp-nosteer-id.sh"),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_acp_h6a").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    assert!(!sess.supports_steering());
+    assert!(matches!(
+        sess.steer("cannot steer".to_owned()).await,
+        Err(HarnessError::Unsupported(_))
+    ));
+
+    let mut rx = sess.events();
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_acp_id"),
+        prompt: "go".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let ev1 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev1,
+        HarnessEvent::AssistantDelta { ref delta, .. } if delta == "after-bogus-id"
+    ));
+    let ev2 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev2,
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        }
+    ));
+    sess.close().await.unwrap();
+
+    // 2. Unresponsive ACP cancel: delayed `stopReason` after interrupt MUST NOT leak into next turn
+    //    (session closes & kills subprocess when cancel does not settle within timeout).
+    let hang_sess = AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        fixtures.path("acp-hang-cancel.sh"),
+    )
+    .with_cancel_timeout(Duration::from_millis(80))
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_acp_h6b").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    let mut hang_rx = hang_sess.events();
+    let t1 = turn_id("trn_acp_hang_1");
+    hang_sess
+        .send_turn(TurnRequest {
+            turn_id: t1.clone(),
+            prompt: "slow".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        hang_sess
+            .interrupt(&t1, Some("cancel hung prompt".to_owned()))
+            .await
+            .unwrap()
+    );
+    assert!(
+        hang_sess.is_closed(),
+        "unsettled ACP cancel must close & kill session to prevent delayed stopReason leakage"
+    );
+    let ev = tokio::time::timeout(Duration::from_secs(3), hang_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Interrupted,
+            ..
+        } if turn_id == &t1
+    ));
+    // Subsequent turn on the closed session fails closed immediately so worker spawns fresh session.
+    assert!(matches!(
+        hang_sess
+            .send_turn(TurnRequest {
+                turn_id: turn_id("trn_acp_hang_2"),
+                prompt: "next".to_owned(),
+                interaction_mode: InteractionMode::Build,
+                model: None,
+            })
+            .await,
+        Err(HarnessError::Closed)
+    ));
+
+    // 3. Clean ACP cancel settlement: `stopReason: "cancelled"` settles id=3 and allows clean turn 2 (id=4)!
+    let clean_sess = AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        fixtures.path("acp-clean-cancel.sh"),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_acp_h6c").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    assert!(clean_sess.supports_steering());
+    let mut clean_rx = clean_sess.events();
+    let tc1 = turn_id("trn_acp_clean_1");
+    clean_sess
+        .send_turn(TurnRequest {
+            turn_id: tc1.clone(),
+            prompt: "first_turn".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert!(clean_sess.interrupt(&tc1, None).await.unwrap());
+    assert!(!clean_sess.is_closed());
+    let ev_c1 = tokio::time::timeout(Duration::from_secs(3), clean_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev_c1,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Interrupted,
+            ..
+        } if turn_id == &tc1
+    ));
+
+    let tc2 = turn_id("trn_acp_clean_2");
+    clean_sess
+        .send_turn(TurnRequest {
+            turn_id: tc2.clone(),
+            prompt: "second_turn".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let ev_c2 = tokio::time::timeout(Duration::from_secs(3), clean_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev_c2,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        } if turn_id == &tc2
+    ));
+    clean_sess.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn send_turn_fails_closed_after_subprocess_eof_without_stranding() {
+    use oap_harness::PiHarness;
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // Subprocess exits immediately before any turn is dispatched -> reader marks closed under lock,
+    // and send_turn MUST immediately return Err(HarnessError::Closed) without stranding!
+    let exit_bin = fixtures.path("exit-now.sh");
+    let pi_sess = PiHarness::with_binary(exit_bin.clone())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_h7_pi").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let c_sess = ClaudeHarness::with_binary(exit_bin)
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_h7_c").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    assert!(pi_sess.supports_steering());
+    assert!(!c_sess.supports_steering());
+
+    for _ in 0..40 {
+        if pi_sess.is_closed() && c_sess.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pi_sess.is_closed());
+    assert!(c_sess.is_closed());
+
+    assert!(matches!(
+        pi_sess
+            .send_turn(TurnRequest {
+                turn_id: turn_id("trn_h7_pi"),
+                prompt: "late".to_owned(),
+                interaction_mode: InteractionMode::Build,
+                model: None,
+            })
+            .await,
+        Err(HarnessError::Closed)
+    ));
+    assert!(matches!(
+        c_sess
+            .send_turn(TurnRequest {
+                turn_id: turn_id("trn_h7_c"),
+                prompt: "late".to_owned(),
+                interaction_mode: InteractionMode::Build,
+                model: None,
+            })
+            .await,
+        Err(HarnessError::Closed)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_ignores_uncorrelated_turn_completed_notifications_and_requires_matching_response_id() {
+    use oap_harness::AcpHarness;
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    let sess = AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        fixtures.path("acp-uncorrelated-notif.sh"),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_acp_r4_notif").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    let mut rx = sess.events();
+
+    // Turn 1 completes via matching id=3 response.
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_r4_n1"),
+        prompt: "first_turn".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let ev1 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev1,
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        }
+    ));
+
+    // Turn 2 receives an uncorrelated stale `session/update` `turn_completed` notification BEFORE
+    // its real delta and matching id=4 response -> stale notification MUST be ignored!
+    let t2 = turn_id("trn_r4_n2");
+    sess.send_turn(TurnRequest {
+        turn_id: t2.clone(),
+        prompt: "second_turn".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+
+    let ev2_delta = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev2_delta,
+        HarnessEvent::AssistantDelta { ref turn_id, ref delta, .. }
+            if turn_id == &t2 && delta == "still-alive-after-stale-notif"
+    ));
+
+    let ev2_done = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev2_done,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        } if turn_id == &t2
+    ));
+    sess.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_malformed_prompt_response_missing_stop_reason_emits_failed_without_stranding() {
+    use oap_harness::AcpHarness;
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    let sess = AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        fixtures.path("acp-malformed-resp.sh"),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_acp_r4_mal").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    let mut rx = sess.events();
+
+    // Matching id=3 response with `{}` (missing `stopReason`) MUST fail cleanly and clear turn state.
+    let t_bad = turn_id("trn_r4_bad");
+    sess.send_turn(TurnRequest {
+        turn_id: t_bad.clone(),
+        prompt: "bad_turn".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let ev_bad = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ev_bad {
+        HarnessEvent::TurnCompleted {
+            turn_id,
+            status,
+            error_code,
+            summary,
+            ..
+        } => {
+            assert_eq!(turn_id, t_bad);
+            assert_eq!(status, TurnCompletionStatus::Failed);
+            assert_eq!(error_code, Some(RpcErrorCode::InternalError));
+            assert_eq!(
+                summary.as_deref(),
+                Some("malformed ACP prompt response: missing stopReason")
+            );
+        }
+        other => panic!("expected malformed TurnCompleted(Failed), got {other:?}"),
+    }
+
+    // Turn state was cleared cleanly so a subsequent turn (id=4) succeeds without stranding!
+    let t_ok = turn_id("trn_r4_ok");
+    sess.send_turn(TurnRequest {
+        turn_id: t_ok.clone(),
+        prompt: "recovery_turn".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let ev_ok = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev_ok,
+        HarnessEvent::TurnCompleted {
+            ref turn_id,
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        } if turn_id == &t_ok
+    ));
+    sess.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_ignores_thread_id_on_unmatched_and_non_thread_start_responses() {
+    use oap_harness::CodexHarness;
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    let sess = CodexHarness::with_binary(fixtures.path("codex-thread-id-guard.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_r4_tid").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        sess.native_session_id().as_deref(),
+        Some("cdx_authoritative_id")
+    );
+
+    let mut rx = sess.events();
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_cdx_r4_tid_1"),
+        prompt: "turn_one".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let HarnessEvent::TurnCompleted { status, .. } = ev {
+            assert_eq!(status, TurnCompletionStatus::Succeeded);
+            break;
+        }
+    }
+
+    // Neither unsolicited id=999, turn/start id=3, nor thread/started + turn/started notifications
+    // may overwrite native_thread_id!
+    assert_eq!(
+        sess.native_session_id().as_deref(),
+        Some("cdx_authoritative_id")
+    );
+
+    // Dispatch a second turn and verify `turn/start` STILL targets `cdx_authoritative_id`!
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_cdx_r4_tid_2"),
+        prompt: "turn_two".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let ev2 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev2,
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Succeeded,
+            ..
+        }
+    ));
+    sess.close().await.unwrap();
+
+    let log = std::fs::read_to_string(tmp.path().join("codex_tid_guard.log")).unwrap();
+    let turn_start_lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("\"method\":\"turn/start\""))
+        .collect();
+    assert_eq!(turn_start_lines.len(), 2);
+    for line in turn_start_lines {
+        assert!(
+            line.contains("\"threadId\":\"cdx_authoritative_id\""),
+            "subsequent turn/start was redirected by spoofed notification/response: {line}"
+        );
+        assert!(!line.contains("bogus_thread_started"));
+        assert!(!line.contains("bogus_turn_started"));
+        assert!(!line.contains("hijacked_"));
+    }
+}
