@@ -178,7 +178,7 @@ function subscribeMediaQuery(
 export function App(props: AppProps) {
   let authCheckInFlight = false;
   let pendingDeepLinkThreadId: ThreadId | null = null;
-  let pendingDeepLinkComposeText: string | null = null;
+  let pendingDeepLinkComposeTexts: string[] = [];
   let handleHandshakeFailure: () => void = () => undefined;
 
   const deps = untrack(() =>
@@ -820,12 +820,14 @@ export function App(props: AppProps) {
           actions.selectThread(target);
           return;
         }
-        if (pendingDeepLinkComposeText !== null) {
+        if (pendingDeepLinkComposeTexts.length > 0) {
           const target = tid ?? store.state.threads.find((t) => !t.archived)?.id;
           if (target) {
-            const text = pendingDeepLinkComposeText;
-            pendingDeepLinkComposeText = null;
-            applyDeepLinkCompose(target, text);
+            const queued = pendingDeepLinkComposeTexts;
+            pendingDeepLinkComposeTexts = [];
+            for (const text of queued) {
+              applyDeepLinkCompose(target, text);
+            }
           }
         }
       });
@@ -950,7 +952,7 @@ export function App(props: AppProps) {
           if (tid) {
             applyDeepLinkCompose(tid, payload.text);
           } else {
-            pendingDeepLinkComposeText = payload.text;
+            pendingDeepLinkComposeTexts.push(payload.text);
           }
         }
       }).then((fn) => {

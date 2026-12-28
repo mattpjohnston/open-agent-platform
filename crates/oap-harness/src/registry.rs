@@ -17,6 +17,10 @@ use crate::native::NativeHarness;
 use crate::pi::PiHarness;
 use crate::traits::{Harness, HarnessError, HarnessProbe, probe_binary};
 
+const RESERVED_BUILTIN_HARNESS_IDS: &[&str] = &[
+    "mock", "claude", "codex", "pi", "native", "opencode", "agy", "copilot", "freehand",
+];
+
 const BUILTIN_ACP_VARIANTS: [(&str, &str, AcpAgentVariant); 4] = [
     ("opencode", "OpenCode", AcpAgentVariant::OpenCode),
     ("agy", "Antigravity", AcpAgentVariant::Agy),
@@ -179,7 +183,10 @@ impl HarnessRegistry {
         let mut accepted_custom = Vec::new();
         for cfg in custom_configs {
             let norm_id = cfg.id.trim().to_ascii_lowercase();
-            if cfg.is_valid() && !by_id.contains_key(&norm_id) {
+            if cfg.is_valid()
+                && !RESERVED_BUILTIN_HARNESS_IDS.contains(&norm_id.as_str())
+                && !by_id.contains_key(&norm_id)
+            {
                 let adapter: Arc<dyn Harness> =
                     Arc::new(AcpHarness::custom(cfg.binary.trim(), cfg.args.clone()));
                 by_id.insert(norm_id.clone(), adapter);

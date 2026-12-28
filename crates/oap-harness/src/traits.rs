@@ -220,6 +220,7 @@ pub(crate) fn is_session_not_found_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     [
         "no conversation found",
+        "no rollout found",
         "session not found",
         "thread not found",
         "unknown session",

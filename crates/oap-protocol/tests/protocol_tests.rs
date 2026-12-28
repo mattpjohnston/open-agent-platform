@@ -101,6 +101,7 @@ fn sample_thread() -> Thread {
             prompt: "Follow-up".to_owned(),
             delivery_mode: DeliveryMode::Queue,
             interaction_mode: Some(InteractionMode::Plan),
+            harness: None,
             harness_id: None,
             model: None,
             state: QueuedTurnState::Queued,

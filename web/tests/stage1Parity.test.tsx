@@ -916,10 +916,14 @@ describe("Stage 1 parity components & runtime modules", () => {
         );
       });
 
-      // Emit prefill_compose BEFORE snapshot arrives -> deferred until hydration.
+      // Emit TWO prefill_compose links BEFORE snapshot arrives -> both queued and preserved in order.
       handlers.get("oap://deep-link")?.({
         event: "oap://deep-link",
-        payload: { kind: "prefill_compose", text: "Deferred deep link" },
+        payload: { kind: "prefill_compose", text: "Deferred first" },
+      });
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "Deferred second" },
       });
 
       activeWs!.emitOpen();
@@ -974,19 +978,17 @@ describe("Stage 1 parity components & runtime modules", () => {
         true,
       );
 
-      // Deferred prefill populated composer cleanly after hydration.
+      // Both deferred prefills populated composer in arrival order after hydration.
       const composer = screen.getByLabelText("Thread composer") as HTMLTextAreaElement;
-      expect(composer.value).toBe("Deferred deep link");
+      expect(composer.value).toBe("Deferred first\n\nDeferred second");
 
-      // Second prefill_compose appends instead of overwriting unsent draft and surfaces notice.
-      fireEvent.input(composer, { target: { value: "Existing unsent draft" } });
-      flush();
+      // Subsequent prefill_compose appends instead of overwriting unsent draft and surfaces notice.
       handlers.get("oap://deep-link")?.({
         event: "oap://deep-link",
-        payload: { kind: "prefill_compose", text: "Second link text" },
+        payload: { kind: "prefill_compose", text: "Third link text" },
       });
       flush();
-      expect(composer.value).toBe("Existing unsent draft\n\nSecond link text");
+      expect(composer.value).toBe("Deferred first\n\nDeferred second\n\nThird link text");
       expect(document.body.textContent).toContain("Appended deep-link text to your unsent draft.");
 
       // Mobile connect card recommends HTTPS via tailscale serve.

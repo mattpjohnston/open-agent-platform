@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use oap_domain::{
     ApprovalDecision, ApprovalId, CommandId, DeliveryMode, DomainEvent, HarnessCapabilities,
-    HarnessKind, InteractionMode, MessageRole, PtyPurpose, RpcErrorCode, TurnCompletionStatus,
-    TurnDeltaChannel, TurnId,
+    HarnessKind, InteractionMode, MessageRole, PtyPurpose, RpcErrorCode, ToolStatus,
+    TurnCompletionStatus, TurnDeltaChannel, TurnId,
 };
 use oap_harness::{
     ClaudeHarness, Harness, HarnessError, HarnessEvent, HarnessProbe, HarnessRegistry,
@@ -652,6 +652,7 @@ printf '%s\n' "$*" >> '{}'
 case "$*" in
   *"--resume stale_claude_id"*)
     read -r _line
+    printf '%s\n' 'No conversation found with session ID: stale_claude_id' >&2
     exit 1
     ;;
   *)
@@ -784,6 +785,564 @@ esac
     )));
     let args_log = fs::read_to_string(&log_path).unwrap();
     assert_eq!(args_log.lines().count(), 2);
+
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_post_spawn_pre_init_transient_failure_preserves_native_session_id() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("claude-transient.sh");
+    let log_path = dir.path().join("claude_transient.log");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+read -r _line
+printf '%s\n' 'temporary network timeout while contacting API' >&2
+exit 1
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(ClaudeHarness::with_binary(
+        script.to_string_lossy(),
+    )));
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r4_cl_tr_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r4_cl_tr_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Claude transient".to_owned()),
+                harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = thr.thread.id;
+    {
+        use oap_store::EventSink;
+        server
+            .state()
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_native_session_id(&tid, "keep_claude_id")
+            .unwrap();
+    }
+
+    rpc_call(
+        &mut ws,
+        "send_tr",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r4_cl_tr_s1").unwrap(),
+            thread_id: tid.clone(),
+            prompt: "hello".to_owned(),
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let g: ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    &mut ws,
+                    "tg_tr",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(ThreadGetParams {
+                        thread_id: tid.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(100),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let failed = g.events.iter().any(|e| {
+                matches!(
+                    &e.event,
+                    DomainEvent::TurnCompleted {
+                        status: TurnCompletionStatus::Failed,
+                        ..
+                    }
+                )
+            });
+            if failed {
+                assert_eq!(
+                    g.thread.native_session_id.as_deref(),
+                    Some("keep_claude_id"),
+                    "transient pre-init Claude failure must preserve native_session_id"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let args_log = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(
+        args_log.lines().count(),
+        1,
+        "must NOT spawn a fresh retry on transient pre-init failure"
+    );
+    server.shutdown().await;
+}
+
+#[derive(Debug)]
+struct MixedOrderHarness;
+struct MixedOrderSession {
+    tx: broadcast::Sender<HarnessEvent>,
+}
+impl std::fmt::Debug for MixedOrderSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MixedOrderSession").finish()
+    }
+}
+#[async_trait]
+impl Harness for MixedOrderHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Mock
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessKind::Mock.capabilities()
+    }
+    async fn detect(&self) -> HarnessProbe {
+        HarnessProbe {
+            kind: HarnessKind::Mock,
+            binary_name: "mixed".to_owned(),
+            available: true,
+            binary_path: None,
+            version: Some("1.0".to_owned()),
+            capabilities: self.capabilities(),
+        }
+    }
+    async fn start(
+        &self,
+        _cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let (tx, _) = broadcast::channel(64);
+        Ok(Box::new(MixedOrderSession { tx }))
+    }
+}
+#[async_trait]
+impl HarnessSession for MixedOrderSession {
+    fn native_session_id(&self) -> Option<String> {
+        Some("mixed_sid".to_owned())
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn interaction_mode(&self) -> InteractionMode {
+        InteractionMode::Build
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let _ = self.tx.send(HarnessEvent::TurnStarted {
+            turn_id: req.turn_id.clone(),
+            native_session_id: Some("mixed_sid".to_owned()),
+        });
+        let _ = self.tx.send(HarnessEvent::AssistantDelta {
+            turn_id: req.turn_id.clone(),
+            item_id: "item_a".to_owned(),
+            channel: TurnDeltaChannel::Text,
+            delta: "B".to_owned(),
+        });
+        let _ = self.tx.send(HarnessEvent::AssistantMessage {
+            turn_id: req.turn_id.clone(),
+            item_id: "item_b".to_owned(),
+            content: "Final answer.".to_owned(),
+        });
+        let _ = self.tx.send(HarnessEvent::TurnCompleted {
+            turn_id: req.turn_id,
+            status: TurnCompletionStatus::Succeeded,
+            summary: None,
+            error_code: None,
+            quiet: false,
+            duration_ms: 5,
+        });
+        Ok(())
+    }
+    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+    async fn resolve_approval(
+        &self,
+        _a: ApprovalId,
+        _d: ApprovalDecision,
+        _f: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.tx.subscribe()
+    }
+    async fn close(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct ToolPersistHarness;
+struct ToolPersistSession {
+    tx: broadcast::Sender<HarnessEvent>,
+}
+impl std::fmt::Debug for ToolPersistSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolPersistSession").finish()
+    }
+}
+#[async_trait]
+impl Harness for ToolPersistHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Mock
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessKind::Mock.capabilities()
+    }
+    async fn detect(&self) -> HarnessProbe {
+        HarnessProbe {
+            kind: HarnessKind::Mock,
+            binary_name: "toolfail".to_owned(),
+            available: true,
+            binary_path: None,
+            version: Some("1.0".to_owned()),
+            capabilities: self.capabilities(),
+        }
+    }
+    async fn start(
+        &self,
+        _cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let (tx, _) = broadcast::channel(64);
+        Ok(Box::new(ToolPersistSession { tx }))
+    }
+}
+#[async_trait]
+impl HarnessSession for ToolPersistSession {
+    fn native_session_id(&self) -> Option<String> {
+        Some("tool_sid".to_owned())
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn interaction_mode(&self) -> InteractionMode {
+        InteractionMode::Build
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let _ = self.tx.send(HarnessEvent::TurnStarted {
+            turn_id: req.turn_id.clone(),
+            native_session_id: Some("tool_sid".to_owned()),
+        });
+        let _ = self.tx.send(HarnessEvent::ToolCall {
+            turn_id: req.turn_id.clone(),
+            item_id: "tool_1".to_owned(),
+            tool_name: "bash".to_owned(),
+            summary: "run ls".to_owned(),
+            arguments_redacted: None,
+        });
+        let _ = self.tx.send(HarnessEvent::ToolResult {
+            turn_id: req.turn_id.clone(),
+            item_id: "tool_1".to_owned(),
+            tool_name: "bash".to_owned(),
+            status: ToolStatus::Succeeded,
+            summary: "ok".to_owned(),
+            output_preview: Some("file.txt".to_owned()),
+            duration_ms: 2,
+        });
+        let _ = self.tx.send(HarnessEvent::AssistantMessage {
+            turn_id: req.turn_id.clone(),
+            item_id: "msg_after_tool".to_owned(),
+            content: "done".to_owned(),
+        });
+        let _ = self.tx.send(HarnessEvent::TurnCompleted {
+            turn_id: req.turn_id,
+            status: TurnCompletionStatus::Succeeded,
+            summary: None,
+            error_code: None,
+            quiet: false,
+            duration_ms: 5,
+        });
+        Ok(())
+    }
+    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+    async fn resolve_approval(
+        &self,
+        _a: ApprovalId,
+        _d: ApprovalDecision,
+        _f: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.tx.subscribe()
+    }
+    async fn close(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn assistant_message_flushes_earlier_held_back_delta_in_order() {
+    let dir = TempDir::new().unwrap();
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(MixedOrderHarness));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r4_mo_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r4_mo_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Mixed order".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("go".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let done = wait_for_checkpoints(&mut ws, &thr.thread.id, 1).await;
+    let pos_a = done
+        .events
+        .iter()
+        .position(
+            |e| matches!(&e.event, DomainEvent::TurnDelta { item_id, .. } if item_id == "item_a"),
+        )
+        .expect("missing item_a delta");
+    let pos_b = done
+        .events
+        .iter()
+        .position(
+            |e| matches!(&e.event, DomainEvent::TurnMessage { item_id, content, .. } if item_id == "item_b" && content == "Final answer."),
+        )
+        .expect("missing item_b message");
+    assert!(
+        pos_a < pos_b,
+        "held-back item_a ({pos_a}) must precede authoritative item_b ({pos_b})"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_event_persistence_failure_marks_turn_failed() {
+    let dir = TempDir::new().unwrap();
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(ToolPersistHarness));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    server.state().inject_tool_event_persist_failure_once();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r4_tp_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r4_tp_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Tool fail".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("go".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let g: ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    &mut ws,
+                    "tg_tp",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(ThreadGetParams {
+                        thread_id: thr.thread.id.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(100),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            if let Some(ev) = g.events.iter().find_map(|e| match &e.event {
+                DomainEvent::TurnCompleted {
+                    status, summary, ..
+                } => Some((*status, summary.clone())),
+                _ => None,
+            }) {
+                assert_eq!(ev.0, TurnCompletionStatus::Failed);
+                assert_eq!(
+                    ev.1.as_deref(),
+                    Some("Failed to persist assistant output to SQLite")
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     server.shutdown().await;
 }

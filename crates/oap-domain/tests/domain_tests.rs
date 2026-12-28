@@ -2283,3 +2283,175 @@ fn fork_and_revert_thread_enforce_invariants_and_idempotency() {
         Some(turn_id("trn_1"))
     );
 }
+
+#[test]
+fn queued_provider_switch_without_harness_id_preserves_target_harness_and_model() {
+    assert!(HarnessKind::same_identity(
+        HarnessKind::Acp,
+        Some("MyAgent"),
+        HarnessKind::Acp,
+        Some("myagent"),
+    ));
+
+    let mut state = DomainSnapshot::default();
+    let reg = DomainCommand::RegisterProject {
+        command_id: cid("cmd_qs_reg"),
+        project_id: pid("proj_qs"),
+        default_workspace_id: wid("ws_qs"),
+        root_path: "/tmp/oap-qs".to_owned(),
+        name: Some("qs".to_owned()),
+        default_trust_mode: Some(TrustMode::NativeLocal),
+        default_harness: Some(HarnessKind::Claude),
+        harness_id: Some("MyAgent".to_owned()),
+    };
+    let dec = Orchestrator::decide(&state, reg.clone(), 1_000).unwrap();
+    state.apply_decision(&reg, &dec);
+    assert_eq!(
+        state
+            .projects
+            .get(&pid("proj_qs"))
+            .unwrap()
+            .harness_id
+            .as_deref(),
+        Some("myagent")
+    );
+
+    let create = DomainCommand::CreateThread {
+        command_id: cid("cmd_qs_tc"),
+        thread_id: tid("thr_qs"),
+        initial_turn_id: Some(turn_id("trn_qs_1")),
+        workspace_id: wid("ws_qs"),
+        title: Some("Queue switch".to_owned()),
+        harness: Some(HarnessKind::Claude),
+        model: Some("claude-sonnet".to_owned()),
+        interaction_mode: Some(InteractionMode::Build),
+        activity_verbosity: None,
+        parent_thread_id: None,
+        group_id: None,
+        initial_prompt: Some("first".to_owned()),
+        priority_class: PriorityClass::Craft,
+        harness_id: Some("CLAUDE".to_owned()),
+    };
+    let dec = Orchestrator::decide(&state, create.clone(), 1_010).unwrap();
+    state.apply_decision(&create, &dec);
+    assert_eq!(
+        state
+            .threads
+            .get(&tid("thr_qs"))
+            .unwrap()
+            .harness_id
+            .as_deref(),
+        Some("claude")
+    );
+    state
+        .threads
+        .get_mut(&tid("thr_qs"))
+        .unwrap()
+        .native_session_id = Some("old_claude_sid".to_owned());
+
+    // Queue branch 1: active turn running, send harness: Some(Codex) with harness_id: None.
+    let q_active = DomainCommand::SendPrompt {
+        command_id: cid("cmd_qs_q1"),
+        thread_id: tid("thr_qs"),
+        turn_id: turn_id("trn_qs_unused_1"),
+        queue_item_id: "q_1".to_owned(),
+        prompt: "switch active".to_owned(),
+        delivery_mode: DeliveryMode::Queue,
+        interaction_mode: None,
+        harness: Some(HarnessKind::Codex),
+        model: Some("gpt-5-codex".to_owned()),
+        harness_id: None,
+    };
+    let dec = Orchestrator::decide(&state, q_active.clone(), 1_020).unwrap();
+    state.apply_decision(&q_active, &dec);
+
+    let done1 = DomainCommand::RecordTurnCompleted {
+        command_id: cid("cmd_qs_d1"),
+        thread_id: tid("thr_qs"),
+        turn_id: turn_id("trn_qs_1"),
+        status: TurnCompletionStatus::Succeeded,
+        summary: Some("ok".to_owned()),
+        error_code: None,
+        quiet: false,
+        duration_ms: 10,
+    };
+    let dec = Orchestrator::decide(&state, done1.clone(), 1_030).unwrap();
+    state.apply_decision(&done1, &dec);
+
+    // Queue branch 2: checkpoint barrier pending, queue another harness switch back to Pi.
+    let q_barrier = DomainCommand::SendPrompt {
+        command_id: cid("cmd_qs_q2"),
+        thread_id: tid("thr_qs"),
+        turn_id: turn_id("trn_qs_unused_2"),
+        queue_item_id: "q_2".to_owned(),
+        prompt: "switch barrier".to_owned(),
+        delivery_mode: DeliveryMode::Queue,
+        interaction_mode: None,
+        harness: Some(HarnessKind::Pi),
+        model: Some("pi-fast".to_owned()),
+        harness_id: None,
+    };
+    let dec = Orchestrator::decide(&state, q_barrier.clone(), 1_040).unwrap();
+    state.apply_decision(&q_barrier, &dec);
+
+    let ckpt1 = DomainCommand::RecordCheckpointCaptured {
+        command_id: cid("cmd_qs_c1"),
+        thread_id: tid("thr_qs"),
+        turn_id: turn_id("trn_qs_1"),
+        git_ref: "refs/oap/c1".to_owned(),
+        diff_sha256: "s1".to_owned(),
+        files_changed: 0,
+        insertions: 0,
+        deletions: 0,
+        excluded_base_drift_files: vec![],
+        skipped_non_git: false,
+        next_turn_id: Some(turn_id("trn_qs_2")),
+    };
+    let dec = Orchestrator::decide(&state, ckpt1.clone(), 1_050).unwrap();
+    assert!(dec.effects.iter().any(|ef| matches!(
+        &ef.payload,
+        OutboxEffectPayload::StartTurn { harness, harness_id, model, .. }
+            if *harness == HarnessKind::Codex
+                && harness_id.as_deref() == Some("codex")
+                && model.as_deref() == Some("gpt-5-codex")
+    )));
+    state.apply_decision(&ckpt1, &dec);
+    assert_eq!(
+        state.threads.get(&tid("thr_qs")).unwrap().native_session_id,
+        None
+    );
+
+    let done2 = DomainCommand::RecordTurnCompleted {
+        command_id: cid("cmd_qs_d2"),
+        thread_id: tid("thr_qs"),
+        turn_id: turn_id("trn_qs_2"),
+        status: TurnCompletionStatus::Succeeded,
+        summary: Some("ok2".to_owned()),
+        error_code: None,
+        quiet: false,
+        duration_ms: 10,
+    };
+    let dec = Orchestrator::decide(&state, done2.clone(), 1_060).unwrap();
+    state.apply_decision(&done2, &dec);
+    let ckpt2 = DomainCommand::RecordCheckpointCaptured {
+        command_id: cid("cmd_qs_c2"),
+        thread_id: tid("thr_qs"),
+        turn_id: turn_id("trn_qs_2"),
+        git_ref: "refs/oap/c2".to_owned(),
+        diff_sha256: "s2".to_owned(),
+        files_changed: 0,
+        insertions: 0,
+        deletions: 0,
+        excluded_base_drift_files: vec![],
+        skipped_non_git: false,
+        next_turn_id: Some(turn_id("trn_qs_3")),
+    };
+    let dec = Orchestrator::decide(&state, ckpt2.clone(), 1_070).unwrap();
+    assert!(dec.effects.iter().any(|ef| matches!(
+        &ef.payload,
+        OutboxEffectPayload::StartTurn { harness, harness_id, model, .. }
+            if *harness == HarnessKind::Pi
+                && harness_id.as_deref() == Some("pi")
+                && model.as_deref() == Some("pi-fast")
+    )));
+}

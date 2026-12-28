@@ -260,6 +260,10 @@ delivery_mode: DeliveryMode,
  */
 interaction_mode?: InteractionMode, 
 /**
+ * Optional explicit harness kind override when queueing a provider switch without `harness_id`.
+ */
+harness?: HarnessKind, 
+/**
  * Optional explicit harness identifier override captured when this prompt was queued.
  */
 harness_id?: string, 

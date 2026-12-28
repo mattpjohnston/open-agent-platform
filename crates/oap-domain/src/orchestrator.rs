@@ -2046,6 +2046,12 @@ impl Orchestrator {
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty());
 
+        let queued_harness = args.harness.or_else(|| {
+            normalized_harness_id
+                .as_deref()
+                .map(HarnessKind::from_harness_id)
+        });
+
         if state.pending_checkpoints.contains(&args.thread_id) {
             return match args.delivery_mode {
                 DeliveryMode::Steer => Err(DomainError::CheckpointBarrierPending),
@@ -2057,6 +2063,7 @@ impl Orchestrator {
                     prompt,
                     args.delivery_mode,
                     effective_interaction_mode,
+                    queued_harness,
                     normalized_harness_id,
                     normalized_model,
                     now_ms,
@@ -2087,6 +2094,7 @@ impl Orchestrator {
                     prompt,
                     args.delivery_mode,
                     effective_interaction_mode,
+                    queued_harness,
                     normalized_harness_id,
                     normalized_model,
                     now_ms,
@@ -3070,6 +3078,23 @@ struct RecordCheckpointArgs {
     next_turn_id: Option<TurnId>,
 }
 
+fn resolve_queued_harness(thread: &Thread, queued: &QueuedTurn) -> (HarnessKind, Option<String>) {
+    let item_harness = queued
+        .harness_id
+        .as_deref()
+        .map(HarnessKind::from_harness_id)
+        .or(queued.harness)
+        .unwrap_or(thread.harness);
+    let item_harness_id = if let Some(hid) = queued.harness_id.clone() {
+        Some(hid)
+    } else if queued.harness.is_some_and(|h| h != thread.harness) {
+        item_harness.canonical_id().map(str::to_owned)
+    } else {
+        thread.harness_id.clone()
+    };
+    (item_harness, item_harness_id)
+}
+
 fn progress_queued_turn_after_checkpoint(
     state: &DomainSnapshot,
     updated_thread: &mut Thread,
@@ -3083,15 +3108,9 @@ fn progress_queued_turn_after_checkpoint(
         .iter()
         .position(|q| matches!(q.state, QueuedTurnState::Queued | QueuedTurnState::Starting))?;
 
-    let item_harness_id = updated_thread.queue[eligible_idx]
-        .harness_id
-        .clone()
-        .or_else(|| updated_thread.harness_id.clone());
-    let item_harness = updated_thread.queue[eligible_idx]
-        .harness_id
-        .as_deref()
-        .map_or(updated_thread.harness, HarnessKind::from_harness_id);
-    let effective_mode = updated_thread.queue[eligible_idx]
+    let queued = &updated_thread.queue[eligible_idx];
+    let (item_harness, item_harness_id) = resolve_queued_harness(updated_thread, queued);
+    let effective_mode = queued
         .interaction_mode
         .unwrap_or(updated_thread.interaction_mode);
     let mode_supported = check_interaction_mode_support(item_harness, effective_mode).is_ok();
@@ -3278,7 +3297,7 @@ fn normalize_harness_id(raw: Option<String>) -> Result<Option<String>, DomainErr
             "harness_id must be 1..=64 ASCII alphanumeric, '-', or '_' characters",
         ));
     }
-    Ok(Some(trimmed.to_owned()))
+    Ok(Some(trimmed.to_ascii_lowercase()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3496,6 +3515,7 @@ fn apply_queue_op(
                 prompt: text.clone(),
                 delivery_mode: DeliveryMode::Queue,
                 interaction_mode: Some(effective_interaction_mode),
+                harness: None,
                 harness_id,
                 model: None,
                 state: QueuedTurnState::Queued,
@@ -3570,6 +3590,7 @@ fn enqueue_prompt_on_thread(
     prompt: String,
     delivery_mode: DeliveryMode,
     effective_interaction_mode: InteractionMode,
+    harness: Option<HarnessKind>,
     harness_id: Option<String>,
     model: Option<String>,
     now_ms: u64,
@@ -3586,6 +3607,7 @@ fn enqueue_prompt_on_thread(
         prompt: prompt.clone(),
         delivery_mode,
         interaction_mode: Some(effective_interaction_mode),
+        harness,
         harness_id,
         model,
         state: QueuedTurnState::Queued,

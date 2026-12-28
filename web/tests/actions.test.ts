@@ -784,8 +784,57 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       await shellCmd;
       expect(sentInputs).toEqual([{ ptyId: "pty_shell_1", data: "pwd\r" }]);
 
-      // Replacing the agent PTY awaits closing pty_agent_1 and warns if close fails.
+      // Replacing the agent PTY closes pty_agent_1 FIRST; on real close error it aborts
+      // replacement so pty_agent_1 stays reachable and warns the operator.
+      const opensBeforeFailedReplace = h.findRpcs("pty.open").length;
+      const reopenAgentFail = r1Actions.openThreadInTerminal("thr_1", "ws_1", "main-ws");
+      await vi.waitFor(() => {
+        expect(
+          h
+            .findRpcs("pty.close")
+            .some((r) => (r.params as { pty_id: string }).pty_id === "pty_agent_1"),
+        ).toBe(true);
+      });
+      expect(h.findRpcs("pty.open")).toHaveLength(opensBeforeFailedReplace);
+      const prevCloseFailRpc = h
+        .findRpcs("pty.close")
+        .find((r) => (r.params as { pty_id: string }).pty_id === "pty_agent_1")!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_error",
+        id: prevCloseFailRpc.id,
+        code: "internal_error",
+        message: "busy",
+      });
+      expect((await reopenAgentFail)?.ptyId).toBe("pty_agent_1");
+      expect(agentPtys.get("thr_1")?.ptyId).toBe("pty_agent_1");
+      expect(h.findRpcs("pty.open")).toHaveLength(opensBeforeFailedReplace);
+      expect(h.store.threadNotice("thr_1")?.kind).toBe("warn");
+      expect(h.store.threadNotice("thr_1")?.text).toContain(
+        "Could not close previous attached terminal",
+      );
+
+      // Clear prior notice; `{ closed: false }` means already exited (no warning) and opens replacement.
+      h.store.setThreadNotice("thr_1", null);
       const reopenAgent = r1Actions.openThreadInTerminal("thr_1", "ws_1", "main-ws");
+      await vi.waitFor(() => {
+        expect(
+          h
+            .findRpcs("pty.close")
+            .filter((r) => (r.params as { pty_id: string }).pty_id === "pty_agent_1"),
+        ).toHaveLength(2);
+      });
+      const prevCloseOkRpc = h
+        .findRpcs("pty.close")
+        .filter((r) => (r.params as { pty_id: string }).pty_id === "pty_agent_1")
+        .at(-1)!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: prevCloseOkRpc.id,
+        result: { pty_id: "pty_agent_1", closed: false },
+      });
+      await vi.waitFor(() => {
+        expect(h.findRpcs("pty.open")).toHaveLength(opensBeforeFailedReplace + 1);
+      });
       const reopenRpc = h.findRpcs("pty.open").at(-1)!;
       h.currentSocket().emitServerFrame({
         type: "rpc_result",
@@ -798,38 +847,31 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
           scrollback_seq: 0,
         },
       });
+      expect((await reopenAgent)?.ptyId).toBe("pty_agent_2");
+      expect(h.store.threadNotice("thr_1")).toBeNull();
+
+      // Superseded in-flight agent open awaits closing its late-arriving PTY immediately.
+      const lateAttach = r1Actions.openThreadInTerminal("thr_1", "ws_1", "main-ws");
       await vi.waitFor(() => {
         expect(
           h
             .findRpcs("pty.close")
-            .some((r) => (r.params as { pty_id: string }).pty_id === "pty_agent_1"),
+            .some((r) => (r.params as { pty_id: string }).pty_id === "pty_agent_2"),
         ).toBe(true);
       });
-      const prevCloseRpc = h
+      const closeOldBeforeLateRpc = h
         .findRpcs("pty.close")
-        .find((r) => (r.params as { pty_id: string }).pty_id === "pty_agent_1")!;
-      h.currentSocket().emitServerFrame({
-        type: "rpc_error",
-        id: prevCloseRpc.id,
-        code: "internal_error",
-        message: "busy",
-      });
-      expect((await reopenAgent)?.ptyId).toBe("pty_agent_2");
-      expect(h.store.threadNotice("thr_1")?.kind).toBe("warn");
-      expect(h.store.threadNotice("thr_1")?.text).toContain(
-        "Could not close previous attached terminal",
-      );
-
-      // Superseded in-flight agent open awaits closing its late-arriving PTY immediately.
-      const lateAttach = r1Actions.openThreadInTerminal("thr_1", "ws_1", "main-ws");
-      const lateRpc = h.findRpcs("pty.open").at(-1)!;
-      const closeReq = r1Actions.closeAgentPty("thr_1");
-      const closeAgentRpc = h.findRpcs("pty.close").at(-1)!;
+        .find((r) => (r.params as { pty_id: string }).pty_id === "pty_agent_2")!;
       h.currentSocket().emitServerFrame({
         type: "rpc_result",
-        id: closeAgentRpc.id,
+        id: closeOldBeforeLateRpc.id,
         result: { pty_id: "pty_agent_2", closed: true },
       });
+      await vi.waitFor(() => {
+        expect(h.findRpcs("pty.open")).toHaveLength(opensBeforeFailedReplace + 2);
+      });
+      const lateRpc = h.findRpcs("pty.open").at(-1)!;
+      const closeReq = r1Actions.closeAgentPty("thr_1");
       await closeReq;
       h.currentSocket().emitServerFrame({
         type: "rpc_result",

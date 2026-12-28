@@ -3456,6 +3456,13 @@ fn registry_normalizes_custom_acp_ids_and_rejects_builtin_collisions() {
                 models: Vec::new(),
             },
             CustomAcpConfig {
+                id: "Native".to_owned(),
+                display_name: "Shadow Native".to_owned(),
+                binary: "shadow-native".to_owned(),
+                args: Vec::new(),
+                models: Vec::new(),
+            },
+            CustomAcpConfig {
                 id: "MyAcp".to_owned(),
                 display_name: "My ACP".to_owned(),
                 binary: "my-acp-bin".to_owned(),
@@ -3467,6 +3474,16 @@ fn registry_normalizes_custom_acp_ids_and_rejects_builtin_collisions() {
     // Built-in "claude" is preserved; case-colliding custom "Claude" is ignored.
     let claude = registry.resolve(HarnessKind::Acp, Some("CLAUDE")).unwrap();
     assert_eq!(claude.kind(), HarnessKind::Claude);
+
+    // Reserved "native" ID is rejected even when NativeHarness is quarantined out of defaults.
+    assert!(registry.resolve(HarnessKind::Acp, Some("native")).is_err());
+    assert!(registry.resolve(HarnessKind::Acp, Some("Native")).is_err());
+    assert!(
+        !registry
+            .list_descriptors()
+            .iter()
+            .any(|d| d.id.eq_ignore_ascii_case("native"))
+    );
 
     // Valid custom descriptor is normalized to lowercase and resolves case-insensitively.
     let custom_upper = registry.resolve(HarnessKind::Acp, Some("MyAcp")).unwrap();
@@ -3595,6 +3612,38 @@ done
     assert!(
         matches!(c_err, HarnessError::Protocol(_)),
         "expected Protocol (preserving session ID), got {c_err:?}"
+    );
+
+    // Codex 0.180.0 missing-session string ("no rollout found for thread id ...") maps to SessionNotFound.
+    let codex_nf = tmp.path().join("codex-no-rollout.sh");
+    std::fs::write(
+        &codex_nf,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"thread/resume"'*) printf '%s\n' '{"id":2,"error":{"code":-32000,"message":"no rollout found for thread id 01955555-0000-7000-8000-000000000001"}}' ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex_nf, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let c_nf_err = CodexHarness::with_binary(codex_nf.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_nf").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: Some("01955555-0000-7000-8000-000000000001".to_owned()),
+            canary_token: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(c_nf_err, HarnessError::SessionNotFound(_)),
+        "expected SessionNotFound for Codex no rollout found, got {c_nf_err:?}"
     );
 }
 

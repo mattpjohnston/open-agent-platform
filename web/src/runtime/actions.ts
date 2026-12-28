@@ -530,27 +530,24 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     ptyId: PtyId,
     threadId: ThreadId,
     failurePrefix: string,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     try {
-      const closeRes = await deps.connection.rpc("pty.close", {
+      await deps.connection.rpc("pty.close", {
         command_id: generateCommandId(),
         pty_id: ptyId,
       });
-      if (closeRes.closed === false) {
-        setNotice(threadId, {
-          kind: "warn",
-          text: `${failurePrefix} — host reported the terminal may still be running.`,
-        });
-      }
+      // Host `manager.rs` returns `{ closed: false }` when the PTY is already gone, not still running.
+      return true;
     } catch (err: unknown) {
       if (err instanceof RpcError && err.code === "not_found") {
-        return;
+        return true;
       }
       const detail = formatRpcOrTransportError(failurePrefix, err);
       setNotice(threadId, {
         kind: "warn",
         text: detail.startsWith(failurePrefix) ? detail : `${failurePrefix}: ${detail}`,
       });
+      return false;
     }
   };
 
@@ -1854,17 +1851,32 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     }
     const prevSession = deps.getAgentPtyForThread?.(threadId);
     const openGen = bumpAgentPtyGen(threadId);
-    const pending: Promise<PtySessionState | null> = deps.connection
-      .rpc("pty.open", {
-        command_id: generateCommandId(),
-        workspace_id: workspaceId,
-        thread_id: threadId,
-        attach_thread_id: threadId,
-        resume_native_session: true,
-        cols,
-        rows,
-      })
-      .then(async (res) => {
+    let pending: Promise<PtySessionState | null> | undefined;
+    const task: Promise<PtySessionState | null> = (async () => {
+      try {
+        if (prevSession) {
+          const closedPrev = await closePtyAndReportIfFailed(
+            prevSession.ptyId,
+            threadId,
+            "Could not close previous attached terminal",
+          );
+          if (agentPtyGenByThread.get(threadId) !== openGen) {
+            return null;
+          }
+          if (!closedPrev) {
+            return prevSession;
+          }
+          deps.onAgentPtySessionChanged?.(threadId, null);
+        }
+        const res = await deps.connection.rpc("pty.open", {
+          command_id: generateCommandId(),
+          workspace_id: workspaceId,
+          thread_id: threadId,
+          attach_thread_id: threadId,
+          resume_native_session: true,
+          cols,
+          rows,
+        });
         if (agentPtyGenByThread.get(threadId) !== openGen) {
           if (!res.closed) {
             await closePtyAndReportIfFailed(
@@ -1874,23 +1886,6 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             );
           }
           return null;
-        }
-        if (prevSession && prevSession.ptyId !== res.pty_id) {
-          await closePtyAndReportIfFailed(
-            prevSession.ptyId,
-            threadId,
-            "Could not close previous attached terminal",
-          );
-          if (agentPtyGenByThread.get(threadId) !== openGen) {
-            if (!res.closed) {
-              await closePtyAndReportIfFailed(
-                res.pty_id,
-                threadId,
-                "Could not close superseded attached terminal",
-              );
-            }
-            return null;
-          }
         }
         const ownerWorkspaceId = res.workspace_id || workspaceId;
         const ownerName = deps.store.getWorkspace(ownerWorkspaceId)?.name ?? workspaceName;
@@ -1914,8 +1909,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         };
         deps.onAgentPtySessionChanged?.(threadId, session);
         return session;
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (agentPtyGenByThread.get(threadId) === openGen) {
           setNotice(threadId, {
             kind: "error",
@@ -1923,14 +1917,15 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           });
         }
         return null;
-      })
-      .finally(() => {
-        if (inFlightAgentPtyOpens.get(threadId) === pending) {
+      } finally {
+        if (pending && inFlightAgentPtyOpens.get(threadId) === pending) {
           inFlightAgentPtyOpens.delete(threadId);
         }
-      });
-    inFlightAgentPtyOpens.set(threadId, pending);
-    return pending;
+      }
+    })();
+    pending = task;
+    inFlightAgentPtyOpens.set(threadId, task);
+    return task;
   };
 
   const closeAgentPty = (threadId: ThreadId): Promise<boolean> => {

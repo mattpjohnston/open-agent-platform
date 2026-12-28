@@ -152,7 +152,12 @@ impl HarnessKind {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| b_kind.canonical_id());
-        a_kind == b_kind && norm_a == norm_b
+        let ids_match = match (norm_a, norm_b) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        };
+        a_kind == b_kind && ids_match
     }
 
     /// Returns the declarative orchestration capabilities for this harness backend.
@@ -793,6 +798,10 @@ pub struct QueuedTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub interaction_mode: Option<InteractionMode>,
+    /// Optional explicit harness kind override when queueing a provider switch without `harness_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<HarnessKind>,
     /// Optional explicit harness identifier override captured when this prompt was queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

@@ -159,6 +159,7 @@ fn seeded_state() -> AppState {
         prompt: "Follow up".to_owned(),
         delivery_mode: DeliveryMode::Queue,
         interaction_mode: None,
+        harness: None,
         harness_id: None,
         model: None,
         state: QueuedTurnState::Queued,

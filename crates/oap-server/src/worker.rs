@@ -347,6 +347,7 @@ async fn handle_steer_turn(
 ) -> OutboxExecutionOutcome {
     // Allow enough time for a failed resume + single fresh-session retry to finish startup.
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut timed_out = false;
     loop {
         let waiting = state
             .starting_sessions
@@ -370,13 +371,24 @@ async fn handle_steer_turn(
             .await
             .is_err()
         {
+            timed_out = true;
             break;
         }
     }
 
+    if timed_out {
+        emit_steer_failure_notice(
+            state,
+            thread_id,
+            None,
+            "Steer failed: harness session is still starting; retry once the turn begins.",
+        );
+        return OutboxExecutionOutcome::Failed;
+    }
+
     let active = state.active_sessions.lock().ok().and_then(|m| {
         m.get(thread_id)
-            .filter(|e| !e.session.is_closed())
+            .filter(|e| !e.session.is_closed() && e.active_turn_id.is_some())
             .map(|e| (Arc::clone(&e.session), e.active_turn_id.clone()))
     });
 
@@ -1133,10 +1145,16 @@ fn remove_active_session_if_match(
     }
 }
 
+struct FinalizedAssistantMessage {
+    content: String,
+    created_at_ms: u64,
+}
+
 struct DeltaSegment {
     key: (String, TurnDeltaChannel),
     scanner: Option<StreamingSecretBackstop>,
     buffered: String,
+    finalized_message: Option<FinalizedAssistantMessage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1203,7 +1221,11 @@ impl TurnStreamScanners {
     }
 
     fn ensure_segment_idx(&mut self, key: &(String, TurnDeltaChannel)) -> usize {
-        if let Some(idx) = self.segments.iter().position(|s| &s.key == key) {
+        if let Some(idx) = self
+            .segments
+            .iter()
+            .position(|s| &s.key == key && s.finalized_message.is_none())
+        {
             idx
         } else {
             let idx = self.segments.len();
@@ -1211,6 +1233,7 @@ impl TurnStreamScanners {
                 key: key.clone(),
                 scanner: Some(StreamingSecretBackstop::new(Some(self.canary.clone()))),
                 buffered: String::new(),
+                finalized_message: None,
             });
             idx
         }
@@ -1282,11 +1305,85 @@ impl TurnStreamScanners {
         Ok(())
     }
 
-    /// Drops buffered partial text once the authoritative `AssistantMessage` for `item_id`
-    /// has been persisted durably.
-    fn clear_finalized_text(&mut self, item_id: &str) {
-        self.segments
-            .retain(|s| !(s.key.0 == item_id && s.key.1 == TurnDeltaChannel::Text));
+    /// Records a finalized authoritative `AssistantMessage` in FIFO order without flushing any
+    /// earlier concurrent item's open scanner (preserving split-secret and open-PEM state), then
+    /// drains only the contiguous ready prefix at index `0`.
+    fn record_and_drain_assistant_message(
+        &mut self,
+        state: &Arc<AppState>,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &str,
+        safe_content: String,
+        created_at_ms: u64,
+    ) -> Result<(), ProcessEventError> {
+        let finalized = FinalizedAssistantMessage {
+            content: safe_content,
+            created_at_ms,
+        };
+        if let Some(seg) = self.segments.iter_mut().find(|s| {
+            s.key.0 == item_id && s.key.1 == TurnDeltaChannel::Text && s.finalized_message.is_none()
+        }) {
+            seg.scanner = None;
+            seg.buffered.clear();
+            seg.finalized_message = Some(finalized);
+        } else {
+            self.segments.push(DeltaSegment {
+                key: (item_id.to_owned(), TurnDeltaChannel::Text),
+                scanner: None,
+                buffered: String::new(),
+                finalized_message: Some(finalized),
+            });
+        }
+
+        while !self.segments.is_empty() {
+            let ready = self.segments[0].finalized_message.is_some()
+                || (self.segments[0].scanner.is_none() && self.segments[0].key.0 == item_id);
+            if !ready {
+                break;
+            }
+            self.persist_segment_at(0, state, thread_id, turn_id)?;
+        }
+        Ok(())
+    }
+
+    fn persist_segment_at(
+        &mut self,
+        idx: usize,
+        state: &Arc<AppState>,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<(), ProcessEventError> {
+        let event = if let Some(ref msg) = self.segments[idx].finalized_message {
+            Some(DomainEvent::TurnMessage {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: self.segments[idx].key.0.clone(),
+                role: MessageRole::Assistant,
+                content: msg.content.clone(),
+                created_at_ms: msg.created_at_ms,
+            })
+        } else if !self.segments[idx].buffered.is_empty() {
+            Some(DomainEvent::TurnDelta {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: self.segments[idx].key.0.clone(),
+                channel: self.segments[idx].key.1,
+                delta: self.segments[idx].buffered.clone(),
+            })
+        } else {
+            None
+        };
+        if let Some(ev) = event
+            && let Err(err) = state.append_and_broadcast_event(ev)
+        {
+            eprintln!(
+                "oap-server: failed to persist buffered turn output for {thread_id}/{turn_id}: {err}"
+            );
+            return Err(ProcessEventError::Persist);
+        }
+        self.segments.remove(idx);
+        Ok(())
     }
 
     /// Flushes and durably persists all pending text segments in exact insertion order right
@@ -1344,21 +1441,7 @@ impl TurnStreamScanners {
                 idx += 1;
                 continue;
             }
-            if !self.segments[idx].buffered.is_empty()
-                && let Err(err) = state.append_and_broadcast_event(DomainEvent::TurnDelta {
-                    thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    item_id: self.segments[idx].key.0.clone(),
-                    channel: self.segments[idx].key.1,
-                    delta: self.segments[idx].buffered.clone(),
-                })
-            {
-                eprintln!(
-                    "oap-server: failed to persist buffered turn delta for {thread_id}/{turn_id}: {err}"
-                );
-                return Err(ProcessEventError::Persist);
-            }
-            self.segments.remove(idx);
+            self.persist_segment_at(idx, state, thread_id, turn_id)?;
         }
         Ok(())
     }
@@ -1538,26 +1621,22 @@ async fn pump_turn_events(
                     && !saw_turn_progress
                     && let Some(ctx) = retry_ctx.take()
                 {
-                    match retry_turn_with_fresh_session(
+                    if let Some((new_session, new_rx, new_scanners)) = attempt_fresh_session_retry(
                         &state,
                         &thread_id,
                         &expected_turn_id,
                         &session,
                         ctx,
+                        priority,
                     )
                     .await
                     {
-                        Ok((new_session, new_canary, new_rx)) => {
-                            session = new_session;
-                            rx = new_rx;
-                            scanners = TurnStreamScanners::new(new_canary, priority);
-                            continue;
-                        }
-                        Err(code) => {
-                            fail_after_resume_retry(&state, thread_id, expected_turn_id, code);
-                            break;
-                        }
+                        session = new_session;
+                        rx = new_rx;
+                        scanners = new_scanners;
+                        continue;
                     }
+                    break;
                 }
                 let is_terminal = matches!(event, HarnessEvent::TurnCompleted { .. });
                 if is_terminal {
@@ -1633,6 +1712,44 @@ fn persist_live_native_session_id(
         && let Ok(mut store) = state.store.lock()
     {
         let _ = store.set_thread_native_session_id(thread_id, &sid);
+    }
+}
+
+async fn attempt_fresh_session_retry(
+    state: &Arc<AppState>,
+    thread_id: &ThreadId,
+    expected_turn_id: &TurnId,
+    session: &Arc<dyn HarnessSession>,
+    ctx: ResumeRetryContext,
+    priority: PriorityClass,
+) -> Option<(
+    Arc<dyn HarnessSession>,
+    broadcast::Receiver<HarnessEvent>,
+    TurnStreamScanners,
+)> {
+    match retry_turn_with_fresh_session(state, thread_id, expected_turn_id, session, ctx).await {
+        Ok(RetryFreshOutcome::Started {
+            session: new_session,
+            canary: new_canary,
+            rx: new_rx,
+        }) => Some((
+            new_session,
+            new_rx,
+            TurnStreamScanners::new(new_canary, priority),
+        )),
+        Ok(RetryFreshOutcome::Cancelled) => {
+            clear_active_turn_if_match(state, thread_id, expected_turn_id);
+            complete_turn_cancelled_pre_dispatch(
+                state,
+                thread_id.clone(),
+                expected_turn_id.clone(),
+            );
+            None
+        }
+        Err(code) => {
+            fail_after_resume_retry(state, thread_id.clone(), expected_turn_id.clone(), code);
+            None
+        }
     }
 }
 
@@ -1713,20 +1830,22 @@ async fn handle_pump_channel_closed(
     }
 }
 
+enum RetryFreshOutcome {
+    Started {
+        session: Arc<dyn HarnessSession>,
+        canary: String,
+        rx: broadcast::Receiver<HarnessEvent>,
+    },
+    Cancelled,
+}
+
 async fn retry_turn_with_fresh_session(
     state: &Arc<AppState>,
     thread_id: &ThreadId,
     turn_id: &TurnId,
     dead_session: &Arc<dyn HarnessSession>,
     ctx: ResumeRetryContext,
-) -> Result<
-    (
-        Arc<dyn HarnessSession>,
-        String,
-        broadcast::Receiver<HarnessEvent>,
-    ),
-    RpcErrorCode,
-> {
+) -> Result<RetryFreshOutcome, RpcErrorCode> {
     if let Ok(mut store) = state.store.lock() {
         let _ = store.clear_thread_native_session_id(thread_id);
     }
@@ -1734,6 +1853,9 @@ async fn retry_turn_with_fresh_session(
         let _ = old_entry.session.close().await;
     } else {
         let _ = dead_session.close().await;
+    }
+    if is_turn_cancelled_durable(state, turn_id) {
+        return Ok(RetryFreshOutcome::Cancelled);
     }
     let (new_session, new_canary, _) = acquire_or_replace_session(
         state,
@@ -1747,6 +1869,10 @@ async fn retry_turn_with_fresh_session(
         None,
     )
     .await?;
+    if is_turn_cancelled_durable(state, turn_id) {
+        let _ = new_session.close().await;
+        return Ok(RetryFreshOutcome::Cancelled);
+    }
     emit_fresh_session_notice(state, thread_id, turn_id);
     if let Ok(mut guard) = state.active_sessions.lock() {
         guard.insert(
@@ -1773,7 +1899,14 @@ async fn retry_turn_with_fresh_session(
         let _ = new_session.close().await;
         return Err(err.rpc_code());
     }
-    Ok((new_session, new_canary, new_rx))
+    if is_turn_cancelled_durable(state, turn_id) {
+        let _ = new_session.interrupt(turn_id, None).await;
+    }
+    Ok(RetryFreshOutcome::Started {
+        session: new_session,
+        canary: new_canary,
+        rx: new_rx,
+    })
 }
 
 fn event_matches_turn(event: &HarnessEvent, expected: &TurnId) -> bool {
@@ -1831,22 +1964,19 @@ fn process_harness_event(
             let safe_content = scanners
                 .scan_text(state, thread_id, &turn_id, content)
                 .map_err(ProcessEventError::Security)?;
-            if let Err(err) = state.append_and_broadcast_event(DomainEvent::TurnMessage {
-                thread_id: thread_id.clone(),
-                turn_id: turn_id.clone(),
-                item_id: item_id.clone(),
-                role: MessageRole::Assistant,
-                content: safe_content,
-                created_at_ms: now_ms,
-            }) {
-                eprintln!(
-                    "oap-server: failed to persist assistant message for {thread_id}/{turn_id}: {err}"
-                );
-                *persist_failed = true;
-                return Err(ProcessEventError::Persist);
+            if let Err(err) = scanners.record_and_drain_assistant_message(
+                state,
+                thread_id,
+                &turn_id,
+                &item_id,
+                safe_content,
+                now_ms,
+            ) {
+                if matches!(err, ProcessEventError::Persist) {
+                    *persist_failed = true;
+                }
+                return Err(err);
             }
-            // Only discard buffered streaming text AFTER the final message committed durably.
-            scanners.clear_finalized_text(&item_id);
             Ok(())
         }
         HarnessEvent::ToolCall { .. } | HarnessEvent::ToolResult { .. } => {
@@ -1929,15 +2059,21 @@ fn process_tool_harness_event(
             let safe_args = scanners
                 .scan_opt_text(state, thread_id, &turn_id, arguments_redacted)
                 .map_err(ProcessEventError::Security)?;
-            let _ = state.append_and_broadcast_event(DomainEvent::ToolStarted {
+            if let Err(err) = state.append_and_broadcast_event(DomainEvent::ToolStarted {
                 thread_id: thread_id.clone(),
-                turn_id,
+                turn_id: turn_id.clone(),
                 item_id,
                 tool_name: safe_name,
                 summary: safe_summary,
                 arguments_redacted: safe_args,
                 started_at_ms: now_ms,
-            });
+            }) {
+                eprintln!(
+                    "oap-server: failed to persist tool started for {thread_id}/{turn_id}: {err}"
+                );
+                *persist_failed = true;
+                return Err(ProcessEventError::Persist);
+            }
             flush_err
         }
         HarnessEvent::ToolResult {
@@ -1961,9 +2097,9 @@ fn process_tool_harness_event(
             let safe_preview = scanners
                 .scan_opt_text(state, thread_id, &turn_id, output_preview)
                 .map_err(ProcessEventError::Security)?;
-            let _ = state.append_and_broadcast_event(DomainEvent::ToolCompleted {
+            if let Err(err) = state.append_and_broadcast_event(DomainEvent::ToolCompleted {
                 thread_id: thread_id.clone(),
-                turn_id,
+                turn_id: turn_id.clone(),
                 item_id,
                 tool_name: safe_name,
                 status,
@@ -1971,7 +2107,13 @@ fn process_tool_harness_event(
                 output_preview: safe_preview,
                 duration_ms,
                 completed_at_ms: now_ms,
-            });
+            }) {
+                eprintln!(
+                    "oap-server: failed to persist tool completed for {thread_id}/{turn_id}: {err}"
+                );
+                *persist_failed = true;
+                return Err(ProcessEventError::Persist);
+            }
             Ok(())
         }
         _ => Ok(()),

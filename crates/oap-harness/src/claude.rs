@@ -7,6 +7,7 @@
 
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use oap_domain::{
@@ -14,8 +15,8 @@ use oap_domain::{
     TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use crate::framing::LfLineReader;
@@ -23,8 +24,11 @@ use crate::tools::{ToolCalls, argument_preview, text_preview};
 use crate::traits::{
     Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
     HarnessSessionConfig, SessionTurnState, TurnRequest, apply_canary_env,
-    clear_state_turn_if_match, mark_closed_and_take_turn, probe_binary, wait_exit_summary,
+    clear_state_turn_if_match, is_session_not_found_message, mark_closed_and_take_turn,
+    probe_binary, wait_exit_summary,
 };
+
+const MAX_STDERR_CAPTURE_BYTES: usize = 8192;
 
 /// Explicit Claude permission mode passed via `--permission-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,7 +340,19 @@ fn parse_result_frame(turn_id: &TurnId, val: &Value) -> HarnessEvent {
     let summary = val
         .get("result")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            val.get("errors")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.trim().is_empty())
+        });
     let duration_ms = val.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
 
     HarnessEvent::TurnCompleted {
@@ -442,7 +458,7 @@ impl Harness for ClaudeHarness {
             .env_remove("OAP_AUTH_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         apply_canary_env(&mut cmd, cfg.canary_token.as_deref());
 
@@ -462,6 +478,10 @@ impl Harness for ClaudeHarness {
             .stdout
             .take()
             .ok_or(HarnessError::Protocol("failed to capture claude stdout"))?;
+        let stderr = child.stderr.take();
+        let stderr_buf = Arc::new(StdMutex::new(Vec::new()));
+        let stderr_task =
+            stderr.map(|err| spawn_claude_stderr_reader(err, Arc::clone(&stderr_buf)));
 
         let (events_tx, _) = broadcast::channel(1024);
         let child_arc = Arc::new(AsyncMutex::new(child));
@@ -474,6 +494,8 @@ impl Harness for ClaudeHarness {
 
         spawn_claude_reader(
             stdout,
+            stderr_buf,
+            stderr_task,
             Arc::clone(&child_arc),
             Arc::clone(&turn_state),
             Arc::clone(&native_session_id),
@@ -492,8 +514,57 @@ impl Harness for ClaudeHarness {
     }
 }
 
+fn spawn_claude_stderr_reader(
+    mut stderr: ChildStderr,
+    buf: Arc<StdMutex<Vec<u8>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stderr.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut g) = buf.lock() {
+                        let remaining = MAX_STDERR_CAPTURE_BYTES.saturating_sub(g.len());
+                        if remaining > 0 {
+                            g.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn captured_stderr_text(buf: &Arc<StdMutex<Vec<u8>>>) -> String {
+    buf.lock()
+        .map(|g| String::from_utf8_lossy(&g).into_owned())
+        .unwrap_or_default()
+}
+
+async fn is_claude_stale_resume(
+    summary: Option<&str>,
+    stderr_buf: &Arc<StdMutex<Vec<u8>>>,
+    stderr_task: &mut Option<tokio::task::JoinHandle<()>>,
+) -> bool {
+    if summary.is_some_and(is_session_not_found_message)
+        || is_session_not_found_message(&captured_stderr_text(stderr_buf))
+    {
+        return true;
+    }
+    if let Some(handle) = stderr_task.take() {
+        // Dropping `handle` on timeout detaches the stderr drain task so a live child never hits SIGPIPE.
+        let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
+        return is_session_not_found_message(&captured_stderr_text(stderr_buf));
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_claude_reader(
     stdout: tokio::process::ChildStdout,
+    stderr_buf: Arc<StdMutex<Vec<u8>>>,
+    mut stderr_task: Option<tokio::task::JoinHandle<()>>,
     reader_child: Arc<AsyncMutex<Child>>,
     reader_state: Arc<StdMutex<SessionTurnState>>,
     reader_native: Arc<StdMutex<Option<String>>>,
@@ -533,19 +604,32 @@ fn spawn_claude_reader(
                             }
                             if let HarnessEvent::TurnCompleted {
                                 ref mut status,
+                                ref summary,
                                 ref mut error_code,
                                 ..
                             } = ev
                             {
                                 // Claude spawns lazily and reports stale `--resume` failures
-                                // only after spawning, before emitting `system/init`.
+                                // only after spawning, before emitting `system/init`. Classify
+                                // as `NotFound` ONLY when stdout/stderr matches a real missing
+                                // session error so transient failures preserve `native_session_id`.
                                 if had_resume_id
                                     && !saw_init
                                     && *status == TurnCompletionStatus::Failed
                                 {
-                                    *error_code = Some(RpcErrorCode::NotFound);
-                                    if let Ok(mut g) = reader_native.lock() {
-                                        *g = None;
+                                    if is_claude_stale_resume(
+                                        summary.as_deref(),
+                                        &stderr_buf,
+                                        &mut stderr_task,
+                                    )
+                                    .await
+                                    {
+                                        *error_code = Some(RpcErrorCode::NotFound);
+                                        if let Ok(mut g) = reader_native.lock() {
+                                            *g = None;
+                                        }
+                                    } else if error_code.is_none() {
+                                        *error_code = Some(RpcErrorCode::InternalError);
                                     }
                                 }
                                 clear_state_turn_if_match(&reader_state, &turn_id);
@@ -561,7 +645,10 @@ fn spawn_claude_reader(
 
         if let Some(turn_id) = mark_closed_and_take_turn(&reader_state) {
             let summary = wait_exit_summary(&reader_child, "claude", read_err.as_deref()).await;
-            let error_code = if had_resume_id && !saw_init {
+            let error_code = if had_resume_id
+                && !saw_init
+                && is_claude_stale_resume(Some(&summary), &stderr_buf, &mut stderr_task).await
+            {
                 if let Ok(mut g) = reader_native.lock() {
                     *g = None;
                 }

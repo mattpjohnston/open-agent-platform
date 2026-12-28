@@ -862,6 +862,7 @@ async fn steer_during_session_startup_waits_and_succeeds() {
     let steers = Arc::new(Mutex::new(Vec::new()));
     let start_entered = Arc::new(Notify::new());
     let start_release = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
 
     let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
     registry.register(Arc::new(FlexibleHarness {
@@ -872,7 +873,7 @@ async fn steer_during_session_startup_waits_and_succeeds() {
         fail_resume_once: Arc::new(AtomicUsize::new(0)),
         start_entered: Some(Arc::clone(&start_entered)),
         start_release: Some(Arc::clone(&start_release)),
-        hold_turn_release: None,
+        hold_turn_release: Some(Arc::clone(&hold_release)),
         turn_started: None,
         interleaved_segments: false,
     }));
@@ -991,6 +992,7 @@ async fn steer_during_session_startup_waits_and_succeeds() {
         send_pos < steer_pos,
         "send_turn ({send_pos}) must precede steer ({steer_pos}): {order:?}"
     );
+    hold_release.notify_waiters();
 
     server.shutdown().await;
 }
