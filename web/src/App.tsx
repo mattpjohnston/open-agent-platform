@@ -12,6 +12,7 @@ import { DiffPane, type ReviewCommentMeta } from "./components/DiffPane";
 import { HandoffModal, type HandoffLaunchOptions } from "./components/HandoffModal";
 import { PtyDrawer } from "./components/PtyDrawer";
 import { RevertDialog } from "./components/RevertDialog";
+import { QuitGuardDialog, TauriConnectCard } from "./components/TauriOverlays";
 import { ThreadView } from "./components/ThreadView";
 import { TrustConfigModal } from "./components/TrustConfigModal";
 import { WorkspaceRail } from "./components/WorkspaceRail";
@@ -35,6 +36,7 @@ import {
   type PtySessionState,
   type ScopedDiffState,
   type ThreadNotice,
+  type ThreadPtySessionMap,
 } from "./runtime/actions";
 import {
   checkAuthStatus,
@@ -57,6 +59,19 @@ import {
   writePersistedReviewComments,
 } from "./runtime/reviewComments";
 import { createSnoozeWakeClock } from "./runtime/snoozeClock";
+import {
+  confirmTauriQuit,
+  getTauriRuntimeInfo,
+  isBundledAssetOrigin,
+  isTauriRuntime,
+  listenTauriEvent,
+  setTauriActiveRuns,
+  setTauriAttentionCount,
+  setTauriRemoteHost,
+  type TauriDeepLinkEvent,
+  type TauriLifecycleEvent,
+  type TauriQuitGuardEvent,
+} from "./runtime/tauriBridge";
 import type { HarnessDescriptor, WorkspaceTrustStatusResult } from "./generated/protocol";
 import type { CockpitStore, PtyBuffer } from "./runtime/store";
 import type { TerminalSurfaceFactory } from "./runtime/terminalSurface";
@@ -74,6 +89,7 @@ type ThemeMode = "dark" | "light";
 const TABLET_MEDIA_QUERY = "(min-width: 720px) and (max-width: 1199px)";
 const PHONE_MEDIA_QUERY = "(max-width: 719px)";
 const FOLDABLE_HORIZONTAL_QUERY = "(horizontal-viewport-segments: 2)";
+const FOLDABLE_VERTICAL_QUERY = "(vertical-viewport-segments: 2)";
 const LIGHT_SCHEME_QUERY = "(prefers-color-scheme: light)";
 const GLOBAL_ESC_INTERRUPT_WINDOW_MS = 600;
 
@@ -115,6 +131,13 @@ function isFoldableHorizontalViewport(): boolean {
   return window.matchMedia(FOLDABLE_HORIZONTAL_QUERY).matches;
 }
 
+function isFoldableVerticalViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(FOLDABLE_VERTICAL_QUERY).matches;
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
@@ -153,7 +176,16 @@ function subscribeMediaQuery(
 }
 
 export function App(props: AppProps) {
-  const deps = untrack(() => initCockpitRuntime(props));
+  let authCheckInFlight = false;
+  let pendingDeepLinkThreadId: ThreadId | null = null;
+  let handleHandshakeFailure: () => void = () => undefined;
+
+  const deps = untrack(() =>
+    initCockpitRuntime({
+      ...props,
+      onHandshakeFailure: () => handleHandshakeFailure(),
+    }),
+  );
   const { store, drafts, connection } = deps;
   const [selectedThreadId, setSelectedThreadId] = createSignal<ThreadId | null>(null);
   const [draftVersion, setDraftVersion] = createSignal(0);
@@ -161,6 +193,7 @@ export function App(props: AppProps) {
   const [hotkeysOpen, setHotkeysOpen] = createSignal(false);
   const [diffOpen, setDiffOpen] = createSignal(true);
   const [ptyOpen, setPtyOpen] = createSignal(false);
+  const [ptyDrawerMode, setPtyDrawerMode] = createSignal<"shell" | "agent">("shell");
   const [railCollapsed, setRailCollapsed] = createSignal(false);
   const [railDrawerOpen, setRailDrawerOpen] = createSignal(false);
   const [viewportVersion, setViewportVersion] = createSignal(0);
@@ -173,9 +206,16 @@ export function App(props: AppProps) {
   );
   const [busyGitAction, setBusyGitAction] = createSignal<string | null>(null);
   const [ptyByWorkspace, setPtyByWorkspace] = createSignal<PtySessionMap>({});
+  const [agentPtyByThread, setAgentPtyByThread] = createSignal<ThreadPtySessionMap>({});
   const [harnesses, setHarnesses] = createSignal<readonly HarnessDescriptor[]>([]);
-  const [selectedHarnessId, setSelectedHarnessId] = createSignal("");
-  const [selectedModel, setSelectedModel] = createSignal("");
+  const [defaultHarnessId, setDefaultHarnessId] = createSignal("");
+  const [defaultModel, setDefaultModel] = createSignal("");
+  const [harnessOverrideByThread, setHarnessOverrideByThread] = createSignal<
+    Readonly<Record<string, string | undefined>>
+  >({});
+  const [modelOverrideByThread, setModelOverrideByThread] = createSignal<
+    Readonly<Record<string, string | undefined>>
+  >({});
   const [trustModalOpen, setTrustModalOpen] = createSignal(false);
   const [trustStatusByWorkspace, setTrustStatusByWorkspace] = createSignal<
     Readonly<Record<string, WorkspaceTrustStatusResult | undefined>>
@@ -190,6 +230,12 @@ export function App(props: AppProps) {
   const [authenticated, setAuthenticated] = createSignal(true);
   const [authBusy, setAuthBusy] = createSignal(false);
   const [authError, setAuthError] = createSignal<string | null>(null);
+  const [signOutError, setSignOutError] = createSignal<string | null>(null);
+  const [tauriConnectOpen, setTauriConnectOpen] = createSignal(false);
+  const [tauriConnectBusy, setTauriConnectBusy] = createSignal(false);
+  const [tauriConnectError, setTauriConnectError] = createSignal<string | null>(null);
+  const [tauriRemoteHostUrl, setTauriRemoteHostUrl] = createSignal("");
+  const [quitGuardActiveRuns, setQuitGuardActiveRuns] = createSignal<number | null>(null);
   const [themeOverride, setThemeOverride] = createSignal<ThemeMode | null>(
     detectExplicitThemeAttr(),
   );
@@ -221,7 +267,7 @@ export function App(props: AppProps) {
   const togglePty = () => setPtyOpen((v) => !v);
 
   const toggleRail = () => {
-    if (isTabletViewport() || isFoldableHorizontalViewport()) {
+    if (isTabletViewport() || isFoldableHorizontalViewport() || isFoldableVerticalViewport()) {
       setRailDrawerOpen((v) => !v);
       return;
     }
@@ -247,12 +293,24 @@ export function App(props: AppProps) {
     getDiffScope: () => untrack(diffScope),
     getDiffState: () => untrack(diffState),
     getPtyForWorkspace: (wsId) => untrack(ptyByWorkspace)[wsId],
+    getAgentPtyForThread: (tid) => untrack(agentPtyByThread)[tid],
     onDiffState: setDiffState,
     onTranscriptLoading: setTranscriptLoading,
     onBusyGitAction: setBusyGitAction,
     onOpenPtyDrawer: () => setPtyOpen(true),
+    onPtyDrawerMode: setPtyDrawerMode,
     onPtySessionChanged: (wsId, session) =>
       setPtyByWorkspace((prev) => updatePtySessionMap(prev, wsId, session)),
+    onAgentPtySessionChanged: (tid, session) =>
+      setAgentPtyByThread((prev) => {
+        const next = { ...prev };
+        if (session) {
+          next[tid] = session;
+        } else {
+          delete next[tid];
+        }
+        return next;
+      }),
     onThreadSelected: (threadId) => {
       setSelectedThreadId(threadId);
       store.setSelectedThreadId(threadId);
@@ -268,12 +326,40 @@ export function App(props: AppProps) {
     void viewportVersion();
     const collapsed = railCollapsed();
     const drawer = railDrawerOpen();
-    return isTabletViewport() || isFoldableHorizontalViewport() ? drawer : !collapsed;
+    return isTabletViewport() || isFoldableHorizontalViewport() || isFoldableVerticalViewport()
+      ? drawer
+      : !collapsed;
   };
 
   const selectedThread = createMemo(() =>
     selectedThreadId() ? store.getThread(selectedThreadId()!) : undefined,
   );
+  const activeThreadHarnessId = createMemo(() => {
+    const thread = selectedThread();
+    if (!thread) {
+      return defaultHarnessId();
+    }
+    const override = harnessOverrideByThread()[thread.id];
+    if (override) {
+      return override;
+    }
+    if (thread.harness_id) {
+      return thread.harness_id;
+    }
+    const matchByKind = harnesses().find((h) => h.kind === thread.harness);
+    return matchByKind?.id ?? thread.harness;
+  });
+  const activeThreadModel = createMemo(() => {
+    const thread = selectedThread();
+    if (!thread) {
+      return defaultModel();
+    }
+    const override = modelOverrideByThread()[thread.id];
+    if (override !== undefined) {
+      return override;
+    }
+    return thread.model ?? "";
+  });
   const displayThread = createMemo(() => {
     const thread = selectedThread();
     if (!thread) {
@@ -290,9 +376,16 @@ export function App(props: AppProps) {
   const activeWorkspaceId = createMemo(() => selectedWorkspace()?.id ?? null);
   const activeWorkspaceName = createMemo(() => selectedWorkspace()?.name ?? "Workspace");
   const activeLatestTurnId = createMemo(() => selectedThread()?.latest_turn_id ?? null);
-  const activePtySession = createMemo<PtySessionState | null>(() =>
-    resolveActivePtySession(store, selectedWorkspace()?.id, ptyByWorkspace()),
-  );
+  const activePtySession = createMemo<PtySessionState | null>(() => {
+    if (ptyDrawerMode() === "agent") {
+      const tid = selectedThreadId();
+      const agentSession = tid ? agentPtyByThread()[tid] : undefined;
+      if (agentSession) {
+        return agentSession;
+      }
+    }
+    return resolveActivePtySession(store, selectedWorkspace()?.id, ptyByWorkspace());
+  });
   // Hoist buffer, events, approvals, and comments to component-scope memos so Solid 2.0
   // never constructs inline memos inside prop getters read by downstream effects.
   const activePtyBuffer = createMemo<PtyBuffer | undefined>(() => {
@@ -398,6 +491,12 @@ export function App(props: AppProps) {
         selectedThreadId(),
         store.state.connectionState,
       ).attentionThreads.length,
+  );
+  const activeRunsCount = createMemo(
+    () =>
+      store.state.threads.filter(
+        (t) => !t.archived && (t.status === "working" || t.status === "preparing"),
+      ).length,
   );
 
   const updateComments = (updater: (prev: CommentChipMap) => CommentChipMap): void => {
@@ -531,12 +630,55 @@ export function App(props: AppProps) {
     }
   };
 
+  handleHandshakeFailure = () => {
+    if (deps.externalConnection || authCheckInFlight) {
+      return;
+    }
+    authCheckInFlight = true;
+    void checkAuthStatus()
+      .then((status) => {
+        if (status && status.auth_required && !status.authenticated) {
+          connection.pauseReconnect();
+          setAuthRequired(true);
+          setAuthenticated(false);
+          setAuthError("Session expired after server restart. Sign in again to reconnect.");
+        }
+      })
+      .finally(() => {
+        authCheckInFlight = false;
+      });
+  };
+
   const handleSignOut = (): void => {
-    void logoutAuth().then(() => {
+    setSignOutError(null);
+    void logoutAuth().then((ok) => {
+      if (!ok) {
+        setSignOutError(
+          "Sign-out failed — the session cookie could not be cleared. Check your connection and retry.",
+        );
+        return;
+      }
       connection.disconnect();
       setAuthenticated(false);
       setAuthRequired(true);
+      setAuthError(null);
     });
+  };
+
+  const handleTauriConnect = async (url: string): Promise<boolean> => {
+    setTauriConnectBusy(true);
+    setTauriConnectError(null);
+    try {
+      const res = await setTauriRemoteHost(url, true);
+      if (!res.ok) {
+        setTauriConnectError(res.error ?? "Could not connect to host.");
+        return false;
+      }
+      setTauriConnectOpen(false);
+      return true;
+    } finally {
+      setTauriConnectBusy(false);
+    }
   };
 
   const handleRegisterProject = async (rootPath: string, name?: string): Promise<boolean> => {
@@ -612,16 +754,46 @@ export function App(props: AppProps) {
             .listHarnesses()
             .then((list) => {
               setHarnesses(list);
-              if (!untrack(selectedHarnessId) && list.length > 0) {
+              if (!untrack(defaultHarnessId) && list.length > 0) {
                 const initial = list.find((h) => h.available) ?? list[0]!;
-                setSelectedHarnessId(initial.id);
-                setSelectedModel(initial.default_model ?? "");
+                setDefaultHarnessId(initial.id);
+                setDefaultModel(initial.default_model ?? "");
               }
             })
             .catch(() => {
               // Older server builds may not expose harness.list yet.
             });
         });
+      }
+    },
+  );
+
+  // Sync live active-run and attention counts to the thin Tauri 2 host shell (no-op in browsers).
+  createEffect(
+    () => activeRunsCount(),
+    (count) => {
+      if (isTauriRuntime()) {
+        void setTauriActiveRuns(count);
+      }
+    },
+  );
+  createEffect(
+    () => attentionCount(),
+    (count) => {
+      if (isTauriRuntime()) {
+        void setTauriAttentionCount(count);
+      }
+    },
+  );
+
+  // Resolve deferred deep-link thread selection once snapshot hydrates that thread.
+  createEffect(
+    () => store.state.threads.length,
+    () => {
+      if (pendingDeepLinkThreadId && store.getThread(pendingDeepLinkThreadId)) {
+        const target = pendingDeepLinkThreadId;
+        pendingDeepLinkThreadId = null;
+        untrack(() => actions.selectThread(target));
       }
     },
   );
@@ -678,6 +850,99 @@ export function App(props: AppProps) {
     const unsubFoldableQuery = subscribeMediaQuery(FOLDABLE_HORIZONTAL_QUERY, () => {
       setViewportVersion((v) => v + 1);
     });
+    const unsubFoldableVerticalQuery = subscribeMediaQuery(FOLDABLE_VERTICAL_QUERY, () => {
+      setViewportVersion((v) => v + 1);
+    });
+
+    // Keep --oap-topbar-h synced for vertical-fold grid sizing (zero inline styles).
+    let topbarObserver: ResizeObserver | null = null;
+    const syncTopbarHeight = (): void => {
+      const header = document.querySelector<HTMLElement>("header.topbar");
+      if (header && header.offsetHeight > 0) {
+        document.documentElement.style.setProperty("--oap-topbar-h", `${header.offsetHeight}px`);
+      }
+    };
+    syncTopbarHeight();
+    if (typeof ResizeObserver !== "undefined") {
+      const header = document.querySelector<HTMLElement>("header.topbar");
+      if (header) {
+        topbarObserver = new ResizeObserver(syncTopbarHeight);
+        topbarObserver.observe(header);
+      }
+    }
+
+    // Wire Tauri 2 native host events (100% no-op in plain browsers).
+    const tauriUnlisteners: Array<() => void> = [];
+    if (isTauriRuntime()) {
+      void getTauriRuntimeInfo().then((info) => {
+        if (cancelled || !info) {
+          return;
+        }
+        if (info.remote_host) {
+          setTauriRemoteHostUrl(info.remote_host);
+        }
+        if (info.mode === "mobile_remote" && isBundledAssetOrigin()) {
+          setTauriConnectOpen(true);
+        }
+      });
+      void listenTauriEvent<TauriQuitGuardEvent>("oap://quit-guard-requested", (payload) => {
+        if (!cancelled) {
+          setQuitGuardActiveRuns(payload.active_runs);
+        }
+      }).then((fn) => {
+        if (fn) {
+          if (cancelled) {
+            fn();
+          } else {
+            tauriUnlisteners.push(fn);
+          }
+        }
+      });
+      void listenTauriEvent<TauriDeepLinkEvent>("oap://deep-link", (payload) => {
+        if (cancelled) {
+          return;
+        }
+        if (payload.kind === "open_thread") {
+          if (store.getThread(payload.thread_id)) {
+            actions.selectThread(payload.thread_id);
+          } else {
+            pendingDeepLinkThreadId = payload.thread_id;
+          }
+        } else if (payload.kind === "prefill_compose") {
+          const tid = untrack(selectedThreadId) ?? store.state.threads.find((t) => !t.archived)?.id;
+          if (tid) {
+            drafts.patch(tid, { text: payload.text }, true);
+            setMobileTab("thread");
+          }
+        }
+      }).then((fn) => {
+        if (fn) {
+          if (cancelled) {
+            fn();
+          } else {
+            tauriUnlisteners.push(fn);
+          }
+        }
+      });
+      void listenTauriEvent<TauriLifecycleEvent>("oap://lifecycle", (payload) => {
+        if (cancelled) {
+          return;
+        }
+        if (payload.state === "foreground") {
+          connection.resync(true);
+        } else if (payload.state === "background") {
+          drafts.flush();
+        }
+      }).then((fn) => {
+        if (fn) {
+          if (cancelled) {
+            fn();
+          } else {
+            tauriUnlisteners.push(fn);
+          }
+        }
+      });
+    }
 
     let lastGlobalEscAt: number | null = null;
     let lastGlobalEscThreadId: ThreadId | null = null;
@@ -779,6 +1044,11 @@ export function App(props: AppProps) {
       unsubColorScheme?.();
       unsubTabletQuery?.();
       unsubFoldableQuery?.();
+      unsubFoldableVerticalQuery?.();
+      topbarObserver?.disconnect();
+      for (const unlisten of tauriUnlisteners) {
+        unlisten();
+      }
       detachLifecycle();
       if (!deps.externalConnection) {
         connection.dispose();
@@ -847,6 +1117,21 @@ export function App(props: AppProps) {
         }}
       />
 
+      <Show when={signOutError()}>
+        {(err) => (
+          <div class="redirect-notice" role="alert" data-testid="signout-error-banner">
+            <span>{err()}</span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              onClick={() => setSignOutError(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </Show>
+
       <div class="cockpit-body">
         <main
           class={[
@@ -882,19 +1167,19 @@ export function App(props: AppProps) {
               shortcutsDisabled={railShortcutsDisabled()}
               onSelectThread={(id) => actions.selectThread(id)}
               onCreateThread={(wsId) => {
-                const chosen = harnesses().find((h) => h.id === selectedHarnessId());
+                const chosen = harnesses().find((h) => h.id === defaultHarnessId());
                 void actions.createThread(wsId, {
                   harness: chosen?.kind,
                   harnessId: chosen?.id,
-                  model: selectedModel() || undefined,
+                  model: defaultModel() || undefined,
                 });
               }}
               onCreateWorktreeThread={(projectId, workspace) => {
-                const chosen = harnesses().find((h) => h.id === selectedHarnessId());
+                const chosen = harnesses().find((h) => h.id === defaultHarnessId());
                 void actions.createWorktreeThread(projectId, workspace, {
                   harness: chosen?.kind,
                   harnessId: chosen?.id,
-                  model: selectedModel() || undefined,
+                  model: defaultModel() || undefined,
                 });
               }}
               onCloseDrawer={() => setRailDrawerOpen(false)}
@@ -932,11 +1217,48 @@ export function App(props: AppProps) {
                 }
               }}
               onDraftChange={(partial) => withThread((tid) => drafts.patch(tid, partial))}
-              onSend={() =>
-                actions.sendPrompt(drafts.get(selectedThreadId() ?? ""), undefined, {
-                  harnessId: selectedHarnessId() || undefined,
-                })
-              }
+              onSend={() => {
+                const tid = selectedThreadId();
+                const thread = tid ? store.getThread(tid) : undefined;
+                const overrideHarnessId = tid ? harnessOverrideByThread()[tid] : undefined;
+                const overrideModel = tid ? modelOverrideByThread()[tid] : undefined;
+                const resolvedHarness = overrideHarnessId
+                  ? harnesses().find((h) => h.id === overrideHarnessId)
+                  : undefined;
+                const sendPromise = actions.sendPrompt(drafts.get(tid ?? ""), undefined, {
+                  ...(overrideHarnessId
+                    ? {
+                        harnessId: overrideHarnessId,
+                        ...(resolvedHarness ? { harness: resolvedHarness.kind } : {}),
+                      }
+                    : {}),
+                  ...(overrideModel !== undefined
+                    ? { model: overrideModel || undefined }
+                    : thread?.model
+                      ? {}
+                      : {}),
+                });
+                void sendPromise.then(() => {
+                  if (!tid || drafts.get(tid).text.trim().length > 0) {
+                    return;
+                  }
+                  if (overrideHarnessId) {
+                    setHarnessOverrideByThread((prev) => {
+                      const next = { ...prev };
+                      delete next[tid];
+                      return next;
+                    });
+                  }
+                  if (overrideModel !== undefined) {
+                    setModelOverrideByThread((prev) => {
+                      const next = { ...prev };
+                      delete next[tid];
+                      return next;
+                    });
+                  }
+                });
+                return sendPromise;
+              }}
               onInterrupt={actions.interruptThread}
               onToggleMode={actions.toggleMode}
               onSetInteractionMode={(mode) =>
@@ -944,13 +1266,26 @@ export function App(props: AppProps) {
               }
               onVerbosityChange={actions.setVerbosity}
               harnesses={harnesses()}
-              selectedHarnessId={selectedHarnessId()}
-              selectedModel={selectedModel()}
+              selectedHarnessId={activeThreadHarnessId()}
+              selectedModel={activeThreadModel()}
               onSelectHarness={(h) => {
-                setSelectedHarnessId(h.id);
-                setSelectedModel(h.default_model ?? "");
+                const tid = selectedThreadId();
+                if (tid) {
+                  setHarnessOverrideByThread((prev) => ({ ...prev, [tid]: h.id }));
+                  setModelOverrideByThread((prev) => ({ ...prev, [tid]: h.default_model ?? "" }));
+                } else {
+                  setDefaultHarnessId(h.id);
+                  setDefaultModel(h.default_model ?? "");
+                }
               }}
-              onSelectModel={setSelectedModel}
+              onSelectModel={(model) => {
+                const tid = selectedThreadId();
+                if (tid) {
+                  setModelOverrideByThread((prev) => ({ ...prev, [tid]: model }));
+                } else {
+                  setDefaultModel(model);
+                }
+              }}
               trustStatus={activeTrustStatus()}
               onInspectTrust={() => {
                 setTrustModalOpen(true);
@@ -1042,6 +1377,13 @@ export function App(props: AppProps) {
           onClosePty={(wsId) => {
             void actions.closePty(wsId);
           }}
+          onCloseSession={(session) => {
+            if (session.purpose === "agent" && session.threadId) {
+              void actions.closeAgentPty(session.threadId);
+            } else {
+              void actions.closePty(session.workspaceId);
+            }
+          }}
           onSendInput={(ptyId, data) => connection.sendPtyInput(ptyId, data)}
           onResize={(ptyId, c, r) => connection.sendPtyResize(ptyId, c, r)}
           onReattachPty={actions.reattachPty}
@@ -1119,6 +1461,27 @@ export function App(props: AppProps) {
         busy={authBusy()}
         error={authError()}
         onSubmit={handleAuthSubmit}
+      />
+
+      <TauriConnectCard
+        open={tauriConnectOpen()}
+        initialUrl={tauriRemoteHostUrl()}
+        busy={tauriConnectBusy()}
+        error={tauriConnectError()}
+        onConnect={handleTauriConnect}
+      />
+
+      <QuitGuardDialog
+        open={quitGuardActiveRuns() !== null}
+        activeRuns={quitGuardActiveRuns() ?? 0}
+        onStayOpen={() => {
+          setQuitGuardActiveRuns(null);
+          void confirmTauriQuit(false);
+        }}
+        onQuitAnyway={() => {
+          setQuitGuardActiveRuns(null);
+          void confirmTauriQuit(true);
+        }}
       />
     </div>
   );

@@ -1,10 +1,15 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { App } from "../src/App";
 import { AuthModal } from "../src/components/AuthModal";
 import { HandoffModal } from "../src/components/HandoffModal";
 import { HarnessPicker } from "../src/components/HarnessPicker";
 import { RevertDialog } from "../src/components/RevertDialog";
+import { QuitGuardDialog, TauriConnectCard } from "../src/components/TauriOverlays";
 import { ThreadComposer } from "../src/components/ThreadComposer";
 import { TrustConfigModal } from "../src/components/TrustConfigModal";
 import type {
@@ -12,6 +17,7 @@ import type {
   SessionHandoffDraftResult,
   Thread,
 } from "../src/generated/protocol";
+import { OapConnection, type WebSocketLike } from "../src/runtime/connection";
 import { EMPTY_THREAD_DRAFT } from "../src/runtime/drafts";
 import { attachVisualViewportInset } from "../src/runtime/platform";
 import {
@@ -20,6 +26,7 @@ import {
   writePersistedReviewComments,
 } from "../src/runtime/reviewComments";
 import { createCockpitStore } from "../src/runtime/store";
+import { isTauriRuntime } from "../src/runtime/tauriBridge";
 import { deriveVisibleTimelineItems, mergeEphemeralDeltas } from "../src/runtime/timeline";
 import { WORKFLOW_DEFINITIONS, matchSlashEntries } from "../src/runtime/workflows";
 
@@ -394,5 +401,408 @@ describe("Stage 1 parity components & runtime modules", () => {
     expect(document.documentElement.style.getPropertyValue("--oap-keyboard-inset")).toBe("344px");
     detach();
     expect(document.documentElement.style.getPropertyValue("--oap-keyboard-inset")).toBe("0px");
+  });
+
+  it("keeps alternating text and reasoning ephemeral deltas keyed by item and channel (R1)", () => {
+    const store = createCockpitStore();
+    store.applySnapshot({
+      type: "snapshot",
+      event_log_id: "log_chan",
+      latest_seq: 1,
+      projects: [],
+      workspaces: [],
+      threads: [SAMPLE_THREAD],
+      approvals: [],
+    });
+    store.applyTurnDelta({
+      type: "turn_delta",
+      thread_id: "thr_1",
+      turn_id: "trn_2",
+      item_id: "msg_shared",
+      channel: "text",
+      delta: "One",
+      created_at_ms: 1000,
+    });
+    store.applyTurnDelta({
+      type: "turn_delta",
+      thread_id: "thr_1",
+      turn_id: "trn_2",
+      item_id: "msg_shared",
+      channel: "reasoning",
+      delta: "think",
+      created_at_ms: 1001,
+    });
+    store.applyTurnDelta({
+      type: "turn_delta",
+      thread_id: "thr_1",
+      turn_id: "trn_2",
+      item_id: "msg_shared",
+      channel: "text",
+      delta: "Two",
+      created_at_ms: 1002,
+    });
+    flush();
+
+    const projected = mergeEphemeralDeltas(
+      deriveVisibleTimelineItems(store.getThreadEvents("thr_1"), "all"),
+      store.getThreadEphemeralDeltas("thr_1"),
+    );
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({ kind: "message", content: "OneTwo" });
+    expect(store.getThreadEphemeralDeltas("thr_1")).toHaveLength(2);
+  });
+
+  it("documents --token / OAP_AUTH_TOKEN in AuthModal and scopes sw.js cleanup cleanly (R1)", () => {
+    render(() => <AuthModal open={true} onSubmit={() => undefined} />);
+    flush();
+    expect(document.body.textContent).toContain("--token");
+    expect(document.body.textContent).toContain("OAP_AUTH_TOKEN");
+
+    const swPath = join(dirname(fileURLToPath(import.meta.url)), "../public/sw.js");
+    const sw = readFileSync(swPath, "utf8");
+    expect(sw).toContain('k.startsWith("oap-cockpit-shell-") && k !== SHELL_CACHE');
+    expect(sw).not.toMatch(/addAll\(SHELL_ASSETS\)\)\.catch/);
+  });
+
+  it("recovers auth modal after server restart WS rejection and stays connected when logout fails (R1)", async () => {
+    let authStatusPayload = { auth_required: true, authenticated: true };
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/status")) {
+        return new Response(JSON.stringify(authStatusPayload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/v1/auth/logout")) {
+        return new Response(null, { status: 500 });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const origWs = globalThis.WebSocket;
+    interface StubSocket {
+      readyState: number;
+      onopen: ((ev: Event) => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onclose: ((ev: CloseEvent) => void) | null;
+      onerror: ((ev: Event) => void) | null;
+      send: () => void;
+      close: () => void;
+    }
+    const sockets: StubSocket[] = [];
+    const StubWs = function StubWs(this: StubSocket) {
+      const inst: StubSocket = {
+        readyState: 0,
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send: () => undefined,
+        close: () => {
+          inst.readyState = 3;
+        },
+      };
+      sockets.push(inst);
+      return inst;
+    } as unknown as typeof WebSocket;
+    Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: StubWs });
+
+    try {
+      render(() => <App wsUrl="ws://127.0.0.1:47319/ws" />);
+      await vi.waitFor(() => {
+        expect(sockets.length).toBeGreaterThan(0);
+      });
+      const ws1 = sockets[0]!;
+      ws1.readyState = 1;
+      ws1.onopen?.(new Event("open"));
+      ws1.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "connected",
+            version: "2.0.0",
+            event_log_id: "log_auth",
+            latest_seq: 0,
+            server_time_ms: 1000,
+          }),
+        }),
+      );
+      flush();
+
+      // Failed logout keeps Sign out visible and displays error banner instead of falsely disconnecting.
+      fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+      await vi.waitFor(() => {
+        expect(screen.getByTestId("signout-error-banner")).toBeTruthy();
+      });
+      expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
+
+      // Server restart closes ws1, then rejects the reconnect handshake before `connected` arrives.
+      authStatusPayload = { auth_required: true, authenticated: false };
+      ws1.readyState = 3;
+      ws1.onclose?.(new CloseEvent("close", { code: 1006 }));
+      await vi.waitFor(() => {
+        expect(sockets.length).toBe(2);
+      });
+      const ws2 = sockets[1]!;
+      ws2.readyState = 3;
+      ws2.onclose?.(new CloseEvent("close", { code: 1006 }));
+      await vi.waitFor(() => {
+        expect(screen.getByRole("dialog", { name: "Sign in to Open Agent Platform" })).toBeTruthy();
+      });
+      expect(document.body.textContent).toContain("Session expired after server restart");
+      expect(fetchSpy).toHaveBeenCalledWith("/api/v1/auth/status", expect.anything());
+    } finally {
+      Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: origWs });
+    }
+  });
+
+  it("wires Tauri 2 connect card, quit guard, deep links, lifecycle, and live run counts (R1)", async () => {
+    expect(isTauriRuntime()).toBe(false);
+
+    const invoked: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const handlers = new Map<string, (ev: { event: string; payload: unknown }) => void>();
+    const origTauri = (window as unknown as Record<string, unknown>).__TAURI__;
+    (window as unknown as Record<string, unknown>).__TAURI__ = {
+      core: {
+        invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          invoked.push({ cmd, args });
+          if (cmd === "oap_runtime_info") {
+            return {
+              mode: "desktop_local",
+              platform: "linux",
+              server_url: "http://127.0.0.1:47319",
+              server_owned: true,
+              has_auth_token: true,
+              remote_host: null,
+              attention_count: 0,
+              active_runs: 0,
+              quit_guard_pending: false,
+              connectivity_stage: "stage1",
+              startup_note: null,
+              app_version: "2.0.0",
+            };
+          }
+          if (cmd === "oap_set_remote_host") {
+            return args?.url ?? null;
+          }
+          if (cmd === "oap_confirm_quit") {
+            return { decision: args?.allow ? "allow_close" : "stay_open" };
+          }
+          return args?.count ?? 0;
+        },
+      },
+      event: {
+        listen: async (event: string, cb: (ev: { event: string; payload: unknown }) => void) => {
+          handlers.set(event, cb);
+          return () => handlers.delete(event);
+        },
+      },
+    };
+
+    const sent: Array<Record<string, unknown>> = [];
+    let activeWs: { emitOpen: () => void; emitFrame: (f: unknown) => void } | null = null;
+    const store = createCockpitStore();
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: () => {
+        const ws: WebSocketLike & { emitOpen: () => void; emitFrame: (f: unknown) => void } = {
+          readyState: 0,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send: (d) => sent.push(JSON.parse(d) as Record<string, unknown>),
+          close: () => undefined,
+          emitOpen: () => {
+            (ws as { readyState: number }).readyState = 1;
+            ws.onopen?.(new Event("open"));
+          },
+          emitFrame: (f) => {
+            ws.onmessage?.(new MessageEvent("message", { data: JSON.stringify(f) }));
+          },
+        };
+        activeWs = ws;
+        return ws;
+      },
+      onStateChange: (st) => store.setConnectionState(st),
+      onSnapshot: (snap) => store.applySnapshot(snap),
+      onEventBatch: (evs) => store.applyEventBatch(evs),
+    });
+
+    try {
+      conn.connect();
+      render(() => <App store={store} connection={conn} />);
+      activeWs!.emitOpen();
+      activeWs!.emitFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_t",
+        latest_seq: 1,
+        server_time_ms: 1000,
+      });
+      activeWs!.emitFrame({
+        type: "snapshot",
+        event_log_id: "log_t",
+        latest_seq: 1,
+        projects: [
+          {
+            id: "proj_1",
+            name: "oap",
+            root_path: "/repo",
+            default_trust_mode: "native_local",
+            default_harness: "codex",
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        workspaces: [
+          {
+            id: "ws_1",
+            project_id: "proj_1",
+            name: "main",
+            kind: "local_dir",
+            trust_mode: "native_local",
+            path: "/repo",
+            archived: false,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        threads: [
+          { ...SAMPLE_THREAD, id: "thr_codex", harness: "codex", status: "working" },
+          { ...SAMPLE_THREAD, id: "thr_2", title: "Second", harness: "claude", status: "ready" },
+        ],
+        approvals: [],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      flush();
+
+      // Respond to harness.list with Claude FIRST, then Codex -> thr_codex MUST stay on codex on Send!
+      const listRpc = sent.find((f) => f.type === "rpc" && f.method === "harness.list");
+      expect(listRpc).toBeTruthy();
+      activeWs!.emitFrame({
+        type: "rpc_result",
+        id: listRpc!.id,
+        result: {
+          harnesses: [
+            SAMPLE_HARNESSES[0],
+            {
+              id: "codex-stock",
+              kind: "codex",
+              display_name: "Codex",
+              binary_name: "codex",
+              available: true,
+              is_custom: false,
+              models: ["gpt-5"],
+              capabilities: {
+                supports_steer: true,
+                supports_resume: true,
+                supports_fork: true,
+                supports_permission_mediation: false,
+                supports_plan_mode: false,
+              },
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      flush();
+
+      const harnessSelect = screen.getByLabelText("Harness") as HTMLSelectElement;
+      expect(harnessSelect.value).toBe("codex-stock");
+      fireEvent.input(screen.getByLabelText("Thread composer"), {
+        target: { value: "Hello codex" },
+      });
+      flush();
+      fireEvent.click(screen.getByRole("button", { name: "Steer" }));
+      flush();
+      const sendRpc = sent.find((f) => f.type === "rpc" && f.method === "thread.send");
+      expect(sendRpc?.params).not.toHaveProperty("harness_id", "claude-stock");
+
+      // Active run count synced to Tauri shell.
+      expect(invoked.some((c) => c.cmd === "oap_set_active_runs" && c.args?.count === 1)).toBe(
+        true,
+      );
+
+      // Deep-link prefill populates composer without sending; open_thread switches thread read-only.
+      const sendCountBefore = sent.filter(
+        (f) => f.type === "rpc" && f.method === "thread.send",
+      ).length;
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "Draft from deep link" },
+      });
+      flush();
+      expect((screen.getByLabelText("Thread composer") as HTMLTextAreaElement).value).toBe(
+        "Draft from deep link",
+      );
+      expect(sent.filter((f) => f.type === "rpc" && f.method === "thread.send")).toHaveLength(
+        sendCountBefore,
+      );
+
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "open_thread", thread_id: "thr_2" },
+      });
+      flush();
+      expect(store.state.selectedThreadId).toBe("thr_2");
+
+      // Lifecycle background flushes drafts; foreground resyncs connection.
+      const resyncSpy = vi.spyOn(conn, "resync");
+      handlers.get("oap://lifecycle")?.({
+        event: "oap://lifecycle",
+        payload: { state: "foreground" },
+      });
+      expect(resyncSpy).toHaveBeenCalledWith(true);
+
+      // Quit guard dialog invokes oap_confirm_quit({ allow: false }).
+      handlers.get("oap://quit-guard-requested")?.({
+        event: "oap://quit-guard-requested",
+        payload: { active_runs: 1 },
+      });
+      flush();
+      fireEvent.click(screen.getByRole("button", { name: "Keep running" }));
+      await Promise.resolve();
+      expect(invoked.some((c) => c.cmd === "oap_confirm_quit" && c.args?.allow === false)).toBe(
+        true,
+      );
+
+      // Standalone component coverage for Connect Card + QuitGuardDialog.
+      const urls: string[] = [];
+      render(() => (
+        <TauriConnectCard
+          open={true}
+          onConnect={(u) => {
+            urls.push(u);
+          }}
+        />
+      ));
+      flush();
+      const hostInput = screen.getByLabelText("Host URL");
+      fireEvent.input(hostInput, { target: { value: "http://100.64.0.10:47319" } });
+      flush();
+      fireEvent.submit(hostInput.closest("form")!);
+      expect(urls).toEqual(["http://100.64.0.10:47319"]);
+
+      render(() => (
+        <QuitGuardDialog
+          open={true}
+          activeRuns={2}
+          onStayOpen={() => undefined}
+          onQuitAnyway={() => undefined}
+        />
+      ));
+      flush();
+      expect(screen.getByText(/2 agent turns are still running/)).toBeTruthy();
+    } finally {
+      conn.dispose();
+      if (origTauri === undefined) {
+        delete (window as unknown as Record<string, unknown>).__TAURI__;
+      } else {
+        (window as unknown as Record<string, unknown>).__TAURI__ = origTauri;
+      }
+    }
   });
 });

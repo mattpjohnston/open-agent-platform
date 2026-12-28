@@ -674,4 +674,43 @@ describe("OapConnection runtime supervisor", () => {
     expect(extracted).toBe("boot_123");
     expect(replaceState).toHaveBeenCalledWith(null, "", "/#view=main");
   });
+
+  it("fires onHandshakeFailure on pre-connected close and halts retries via pauseReconnect() (R1)", () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    let handshakeFailures = 0;
+
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onHandshakeFailure: () => {
+        handshakeFailures += 1;
+        conn.pauseReconnect();
+      },
+    });
+
+    conn.connect();
+    const ws1 = sockets[0]!;
+    ws1.emitClose(1006);
+    expect(handshakeFailures).toBe(1);
+    expect(conn.getState()).toBe("disconnected");
+
+    vi.advanceTimersByTime(30_000);
+    expect(sockets).toHaveLength(1);
+
+    // Post-handshake disconnect does NOT trigger onHandshakeFailure.
+    conn.connect();
+    const ws2 = sockets[1]!;
+    ws2.emitOpen();
+    ws2.emitServerFrame(makeConnected("log_ok", 1));
+    ws2.emitClose(1006);
+    expect(handshakeFailures).toBe(1);
+    expect(conn.getState()).toBe("reconnecting");
+
+    conn.dispose();
+  });
 });

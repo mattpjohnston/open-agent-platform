@@ -163,4 +163,35 @@ describe("stylesheet layout contracts", () => {
       "background: var(--terminal-bg);",
     );
   });
+
+  it("keeps horizontal-fold modals in Segment 0 from @layer components and sizes vertical-fold + short landscape cleanly (R1)", () => {
+    const rawApp = readFileSync(join(STYLES_DIR, "app.css"), "utf8");
+    const compStart = rawApp.indexOf("@layer components {");
+    const foldModalIdx = rawApp.indexOf("@media (horizontal-viewport-segments: 2)", compStart);
+    expect(foldModalIdx).toBeGreaterThan(compStart);
+    expect(rawApp.slice(foldModalIdx)).toContain(".modal-card-wide");
+    expect(rawApp.slice(foldModalIdx)).toContain("viewport-segment-width 0 0");
+
+    const vFoldMain = declarationsFor(
+      APP,
+      ".cockpit-main",
+      "@media (vertical-viewport-segments: 2)",
+    );
+    expect(vFoldMain).toContain("var(--oap-topbar-h");
+    expect(vFoldMain).toContain("minmax(0, 1fr)");
+    expect(
+      declarationsFor(APP, ".cockpit-main > .rail-pane", "@media (vertical-viewport-segments: 2)"),
+    ).toContain("position: absolute;");
+
+    expect(
+      declarationsFor(APP, ".composer-shell", "@media (max-height: 500px) and (pointer: coarse)"),
+    ).toContain("overflow-y: auto;");
+    expect(
+      declarationsFor(
+        THREAD,
+        ".workflow-chips",
+        "@media (max-height: 500px) and (pointer: coarse)",
+      ),
+    ).toContain("flex-wrap: nowrap;");
+  });
 });
