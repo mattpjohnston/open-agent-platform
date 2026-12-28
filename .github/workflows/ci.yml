@@ -112,6 +112,10 @@ jobs:
 
       - name: Run static, formal, web, and 1MB SecretBackstop SLA gates
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           mcp_files="$(find . -path './.git' -prune -o -name '.mcp.json' -print)"
@@ -125,15 +129,42 @@ jobs:
           if [[ "${{ github.event_name }}" == "pull_request" && -n "${{ github.event.pull_request.base.sha }}" ]] && git cat-file -e "${{ github.event.pull_request.base.sha }}:scripts/port-reuse.baseline" 2>/dev/null; then
             base_keys=$(mktemp)
             head_keys=$(mktemp)
-            git show "${{ github.event.pull_request.base.sha }}:scripts/port-reuse.baseline" | sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' | sort -u > "$base_keys"
-            sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' scripts/port-reuse.baseline | sort -u > "$head_keys"
+            git show "${{ github.event.pull_request.base.sha }}:scripts/port-reuse.baseline" | sed "/^[[:space:]]*#/d; /^[[:space:]]*$/d" | sort -u > "$base_keys"
+            sed "/^[[:space:]]*#/d; /^[[:space:]]*$/d" scripts/port-reuse.baseline | sort -u > "$head_keys"
             added=$(comm -13 "$base_keys" "$head_keys" || true)
             if [[ -n "$added" ]]; then
               echo "FAIL: port-reuse baseline grew relative to the base revision:" >&2
-              printf '%s\n' "$added" >&2
+              printf "%s\n" "$added" >&2
               exit 1
             fi
           fi
+          review_name_args=(--root . --baseline scripts/review-test-names.baseline)
+          base_baseline_tmp=""
+          cleanup_base_baseline() {
+            if [[ -n "${base_baseline_tmp}" ]]; then
+              rm -f "${base_baseline_tmp}"
+            fi
+          }
+          trap cleanup_base_baseline EXIT
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            base_ref="${BASE_REF:-main}"
+            if [[ -n "${BASE_SHA}" ]]; then
+              git fetch --no-tags --depth=1 origin "${BASE_SHA}"
+              base_target="${BASE_SHA}"
+            else
+              git fetch --no-tags --depth=1 origin "+refs/heads/${base_ref}:refs/remotes/origin/${base_ref}"
+              base_target="origin/${base_ref}"
+            fi
+            git rev-parse --verify "${base_target}^{commit}" >/dev/null
+            if git cat-file -e "${base_target}:scripts/review-test-names.baseline" 2>/dev/null; then
+              base_baseline_tmp="$(mktemp)"
+              git show "${base_target}:scripts/review-test-names.baseline" > "${base_baseline_tmp}"
+              review_name_args+=(--base-baseline "${base_baseline_tmp}")
+            fi
+          fi
+          python3 scripts/check_review_test_names.py "${review_name_args[@]}"
+          cleanup_base_baseline
+          trap - EXIT
           unformatted="$(gofmt -l .)"
           if [[ -n "${unformatted}" ]]; then
             echo "ERROR: unformatted Go files:" >&2
