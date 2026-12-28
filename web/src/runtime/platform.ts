@@ -18,3 +18,38 @@ export function isTerminalTarget(target: EventTarget | null): boolean {
 export function isShellControlKey(ev: KeyboardEvent): boolean {
   return ev.ctrlKey && !ev.metaKey && !ev.shiftKey && isTerminalTarget(ev.target);
 }
+
+/**
+ * Tracks virtual keyboard height via `window.visualViewport` and writes
+ * `--oap-keyboard-inset` on `:root` via CSSOM (zero JSX inline `style=` attributes).
+ */
+export function attachVisualViewportInset(
+  win: Window | undefined = typeof window !== "undefined" ? window : undefined,
+  root: HTMLElement | undefined = typeof document !== "undefined"
+    ? document.documentElement
+    : undefined,
+): () => void {
+  if (!win || !root) {
+    return () => undefined;
+  }
+  const vv = win.visualViewport;
+  if (!vv) {
+    root.style.setProperty("--oap-keyboard-inset", "0px");
+    return () => undefined;
+  }
+  const update = (): void => {
+    const rawInset = win.innerHeight - (vv.height + vv.offsetTop);
+    const inset = Number.isFinite(rawInset) && rawInset > 0 ? Math.round(rawInset) : 0;
+    root.style.setProperty("--oap-keyboard-inset", `${inset}px`);
+  };
+  update();
+  vv.addEventListener("resize", update);
+  vv.addEventListener("scroll", update);
+  win.addEventListener("resize", update);
+  return () => {
+    vv.removeEventListener("resize", update);
+    vv.removeEventListener("scroll", update);
+    win.removeEventListener("resize", update);
+    root.style.setProperty("--oap-keyboard-inset", "0px");
+  };
+}

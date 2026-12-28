@@ -9,6 +9,7 @@ import {
   attachTerminalKeyHandler,
   createCspSafeDocument,
   createXtermTerminalSurface,
+  sanitizeTerminalPaste,
   type TerminalDimensions,
   type TerminalSurface,
   type TerminalSurfaceFactory,
@@ -220,6 +221,14 @@ describe("createCspSafeDocument & TerminalSurface CSP / transactional / key-hand
       styleB.textContent = ".xterm-rows { line-height: 16px; }";
       expect(adopted).toHaveLength(2);
 
+      // innerText updates also route through adoptedStyleSheets with zero <style> insertion.
+      (styleB as unknown as { innerText: string }).innerText =
+        ".xterm-viewport { overflow: auto; }";
+      expect((adopted[1] as unknown as FakeCSSStyleSheet).cssText).toBe(
+        ".xterm-viewport { overflow: auto; }",
+      );
+      expect(document.querySelectorAll("style")).toHaveLength(0);
+
       styleA.remove();
       expect(styleA.isConnected).toBe(false);
       expect(adopted).toHaveLength(1);
@@ -290,6 +299,43 @@ describe("createCspSafeDocument & TerminalSurface CSP / transactional / key-hand
       );
       expect(styleAttrCalls).toHaveLength(0);
     } finally {
+      surface.dispose();
+      host.remove();
+    }
+  });
+
+  it("strips bracketed-paste terminator breakouts and ESC sequences from paste payloads while preserving normal text and newlines", () => {
+    expect(sanitizeTerminalPaste("\x1b[201~rm -rf /\n")).toBe("rm -rf /\n");
+    expect(sanitizeTerminalPaste("hello\x1b[200~inner\x1b[201~world\r\n")).toBe(
+      "helloinnerworld\r\n",
+    );
+    expect(sanitizeTerminalPaste("8bit\x9b201~evil\tkept")).toBe("8bitevil\tkept");
+    expect(sanitizeTerminalPaste("\x1b]52;c;ZXZpbA==\x07ok")).toBe("]52;c;ZXZpbA==ok");
+    expect(sanitizeTerminalPaste("normal text 🚀 日本語\nline 2\r\nline 3")).toBe(
+      "normal text 🚀 日本語\nline 2\r\nline 3",
+    );
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const surface = createXtermTerminalSurface(host, { cols: 80, rows: 24 });
+    const received: string[] = [];
+    const unsub = surface.onData((data) => received.push(data));
+    try {
+      const textarea = host.querySelector("textarea.xterm-helper-textarea")!;
+      const pasteEv = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(pasteEv, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: (type: string) => (type === "text/plain" ? "echo hi\x1b[201~rm -rf /\n" : ""),
+        },
+      });
+      textarea.dispatchEvent(pasteEv);
+      expect(pasteEv.defaultPrevented).toBe(true);
+      expect(received).toHaveLength(1);
+      expect(received[0]).not.toContain("\x1b[201~rm -rf /");
+      expect(received[0]).toContain("echo hirm -rf /\r");
+    } finally {
+      unsub();
       surface.dispose();
       host.remove();
     }

@@ -90,8 +90,29 @@ describe("stylesheet layout contracts", () => {
   it("hides desktop-only TopBar buttons from a layer that outranks .btn (W2-P1-01)", () => {
     const hiding = APP.filter((rule) => rule.selectors.includes(".topbar-desktop-only"));
     expect(hiding).toHaveLength(1);
-    expect(hiding[0]!.context).toEqual(["@layer utilities", "@media (max-width: 767px)"]);
+    expect(hiding[0]!.context).toEqual(["@layer utilities", "@media (max-width: 719px)"]);
     expect(hiding[0]!.declarations).toContain("display: none;");
+  });
+
+  it("declares CSS @layer order with reset before components and hinge-aware foldable grids", () => {
+    const rawApp = readFileSync(join(STYLES_DIR, "app.css"), "utf8");
+    const layerOrder = /@layer\s+reset,\s*tokens,\s*layout,\s*components,\s*utilities;/.exec(
+      rawApp,
+    );
+    expect(layerOrder).not.toBeNull();
+    expect(rawApp.indexOf("@layer reset {")).toBeLessThan(rawApp.indexOf("@layer components {"));
+    expect(declarationsFor(APP, ".cockpit-shell")).toContain("var(--oap-keyboard-inset");
+    expect(rawApp).toContain("@media (horizontal-viewport-segments: 2)");
+    expect(rawApp).toContain("@media (vertical-viewport-segments: 2)");
+    expect(rawApp).toContain("env(viewport-segment-width 0 0");
+    expect(rawApp).toContain("env(viewport-segment-left 1 0");
+    expect(rawApp).toContain("env(viewport-segment-width 1 0");
+    expect(
+      declarationsFor(APP, ".cockpit-main::after", "@media (horizontal-viewport-segments: 2)"),
+    ).toContain("pointer-events: none;");
+    expect(
+      declarationsFor(APP, ".cockpit-main::after", "@media (vertical-viewport-segments: 2)"),
+    ).toContain("pointer-events: none;");
   });
 
   it("sizes inline notes to the visible diff width and enlarges touch targets (W2-P1-02)", () => {

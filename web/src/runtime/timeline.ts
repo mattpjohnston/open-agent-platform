@@ -1,4 +1,5 @@
 import type { ActivityVerbosity, SequencedEvent } from "../generated/protocol";
+import type { EphemeralTurnDeltaEntry } from "./store";
 
 export const VERBOSITY_OPTIONS: ReadonlyArray<{
   readonly id: ActivityVerbosity;
@@ -496,4 +497,37 @@ export function deriveVisibleTimelineItems(
       (item.role === "assistant" && item.isFinalAssistant)
     );
   });
+}
+
+/**
+ * Overlays ephemeral streaming `turn_delta` entries onto projected durable timeline items
+ * without mutating durable `SequencedEvent[]`. Skips any item already finalized in durable events.
+ */
+export function mergeEphemeralDeltas(
+  items: readonly TimelineItem[],
+  deltas: readonly EphemeralTurnDeltaEntry[] | undefined,
+): readonly TimelineItem[] {
+  if (!deltas || deltas.length === 0) {
+    return items;
+  }
+  const existingIds = new Set<string>();
+  for (const item of items) {
+    existingIds.add(item.id);
+  }
+  const extras: TimelineItem[] = [];
+  for (const entry of deltas) {
+    if (entry.channel !== "text" || existingIds.has(entry.itemId) || entry.content.length === 0) {
+      continue;
+    }
+    extras.push({
+      kind: "message",
+      id: entry.itemId,
+      turnId: entry.turnId,
+      role: "assistant",
+      content: entry.content,
+      isFinalAssistant: true,
+      createdAtMs: entry.createdAtMs,
+    });
+  }
+  return extras.length === 0 ? items : [...items, ...extras];
 }

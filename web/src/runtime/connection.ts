@@ -11,6 +11,9 @@ import type {
   ThreadId,
 } from "../generated/protocol";
 
+import type { EphemeralTurnDeltaFrame, Stage1RpcMethod, Stage1RpcMethodMap } from "./stage1Types";
+import { isEphemeralTurnDeltaFrame } from "./stage1Types";
+
 export type ConnectionState =
   | "disconnected"
   | "connecting"
@@ -53,12 +56,13 @@ export class RpcError extends Error {
 }
 
 export type RpcTransportErrorPhase = "not_sent" | "uncertain";
+export type AnyRpcMethod = RpcMethod | Stage1RpcMethod;
 
 export class RpcTransportError extends Error {
-  readonly method: RpcMethod;
+  readonly method: AnyRpcMethod;
   readonly phase: RpcTransportErrorPhase;
 
-  constructor(method: RpcMethod, message: string, phase: RpcTransportErrorPhase = "not_sent") {
+  constructor(method: AnyRpcMethod, message: string, phase: RpcTransportErrorPhase = "not_sent") {
     super(message);
     this.name = "RpcTransportError";
     this.method = method;
@@ -85,7 +89,6 @@ export function isLoopbackUrl(rawUrl: string): boolean {
 
 export interface OapConnectionOptions {
   readonly url: string;
-  readonly token?: string;
   readonly flushIntervalMs?: number;
   readonly stallTimeoutMs?: number;
   readonly heartbeatIntervalMs?: number;
@@ -98,13 +101,14 @@ export interface OapConnectionOptions {
   readonly onConnected?: (frame: ConnectedFrame) => void;
   readonly onSnapshot?: (frame: SnapshotFrame) => void;
   readonly onEventBatch?: (events: readonly SequencedEvent[]) => void;
+  readonly onTurnDelta?: (frame: EphemeralTurnDeltaFrame) => void;
   readonly onPtyOutput?: (frame: PtyOutputFrame) => void;
   readonly onPtyError?: (frame: PtyErrorFrame) => void;
   readonly onCommandOutput?: (frame: CommandOutputFrame) => void;
 }
 
 interface PendingRpc {
-  readonly method: RpcMethod;
+  readonly method: AnyRpcMethod;
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
 }
@@ -127,20 +131,14 @@ export function generateCommandId(): CommandId {
   return `cmd_${Date.now().toString(36)}_${commandCounter.toString(36)}`;
 }
 
-function buildSocketUrl(baseUrl: string, token?: string): string {
-  if (!token) {
-    return baseUrl;
-  }
-  const sep = baseUrl.includes("?") ? "&" : "?";
-  return `${baseUrl}${sep}token=${encodeURIComponent(token)}`;
-}
-
 /**
  * Typed OAP v2 WebSocket runtime supervisor.
  *
  * Guarantees:
+ * - Authenticates via same-origin session cookie only (never appends `?token=` to `/ws`).
  * - Never marks live until `ServerFrame::connected` handshake arrives.
  * - Micro-batches incoming `event` frames over a 10ms window with a single Solid `flush()`.
+ * - Delivers ephemeral `turn_delta` frames without touching durable `(seq, event_log_id)` state.
  * - Resets a 45s stall watchdog on any incoming frame.
  * - Immediately resyncs (skipping backoff) on `visibilitychange` / `online` after >= 20s silence.
  * - Replays using dual cursor `(seq, event_log_id)`, falling back cleanly to `snapshot` on
@@ -150,7 +148,6 @@ function buildSocketUrl(baseUrl: string, token?: string): string {
 export class OapConnection {
   private readonly url: string;
   private readonly isLoopback: boolean;
-  private readonly token?: string;
   private readonly flushIntervalMs: number;
   private readonly stallTimeoutMs: number;
   private readonly heartbeatIntervalMs: number;
@@ -163,6 +160,7 @@ export class OapConnection {
   private readonly onConnected?: (frame: ConnectedFrame) => void;
   private readonly onSnapshot?: (frame: SnapshotFrame) => void;
   private readonly onEventBatch?: (events: readonly SequencedEvent[]) => void;
+  private readonly onTurnDelta?: (frame: EphemeralTurnDeltaFrame) => void;
   private readonly onPtyOutput?: (frame: PtyOutputFrame) => void;
   private readonly onPtyError?: (frame: PtyErrorFrame) => void;
   private readonly onCommandOutput?: (frame: CommandOutputFrame) => void;
@@ -198,7 +196,6 @@ export class OapConnection {
   constructor(options: OapConnectionOptions) {
     this.url = options.url;
     this.isLoopback = isLoopbackUrl(options.url);
-    this.token = options.token;
     this.flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
     this.stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
@@ -212,6 +209,7 @@ export class OapConnection {
     this.onConnected = options.onConnected;
     this.onSnapshot = options.onSnapshot;
     this.onEventBatch = options.onEventBatch;
+    this.onTurnDelta = options.onTurnDelta;
     this.onPtyOutput = options.onPtyOutput;
     this.onPtyError = options.onPtyError;
     this.onCommandOutput = options.onCommandOutput;
@@ -308,6 +306,21 @@ export class OapConnection {
     method: M,
     params: RpcMethodMap[M]["params"],
   ): Promise<RpcMethodMap[M]["result"]> {
+    return this.sendRpcRequest<RpcMethodMap[M]["result"]>(method, params);
+  }
+
+  /**
+   * Narrow typed helper for Stage 1 RPC methods and extended params awaiting
+   * regeneration of `web/src/generated/protocol.ts`.
+   */
+  rpcStage1<M extends Stage1RpcMethod>(
+    method: M,
+    params: Stage1RpcMethodMap[M]["params"],
+  ): Promise<Stage1RpcMethodMap[M]["result"]> {
+    return this.sendRpcRequest<Stage1RpcMethodMap[M]["result"]>(method, params);
+  }
+
+  private sendRpcRequest<T>(method: AnyRpcMethod, params: unknown): Promise<T> {
     if (!this.isTransportLive()) {
       const reason =
         this.state === "offline"
@@ -317,14 +330,15 @@ export class OapConnection {
     }
     this.rpcSeq += 1;
     const id = `req-${this.rpcSeq}`;
-    return new Promise<RpcMethodMap[M]["result"]>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       this.pendingRpcs.set(id, {
         method,
         resolve: resolve as (value: unknown) => void,
         reject,
       });
       try {
-        this.sendFrame({ type: "rpc", id, method, params });
+        // Send raw wire object; `method` and `params` match `ClientFrame::rpc` once protocol regenerates.
+        this.sendRawObject({ type: "rpc", id, method, params });
       } catch {
         this.pendingRpcs.delete(id);
         reject(
@@ -393,7 +407,7 @@ export class OapConnection {
     this.awaitingSnapshotRecovery = false;
     this.setState(this.hasEverConnected ? "reconnecting" : "connecting");
 
-    const ws = this.socketFactory(buildSocketUrl(this.url, this.token));
+    const ws = this.socketFactory(this.url);
     this.socket = ws;
 
     ws.onopen = () => {
@@ -432,12 +446,20 @@ export class OapConnection {
     if (typeof raw !== "string") {
       return;
     }
-    let frame: ServerFrame;
+    let parsed: unknown;
     try {
-      frame = JSON.parse(raw) as ServerFrame;
+      parsed = JSON.parse(raw) as unknown;
     } catch {
       return;
     }
+    if (isEphemeralTurnDeltaFrame(parsed)) {
+      this.touchActivity();
+      this.resetStallWatchdog();
+      this.onTurnDelta?.(parsed);
+      flush();
+      return;
+    }
+    const frame = parsed as ServerFrame;
     if (!frame || typeof frame !== "object" || typeof frame.type !== "string") {
       return;
     }
@@ -621,6 +643,10 @@ export class OapConnection {
   }
 
   private sendFrame(frame: ClientFrame): void {
+    this.sendRawObject(frame);
+  }
+
+  private sendRawObject(frame: unknown): void {
     if (!this.socket || this.socket.readyState !== WS_OPEN) {
       return;
     }

@@ -85,6 +85,9 @@
     /* xterm paints its own canvas, so these must equal TERMINAL_BACKGROUND in terminalSurface.ts */
     --terminal-bg: light-dark(#fafbfc, #0d0f14);
 
+    /* Updated dynamically by attachVisualViewportInset() via CSSOM */
+    --oap-keyboard-inset: 0px;
+
     --radius-sm: 4px;
     --radius-md: 6px;
   }
@@ -136,7 +139,7 @@
   .cockpit-shell {
     display: flex;
     flex-direction: column;
-    height: 100dvh;
+    height: calc(100dvh - var(--oap-keyboard-inset, 0px));
     overflow: hidden;
     background: var(--bg);
   }
@@ -148,7 +151,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px 12px;
-    padding: max(8px, env(safe-area-inset-top, 0px)) 14px 8px;
+    padding: max(8px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) 8px
+      max(14px, env(safe-area-inset-left, 0px));
     border-bottom: 1px solid var(--border);
     background: var(--surface);
     min-width: 0;
@@ -176,6 +180,8 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
   }
 
   .cockpit-main {
@@ -258,7 +264,7 @@
   }
 
   /* Tablet / iPad */
-  @media (min-width: 768px) and (max-width: 1120px) {
+  @media (min-width: 720px) and (max-width: 1199px) {
     .cockpit-main,
     .cockpit-main.rail-collapsed {
       grid-template-columns: minmax(0, 1fr) minmax(0, 0.95fr);
@@ -310,12 +316,13 @@
     }
   }
 
-  /* Phone: single row at standard 390px while wrapping cleanly at narrow/zoomed viewports so status badges never clip. */
-  @media (max-width: 767px) {
+  /* Phone: single-pane shell (< 720px) with top/bottom navigation switching. */
+  @media (max-width: 719px) {
     .topbar {
       flex-wrap: wrap;
       gap: 4px 6px;
-      padding: max(6px, env(safe-area-inset-top, 0px)) 10px 6px;
+      padding: max(6px, env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px))
+        6px max(10px, env(safe-area-inset-left, 0px));
     }
 
     .topbar-group {
@@ -388,6 +395,8 @@
       grid-template-columns: repeat(4, 1fr);
       border-top: 1px solid var(--border);
       background: var(--surface);
+      padding-left: env(safe-area-inset-left, 0px);
+      padding-right: env(safe-area-inset-right, 0px);
       padding-bottom: env(safe-area-inset-bottom, 0px);
     }
 
@@ -419,6 +428,143 @@
     .composer-input,
     .palette-input {
       font-size: 16px;
+    }
+  }
+
+  /* Foldable & iPhone Duo side-by-side hinge-aware layout (zero controls cross the fold). */
+  @media (horizontal-viewport-segments: 2) {
+    .topbar {
+      display: grid;
+      grid-template-columns:
+        env(viewport-segment-width 0 0, 50vw)
+        max(0px, calc(env(viewport-segment-left 1 0, 50vw) - env(viewport-segment-width 0 0, 50vw)))
+        env(viewport-segment-width 1 0, 50vw);
+      padding-left: env(safe-area-inset-left, 0px);
+      padding-right: env(safe-area-inset-right, 0px);
+      gap: 0;
+    }
+
+    .topbar-group:first-child {
+      grid-column: 1;
+      padding: 0 12px;
+    }
+
+    .topbar-group:last-child {
+      grid-column: 3;
+      justify-content: flex-end;
+      padding: 0 12px;
+    }
+
+    .cockpit-main,
+    .cockpit-main.rail-collapsed,
+    .cockpit-main.diff-collapsed,
+    .cockpit-main.rail-collapsed.diff-collapsed,
+    .cockpit-main.onboarding-mode {
+      --oap-seg0-w: env(viewport-segment-width 0 0, 50vw);
+      --oap-seg1-left: env(viewport-segment-left 1 0, 50vw);
+      --oap-seg1-w: env(viewport-segment-width 1 0, 50vw);
+      --oap-hinge-w: max(0px, calc(var(--oap-seg1-left) - var(--oap-seg0-w)));
+      grid-template-columns: var(--oap-seg0-w) var(--oap-hinge-w) var(--oap-seg1-w);
+      grid-template-rows: minmax(0, 1fr);
+      column-gap: 0;
+    }
+
+    .cockpit-main::after {
+      content: "";
+      grid-column: 2;
+      grid-row: 1;
+      background: var(--bg-subtle);
+      border-left: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      pointer-events: none;
+    }
+
+    .cockpit-main > .thread-pane,
+    .cockpit-main.onboarding-mode > .onboarding-shell {
+      grid-column: 1;
+      grid-row: 1;
+      display: flex;
+      border-right: none;
+    }
+
+    .cockpit-main > .diff-pane {
+      grid-column: 3;
+      grid-row: 1;
+      display: flex;
+    }
+
+    .cockpit-main > .rail-scrim {
+      display: block;
+      position: absolute;
+      inset: 0;
+      width: var(--oap-seg0-w);
+      z-index: 20;
+      background: var(--bg-scrim);
+    }
+
+    .cockpit-main > .rail-pane,
+    .cockpit-main.rail-collapsed > .rail-pane {
+      display: none;
+      position: absolute;
+      inset: 0 auto 0 0;
+      width: min(304px, calc(var(--oap-seg0-w) - 8px));
+      z-index: 25;
+      box-shadow: 0 12px 28px oklch(0 0 0 / 0.25);
+    }
+
+    .cockpit-main > .rail-pane.drawer-open,
+    .cockpit-main.rail-collapsed > .rail-pane.drawer-open {
+      display: flex;
+    }
+
+    .palette-backdrop {
+      justify-content: flex-start;
+      padding-left: max(12px, env(safe-area-inset-left, 0px));
+    }
+
+    .palette-dialog {
+      width: min(560px, calc(env(viewport-segment-width 0 0, 50vw) - 24px));
+    }
+  }
+
+  /* Foldable clamshell / tabletop stacked dual-segment layout. */
+  @media (vertical-viewport-segments: 2) {
+    .cockpit-main,
+    .cockpit-main.rail-collapsed,
+    .cockpit-main.diff-collapsed,
+    .cockpit-main.rail-collapsed.diff-collapsed,
+    .cockpit-main.onboarding-mode {
+      --oap-seg0-h: env(viewport-segment-height 0 0, 50dvh);
+      --oap-seg1-top: env(viewport-segment-top 0 1, 50dvh);
+      --oap-seg1-h: env(viewport-segment-height 0 1, 50dvh);
+      --oap-hinge-h: max(0px, calc(var(--oap-seg1-top) - var(--oap-seg0-h)));
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: var(--oap-seg0-h) var(--oap-hinge-h) var(--oap-seg1-h);
+      row-gap: 0;
+    }
+
+    .cockpit-main::after {
+      content: "";
+      grid-column: 1;
+      grid-row: 2;
+      background: var(--bg-subtle);
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      pointer-events: none;
+    }
+
+    .cockpit-main > .thread-pane,
+    .cockpit-main.onboarding-mode > .onboarding-shell {
+      grid-column: 1;
+      grid-row: 1;
+      display: flex;
+      border-right: none;
+    }
+
+    .cockpit-main > .diff-pane {
+      grid-column: 1;
+      grid-row: 3;
+      display: flex;
     }
   }
 }
@@ -1171,7 +1317,7 @@
     flex: none;
     border-top: 1px solid var(--border);
     background: var(--surface);
-    padding: 10px 12px;
+    padding: 10px 12px max(10px, env(safe-area-inset-bottom, 0px));
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -1342,7 +1488,107 @@
     display: flex;
     align-items: flex-start;
     justify-content: center;
-    padding-top: 10vh;
+    padding: max(10vh, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px))
+      max(12px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+  }
+
+  .modal-card {
+    max-height: 82dvh;
+  }
+
+  .modal-card-wide {
+    width: min(680px, 94vw);
+  }
+
+  .modal-body {
+    padding: 14px 16px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .modal-lead {
+    margin: 0;
+    font-size: 13px;
+    color: var(--ink-muted);
+    line-height: 1.5;
+  }
+
+  .modal-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+
+  .modal-kv-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .modal-meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .modal-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 10px;
+  }
+
+  .modal-digest {
+    overflow-x: auto;
+    word-break: break-all;
+    white-space: pre-wrap;
+  }
+
+  .modal-file-list {
+    margin: 0;
+    padding: 6px 10px 6px 24px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    font-size: 12px;
+    max-height: 160px;
+    overflow-y: auto;
+  }
+
+  .modal-fieldset {
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .modal-radio-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .modal-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .handoff-prompt-editor {
+    min-height: 150px;
+    max-height: 320px;
   }
 
   .palette-dialog {
@@ -1535,7 +1781,7 @@
   }
 
   /* Utilities outrank components, so these also hide elements that set their own `display`. */
-  @media (max-width: 767px) {
+  @media (max-width: 719px) {
     .topbar-desktop-only {
       display: none;
     }

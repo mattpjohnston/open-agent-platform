@@ -1,4 +1,4 @@
-const SHELL_CACHE = "oap-cockpit-shell-v2";
+const SHELL_CACHE = "oap-cockpit-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/manifest.webmanifest",
@@ -9,9 +9,32 @@ const SHELL_ASSETS = [
   "/icon.svg",
 ];
 
+function isCacheableShellRequest(req, url) {
+  if (req.method !== "GET" || url.origin !== self.location.origin) {
+    return false;
+  }
+  if (url.search !== "") {
+    return false;
+  }
+  // Never cache authenticated API, auth, WebSocket, or transcript endpoints.
+  if (
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/auth/") ||
+    url.pathname === "/ws" ||
+    url.pathname.startsWith("/ws/") ||
+    req.headers.get("upgrade") === "websocket"
+  ) {
+    return false;
+  }
+  return SHELL_ASSETS.includes(url.pathname);
+}
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_ASSETS)).catch(() => undefined),
+    caches
+      .open(SHELL_CACHE)
+      .then((cache) => cache.addAll(SHELL_ASSETS))
+      .catch(() => undefined),
   );
   self.skipWaiting();
 });
@@ -33,28 +56,27 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) {
-    return;
-  }
-  // Never cache authenticated API, auth, or WebSocket endpoints.
-  if (
-    url.pathname.startsWith("/api/") ||
-    url.pathname.startsWith("/auth/") ||
-    url.pathname === "/ws" ||
-    url.pathname.startsWith("/ws/")
-  ) {
+  if (!isCacheableShellRequest(req, url)) {
     return;
   }
   event.respondWith(
     fetch(req)
       .then((resp) => {
-        if (resp.ok && SHELL_ASSETS.includes(url.pathname)) {
+        const cacheControl = (resp.headers.get("cache-control") || "").toLowerCase();
+        if (resp.ok && resp.type === "basic" && !cacheControl.includes("no-store")) {
           const clone = resp.clone();
-          caches.open(SHELL_CACHE).then((cache) => cache.put(req, clone)).catch(() => undefined);
+          caches
+            .open(SHELL_CACHE)
+            .then((cache) => cache.put(req, clone))
+            .catch(() => undefined);
         }
         return resp;
       })
-      .catch(() => caches.match(req).then((hit) => hit || caches.match("/"))),
+      .catch(() =>
+        caches
+          .match(req)
+          .then((hit) => hit || (req.mode === "navigate" ? caches.match("/") : Response.error())),
+      ),
   );
 });
 

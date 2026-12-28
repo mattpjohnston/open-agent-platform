@@ -560,6 +560,187 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
     }
   });
 
+  it("reuses the exact same command_id when retrying after RpcTransportError uncertain and mints a new one on draft change or ack", async () => {
+    const h = setupHarness({
+      url: "wss://oap.example.com/ws",
+      threads: [makeThread("thr_1")],
+    });
+    try {
+      h.actions.selectThread("thr_1");
+      h.drafts.patch("thr_1", { text: "Deploy patch safely" }, true);
+
+      // First send is in flight when the socket drops -> uncertain transport failure.
+      const firstAttempt = h.actions.sendPrompt(h.drafts.get("thr_1"));
+      const firstRpc = h.findRpcs("thread.send")[0]!;
+      const firstCmdId = (firstRpc.params as { command_id: string }).command_id;
+      window.dispatchEvent(new Event("offline"));
+      await firstAttempt;
+
+      expect(h.actions.threadNotice("thr_1")?.kind).toBe("warn");
+      expect(h.drafts.get("thr_1").text).toBe("Deploy patch safely");
+
+      // Reconnect and retry the exact unchanged draft -> MUST reuse firstCmdId!
+      h.connection.connect();
+      h.currentSocket().emitOpen();
+      h.currentSocket().emitServerFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_act",
+        latest_seq: 1,
+        server_time_ms: 1000,
+      });
+      const retryAttempt = h.actions.sendPrompt(h.drafts.get("thr_1"));
+      const retryRpc = h.findRpcs("thread.send")[0]!;
+      expect((retryRpc.params as { command_id: string }).command_id).toBe(firstCmdId);
+
+      // Another uncertain drop followed by editing the draft -> MUST mint a NEW command_id!
+      window.dispatchEvent(new Event("offline"));
+      await retryAttempt;
+      h.connection.connect();
+      h.currentSocket().emitOpen();
+      h.currentSocket().emitServerFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_act",
+        latest_seq: 1,
+        server_time_ms: 1000,
+      });
+      h.drafts.patch("thr_1", { text: "Deploy patch safely (edited)" }, true);
+      const editedAttempt = h.actions.sendPrompt(h.drafts.get("thr_1"));
+      const editedRpc = h.findRpcs("thread.send")[0]!;
+      const editedCmdId = (editedRpc.params as { command_id: string }).command_id;
+      expect(editedCmdId).not.toBe(firstCmdId);
+
+      // Ack clears the pending command_id so sending the same text again later mints a fresh ID.
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: editedRpc.id,
+        result: {
+          thread_id: "thr_1",
+          turn_id: "trn_9",
+          disposition: "started",
+        },
+      });
+      await editedAttempt;
+      h.drafts.patch("thr_1", { text: "Deploy patch safely (edited)" }, true);
+      const freshAttempt = h.actions.sendPrompt(h.drafts.get("thr_1"));
+      const freshRpc = h.findRpcs("thread.send")[1]!;
+      expect((freshRpc.params as { command_id: string }).command_id).not.toBe(editedCmdId);
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: freshRpc.id,
+        result: {
+          thread_id: "thr_1",
+          turn_id: "trn_10",
+          disposition: "started",
+        },
+      });
+      await freshAttempt;
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("wires Stage 1 parity actions: worktree thread, fork, revert, openThreadInTerminal, trust, and harness.list", async () => {
+    const h = setupHarness({
+      threads: [makeThread("thr_1", { workspace_id: "ws_1" })],
+    });
+    try {
+      const ws1 = h.store.getWorkspace("ws_1")!;
+
+      const listPromise = h.actions.listHarnesses();
+      const listRpc = h.findRpcs("harness.list" as never)[0]!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: listRpc.id,
+        result: { harnesses: [] },
+      });
+      expect(await listPromise).toEqual([]);
+
+      const trustPromise = h.actions.getWorkspaceTrustStatus("ws_1");
+      const trustRpc = h.findRpcs("workspace.trust_status" as never)[0]!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: trustRpc.id,
+        result: {
+          workspace_id: "ws_1",
+          trust_mode: "native_local",
+          detected_configs: [".oap.yaml"],
+          config_digest: "abc123",
+          trusted: false,
+        },
+      });
+      expect((await trustPromise).config_digest).toBe("abc123");
+
+      const grantPromise = h.actions.grantWorkspaceTrust("ws_1", "abc123");
+      const grantRpc = h.findRpcs("workspace.grant_trust" as never)[0]!;
+      expect(grantRpc.params).toMatchObject({ workspace_id: "ws_1", expected_digest: "abc123" });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: grantRpc.id,
+        result: {
+          workspace_id: "ws_1",
+          trust_mode: "native_local",
+          detected_configs: [".oap.yaml"],
+          config_digest: "abc123",
+          trusted: true,
+          granted_at_ms: 9999,
+        },
+      });
+      expect((await grantPromise).trusted).toBe(true);
+
+      const termPromise = h.actions.openThreadInTerminal("thr_1", "ws_1", "main-ws", 120, 32);
+      const ptyRpc = h.findRpcs("pty.open").at(-1)!;
+      expect(ptyRpc.params).toMatchObject({
+        workspace_id: "ws_1",
+        attach_thread_id: "thr_1",
+        resume_native_session: true,
+      });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: ptyRpc.id,
+        result: {
+          pty_id: "pty_attach_1",
+          workspace_id: "ws_1",
+          cols: 120,
+          rows: 32,
+          scrollback_seq: 0,
+        },
+      });
+      expect((await termPromise)?.ptyId).toBe("pty_attach_1");
+
+      const wtPromise = h.actions.createWorktreeThread("proj_1", ws1, {
+        name: "feat-wt",
+        harness: "codex",
+        harnessId: "codex-cli",
+      });
+      const wsCreateRpc = h.findRpcs("workspace.create").at(-1)!;
+      expect(wsCreateRpc.params).toMatchObject({ kind: "git_worktree", name: "feat-wt" });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: wsCreateRpc.id,
+        result: {
+          workspace: { ...ws1, id: "ws_wt", kind: "git_worktree", name: "feat-wt" },
+        },
+      });
+      await flushMicrotasks();
+      const thrCreateRpc = h.findRpcs("thread.create").at(-1)!;
+      expect(thrCreateRpc.params).toMatchObject({
+        workspace_id: "ws_wt",
+        harness: "codex",
+        harness_id: "codex-cli",
+      });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: thrCreateRpc.id,
+        result: { thread: makeThread("thr_wt", { workspace_id: "ws_wt", harness: "codex" }) },
+      });
+      expect((await wtPromise)?.id).toBe("thr_wt");
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it("tracks diffError, supports retryDiff, and auto-retries failed diffs on reconnect (P1-13)", async () => {
     const h = setupHarness();
     try {

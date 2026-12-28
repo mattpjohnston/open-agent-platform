@@ -4,6 +4,7 @@ import type {
   ApprovalDecision,
   ApprovalId,
   ApprovalRequest,
+  InteractionMode,
   SequencedEvent,
   Thread,
   TurnId,
@@ -11,7 +12,8 @@ import type {
 } from "../generated/protocol";
 import type { ThreadDraft } from "../runtime/drafts";
 import { renderCachedMarkdownBlocks } from "../runtime/markdown";
-import type { CommandOutputBuffer } from "../runtime/store";
+import type { HarnessDescriptor, WorkspaceTrustStatusResult } from "../runtime/stage1Types";
+import type { CommandOutputBuffer, EphemeralTurnDeltaEntry } from "../runtime/store";
 import {
   BACKFILL_MOUNT_STEP,
   INITIAL_MOUNT_BUDGET,
@@ -20,6 +22,7 @@ import {
   deriveVisibleTimelineItems,
   formatDurationMs,
   formatTimestampShort,
+  mergeEphemeralDeltas,
   sliceTimelineByMountBudget,
   type TimelineItem,
 } from "../runtime/timeline";
@@ -77,6 +80,21 @@ export interface ThreadViewProps {
   readonly availablePaths?: readonly string[];
   readonly onOpenHotkeys?: () => void;
   readonly onRunShell?: (command: string, attachToContext: boolean) => void;
+  readonly ephemeralDeltas?: readonly EphemeralTurnDeltaEntry[];
+  readonly harnesses?: readonly HarnessDescriptor[];
+  readonly selectedHarnessId?: string;
+  readonly selectedModel?: string;
+  readonly onSelectHarness?: (harness: HarnessDescriptor) => void;
+  readonly onSelectModel?: (model: string) => void;
+  readonly onSetInteractionMode?: (mode: InteractionMode) => void;
+  readonly trustStatus?: WorkspaceTrustStatusResult | null;
+  readonly onInspectTrust?: () => void;
+  readonly onOpenInTerminal?: () => void;
+  readonly onForkThread?: (atTurnId?: TurnId) => void;
+  readonly onRequestRevert?: (turnId: TurnId) => void;
+  readonly onOpenHandoff?: () => void;
+  readonly pendingCommentCount?: number;
+  readonly onInsertReviewComments?: () => void;
 }
 
 type MessageTimelineItem = Extract<TimelineItem, { readonly kind: "message" }>;
@@ -312,7 +330,12 @@ export function ThreadView(props: ThreadViewProps) {
     return st === "working" || st === "preparing" || st === "waiting";
   });
   const pendingApprovals = createMemo(() => props.approvals.filter((a) => a.status === "pending"));
-  const items = createMemo(() => deriveVisibleTimelineItems(props.events, verbosity()));
+  const items = createMemo(() =>
+    mergeEphemeralDeltas(
+      deriveVisibleTimelineItems(props.events, verbosity()),
+      props.ephemeralDeltas,
+    ),
+  );
 
   const mountedWindow = createMemo(() =>
     sliceTimelineByMountBudget(items(), mountBudget(), pinnedFirstItemId()),
@@ -693,19 +716,61 @@ export function ThreadView(props: ThreadViewProps) {
                   )}
                 </Show>
               </div>
-              <div class="verbosity-bar" role="group" aria-label="Activity verbosity">
-                <For each={VERBOSITY_OPTIONS}>
-                  {(opt) => (
-                    <button
-                      type="button"
-                      class={["verbosity-btn", { active: verbosity() === opt.id }]}
-                      aria-pressed={verbosity() === opt.id ? "true" : "false"}
-                      onClick={() => props.onVerbosityChange(opt.id)}
-                    >
-                      {opt.label}
-                    </button>
-                  )}
-                </For>
+              <div class="row-inline thread-header-actions">
+                <Show when={props.onOpenInTerminal}>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => props.onOpenInTerminal?.()}
+                  >
+                    Open in terminal
+                  </button>
+                </Show>
+                <Show when={props.onInspectTrust}>
+                  <button
+                    type="button"
+                    class={[
+                      "btn",
+                      "btn-sm",
+                      props.trustStatus?.trusted === false ? "badge-warn" : "",
+                    ]}
+                    onClick={() => props.onInspectTrust?.()}
+                  >
+                    {props.trustStatus?.trusted ? "Config trusted" : "Trust config"}
+                  </button>
+                </Show>
+                <Show when={props.onForkThread}>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    onClick={() => props.onForkThread?.(undefined)}
+                  >
+                    Fork
+                  </button>
+                </Show>
+                <Show when={props.onOpenHandoff}>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    onClick={() => props.onOpenHandoff?.()}
+                  >
+                    Handoff
+                  </button>
+                </Show>
+                <div class="verbosity-bar" role="group" aria-label="Activity verbosity">
+                  <For each={VERBOSITY_OPTIONS}>
+                    {(opt) => (
+                      <button
+                        type="button"
+                        class={["verbosity-btn", { active: verbosity() === opt.id }]}
+                        aria-pressed={verbosity() === opt.id ? "true" : "false"}
+                        onClick={() => props.onVerbosityChange(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    )}
+                  </For>
+                </div>
               </div>
             </header>
 
@@ -796,6 +861,26 @@ export function ThreadView(props: ThreadViewProps) {
                           <div class="event-header" title={`Turn ${msg().turnId}`}>
                             <span class="event-role-label">{formatRoleLabel(msg().role)}</span>
                             <div class="event-meta-group">
+                              <Show when={msg().role === "assistant" && props.onForkThread}>
+                                <button
+                                  type="button"
+                                  class="btn btn-ghost btn-sm turn-action-btn"
+                                  aria-label={`Fork from turn ${msg().turnId}`}
+                                  onClick={() => props.onForkThread?.(msg().turnId)}
+                                >
+                                  Fork
+                                </button>
+                              </Show>
+                              <Show when={msg().role === "assistant" && props.onRequestRevert}>
+                                <button
+                                  type="button"
+                                  class="btn btn-ghost btn-sm turn-action-btn"
+                                  aria-label={`Revert to turn ${msg().turnId}`}
+                                  onClick={() => props.onRequestRevert?.(msg().turnId)}
+                                >
+                                  Revert
+                                </button>
+                              </Show>
                               <Show when={formatTimestampShort(msg().createdAtMs)}>
                                 {(ts) => <span class="event-time">{ts()}</span>}
                               </Show>
@@ -996,6 +1081,15 @@ export function ThreadView(props: ThreadViewProps) {
               availablePaths={props.availablePaths}
               onOpenHotkeys={props.onOpenHotkeys}
               onRunShell={props.onRunShell}
+              harnesses={props.harnesses}
+              selectedHarnessId={props.selectedHarnessId}
+              selectedModel={props.selectedModel}
+              onSelectHarness={props.onSelectHarness}
+              onSelectModel={props.onSelectModel}
+              onSetInteractionMode={props.onSetInteractionMode}
+              onOpenHandoff={props.onOpenHandoff}
+              pendingCommentCount={props.pendingCommentCount}
+              onInsertReviewComments={props.onInsertReviewComments}
             />
           </>
         )}

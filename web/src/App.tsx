@@ -1,4 +1,5 @@
 import { Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
+import { AuthModal } from "./components/AuthModal";
 import {
   HotkeysModal,
   MobileTabBar,
@@ -8,10 +9,13 @@ import {
 } from "./components/CockpitChrome";
 import { CommandPalette } from "./components/CommandPalette";
 import { DiffPane, type ReviewCommentMeta } from "./components/DiffPane";
+import { HandoffModal, type HandoffLaunchOptions } from "./components/HandoffModal";
 import { PtyDrawer } from "./components/PtyDrawer";
+import { RevertDialog } from "./components/RevertDialog";
 import { ThreadView } from "./components/ThreadView";
+import { TrustConfigModal } from "./components/TrustConfigModal";
 import { WorkspaceRail } from "./components/WorkspaceRail";
-import type { DiffScope, ThreadId } from "./generated/protocol";
+import type { DiffScope, ThreadId, TurnId, WorkspaceId } from "./generated/protocol";
 import {
   EMPTY_DIFF_STATE,
   appendCommentChip,
@@ -33,6 +37,12 @@ import {
   type ThreadNotice,
 } from "./runtime/actions";
 import {
+  checkAuthStatus,
+  exchangeAuthToken,
+  extractAndStripBootstrapToken,
+  logoutAuth,
+} from "./runtime/auth";
+import {
   OapConnection,
   RpcError,
   RpcTransportError,
@@ -41,7 +51,13 @@ import {
 import type { ComposerDraftStore, ThreadDraft } from "./runtime/drafts";
 import { isShellControlKey, isTerminalTarget } from "./runtime/platform";
 import { buildRailModel } from "./runtime/railModel";
+import {
+  formatReviewCommentsForComposer,
+  readPersistedReviewComments,
+  writePersistedReviewComments,
+} from "./runtime/reviewComments";
 import { createSnoozeWakeClock } from "./runtime/snoozeClock";
+import type { HarnessDescriptor, WorkspaceTrustStatusResult } from "./runtime/stage1Types";
 import type { CockpitStore, PtyBuffer } from "./runtime/store";
 import type { TerminalSurfaceFactory } from "./runtime/terminalSurface";
 
@@ -55,8 +71,9 @@ export interface AppProps {
 
 type ThemeMode = "dark" | "light";
 
-const TABLET_MEDIA_QUERY = "(min-width: 768px) and (max-width: 1120px)";
-const PHONE_MEDIA_QUERY = "(max-width: 767px)";
+const TABLET_MEDIA_QUERY = "(min-width: 720px) and (max-width: 1199px)";
+const PHONE_MEDIA_QUERY = "(max-width: 719px)";
+const FOLDABLE_HORIZONTAL_QUERY = "(horizontal-viewport-segments: 2)";
 const LIGHT_SCHEME_QUERY = "(prefers-color-scheme: light)";
 const GLOBAL_ESC_INTERRUPT_WINDOW_MS = 600;
 
@@ -89,6 +106,13 @@ function isPhoneViewport(): boolean {
     return false;
   }
   return window.matchMedia(PHONE_MEDIA_QUERY).matches;
+}
+
+function isFoldableHorizontalViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(FOLDABLE_HORIZONTAL_QUERY).matches;
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -144,9 +168,28 @@ export function App(props: AppProps) {
   const [diffScope, setDiffScope] = createSignal<DiffScope>("turn");
   const [diffState, setDiffState] = createSignal<ScopedDiffState>(EMPTY_DIFF_STATE);
   const [transcriptLoading, setTranscriptLoading] = createSignal(false);
-  const [commentsByThread, setCommentsByThread] = createSignal<CommentChipMap>({});
+  const [commentsByThread, setCommentsByThread] = createSignal<CommentChipMap>(
+    readPersistedReviewComments(),
+  );
   const [busyGitAction, setBusyGitAction] = createSignal<string | null>(null);
   const [ptyByWorkspace, setPtyByWorkspace] = createSignal<PtySessionMap>({});
+  const [harnesses, setHarnesses] = createSignal<readonly HarnessDescriptor[]>([]);
+  const [selectedHarnessId, setSelectedHarnessId] = createSignal("");
+  const [selectedModel, setSelectedModel] = createSignal("");
+  const [trustModalOpen, setTrustModalOpen] = createSignal(false);
+  const [trustStatusByWorkspace, setTrustStatusByWorkspace] = createSignal<
+    Readonly<Record<string, WorkspaceTrustStatusResult | undefined>>
+  >({});
+  const [trustLoading, setTrustLoading] = createSignal(false);
+  const [trustBusy, setTrustBusy] = createSignal(false);
+  const [trustError, setTrustError] = createSignal<string | null>(null);
+  const [handoffOpen, setHandoffOpen] = createSignal(false);
+  const [revertTargetTurnId, setRevertTargetTurnId] = createSignal<TurnId | null>(null);
+  const [revertBusy, setRevertBusy] = createSignal(false);
+  const [authRequired, setAuthRequired] = createSignal(false);
+  const [authenticated, setAuthenticated] = createSignal(true);
+  const [authBusy, setAuthBusy] = createSignal(false);
+  const [authError, setAuthError] = createSignal<string | null>(null);
   const [themeOverride, setThemeOverride] = createSignal<ThemeMode | null>(
     detectExplicitThemeAttr(),
   );
@@ -178,7 +221,7 @@ export function App(props: AppProps) {
   const togglePty = () => setPtyOpen((v) => !v);
 
   const toggleRail = () => {
-    if (isTabletViewport()) {
+    if (isTabletViewport() || isFoldableHorizontalViewport()) {
       setRailDrawerOpen((v) => !v);
       return;
     }
@@ -225,7 +268,7 @@ export function App(props: AppProps) {
     void viewportVersion();
     const collapsed = railCollapsed();
     const drawer = railDrawerOpen();
-    return isTabletViewport() ? drawer : !collapsed;
+    return isTabletViewport() || isFoldableHorizontalViewport() ? drawer : !collapsed;
   };
 
   const selectedThread = createMemo(() =>
@@ -260,11 +303,19 @@ export function App(props: AppProps) {
     const tid = selectedThreadId();
     return tid ? store.getThreadEvents(tid) : [];
   });
+  const activeEphemeralDeltas = createMemo(() => {
+    const tid = selectedThreadId();
+    return tid ? store.getThreadEphemeralDeltas(tid) : [];
+  });
   const activePendingApprovals = createMemo(() => {
     const tid = selectedThreadId();
     return tid ? store.getPendingApprovalsForThread(tid) : [];
   });
   const activeComments = createMemo(() => commentsByThread()[selectedThreadId() ?? ""] ?? []);
+  const activeTrustStatus = createMemo(() => {
+    const wsId = activeWorkspaceId();
+    return wsId ? (trustStatusByWorkspace()[wsId] ?? null) : null;
+  });
 
   // Direct reactive getter (tracks `draftVersion` + `selectedThreadId`) so synchronous
   // input followed immediately by Enter reads the latest draft without waiting for flush().
@@ -349,6 +400,14 @@ export function App(props: AppProps) {
       ).attentionThreads.length,
   );
 
+  const updateComments = (updater: (prev: CommentChipMap) => CommentChipMap): void => {
+    setCommentsByThread((prev) => {
+      const next = updater(prev);
+      writePersistedReviewComments(next);
+      return next;
+    });
+  };
+
   const handleAddComment = (
     filePath: string,
     line: number,
@@ -360,10 +419,111 @@ export function App(props: AppProps) {
       return undefined;
     }
     const id = `rc_${generateCommandId()}`;
-    setCommentsByThread((prev) =>
-      appendCommentChip(prev, tid, { id, filePath, line, body, ...meta }),
-    );
+    updateComments((prev) => appendCommentChip(prev, tid, { id, filePath, line, body, ...meta }));
     return id;
+  };
+
+  const handleInsertReviewComments = (): void => {
+    const tid = selectedThreadId();
+    if (!tid) {
+      return;
+    }
+    const list = commentsByThread()[tid] ?? [];
+    if (list.length === 0) {
+      return;
+    }
+    const formatted = formatReviewCommentsForComposer(list);
+    const current = drafts.get(tid).text;
+    const nextText = current.trim().length > 0 ? `${current.trimEnd()}\n\n${formatted}` : formatted;
+    drafts.patch(tid, { text: nextText }, true);
+    updateComments((prev) => {
+      const next = { ...prev };
+      delete next[tid];
+      return next;
+    });
+    setMobileTab("thread");
+  };
+
+  const refreshTrustStatus = (workspaceId: WorkspaceId): void => {
+    if (connection.getState() !== "connected") {
+      return;
+    }
+    setTrustLoading(true);
+    setTrustError(null);
+    void actions
+      .getWorkspaceTrustStatus(workspaceId)
+      .then((res) => {
+        setTrustStatusByWorkspace((prev) => ({ ...prev, [workspaceId]: res }));
+      })
+      .catch((err: unknown) => {
+        setTrustError(
+          err instanceof Error && err.message
+            ? err.message
+            : "Could not inspect workspace trust status.",
+        );
+      })
+      .finally(() => {
+        setTrustLoading(false);
+      });
+  };
+
+  const handleGrantTrust = (workspaceId: WorkspaceId, expectedDigest: string): void => {
+    setTrustBusy(true);
+    setTrustError(null);
+    void actions
+      .grantWorkspaceTrust(workspaceId, expectedDigest)
+      .then((res) => {
+        setTrustStatusByWorkspace((prev) => ({ ...prev, [workspaceId]: res }));
+      })
+      .catch((err: unknown) => {
+        setTrustError(
+          err instanceof Error && err.message ? err.message : "Could not grant workspace trust.",
+        );
+      })
+      .finally(() => {
+        setTrustBusy(false);
+      });
+  };
+
+  const handleLaunchHandoff = async (opts: HandoffLaunchOptions): Promise<boolean> => {
+    const wsId = activeWorkspaceId();
+    if (!wsId) {
+      return false;
+    }
+    const created = await actions.createThread(wsId, {
+      title: opts.title,
+      harness: opts.targetHarness,
+      harnessId: opts.targetHarnessId,
+      model: opts.targetModel,
+      initialPrompt: opts.prompt,
+    });
+    return created !== null;
+  };
+
+  const handleAuthSubmit = async (token: string): Promise<boolean> => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const res = await exchangeAuthToken(token);
+      if (!res.ok) {
+        setAuthError(res.error ?? "Sign-in failed.");
+        return false;
+      }
+      setAuthenticated(true);
+      setAuthError(null);
+      connection.connect();
+      return true;
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOut = (): void => {
+    void logoutAuth().then(() => {
+      connection.disconnect();
+      setAuthenticated(false);
+      setAuthRequired(true);
+    });
   };
 
   const handleRegisterProject = async (rootPath: string, name?: string): Promise<boolean> => {
@@ -435,14 +595,29 @@ export function App(props: AppProps) {
         untrack(() => {
           actions.restorePtys();
           snoozeClock.checkNow();
+          void actions
+            .listHarnesses()
+            .then((list) => {
+              setHarnesses(list);
+              if (!untrack(selectedHarnessId) && list.length > 0) {
+                const initial = list.find((h) => h.available) ?? list[0]!;
+                setSelectedHarnessId(initial.id);
+                setSelectedModel(initial.default_model ?? "");
+              }
+            })
+            .catch(() => {
+              // Older server builds may not expose harness.list yet.
+            });
         });
       }
     },
   );
 
   onSettled(() => {
+    const skipAutoConnect = !deps.externalConnection;
     const detachLifecycle = attachAppLifecycle({
       ...deps,
+      externalConnection: deps.externalConnection || skipAutoConnect,
       onDraftChange: () => setDraftVersion((n) => n + 1),
       onTogglePalette: () => {
         setHotkeysOpen(false);
@@ -450,10 +625,44 @@ export function App(props: AppProps) {
       },
     });
 
+    let cancelled = false;
+    if (skipAutoConnect) {
+      void (async () => {
+        const bootstrapToken = extractAndStripBootstrapToken();
+        if (bootstrapToken) {
+          const exchanged = await exchangeAuthToken(bootstrapToken);
+          if (cancelled) {
+            return;
+          }
+          if (!exchanged.ok) {
+            setAuthRequired(true);
+            setAuthenticated(false);
+            setAuthError(exchanged.error ?? "Bootstrap token rejected.");
+            return;
+          }
+        }
+        const status = await checkAuthStatus();
+        if (cancelled) {
+          return;
+        }
+        if (status && status.auth_required && !status.authenticated) {
+          setAuthRequired(true);
+          setAuthenticated(false);
+          return;
+        }
+        setAuthRequired(Boolean(status?.auth_required));
+        setAuthenticated(status ? status.authenticated : true);
+        connection.connect();
+      })();
+    }
+
     const unsubColorScheme = subscribeMediaQuery(LIGHT_SCHEME_QUERY, (isLight) => {
       setSystemTheme(isLight ? "light" : "dark");
     });
     const unsubTabletQuery = subscribeMediaQuery(TABLET_MEDIA_QUERY, () => {
+      setViewportVersion((v) => v + 1);
+    });
+    const unsubFoldableQuery = subscribeMediaQuery(FOLDABLE_HORIZONTAL_QUERY, () => {
       setViewportVersion((v) => v + 1);
     });
 
@@ -552,10 +761,15 @@ export function App(props: AppProps) {
 
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => {
+      cancelled = true;
       window.removeEventListener("keydown", onGlobalKeyDown);
       unsubColorScheme?.();
       unsubTabletQuery?.();
+      unsubFoldableQuery?.();
       detachLifecycle();
+      if (!deps.externalConnection) {
+        connection.dispose();
+      }
     };
   });
 
@@ -604,6 +818,8 @@ export function App(props: AppProps) {
         brandHeading={hasProjects()}
         showPaneControls={hasProjects()}
         theme={theme()}
+        showSignOut={authRequired() && authenticated()}
+        onSignOut={handleSignOut}
         onToggleRail={toggleRail}
         onOpenPalette={() => {
           setHotkeysOpen(false);
@@ -652,13 +868,29 @@ export function App(props: AppProps) {
               drawerOpen={railDrawerOpen()}
               shortcutsDisabled={railShortcutsDisabled()}
               onSelectThread={(id) => actions.selectThread(id)}
-              onCreateThread={actions.createThread}
+              onCreateThread={(wsId) => {
+                const chosen = harnesses().find((h) => h.id === selectedHarnessId());
+                void actions.createThread(wsId, {
+                  harness: chosen?.kind,
+                  harnessId: chosen?.id,
+                  model: selectedModel() || undefined,
+                });
+              }}
+              onCreateWorktreeThread={(projectId, workspace) => {
+                const chosen = harnesses().find((h) => h.id === selectedHarnessId());
+                void actions.createWorktreeThread(projectId, workspace, {
+                  harness: chosen?.kind,
+                  harnessId: chosen?.id,
+                  model: selectedModel() || undefined,
+                });
+              }}
               onCloseDrawer={() => setRailDrawerOpen(false)}
             />
             <ThreadView
               thread={displayThread()}
               workspace={selectedWorkspace()}
               events={activeThreadEvents()}
+              ephemeralDeltas={activeEphemeralDeltas()}
               loadingTranscript={transcriptLoading()}
               hasEarlierEvents={activeHistory()?.hasMore}
               loadingEarlierEvents={activeHistory()?.loadingEarlier}
@@ -687,10 +919,47 @@ export function App(props: AppProps) {
                 }
               }}
               onDraftChange={(partial) => withThread((tid) => drafts.patch(tid, partial))}
-              onSend={() => actions.sendPrompt(drafts.get(selectedThreadId() ?? ""))}
+              onSend={() =>
+                actions.sendPrompt(drafts.get(selectedThreadId() ?? ""), undefined, {
+                  harnessId: selectedHarnessId() || undefined,
+                })
+              }
               onInterrupt={actions.interruptThread}
               onToggleMode={actions.toggleMode}
+              onSetInteractionMode={(mode) =>
+                withThread((tid) => void actions.setInteractionMode(tid, mode))
+              }
               onVerbosityChange={actions.setVerbosity}
+              harnesses={harnesses()}
+              selectedHarnessId={selectedHarnessId()}
+              selectedModel={selectedModel()}
+              onSelectHarness={(h) => {
+                setSelectedHarnessId(h.id);
+                setSelectedModel(h.default_model ?? "");
+              }}
+              onSelectModel={setSelectedModel}
+              trustStatus={activeTrustStatus()}
+              onInspectTrust={() => {
+                setTrustModalOpen(true);
+                const wsId = activeWorkspaceId();
+                if (wsId) {
+                  refreshTrustStatus(wsId);
+                }
+              }}
+              onOpenInTerminal={() => {
+                const thread = selectedThread();
+                const ws = selectedWorkspace();
+                if (thread && ws) {
+                  void actions.openThreadInTerminal(thread.id, ws.id, ws.name);
+                }
+              }}
+              onForkThread={(atTurnId) =>
+                withThread((tid) => void actions.forkThread(tid, atTurnId))
+              }
+              onRequestRevert={(turnId) => setRevertTargetTurnId(turnId)}
+              onOpenHandoff={() => setHandoffOpen(true)}
+              pendingCommentCount={activeComments().length}
+              onInsertReviewComments={handleInsertReviewComments}
               onResolveApproval={actions.resolveApproval}
               onEditQueued={actions.editQueued}
               onPromoteQueued={actions.promoteQueued}
@@ -723,10 +992,9 @@ export function App(props: AppProps) {
                 onDismissNotice={dismissActiveNotice}
                 onAddComment={handleAddComment}
                 onRemoveComment={(cid) =>
-                  withThread((tid) =>
-                    setCommentsByThread((prev) => removeCommentChip(prev, tid, cid)),
-                  )
+                  withThread((tid) => updateComments((prev) => removeCommentChip(prev, tid, cid)))
                 }
+                onInsertCommentsToComposer={handleInsertReviewComments}
                 onCommit={(msg, push, opts) => {
                   const tid = selectedThreadId();
                   return tid
@@ -791,6 +1059,54 @@ export function App(props: AppProps) {
       />
 
       <HotkeysModal open={hotkeysOpen()} onClose={() => setHotkeysOpen(false)} />
+
+      <TrustConfigModal
+        open={trustModalOpen()}
+        workspaceName={activeWorkspaceName()}
+        workspaceId={activeWorkspaceId()}
+        status={activeTrustStatus()}
+        loading={trustLoading()}
+        busy={trustBusy()}
+        error={trustError()}
+        onClose={() => setTrustModalOpen(false)}
+        onRefresh={refreshTrustStatus}
+        onGrantTrust={handleGrantTrust}
+      />
+
+      <HandoffModal
+        open={handoffOpen()}
+        thread={displayThread()}
+        harnesses={harnesses()}
+        relevantFiles={availablePaths()}
+        onClose={() => setHandoffOpen(false)}
+        onGenerateDraft={actions.draftHandoff}
+        onLaunch={handleLaunchHandoff}
+      />
+
+      <RevertDialog
+        open={revertTargetTurnId() !== null}
+        targetTurnId={revertTargetTurnId()}
+        busy={revertBusy()}
+        onCancel={() => setRevertTargetTurnId(null)}
+        onConfirm={(turnId, restoreFiles) => {
+          const tid = selectedThreadId();
+          if (!tid) {
+            return;
+          }
+          setRevertBusy(true);
+          void actions.revertThread(tid, turnId, restoreFiles).finally(() => {
+            setRevertBusy(false);
+            setRevertTargetTurnId(null);
+          });
+        }}
+      />
+
+      <AuthModal
+        open={authRequired() && !authenticated()}
+        busy={authBusy()}
+        error={authError()}
+        onSubmit={handleAuthSubmit}
+      />
     </div>
   );
 }

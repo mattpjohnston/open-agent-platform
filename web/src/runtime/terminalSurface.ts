@@ -112,6 +112,48 @@ export function getTerminalTheme(theme: TerminalThemeName): ITheme {
   return theme === "light" ? { ...LIGHT_TERMINAL_THEME } : { ...DARK_TERMINAL_THEME };
 }
 
+/**
+ * Sanitizes pasted text before handing it to xterm / PTY so embedded ESC sequences
+ * (especially bracketed-paste terminator `\x1b[201~` and 8-bit `\x9b201~`) cannot break
+ * out of bracketed paste while preserving normal text, Unicode, tabs, and newlines.
+ */
+export function sanitizeTerminalPaste(raw: string): string {
+  // Strip bracketed-paste CSI markers (7-bit ESC[200~/ESC[201~ and 8-bit 0x9b200~/0x9b201~)
+  // and remaining C0/C1 control characters except tab (\t), LF (\n), and CR (\r).
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x1b && raw.charCodeAt(i + 1) === 0x5b) {
+      const rest = raw.slice(i + 2, i + 6);
+      if (rest === "200~" || rest === "201~") {
+        i += 6;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (code === 0x9b) {
+      const rest = raw.slice(i + 1, i + 5);
+      if (rest === "200~" || rest === "201~") {
+        i += 5;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    const isAllowedWhitespace = code === 0x09 || code === 0x0a || code === 0x0d;
+    const isControl = code < 0x20 || (code >= 0x7f && code <= 0x9f);
+    if (isControl && !isAllowedWhitespace) {
+      i += 1;
+      continue;
+    }
+    out += raw[i];
+    i += 1;
+  }
+  return out;
+}
+
 function createAdoptedSheet(doc: Document): CSSStyleSheet | null {
   if (typeof CSSStyleSheet === "undefined" || !("adoptedStyleSheets" in doc)) {
     return null;
@@ -253,23 +295,33 @@ export function createCspSafeDocument(doc: Document): CspSafeDocumentHandle {
       const sheet = createAdoptedSheet(doc);
       let cssText = "";
 
+      const applyCssText = (val: string | null): void => {
+        cssText = String(val ?? "");
+        if (!sheet || disposed) {
+          return;
+        }
+        try {
+          sheet.replaceSync(cssText);
+          attachSheet(sheet);
+        } catch {
+          // Ignore rules unsupported by the host CSS parser.
+        }
+      };
+
       Object.defineProperty(placeholder, "textContent", {
         configurable: true,
         get(): string {
           return cssText;
         },
-        set(val: string | null): void {
-          cssText = String(val ?? "");
-          if (!sheet || disposed) {
-            return;
-          }
-          try {
-            sheet.replaceSync(cssText);
-            attachSheet(sheet);
-          } catch {
-            // Ignore rules unsupported by the host CSS parser.
-          }
+        set: applyCssText,
+      });
+
+      Object.defineProperty(placeholder, "innerText", {
+        configurable: true,
+        get(): string {
+          return cssText;
         },
+        set: applyCssText,
       });
 
       const origRemove = placeholder.remove.bind(placeholder);
@@ -409,6 +461,7 @@ export function createXtermTerminalSurface(
   let fitAddon: FitAddon | null = null;
   let webglAddon: WebglAddon | null = null;
   let webglContextLossSub: { dispose(): void } | null = null;
+  let pasteListener: ((ev: Event) => void) | null = null;
 
   const disposeWebgl = (): void => {
     webglContextLossSub?.dispose();
@@ -422,6 +475,10 @@ export function createXtermTerminalSurface(
   };
 
   const teardownAll = (removeOwnedDom: boolean): void => {
+    if (pasteListener) {
+      container.removeEventListener("paste", pasteListener, true);
+      pasteListener = null;
+    }
     disposeWebgl();
     try {
       fitAddon?.dispose();
@@ -464,6 +521,24 @@ export function createXtermTerminalSurface(
     terminal.loadAddon(fitAddon);
     terminal.open(container);
     attachTerminalKeyHandler(terminal, options.onEscapeFocus);
+
+    // Intercept paste in capture phase before xterm's listener so embedded ESC / bracketed-paste
+    // terminators (`\x1b[201~`) are stripped before reaching the PTY.
+    const openedTerminal = terminal;
+    pasteListener = (ev: Event): void => {
+      const pasteEvent = ev as ClipboardEvent;
+      if (!pasteEvent.clipboardData) {
+        return;
+      }
+      pasteEvent.preventDefault();
+      pasteEvent.stopImmediatePropagation();
+      const raw = pasteEvent.clipboardData.getData("text/plain");
+      const sanitized = sanitizeTerminalPaste(raw);
+      if (sanitized.length > 0) {
+        openedTerminal.paste(sanitized);
+      }
+    };
+    container.addEventListener("paste", pasteListener, true);
   } catch (err) {
     teardownAll(true);
     throw err;

@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onSettled } from "so
 import type {
   ApprovalRequest,
   Project,
+  ProjectId,
   Thread,
   ThreadId,
   Workspace,
@@ -43,6 +44,7 @@ export interface WorkspaceRailProps {
   readonly jumpHintDelayMs?: number;
   readonly onSelectThread: (threadId: ThreadId) => void;
   readonly onCreateThread?: (workspaceId: WorkspaceId) => void;
+  readonly onCreateWorktreeThread?: (projectId: ProjectId, workspace: Workspace) => void;
   readonly onCloseDrawer?: () => void;
 }
 
@@ -290,16 +292,37 @@ export function WorkspaceRail(props: WorkspaceRailProps) {
                             {workspace.branch ?? workspace.name}
                             {workspace.kind === "git_worktree" ? " (wt)" : ""}
                           </span>
-                          <Show when={props.onCreateThread}>
-                            <button
-                              type="button"
-                              class="btn btn-ghost btn-sm"
-                              aria-label={`New thread in ${workspace.name}`}
-                              onClick={() => props.onCreateThread?.(workspace.id)}
+                          <div class="row-inline shrink-0">
+                            <Show
+                              when={
+                                props.onCreateWorktreeThread &&
+                                workspace.kind !== "container_sandbox" &&
+                                workspace.kind !== "cloud_orb"
+                              }
                             >
-                              +
-                            </button>
-                          </Show>
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                title="New isolated Git worktree thread"
+                                aria-label={`New worktree thread in ${workspace.name}`}
+                                onClick={() =>
+                                  props.onCreateWorktreeThread?.(project.id, workspace)
+                                }
+                              >
+                                +wt
+                              </button>
+                            </Show>
+                            <Show when={props.onCreateThread}>
+                              <button
+                                type="button"
+                                class="btn btn-ghost btn-sm"
+                                aria-label={`New thread in ${workspace.name}`}
+                                onClick={() => props.onCreateThread?.(workspace.id)}
+                              >
+                                +
+                              </button>
+                            </Show>
+                          </div>
                         </div>
                         <For each={model().sectionsByWorkspace.get(workspace.id) ?? []}>
                           {(group) => (
