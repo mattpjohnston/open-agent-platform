@@ -578,6 +578,9 @@ async fn slash_commands_hotkeys_copy_tree_and_diff_view() {
             }],
         }],
         truncated: false,
+        current_branch: None,
+        pr_eligible: None,
+        pr_ineligible_reason: None,
     });
     let outcome = execute_backend_action(&mock, diff_actions[0].clone()).await;
     state.apply_action_outcome(outcome.unwrap());
@@ -770,6 +773,9 @@ async fn diff_rejects_wrong_identity_scope_and_late_same_scope_response() {
         excluded_base_drift_files: Vec::new(),
         files: Vec::new(),
         truncated: false,
+        current_branch: None,
+        pr_eligible: None,
+        pr_ineligible_reason: None,
     };
     mock.set_diff_response(diff.clone());
     let outdated = execute_backend_action(&mock, first[0].clone())

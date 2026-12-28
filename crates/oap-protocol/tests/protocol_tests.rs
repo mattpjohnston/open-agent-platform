@@ -1034,6 +1034,9 @@ fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
                 }],
             }],
             truncated: false,
+            current_branch: None,
+            pr_eligible: None,
+            pr_ineligible_reason: None,
         }
     );
     assert_rt!(

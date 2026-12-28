@@ -18,6 +18,12 @@ export interface GitBaseEvidence {
   /** Commit this branch is compared against, read from the base of a branch diff. */
   readonly branchBaseRef?: string;
   readonly hasUncommittedChanges?: boolean;
+  /** Current checked-out branch name (`undefined` on detached HEAD or when unknown). */
+  readonly currentBranch?: string;
+  /** Host-evaluated PR eligibility (`false` on default branch, detached HEAD, or missing remote). */
+  readonly prEligible?: boolean;
+  /** Host-provided operator explanation when `prEligible === false`. */
+  readonly prIneligibleReason?: string;
 }
 
 export interface DiffGuardInput {
@@ -149,7 +155,11 @@ export function canRunDiffGitActions(input: DiffGuardInput): boolean {
  * empty uncommitted diff is fine as long as the branch is ahead of its base.
  */
 export function canOpenPullRequest(input: DiffGuardInput): boolean {
-  return hasVerifiedDiffContext(input) && branchAheadState(input.gitBase) === "ahead";
+  return (
+    hasVerifiedDiffContext(input) &&
+    input.gitBase?.prEligible !== false &&
+    branchAheadState(input.gitBase) === "ahead"
+  );
 }
 
 export interface ParsedDiffLine {

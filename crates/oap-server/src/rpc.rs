@@ -1164,104 +1164,187 @@ fn execute_revert(
         CommandReservationOutcome::Reserved => None,
     };
 
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
-    let mut undo = None;
+    let mut undo: Option<(PathBuf, RevertUndo)> = None;
+    let mut revert_guard = None;
     let replay = legacy.is_some();
-    let result = commit_revert(state, &mut store, req, hash, legacy, &mut undo);
+    let result = commit_revert(state, req, hash, legacy, &mut undo, &mut revert_guard);
     if let Err(err) = &result {
         if replay {
             return result;
         }
+        // Roll back filesystem state WITHOUT holding `state.store`.
         if let Some((path, plan)) = &undo {
             plan.rollback(path)?;
         }
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
         store
             .fail_reservation(id, &err.to_json_string(), AppState::now_ms())
             .map_err(CommandDispatchError::from)?;
+        drop(store);
     }
     if let Some((path, plan)) = undo {
         let _ = release_revert_tree(&path, hash, &plan.before_tree);
     }
+    drop(revert_guard);
     result
 }
 
-fn commit_revert(
-    state: &AppState,
-    store: &mut oap_store::SqliteEventStore,
+fn ensure_no_active_turn_in_workspace(
+    snapshot: &oap_domain::DomainSnapshot,
+    thread_id: &ThreadId,
+) -> Result<WorkspaceId, RpcCallError> {
+    let workspace_id = snapshot
+        .threads
+        .get(thread_id)
+        .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "thread not found"))?
+        .workspace_id
+        .clone();
+    if snapshot.turns.values().any(|turn| {
+        turn.status.is_active()
+            && snapshot
+                .threads
+                .get(&turn.thread_id)
+                .is_some_and(|thread| thread.workspace_id == workspace_id)
+    }) {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Conflict,
+            "another turn is active in this workspace",
+        ));
+    }
+    Ok(workspace_id)
+}
+
+struct RevertCtx<'a, 'b> {
+    state: &'a AppState,
+    req: &'b ThreadRevertParams,
+    hash: &'b str,
+    now_ms: u64,
+}
+
+fn restore_revert_files<'a>(
+    ctx: &RevertCtx<'a, '_>,
+    checkpoint: &str,
+    build_cmd: impl Fn(Vec<String>) -> DomainCommand,
+    undo: &mut Option<(PathBuf, RevertUndo)>,
+    revert_guard: &mut Option<crate::state::WorkspaceRevertGuard<'a>>,
+) -> Result<Vec<String>, RpcCallError> {
+    let RevertCtx {
+        state,
+        req,
+        hash,
+        now_ms,
+    } = *ctx;
+    // Lock Scope 1: validate state, check active turns, and mark workspace reverting.
+    let (workspace_id, path) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        let snapshot = store
+            .load_domain_snapshot()
+            .map_err(CommandDispatchError::from)?;
+        let _ = oap_domain::Orchestrator::decide(&snapshot, build_cmd(Vec::new()), now_ms)
+            .map_err(CommandDispatchError::from)?;
+        let workspace_id = ensure_no_active_turn_in_workspace(&snapshot, &req.thread_id)?;
+        let workspace = snapshot
+            .workspaces
+            .get(&workspace_id)
+            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "workspace not found"))?;
+        let guard = state
+            .begin_workspace_revert(workspace_id.clone())
+            .map_err(|code| RpcCallError::new(code, "workspace revert in progress"))?;
+        *revert_guard = Some(guard);
+        (workspace_id, PathBuf::from(&workspace.path))
+    };
+
+    // Filesystem Phase A (store lock NOT held).
+    let git_error = |err: WorktreeError| RpcCallError::new(err.rpc_code(), err.to_string());
+    let restore = prepare_checkpoint_restore(&path, checkpoint).map_err(git_error)?;
+    let record = RevertUndo {
+        workspace_id,
+        before_tree: restore.before_tree.clone(),
+        target_commit: restore.target_commit.clone(),
+    };
+    let raw = serde_json::to_string(&record).map_err(CommandDispatchError::from)?;
+
+    // Lock Scope 2: persist undo metadata before mutating files on disk.
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        store
+            .update_reservation_intermediate(&req.command_id, &raw, now_ms)
+            .map_err(CommandDispatchError::from)?;
+    }
+
+    // Filesystem Phase B (store lock NOT held).
+    restore.pin(hash).map_err(git_error)?;
+    *undo = Some((path, record));
+    if let Some(barrier) = state.take_revert_apply_barrier() {
+        barrier.wait();
+        barrier.wait();
+    }
+    let restored = restore.apply().map_err(git_error)?;
+    if state.take_revert_commit_failure() {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "revert commit failed",
+        ));
+    }
+    Ok(restored)
+}
+
+fn commit_revert<'a>(
+    state: &'a AppState,
     req: &ThreadRevertParams,
     hash: &str,
     legacy: Option<Vec<String>>,
     undo: &mut Option<(PathBuf, RevertUndo)>,
+    revert_guard: &mut Option<crate::state::WorkspaceRevertGuard<'a>>,
 ) -> Result<RevertOutcome, RpcCallError> {
     let now_ms = AppState::now_ms();
-    let snapshot = store
-        .load_domain_snapshot()
-        .map_err(CommandDispatchError::from)?;
     let checkpoint = req
         .restore_files
         .then(|| checkpoint_ref_name(&req.thread_id, &req.target_turn_id));
-    let decide = |restored_files| {
-        let cmd = DomainCommand::RevertThread {
-            command_id: req.command_id.clone(),
-            thread_id: req.thread_id.clone(),
-            target_turn_id: req.target_turn_id.clone(),
-            restore_files: req.restore_files,
-            checkpoint_ref: checkpoint.clone(),
-            restored_files,
-        };
-        oap_domain::Orchestrator::decide(&snapshot, cmd, now_ms).map_err(CommandDispatchError::from)
+    let build_cmd = |restored_files| DomainCommand::RevertThread {
+        command_id: req.command_id.clone(),
+        thread_id: req.thread_id.clone(),
+        target_turn_id: req.target_turn_id.clone(),
+        restore_files: req.restore_files,
+        checkpoint_ref: checkpoint.clone(),
+        restored_files,
     };
     let fresh = legacy.is_none();
-    let mut decision = decide(legacy.unwrap_or_default())?;
-    if fresh && let Some(checkpoint) = &checkpoint {
-        let workspace_id = &snapshot
-            .threads
-            .get(&req.thread_id)
-            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "thread not found"))?
-            .workspace_id;
-        if snapshot.turns.values().any(|turn| {
-            turn.status.is_active()
-                && snapshot
-                    .threads
-                    .get(&turn.thread_id)
-                    .is_some_and(|thread| &thread.workspace_id == workspace_id)
-        }) {
-            return Err(RpcCallError::new(
-                RpcErrorCode::Conflict,
-                "another turn is active in this workspace",
-            ));
-        }
-        let workspace = snapshot
-            .workspaces
-            .get(workspace_id)
-            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "workspace not found"))?;
-        let path = PathBuf::from(&workspace.path);
-        let git_error = |err: WorktreeError| RpcCallError::new(err.rpc_code(), err.to_string());
-        let restore = prepare_checkpoint_restore(&path, checkpoint).map_err(git_error)?;
-        let record = RevertUndo {
-            workspace_id: workspace_id.clone(),
-            before_tree: restore.before_tree.clone(),
-            target_commit: restore.target_commit.clone(),
-        };
-        let raw = serde_json::to_string(&record).map_err(CommandDispatchError::from)?;
-        store
-            .update_reservation_intermediate(&req.command_id, &raw, now_ms)
-            .map_err(CommandDispatchError::from)?;
-        restore.pin(hash).map_err(git_error)?;
-        *undo = Some((path, record));
-        let files = restore.apply().map_err(git_error)?;
-        if state.take_revert_commit_failure() {
-            return Err(RpcCallError::new(
-                RpcErrorCode::InternalError,
-                "revert commit failed",
-            ));
-        }
-        decision = decide(files)?;
-    }
 
+    let files = if fresh && let Some(checkpoint) = &checkpoint {
+        let ctx = RevertCtx {
+            state,
+            req,
+            hash,
+            now_ms,
+        };
+        restore_revert_files(&ctx, checkpoint, build_cmd, undo, revert_guard)?
+    } else {
+        legacy.unwrap_or_default()
+    };
+
+    // Lock Scope 3: reload snapshot, decide, commit receipt + events, and evict session.
+    let mut store = state
+        .store
+        .lock()
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+    let snapshot = store
+        .load_domain_snapshot()
+        .map_err(CommandDispatchError::from)?;
+    if fresh && checkpoint.is_some() {
+        let _ = ensure_no_active_turn_in_workspace(&snapshot, &req.thread_id)?;
+    }
+    let decision = oap_domain::Orchestrator::decide(&snapshot, build_cmd(files), now_ms)
+        .map_err(CommandDispatchError::from)?;
     let response_json = encode_thread_revert_receipt(&decision.receipt)?;
     let outcome = store
         .commit_decision(CommitRequest {
@@ -1322,7 +1405,7 @@ pub(crate) fn recover_reverts(
             // Keep the pinned recovery tree and mark only this command failed so one conflicted
             // revert never blocks server startup for every other project.
             eprintln!(
-                "oap-server startup reconciliation: revert recovery conflict for command {} (workspace={:?}, ref={}): {reason}; original tree retained",
+                "oap-server startup reconciliation: revert recovery conflict for command {} (workspace={:?}, tree={}): {reason}; original tree retained",
                 receipt.command_id, ws_path, plan.before_tree
             );
             let err = RpcCallError::new(
@@ -1713,6 +1796,9 @@ async fn handle_diff_get(state: &Arc<AppState>, params: Value) -> Result<Value, 
         excluded_base_drift_files: diff.excluded_base_drift_files,
         files: diff.files,
         truncated: diff.truncated,
+        current_branch: diff.current_branch,
+        pr_eligible: diff.pr_eligible,
+        pr_ineligible_reason: diff.pr_ineligible_reason,
     })
 }
 
@@ -1877,6 +1963,14 @@ async fn handle_git_commit(state: &Arc<AppState>, params: Value) -> Result<Value
             RpcErrorCode::InvalidParams,
             "commit message must not be empty",
         );
+        if resumed_commit.is_none() {
+            mark_reservation_failed(state, &req.command_id, &err);
+        }
+        return Err(err);
+    }
+
+    if state.is_workspace_reverting(&req.workspace_id) {
+        let err = RpcCallError::new(RpcErrorCode::Conflict, "workspace revert in progress");
         if resumed_commit.is_none() {
             mark_reservation_failed(state, &req.command_id, &err);
         }
@@ -2332,6 +2426,12 @@ async fn handle_git_open_pr(state: &Arc<AppState>, params: Value) -> Result<Valu
             ));
         }
         CommandReservationOutcome::Reserved => {}
+    }
+
+    if state.is_workspace_reverting(&req.workspace_id) {
+        let err = RpcCallError::new(RpcErrorCode::Conflict, "workspace revert in progress");
+        mark_reservation_failed(state, &req.command_id, &err);
+        return Err(err);
     }
 
     let workspace_path = match lookup_workspace_path(state, &req.workspace_id) {

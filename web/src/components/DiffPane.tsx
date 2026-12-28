@@ -315,6 +315,9 @@ export function DiffPane(props: DiffPaneProps) {
     if (!props.diff || !props.gitBase) {
       return null;
     }
+    if (props.gitBase.prEligible === false && props.gitBase.prIneligibleReason) {
+      return props.gitBase.prIneligibleReason;
+    }
     switch (branchAheadState(props.gitBase)) {
       case "even":
         return "No commits to open a PR with yet.";

@@ -4607,3 +4607,179 @@ fn path_scoped_commit_handles_staged_removed_ignored_dir_and_submodule()
     assert_eq!(git(root, &["status", "--porcelain"]), "");
     Ok(())
 }
+
+#[test]
+fn branch_diff_reports_pr_eligibility_and_open_pr_rejects_base_branch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    let bare = TempDir::new()?;
+    git(bare.path(), &["init", "--bare", "-b", "main"]);
+    git(
+        root,
+        &["remote", "add", "origin", bare.path().to_str().unwrap()],
+    );
+    git(root, &["push", "-u", "origin", "main"]);
+    git(root, &["remote", "set-head", "origin", "main"]);
+
+    // On default branch (`main`) even with a new commit ahead of origin/main: NOT PR-eligible.
+    fs::write(root.join("on_main.txt"), "main commit\n")?;
+    git(root, &["add", "on_main.txt"]);
+    git(root, &["commit", "-m", "ahead on main"]);
+    let main_branch_diff = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Branch,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert_eq!(main_branch_diff.current_branch.as_deref(), Some("main"));
+    assert_eq!(main_branch_diff.pr_eligible, Some(false));
+    assert!(
+        main_branch_diff
+            .pr_ineligible_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("default branch"))
+    );
+
+    // open_pull_request rejects branch == base_branch directly.
+    let main_sha = current_head(root)?.unwrap();
+    let err = open_pull_request(
+        root,
+        &OpenPrOptions {
+            title: "Should fail".to_owned(),
+            body: String::new(),
+            base_branch: Some("main".to_owned()),
+            draft: false,
+            push_first: false,
+            pinned_sha: main_sha,
+            pinned_branch: "main".to_owned(),
+            pinned_push_url: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, WorktreeError::PrUnavailable(_)));
+
+    // Feature branch ahead of origin/main: PR-eligible!
+    git(root, &["checkout", "-b", "feat/pr-check", "origin/main"]);
+    fs::write(root.join("feat.txt"), "feature\n")?;
+    git(root, &["add", "feat.txt"]);
+    git(root, &["commit", "-m", "feature commit"]);
+    let feat_diff = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Branch,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert_eq!(feat_diff.current_branch.as_deref(), Some("feat/pr-check"));
+    assert_eq!(feat_diff.pr_eligible, Some(true));
+    assert_eq!(feat_diff.pr_ineligible_reason, None);
+
+    // Detached HEAD: NOT PR-eligible.
+    git(root, &["checkout", "--detach", "HEAD"]);
+    let detached_diff = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Branch,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert_eq!(detached_diff.current_branch, None);
+    assert_eq!(detached_diff.pr_eligible, Some(false));
+    assert!(
+        detached_diff
+            .pr_ineligible_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Detached HEAD"))
+    );
+
+    // Repo without origin remote: NOT PR-eligible.
+    git(root, &["checkout", "feat/pr-check"]);
+    git(root, &["remote", "remove", "origin"]);
+    let no_remote_diff = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Branch,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert_eq!(no_remote_diff.pr_eligible, Some(false));
+    assert!(
+        no_remote_diff
+            .pr_ineligible_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("origin remote"))
+    );
+
+    // Non-`main` `origin/HEAD` (`develop`) becomes the default base for diff, eligibility,
+    // and `open_pull_request` (when `base_branch: None`). A pruned stale `origin/HEAD` falls back.
+    let dev_bare = TempDir::new()?;
+    git(dev_bare.path(), &["init", "--bare", "-b", "develop"]);
+    git(
+        root,
+        &["remote", "add", "origin", dev_bare.path().to_str().unwrap()],
+    );
+    git(root, &["checkout", "-B", "develop"]);
+    git(root, &["push", "-u", "origin", "develop"]);
+    git(root, &["remote", "set-head", "origin", "develop"]);
+    fs::write(root.join("dev.txt"), "develop ahead\n")?;
+    git(root, &["add", "dev.txt"]);
+    git(root, &["commit", "-m", "ahead on develop"]);
+    let dev_sha = current_head(root)?.unwrap();
+    let dev_diff = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Branch,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert_eq!(dev_diff.current_branch.as_deref(), Some("develop"));
+    assert_eq!(dev_diff.pr_eligible, Some(false));
+    let dev_pr_err = open_pull_request(
+        root,
+        &OpenPrOptions {
+            title: "Should reject develop".to_owned(),
+            body: String::new(),
+            base_branch: None,
+            draft: false,
+            push_first: false,
+            pinned_sha: dev_sha,
+            pinned_branch: "develop".to_owned(),
+            pinned_push_url: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(dev_pr_err, WorktreeError::PrUnavailable(msg) if msg.contains("base branch")),
+        "expected base branch rejection for develop, got: {dev_pr_err:?}"
+    );
+    // Point `origin/HEAD` at a nonexistent target ref -> stale pointer ignored cleanly.
+    git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/pruned",
+        ],
+    );
+    git(root, &["checkout", "-B", "main", "origin/develop"]);
+    fs::write(root.join("main_ahead.txt"), "main commit\n")?;
+    git(root, &["add", "main_ahead.txt"]);
+    git(root, &["commit", "-m", "main ahead"]);
+    let stale_diff = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Branch,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert_eq!(stale_diff.pr_eligible, Some(false));
+    assert!(
+        stale_diff
+            .pr_ineligible_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("default branch"))
+    );
+    Ok(())
+}

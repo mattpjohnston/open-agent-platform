@@ -132,6 +132,12 @@ pub struct DiffResponse {
     pub files: Vec<DiffFile>,
     /// True when patch output exceeded `max_patch_bytes`.
     pub truncated: bool,
+    /// Current checked-out branch name (`None` on detached HEAD), populated for branch diffs.
+    pub current_branch: Option<String>,
+    /// Whether opening a pull request from this branch is currently eligible (`Some` for branch diffs).
+    pub pr_eligible: Option<bool>,
+    /// Operator-facing reason when `pr_eligible == Some(false)`.
+    pub pr_ineligible_reason: Option<String>,
 }
 
 /// Options for host-owned 1-click Git commits.
@@ -2467,7 +2473,7 @@ pub fn extract_diff(
                 detect_branch_base(&repo_root, &head_or_empty)?
             };
             let tree_sha = snapshot_working_tree(workspace_dir, head_sha.as_deref())?;
-            build_diff_response(
+            let mut resp = build_diff_response(
                 scope,
                 &base,
                 &tree_sha,
@@ -2475,7 +2481,21 @@ pub fn extract_diff(
                 Vec::new(),
                 opts.include_patch,
                 opts.max_patch_bytes,
-            )
+            )?;
+            let branch = current_branch(&repo_root)?;
+            let default_branch = detect_default_branch(&repo_root)?;
+            let has_origin = has_origin_remote(&repo_root)?;
+            let (eligible, reason) = evaluate_pr_eligibility(
+                branch.as_deref(),
+                default_branch.as_deref(),
+                has_origin,
+                &head_or_empty,
+                &base,
+            );
+            resp.current_branch = branch;
+            resp.pr_eligible = Some(eligible);
+            resp.pr_ineligible_reason = reason;
+            Ok(resp)
         }
         DiffScope::Turn => extract_turn_diff(workspace_dir, scope, head_sha.as_deref(), opts),
     }
@@ -2830,10 +2850,10 @@ pub fn open_pull_request(
     if branch != opts.pinned_branch {
         return Err(WorktreeError::BranchDrifted);
     }
-    let base_branch = opts
-        .base_branch
-        .clone()
-        .unwrap_or_else(|| "main".to_owned());
+    let base_branch = match opts.base_branch {
+        Some(ref explicit) => explicit.clone(),
+        None => detect_default_branch(workspace_dir)?.unwrap_or_else(|| "main".to_owned()),
+    };
     validate_ref_name(&base_branch)?;
 
     let pinned = verify_pinned_branch_head(workspace_dir, &branch, &opts.pinned_sha)?;
@@ -2848,6 +2868,12 @@ pub fn open_pull_request(
     } else {
         None
     };
+
+    if branch == base_branch {
+        return Err(WorktreeError::PrUnavailable(
+            "cannot open pull request from the base branch",
+        ));
+    }
 
     let remote_check = git_cmd(workspace_dir)?
         .args(["remote", "get-url", "origin"])
@@ -3246,6 +3272,9 @@ fn build_diff_response(
             excluded_base_drift_files,
             files: Vec::new(),
             truncated: false,
+            current_branch: None,
+            pr_eligible: None,
+            pr_ineligible_reason: None,
         });
     }
 
@@ -3326,6 +3355,9 @@ fn build_diff_response(
         excluded_base_drift_files,
         files: parsed_files.into_iter().map(|pf| pf.file).collect(),
         truncated,
+        current_branch: None,
+        pr_eligible: None,
+        pr_ineligible_reason: None,
     })
 }
 
@@ -3551,7 +3583,13 @@ fn collect_name_status_z_paths(raw: &[u8], ws_prefix: Option<&[u8]>, out: &mut B
 }
 
 fn detect_branch_base(workspace_dir: &Path, head_or_empty: &str) -> Result<String, WorktreeError> {
-    for candidate in ["origin/main", "origin/master", "main", "master"] {
+    for candidate in [
+        "refs/remotes/origin/HEAD",
+        "origin/main",
+        "origin/master",
+        "main",
+        "master",
+    ] {
         let out = git_cmd(workspace_dir)?
             .args(["merge-base", "HEAD", candidate])
             .output()?;
@@ -3572,6 +3610,67 @@ fn detect_branch_base(workspace_dir: &Path, head_or_empty: &str) -> Result<Strin
         }
     }
     Ok(head_or_empty.to_owned())
+}
+
+fn detect_default_branch(repo_root: &Path) -> Result<Option<String>, WorktreeError> {
+    let out = git_cmd(repo_root)?
+        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        .output()?;
+    if out.status.success() {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if let Some(branch) = raw.strip_prefix("refs/remotes/origin/")
+            && !branch.is_empty()
+            && resolve_rev(repo_root, &format!("refs/remotes/origin/{branch}")).is_ok()
+        {
+            return Ok(Some(branch.to_owned()));
+        }
+    }
+    for candidate in ["main", "master"] {
+        if branch_exists(repo_root, candidate)? {
+            return Ok(Some(candidate.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+fn has_origin_remote(repo_root: &Path) -> Result<bool, WorktreeError> {
+    let out = git_cmd(repo_root)?
+        .args(["remote", "get-url", "origin"])
+        .output()?;
+    Ok(out.status.success())
+}
+
+fn evaluate_pr_eligibility(
+    branch: Option<&str>,
+    default_branch: Option<&str>,
+    has_origin: bool,
+    head_ref: &str,
+    base_ref: &str,
+) -> (bool, Option<String>) {
+    let Some(branch) = branch else {
+        return (
+            false,
+            Some("Detached HEAD — switch to a feature branch to open a PR.".to_owned()),
+        );
+    };
+    if !has_origin {
+        return (
+            false,
+            Some("Configure an origin remote to open a PR.".to_owned()),
+        );
+    }
+    let is_default =
+        default_branch.map_or_else(|| matches!(branch, "main" | "master"), |def| branch == def);
+    if is_default {
+        return (
+            false,
+            Some("On default branch — switch to a feature branch to open a PR.".to_owned()),
+        );
+    }
+    if head_ref == base_ref {
+        return (false, Some("No commits to open a PR with yet.".to_owned()));
+    }
+    (true, None)
 }
 
 fn resolve_rev(workspace_dir: &Path, rev: &str) -> Result<String, WorktreeError> {

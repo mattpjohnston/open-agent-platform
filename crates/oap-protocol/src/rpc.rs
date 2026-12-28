@@ -955,6 +955,18 @@ pub struct DiffGetResult {
     pub files: Vec<DiffFile>,
     /// True when patch output hit size budget limits.
     pub truncated: bool,
+    /// Current checked-out branch name (`None` on detached HEAD), populated for branch diffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub current_branch: Option<String>,
+    /// Whether opening a pull request from this branch is currently eligible (branch diffs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pr_eligible: Option<bool>,
+    /// Operator-facing reason when `pr_eligible == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pr_ineligible_reason: Option<String>,
 }
 
 /// 17. Params for `git.commit` (mutating).

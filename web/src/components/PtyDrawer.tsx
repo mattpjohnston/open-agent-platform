@@ -234,13 +234,15 @@ function PtyTerminalViewport(props: PtyTerminalViewportProps) {
   //   scrollback stays muted while newly arrived live chunks still answer terminal queries.
   // - On remount of the same generation (hide/reopen), mute ALL already-mounted chunks so
   //   previously displayed live chunks never re-answer historical queries (`ESC[6n`, DA1, etc.).
-  const initialBuf = untrack(() => props.buffer);
-  const initialMountedChunkCount =
-    initialBuf && initialBuf.ptyId === boundPtyId
-      ? props.isRemount
-        ? initialBuf.droppedChunks + initialBuf.chunks.length
-        : (initialBuf.replayChunkCount ?? 0)
-      : 0;
+  const initialMountedChunkCount = untrack(() => {
+    const initialBuf = props.buffer;
+    if (!initialBuf || initialBuf.ptyId !== boundPtyId) {
+      return 0;
+    }
+    return props.isRemount
+      ? initialBuf.droppedChunks + initialBuf.chunks.length
+      : (initialBuf.replayChunkCount ?? 0);
+  });
 
   // Stream chunks strictly by monotonic `(droppedChunks + i)` index. Replayed scrollback can hold
   // old terminal queries, and answering those again would type into the shell, so `onData` is

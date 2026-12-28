@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
 import type {
   ActivityVerbosity,
   ApprovalDecision,
@@ -464,7 +464,7 @@ export function ThreadView(props: ThreadViewProps) {
         const targetTop = delta > 0 ? anchor.prevScrollTop + delta : anchor.prevScrollTop;
         scrollEl.scrollTop = targetTop;
         const captured = captureAnchorInViewport(scrollEl);
-        const firstMountedId = mountedWindow().items[0]?.id ?? null;
+        const firstMountedId = untrack(mountedWindow).items[0]?.id ?? null;
         updateThreadScrollState(threadId, (prev) => ({
           ...prev,
           scrollTop: targetTop,

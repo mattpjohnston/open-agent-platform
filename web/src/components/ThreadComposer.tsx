@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
 import type { InteractionMode, QueuedTurn } from "../generated/protocol";
 import type { ThreadDraft } from "../runtime/drafts";
 
@@ -332,7 +332,7 @@ export function ThreadComposer(props: ThreadComposerProps) {
   createEffect(
     () => mentionMatches().length,
     (len) => {
-      if (len === 0 || mentionIndex() >= len) {
+      if (len === 0 || untrack(mentionIndex) >= len) {
         setMentionIndex(0);
       }
     },
@@ -346,7 +346,7 @@ export function ThreadComposer(props: ThreadComposerProps) {
       notice: props.approvalRedirectNotice,
     }),
     ({ tid }) => {
-      if (!awaitingPromiseByThread.has(tid) && submittingByThread()[tid]) {
+      if (!awaitingPromiseByThread.has(tid) && untrack(submittingByThread)[tid]) {
         const timer = syncLockTimersByThread.get(tid);
         if (timer !== undefined) {
           clearTimeout(timer);

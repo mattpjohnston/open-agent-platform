@@ -673,6 +673,9 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         headRef: uncommitted?.base_ref,
         branchBaseRef: branch?.base_ref,
         hasUncommittedChanges: uncommitted ? uncommitted.files.length > 0 : undefined,
+        currentBranch: branch?.current_branch,
+        prEligible: branch?.pr_eligible,
+        prIneligibleReason: branch?.pr_ineligible_reason,
       },
     });
   };

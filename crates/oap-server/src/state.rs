@@ -1,16 +1,17 @@
 //! Shared server state coordinating durable SQLite WAL storage, receipt-first idempotency,
 //! commit-ordered broadcast publication, active harness sessions, PTYs, and outbox lanes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::HEXLOWER;
 use oap_domain::{
     CommandId, Decision, DecisionReceipt, DomainCommand, DomainError, DomainEvent, EventEnvelope,
     EventLogId, HarnessKind, OutboxLane, PriorityClass, RpcErrorCode, ThreadId, TurnId,
+    WorkspaceId,
 };
 use oap_harness::{HarnessRegistry, HarnessSession};
 use oap_pair::OapPairingService;
@@ -97,6 +98,10 @@ pub struct AppState {
     fail_next_git_commit_intermediate: AtomicBool,
     /// Deterministic one-shot fault injection flag for `fail_reservation` double-fault tests.
     fail_next_reservation_fail: AtomicBool,
+    /// Workspaces currently executing an unlocked `thread.revert` file restore.
+    reverting_workspaces: Mutex<HashSet<WorkspaceId>>,
+    /// Optional two-step test barrier waited on twice inside `thread.revert`'s unlocked restore window.
+    revert_apply_barrier: Mutex<Option<Arc<Barrier>>>,
     /// Serialize workspace provisioning and rollback, local Git commits, checkpoint
     /// capture and file restores. Acquire before taking the store guard.
     pub(crate) workspace_provision_mu: tokio::sync::Mutex<()>,
@@ -177,6 +182,8 @@ impl AppState {
             fail_next_subscribe_load: AtomicBool::new(false),
             fail_next_git_commit_intermediate: AtomicBool::new(false),
             fail_next_reservation_fail: AtomicBool::new(false),
+            reverting_workspaces: Mutex::new(HashSet::new()),
+            revert_apply_barrier: Mutex::new(None),
             workspace_provision_mu: tokio::sync::Mutex::new(()),
             ws_shutdown_tx,
             active_ws_tasks: AtomicUsize::new(0),
@@ -258,6 +265,43 @@ impl AppState {
 
     pub(crate) fn take_revert_commit_failure(&self) -> bool {
         self.fail_next_revert_commit.swap(false, Ordering::AcqRel)
+    }
+
+    /// Arms a reusable two-party barrier waited on twice inside `thread.revert`'s unlocked restore window.
+    pub fn set_revert_apply_barrier(&self, barrier: Arc<Barrier>) {
+        if let Ok(mut guard) = self.revert_apply_barrier.lock() {
+            *guard = Some(barrier);
+        }
+    }
+
+    pub(crate) fn take_revert_apply_barrier(&self) -> Option<Arc<Barrier>> {
+        self.revert_apply_barrier
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
+    pub(crate) fn begin_workspace_revert(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<WorkspaceRevertGuard<'_>, RpcErrorCode> {
+        let mut guard = self
+            .reverting_workspaces
+            .lock()
+            .map_err(|_| RpcErrorCode::InternalError)?;
+        if !guard.insert(workspace_id.clone()) {
+            return Err(RpcErrorCode::Conflict);
+        }
+        Ok(WorkspaceRevertGuard {
+            state: self,
+            workspace_id,
+        })
+    }
+
+    pub(crate) fn is_workspace_reverting(&self, workspace_id: &WorkspaceId) -> bool {
+        self.reverting_workspaces
+            .lock()
+            .is_ok_and(|g| g.contains(workspace_id))
     }
 
     /// Arms a one-shot simulated SQLite commit failure for `workspace.create` rollback testing.
@@ -432,6 +476,30 @@ impl AppState {
             }
 
             let mut snapshot = store.load_domain_snapshot()?;
+            let revert_blocked = match &cmd {
+                DomainCommand::CreateThread {
+                    workspace_id,
+                    initial_prompt: Some(_),
+                    ..
+                } => self.is_workspace_reverting(workspace_id),
+                DomainCommand::SendPrompt { thread_id, .. }
+                | DomainCommand::SteerThread { thread_id, .. }
+                | DomainCommand::RetryCheckpoint { thread_id, .. } => snapshot
+                    .threads
+                    .get(thread_id)
+                    .is_some_and(|thread| self.is_workspace_reverting(&thread.workspace_id)),
+                DomainCommand::ResolveApproval { approval_id, .. } => snapshot
+                    .approvals
+                    .get(approval_id)
+                    .and_then(|req| snapshot.threads.get(&req.thread_id))
+                    .is_some_and(|thread| self.is_workspace_reverting(&thread.workspace_id)),
+                _ => false,
+            };
+            if revert_blocked {
+                return Err(CommandDispatchError::Domain(DomainError::Conflict(
+                    "workspace revert in progress",
+                )));
+            }
             if let Ok(priorities) = self.thread_priorities.lock() {
                 for (tid, &prio) in priorities.iter() {
                     snapshot.thread_priorities.insert(tid.clone(), prio);
@@ -647,4 +715,18 @@ pub fn generate_prefixed_id(prefix: &str) -> Result<String, StoreError> {
     let mut entropy = [0u8; 8];
     getrandom::fill(&mut entropy).map_err(|err| StoreError::RandomFailure(err.to_string()))?;
     Ok(format!("{prefix}_{}", HEXLOWER.encode(&entropy)))
+}
+
+/// RAII guard removing a workspace from `AppState::reverting_workspaces` when a revert finishes or unwinds.
+pub(crate) struct WorkspaceRevertGuard<'a> {
+    state: &'a AppState,
+    workspace_id: WorkspaceId,
+}
+
+impl Drop for WorkspaceRevertGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.reverting_workspaces.lock() {
+            guard.remove(&self.workspace_id);
+        }
+    }
 }

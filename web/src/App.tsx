@@ -412,7 +412,7 @@ export function App(props: AppProps) {
 
   createEffect(
     () => readSelectionDiffInput(store, selectedThreadId(), selectedThread(), diffScope()),
-    (input) => applySelectionDiffSync(actions, input),
+    (input) => untrack(() => applySelectionDiffSync(actions, input)),
   );
 
   createEffect(
@@ -423,7 +423,7 @@ export function App(props: AppProps) {
     }),
     ({ tid, connected }) => {
       if (tid && connected) {
-        actions.hydrateThread(tid);
+        untrack(() => actions.hydrateThread(tid));
       }
     },
   );
@@ -432,8 +432,10 @@ export function App(props: AppProps) {
     () => store.state.connectedVersion,
     (ver) => {
       if (ver > 0) {
-        actions.restorePtys();
-        snoozeClock.checkNow();
+        untrack(() => {
+          actions.restorePtys();
+          snoozeClock.checkNow();
+        });
       }
     },
   );

@@ -365,6 +365,15 @@ describe("single-file patches and git action evidence (P0-2, P1-4, P1-9, N5, N16
     expect(canOpenPullRequest({ ...committed, gitBase: even })).toBe(false);
     expect(branchAheadState({ headRef: "head_sha" })).toBe("unknown");
     expect(canOpenPullRequest({ ...committed, gitBase: undefined })).toBe(false);
+
+    // Host-reported default-branch / missing-remote ineligibility disables Open PR even when ahead.
+    const defaultBranch: GitBaseEvidence = {
+      ...GIT_BASE,
+      currentBranch: "main",
+      prEligible: false,
+      prIneligibleReason: "On default branch — switch to a feature branch to open a PR.",
+    };
+    expect(canOpenPullRequest({ ...committed, gitBase: defaultBranch })).toBe(false);
   });
 
   function renderPane(options: {

@@ -1905,7 +1905,19 @@ files: Array<DiffFile>,
 /**
  * True when patch output hit size budget limits.
  */
-truncated: boolean, };
+truncated: boolean, 
+/**
+ * Current checked-out branch name (`None` on detached HEAD), populated for branch diffs.
+ */
+current_branch?: string, 
+/**
+ * Whether opening a pull request from this branch is currently eligible (branch diffs).
+ */
+pr_eligible?: boolean, 
+/**
+ * Operator-facing reason when `pr_eligible == false`.
+ */
+pr_ineligible_reason?: string, };
 
 export type GitCommitParams = { 
 /**

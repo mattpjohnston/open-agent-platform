@@ -887,3 +887,221 @@ async fn conflicted_revert_recovery_fails_command_and_allows_server_startup()
     restarted.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_workspace_send()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oap_server::rpc::dispatch_rpc;
+    use std::sync::{Arc, Barrier};
+
+    let repo_a = init_temp_repo();
+    let repo_b = init_temp_repo();
+    let config = ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        default_harness: HarnessKind::Mock,
+        ..ServerConfig::default()
+    };
+    let server = OapServer::start(config).await?;
+    let state = server.state();
+
+    let proj_a: ProjectRegisterResult = serde_json::from_value(
+        dispatch_rpc(
+            &state,
+            1,
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_rvl_pa")?,
+                root_path: repo_a.path().to_string_lossy().into_owned(),
+                name: Some("Repo A".to_owned()),
+                default_trust_mode: None,
+                default_harness: None,
+            })?,
+        )
+        .await
+        .map_err(|err| err.message)?,
+    )?;
+    let proj_b: ProjectRegisterResult = serde_json::from_value(
+        dispatch_rpc(
+            &state,
+            1,
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_rvl_pb")?,
+                root_path: repo_b.path().to_string_lossy().into_owned(),
+                name: Some("Repo B".to_owned()),
+                default_trust_mode: None,
+                default_harness: None,
+            })?,
+        )
+        .await
+        .map_err(|err| err.message)?,
+    )?;
+
+    let addr = server.local_addr();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Connected { .. }
+    ));
+    send_frame(
+        &mut ws,
+        &ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Snapshot { .. }
+    ));
+
+    let thr_a: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "ca",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_rvl_ta")?,
+                workspace_id: proj_a.default_workspace.id.clone(),
+                title: Some("Thread A".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                initial_prompt: Some("Turn 1".to_owned()),
+                group_id: None,
+                parent_thread_id: None,
+            })?,
+        )
+        .await
+        .map_err(|err| err.1)?,
+    )?;
+    let turn1 = thr_a.turn_id.clone().unwrap();
+    wait_for_checkpoint(&mut ws, &turn1).await;
+
+    fs::write(repo_a.path().join("README.md"), "# modified in turn 2\n")?;
+    let sent2: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "sa2",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_rvl_sa2")?,
+                thread_id: thr_a.thread.id.clone(),
+                prompt: "Turn 2".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                model: None,
+                review_comment_ids: None,
+            })?,
+        )
+        .await
+        .map_err(|err| err.1)?,
+    )?;
+    wait_for_checkpoint(&mut ws, sent2.turn_id.as_ref().unwrap()).await;
+
+    let thr_b: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "cb",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_rvl_tb")?,
+                workspace_id: proj_b.default_workspace.id.clone(),
+                title: Some("Thread B".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                initial_prompt: None,
+                group_id: None,
+                parent_thread_id: None,
+            })?,
+        )
+        .await
+        .map_err(|err| err.1)?,
+    )?;
+
+    let barrier = Arc::new(Barrier::new(2));
+    state.set_revert_apply_barrier(Arc::clone(&barrier));
+    let revert_state = Arc::clone(&state);
+    let thr_a_id = thr_a.thread.id.clone();
+    let revert_task = tokio::spawn(async move {
+        dispatch_rpc(
+            &revert_state,
+            2,
+            RpcMethod::ThreadRevert,
+            serde_json::to_value(ThreadRevertParams {
+                command_id: CommandId::new("cmd_rvl_rev").unwrap(),
+                thread_id: thr_a_id,
+                target_turn_id: turn1,
+                restore_files: true,
+            })
+            .unwrap(),
+        )
+        .await
+    });
+
+    // Wait until revert is parked inside the unlocked filesystem restore phase.
+    let enter = Arc::clone(&barrier);
+    tokio::task::spawn_blocking(move || {
+        enter.wait();
+    })
+    .await?;
+
+    // Unrelated RPCs and sends on Workspace B MUST complete while revert is parked.
+    let _projects = dispatch_rpc(&state, 3, RpcMethod::ProjectList, serde_json::json!({}))
+        .await
+        .map_err(|err| err.message)?;
+    let _sent_b = dispatch_rpc(
+        &state,
+        3,
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_rvl_sb")?,
+            thread_id: thr_b.thread.id.clone(),
+            prompt: "Concurrent on repo B".to_owned(),
+            delivery_mode: None,
+            interaction_mode: None,
+            harness: None,
+            model: None,
+            review_comment_ids: None,
+        })?,
+    )
+    .await
+    .map_err(|err| err.message)?;
+
+    // Send on the SAME reverting workspace MUST fail closed with Conflict.
+    let conflict = dispatch_rpc(
+        &state,
+        3,
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_rvl_sa_conflict")?,
+            thread_id: thr_a.thread.id.clone(),
+            prompt: "Should conflict".to_owned(),
+            delivery_mode: None,
+            interaction_mode: None,
+            harness: None,
+            model: None,
+            review_comment_ids: None,
+        })?,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.code, RpcErrorCode::Conflict);
+
+    // Release revert and assert it finishes cleanly.
+    tokio::task::spawn_blocking(move || {
+        barrier.wait();
+    })
+    .await?;
+    let revert_res = revert_task.await?;
+    assert!(revert_res.is_ok(), "revert failed: {revert_res:?}");
+
+    server.shutdown().await;
+    Ok(())
+}
