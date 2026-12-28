@@ -119,6 +119,7 @@ jobs:
             exit 1
           fi
           python3 scripts/names-guard
+          python3 scripts/check_review_test_names.py --root . --baseline scripts/review-test-names.baseline
           unformatted="$(gofmt -l .)"
           if [[ -n "${unformatted}" ]]; then
             echo "ERROR: unformatted Go files:" >&2
