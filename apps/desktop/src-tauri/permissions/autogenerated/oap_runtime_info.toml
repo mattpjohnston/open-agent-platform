@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-oap-runtime-info"
+description = "Enables the oap_runtime_info command without any pre-configured scope."
+commands.allow = ["oap_runtime_info"]
+
+[[permission]]
+identifier = "deny-oap-runtime-info"
+description = "Denies the oap_runtime_info command without any pre-configured scope."
+commands.deny = ["oap_runtime_info"]

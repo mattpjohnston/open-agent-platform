@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-oap-confirm-quit"
+description = "Enables the oap_confirm_quit command without any pre-configured scope."
+commands.allow = ["oap_confirm_quit"]
+
+[[permission]]
+identifier = "deny-oap-confirm-quit"
+description = "Denies the oap_confirm_quit command without any pre-configured scope."
+commands.deny = ["oap_confirm_quit"]
