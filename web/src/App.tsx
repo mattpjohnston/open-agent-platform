@@ -178,6 +178,7 @@ function subscribeMediaQuery(
 export function App(props: AppProps) {
   let authCheckInFlight = false;
   let pendingDeepLinkThreadId: ThreadId | null = null;
+  let pendingDeepLinkComposeText: string | null = null;
   let handleHandshakeFailure: () => void = () => undefined;
 
   const deps = untrack(() =>
@@ -235,6 +236,7 @@ export function App(props: AppProps) {
   const [tauriConnectBusy, setTauriConnectBusy] = createSignal(false);
   const [tauriConnectError, setTauriConnectError] = createSignal<string | null>(null);
   const [tauriRemoteHostUrl, setTauriRemoteHostUrl] = createSignal("");
+  const [desktopStartupNote, setDesktopStartupNote] = createSignal<string | null>(null);
   const [quitGuardActiveRuns, setQuitGuardActiveRuns] = createSignal<number | null>(null);
   const [themeOverride, setThemeOverride] = createSignal<ThemeMode | null>(
     detectExplicitThemeAttr(),
@@ -495,9 +497,29 @@ export function App(props: AppProps) {
   const activeRunsCount = createMemo(
     () =>
       store.state.threads.filter(
-        (t) => !t.archived && (t.status === "working" || t.status === "preparing"),
+        (t) =>
+          !t.archived &&
+          (t.status === "working" ||
+            t.status === "preparing" ||
+            t.status === "waiting" ||
+            t.status === "approval" ||
+            t.status === "input"),
       ).length,
   );
+
+  const applyDeepLinkCompose = (threadId: ThreadId, text: string): void => {
+    const existing = drafts.get(threadId).text;
+    if (existing.trim().length > 0) {
+      drafts.patch(threadId, { text: `${existing.trimEnd()}\n\n${text}` }, true);
+      store.setThreadNotice(threadId, {
+        kind: "info",
+        text: "Appended deep-link text to your unsent draft.",
+      });
+    } else {
+      drafts.patch(threadId, { text }, true);
+    }
+    setMobileTab("thread");
+  };
 
   const updateComments = (updater: (prev: CommentChipMap) => CommentChipMap): void => {
     setCommentsByThread((prev) => {
@@ -786,15 +808,26 @@ export function App(props: AppProps) {
     },
   );
 
-  // Resolve deferred deep-link thread selection once snapshot hydrates that thread.
+  // Resolve deferred deep-link thread selection & compose prefill once snapshot hydrates.
   createEffect(
-    () => store.state.threads.length,
-    () => {
-      if (pendingDeepLinkThreadId && store.getThread(pendingDeepLinkThreadId)) {
-        const target = pendingDeepLinkThreadId;
-        pendingDeepLinkThreadId = null;
-        untrack(() => actions.selectThread(target));
-      }
+    () => ({ count: store.state.threads.length, tid: selectedThreadId() }),
+    ({ tid }) => {
+      untrack(() => {
+        if (pendingDeepLinkThreadId && store.getThread(pendingDeepLinkThreadId)) {
+          const target = pendingDeepLinkThreadId;
+          pendingDeepLinkThreadId = null;
+          actions.selectThread(target);
+          return;
+        }
+        if (pendingDeepLinkComposeText !== null) {
+          const target = tid ?? store.state.threads.find((t) => !t.archived)?.id;
+          if (target) {
+            const text = pendingDeepLinkComposeText;
+            pendingDeepLinkComposeText = null;
+            applyDeepLinkCompose(target, text);
+          }
+        }
+      });
     },
   );
 
@@ -881,6 +914,9 @@ export function App(props: AppProps) {
         if (info.remote_host) {
           setTauriRemoteHostUrl(info.remote_host);
         }
+        if (info.startup_note && !info.server_url && info.mode !== "mobile_remote") {
+          setDesktopStartupNote(info.startup_note);
+        }
         if (info.mode === "mobile_remote" && isBundledAssetOrigin()) {
           setTauriConnectOpen(true);
         }
@@ -911,8 +947,9 @@ export function App(props: AppProps) {
         } else if (payload.kind === "prefill_compose") {
           const tid = untrack(selectedThreadId) ?? store.state.threads.find((t) => !t.archived)?.id;
           if (tid) {
-            drafts.patch(tid, { text: payload.text }, true);
-            setMobileTab("thread");
+            applyDeepLinkCompose(tid, payload.text);
+          } else {
+            pendingDeepLinkComposeText = payload.text;
           }
         }
       }).then((fn) => {
@@ -1132,6 +1169,21 @@ export function App(props: AppProps) {
         )}
       </Show>
 
+      <Show when={desktopStartupNote()}>
+        {(note) => (
+          <div class="redirect-notice" role="alert" data-testid="desktop-startup-note">
+            <span>{note()}</span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              onClick={() => setDesktopStartupNote(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </Show>
+
       <div class="cockpit-body">
         <main
           class={[
@@ -1147,12 +1199,23 @@ export function App(props: AppProps) {
           <Show
             when={hasProjects()}
             fallback={
-              <OnboardingEmptyState
-                connectionState={store.state.connectionState}
-                busy={registeringProject()}
-                error={registerError()}
-                onRegisterProject={handleRegisterProject}
-              />
+              <Show
+                when={store.state.snapshotVersion > 0}
+                fallback={
+                  <section class="onboarding-shell" aria-label="Loading workspace">
+                    <div class="onboarding-card" role="status" data-testid="workspace-loading">
+                      <p class="onboarding-lead">Loading workspace…</p>
+                    </div>
+                  </section>
+                }
+              >
+                <OnboardingEmptyState
+                  connectionState={store.state.connectionState}
+                  busy={registeringProject()}
+                  error={registerError()}
+                  onRegisterProject={handleRegisterProject}
+                />
+              </Show>
             }
           >
             <WorkspaceRail

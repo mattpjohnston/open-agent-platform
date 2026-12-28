@@ -194,4 +194,21 @@ describe("stylesheet layout contracts", () => {
       ),
     ).toContain("flex-wrap: nowrap;");
   });
+
+  it("scrolls short onboarding screens cleanly and compacts vertical-fold composer controls (R2)", () => {
+    const onboardingShell = declarationsFor(APP, ".onboarding-shell");
+    expect(onboardingShell).toContain("align-items: flex-start;");
+    expect(onboardingShell).toContain("overflow-y: auto;");
+    expect(declarationsFor(APP, ".onboarding-card")).toContain("margin: auto;");
+
+    expect(
+      declarationsFor(APP, ".composer-shell", "@media (vertical-viewport-segments: 2)"),
+    ).toContain("overflow-y: auto;");
+    expect(
+      declarationsFor(APP, ".thread-pane", "@media (vertical-viewport-segments: 2)"),
+    ).toContain("overflow-y: auto;");
+    expect(
+      declarationsFor(THREAD, ".workflow-chips", "@media (vertical-viewport-segments: 2)"),
+    ).toContain("flex-wrap: nowrap;");
+  });
 });

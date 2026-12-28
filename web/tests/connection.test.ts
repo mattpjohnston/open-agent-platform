@@ -713,4 +713,36 @@ describe("OapConnection runtime supervisor", () => {
 
     conn.dispose();
   });
+
+  it("sends subscribe before firing connected state callbacks on cold start (R2)", () => {
+    const sockets: FakeWebSocket[] = [];
+    const order: string[] = [];
+
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onStateChange: (state) => {
+        if (state === "connected") {
+          const sentTypes = sockets[0]?.sent.map((frame) => frame.type) ?? [];
+          order.push(`state:connected:${sentTypes.join(",")}`);
+        }
+      },
+      onConnected: () => {
+        const sentTypes = sockets[0]?.sent.map((frame) => frame.type) ?? [];
+        order.push(`onConnected:${sentTypes.join(",")}`);
+      },
+    });
+
+    conn.connect();
+    const ws = sockets[0]!;
+    ws.emitOpen();
+    ws.emitServerFrame(makeConnected("log_cold", 3));
+
+    expect(order).toEqual(["state:connected:subscribe", "onConnected:subscribe"]);
+    conn.dispose();
+  });
 });

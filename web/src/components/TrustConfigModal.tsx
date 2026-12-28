@@ -25,6 +25,15 @@ function formatGrantedAt(timestampMs: number | undefined): string {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
 }
 
+function isTrustStatusTruncated(status: WorkspaceTrustStatusResult | null): boolean {
+  if (!status || typeof status !== "object") {
+    return false;
+  }
+  return (
+    (status as WorkspaceTrustStatusResult & { readonly truncated?: boolean }).truncated === true
+  );
+}
+
 export function TrustConfigModal(props: TrustConfigModalProps) {
   let dialogEl: HTMLDivElement | undefined;
   let closeBtnEl: HTMLButtonElement | undefined;
@@ -81,11 +90,14 @@ export function TrustConfigModal(props: TrustConfigModalProps) {
     }
   };
 
+  const truncated = () => isTrustStatusTruncated(props.status);
+
   const canGrant = () =>
     Boolean(
       props.workspaceId &&
       props.status &&
       !props.status.trusted &&
+      !truncated() &&
       props.status.config_digest.length > 0 &&
       !props.busy &&
       !props.loading,
@@ -117,9 +129,16 @@ export function TrustConfigModal(props: TrustConfigModalProps) {
               <h2 class="pane-title">Repository config trust</h2>
               <Show when={props.status}>
                 {(st) => (
-                  <span class={["badge", st().trusted ? "badge-ok" : "badge-warn"]}>
-                    {st().trusted ? "Trusted" : "Untrusted"}
-                  </span>
+                  <>
+                    <span class={["badge", st().trusted ? "badge-ok" : "badge-warn"]}>
+                      {st().trusted ? "Trusted" : "Untrusted"}
+                    </span>
+                    <Show when={truncated()}>
+                      <span class="badge badge-danger" data-testid="trust-config-truncated-badge">
+                        Incomplete
+                      </span>
+                    </Show>
+                  </>
                 )}
               </Show>
             </div>
@@ -142,6 +161,14 @@ export function TrustConfigModal(props: TrustConfigModalProps) {
               granting trust. Trust is bound to the exact SHA-256 digest below and revokes
               automatically if any config changes.
             </p>
+
+            <Show when={truncated()}>
+              <div class="onboarding-error" role="alert" data-testid="trust-config-truncated">
+                Config scan exceeded the 4,096-entry / 16 MiB verification cap and cannot be trusted
+                safely. Remove oversized files or directories (such as{" "}
+                <span class="mono">node_modules</span>) inside repo config paths and re-inspect.
+              </div>
+            </Show>
 
             <Show when={props.error}>
               {(err) => (
