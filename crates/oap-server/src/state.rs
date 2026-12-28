@@ -14,7 +14,6 @@ use oap_domain::{
     WorkspaceId,
 };
 use oap_harness::{HarnessRegistry, HarnessSession};
-use oap_pair::OapPairingService;
 use oap_pty::{CommandOutputHub, PtyManager};
 use oap_store::{
     CommandReceiptStatus, CommitOutcome, CommitRequest, EventSink, SqliteEventStore, StoreError,
@@ -77,8 +76,6 @@ pub struct AppState {
     pub thread_canaries: Mutex<HashMap<ThreadId, String>>,
     /// Optional per-thread execution priority override (defaults to [`PriorityClass::Craft`]).
     pub thread_priorities: Mutex<HashMap<ThreadId, PriorityClass>>,
-    /// Optional in-process post-quantum pairing service (`oap-pair`).
-    pub pairing: Option<Mutex<OapPairingService>>,
     /// Linear-time secret scanner and canary guard.
     pub secret_backstop: SecretBackstop,
     /// High-priority wakeup signal for the `Cancel` outbox lane.
@@ -142,16 +139,6 @@ impl AppState {
         };
         let event_log_id = store.event_log_id().clone();
 
-        let pairing = if let Some(ref state_dir) = config.pair_state_dir {
-            let service = match config.pair_policy_path.as_deref() {
-                Some(policy_path) => OapPairingService::open(state_dir, Some(policy_path))?,
-                None => OapPairingService::open_with_default_policy(state_dir)?,
-            };
-            Some(Mutex::new(service))
-        } else {
-            None
-        };
-
         let harnesses = Arc::new(config.harness_registry.clone().unwrap_or_else(|| {
             HarnessRegistry::with_mock_config(config.mock_harness_config.clone())
         }));
@@ -171,7 +158,6 @@ impl AppState {
             active_sessions: Mutex::new(HashMap::new()),
             thread_canaries: Mutex::new(HashMap::new()),
             thread_priorities: Mutex::new(HashMap::new()),
-            pairing,
             secret_backstop: SecretBackstop::new(),
             cancel_notify: Arc::new(Notify::new()),
             provider_notify: Arc::new(Notify::new()),

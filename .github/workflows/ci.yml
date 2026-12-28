@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check repository hygiene (no .mcp.json or pair-transport paths)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mcp_files="$(find . -path './.git' -prune -o -name '.mcp.json' -print)"
+          if [[ -n "${mcp_files}" ]]; then
+            echo "ERROR: banned .mcp.json file(s) found:" >&2
+            echo "${mcp_files}" >&2
+            exit 1
+          fi
+          if grep -En 'pair-transport' Cargo.toml Cargo.lock; then
+            echo "ERROR: default workspace must not reference sibling pair-transport path" >&2
+            exit 1
+          fi
+
+      - name: Ensure rustfmt and clippy components are installed
+        shell: bash
+        run: rustup component add rustfmt clippy
+
+      - name: Cache Cargo registry, git, and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install pinned Z3 theorem prover
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+          curl -fsSL -o "${tmpdir}/z3.zip" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-x64-glibc-2.43.zip"
+          echo "fad139a681b8cbf5bb3a26e910238235b4a7a6e4dff592e76dc15321f128740e  ${tmpdir}/z3.zip" | sha256sum -c -
+          mkdir -p "${HOME}/.local/bin"
+          unzip -q -j "${tmpdir}/z3.zip" '*/bin/z3' -d "${HOME}/.local/bin"
+          chmod +x "${HOME}/.local/bin/z3"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/z3" --version
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 12.30.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        shell: bash
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Run 7-gate OAP v2 verification suite
+        env:
+          CARGO_BUILD_JOBS: 4
+        shell: bash
+        run: ./scripts/check

@@ -1,5 +1,7 @@
 # OAP v2 — Master Feature & Engineering-Pattern Audit Matrix
 
+> **ARCHIVED HISTORICAL RESEARCH REFERENCE (2026-12-28):** Superseded as a roadmap and execution checklist by [FIRST-PRINCIPLES-ROADMAP-SPIKE.md](FIRST-PRINCIPLES-ROADMAP-SPIKE.md). Retained strictly for historical primary-source evidence and engineering pattern lookups.
+
 > **DOCUMENT CLASSIFICATION: INTERNAL ENGINEERING AUDIT & DESIGN REFERENCE**
 > This document is an internal engineering audit for the OAP v2 (`Rust + Solid 2.0 + Tauri 2`) reboot. It is **not** public user-facing copy or marketing documentation. It mines primary-source dossiers, live `pingdotgg/t3code` commits/docs, installed macOS native app bundles, and existing OAP specs so zero desired features, subtle engineering invariants, or deliberate refusals are lost during the v2 rebuild.
 

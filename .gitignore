@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target/
+/crates/oap-pair/Cargo.lock
+/crates/oap-pair/target/
 
 # Web dependencies and build outputs
 web/node_modules/

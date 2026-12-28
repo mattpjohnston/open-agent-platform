@@ -3,7 +3,7 @@
 - **Status:** Normative architecture specification for OAP v2 (Rust + Solid 2.0)
 - **Related specs:** [PROTOCOL.md](PROTOCOL.md), [SECURITY.md](SECURITY.md)
 
-Open Agent Platform v2 (`oap`) is a local-first, event-sourced Rust workspace paired with a zero-framework Solid 2.0 coding cockpit and an optional thin Tauri 2 desktop shell. It unifies interactive coding sessions, multi-worktree execution, BYO CLI/ACP harnesses, interactive terminals, and post-quantum remote pairing under a single clean model: **`Project → Workspace → Thread → Turn`**.
+Open Agent Platform v2 (`oap`) is a local-first, event-sourced Rust workspace paired with a zero-framework Solid 2.0 coding cockpit and an optional thin Tauri 2 desktop & mobile shell (`macOS`, `Windows`, `Linux`, `iOS`, `Android`). It unifies interactive coding sessions, multi-worktree execution, BYO CLI/ACP harnesses, interactive terminals, and (in Stage 3) post-quantum remote pairing under a single clean model: **`Project → Workspace → Thread → Turn`**.
 
 ---
 
@@ -18,15 +18,17 @@ The Rust core is a single Cargo workspace using Rust Edition 2024 and Cargo depe
 resolver = "3"
 members = [
     "crates/oap-domain",
+    "crates/oap-guidance",
     "crates/oap-protocol",
     "crates/oap-store",
-    "crates/oap-pair",
     "crates/oap-worktree",
     "crates/oap-pty",
     "crates/oap-harness",
     "crates/oap-server",
+    "crates/oap-tui",
     "crates/oap-cli",
 ]
+exclude = ["crates/oap-pair"]
 
 [workspace.package]
 version = "2.0.0-alpha.1"
@@ -60,38 +62,42 @@ Every crate inherits `[lints] workspace = true`. Production code has zero `unsaf
 ```mermaid
 flowchart TD
     domain["crates/oap-domain (pure, zero-I/O, sync)"]
+    guidance["crates/oap-guidance (AGENTS/SKILL/MCP discovery)"]
     protocol["crates/oap-protocol (serde + ts-rs)"]
     store["crates/oap-store (rusqlite WAL + FTS5)"]
-    pair["crates/oap-pair (in-process pair-core + iroh PQ)"]
     worktree["crates/oap-worktree (Git + WorkspaceRuntime)"]
     pty["crates/oap-pty (portable-pty + CommandOutputHub)"]
-    harness["crates/oap-harness (BYO CLI/ACP + Mock)"]
+    harness["crates/oap-harness (BYO CLI/ACP + Mock; native quarantined)"]
     server["crates/oap-server (Axum + Orchestrator + EffectWorker)"]
+    tui["crates/oap-tui (frozen Ratatui SSH client)"]
     cli["crates/oap-cli (clap single binary)"]
-    paircore["pair-transport/crates/pair-core"]
+    pair["crates/oap-pair (excluded until Stage 3)"]
 
+    guidance --> domain
     protocol --> domain
     store --> domain
     worktree --> domain
     pty --> domain
     harness --> domain
-    pair --> domain
-    pair --> paircore
+    pair -. "Stage 3" .-> domain
     server --> domain
+    server --> guidance
     server --> protocol
     server --> store
-    server --> pair
     server --> worktree
     server --> pty
     server --> harness
+    tui --> protocol
     cli --> server
-    cli --> pair
+    cli --> guidance
+    cli --> tui
+    cli --> store
     cli --> domain
 ```
 
 **Hard boundary rules:**
 - `crates/oap-domain` depends on **zero I/O crates, zero database drivers, zero HTTP/WebSocket libraries, and zero async runtimes** (`tokio` is forbidden in `oap-domain`).
-- Leaf adapter crates (`oap-store`, `oap-worktree`, `oap-pty`, `oap-harness`, `oap-pair`) depend on `oap-domain` and **never** import each other. Wiring lives exclusively in `oap-server` and `oap-cli`.
+- Leaf adapter crates (`oap-guidance`, `oap-store`, `oap-worktree`, `oap-pty`, `oap-harness`) depend on `oap-domain` and **never** import each other. Wiring lives exclusively in `oap-server` and `oap-cli`. `crates/oap-pair` is excluded from the default workspace until Stage 3 (`pair-core` publish/vendor), and `crates/oap-tools` has been deleted.
 - All wire schemas live once in `crates/oap-protocol`, which generates `web/src/generated/` via `ts-rs`.
 
 ---
@@ -147,9 +153,10 @@ Owns every core value type, state machine, and decision rule with zero I/O:
   7. Updates FTS5 virtual index (`thread_fts`) for instant full-text and file-path search (`find_session` / `read_session`).
 - **Bounded replay window & step retention:** `events` retains a configurable replay tail (`min_retained_seq` tracked in `meta`); projections remain authoritative so `subscribe` gap recovery falls back cleanly to `snapshot` whenever `last_seq < min_retained_seq - 1` or `event_log_id` mismatches. Noisy live shell stdout never enters SQLite.
 
-### 2.4 `crates/oap-pair` — In-Process Post-Quantum Pairing (`pair-core`)
+### 2.4 `crates/oap-pair` — Post-Quantum Pairing (Excluded Until Stage 3)
 
-- Links `pair-core` **directly in-process** — completely eliminating the legacy Go-era `oap-net-pair` sidecar binary and Unix-socket IPC hop:
+- **Stage 1 status:** Excluded from the default Cargo workspace (`exclude = ["crates/oap-pair"]`) because Cargo resolves *all* `[dependencies]` path entries even when gated behind an off-by-default optional feature. This keeps clean clones and GitHub Actions CI building without the sibling `../../../../pair-transport` checkout. Stage 1 remote access currently uses Tailscale or LAN with `--token` bearer auth (with `HttpOnly` cookie auth planned in Wave 3c); `oap pair` reports `deferred_stage3` honestly.
+- **Stage 3 activation:** Once `pair-core` is published or vendored, `oap-pair` re-enters the workspace, linking `pair-core` directly in-process — eliminating any Go-era sidecar binary or local socket hop:
   ```toml
   # Workspace development path (sibling checkout):
   pair-core = { path = "../../../../pair-transport/crates/pair-core" }
@@ -220,16 +227,16 @@ Owns every core value type, state machine, and decision rule with zero I/O:
     2. **`provider_turn` lane:** Harness spawn, turn execution, steering, approval resolution forwarding. Effects bound to a dead process after server restart are retired cleanly on recovery rather than replayed blindly.
     3. **`checkpoint_diff` lane:** Post-turn hidden-ref checkpoint capture, `--diff-merges=remerge` turn diff computation, `git.commit`, `git.open_pr`, and settlement cleanup. Provider turn completion commits before checkpoint capture so late diff work never inflates provider duration, while new turns/steers line up behind the thread's pending checkpoint barrier.
 - **Server-owned settlement:** Background timer evaluates inactivity settlement and merged-PR settlement server-side (even with zero clients connected), honoring guards (`pinned`, pending approval, active turn, or active PTY subprocess).
-- **Security enforcement:** Wraps harness/tool outputs in linear-time `SecretBackstop` + honey-token canary scanning before persistence or broadcast, and runs the embedded `oap-pair` PQ QUIC listener in-process.
+- **Security enforcement:** Wraps harness/tool outputs in linear-time `SecretBackstop` + honey-token canary scanning before persistence or broadcast. In-process `oap-pair` PQ QUIC pairing is excluded until Stage 3.
 
 ### 2.9 `crates/oap-cli` — Single Static CLI (`clap`)
 
 Single binary exposing human-friendly and `--json` scriptable subcommands:
 
 - `oap up [path]` — zero-config daily driver: registers directory + `local_dir` workspace, launches `oap-server` on loopback (`127.0.0.1`), and opens the Solid 2.0 cockpit.
-- `oap server` — runs the HTTP/WS + in-process `oap-pair` daemon (enforcing mandatory auth on non-loopback binds).
-- `oap pair` — `invite` (compact `pair-invite/1:` + TTY-width-checked ANSI QR + `#fragment` PWA URL), `confirm` (local-only 6-digit SAS verification), `peers`, `revoke`.
-- `oap doctor` — checks Rust/Git/SQLite/harness binaries, `.mcp.json` workspace hygiene, `device-policy.jsonc` posture, and strict PQ provider verification (`--json`).
+- `oap server` — runs the HTTP/WS daemon (enforcing mandatory `--token` bearer auth on non-loopback binds).
+- `oap pair` — reports `deferred_stage3` status in Stage 1 and rejects `invite`, `peers`, and `revoke` until `oap-pair` re-enters the workspace in Stage 3.
+- `oap doctor` — checks Git, SQLite WAL/FTS5, installed agent CLIs, and `.mcp.json` workspace hygiene (`pq_pairing` is reported as `skipped_deferred_stage3` with `ok: null`, excluded from aggregate health) (`--json`).
 
 ### 2.10 `web/` — Solid 2.0 + Vite 8 Cockpit
 
@@ -240,14 +247,15 @@ Single binary exposing human-friendly and `--json` scriptable subcommands:
   - `web/src/runtime/` — `connection.ts` (`connected` handshake gate, `10 ms` coalesced micro-batching via Solid 2.0 single-microtask batching / `flush()`, `45 s` stall watchdog, `20 s` `visibilitychange`/`online` foreground resync, `(seq, event_log_id)` dual cursor, zero mutation auto-replay), `store.ts` (fine-grained Solid store + O(1) ID `Map` indexes + 13-state `ThreadStatus` precedence + seen-failure settling + `shouldRecedeThreadListRow` + `approval.resolved` cross-client dismissal), `drafts.ts` (per-thread `localStorage` drafts with 3-way cross-tab merge and `composerDraftClearedKeys` guard), `snoozeClock.ts` (exact-deadline coalesced wake timer).
   - `web/src/components/` — focused components (`WorkspaceRail`, `ThreadView`, `DiffPane`, `PtyDrawer`, `CommandPalette`, each `< 300` LOC).
 
-### 2.11 `apps/desktop/` — Thin Tauri 2 Shell Contract
+### 2.11 `apps/desktop/` — Unified Thin Tauri 2 Desktop & Mobile Shell Contract
 
-Isolated thin wrapper (`~400 LOC` Rust, `< 40 MB` memory/footprint budget) using the OS native WebView — zero bundled Chromium/Electron:
+Isolated thin wrapper (`~400 LOC` Rust, `< 40 MB` desktop memory/footprint budget) using OS native WebViews — zero bundled Chromium/Electron — targeting **both Desktop (`macOS`, `Windows`, `Linux`) and Native Mobile (`iOS`, `Android` covering phones, tablets, foldables, and iPhone Duo)**:
 
-- **Shared daemon attach:** Connects to an already-running local `oap server` when present, or spawns `oap` as a managed loopback sidecar authenticated with an ephemeral `getrandom` bearer token held strictly in memory.
-- **Native macOS App Menu & OS integration:** Standard macOS menu bar, Dock badge / system tray count bound to pending `Needs Attention` approvals, and clickable native OS notifications focusing the exact thread/approval.
+- **Desktop shared daemon attach:** Connects to an already-running local `oap server` when present, or spawns `oap` as a managed loopback sidecar authenticated with an ephemeral `getrandom` bearer token held strictly in memory.
+- **Native Mobile targets (`tauri ios` / `tauri android`):** Wraps the exact same Solid 2.0 cockpit with adaptive 1/2/3-pane layouts and CSS Viewport Segments (`@media (horizontal-viewport-segments: 2)`, `env(viewport-segment-*)`) so phones, tablets, foldables, and iPhone Duo render hinge-aware panes with zero interactive controls crossing the fold. Connects as a thin client over Tailscale/LAN cookie auth in Stage 1 and PQ `oap-pair` E2EE relay + native APNs/FCM push in Stage 3, flushing state on background/resume transitions.
+- **Native OS integration:** Standard macOS menu bar, Dock badge / system tray count bound to pending `Needs Attention` approvals, and clickable native OS notifications focusing the exact thread/approval.
 - **`oap://` deep links:** Opens a thread or prefills a new composer draft without auto-executing mutations or bypassing approvals.
-- **Window & power lifecycle:** Persists window geometry in `window-state.json`, enables `powerSaveBlocker` only while active turns are running, and enforces an **Active-Run Quit Guard** prompting confirmation before quitting while turns or active PTY subprocesses are running.
+- **Window & power lifecycle:** Persists desktop window geometry in `window-state.json`, enables `powerSaveBlocker` only while active turns are running, and enforces an **Active-Run Quit Guard** prompting confirmation before quitting while turns or active PTY subprocesses are running.
 
 ---
 
@@ -257,11 +265,11 @@ Legacy OAP v1 maintained two parallel execution aggregates (`runs` and `craft_se
 
 Every interactive coding session, background chore, `Task` subagent (`parent_thread_id`), and benchmark replay is a **`Thread`** inside a **`Workspace`** inside a **`Project`**, differing only by orthogonal value properties (`PriorityClass`, `TrustMode`, `WorkspaceKind`, `HarnessKind`).
 
-| Layer | Phase 1 — Day-1 Daily Driver | Phase 2 — Deep Agent Craft | Phase 3 — Vault & Sovereign Fleet |
-| --- | --- | --- | --- |
-| **Domain & Store** | `Project → Workspace → Thread → Turn`, atomic `EventSink`, `context_edits`, `command_receipts`, 13-state triage, `Craft > Chore` | FTS5 `find_session`/`read_session` v2, `OAP-Session-ID` trailers, editable `/handoff`, Smart Snooze Until Needed, CAS Artifacts | Team Spaces, RBAC, signed org policy locks, SIEM audit export, optional PostgreSQL HA backend behind `EventSink` trait |
-| **WorkspaceRuntime** | `LocalDir`, `GitWorktree`, hidden checkpoint refs, `--diff-merges=remerge` turn diffs, commit/PR | Byte-equal host-verified `Restack`, `.oap/services.yaml` Preview Portals + feedback widget | `ContainerSandbox` (`--network none` Podman/Docker + `oap-execd` + host UDS proxy), `CloudOrb` (`spawn\|pause\|delete`, `.oap/setup` vs `.oap/resume`) |
-| **Harness** | `MockHarness` + Tier-1 BYO (`claude`, `codex`, `pi`, `acp`: `opencode`, `agy`, `copilot`, `freehand`) | Pure-Rust `--harness native` (Host-Brain / Sandbox-Hands, `frontier`/`assisted` profiles, `Task` subagents, `view_media`, deferred `oap-lsp`), progressive `AGENTS.md`/`SKILL.md`, `.agents/checks/*.md`, `oap.toolbox.v1`, `oap-mcp batch` | Starlark `execpolicy`, role routing with optional read-only Pace/Cede/Baro/Latis/ProofRig plugins, clean-room `oap bench` |
-| **Transport & Clients** | Axum HTTP/WS single-encode fan-out, in-process `oap-pair` PQ QUIC, Solid 2.0 cockpit & mobile PWA, thin Tauri 2 shell | Blue-dot smart diff ordering, inline diff comment relocation, clickable Mermaid & sandboxed HTML prototypes, Quick Actions | Outbound-only zero-port `oap worker` fleets, optional zero-source-code hosted signaling/directory convenience plane |
+| Layer | Stage 1 — Full T3 Replacement (Wave 3) | Stage 2 — Research-Backed Native Harness & Gateway | Stage 3 — Beat Pi Roam (Fleet, Browser, PQ Pair & Push) | Stage 4 — Orbs & Enterprise Cloud |
+| --- | --- | --- | --- | --- |
+| **Domain & Store** | `Project → Workspace → Thread → Turn`, atomic `EventSink`, `context_edits`, `command_receipts`, persisted `(harness_id, native_session_id)`, digest-keyed trust grants, 13-state triage | Durable `tool_intent` (`Safe`/`Unsafe`), `restartLimit = 5`, `"outcome uncertain"` state, cache usage accounting | Separate bot identity, execution attempt & workspace lease lifetimes; `Pause Pi` quarantine | Persist `PriorityClass` (`Craft > Chore`), Team Spaces, `CallerContext` RBAC, scoped replay cursors, SIEM audit |
+| **WorkspaceRuntime** | `LocalDir`, `GitWorktree`, hidden checkpoint refs, `--diff-merges=remerge` turn diffs, commit/PR, fork/revert | Optional `Restack` & `session.import` (attach-by-CLI-ID) wired in Wave 4 | Isolated shared browser takeover (fresh per-workspace profile, default-deny egress) | Remote `WorkspaceRuntime`, `ContainerSandbox` (rootless Podman/Docker `--network none`), `CloudOrb` (`spawn\|pause\|delete`, `< 10s` warm resume) |
+| **Harness** | `MockHarness` + stock BYO (`claude`, `codex`, `pi`, `acp`: `opencode`, `agy`, `copilot`) + custom ACP descriptors; `native/` quarantined out of defaults | Pure-Rust research-backed native harness (single loop + thin `ModelConfig`, zero `frontier`/`assisted` split), BYO keys + OpenRouter (fail-closed ZDR) | Lean named persistent bots + schedules, opt-in local CPU voice later; no unconfirmed JS plugins | Role routing, clean-room `oap bench`, checked cross-family automation |
+| **Transport & Clients** | Axum HTTP/WS (`HttpOnly` cookie auth, scoped fan-out), embedded `web/` + shell-only PWA, unified Tauri 2 desktop (`macOS`/`Windows`/`Linux`) + mobile (`iOS`/`Android`, phones/tablets/foldables/iPhone Duo), Tailscale/LAN | `Cmd+K` `session.find`, `session.read`, `guidance.inspect` (Wave 4); `oap-tui` frozen | In-process `oap-pair` PQ QUIC (`X25519MLKEM768`, `pair-core` published/vendored) + native APNs/FCM push | Outbound-only zero-port `oap worker` fleets, hosted Orbs / single-tenant VPC cells |
 
 Because every Phase 2 and Phase 3 capability implements existing Phase 1 traits (`WorkspaceRuntime`, `Harness`, `HarnessSession`, `EventSink`, `DomainEvent`) and flows over the single `PROTOCOL.md` WebSocket/QUIC contract, later phases add depth without schema rewrites or duplicate state models.

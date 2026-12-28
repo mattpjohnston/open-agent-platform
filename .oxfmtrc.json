@@ -1,0 +1,8 @@
+{
+  "ignorePatterns": ["web/dist/**", "web/node_modules/**", "web/src/generated/**", "target/**"],
+  "printWidth": 100,
+  "tabWidth": 2,
+  "useTabs": false,
+  "semi": true,
+  "singleQuote": false
+}

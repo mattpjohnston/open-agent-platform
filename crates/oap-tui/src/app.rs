@@ -41,7 +41,7 @@ pub struct HarnessProfile {
 }
 
 /// Ordered list of harness/model profiles cycled via `Ctrl+P`.
-pub const HARNESS_PROFILES: [HarnessProfile; 6] = [
+pub const HARNESS_PROFILES: [HarnessProfile; 5] = [
     HarnessProfile {
         harness: HarnessKind::Claude,
         model: Some("claude-sonnet"),
@@ -61,11 +61,6 @@ pub const HARNESS_PROFILES: [HarnessProfile; 6] = [
         harness: HarnessKind::Acp,
         model: None,
         label: "acp",
-    },
-    HarnessProfile {
-        harness: HarnessKind::Native,
-        model: None,
-        label: "native",
     },
     HarnessProfile {
         harness: HarnessKind::Mock,

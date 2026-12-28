@@ -1,19 +1,36 @@
+[workspace]
+
 [package]
 name = "oap-pair"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
+version = "2.0.0-alpha.1"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
 description = "In-process post-quantum remote pairing service wrapping pair-core"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
 
 [dependencies]
-oap-domain.workspace = true
+oap-domain = { path = "../oap-domain" }
 pair-core = { path = "../../../../pair-transport/crates/pair-core" }
-serde.workspace = true
-thiserror.workspace = true
+serde = { version = "1.0.219", features = ["derive"] }
+thiserror = "2.0"
 
 [dev-dependencies]
-tempfile.workspace = true
+tempfile = "3.27"

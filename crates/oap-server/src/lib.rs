@@ -55,9 +55,6 @@ pub enum ServerError {
     /// SQLite event store error.
     #[error("event store error: {0}")]
     Store(#[from] oap_store::StoreError),
-    /// In-process post-quantum pairing error.
-    #[error("pairing service error: {0}")]
-    Pair(#[from] oap_pair::PairError),
     /// Network or filesystem I/O error.
     #[error("server I/O error: {0}")]
     Io(#[from] std::io::Error),

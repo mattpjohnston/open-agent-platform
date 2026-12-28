@@ -17,7 +17,6 @@ getrandom.workspace = true
 oap-domain.workspace = true
 oap-guidance.workspace = true
 oap-harness.workspace = true
-oap-pair.workspace = true
 oap-protocol.workspace = true
 oap-pty.workspace = true
 oap-store.workspace = true

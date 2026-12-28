@@ -36,7 +36,9 @@ fn doctor_json_reports_version_git_sqlite_pq_and_harnesses() {
     assert_eq!(json["git"]["available"], true);
     assert_eq!(json["sqlite"]["ok"], true);
     assert_eq!(json["sqlite"]["foreign_keys"], true);
-    assert_eq!(json["pq_pairing"]["ok"], true);
+    assert!(json["pq_pairing"]["ok"].is_null());
+    assert_eq!(json["pq_pairing"]["enabled"], false);
+    assert_eq!(json["pq_pairing"]["status"], "skipped_deferred_stage3");
     assert_eq!(json["pq_pairing"]["cipher_group"], "X25519MLKEM768");
 
     let names: Vec<&str> = json["harnesses"]
@@ -92,15 +94,9 @@ fn doctor_json_detects_untrusted_workspace_mcp_configs_and_reports_adapter_hygie
 }
 
 #[test]
-fn pair_status_and_invite_use_in_process_oap_pair() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("oap.db");
-    let xdg_cfg = temp.path().join("xdg_config");
-    fs::create_dir_all(&xdg_cfg).unwrap();
-
+fn pair_reports_stage3_deferred_honestly() {
     let status_out = Command::new(oap_bin())
-        .env("XDG_CONFIG_HOME", &xdg_cfg)
-        .args(["pair", "--db", db_path.to_str().unwrap(), "--json"])
+        .args(["pair", "--json"])
         .output()
         .expect("oap pair status should run");
     assert!(
@@ -109,97 +105,23 @@ fn pair_status_and_invite_use_in_process_oap_pair() {
         String::from_utf8_lossy(&status_out.stderr)
     );
     let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
-    assert_eq!(status_json["pq_verified"], true);
+    assert_eq!(status_json["enabled"], false);
+    assert_eq!(status_json["status"], "deferred_stage3");
+    assert_eq!(status_json["pq_verified"], false);
     assert_eq!(status_json["cipher_group"], "X25519MLKEM768");
-    assert!(
-        status_json["endpoint_id"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-    );
 
     let invite_out = Command::new(oap_bin())
-        .env("XDG_CONFIG_HOME", &xdg_cfg)
-        .args([
-            "pair",
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-            "invite",
-            "--relay-url",
-            "https://relay.example.com",
-            "--pwa-url",
-            "https://app.example.com",
-        ])
+        .args(["pair", "invite", "--relay-url", "https://relay.example.com"])
         .output()
         .expect("oap pair invite should run");
     assert!(
-        invite_out.status.success(),
-        "oap pair invite failed: {}",
-        String::from_utf8_lossy(&invite_out.stderr)
+        !invite_out.status.success(),
+        "deferred pairing must reject invite"
     );
-    let invite_json: Value = serde_json::from_slice(&invite_out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&invite_out.stderr);
     assert!(
-        invite_json["encoded"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("pair-invite/1:"))
-    );
-    let frag_url = invite_json["fragment_url"].as_str().unwrap();
-    assert!(frag_url.starts_with("https://app.example.com"));
-    assert!(frag_url.contains('#'));
-    assert!(oap_pair::OapPairingService::decode_invite(frag_url).is_ok());
-}
-
-#[test]
-fn pair_rejects_disabled_and_malformed_device_policy_files() {
-    let temp = TempDir::new().unwrap();
-    let db_path = temp.path().join("oap.db");
-
-    // 1. Explicit `--policy-path` disabling remote pairing rejects `oap pair invite`.
-    let disabled_policy = temp.path().join("disabled-policy.jsonc");
-    fs::write(&disabled_policy, r#"{ "remote_pairing_enabled": false }"#).unwrap();
-    let disabled_out = Command::new(oap_bin())
-        .args([
-            "pair",
-            "--db",
-            db_path.to_str().unwrap(),
-            "--policy-path",
-            disabled_policy.to_str().unwrap(),
-            "invite",
-            "--relay-url",
-            "https://relay.example.com",
-        ])
-        .output()
-        .expect("oap pair should run");
-    assert!(
-        !disabled_out.status.success(),
-        "disabled policy must reject invite"
-    );
-
-    // 2. Malformed default `$XDG_CONFIG_HOME/oap/device-policy.jsonc` fails closed without `--policy-path`.
-    let xdg_cfg = temp.path().join("xdg_bad");
-    let oap_cfg_dir = xdg_cfg.join("oap");
-    fs::create_dir_all(&oap_cfg_dir).unwrap();
-    fs::write(
-        oap_cfg_dir.join("device-policy.jsonc"),
-        "{ malformed jsonc !!!",
-    )
-    .unwrap();
-
-    let bad_out = Command::new(oap_bin())
-        .env("XDG_CONFIG_HOME", &xdg_cfg)
-        .args([
-            "pair",
-            "--db",
-            db_path.to_str().unwrap(),
-            "invite",
-            "--relay-url",
-            "https://relay.example.com",
-        ])
-        .output()
-        .expect("oap pair should run");
-    assert!(
-        !bad_out.status.success(),
-        "malformed default device-policy.jsonc must fail closed and reject invite"
+        stderr.contains("Stage 3"),
+        "expected Stage 3 message in stderr, got: {stderr}"
     );
 }
 

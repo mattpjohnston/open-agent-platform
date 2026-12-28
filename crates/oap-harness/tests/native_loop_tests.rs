@@ -521,8 +521,15 @@ async fn unsafe_endpoints_are_refused_before_any_connection() {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_registry_offers_native_and_only_configuration_makes_it_available() {
-    let native = HarnessRegistry::default().get(HarnessKind::Native).unwrap();
+async fn the_registry_quarantines_native_and_only_opt_in_configuration_makes_it_available() {
+    assert!(matches!(
+        HarnessRegistry::default().get(HarnessKind::Native),
+        Err(HarnessError::Unavailable(_))
+    ));
+    let native = HarnessRegistry::default()
+        .with_native(NativeHarness::from_env())
+        .get(HarnessKind::Native)
+        .unwrap();
     assert_eq!(native.kind(), HarnessKind::Native);
     let promised = HarnessKind::Native.capabilities();
     assert_eq!(

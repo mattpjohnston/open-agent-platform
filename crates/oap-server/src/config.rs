@@ -32,10 +32,6 @@ pub struct ServerConfig {
     pub default_harness: HarnessKind,
     /// Bounded outbound queue depth per WebSocket client before dropping with code `4008`.
     pub per_client_queue_capacity: usize,
-    /// Optional directory for in-process `oap-pair` state.
-    pub pair_state_dir: Option<PathBuf>,
-    /// Optional path to `device-policy.jsonc`.
-    pub pair_policy_path: Option<PathBuf>,
     /// Optional timing config for `MockHarness`.
     pub mock_harness_config: MockHarnessConfig,
     /// Optional custom harness registry override (defaults to standard registry).
@@ -56,8 +52,6 @@ impl Default for ServerConfig {
             allowed_origins: Vec::new(),
             default_harness: HarnessKind::Mock,
             per_client_queue_capacity: DEFAULT_PER_CLIENT_QUEUE_CAPACITY,
-            pair_state_dir: None,
-            pair_policy_path: None,
             mock_harness_config: MockHarnessConfig::default(),
             harness_registry: None,
             session_trailer_enabled: true,

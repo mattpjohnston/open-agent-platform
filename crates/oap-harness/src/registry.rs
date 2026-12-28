@@ -13,7 +13,10 @@ use crate::native::NativeHarness;
 use crate::pi::PiHarness;
 use crate::traits::{Harness, HarnessError, HarnessProbe, probe_binary};
 
-/// Lookup registry for harness adapters (`mock`, `claude`, `codex`, `pi`, `acp`, `native`).
+/// Lookup registry for Stage 1 harness adapters (`mock`, `claude`, `codex`, `pi`, `acp`).
+///
+/// The Stage 2 `native` harness is quarantined and excluded from default registration; callers
+/// must opt in explicitly via [`HarnessRegistry::with_native`].
 #[derive(Debug, Clone)]
 pub struct HarnessRegistry {
     adapters: HashMap<HarnessKind, Arc<dyn Harness>>,
@@ -37,8 +40,14 @@ impl HarnessRegistry {
             HarnessKind::Acp,
             Arc::new(AcpHarness::new(AcpAgentVariant::OpenCode)),
         );
-        adapters.insert(HarnessKind::Native, Arc::new(NativeHarness::from_env()));
         Self { adapters }
+    }
+
+    /// Registers the quarantined Stage 2 [`NativeHarness`] (excluded from Stage 1 defaults).
+    #[must_use]
+    pub fn with_native(mut self, harness: NativeHarness) -> Self {
+        self.adapters.insert(HarnessKind::Native, Arc::new(harness));
+        self
     }
 
     /// Registers or replaces an adapter for `kind`.

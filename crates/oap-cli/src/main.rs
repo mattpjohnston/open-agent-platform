@@ -11,10 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use oap_domain::{CommandId, DomainCommand, HarnessKind, ProjectId, WorkspaceId};
-use oap_pair::{
-    CallerOrigin, CreateInviteRequest, EndpointId, GrantScope, OapPairingService,
-    strict_pq_provider, verify_strict_pq_provider,
-};
 use oap_server::state::{generate_prefixed_id, sha256_hex};
 use oap_server::{
     ForeignSessionFormat, ImportSessionRequest, OapServer, RestackGroup, RestackOptions,
@@ -46,9 +42,9 @@ enum Commands {
     Tui(TuiArgs),
     /// Export a thread's durable transcript and turns as redacted Markdown or JSON.
     Export(ExportArgs),
-    /// Manage in-process post-quantum remote pairing (`X25519MLKEM768`).
+    /// Post-quantum remote pairing status (scheduled for Stage 3).
     Pair(PairArgs),
-    /// Check Rust binary, Git, installed agent CLIs, SQLite WAL/FTS5, and PQ pairing health.
+    /// Check Rust binary, Git, installed agent CLIs, and SQLite WAL/FTS5 health (PQ pairing skipped until Stage 3).
     Doctor(DoctorArgs),
     /// Inspect discovered `AGENTS.md` guidance, `SKILL.md` index, and `.mcp.json` policy.
     Inspect(InspectArgs),
@@ -292,25 +288,15 @@ enum ScopeArg {
     Worker,
 }
 
-impl From<ScopeArg> for GrantScope {
-    fn from(value: ScopeArg) -> Self {
-        match value {
-            ScopeArg::Viewer => Self::OapViewer,
-            ScopeArg::Operator => Self::OapOperator,
-            ScopeArg::Worker => Self::OapWorker,
-        }
-    }
-}
-
 #[derive(Debug, Args)]
 struct PairArgs {
-    /// Database path used to locate the sibling pairing state directory.
+    /// Unused until Stage 3 (`oap-pair` is excluded from Stage 1 builds).
     #[arg(long)]
     db: Option<PathBuf>,
-    /// Explicit pairing state directory override.
+    /// Unused until Stage 3 (`oap-pair` is excluded from Stage 1 builds).
     #[arg(long)]
     state_dir: Option<PathBuf>,
-    /// Optional explicit path to `device-policy.jsonc` (defaults to OS config path fail-closed).
+    /// Unused until Stage 3 (`oap-pair` is excluded from Stage 1 builds).
     #[arg(long)]
     policy_path: Option<PathBuf>,
     /// Emit machine-readable JSON output.
@@ -322,34 +308,34 @@ struct PairArgs {
 
 #[derive(Debug, Subcommand)]
 enum PairAction {
-    /// Display local identity, strict PQ status, policy posture, and peer counts.
+    /// Report Stage 3 deferred status for post-quantum remote pairing.
     Status,
-    /// Generate a single-use post-quantum pairing invite (`pair-invite/1:...`).
+    /// Deferred to Stage 3; exits non-zero in Stage 1.
     Invite {
-        /// Relay URL advertised in the invite.
+        /// Relay URL (unused until Stage 3).
         #[arg(long, default_value = "https://relay.oap.local")]
         relay_url: String,
-        /// Least-privilege OAP grant scope.
+        /// Least-privilege OAP grant scope (unused until Stage 3).
         #[arg(long, value_enum, default_value_t = ScopeArg::Operator)]
         scope: ScopeArg,
-        /// Invite expiration TTL in seconds.
+        /// Invite expiration TTL in seconds (unused until Stage 3).
         #[arg(long, default_value_t = 300)]
         ttl_secs: u64,
-        /// Optional PWA base URL for `#fragment` link generation.
+        /// Optional PWA base URL (unused until Stage 3).
         #[arg(long)]
         pwa_url: Option<String>,
-        /// Optional human-readable host label.
+        /// Optional human-readable host label (unused until Stage 3).
         #[arg(long)]
         label: Option<String>,
-        /// Render ANSI QR code when terminal dimensions permit.
+        /// Render ANSI QR code (unused until Stage 3).
         #[arg(long)]
         qr: bool,
     },
-    /// List active trusted inbound peers.
+    /// Deferred to Stage 3; exits non-zero in Stage 1.
     Peers,
-    /// Revoke an active trusted peer locally.
+    /// Deferred to Stage 3; exits non-zero in Stage 1.
     Revoke {
-        /// Peer Ed25519 `EndpointId` string.
+        /// Peer Ed25519 `EndpointId` string (unused until Stage 3).
         endpoint_id: String,
     },
 }
@@ -416,7 +402,9 @@ struct SqliteReport {
 
 #[derive(Debug, Serialize)]
 struct PqReport {
-    ok: bool,
+    ok: Option<bool>,
+    enabled: bool,
+    status: &'static str,
     cipher_group: &'static str,
     error: Option<String>,
 }
@@ -559,18 +547,29 @@ fn run_export(args: &ExportArgs) -> Result<(), String> {
 }
 
 fn run_pair(args: PairArgs) -> Result<(), String> {
-    let state_dir = resolve_pair_state_dir(args.state_dir.as_deref(), args.db.as_deref());
-    std::fs::create_dir_all(&state_dir)
-        .map_err(|err| format!("failed to create pairing directory: {err}"))?;
-    let mut service = match args.policy_path.as_deref() {
-        Some(policy_path) => OapPairingService::open(&state_dir, Some(policy_path)),
-        None => OapPairingService::open_with_default_policy(&state_dir),
-    }
-    .map_err(|err| err.to_string())?;
-    let now = now_unix_secs();
+    const DEFERRED_MSG: &str = "post-quantum pairing (oap-pair) is scheduled for Stage 3; use Tailscale or LAN with --token in Stage 1";
+    let _ = (&args.db, &args.state_dir, &args.policy_path);
 
     match args.action.unwrap_or(PairAction::Status) {
-        PairAction::Status => print_pair_status(&service, &state_dir, now, args.json),
+        PairAction::Status => {
+            if args.json {
+                let status = serde_json::json!({
+                    "enabled": false,
+                    "status": "deferred_stage3",
+                    "pq_verified": false,
+                    "cipher_group": "X25519MLKEM768",
+                    "message": "Post-quantum relay pairing (oap-pair) is scheduled for Stage 3; use Tailscale or LAN with --token in Stage 1.",
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).map_err(|err| err.to_string())?
+                );
+            } else {
+                println!("Post-Quantum:   deferred_stage3 (X25519MLKEM768)");
+                println!("Remote Pairing: disabled ({DEFERRED_MSG})");
+            }
+            Ok(())
+        }
         PairAction::Invite {
             relay_url,
             scope,
@@ -579,144 +578,15 @@ fn run_pair(args: PairArgs) -> Result<(), String> {
             label,
             qr,
         } => {
-            let issued = service
-                .create_invite(
-                    CallerOrigin::LocalAdmin,
-                    CreateInviteRequest {
-                        relay_url,
-                        tailscale_url: None,
-                        host_label: label,
-                        direct_addrs: Vec::new(),
-                        pwa_base_url: pwa_url,
-                        invite_ttl_secs: ttl_secs,
-                        grant_ttl_secs: None,
-                        scope: scope.into(),
-                    },
-                    now,
-                )
-                .map_err(|err| err.to_string())?;
-            print_issued_invite(&issued, qr, args.json)
+            let _ = (relay_url, scope, ttl_secs, pwa_url, label, qr);
+            Err(DEFERRED_MSG.to_owned())
         }
-        PairAction::Peers => print_pair_peers(&service, now, args.json),
+        PairAction::Peers => Err(DEFERRED_MSG.to_owned()),
         PairAction::Revoke { endpoint_id } => {
-            let eid: EndpointId = endpoint_id
-                .parse()
-                .map_err(|err| format!("invalid endpoint_id: {err}"))?;
-            let revoked = service
-                .revoke_peer(CallerOrigin::LocalAdmin, &eid)
-                .map_err(|err| err.to_string())?;
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "endpoint_id": eid.to_string(), "revoked": revoked })
-                );
-            } else if revoked {
-                println!("Revoked peer {eid}.");
-            } else {
-                println!("Peer {eid} was not found.");
-            }
-            Ok(())
+            let _ = endpoint_id;
+            Err(DEFERRED_MSG.to_owned())
         }
     }
-}
-
-fn print_pair_status(
-    service: &OapPairingService,
-    state_dir: &Path,
-    now: u64,
-    json: bool,
-) -> Result<(), String> {
-    let status = serde_json::json!({
-        "endpoint_id": service.endpoint_id().to_string(),
-        "pq_verified": service.verify_strict_pq().is_ok(),
-        "cipher_group": "X25519MLKEM768",
-        "remote_pairing_enabled": service.policy().remote_pairing_enabled,
-        "policy_error": service.policy_error(),
-        "active_peers": service.active_peers(now).len(),
-        "known_hosts": service.known_hosts().len(),
-        "state_dir": state_dir.to_string_lossy(),
-    });
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&status).map_err(|err| err.to_string())?
-        );
-    } else {
-        println!("Endpoint ID:    {}", service.endpoint_id());
-        println!("Post-Quantum:   X25519MLKEM768 (strict verified)");
-        println!(
-            "Remote Pairing: {}",
-            if service.policy().remote_pairing_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        );
-        if let Some(err) = service.policy_error() {
-            println!("Policy Error:   {err}");
-        }
-        println!("Active Peers:   {}", service.active_peers(now).len());
-        println!("Known Hosts:    {}", service.known_hosts().len());
-    }
-    Ok(())
-}
-
-fn print_issued_invite(
-    issued: &oap_pair::IssuedInvite,
-    qr: bool,
-    json: bool,
-) -> Result<(), String> {
-    if json {
-        let payload = serde_json::json!({
-            "invite_id": issued.invite_id,
-            "encoded": issued.encoded,
-            "fragment_url": issued.fragment_url,
-            "expires_at_unix": issued.invite.expires_at_unix,
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?
-        );
-    } else {
-        println!("Invite ID: {}", issued.invite_id);
-        println!("Invite:    {}", issued.encoded);
-        if let Some(ref url) = issued.fragment_url {
-            println!("PWA URL:   {url}");
-        }
-        if qr && let Ok(rendered) = issued.render_qr(120, 60) {
-            println!("\n{rendered}");
-        }
-    }
-    Ok(())
-}
-
-fn print_pair_peers(service: &OapPairingService, now: u64, json: bool) -> Result<(), String> {
-    let peers: Vec<serde_json::Value> = service
-        .active_peers(now)
-        .into_iter()
-        .map(|p| {
-            serde_json::json!({
-                "peer_eid": p.peer_eid.to_string(),
-                "scope": format!("{:?}", p.scope),
-                "label": p.label,
-                "created_at_unix": p.created_at_unix,
-                "expires_at_unix": p.expires_at_unix,
-            })
-        })
-        .collect();
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&peers).map_err(|err| err.to_string())?
-        );
-    } else if peers.is_empty() {
-        println!("No active trusted peers.");
-    } else {
-        for peer in peers {
-            println!("{peer}");
-        }
-    }
-    Ok(())
 }
 
 fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
@@ -740,16 +610,17 @@ fn run_doctor(args: &DoctorArgs) -> Result<(), String> {
         },
     };
 
-    let pq_res = verify_strict_pq_provider(&strict_pq_provider());
     let pq_pairing = PqReport {
-        ok: pq_res.is_ok(),
+        ok: None,
+        enabled: false,
+        status: "skipped_deferred_stage3",
         cipher_group: "X25519MLKEM768",
-        error: pq_res.err().map(|e| e.to_string()),
+        error: None,
     };
 
     let harnesses = probe_installed_harnesses();
     let workspace_mcp_hygiene = build_mcp_hygiene_report(args.path.as_deref(), &harnesses);
-    let ok = git.available && sqlite.ok && pq_pairing.ok;
+    let ok = git.available && sqlite.ok;
 
     let report = DoctorReport {
         ok,
@@ -835,11 +706,22 @@ fn print_doctor_human(report: &DoctorReport) {
         report.sqlite.journal_mode,
         report.sqlite.foreign_keys
     );
-    println!(
-        "  pq_pairing: {} ({})",
-        if report.pq_pairing.ok { "ok" } else { "error" },
-        report.pq_pairing.cipher_group
-    );
+    if report.pq_pairing.enabled {
+        let state = match report.pq_pairing.ok {
+            Some(true) => "ok",
+            Some(false) => "error",
+            None => "skipped",
+        };
+        println!(
+            "  pq_pairing: {} ({})",
+            state, report.pq_pairing.cipher_group
+        );
+    } else {
+        println!(
+            "  pq_pairing: skipped ({}, {})",
+            report.pq_pairing.status, report.pq_pairing.cipher_group
+        );
+    }
     println!(
         "  mcp_hygiene: untrusted_detected={} fail_closed={} configs={:?}",
         report.workspace_mcp_hygiene.untrusted_repo_mcp_detected,
@@ -961,21 +843,6 @@ fn default_db_path() -> Option<PathBuf> {
         })
 }
 
-fn resolve_pair_state_dir(explicit: Option<&Path>, db_path: Option<&Path>) -> PathBuf {
-    if let Some(dir) = explicit {
-        return dir.to_path_buf();
-    }
-    if let Some(db) = db_path
-        && let Some(parent) = db.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        return parent.join("pair");
-    }
-    default_db_path()
-        .and_then(|p| p.parent().map(|dir| dir.join("pair")))
-        .unwrap_or_else(|| PathBuf::from(".oap-pair"))
-}
-
 /// Resolves static `web/dist` assets ONLY relative to the running `oap` executable — NEVER
 /// relative to `std::env::current_dir()` (preventing untrusted repo UI hijacking):
 /// 1. `<exe_dir>/web-dist` (installed bundle layout)
@@ -1005,12 +872,6 @@ fn resolve_web_dist_from_exe(exe_path: &Path) -> Option<PathBuf> {
     }
 
     None
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn init_tracing() {
