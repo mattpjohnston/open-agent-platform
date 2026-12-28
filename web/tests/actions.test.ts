@@ -641,6 +641,199 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
     }
   });
 
+  it("mints a new command_id when switching harnessId after an uncertain send retry (R1)", async () => {
+    const h = setupHarness({
+      url: "wss://oap.example.com/ws",
+      threads: [makeThread("thr_1")],
+    });
+    try {
+      h.actions.selectThread("thr_1");
+      h.drafts.patch("thr_1", { text: "Same prompt" }, true);
+
+      const first = h.actions.sendPrompt(h.drafts.get("thr_1"), undefined, {
+        harness: "claude",
+        harnessId: "claude-stock",
+      });
+      const firstRpc = h.findRpcs("thread.send")[0]!;
+      const firstCmdId = (firstRpc.params as { command_id: string }).command_id;
+      window.dispatchEvent(new Event("offline"));
+      await first;
+
+      h.connection.connect();
+      h.currentSocket().emitOpen();
+      h.currentSocket().emitServerFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_act",
+        latest_seq: 1,
+        server_time_ms: 1000,
+      });
+
+      const switched = h.actions.sendPrompt(h.drafts.get("thr_1"), undefined, {
+        harness: "codex",
+        harnessId: "codex-stock",
+        model: "gpt-5",
+      });
+      const switchedRpc = h.findRpcs("thread.send")[0]!;
+      expect((switchedRpc.params as { command_id: string }).command_id).not.toBe(firstCmdId);
+      expect(switchedRpc.params).toMatchObject({
+        harness: "codex",
+        harness_id: "codex-stock",
+        model: "gpt-5",
+      });
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: switchedRpc.id,
+        result: { thread_id: "thr_1", turn_id: "trn_sw", disposition: "started" },
+      });
+      await switched;
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("separates agent PTYs from workspace shells and closes superseded/replaced agent PTYs (R1)", async () => {
+    const sentInputs: Array<{ ptyId: string; data: string }> = [];
+    const agentPtys = new Map<
+      string,
+      {
+        ptyId: string;
+        workspaceId: string;
+        workspaceName: string;
+        purpose?: "shell" | "agent";
+        threadId?: string;
+      }
+    >();
+    const shellPtys = new Map<
+      string,
+      {
+        ptyId: string;
+        workspaceId: string;
+        workspaceName: string;
+        purpose?: "shell" | "agent";
+        threadId?: string;
+      }
+    >();
+
+    const h = setupHarness({ threads: [makeThread("thr_1", { workspace_id: "ws_1" })] });
+    const origSendPtyInput = h.connection.sendPtyInput.bind(h.connection);
+    h.connection.sendPtyInput = (ptyId, data) => {
+      sentInputs.push({ ptyId, data });
+      return origSendPtyInput(ptyId, data);
+    };
+    const r1Actions = createCockpitActions({
+      store: h.store,
+      connection: h.connection,
+      drafts: h.drafts,
+      getSelectedThreadId: () => "thr_1",
+      getDiffScope: () => "turn",
+      getDiffState: () => h.getDiffState(),
+      getPtyForWorkspace: (wsId) => shellPtys.get(wsId),
+      getAgentPtyForThread: (tid) => agentPtys.get(tid),
+      onDiffState: h.setDiffState,
+      onTranscriptLoading: () => undefined,
+      onBusyGitAction: () => undefined,
+      onPtySessionChanged: (wsId, session) => {
+        if (session) shellPtys.set(wsId, session);
+        else shellPtys.delete(wsId);
+      },
+      onAgentPtySessionChanged: (tid, session) => {
+        if (session) agentPtys.set(tid, session);
+        else agentPtys.delete(tid);
+      },
+      onThreadSelected: () => undefined,
+    });
+
+    try {
+      // Double-click Open in terminal -> deduplicated to ONE pty.open RPC.
+      const attachA = r1Actions.openThreadInTerminal("thr_1", "ws_1", "main-ws");
+      const attachB = r1Actions.openThreadInTerminal("thr_1", "ws_1", "main-ws");
+      const agentOpens = h.findRpcs("pty.open");
+      expect(agentOpens).toHaveLength(1);
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: agentOpens[0]!.id,
+        result: {
+          pty_id: "pty_agent_1",
+          workspace_id: "ws_1",
+          cols: 100,
+          rows: 24,
+          scrollback_seq: 0,
+        },
+      });
+      expect((await attachA)?.ptyId).toBe("pty_agent_1");
+      expect((await attachB)?.ptyId).toBe("pty_agent_1");
+      expect(shellPtys.size).toBe(0);
+      expect(agentPtys.get("thr_1")?.purpose).toBe("agent");
+
+      // Composer shell command MUST open a separate workspace shell instead of typing into pty_agent_1!
+      const shellCmd = r1Actions.runComposerShell("ws_1", "pwd", false);
+      const shellOpenRpc = h.findRpcs("pty.open").at(-1)!;
+      expect(shellOpenRpc.params).not.toHaveProperty("attach_thread_id");
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: shellOpenRpc.id,
+        result: {
+          pty_id: "pty_shell_1",
+          workspace_id: "ws_1",
+          cols: 100,
+          rows: 24,
+          scrollback_seq: 0,
+        },
+      });
+      await shellCmd;
+      expect(sentInputs).toEqual([{ ptyId: "pty_shell_1", data: "pwd\r" }]);
+
+      // Replacing the agent PTY closes the previous pty_agent_1 automatically.
+      const reopenAgent = r1Actions.openThreadInTerminal("thr_1", "ws_1", "main-ws");
+      const reopenRpc = h.findRpcs("pty.open").at(-1)!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: reopenRpc.id,
+        result: {
+          pty_id: "pty_agent_2",
+          workspace_id: "ws_1",
+          cols: 100,
+          rows: 24,
+          scrollback_seq: 0,
+        },
+      });
+      expect((await reopenAgent)?.ptyId).toBe("pty_agent_2");
+      const closes = h.findRpcs("pty.close").map((r) => (r.params as { pty_id: string }).pty_id);
+      expect(closes).toContain("pty_agent_1");
+
+      // Superseded in-flight agent open closes its late-arriving PTY immediately.
+      const lateAttach = r1Actions.openThreadInTerminal("thr_1", "ws_1", "main-ws");
+      const lateRpc = h.findRpcs("pty.open").at(-1)!;
+      const closeReq = r1Actions.closeAgentPty("thr_1");
+      const closeAgentRpc = h.findRpcs("pty.close").at(-1)!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: closeAgentRpc.id,
+        result: { pty_id: "pty_agent_2", closed: true },
+      });
+      await closeReq;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: lateRpc.id,
+        result: {
+          pty_id: "pty_agent_late",
+          workspace_id: "ws_1",
+          cols: 100,
+          rows: 24,
+          scrollback_seq: 0,
+        },
+      });
+      expect(await lateAttach).toBeNull();
+      const closesAfter = h
+        .findRpcs("pty.close")
+        .map((r) => (r.params as { pty_id: string }).pty_id);
+      expect(closesAfter).toContain("pty_agent_late");
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it("wires Stage 1 parity actions: worktree thread, fork, revert, openThreadInTerminal, trust, and harness.list", async () => {
     const h = setupHarness({
       threads: [makeThread("thr_1", { workspace_id: "ws_1" })],

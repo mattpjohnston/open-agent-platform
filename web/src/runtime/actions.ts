@@ -54,9 +54,12 @@ export interface PtySessionState {
   readonly ptyId: PtyId;
   readonly workspaceId: WorkspaceId;
   readonly workspaceName: string;
+  readonly purpose?: "shell" | "agent";
+  readonly threadId?: ThreadId;
 }
 
 export type PtySessionMap = Record<WorkspaceId, PtySessionState | undefined>;
+export type ThreadPtySessionMap = Record<ThreadId, PtySessionState | undefined>;
 export type CommentChipMap = Record<string, ReviewCommentChip[]>;
 
 export interface CommitOptions {
@@ -215,6 +218,7 @@ export function initCockpitRuntime(options: {
   readonly store?: CockpitStore;
   readonly connection?: OapConnection;
   readonly draftStore?: ComposerDraftStore;
+  readonly onHandshakeFailure?: () => void;
 }) {
   const store = options.store ?? createCockpitStore();
   const drafts = options.draftStore ?? new ComposerDraftStore();
@@ -225,6 +229,7 @@ export function initCockpitRuntime(options: {
     new OapConnection({
       url: options.wsUrl ?? defaultWsUrl(),
       onStateChange: (next) => store.setConnectionState(next),
+      onHandshakeFailure: options.onHandshakeFailure,
       onSnapshot: (frame) => store.applySnapshot(frame),
       onEventBatch: (events) => store.applyEventBatch(events),
       onTurnDelta: (frame) => store.applyTurnDelta(frame),
@@ -452,11 +457,14 @@ export interface CockpitActionDeps {
   readonly getDiffScope: () => DiffScope;
   readonly getDiffState: () => ScopedDiffState;
   readonly getPtyForWorkspace: (workspaceId: WorkspaceId) => PtySessionState | undefined;
+  readonly getAgentPtyForThread?: (threadId: ThreadId) => PtySessionState | undefined;
   readonly onDiffState: (state: ScopedDiffState) => void;
   readonly onTranscriptLoading: (loading: boolean) => void;
   readonly onRedirectNotice?: (notice: string | null) => void;
   readonly onBusyGitAction: (action: string | null) => void;
   readonly onPtySessionChanged: (workspaceId: WorkspaceId, session: PtySessionState | null) => void;
+  readonly onAgentPtySessionChanged?: (threadId: ThreadId, session: PtySessionState | null) => void;
+  readonly onPtyDrawerMode?: (mode: "shell" | "agent") => void;
   readonly onThreadSelected: (threadId: ThreadId) => void;
   readonly onOpenPtyDrawer?: () => void;
 }
@@ -476,18 +484,35 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       readonly prompt: string;
       readonly deliveryMode: "steer" | "queue";
       readonly interactionMode: InteractionMode;
+      readonly harness: string;
+      readonly harnessId: string;
+      readonly model: string;
       readonly commandId: CommandId;
     }
   >();
   const modeTransitionGen = new Map<ThreadId, number>();
   const inFlightPtyOpens = new Map<WorkspaceId, Promise<PtySessionState | null>>();
   const ptySessionGenByWorkspace = new Map<WorkspaceId, number>();
+  const inFlightAgentPtyOpens = new Map<ThreadId, Promise<PtySessionState | null>>();
+  const agentPtyGenByThread = new Map<ThreadId, number>();
   const pendingTriage = getPendingTriageQueues(deps.store);
 
   const bumpPtySessionGen = (workspaceId: WorkspaceId): number => {
     const next = (ptySessionGenByWorkspace.get(workspaceId) ?? 0) + 1;
     ptySessionGenByWorkspace.set(workspaceId, next);
     return next;
+  };
+
+  const bumpAgentPtyGen = (threadId: ThreadId): number => {
+    const next = (agentPtyGenByThread.get(threadId) ?? 0) + 1;
+    agentPtyGenByThread.set(threadId, next);
+    return next;
+  };
+
+  const bestEffortClosePty = (ptyId: PtyId): void => {
+    void deps.connection
+      .rpc("pty.close", { command_id: generateCommandId(), pty_id: ptyId })
+      .catch(() => undefined);
   };
 
   const setNotice = (threadId: ThreadId | null, notice: ThreadNotice | null): void => {
@@ -980,7 +1005,11 @@ export function createCockpitActions(deps: CockpitActionDeps) {
   const sendPrompt = (
     draft: ThreadDraft,
     threadIdOverride?: ThreadId,
-    options?: { readonly harnessId?: string },
+    options?: {
+      readonly harness?: HarnessKind;
+      readonly harnessId?: string;
+      readonly model?: string;
+    },
   ): Promise<void> => {
     const id = threadIdOverride ?? deps.getSelectedThreadId();
     const thread = id ? deps.store.getThread(id) : undefined;
@@ -1014,13 +1043,19 @@ export function createCockpitActions(deps: CockpitActionDeps) {
 
     // Read pending desired mode as single source of truth so Build -> Plan + Enter never races (P0-07).
     const interactionMode = deps.store.getEffectiveInteractionMode(thread.id);
+    const reqHarness = options?.harness ?? "";
+    const reqHarnessId = options?.harnessId ?? "";
+    const reqModel = options?.model ?? "";
     const prevPending = pendingSendCommands.get(thread.id);
     const commandId =
       prevPending &&
       prevPending.draftRevision === draftRevision &&
       prevPending.prompt === text &&
       prevPending.deliveryMode === draft.delivery &&
-      prevPending.interactionMode === interactionMode
+      prevPending.interactionMode === interactionMode &&
+      prevPending.harness === reqHarness &&
+      prevPending.harnessId === reqHarnessId &&
+      prevPending.model === reqModel
         ? prevPending.commandId
         : generateCommandId();
     pendingSendCommands.set(thread.id, {
@@ -1028,6 +1063,9 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       prompt: text,
       deliveryMode: draft.delivery,
       interactionMode,
+      harness: reqHarness,
+      harnessId: reqHarnessId,
+      model: reqModel,
       commandId,
     });
 
@@ -1039,7 +1077,9 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         prompt: text,
         delivery_mode: draft.delivery,
         interaction_mode: interactionMode,
+        ...(options?.harness ? { harness: options.harness } : {}),
         ...(options?.harnessId ? { harness_id: options.harnessId } : {}),
+        ...(options?.model ? { model: options.model } : {}),
       })
       .then(() => {
         if (pendingSendCommands.get(thread.id)?.commandId === commandId) {
@@ -1688,29 +1728,20 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     workspaceName: string,
     cols: number,
     rows: number,
-    attachOptions?: {
-      readonly attachThreadId?: ThreadId;
-      readonly resumeNativeSession?: boolean;
-    },
   ): Promise<PtySessionState | null> => {
     // Deduplicate concurrent in-flight pty.open requests per workspace (Astra P1-8).
     const existingOpen = inFlightPtyOpens.get(workspaceId);
-    if (existingOpen && !attachOptions?.attachThreadId) {
+    if (existingOpen) {
       return existingOpen;
     }
     const openGen = bumpPtySessionGen(workspaceId);
-    const originThreadId = attachOptions?.attachThreadId ?? deps.getSelectedThreadId() ?? undefined;
+    const originThreadId = deps.getSelectedThreadId() ?? undefined;
+    deps.onPtyDrawerMode?.("shell");
     const pending: Promise<PtySessionState | null> = deps.connection
       .rpc("pty.open", {
         command_id: generateCommandId(),
         workspace_id: workspaceId,
         thread_id: originThreadId,
-        ...(attachOptions?.attachThreadId
-          ? { attach_thread_id: attachOptions.attachThreadId }
-          : {}),
-        ...(attachOptions?.resumeNativeSession !== undefined
-          ? { resume_native_session: attachOptions.resumeNativeSession }
-          : {}),
         cols,
         rows,
       })
@@ -1741,6 +1772,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           ptyId: res.pty_id,
           workspaceId: ownerWorkspaceId,
           workspaceName: ownerName,
+          purpose: "shell",
         };
         deps.onPtySessionChanged(ownerWorkspaceId, session);
         return session;
@@ -1763,18 +1795,120 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     return pending;
   };
 
-  const openThreadInTerminal = async (
+  /**
+   * Opens or reuses a thread-attached provider CLI terminal strictly separate from
+   * `ptyByWorkspace` so shell commands never type into an interactive agent PTY and
+   * superseded/replaced agent PTYs are closed immediately instead of leaking.
+   */
+  const openThreadInTerminal = (
     threadId: ThreadId,
     workspaceId: WorkspaceId,
     workspaceName: string,
     cols = 100,
     rows = 24,
   ): Promise<PtySessionState | null> => {
+    deps.onPtyDrawerMode?.("agent");
     deps.onOpenPtyDrawer?.();
-    return openPty(workspaceId, workspaceName, cols, rows, {
-      attachThreadId: threadId,
-      resumeNativeSession: true,
-    });
+    const existingOpen = inFlightAgentPtyOpens.get(threadId);
+    if (existingOpen) {
+      return existingOpen;
+    }
+    const prevSession = deps.getAgentPtyForThread?.(threadId);
+    const openGen = bumpAgentPtyGen(threadId);
+    const pending: Promise<PtySessionState | null> = deps.connection
+      .rpc("pty.open", {
+        command_id: generateCommandId(),
+        workspace_id: workspaceId,
+        thread_id: threadId,
+        attach_thread_id: threadId,
+        resume_native_session: true,
+        cols,
+        rows,
+      })
+      .then((res) => {
+        if (agentPtyGenByThread.get(threadId) !== openGen) {
+          if (!res.closed) {
+            bestEffortClosePty(res.pty_id);
+          }
+          return null;
+        }
+        if (prevSession && prevSession.ptyId !== res.pty_id) {
+          bestEffortClosePty(prevSession.ptyId);
+        }
+        const ownerWorkspaceId = res.workspace_id || workspaceId;
+        const ownerName = deps.store.getWorkspace(ownerWorkspaceId)?.name ?? workspaceName;
+        if (res.scrollback !== undefined || res.closed !== undefined) {
+          deps.store.hydratePtyBuffer(
+            res.pty_id,
+            res.scrollback ?? "",
+            res.scrollback_seq,
+            res.closed ?? false,
+            res.exit_code,
+          );
+        } else {
+          deps.store.initPtyBuffer(res.pty_id, res.scrollback_seq);
+        }
+        const session: PtySessionState = {
+          ptyId: res.pty_id,
+          workspaceId: ownerWorkspaceId,
+          workspaceName: ownerName,
+          purpose: "agent",
+          threadId,
+        };
+        deps.onAgentPtySessionChanged?.(threadId, session);
+        return session;
+      })
+      .catch((err: unknown) => {
+        if (agentPtyGenByThread.get(threadId) === openGen) {
+          setNotice(threadId, {
+            kind: "error",
+            text: formatRpcOrTransportError("Could not attach thread terminal", err),
+          });
+        }
+        return null;
+      })
+      .finally(() => {
+        if (inFlightAgentPtyOpens.get(threadId) === pending) {
+          inFlightAgentPtyOpens.delete(threadId);
+        }
+      });
+    inFlightAgentPtyOpens.set(threadId, pending);
+    return pending;
+  };
+
+  const closeAgentPty = (threadId: ThreadId): Promise<boolean> => {
+    bumpAgentPtyGen(threadId);
+    const session = deps.getAgentPtyForThread?.(threadId);
+    if (!session) {
+      return Promise.resolve(true);
+    }
+    return deps.connection
+      .rpc("pty.close", { command_id: generateCommandId(), pty_id: session.ptyId })
+      .then((res) => {
+        if (res.closed === false) {
+          setNotice(threadId, {
+            kind: "error",
+            text: "Attached terminal did not close on host; it may still be running.",
+          });
+          return false;
+        }
+        deps.onAgentPtySessionChanged?.(threadId, null);
+        return true;
+      })
+      .catch((err: unknown) => {
+        if (err instanceof RpcError && err.code === "not_found") {
+          deps.onAgentPtySessionChanged?.(threadId, null);
+          return true;
+        }
+        setNotice(threadId, {
+          kind: "error",
+          text: formatRpcOrTransportError(
+            "Could not close attached terminal; it may still be running",
+            err,
+          ),
+        });
+        return false;
+      });
   };
 
   const closePty = (workspaceId: WorkspaceId): Promise<boolean> => {
@@ -1853,7 +1987,8 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     const existingBuf = session ? deps.store.state.ptyOutput[session.ptyId] : undefined;
     let openedNewPty = false;
 
-    if (!session || existingBuf?.closed) {
+    // Never send shell commands into an interactive agent CLI PTY.
+    if (!session || session.purpose === "agent" || existingBuf?.closed) {
       const wsName = deps.store.getWorkspace(workspaceId)?.name ?? workspaceId;
       const opened = await openPty(workspaceId, wsName, 100, 24);
       if (!opened) {
@@ -1866,6 +2001,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       openedNewPty = true;
     }
 
+    deps.onPtyDrawerMode?.("shell");
     deps.onOpenPtyDrawer?.();
     const sent = deps.connection.sendPtyInput(session.ptyId, `${trimmed}\r`);
     if (!sent) {
@@ -2082,6 +2218,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     openPty,
     openThreadInTerminal,
     closePty,
+    closeAgentPty,
     reattachPty,
     restorePtys,
     runComposerShell,

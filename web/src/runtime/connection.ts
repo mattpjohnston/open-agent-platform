@@ -96,6 +96,7 @@ export interface OapConnectionOptions {
   readonly now?: () => number;
   readonly onStateChange?: (state: ConnectionState) => void;
   readonly onConnected?: (frame: ConnectedFrame) => void;
+  readonly onHandshakeFailure?: () => void;
   readonly onSnapshot?: (frame: SnapshotFrame) => void;
   readonly onEventBatch?: (events: readonly SequencedEvent[]) => void;
   readonly onTurnDelta?: (frame: TurnDeltaFrame) => void;
@@ -155,6 +156,7 @@ export class OapConnection {
   private readonly now: () => number;
   private readonly onStateChange?: (state: ConnectionState) => void;
   private readonly onConnected?: (frame: ConnectedFrame) => void;
+  private readonly onHandshakeFailure?: () => void;
   private readonly onSnapshot?: (frame: SnapshotFrame) => void;
   private readonly onEventBatch?: (events: readonly SequencedEvent[]) => void;
   private readonly onTurnDelta?: (frame: TurnDeltaFrame) => void;
@@ -204,6 +206,7 @@ export class OapConnection {
     this.now = options.now ?? (() => Date.now());
     this.onStateChange = options.onStateChange;
     this.onConnected = options.onConnected;
+    this.onHandshakeFailure = options.onHandshakeFailure;
     this.onSnapshot = options.onSnapshot;
     this.onEventBatch = options.onEventBatch;
     this.onTurnDelta = options.onTurnDelta;
@@ -253,6 +256,11 @@ export class OapConnection {
     this.clearReconnectTimer();
     this.teardownSocket("Client disconnected");
     this.setState("disconnected");
+  }
+
+  /** Halts automatic reconnect attempts (e.g. after auth expires on server restart). */
+  pauseReconnect(): void {
+    this.disconnect();
   }
 
   resync(force = false): void {
@@ -627,6 +635,7 @@ export class OapConnection {
   }
 
   private handleSocketClosed(reason: string): void {
+    const handshakeFailed = !this.handshakeComplete;
     this.flushPendingEvents();
     this.clearTimers();
     this.socket = null;
@@ -643,6 +652,9 @@ export class OapConnection {
     }
     this.setState("reconnecting");
     this.scheduleReconnect();
+    if (handshakeFailed) {
+      this.onHandshakeFailure?.();
+    }
   }
 
   private scheduleReconnect(): void {

@@ -54,9 +54,10 @@ export function AuthModal(props: AuthModalProps) {
           </header>
           <form class="modal-body" onSubmit={handleSubmit}>
             <p class="modal-lead">
-              Enter the access token printed by <span class="mono">oap server</span>. It is
-              exchanged for an <span class="mono">HttpOnly; SameSite=Strict</span> cookie and never
-              stored in the URL or browser storage.
+              Enter the access token configured via <span class="mono">--token</span> /{" "}
+              <span class="mono">OAP_AUTH_TOKEN</span> for <span class="mono">oap server</span>. It
+              is exchanged for an <span class="mono">HttpOnly; SameSite=Strict</span> cookie and
+              never stored in the URL or browser storage.
             </p>
             <Show when={props.error}>
               {(err) => (

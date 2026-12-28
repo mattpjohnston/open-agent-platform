@@ -31,6 +31,7 @@ export interface PtyDrawerProps {
     rows: number,
   ) => void;
   readonly onClosePty: (workspaceId: WorkspaceId) => void;
+  readonly onCloseSession?: (session: PtySessionState) => void;
   readonly onSendInput: (ptyId: string, data: string) => boolean | void;
   readonly onResize: (ptyId: string, cols: number, rows: number) => void;
   readonly onReattachPty?: (ptyId: string) => void;
@@ -423,6 +424,11 @@ export function PtyDrawer(props: PtyDrawerProps) {
         <header class="pane-header">
           <div class="row-inline pty-header-identity">
             <h2 class="pane-title">Terminal</h2>
+            <Show when={props.session?.purpose === "agent"}>
+              <span class="badge badge-accent" data-testid="pty-purpose-badge">
+                Agent
+              </span>
+            </Show>
             <span
               class="text-xs text-muted mono pty-workspace-label"
               data-testid="pty-workspace-label"
@@ -520,9 +526,15 @@ export function PtyDrawer(props: PtyDrawerProps) {
                     type="button"
                     class="btn btn-sm"
                     disabled={isOffline()}
-                    onClick={() => props.onClosePty(active().workspaceId)}
+                    onClick={() => {
+                      if (props.onCloseSession) {
+                        props.onCloseSession(active());
+                      } else {
+                        props.onClosePty(active().workspaceId);
+                      }
+                    }}
                   >
-                    Close shell
+                    {active().purpose === "agent" ? "Close terminal" : "Close shell"}
                   </button>
                 </>
               )}

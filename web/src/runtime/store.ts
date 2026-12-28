@@ -636,16 +636,24 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
     }
   };
 
+  const ephemeralDeltaKey = (itemId: string, channel: TurnDeltaChannel): string =>
+    `${itemId}::${channel}`;
+
   const clearEphemeralItem = (
     draft: CockpitStoreState,
     threadId: ThreadId,
     itemId: string,
+    channel?: TurnDeltaChannel,
   ): void => {
     const bucket = draft.ephemeralDeltas[threadId];
-    if (!bucket || !(itemId in bucket)) {
+    if (!bucket) {
       return;
     }
-    delete bucket[itemId];
+    if (channel !== undefined) {
+      delete bucket[ephemeralDeltaKey(itemId, channel)];
+    } else {
+      delete bucket[ephemeralDeltaKey(itemId, "text")];
+    }
     if (Object.keys(bucket).length === 0) {
       delete draft.ephemeralDeltas[threadId];
     }
@@ -849,8 +857,10 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
         }
         break;
       case "turn.delta":
+        clearEphemeralItem(draft, ev.thread_id, ev.item_id, ev.channel);
+        break;
       case "turn.message":
-        clearEphemeralItem(draft, ev.thread_id, ev.item_id);
+        clearEphemeralItem(draft, ev.thread_id, ev.item_id, "text");
         break;
       case "tool.started":
       case "tool.completed":
@@ -1159,7 +1169,8 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
           bucket = {};
           draft.ephemeralDeltas[frame.thread_id] = bucket;
         }
-        const existing = bucket[frame.item_id];
+        const key = ephemeralDeltaKey(frame.item_id, frame.channel);
+        const existing = bucket[key];
         const chunk =
           frame.delta.length > MAX_EPHEMERAL_DELTA_CHARS
             ? trimTail(frame.delta, MAX_EPHEMERAL_DELTA_CHARS)
@@ -1167,7 +1178,7 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
         if (existing && existing.turnId === frame.turn_id && existing.channel === frame.channel) {
           existing.content = trimTail(existing.content + chunk, MAX_EPHEMERAL_DELTA_CHARS);
         } else {
-          bucket[frame.item_id] = {
+          bucket[key] = {
             turnId: frame.turn_id,
             itemId: frame.item_id,
             channel: frame.channel,
