@@ -7,7 +7,8 @@ use oap_domain::{ContextEdit, DomainEvent, ProjectId, ThreadId, Turn, TurnId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::store::{
-    EventSink, SqliteEventStore, StoreError, from_i64, sanitize_fts5_query, to_i64,
+    EventSink, SqliteEventStore, StoreError, from_i64, has_session_memory_schema,
+    sanitize_fts5_query, to_i64,
 };
 
 const TRAILER: &str = "OAP-Session-ID";
@@ -357,6 +358,9 @@ impl SqliteEventStore {
         &self,
         query: &FindSessionQuery,
     ) -> Result<Vec<SessionSearchHit>, StoreError> {
+        if !has_session_memory_schema(&self.conn)? {
+            return Err(StoreError::MigrationRequired);
+        }
         let q = query.parse(&self.conn)?;
         let fts = sanitize_fts5_query(&q.query);
         if fts.is_none() && (!q.query.is_empty() || !q.has_filters()) {
@@ -429,6 +433,9 @@ impl SqliteEventStore {
         &self,
         req: &ReadSessionRequest,
     ) -> Result<SessionTranscriptView, StoreError> {
+        if !has_session_memory_schema(&self.conn)? {
+            return Err(StoreError::MigrationRequired);
+        }
         let tx = self.conn.unchecked_transaction()?;
         let id = &req.thread_id;
         let exists: bool = tx.query_row(

@@ -91,10 +91,15 @@ pub fn parse_frontmatter(input: &str) -> Result<(Frontmatter, &str), GuidanceErr
             (FrontmatterValue::String(text), next)
         } else if rest.starts_with('[') {
             (parse_inline_list(rest)?, i + 1)
-        } else if let Some(b) = parse_bool(rest) {
-            (FrontmatterValue::Bool(b), i + 1)
         } else {
-            (FrontmatterValue::String(unquote(rest)?), i + 1)
+            let (folded_rest, next) = collect_plain_continuation(&lines, i + 1, rest);
+            if next == i + 1
+                && let Some(b) = parse_bool(&folded_rest)
+            {
+                (FrontmatterValue::Bool(b), next)
+            } else {
+                (FrontmatterValue::String(unquote(&folded_rest)?), next)
+            }
         };
 
         assign_field(&mut fm, key, value);
@@ -195,11 +200,94 @@ fn push_unique(target: &mut Vec<String>, items: Vec<String>) {
     }
 }
 
+fn collect_plain_continuation(lines: &[&str], start: usize, first: &str) -> (String, usize) {
+    let mut i = start;
+    let mut parts = Vec::new();
+    let mut saw_blank = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            saw_blank = true;
+            i += 1;
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            break;
+        }
+        if trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if saw_blank {
+            parts.push("\n".to_string());
+            saw_blank = false;
+        }
+        parts.push(trimmed.to_string());
+        i += 1;
+    }
+
+    if parts.is_empty() {
+        return (first.to_string(), start);
+    }
+    let mut out = first.to_string();
+    for part in parts {
+        if part == "\n" {
+            out.push('\n');
+        } else if out.ends_with('\n') {
+            out.push_str(&part);
+        } else {
+            out.push(' ');
+            out.push_str(&part);
+        }
+    }
+    (out, i)
+}
+
 fn parse_indented_block(
     lines: &[&str],
     start: usize,
 ) -> Result<(FrontmatterValue, usize), GuidanceError> {
     let mut i = start;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= lines.len() {
+        return Ok((FrontmatterValue::String(String::new()), i));
+    }
+
+    let first_line = lines[i];
+    let first_trimmed = first_line.trim();
+    let first_indented = first_line.starts_with(' ') || first_line.starts_with('\t');
+    if !first_indented && !first_trimmed.starts_with('-') {
+        return Ok((FrontmatterValue::String(String::new()), i));
+    }
+
+    // Nested mapping or arbitrary indented block (e.g. `metadata:\n  author: x`):
+    // skip its indented lines so unknown metadata never drops valid skills or AGENTS.md.
+    if !first_trimmed.starts_with('-') {
+        i += 1;
+        while i < lines.len() {
+            let line = lines[i];
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                i += 1;
+                continue;
+            }
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                break;
+            }
+            i += 1;
+        }
+        return Ok((FrontmatterValue::String(String::new()), i));
+    }
+
     let mut items = Vec::new();
     while i < lines.len() {
         let line = lines[i];

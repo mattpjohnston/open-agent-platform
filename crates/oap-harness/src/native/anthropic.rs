@@ -39,14 +39,14 @@ pub(super) fn build_request(
         .filter_map(|end| *last_blocks.get(end.checked_sub(1)?)?)
         .collect();
     for (message, block) in &marks {
-        wire.0[*message].1[*block]["cache_control"] = ephemeral();
+        wire.0[*message].1[*block]["cache_control"] = ephemeral(caps.cache_ttl_s);
     }
 
     let mut body = json!({
         "model": model,
         "max_tokens": caps.max_output,
         "stream": true,
-        "cache_control": ephemeral(),
+        "cache_control": ephemeral(caps.cache_ttl_s),
         "messages": wire
             .0
             .into_iter()
@@ -56,7 +56,7 @@ pub(super) fn build_request(
     if !conversation.system.trim().is_empty() {
         let mut system = json!({ "type": "text", "text": conversation.system });
         if marks.len() + 1 < MAX_BREAKPOINTS {
-            system["cache_control"] = ephemeral();
+            system["cache_control"] = ephemeral(caps.cache_ttl_s);
         }
         body["system"] = json!([system]);
     }
@@ -78,8 +78,12 @@ pub(super) fn build_request(
     body
 }
 
-fn ephemeral() -> Value {
-    json!({ "type": "ephemeral" })
+fn ephemeral(cache_ttl_s: u64) -> Value {
+    if cache_ttl_s == 3600 {
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    } else {
+        json!({ "type": "ephemeral" })
+    }
 }
 
 fn set_thinking(body: &mut Value, caps: &ModelConfig, effort: Effort) {
@@ -255,6 +259,10 @@ impl TurnDecoder for Decoder {
             _ => {}
         }
         Progress::Continue
+    }
+
+    fn usage(&self) -> Usage {
+        self.usage
     }
 
     fn finish(self: Box<Self>) -> Result<DecodedTurn, ProviderError> {

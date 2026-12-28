@@ -1105,3 +1105,177 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
     server.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_disabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oap_protocol::GitCommitParams;
+    use oap_server::rpc::dispatch_rpc;
+
+    let repo_on = init_temp_repo();
+    std::fs::write(repo_on.path().join("a.txt"), "alpha\n")?;
+    let srv_on = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        default_harness: HarnessKind::Mock,
+        session_trailer_enabled: true,
+        ..ServerConfig::default()
+    })
+    .await?;
+    let st_on = srv_on.state();
+    let proj_on: ProjectRegisterResult = serde_json::from_value(
+        dispatch_rpc(
+            &st_on,
+            1,
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_tr_on_p")?,
+                root_path: repo_on.path().to_string_lossy().into_owned(),
+                name: Some("Trailer On".to_owned()),
+                default_trust_mode: None,
+                default_harness: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let thr_on: ThreadCreateResult = serde_json::from_value(
+        dispatch_rpc(
+            &st_on,
+            2,
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_tr_on_t")?,
+                workspace_id: proj_on.default_workspace.id.clone(),
+                title: Some("Trailer thread".to_owned()),
+                harness: None,
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                initial_prompt: None,
+                group_id: None,
+                parent_thread_id: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    dispatch_rpc(
+        &st_on,
+        3,
+        RpcMethod::GitCommit,
+        serde_json::to_value(GitCommitParams {
+            command_id: CommandId::new("cmd_tr_on_c")?,
+            workspace_id: proj_on.default_workspace.id,
+            thread_id: Some(thr_on.thread.id.clone()),
+            message: "feat: add alpha".to_owned(),
+            stage_all: Some(true),
+            paths: None,
+            expected_diff_sha256: None,
+            push: Some(false),
+        })?,
+    )
+    .await
+    .map_err(|e| e.message)?;
+    let body = std::process::Command::new("git")
+        .current_dir(repo_on.path())
+        .args(["log", "-1", "--format=%B"])
+        .output()?;
+    let body_text = String::from_utf8_lossy(&body.stdout);
+    let expected_trailer = format!("OAP-Session-ID: {}", thr_on.thread.id);
+    assert!(body_text.contains(&expected_trailer), "{body_text}");
+    srv_on.shutdown().await;
+
+    let repo_off = init_temp_repo();
+    std::fs::write(repo_off.path().join("b.txt"), "beta\n")?;
+    let srv_off = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        default_harness: HarnessKind::Mock,
+        session_trailer_enabled: false,
+        ..ServerConfig::default()
+    })
+    .await?;
+    let st_off = srv_off.state();
+    let proj_off: ProjectRegisterResult = serde_json::from_value(
+        dispatch_rpc(
+            &st_off,
+            1,
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_tr_off_p")?,
+                root_path: repo_off.path().to_string_lossy().into_owned(),
+                name: Some("Trailer Off".to_owned()),
+                default_trust_mode: None,
+                default_harness: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let thr_off: ThreadCreateResult = serde_json::from_value(
+        dispatch_rpc(
+            &st_off,
+            2,
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_tr_off_t")?,
+                workspace_id: proj_off.default_workspace.id.clone(),
+                title: Some("Trailer off thread".to_owned()),
+                harness: None,
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                initial_prompt: None,
+                group_id: None,
+                parent_thread_id: None,
+            })?,
+        )
+        .await
+        .map_err(|e| e.message)?,
+    )?;
+    let rejected = dispatch_rpc(
+        &st_off,
+        3,
+        RpcMethod::GitCommit,
+        serde_json::to_value(GitCommitParams {
+            command_id: CommandId::new("cmd_tr_off_manual")?,
+            workspace_id: proj_off.default_workspace.id.clone(),
+            thread_id: None,
+            message: "feat: spoof\n\nOAP-Session-ID: thr_spoof".to_owned(),
+            stage_all: Some(true),
+            paths: None,
+            expected_diff_sha256: None,
+            push: Some(false),
+        })?,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rejected.code, RpcErrorCode::InvalidParams);
+    dispatch_rpc(
+        &st_off,
+        4,
+        RpcMethod::GitCommit,
+        serde_json::to_value(GitCommitParams {
+            command_id: CommandId::new("cmd_tr_off_ok")?,
+            workspace_id: proj_off.default_workspace.id,
+            thread_id: Some(thr_off.thread.id),
+            message: "feat: add beta".to_owned(),
+            stage_all: Some(true),
+            paths: None,
+            expected_diff_sha256: None,
+            push: Some(false),
+        })?,
+    )
+    .await
+    .map_err(|e| e.message)?;
+    let body_off = std::process::Command::new("git")
+        .current_dir(repo_off.path())
+        .args(["log", "-1", "--format=%B"])
+        .output()?;
+    let body_off_text = String::from_utf8_lossy(&body_off.stdout);
+    assert!(
+        !body_off_text.contains("OAP-Session-ID:"),
+        "{body_off_text}"
+    );
+    srv_off.shutdown().await;
+    Ok(())
+}

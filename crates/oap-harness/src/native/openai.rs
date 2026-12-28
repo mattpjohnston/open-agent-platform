@@ -199,6 +199,10 @@ impl TurnDecoder for Decoder {
         Progress::Continue
     }
 
+    fn usage(&self) -> Usage {
+        self.usage
+    }
+
     fn finish(self: Box<Self>) -> Result<DecodedTurn, ProviderError> {
         let Some(mut stop) = self.stop else {
             return Err(ProviderError::Interrupted(
@@ -236,8 +240,10 @@ impl TurnDecoder for Decoder {
                     for part in parts.into_iter().flatten() {
                         if text(part, "type") == "refusal" {
                             stop = StopReason::Refusal;
+                            reply.push_str(text(part, "refusal"));
+                        } else {
+                            reply.push_str(text(part, "text"));
                         }
-                        reply.push_str(text(part, "text"));
                     }
                 }
                 _ => {}

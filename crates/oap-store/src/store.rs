@@ -80,6 +80,8 @@ pub enum StoreError {
     SessionTrailerDisabled,
     #[error("session not found")]
     SessionNotFound,
+    #[error("database schema migration required for session memory query")]
+    MigrationRequired,
     /// Integer conversion overflowed database bounds.
     #[error("integer timestamp or sequence out of SQLite i64 bounds")]
     IntegerOverflow,
@@ -2074,17 +2076,52 @@ CREATE TABLE IF NOT EXISTS session_history (
 CREATE INDEX IF NOT EXISTS idx_session_history ON session_history(thread_id, seq);
 ",
     )?;
-    if legacy {
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO session_metadata_tags(thread_id, updated_at_ms)
+         SELECT t.id, max(t.updated_at_ms, coalesce(max(e.created_at_ms), 0))
+         FROM threads t LEFT JOIN events e ON t.id = e.thread_id
+         WHERE NOT EXISTS (SELECT 1 FROM session_metadata_tags m WHERE m.thread_id = t.id)
+         GROUP BY t.id;
+         INSERT OR IGNORE INTO session_git_tags(seq, thread_id, commit_sha, pr_number)
+         SELECT seq, thread_id, payload_json ->> 'commit_sha', payload_json ->> 'pr_number'
+         FROM events e
+         WHERE e.thread_id IS NOT NULL
+           AND e.kind IN ('git.committed','git.pr_opened')
+           AND NOT EXISTS (SELECT 1 FROM session_git_tags g WHERE g.seq = e.seq);
+         INSERT OR IGNORE INTO thread_search_corpus(thread_id, project_id, title, body)
+         SELECT t.id, t.project_id, t.title, ''
+         FROM threads t
+         WHERE NOT EXISTS (SELECT 1 FROM thread_search_corpus c WHERE c.thread_id = t.id);",
+    )?;
+    let fts_count: i64 = tx.query_row("SELECT count(*) FROM thread_fts", [], |row| row.get(0))?;
+    let corpus_count: i64 =
+        tx.query_row("SELECT count(*) FROM thread_search_corpus", [], |row| {
+            row.get(0)
+        })?;
+    if fts_count < corpus_count {
         tx.execute_batch(
-            "INSERT INTO session_metadata_tags
-             SELECT t.id, max(t.updated_at_ms, coalesce(max(e.created_at_ms), 0))
-             FROM threads t LEFT JOIN events e ON t.id = e.thread_id GROUP BY t.id;
-             INSERT INTO session_git_tags
-             SELECT seq, thread_id, payload_json ->> 'commit_sha', payload_json ->> 'pr_number'
-             FROM events WHERE thread_id IS NOT NULL AND kind IN ('git.committed','git.pr_opened');",
+            "INSERT INTO thread_fts(thread_id, project_id, title, body)
+             SELECT c.thread_id, c.project_id, c.title, c.body
+             FROM thread_search_corpus c
+             WHERE c.thread_id NOT IN (SELECT thread_id FROM thread_fts);",
         )?;
     }
     Ok(())
+}
+
+pub(crate) fn has_session_memory_schema(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT (SELECT count(*) FROM sqlite_schema WHERE name IN (
+            'thread_fts',
+            'session_touched_files',
+            'session_metadata_tags',
+            'session_git_tags',
+            'session_transcript_events',
+            'session_history'
+        )) = 6",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn ensure_meta(

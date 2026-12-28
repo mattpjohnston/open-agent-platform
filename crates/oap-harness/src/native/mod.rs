@@ -145,6 +145,13 @@ impl NativeClient {
         let caps = config
             .model_config
             .unwrap_or_else(|| ModelConfig::defaults_for(config.provider, &config.model));
+        if config.provider == ProviderKind::AnthropicMessages
+            && !matches!(caps.cache_ttl_s, 300 | 3600)
+        {
+            return Err(ProviderError::InvalidConfig(
+                "anthropic cache_ttl_s must be 300 or 3600",
+            ));
+        }
         Ok(Self {
             caps,
             config,
@@ -213,11 +220,13 @@ impl NativeClient {
         http::post(&self.endpoint, &self.path, &headers, &body).await
     }
 
-    /// One request, from connect to decoded reply.
+    /// One request, from connect to decoded reply. Records any observed provider usage in
+    /// `attempt_usage` even when the stream fails partway through.
     async fn attempt(
         &self,
         body: &Value,
         conversation: &Conversation,
+        attempt_usage: &mut Usage,
         emit: EventSink<'_>,
     ) -> Result<DecodedTurn, ProviderError> {
         // Only a first request shares its prefix; later ones extend an entry this session wrote.
@@ -261,7 +270,12 @@ impl NativeClient {
             if let Some(error) = ErrorInfo::from_payload(&payload) {
                 return Err(error.into_stream_error());
             }
+            if let Some(lease) = lease.take() {
+                lease.mark_warm();
+            }
+            emit(StreamEvent::Started);
             decoder.on_frame(&payload, emit);
+            *attempt_usage = decoder.usage();
             return decoder.finish();
         }
 
@@ -273,10 +287,12 @@ impl NativeClient {
                 .await?
                 .map_err(|_| ProviderError::Interrupted("connection lost"))?;
             let Some(chunk) = chunk else {
+                *attempt_usage = decoder.usage();
                 return decoder.finish();
             };
             for frame in sse.push(&chunk)? {
                 if frame.data == "[DONE]" {
+                    *attempt_usage = decoder.usage();
                     return decoder.finish();
                 }
                 let parsed = serde_json::from_str::<Value>(&frame.data);
@@ -296,7 +312,9 @@ impl NativeClient {
                     }
                     emit(StreamEvent::Started);
                 }
-                if decoder.on_frame(&payload, emit) == Progress::Complete {
+                let progress = decoder.on_frame(&payload, emit);
+                *attempt_usage = decoder.usage();
+                if progress == Progress::Complete {
                     return decoder.finish();
                 }
             }

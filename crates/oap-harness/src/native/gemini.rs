@@ -84,9 +84,19 @@ fn thinking_config(model: &str, caps: &ModelConfig, effort: Effort) -> Option<Va
     if !caps.adaptive_thinking {
         return None;
     }
+    let effective = if effort == Effort::Off {
+        Effort::Off
+    } else {
+        match caps.wire_effort(effort) {
+            "none" => Effort::Off,
+            "low" => Effort::Low,
+            "medium" => Effort::Medium,
+            _ => Effort::High,
+        }
+    };
     let name = model.rsplit('/').next().unwrap_or(model);
     if name.starts_with("gemini-2") {
-        let budget = match effort {
+        let budget = match effective {
             Effort::Off if name.contains("flash") => {
                 return Some(json!({ "thinkingBudget": 0 }));
             }
@@ -98,7 +108,7 @@ fn thinking_config(model: &str, caps: &ModelConfig, effort: Effort) -> Option<Va
         };
         return Some(json!({ "thinkingBudget": budget, "includeThoughts": true }));
     }
-    let level = match effort {
+    let level = match effective {
         Effort::Off | Effort::Low => "LOW",
         Effort::Medium => "MEDIUM",
         Effort::High | Effort::Xhigh | Effort::Max => "HIGH",
@@ -190,6 +200,10 @@ impl TurnDecoder for Decoder {
             }
         }
         Progress::Continue
+    }
+
+    fn usage(&self) -> Usage {
+        self.usage
     }
 
     fn finish(self: Box<Self>) -> Result<DecodedTurn, ProviderError> {

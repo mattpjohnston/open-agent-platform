@@ -565,3 +565,107 @@ fn branch_omission_preserves_the_current_message_without_changing_other_branches
     }
     Ok(())
 }
+
+#[test]
+fn migrating_raw_v1_schema_without_thread_search_backfills_fts_and_git_tags() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("raw_v1.db");
+    {
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE command_receipts (
+                command_id TEXT PRIMARY KEY, method TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
+                response_json TEXT, committed_at_ms INTEGER
+            );
+            CREATE TABLE events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, event_log_id TEXT NOT NULL, thread_id TEXT,
+                kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX idx_events_log_seq ON events(event_log_id, seq);
+            CREATE INDEX idx_events_thread_seq ON events(thread_id, seq);
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
+                default_branch TEXT, default_trust_mode TEXT NOT NULL, default_harness TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, payload_json TEXT NOT NULL
+            );
+            CREATE TABLE workspaces (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+                name TEXT NOT NULL, kind TEXT NOT NULL, trust_mode TEXT NOT NULL, path TEXT NOT NULL,
+                branch TEXT, base_ref TEXT, archived INTEGER NOT NULL CHECK(archived IN (0, 1)),
+                created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, payload_json TEXT NOT NULL
+            );
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id), parent_thread_id TEXT,
+                group_id TEXT, title TEXT NOT NULL, harness TEXT NOT NULL, trust_mode TEXT NOT NULL,
+                status TEXT NOT NULL, section TEXT NOT NULL, archived INTEGER NOT NULL CHECK(archived IN (0, 1)),
+                created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, payload_json TEXT NOT NULL
+            );
+            CREATE TABLE approvals (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), turn_id TEXT,
+                status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE turns (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), status TEXT NOT NULL,
+                prompt TEXT NOT NULL, started_at_ms INTEGER NOT NULL, completed_at_ms INTEGER,
+                payload_json TEXT NOT NULL
+            );
+            INSERT INTO meta(key, value) VALUES ('schema_version', '1'), ('event_log_id', 'log_raw_v1');
+            INSERT INTO projects VALUES ('proj_v1', 'Legacy', '/repos/legacy', 'main', 'native_local', 'mock', 1000, 1000, '{}');
+            INSERT INTO workspaces VALUES ('ws_v1', 'proj_v1', 'Main', 'local', 'native_local', '/repos/legacy', 'main', NULL, 0, 1000, 1000, '{}');
+            INSERT INTO threads VALUES ('thr_v1', 'proj_v1', 'ws_v1', NULL, NULL, 'LegacyTitleNeedle', 'mock', 'native_local', 'idle', 'inbox', 0, 1000, 2000, '{}');
+            INSERT INTO events(event_log_id, thread_id, kind, payload_json, created_at_ms)
+            VALUES ('log_raw_v1', 'thr_v1', 'git.committed', '{"commit_sha":"deadbeef1234"}', 3000);
+            "#,
+        )?;
+    }
+
+    let store = SqliteEventStore::open(&db)?;
+    let hits = store.find_session(&FindSessionQuery {
+        query: "LegacyTitleNeedle".to_owned(),
+        commit: Some("deadbeef".to_owned()),
+        ..Default::default()
+    })?;
+    let [hit] = hits.as_slice() else {
+        return Err("expected raw v1 migrated hit".into());
+    };
+    assert_eq!(hit.thread_id.as_str(), "thr_v1");
+    assert_eq!(hit.latest_at_ms, 3_000);
+    Ok(())
+}
+
+#[test]
+fn read_only_session_apis_return_migration_required_on_pre_migration_schema() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("pre_migration.db");
+    let mut store = SqliteEventStore::open(&db)?;
+    register(&mut store, Path::new("/repos/memory-repo"))?;
+    let (thread, _turn) = start(&mut store, "ro", "BeforeMigration")?;
+    drop(store);
+    rusqlite::Connection::open(&db)?.execute_batch(
+        "DROP TABLE session_git_tags;
+         DROP TABLE session_metadata_tags;
+         DROP TABLE session_touched_files;
+         DROP TABLE session_history;
+         DROP VIEW session_transcript_events;",
+    )?;
+    let ro = SqliteEventStore::open_read_only(&db)?;
+    assert!(matches!(
+        ro.find_session(&FindSessionQuery {
+            query: "BeforeMigration".to_owned(),
+            ..Default::default()
+        }),
+        Err(oap_store::StoreError::MigrationRequired)
+    ));
+    assert!(matches!(
+        ro.read_session(&ReadSessionRequest {
+            thread_id: thread,
+            branch_id: None,
+        }),
+        Err(oap_store::StoreError::MigrationRequired)
+    ));
+    Ok(())
+}

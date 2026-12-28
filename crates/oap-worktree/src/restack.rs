@@ -297,12 +297,21 @@ fn build_restack_commits(
                     &final_tree,
                     &accum_commit,
                     "restack step",
+                    None,
                 )?;
             }
         }
 
-        let group_commit =
-            commit_tree_with_message(repo_root, &final_tree, &current_parent, &group.message)?;
+        let authors = collect_group_authors(repo_root, &group.commits)?;
+        let primary_author = authors.first();
+        let message = append_coauthors(&group.message, &authors);
+        let group_commit = commit_tree_with_message(
+            repo_root,
+            &final_tree,
+            &current_parent,
+            &message,
+            primary_author,
+        )?;
         current_parent.clone_from(&group_commit);
         new_commits.push(group_commit);
     }
@@ -346,14 +355,84 @@ fn merge_commit_onto(
     Ok(tree_sha)
 }
 
+struct CommitAuthor {
+    name: String,
+    email: String,
+    date: String,
+}
+
+fn collect_group_authors(
+    repo_root: &Path,
+    commits: &[String],
+) -> Result<Vec<CommitAuthor>, WorktreeError> {
+    let mut authors = Vec::with_capacity(commits.len());
+    for sha in commits {
+        let raw = git_output(
+            repo_root,
+            "show",
+            &["-s", "--format=%an%x00%ae%x00%aI", sha],
+        )?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let mut parts = trimmed.splitn(3, '\0');
+        let name = parts.next().unwrap_or("").to_owned();
+        let email = parts.next().unwrap_or("").to_owned();
+        let date = parts.next().unwrap_or("").to_owned();
+        if !name.is_empty() && !email.is_empty() && !date.is_empty() {
+            authors.push(CommitAuthor { name, email, date });
+        }
+    }
+    Ok(authors)
+}
+
+fn append_coauthors(message: &str, authors: &[CommitAuthor]) -> String {
+    let Some(primary) = authors.first() else {
+        return message.to_owned();
+    };
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    seen.insert((primary.name.clone(), primary.email.clone()));
+    let existing_lower: HashSet<String> = message
+        .lines()
+        .map(|line| line.trim().to_ascii_lowercase())
+        .collect();
+    let mut trailers = Vec::new();
+    for author in authors.iter().skip(1) {
+        if !seen.insert((author.name.clone(), author.email.clone())) {
+            continue;
+        }
+        let trailer = format!("Co-authored-by: {} <{}>", author.name, author.email);
+        if !existing_lower.contains(&trailer.to_ascii_lowercase()) {
+            trailers.push(trailer);
+        }
+    }
+    if trailers.is_empty() {
+        return message.to_owned();
+    }
+    let mut out = message.trim_end_matches(['\r', '\n']).to_owned();
+    let has_trailer_block = out
+        .lines()
+        .rev()
+        .take_while(|line| !line.trim().is_empty())
+        .any(|line| line.contains(": "));
+    out.push_str(if has_trailer_block { "\n" } else { "\n\n" });
+    out.push_str(&trailers.join("\n"));
+    out.push('\n');
+    out
+}
+
 fn commit_tree_with_message(
     repo_root: &Path,
     tree_sha: &str,
     parent_sha: &str,
     message: &str,
+    author: Option<&CommitAuthor>,
 ) -> Result<String, WorktreeError> {
     let mut cmd = git_cmd(repo_root)?;
     apply_commit_identity_fallbacks(repo_root, &mut cmd);
+    if let Some(author) = author {
+        cmd.env("GIT_AUTHOR_NAME", &author.name)
+            .env("GIT_AUTHOR_EMAIL", &author.email)
+            .env("GIT_AUTHOR_DATE", &author.date);
+    }
     let mut child = cmd
         .args(["commit-tree", tree_sha, "-p", parent_sha, "-F", "-"])
         .stdin(Stdio::piped())

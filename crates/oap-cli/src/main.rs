@@ -937,22 +937,40 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn find_repo_root(target: &std::path::Path) -> std::path::PathBuf {
+    let mut cursor = if target.is_file() {
+        target.parent().unwrap_or(target)
+    } else {
+        target
+    };
+    loop {
+        if cursor.join(".git").exists() {
+            return cursor.to_path_buf();
+        }
+        match cursor.parent() {
+            Some(parent) => cursor = parent,
+            None => return target.to_path_buf(),
+        }
+    }
+}
+
 fn run_inspect(args: &InspectArgs) -> Result<(), String> {
     let target = match &args.path {
         Some(p) => p.clone(),
         None => std::env::current_dir().map_err(|err| format!("failed to read cwd: {err}"))?,
     };
     let canonical_target = target.canonicalize().unwrap_or(target);
+    let repo_root = find_repo_root(&canonical_target);
     let discovery_cfg =
-        oap_guidance::DiscoveryConfig::with_repo_root(&canonical_target, &canonical_target);
+        oap_guidance::DiscoveryConfig::with_repo_root(&repo_root, &canonical_target);
     let bundle = oap_guidance::GuidanceBundle::discover(&discovery_cfg)
         .map_err(|err| format!("failed to discover guidance: {err}"))?;
     let tracker = oap_guidance::GuidanceSessionTracker::new(bundle);
     let skill_cfg =
-        oap_guidance::SkillDiscoveryConfig::for_workspace(&canonical_target, &canonical_target);
+        oap_guidance::SkillDiscoveryConfig::for_workspace(&repo_root, &canonical_target);
     let skills = oap_guidance::SkillIndex::discover(&skill_cfg)
         .map_err(|err| format!("failed to discover skills: {err}"))?;
-    let mcp_policy = oap_guidance::check_repo_mcp_json_policy(&canonical_target);
+    let mcp_policy = oap_guidance::check_repo_mcp_json_policy(&repo_root);
     let report = oap_guidance::build_inspection(&tracker, Some(&skills), Some(mcp_policy));
     if args.json {
         let json = report

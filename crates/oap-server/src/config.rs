@@ -40,6 +40,9 @@ pub struct ServerConfig {
     pub mock_harness_config: MockHarnessConfig,
     /// Optional custom harness registry override (defaults to standard registry).
     pub harness_registry: Option<HarnessRegistry>,
+    /// Whether host-owned `git.commit` appends `OAP-Session-ID: <thread_id>` trailers.
+    /// When `false`, manual `OAP-Session-ID:` trailers are actively rejected.
+    pub session_trailer_enabled: bool,
 }
 
 impl Default for ServerConfig {
@@ -57,6 +60,7 @@ impl Default for ServerConfig {
             pair_policy_path: None,
             mock_harness_config: MockHarnessConfig::default(),
             harness_registry: None,
+            session_trailer_enabled: true,
         }
     }
 }

@@ -529,3 +529,96 @@ fn host_allowlisted_lazy_mcp_disclosure_blocks_unlisted_servers_and_repo_mcp_jso
     assert!(json.contains("\"fail_closed_ignored\""));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn skills_contain_repo_and_local_symlinks_while_allowing_in_repo_and_user_links() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("skill-symlink")?;
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside");
+    let user_skills = tmp.path().join("user-skills");
+    fs::create_dir_all(repo.join(".claude"))?;
+    fs::create_dir_all(repo.join(".shared/in-repo"))?;
+    fs::create_dir_all(outside.join("secret"))?;
+    fs::create_dir_all(outside.join("user-skill"))?;
+    fs::create_dir_all(&user_skills)?;
+
+    write_file(
+        &outside.join("secret/SKILL.md"),
+        "---\nname: secret\ndescription: outside secret\n---\nsecret body\n",
+    )?;
+    write_file(
+        &outside.join("user-skill/SKILL.md"),
+        "---\nname: user-link\ndescription: linked user skill\n---\nuser body\n",
+    )?;
+    write_file(
+        &repo.join(".shared/in-repo/SKILL.md"),
+        "---\nname: in-repo\ndescription: legitimate shared skill\n---\nin-repo body\n",
+    )?;
+    symlink(&outside, repo.join(".claude/skills"))?;
+    symlink(outside.join("user-skill"), user_skills.join("user-link"))?;
+
+    // 1. Escaping repo skill dir symlink MUST be rejected.
+    let mut escape_cfg =
+        SkillDiscoveryConfig::for_workspace(&repo, &repo).with_ignore_guidance_files(false);
+    escape_cfg.add_tier_dir(SkillTier::User, &user_skills);
+    let mut escape_index = SkillIndex::discover(&escape_cfg)?;
+    assert!(escape_index.get_summary("secret").is_none());
+    assert!(
+        escape_index
+            .skipped()
+            .iter()
+            .any(|s| s.reason == SkipReason::SymlinkEscape)
+    );
+    // User-tier symlink into external dotfile/shared repo stays usable.
+    assert!(escape_index.get_summary("user-link").is_some());
+    assert_eq!(escape_index.load_skill("user-link")?.body, "user body");
+
+    // 2. Legitimate in-repo skill symlink MUST be indexed and loadable.
+    fs::remove_file(repo.join(".claude/skills"))?;
+    fs::create_dir_all(repo.join(".claude/skills"))?;
+    symlink(
+        repo.join(".shared/in-repo"),
+        repo.join(".claude/skills/in-repo"),
+    )?;
+    let in_repo_cfg =
+        SkillDiscoveryConfig::for_workspace(&repo, &repo).with_ignore_guidance_files(false);
+    let mut in_repo_index = SkillIndex::discover(&in_repo_cfg)?;
+    assert!(in_repo_index.get_summary("in-repo").is_some());
+    assert_eq!(in_repo_index.load_skill("in-repo")?.body, "in-repo body");
+    Ok(())
+}
+
+#[test]
+fn frontmatter_accepts_nested_metadata_maps_and_wrapped_plain_descriptions() -> TestResult {
+    let raw = "---\nname: web-design-guidelines\ndescription: Review UI code for Web Interface Guidelines compliance.\n  Use when auditing accessibility or UX.\nmetadata:\n  author: vercel\n  version: \"1.0.0\"\n  nested:\n    key: value\n---\n# Guidelines\n";
+    let (fm, body) = parse_frontmatter(raw)?;
+    assert_eq!(fm.name.as_deref(), Some("web-design-guidelines"));
+    assert_eq!(
+        fm.description.as_deref(),
+        Some(
+            "Review UI code for Web Interface Guidelines compliance. Use when auditing accessibility or UX."
+        )
+    );
+    assert_eq!(body.trim(), "# Guidelines");
+
+    let tmp = TempDir::new("frontmatter-skills")?;
+    let repo = tmp.path().join("repo");
+    write_file(
+        &repo.join(".claude/skills/web-design-guidelines/SKILL.md"),
+        raw,
+    )?;
+    let cfg = SkillDiscoveryConfig::for_workspace(&repo, &repo).with_ignore_guidance_files(false);
+    let index = SkillIndex::discover(&cfg)?;
+    let summary = index
+        .get_summary("web-design-guidelines")
+        .ok_or("expected skill to be indexed")?;
+    assert!(
+        summary
+            .description
+            .contains("Use when auditing accessibility or UX.")
+    );
+    Ok(())
+}

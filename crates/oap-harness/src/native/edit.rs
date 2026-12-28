@@ -290,9 +290,14 @@ fn locate(
     let end = start + needle.len();
 
     // Lines repeated in new_text as context are left alone, so a loose match cannot rewrite them.
+    // Measure each old line's exact normalized byte width in `needle` so a trailing line trimmed
+    // to empty (0 bytes) can never subtract bytes from an earlier line.
     let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
     let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
-    let needle_lines: Vec<&str> = needle.split_inclusive('\n').collect();
+    let old_needle_lens: Vec<usize> = old_lines
+        .iter()
+        .map(|line| View::new(line, tier).text.len())
+        .collect();
     let shared = |pairs: &mut dyn Iterator<Item = (&&str, &&str)>| {
         pairs.take_while(|(old, new)| old == new).count()
     };
@@ -303,12 +308,23 @@ fn locate(
             .rev()
             .zip(new_lines[head..].iter().rev()),
     );
-    let width = |lines: &[&str]| lines.iter().map(|line| line.len()).sum::<usize>();
-    // A trailing line that trims to nothing leaves no needle line to measure.
-    let tail_from = needle_lines.len().saturating_sub(tail);
-    let changed_start = start + width(&needle_lines[..head.min(needle_lines.len())]);
-    let changed_end = end - width(&needle_lines[tail_from..]);
-    let range = view.offsets[changed_start]..view.offsets[changed_end.max(changed_start)];
+    let head_bytes: usize = old_needle_lens[..head].iter().sum();
+    let tail_bytes: usize = old_needle_lens[old_lines.len() - tail..].iter().sum();
+    let changed_start = start + head_bytes;
+    let changed_end = end - tail_bytes;
+    let end_offset = if changed_end > changed_start
+        && view.text.as_bytes().get(changed_end - 1) == Some(&b'\n')
+    {
+        let nl = view.offsets[changed_end - 1];
+        if original[nl..].starts_with("\r\n") {
+            nl + 2
+        } else {
+            nl + 1
+        }
+    } else {
+        view.offsets[changed_end.max(changed_start)]
+    };
+    let range = view.offsets[changed_start]..end_offset;
     let text = new_lines[head..new_lines.len() - tail].concat();
     let text = if line_ending(original, &range) == "\r\n" {
         text.replace('\n', "\r\n")
@@ -456,23 +472,45 @@ fn similarity(a: &str, b: &str) -> usize {
     (prefix + suffix) * 1_000 / long.len()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FileKey {
+    #[cfg(unix)]
+    Inode { dev: u64, ino: u64 },
+    #[cfg(not(unix))]
+    Path(PathBuf),
+}
+
+async fn file_key(target: &Path) -> io::Result<FileKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = tokio::fs::metadata(target).await?;
+        Ok(FileKey::Inode {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(FileKey::Path(target.to_owned()))
+    }
+}
+
 /// Per-file queues that make read-modify-write edits from parallel tools take turns, in call order.
 #[derive(Debug, Clone, Default)]
 pub struct FileMutationQueues {
-    files: Arc<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>>,
+    files: Arc<Mutex<HashMap<FileKey, Weak<AsyncMutex<()>>>>>,
 }
 
 impl FileMutationQueues {
-    /// Waits for earlier edits of the same file. `path` must be canonical, so that every alias of a
-    /// file shares a queue.
-    pub(super) async fn lock(&self, path: &Path) -> OwnedMutexGuard<()> {
+    async fn lock_key(&self, key: FileKey) -> OwnedMutexGuard<()> {
         let queue = {
             let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
             files.retain(|_, queue| queue.strong_count() > 0);
-            let existing = files.get(path).and_then(Weak::upgrade);
+            let existing = files.get(&key).and_then(Weak::upgrade);
             existing.unwrap_or_else(|| {
                 let queue = Arc::new(AsyncMutex::new(()));
-                files.insert(path.to_owned(), Arc::downgrade(&queue));
+                files.insert(key, Arc::downgrade(&queue));
                 queue
             })
         };
@@ -488,7 +526,10 @@ impl FileMutationQueues {
         let target = tokio::fs::canonicalize(path)
             .await
             .map_err(|source| EditError::io(path, source))?;
-        let guard = self.lock(&target).await;
+        let key = file_key(&target)
+            .await
+            .map_err(|source| EditError::io(path, source))?;
+        let guard = self.lock_key(key).await;
         let original = tokio::fs::read_to_string(&target)
             .await
             .map_err(|source| EditError::io(path, source))?;
@@ -500,8 +541,8 @@ impl FileMutationQueues {
     }
 }
 
-/// Replaces files one by one, each atomically. Holds the queue guards until the last write ends, even
-/// if the caller is cancelled meanwhile.
+/// Replaces files one by one, each atomically (preserving inode when hard-linked so aliases stay
+/// attached). Holds the queue guards until the last write ends, even if the caller is cancelled.
 pub(super) async fn write_files(
     files: Vec<(PathBuf, String)>,
     guards: Vec<OwnedMutexGuard<()>>,
@@ -519,10 +560,25 @@ pub(super) async fn write_files(
 }
 
 fn replace_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            // Preserve the shared inode so hard-linked aliases do not diverge after an edit.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)?;
+            file.write_all(content)?;
+            file.sync_all()?;
+            return Ok(());
+        }
+    }
     let folder = path
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let permissions = std::fs::metadata(path)?.permissions();
+    let permissions = meta.permissions();
     let mut staged = tempfile::NamedTempFile::new_in(folder)?;
     staged.write_all(content)?;
     staged.as_file().set_permissions(permissions)?;

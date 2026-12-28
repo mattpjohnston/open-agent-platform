@@ -950,6 +950,7 @@ async fn a_broken_stream_restarts_and_tells_the_consumer_to_discard() {
         .await
         .unwrap();
     assert_eq!(completion.turn.text, "whole");
+    assert_eq!(completion.usage.cache_write, 50_002);
     let half = StreamEvent::TextDelta("half".to_owned());
     assert_eq!(
         events,
@@ -1045,7 +1046,7 @@ async fn rejected_transcript_edits_roll_back_once() {
     let invalid = "invalid_request_error";
     let unpaired = "No tool call found for function call output with call_id call_9.";
     let rejected = [
-        respond(400, "", &error(invalid, "bad item").to_string()),
+        respond(400, "", &error(invalid, "input[0]: bad item").to_string()),
         respond(
             422,
             "",
@@ -1077,6 +1078,15 @@ async fn rejected_transcript_edits_roll_back_once() {
     }
 
     let unrelated = [
+        respond(
+            400,
+            "",
+            &error(
+                invalid,
+                "thinking.budget_tokens is not supported on /v1/messages",
+            )
+            .to_string(),
+        ),
         respond(
             422,
             "",
@@ -1169,7 +1179,7 @@ fn unpaired_tool_calls_are_repaired_in_place() {
         .collect();
     assert_eq!(
         summary,
-        ["go", "assistant", "b:false", "a:true", "steer", "assistant"]
+        ["go", "assistant", "a:true", "b:false", "steer", "assistant"]
     );
 
     let repaired = transcript.clone();
@@ -1378,8 +1388,14 @@ fn model_config_uses_provider_defaults_and_prices_in_integer_ticks() {
         (
             ProviderKind::AnthropicMessages,
             "claude-haiku-4-5",
-            128_000,
+            64_000,
             false,
+        ),
+        (
+            ProviderKind::AnthropicMessages,
+            "claude-haiku-5-5",
+            128_000,
+            true,
         ),
         (ProviderKind::OpenAiResponses, "gpt-6-astra", 128_000, true),
         (ProviderKind::Gemini, "gemini-4-pro", 65_536, true),
@@ -1617,4 +1633,170 @@ async fn keepalive_is_disabled_by_default_until_opted_in() {
     let completion = run(&client, &mut conv).await.unwrap();
     assert!(!client.capabilities().keepalive_enabled);
     assert!(completion.cache_anchor.is_none());
+}
+
+#[test]
+fn fuzzy_trailing_whitespace_edit_preserves_context_without_duplicating() {
+    let applied = apply_edits("alpha\n", &[swap("alpha\n  ", "beta\n  ")]).unwrap();
+    assert_eq!(applied.content, "beta\n");
+
+    let keep_ws = apply_edits("alpha\n  ", &[swap("alpha\n  ", "beta\n  ")]).unwrap();
+    assert_eq!(keep_ws.content, "beta\n  ");
+
+    let next_ws = apply_edits("alpha\n  \ngamma\n", &[swap("alpha\n", "beta\n")]).unwrap();
+    assert_eq!(next_ws.content, "beta\n  \ngamma\n");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_edits_through_hard_link_all_land_on_shared_inode() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("counters.txt");
+    let lines: Vec<String> = (0..32).map(|n| format!("slot {n:02} = 0\n")).collect();
+    std::fs::write(&path, lines.concat()).unwrap();
+    let hard = dir.path().join("hard.txt");
+    std::fs::hard_link(&path, &hard).unwrap();
+    let original_ino = std::fs::metadata(&path).unwrap().ino();
+
+    let queues = FileMutationQueues::default();
+    let mut running = tokio::task::JoinSet::new();
+    for n in 0..32 {
+        let queues = queues.clone();
+        let target = if n % 2 == 0 {
+            path.clone()
+        } else {
+            hard.clone()
+        };
+        running.spawn(async move {
+            let edit = swap(&format!("slot {n:02} = 0"), &format!("slot {n:02} = 1"));
+            queues.edit_file(&target, &[edit]).await.unwrap();
+        });
+    }
+    running.join_all().await;
+    let a = std::fs::read_to_string(&path).unwrap();
+    let b = std::fs::read_to_string(&hard).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.matches(" = 1\n").count(), 32, "{a}");
+    let meta = std::fs::metadata(&path).unwrap();
+    assert_eq!(meta.ino(), original_ino);
+    assert_eq!(meta.nlink(), 2);
+}
+
+#[tokio::test]
+async fn gemini_parallel_unnamed_tool_results_are_reordered_to_call_order() {
+    let call_reply = sse(&[json!({ "candidates": [{ "content": { "parts": [
+            { "functionCall": { "name": "read", "args": { "path": "a" } } },
+            { "functionCall": { "name": "read", "args": { "path": "b" } } },
+        ] }, "finishReason": "STOP" }] })]);
+    let done = sse(&[
+        json!({ "candidates": [{ "content": { "parts": [{ "text": "done" }] }, "finishReason": "STOP" }] }),
+    ]);
+    let stub = Stub::scripted(vec![call_reply, done]).await;
+    let client =
+        NativeClient::new(config(ProviderKind::Gemini, &stub.url, "gemini-4-pro")).unwrap();
+    let mut transcript = conversation("read both");
+    let first = run(&client, &mut transcript).await.unwrap();
+    assert_eq!(first.turn.tool_calls.len(), 2);
+    // Second tool finishes before first.
+    transcript.push(tool_result(&first.turn.tool_calls[1], "B"));
+    transcript.push(tool_result(&first.turn.tool_calls[0], "A"));
+    let second = run(&client, &mut transcript).await.unwrap();
+    assert_eq!(second.turn.text, "done");
+
+    let bodies = stub.bodies();
+    let parts = bodies[1]["contents"].as_array().unwrap().last().unwrap()["parts"]
+        .as_array()
+        .unwrap();
+    let outputs: Vec<&str> = parts
+        .iter()
+        .map(|part| {
+            part["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(outputs, ["A", "B"]);
+}
+
+#[tokio::test]
+async fn anthropic_cache_ttl_serializes_1h_and_rejects_unsupported_values() {
+    let stub = Stub::scripted(vec![anthropic_text("cached")]).await;
+    let mut cfg = config(ProviderKind::AnthropicMessages, &stub.url, OPUS);
+    let mut model_cfg = ModelConfig::defaults_for(ProviderKind::AnthropicMessages, OPUS);
+    model_cfg.cache_ttl_s = 3600;
+    cfg.model_config = Some(model_cfg);
+    let client = NativeClient::new(cfg).unwrap();
+    run(&client, &mut conversation("go")).await.unwrap();
+    let body = &stub.bodies()[0];
+    assert_eq!(
+        body["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+    assert_eq!(
+        body["system"][0]["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+
+    let mut invalid_cfg = config(ProviderKind::AnthropicMessages, &stub.url, OPUS);
+    let mut bad_model = ModelConfig::defaults_for(ProviderKind::AnthropicMessages, OPUS);
+    bad_model.cache_ttl_s = 60;
+    invalid_cfg.model_config = Some(bad_model);
+    assert!(matches!(
+        NativeClient::new(invalid_cfg),
+        Err(ProviderError::InvalidConfig(_))
+    ));
+}
+
+#[tokio::test]
+async fn overflow_after_stream_delta_emits_restarted_before_compacted_retry() {
+    let overflow = json!({ "type": "error", "error": { "type": "context_length_exceeded", "message": "prompt is too long" } });
+    let mut partial = vec![message_start(0, 1)];
+    partial.extend(text_block(0, "partial"));
+    partial.push(overflow);
+    let stub = Stub::scripted(vec![sse(&partial), anthropic_text("complete")]).await;
+    let client = anthropic(&stub);
+    let mut events = Vec::new();
+    let mut hooks = Hooks::default();
+    let mut transcript = conversation("huge");
+    let completion = client
+        .run_turn(
+            &mut transcript,
+            &mut hooks,
+            &CancellationToken::new(),
+            &mut |event| events.push(event),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hooks.compactions, 1);
+    assert_eq!(completion.turn.text, "complete");
+    assert_eq!(
+        events,
+        [
+            StreamEvent::Started,
+            StreamEvent::TextDelta("partial".to_owned()),
+            StreamEvent::Restarted,
+            StreamEvent::Started,
+            StreamEvent::TextDelta("complete".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn openai_refusal_part_surfaces_refusal_text() {
+    let refusal = openai_reply(
+        &[json!({
+            "type": "message",
+            "content": [{ "type": "refusal", "refusal": "cannot comply" }]
+        })],
+        "response.completed",
+        &Value::Null,
+    );
+    let stub = Stub::scripted(vec![refusal]).await;
+    let completion = run(&openai(&stub), &mut conversation("unsafe"))
+        .await
+        .unwrap();
+    assert_eq!(completion.stop, StopReason::Refusal);
+    assert_eq!(completion.turn.text, "cannot comply");
 }

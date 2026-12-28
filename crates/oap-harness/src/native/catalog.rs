@@ -92,17 +92,29 @@ impl ModelConfig {
                 price: None,
                 long_context: None,
             },
-            ProviderKind::AnthropicMessages => Self {
-                provider,
-                max_output: 128_000,
-                adaptive_thinking: !lower.contains("haiku"),
-                thinking_always_on: false,
-                efforts: EFFORTS_ALL,
-                cache_ttl_s: 300,
-                keepalive_enabled: false,
-                price: None,
-                long_context: None,
-            },
+            ProviderKind::AnthropicMessages => {
+                // Haiku 3/4.x require manual thinking budgets and lower output caps;
+                // Haiku 5.x+ and Sonnet/Opus 5.x+ use adaptive thinking and 128k output.
+                let legacy_haiku = lower.contains("haiku-3") || lower.contains("haiku-4");
+                let max_output = if lower.contains("haiku-3") {
+                    8_192
+                } else if lower.contains("haiku-4") {
+                    64_000
+                } else {
+                    128_000
+                };
+                Self {
+                    provider,
+                    max_output,
+                    adaptive_thinking: !legacy_haiku,
+                    thinking_always_on: false,
+                    efforts: EFFORTS_ALL,
+                    cache_ttl_s: 300,
+                    keepalive_enabled: false,
+                    price: None,
+                    long_context: None,
+                }
+            }
             ProviderKind::Gemini => Self {
                 provider,
                 max_output: 65_536,

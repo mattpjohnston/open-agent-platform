@@ -402,3 +402,115 @@ fn restack_rejects_merge_commits_in_range() -> Result<(), Box<dyn std::error::Er
     assert_eq!(current_head(root)?.as_deref(), Some(merge_head.as_str()));
     Ok(())
 }
+
+fn commit_as(
+    root: &Path,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+    author_date: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let add = Command::new("git")
+        .current_dir(root)
+        .args(["add", "-A"])
+        .output()?;
+    assert!(add.status.success());
+    let commit = Command::new("git")
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", author_name)
+        .env("GIT_AUTHOR_EMAIL", author_email)
+        .env("GIT_AUTHOR_DATE", author_date)
+        .env("GIT_COMMITTER_NAME", "Operator")
+        .env("GIT_COMMITTER_EMAIL", "op@local")
+        .args(["commit", "-q", "-m", message])
+        .output()?;
+    assert!(commit.status.success());
+    git_stdout(root, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn restack_preserves_author_identity_and_adds_coauthors_for_mixed_groups()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    fs::write(root.join("a.txt"), "alpha\n")?;
+    let c1 = commit_as(
+        root,
+        "add a",
+        "Alice",
+        "alice@example.com",
+        "2020-01-01T12:00:00+02:00",
+    )?;
+    fs::write(root.join("b.txt"), "beta\n")?;
+    let c2 = commit_as(
+        root,
+        "add b",
+        "Bob",
+        "bob@example.com",
+        "2021-02-02T13:00:00+00:00",
+    )?;
+    fs::write(root.join("c.txt"), "gamma\n")?;
+    let c3 = commit_as(
+        root,
+        "add c",
+        "Bob",
+        "bob@example.com",
+        "2021-02-03T13:00:00+00:00",
+    )?;
+
+    // Single-commit restack keeps Alice's exact author identity and timestamp.
+    let single = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: Some(c3.clone()),
+            groups: vec![
+                RestackGroup {
+                    message: "a reworded".to_owned(),
+                    commits: vec![c1],
+                },
+                RestackGroup {
+                    message: "b and c squashed".to_owned(),
+                    commits: vec![c2, c3],
+                },
+            ],
+        },
+    )?;
+    let a_meta = git_stdout(
+        root,
+        &["show", "-s", "--format=%an|%ae|%aI", &single.new_commits[0]],
+    )?;
+    assert_eq!(a_meta, "Alice|alice@example.com|2020-01-01T12:00:00+02:00");
+
+    // Re-restack a mixed-author group and confirm primary author + deduplicated Co-authored-by.
+    let mixed = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(single.new_head),
+            groups: vec![RestackGroup {
+                message: "all together".to_owned(),
+                commits: single.new_commits,
+            }],
+        },
+    )?;
+    let mixed_meta = git_stdout(
+        root,
+        &["show", "-s", "--format=%an|%ae|%aI", &mixed.new_commits[0]],
+    )?;
+    assert_eq!(
+        mixed_meta,
+        "Alice|alice@example.com|2020-01-01T12:00:00+02:00"
+    );
+    let mixed_body = git_stdout(root, &["show", "-s", "--format=%B", &mixed.new_commits[0]])?;
+    assert_eq!(
+        mixed_body
+            .matches("Co-authored-by: Bob <bob@example.com>")
+            .count(),
+        1,
+        "{mixed_body}"
+    );
+    Ok(())
+}

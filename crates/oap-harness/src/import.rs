@@ -208,27 +208,45 @@ impl EditableHandoffDraft {
     }
 }
 
-/// Attempts to sniff the [`ForeignSessionFormat`] from the first non-empty LF-delimited JSONL
-/// frame without mutating or executing anything.
+/// Attempts to sniff the [`ForeignSessionFormat`] by scanning a bounded prefix of non-empty
+/// LF-delimited JSONL frames without mutating or executing anything.
 pub fn detect_foreign_session_format(bytes: &[u8]) -> Option<ForeignSessionFormat> {
+    const MAX_DETECT_LINES: usize = 64;
     let lines = split_lf_lines(bytes).ok()?;
-    let first = lines.first()?;
-    let val: Value = serde_json::from_str(first.trim()).ok()?;
-    match val.get("type").and_then(Value::as_str) {
-        Some("session_meta" | "turn_context" | "response_item" | "event_msg") => {
-            Some(ForeignSessionFormat::Codex)
-        }
-        Some("session" | "model_change" | "session_info") => Some(ForeignSessionFormat::Pi),
-        Some("summary" | "user" | "assistant" | "system") => Some(ForeignSessionFormat::Claude),
-        Some("message") => {
-            if val.get("message").is_some() {
-                Some(ForeignSessionFormat::Pi)
-            } else {
+    for line in lines.iter().take(MAX_DETECT_LINES) {
+        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let detected = match val.get("type").and_then(Value::as_str) {
+            Some("session_meta" | "turn_context" | "response_item" | "event_msg") => {
                 Some(ForeignSessionFormat::Codex)
             }
+            Some("session" | "model_change" | "session_info") => Some(ForeignSessionFormat::Pi),
+            Some(
+                "summary"
+                | "user"
+                | "assistant"
+                | "system"
+                | "last-prompt"
+                | "session-owner"
+                | "file-history-snapshot"
+                | "queue-operation"
+                | "progress",
+            ) => Some(ForeignSessionFormat::Claude),
+            Some("message") => {
+                if val.get("message").is_some() {
+                    Some(ForeignSessionFormat::Pi)
+                } else {
+                    Some(ForeignSessionFormat::Codex)
+                }
+            }
+            _ => None,
+        };
+        if detected.is_some() {
+            return detected;
         }
-        _ => None,
     }
+    None
 }
 
 /// Imports a Claude Code JSONL rollout into a normalized [`ImportedThread`].

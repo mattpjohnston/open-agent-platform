@@ -194,7 +194,9 @@ pub struct ExpandedDraft {
 #[derive(Debug, Clone)]
 enum SkillBacking {
     File {
-        canonical_root: PathBuf,
+        /// `Some(canonical_root)` for Repo/Local tiers; `None` for User-owned skill dirs
+        /// where symlinks into dotfile/shared repos are expected.
+        canonical_root: Option<PathBuf>,
         candidate_path: PathBuf,
         max_bytes: u64,
     },
@@ -297,9 +299,27 @@ impl SkillIndex {
                 let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
                     continue;
                 };
+                let containment_root = match resolve_skill_containment(
+                    tier,
+                    dir,
+                    &canonical_dir,
+                    config.repo_root.as_deref(),
+                    canonical_repo_root.as_deref(),
+                ) {
+                    SkillContainment::Confined(root) => Some(root),
+                    SkillContainment::Unconfined => None,
+                    SkillContainment::Escaped => {
+                        index.skipped.push(SkippedGuidanceEntry {
+                            source: display_path(canonical_repo_root.as_deref(), dir),
+                            reason: SkipReason::SymlinkEscape,
+                        });
+                        continue;
+                    }
+                };
                 index.scan_tier_dir(
                     &canonical_dir,
                     tier,
+                    containment_root,
                     canonical_repo_root.as_deref(),
                     config.max_file_bytes,
                 );
@@ -377,7 +397,8 @@ impl SkillIndex {
                 candidate_path,
                 max_bytes,
             } => {
-                let (_, raw) = read_contained_file(canonical_root, candidate_path, *max_bytes)?;
+                let (_, raw) =
+                    read_skill_file(canonical_root.as_deref(), candidate_path, *max_bytes)?;
                 let (_, body_raw) = parse_frontmatter(&raw)?;
                 body_raw.trim().to_string()
             }
@@ -453,6 +474,7 @@ impl SkillIndex {
         &mut self,
         canonical_tier_dir: &Path,
         tier: SkillTier,
+        containment_root: Option<&Path>,
         canonical_repo_root: Option<&Path>,
         max_file_bytes: u64,
     ) {
@@ -476,7 +498,7 @@ impl SkillIndex {
             }
             let display = display_path(canonical_repo_root, &skill_file);
             let (_canonical_path, raw) =
-                match read_contained_file(canonical_tier_dir, &skill_file, max_file_bytes) {
+                match read_skill_file(containment_root, &skill_file, max_file_bytes) {
                     Ok(pair) => pair,
                     Err(err) => {
                         let reason = match err {
@@ -544,13 +566,75 @@ impl SkillIndex {
             self.insert_record(SkillRecord {
                 summary,
                 backing: SkillBacking::File {
-                    canonical_root: canonical_tier_dir.to_path_buf(),
+                    canonical_root: containment_root.map(Path::to_path_buf),
                     candidate_path: skill_file,
                     max_bytes: max_file_bytes,
                 },
             });
         }
     }
+}
+
+enum SkillContainment<'a> {
+    Confined(&'a Path),
+    Unconfined,
+    Escaped,
+}
+
+fn resolve_skill_containment<'a>(
+    tier: SkillTier,
+    dir: &Path,
+    canonical_dir: &'a Path,
+    repo_root: Option<&Path>,
+    canonical_repo_root: Option<&'a Path>,
+) -> SkillContainment<'a> {
+    match tier {
+        SkillTier::Repo | SkillTier::Local => {
+            let is_under_repo = repo_root.is_some_and(|r| dir.starts_with(r))
+                || canonical_repo_root.is_some_and(|r| {
+                    dir.starts_with(r)
+                        || dir
+                            .parent()
+                            .and_then(|p| std::fs::canonicalize(p).ok())
+                            .is_some_and(|cp| cp.starts_with(r))
+                });
+            if is_under_repo {
+                let root = canonical_repo_root.unwrap_or(canonical_dir);
+                if canonical_dir.starts_with(root) {
+                    SkillContainment::Confined(root)
+                } else {
+                    SkillContainment::Escaped
+                }
+            } else {
+                SkillContainment::Confined(canonical_dir)
+            }
+        }
+        SkillTier::User | SkillTier::Builtin => SkillContainment::Unconfined,
+    }
+}
+
+fn read_skill_file(
+    containment_root: Option<&Path>,
+    candidate: &Path,
+    max_bytes: u64,
+) -> Result<(PathBuf, String), GuidanceError> {
+    if let Some(root) = containment_root {
+        return read_contained_file(root, candidate, max_bytes);
+    }
+    let canonical = std::fs::canonicalize(candidate)?;
+    let meta = std::fs::metadata(&canonical)?;
+    if !meta.is_file() {
+        return Err(GuidanceError::PathEscape);
+    }
+    if meta.len() > max_bytes {
+        return Err(GuidanceError::FileTooLarge {
+            bytes: meta.len(),
+            max: max_bytes,
+        });
+    }
+    let bytes = std::fs::read(&canonical)?;
+    let content = String::from_utf8(bytes).map_err(|_| GuidanceError::InvalidUtf8)?;
+    Ok((canonical, content))
 }
 
 /// Extracts candidate `:skill-name` inline mentions outside fenced code blocks

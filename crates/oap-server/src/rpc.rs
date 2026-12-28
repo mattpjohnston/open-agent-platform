@@ -2282,8 +2282,35 @@ async fn execute_local_commit_and_checkpoint_intermediate(
         return Err(err);
     }
 
+    let mut message = req.message.clone();
+    let trailer_enabled = state.config.session_trailer_enabled;
+    if let Err(err) = oap_store::validate_commit_message_trailer(&message, trailer_enabled) {
+        let rpc_err = RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string());
+        mark_reservation_failed(state, &req.command_id, &rpc_err);
+        return Err(rpc_err);
+    }
+    if trailer_enabled
+        && let Some(ref tid) = req.thread_id
+        && let Some(trailer) = oap_store::format_session_trailer(tid, true)
+    {
+        let has_trailer = message.split(['\r', '\n']).any(|line| {
+            line.split_once(':')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("OAP-Session-ID"))
+        });
+        if !has_trailer {
+            let trimmed = message.trim_end();
+            let has_trailer_block = trimmed
+                .lines()
+                .rev()
+                .take_while(|line| !line.trim().is_empty())
+                .any(|line| line.contains(": "));
+            let sep = if has_trailer_block { "\n" } else { "\n\n" };
+            message = format!("{trimmed}{sep}{trailer}\n");
+        }
+    }
+
     let opts = CommitOptions {
-        message: req.message.clone(),
+        message,
         stage_all: req.stage_all.unwrap_or(false),
         paths: req.paths.clone().unwrap_or_default(),
         expected_diff_sha256: req.expected_diff_sha256.clone(),

@@ -132,7 +132,17 @@ impl NativeClient {
                 ));
             }
             let body = self.build_body(conversation);
-            let decoded = match self.stream_with_retries(&body, conversation, emit).await {
+            let mut emitted_before_recovery = false;
+            let decoded = match self
+                .stream_with_retries(
+                    &body,
+                    conversation,
+                    &mut usage,
+                    &mut emitted_before_recovery,
+                    emit,
+                )
+                .await
+            {
                 Ok(decoded) => decoded,
                 Err(ProviderError::ContextOverflow) if compactions < MAX_OVERFLOW_COMPACTIONS => {
                     compactions += 1;
@@ -140,6 +150,9 @@ impl NativeClient {
                     else {
                         return Err(ProviderError::ContextOverflow);
                     };
+                    if emitted_before_recovery {
+                        emit(StreamEvent::Restarted);
+                    }
                     conversation.replace_messages(shorter);
                     continue;
                 }
@@ -151,6 +164,9 @@ impl NativeClient {
                     let Some(restored) = restored else {
                         return Err(error);
                     };
+                    if emitted_before_recovery {
+                        emit(StreamEvent::Restarted);
+                    }
                     conversation.replace_messages(restored);
                     continue;
                 }
@@ -158,7 +174,6 @@ impl NativeClient {
             };
 
             let DecodedReply { started, decoded } = decoded;
-            usage.add(decoded.usage);
             conversation.record_request_end();
             if is_empty_reply(&decoded) {
                 if empty_replies == MAX_EMPTY_REPLY_RETRIES {
@@ -191,23 +206,28 @@ impl NativeClient {
         &self,
         body: &Value,
         conversation: &Conversation,
+        total_usage: &mut Usage,
+        emitted_on_error: &mut bool,
         emit: EventSink<'_>,
     ) -> Result<DecodedReply, ProviderError> {
         let policy = &self.config.retry;
         let (mut request_retries, mut stream_retries) = (0, 0);
         loop {
             let mut emitted = false;
+            let mut attempt_usage = Usage::default();
             let started = SystemTime::now();
             let attempt = self
-                .attempt(body, conversation, &mut |event| {
+                .attempt(body, conversation, &mut attempt_usage, &mut |event| {
                     emitted |= event != StreamEvent::Started;
                     emit(event);
                 })
                 .await;
+            total_usage.add(attempt_usage);
             let error = match attempt {
                 Ok(decoded) => return Ok(DecodedReply { started, decoded }),
                 Err(error) => error,
             };
+            *emitted_on_error = emitted;
             let Some((layer, retry_after)) = retry_layer(&error) else {
                 return Err(error);
             };
@@ -260,13 +280,18 @@ pub fn repair_unpaired_calls(conversation: &mut Conversation) {
             }
         }
         let mut answered = HashSet::new();
+        let mut by_call = std::collections::HashMap::new();
         for (call_id, message) in &results {
-            if calls.iter().any(|call| call.id == **call_id) && answered.insert(call_id.as_str()) {
-                repaired.push((*message).clone());
+            if answered.insert(call_id.as_str()) {
+                by_call.insert(call_id.as_str(), *message);
             }
         }
+        // Emit results in original call order so providers that match unnamed responses
+        // positionally (e.g. Gemini parallel calls to the same function) never swap outputs.
         for call in calls {
-            if !answered.contains(call.id.as_str()) {
+            if let Some(message) = by_call.get(call.id.as_str()) {
+                repaired.push((*message).clone());
+            } else {
                 repaired.push(Message::ToolResult {
                     call_id: call.id.clone(),
                     tool_name: call.name.clone(),
@@ -367,38 +392,49 @@ impl ErrorInfo {
 
     /// Whether the provider refused the transcript's shape or content.
     ///
-    /// Every 400 counts, because each provider reports bad history that way. A 422 or an error inside
-    /// an HTTP 200 stream must point at the history, since both also carry unrelated failures.
+    /// Requires the error payload to identify transcript history (messages/tool calls/signatures),
+    /// so unrelated HTTP 400 model-configuration failures never roll back valid context edits.
     fn rejects_transcript_edit(&self, status: u16) -> bool {
-        match status {
-            400 => true,
-            422 => self.mentions(&["messages", "input[", "input.", "contents"]),
-            200 => {
-                let invalid = self.is(&[
-                    "invalid_request_error",
-                    "validation_error",
-                    "invalid_prompt",
-                    "invalid_encrypted_content",
-                    "invalid_argument",
-                ]);
-                invalid
-                    && self.mentions(&[
-                        "no tool call found",
-                        "no tool output found",
-                        "tool_use",
-                        "tool_result",
-                        "tool_call",
-                        "function call",
-                        "function_call",
-                        "function response",
-                        "reasoning",
-                        "encrypted content",
-                        "thinking",
-                        "signature",
-                    ])
-            }
-            _ => false,
+        if !matches!(status, 200 | 400 | 422) {
+            return false;
         }
+        if status == 200
+            && !self.is(&[
+                "invalid_request_error",
+                "validation_error",
+                "invalid_prompt",
+                "invalid_encrypted_content",
+                "invalid_argument",
+            ])
+        {
+            return false;
+        }
+        self.is(&["invalid_prompt", "invalid_encrypted_content"])
+            || self.mentions(&[
+                "messages.",
+                "messages[",
+                "messages:",
+                "'messages'",
+                "\"messages\"",
+                "input[",
+                "input.",
+                "contents",
+                "no tool call found",
+                "no tool output found",
+                "tool_use",
+                "tool_result",
+                "tool_call",
+                "function call",
+                "function_call",
+                "function response",
+                "reasoning",
+                "encrypted content",
+                "thinking block",
+                "redacted_thinking",
+                "signature",
+                "context_edit",
+                "context edit",
+            ])
     }
 
     /// Classifies an error event inside an HTTP 200 stream.

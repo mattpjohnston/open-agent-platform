@@ -219,3 +219,34 @@ fn editable_handoff_draft_validates_prompt_paths_and_metadata() {
         Err(ImportError::InvalidHandoffDraft(_))
     ));
 }
+
+#[test]
+fn detects_real_claude_sessions_with_leading_metadata_lines() {
+    let last_prompt = concat!(
+        r#"{"type":"last-prompt","lastPrompt":"fix tests"}"#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":"hi"}}"#,
+        "\n",
+    );
+    assert_eq!(
+        detect_foreign_session_format(last_prompt.as_bytes()),
+        Some(ForeignSessionFormat::Claude)
+    );
+
+    let session_owner = r#"{"type":"session-owner","owner":"matt"}"#.to_owned() + "\n";
+    assert_eq!(
+        detect_foreign_session_format(session_owner.as_bytes()),
+        Some(ForeignSessionFormat::Claude)
+    );
+
+    let leading_unknown = concat!(
+        r#"{"type":"future-header","version":9}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+        "\n",
+    );
+    assert_eq!(
+        detect_foreign_session_format(leading_unknown.as_bytes()),
+        Some(ForeignSessionFormat::Claude)
+    );
+}
