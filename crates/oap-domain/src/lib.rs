@@ -22,8 +22,8 @@ pub use types::{
     ActivityVerbosity, Approval, ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus,
     CommandOutputStream, ConnectionOverlay, ContextEdit, ContextEditOp, DeliveryMode, DiffFile,
     DiffFileStatus, DiffHunkSummary, DiffScope, HarnessCapabilities, HarnessDescriptor,
-    HarnessKind, InteractionMode, MessageRole, PriorityClass, Project, QueueOp, QueuedTurn,
-    QueuedTurnState, RpcErrorCode, Thread, ThreadSection, ThreadSectionInput, ThreadStatus,
-    ThreadStatusSignals, ToolStatus, TrustMode, Turn, TurnCompletionStatus, TurnDeltaChannel,
-    TurnLifecycleStatus, Workspace, WorkspaceKind,
+    HarnessKind, InteractionMode, MessageRole, PriorityClass, Project, PtyPurpose, QueueOp,
+    QueuedTurn, QueuedTurnState, RpcErrorCode, Thread, ThreadSection, ThreadSectionInput,
+    ThreadStatus, ThreadStatusSignals, ToolStatus, TrustMode, Turn, TurnCompletionStatus,
+    TurnDeltaChannel, TurnLifecycleStatus, Workspace, WorkspaceKind,
 };

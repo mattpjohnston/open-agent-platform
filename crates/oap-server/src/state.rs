@@ -74,6 +74,9 @@ pub struct AppState {
     pub command_output_hub: Arc<CommandOutputHub>,
     /// Harness adapter registry (`mock`, `claude`, `codex`, `pi`, `acp`).
     pub harnesses: Arc<HarnessRegistry>,
+    /// Short-lived cache for `harness.list` probes so repeated cold-start requests avoid
+    /// re-spawning external CLI `--version` subprocesses.
+    harness_list_cache: Mutex<Option<(std::time::Instant, Vec<oap_domain::HarnessDescriptor>)>>,
     /// Active multi-turn harness sessions keyed by `ThreadId`.
     pub active_sessions: Mutex<HashMap<ThreadId, ActiveHarnessEntry>>,
     /// In-flight session startup signals keyed by `ThreadId` so `steer_turn` waits for startup
@@ -166,6 +169,7 @@ impl AppState {
             pty_manager: Arc::new(PtyManager::new()),
             command_output_hub: Arc::new(CommandOutputHub::default()),
             harnesses,
+            harness_list_cache: Mutex::new(None),
             active_sessions: Mutex::new(HashMap::new()),
             starting_sessions: Mutex::new(HashMap::new()),
             thread_canaries: Mutex::new(HashMap::new()),
@@ -188,6 +192,27 @@ impl AppState {
             active_ws_tasks: AtomicUsize::new(0),
             ws_drained_notify: Notify::new(),
         })
+    }
+
+    /// Returns cached `harness.list` descriptors (15s TTL) or probes off the async runtime.
+    pub async fn list_harness_descriptors(
+        self: &Arc<Self>,
+    ) -> Result<Vec<oap_domain::HarnessDescriptor>, &'static str> {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(15);
+        if let Ok(guard) = self.harness_list_cache.lock()
+            && let Some((captured_at, ref list)) = *guard
+            && captured_at.elapsed() < TTL
+        {
+            return Ok(list.clone());
+        }
+        let harnesses = Arc::clone(&self.harnesses);
+        let descriptors = tokio::task::spawn_blocking(move || harnesses.list_descriptors())
+            .await
+            .map_err(|_| "harness probe task panicked")?;
+        if let Ok(mut guard) = self.harness_list_cache.lock() {
+            *guard = Some((std::time::Instant::now(), descriptors.clone()));
+        }
+        Ok(descriptors)
     }
 
     /// Returns the expected `oap_session` cookie HMAC tag when an auth token is configured.

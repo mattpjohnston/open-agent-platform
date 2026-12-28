@@ -466,63 +466,20 @@ impl Harness for ClaudeHarness {
         let (events_tx, _) = broadcast::channel(1024);
         let child_arc = Arc::new(AsyncMutex::new(child));
         let turn_state = Arc::new(StdMutex::new(SessionTurnState::default()));
+        let had_resume_id = cfg
+            .native_session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let native_session_id = Arc::new(StdMutex::new(cfg.native_session_id));
 
-        let reader_child = Arc::clone(&child_arc);
-        let reader_state = Arc::clone(&turn_state);
-        let reader_native = Arc::clone(&native_session_id);
-        let reader_tx = events_tx.clone();
-        tokio::spawn(async move {
-            let mut reader = LfLineReader::new(BufReader::new(stdout));
-            // Block indices restart in each reply, and frame UUIDs are not shared with deltas.
-            let mut message_index = 0;
-            let mut tools = ToolCalls::default();
-            let read_err = loop {
-                match reader.next_line().await {
-                    Ok(Some(line)) => {
-                        let turn_opt = reader_state
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.active_turn_id.clone());
-                        let Some(turn_id) = turn_opt else {
-                            continue;
-                        };
-                        if let Ok(events) = parse_claude_frame(&turn_id, &line, &mut message_index)
-                        {
-                            for mut ev in events {
-                                tools.observe(&mut ev);
-                                if let HarnessEvent::TurnStarted {
-                                    native_session_id: Some(ref sid),
-                                    ..
-                                } = ev
-                                    && let Ok(mut g) = reader_native.lock()
-                                {
-                                    *g = Some(sid.clone());
-                                }
-                                if matches!(ev, HarnessEvent::TurnCompleted { .. }) {
-                                    clear_state_turn_if_match(&reader_state, &turn_id);
-                                }
-                                let _ = reader_tx.send(ev);
-                            }
-                        }
-                    }
-                    Ok(None) => break None,
-                    Err(err) => break Some(err.to_string()),
-                }
-            };
-
-            if let Some(turn_id) = mark_closed_and_take_turn(&reader_state) {
-                let summary = wait_exit_summary(&reader_child, "claude", read_err.as_deref()).await;
-                let _ = reader_tx.send(HarnessEvent::TurnCompleted {
-                    turn_id,
-                    status: TurnCompletionStatus::Failed,
-                    summary: Some(summary),
-                    error_code: Some(RpcErrorCode::InternalError),
-                    quiet: false,
-                    duration_ms: 0,
-                });
-            }
-        });
+        spawn_claude_reader(
+            stdout,
+            Arc::clone(&child_arc),
+            Arc::clone(&turn_state),
+            Arc::clone(&native_session_id),
+            had_resume_id,
+            events_tx.clone(),
+        );
 
         Ok(Box::new(ClaudeSession {
             stdin: AsyncMutex::new(Some(stdin)),
@@ -533,6 +490,95 @@ impl Harness for ClaudeHarness {
             events_tx,
         }))
     }
+}
+
+fn spawn_claude_reader(
+    stdout: tokio::process::ChildStdout,
+    reader_child: Arc<AsyncMutex<Child>>,
+    reader_state: Arc<StdMutex<SessionTurnState>>,
+    reader_native: Arc<StdMutex<Option<String>>>,
+    had_resume_id: bool,
+    reader_tx: broadcast::Sender<HarnessEvent>,
+) {
+    tokio::spawn(async move {
+        let mut reader = LfLineReader::new(BufReader::new(stdout));
+        // Block indices restart in each reply, and frame UUIDs are not shared with deltas.
+        let mut message_index = 0;
+        let mut saw_init = false;
+        let mut tools = ToolCalls::default();
+        let read_err = loop {
+            match reader.next_line().await {
+                Ok(Some(line)) => {
+                    let turn_opt = reader_state
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.active_turn_id.clone());
+                    let Some(turn_id) = turn_opt else {
+                        continue;
+                    };
+                    if let Ok(events) = parse_claude_frame(&turn_id, &line, &mut message_index) {
+                        for mut ev in events {
+                            tools.observe(&mut ev);
+                            if let HarnessEvent::TurnStarted {
+                                native_session_id: ref sid,
+                                ..
+                            } = ev
+                            {
+                                saw_init = true;
+                                if let Some(sid) = sid
+                                    && let Ok(mut g) = reader_native.lock()
+                                {
+                                    *g = Some(sid.clone());
+                                }
+                            }
+                            if let HarnessEvent::TurnCompleted {
+                                ref mut status,
+                                ref mut error_code,
+                                ..
+                            } = ev
+                            {
+                                // Claude spawns lazily and reports stale `--resume` failures
+                                // only after spawning, before emitting `system/init`.
+                                if had_resume_id
+                                    && !saw_init
+                                    && *status == TurnCompletionStatus::Failed
+                                {
+                                    *error_code = Some(RpcErrorCode::NotFound);
+                                    if let Ok(mut g) = reader_native.lock() {
+                                        *g = None;
+                                    }
+                                }
+                                clear_state_turn_if_match(&reader_state, &turn_id);
+                            }
+                            let _ = reader_tx.send(ev);
+                        }
+                    }
+                }
+                Ok(None) => break None,
+                Err(err) => break Some(err.to_string()),
+            }
+        };
+
+        if let Some(turn_id) = mark_closed_and_take_turn(&reader_state) {
+            let summary = wait_exit_summary(&reader_child, "claude", read_err.as_deref()).await;
+            let error_code = if had_resume_id && !saw_init {
+                if let Ok(mut g) = reader_native.lock() {
+                    *g = None;
+                }
+                RpcErrorCode::NotFound
+            } else {
+                RpcErrorCode::InternalError
+            };
+            let _ = reader_tx.send(HarnessEvent::TurnCompleted {
+                turn_id,
+                status: TurnCompletionStatus::Failed,
+                summary: Some(summary),
+                error_code: Some(error_code),
+                quiet: false,
+                duration_ms: 0,
+            });
+        }
+    });
 }
 
 #[async_trait]

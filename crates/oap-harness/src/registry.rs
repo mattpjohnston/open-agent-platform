@@ -178,13 +178,13 @@ impl HarnessRegistry {
 
         let mut accepted_custom = Vec::new();
         for cfg in custom_configs {
-            if cfg.is_valid() && !by_id.contains_key(cfg.id.trim()) {
-                let id = cfg.id.trim().to_owned();
+            let norm_id = cfg.id.trim().to_ascii_lowercase();
+            if cfg.is_valid() && !by_id.contains_key(&norm_id) {
                 let adapter: Arc<dyn Harness> =
                     Arc::new(AcpHarness::custom(cfg.binary.trim(), cfg.args.clone()));
-                by_id.insert(id.clone(), adapter);
+                by_id.insert(norm_id.clone(), adapter);
                 accepted_custom.push(CustomAcpConfig {
-                    id,
+                    id: norm_id,
                     display_name: cfg.display_name,
                     binary: cfg.binary,
                     args: cfg.args,
@@ -223,22 +223,29 @@ impl HarnessRegistry {
         self.adapters.insert(kind, harness);
     }
 
-    /// Registers or replaces an adapter under an explicit `harness_id`.
+    /// Registers or replaces an adapter under an explicit `harness_id` (case-normalized).
     pub fn register_named(&mut self, id: impl Into<String>, harness: Arc<dyn Harness>) {
-        self.by_id.insert(id.into(), harness);
+        self.by_id
+            .insert(id.into().trim().to_ascii_lowercase(), harness);
     }
 
-    /// Resolves an adapter by explicit `harness_id` first, falling back cleanly to `kind` only
-    /// when `harness_id` is `None` or blank.
+    /// Resolves an adapter by explicit `harness_id` first (case-normalized to match
+    /// `HarnessKind::from_harness_id`), falling back cleanly to `kind` only when `harness_id` is
+    /// `None` or blank.
     pub fn resolve(
         &self,
         kind: HarnessKind,
         harness_id: Option<&str>,
     ) -> Result<Arc<dyn Harness>, HarnessError> {
         if let Some(id) = harness_id.map(str::trim).filter(|s| !s.is_empty()) {
-            return self.by_id.get(id).cloned().ok_or(HarnessError::Unavailable(
-                "requested harness_id is not registered",
-            ));
+            let norm = id.to_ascii_lowercase();
+            return self
+                .by_id
+                .get(&norm)
+                .cloned()
+                .ok_or(HarnessError::Unavailable(
+                    "requested harness_id is not registered",
+                ));
         }
         self.get(kind)
     }

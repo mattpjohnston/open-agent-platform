@@ -5,8 +5,8 @@
 use oap_domain::{
     ActivityVerbosity, ApprovalDecision, ApprovalId, ApprovalRequest, CommandId, ContextEditOp,
     DeliveryMode, DiffFile, DiffScope, DomainEvent, EventEnvelope, EventLogId, HarnessDescriptor,
-    HarnessKind, InteractionMode, Project, ProjectId, PtyId, QueueOp, QueuedTurn, RpcErrorCode,
-    Thread, ThreadId, TrustMode, TurnId, Workspace, WorkspaceId, WorkspaceKind,
+    HarnessKind, InteractionMode, Project, ProjectId, PtyId, PtyPurpose, QueueOp, QueuedTurn,
+    RpcErrorCode, Thread, ThreadId, TrustMode, TurnId, Workspace, WorkspaceId, WorkspaceKind,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -875,6 +875,9 @@ pub struct PtyOpenResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread_id: Option<ThreadId>,
+    /// Discriminator separating operator shell PTYs from thread-attached agent PTYs.
+    #[serde(default)]
+    pub purpose: PtyPurpose,
     /// Active terminal columns.
     pub cols: u16,
     /// Active terminal rows.
@@ -925,6 +928,9 @@ pub struct PtySummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread_id: Option<ThreadId>,
+    /// Discriminator separating operator shell PTYs from thread-attached agent PTYs.
+    #[serde(default)]
+    pub purpose: PtyPurpose,
     /// Current terminal columns.
     pub cols: u16,
     /// Current terminal rows.
@@ -955,6 +961,9 @@ pub struct PtyAttachResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread_id: Option<ThreadId>,
+    /// Discriminator separating operator shell PTYs from thread-attached agent PTYs.
+    #[serde(default)]
+    pub purpose: PtyPurpose,
     /// Bounded UTF-8 scrollback buffer captured so far.
     pub scrollback: String,
     /// Highest per-PTY output chunk sequence number included in `scrollback`;
@@ -1536,8 +1545,11 @@ pub struct WorkspaceTrustStatusResult {
     pub detected_configs: Vec<String>,
     /// Deterministic SHA-256 hex digest over detected repo config files/dirs.
     pub config_digest: String,
-    /// `true` when no configs were detected or a grant matches `config_digest`.
+    /// `true` when no configs were detected or a grant matches `config_digest` (and scan was not truncated).
     pub trusted: bool,
+    /// `true` when fingerprinting exceeded the 4,096-entry or 16 MiB verification cap; fails closed.
+    #[serde(default)]
+    pub truncated: bool,
     /// Timestamp when the matching grant was recorded, if trusted by grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]

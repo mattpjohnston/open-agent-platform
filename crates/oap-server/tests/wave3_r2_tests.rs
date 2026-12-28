@@ -1,0 +1,1173 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
+
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt};
+use oap_domain::{
+    ApprovalDecision, ApprovalId, CommandId, DeliveryMode, DomainEvent, HarnessCapabilities,
+    HarnessKind, InteractionMode, MessageRole, PtyPurpose, RpcErrorCode, TurnCompletionStatus,
+    TurnDeltaChannel, TurnId,
+};
+use oap_harness::{
+    ClaudeHarness, Harness, HarnessError, HarnessEvent, HarnessProbe, HarnessRegistry,
+    HarnessSession, HarnessSessionConfig, MockHarnessConfig, TurnRequest,
+};
+use oap_protocol::{
+    ClientFrame, ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult,
+    PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, RpcMethod, ServerFrame,
+    ThreadCreateParams, ThreadCreateResult, ThreadGetParams, ThreadGetResult, ThreadSendParams,
+    WorkspaceGrantTrustParams, WorkspaceTrustStatusParams, WorkspaceTrustStatusResult,
+};
+use oap_server::{OapServer, ServerConfig};
+use tempfile::TempDir;
+use tokio::sync::{Notify, broadcast};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::StatusCode;
+
+fn loopback_ephemeral() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+async fn recv_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    context: &str,
+) -> ServerFrame {
+    let msg = tokio::time::timeout(Duration::from_secs(15), ws.next())
+        .await
+        .unwrap_or_else(|_| panic!("WS timeout ({context})"))
+        .expect("WS ended")
+        .expect("WS error");
+    match msg {
+        Message::Text(txt) => serde_json::from_str(&txt).expect("valid ServerFrame"),
+        other => panic!("unexpected WS message: {other:?}"),
+    }
+}
+
+async fn rpc_call(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: &str,
+    method: RpcMethod,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, (RpcErrorCode, String)> {
+    let frame = ClientFrame::Rpc {
+        id: id.to_owned(),
+        method,
+        params,
+    };
+    ws.send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
+        .await
+        .unwrap();
+    loop {
+        match recv_frame(ws, id).await {
+            ServerFrame::RpcResult { id: rid, result } if rid == id => return Ok(result),
+            ServerFrame::RpcError {
+                id: rid,
+                code,
+                message,
+            } if rid == id => return Err((code, message)),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordedStart {
+    harness: &'static str,
+    model: Option<String>,
+    native_session_id: Option<String>,
+}
+
+struct R2Harness {
+    id: &'static str,
+    kind: HarnessKind,
+    starts: Arc<Mutex<Vec<RecordedStart>>>,
+    transient_fail_resume: bool,
+    holdback_order_test: bool,
+    hold_turn_release: Option<Arc<Notify>>,
+    hold_consumed: Arc<std::sync::atomic::AtomicBool>,
+    turn_started: Option<Arc<Notify>>,
+}
+
+impl std::fmt::Debug for R2Harness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2Harness")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+struct R2Session {
+    native_session_id: String,
+    interaction_mode: InteractionMode,
+    holdback_order_test: bool,
+    hold_turn_release: Option<Arc<Notify>>,
+    hold_consumed: Arc<std::sync::atomic::AtomicBool>,
+    turn_started: Option<Arc<Notify>>,
+    tx: broadcast::Sender<HarnessEvent>,
+}
+
+impl std::fmt::Debug for R2Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R2Session")
+            .field("native_session_id", &self.native_session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Harness for R2Harness {
+    fn kind(&self) -> HarnessKind {
+        self.kind
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        self.kind.capabilities()
+    }
+
+    async fn detect(&self) -> HarnessProbe {
+        HarnessProbe {
+            kind: self.kind,
+            binary_name: self.id.to_owned(),
+            available: true,
+            binary_path: None,
+            version: Some("r2-1.0".to_owned()),
+            capabilities: self.capabilities(),
+        }
+    }
+
+    async fn start(
+        &self,
+        cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        self.starts.lock().unwrap().push(RecordedStart {
+            harness: self.id,
+            model: cfg.model.clone(),
+            native_session_id: cfg.native_session_id.clone(),
+        });
+        if self.transient_fail_resume && cfg.native_session_id.is_some() {
+            return Err(HarnessError::Protocol("temporary startup timeout"));
+        }
+        let (tx, _) = broadcast::channel(64);
+        Ok(Box::new(R2Session {
+            native_session_id: format!("r2_{}_{}", self.id, cfg.thread_id),
+            interaction_mode: cfg.interaction_mode,
+            holdback_order_test: self.holdback_order_test,
+            hold_turn_release: self.hold_turn_release.clone(),
+            hold_consumed: Arc::clone(&self.hold_consumed),
+            turn_started: self.turn_started.clone(),
+            tx,
+        }))
+    }
+}
+
+#[async_trait]
+impl HarnessSession for R2Session {
+    fn native_session_id(&self) -> Option<String> {
+        Some(self.native_session_id.clone())
+    }
+
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    fn interaction_mode(&self) -> InteractionMode {
+        self.interaction_mode
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let _ = self.tx.send(HarnessEvent::TurnStarted {
+            turn_id: req.turn_id.clone(),
+            native_session_id: Some(self.native_session_id.clone()),
+        });
+        if let Some(ref started) = self.turn_started {
+            started.notify_waiters();
+        }
+        if self.holdback_order_test {
+            // Single char "B" is held back by StreamingSecretBackstop overlap buffer while
+            // "Final answer." emits immediately as a later segment.
+            let _ = self.tx.send(HarnessEvent::AssistantDelta {
+                turn_id: req.turn_id.clone(),
+                item_id: "seg_b".to_owned(),
+                channel: TurnDeltaChannel::Text,
+                delta: "B".to_owned(),
+            });
+            let _ = self.tx.send(HarnessEvent::AssistantDelta {
+                turn_id: req.turn_id.clone(),
+                item_id: "seg_final".to_owned(),
+                channel: TurnDeltaChannel::Text,
+                delta: "Final answer.".to_owned(),
+            });
+            let _ = self.tx.send(HarnessEvent::TurnCompleted {
+                turn_id: req.turn_id,
+                status: TurnCompletionStatus::Succeeded,
+                summary: None,
+                error_code: None,
+                quiet: false,
+                duration_ms: 5,
+            });
+            return Ok(());
+        }
+        if let Some(release) = self.hold_turn_release.clone()
+            && !self
+                .hold_consumed
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let tx = self.tx.clone();
+            let tid = req.turn_id;
+            tokio::spawn(async move {
+                release.notified().await;
+                let _ = tx.send(HarnessEvent::AssistantMessage {
+                    turn_id: tid.clone(),
+                    item_id: format!("msg_{tid}"),
+                    content: "ok".to_owned(),
+                });
+                let _ = tx.send(HarnessEvent::TurnCompleted {
+                    turn_id: tid,
+                    status: TurnCompletionStatus::Succeeded,
+                    summary: None,
+                    error_code: None,
+                    quiet: false,
+                    duration_ms: 5,
+                });
+            });
+            return Ok(());
+        }
+        let _ = self.tx.send(HarnessEvent::AssistantMessage {
+            turn_id: req.turn_id.clone(),
+            item_id: format!("msg_{}", req.turn_id),
+            content: "ok".to_owned(),
+        });
+        let _ = self.tx.send(HarnessEvent::TurnCompleted {
+            turn_id: req.turn_id,
+            status: TurnCompletionStatus::Succeeded,
+            summary: None,
+            error_code: None,
+            quiet: false,
+            duration_ms: 5,
+        });
+        Ok(())
+    }
+
+    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
+    async fn interrupt(
+        &self,
+        _expected_turn_id: &TurnId,
+        _reason: Option<String>,
+    ) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+
+    async fn resolve_approval(
+        &self,
+        _approval_id: ApprovalId,
+        _decision: ApprovalDecision,
+        _feedback: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.tx.subscribe()
+    }
+
+    async fn close(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+}
+
+async fn wait_for_checkpoints(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    thread_id: &oap_domain::ThreadId,
+    expected: usize,
+) -> ThreadGetResult {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let get: ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    ws,
+                    "tg_w",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(ThreadGetParams {
+                        thread_id: thread_id.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(100),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let count = get
+                .events
+                .iter()
+                .filter(|e| matches!(e.event, DomainEvent::CheckpointCaptured { .. }))
+                .count();
+            if count >= expected {
+                return get;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for checkpoint")
+}
+
+#[tokio::test]
+async fn harness_switch_clears_old_model_and_queue_preserves_model() {
+    let dir = TempDir::new().unwrap();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let hold_release = Arc::new(Notify::new());
+    let turn_started = Arc::new(Notify::new());
+
+    let hold_consumed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(R2Harness {
+        id: "claude",
+        kind: HarnessKind::Claude,
+        starts: Arc::clone(&starts),
+        transient_fail_resume: false,
+        holdback_order_test: false,
+        hold_turn_release: Some(Arc::clone(&hold_release)),
+        hold_consumed: Arc::clone(&hold_consumed),
+        turn_started: Some(Arc::clone(&turn_started)),
+    }));
+    registry.register(Arc::new(R2Harness {
+        id: "codex",
+        kind: HarnessKind::Codex,
+        starts: Arc::clone(&starts),
+        transient_fail_resume: false,
+        holdback_order_test: false,
+        hold_turn_release: None,
+        hold_consumed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        turn_started: None,
+    }));
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r2_m_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Thread created on Claude with `claude-sonnet`. Queue switch to Codex with `gpt-5`.
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r2_m_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Model switch".to_owned()),
+                harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+                model: Some("claude-sonnet".to_owned()),
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("t1".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = thr.thread.id;
+    tokio::time::timeout(Duration::from_secs(5), turn_started.notified())
+        .await
+        .unwrap();
+
+    rpc_call(
+        &mut ws,
+        "q_codex",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r2_m_q").unwrap(),
+            thread_id: tid.clone(),
+            prompt: "t2".to_owned(),
+            delivery_mode: Some(DeliveryMode::Queue),
+            interaction_mode: None,
+            harness: None,
+            harness_id: Some("codex".to_owned()),
+            model: Some("gpt-5".to_owned()),
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    hold_release.notify_waiters();
+    let after_t2 = wait_for_checkpoints(&mut ws, &tid, 2).await;
+    assert_eq!(after_t2.thread.model.as_deref(), Some("gpt-5"));
+
+    // 2. Immediate switch back to Claude WITHOUT specifying a model clears `gpt-5` to `None`.
+    rpc_call(
+        &mut ws,
+        "s_claude",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r2_m_s").unwrap(),
+            thread_id: tid.clone(),
+            prompt: "t3".to_owned(),
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: Some("claude".to_owned()),
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let after_t3 = wait_for_checkpoints(&mut ws, &tid, 3).await;
+    assert_eq!(after_t3.thread.model, None);
+
+    let recorded = starts.lock().unwrap().clone();
+    assert_eq!(recorded[0].harness, "claude");
+    assert_eq!(recorded[0].model.as_deref(), Some("claude-sonnet"));
+    assert_eq!(recorded[1].harness, "codex");
+    assert_eq!(recorded[1].model.as_deref(), Some("gpt-5"));
+    assert_eq!(recorded[2].harness, "claude");
+    assert_eq!(recorded[2].model, None);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn transient_resume_error_preserves_native_session_id() {
+    let dir = TempDir::new().unwrap();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(R2Harness {
+        id: "codex",
+        kind: HarnessKind::Codex,
+        starts: Arc::clone(&starts),
+        transient_fail_resume: true,
+        holdback_order_test: false,
+        hold_turn_release: None,
+        hold_consumed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        turn_started: None,
+    }));
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r2_tr_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Codex),
+                harness_id: Some("codex".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r2_tr_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Transient".to_owned()),
+                harness: Some(HarnessKind::Codex),
+                harness_id: Some("codex".to_owned()),
+                model: Some("m1".to_owned()),
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("t1".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = thr.thread.id;
+    let t1 = wait_for_checkpoints(&mut ws, &tid, 1).await;
+    let saved_sid = t1.thread.native_session_id.clone().unwrap();
+
+    // Change model to force restart with saved `native_session_id`; transient Protocol error MUST
+    // NOT wipe `native_session_id` or retry with `None`.
+    rpc_call(
+        &mut ws,
+        "send2",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r2_tr_s2").unwrap(),
+            thread_id: tid.clone(),
+            prompt: "t2".to_owned(),
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: Some("m2".to_owned()),
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let g: ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    &mut ws,
+                    "tg_f",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(ThreadGetParams {
+                        thread_id: tid.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(100),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let failed = g.events.iter().any(|e| {
+                matches!(
+                    &e.event,
+                    DomainEvent::TurnCompleted {
+                        status: TurnCompletionStatus::Failed,
+                        ..
+                    }
+                )
+            });
+            if failed {
+                assert_eq!(
+                    g.thread.native_session_id.as_deref(),
+                    Some(saved_sid.as_str())
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let recs = starts.lock().unwrap().clone();
+    assert_eq!(recs.len(), 2, "must NOT retry fresh on transient error");
+    assert_eq!(
+        recs[1].native_session_id.as_deref(),
+        Some(saved_sid.as_str())
+    );
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_post_spawn_pre_init_resume_failure_retries_fresh_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("claude-stale.sh");
+    let log_path = dir.path().join("claude_args.log");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *"--resume stale_claude_id"*)
+    read -r _line
+    exit 1
+    ;;
+  *)
+    read -r _line
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"fresh_claude_id"}}'
+    printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"recovered fresh"}}]}}}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":3}}'
+    ;;
+esac
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(ClaudeHarness::with_binary(
+        script.to_string_lossy(),
+    )));
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r2_cl_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r2_cl_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Claude stale".to_owned()),
+                harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = thr.thread.id;
+    // Seed stale `native_session_id` directly in SQLite.
+    {
+        use oap_store::EventSink;
+        server
+            .state()
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_native_session_id(&tid, "stale_claude_id")
+            .unwrap();
+    }
+
+    rpc_call(
+        &mut ws,
+        "send1",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r2_cl_s1").unwrap(),
+            thread_id: tid.clone(),
+            prompt: "hello".to_owned(),
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let done = wait_for_checkpoints(&mut ws, &tid, 1).await;
+    assert_eq!(
+        done.thread.native_session_id.as_deref(),
+        Some("fresh_claude_id")
+    );
+    assert!(done.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::TurnMessage {
+            role: MessageRole::System,
+            content,
+            ..
+        } if content.contains("fresh session")
+    )));
+    assert!(done.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::TurnMessage {
+            role: MessageRole::Assistant,
+            content,
+            ..
+        } if content == "recovered fresh"
+    )));
+    let args_log = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(args_log.lines().count(), 2);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn scanner_holdback_preserves_chronological_segment_order() {
+    let dir = TempDir::new().unwrap();
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register_named(
+        "opencode",
+        Arc::new(R2Harness {
+            id: "opencode",
+            kind: HarnessKind::Acp,
+            starts: Arc::new(Mutex::new(Vec::new())),
+            transient_fail_resume: false,
+            holdback_order_test: true,
+            hold_turn_release: None,
+            hold_consumed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            turn_started: None,
+        }),
+    );
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r2_hb_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Acp),
+                harness_id: Some("opencode".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r2_hb_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Holdback".to_owned()),
+                harness: Some(HarnessKind::Acp),
+                harness_id: Some("opencode".to_owned()),
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("go".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let done = wait_for_checkpoints(&mut ws, &thr.thread.id, 1).await;
+    let pos_b = done
+        .events
+        .iter()
+        .position(
+            |e| matches!(&e.event, DomainEvent::TurnDelta { item_id, .. } if item_id == "seg_b"),
+        )
+        .expect("missing seg_b");
+    let pos_final = done
+        .events
+        .iter()
+        .position(|e| matches!(&e.event, DomainEvent::TurnDelta { item_id, .. } if item_id == "seg_final"))
+        .expect("missing seg_final");
+    assert!(
+        pos_b < pos_final,
+        "held-back segment B ({pos_b}) must precede Final answer ({pos_final})"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unauth_query_token_rejected_pty_purpose_exposed_and_truncated_trust_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let big_dir = dir.path().join(".opencode/lots");
+    fs::create_dir_all(&big_dir).unwrap();
+    for i in 0..4100 {
+        fs::write(big_dir.join(format!("x{i}")), "1").unwrap();
+    }
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+
+    // Unconditional ?token= rejection even when server auth_token is unset.
+    match tokio_tungstenite::connect_async(format!(
+        "ws://{}/ws?token=anything",
+        server.local_addr()
+    ))
+    .await
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 for ?token= even without auth, got {other:?}"),
+    }
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r2_trc_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Pi),
+                harness_id: Some("pi".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let ws_id = reg.default_workspace.id;
+
+    // Truncated trust status reports `trusted: false, truncated: true`, and grant fails closed.
+    let status: WorkspaceTrustStatusResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "ts",
+            RpcMethod::WorkspaceTrustStatus,
+            serde_json::to_value(WorkspaceTrustStatusParams {
+                workspace_id: ws_id.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!status.trusted);
+    assert!(status.truncated);
+    assert_eq!(status.granted_at_ms, None);
+
+    let (grant_code, _) = rpc_call(
+        &mut ws,
+        "gt",
+        RpcMethod::WorkspaceGrantTrust,
+        serde_json::to_value(WorkspaceGrantTrustParams {
+            command_id: CommandId::new("cmd_r2_trc_gt").unwrap(),
+            workspace_id: ws_id.clone(),
+            expected_digest: status.config_digest,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(grant_code, RpcErrorCode::Forbidden);
+
+    // PTY shell open/list/attach expose `purpose: Shell`.
+    let opened: PtyOpenResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pty_open",
+            RpcMethod::PtyOpen,
+            serde_json::to_value(PtyOpenParams {
+                command_id: CommandId::new("cmd_r2_pty_open").unwrap(),
+                workspace_id: ws_id.clone(),
+                thread_id: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                attach_thread_id: None,
+                resume_native_session: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(opened.purpose, PtyPurpose::Shell);
+
+    let listed: PtyListResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pty_list",
+            RpcMethod::PtyList,
+            serde_json::to_value(PtyListParams {
+                workspace_id: Some(ws_id.clone()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(listed.sessions[0].purpose, PtyPurpose::Shell);
+
+    let attached: PtyAttachResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pty_attach",
+            RpcMethod::PtyAttach,
+            serde_json::to_value(PtyAttachParams {
+                pty_id: opened.pty_id.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(attached.purpose, PtyPurpose::Shell);
+
+    // Truncated workspace also rejects `pty.open(attach_thread_id)` fail-closed.
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r2_trc_tc").unwrap(),
+                workspace_id: ws_id.clone(),
+                title: Some("Truncated".to_owned()),
+                harness: Some(HarnessKind::Pi),
+                harness_id: Some("pi".to_owned()),
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let (pty_err_code, _) = rpc_call(
+        &mut ws,
+        "pty_attach_agent",
+        RpcMethod::PtyOpen,
+        serde_json::to_value(PtyOpenParams {
+            command_id: CommandId::new("cmd_r2_pty_agent").unwrap(),
+            workspace_id: ws_id,
+            thread_id: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            attach_thread_id: Some(thr.thread.id),
+            resume_native_session: Some(true),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(pty_err_code, RpcErrorCode::Forbidden);
+
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_harness_list_never_blocks_ws_subscribe() {
+    use oap_harness::CustomAcpConfig;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let entered_path = dir.path().join("probe_entered");
+    let release_path = dir.path().join("probe_release");
+    let slow_bin = dir.path().join("slow-acp-probe.sh");
+    fs::write(
+        &slow_bin,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\necho 'slow-acp 1.0'\n",
+            entered_path.display(),
+            release_path.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let registry = HarnessRegistry::with_mock_and_custom(
+        MockHarnessConfig::default(),
+        vec![CustomAcpConfig {
+            id: "slow-acp".to_owned(),
+            display_name: "Slow ACP".to_owned(),
+            binary: slow_bin.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            models: Vec::new(),
+        }],
+    );
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+
+    // Issue `harness.list` (blocks inside subprocess `--version` probe) followed immediately by `Subscribe`.
+    let hl = ClientFrame::Rpc {
+        id: "slow_hl".to_owned(),
+        method: RpcMethod::HarnessList,
+        params: serde_json::json!({}),
+    };
+    let sub = ClientFrame::Subscribe {
+        last_seq: None,
+        event_log_id: None,
+        thread_id: None,
+    };
+    ws.send(Message::Text(serde_json::to_string(&hl).unwrap().into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !entered_path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    ws.send(Message::Text(serde_json::to_string(&sub).unwrap().into()))
+        .await
+        .unwrap();
+
+    // `Snapshot` MUST arrive while `harness.list` is still blocked!
+    let mut got_snapshot = false;
+    for _ in 0..4 {
+        match recv_frame(&mut ws, "sub_before_hl").await {
+            ServerFrame::Snapshot { .. } => {
+                got_snapshot = true;
+                break;
+            }
+            ServerFrame::RpcResult { ref id, .. } if id == "slow_hl" => {
+                panic!("harness.list completed before release!");
+            }
+            _ => {}
+        }
+    }
+    assert!(got_snapshot);
+
+    fs::write(&release_path, "go").unwrap();
+    loop {
+        if matches!(
+            recv_frame(&mut ws, "hl_finish").await,
+            ServerFrame::RpcResult { ref id, .. } if id == "slow_hl"
+        ) {
+            break;
+        }
+    }
+    server.shutdown().await;
+}

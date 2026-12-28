@@ -238,6 +238,12 @@ fn check_workspace_configs_fail_closed(
     workspace_path: &Path,
 ) -> Result<(), RpcCallError> {
     let fp = scan_workspace_config_fingerprint(workspace_path);
+    if fp.truncated {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Forbidden,
+            "workspace config scan exceeded 4,096-entry or 16 MiB verification cap; remove oversized config entries (such as node_modules) before trusting or launching",
+        ));
+    }
     if fp.detected_configs.is_empty() {
         return Ok(());
     }
@@ -274,12 +280,10 @@ fn check_workspace_configs_fail_closed(
 }
 
 async fn handle_harness_list(state: &Arc<AppState>) -> Result<Value, RpcCallError> {
-    let harnesses = Arc::clone(&state.harnesses);
-    let descriptors = tokio::task::spawn_blocking(move || harnesses.list_descriptors())
+    let descriptors = state
+        .list_harness_descriptors()
         .await
-        .map_err(|_| {
-            RpcCallError::new(RpcErrorCode::InternalError, "harness probe task panicked")
-        })?;
+        .map_err(|msg| RpcCallError::new(RpcErrorCode::InternalError, msg))?;
     to_value(&HarnessListResult {
         harnesses: descriptors,
     })
@@ -311,8 +315,12 @@ async fn handle_workspace_trust_status(
     let fp = tokio::task::spawn_blocking(move || scan_workspace_config_fingerprint(&ws_path))
         .await
         .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "config scan task panicked"))?;
-    let granted_at_ms = grant.and_then(|(digest, ts)| (digest == fp.config_digest).then_some(ts));
-    let trusted = fp.detected_configs.is_empty() || granted_at_ms.is_some();
+    let granted_at_ms = if fp.truncated {
+        None
+    } else {
+        grant.and_then(|(digest, ts)| (digest == fp.config_digest).then_some(ts))
+    };
+    let trusted = !fp.truncated && (fp.detected_configs.is_empty() || granted_at_ms.is_some());
 
     to_value(&WorkspaceTrustStatusResult {
         workspace_id: req.workspace_id,
@@ -320,6 +328,7 @@ async fn handle_workspace_trust_status(
         detected_configs: fp.detected_configs,
         config_digest: fp.config_digest,
         trusted,
+        truncated: fp.truncated,
         granted_at_ms,
     })
 }
@@ -391,6 +400,13 @@ async fn execute_workspace_grant_trust(
     let fp = tokio::task::spawn_blocking(move || scan_workspace_config_fingerprint(&ws_path))
         .await
         .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "config scan task panicked"))?;
+
+    if fp.truncated {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Forbidden,
+            "workspace config scan exceeded 4,096-entry or 16 MiB verification cap; remove oversized config entries (such as node_modules) before granting trust",
+        ));
+    }
 
     let matches = bool::from(
         fp.config_digest
@@ -1846,6 +1862,7 @@ pub(crate) fn prepare_pty_open(
         pty_id: opened.pty_id.clone(),
         workspace_id: opened.workspace_id,
         thread_id: opened.thread_id,
+        purpose: opened.purpose,
         cols: opened.cols,
         rows: opened.rows,
         scrollback_seq,
@@ -1903,6 +1920,7 @@ pub(crate) fn prepare_pty_attach(
         pty_id: info.pty_id.clone(),
         workspace_id: info.workspace_id.clone(),
         thread_id: info.thread_id.clone(),
+        purpose: info.purpose,
         scrollback: info.scrollback.clone(),
         scrollback_seq: info.scrollback_seq,
         closed: info.closed,
@@ -1939,6 +1957,7 @@ fn handle_pty_list(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCal
             pty_id: s.pty_id,
             workspace_id: s.workspace_id,
             thread_id: s.thread_id,
+            purpose: s.purpose,
             cols: s.cols,
             rows: s.rows,
             closed: s.closed,

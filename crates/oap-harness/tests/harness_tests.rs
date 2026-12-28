@@ -3399,6 +3399,203 @@ fn codex_and_acp_scope_approval_ids_across_sessions() {
     let a2 = extract_acp("bbbbbbbb");
     assert_ne!(a1, a2);
     assert!(a1.as_str().len() <= 64);
+
+    // Distinct JSON-RPC IDs inside the SAME session must never collide.
+    let extract_codex_id = |id_json: &str| {
+        let line = format!(
+            r#"{{"id":{id_json},"method":"item/commandExecution/requestApproval","params":{{"command":"ls"}}}}"#
+        );
+        match parse_codex_line_with_session(&tid, &line, "same1234")
+            .unwrap()
+            .unwrap()
+        {
+            CodexInboundFrame::ServerRequest {
+                event: Some(HarnessEvent::ApprovalRequested { approval_id, .. }),
+                ..
+            } => approval_id,
+            other => panic!("unexpected codex frame: {other:?}"),
+        }
+    };
+    assert_ne!(extract_codex_id("1"), extract_codex_id(r#""1""#));
+    assert_ne!(
+        extract_codex_id(r#""request.1""#),
+        extract_codex_id(r#""request1""#)
+    );
+}
+
+#[test]
+fn trust_scan_marks_truncated_when_entry_cap_exceeded() {
+    use oap_harness::scan_workspace_config_fingerprint;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join(".opencode/many");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..4100 {
+        std::fs::write(dir.join(format!("f{i}")), "x").unwrap();
+    }
+    let fp = scan_workspace_config_fingerprint(tmp.path());
+    assert!(
+        fp.truncated,
+        "exceeding 4,096 config entries must set truncated=true"
+    );
+}
+
+#[test]
+fn registry_normalizes_custom_acp_ids_and_rejects_builtin_collisions() {
+    use oap_domain::HarnessKind;
+    use oap_harness::{CustomAcpConfig, HarnessRegistry, MockHarnessConfig};
+
+    let registry = HarnessRegistry::with_mock_and_custom(
+        MockHarnessConfig::default(),
+        vec![
+            CustomAcpConfig {
+                id: "Claude".to_owned(),
+                display_name: "Shadow Claude".to_owned(),
+                binary: "shadow-claude".to_owned(),
+                args: Vec::new(),
+                models: Vec::new(),
+            },
+            CustomAcpConfig {
+                id: "MyAcp".to_owned(),
+                display_name: "My ACP".to_owned(),
+                binary: "my-acp-bin".to_owned(),
+                args: Vec::new(),
+                models: vec!["m1".to_owned()],
+            },
+        ],
+    );
+    // Built-in "claude" is preserved; case-colliding custom "Claude" is ignored.
+    let claude = registry.resolve(HarnessKind::Acp, Some("CLAUDE")).unwrap();
+    assert_eq!(claude.kind(), HarnessKind::Claude);
+
+    // Valid custom descriptor is normalized to lowercase and resolves case-insensitively.
+    let custom_upper = registry.resolve(HarnessKind::Acp, Some("MyAcp")).unwrap();
+    let custom_lower = registry.resolve(HarnessKind::Acp, Some("myacp")).unwrap();
+    assert_eq!(custom_upper.kind(), HarnessKind::Acp);
+    assert_eq!(custom_lower.kind(), HarnessKind::Acp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_sets_model_via_config_options_and_classifies_session_not_found() {
+    use oap_harness::{AcpHarness, CodexHarness};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let acp_script = tmp.path().join("acp-cfg-opt.sh");
+    let log_path = tmp.path().join("acp_cfg_opt.log");
+    std::fs::write(
+        &acp_script,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp_cfg_1","configOptions":[{{"id":"model","category":"model","currentValue":"default"}}]}}}}'
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, acp_script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_acp_cfg_opt").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: Some("anthropic/sonnet".to_owned()),
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    sess.close().await.unwrap();
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains(r#""method":"session/set_config_option""#)
+            && log.contains(r#""configId":"model""#)
+            && log.contains(r#""value":"anthropic/sonnet""#),
+        "expected session/set_config_option call, got: {log}"
+    );
+
+    // ACP session/load "session not found" maps to SessionNotFound; other errors stay Protocol.
+    let not_found_script = tmp.path().join("acp-nf.sh");
+    std::fs::write(
+        &not_found_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}' ;;
+    *'"method":"session/load"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Session not found"}}' ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&not_found_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        not_found_script.to_string_lossy(),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_acp_nf").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: Some("gone".to_owned()),
+        canary_token: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, HarnessError::SessionNotFound(_)),
+        "expected SessionNotFound, got {err:?}"
+    );
+
+    // Codex non-not-found resume error (e.g. bad model) MUST remain Protocol, not SessionNotFound.
+    let codex_err = tmp.path().join("codex-bad-model.sh");
+    std::fs::write(
+        &codex_err,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"thread/resume"'*) printf '%s\n' '{"id":2,"error":{"code":-32000,"message":"model unavailable"}}' ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex_err, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let c_err = CodexHarness::with_binary(codex_err.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_err").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: Some("bad-model".to_owned()),
+            native_session_id: Some("keep_me".to_owned()),
+            canary_token: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(c_err, HarnessError::Protocol(_)),
+        "expected Protocol (preserving session ID), got {c_err:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -3509,7 +3706,10 @@ done
         })
         .await
         .unwrap_err();
-    assert!(matches!(err, HarnessError::Protocol(_)), "got {err:?}");
+    assert!(
+        matches!(err, HarnessError::SessionNotFound(_)),
+        "got {err:?}"
+    );
 }
 
 #[cfg(unix)]

@@ -31,8 +31,8 @@ use crate::tools::{ToolCalls, argument_preview, text_preview};
 use crate::traits::{
     Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
     HarnessSessionConfig, TurnRequest, apply_canary_env, extract_jsonrpc_error_summary,
-    format_detached_pipe_holder_diagnostic, generate_session_approval_tag, probe_binary,
-    wait_exit_summary,
+    format_detached_pipe_holder_diagnostic, generate_session_approval_tag, hash_request_id_hex16,
+    is_session_not_found_message, probe_binary, wait_exit_summary,
 };
 
 const DEFAULT_ACP_CANCEL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -226,6 +226,42 @@ pub fn encode_acp_set_model(
     .map_err(|_| HarnessError::Protocol("failed to encode ACP session/set_model"))
 }
 
+/// Encodes `session/set_config_option` for agents exposing standard ACP `configOptions`
+/// (for example a model selector with `category == "model"` or `id == "model"`).
+pub fn encode_acp_set_config_option(
+    id: u64,
+    session_id: &str,
+    config_id: &str,
+    value: &str,
+) -> Result<String, HarnessError> {
+    serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value
+        }
+    }))
+    .map_err(|_| HarnessError::Protocol("failed to encode ACP session/set_config_option"))
+}
+
+fn extract_acp_model_config_option_id(result: &Value) -> Option<String> {
+    result
+        .get("configOptions")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|opt| {
+            opt.get("category").and_then(Value::as_str) == Some("model")
+                || opt.get("id").and_then(Value::as_str) == Some("model")
+        })
+        .and_then(|opt| opt.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Encodes `session/prompt` (optionally tagging `_meta.steering: true` for mid-turn steering).
 pub fn encode_acp_prompt(
     id: u64,
@@ -398,34 +434,13 @@ fn map_acp_permission_request(
     params: &Value,
     session_tag: &str,
 ) -> Option<HarnessEvent> {
-    let prefix = if session_tag.is_empty() {
-        "apr_acp_".to_owned()
+    let req_hash = hash_request_id_hex16(req_id);
+    let raw_id = if session_tag.is_empty() {
+        format!("apr_acp_{req_hash}")
     } else {
-        format!("apr_acp_{session_tag}_")
+        format!("apr_acp_{session_tag}_{req_hash}")
     };
-    let max_suffix = 64usize.saturating_sub(prefix.len());
-    let suffix = match req_id {
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .take(max_suffix)
-            .collect(),
-        _ => turn_id.as_str().chars().take(max_suffix).collect(),
-    };
-    let fallback_raw = if session_tag.is_empty() {
-        format!("apr_acp_{turn_id}")
-    } else {
-        let trunc: String = turn_id
-            .as_str()
-            .chars()
-            .take(64usize.saturating_sub(9 + session_tag.len()))
-            .collect();
-        format!("apr_acp_{session_tag}_{trunc}")
-    };
-    let approval_id = ApprovalId::new(format!("{prefix}{suffix}"))
-        .ok()
-        .or_else(|| ApprovalId::new(fallback_raw).ok())?;
+    let approval_id = ApprovalId::new(raw_id).ok()?;
 
     let tool_call = params.get("toolCall");
     let title = tool_call
@@ -977,6 +992,7 @@ fn apply_acp_xdg_isolation(cmd: &mut Command) -> Result<Option<TempDir>, Harness
 
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[allow(clippy::too_many_arguments)]
 async fn read_acp_handshake_response(
     reader: &mut LfLineReader<BufReader<tokio::process::ChildStdout>>,
     init_turn: &TurnId,
@@ -985,6 +1001,7 @@ async fn read_acp_handshake_response(
     exit_err: &'static str,
     rpc_err: &'static str,
     timeout_err: &'static str,
+    check_not_found: bool,
 ) -> Result<(Option<Value>, Option<AcpCapabilitiesSummary>), HarnessError> {
     loop {
         match tokio::time::timeout_at(deadline, reader.next_line()).await {
@@ -995,7 +1012,15 @@ async fn read_acp_handshake_response(
                     error,
                     capabilities,
                 })) if id.as_u64() == Some(expected_id) => {
-                    if error.is_some() {
+                    if let Some(ref err) = error {
+                        if check_not_found {
+                            let summary = extract_jsonrpc_error_summary(err, "");
+                            if is_session_not_found_message(&summary) {
+                                return Err(HarnessError::SessionNotFound(
+                                    "ACP session/load session not found",
+                                ));
+                            }
+                        }
                         return Err(HarnessError::Protocol(rpc_err));
                     }
                     return Ok((result, capabilities));
@@ -1044,10 +1069,13 @@ async fn perform_acp_handshake(
         "ACP subprocess exited before initialize completed",
         "ACP initialize returned JSON-RPC error",
         "ACP initialize timed out",
+        false,
     )
     .await?;
     let negotiated_caps = init_caps.unwrap_or_default();
 
+    let is_resume =
+        negotiated_caps.load_session && native_session_id.is_some_and(|s| !s.trim().is_empty());
     let open_line =
         encode_acp_session_open_with_model(2, cwd, native_session_id, negotiated_caps, model)?;
     stdin.write_all(open_line.as_bytes()).await?;
@@ -1064,6 +1092,7 @@ async fn perform_acp_handshake(
         "ACP subprocess exited before session open completed",
         "ACP session open returned JSON-RPC error",
         "ACP session open timed out",
+        is_resume,
     )
     .await?;
     if let Some(sid) = open_result
@@ -1076,24 +1105,52 @@ async fn perform_acp_handshake(
     }
 
     let mut next_req_id = 3u64;
-    if negotiated_caps.set_model
-        && let Some(clean_model) = model.map(str::trim).filter(|s| !s.is_empty())
-    {
-        let set_model_line = encode_acp_set_model(next_req_id, &resolved_session_id, clean_model)?;
-        stdin.write_all(set_model_line.as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
-        let _ = read_acp_handshake_response(
-            reader,
-            &init_turn,
-            next_req_id,
-            deadline,
-            "ACP subprocess exited before session/set_model completed",
-            "ACP session/set_model returned JSON-RPC error",
-            "ACP session/set_model timed out",
-        )
-        .await?;
-        next_req_id += 1;
+    if let Some(clean_model) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(config_id) = open_result
+            .as_ref()
+            .and_then(extract_acp_model_config_option_id)
+        {
+            let opt_line = encode_acp_set_config_option(
+                next_req_id,
+                &resolved_session_id,
+                &config_id,
+                clean_model,
+            )?;
+            stdin.write_all(opt_line.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await?;
+            let _ = read_acp_handshake_response(
+                reader,
+                &init_turn,
+                next_req_id,
+                deadline,
+                "ACP subprocess exited before session/set_config_option completed",
+                "ACP session/set_config_option returned JSON-RPC error",
+                "ACP session/set_config_option timed out",
+                false,
+            )
+            .await?;
+            next_req_id += 1;
+        }
+        if negotiated_caps.set_model {
+            let set_model_line =
+                encode_acp_set_model(next_req_id, &resolved_session_id, clean_model)?;
+            stdin.write_all(set_model_line.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await?;
+            let _ = read_acp_handshake_response(
+                reader,
+                &init_turn,
+                next_req_id,
+                deadline,
+                "ACP subprocess exited before session/set_model completed",
+                "ACP session/set_model returned JSON-RPC error",
+                "ACP session/set_model timed out",
+                false,
+            )
+            .await?;
+            next_req_id += 1;
+        }
     }
 
     Ok((resolved_session_id, negotiated_caps, next_req_id))

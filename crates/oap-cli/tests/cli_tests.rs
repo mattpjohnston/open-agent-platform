@@ -195,6 +195,11 @@ fn server_defaults_to_port_47319_and_never_serves_cwd_web_dist() {
     let _ = child.wait();
 
     let status_line = resp.lines().next().unwrap_or("");
+    let require_embedded = std::env::var("OAP_REQUIRE_EMBEDDED_WEB_DIST").as_deref() == Ok("1");
+    assert!(
+        !require_embedded || oap_server::HAS_EMBEDDED_WEB_DIST,
+        "OAP_REQUIRE_EMBEDDED_WEB_DIST=1 requires web/dist/index.html to be embedded"
+    );
     if oap_server::HAS_EMBEDDED_WEB_DIST {
         assert!(
             status_line.contains(" 200 "),

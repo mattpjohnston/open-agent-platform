@@ -9,9 +9,9 @@ use oap_domain::{
     CommandId, CommandOutputStream, ContextEditOp, DeliveryMode, DiffFile, DiffFileStatus,
     DiffHunkSummary, DiffScope, DomainEvent, EventEnvelope, EventLogId, HarnessCapabilities,
     HarnessDescriptor, HarnessKind, InteractionMode, MessageRole, Project, ProjectId, PtyId,
-    QueueOp, QueuedTurn, QueuedTurnState, RpcErrorCode, Thread, ThreadId, ThreadSection,
-    ThreadStatus, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId, Workspace,
-    WorkspaceId, WorkspaceKind,
+    PtyPurpose, QueueOp, QueuedTurn, QueuedTurnState, RpcErrorCode, Thread, ThreadId,
+    ThreadSection, ThreadStatus, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel,
+    TurnId, Workspace, WorkspaceId, WorkspaceKind,
 };
 use thiserror::Error;
 use ts_rs::{Config, TS};
@@ -113,6 +113,7 @@ fn push_domain_and_frame_decls(out: &mut String, cfg: &Config) {
     push_decl::<ApprovalStatus>(out, cfg);
     push_decl::<ApprovalDecision>(out, cfg);
     push_decl::<CommandOutputStream>(out, cfg);
+    push_decl::<PtyPurpose>(out, cfg);
     push_decl::<DiffScope>(out, cfg);
     push_decl::<RpcErrorCode>(out, cfg);
     push_decl::<QueuedTurnState>(out, cfg);

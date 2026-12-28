@@ -160,6 +160,7 @@ fn seeded_state() -> AppState {
         delivery_mode: DeliveryMode::Queue,
         interaction_mode: None,
         harness_id: None,
+        model: None,
         state: QueuedTurnState::Queued,
         created_at_ms: 3_000,
     });

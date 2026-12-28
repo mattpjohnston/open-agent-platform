@@ -183,11 +183,27 @@ async fn auth_logout_handler(headers: HeaderMap) -> Response {
     response
 }
 
+fn query_contains_token_param(query: Option<&str>) -> bool {
+    let Some(raw) = query else {
+        return false;
+    };
+    raw.split('&').any(|pair| {
+        let key = pair.split('=').next().unwrap_or("");
+        key.eq_ignore_ascii_case("token")
+    })
+}
+
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    // Unconditionally reject `?token=` query parameters even when server auth is unset so URLs
+    // carrying credentials are never accepted or logged (`docs/v2/SECURITY.md` §3.2).
+    if query_contains_token_param(uri.query()) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
     if !is_request_authenticated(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }

@@ -112,6 +112,8 @@ export type ApprovalDecision = "allow_once" | "allow_always" | "reject";
 
 export type CommandOutputStream = "stdout" | "stderr";
 
+export type PtyPurpose = "shell" | "agent";
+
 export type DiffScope = "turn" | "uncommitted" | "branch";
 
 export type RpcErrorCode = "invalid_frame" | "invalid_params" | "unauthorized" | "forbidden" | "not_found" | "conflict" | "approval_pending" | "harness_unavailable" | "trust_boundary_violation" | "rate_limited" | "internal_error";
@@ -261,6 +263,10 @@ interaction_mode?: InteractionMode,
  * Optional explicit harness identifier override captured when this prompt was queued.
  */
 harness_id?: string, 
+/**
+ * Optional explicit model override captured when this prompt was queued.
+ */
+model?: string, 
 /**
  * Current lifecycle state.
  */
@@ -1846,6 +1852,10 @@ workspace_id: WorkspaceId,
  */
 thread_id?: ThreadId, 
 /**
+ * Discriminator separating operator shell PTYs from thread-attached agent PTYs.
+ */
+purpose: PtyPurpose, 
+/**
  * Active terminal columns.
  */
 cols: number, 
@@ -1904,6 +1914,10 @@ workspace_id: WorkspaceId,
  */
 thread_id?: ThreadId, 
 /**
+ * Discriminator separating operator shell PTYs from thread-attached agent PTYs.
+ */
+purpose: PtyPurpose, 
+/**
  * Current terminal columns.
  */
 cols: number, 
@@ -1939,6 +1953,10 @@ workspace_id: WorkspaceId,
  * Optional associated thread identifier.
  */
 thread_id?: ThreadId, 
+/**
+ * Discriminator separating operator shell PTYs from thread-attached agent PTYs.
+ */
+purpose: PtyPurpose, 
 /**
  * Bounded UTF-8 scrollback buffer captured so far.
  */
@@ -2628,9 +2646,13 @@ detected_configs: Array<string>,
  */
 config_digest: string, 
 /**
- * `true` when no configs were detected or a grant matches `config_digest`.
+ * `true` when no configs were detected or a grant matches `config_digest` (and scan was not truncated).
  */
 trusted: boolean, 
+/**
+ * `true` when fingerprinting exceeded the 4,096-entry or 16 MiB verification cap; fails closed.
+ */
+truncated: boolean, 
 /**
  * Timestamp when the matching grant was recorded, if trusted by grant.
  */

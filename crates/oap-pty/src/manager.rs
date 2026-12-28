@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use data_encoding::HEXLOWER;
-use oap_domain::{CommandId, PtyId, RpcErrorCode, ThreadId, WorkspaceId};
+use oap_domain::{CommandId, PtyId, PtyPurpose, RpcErrorCode, ThreadId, WorkspaceId};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -126,6 +126,8 @@ pub struct PtyOpenResponse {
     pub workspace_id: WorkspaceId,
     /// Optional associated thread identifier.
     pub thread_id: Option<ThreadId>,
+    /// Discriminator separating operator shell PTYs from thread-attached agent PTYs.
+    pub purpose: PtyPurpose,
     /// Active columns.
     pub cols: u16,
     /// Active rows.
@@ -145,6 +147,8 @@ pub struct PtySessionSummary {
     pub workspace_id: WorkspaceId,
     /// Optional associated thread identifier.
     pub thread_id: Option<ThreadId>,
+    /// Discriminator separating operator shell PTYs from thread-attached agent PTYs.
+    pub purpose: PtyPurpose,
     /// Current terminal columns.
     pub cols: u16,
     /// Current terminal rows.
@@ -164,6 +168,8 @@ pub struct PtyAttachInfo {
     pub workspace_id: WorkspaceId,
     /// Optional associated thread identifier.
     pub thread_id: Option<ThreadId>,
+    /// Discriminator separating operator shell PTYs from thread-attached agent PTYs.
+    pub purpose: PtyPurpose,
     /// Bounded UTF-8 scrollback captured so far.
     pub scrollback: String,
     /// Highest per-PTY monotonic sequence number included in `scrollback`; live events with
@@ -202,6 +208,7 @@ struct ScrollbackState {
 struct PtySession {
     workspace_id: WorkspaceId,
     thread_id: Option<ThreadId>,
+    purpose: PtyPurpose,
     cols: u16,
     rows: u16,
     master: Box<dyn MasterPty + Send>,
@@ -218,6 +225,7 @@ impl PtySession {
             pty_id: pty_id.clone(),
             workspace_id: self.workspace_id.clone(),
             thread_id: self.thread_id.clone(),
+            purpose: self.purpose,
             cols: self.cols,
             rows: self.rows,
             closed: false,
@@ -439,18 +447,20 @@ impl PtyManager {
                 (
                     s.workspace_id.clone(),
                     s.thread_id.clone(),
+                    s.purpose,
                     Arc::clone(&s.scrollback),
                 )
             })
         };
 
-        if let Some((workspace_id, thread_id, scrollback_arc)) = active_meta {
+        if let Some((workspace_id, thread_id, purpose, scrollback_arc)) = active_meta {
             let state = scrollback_arc.lock().map_err(|_| PtyError::LockPoisoned)?;
             let rx = self.output_tx.subscribe();
             let info = PtyAttachInfo {
                 pty_id: pty_id.clone(),
                 workspace_id,
                 thread_id,
+                purpose,
                 scrollback: String::from_utf8_lossy(&state.bytes).into_owned(),
                 scrollback_seq: state.output_seq,
                 closed: state.closed,
@@ -471,6 +481,7 @@ impl PtyManager {
                 pty_id: closed.summary.pty_id.clone(),
                 workspace_id: closed.summary.workspace_id.clone(),
                 thread_id: closed.summary.thread_id.clone(),
+                purpose: closed.summary.purpose,
                 scrollback: closed.scrollback.clone(),
                 scrollback_seq: closed.scrollback_seq,
                 closed: true,
@@ -588,9 +599,15 @@ impl PtyManager {
         let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(PER_PTY_WRITE_QUEUE_CAPACITY);
         spawn_writer_thread(&pty_id, spawned.writer, write_rx);
 
+        let purpose = if explicit_command.is_some() {
+            PtyPurpose::Agent
+        } else {
+            PtyPurpose::Shell
+        };
         let session = PtySession {
             workspace_id: req.workspace_id.clone(),
             thread_id: req.thread_id.clone(),
+            purpose,
             cols: req.cols,
             rows: req.rows,
             master: spawned.master,
@@ -613,6 +630,7 @@ impl PtyManager {
             pty_id: pty_id.clone(),
             workspace_id: req.workspace_id.clone(),
             thread_id: req.thread_id.clone(),
+            purpose,
             cols: req.cols,
             rows: req.rows,
             scrollback: String::new(),

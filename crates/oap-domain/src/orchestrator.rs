@@ -2040,6 +2040,12 @@ impl Orchestrator {
         let effective_interaction_mode = args.interaction_mode.unwrap_or(existing.interaction_mode);
         check_interaction_mode_support(effective_harness, effective_interaction_mode)?;
 
+        let normalized_model = args
+            .model
+            .clone()
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty());
+
         if state.pending_checkpoints.contains(&args.thread_id) {
             return match args.delivery_mode {
                 DeliveryMode::Steer => Err(DomainError::CheckpointBarrierPending),
@@ -2052,6 +2058,7 @@ impl Orchestrator {
                     args.delivery_mode,
                     effective_interaction_mode,
                     normalized_harness_id,
+                    normalized_model,
                     now_ms,
                 ),
             };
@@ -2081,6 +2088,7 @@ impl Orchestrator {
                     args.delivery_mode,
                     effective_interaction_mode,
                     normalized_harness_id,
+                    normalized_model,
                     now_ms,
                 ),
             };
@@ -2090,6 +2098,7 @@ impl Orchestrator {
         let args = SendPromptArgs {
             harness: Some(effective_harness),
             harness_id: normalized_harness_id,
+            model: normalized_model,
             ..args
         };
         Ok(start_turn_on_thread(state, existing, args, prompt, now_ms))
@@ -3098,13 +3107,17 @@ fn progress_queued_turn_after_checkpoint(
         let item_mode = item
             .interaction_mode
             .unwrap_or(updated_thread.interaction_mode);
-        if !HarnessKind::same_identity(
+        let harness_changed = !HarnessKind::same_identity(
             updated_thread.harness,
             updated_thread.harness_id.as_deref(),
             item_harness,
             item_harness_id.as_deref(),
-        ) {
+        );
+        if harness_changed {
             updated_thread.native_session_id = None;
+            updated_thread.model = item.model;
+        } else if let Some(m) = item.model {
+            updated_thread.model = Some(m);
         }
         updated_thread.harness = item_harness;
         updated_thread.harness_id = item_harness_id;
@@ -3387,15 +3400,17 @@ fn start_turn_on_thread(
     if let Some(harness) = args.harness {
         updated.harness = harness;
     }
-    if !HarnessKind::same_identity(
+    let harness_changed = !HarnessKind::same_identity(
         existing.harness,
         existing.harness_id.as_deref(),
         updated.harness,
         updated.harness_id.as_deref(),
-    ) {
+    );
+    if harness_changed {
         updated.native_session_id = None;
-    }
-    if let Some(model) = args.model {
+        // Never leak the previous harness's model name into a different provider when switching.
+        updated.model = args.model;
+    } else if let Some(model) = args.model {
         updated.model = Some(model);
     }
     updated.status = ThreadStatus::Working;
@@ -3482,6 +3497,7 @@ fn apply_queue_op(
                 delivery_mode: DeliveryMode::Queue,
                 interaction_mode: Some(effective_interaction_mode),
                 harness_id,
+                model: None,
                 state: QueuedTurnState::Queued,
                 created_at_ms: now_ms,
             });
@@ -3555,6 +3571,7 @@ fn enqueue_prompt_on_thread(
     delivery_mode: DeliveryMode,
     effective_interaction_mode: InteractionMode,
     harness_id: Option<String>,
+    model: Option<String>,
     now_ms: u64,
 ) -> Result<Decision, DomainError> {
     if queue_item_id.trim().is_empty() {
@@ -3570,6 +3587,7 @@ fn enqueue_prompt_on_thread(
         delivery_mode,
         interaction_mode: Some(effective_interaction_mode),
         harness_id,
+        model,
         state: QueuedTurnState::Queued,
         created_at_ms: now_ms,
     });

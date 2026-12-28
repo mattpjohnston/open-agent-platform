@@ -24,7 +24,8 @@ use crate::traits::{
     Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
     HarnessSessionConfig, SessionTurnState, TurnRequest, apply_canary_env,
     clear_state_turn_if_match, extract_jsonrpc_error_summary, generate_session_approval_tag,
-    mark_closed_and_take_turn, probe_binary, wait_exit_summary,
+    hash_request_id_hex16, is_session_not_found_message, mark_closed_and_take_turn, probe_binary,
+    wait_exit_summary,
 };
 
 const DEFAULT_CODEX_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -306,35 +307,13 @@ fn map_codex_server_request(
         _ => return None,
     };
 
-    let prefix = if session_tag.is_empty() {
-        "apr_codex_".to_owned()
+    let req_hash = hash_request_id_hex16(req_id);
+    let raw_id = if session_tag.is_empty() {
+        format!("apr_codex_{req_hash}")
     } else {
-        format!("apr_codex_{session_tag}_")
+        format!("apr_codex_{session_tag}_{req_hash}")
     };
-    let max_suffix = 64usize.saturating_sub(prefix.len());
-    let suffix = match req_id {
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .take(max_suffix)
-            .collect::<String>(),
-        _ => turn_id.as_str().chars().take(max_suffix).collect(),
-    };
-    let raw_id = format!("{prefix}{suffix}");
-    let fallback_raw = if session_tag.is_empty() {
-        format!("apr_cdx_{turn_id}")
-    } else {
-        let trunc: String = turn_id
-            .as_str()
-            .chars()
-            .take(64usize.saturating_sub(9 + session_tag.len()))
-            .collect();
-        format!("apr_cdx_{session_tag}_{trunc}")
-    };
-    let approval_id = ApprovalId::new(raw_id)
-        .ok()
-        .or_else(|| ApprovalId::new(fallback_raw).ok())?;
+    let approval_id = ApprovalId::new(raw_id).ok()?;
 
     let summary = params
         .get("reason")
@@ -656,6 +635,10 @@ impl Harness for CodexHarness {
 
         let init_line = encode_codex_initialize(1, env!("CARGO_PKG_VERSION"))?;
         let cwd_str = cfg.workspace_path.to_string_lossy().into_owned();
+        let is_resume = cfg
+            .native_session_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let thread_line = if let Some(ref sid) = cfg.native_session_id
             && !sid.trim().is_empty()
         {
@@ -675,17 +658,21 @@ impl Harness for CodexHarness {
         }
 
         let mut reader = LfLineReader::new(BufReader::new(stdout));
-        let resolved_thread_id =
-            match await_codex_thread_start(&mut reader, &pending_requests, self.startup_timeout)
-                .await
-            {
-                Ok(tid) => tid,
-                Err(err) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(err);
-                }
-            };
+        let resolved_thread_id = match await_codex_thread_start(
+            &mut reader,
+            &pending_requests,
+            self.startup_timeout,
+            is_resume,
+        )
+        .await
+        {
+            Ok(tid) => tid,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
 
         let (events_tx, _) = broadcast::channel(1024);
         let child_arc = Arc::new(AsyncMutex::new(child));
@@ -724,6 +711,7 @@ async fn await_codex_thread_start(
     reader: &mut LfLineReader<BufReader<ChildStdout>>,
     pending_requests: &Arc<StdMutex<HashMap<u64, PendingCodexRequest>>>,
     timeout: Duration,
+    is_resume: bool,
 ) -> Result<String, HarnessError> {
     let init_turn = TurnId::new("trn_codex_init")
         .map_err(|_| HarnessError::Protocol("failed to create codex init turn id"))?;
@@ -761,7 +749,15 @@ async fn await_codex_thread_start(
                     if let Ok(mut map) = pending_requests.lock() {
                         let _ = map.remove(&2);
                     }
-                    if error.is_some() {
+                    if let Some(ref err) = error {
+                        if is_resume {
+                            let summary = extract_jsonrpc_error_summary(err, "");
+                            if is_session_not_found_message(&summary) {
+                                return Err(HarnessError::SessionNotFound(
+                                    "codex thread/resume session not found",
+                                ));
+                            }
+                        }
                         return Err(HarnessError::Protocol(
                             "codex thread/start returned JSON-RPC error",
                         ));

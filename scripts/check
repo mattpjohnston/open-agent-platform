@@ -75,6 +75,6 @@ echo "==> [6/7] cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 
 echo "==> [7/7] cargo test --workspace"
-cargo test --workspace
+OAP_REQUIRE_EMBEDDED_WEB_DIST=1 cargo test --workspace
 
 echo "ALL 7 OAP v2 VERIFICATION GATES PASSED."

@@ -181,6 +181,9 @@ pub enum HarnessError {
     /// Requested harness binary is not installed or unavailable.
     #[error("harness binary unavailable: {0}")]
     Unavailable(&'static str),
+    /// Requested native session ID no longer exists in the underlying CLI store.
+    #[error("harness native session not found: {0}")]
+    SessionNotFound(&'static str),
     /// Harness configuration violated a security or framing invariant.
     #[error("invalid harness configuration: {0}")]
     InvalidConfig(&'static str),
@@ -203,11 +206,39 @@ impl HarnessError {
     pub const fn rpc_code(&self) -> RpcErrorCode {
         match self {
             Self::Unavailable(_) => RpcErrorCode::HarnessUnavailable,
+            Self::SessionNotFound(_) => RpcErrorCode::NotFound,
             Self::InvalidConfig(_) | Self::Unsupported(_) => RpcErrorCode::InvalidParams,
             Self::Closed => RpcErrorCode::Conflict,
             Self::Protocol(_) | Self::Io(_) => RpcErrorCode::InternalError,
         }
     }
+}
+
+/// Returns `true` when a provider resume error message indicates the persisted native session ID
+/// no longer exists (as opposed to timeouts, I/O errors, or invalid model selections).
+pub(crate) fn is_session_not_found_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "no conversation found",
+        "session not found",
+        "thread not found",
+        "unknown session",
+        "invalid session id",
+        "could not find session",
+        "session does not exist",
+        "no such session",
+        "no such thread",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Hashes a JSON-RPC request ID losslessly into 16 lowercase hex chars so `1` vs `"1"` and
+/// `"request.1"` vs `"request1"` never collide inside an `ApprovalId`.
+pub(crate) fn hash_request_id_hex16(req_id: &serde_json::Value) -> String {
+    let canonical = serde_json::to_string(req_id).unwrap_or_default();
+    let digest = Sha256::digest(canonical.as_bytes());
+    HEXLOWER.encode(&digest[..8])
 }
 
 /// Async harness factory discovering availability and spawning sessions.
@@ -360,6 +391,9 @@ pub struct WorkspaceConfigFingerprint {
     pub detected_configs: Vec<String>,
     /// Lowercase hex SHA-256 digest covering all detected entries and their contents.
     pub config_digest: String,
+    /// `true` when scanning hit the 4,096-entry or 16 MiB cap; callers MUST fail closed.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Scans `workspace_dir` (walking up to the enclosing Git root just like
@@ -386,6 +420,7 @@ pub fn scan_workspace_config_fingerprint(workspace_dir: &Path) -> WorkspaceConfi
     WorkspaceConfigFingerprint {
         detected_configs,
         config_digest: HEXLOWER.encode(&hasher.finalize()),
+        truncated: budget.truncated,
     }
 }
 
@@ -397,11 +432,13 @@ struct ConfigHashBudget {
     visited_stack: HashSet<PathBuf>,
     entries: usize,
     bytes: u64,
+    truncated: bool,
 }
 
 fn hash_config_entry(hasher: &mut Sha256, path: &Path, budget: &mut ConfigHashBudget) {
     budget.entries = budget.entries.saturating_add(1);
     if budget.entries > MAX_CONFIG_FINGERPRINT_ENTRIES {
+        budget.truncated = true;
         hasher.update(b"entry_limit\0");
         return;
     }
@@ -475,6 +512,7 @@ fn hash_config_file(hasher: &mut Sha256, path: &Path, budget: &mut ConfigHashBud
             hasher.update((keep as u64).to_le_bytes());
             hasher.update(&buf[..keep]);
             if truncated {
+                budget.truncated = true;
                 hasher.update(b"byte_limit\0");
             }
         }
@@ -503,6 +541,7 @@ fn hash_config_dir(hasher: &mut Sha256, path: &Path, budget: &mut ConfigHashBudg
     children.sort();
     for name in children {
         if budget.entries >= MAX_CONFIG_FINGERPRINT_ENTRIES {
+            budget.truncated = true;
             hasher.update(b"entry_limit\0");
             break;
         }

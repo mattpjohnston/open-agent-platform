@@ -768,6 +768,18 @@ pub struct Workspace {
     pub updated_at_ms: u64,
 }
 
+/// Purpose discriminator for interactive PTY sessions returned by `pty.*` RPCs so reload and
+/// reattach never route shell commands into an interactive agent terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PtyPurpose {
+    /// Operator shell session opened with the host shell.
+    #[default]
+    Shell,
+    /// Thread-attached CLI agent session opened via `attach_thread_id`.
+    Agent,
+}
+
 /// Queued follow-up prompt chip attached to a [`Thread`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct QueuedTurn {
@@ -785,6 +797,10 @@ pub struct QueuedTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness_id: Option<String>,
+    /// Optional explicit model override captured when this prompt was queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
     /// Current lifecycle state.
     pub state: QueuedTurnState,
     /// Enqueue timestamp in Unix milliseconds.

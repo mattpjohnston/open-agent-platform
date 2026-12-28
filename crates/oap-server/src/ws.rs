@@ -626,6 +626,34 @@ async fn handle_rpc_frame(
     method: RpcMethod,
     params: serde_json::Value,
 ) -> bool {
+    if method == RpcMethod::HarnessList {
+        // Offload cold CLI version probes off the WS reader task so `Subscribe` and other frames
+        // never stall behind `harness.list`.
+        let task_state = Arc::clone(state);
+        let task_tx = cmd_tx.clone();
+        tokio::spawn(async move {
+            let reply = match task_state.list_harness_descriptors().await {
+                Ok(harnesses) => {
+                    match serde_json::to_value(oap_protocol::HarnessListResult { harnesses }) {
+                        Ok(result) => ServerFrame::RpcResult { id, result },
+                        Err(_) => ServerFrame::RpcError {
+                            id,
+                            code: RpcErrorCode::InternalError,
+                            message: "failed to encode harness.list result".to_owned(),
+                        },
+                    }
+                }
+                Err(msg) => ServerFrame::RpcError {
+                    id,
+                    code: RpcErrorCode::InternalError,
+                    message: msg.to_owned(),
+                },
+            };
+            let _ = send_direct_frame(&task_tx, &reply).await;
+        });
+        return true;
+    }
+
     if method == RpcMethod::PtyOpen {
         return match prepare_pty_open(state, params) {
             Ok(prepared) => {

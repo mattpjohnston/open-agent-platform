@@ -164,7 +164,9 @@ impl Harness for FlexibleHarness {
             release.notified().await;
         }
         if cfg.native_session_id.is_some() && self.fail_resume_once.swap(0, Ordering::SeqCst) > 0 {
-            return Err(HarnessError::Protocol("stale native session rejected"));
+            return Err(HarnessError::SessionNotFound(
+                "stale native session rejected",
+            ));
         }
         let (tx, _) = broadcast::channel(64);
         Ok(Box::new(FlexibleSession {
@@ -198,6 +200,10 @@ impl HarnessSession for FlexibleSession {
     }
 
     async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        self.steers
+            .lock()
+            .unwrap()
+            .push(format!("send_turn:{}", req.prompt));
         let _ = self.tx.send(HarnessEvent::TurnStarted {
             turn_id: req.turn_id.clone(),
             native_session_id: Some(self.native_session_id.clone()),
@@ -282,7 +288,7 @@ impl HarnessSession for FlexibleSession {
     }
 
     async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
-        self.steers.lock().unwrap().push(prompt);
+        self.steers.lock().unwrap().push(format!("steer:{prompt}"));
         Ok(())
     }
 
@@ -963,7 +969,7 @@ async fn steer_during_session_startup_waits_and_succeeds() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|s| s == "correction while starting")
+                .any(|s| s == "steer:correction while starting")
             {
                 break;
             }
@@ -972,6 +978,19 @@ async fn steer_during_session_startup_waits_and_succeeds() {
     })
     .await
     .expect("steer must wait for startup and be delivered");
+    let order = steers.lock().unwrap().clone();
+    let send_pos = order
+        .iter()
+        .position(|s| s == "send_turn:start slow")
+        .expect("send_turn must be recorded");
+    let steer_pos = order
+        .iter()
+        .position(|s| s == "steer:correction while starting")
+        .expect("steer must be recorded");
+    assert!(
+        send_pos < steer_pos,
+        "send_turn ({send_pos}) must precede steer ({steer_pos}): {order:?}"
+    );
 
     server.shutdown().await;
 }
