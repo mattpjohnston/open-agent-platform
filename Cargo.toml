@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/oap-domain",
+    "crates/oap-guidance",
     "crates/oap-protocol",
     "crates/oap-store",
     "crates/oap-pair",
@@ -46,6 +47,7 @@ futures-util = "0.3"
 getrandom = "0.4"
 http = "1.5"
 oap-domain = { path = "crates/oap-domain" }
+oap-guidance = { path = "crates/oap-guidance" }
 oap-harness = { path = "crates/oap-harness" }
 oap-pair = { path = "crates/oap-pair" }
 oap-protocol = { path = "crates/oap-protocol" }

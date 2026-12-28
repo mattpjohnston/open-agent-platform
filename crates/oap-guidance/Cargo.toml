@@ -1,0 +1,16 @@
+[package]
+name = "oap-guidance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Progressive hierarchical AGENTS.md, glob rule, SKILL.md, and host-allowlisted MCP disclosure engine for OAP v2"
+
+[lints]
+workspace = true
+
+[dependencies]
+oap-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1731,6 +1731,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oap-guidance"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "oap-domain",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "oap-harness"
 version = "2.0.0-alpha.1"
 dependencies = [
