@@ -35,23 +35,17 @@ echo "    verified ${#smt_files[@]} SMT-LIB2 proof files (all unsat)"
 echo "==> [2/7] cargo fmt --check"
 cargo fmt --check
 
-echo "==> [3/7] cargo clippy --workspace --all-targets -- -D warnings"
-cargo clippy --workspace --all-targets -- -D warnings
-
-echo "==> [4/7] cargo test --workspace"
-cargo test --workspace
-
-echo "==> [5/7] TypeScript protocol codegen drift check (export-ts --check)"
+echo "==> [3/7] TypeScript protocol codegen drift check (export-ts --check)"
 cargo run -p oap-protocol --bin export-ts -- --out-dir web/src/generated --check
 
-echo "==> [6/7] Solid 2.0 web typecheck, lint, format:check, test, build"
+echo "==> [4/7] Solid 2.0 web typecheck, lint, format:check, test, build"
 pnpm --dir web typecheck
 pnpm --dir web lint
 pnpm --dir web format:check
 pnpm --dir web test
 pnpm --dir web build
 
-echo "==> [7/7] Zero .map files in web/dist/ & CSS @layer order check"
+echo "==> [5/7] Zero .map files in web/dist/ & CSS @layer order check"
 map_files="$(find web/dist -type f -name '*.map' 2>/dev/null || true)"
 if [[ -n "$map_files" ]]; then
   echo "error: unexpected source map files found in web/dist/:" >&2
@@ -75,5 +69,12 @@ if layers.index("reset") > layers.index("components"):
 print(f"    verified CSS @layer order: {layers}")
 PY
 echo "    0 .map files in web/dist/"
+
+# Build web/dist BEFORE Rust clippy/test so crates/oap-server/build.rs embeds real cockpit assets.
+echo "==> [6/7] cargo clippy --workspace --all-targets -- -D warnings"
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "==> [7/7] cargo test --workspace"
+cargo test --workspace
 
 echo "ALL 7 OAP v2 VERIFICATION GATES PASSED."

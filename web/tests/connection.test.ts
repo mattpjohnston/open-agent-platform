@@ -12,9 +12,9 @@ import {
   isLoopbackUrl,
   type ConnectionState,
   type SnapshotFrame,
+  type TurnDeltaFrame,
   type WebSocketLike,
 } from "../src/runtime/connection";
-import type { EphemeralTurnDeltaFrame } from "../src/runtime/stage1Types";
 
 class FakeWebSocket implements WebSocketLike {
   readyState = 0;
@@ -581,7 +581,7 @@ describe("OapConnection runtime supervisor", () => {
 
   it("routes ephemeral turn_delta frames without touching durable lastSeq/eventLogId and never appends ?token=", () => {
     const sockets: FakeWebSocket[] = [];
-    const deltas: EphemeralTurnDeltaFrame[] = [];
+    const deltas: TurnDeltaFrame[] = [];
     const batches: Array<readonly SequencedEvent[]> = [];
 
     const conn = new OapConnection({
@@ -614,7 +614,7 @@ describe("OapConnection runtime supervisor", () => {
       channel: "text",
       delta: "Hello ",
       created_at_ms: 1234,
-    } as unknown as ServerFrame);
+    });
 
     expect(deltas).toHaveLength(1);
     expect(deltas[0]).toEqual({

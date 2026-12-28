@@ -24,8 +24,8 @@ import type {
   PtyErrorFrame,
   PtyOutputFrame,
   SnapshotFrame,
+  TurnDeltaFrame,
 } from "./connection";
-import type { EphemeralTurnDeltaFrame } from "./stage1Types";
 
 /**
  * Exact 13-state `ThreadStatus` precedence (highest to lowest) matching `docs/v2/PROTOCOL.md`.
@@ -419,7 +419,7 @@ export interface CockpitStore {
   setConnectionState(next: ConnectionState): void;
   applySnapshot(frame: SnapshotFrame): void;
   applyEventBatch(events: readonly SequencedEvent[]): void;
-  applyTurnDelta(frame: EphemeralTurnDeltaFrame): void;
+  applyTurnDelta(frame: TurnDeltaFrame): void;
   hydrateThreadEvents(
     threadId: ThreadId,
     eventLogId: string,

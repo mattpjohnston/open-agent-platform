@@ -7,7 +7,11 @@ import { HarnessPicker } from "../src/components/HarnessPicker";
 import { RevertDialog } from "../src/components/RevertDialog";
 import { ThreadComposer } from "../src/components/ThreadComposer";
 import { TrustConfigModal } from "../src/components/TrustConfigModal";
-import type { SessionHandoffDraftResult, Thread } from "../src/generated/protocol";
+import type {
+  HarnessDescriptor,
+  SessionHandoffDraftResult,
+  Thread,
+} from "../src/generated/protocol";
 import { EMPTY_THREAD_DRAFT } from "../src/runtime/drafts";
 import { attachVisualViewportInset } from "../src/runtime/platform";
 import {
@@ -15,7 +19,6 @@ import {
   readPersistedReviewComments,
   writePersistedReviewComments,
 } from "../src/runtime/reviewComments";
-import type { HarnessDescriptor } from "../src/runtime/stage1Types";
 import { createCockpitStore } from "../src/runtime/store";
 import { deriveVisibleTimelineItems, mergeEphemeralDeltas } from "../src/runtime/timeline";
 import { WORKFLOW_DEFINITIONS, matchSlashEntries } from "../src/runtime/workflows";

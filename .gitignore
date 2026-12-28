@@ -2,6 +2,7 @@
 /target/
 /crates/oap-pair/Cargo.lock
 /crates/oap-pair/target/
+/apps/desktop/src-tauri/target/
 
 # Web dependencies and build outputs
 web/node_modules/

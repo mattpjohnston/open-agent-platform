@@ -1,4 +1,7 @@
-import type { AuthStatusResponse } from "./stage1Types";
+export interface AuthStatusResponse {
+  readonly auth_required: boolean;
+  readonly authenticated: boolean;
+}
 
 export interface AuthExchangeResult {
   readonly ok: boolean;

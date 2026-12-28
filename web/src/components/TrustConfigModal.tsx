@@ -1,6 +1,5 @@
 import { For, Show, createEffect } from "solid-js";
-import type { WorkspaceId } from "../generated/protocol";
-import type { WorkspaceTrustStatusResult } from "../runtime/stage1Types";
+import type { WorkspaceId, WorkspaceTrustStatusResult } from "../generated/protocol";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';

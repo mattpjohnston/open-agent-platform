@@ -4,15 +4,16 @@ import type {
   ApprovalDecision,
   ApprovalId,
   ApprovalRequest,
+  HarnessDescriptor,
   InteractionMode,
   SequencedEvent,
   Thread,
   TurnId,
   Workspace,
+  WorkspaceTrustStatusResult,
 } from "../generated/protocol";
 import type { ThreadDraft } from "../runtime/drafts";
 import { renderCachedMarkdownBlocks } from "../runtime/markdown";
-import type { HarnessDescriptor, WorkspaceTrustStatusResult } from "../runtime/stage1Types";
 import type { CommandOutputBuffer, EphemeralTurnDeltaEntry } from "../runtime/store";
 import {
   BACKFILL_MOUNT_STEP,

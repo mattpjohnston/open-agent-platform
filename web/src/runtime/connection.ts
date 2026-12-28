@@ -11,9 +11,6 @@ import type {
   ThreadId,
 } from "../generated/protocol";
 
-import type { EphemeralTurnDeltaFrame, Stage1RpcMethod, Stage1RpcMethodMap } from "./stage1Types";
-import { isEphemeralTurnDeltaFrame } from "./stage1Types";
-
 export type ConnectionState =
   | "disconnected"
   | "connecting"
@@ -26,6 +23,7 @@ export type EventFrame = Extract<ServerFrame, { type: "event" }>;
 export type PtyOutputFrame = Extract<ServerFrame, { type: "pty_output" }>;
 export type PtyErrorFrame = Extract<ServerFrame, { type: "pty_error" }>;
 export type CommandOutputFrame = Extract<ServerFrame, { type: "command_output" }>;
+export type TurnDeltaFrame = Extract<ServerFrame, { type: "turn_delta" }>;
 export type ConnectedFrame = Extract<ServerFrame, { type: "connected" }>;
 
 export interface ReplayCursor {
@@ -56,13 +54,12 @@ export class RpcError extends Error {
 }
 
 export type RpcTransportErrorPhase = "not_sent" | "uncertain";
-export type AnyRpcMethod = RpcMethod | Stage1RpcMethod;
 
 export class RpcTransportError extends Error {
-  readonly method: AnyRpcMethod;
+  readonly method: RpcMethod;
   readonly phase: RpcTransportErrorPhase;
 
-  constructor(method: AnyRpcMethod, message: string, phase: RpcTransportErrorPhase = "not_sent") {
+  constructor(method: RpcMethod, message: string, phase: RpcTransportErrorPhase = "not_sent") {
     super(message);
     this.name = "RpcTransportError";
     this.method = method;
@@ -101,14 +98,14 @@ export interface OapConnectionOptions {
   readonly onConnected?: (frame: ConnectedFrame) => void;
   readonly onSnapshot?: (frame: SnapshotFrame) => void;
   readonly onEventBatch?: (events: readonly SequencedEvent[]) => void;
-  readonly onTurnDelta?: (frame: EphemeralTurnDeltaFrame) => void;
+  readonly onTurnDelta?: (frame: TurnDeltaFrame) => void;
   readonly onPtyOutput?: (frame: PtyOutputFrame) => void;
   readonly onPtyError?: (frame: PtyErrorFrame) => void;
   readonly onCommandOutput?: (frame: CommandOutputFrame) => void;
 }
 
 interface PendingRpc {
-  readonly method: AnyRpcMethod;
+  readonly method: RpcMethod;
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
 }
@@ -160,7 +157,7 @@ export class OapConnection {
   private readonly onConnected?: (frame: ConnectedFrame) => void;
   private readonly onSnapshot?: (frame: SnapshotFrame) => void;
   private readonly onEventBatch?: (events: readonly SequencedEvent[]) => void;
-  private readonly onTurnDelta?: (frame: EphemeralTurnDeltaFrame) => void;
+  private readonly onTurnDelta?: (frame: TurnDeltaFrame) => void;
   private readonly onPtyOutput?: (frame: PtyOutputFrame) => void;
   private readonly onPtyError?: (frame: PtyErrorFrame) => void;
   private readonly onCommandOutput?: (frame: CommandOutputFrame) => void;
@@ -306,21 +303,6 @@ export class OapConnection {
     method: M,
     params: RpcMethodMap[M]["params"],
   ): Promise<RpcMethodMap[M]["result"]> {
-    return this.sendRpcRequest<RpcMethodMap[M]["result"]>(method, params);
-  }
-
-  /**
-   * Narrow typed helper for Stage 1 RPC methods and extended params awaiting
-   * regeneration of `web/src/generated/protocol.ts`.
-   */
-  rpcStage1<M extends Stage1RpcMethod>(
-    method: M,
-    params: Stage1RpcMethodMap[M]["params"],
-  ): Promise<Stage1RpcMethodMap[M]["result"]> {
-    return this.sendRpcRequest<Stage1RpcMethodMap[M]["result"]>(method, params);
-  }
-
-  private sendRpcRequest<T>(method: AnyRpcMethod, params: unknown): Promise<T> {
     if (!this.isTransportLive()) {
       const reason =
         this.state === "offline"
@@ -330,15 +312,14 @@ export class OapConnection {
     }
     this.rpcSeq += 1;
     const id = `req-${this.rpcSeq}`;
-    return new Promise<T>((resolve, reject) => {
+    return new Promise<RpcMethodMap[M]["result"]>((resolve, reject) => {
       this.pendingRpcs.set(id, {
         method,
         resolve: resolve as (value: unknown) => void,
         reject,
       });
       try {
-        // Send raw wire object; `method` and `params` match `ClientFrame::rpc` once protocol regenerates.
-        this.sendRawObject({ type: "rpc", id, method, params });
+        this.sendFrame({ type: "rpc", id, method, params });
       } catch {
         this.pendingRpcs.delete(id);
         reject(
@@ -446,20 +427,12 @@ export class OapConnection {
     if (typeof raw !== "string") {
       return;
     }
-    let parsed: unknown;
+    let frame: ServerFrame;
     try {
-      parsed = JSON.parse(raw) as unknown;
+      frame = JSON.parse(raw) as ServerFrame;
     } catch {
       return;
     }
-    if (isEphemeralTurnDeltaFrame(parsed)) {
-      this.touchActivity();
-      this.resetStallWatchdog();
-      this.onTurnDelta?.(parsed);
-      flush();
-      return;
-    }
-    const frame = parsed as ServerFrame;
     if (!frame || typeof frame !== "object" || typeof frame.type !== "string") {
       return;
     }
@@ -503,6 +476,10 @@ export class OapConnection {
         break;
       case "command_output":
         this.onCommandOutput?.(frame);
+        flush();
+        break;
+      case "turn_delta":
+        this.onTurnDelta?.(frame);
         flush();
         break;
       case "pong":
@@ -643,10 +620,6 @@ export class OapConnection {
   }
 
   private sendFrame(frame: ClientFrame): void {
-    this.sendRawObject(frame);
-  }
-
-  private sendRawObject(frame: unknown): void {
     if (!this.socket || this.socket.readyState !== WS_OPEN) {
       return;
     }

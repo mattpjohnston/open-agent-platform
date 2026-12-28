@@ -7,6 +7,7 @@ import type {
   CommandId,
   DiffGetResult,
   DiffScope,
+  HarnessDescriptor,
   HarnessKind,
   InteractionMode,
   ProjectId,
@@ -18,9 +19,10 @@ import type {
   ThreadId,
   TurnId,
   Workspace,
+  WorkspaceGrantTrustResult,
   WorkspaceId,
+  WorkspaceTrustStatusResult,
 } from "../generated/protocol";
-import type { HarnessDescriptor, WorkspaceTrustStatusResult } from "./stage1Types";
 import {
   OapConnection,
   RpcError,
@@ -1031,7 +1033,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
 
     // Do not attach review_comment_ids until durable comment storage is supported server-side.
     return deps.connection
-      .rpcStage1("thread.send", {
+      .rpc("thread.send", {
         command_id: commandId,
         thread_id: thread.id,
         prompt: text,
@@ -1329,7 +1331,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     const startSelectionGen = selectionGeneration;
     const originThreadId = deps.getSelectedThreadId();
     return deps.connection
-      .rpcStage1("thread.create", {
+      .rpc("thread.create", {
         command_id: generateCommandId(),
         workspace_id: workspaceId,
         ...(options?.title ? { title: options.title } : {}),
@@ -1473,16 +1475,16 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     deps.connection.rpc("session.handoff_draft", params);
 
   const listHarnesses = (): Promise<readonly HarnessDescriptor[]> =>
-    deps.connection.rpcStage1("harness.list", {}).then((res) => res.harnesses);
+    deps.connection.rpc("harness.list", {}).then((res) => res.harnesses);
 
   const getWorkspaceTrustStatus = (workspaceId: WorkspaceId): Promise<WorkspaceTrustStatusResult> =>
-    deps.connection.rpcStage1("workspace.trust_status", { workspace_id: workspaceId });
+    deps.connection.rpc("workspace.trust_status", { workspace_id: workspaceId });
 
   const grantWorkspaceTrust = (
     workspaceId: WorkspaceId,
     expectedDigest: string,
-  ): Promise<WorkspaceTrustStatusResult> =>
-    deps.connection.rpcStage1("workspace.grant_trust", {
+  ): Promise<WorkspaceGrantTrustResult> =>
+    deps.connection.rpc("workspace.grant_trust", {
       command_id: generateCommandId(),
       workspace_id: workspaceId,
       expected_digest: expectedDigest,
@@ -1699,7 +1701,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     const openGen = bumpPtySessionGen(workspaceId);
     const originThreadId = attachOptions?.attachThreadId ?? deps.getSelectedThreadId() ?? undefined;
     const pending: Promise<PtySessionState | null> = deps.connection
-      .rpcStage1("pty.open", {
+      .rpc("pty.open", {
         command_id: generateCommandId(),
         workspace_id: workspaceId,
         thread_id: originThreadId,

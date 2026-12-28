@@ -658,7 +658,7 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       expect(await listPromise).toEqual([]);
 
       const trustPromise = h.actions.getWorkspaceTrustStatus("ws_1");
-      const trustRpc = h.findRpcs("workspace.trust_status" as never)[0]!;
+      const trustRpc = h.findRpcs("workspace.trust_status")[0]!;
       h.currentSocket().emitServerFrame({
         type: "rpc_result",
         id: trustRpc.id,
@@ -673,7 +673,7 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       expect((await trustPromise).config_digest).toBe("abc123");
 
       const grantPromise = h.actions.grantWorkspaceTrust("ws_1", "abc123");
-      const grantRpc = h.findRpcs("workspace.grant_trust" as never)[0]!;
+      const grantRpc = h.findRpcs("workspace.grant_trust")[0]!;
       expect(grantRpc.params).toMatchObject({ workspace_id: "ws_1", expected_digest: "abc123" });
       h.currentSocket().emitServerFrame({
         type: "rpc_result",
@@ -681,7 +681,6 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
         result: {
           workspace_id: "ws_1",
           trust_mode: "native_local",
-          detected_configs: [".oap.yaml"],
           config_digest: "abc123",
           trusted: true,
           granted_at_ms: 9999,

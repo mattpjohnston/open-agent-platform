@@ -4,5 +4,5 @@
   "triggerOnDrafts": false,
   "autoReview": ["open"],
   "excludeAuthors": ["dependabot[bot]", "renovate[bot]"],
-  "ignorePatterns": "Cargo.lock\nweb/pnpm-lock.yaml\nweb/src/generated/**\nweb/dist/**\ntarget/**"
+  "ignorePatterns": "Cargo.lock\napps/desktop/src-tauri/Cargo.lock\nweb/pnpm-lock.yaml\nweb/src/generated/**\nweb/dist/**\ntarget/**"
 }

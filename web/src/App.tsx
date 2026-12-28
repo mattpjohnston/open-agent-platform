@@ -57,7 +57,7 @@ import {
   writePersistedReviewComments,
 } from "./runtime/reviewComments";
 import { createSnoozeWakeClock } from "./runtime/snoozeClock";
-import type { HarnessDescriptor, WorkspaceTrustStatusResult } from "./runtime/stage1Types";
+import type { HarnessDescriptor, WorkspaceTrustStatusResult } from "./generated/protocol";
 import type { CockpitStore, PtyBuffer } from "./runtime/store";
 import type { TerminalSurfaceFactory } from "./runtime/terminalSurface";
 
@@ -473,7 +473,20 @@ export function App(props: AppProps) {
     void actions
       .grantWorkspaceTrust(workspaceId, expectedDigest)
       .then((res) => {
-        setTrustStatusByWorkspace((prev) => ({ ...prev, [workspaceId]: res }));
+        setTrustStatusByWorkspace((prev) => {
+          const existing = prev[workspaceId];
+          return {
+            ...prev,
+            [workspaceId]: {
+              workspace_id: res.workspace_id,
+              trust_mode: res.trust_mode,
+              detected_configs: existing?.detected_configs ?? [],
+              config_digest: res.config_digest,
+              trusted: res.trusted,
+              granted_at_ms: res.granted_at_ms,
+            },
+          };
+        });
       })
       .catch((err: unknown) => {
         setTrustError(

@@ -1,7 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
-import type { InteractionMode, QueuedTurn } from "../generated/protocol";
+import type { HarnessDescriptor, InteractionMode, QueuedTurn } from "../generated/protocol";
 import type { ThreadDraft } from "../runtime/drafts";
-import type { HarnessDescriptor } from "../runtime/stage1Types";
 import {
   WORKFLOW_DEFINITIONS,
   matchSlashEntries,

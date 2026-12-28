@@ -1,5 +1,5 @@
 import { For, Show, createMemo } from "solid-js";
-import type { HarnessDescriptor } from "../runtime/stage1Types";
+import type { HarnessDescriptor } from "../generated/protocol";
 
 export interface HarnessPickerProps {
   readonly harnesses: readonly HarnessDescriptor[];

@@ -1,11 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type {
+  HarnessDescriptor,
   HarnessKind,
   SessionHandoffDraftParams,
   SessionHandoffDraftResult,
   Thread,
 } from "../generated/protocol";
-import type { HarnessDescriptor } from "../runtime/stage1Types";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
