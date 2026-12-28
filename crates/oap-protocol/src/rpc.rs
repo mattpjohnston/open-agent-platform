@@ -1,19 +1,19 @@
-//! All 24 Phase 1 RPC method definitions, request parameter structs, and response structs.
+//! All 30 RPC method definitions (24 Phase 1 + 6 Phase 2), request parameter structs, and response structs.
 //!
-//! All 16 mutating RPCs require a validated [`CommandId`] for durable server-side idempotency.
+//! All 18 mutating RPCs require a validated [`CommandId`] for durable server-side idempotency.
 
 use oap_domain::{
-    ActivityVerbosity, ApprovalDecision, ApprovalId, ApprovalRequest, CommandId, DeliveryMode,
-    DiffFile, DiffScope, EventEnvelope, EventLogId, HarnessKind, InteractionMode, Project,
-    ProjectId, PtyId, QueueOp, QueuedTurn, Thread, ThreadId, TrustMode, TurnId, Workspace,
-    WorkspaceId, WorkspaceKind,
+    ActivityVerbosity, ApprovalDecision, ApprovalId, ApprovalRequest, CommandId, ContextEditOp,
+    DeliveryMode, DiffFile, DiffScope, DomainEvent, EventEnvelope, EventLogId, HarnessKind,
+    InteractionMode, Project, ProjectId, PtyId, QueueOp, QueuedTurn, RpcErrorCode, Thread,
+    ThreadId, TrustMode, TurnId, Workspace, WorkspaceId, WorkspaceKind,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::frames::HealthStatus;
 
-/// Complete Phase 1 RPC method catalog (24 methods: 8 read-only, 16 mutating).
+/// Complete RPC method catalog (30 methods: 12 read-only, 18 mutating).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 pub enum RpcMethod {
     /// Read-only server health and event log epoch.
@@ -88,11 +88,29 @@ pub enum RpcMethod {
     /// Mutating: push branch and open a pull request via host SCM credentials.
     #[serde(rename = "git.open_pr")]
     GitOpenPr,
+    /// Read-only: search sessions via FTS5 and structured filters.
+    #[serde(rename = "session.find")]
+    SessionFind,
+    /// Read-only: read full session transcript, turns, and append-only context edits.
+    #[serde(rename = "session.read")]
+    SessionRead,
+    /// Read-only: inspect discovered guidance, skill index, and `.mcp.json` fail-closed policy.
+    #[serde(rename = "guidance.inspect")]
+    GuidanceInspect,
+    /// Mutating: reorganize a linear commit range with byte-equal tree verification.
+    #[serde(rename = "git.restack")]
+    GitRestack,
+    /// Mutating: import a foreign CLI JSONL session rollout as a scrubbed thread record.
+    #[serde(rename = "session.import")]
+    SessionImport,
+    /// Read-only: build an editable, secret-scrubbed handoff synthesis draft prompt.
+    #[serde(rename = "session.handoff_draft")]
+    SessionHandoffDraft,
 }
 
 impl RpcMethod {
-    /// All 24 Phase 1 RPC methods in canonical catalog order.
-    pub const ALL: [Self; 24] = [
+    /// All 30 RPC methods in canonical catalog order.
+    pub const ALL: [Self; 30] = [
         Self::SystemHealth,
         Self::ProjectRegister,
         Self::ProjectList,
@@ -117,10 +135,16 @@ impl RpcMethod {
         Self::DiffGet,
         Self::GitCommit,
         Self::GitOpenPr,
+        Self::SessionFind,
+        Self::SessionRead,
+        Self::GuidanceInspect,
+        Self::GitRestack,
+        Self::SessionImport,
+        Self::SessionHandoffDraft,
     ];
 
-    /// All 16 mutating RPC methods requiring `command_id` and forbidden from auto-replay.
-    pub const MUTATING: [Self; 16] = [
+    /// All 18 mutating RPC methods requiring `command_id` and forbidden from auto-replay.
+    pub const MUTATING: [Self; 18] = [
         Self::ProjectRegister,
         Self::WorkspaceCreate,
         Self::ThreadCreate,
@@ -137,6 +161,8 @@ impl RpcMethod {
         Self::PtyClose,
         Self::GitCommit,
         Self::GitOpenPr,
+        Self::GitRestack,
+        Self::SessionImport,
     ];
 
     /// Returns the exact dot-namespaced wire method string.
@@ -166,10 +192,16 @@ impl RpcMethod {
             Self::DiffGet => "diff.get",
             Self::GitCommit => "git.commit",
             Self::GitOpenPr => "git.open_pr",
+            Self::SessionFind => "session.find",
+            Self::SessionRead => "session.read",
+            Self::GuidanceInspect => "guidance.inspect",
+            Self::GitRestack => "git.restack",
+            Self::SessionImport => "session.import",
+            Self::SessionHandoffDraft => "session.handoff_draft",
         }
     }
 
-    /// Returns `true` for the 16 mutating RPC methods requiring `command_id`.
+    /// Returns `true` for the 18 mutating RPC methods requiring `command_id`.
     pub const fn is_mutating(self) -> bool {
         !matches!(
             self,
@@ -181,6 +213,10 @@ impl RpcMethod {
                 | Self::PtyAttach
                 | Self::PtyList
                 | Self::DiffGet
+                | Self::SessionFind
+                | Self::SessionRead
+                | Self::GuidanceInspect
+                | Self::SessionHandoffDraft
         )
     }
 }
@@ -1061,4 +1097,374 @@ pub struct GitOpenPrResult {
     pub pr_url: String,
     /// Whether the PR was created as a draft.
     pub draft: bool,
+}
+
+/// 25. Params for `session.find` (read-only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FindSessionParams {
+    /// Literal keywords and optional `project:`, `repo:`, `commit:`, `pr:`, `after:`, `--file` filters.
+    #[serde(default)]
+    pub query: String,
+    /// Optional project ID or display name filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project: Option<String>,
+    /// Optional basename filter for the registered project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repo: Option<String>,
+    /// Optional full or abbreviated Git commit SHA filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit: Option<String>,
+    /// Optional pull request number filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pr: Option<u32>,
+    /// Optional lower bound timestamp in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub after_ms: Option<u64>,
+    /// Optional exact repository-relative file path filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file: Option<String>,
+    /// Optional maximum number of hits returned (server caps at 200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+/// Single secret-scrubbed hit returned by `session.find`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SessionSearchHitItem {
+    /// Matching thread identifier.
+    pub thread_id: ThreadId,
+    /// Owning project identifier.
+    pub project_id: ProjectId,
+    /// Secret-scrubbed thread title.
+    pub title: String,
+    /// Secret-scrubbed FTS5 match snippet or fallback label.
+    pub snippet: String,
+    /// FTS5 BM25 rank (lower is better; filter-only hits have rank `0.0`).
+    pub rank: f64,
+    /// Matched repository-relative file paths.
+    pub matched_paths: Vec<String>,
+    /// Latest relevant timestamp in Unix milliseconds.
+    #[ts(type = "number")]
+    pub latest_at_ms: u64,
+}
+
+/// 25. Result for `session.find`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FindSessionResult {
+    /// Secret-scrubbed search hits ordered by BM25 rank and recency.
+    pub hits: Vec<SessionSearchHitItem>,
+}
+
+/// 26. Params for `session.read` (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ReadSessionParams {
+    /// Target thread identifier.
+    pub thread_id: ThreadId,
+    /// Optional branch identifier scoping append-only context edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub branch_id: Option<String>,
+}
+
+/// Wire projection of a turn returned by `session.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionTurnItem {
+    /// Turn identifier.
+    pub id: TurnId,
+    /// Owning thread identifier.
+    pub thread_id: ThreadId,
+    /// Secret-scrubbed user prompt that started the turn.
+    pub prompt: String,
+    /// Delivery mode used to start the turn.
+    pub delivery_mode: DeliveryMode,
+    /// Interaction mode active at turn start.
+    pub interaction_mode: InteractionMode,
+    /// Harness executing the turn.
+    pub harness: HarnessKind,
+    /// Optional model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    /// Lifecycle status (`running`, `awaiting_checkpoint`, `checkpoint_failed`, `succeeded`, etc.).
+    pub status: String,
+    /// Whether completion stayed quiet.
+    pub quiet: bool,
+    /// Optional secret-scrubbed completion summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary: Option<String>,
+    /// Optional structured error code on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error_code: Option<RpcErrorCode>,
+    /// Start timestamp in Unix milliseconds.
+    #[ts(type = "number")]
+    pub started_at_ms: u64,
+    /// Completion timestamp in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub completed_at_ms: Option<u64>,
+    /// Duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub duration_ms: Option<u64>,
+    /// Persisted Git start ref, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start_ref: Option<String>,
+    /// Hidden checkpoint Git ref, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checkpoint_git_ref: Option<String>,
+    /// SHA-256 digest of captured turn diff, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checkpoint_diff_sha256: Option<String>,
+    /// Secret-scrubbed checkpoint failure summary, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checkpoint_error: Option<String>,
+}
+
+/// Wire projection of an original transcript event returned by `session.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionRecordItem {
+    /// Monotonic event sequence number.
+    #[ts(type = "number")]
+    pub seq: u64,
+    /// Secret-scrubbed original domain event.
+    pub event: DomainEvent,
+    /// Edit identifier superseding this item on the requested branch, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub superseded_by_edit_id: Option<String>,
+}
+
+/// Wire projection of an append-only context edit returned by `session.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionContextEditItem {
+    /// Unique edit identifier.
+    pub edit_id: String,
+    /// Owning thread identifier.
+    pub thread_id: ThreadId,
+    /// Optional branch scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub branch_id: Option<String>,
+    /// Target transcript item identifier.
+    pub target_item_id: String,
+    /// Edit operation (`omit` or `replace`).
+    pub op: ContextEditOp,
+    /// Secret-scrubbed replacement text when `op == replace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub replacement_text: Option<String>,
+    /// Creation timestamp in Unix milliseconds.
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+}
+
+/// 26. Result for `session.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ReadSessionResult {
+    /// Read thread identifier.
+    pub thread_id: ThreadId,
+    /// Ordered secret-scrubbed turns.
+    pub turns: Vec<SessionTurnItem>,
+    /// Ordered secret-scrubbed transcript records.
+    pub records: Vec<SessionRecordItem>,
+    /// Append-only secret-scrubbed context edits.
+    pub context_edits: Vec<SessionContextEditItem>,
+}
+
+/// 27. Params for `guidance.inspect` (read-only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GuidanceInspectParams {
+    /// Optional registered workspace identifier to inspect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_id: Option<WorkspaceId>,
+    /// Optional directory or subdirectory path to inspect (validated against `workspace_id` or
+    /// an enclosing Git repository root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub path: Option<String>,
+}
+
+/// 27. Result for `guidance.inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GuidanceInspectResult {
+    /// Discovered repository root directory path.
+    pub repo_root: String,
+    /// Target directory inspected (equal to or nested beneath `repo_root`).
+    pub target_path: String,
+    /// Serialized `oap_guidance::GuidanceInspection` JSON payload.
+    #[ts(type = "Record<string, unknown>")]
+    pub inspection: serde_json::Value,
+}
+
+/// One operator-specified commit group for `git.restack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitRestackGroupParam {
+    /// Commit message for the reorganized commit created from this group.
+    pub message: String,
+    /// Full or abbreviated commit SHAs from `base_ref..HEAD` folded into this group, in order.
+    pub commits: Vec<String>,
+}
+
+/// 28. Params for `git.restack` (mutating).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitRestackParams {
+    /// Durable client idempotency key.
+    pub command_id: CommandId,
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Optional associated thread identifier for security event attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread_id: Option<ThreadId>,
+    /// Base Git ref or commit SHA bounding the linear range `base_ref..HEAD`.
+    pub base_ref: String,
+    /// Optional expected `HEAD` commit SHA for compare-and-swap verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_head: Option<String>,
+    /// Disjoint ordered partition covering every commit in `base_ref..HEAD`.
+    pub groups: Vec<GitRestackGroupParam>,
+}
+
+/// 28. Result for `git.restack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitRestackResult {
+    /// Workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Resolved base commit SHA.
+    pub base_sha: String,
+    /// Original `HEAD` commit SHA before restack.
+    pub original_head: String,
+    /// New `HEAD` commit SHA after restack.
+    pub new_head: String,
+    /// Verified tree SHA (byte-for-byte identical before and after restack).
+    pub tree_sha: String,
+    /// Newly created commit SHAs in group order.
+    pub new_commits: Vec<String>,
+}
+
+/// Supported foreign CLI JSONL rollout formats for `session.import`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ForeignSessionFormatWire {
+    /// Claude Code JSONL rollout.
+    Claude,
+    /// Codex JSONL rollout.
+    Codex,
+    /// Pi JSONL session.
+    Pi,
+}
+
+/// 29. Params for `session.import` (mutating).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionImportParams {
+    /// Durable client idempotency key.
+    pub command_id: CommandId,
+    /// Workspace that will own the imported thread record.
+    pub workspace_id: WorkspaceId,
+    /// Explicit rollout format; auto-detected when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub format: Option<ForeignSessionFormatWire>,
+    /// Raw LF-delimited JSONL rollout bytes encoded as UTF-8 (bounded server-side).
+    pub raw_jsonl: String,
+    /// Optional title override (scrubbed before persistence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+}
+
+/// 29. Result for `session.import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionImportResult {
+    /// Persisted (or deduplicated existing) thread projection.
+    pub thread: Thread,
+    /// Deterministic SHA-256 content-hash deduplication identifier.
+    pub dedup_id: String,
+    /// Detected or explicit source rollout format.
+    pub source_format: ForeignSessionFormatWire,
+    /// Optional source native session identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_session_id: Option<String>,
+    /// Number of imported messages persisted in the thread.
+    pub imported_message_count: u32,
+    /// Sorted deduplicated workspace file paths recorded from the rollout.
+    pub touched_files: Vec<String>,
+    /// True when an identical import already existed in the target workspace.
+    pub already_imported: bool,
+}
+
+/// 30. Params for `session.handoff_draft` (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionHandoffDraftParams {
+    /// Source thread identifier to draft a handoff from.
+    pub thread_id: ThreadId,
+    /// Operator's new goal text (verbatim; never truncated).
+    pub goal: String,
+    /// Target harness backend for the follow-up thread.
+    pub target_harness: HarnessKind,
+    /// Optional target model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_model: Option<String>,
+    /// Optional relevant workspace-relative file paths carried into the draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub relevant_files: Option<Vec<String>>,
+    /// Optional branch identifier scoping append-only context edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub branch_id: Option<String>,
+    /// Optional token budget override (defaults to `16_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_tokens: Option<u32>,
+}
+
+/// 30. Result for `session.handoff_draft`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionHandoffDraftResult {
+    /// Source thread identifier.
+    pub thread_id: ThreadId,
+    /// Fixed system instruction for an optional synthesizer model.
+    pub system_instruction: String,
+    /// Secret-scrubbed editable draft prompt containing verbatim `goal`.
+    pub prompt: String,
+    /// Included relevant workspace-relative file paths.
+    pub relevant_files: Vec<String>,
+    /// Target harness backend.
+    pub target_harness: HarnessKind,
+    /// Optional target model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_model: Option<String>,
+    /// Trust boundary inherited from the source thread.
+    pub target_trust_mode: TrustMode,
+    /// Effective token budget applied.
+    pub token_budget: u32,
+    /// Estimated total tokens (`ceil(bytes / 4)`).
+    pub estimated_tokens: u32,
+    /// Number of source messages included.
+    pub included_messages: u32,
+    /// Number of older source messages dropped to fit the budget.
+    pub omitted_messages: u32,
+    /// True if any message or file entry was omitted or trimmed.
+    pub context_truncated: bool,
+    /// True if `goal` + fixed framing alone exceeded `token_budget`.
+    pub goal_exceeds_budget: bool,
 }

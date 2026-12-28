@@ -15,6 +15,7 @@ data-encoding.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 oap-domain.workspace = true
+oap-guidance.workspace = true
 oap-harness.workspace = true
 oap-pair.workspace = true
 oap-protocol.workspace = true

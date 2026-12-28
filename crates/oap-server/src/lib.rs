@@ -24,9 +24,19 @@ pub use config::{DEFAULT_LISTEN_PORT, ServerConfig};
 pub use export::{ExportThreadError, export_thread_scrubbed};
 pub use http_routes::build_router;
 pub use hub::{BroadcastHub, DEFAULT_PER_CLIENT_QUEUE_CAPACITY};
-pub use oap_harness::{HarnessProbe, HarnessRegistry, scan_untrusted_workspace_configs};
+pub use oap_harness::{
+    ForeignSessionFormat, HarnessProbe, HarnessRegistry, ImportedThread,
+    detect_foreign_session_format, import_foreign_session, scan_untrusted_workspace_configs,
+};
 pub use oap_protocol::ThreadExportFormat;
 pub use oap_store::StartupReconciliation;
+pub use oap_worktree::{
+    RestackGroup, RestackOptions, RestackResult, WorktreeError, restack_commits,
+};
+pub use rpc::{
+    ImportSessionOutcome, ImportSessionRequest, MAX_SESSION_IMPORT_BYTES, find_repo_root,
+    import_session_into_store,
+};
 pub use security::{
     STRICT_CSP_HEADER, ScanOutcome, SecretBackstop, StreamScanOutcome, StreamingSecretBackstop,
     generate_canary_token, scan_bytes_for_canary, validate_host_header, validate_ws_origin_header,
