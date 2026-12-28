@@ -74,6 +74,12 @@ pub enum StoreError {
     /// Referenced outbox effect row did not exist or was not claimed.
     #[error("outbox record not found or in unexpected state")]
     OutboxNotFound,
+    #[error("invalid session query: {0}")]
+    InvalidSessionQuery(&'static str),
+    #[error("OAP-Session-ID trailers are disabled")]
+    SessionTrailerDisabled,
+    #[error("session not found")]
+    SessionNotFound,
     /// Integer conversion overflowed database bounds.
     #[error("integer timestamp or sequence out of SQLite i64 bounds")]
     IntegerOverflow,
@@ -366,7 +372,7 @@ pub struct OutboxRecord {
     pub created_at_ms: u64,
 }
 
-/// Full-text search match returned by `thread_search` FTS5.
+/// Full-text search match returned by `thread_fts` FTS5.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadSearchHit {
     /// Matching thread identifier.
@@ -437,7 +443,7 @@ pub trait EventSink {
 
     /// Atomically commits `command_receipts` (respecting any matching `in_flight` reservation),
     /// `events`, materialized projections, `outbox_effects`, turn cancellation intent,
-    /// `context_edits`, and `thread_search` in one `BEGIN IMMEDIATE` transaction.
+    /// `context_edits`, and `thread_fts` in one `BEGIN IMMEDIATE` transaction.
     fn commit_decision(&mut self, request: CommitRequest) -> Result<CommitOutcome, StoreError> {
         self.commit_decision_with_outbox_ack(request, None)
     }
@@ -508,7 +514,7 @@ pub trait EventSink {
     /// Lists append-only context edits for a thread in insertion order.
     fn list_context_edits(&self, thread_id: &ThreadId) -> Result<Vec<ContextEdit>, StoreError>;
 
-    /// Queries the FTS5 `thread_search` index for session memory search.
+    /// Queries the FTS5 `thread_fts` index for session memory search.
     fn search_threads(&self, query: &str, limit: usize)
     -> Result<Vec<ThreadSearchHit>, StoreError>;
 }
@@ -517,7 +523,7 @@ pub trait EventSink {
 pub struct SqliteEventStore {
     // Field order guarantees `conn` closes and checkpoints before `lock_guard` explicitly unlocks
     // and closes the lock fd on drop.
-    conn: Connection,
+    pub(crate) conn: Connection,
     event_log_id: EventLogId,
     max_replay_gap: u64,
     lock_guard: Option<ExclusiveLockGuard>,
@@ -664,6 +670,11 @@ impl SqliteEventStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO session_history
+             SELECT seq, thread_id, payload_json FROM session_transcript_events WHERE seq < ?1",
+            [cutoff],
+        )?;
         let deleted = tx.execute("DELETE FROM events WHERE seq < ?1", params![cutoff])?;
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('min_retained_seq', ?1)
@@ -945,6 +956,7 @@ impl EventSink for SqliteEventStore {
         complete_outbox_id: Option<i64>,
     ) -> Result<CommitOutcome, StoreError> {
         let now_i64 = to_i64(request.now_ms)?;
+        let touches = crate::memory::checkpoint_touches(&self.conn, &request.decision.events);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -958,12 +970,7 @@ impl EventSink for SqliteEventStore {
         )? {
             ReceiptCommitAction::ReplayCompleted(existing_response) => {
                 if let Some(outbox_id) = complete_outbox_id {
-                    tx.execute(
-                        "UPDATE outbox_effects
-                         SET status = 'completed', completed_at_ms = ?1
-                         WHERE id = ?2 AND status = 'claimed'",
-                        params![now_i64, outbox_id],
-                    )?;
+                    complete_claimed_outbox(&tx, outbox_id, now_i64)?;
                 }
                 tx.commit()?;
                 return Ok(CommitOutcome {
@@ -1014,6 +1021,10 @@ impl EventSink for SqliteEventStore {
             committed_events.push(envelope);
         }
 
+        for touch in touches? {
+            touch.record(&tx)?;
+        }
+
         // 4. Enqueue outbox_effects (and persist turn cancel intent / checkpoint retry resets atomically).
         let mut enqueued_outbox_ids = Vec::with_capacity(request.decision.effects.len());
         for effect in request.decision.effects {
@@ -1036,12 +1047,7 @@ impl EventSink for SqliteEventStore {
 
         // 5. Atomically mark the triggering claimed outbox effect completed in the same tx.
         if let Some(outbox_id) = complete_outbox_id {
-            let updated = tx.execute(
-                "UPDATE outbox_effects
-                 SET status = 'completed', completed_at_ms = ?1
-                 WHERE id = ?2 AND status = 'claimed'",
-                params![now_i64, outbox_id],
-            )?;
+            let updated = complete_claimed_outbox(&tx, outbox_id, now_i64)?;
             if updated == 0 {
                 return Err(StoreError::OutboxNotFound);
             }
@@ -1451,12 +1457,7 @@ impl EventSink for SqliteEventStore {
 
     fn complete_outbox(&mut self, outbox_id: i64, now_ms: u64) -> Result<(), StoreError> {
         let now_i64 = to_i64(now_ms)?;
-        let updated = self.conn.execute(
-            "UPDATE outbox_effects
-             SET status = 'completed', completed_at_ms = ?1
-             WHERE id = ?2 AND status = 'claimed'",
-            params![now_i64, outbox_id],
-        )?;
+        let updated = complete_claimed_outbox(&self.conn, outbox_id, now_i64)?;
         if updated == 0 {
             return Err(StoreError::OutboxNotFound);
         }
@@ -1530,13 +1531,18 @@ impl EventSink for SqliteEventStore {
             return Ok(Vec::new());
         };
         let limit_i64 = i64::try_from(limit).map_err(|_| StoreError::IntegerOverflow)?;
-        let mut stmt = self.conn.prepare(
-            "SELECT thread_id, project_id, title, snippet(thread_search, 3, '[', ']', '...', 12)
-             FROM thread_search
-             WHERE thread_search MATCH ?1
-             ORDER BY bm25(thread_search), thread_id ASC
-             LIMIT ?2",
-        )?;
+        let table = if has_legacy_fts(&self.conn)? {
+            "thread_search"
+        } else {
+            "thread_fts"
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT thread_id, project_id, title, snippet({table}, 3, '[', ']', '...', 12)
+             FROM {table}
+             WHERE {table} MATCH ?1
+             ORDER BY bm25({table}), thread_id ASC
+             LIMIT ?2"
+        ))?;
         let rows = stmt.query_map(params![fts_query, limit_i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -2008,11 +2014,85 @@ fn reset_failed_checkpoint_turn_in_tx(
     Ok(())
 }
 
+fn has_legacy_fts(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'thread_search')
+         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'thread_fts')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn initialize_memory(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    let legacy = has_legacy_fts(tx)?;
+    if legacy {
+        tx.execute_batch("ALTER TABLE thread_search RENAME TO thread_fts")?;
+    }
+    tx.execute_batch(
+        r"
+CREATE VIRTUAL TABLE IF NOT EXISTS thread_fts USING fts5(
+    thread_id UNINDEXED,
+    project_id UNINDEXED,
+    title,
+    body,
+    tokenize = 'unicode61'
+);
+CREATE TABLE IF NOT EXISTS session_touched_files (
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    turn_id TEXT NOT NULL REFERENCES turns(id),
+    path TEXT NOT NULL,
+    commit_sha TEXT,
+    touched_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(turn_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_session_file_time
+    ON session_touched_files(path, touched_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_session_file_thread
+    ON session_touched_files(thread_id);
+
+CREATE TABLE IF NOT EXISTS session_metadata_tags (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id),
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_git_tags (
+    seq INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    commit_sha TEXT,
+    pr_number INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_session_git_thread ON session_git_tags(thread_id);
+
+CREATE VIEW IF NOT EXISTS session_transcript_events AS
+    SELECT seq, thread_id, payload_json FROM events WHERE thread_id IS NOT NULL
+      AND kind IN ('turn.started','turn.delta','turn.message','turn.completed',
+                   'tool.started','tool.completed','checkpoint.captured','checkpoint.failed');
+CREATE TABLE IF NOT EXISTS session_history (
+    seq INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_history ON session_history(thread_id, seq);
+",
+    )?;
+    if legacy {
+        tx.execute_batch(
+            "INSERT INTO session_metadata_tags
+             SELECT t.id, max(t.updated_at_ms, coalesce(max(e.created_at_ms), 0))
+             FROM threads t LEFT JOIN events e ON t.id = e.thread_id GROUP BY t.id;
+             INSERT INTO session_git_tags
+             SELECT seq, thread_id, payload_json ->> 'commit_sha', payload_json ->> 'pr_number'
+             FROM events WHERE thread_id IS NOT NULL AND kind IN ('git.committed','git.pr_opened');",
+        )?;
+    }
+    Ok(())
+}
+
 fn ensure_meta(
     conn: &mut Connection,
     initial_event_log_id: Option<EventLogId>,
 ) -> Result<EventLogId, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    initialize_memory(&tx)?;
     tx.execute(
         "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -2079,11 +2159,43 @@ fn append_event_and_project(
     )?;
     let seq = from_i64(tx.last_insert_rowid())?;
     apply_projection_in_tx(tx, &event)?;
+    if let Some(thread_id) = thread_id_str {
+        tx.execute(
+            "INSERT INTO session_metadata_tags(thread_id, updated_at_ms)
+             SELECT id, ?2 FROM threads WHERE id = ?1
+             ON CONFLICT(thread_id) DO UPDATE SET updated_at_ms = max(updated_at_ms, excluded.updated_at_ms)",
+            params![thread_id, now_i64],
+        )?;
+        if matches!(
+            event,
+            DomainEvent::GitCommitted { .. } | DomainEvent::GitPrOpened { .. }
+        ) {
+            tx.execute(
+                "INSERT INTO session_git_tags
+                 SELECT seq, thread_id, payload_json ->> 'commit_sha', payload_json ->> 'pr_number'
+                 FROM events WHERE seq = ?1",
+                [to_i64(seq)?],
+            )?;
+        }
+    }
     Ok(EventEnvelope {
         seq,
         event_log_id: event_log_id.clone(),
         event,
     })
+}
+
+fn complete_claimed_outbox(
+    conn: &Connection,
+    outbox_id: i64,
+    now_ms: i64,
+) -> Result<usize, rusqlite::Error> {
+    conn.execute(
+        "UPDATE outbox_effects
+         SET status = 'completed', completed_at_ms = ?1
+         WHERE id = ?2 AND status = 'claimed'",
+        params![now_ms, outbox_id],
+    )
 }
 
 fn enqueue_outbox_in_tx(
@@ -2589,11 +2701,11 @@ fn rebuild_fts_row(
     body: &str,
 ) -> Result<(), StoreError> {
     tx.execute(
-        "DELETE FROM thread_search WHERE thread_id = ?1",
+        "DELETE FROM thread_fts WHERE thread_id = ?1",
         params![thread_id],
     )?;
     tx.execute(
-        "INSERT INTO thread_search(thread_id, project_id, title, body) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO thread_fts(thread_id, project_id, title, body) VALUES (?1, ?2, ?3, ?4)",
         params![thread_id, project_id, title, body],
     )?;
     Ok(())
@@ -2633,10 +2745,10 @@ fn trim_json_quotes(s: &str) -> &str {
     s.trim_matches('"')
 }
 
-fn to_i64(value: u64) -> Result<i64, StoreError> {
+pub(crate) fn to_i64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::IntegerOverflow)
 }
 
-fn from_i64(value: i64) -> Result<u64, StoreError> {
+pub(crate) fn from_i64(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::IntegerOverflow)
 }
