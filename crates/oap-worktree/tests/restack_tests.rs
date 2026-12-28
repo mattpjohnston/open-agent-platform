@@ -536,6 +536,11 @@ fn restack_appends_coauthors_as_real_git_trailers_for_conventional_and_prose_mes
             "fix(v2): cherry",
             Some("Signed-off-by: Alice <alice@example.com>"),
         ),
+        (
+            "subject\n\nBody\n\n---\n\nMore details\n\nSigned-off-by: Alice <alice@example.com>",
+            "subject",
+            Some("Signed-off-by: Alice <alice@example.com>"),
+        ),
     ] {
         let repo = tempfile::tempdir()?;
         let root = repo.path();

@@ -403,7 +403,12 @@ pub fn append_git_trailers(
         return Ok(message.to_owned());
     }
     let mut cmd = git_cmd(repo_root)?;
-    cmd.args(["interpret-trailers", "--if-exists", "addIfDifferent"]);
+    cmd.args([
+        "interpret-trailers",
+        "--no-divider",
+        "--if-exists",
+        "addIfDifferent",
+    ]);
     for trailer in trailers {
         cmd.args(["--trailer", trailer]);
     }

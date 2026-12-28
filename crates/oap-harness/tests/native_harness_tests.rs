@@ -1107,6 +1107,11 @@ async fn rejected_transcript_edits_roll_back_once() {
             .to_string(),
         ),
         respond(
+            400,
+            "",
+            &error(invalid, "This model does not support tool_use.").to_string(),
+        ),
+        respond(
             422,
             "",
             &error("unprocessable", "unknown model").to_string(),

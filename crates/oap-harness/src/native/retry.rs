@@ -419,10 +419,14 @@ impl ErrorInfo {
         ]) {
             return false;
         }
-        self.is(&["invalid_prompt", "invalid_encrypted_content"])
-            || has_indexed_field(&self.message, "messages")
+        let has_indexed = has_indexed_field(&self.message, "messages")
             || has_indexed_field(&self.message, "input")
-            || has_indexed_field(&self.message, "contents")
+            || has_indexed_field(&self.message, "contents");
+        if !has_indexed && self.mentions(&["does not support", "not supported"]) {
+            return false;
+        }
+        self.is(&["invalid_prompt", "invalid_encrypted_content"])
+            || has_indexed
             || self.mentions(&[
                 "messages:",
                 "'messages'",
