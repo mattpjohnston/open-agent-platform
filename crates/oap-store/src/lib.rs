@@ -1,9 +1,14 @@
 //! Atomic SQLite WAL `EventSink`, materialized projections, durable command reservations,
 //! startup crash reconciliation, multi-lane outbox, and FTS5 search.
 
+pub mod memory;
 pub mod schema;
 pub mod store;
 
+pub use memory::{
+    FindSessionQuery, ReadSessionRequest, SessionRecord, SessionSearchHit, SessionTranscriptView,
+    format_session_trailer, validate_commit_message_trailer,
+};
 pub use schema::{SCHEMA_VERSION, StorePragmas};
 pub use store::{
     ABANDONED_IN_FLIGHT_ERROR_JSON, CommandReceiptRecord, CommandReceiptStatus,

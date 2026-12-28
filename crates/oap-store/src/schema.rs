@@ -181,14 +181,6 @@ CREATE TABLE IF NOT EXISTS thread_search_corpus (
     title TEXT NOT NULL,
     body TEXT NOT NULL
 );
-
-CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(
-    thread_id UNINDEXED,
-    project_id UNINDEXED,
-    title,
-    body,
-    tokenize = 'unicode61'
-);
 ";
 
 /// Post-migration indexes referencing columns introduced by v2 additive migrations.
