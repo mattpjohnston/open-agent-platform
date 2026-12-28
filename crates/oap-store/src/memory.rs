@@ -457,6 +457,71 @@ impl SqliteEventStore {
         Ok((fallback, String::new()))
     }
 
+    /// Builds a bounded, FTS5-highlighted snippet from ALREADY canary-checked and secret-scrubbed
+    /// `(title, body)` text using the exact same `unicode61` tokenizer and query sanitizer as
+    /// `thread_fts`. Returns `Ok(None)` when the query has no FTS terms or no scrubbed tokens match.
+    pub fn fts5_snippet_for_scrubbed_text(
+        scrubbed_title: &str,
+        scrubbed_body: &str,
+        query: &str,
+        max_tokens: usize,
+    ) -> Result<Option<String>, StoreError> {
+        let mut text_terms = Vec::new();
+        let mut words = query.split_whitespace();
+        while let Some(word) = words.next() {
+            if word == "--file" {
+                let _ = words.next();
+                continue;
+            }
+            if let Some((name, _)) = word.split_once(':')
+                && matches!(
+                    name,
+                    "project" | "repo" | "commit" | "pr" | "after" | "file"
+                )
+            {
+                continue;
+            }
+            text_terms.push(word);
+        }
+        let filtered_query = text_terms.join(" ");
+        let Some(fts) = sanitize_fts5_query(&filtered_query) else {
+            return Ok(None);
+        };
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE tmp USING fts5(title, body, tokenize = 'unicode61');",
+        )?;
+        conn.execute(
+            "INSERT INTO tmp(title, body) VALUES (?1, ?2)",
+            params![scrubbed_title, scrubbed_body],
+        )?;
+        let cap = i64::try_from(max_tokens.clamp(1, 64)).unwrap_or(18);
+        let snippet = conn
+            .query_row(
+                "SELECT snippet(tmp, -1, '[', ']', '...', ?2) FROM tmp WHERE tmp MATCH ?1 LIMIT 1",
+                params![fts, cap],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(snippet)
+    }
+}
+
+pub fn fts5_snippet_for_scrubbed_text(
+    scrubbed_title: &str,
+    scrubbed_body: &str,
+    query: &str,
+    max_tokens: usize,
+) -> Result<Option<String>, StoreError> {
+    SqliteEventStore::fts5_snippet_for_scrubbed_text(
+        scrubbed_title,
+        scrubbed_body,
+        query,
+        max_tokens,
+    )
+}
+
+impl SqliteEventStore {
     /// Read every original and its edits in one snapshot, including active turns.
     pub fn read_session(
         &self,

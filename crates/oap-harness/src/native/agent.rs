@@ -272,6 +272,17 @@ struct Transcript {
 struct SessionState {
     closed: bool,
     active: Option<ActiveTurn>,
+    /// Completion signal of the most recently accepted turn so queued turns enter the transcript
+    /// strictly in `send_turn` acceptance order even if tasks race before locking `transcript`.
+    last_turn_done: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+struct TurnDoneGuard(tokio::sync::watch::Sender<bool>);
+
+impl Drop for TurnDoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -367,7 +378,8 @@ impl HarnessSession for NativeHarnessSession {
         let client = client(&with_model(&self.shared.config, req.model.as_deref()))?;
         let cancel = CancellationToken::new();
         let control = Arc::new(Mutex::new(TurnControl::default()));
-        {
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let prev_done = {
             let mut state = self.shared.state();
             if state.closed {
                 return Err(HarnessError::Closed);
@@ -386,7 +398,8 @@ impl HarnessSession for NativeHarnessSession {
                 cancel: cancel.clone(),
                 control: Arc::clone(&control),
             });
-        }
+            state.last_turn_done.replace(done_rx)
+        };
         let turn = Arc::new(Turn {
             shared: Arc::clone(&self.shared),
             client,
@@ -397,10 +410,11 @@ impl HarnessSession for NativeHarnessSession {
                 || req.interaction_mode == InteractionMode::Plan,
         });
         tokio::spawn(async move {
+            let _done_guard = TurnDoneGuard(done_tx);
             let started = Instant::now();
             let running = Arc::clone(&turn);
             // A task of its own, so that even a panic ends in a terminal event.
-            let end = tokio::spawn(async move { running.run(req.prompt).await }).await;
+            let end = tokio::spawn(async move { running.run(req.prompt, prev_done).await }).await;
             let end = end.unwrap_or_else(|_| {
                 turn.release();
                 TurnEnd::failed("the native harness stopped unexpectedly")
@@ -478,9 +492,22 @@ impl HarnessSession for NativeHarnessSession {
     }
 
     async fn close(&self) -> Result<(), HarnessError> {
-        self.shared.cancel_and_close();
-        // The transcript frees up once the turn has killed its command and unwound.
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.shared.transcript.lock()).await;
+        let last_done = {
+            let mut state = self.shared.state();
+            state.closed = true;
+            if let Some(active) = &state.active {
+                active.cancel.cancel();
+            }
+            state.last_turn_done.clone()
+        };
+        // Wait for the latest accepted turn chain and transcript lock to unwind.
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            if let Some(mut done) = last_done {
+                let _ = done.wait_for(|finished| *finished).await;
+            }
+            let _transcript = self.shared.transcript.lock().await;
+        })
+        .await;
         Ok(())
     }
 }
@@ -551,7 +578,14 @@ impl Turn {
         let _ = self.shared.events.send(event);
     }
 
-    async fn run(&self, prompt: String) -> TurnEnd {
+    async fn run(
+        &self,
+        prompt: String,
+        prev_done: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> TurnEnd {
+        if let Some(mut prev) = prev_done {
+            let _ = prev.wait_for(|done| *done).await;
+        }
         self.emit(HarnessEvent::TurnStarted {
             turn_id: self.id.clone(),
             native_session_id: Some(self.shared.session_id.clone()),

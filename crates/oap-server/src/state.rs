@@ -274,6 +274,11 @@ impl AppState {
         }
     }
 
+    /// Acquires the workspace-provisioning mutex for concurrency regression tests.
+    pub async fn lock_workspace_provision_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.workspace_provision_mu.lock().await
+    }
+
     pub(crate) fn take_revert_apply_barrier(&self) -> Option<Arc<Barrier>> {
         self.revert_apply_barrier
             .lock()

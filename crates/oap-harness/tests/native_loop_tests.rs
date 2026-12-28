@@ -1247,3 +1247,47 @@ async fn a6_single_file_grep_with_glob_matches_file_name() {
         "single-file grep failed to match glob: {text}"
     );
 }
+
+#[tokio::test]
+async fn astra_r2_immediate_successor_preserves_fifo_transcript_order() {
+    let workspace = tempfile::tempdir().unwrap();
+    let stub = Stub::http(vec![Reply::Now(says("ok"))]).await;
+    let session = open(stub.config(), workspace.path(), InteractionMode::Build).await;
+    for i in 0..25 {
+        let mut events = session.events();
+        let first_req = turn(&format!("turn_fifo_a_{i}"));
+        let second_req = turn(&format!("turn_fifo_b_{i}"));
+        session.send_turn(first_req.clone()).await.unwrap();
+        let steer_msg = format!("steer_fifo_{i}");
+        let steered = session.steer(steer_msg.clone()).await.is_ok();
+        let _ = session.interrupt(&first_req.turn_id, None).await.unwrap();
+        // Immediately enqueue successor without waiting for Turn A's task to run first.
+        session.send_turn(second_req).await.unwrap();
+        let _ = until(&mut events, is_end).await;
+        let _ = until(&mut events, is_end).await;
+
+        let marker_a = format!("prompt of turn_fifo_a_{i}");
+        let marker_b = format!("prompt of turn_fifo_b_{i}");
+        let reqs = stub.requests();
+        let last_body = reqs.last().unwrap().body.to_string();
+        let pos_a = last_body
+            .find(&marker_a)
+            .expect("predecessor prompt must precede successor");
+        let pos_b = last_body
+            .find(&marker_b)
+            .expect("successor prompt must appear");
+        assert!(
+            pos_a < pos_b,
+            "iteration {i}: successor {marker_b} entered transcript before predecessor {marker_a}"
+        );
+        if steered {
+            let pos_s = last_body
+                .find(&steer_msg)
+                .expect("accepted steer from predecessor must be preserved");
+            assert!(
+                pos_a < pos_s && pos_s < pos_b,
+                "iteration {i}: accepted steer {steer_msg} out of order"
+            );
+        }
+    }
+}

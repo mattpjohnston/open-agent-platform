@@ -7,7 +7,7 @@ pub mod store;
 
 pub use memory::{
     FindSessionQuery, ReadSessionRequest, SessionRecord, SessionSearchHit, SessionTranscriptView,
-    format_session_trailer, validate_commit_message_trailer,
+    format_session_trailer, fts5_snippet_for_scrubbed_text, validate_commit_message_trailer,
 };
 pub use schema::{SCHEMA_VERSION, StorePragmas};
 pub use store::{

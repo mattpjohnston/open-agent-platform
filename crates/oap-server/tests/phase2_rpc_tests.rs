@@ -1473,3 +1473,170 @@ async fn c4_and_c7_handoff_preserves_opening_prompt_and_enforces_goal_limit() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn astra_r2_concurrent_restack_retry_checks_receipt_under_workspace_lock() {
+    let repo = init_temp_repo();
+    let base_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(repo.path().join("x.txt"), "x\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", "c1"]);
+    let c1 = git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(repo.path().join("y.txt"), "y\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", "c2"]);
+    let c2 = git(repo.path(), &["rev-parse", "HEAD"]);
+
+    let server = start_test_server(None).await;
+    let state = server.state();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_r2c1_proj", repo.path()).await;
+
+    let opts = RestackOptions {
+        base_ref: base_sha.clone(),
+        expected_head: Some(c2.clone()),
+        groups: vec![RestackGroup {
+            message: "combined".to_owned(),
+            commits: vec![c1.clone(), c2.clone()],
+        }],
+    };
+    let prepared = prepare_restack_plan(repo.path(), &opts).unwrap();
+    let race_cmd = CommandId::new("cmd_r2c1_race").unwrap();
+    let params = serde_json::to_value(GitRestackParams {
+        command_id: race_cmd.clone(),
+        workspace_id: proj.default_workspace.id.clone(),
+        thread_id: None,
+        base_ref: base_sha.clone(),
+        expected_head: Some(c2.clone()),
+        groups: vec![GitRestackGroupParam {
+            message: "combined".to_owned(),
+            commits: vec![c1, c2.clone()],
+        }],
+    })
+    .unwrap();
+    let hash = hash_rpc_payload(RpcMethod::GitRestack.as_str(), &params);
+    let pending_json = serde_json::json!({
+        "workspace_id": proj.default_workspace.id,
+        "base_sha": base_sha,
+        "original_head": prepared.original_head,
+        "new_head": prepared.new_head,
+        "tree_sha": prepared.tree_sha,
+        "new_commits": prepared.new_commits,
+        "expected_branch": prepared.before_branch,
+    })
+    .to_string();
+    {
+        let mut store = state.store.lock().unwrap();
+        store
+            .reserve_command(&race_cmd, RpcMethod::GitRestack.as_str(), &hash, 100)
+            .unwrap();
+        store
+            .update_reservation_intermediate(&race_cmd, &pending_json, 101)
+            .unwrap();
+    }
+
+    // Hold `workspace_provision_mu` so the spawned retry reads `InFlight` before acquiring the
+    // mutex, then transition the receipt to `Failed` while holding the mutex.
+    let ws_guard = state.lock_workspace_provision_for_test().await;
+    let state_retry = Arc::clone(&state);
+    let params_retry = params.clone();
+    let retry_task = tokio::spawn(async move {
+        oap_server::rpc::dispatch_rpc(&state_retry, 7, RpcMethod::GitRestack, params_retry).await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let mut store = state.store.lock().unwrap();
+        store
+            .fail_reservation(
+                &race_cmd,
+                r#"{"code":"conflict","message":"earlier attempt failed"}"#,
+                102,
+            )
+            .unwrap();
+    }
+    drop(ws_guard);
+
+    let err = retry_task.await.unwrap().unwrap_err();
+    assert_eq!(err.code, RpcErrorCode::Conflict);
+    assert!(err.message.contains("earlier attempt failed"));
+    assert_eq!(
+        git(repo.path(), &["rev-parse", "HEAD"]),
+        c2,
+        "retry must not move HEAD after receipt transitioned to Failed"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn astra_r2_fts5_snippet_matches_whole_tokens_and_unicode_folding() {
+    let repo = init_temp_repo();
+    let server = start_test_server(None).await;
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_r2fts_proj", repo.path()).await;
+
+    let filler = (1..=24)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let t_cat = create_thread(
+        &mut ws,
+        "cmd_r2fts_cat",
+        &proj.default_workspace.id,
+        Some(&format!("catalog {filler} cat")),
+    )
+    .await;
+    wait_for_checkpoint(&mut ws, t_cat.turn_id.as_ref().unwrap()).await;
+
+    let cat_hits: FindSessionResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "r2_cat",
+            RpcMethod::SessionFind,
+            serde_json::json!({ "query": "cat" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cat_hits.hits.len(), 1);
+    assert!(
+        cat_hits.hits[0].snippet.contains("[cat]"),
+        "expected [cat] highlight, got: {}",
+        cat_hits.hits[0].snippet
+    );
+    assert!(
+        !cat_hits.hits[0].snippet.contains("[catalog]"),
+        "must not highlight unrelated substring [catalog]: {}",
+        cat_hits.hits[0].snippet
+    );
+
+    let t_cafe = create_thread(
+        &mut ws,
+        "cmd_r2fts_cafe",
+        &proj.default_workspace.id,
+        Some("visit café today"),
+    )
+    .await;
+    wait_for_checkpoint(&mut ws, t_cafe.turn_id.as_ref().unwrap()).await;
+
+    let cafe_hits: FindSessionResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "r2_cafe",
+            RpcMethod::SessionFind,
+            serde_json::json!({ "query": "cafe" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cafe_hits.hits.len(), 1);
+    assert!(
+        cafe_hits.hits[0].snippet.contains("[café]"),
+        "expected unicode-folded [café] highlight, got: {}",
+        cafe_hits.hits[0].snippet
+    );
+
+    server.shutdown().await;
+}

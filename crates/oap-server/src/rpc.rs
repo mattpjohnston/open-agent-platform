@@ -2877,8 +2877,7 @@ fn scrub_or_block(
 const DEFAULT_SESSION_FIND_SNIPPET_TOKENS: usize = 18;
 const MAX_IMPORT_TITLE_CHARS: usize = 80;
 
-fn extract_query_terms(query: &str) -> Vec<String> {
-    let mut terms = Vec::new();
+fn has_literal_query_terms(query: &str) -> bool {
     let mut words = query.split_whitespace();
     while let Some(word) = words.next() {
         if word == "--file" {
@@ -2893,22 +2892,14 @@ fn extract_query_terms(query: &str) -> Vec<String> {
         {
             continue;
         }
-        let lower = word
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | '*'))
-            .to_ascii_lowercase();
-        if !lower.is_empty() {
-            terms.push(lower);
+        if word.chars().any(char::is_alphanumeric) {
+            return true;
         }
     }
-    terms
+    false
 }
 
-fn token_matches_query(token: &str, terms: &[String]) -> bool {
-    let lower = token.to_ascii_lowercase();
-    terms.iter().any(|term| lower.contains(term))
-}
-
-/// Builds a bounded, highlighted snippet from ALREADY canary-checked and secret-scrubbed text.
+/// Builds a bounded, FTS5-highlighted snippet from ALREADY canary-checked and secret-scrubbed text.
 ///
 /// Callers must canary-check and redact the full `title` and `body` before calling this function
 /// so truncation and `[` `]` highlighting can never break secret or canary patterns.
@@ -2919,56 +2910,33 @@ pub fn build_scrubbed_snippet(
     matched_paths: &[String],
     max_tokens: usize,
 ) -> String {
-    let terms = extract_query_terms(query);
-    if terms.is_empty() {
+    if max_tokens == 0 {
+        return String::new();
+    }
+    if let Ok(Some(snippet)) =
+        oap_store::fts5_snippet_for_scrubbed_text(scrubbed_title, scrubbed_body, query, max_tokens)
+    {
+        return snippet;
+    }
+    if !has_literal_query_terms(query) {
         return matched_paths
             .first()
             .cloned()
             .unwrap_or_else(|| scrubbed_title.to_owned());
     }
-    let body_tokens: Vec<&str> = scrubbed_body.split_whitespace().collect();
-    let title_tokens: Vec<&str> = scrubbed_title.split_whitespace().collect();
-    let (tokens, first_hit) = if let Some(idx) = body_tokens
-        .iter()
-        .position(|tok| token_matches_query(tok, &terms))
-    {
-        (&body_tokens, Some(idx))
-    } else if let Some(idx) = title_tokens
-        .iter()
-        .position(|tok| token_matches_query(tok, &terms))
-    {
-        (&title_tokens, Some(idx))
-    } else if !body_tokens.is_empty() {
-        (&body_tokens, None)
+    // Search term matched something that redaction replaced (e.g. `[REDACTED]`): show a bounded
+    // prefix of the already-scrubbed text without leaking or fabricating a highlight.
+    let source = if scrubbed_body.trim().is_empty() {
+        scrubbed_title
     } else {
-        (&title_tokens, None)
+        scrubbed_body
     };
-    if tokens.is_empty() || max_tokens == 0 {
+    let tokens: Vec<&str> = source.split_whitespace().collect();
+    if tokens.is_empty() {
         return String::new();
     }
-    let (start, end) = if tokens.len() <= max_tokens {
-        (0, tokens.len())
-    } else if let Some(hit) = first_hit {
-        let half = max_tokens / 2;
-        let s = hit.saturating_sub(half);
-        let e = (s + max_tokens).min(tokens.len());
-        let s = e.saturating_sub(max_tokens);
-        (s, e)
-    } else {
-        (0, max_tokens)
-    };
-    let mut parts = Vec::with_capacity(end - start);
-    for &tok in &tokens[start..end] {
-        if token_matches_query(tok, &terms) && !(tok.starts_with('[') && tok.ends_with(']')) {
-            parts.push(format!("[{tok}]"));
-        } else {
-            parts.push(tok.to_owned());
-        }
-    }
-    let mut out = parts.join(" ");
-    if start > 0 {
-        out.insert_str(0, "...");
-    }
+    let end = tokens.len().min(max_tokens);
+    let mut out = tokens[..end].join(" ");
     if end < tokens.len() {
         out.push_str("...");
     }
@@ -3526,7 +3494,7 @@ async fn handle_git_restack(state: &Arc<AppState>, params: Value) -> Result<Valu
     };
 
     let res = match resumed {
-        Some(pending) => resume_reserved_git_restack(state, &req, &payload_sha256, pending).await,
+        Some(_pending) => resume_reserved_git_restack(state, &req, &payload_sha256).await,
         None => execute_reserved_git_restack(state, &req, &payload_sha256).await,
     };
     match res {
@@ -3613,7 +3581,6 @@ async fn resume_reserved_git_restack(
     state: &Arc<AppState>,
     req: &GitRestackParams,
     payload_sha256: &str,
-    pending: PendingRestack,
 ) -> Result<Value, (RpcCallError, bool)> {
     // Do not destroy a recoverable restack receipt during a transient workspace revert.
     if state.is_workspace_reverting(&req.workspace_id) {
@@ -3622,7 +3589,6 @@ async fn resume_reserved_git_restack(
             false,
         ));
     }
-    let workspace_path = lookup_workspace_path(state, &req.workspace_id).map_err(|e| (e, true))?;
     let _guard = state.workspace_provision_mu.lock().await;
     if state.is_workspace_reverting(&req.workspace_id) {
         return Err((
@@ -3631,6 +3597,48 @@ async fn resume_reserved_git_restack(
         ));
     }
 
+    let fail_locked = |err: RpcCallError| {
+        mark_reservation_failed(state, &req.command_id, &err);
+        (err, false)
+    };
+
+    // Re-read the receipt under `workspace_provision_mu` so concurrent identical retries cannot
+    // apply a cached `PendingRestack` after an earlier attempt already transitioned it to `Failed`
+    // or `Completed`.
+    let pending = match reserve_durable_command(
+        state,
+        &req.command_id,
+        RpcMethod::GitRestack,
+        payload_sha256,
+    )
+    .map_err(|e| (e, false))?
+    {
+        CommandReservationOutcome::AlreadyCompleted { response_json } => {
+            return parse_stored_json(&response_json).map_err(|e| (e, false));
+        }
+        CommandReservationOutcome::AlreadyFailed { error_json } => {
+            return Err((RpcCallError::from_stored_error(error_json), false));
+        }
+        CommandReservationOutcome::AlreadyInFlight {
+            intermediate_json: Some(raw),
+        } => serde_json::from_str::<PendingRestack>(&raw).map_err(|_| {
+            fail_locked(RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "git.restack recovery record is corrupted",
+            ))
+        })?,
+        _ => {
+            return Err((
+                RpcCallError::new(
+                    RpcErrorCode::Conflict,
+                    "git.restack reservation state changed",
+                ),
+                false,
+            ));
+        }
+    };
+
+    let workspace_path = lookup_workspace_path(state, &req.workspace_id).map_err(fail_locked)?;
     let pending_for_task = pending.clone();
     let path_for_task = workspace_path;
     tokio::task::spawn_blocking(move || -> Result<(), RpcCallError> {
@@ -3654,12 +3662,12 @@ async fn resume_reserved_git_restack(
     })
     .await
     .map_err(|_| {
-        (
-            RpcCallError::new(RpcErrorCode::InternalError, "git restack recovery failed"),
-            true,
-        )
+        fail_locked(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "git restack recovery failed",
+        ))
     })?
-    .map_err(|e| (e, true))?;
+    .map_err(fail_locked)?;
 
     let wire_res = pending.to_wire_result();
     // Never mark failed after HEAD is confirmed at `new_head`.
@@ -3738,11 +3746,15 @@ async fn execute_reserved_git_restack(
     let workspace_path = lookup_workspace_path(state, &req.workspace_id).map_err(|e| (e, true))?;
 
     let _guard = state.workspace_provision_mu.lock().await;
+    let fail_locked = |err: RpcCallError| {
+        mark_reservation_failed(state, &req.command_id, &err);
+        (err, false)
+    };
     if state.is_workspace_reverting(&req.workspace_id) {
-        return Err((
-            RpcCallError::new(RpcErrorCode::Conflict, "workspace revert in progress"),
-            true,
-        ));
+        return Err(fail_locked(RpcCallError::new(
+            RpcErrorCode::Conflict,
+            "workspace revert in progress",
+        )));
     }
 
     let opts = RestackOptions {
@@ -3761,24 +3773,25 @@ async fn execute_reserved_git_restack(
     let prepared = tokio::task::spawn_blocking(move || prepare_restack_plan(&path_for_prep, &opts))
         .await
         .map_err(|_| {
-            (
-                RpcCallError::new(RpcErrorCode::InternalError, "git restack task failed"),
-                true,
-            )
+            fail_locked(RpcCallError::new(
+                RpcErrorCode::InternalError,
+                "git restack task failed",
+            ))
         })?
-        .map_err(|err| (RpcCallError::new(err.rpc_code(), err.to_string()), true))?;
+        .map_err(|err| fail_locked(RpcCallError::new(err.rpc_code(), err.to_string())))?;
 
-    persist_pending_restack(state, &req.command_id, &req.workspace_id, &prepared)?;
+    persist_pending_restack(state, &req.command_id, &req.workspace_id, &prepared)
+        .map_err(|(err, _)| fail_locked(err))?;
 
     let outcome = tokio::task::spawn_blocking(move || apply_prepared_restack(&prepared))
         .await
         .map_err(|_| {
-            (
-                RpcCallError::new(RpcErrorCode::InternalError, "git restack task failed"),
-                true,
-            )
+            fail_locked(RpcCallError::new(
+                RpcErrorCode::InternalError,
+                "git restack task failed",
+            ))
         })?
-        .map_err(|err| (RpcCallError::new(err.rpc_code(), err.to_string()), true))?;
+        .map_err(|err| fail_locked(RpcCallError::new(err.rpc_code(), err.to_string())))?;
 
     let wire_res = GitRestackResult {
         workspace_id: req.workspace_id.clone(),
