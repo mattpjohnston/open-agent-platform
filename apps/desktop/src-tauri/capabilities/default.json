@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability",
+  "identifier": "default",
+  "description": "Least-privilege cockpit permissions for the main OAP window.",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-emit",
+    "core:window:allow-set-title",
+    "core:window:allow-close",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-badge-count",
+    "allow-oap-runtime-info",
+    "allow-oap-set-attention-count",
+    "allow-oap-set-active-runs",
+    "allow-oap-notify",
+    "allow-oap-set-remote-host",
+    "allow-oap-get-remote-host",
+    "allow-oap-confirm-quit"
+  ]
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-oap-set-remote-host"
+description = "Enables the oap_set_remote_host command without any pre-configured scope."
+commands.allow = ["oap_set_remote_host"]
+
+[[permission]]
+identifier = "deny-oap-set-remote-host"
+description = "Denies the oap_set_remote_host command without any pre-configured scope."
+commands.deny = ["oap_set_remote_host"]
