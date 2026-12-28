@@ -9,10 +9,11 @@ use crate::acp::{AcpAgentVariant, AcpHarness};
 use crate::claude::ClaudeHarness;
 use crate::codex::CodexHarness;
 use crate::mock::{MockHarness, MockHarnessConfig};
+use crate::native::NativeHarness;
 use crate::pi::PiHarness;
 use crate::traits::{Harness, HarnessError, HarnessProbe, probe_binary};
 
-/// Lookup registry for Phase 1 harness adapters (`mock`, `claude`, `codex`, `pi`, `acp`).
+/// Lookup registry for harness adapters (`mock`, `claude`, `codex`, `pi`, `acp`, `native`).
 #[derive(Debug, Clone)]
 pub struct HarnessRegistry {
     adapters: HashMap<HarnessKind, Arc<dyn Harness>>,
@@ -36,6 +37,7 @@ impl HarnessRegistry {
             HarnessKind::Acp,
             Arc::new(AcpHarness::new(AcpAgentVariant::OpenCode)),
         );
+        adapters.insert(HarnessKind::Native, Arc::new(NativeHarness::from_env()));
         Self { adapters }
     }
 

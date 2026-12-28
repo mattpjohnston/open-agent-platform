@@ -1,7 +1,7 @@
-//! Native reference harness core: provider wire engines, opt-in prompt-cache economics,
-//! stream recovery, and the fuzzy file-edit helper. It performs one model turn at a time and runs
-//! no tools itself.
+//! Native reference harness: provider wire engines, opt-in prompt-cache economics, stream recovery,
+//! the fuzzy file-edit helper, and the agent loop that runs built-in tools in a workspace.
 
+pub mod agent;
 pub mod cache;
 pub mod catalog;
 pub mod edit;
@@ -31,6 +31,8 @@ use sse::SseDecoder;
 use stall_watch::StallWatch;
 use types::{DecodedTurn, Progress, TurnDecoder};
 
+pub use agent::NativeHarness;
+pub use http::TlsRoots;
 pub use openai::sendable;
 pub use types::{
     ApiKey, AssistantTurn, Completion, Conversation, Effort, EventSink, Message, ProviderError,
@@ -62,6 +64,8 @@ pub struct NativeConfig {
     pub retry: RetryPolicy,
     /// Optional explicit model config override (`None` uses conservative provider defaults).
     pub model_config: Option<ModelConfig>,
+    /// Trust roots for `https://` endpoints. Without them only loopback `http://` is accepted.
+    pub tls_roots: Option<TlsRoots>,
 }
 
 impl NativeConfig {
@@ -81,6 +85,7 @@ impl NativeConfig {
             stall_timeout: DEFAULT_STALL_TIMEOUT,
             retry: RetryPolicy::default(),
             model_config: None,
+            tls_roots: None,
         }
     }
 
@@ -88,6 +93,13 @@ impl NativeConfig {
     #[must_use]
     pub fn with_model_config(mut self, model_config: ModelConfig) -> Self {
         self.model_config = Some(model_config);
+        self
+    }
+
+    /// Enables `https://` endpoints, verified against `roots`.
+    #[must_use]
+    pub fn with_tls_roots(mut self, roots: TlsRoots) -> Self {
+        self.tls_roots = Some(roots);
         self
     }
 }
@@ -114,7 +126,7 @@ impl fmt::Debug for NativeClient {
 impl NativeClient {
     /// Validates the configuration. No connection is made.
     pub fn new(config: NativeConfig) -> Result<Self, ProviderError> {
-        let endpoint = Endpoint::parse(&config.base_url)?;
+        let endpoint = Endpoint::parse(&config.base_url, config.tls_roots.as_ref())?;
         let plain = |c: char| c.is_ascii_alphanumeric() || "-_.:/@".contains(c);
         if config.model.is_empty() || !config.model.chars().all(plain) {
             return Err(ProviderError::InvalidConfig("model name is not valid"));

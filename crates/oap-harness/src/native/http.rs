@@ -1,17 +1,21 @@
 //! Minimal HTTP/1.1 client: one POST per connection, streamed response body, no redirects.
 //!
-//! Dropping the response closes the socket, which is how cancellation and stall aborts reach the
-//! provider.
+//! Remote endpoints are reached over TLS only; plaintext is limited to loopback. Dropping the
+//! response closes the socket, which is how cancellation and stall aborts reach the provider.
 
+use std::fmt;
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::uri::{Scheme, Uri};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio_rustls::TlsConnector;
 
 use super::types::ProviderError;
 
@@ -20,31 +24,71 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 128;
 const READ_CHUNK: usize = 16 * 1024;
 
-/// Validated provider base URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Certificate authorities an `https://` endpoint is verified against.
+///
+/// Verification cannot be turned off. A private gateway or a test server supplies its own roots.
+#[derive(Debug, Clone)]
+pub struct TlsRoots(Arc<RootCertStore>);
+
+impl TlsRoots {
+    /// Mozilla's root program, compiled in.
+    pub fn webpki() -> Self {
+        Self::custom(RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        })
+    }
+
+    /// Exactly the given roots and no others.
+    pub fn custom(roots: RootCertStore) -> Self {
+        Self(Arc::new(roots))
+    }
+
+    fn client_config(&self) -> Result<ClientConfig, ProviderError> {
+        // Reason (2026-12-28): rustls deprecates this for lacking post-quantum key exchange. The
+        // alternative, aws-lc-rs, needs a C toolchain this workspace does not take on.
+        #[allow(deprecated)]
+        let ring = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = ClientConfig::builder_with_provider(ring)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ProviderError::InvalidConfig("no usable TLS protocol version"))?
+            .with_root_certificates(Arc::clone(&self.0))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(config)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Transport {
+    Plaintext,
+    Tls {
+        config: Arc<ClientConfig>,
+        name: ServerName<'static>,
+    },
+}
+
+/// Validated provider base URL and how to reach it.
+#[derive(Debug, Clone)]
 pub(super) struct Endpoint {
     host: String,
     port: u16,
     authority: String,
     base_path: String,
+    transport: Transport,
 }
 
 impl Endpoint {
-    /// Accepts `http://` URLs on loopback only: this build carries no TLS connector, and a
-    /// credential must never cross a network in the clear.
-    pub(super) fn parse(base_url: &str) -> Result<Self, ProviderError> {
+    /// Accepts `https://` URLs when trust roots are configured, and `http://` URLs on loopback
+    /// only: a credential must never cross a network in the clear.
+    pub(super) fn parse(base_url: &str, roots: Option<&TlsRoots>) -> Result<Self, ProviderError> {
         let uri: Uri = base_url
             .trim()
             .parse()
             .map_err(|_| ProviderError::InvalidConfig("provider base URL is not a valid URL"))?;
-        if uri.scheme() == Some(&Scheme::HTTPS) {
+        let https = uri.scheme() == Some(&Scheme::HTTPS);
+        if !https && uri.scheme() != Some(&Scheme::HTTP) {
             return Err(ProviderError::InvalidConfig(
-                "https endpoints need a TLS connector this build does not include; use a loopback proxy",
-            ));
-        }
-        if uri.scheme() != Some(&Scheme::HTTP) {
-            return Err(ProviderError::InvalidConfig(
-                "provider base URL must start with http://",
+                "provider base URL must start with https:// or http://",
             ));
         }
         let Some(authority) = uri.authority() else {
@@ -62,18 +106,32 @@ impl Endpoint {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_owned();
-        let loopback = host.eq_ignore_ascii_case("localhost")
-            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        if !loopback {
-            return Err(ProviderError::InvalidConfig(
-                "plaintext provider endpoints are limited to loopback",
-            ));
-        }
+        let transport = if https {
+            let roots = roots.ok_or(ProviderError::InvalidConfig(
+                "https endpoints need trust roots; set NativeConfig::tls_roots",
+            ))?;
+            Transport::Tls {
+                config: Arc::new(roots.client_config()?),
+                name: ServerName::try_from(host.clone()).map_err(|_| {
+                    ProviderError::InvalidConfig("provider host is not a valid TLS server name")
+                })?,
+            }
+        } else {
+            let loopback = host.eq_ignore_ascii_case("localhost")
+                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+            if !loopback {
+                return Err(ProviderError::InvalidConfig(
+                    "plaintext provider endpoints are limited to loopback",
+                ));
+            }
+            Transport::Plaintext
+        };
         Ok(Self {
             host,
-            port: authority.port_u16().unwrap_or(80),
+            port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
             authority: authority.as_str().to_owned(),
             base_path: uri.path().trim_end_matches('/').to_owned(),
+            transport,
         })
     }
 
@@ -86,7 +144,43 @@ impl Endpoint {
             .unwrap_or(&self.base_path);
         format!("{base}{path}")
     }
+
+    async fn connect(&self) -> Result<Box<dyn Connection>, ProviderError> {
+        let stream = TcpStream::connect((self.host.as_str(), self.port))
+            .await
+            .map_err(ProviderError::Connect)?;
+        match &self.transport {
+            Transport::Plaintext => Ok(Box::new(stream)),
+            Transport::Tls { config, name } => {
+                let stream = TlsConnector::from(Arc::clone(config))
+                    .connect(name.clone(), stream)
+                    .await
+                    .map_err(handshake_error)?;
+                Ok(Box::new(stream))
+            }
+        }
+    }
 }
+
+/// A certificate that fails verification will fail again, so it is a configuration error and never
+/// retried. Other handshake failures are worth another attempt.
+fn handshake_error(error: io::Error) -> ProviderError {
+    let untrusted = matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(_))
+    );
+    if untrusted {
+        ProviderError::InvalidConfig("the provider's TLS certificate is not trusted for this host")
+    } else {
+        ProviderError::Connect(error)
+    }
+}
+
+trait Connection: AsyncRead + AsyncWrite + fmt::Debug + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + fmt::Debug + Send + Unpin> Connection for T {}
 
 /// Response head plus its unread body.
 #[derive(Debug)]
@@ -109,12 +203,10 @@ pub(super) async fn post(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ProviderError> {
-    let connect = TcpStream::connect((endpoint.host.as_str(), endpoint.port));
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect())
         .await
-        .map_err(|_| ProviderError::Connect(io::ErrorKind::TimedOut.into()))?
-        .map_err(ProviderError::Connect)?;
-    let (mut reader, mut writer) = stream.into_split();
+        .map_err(|_| ProviderError::Connect(io::ErrorKind::TimedOut.into()))??;
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     let mut request = format!(
         "POST {} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\naccept-encoding: identity\r\nconnection: close\r\n",
@@ -170,7 +262,7 @@ struct Head {
     rest: Vec<u8>,
 }
 
-async fn read_head(reader: &mut OwnedReadHalf) -> io::Result<Head> {
+async fn read_head(reader: &mut ReadHalf<Box<dyn Connection>>) -> io::Result<Head> {
     let mut buf = Vec::with_capacity(READ_CHUNK);
     loop {
         if let Some((consumed, status, headers)) = parse_head(&buf)? {
@@ -252,9 +344,9 @@ impl Framing {
 /// Response body, read piece by piece.
 #[derive(Debug)]
 pub(super) struct Body {
-    reader: OwnedReadHalf,
-    // Dropping the write half would half-close the socket, which some servers read as an abort.
-    _writer: OwnedWriteHalf,
+    reader: ReadHalf<Box<dyn Connection>>,
+    // The socket closes when both halves are gone, so the body owns both.
+    _writer: WriteHalf<Box<dyn Connection>>,
     buf: Vec<u8>,
     framing: Framing,
 }
