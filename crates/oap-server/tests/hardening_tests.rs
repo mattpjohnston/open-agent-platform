@@ -1306,6 +1306,7 @@ async fn astra_1_2_git_push_retry_rejects_drifted_branch_and_reconciliation_spli
         message: "feat: C1".to_owned(),
         stage_all: Some(true),
         paths: None,
+        expected_diff_sha256: None,
         push: Some(true),
     })
     .unwrap();

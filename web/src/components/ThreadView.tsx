@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
 import type {
   ActivityVerbosity,
   ApprovalDecision,
@@ -10,12 +10,29 @@ import type {
   Workspace,
 } from "../generated/protocol";
 import type { ThreadDraft } from "../runtime/drafts";
+import { renderCachedMarkdownBlocks } from "../runtime/markdown";
 import type { CommandOutputBuffer } from "../runtime/store";
-import { VERBOSITY_OPTIONS, deriveVisibleTimelineItems } from "../runtime/timeline";
+import {
+  BACKFILL_MOUNT_STEP,
+  INITIAL_MOUNT_BUDGET,
+  SERVER_PAGE_MOUNT_STEP,
+  VERBOSITY_OPTIONS,
+  deriveVisibleTimelineItems,
+  formatDurationMs,
+  formatTimestampShort,
+  sliceTimelineByMountBudget,
+  type TimelineItem,
+} from "../runtime/timeline";
+import "../styles/thread-md.css";
 import { ApprovalCard } from "./ApprovalCard";
 import { ThreadComposer } from "./ThreadComposer";
 
 export { deriveVisibleTimelineItems, type TimelineItem } from "../runtime/timeline";
+
+export interface ThreadInlineNotice {
+  readonly kind: "info" | "warn" | "error";
+  readonly text: string;
+}
 
 export interface ThreadViewProps {
   readonly thread: Thread | undefined;
@@ -32,7 +49,7 @@ export interface ThreadViewProps {
   readonly approvalRedirectNotice: string | null;
   readonly onDismissRedirectNotice: () => void;
   readonly onDraftChange: (partial: Partial<ThreadDraft>) => void;
-  readonly onSend: () => void;
+  readonly onSend: () => boolean | void | Promise<boolean | void>;
   readonly onInterrupt: () => void;
   readonly onToggleMode: () => void;
   readonly onVerbosityChange: (mode: ActivityVerbosity) => void;
@@ -40,15 +57,249 @@ export interface ThreadViewProps {
     approvalId: ApprovalId,
     decision: ApprovalDecision,
     feedback?: string,
-  ) => void;
-  readonly onEditQueued: (queueItemId: string, prompt: string) => void;
-  readonly onPromoteQueued: (queueItemId: string, prompt: string) => void;
+  ) => boolean | void | Promise<boolean | void>;
+  readonly onEditQueued: (
+    queueItemId: string,
+    prompt: string,
+  ) => boolean | void | Promise<boolean | void>;
+  readonly onPromoteQueued: (
+    queueItemId: string,
+    prompt: string,
+  ) => boolean | void | Promise<boolean | void>;
   readonly onRemoveQueued: (queueItemId: string) => void;
+  readonly threadNotice?: ThreadInlineNotice | null;
+  readonly onDismissThreadNotice?: () => void;
+  readonly approvalError?: string | null;
+  readonly approvalBusyById?: Readonly<Record<string, boolean | undefined>>;
+  readonly approvalErrorById?: Readonly<Record<string, string | null | undefined>>;
+  readonly sending?: boolean;
+  readonly composerDisabled?: boolean;
+  readonly availablePaths?: readonly string[];
+  readonly onOpenHotkeys?: () => void;
+  readonly onRunShell?: (command: string, attachToContext: boolean) => void;
+}
+
+type MessageTimelineItem = Extract<TimelineItem, { readonly kind: "message" }>;
+type ToolTimelineItem = Extract<TimelineItem, { readonly kind: "tool" }>;
+type NoticeTimelineItem = Extract<TimelineItem, { readonly kind: "notice" }>;
+
+interface ThreadScrollState {
+  readonly scrollTop: number;
+  readonly stickToBottom: boolean;
+  readonly anchorItemId: string | null;
+  readonly anchorOffsetPx: number;
+  readonly mountBudget: number;
+  readonly pinnedFirstItemId: string | null;
+}
+
+interface PendingPrependAnchor {
+  readonly threadId: string;
+  readonly prevItemCount: number;
+  readonly prevScrollHeight: number;
+  readonly prevScrollTop: number;
+}
+
+const DEFAULT_SCROLL_STATE: ThreadScrollState = {
+  scrollTop: 0,
+  stickToBottom: true,
+  anchorItemId: null,
+  anchorOffsetPx: 0,
+  mountBudget: INITIAL_MOUNT_BUDGET,
+  pinnedFirstItemId: null,
+};
+
+const MAX_SAVED_SCROLL_THREADS = 100;
+const TAIL_STICK_THRESHOLD_PX = 48;
+
+function asMessageItem(item: TimelineItem): MessageTimelineItem | undefined {
+  return item.kind === "message" ? item : undefined;
+}
+
+function asToolItem(item: TimelineItem): ToolTimelineItem | undefined {
+  return item.kind === "tool" ? item : undefined;
+}
+
+function asNoticeItem(item: TimelineItem): NoticeTimelineItem | undefined {
+  return item.kind === "notice" ? item : undefined;
+}
+
+function formatRoleLabel(role: MessageTimelineItem["role"]): string {
+  if (role === "user") {
+    return "You";
+  }
+  if (role === "assistant") {
+    return "Assistant";
+  }
+  return "System";
+}
+
+function toolDetailsLabel(tool: ToolTimelineItem, expanded: boolean): string {
+  if (expanded) {
+    return "Hide details";
+  }
+  if (tool.argumentsRedacted && tool.outputPreview) {
+    return "Show arguments & output";
+  }
+  if (tool.argumentsRedacted) {
+    return "Show arguments";
+  }
+  return "Show output";
+}
+
+function captureAnchorInViewport(scrollEl: HTMLDivElement): {
+  readonly itemId: string | null;
+  readonly offsetPx: number;
+} {
+  const containerRect = scrollEl.getBoundingClientRect();
+  if (containerRect.height <= 0) {
+    return { itemId: null, offsetPx: 0 };
+  }
+  const cards = scrollEl.querySelectorAll<HTMLElement>("[data-item-id]");
+  for (const card of cards) {
+    const rect = card.getBoundingClientRect();
+    if (rect.height > 0 && rect.bottom > containerRect.top) {
+      return {
+        itemId: card.getAttribute("data-item-id"),
+        offsetPx: rect.top - containerRect.top,
+      };
+    }
+  }
+  return { itemId: null, offsetPx: 0 };
+}
+
+function restoreScrollFromState(scrollEl: HTMLDivElement, state: ThreadScrollState): void {
+  if (state.stickToBottom) {
+    scrollEl.scrollTop = scrollEl.scrollHeight;
+    return;
+  }
+  scrollEl.scrollTop = state.scrollTop;
+  if (!state.anchorItemId) {
+    return;
+  }
+  const containerRect = scrollEl.getBoundingClientRect();
+  if (containerRect.height <= 0) {
+    return;
+  }
+  const cards = scrollEl.querySelectorAll<HTMLElement>("[data-item-id]");
+  for (const card of cards) {
+    if (card.getAttribute("data-item-id") === state.anchorItemId) {
+      const rect = card.getBoundingClientRect();
+      if (rect.height > 0) {
+        const currentOffset = rect.top - containerRect.top;
+        const drift = currentOffset - state.anchorOffsetPx;
+        if (Math.abs(drift) > 1) {
+          scrollEl.scrollTop += drift;
+        }
+      }
+      break;
+    }
+  }
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === "function"
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  if (typeof document !== "undefined" && typeof document.execCommand === "function") {
+    const el = document.createElement("textarea");
+    el.value = text;
+    el.className = "sr-only";
+    el.setAttribute("readonly", "");
+    document.body.appendChild(el);
+    el.select();
+    try {
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      el.remove();
+    }
+  }
+  return false;
+}
+
+interface AssistantMarkdownProps {
+  readonly messageId: string;
+  readonly content: string;
+  readonly onClick: (ev: MouseEvent) => void;
+}
+
+/**
+ * Splits streaming assistant Markdown into frozen completed blocks + a live tail
+ * block so streaming deltas never disturb selection, code scroll, or button focus
+ * in already-completed blocks.
+ */
+function AssistantMarkdown(props: AssistantMarkdownProps) {
+  const blocks = createMemo(() => renderCachedMarkdownBlocks(props.messageId, props.content));
+
+  return (
+    <div class="event-body md-prose" onClick={(ev) => props.onClick(ev)}>
+      <For each={blocks().completedBlocks} keyed={false}>
+        {(blockHtml) => <div class="md-block" innerHTML={blockHtml()} />}
+      </For>
+      <Show when={blocks().tailBlock}>
+        {(tailHtml) => <div class="md-block md-block-tail" innerHTML={tailHtml()} />}
+      </Show>
+    </div>
+  );
 }
 
 export function ThreadView(props: ThreadViewProps) {
-  const [stickToBottom, setStickToBottom] = createSignal(true);
+  const [scrollStateMap, setScrollStateMap] = createSignal<ReadonlyMap<string, ThreadScrollState>>(
+    new Map(),
+  );
+  const [expandedToolIds, setExpandedToolIds] = createSignal<ReadonlySet<string>>(new Set());
+  const [collapsedErrorToolIds, setCollapsedErrorToolIds] = createSignal<ReadonlySet<string>>(
+    new Set(),
+  );
+  const [workingElapsedSec, setWorkingElapsedSec] = createSignal<number | null>(null);
+  const [clipboardFeedback, setClipboardFeedback] = createSignal<string | null>(null);
+
   let scrollEl: HTMLDivElement | undefined;
+  let lastAppliedThreadId: string | null = null;
+  let pendingPrepend: PendingPrependAnchor | null = null;
+  let workingTimer: ReturnType<typeof setInterval> | undefined;
+  let clipboardTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const updateThreadScrollState = (
+    threadId: string,
+    updater: (prev: ThreadScrollState) => ThreadScrollState,
+  ): void => {
+    setScrollStateMap((prev) => {
+      const next = new Map(prev);
+      const current = next.get(threadId) ?? DEFAULT_SCROLL_STATE;
+      next.delete(threadId);
+      next.set(threadId, updater(current));
+      if (next.size > MAX_SAVED_SCROLL_THREADS) {
+        const oldest = next.keys().next().value;
+        if (oldest !== undefined) {
+          next.delete(oldest);
+        }
+      }
+      return next;
+    });
+  };
+
+  const currentThreadId = createMemo(() => props.thread?.id ?? null);
+  const currentScrollState = createMemo<ThreadScrollState>(() => {
+    const tid = currentThreadId();
+    if (!tid) {
+      return DEFAULT_SCROLL_STATE;
+    }
+    return scrollStateMap().get(tid) ?? DEFAULT_SCROLL_STATE;
+  });
+  const stickToBottom = createMemo(() => currentScrollState().stickToBottom);
+  const mountBudget = createMemo(() => currentScrollState().mountBudget);
+  const pinnedFirstItemId = createMemo(() => currentScrollState().pinnedFirstItemId);
 
   const verbosity = createMemo<ActivityVerbosity>(
     () => props.thread?.activity_verbosity ?? "hide_successful",
@@ -63,21 +314,358 @@ export function ThreadView(props: ThreadViewProps) {
   const pendingApprovals = createMemo(() => props.approvals.filter((a) => a.status === "pending"));
   const items = createMemo(() => deriveVisibleTimelineItems(props.events, verbosity()));
 
+  const mountedWindow = createMemo(() =>
+    sliceTimelineByMountBudget(items(), mountBudget(), pinnedFirstItemId()),
+  );
+
+  const showLiveCommandOutput = createMemo(
+    () =>
+      isActiveTurn() &&
+      verbosity() !== "hide_all" &&
+      verbosity() !== "zen" &&
+      Boolean(props.commandOutput && (props.commandOutput.stdout || props.commandOutput.stderr)),
+  );
+
+  const lastAssistantReply = createMemo<string | undefined>(() => {
+    const all = items();
+    for (let i = all.length - 1; i >= 0; i -= 1) {
+      const item = all[i]!;
+      if (item.kind === "message" && item.role === "assistant" && item.content.trim().length > 0) {
+        return item.content;
+      }
+    }
+    return undefined;
+  });
+
+  const visibleThreadNotice = createMemo<ThreadInlineNotice | null>(() => {
+    const notice = props.threadNotice;
+    if (notice) {
+      if (props.approvalRedirectNotice && props.approvalRedirectNotice === notice.text) {
+        return null;
+      }
+      return notice;
+    }
+    const clip = clipboardFeedback();
+    return clip ? { kind: "warn", text: clip } : null;
+  });
+
+  // Track content growth (not just array length) so streaming deltas keep tail pinned.
+  const tailRevision = createMemo(() => {
+    const list = mountedWindow().items;
+    const last = list[list.length - 1];
+    let lastSig = "";
+    if (last) {
+      if (last.kind === "message") {
+        lastSig = `${last.id}:${last.content.length}`;
+      } else if (last.kind === "tool") {
+        const argsLen = last.argumentsRedacted?.length ?? 0;
+        const outLen = last.outputPreview?.length ?? 0;
+        lastSig = `${last.id}:${last.status}:${argsLen}:${outLen}`;
+      } else {
+        lastSig = `${last.id}:${last.body.length}`;
+      }
+    }
+    const liveLen =
+      showLiveCommandOutput() && props.commandOutput
+        ? props.commandOutput.stdout.length + props.commandOutput.stderr.length
+        : 0;
+    const tid = currentThreadId() ?? "";
+    return `${tid}|${list.length}|${lastSig}|${liveLen}|${pendingApprovals().length}`;
+  });
+
+  const activeTurnStartedAtMs = createMemo<number | null>(() => {
+    const turnId = props.thread?.latest_turn_id;
+    if (!isActiveTurn() || !turnId) {
+      return null;
+    }
+    for (let i = props.events.length - 1; i >= 0; i -= 1) {
+      const ev = props.events[i]!.event;
+      if (ev.kind === "turn.started" && ev.turn_id === turnId) {
+        return ev.started_at_ms;
+      }
+    }
+    return null;
+  });
+
+  // Elapsed time comes from the turn itself, so leaving the thread and returning never resets it.
   createEffect(
-    () => ({ count: items().length, stick: stickToBottom() }),
-    ({ stick }) => {
-      if (stick && scrollEl) {
+    () => activeTurnStartedAtMs(),
+    (startedAtMs) => {
+      if (workingTimer !== undefined) {
+        clearInterval(workingTimer);
+        workingTimer = undefined;
+      }
+      if (startedAtMs === null) {
+        setWorkingElapsedSec(null);
+        return;
+      }
+      const tick = (): void => {
+        setWorkingElapsedSec(Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)));
+      };
+      tick();
+      workingTimer = setInterval(tick, 1000);
+    },
+  );
+
+  onSettled(() => () => {
+    if (workingTimer !== undefined) {
+      clearInterval(workingTimer);
+      workingTimer = undefined;
+    }
+    if (clipboardTimer !== undefined) {
+      clearTimeout(clipboardTimer);
+      clipboardTimer = undefined;
+    }
+  });
+
+  // Unified scroll controller: handles thread switches, server-prepend anchor restoration,
+  // and live tail-follow without any post-DOM scroll save race.
+  createEffect(
+    () => ({
+      threadId: currentThreadId(),
+      state: currentScrollState(),
+      rev: tailRevision(),
+      itemCount: items().length,
+    }),
+    ({ threadId, state, itemCount }) => {
+      if (threadId !== lastAppliedThreadId) {
+        lastAppliedThreadId = threadId;
+        pendingPrepend = null;
+        setExpandedToolIds(new Set<string>());
+        setCollapsedErrorToolIds(new Set<string>());
+        if (threadId === null) {
+          scrollEl = undefined;
+          return;
+        }
+        const applyRestore = (): void => {
+          if (lastAppliedThreadId !== threadId || !scrollEl) {
+            return;
+          }
+          restoreScrollFromState(scrollEl, state);
+        };
+        applyRestore();
+        queueMicrotask(applyRestore);
+        return;
+      }
+
+      if (threadId === null || !scrollEl) {
+        return;
+      }
+
+      // Preserve scroll anchor after server "Load earlier events" prepends older events.
+      if (
+        pendingPrepend &&
+        pendingPrepend.threadId === threadId &&
+        itemCount > pendingPrepend.prevItemCount
+      ) {
+        const anchor = pendingPrepend;
+        pendingPrepend = null;
+        const delta = scrollEl.scrollHeight - anchor.prevScrollHeight;
+        const targetTop = delta > 0 ? anchor.prevScrollTop + delta : anchor.prevScrollTop;
+        scrollEl.scrollTop = targetTop;
+        const captured = captureAnchorInViewport(scrollEl);
+        const firstMountedId = mountedWindow().items[0]?.id ?? null;
+        updateThreadScrollState(threadId, (prev) => ({
+          ...prev,
+          scrollTop: targetTop,
+          stickToBottom: false,
+          anchorItemId: captured.itemId,
+          anchorOffsetPx: captured.offsetPx,
+          pinnedFirstItemId: firstMountedId,
+        }));
+        return;
+      }
+
+      if (state.stickToBottom) {
         scrollEl.scrollTop = scrollEl.scrollHeight;
       }
     },
   );
 
   const handleScroll = (): void => {
-    if (!scrollEl) {
+    const tid = currentThreadId();
+    if (!scrollEl || !tid) {
       return;
     }
     const distance = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-    setStickToBottom(distance < 48);
+    const atBottom = distance < TAIL_STICK_THRESHOLD_PX;
+    const captured = atBottom ? { itemId: null, offsetPx: 0 } : captureAnchorInViewport(scrollEl);
+    const firstMountedId = atBottom ? null : (mountedWindow().items[0]?.id ?? null);
+    const currentTop = scrollEl.scrollTop;
+
+    updateThreadScrollState(tid, (prev) => ({
+      ...prev,
+      scrollTop: currentTop,
+      stickToBottom: atBottom,
+      anchorItemId: captured.itemId,
+      anchorOffsetPx: captured.offsetPx,
+      pinnedFirstItemId: atBottom ? null : (prev.pinnedFirstItemId ?? firstMountedId),
+    }));
+  };
+
+  const isToolExpanded = (tool: ToolTimelineItem): boolean => {
+    if (tool.status === "failed" || tool.status === "blocked") {
+      return !collapsedErrorToolIds().has(tool.id);
+    }
+    return expandedToolIds().has(tool.id);
+  };
+
+  const toggleToolDisclosure = (tool: ToolTimelineItem): void => {
+    if (tool.status === "failed" || tool.status === "blocked") {
+      setCollapsedErrorToolIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(tool.id)) {
+          next.delete(tool.id);
+        } else {
+          next.add(tool.id);
+        }
+        return next;
+      });
+      return;
+    }
+    setExpandedToolIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(tool.id)) {
+        next.delete(tool.id);
+      } else {
+        next.add(tool.id);
+      }
+      return next;
+    });
+  };
+
+  const handleLoadEarlierLocal = (): void => {
+    const tid = currentThreadId();
+    if (!tid) {
+      return;
+    }
+    const prevHeight = scrollEl?.scrollHeight ?? 0;
+    const prevTop = scrollEl?.scrollTop ?? 0;
+    const currentWeight = mountedWindow().mountedWeight;
+    updateThreadScrollState(tid, (prev) => ({
+      ...prev,
+      stickToBottom: false,
+      mountBudget: Math.max(prev.mountBudget, currentWeight) + BACKFILL_MOUNT_STEP,
+      pinnedFirstItemId: null,
+    }));
+    queueMicrotask(() => {
+      if (!scrollEl || currentThreadId() !== tid) {
+        return;
+      }
+      const delta = scrollEl.scrollHeight - prevHeight;
+      const targetTop = delta > 0 ? prevTop + delta : prevTop;
+      scrollEl.scrollTop = targetTop;
+      const captured = captureAnchorInViewport(scrollEl);
+      const firstMountedId = mountedWindow().items[0]?.id ?? null;
+      updateThreadScrollState(tid, (prev) => ({
+        ...prev,
+        scrollTop: targetTop,
+        stickToBottom: false,
+        anchorItemId: captured.itemId,
+        anchorOffsetPx: captured.offsetPx,
+        pinnedFirstItemId: firstMountedId,
+      }));
+    });
+  };
+
+  const handleLoadEarlierServer = (): void => {
+    const tid = currentThreadId();
+    if (tid) {
+      pendingPrepend = {
+        threadId: tid,
+        prevItemCount: items().length,
+        prevScrollHeight: scrollEl?.scrollHeight ?? 0,
+        prevScrollTop: scrollEl?.scrollTop ?? 0,
+      };
+      const currentWeight = mountedWindow().mountedWeight;
+      updateThreadScrollState(tid, (prev) => ({
+        ...prev,
+        stickToBottom: false,
+        mountBudget: Math.max(prev.mountBudget, currentWeight) + SERVER_PAGE_MOUNT_STEP,
+        pinnedFirstItemId: null,
+      }));
+    }
+    props.onLoadEarlierEvents?.();
+  };
+
+  const showClipboardUnavailable = (): void => {
+    setClipboardFeedback("Clipboard unavailable over HTTP — select text and copy manually.");
+    if (clipboardTimer !== undefined) {
+      clearTimeout(clipboardTimer);
+    }
+    clipboardTimer = setTimeout(() => {
+      clipboardTimer = undefined;
+      setClipboardFeedback(null);
+    }, 4000);
+  };
+
+  const handleMarkdownClick = (ev: MouseEvent): void => {
+    const target = ev.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+
+    const copyBtn = target.closest<HTMLButtonElement>("[data-copy-code]");
+    if (copyBtn) {
+      const block = copyBtn.closest("[data-md-code-block]");
+      const codeText = block?.querySelector("code")?.textContent ?? "";
+      if (!codeText) {
+        return;
+      }
+      void copyTextWithFallback(codeText).then((ok) => {
+        if (!ok) {
+          showClipboardUnavailable();
+          return;
+        }
+        copyBtn.textContent = "Copied";
+        copyBtn.dataset.copied = "true";
+        setTimeout(() => {
+          copyBtn.textContent = "Copy";
+          delete copyBtn.dataset.copied;
+        }, 1500);
+      });
+      return;
+    }
+
+    const pathBtn = target.closest<HTMLButtonElement>("[data-copy-path]");
+    if (pathBtn) {
+      const pathValue = pathBtn.dataset.copyPath ?? "";
+      if (!pathValue) {
+        return;
+      }
+      void copyTextWithFallback(pathValue).then((ok) => {
+        if (!ok) {
+          showClipboardUnavailable();
+          return;
+        }
+        const originalLabel = pathBtn.textContent ?? pathValue;
+        pathBtn.dataset.copied = "true";
+        pathBtn.textContent = "Copied path";
+        setTimeout(() => {
+          pathBtn.textContent = originalLabel;
+          delete pathBtn.dataset.copied;
+        }, 1200);
+      });
+    }
+  };
+
+  const jumpToLatest = (): void => {
+    const tid = currentThreadId();
+    if (!tid) {
+      return;
+    }
+    const targetTop = scrollEl?.scrollHeight ?? 0;
+    if (scrollEl) {
+      scrollEl.scrollTop = targetTop;
+    }
+    updateThreadScrollState(tid, (prev) => ({
+      ...prev,
+      scrollTop: targetTop,
+      stickToBottom: true,
+      anchorItemId: null,
+      anchorOffsetPx: 0,
+      pinnedFirstItemId: null,
+    }));
   };
 
   return (
@@ -90,18 +678,19 @@ export function ThreadView(props: ThreadViewProps) {
           <>
             <header class="pane-header">
               <div class="row-inline">
-                <h2 class="pane-title">{thread().title}</h2>
-                <span
-                  class={[
-                    "badge",
-                    thread().trust_mode === "vault_sandbox" ? "badge-ok" : "badge-accent",
-                  ]}
-                >
+                <h2 class="pane-title" title={thread().title}>
+                  {thread().title}
+                </h2>
+                <span class={["badge", { "badge-ok": thread().trust_mode === "vault_sandbox" }]}>
                   {thread().trust_mode === "vault_sandbox" ? "Vault Sandbox" : "Native Local"}
                 </span>
                 <span class="badge mono">{thread().harness}</span>
                 <Show when={props.workspace?.branch}>
-                  {(branch) => <span class="text-xs text-muted mono">{branch()}</span>}
+                  {(branch) => (
+                    <span class="text-xs text-muted mono thread-branch" title={branch()}>
+                      {branch()}
+                    </span>
+                  )}
                 </Show>
               </div>
               <div class="verbosity-bar" role="group" aria-label="Activity verbosity">
@@ -120,6 +709,38 @@ export function ThreadView(props: ThreadViewProps) {
               </div>
             </header>
 
+            <Show when={visibleThreadNotice()}>
+              {(notice) => (
+                <div
+                  class={[
+                    "composer-notice",
+                    {
+                      "composer-notice-warn": notice().kind === "warn",
+                      "composer-notice-error": notice().kind === "error",
+                    },
+                  ]}
+                  role={notice().kind === "info" ? "status" : "alert"}
+                >
+                  <span>{notice().text}</span>
+                  <Show when={props.threadNotice ? props.onDismissThreadNotice : true}>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      onClick={() => {
+                        if (props.threadNotice && props.onDismissThreadNotice) {
+                          props.onDismissThreadNotice();
+                        } else {
+                          setClipboardFeedback(null);
+                        }
+                      }}
+                    >
+                      Dismiss
+                    </button>
+                  </Show>
+                </div>
+              )}
+            </Show>
+
             <div
               ref={(el) => {
                 scrollEl = el;
@@ -127,16 +748,26 @@ export function ThreadView(props: ThreadViewProps) {
               class="pane-scroll event-list"
               onScroll={handleScroll}
             >
-              <Show when={props.hasEarlierEvents}>
-                <div class="row-inline">
+              <Show when={mountedWindow().hiddenCount > 0}>
+                <div class="thread-earlier-bar">
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    data-testid="load-earlier-local"
+                    onClick={handleLoadEarlierLocal}
+                  >
+                    Load earlier ({mountedWindow().hiddenCount} hidden)
+                  </button>
+                </div>
+              </Show>
+
+              <Show when={mountedWindow().hiddenCount === 0 && props.hasEarlierEvents}>
+                <div class="thread-earlier-bar">
                   <button
                     type="button"
                     class="btn btn-ghost btn-sm"
                     disabled={Boolean(props.loadingEarlierEvents)}
-                    onClick={() => {
-                      setStickToBottom(false);
-                      props.onLoadEarlierEvents?.();
-                    }}
+                    onClick={handleLoadEarlierServer}
                   >
                     {props.loadingEarlierEvents
                       ? "Loading earlier events..."
@@ -144,30 +775,47 @@ export function ThreadView(props: ThreadViewProps) {
                   </button>
                 </div>
               </Show>
+
               <Show when={props.loadingTranscript && items().length === 0}>
                 <div class="empty-state" role="status">
                   Loading transcript...
                 </div>
               </Show>
-              <For each={items()}>
+
+              <For each={mountedWindow().items} keyed={(item) => item.id}>
                 {(item) => (
                   <>
-                    <Show when={item.kind === "message" ? item : undefined}>
+                    <Show when={asMessageItem(item())}>
                       {(msg) => (
                         <article
                           class={["event-card", { "event-user": msg().role === "user" }]}
+                          data-item-id={msg().id}
                           data-item-kind="message"
                           data-role={msg().role}
                         >
-                          <div class="event-header">
-                            <span>{msg().role === "user" ? "You" : msg().role}</span>
-                            <span class="mono">{msg().turnId}</span>
+                          <div class="event-header" title={`Turn ${msg().turnId}`}>
+                            <span class="event-role-label">{formatRoleLabel(msg().role)}</span>
+                            <div class="event-meta-group">
+                              <Show when={formatTimestampShort(msg().createdAtMs)}>
+                                {(ts) => <span class="event-time">{ts()}</span>}
+                              </Show>
+                            </div>
                           </div>
-                          <p class="event-body">{msg().content}</p>
+                          <Show
+                            when={msg().role === "assistant"}
+                            fallback={<p class="event-body">{msg().content}</p>}
+                          >
+                            <AssistantMarkdown
+                              messageId={msg().id}
+                              content={msg().content}
+                              onClick={handleMarkdownClick}
+                            />
+                          </Show>
                         </article>
                       )}
                     </Show>
-                    <Show when={item.kind === "tool" ? item : undefined}>
+
+                    <Show when={asToolItem(item())}>
                       {(tool) => (
                         <article
                           class={[
@@ -178,43 +826,91 @@ export function ThreadView(props: ThreadViewProps) {
                                 tool().status === "failed" || tool().status === "blocked",
                             },
                           ]}
+                          data-item-id={tool().id}
                           data-item-kind="tool"
                           data-tool-status={tool().status}
                         >
                           <div class="event-header">
-                            <span class="mono">{tool().toolName}</span>
-                            <span
-                              class={[
-                                "badge",
-                                {
-                                  "badge-accent": tool().status === "running",
-                                  "badge-ok": tool().status === "succeeded",
-                                  "badge-danger":
-                                    tool().status === "failed" || tool().status === "blocked",
-                                },
-                              ]}
-                            >
-                              {tool().status}
+                            <span class="tool-name-label" title={tool().toolName}>
+                              {tool().toolName}
                             </span>
+                            <div class="event-meta-group">
+                              <Show when={tool().durationMs !== undefined}>
+                                <span class="tool-duration" data-testid="tool-duration">
+                                  {formatDurationMs(tool().durationMs!)}
+                                </span>
+                              </Show>
+                              <span
+                                class={[
+                                  "badge",
+                                  {
+                                    "badge-accent": tool().status === "running",
+                                    "badge-danger":
+                                      tool().status === "failed" || tool().status === "blocked",
+                                  },
+                                ]}
+                              >
+                                {tool().status}
+                              </span>
+                            </div>
                           </div>
                           <p class="event-body">{tool().summary}</p>
-                          <Show when={tool().outputPreview}>
-                            {(out) => <pre class="event-output">{out()}</pre>}
+                          <Show when={tool().argumentsRedacted || tool().outputPreview}>
+                            <div class="tool-disclosure">
+                              <button
+                                type="button"
+                                class="tool-disclosure-toggle"
+                                aria-expanded={isToolExpanded(tool()) ? "true" : "false"}
+                                onClick={() => toggleToolDisclosure(tool())}
+                              >
+                                {toolDetailsLabel(tool(), isToolExpanded(tool()))}
+                              </button>
+                              <Show when={isToolExpanded(tool())}>
+                                <div class="tool-disclosure-body">
+                                  <Show when={tool().argumentsRedacted}>
+                                    {(args) => (
+                                      <div>
+                                        <div class="tool-section-label">Arguments</div>
+                                        <pre class="event-output" data-testid="tool-args">
+                                          {args()}
+                                        </pre>
+                                      </div>
+                                    )}
+                                  </Show>
+                                  <Show when={tool().outputPreview}>
+                                    {(out) => (
+                                      <div>
+                                        <div class="tool-section-label">Output</div>
+                                        <pre class="event-output" data-testid="tool-output">
+                                          {out()}
+                                        </pre>
+                                      </div>
+                                    )}
+                                  </Show>
+                                </div>
+                              </Show>
+                            </div>
                           </Show>
                         </article>
                       )}
                     </Show>
-                    <Show when={item.kind === "notice" ? item : undefined}>
+
+                    <Show when={asNoticeItem(item())}>
                       {(notice) => (
                         <article
                           class={["event-card", { "event-error": notice().tone === "danger" }]}
+                          data-item-id={notice().id}
                           data-item-kind="notice"
                         >
-                          <div class="event-header">
+                          <div class="event-header" title={notice().detail}>
                             <span>{notice().label}</span>
-                            <div class="row-inline">
+                            <div class="event-meta-group">
                               <Show when={notice().meta}>
-                                {(meta) => <span class="mono">{meta()}</span>}
+                                {(meta) => (
+                                  <span class="event-id-subtle" title={meta()}>
+                                    {meta()}
+                                  </span>
+                                )}
                               </Show>
                               <Show
                                 when={notice().retryCheckpointTurnId && props.onRetryCheckpoint}
@@ -239,21 +935,19 @@ export function ThreadView(props: ThreadViewProps) {
                 )}
               </For>
 
-              <Show when={verbosity() === "hide_all" && isActiveTurn()}>
-                <div class="badge badge-accent" role="status">
-                  Thinking...
+              <Show when={isActiveTurn()}>
+                <div class="thread-working-indicator" role="status" data-testid="working-indicator">
+                  <Show when={workingElapsedSec() !== null} fallback={<span>Working</span>}>
+                    <span>Working ·</span>
+                    <span class="thread-working-elapsed">{workingElapsedSec()}s</span>
+                  </Show>
                 </div>
               </Show>
 
-              <Show
-                when={
-                  props.commandOutput && (props.commandOutput.stdout || props.commandOutput.stderr)
-                }
-              >
+              <Show when={showLiveCommandOutput()}>
                 <div class="event-card event-tool" aria-label="Live command output">
-                  <div class="event-header">
+                  <div class="event-header" title={`Turn ${props.commandOutput?.turnId ?? ""}`}>
                     <span>Live command output</span>
-                    <span class="mono">{props.commandOutput?.turnId}</span>
                   </div>
                   <pre class="event-output">
                     {(props.commandOutput?.stdout ?? "") + (props.commandOutput?.stderr ?? "")}
@@ -261,14 +955,28 @@ export function ThreadView(props: ThreadViewProps) {
                 </div>
               </Show>
 
-              <For each={pendingApprovals()}>
+              <For each={pendingApprovals()} keyed={(approval) => approval.id}>
                 {(approval) => (
-                  <ApprovalCard approval={approval} onResolve={props.onResolveApproval} />
+                  <ApprovalCard
+                    approval={approval()}
+                    busy={Boolean(props.approvalBusyById?.[approval().id])}
+                    error={props.approvalErrorById?.[approval().id] ?? props.approvalError}
+                    onResolve={props.onResolveApproval}
+                  />
                 )}
               </For>
+
+              <Show when={!stickToBottom() && mountedWindow().items.length > 0}>
+                <div class="thread-tail-bar">
+                  <button type="button" class="btn btn-sm thread-tail-btn" onClick={jumpToLatest}>
+                    Jump to latest
+                  </button>
+                </div>
+              </Show>
             </div>
 
             <ThreadComposer
+              threadId={thread().id}
               interactionMode={interactionMode()}
               isActiveTurn={isActiveTurn()}
               queue={thread().queue}
@@ -282,6 +990,12 @@ export function ThreadView(props: ThreadViewProps) {
               onEditQueued={props.onEditQueued}
               onPromoteQueued={props.onPromoteQueued}
               onRemoveQueued={props.onRemoveQueued}
+              sending={props.sending}
+              disabled={props.composerDisabled}
+              lastAssistantReply={lastAssistantReply()}
+              availablePaths={props.availablePaths}
+              onOpenHotkeys={props.onOpenHotkeys}
+              onRunShell={props.onRunShell}
             />
           </>
         )}

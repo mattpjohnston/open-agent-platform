@@ -8,12 +8,13 @@ pub mod framing;
 pub mod mock;
 pub mod pi;
 pub mod registry;
+mod tools;
 pub mod traits;
 
 pub use acp::{
-    AcpAgentVariant, AcpCapabilitiesSummary, AcpHarness, AcpInboundFrame, encode_acp_initialize,
-    encode_acp_permission_response, encode_acp_prompt, encode_acp_session_open,
-    parse_acp_json_line,
+    AcpAgentVariant, AcpAssistantTextTracker, AcpCapabilitiesSummary, AcpHarness, AcpInboundFrame,
+    encode_acp_initialize, encode_acp_permission_response, encode_acp_prompt,
+    encode_acp_session_open, parse_acp_json_line,
 };
 pub use claude::{
     ClaudeArgsConfig, ClaudeHarness, ClaudePermissionMode, encode_claude_user_turn,
@@ -33,6 +34,6 @@ pub use pi::{
 pub use registry::HarnessRegistry;
 pub use traits::{
     Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
-    HarnessSessionConfig, TurnRequest, plan_to_build_reset_instruction, probe_binary,
-    scan_untrusted_workspace_configs,
+    HarnessSessionConfig, TurnRequest, format_detached_pipe_holder_diagnostic,
+    plan_to_build_reset_instruction, probe_binary, scan_untrusted_workspace_configs,
 };

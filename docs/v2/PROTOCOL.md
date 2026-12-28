@@ -610,7 +610,7 @@ When any client resolves an approval via `approval.resolve`, the server atomical
 
 ---
 
-## 6. Phase 1 RPC Method Catalog (21 Methods)
+## 6. Phase 1 RPC Method Catalog (24 Methods)
 
 ```ts
 export type RpcMethod =
@@ -627,6 +627,9 @@ export type RpcMethod =
   | "thread.interrupt"
   | "thread.set_triage"
   | "thread.retry_checkpoint"
+  | "thread.fork"
+  | "thread.revert"
+  | "thread.export"
   | "approval.resolve"
   | "pty.open"
   | "pty.close"
@@ -639,7 +642,7 @@ export type RpcMethod =
 
 ### 6.1 Idempotency Contract (`command_id`)
 
-All **14 mutating RPCs** require a client-generated `command_id: CommandId`:
+All **16 mutating RPCs** require a client-generated `command_id: CommandId`:
 
 - On first execution, `oap-store` commits the `command_receipts` row (`command_id`, `method`, `payload_sha256`, `response_json`, `committed_at_ms`), decided `events`, materialized projections, and `outbox_effects` inside a single `BEGIN IMMEDIATE` transaction.
 - If the same `command_id` arrives again with the same `method` and `payload_sha256`, the server returns the stored `response_json` directly with **zero duplicate events and zero duplicate outbox effects**.
@@ -1131,11 +1134,11 @@ Clients MUST commit cached projections and their `(seq, event_log_id)` cursor to
 
 ### 7.3 Zero Mutation Auto-Replay Rule
 
-1. **Never auto-replay mutations on reconnect:** The WebSocket connection supervisor MUST NEVER automatically re-send in-flight mutating RPCs (`thread.send`, `thread.steer`, `thread.queue`, `thread.interrupt`, `thread.set_triage`, `thread.retry_checkpoint`, `approval.resolve`, `project.register`, `workspace.create`, `thread.create`, `pty.open`, `pty.close`, `git.commit`, `git.open_pr`) when a socket drops and reconnects.
+1. **Never auto-replay mutations on reconnect:** The WebSocket connection supervisor MUST NEVER automatically re-send in-flight mutating RPCs (`thread.send`, `thread.steer`, `thread.queue`, `thread.interrupt`, `thread.set_triage`, `thread.retry_checkpoint`, `thread.fork`, `thread.revert`, `approval.resolve`, `project.register`, `workspace.create`, `thread.create`, `pty.open`, `pty.close`, `git.commit`, `git.open_pr`) when a socket drops and reconnects.
 2. **Explicit failure & opt-in retry:** Any pending RPC whose transport closes before `rpc_result` or `rpc_error` is received rejects with a local transport-interrupted error. Only an explicit user or caller retry re-submits the mutation, reusing the same `command_id` so `command_receipts` guarantees idempotent at-most-once execution.
 3. **Client liveness & foreground resync:**
    - Transport transitions to `"connected"` ONLY after receiving `ServerFrame::connected`.
-   - Incoming `event` frames are coalesced into a `10 ms` Solid `batch()` micro-batch on the client.
+   - Incoming `event` frames are coalesced into a `10 ms` micro-batch on the client, relying on Solid 2.0's automatic single-microtask batching (and `flush()` only when synchronous observation is required).
    - Any received frame resets the client's `45 s` stall watchdog.
    - On `visibilitychange` (tab foreground) or `online` after `>= 20 s` of silence, the client immediately probes/resyncs without waiting for exponential backoff.
 

@@ -109,6 +109,16 @@ export class SnoozeWakeClock {
     return this.timer !== undefined;
   }
 
+  /**
+   * Clears wake-dedup memory for thread IDs whose wake RPC failed transiently so a later
+   * `checkNow()` (for example after reconnect) can re-emit them cleanly.
+   */
+  clearNotified(ids: readonly string[]): void {
+    for (const id of ids) {
+      this.notifiedUntil.delete(id);
+    }
+  }
+
   dispose(): void {
     this.disposed = true;
     this.clearTimer();

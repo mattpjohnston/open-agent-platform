@@ -16,7 +16,7 @@ use oap_domain::{
 use oap_store::{
     ABANDONED_IN_FLIGHT_ERROR_JSON, CommandReceiptStatus, CommandReservationOutcome, CommitRequest,
     EventSink, ReplayResult, SnapshotReason, SqliteEventStore, StoreConfig, StoreError,
-    ThreadEventCursor,
+    ThreadEventCursor, sanitize_fts5_query,
 };
 use tempfile::TempDir;
 
@@ -2019,4 +2019,229 @@ fn symlink_alias_shares_exclusive_lock_and_tightens_canonical_permissions() {
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         }
     }
+}
+
+#[test]
+fn search_threads_sanitizes_fts5_syntax_tokens_and_punctuation_without_errors() {
+    assert_eq!(sanitize_fts5_query(""), None);
+    assert_eq!(sanitize_fts5_query("   \t\n  "), None);
+    assert_eq!(sanitize_fts5_query("\"\""), None);
+    assert_eq!(sanitize_fts5_query("--- +++ () :"), None);
+    assert_eq!(
+        sanitize_fts5_query("foo-bar").as_deref(),
+        Some("\"foo-bar\"")
+    );
+    assert_eq!(
+        sanitize_fts5_query("NOT (a:b)").as_deref(),
+        Some("\"NOT\" \"(a:b)\"")
+    );
+    assert_eq!(
+        sanitize_fts5_query("error: \"unclosed").as_deref(),
+        Some("\"error:\" \"\"\"unclosed\"")
+    );
+    assert_eq!(sanitize_fts5_query("C++").as_deref(), Some("\"C++\""));
+
+    let mut store = SqliteEventStore::open_in_memory().unwrap();
+    execute_cmd(
+        &mut store,
+        DomainCommand::RegisterProject {
+            command_id: cid("cmd_fts_reg"),
+            project_id: pid("proj_fts"),
+            default_workspace_id: wid("ws_fts"),
+            root_path: "/repos/fts".to_owned(),
+            name: Some("FtsRepo".to_owned()),
+            default_trust_mode: None,
+            default_harness: None,
+        },
+        b"fts-reg",
+        1_000,
+    );
+    execute_cmd(
+        &mut store,
+        DomainCommand::CreateThread {
+            command_id: cid("cmd_fts_thr"),
+            thread_id: tid("thr_fts"),
+            initial_turn_id: Some(turn_id("trn_fts_1")),
+            workspace_id: wid("ws_fts"),
+            title: Some("Debug foo-bar and C++ parser".to_owned()),
+            harness: None,
+            model: None,
+            interaction_mode: None,
+            activity_verbosity: None,
+            parent_thread_id: None,
+            group_id: None,
+            initial_prompt: Some("Saw error: \"unclosed near NOT (a:b) in C++ build".to_owned()),
+            priority_class: PriorityClass::Craft,
+        },
+        b"fts-thr",
+        1_100,
+    );
+
+    // Every hazardous user paste query must succeed cleanly (zero fts5: syntax error).
+    for matching_query in ["foo-bar", "NOT (a:b)", "error: \"unclosed", "C++"] {
+        let hits = store.search_threads(matching_query, 10).unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected match for sanitized FTS5 query {matching_query:?}"
+        );
+        assert_eq!(hits[0].thread_id, tid("thr_fts"));
+    }
+
+    // Empty, whitespace-only, quote-only, and pure-operator queries never error.
+    for empty_or_operator in [
+        "",
+        "   \t\n ",
+        "\"\"",
+        "\"",
+        "AND OR NOT NEAR NEAR/3 ^foo *bar {title}:baz -neg +pos",
+        "a\0b",
+    ] {
+        let res = store.search_threads(empty_or_operator, 10);
+        assert!(
+            res.is_ok(),
+            "FTS5 query {empty_or_operator:?} must not return syntax error: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn fork_and_revert_thread_commit_atomically_and_replay_idempotently_in_sqlite() {
+    let mut store = SqliteEventStore::open_in_memory().unwrap();
+    execute_cmd(
+        &mut store,
+        DomainCommand::RegisterProject {
+            command_id: cid("cmd_sf_reg"),
+            project_id: pid("proj_sf"),
+            default_workspace_id: wid("ws_sf"),
+            root_path: "/repos/sf".to_owned(),
+            name: Some("SfRepo".to_owned()),
+            default_trust_mode: Some(TrustMode::NativeLocal),
+            default_harness: Some(HarnessKind::Mock),
+        },
+        b"sf-reg",
+        1_000,
+    );
+    execute_cmd(
+        &mut store,
+        DomainCommand::CreateThread {
+            command_id: cid("cmd_sf_t1"),
+            thread_id: tid("thr_sf_src"),
+            initial_turn_id: Some(turn_id("trn_sf_1")),
+            workspace_id: wid("ws_sf"),
+            title: Some("Original thread".to_owned()),
+            harness: Some(HarnessKind::Mock),
+            model: Some("mock-1".to_owned()),
+            interaction_mode: Some(InteractionMode::Build),
+            activity_verbosity: None,
+            parent_thread_id: None,
+            group_id: None,
+            initial_prompt: Some("First step".to_owned()),
+            priority_class: PriorityClass::Craft,
+        },
+        b"sf-t1",
+        1_100,
+    );
+    execute_cmd(
+        &mut store,
+        DomainCommand::RecordTurnCompleted {
+            command_id: cid("cmd_sf_d1"),
+            thread_id: tid("thr_sf_src"),
+            turn_id: turn_id("trn_sf_1"),
+            status: TurnCompletionStatus::Succeeded,
+            summary: Some("step 1 ok".to_owned()),
+            error_code: None,
+            quiet: false,
+            duration_ms: 10,
+        },
+        b"sf-d1",
+        1_110,
+    );
+    execute_cmd(
+        &mut store,
+        DomainCommand::RecordCheckpointCaptured {
+            command_id: cid("cmd_sf_c1"),
+            thread_id: tid("thr_sf_src"),
+            turn_id: turn_id("trn_sf_1"),
+            git_ref: "refs/oap/checkpoints/thr_sf_src/trn_sf_1".to_owned(),
+            diff_sha256: "deadbeef".to_owned(),
+            files_changed: 1,
+            insertions: 1,
+            deletions: 0,
+            excluded_base_drift_files: vec![],
+            skipped_non_git: false,
+            next_turn_id: None,
+        },
+        b"sf-c1",
+        1_120,
+    );
+
+    // Fork atomically and replay idempotently.
+    let fork_cmd = DomainCommand::ForkThread {
+        command_id: cid("cmd_sf_fork"),
+        source_thread_id: tid("thr_sf_src"),
+        new_thread_id: tid("thr_sf_child"),
+        at_turn_id: Some(turn_id("trn_sf_1")),
+        title: Some("Forked branch".to_owned()),
+    };
+    let snap = store.load_domain_snapshot().unwrap();
+    let fork_dec = Orchestrator::decide(&snap, fork_cmd, 1_200).unwrap();
+    let first = store
+        .commit_decision(
+            CommitRequest::from_decision(fork_dec.clone(), b"fork-payload", 1_200).unwrap(),
+        )
+        .unwrap();
+    assert!(!first.replayed);
+    assert_eq!(first.committed_events.len(), 2);
+    assert_eq!(first.committed_events[0].event.kind(), "thread.created");
+    let history = store
+        .list_thread_events(&tid("thr_sf_child"), 0, 10)
+        .unwrap();
+    assert!(matches!(
+        &history[1].event,
+        DomainEvent::TurnMessage { turn_id: point, content, .. }
+            if point == &turn_id("trn_sf_1") && content.contains("thr_sf_src")
+    ));
+
+    let second = store
+        .commit_decision(CommitRequest::from_decision(fork_dec, b"fork-payload", 1_250).unwrap())
+        .unwrap();
+    assert!(second.replayed);
+    assert_eq!(
+        second.committed_events,
+        Vec::<oap_domain::EventEnvelope>::new()
+    );
+
+    let loaded = store.load_snapshot().unwrap();
+    let child = loaded
+        .threads
+        .iter()
+        .find(|t| t.id == tid("thr_sf_child"))
+        .unwrap();
+    assert_eq!(child.parent_thread_id, Some(tid("thr_sf_src")));
+    assert_eq!(child.project_id, pid("proj_sf"));
+    assert_eq!(child.workspace_id, wid("ws_sf"));
+    assert_eq!(child.harness, HarnessKind::Mock);
+    assert_eq!(child.trust_mode, TrustMode::NativeLocal);
+}
+
+#[test]
+fn search_budgets_reject_oversized_queries_without_fts_errors() -> Result<(), StoreError> {
+    let store = SqliteEventStore::open_in_memory()?;
+    for boundary in [
+        "a ".repeat(32),
+        "é".repeat(64),
+        format!("{}a", " ".repeat(1023)),
+    ] {
+        assert!(sanitize_fts5_query(&boundary).is_some());
+    }
+    for oversized in [
+        "a ".repeat(33),
+        format!("{}a", "é".repeat(64)),
+        format!("{}a", " ".repeat(1024)),
+    ] {
+        assert_eq!(sanitize_fts5_query(&oversized), None);
+        assert_eq!(store.search_threads(&oversized, 10)?, Vec::new());
+    }
+    Ok(())
 }

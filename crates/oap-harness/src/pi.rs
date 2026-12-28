@@ -5,6 +5,7 @@
 
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use oap_domain::{
@@ -15,13 +16,43 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::time::Instant;
 
 use crate::framing::LfLineReader;
+use crate::tools::{ToolCalls, argument_preview, text_preview};
 use crate::traits::{
     Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
     HarnessSessionConfig, SessionTurnState, TurnRequest, apply_canary_env,
-    clear_state_turn_if_match, mark_closed_and_take_turn, probe_binary, wait_exit_summary,
+    clear_state_turn_if_match, format_detached_pipe_holder_diagnostic, mark_closed_and_take_turn,
+    probe_binary, wait_exit_summary,
 };
+
+const DEFAULT_PI_PIPE_HOLDER_TIMEOUT: Duration = Duration::from_secs(2);
+const PI_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const PI_SETTLE_GRACE: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct PiStream {
+    message_index: u64,
+    tools: ToolCalls,
+    fallback: Option<(Instant, HarnessEvent)>,
+}
+
+impl PiStream {
+    fn finish_pending(
+        &mut self,
+        state: &Arc<StdMutex<SessionTurnState>>,
+        tx: &broadcast::Sender<HarnessEvent>,
+    ) {
+        if let Some((_, mut event)) = self.fallback.take()
+            && let HarnessEvent::TurnCompleted { turn_id, .. } = &event
+            && clear_state_turn_if_match(state, turn_id)
+        {
+            self.tools.observe(&mut event);
+            let _ = tx.send(event);
+        }
+    }
+}
 
 /// Returns the canonical command arguments for launching `pi --no-extensions --no-mcp --mode rpc`.
 pub fn pi_rpc_args() -> Vec<String> {
@@ -62,6 +93,20 @@ pub fn encode_pi_abort() -> Result<String, HarnessError> {
 /// Recognizes `agent_settled` as the authoritative completion signal and supports `agent_end`
 /// as fallback. Preserves literal UTF-8 `U+2028` and `U+2029` inside strings intact.
 pub fn parse_pi_line(turn_id: &TurnId, line: &str) -> Result<Vec<HarnessEvent>, HarnessError> {
+    // A standalone frame has no subsequent input, equivalent to EOF.
+    let mut stream = PiStream::default();
+    let mut events = parse_pi_frame(turn_id, line, &mut stream)?;
+    if let Some((_, fallback)) = stream.fallback {
+        events.push(fallback);
+    }
+    Ok(events)
+}
+
+fn parse_pi_frame(
+    turn_id: &TurnId,
+    line: &str,
+    stream: &mut PiStream,
+) -> Result<Vec<HarnessEvent>, HarnessError> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -74,58 +119,111 @@ pub fn parse_pi_line(turn_id: &TurnId, line: &str) -> Result<Vec<HarnessEvent>, 
         .ok_or(HarnessError::Protocol("pi frame missing 'type'"))?;
 
     match kind {
-        "agent_start" => Ok(vec![HarnessEvent::TurnStarted {
-            turn_id: turn_id.clone(),
-            native_session_id: val
-                .get("sessionId")
+        "agent_start" => {
+            stream.fallback = None;
+            Ok(vec![HarnessEvent::TurnStarted {
+                turn_id: turn_id.clone(),
+                native_session_id: val
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            }])
+        }
+        "auto_retry_start" | "compaction_start" => {
+            stream.fallback = None;
+            Ok(Vec::new())
+        }
+        "message_update" | "message_end"
+            if val
+                .pointer("/message/role")
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        }]),
-        "message_update" => Ok(parse_pi_delta(turn_id, &val)),
-        "message_end" => Ok(parse_pi_message_end(turn_id, &val)),
-        "tool_execution_start" => Ok(vec![parse_pi_tool_start(turn_id, &val)]),
-        "tool_execution_end" => Ok(vec![parse_pi_tool_end(turn_id, &val)]),
-        "agent_settled" | "agent_end" => Ok(vec![parse_pi_completed(turn_id, &val)]),
+                .is_some_and(|role| role != "assistant") =>
+        {
+            stream.fallback = None;
+            Ok(Vec::new())
+        }
+        "message_update" => {
+            stream.fallback = None;
+            Ok(parse_pi_delta(turn_id, &val, stream.message_index))
+        }
+        "message_end" => {
+            stream.fallback = None;
+            let events = parse_pi_message_end(turn_id, &val, stream.message_index);
+            stream.message_index += 1;
+            Ok(events)
+        }
+        "tool_execution_start" => {
+            stream.fallback = None;
+            Ok(vec![parse_pi_tool_start(turn_id, &val)])
+        }
+        "tool_execution_end" => {
+            stream.fallback = None;
+            Ok(vec![parse_pi_tool_end(turn_id, &val)])
+        }
+        "agent_end" => {
+            if val.get("willRetry").and_then(Value::as_bool) == Some(true) {
+                stream.fallback = None;
+            } else {
+                stream.fallback.get_or_insert_with(|| {
+                    (
+                        Instant::now() + PI_SETTLE_GRACE,
+                        parse_pi_completed(turn_id, &val),
+                    )
+                });
+            }
+            Ok(Vec::new())
+        }
+        "agent_settled" => {
+            stream.fallback = None;
+            Ok(vec![parse_pi_completed(turn_id, &val)])
+        }
         _ => Ok(Vec::new()),
     }
 }
 
-fn parse_pi_delta(turn_id: &TurnId, val: &Value) -> Vec<HarnessEvent> {
-    let delta = val
-        .get("assistantMessageEvent")
-        .and_then(|e| e.get("delta"))
-        .or_else(|| val.get("delta"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+fn parse_pi_delta(turn_id: &TurnId, val: &Value, message_index: u64) -> Vec<HarnessEvent> {
+    let nested = val.get("assistantMessageEvent");
+    let event = nested.unwrap_or(val);
+    let channel = match event.get("type").and_then(Value::as_str) {
+        Some("text_delta") => TurnDeltaChannel::Text,
+        Some("thinking_delta") => TurnDeltaChannel::Reasoning,
+        Some("message_update") if nested.is_none() => TurnDeltaChannel::Text,
+        _ => return Vec::new(),
+    };
+    let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
     if delta.is_empty() {
         return Vec::new();
     }
-    let item_id = val
-        .get("itemId")
-        .and_then(Value::as_str)
-        .map_or_else(|| format!("pi_{turn_id}"), ToOwned::to_owned);
     vec![HarnessEvent::AssistantDelta {
         turn_id: turn_id.clone(),
-        item_id,
-        channel: TurnDeltaChannel::Text,
+        item_id: format!("pi_{turn_id}_{message_index}"),
+        channel,
         delta: delta.to_owned(),
     }]
 }
 
-fn parse_pi_message_end(turn_id: &TurnId, val: &Value) -> Vec<HarnessEvent> {
-    let content = val
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)
-        .or_else(|| val.get("text").and_then(Value::as_str))
-        .unwrap_or("");
+fn parse_pi_message_end(turn_id: &TurnId, val: &Value, message_index: u64) -> Vec<HarnessEvent> {
+    let content = match val.pointer("/message/content") {
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::String(text)) => text.clone(),
+        _ => val
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    };
     if content.is_empty() {
         return Vec::new();
     }
     vec![HarnessEvent::AssistantMessage {
         turn_id: turn_id.clone(),
-        item_id: format!("pi_msg_{turn_id}"),
-        content: content.to_owned(),
+        item_id: format!("pi_{turn_id}_{message_index}"),
+        content,
     }]
 }
 
@@ -144,7 +242,7 @@ fn parse_pi_tool_start(turn_id: &TurnId, val: &Value) -> HarnessEvent {
         item_id,
         summary: format!("Running {tool_name}"),
         tool_name,
-        arguments_redacted: None,
+        arguments_redacted: argument_preview(val.get("args")),
     }
 }
 
@@ -173,11 +271,8 @@ fn parse_pi_tool_end(turn_id: &TurnId, val: &Value) -> HarnessEvent {
         } else {
             ToolStatus::Succeeded
         },
-        output_preview: val
-            .get("result")
-            .and_then(Value::as_str)
-            .map(|s| s.chars().take(240).collect()),
-        duration_ms: 0,
+        output_preview: val.get("result").and_then(text_preview),
+        duration_ms: val.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
     }
 }
 
@@ -208,6 +303,7 @@ fn parse_pi_completed(turn_id: &TurnId, val: &Value) -> HarnessEvent {
 #[derive(Debug, Clone)]
 pub struct PiHarness {
     binary: String,
+    pipe_holder_timeout: Duration,
 }
 
 impl Default for PiHarness {
@@ -221,6 +317,7 @@ impl PiHarness {
     pub fn new() -> Self {
         Self {
             binary: "pi".to_owned(),
+            pipe_holder_timeout: DEFAULT_PI_PIPE_HOLDER_TIMEOUT,
         }
     }
 
@@ -228,7 +325,16 @@ impl PiHarness {
     pub fn with_binary(binary: impl Into<String>) -> Self {
         Self {
             binary: binary.into(),
+            pipe_holder_timeout: DEFAULT_PI_PIPE_HOLDER_TIMEOUT,
         }
+    }
+
+    /// Overrides how long the reader waits for stdout EOF after the `pi` subprocess has exited
+    /// before failing closed with a detached-pipe-holder diagnostic (`G-29`).
+    #[must_use]
+    pub const fn with_pipe_holder_timeout(mut self, timeout: Duration) -> Self {
+        self.pipe_holder_timeout = timeout;
+        self
     }
 }
 
@@ -306,56 +412,14 @@ impl Harness for PiHarness {
         let turn_state = Arc::new(StdMutex::new(SessionTurnState::default()));
         let native_session_id = Arc::new(StdMutex::new(cfg.native_session_id));
 
-        let reader_child = Arc::clone(&child_arc);
-        let reader_state = Arc::clone(&turn_state);
-        let reader_native = Arc::clone(&native_session_id);
-        let reader_tx = events_tx.clone();
-        tokio::spawn(async move {
-            let mut reader = LfLineReader::new(BufReader::new(stdout));
-            let read_err = loop {
-                match reader.next_line().await {
-                    Ok(Some(line)) => {
-                        let turn_opt = reader_state
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.active_turn_id.clone());
-                        let Some(turn_id) = turn_opt else {
-                            continue;
-                        };
-                        if let Ok(events) = parse_pi_line(&turn_id, &line) {
-                            for ev in events {
-                                if let HarnessEvent::TurnStarted {
-                                    native_session_id: Some(ref sid),
-                                    ..
-                                } = ev
-                                    && let Ok(mut g) = reader_native.lock()
-                                {
-                                    *g = Some(sid.clone());
-                                }
-                                if matches!(ev, HarnessEvent::TurnCompleted { .. }) {
-                                    clear_state_turn_if_match(&reader_state, &turn_id);
-                                }
-                                let _ = reader_tx.send(ev);
-                            }
-                        }
-                    }
-                    Ok(None) => break None,
-                    Err(err) => break Some(err.to_string()),
-                }
-            };
-
-            if let Some(turn_id) = mark_closed_and_take_turn(&reader_state) {
-                let summary = wait_exit_summary(&reader_child, "pi", read_err.as_deref()).await;
-                let _ = reader_tx.send(HarnessEvent::TurnCompleted {
-                    turn_id,
-                    status: TurnCompletionStatus::Failed,
-                    summary: Some(summary),
-                    error_code: Some(RpcErrorCode::InternalError),
-                    quiet: false,
-                    duration_ms: 0,
-                });
-            }
-        });
+        spawn_pi_reader(
+            stdout,
+            Arc::clone(&child_arc),
+            Arc::clone(&turn_state),
+            Arc::clone(&native_session_id),
+            events_tx.clone(),
+            self.pipe_holder_timeout,
+        );
 
         Ok(Box::new(PiSession {
             stdin: AsyncMutex::new(Some(stdin)),
@@ -365,6 +429,122 @@ impl Harness for PiHarness {
             interaction_mode: cfg.interaction_mode,
             events_tx,
         }))
+    }
+}
+
+fn spawn_pi_reader(
+    stdout: tokio::process::ChildStdout,
+    reader_child: Arc<AsyncMutex<Child>>,
+    reader_state: Arc<StdMutex<SessionTurnState>>,
+    reader_native: Arc<StdMutex<Option<String>>>,
+    reader_tx: broadcast::Sender<HarnessEvent>,
+    pipe_holder_timeout: Duration,
+) {
+    tokio::spawn(async move {
+        let mut reader = LfLineReader::new(BufReader::new(stdout));
+        let mut detached_pipe_holder_exit = None;
+        let mut stream = PiStream::default();
+        let mut exit_poll = tokio::time::interval(PI_EXIT_POLL_INTERVAL);
+        let mut exit_deadline: Option<(Option<i32>, Instant)> = None;
+        let read_err = loop {
+            // Keep the partial line pinned across timer ticks. Neither deadline restarts on data.
+            let line_fut = reader.next_line();
+            tokio::pin!(line_fut);
+            let outcome = loop {
+                let fallback_at = stream.fallback.as_ref().map(|(at, _)| *at);
+                tokio::select! {
+                    biased;
+                    () = wait_for_deadline(exit_deadline.map(|(_, at)| at)) => {
+                        break Err(exit_deadline.and_then(|(code, _)| code));
+                    }
+                    () = wait_for_deadline(fallback_at) => {
+                        stream.finish_pending(&reader_state, &reader_tx);
+                    }
+                    _ = exit_poll.tick(), if exit_deadline.is_none() => {
+                        if let Ok(Some(status)) = reader_child.lock().await.try_wait() {
+                            exit_deadline = Some((status.code(), Instant::now() + pipe_holder_timeout));
+                        }
+                    }
+                    res = &mut line_fut => break Ok(res),
+                }
+            };
+
+            match outcome {
+                Ok(Ok(Some(line))) => {
+                    dispatch_pi_line(
+                        &line,
+                        &mut stream,
+                        &reader_state,
+                        &reader_native,
+                        &reader_tx,
+                    );
+                }
+                Ok(Ok(None)) => break None,
+                Ok(Err(err)) => break Some(err.to_string()),
+                Err(exit_code) => {
+                    detached_pipe_holder_exit = Some(exit_code);
+                    break None;
+                }
+            }
+        };
+
+        stream.finish_pending(&reader_state, &reader_tx);
+        if let Some(turn_id) = mark_closed_and_take_turn(&reader_state) {
+            let summary = if let Some(exit_code) = detached_pipe_holder_exit {
+                format_detached_pipe_holder_diagnostic("pi", exit_code, pipe_holder_timeout)
+            } else {
+                wait_exit_summary(&reader_child, "pi", read_err.as_deref()).await
+            };
+            let _ = reader_tx.send(HarnessEvent::TurnCompleted {
+                turn_id,
+                status: TurnCompletionStatus::Failed,
+                summary: Some(summary),
+                error_code: Some(RpcErrorCode::InternalError),
+                quiet: false,
+                duration_ms: 0,
+            });
+        }
+    });
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) if at <= Instant::now() => (),
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn dispatch_pi_line(
+    line: &str,
+    stream: &mut PiStream,
+    reader_state: &Arc<StdMutex<SessionTurnState>>,
+    reader_native: &Arc<StdMutex<Option<String>>>,
+    reader_tx: &broadcast::Sender<HarnessEvent>,
+) {
+    let turn_opt = reader_state
+        .lock()
+        .ok()
+        .and_then(|g| g.active_turn_id.clone());
+    let Some(turn_id) = turn_opt else {
+        return;
+    };
+    if let Ok(events) = parse_pi_frame(&turn_id, line, stream) {
+        for mut ev in events {
+            stream.tools.observe(&mut ev);
+            if let HarnessEvent::TurnStarted {
+                native_session_id: Some(ref sid),
+                ..
+            } = ev
+                && let Ok(mut g) = reader_native.lock()
+            {
+                *g = Some(sid.clone());
+            }
+            if matches!(ev, HarnessEvent::TurnCompleted { .. }) {
+                clear_state_turn_if_match(reader_state, &turn_id);
+            }
+            let _ = reader_tx.send(ev);
+        }
     }
 }
 

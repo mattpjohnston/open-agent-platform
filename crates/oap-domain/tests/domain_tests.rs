@@ -372,6 +372,62 @@ fn orchestrator_idempotency_replays_cached_receipt_and_rejects_conflicts() {
 }
 
 #[test]
+fn both_steer_commands_record_each_prompt_once_on_the_running_turn() {
+    let mut state = setup_base_snapshot();
+    let create = DomainCommand::CreateThread {
+        command_id: cid("cmd_create"),
+        thread_id: tid("thr_steer"),
+        initial_turn_id: Some(turn_id("trn_active")),
+        workspace_id: wid("ws_1"),
+        title: None,
+        harness: Some(HarnessKind::Codex),
+        model: None,
+        interaction_mode: None,
+        activity_verbosity: None,
+        parent_thread_id: None,
+        group_id: None,
+        initial_prompt: Some("Investigate".to_owned()),
+        priority_class: PriorityClass::Craft,
+    };
+    let decision = Orchestrator::decide(&state, create.clone(), 2_000).unwrap();
+    state.apply_decision(&create, &decision);
+
+    let mut ids = std::collections::BTreeSet::new();
+    for command in [
+        DomainCommand::SendPrompt {
+            command_id: cid("cmd_send"),
+            thread_id: tid("thr_steer"),
+            turn_id: turn_id("trn_unused"),
+            queue_item_id: "q_unused".to_owned(),
+            prompt: "Check logs".to_owned(),
+            delivery_mode: DeliveryMode::Steer,
+            interaction_mode: None,
+            harness: None,
+            model: None,
+        },
+        DomainCommand::SteerThread {
+            command_id: cid("cmd_steer"),
+            thread_id: tid("thr_steer"),
+            prompt: "Check logs".to_owned(),
+            queue_item_id: None,
+        },
+    ] {
+        let decision = Orchestrator::decide(&state, command.clone(), 2_100).unwrap();
+        assert!(matches!(
+            decision.events.as_slice(),
+            [DomainEvent::TurnMessage {
+                thread_id, turn_id: active, item_id, role: oap_domain::MessageRole::User,
+                content, created_at_ms: 2_100,
+            }] if *thread_id == tid("thr_steer") && *active == turn_id("trn_active")
+                && content == "Check logs" && ids.insert(item_id.clone())
+        ));
+        state.apply_decision(&command, &decision);
+        let replay = Orchestrator::decide(&state, command, 2_200).unwrap();
+        assert!(replay.replayed && replay.events.is_empty() && replay.effects.is_empty());
+    }
+}
+
+#[test]
 fn approval_pending_blocks_send_and_resolution_broadcasts_dismissal() {
     let mut state = setup_base_snapshot();
 
@@ -1978,5 +2034,193 @@ fn queued_prompts_snapshot_effective_interaction_mode_across_intervening_mode_ch
             .unwrap()
             .interaction_mode,
         InteractionMode::Plan
+    );
+}
+
+#[test]
+fn fork_and_revert_thread_enforce_invariants_and_idempotency() {
+    let mut state = setup_base_snapshot();
+
+    // Create source thread with 2 completed turns.
+    let create = DomainCommand::CreateThread {
+        command_id: cid("cmd_fr_create"),
+        thread_id: tid("thr_src"),
+        initial_turn_id: Some(turn_id("trn_1")),
+        workspace_id: wid("ws_1"),
+        title: Some("Primary investigation".to_owned()),
+        harness: Some(HarnessKind::Mock),
+        model: Some("mock-2".to_owned()),
+        interaction_mode: Some(InteractionMode::Plan),
+        activity_verbosity: Some(ActivityVerbosity::HideSuccessful),
+        parent_thread_id: None,
+        group_id: Some("grp_alpha".to_owned()),
+        initial_prompt: Some("First turn".to_owned()),
+        priority_class: PriorityClass::Craft,
+    };
+    let dec = Orchestrator::decide(&state, create.clone(), 1_100).unwrap();
+    state.apply_decision(&create, &dec);
+
+    let done1 = DomainCommand::RecordTurnCompleted {
+        command_id: cid("cmd_fr_d1"),
+        thread_id: tid("thr_src"),
+        turn_id: turn_id("trn_1"),
+        status: TurnCompletionStatus::Succeeded,
+        summary: Some("ok 1".to_owned()),
+        error_code: None,
+        quiet: false,
+        duration_ms: 40,
+    };
+    let dec = Orchestrator::decide(&state, done1.clone(), 1_150).unwrap();
+    state.apply_decision(&done1, &dec);
+
+    let ckpt1 = DomainCommand::RecordCheckpointCaptured {
+        command_id: cid("cmd_fr_c1"),
+        thread_id: tid("thr_src"),
+        turn_id: turn_id("trn_1"),
+        git_ref: "refs/oap/checkpoints/thr_src/trn_1".to_owned(),
+        diff_sha256: "sha1".to_owned(),
+        files_changed: 1,
+        insertions: 2,
+        deletions: 0,
+        excluded_base_drift_files: vec![],
+        skipped_non_git: false,
+        next_turn_id: None,
+    };
+    let dec = Orchestrator::decide(&state, ckpt1.clone(), 1_160).unwrap();
+    state.apply_decision(&ckpt1, &dec);
+
+    let send2 = DomainCommand::SendPrompt {
+        command_id: cid("cmd_fr_s2"),
+        thread_id: tid("thr_src"),
+        turn_id: turn_id("trn_2"),
+        queue_item_id: "qi_2".to_owned(),
+        prompt: "Second turn".to_owned(),
+        delivery_mode: DeliveryMode::Steer,
+        interaction_mode: None,
+        harness: None,
+        model: None,
+    };
+    let dec = Orchestrator::decide(&state, send2.clone(), 1_200).unwrap();
+    state.apply_decision(&send2, &dec);
+
+    // Reverting while a turn is active fails closed with Conflict.
+    let active_revert = DomainCommand::RevertThread {
+        command_id: cid("cmd_fr_rev_active"),
+        thread_id: tid("thr_src"),
+        target_turn_id: turn_id("trn_1"),
+        restore_files: false,
+        checkpoint_ref: None,
+        restored_files: vec![],
+    };
+    assert!(matches!(
+        Orchestrator::decide(&state, active_revert, 1_210).unwrap_err(),
+        DomainError::Conflict(_)
+    ));
+
+    // Finish turn 2 + checkpoint.
+    let done2 = DomainCommand::RecordTurnCompleted {
+        command_id: cid("cmd_fr_d2"),
+        thread_id: tid("thr_src"),
+        turn_id: turn_id("trn_2"),
+        status: TurnCompletionStatus::Succeeded,
+        summary: Some("ok 2".to_owned()),
+        error_code: None,
+        quiet: false,
+        duration_ms: 40,
+    };
+    let dec = Orchestrator::decide(&state, done2.clone(), 1_250).unwrap();
+    state.apply_decision(&done2, &dec);
+
+    let ckpt2 = DomainCommand::RecordCheckpointCaptured {
+        command_id: cid("cmd_fr_c2"),
+        thread_id: tid("thr_src"),
+        turn_id: turn_id("trn_2"),
+        git_ref: "refs/oap/checkpoints/thr_src/trn_2".to_owned(),
+        diff_sha256: "sha2".to_owned(),
+        files_changed: 1,
+        insertions: 3,
+        deletions: 0,
+        excluded_base_drift_files: vec![],
+        skipped_non_git: false,
+        next_turn_id: None,
+    };
+    let dec = Orchestrator::decide(&state, ckpt2.clone(), 1_260).unwrap();
+    state.apply_decision(&ckpt2, &dec);
+
+    // Forking at a nonexistent turn fails closed with NotFound.
+    let bad_fork = DomainCommand::ForkThread {
+        command_id: cid("cmd_fr_fork_bad"),
+        source_thread_id: tid("thr_src"),
+        new_thread_id: tid("thr_fork_bad"),
+        at_turn_id: Some(turn_id("trn_missing")),
+        title: None,
+    };
+    assert!(matches!(
+        Orchestrator::decide(&state, bad_fork, 1_300).unwrap_err(),
+        DomainError::NotFound { entity: "turn" }
+    ));
+
+    // Fork preserves project, workspace, harness, model, trust_mode, and sets parent_thread_id.
+    let fork_cmd = DomainCommand::ForkThread {
+        command_id: cid("cmd_fr_fork_1"),
+        source_thread_id: tid("thr_src"),
+        new_thread_id: tid("thr_fork_1"),
+        at_turn_id: Some(turn_id("trn_1")),
+        title: Some("Alt branch".to_owned()),
+    };
+    let fork_dec = Orchestrator::decide(&state, fork_cmd.clone(), 1_310).unwrap();
+    assert_eq!(fork_dec.method, "thread.fork");
+    assert_eq!(fork_dec.events.len(), 2);
+    assert!(matches!(
+        &fork_dec.events[1],
+        DomainEvent::TurnMessage { thread_id, turn_id: point, role: oap_domain::MessageRole::System, .. }
+            if thread_id == &tid("thr_fork_1") && point.as_str() == "trn_1"
+    ));
+    assert!(matches!(
+        &fork_dec.events[0],
+        DomainEvent::ThreadCreated { thread }
+            if thread.id == tid("thr_fork_1")
+                && thread.parent_thread_id == Some(tid("thr_src"))
+                && thread.project_id == pid("proj_1")
+                && thread.workspace_id == wid("ws_1")
+                && thread.harness == HarnessKind::Mock
+                && thread.trust_mode == TrustMode::NativeLocal
+                && thread.title == "Alt branch"
+    ));
+    state.apply_decision(&fork_cmd, &fork_dec);
+
+    // Replaying exact fork command_id returns cached receipt with zero new events.
+    let replay_fork = Orchestrator::decide(&state, fork_cmd, 1_320).unwrap();
+    assert!(replay_fork.replayed);
+    assert_eq!(replay_fork.events, Vec::<oap_domain::DomainEvent>::new());
+
+    // Chat-only revert to trn_1 omits trn_2 via ContextEditAppended + records TurnMessage + updates latest_turn_id.
+    let rev_cmd = DomainCommand::RevertThread {
+        command_id: cid("cmd_fr_rev_1"),
+        thread_id: tid("thr_src"),
+        target_turn_id: turn_id("trn_1"),
+        restore_files: false,
+        checkpoint_ref: None,
+        restored_files: vec![],
+    };
+    let rev_dec = Orchestrator::decide(&state, rev_cmd.clone(), 1_400).unwrap();
+    assert_eq!(rev_dec.method, "thread.revert");
+    assert!(rev_dec.events.iter().any(|ev| matches!(
+        ev,
+        DomainEvent::ContextEditAppended {
+            target_item_id,
+            op: ContextEditOp::Omit,
+            ..
+        } if target_item_id == "turn:trn_2"
+    )));
+    assert!(rev_dec.events.iter().any(|ev| matches!(
+        ev,
+        DomainEvent::TurnMessage { turn_id: t, content, .. }
+            if *t == turn_id("trn_1") && content.contains("chat only")
+    )));
+    state.apply_decision(&rev_cmd, &rev_dec);
+    assert_eq!(
+        state.threads.get(&tid("thr_src")).unwrap().latest_turn_id,
+        Some(turn_id("trn_1"))
     );
 }

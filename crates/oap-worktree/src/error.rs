@@ -24,9 +24,18 @@ pub enum WorktreeError {
     /// Target worktree was not found.
     #[error("worktree not found")]
     WorktreeNotFound,
+    /// Target hidden checkpoint reference does not exist.
+    #[error("checkpoint reference not found")]
+    CheckpointNotFound,
+    /// Git is still resolving another operation or the index contains unresolved conflicts.
+    #[error("finish the current Git operation and resolve index conflicts before committing")]
+    CommitInProgress,
     /// No staged changes were present when committing.
     #[error("nothing to commit in workspace")]
     NothingToCommit,
+    /// The candidate tree no longer matches the reviewed changes.
+    #[error("changes differ from the reviewed diff; refresh the diff before committing")]
+    DiffDrifted,
     /// Local branch tip drifted away from the reserved commit SHA before push.
     #[error("local branch tip drifted away from the reserved commit SHA")]
     BranchDrifted,
@@ -66,9 +75,13 @@ impl WorktreeError {
             Self::UnsafeGitConfig(_) | Self::ContentBlocked(_) => RpcErrorCode::Forbidden,
             Self::DirtyWorktree
             | Self::UnmergedWorktree
+            | Self::CommitInProgress
             | Self::NothingToCommit
+            | Self::DiffDrifted
             | Self::BranchDrifted => RpcErrorCode::Conflict,
-            Self::WorktreeNotFound | Self::PrUnavailable(_) => RpcErrorCode::NotFound,
+            Self::WorktreeNotFound | Self::CheckpointNotFound | Self::PrUnavailable(_) => {
+                RpcErrorCode::NotFound
+            }
             Self::GitCommandFailed { .. } | Self::Io(_) => RpcErrorCode::InternalError,
         }
     }

@@ -3,6 +3,7 @@ import type { ClientFrame, SequencedEvent, ServerFrame } from "../src/generated/
 import {
   OapConnection,
   RpcTransportError,
+  isLoopbackUrl,
   type ConnectionState,
   type SnapshotFrame,
   type WebSocketLike,
@@ -412,6 +413,161 @@ describe("OapConnection runtime supervisor", () => {
         message: "PTY input buffer full",
       },
     ]);
+
+    conn.dispose();
+  });
+
+  it("recognizes loopback URLs accurately (P0-05)", () => {
+    expect(isLoopbackUrl("ws://127.0.0.1:47319/ws")).toBe(true);
+    expect(isLoopbackUrl("ws://127.0.1.1:47319/ws")).toBe(true);
+    expect(isLoopbackUrl("ws://localhost:47319/ws")).toBe(true);
+    expect(isLoopbackUrl("ws://cockpit.localhost:47319/ws")).toBe(true);
+    expect(isLoopbackUrl("ws://[::1]:47319/ws")).toBe(true);
+    expect(isLoopbackUrl("wss://[::1]/ws")).toBe(true);
+    expect(isLoopbackUrl("wss://oap.example.com/ws")).toBe(false);
+    expect(isLoopbackUrl("ws://192.168.1.20:47319/ws")).toBe(false);
+    expect(isLoopbackUrl("not a url")).toBe(false);
+  });
+
+  it("fails closed on non-loopback offline events and rejects in-flight RPCs as uncertain (P0-05)", async () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const states: ConnectionState[] = [];
+
+    const conn = new OapConnection({
+      url: "wss://oap.example.com/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onStateChange: (st) => states.push(st),
+    });
+
+    conn.connect();
+    const ws1 = sockets[0]!;
+    ws1.emitOpen();
+    ws1.emitServerFrame(makeConnected("log_remote", 1));
+    expect(conn.getState()).toBe("connected");
+
+    const inFlight = conn.rpc("thread.send", {
+      command_id: "cmd_remote_1",
+      thread_id: "thr_1",
+      prompt: "Send before offline",
+    });
+
+    // Browser goes offline -> tears down remote socket, transitions to offline, rejects in-flight as uncertain.
+    window.dispatchEvent(new Event("offline"));
+    expect(ws1.closed).toBe(true);
+    expect(conn.getState()).toBe("offline");
+
+    let inFlightErr: unknown;
+    try {
+      await inFlight;
+    } catch (err) {
+      inFlightErr = err;
+    }
+    expect(inFlightErr).toBeInstanceOf(RpcTransportError);
+    expect((inFlightErr as RpcTransportError).phase).toBe("uncertain");
+
+    // Subsequent RPC while offline fails closed with phase: "not_sent" and writes ZERO frames.
+    const sentBefore = ws1.sent.length;
+    let offlineErr: unknown;
+    try {
+      await conn.rpc("thread.send", {
+        command_id: "cmd_remote_2",
+        thread_id: "thr_1",
+        prompt: "Prompt attempted while offline",
+      });
+    } catch (err) {
+      offlineErr = err;
+    }
+    expect(offlineErr).toBeInstanceOf(RpcTransportError);
+    expect((offlineErr as RpcTransportError).phase).toBe("not_sent");
+    expect(ws1.sent).toHaveLength(sentBefore);
+    expect(states).toEqual(["connecting", "connected", "offline"]);
+
+    conn.dispose();
+  });
+
+  it("probes loopback on window.offline and still reconnects when navigator.onLine is false (P0-05)", () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const onLineDescriptor = Object.getOwnPropertyDescriptor(navigator, "onLine");
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      get: () => false,
+    });
+
+    try {
+      const conn = new OapConnection({
+        url: "ws://127.0.0.1:47319/ws",
+        socketFactory: (url) => {
+          const ws = new FakeWebSocket(url);
+          sockets.push(ws);
+          return ws;
+        },
+      });
+
+      conn.connect();
+      const ws1 = sockets[0]!;
+      ws1.emitOpen();
+      ws1.emitServerFrame(makeConnected("log_local", 0));
+      expect(conn.getState()).toBe("connected");
+
+      // window.offline on loopback probes via ping instead of falsely switching to offline.
+      window.dispatchEvent(new Event("offline"));
+      expect(conn.getState()).toBe("connected");
+      expect(ws1.closed).toBe(false);
+      expect(ws1.sent.some((f) => f.type === "ping")).toBe(true);
+
+      // Even if the loopback socket drops while navigator.onLine === false, reconnect still schedules!
+      ws1.emitClose(1006);
+      expect(conn.getState()).toBe("reconnecting");
+      vi.advanceTimersByTime(500);
+      expect(sockets).toHaveLength(2);
+
+      conn.dispose();
+    } finally {
+      if (onLineDescriptor) {
+        Object.defineProperty(navigator, "onLine", onLineDescriptor);
+      } else {
+        Object.defineProperty(navigator, "onLine", {
+          configurable: true,
+          get: () => true,
+        });
+      }
+    }
+  });
+
+  it("unsubscribes the previously selected thread before subscribing to the next thread (P1-22)", () => {
+    const sockets: FakeWebSocket[] = [];
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    conn.connect();
+    const ws = sockets[0]!;
+    ws.emitOpen();
+    ws.emitServerFrame(makeConnected("log_sub", 2));
+    ws.sent.length = 0;
+
+    conn.subscribe("thr_1");
+    expect(ws.sent).toEqual([{ type: "subscribe", thread_id: "thr_1" }]);
+    expect(conn.getSubscribedThreadId()).toBe("thr_1");
+
+    ws.sent.length = 0;
+    conn.subscribe("thr_2");
+    expect(ws.sent).toEqual([
+      { type: "unsubscribe", thread_id: "thr_1" },
+      { type: "subscribe", thread_id: "thr_2" },
+    ]);
+    expect(conn.getSubscribedThreadId()).toBe("thr_2");
 
     conn.dispose();
   });

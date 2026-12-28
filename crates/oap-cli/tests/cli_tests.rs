@@ -341,3 +341,273 @@ fn db_rotate_epoch_rotates_event_log_id_and_persists_in_metadata() {
     let after_json: Value = serde_json::from_slice(&after_out.stdout).unwrap();
     assert_eq!(after_json["sqlite"]["event_log_id"], new_epoch);
 }
+
+#[test]
+fn tui_help_lists_url_token_and_theme_flags() {
+    let out = Command::new(oap_bin())
+        .args(["tui", "--help"])
+        .output()
+        .expect("oap tui --help should execute");
+    assert!(
+        out.status.success(),
+        "oap tui --help failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ws://127.0.0.1:47319/ws"));
+    assert!(stdout.contains("--url"));
+    assert!(stdout.contains("--token"));
+    assert!(stdout.contains("--theme"));
+    assert!(stdout.contains("OAP_AUTH_TOKEN"));
+}
+
+#[test]
+fn export_md_and_json_reads_sqlite_and_redacts_secrets() {
+    use oap_domain::{
+        ActivityVerbosity, CommandId, Decision, DecisionReceipt, DeliveryMode, DomainEvent,
+        HarnessKind, InteractionMode, MessageRole, Project, ProjectId, Thread, ThreadId,
+        ThreadSection, ThreadStatus, ToolStatus, TrustMode, TurnCompletionStatus, TurnId,
+        Workspace, WorkspaceId, WorkspaceKind,
+    };
+    use oap_store::{CommitRequest, EventSink, SqliteEventStore};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("export.db");
+    let mut store = SqliteEventStore::open(&db_path).unwrap();
+
+    let proj_id = ProjectId::new("proj_exp_1").unwrap();
+    let ws_id = WorkspaceId::new("ws_exp_1").unwrap();
+    let thr_id = ThreadId::new("thr_exp_1").unwrap();
+    let turn_id = TurnId::new("trn_exp_1").unwrap();
+
+    // Build synthetic secret-shaped fixtures at runtime so static secret scanners never false-positive.
+    let fake_prompt_secret = format!("sk-{}", "a".repeat(28));
+    let fake_reply_secret = format!("sk-{}", "b".repeat(28));
+    let fake_gh_secret = format!("{}_{}", "ghp", "c".repeat(32));
+
+    let project = Project {
+        id: proj_id.clone(),
+        name: "export-demo".to_owned(),
+        root_path: "/tmp/export-demo".to_owned(),
+        default_branch: Some("main".to_owned()),
+        default_trust_mode: TrustMode::NativeLocal,
+        default_harness: HarnessKind::Mock,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+    let workspace = Workspace {
+        id: ws_id.clone(),
+        project_id: proj_id.clone(),
+        name: "main-ws".to_owned(),
+        kind: WorkspaceKind::LocalDir,
+        trust_mode: TrustMode::NativeLocal,
+        path: "/tmp/export-demo".to_owned(),
+        branch: Some("main".to_owned()),
+        base_ref: Some("main".to_owned()),
+        archived: false,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+    let thread = Thread {
+        id: thr_id.clone(),
+        project_id: proj_id,
+        workspace_id: ws_id,
+        parent_thread_id: None,
+        group_id: None,
+        title: format!("Export audit with {fake_prompt_secret}"),
+        harness: HarnessKind::Mock,
+        model: Some("mock-v1".to_owned()),
+        trust_mode: TrustMode::NativeLocal,
+        status: ThreadStatus::Ready,
+        section: ThreadSection::Active,
+        interaction_mode: InteractionMode::Build,
+        activity_verbosity: ActivityVerbosity::All,
+        pinned: false,
+        settled: false,
+        archived: false,
+        snoozed: false,
+        snoozed_until_ms: None,
+        woke: false,
+        has_pending_approval: false,
+        has_unseen_completion: false,
+        has_unseen_failure: false,
+        latest_turn_quiet: false,
+        latest_turn_id: Some(turn_id.clone()),
+        turn_count: 1,
+        queue: Vec::new(),
+        last_visited_at_ms: None,
+        last_completed_at_ms: Some(2_500),
+        last_failure_at_ms: None,
+        created_at_ms: 1_000,
+        updated_at_ms: 2_500,
+    };
+
+    let decision = Decision {
+        command_id: CommandId::new("cmd_seed_export_1").unwrap(),
+        method: "seed.export",
+        events: vec![
+            DomainEvent::ProjectRegistered {
+                project: project.clone(),
+            },
+            DomainEvent::WorkspaceCreated {
+                workspace: workspace.clone(),
+            },
+            DomainEvent::ThreadCreated {
+                thread: thread.clone(),
+            },
+            DomainEvent::TurnStarted {
+                thread_id: thr_id.clone(),
+                turn_id: turn_id.clone(),
+                prompt: format!("Check auth key {fake_prompt_secret} safely"),
+                delivery_mode: DeliveryMode::Steer,
+                interaction_mode: InteractionMode::Build,
+                harness: HarnessKind::Mock,
+                model: Some("mock-v1".to_owned()),
+                started_at_ms: 2_000,
+            },
+            DomainEvent::ToolCompleted {
+                thread_id: thr_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: "tool_1".to_owned(),
+                tool_name: "env_inspect".to_owned(),
+                status: ToolStatus::Succeeded,
+                summary: "Inspected token config".to_owned(),
+                output_preview: Some(format!("TOKEN={fake_gh_secret}")),
+                duration_ms: 15,
+                completed_at_ms: 2_200,
+            },
+            DomainEvent::TurnMessage {
+                thread_id: thr_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: "msg_1".to_owned(),
+                role: MessageRole::Assistant,
+                content: format!("Found exposed key {fake_reply_secret} in logs."),
+                created_at_ms: 2_400,
+            },
+            DomainEvent::TurnCompleted {
+                thread_id: thr_id.clone(),
+                turn_id: turn_id.clone(),
+                status: TurnCompletionStatus::Succeeded,
+                summary: Some("Audit complete".to_owned()),
+                error_code: None,
+                quiet: false,
+                duration_ms: 500,
+                completed_at_ms: 2_500,
+            },
+        ],
+        effects: Vec::new(),
+        receipt: DecisionReceipt::ThreadCreated {
+            thread,
+            turn_id: Some(turn_id),
+        },
+        replayed: false,
+    };
+    let mut blocked = decision.clone();
+    let req = CommitRequest::from_decision(decision, b"seed-export", 2_500).unwrap();
+    store.commit_decision(req).unwrap();
+    drop(store);
+
+    // 1. Markdown export to stdout scrubs every secret token.
+    let md_out = Command::new(oap_bin())
+        .args([
+            "export",
+            "thr_exp_1",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--format",
+            "md",
+        ])
+        .output()
+        .expect("oap export md should execute");
+    assert!(
+        md_out.status.success(),
+        "oap export md failed: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    let md_text = String::from_utf8_lossy(&md_out.stdout);
+    assert!(md_text.contains("# Export audit with [REDACTED]"));
+    assert!(md_text.contains("Check auth key [REDACTED] safely"));
+    assert!(md_text.contains("Found exposed key [REDACTED] in logs."));
+    assert!(md_text.contains("TOKEN=[REDACTED]"));
+    assert!(!md_text.contains(&fake_prompt_secret));
+    assert!(!md_text.contains(&fake_reply_secret));
+    assert!(!md_text.contains(&fake_gh_secret));
+
+    // 2. JSON export to `--out <file>` produces valid JSON and scrubs every field.
+    let json_path = temp.path().join("exported.json");
+    let json_out = Command::new(oap_bin())
+        .args([
+            "export",
+            "thr_exp_1",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--format",
+            "json",
+            "--out",
+            json_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("oap export json should execute");
+    assert!(
+        json_out.status.success(),
+        "oap export json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_raw = fs::read_to_string(&json_path).unwrap();
+    assert!(!json_raw.contains(&fake_prompt_secret));
+    assert!(!json_raw.contains(&fake_reply_secret));
+    assert!(!json_raw.contains(&fake_gh_secret));
+
+    let parsed: Value = serde_json::from_str(&json_raw).expect("valid exported JSON");
+    assert_eq!(parsed["format_version"], 1);
+    assert_eq!(parsed["thread"]["id"], "thr_exp_1");
+    assert_eq!(parsed["thread"]["title"], "Export audit with [REDACTED]");
+    assert_eq!(parsed["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        parsed["turns"][0]["prompt"],
+        "Check auth key [REDACTED] safely"
+    );
+    assert!(parsed["events"].as_array().unwrap().len() >= 5);
+
+    // 3. Unknown thread fails cleanly with non-zero exit.
+    let missing = Command::new(oap_bin())
+        .args(["export", "thr_missing", "--db", db_path.to_str().unwrap()])
+        .output()
+        .expect("oap export missing should execute");
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("thread not found"),
+        "expected not found error"
+    );
+
+    // A split canary must abort both exports before opening an existing destination.
+    blocked.command_id = CommandId::new("cmd_seed_blocked").unwrap();
+    blocked.events = ["oap_canary_".to_owned(), "a".repeat(32)]
+        .into_iter()
+        .map(|delta| DomainEvent::TurnDelta {
+            thread_id: thr_id.clone(),
+            turn_id: TurnId::new("trn_exp_1").unwrap(),
+            item_id: "split".to_owned(),
+            channel: oap_domain::TurnDeltaChannel::Text,
+            delta,
+        })
+        .collect();
+    let mut store = SqliteEventStore::open(&db_path).unwrap();
+    store
+        .commit_decision(CommitRequest::from_decision(blocked, b"blocked", 2_600).unwrap())
+        .unwrap();
+    drop(store);
+    for format in ["md", "json"] {
+        let output = Command::new(oap_bin())
+            .args(["export", "thr_exp_1", "--db"])
+            .arg(&db_path)
+            .args(["--format", format, "--out"])
+            .arg(&json_path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("export blocked"));
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        assert_eq!(fs::read_to_string(&json_path).unwrap(), json_raw);
+    }
+}

@@ -1,6 +1,7 @@
 //! Axum HTTP/WebSocket control plane, single-encode broadcast hub, and multi-lane `EffectWorker`.
 
 pub mod config;
+pub mod export;
 pub mod http_routes;
 pub mod hub;
 pub mod rpc;
@@ -20,9 +21,11 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 pub use config::{DEFAULT_LISTEN_PORT, ServerConfig};
+pub use export::{ExportThreadError, export_thread_scrubbed};
 pub use http_routes::build_router;
 pub use hub::{BroadcastHub, DEFAULT_PER_CLIENT_QUEUE_CAPACITY};
 pub use oap_harness::{HarnessProbe, HarnessRegistry, scan_untrusted_workspace_configs};
+pub use oap_protocol::ThreadExportFormat;
 pub use oap_store::StartupReconciliation;
 pub use security::{
     STRICT_CSP_HEADER, ScanOutcome, SecretBackstop, StreamScanOutcome, StreamingSecretBackstop,
@@ -126,7 +129,8 @@ impl OapServer {
             let mut store = state.store.lock().map_err(|_| {
                 ServerError::Store(oap_store::StoreError::InvalidState("store lock poisoned"))
             })?;
-            let rec = store.reconcile_startup(now_ms)?;
+            let mut rec = store.reconcile_startup(now_ms)?;
+            rpc::recover_reverts(&mut store, &mut rec)?;
             for failed in &rec.failed_abandoned_commands {
                 eprintln!(
                     "oap-server startup reconciliation: marked abandoned in-flight command {} ({}) failed",

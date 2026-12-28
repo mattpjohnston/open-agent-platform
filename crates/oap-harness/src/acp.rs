@@ -27,10 +27,11 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
 use crate::framing::LfLineReader;
+use crate::tools::{ToolCalls, argument_preview, text_preview};
 use crate::traits::{
     Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
     HarnessSessionConfig, TurnRequest, apply_canary_env, extract_jsonrpc_error_summary,
-    probe_binary, wait_exit_summary,
+    format_detached_pipe_holder_diagnostic, probe_binary, wait_exit_summary,
 };
 
 const DEFAULT_ACP_CANCEL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -363,6 +364,72 @@ fn map_acp_permission_request(
     })
 }
 
+fn map_acp_assistant_update(
+    turn_id: &TurnId,
+    update_type: &str,
+    update: &Value,
+) -> Vec<HarnessEvent> {
+    let item_id = update
+        .get("messageId")
+        .or_else(|| update.pointer("/message/id"))
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("acp_{turn_id}"), ToOwned::to_owned);
+    if update_type == "agent_message_chunk" {
+        let text = update
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .or_else(|| update.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let is_ended = update
+            .get("ended")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || update
+                .get("final")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || matches!(
+                update.get("status").and_then(Value::as_str),
+                Some("ended" | "completed" | "final")
+            );
+        let ev = if is_ended {
+            HarnessEvent::AssistantMessage {
+                turn_id: turn_id.clone(),
+                item_id,
+                content: text.to_owned(),
+            }
+        } else {
+            HarnessEvent::AssistantDelta {
+                turn_id: turn_id.clone(),
+                item_id,
+                channel: TurnDeltaChannel::Text,
+                delta: text.to_owned(),
+            }
+        };
+        return vec![ev];
+    }
+
+    let text = update
+        .get("content")
+        .and_then(|c| c.get("text"))
+        .or_else(|| update.get("message").and_then(|m| m.get("content")))
+        .or_else(|| update.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vec![HarnessEvent::AssistantMessage {
+        turn_id: turn_id.clone(),
+        item_id,
+        content: text.to_owned(),
+    }]
+}
+
 fn map_acp_session_update(turn_id: &TurnId, params: &Value) -> Vec<HarnessEvent> {
     let Some(update) = params.get("update") else {
         return Vec::new();
@@ -372,21 +439,8 @@ fn map_acp_session_update(turn_id: &TurnId, params: &Value) -> Vec<HarnessEvent>
         .and_then(Value::as_str)
         .unwrap_or("");
     match update_type {
-        "agent_message_chunk" => {
-            let text = update
-                .get("content")
-                .and_then(|c| c.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if text.is_empty() {
-                return Vec::new();
-            }
-            vec![HarnessEvent::AssistantDelta {
-                turn_id: turn_id.clone(),
-                item_id: format!("acp_{turn_id}"),
-                channel: TurnDeltaChannel::Text,
-                delta: text.to_owned(),
-            }]
+        "agent_message_chunk" | "agent_message" | "agent_message_end" | "message_end" => {
+            map_acp_assistant_update(turn_id, update_type, update)
         }
         "tool_call" => {
             let item_id = update
@@ -403,7 +457,7 @@ fn map_acp_session_update(turn_id: &TurnId, params: &Value) -> Vec<HarnessEvent>
                 item_id,
                 tool_name: title.clone(),
                 summary: title,
-                arguments_redacted: None,
+                arguments_redacted: argument_preview(update.get("rawInput")),
             }]
         }
         "tool_call_update" => {
@@ -424,8 +478,14 @@ fn map_acp_session_update(turn_id: &TurnId, params: &Value) -> Vec<HarnessEvent>
                 tool_name: "tool".to_owned(),
                 status,
                 summary: format!("ACP tool {status_str}"),
-                output_preview: None,
-                duration_ms: 0,
+                output_preview: update
+                    .get("rawOutput")
+                    .or_else(|| update.get("content"))
+                    .and_then(text_preview),
+                duration_ms: update
+                    .get("durationMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
             }]
         }
         // Uncorrelated `session/update` `turn_completed` notifications are ignored; turn
@@ -487,11 +547,154 @@ impl AcpHarness {
     }
 }
 
+/// Deduplicates ACP assistant text emissions within an active turn so finalized frames
+/// (`ended: true`, `agent_message_end`, or `session/prompt` response text) forward cleanly when
+/// no delta preceded them, emit only missing tail suffixes when partial deltas streamed, and
+/// suppress exact duplicates of already-streamed deltas.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AcpAssistantTextTracker {
+    item: Option<String>,
+    segment: u64,
+    streamed: String,
+    final_emitted: bool,
+}
+
+impl AcpAssistantTextTracker {
+    /// Creates an empty tracker for a new ACP turn.
+    pub const fn new() -> Self {
+        Self {
+            item: None,
+            segment: 0,
+            streamed: String::new(),
+            final_emitted: false,
+        }
+    }
+
+    /// Resets accumulated state for a new turn or post-tool assistant message segment.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn begin_segment(&mut self) {
+        self.streamed.clear();
+        self.final_emitted = false;
+        self.item = None;
+        self.segment += 1;
+    }
+
+    fn message_id(&mut self, item_id: String) -> String {
+        if self.item.as_ref().is_some_and(|id| id != &item_id) {
+            self.begin_segment();
+        }
+        self.item.get_or_insert_with(|| item_id.clone());
+        if self.segment == 0 {
+            item_id
+        } else {
+            format!("{item_id}_{}", self.segment)
+        }
+    }
+
+    /// Filters and deduplicates a normalized [`HarnessEvent`] for the active turn.
+    pub fn filter_event(&mut self, event: HarnessEvent) -> Option<HarnessEvent> {
+        match event {
+            HarnessEvent::AssistantDelta {
+                turn_id,
+                item_id,
+                channel: TurnDeltaChannel::Text,
+                delta,
+            } => {
+                if delta.is_empty() {
+                    return None;
+                }
+                if self.final_emitted {
+                    self.begin_segment();
+                }
+                let item_id = self.message_id(item_id);
+                self.streamed.push_str(&delta);
+                Some(HarnessEvent::AssistantDelta {
+                    turn_id,
+                    item_id,
+                    channel: TurnDeltaChannel::Text,
+                    delta,
+                })
+            }
+            HarnessEvent::AssistantMessage {
+                turn_id,
+                item_id,
+                content,
+            } => self.dedup_finalized(turn_id, item_id, content),
+            HarnessEvent::ToolCall { .. } => {
+                self.begin_segment();
+                Some(event)
+            }
+            other => Some(other),
+        }
+    }
+
+    fn dedup_finalized(
+        &mut self,
+        turn_id: TurnId,
+        item_id: String,
+        content: String,
+    ) -> Option<HarnessEvent> {
+        if content.is_empty() {
+            return None;
+        }
+        let item_id = self.message_id(item_id);
+        if self.streamed.is_empty() {
+            self.streamed.push_str(&content);
+            self.final_emitted = true;
+            return Some(HarnessEvent::AssistantMessage {
+                turn_id,
+                item_id,
+                content,
+            });
+        }
+        if content == self.streamed {
+            self.final_emitted = true;
+            return None;
+        }
+        if let Some(suffix) = content.strip_prefix(&self.streamed) {
+            self.final_emitted = true;
+            if suffix.is_empty() {
+                return None;
+            }
+            self.streamed.push_str(suffix);
+            return Some(HarnessEvent::AssistantDelta {
+                turn_id,
+                item_id,
+                channel: TurnDeltaChannel::Text,
+                delta: suffix.to_owned(),
+            });
+        }
+        self.streamed.push_str(&content);
+        self.final_emitted = true;
+        Some(HarnessEvent::AssistantMessage {
+            turn_id,
+            item_id,
+            content,
+        })
+    }
+}
+
+fn extract_acp_response_text(result: &Value) -> Option<&str> {
+    result
+        .get("content")
+        .and_then(|c| c.get("text"))
+        .or_else(|| result.get("message").and_then(|m| m.get("content")))
+        .or_else(|| result.get("text"))
+        .or_else(|| result.get("output"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
 #[derive(Debug, Default)]
 struct AcpTurnState {
     closed: bool,
     active_turn_id: Option<TurnId>,
     pending_prompt: Option<(u64, TurnId)>,
+    assistant_text: AcpAssistantTextTracker,
+    tools: ToolCalls,
 }
 
 struct AcpSession {
@@ -733,7 +936,7 @@ fn handle_acp_prompt_response(
     events_tx: &broadcast::Sender<HarnessEvent>,
 ) {
     let resp_id = id.as_u64();
-    let event_to_emit = {
+    let (final_text_event, completion_event) = {
         let Ok(mut state) = turn_state.lock() else {
             return;
         };
@@ -744,6 +947,25 @@ fn handle_acp_prompt_response(
             _ => None,
         }) else {
             return;
+        };
+
+        let final_text_event = if error.is_none()
+            && let Some(text) = result.and_then(extract_acp_response_text)
+        {
+            let item_id = state
+                .assistant_text
+                .item
+                .clone()
+                .unwrap_or_else(|| format!("acp_{tid}"));
+            state
+                .assistant_text
+                .filter_event(HarnessEvent::AssistantMessage {
+                    turn_id: tid.clone(),
+                    item_id,
+                    content: text.to_owned(),
+                })
+        } else {
+            None
         };
 
         // Validate `error` / `stopReason` BEFORE clearing `active_turn_id` / `pending_prompt`
@@ -793,10 +1015,14 @@ fn handle_acp_prompt_response(
         if state.active_turn_id.as_ref() == Some(&tid) {
             state.active_turn_id = None;
         }
-        event
+        state.assistant_text.reset();
+        (final_text_event, event)
     };
 
-    let _ = events_tx.send(event_to_emit);
+    if let Some(text_ev) = final_text_event {
+        let _ = events_tx.send(text_ev);
+    }
+    let _ = events_tx.send(completion_event);
     cancel_settled.notify_waiters();
 }
 
@@ -851,13 +1077,19 @@ fn spawn_acp_reader(
                     }
                 }
                 AcpInboundFrame::Notification { events, .. } => {
-                    for ev in events {
+                    for mut ev in events {
                         // Never finalize turns, clear `pending_prompt`, or wake cancel waiters on
                         // uncorrelated notifications; require matching JSON-RPC response `id`.
                         if matches!(ev, HarnessEvent::TurnCompleted { .. }) {
                             continue;
                         }
-                        let _ = events_tx.send(ev);
+                        let filtered = turn_state.lock().ok().and_then(|mut s| {
+                            s.tools.observe(&mut ev);
+                            s.assistant_text.filter_event(ev)
+                        });
+                        if let Some(emit) = filtered {
+                            let _ = events_tx.send(emit);
+                        }
                     }
                 }
             }
@@ -866,6 +1098,7 @@ fn spawn_acp_reader(
         let stranded = if let Ok(mut state) = turn_state.lock() {
             state.closed = true;
             state.pending_prompt = None;
+            state.assistant_text.reset();
             state.active_turn_id.take()
         } else {
             None
@@ -964,6 +1197,8 @@ impl HarnessSession for AcpSession {
             }
             state.active_turn_id = Some(req.turn_id.clone());
             state.pending_prompt = Some((id, req.turn_id.clone()));
+            state.assistant_text.reset();
+            state.tools = ToolCalls::default();
         }
         let Some(stdin) = guard.as_mut() else {
             if let Ok(mut state) = self.turn_state.lock()
@@ -1050,6 +1285,7 @@ impl HarnessSession for AcpSession {
                 state.closed = true;
                 state.active_turn_id = None;
                 state.pending_prompt = None;
+                state.assistant_text.reset();
                 true
             } else {
                 false
@@ -1061,15 +1297,32 @@ impl HarnessSession for AcpSession {
                 let mut stdin_guard = self.stdin.lock().await;
                 stdin_guard.take();
             }
-            {
+            let already_exited = {
                 let mut child = self.child.lock().await;
+                let exited = child.try_wait().ok().flatten().map(|s| s.code());
                 let _ = child.start_kill();
                 let _ = child.wait().await;
-            }
+                exited
+            };
+            let summary = if let Some(code) = already_exited {
+                Some(format_detached_pipe_holder_diagnostic(
+                    "acp",
+                    code,
+                    self.cancel_timeout,
+                ))
+            } else {
+                reason.or_else(|| {
+                    Some(format_detached_pipe_holder_diagnostic(
+                        "acp",
+                        None,
+                        self.cancel_timeout,
+                    ))
+                })
+            };
             let _ = self.events_tx.send(HarnessEvent::TurnCompleted {
                 turn_id: expected_turn_id.clone(),
                 status: TurnCompletionStatus::Interrupted,
-                summary: reason,
+                summary,
                 error_code: None,
                 quiet: false,
                 duration_ms: 0,

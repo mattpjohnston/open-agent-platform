@@ -1,8 +1,10 @@
 import type { PtyId, WorkspaceId } from "../generated/protocol";
 
 export const ACTIVE_PTY_STORAGE_KEY = "oap:v2:active-ptys:v1";
+export const PTY_DRAWER_SIZE_STORAGE_KEY = "oap:v2:pty-drawer-size:v1";
 
 export type PersistedPtyMap = Record<WorkspaceId, PtyId>;
+export type PtyDrawerSize = "compact" | "default" | "tall";
 
 export function readPersistedPtyMap(): PersistedPtyMap {
   if (typeof window === "undefined") {
@@ -29,9 +31,9 @@ export function readPersistedPtyMap(): PersistedPtyMap {
   }
 }
 
-export function writePersistedPtyMap(map: PersistedPtyMap): void {
+export function writePersistedPtyMap(map: PersistedPtyMap): boolean {
   if (typeof window === "undefined") {
-    return;
+    return false;
   }
   try {
     if (Object.keys(map).length === 0) {
@@ -39,8 +41,9 @@ export function writePersistedPtyMap(map: PersistedPtyMap): void {
     } else {
       window.localStorage.setItem(ACTIVE_PTY_STORAGE_KEY, JSON.stringify(map));
     }
+    return true;
   } catch {
-    // Ignore storage quota failures.
+    return false;
   }
 }
 
@@ -78,5 +81,32 @@ export function clearPersistedPtyById(ptyId: PtyId): void {
   }
   if (changed) {
     writePersistedPtyMap(map);
+  }
+}
+
+export function readPersistedPtySize(): PtyDrawerSize {
+  if (typeof window === "undefined") {
+    return "default";
+  }
+  try {
+    const raw = window.localStorage.getItem(PTY_DRAWER_SIZE_STORAGE_KEY);
+    if (raw === "compact" || raw === "default" || raw === "tall") {
+      return raw;
+    }
+  } catch {
+    // Ignore storage read failures.
+  }
+  return "default";
+}
+
+export function writePersistedPtySize(size: PtyDrawerSize): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  try {
+    window.localStorage.setItem(PTY_DRAWER_SIZE_STORAGE_KEY, size);
+    return true;
+  } catch {
+    return false;
   }
 }

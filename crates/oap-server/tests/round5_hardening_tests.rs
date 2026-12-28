@@ -559,6 +559,7 @@ async fn opus_m3_m4_m5_l1_git_commit_and_open_pr_block_binary_subdir_restarted_c
             message: "chore: add dump".to_owned(),
             stage_all: Some(true),
             paths: None,
+            expected_diff_sha256: None,
             push: Some(false),
         })
         .unwrap(),
@@ -636,6 +637,7 @@ async fn opus_m3_m4_m5_l1_git_commit_and_open_pr_block_binary_subdir_restarted_c
             message: "feat: clean follow-up".to_owned(),
             stage_all: Some(true),
             paths: None,
+            expected_diff_sha256: None,
             push: Some(true),
         })
         .unwrap(),
@@ -947,6 +949,7 @@ async fn round7_git_commit_push_blocks_canary_even_with_forged_remote_tracking_r
             message: "clean commit".to_owned(),
             stage_all: Some(false),
             paths: Some(vec!["clean.txt".to_owned()]),
+            expected_diff_sha256: None,
             push: Some(true),
         })
         .unwrap(),
@@ -1120,6 +1123,7 @@ async fn round9_git_commit_push_without_origin_blocks_local_origin_dir_hook() {
             message: "clean commit".to_owned(),
             stage_all: Some(false),
             paths: Some(vec!["change.txt".to_owned()]),
+            expected_diff_sha256: None,
             push: Some(true),
         })
         .unwrap(),

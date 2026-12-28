@@ -1,9 +1,14 @@
-import { createRoot, flush } from "solid-js";
+import { createMemo, createRoot, flush } from "solid-js";
 import { describe, expect, it } from "vitest";
 import type { ApprovalRequest, Project, Thread, Workspace } from "../src/generated/protocol";
 import {
+  MAX_COMMAND_OUTPUT_CHARS,
+  MAX_COMMAND_OUTPUT_ENTRIES,
+  MAX_COMMAND_OUTPUT_TURNS_PER_THREAD,
+  MAX_PTY_CHARS,
   THREAD_STATUS_PRECEDENCE,
   createCockpitStore,
+  detachString,
   resolveThreadListRowStatus,
   resolveThreadListSection,
   resolveThreadListStatus,
@@ -146,7 +151,7 @@ describe("ThreadListStatus 13-state precedence, settling, receding & section pla
   });
 
   it("applies shouldRecedeThreadListRow accurately across attention and busy states", () => {
-    for (const status of ["preparing", "working", "waiting", "ready", "approval"] as const) {
+    for (const status of ["preparing", "working", "waiting", "ready"] as const) {
       expect(
         shouldRecedeThreadListRow({
           rowStatus: status,
@@ -187,8 +192,9 @@ describe("ThreadListStatus 13-state precedence, settling, receding & section pla
       }),
     ).toBe(false);
 
-    // Interactive input/action/request/failed/limited/connection states stay high contrast.
+    // Interactive approval/input/action/request/failed/limited/connection states stay high contrast (P1-08).
     for (const status of [
+      "approval",
       "input",
       "action",
       "request",
@@ -500,7 +506,7 @@ describe("createCockpitStore fine-grained state, O(1) maps, and approval.resolve
         tone: "neutral",
         label: "Checkpoint skipped",
         body: "Non-Git workspace (no Git checkpoint created)",
-        meta: "trn_0",
+        detail: "trn_0",
       },
       {
         kind: "notice",
@@ -831,6 +837,438 @@ describe("createCockpitStore fine-grained state, O(1) maps, and approval.resolve
       2122, 2321, 2322, 2520, 2521, 2525,
     ]);
     expect(store.getThreadHistory("thr_1")?.oldestSeq).toBe(2122);
+
+    ctx.dispose();
+  });
+
+  it("resolves getThread reactively via state.threadsById when a thread arrives after selection (P1-12)", () => {
+    const ctx = createRoot((rootDispose) => {
+      const store = createCockpitStore();
+      const selected = createMemo(() => store.getThread("thr_late"));
+      return { store, selected, dispose: rootDispose };
+    });
+
+    // Before creation event arrives, memo tracks state.threadsById["thr_late"] -> undefined.
+    expect(ctx.selected()).toBeUndefined();
+
+    // Once thread.created arrives, memo reactively updates without needing a selection change!
+    ctx.store.applyEventBatch([
+      {
+        seq: 1,
+        event_log_id: "log_reactive",
+        event: {
+          kind: "thread.created",
+          thread: makeThread({ id: "thr_late", title: "Late Thread", status: "ready" }),
+        },
+      },
+    ]);
+    flush();
+
+    expect(ctx.selected()?.id).toBe("thr_late");
+    expect(ctx.selected()?.title).toBe("Late Thread");
+
+    // In-place array mutations (turn.started) stay reactive through state.threadsById too!
+    ctx.store.applyEventBatch([
+      {
+        seq: 2,
+        event_log_id: "log_reactive",
+        event: {
+          kind: "turn.started",
+          thread_id: "thr_late",
+          turn_id: "trn_1",
+          prompt: "hello",
+          delivery_mode: "steer",
+          interaction_mode: "plan",
+          harness: "claude",
+          started_at_ms: 3000,
+        },
+      },
+    ]);
+    flush();
+    expect(ctx.selected()?.status).toBe("working");
+    expect(ctx.selected()?.interaction_mode).toBe("plan");
+
+    ctx.dispose();
+  });
+
+  it("tracks per-thread notices, git receipts, diffError, and pending interaction mode (P0-06, P0-07, P1-13, P1-15)", () => {
+    const ctx = createRoot((rootDispose) => ({
+      store: createCockpitStore(),
+      dispose: rootDispose,
+    }));
+    const { store } = ctx;
+
+    store.applySnapshot({
+      type: "snapshot",
+      event_log_id: "log_n",
+      latest_seq: 1,
+      projects: [SAMPLE_PROJECT],
+      workspaces: [SAMPLE_WORKSPACE],
+      threads: [makeThread({ id: "thr_1", interaction_mode: "build" })],
+      approvals: [],
+    });
+
+    // Pending interaction mode overrides server value until echoed.
+    store.setPendingInteractionMode("thr_1", "plan");
+    flush();
+    expect(store.getEffectiveInteractionMode("thr_1")).toBe("plan");
+    store.applyEventBatch([
+      {
+        seq: 2,
+        event_log_id: "log_n",
+        event: {
+          kind: "thread.updated",
+          thread: makeThread({ id: "thr_1", interaction_mode: "plan" }),
+        },
+      },
+    ]);
+    flush();
+    expect(store.state.pendingInteractionMode["thr_1"]).toBeUndefined();
+    expect(store.getEffectiveInteractionMode("thr_1")).toBe("plan");
+
+    // Per-thread diffError and git receipts.
+    store.setDiffError("thr_1", "git diff failed");
+    flush();
+    expect(store.diffError("thr_1")).toBe("git diff failed");
+    store.setDiffError("thr_1", null);
+    flush();
+    expect(store.diffError("thr_1")).toBeNull();
+
+    store.applyEventBatch([
+      {
+        seq: 3,
+        event_log_id: "log_n",
+        event: {
+          kind: "git.committed",
+          thread_id: "thr_1",
+          workspace_id: "ws_1",
+          commit_sha: "abcdef1234567890",
+          branch: "feat/v2",
+          summary: "fix: safe staging",
+          committed_at_ms: 4000,
+        },
+      },
+    ]);
+    flush();
+    expect(store.threadNotice("thr_1")).toEqual({
+      kind: "info",
+      source: "git",
+      text: "Committed abcdef1 on feat/v2: fix: safe staging",
+    });
+
+    store.applyEventBatch([
+      {
+        seq: 4,
+        event_log_id: "log_n",
+        event: {
+          kind: "git.pr_opened",
+          thread_id: "thr_1",
+          workspace_id: "ws_1",
+          pr_number: 42,
+          pr_url: "https://github.com/org/repo/pull/42",
+          branch: "feat/v2",
+          base_branch: "main",
+          opened_at_ms: 5000,
+        },
+      },
+    ]);
+    flush();
+    expect(store.threadNotice("thr_1")).toEqual({
+      kind: "info",
+      source: "git",
+      text: "Opened PR #42 (feat/v2 -> main): https://github.com/org/repo/pull/42",
+    });
+
+    store.dismissThreadNotice("thr_1");
+    flush();
+    expect(store.threadNotice("thr_1")).toBeNull();
+
+    ctx.dispose();
+  });
+
+  it("suppresses unread completion dot on visibly selected thread and handles interrupted turns cleanly (P2-#2, P2-#8)", () => {
+    let visible = true;
+    const ctx = createRoot((rootDispose) => ({
+      store: createCockpitStore({ isDocumentVisible: () => visible }),
+      dispose: rootDispose,
+    }));
+    const { store } = ctx;
+
+    store.applySnapshot({
+      type: "snapshot",
+      event_log_id: "log_vis",
+      latest_seq: 1,
+      projects: [SAMPLE_PROJECT],
+      workspaces: [SAMPLE_WORKSPACE],
+      threads: [
+        makeThread({ id: "thr_selected", status: "working" }),
+        makeThread({ id: "thr_other", status: "working" }),
+      ],
+      approvals: [],
+    });
+    store.setSelectedThreadId("thr_selected");
+
+    // Selected + visible thread completes -> NO unread dot!
+    store.applyEventBatch([
+      {
+        seq: 2,
+        event_log_id: "log_vis",
+        event: {
+          kind: "turn.completed",
+          thread_id: "thr_selected",
+          turn_id: "trn_1",
+          status: "succeeded",
+          quiet: false,
+          duration_ms: 300,
+          completed_at_ms: 3000,
+        },
+      },
+    ]);
+    flush();
+    expect(store.getThread("thr_selected")?.has_unseen_completion).toBe(false);
+
+    // Background thread completes -> unread dot IS lit!
+    store.applyEventBatch([
+      {
+        seq: 3,
+        event_log_id: "log_vis",
+        event: {
+          kind: "turn.completed",
+          thread_id: "thr_other",
+          turn_id: "trn_2",
+          status: "succeeded",
+          quiet: false,
+          duration_ms: 300,
+          completed_at_ms: 3100,
+        },
+      },
+    ]);
+    flush();
+    expect(store.getThread("thr_other")?.has_unseen_completion).toBe(true);
+
+    // Hidden document completes on selected thread -> unread dot IS lit!
+    visible = false;
+    store.applyEventBatch([
+      {
+        seq: 4,
+        event_log_id: "log_vis",
+        event: {
+          kind: "turn.completed",
+          thread_id: "thr_selected",
+          turn_id: "trn_3",
+          status: "succeeded",
+          quiet: false,
+          duration_ms: 300,
+          completed_at_ms: 3200,
+        },
+      },
+    ]);
+    flush();
+    expect(store.getThread("thr_selected")?.has_unseen_completion).toBe(true);
+
+    // Interrupted turn on unselected thread does NOT light unread dot and emits an interruption notice (P2-#8).
+    store.markThreadVisited("thr_other", 3300);
+    store.applyEventBatch([
+      {
+        seq: 5,
+        event_log_id: "log_vis",
+        event: {
+          kind: "turn.completed",
+          thread_id: "thr_other",
+          turn_id: "trn_4",
+          status: "interrupted",
+          quiet: false,
+          duration_ms: 150,
+          completed_at_ms: 3400,
+        },
+      },
+    ]);
+    flush();
+    expect(store.getThread("thr_other")?.status).toBe("ready");
+    expect(store.getThread("thr_other")?.has_unseen_completion).toBe(false);
+    expect(store.threadNotice("thr_other")).toEqual({
+      kind: "info",
+      text: "Turn interrupted.",
+    });
+
+    ctx.dispose();
+  });
+
+  it("caps commandOutput per thread, globally via LRU, per stream, and detaches string slices (P1-22)", () => {
+    const ctx = createRoot((rootDispose) => ({
+      store: createCockpitStore(),
+      dispose: rootDispose,
+    }));
+    const { store } = ctx;
+
+    // Verify detachString preserves content cleanly including empty strings.
+    expect(detachString("")).toBe("");
+    const big = "x".repeat(20_000) + "needle";
+    expect(detachString(big.slice(20_000))).toBe("needle");
+
+    // Per-thread turn cap: emitting more than MAX_COMMAND_OUTPUT_TURNS_PER_THREAD evicts oldest turns.
+    for (let i = 0; i < MAX_COMMAND_OUTPUT_TURNS_PER_THREAD + 3; i += 1) {
+      store.appendCommandOutput({
+        type: "command_output",
+        thread_id: "thr_cap",
+        turn_id: `trn_${i}`,
+        stream: "stdout",
+        data: `line-${i}\n`,
+      });
+    }
+    flush();
+    const thrCapKeys = Object.keys(store.state.commandOutput).filter((k) =>
+      k.startsWith("thr_cap:"),
+    );
+    expect(thrCapKeys).toHaveLength(MAX_COMMAND_OUTPUT_TURNS_PER_THREAD);
+    expect(store.state.commandOutput["thr_cap:trn_0"]).toBeUndefined();
+    expect(
+      store.state.commandOutput[`thr_cap:trn_${MAX_COMMAND_OUTPUT_TURNS_PER_THREAD + 2}`]?.stdout,
+    ).toBe(`line-${MAX_COMMAND_OUTPUT_TURNS_PER_THREAD + 2}\n`);
+
+    // Global LRU cap across many threads.
+    for (let i = 0; i < MAX_COMMAND_OUTPUT_ENTRIES + 10; i += 1) {
+      store.appendCommandOutput({
+        type: "command_output",
+        thread_id: `thr_global_${i}`,
+        turn_id: "trn_1",
+        stream: "stderr",
+        data: `err-${i}`,
+      });
+    }
+    flush();
+    expect(Object.keys(store.state.commandOutput).length).toBeLessThanOrEqual(
+      MAX_COMMAND_OUTPUT_ENTRIES,
+    );
+
+    // Per-stream char cap retains tail cleanly.
+    const oversized = "a".repeat(MAX_COMMAND_OUTPUT_CHARS + 500) + "TAIL_END";
+    store.appendCommandOutput({
+      type: "command_output",
+      thread_id: "thr_big",
+      turn_id: "trn_big",
+      stream: "stdout",
+      data: oversized,
+    });
+    flush();
+    const bigBuf = store.state.commandOutput["thr_big:trn_big"]!;
+    expect(bigBuf.stdout.length).toBe(MAX_COMMAND_OUTPUT_CHARS);
+    expect(bigBuf.stdout.endsWith("TAIL_END")).toBe(true);
+
+    ctx.dispose();
+  });
+
+  it("tracks monotonic droppedChunks and hydrationGeneration on PtyBuffer across trimming and reattach (Opus P0-2, Astra P1-6)", () => {
+    const ctx = createRoot((rootDispose) => ({
+      store: createCockpitStore(),
+      dispose: rootDispose,
+    }));
+    const { store } = ctx;
+
+    store.initPtyBuffer("pty_mono", 0);
+    flush();
+    expect(store.state.ptyOutput["pty_mono"]?.droppedChunks).toBe(0);
+    expect(store.state.ptyOutput["pty_mono"]?.hydrationGeneration).toBe(0);
+
+    // Append 3 large chunks that exceed MAX_PTY_CHARS so the oldest chunk trims and increments droppedChunks.
+    const half = Math.ceil(MAX_PTY_CHARS / 2) + 100;
+    store.appendPtyOutput({
+      type: "pty_output",
+      pty_id: "pty_mono",
+      seq: 1,
+      data: "a".repeat(half),
+    });
+    store.appendPtyOutput({
+      type: "pty_output",
+      pty_id: "pty_mono",
+      seq: 2,
+      data: "b".repeat(half),
+    });
+    store.appendPtyOutput({
+      type: "pty_output",
+      pty_id: "pty_mono",
+      seq: 3,
+      data: "c".repeat(half),
+    });
+    flush();
+
+    const trimmedBuf = store.state.ptyOutput["pty_mono"]!;
+    expect(trimmedBuf.droppedChunks).toBe(2);
+    expect(trimmedBuf.chunks).toHaveLength(1);
+    expect(trimmedBuf.hydrationGeneration).toBe(0);
+
+    // Reattach/hydrate increments hydrationGeneration monotonically and resets droppedChunks to 0.
+    store.hydratePtyBuffer("pty_mono", "reattached scrollback\n", 10, false);
+    flush();
+    expect(store.state.ptyOutput["pty_mono"]?.hydrationGeneration).toBe(1);
+    expect(store.state.ptyOutput["pty_mono"]?.droppedChunks).toBe(0);
+
+    store.hydratePtyBuffer("pty_mono", "second reattach\n", 20, false);
+    flush();
+    expect(store.state.ptyOutput["pty_mono"]?.hydrationGeneration).toBe(2);
+    expect(store.state.ptyOutput["pty_mono"]?.droppedChunks).toBe(0);
+    // Only real scrollback counts as replay; a fresh shell hydrates empty (N14).
+    expect(store.state.ptyOutput["pty_mono"]?.replayChunkCount).toBe(1);
+    store.hydratePtyBuffer("pty_fresh", "", 0, false);
+    flush();
+    expect(store.state.ptyOutput["pty_fresh"]?.replayChunkCount).toBe(0);
+
+    ctx.dispose();
+  });
+
+  it("tracks per-approval busy and error state and clears them on approval.resolved (Opus P1-5)", () => {
+    const ctx = createRoot((rootDispose) => ({
+      store: createCockpitStore(),
+      dispose: rootDispose,
+    }));
+    const { store } = ctx;
+
+    store.applySnapshot({
+      type: "snapshot",
+      event_log_id: "log_apr",
+      latest_seq: 1,
+      projects: [SAMPLE_PROJECT],
+      workspaces: [SAMPLE_WORKSPACE],
+      threads: [makeThread({ id: "thr_1", status: "approval", has_pending_approval: true })],
+      approvals: [
+        {
+          id: "apr_busy",
+          thread_id: "thr_1",
+          kind: "command",
+          status: "pending",
+          title: "Run deploy",
+          summary: "Execute deploy",
+          created_at_ms: 1000,
+        },
+      ],
+    });
+    flush();
+
+    // Synchronous double-click guard works immediately even before flush().
+    store.setApprovalBusy("apr_busy", true);
+    expect(store.isApprovalBusy("apr_busy")).toBe(true);
+    store.setApprovalError("apr_busy", "Approval policy rejected");
+    flush();
+    expect(store.state.approvalBusyById["apr_busy"]).toBe(true);
+    expect(store.approvalError("apr_busy")).toBe("Approval policy rejected");
+
+    store.applyEventBatch([
+      {
+        seq: 2,
+        event_log_id: "log_apr",
+        event: {
+          kind: "approval.resolved",
+          approval_id: "apr_busy",
+          thread_id: "thr_1",
+          decision: "allow_once",
+          resolved_at_ms: 2000,
+        },
+      },
+    ]);
+    flush();
+
+    expect(store.isApprovalBusy("apr_busy")).toBe(false);
+    expect(store.approvalError("apr_busy")).toBeNull();
 
     ctx.dispose();
   });

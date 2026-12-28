@@ -2,6 +2,7 @@ import { createStore } from "solid-js";
 import type {
   ApprovalId,
   ApprovalRequest,
+  InteractionMode,
   Project,
   ProjectId,
   PtyErrorOp,
@@ -120,8 +121,8 @@ export interface ThreadRecedeInput {
 
 /**
  * Attention hygiene (`shouldRecedeThreadListRow`): busy or already-read rows intentionally
- * step back in visual contrast while selected, unread, woke, input, action, request,
- * unseen-failed, limited, and connection-degraded rows stay high contrast.
+ * step back in visual contrast while selected, unread, woke, pending-approval, input, action,
+ * request, unseen-failed, limited, and connection-degraded rows stay high contrast.
  */
 export function shouldRecedeThreadListRow(input: ThreadRecedeInput): boolean {
   if (input.isSelected || input.hasUnseenCompletion || input.hasUnseenFailure || input.woke) {
@@ -131,8 +132,7 @@ export function shouldRecedeThreadListRow(input: ThreadRecedeInput): boolean {
     input.rowStatus === "preparing" ||
     input.rowStatus === "working" ||
     input.rowStatus === "waiting" ||
-    input.rowStatus === "ready" ||
-    input.rowStatus === "approval"
+    input.rowStatus === "ready"
   );
 }
 
@@ -219,6 +219,10 @@ export interface PtyBuffer {
   ptyId: PtyId;
   chunks: string[];
   totalChars: number;
+  droppedChunks: number;
+  /** How many of the first chunks are replayed scrollback rather than live output. */
+  replayChunkCount?: number;
+  hydrationGeneration: number;
   lastSeq: number;
   closed: boolean;
   exitCode?: number;
@@ -248,14 +252,50 @@ export interface CommandOutputBuffer {
   stderr: string;
 }
 
+export type ThreadNoticeKind = "info" | "warn" | "error";
+
+export interface ThreadNotice {
+  readonly kind: ThreadNoticeKind;
+  readonly text: string;
+  /** Set on commit and pull request notices so they can be shown beside the git controls. */
+  readonly source?: "git";
+}
+
+export interface ThreadVisitSnapshot {
+  readonly last_visited_at_ms?: number;
+  readonly has_unseen_completion: boolean;
+  readonly has_unseen_failure: boolean;
+  readonly woke: boolean;
+}
+
+export interface ThreadSnoozeSnapshot {
+  readonly snoozed: boolean;
+  readonly snoozed_until_ms?: number;
+  readonly woke: boolean;
+}
+
+export interface CockpitStoreOptions {
+  readonly isDocumentVisible?: () => boolean;
+}
+
 export interface CockpitStoreState {
   projects: Project[];
   workspaces: Workspace[];
   threads: Thread[];
   approvals: ApprovalRequest[];
+  projectsById: Record<ProjectId, Project | undefined>;
+  workspacesById: Record<WorkspaceId, Workspace | undefined>;
+  threadsById: Record<ThreadId, Thread | undefined>;
+  approvalsById: Record<ApprovalId, ApprovalRequest | undefined>;
   events: Record<ThreadId, SequencedEvent[]>;
   threadHistory: Record<ThreadId, ThreadHistoryMeta>;
   threadDiffVersion: Record<ThreadId, number>;
+  diffErrors: Record<ThreadId, string | undefined>;
+  threadNotices: Record<ThreadId, ThreadNotice | undefined>;
+  pendingInteractionMode: Record<ThreadId, InteractionMode | undefined>;
+  approvalBusyById: Record<ApprovalId, boolean | undefined>;
+  approvalErrorById: Record<ApprovalId, string | undefined>;
+  selectedThreadId: ThreadId | null;
   ptyOutput: Record<PtyId, PtyBuffer>;
   commandOutput: Record<string, CommandOutputBuffer>;
   connectionState: ConnectionState;
@@ -265,14 +305,29 @@ export interface CockpitStoreState {
   snapshotVersion: number;
 }
 
-const MAX_PTY_CHARS = 256_000;
-const MAX_COMMAND_OUTPUT_CHARS = 128_000;
+export const MAX_PTY_CHARS = 256_000;
+export const MAX_COMMAND_OUTPUT_CHARS = 128_000;
+export const MAX_COMMAND_OUTPUT_TURNS_PER_THREAD = 8;
+export const MAX_COMMAND_OUTPUT_ENTRIES = 32;
+
+/**
+ * Produces a flat string copy so long-term retained substrings do not pin large V8
+ * `SlicedString` parent buffers in memory (Pi G-14 / P1-22).
+ */
+export function detachString(value: string): string {
+  if (value.length === 0) {
+    return "";
+  }
+  const copy = (" " + value).slice(1);
+  void copy.charCodeAt(0);
+  return copy;
+}
 
 function trimTail(text: string, limit: number): string {
   if (text.length <= limit) {
     return text;
   }
-  return text.slice(text.length - limit);
+  return detachString(text.slice(text.length - limit));
 }
 
 function commandOutputKey(threadId: ThreadId, turnId: TurnId): string {
@@ -333,6 +388,21 @@ export interface CockpitStore {
   bumpThreadHistoryGeneration(id: ThreadId): number;
   getThreadDiffVersion(id: ThreadId): number;
   getPendingApprovalsForThread(id: ThreadId): ApprovalRequest[];
+  upsertProject(project: Project): void;
+  upsertWorkspace(workspace: Workspace): void;
+  upsertThread(thread: Thread): void;
+  setSelectedThreadId(threadId: ThreadId | null): void;
+  diffError(threadId: ThreadId): string | null;
+  setDiffError(threadId: ThreadId, error: string | null): void;
+  threadNotice(threadId: ThreadId): ThreadNotice | null;
+  setThreadNotice(threadId: ThreadId, notice: ThreadNotice | null): void;
+  dismissThreadNotice(threadId: ThreadId): void;
+  setPendingInteractionMode(threadId: ThreadId, mode: InteractionMode | null): void;
+  getEffectiveInteractionMode(threadId: ThreadId): InteractionMode;
+  isApprovalBusy(approvalId: ApprovalId): boolean;
+  setApprovalBusy(approvalId: ApprovalId, busy: boolean): void;
+  approvalError(approvalId: ApprovalId): string | null;
+  setApprovalError(approvalId: ApprovalId, error: string | null): void;
   setConnectionState(next: ConnectionState): void;
   applySnapshot(frame: SnapshotFrame): void;
   applyEventBatch(events: readonly SequencedEvent[]): void;
@@ -357,18 +427,34 @@ export interface CockpitStore {
   clearPtyOutput(ptyId: PtyId): void;
   appendCommandOutput(frame: CommandOutputFrame): void;
   markThreadVisited(threadId: ThreadId, visitedAtMs: number): void;
+  restoreThreadVisitState(threadId: ThreadId, prev: ThreadVisitSnapshot): void;
   wakeSnoozedThreads(threadIds: readonly ThreadId[]): void;
+  restoreThreadSnoozeState(threadId: ThreadId, prev: ThreadSnoozeSnapshot): void;
 }
 
-export function createCockpitStore(): CockpitStore {
+export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore {
+  const isDocumentVisible =
+    options?.isDocumentVisible ??
+    (() => typeof document === "undefined" || document.visibilityState === "visible");
+
   const [state, setState] = createStore<CockpitStoreState>({
     projects: [],
     workspaces: [],
     threads: [],
     approvals: [],
+    projectsById: {},
+    workspacesById: {},
+    threadsById: {},
+    approvalsById: {},
     events: {},
     threadHistory: {},
     threadDiffVersion: {},
+    diffErrors: {},
+    threadNotices: {},
+    pendingInteractionMode: {},
+    approvalBusyById: {},
+    approvalErrorById: {},
+    selectedThreadId: null,
     ptyOutput: {},
     commandOutput: {},
     connectionState: "disconnected",
@@ -378,7 +464,7 @@ export function createCockpitStore(): CockpitStore {
     snapshotVersion: 0,
   });
 
-  // O(1) sidecar indexes kept strictly synchronized with store arrays.
+  // O(1) sidecar indexes kept strictly synchronized with store arrays and reactive `*ById` maps.
   const projectIndex = new Map<ProjectId, number>();
   const workspaceIndex = new Map<WorkspaceId, number>();
   const threadIndex = new Map<ThreadId, number>();
@@ -386,6 +472,12 @@ export function createCockpitStore(): CockpitStore {
   const eventSeqIndex = new Map<ThreadId, Map<number, number>>();
   const snapshotCutoffSeq = new Map<ThreadId, number>();
   const historyGenerationByThread = new Map<ThreadId, number>();
+  // Synchronous mirrors for same-tick imperative reads before Solid 2.0 microtask flush (P0-07, P1-5).
+  const pendingInteractionModeMap = new Map<ThreadId, InteractionMode>();
+  const approvalBusySet = new Set<ApprovalId>();
+  const ptyHydrationGen = new Map<PtyId, number>();
+  // Insertion-ordered LRU map (key -> threadId) bounding ephemeral command output memory (P1-22).
+  const commandOutputLru = new Map<string, ThreadId>();
   let nextHistoryGeneration = 0;
   let historyGenerationFloor = 0;
   let ptyErrorSeq = 0;
@@ -414,44 +506,63 @@ export function createCockpitStore(): CockpitStore {
     draft.approvals.forEach((a, i) => approvalIndex.set(a.id, i));
   };
 
+  const cloneThread = (thread: Thread): Thread => ({
+    ...thread,
+    queue: thread.queue.map((q) => ({ ...q })),
+  });
+
   const upsertProject = (draft: CockpitStoreState, project: Project): void => {
-    const idx = projectIndex.get(project.id);
+    const copy = { ...project };
+    const idx = projectIndex.get(copy.id);
     if (idx !== undefined) {
-      draft.projects[idx] = project;
+      draft.projects[idx] = copy;
     } else {
-      projectIndex.set(project.id, draft.projects.length);
-      draft.projects.push(project);
+      projectIndex.set(copy.id, draft.projects.length);
+      draft.projects.push(copy);
     }
+    draft.projectsById[copy.id] = copy;
   };
 
   const upsertWorkspace = (draft: CockpitStoreState, workspace: Workspace): void => {
-    const idx = workspaceIndex.get(workspace.id);
+    const copy = { ...workspace };
+    const idx = workspaceIndex.get(copy.id);
     if (idx !== undefined) {
-      draft.workspaces[idx] = workspace;
+      draft.workspaces[idx] = copy;
     } else {
-      workspaceIndex.set(workspace.id, draft.workspaces.length);
-      draft.workspaces.push(workspace);
+      workspaceIndex.set(copy.id, draft.workspaces.length);
+      draft.workspaces.push(copy);
     }
+    draft.workspacesById[copy.id] = copy;
   };
 
   const upsertThread = (draft: CockpitStoreState, thread: Thread): void => {
-    const idx = threadIndex.get(thread.id);
+    const copy = cloneThread(thread);
+    const idx = threadIndex.get(copy.id);
     if (idx !== undefined) {
-      draft.threads[idx] = thread;
+      draft.threads[idx] = copy;
     } else {
-      threadIndex.set(thread.id, draft.threads.length);
-      draft.threads.push(thread);
+      threadIndex.set(copy.id, draft.threads.length);
+      draft.threads.push(copy);
+    }
+    draft.threadsById[copy.id] = copy;
+    if (draft.pendingInteractionMode[copy.id] === copy.interaction_mode) {
+      delete draft.pendingInteractionMode[copy.id];
+    }
+    if (pendingInteractionModeMap.get(copy.id) === copy.interaction_mode) {
+      pendingInteractionModeMap.delete(copy.id);
     }
   };
 
   const upsertApproval = (draft: CockpitStoreState, approval: ApprovalRequest): void => {
-    const idx = approvalIndex.get(approval.id);
+    const copy = { ...approval };
+    const idx = approvalIndex.get(copy.id);
     if (idx !== undefined) {
-      draft.approvals[idx] = approval;
+      draft.approvals[idx] = copy;
     } else {
-      approvalIndex.set(approval.id, draft.approvals.length);
-      draft.approvals.push(approval);
+      approvalIndex.set(copy.id, draft.approvals.length);
+      draft.approvals.push(copy);
     }
+    draft.approvalsById[copy.id] = copy;
   };
 
   const recomputeThreadApprovalState = (draft: CockpitStoreState, threadId: ThreadId): void => {
@@ -533,6 +644,12 @@ export function createCockpitStore(): CockpitStore {
           const thread = draft.threads[idx];
           thread.latest_turn_id = ev.turn_id;
           thread.interaction_mode = ev.interaction_mode;
+          if (draft.pendingInteractionMode[ev.thread_id] === ev.interaction_mode) {
+            delete draft.pendingInteractionMode[ev.thread_id];
+          }
+          if (pendingInteractionModeMap.get(ev.thread_id) === ev.interaction_mode) {
+            pendingInteractionModeMap.delete(ev.thread_id);
+          }
           thread.turn_count += 1;
           thread.settled = false;
           thread.status = thread.has_pending_approval ? "approval" : "working";
@@ -579,7 +696,7 @@ export function createCockpitStore(): CockpitStore {
           thread.latest_turn_quiet = ev.quiet;
           thread.last_completed_at_ms = ev.completed_at_ms;
           thread.updated_at_ms = ev.completed_at_ms;
-          if (ev.status === "failed") {
+          if (ev.status === "failed" || ev.status === "blocked") {
             thread.status = thread.has_pending_approval ? "approval" : "failed";
             thread.last_failure_at_ms = ev.completed_at_ms;
             thread.has_unseen_failure = true;
@@ -588,9 +705,17 @@ export function createCockpitStore(): CockpitStore {
             thread.woke = true;
           } else if (ev.status === "limited") {
             thread.status = thread.has_pending_approval ? "approval" : "limited";
+          } else if (ev.status === "interrupted") {
+            // Interrupted turns settle to ready without lighting the unread completion dot (P2-#8).
+            thread.status = thread.has_pending_approval ? "approval" : "ready";
+            draft.threadNotices[ev.thread_id] = {
+              kind: "info",
+              text: ev.summary?.trim() || "Turn interrupted.",
+            };
           } else {
             thread.status = thread.has_pending_approval ? "approval" : "ready";
-            if (!ev.quiet) {
+            const viewingThread = draft.selectedThreadId === ev.thread_id && isDocumentVisible();
+            if (!ev.quiet && !viewingThread) {
               thread.has_unseen_completion = true;
             }
           }
@@ -618,6 +743,9 @@ export function createCockpitStore(): CockpitStore {
           approval.feedback = ev.feedback;
           approval.resolved_at_ms = ev.resolved_at_ms;
         }
+        approvalBusySet.delete(ev.approval_id);
+        delete draft.approvalBusyById[ev.approval_id];
+        delete draft.approvalErrorById[ev.approval_id];
         recomputeThreadApprovalState(draft, ev.thread_id);
         break;
       }
@@ -650,6 +778,24 @@ export function createCockpitStore(): CockpitStore {
       case "git.committed":
         if (ev.thread_id) {
           bumpThreadDiffVersion(draft, ev.thread_id);
+          const shortSha = ev.commit_sha.slice(0, 7);
+          const summary = ev.summary.trim();
+          draft.threadNotices[ev.thread_id] = {
+            kind: "info",
+            source: "git",
+            text: summary
+              ? `Committed ${shortSha} on ${ev.branch}: ${summary}`
+              : `Committed ${shortSha} on ${ev.branch}`,
+          };
+        }
+        break;
+      case "git.pr_opened":
+        if (ev.thread_id) {
+          draft.threadNotices[ev.thread_id] = {
+            kind: "info",
+            source: "git",
+            text: `Opened PR #${ev.pr_number} (${ev.branch} -> ${ev.base_branch}): ${ev.pr_url}`,
+          };
         }
         break;
       case "turn.delta":
@@ -659,7 +805,6 @@ export function createCockpitStore(): CockpitStore {
       case "context_edit.appended":
       case "security.redacted":
       case "security.blocked":
-      case "git.pr_opened":
         break;
       default: {
         const _exhaustive: never = ev;
@@ -684,23 +829,19 @@ export function createCockpitStore(): CockpitStore {
     },
 
     getProject(id) {
-      const idx = projectIndex.get(id);
-      return idx !== undefined ? state.projects[idx] : undefined;
+      return state.projectsById[id];
     },
 
     getWorkspace(id) {
-      const idx = workspaceIndex.get(id);
-      return idx !== undefined ? state.workspaces[idx] : undefined;
+      return state.workspacesById[id];
     },
 
     getThread(id) {
-      const idx = threadIndex.get(id);
-      return idx !== undefined ? state.threads[idx] : undefined;
+      return state.threadsById[id];
     },
 
     getApproval(id) {
-      const idx = approvalIndex.get(id);
-      return idx !== undefined ? state.approvals[idx] : undefined;
+      return state.approvalsById[id];
     },
 
     getThreadEvents(id) {
@@ -727,6 +868,125 @@ export function createCockpitStore(): CockpitStore {
       return state.approvals.filter((a) => a.thread_id === id && a.status === "pending");
     },
 
+    upsertProject(project) {
+      setState((draft) => {
+        upsertProject(draft, project);
+      });
+    },
+
+    upsertWorkspace(workspace) {
+      setState((draft) => {
+        upsertWorkspace(draft, workspace);
+      });
+    },
+
+    upsertThread(thread) {
+      setState((draft) => {
+        upsertThread(draft, thread);
+      });
+    },
+
+    setSelectedThreadId(threadId) {
+      setState((draft) => {
+        draft.selectedThreadId = threadId;
+      });
+    },
+
+    diffError(threadId) {
+      return state.diffErrors[threadId] ?? null;
+    },
+
+    setDiffError(threadId, error) {
+      setState((draft) => {
+        if (error === null) {
+          delete draft.diffErrors[threadId];
+        } else {
+          draft.diffErrors[threadId] = error;
+        }
+      });
+    },
+
+    threadNotice(threadId) {
+      return state.threadNotices[threadId] ?? null;
+    },
+
+    setThreadNotice(threadId, notice) {
+      setState((draft) => {
+        if (notice === null) {
+          delete draft.threadNotices[threadId];
+        } else {
+          draft.threadNotices[threadId] = notice;
+        }
+      });
+    },
+
+    dismissThreadNotice(threadId) {
+      setState((draft) => {
+        delete draft.threadNotices[threadId];
+      });
+    },
+
+    setPendingInteractionMode(threadId, mode) {
+      if (mode === null) {
+        pendingInteractionModeMap.delete(threadId);
+      } else {
+        pendingInteractionModeMap.set(threadId, mode);
+      }
+      setState((draft) => {
+        if (mode === null) {
+          delete draft.pendingInteractionMode[threadId];
+        } else {
+          draft.pendingInteractionMode[threadId] = mode;
+        }
+      });
+    },
+
+    getEffectiveInteractionMode(threadId) {
+      // Read reactive store slots for Solid tracking while checking the synchronous mirror so
+      // rapid same-tick Build -> Plan + Enter never observes a pre-flush stale mode (P0-07).
+      const reactivePending = state.pendingInteractionMode[threadId];
+      const reactiveThreadMode = state.threadsById[threadId]?.interaction_mode;
+      const syncPending = pendingInteractionModeMap.get(threadId);
+      if (syncPending !== undefined) {
+        return syncPending;
+      }
+      return reactivePending ?? reactiveThreadMode ?? "build";
+    },
+
+    isApprovalBusy(approvalId) {
+      const reactiveBusy = Boolean(state.approvalBusyById[approvalId]);
+      return approvalBusySet.has(approvalId) || reactiveBusy;
+    },
+
+    setApprovalBusy(approvalId, busy) {
+      if (busy) {
+        approvalBusySet.add(approvalId);
+      } else {
+        approvalBusySet.delete(approvalId);
+      }
+      setState((draft) => {
+        if (busy) {
+          draft.approvalBusyById[approvalId] = true;
+        } else {
+          delete draft.approvalBusyById[approvalId];
+        }
+      });
+    },
+
+    approvalError(approvalId) {
+      return state.approvalErrorById[approvalId] ?? null;
+    },
+
+    setApprovalError(approvalId, error) {
+      setState((draft) => {
+        if (error === null) {
+          delete draft.approvalErrorById[approvalId];
+        } else {
+          draft.approvalErrorById[approvalId] = error;
+        }
+      });
+    },
+
     setConnectionState(next) {
       setState((draft) => {
         draft.connectionState = next;
@@ -742,20 +1002,66 @@ export function createCockpitStore(): CockpitStore {
         draft.eventLogId = frame.event_log_id;
         draft.latestSeq = frame.latest_seq;
         draft.snapshotVersion += 1;
-        draft.projects = frame.projects.map((p) => ({ ...p }));
-        draft.workspaces = frame.workspaces.map((w) => ({ ...w }));
-        draft.threads = frame.threads.map((t) => ({ ...t, queue: t.queue.map((q) => ({ ...q })) }));
-        draft.approvals = frame.approvals.map((a) => ({ ...a }));
+
+        const nextProjectsById: Record<ProjectId, Project | undefined> = {};
+        draft.projects = frame.projects.map((p) => {
+          const copy = { ...p };
+          nextProjectsById[copy.id] = copy;
+          return copy;
+        });
+        draft.projectsById = nextProjectsById;
+
+        const nextWorkspacesById: Record<WorkspaceId, Workspace | undefined> = {};
+        draft.workspaces = frame.workspaces.map((w) => {
+          const copy = { ...w };
+          nextWorkspacesById[copy.id] = copy;
+          return copy;
+        });
+        draft.workspacesById = nextWorkspacesById;
+
+        const nextThreadsById: Record<ThreadId, Thread | undefined> = {};
+        draft.threads = frame.threads.map((t) => {
+          const copy = cloneThread(t);
+          nextThreadsById[copy.id] = copy;
+          return copy;
+        });
+        draft.threadsById = nextThreadsById;
+
+        const nextApprovalsById: Record<ApprovalId, ApprovalRequest | undefined> = {};
+        draft.approvals = frame.approvals.map((a) => {
+          const copy = { ...a };
+          nextApprovalsById[copy.id] = copy;
+          return copy;
+        });
+        draft.approvalsById = nextApprovalsById;
+
         if (epochChanged) {
           draft.events = {};
           draft.threadHistory = {};
           draft.threadDiffVersion = {};
+          draft.diffErrors = {};
+          draft.threadNotices = {};
+          draft.pendingInteractionMode = {};
+          draft.approvalBusyById = {};
+          draft.approvalErrorById = {};
+          draft.commandOutput = {};
+          pendingInteractionModeMap.clear();
+          approvalBusySet.clear();
+          commandOutputLru.clear();
           eventSeqIndex.clear();
           snapshotCutoffSeq.clear();
           nextHistoryGeneration += 1;
           historyGenerationFloor = nextHistoryGeneration;
           historyGenerationByThread.clear();
         } else {
+          for (const t of draft.threads) {
+            if (draft.pendingInteractionMode[t.id] === t.interaction_mode) {
+              delete draft.pendingInteractionMode[t.id];
+            }
+            if (pendingInteractionModeMap.get(t.id) === t.interaction_mode) {
+              pendingInteractionModeMap.delete(t.id);
+            }
+          }
           // Record each cached thread's highest pre-snapshot sequence so same-epoch tail hydration
           // can detect and replace non-overlapping pre-gap history cleanly (even if newer live
           // events arrive before the tail page resolves).
@@ -904,6 +1210,8 @@ export function createCockpitStore(): CockpitStore {
             ptyId,
             chunks: [],
             totalChars: 0,
+            droppedChunks: 0,
+            hydrationGeneration: ptyHydrationGen.get(ptyId) ?? 0,
             lastSeq: scrollbackSeq,
             closed: false,
           };
@@ -924,6 +1232,8 @@ export function createCockpitStore(): CockpitStore {
             ptyId: frame.pty_id,
             chunks: [],
             totalChars: 0,
+            droppedChunks: 0,
+            hydrationGeneration: ptyHydrationGen.get(frame.pty_id) ?? 0,
             lastSeq: 0,
             closed: false,
           };
@@ -935,12 +1245,17 @@ export function createCockpitStore(): CockpitStore {
         }
         buf.lastSeq = frame.seq;
         if (frame.data.length > 0) {
-          buf.chunks.push(frame.data);
-          buf.totalChars += frame.data.length;
+          const chunk =
+            frame.data.length > MAX_PTY_CHARS
+              ? trimTail(frame.data, MAX_PTY_CHARS)
+              : detachString(frame.data);
+          buf.chunks.push(chunk);
+          buf.totalChars += chunk.length;
           while (buf.totalChars > MAX_PTY_CHARS && buf.chunks.length > 1) {
             const removed = buf.chunks.shift();
-            if (removed) {
+            if (removed !== undefined) {
               buf.totalChars -= removed.length;
+              buf.droppedChunks += 1;
             }
           }
         }
@@ -955,11 +1270,19 @@ export function createCockpitStore(): CockpitStore {
 
     hydratePtyBuffer(ptyId, scrollback, scrollbackSeq, closed, exitCode) {
       setState((draft) => {
-        const trimmed = trimTail(scrollback, MAX_PTY_CHARS);
+        const nextGen = (ptyHydrationGen.get(ptyId) ?? 0) + 1;
+        ptyHydrationGen.set(ptyId, nextGen);
+        const trimmed =
+          scrollback.length > MAX_PTY_CHARS
+            ? trimTail(scrollback, MAX_PTY_CHARS)
+            : detachString(scrollback);
         draft.ptyOutput[ptyId] = {
           ptyId,
           chunks: trimmed.length > 0 ? [trimmed] : [],
           totalChars: trimmed.length,
+          droppedChunks: 0,
+          replayChunkCount: trimmed.length > 0 ? 1 : 0,
+          hydrationGeneration: nextGen,
           lastSeq: scrollbackSeq,
           closed,
           exitCode,
@@ -976,6 +1299,8 @@ export function createCockpitStore(): CockpitStore {
             ptyId: frame.pty_id,
             chunks: [],
             totalChars: 0,
+            droppedChunks: 0,
+            hydrationGeneration: ptyHydrationGen.get(frame.pty_id) ?? 0,
             lastSeq: 0,
             closed: false,
           };
@@ -1011,6 +1336,20 @@ export function createCockpitStore(): CockpitStore {
       setState((draft) => {
         let buf = draft.commandOutput[key];
         if (!buf) {
+          // Enforce per-thread turn cap (P1-22).
+          const threadKeys: string[] = [];
+          for (const [existingKey, existingTid] of commandOutputLru.entries()) {
+            if (existingTid === frame.thread_id) {
+              threadKeys.push(existingKey);
+            }
+          }
+          while (threadKeys.length >= MAX_COMMAND_OUTPUT_TURNS_PER_THREAD) {
+            const oldestForThread = threadKeys.shift();
+            if (oldestForThread) {
+              commandOutputLru.delete(oldestForThread);
+              delete draft.commandOutput[oldestForThread];
+            }
+          }
           buf = {
             threadId: frame.thread_id,
             turnId: frame.turn_id,
@@ -1019,10 +1358,27 @@ export function createCockpitStore(): CockpitStore {
           };
           draft.commandOutput[key] = buf;
         }
+        commandOutputLru.delete(key);
+        commandOutputLru.set(key, frame.thread_id);
+
+        // Enforce global LRU cap across all threads (P1-22).
+        while (commandOutputLru.size > MAX_COMMAND_OUTPUT_ENTRIES) {
+          const oldestKey = commandOutputLru.keys().next().value;
+          if (oldestKey === undefined) {
+            break;
+          }
+          commandOutputLru.delete(oldestKey);
+          delete draft.commandOutput[oldestKey];
+        }
+
+        const chunk =
+          frame.data.length > MAX_COMMAND_OUTPUT_CHARS
+            ? trimTail(frame.data, MAX_COMMAND_OUTPUT_CHARS)
+            : detachString(frame.data);
         if (frame.stream === "stderr") {
-          buf.stderr = trimTail(buf.stderr + frame.data, MAX_COMMAND_OUTPUT_CHARS);
+          buf.stderr = trimTail(buf.stderr + chunk, MAX_COMMAND_OUTPUT_CHARS);
         } else {
-          buf.stdout = trimTail(buf.stdout + frame.data, MAX_COMMAND_OUTPUT_CHARS);
+          buf.stdout = trimTail(buf.stdout + chunk, MAX_COMMAND_OUTPUT_CHARS);
         }
       });
     },
@@ -1038,6 +1394,20 @@ export function createCockpitStore(): CockpitStore {
         thread.has_unseen_completion = false;
         thread.has_unseen_failure = false;
         thread.woke = false;
+      });
+    },
+
+    restoreThreadVisitState(threadId, prev) {
+      const idx = threadIndex.get(threadId);
+      if (idx === undefined) {
+        return;
+      }
+      setState((draft) => {
+        const thread = draft.threads[idx];
+        thread.last_visited_at_ms = prev.last_visited_at_ms;
+        thread.has_unseen_completion = prev.has_unseen_completion;
+        thread.has_unseen_failure = prev.has_unseen_failure;
+        thread.woke = prev.woke;
       });
     },
 
@@ -1067,6 +1437,27 @@ export function createCockpitStore(): CockpitStore {
             groupId: thread.group_id,
           });
         }
+      });
+    },
+
+    restoreThreadSnoozeState(threadId, prev) {
+      const idx = threadIndex.get(threadId);
+      if (idx === undefined) {
+        return;
+      }
+      setState((draft) => {
+        const thread = draft.threads[idx];
+        thread.snoozed = prev.snoozed;
+        thread.snoozed_until_ms = prev.snoozed_until_ms;
+        thread.woke = prev.woke;
+        thread.section = resolveThreadListSection({
+          archived: thread.archived,
+          snoozed: thread.snoozed,
+          settled: thread.settled,
+          pinned: thread.pinned,
+          status: thread.status,
+          groupId: thread.group_id,
+        });
       });
     },
   };

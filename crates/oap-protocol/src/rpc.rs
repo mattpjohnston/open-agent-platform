@@ -1,6 +1,6 @@
-//! All 21 Phase 1 RPC method definitions, request parameter structs, and response structs.
+//! All 24 Phase 1 RPC method definitions, request parameter structs, and response structs.
 //!
-//! All 14 mutating RPCs require a validated [`CommandId`] for durable server-side idempotency.
+//! All 16 mutating RPCs require a validated [`CommandId`] for durable server-side idempotency.
 
 use oap_domain::{
     ActivityVerbosity, ApprovalDecision, ApprovalId, ApprovalRequest, CommandId, DeliveryMode,
@@ -13,7 +13,7 @@ use ts_rs::TS;
 
 use crate::frames::HealthStatus;
 
-/// Complete Phase 1 RPC method catalog (21 methods: 7 read-only, 14 mutating).
+/// Complete Phase 1 RPC method catalog (24 methods: 8 read-only, 16 mutating).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 pub enum RpcMethod {
     /// Read-only server health and event log epoch.
@@ -55,6 +55,15 @@ pub enum RpcMethod {
     /// Mutating: retry post-turn checkpoint capture for a turn in `CheckpointFailed` state.
     #[serde(rename = "thread.retry_checkpoint")]
     ThreadRetryCheckpoint,
+    /// Mutating: fork an existing thread into a new child thread (`parent_thread_id`).
+    #[serde(rename = "thread.fork")]
+    ThreadFork,
+    /// Mutating: revert a thread to a target turn (chat-only or restoring checkpoint files).
+    #[serde(rename = "thread.revert")]
+    ThreadRevert,
+    /// Read-only: export a thread transcript as secret-scrubbed Markdown or JSON.
+    #[serde(rename = "thread.export")]
+    ThreadExport,
     /// Mutating: resolve a pending approval request across all clients.
     #[serde(rename = "approval.resolve")]
     ApprovalResolve,
@@ -82,8 +91,8 @@ pub enum RpcMethod {
 }
 
 impl RpcMethod {
-    /// All 21 Phase 1 RPC methods in canonical catalog order.
-    pub const ALL: [Self; 21] = [
+    /// All 24 Phase 1 RPC methods in canonical catalog order.
+    pub const ALL: [Self; 24] = [
         Self::SystemHealth,
         Self::ProjectRegister,
         Self::ProjectList,
@@ -97,6 +106,9 @@ impl RpcMethod {
         Self::ThreadInterrupt,
         Self::ThreadSetTriage,
         Self::ThreadRetryCheckpoint,
+        Self::ThreadFork,
+        Self::ThreadRevert,
+        Self::ThreadExport,
         Self::ApprovalResolve,
         Self::PtyOpen,
         Self::PtyClose,
@@ -107,8 +119,8 @@ impl RpcMethod {
         Self::GitOpenPr,
     ];
 
-    /// All 14 mutating RPC methods requiring `command_id` and forbidden from auto-replay.
-    pub const MUTATING: [Self; 14] = [
+    /// All 16 mutating RPC methods requiring `command_id` and forbidden from auto-replay.
+    pub const MUTATING: [Self; 16] = [
         Self::ProjectRegister,
         Self::WorkspaceCreate,
         Self::ThreadCreate,
@@ -118,6 +130,8 @@ impl RpcMethod {
         Self::ThreadInterrupt,
         Self::ThreadSetTriage,
         Self::ThreadRetryCheckpoint,
+        Self::ThreadFork,
+        Self::ThreadRevert,
         Self::ApprovalResolve,
         Self::PtyOpen,
         Self::PtyClose,
@@ -141,6 +155,9 @@ impl RpcMethod {
             Self::ThreadInterrupt => "thread.interrupt",
             Self::ThreadSetTriage => "thread.set_triage",
             Self::ThreadRetryCheckpoint => "thread.retry_checkpoint",
+            Self::ThreadFork => "thread.fork",
+            Self::ThreadRevert => "thread.revert",
+            Self::ThreadExport => "thread.export",
             Self::ApprovalResolve => "approval.resolve",
             Self::PtyOpen => "pty.open",
             Self::PtyClose => "pty.close",
@@ -152,7 +169,7 @@ impl RpcMethod {
         }
     }
 
-    /// Returns `true` for the 14 mutating RPC methods requiring `command_id`.
+    /// Returns `true` for the 16 mutating RPC methods requiring `command_id`.
     pub const fn is_mutating(self) -> bool {
         !matches!(
             self,
@@ -160,6 +177,7 @@ impl RpcMethod {
                 | Self::ProjectList
                 | Self::ThreadList
                 | Self::ThreadGet
+                | Self::ThreadExport
                 | Self::PtyAttach
                 | Self::PtyList
                 | Self::DiffGet
@@ -633,6 +651,98 @@ pub struct ThreadRetryCheckpointResult {
     pub thread: Thread,
 }
 
+/// Params for `thread.fork` (mutating).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadForkParams {
+    /// Durable client idempotency key.
+    pub command_id: CommandId,
+    /// Source thread identifier to fork from.
+    pub thread_id: ThreadId,
+    /// Optional turn identifier in the source thread marking the fork point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub at_turn_id: Option<TurnId>,
+    /// Optional custom title for the forked thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+}
+
+/// Result for `thread.fork`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadForkResult {
+    /// Newly created forked thread projection (`parent_thread_id == Some(source_thread_id)`).
+    pub thread: Thread,
+    /// Source thread identifier that was forked.
+    pub source_thread_id: ThreadId,
+    /// Branch-point turn identifier if specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub at_turn_id: Option<TurnId>,
+}
+
+/// Params for `thread.revert` (mutating).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadRevertParams {
+    /// Durable client idempotency key.
+    pub command_id: CommandId,
+    /// Target thread identifier.
+    pub thread_id: ThreadId,
+    /// Target turn identifier within `thread_id` to revert to.
+    pub target_turn_id: TurnId,
+    /// When `true`, restores tracked/authored files from `refs/oap/checkpoints/<thread>/<turn>`
+    /// while strictly preserving `.gitignore`d files; when `false`, performs a chat-only revert.
+    pub restore_files: bool,
+}
+
+/// Result for `thread.revert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadRevertResult {
+    /// Updated thread projection.
+    pub thread: Thread,
+    /// Target turn identifier reverted to.
+    pub target_turn_id: TurnId,
+    /// Whether workspace files were restored from the hidden checkpoint ref.
+    pub restore_files: bool,
+    /// Hidden checkpoint Git ref restored from when `restore_files == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checkpoint_ref: Option<String>,
+    /// Relative file paths restored when `restore_files == true`.
+    pub restored_files: Vec<String>,
+}
+
+/// Output format for `thread.export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadExportFormat {
+    /// Human-readable secret-scrubbed Markdown transcript.
+    #[default]
+    Markdown,
+    /// Structured secret-scrubbed JSON transcript.
+    Json,
+}
+
+/// Params for `thread.export` (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadExportParams {
+    /// Target thread identifier.
+    pub thread_id: ThreadId,
+    /// Export format (`"markdown"` or `"json"`).
+    pub format: ThreadExportFormat,
+}
+
+/// Result for `thread.export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ThreadExportResult {
+    /// Exported thread identifier.
+    pub thread_id: ThreadId,
+    /// Export format used.
+    pub format: ThreadExportFormat,
+    /// Secret-scrubbed export payload (`markdown` or serialized `json`).
+    pub content: String,
+}
+
 /// 13. Params for `approval.resolve` (mutating).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ApprovalResolveParams {
@@ -868,6 +978,10 @@ pub struct GitCommitParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub paths: Option<Vec<String>>,
+    /// Require the exact candidate changes to match this reviewed diff digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_diff_sha256: Option<String>,
     /// Push using host credentials after committing when `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

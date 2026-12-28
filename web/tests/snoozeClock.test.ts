@@ -101,4 +101,27 @@ describe("SnoozeWakeClock", () => {
     vi.advanceTimersByTime(10_000);
     expect(wakes).toEqual([["th-b"]]);
   });
+
+  it("allows clearing wake dedup state via clearNotified after transient RPC failures (P2-#10)", () => {
+    vi.useFakeTimers();
+    let fakeNow = 10_000;
+    const wakes: Array<readonly string[]> = [];
+    const clock = new SnoozeWakeClock((ids) => wakes.push(ids), { now: () => fakeNow });
+
+    clock.sync([
+      { id: "th-1", snoozedUntilMs: 20_000 },
+      { id: "th-2", snoozedUntilMs: 20_000 },
+    ]);
+
+    fakeNow = 25_000;
+    clock.checkNow();
+    expect(wakes).toEqual([["th-1", "th-2"]]);
+
+    // Suppose th-1 failed transiently while offline; clearing notified state re-emits only th-1.
+    clock.clearNotified(["th-1"]);
+    clock.checkNow();
+    expect(wakes).toEqual([["th-1", "th-2"], ["th-1"]]);
+
+    clock.dispose();
+  });
 });

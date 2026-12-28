@@ -13,15 +13,15 @@ use oap_domain::{
     TurnCompletionStatus, TurnId,
 };
 use oap_harness::{
-    AcpAgentVariant, AcpCapabilitiesSummary, AcpInboundFrame, ClaudeArgsConfig, ClaudeHarness,
-    ClaudePermissionMode, CodexInboundFrame, Harness, HarnessError, HarnessEvent,
-    HarnessSessionConfig, LfLineReader, MockHarness, MockHarnessConfig, TurnRequest,
-    codex_app_server_args, encode_acp_initialize, encode_acp_permission_response,
+    AcpAgentVariant, AcpAssistantTextTracker, AcpCapabilitiesSummary, AcpInboundFrame,
+    ClaudeArgsConfig, ClaudeHarness, ClaudePermissionMode, CodexInboundFrame, Harness,
+    HarnessError, HarnessEvent, HarnessSessionConfig, LfLineReader, MockHarness, MockHarnessConfig,
+    TurnRequest, codex_app_server_args, encode_acp_initialize, encode_acp_permission_response,
     encode_acp_prompt, encode_acp_session_open, encode_claude_user_turn,
     encode_codex_approval_response, encode_codex_initialize, encode_pi_abort, encode_pi_follow_up,
-    encode_pi_prompt, encode_pi_steer, parse_acp_json_line, parse_claude_ndjson_line,
-    parse_codex_line, parse_pi_line, pi_rpc_args, plan_to_build_reset_instruction,
-    scan_untrusted_workspace_configs, split_lf_lines,
+    encode_pi_prompt, encode_pi_steer, format_detached_pipe_holder_diagnostic, parse_acp_json_line,
+    parse_claude_ndjson_line, parse_codex_line, parse_pi_line, pi_rpc_args,
+    plan_to_build_reset_instruction, scan_untrusted_workspace_configs, split_lf_lines,
 };
 use serde_json::Value;
 use tokio::io::BufReader;
@@ -521,6 +521,68 @@ fn script_fixtures() -> &'static ScriptFixtures {
         let dir = tempfile::TempDir::new().unwrap();
         let defs: &[(&str, &str)] = &[
             (
+                "pi-tool.sh",
+                r#"#!/bin/sh
+read -r _line
+echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"read","args":{"path":"secret-value","token":"secret-value"}}'
+while [ ! -f tool-ready ]; do sleep 0.01; done
+echo '{"type":"tool_execution_end","toolCallId":"t1","result":{"content":[{"type":"text","text":"first"},{"type":"text","text":"last"}]}}'
+echo '{"type":"agent_end","aborted":true}'
+read -r _line
+"#,
+            ),
+            (
+                "claude-tool.sh",
+                r#"#!/bin/sh
+read -r _line
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"read","input":{"path":"secret-value","token":"secret-value"}}]}}'
+while [ ! -f tool-ready ]; do sleep 0.01; done
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"first"},{"type":"text","text":"last"}]}]}}'
+echo '{"type":"result","subtype":"success","is_error":false}'
+"#,
+            ),
+            (
+                "pi-noisy-pipe.sh",
+                r#"#!/bin/sh
+read -r _line
+yes '{"type":"heartbeat"}' &
+exit 0
+"#,
+            ),
+            (
+                "replies-claude.sh",
+                r#"#!/bin/sh
+read -r _line
+cat <<'EOF'
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"on"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"e"}}}
+{"type":"stream_event","parent_tool_use_id":"sub","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"nested"}}}
+{"type":"assistant","parent_tool_use_id":"sub","message":{"content":[{"type":"text","text":"nested"}]}}
+{"type":"result","parent_tool_use_id":"sub","is_error":true}
+{"type":"assistant","uuid":"first","message":{"content":[{"type":"text","text":"one"}]}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"two"}}}
+{"type":"assistant","uuid":"second","message":{"content":[{"type":"text","text":"two"}]}}
+{"type":"result","subtype":"success","is_error":false}
+EOF
+"#,
+            ),
+            (
+                "replies-pi.sh",
+                r#"#!/bin/sh
+read -r _line
+cat <<'EOF'
+{"type":"message_update","itemId":"transient","assistantMessageEvent":{"type":"text_delta","delta":"on"}}
+{"type":"message_update","delta":"e"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"one"}]}}
+{"type":"message_end","message":{"role":"user","content":"steer"}}
+{"type":"message_update","delta":"two"}
+{"type":"message_end","message":{"role":"assistant","content":"two"}}
+{"type":"agent_end","aborted":true}
+{"type":"agent_settled"}
+EOF
+"#,
+            ),
+            (
                 "mock-claude.sh",
                 r#"#!/bin/sh
 printf '%s\n' "$@" > claude_args.txt
@@ -958,6 +1020,35 @@ while IFS= read -r line; do
 done
 "#,
             ),
+            (
+                "acp-dedup-text.sh",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_dedup_1"}}'
+      ;;
+    *'"turn_dup"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Hello "}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"world!"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","ended":true,"content":{"text":"Hello world!"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","text":"Hello world!"}}'
+      ;;
+    *'"turn_ended_only"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","ended":true,"content":{"text":"Finalized only."}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","text":"Finalized only."}}'
+      ;;
+  esac
+done
+"#,
+            ),
+            (
+                "pi-detached-pipe-holder.sh",
+                "#!/bin/sh\nread -r _line\n(sleep 2) &\nexit 0\n",
+            ),
             ("exit-now.sh", "#!/bin/sh\nexit 0\n"),
         ];
 
@@ -972,6 +1063,67 @@ done
         }
         ScriptFixtures { _dir: dir, scripts }
     })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_and_pi_finalize_each_streamed_reply_under_its_own_id() {
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let claude = ClaudeHarness::with_binary(fixtures.path("replies-claude.sh"));
+    let pi = oap_harness::PiHarness::with_binary(fixtures.path("replies-pi.sh"));
+    for harness in [&claude as &dyn Harness, &pi] {
+        let session = harness
+            .start(HarnessSessionConfig {
+                thread_id: ThreadId::new("thr_replies").unwrap(),
+                workspace_path: tmp.path().to_path_buf(),
+                trust_mode: TrustMode::NativeLocal,
+                interaction_mode: InteractionMode::Build,
+                model: None,
+                native_session_id: None,
+                canary_token: None,
+            })
+            .await
+            .unwrap();
+        let mut rx = session.events();
+        session
+            .send_turn(TurnRequest {
+                turn_id: turn_id("trn_replies"),
+                prompt: "count".to_owned(),
+                interaction_mode: InteractionMode::Build,
+                model: None,
+            })
+            .await
+            .unwrap();
+
+        let mut streamed = std::collections::BTreeMap::<String, String>::new();
+        let mut replies = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                HarnessEvent::AssistantDelta { item_id, delta, .. } => {
+                    streamed.entry(item_id).or_default().push_str(&delta);
+                }
+                HarnessEvent::AssistantMessage {
+                    item_id, content, ..
+                } => {
+                    assert_eq!(streamed.get(&item_id), Some(&content));
+                    replies.push(content);
+                }
+                HarnessEvent::TurnCompleted { status, .. } => {
+                    assert_eq!(status, TurnCompletionStatus::Succeeded);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(replies, ["one", "two"]);
+        assert_eq!(streamed.len(), 2);
+        session.close().await.unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -2649,4 +2801,405 @@ async fn codex_ignores_thread_id_on_unmatched_and_non_thread_start_responses() {
         assert!(!line.contains("bogus_turn_started"));
         assert!(!line.contains("hijacked_"));
     }
+}
+
+#[test]
+fn acp_assistant_text_tracker_deduplicates_finalized_text_and_preserves_missing_suffixes() {
+    use oap_domain::TurnDeltaChannel;
+
+    let tid = turn_id("trn_dedup_unit");
+    let mut tracker = AcpAssistantTextTracker::new();
+
+    // 1. Streamed deltas followed by identical finalized message -> finalized duplicate suppressed!
+    assert!(matches!(
+        tracker.filter_event(HarnessEvent::AssistantDelta {
+            turn_id: tid.clone(),
+            item_id: "acp_1".to_owned(),
+            channel: TurnDeltaChannel::Text,
+            delta: "Hello ".to_owned(),
+        }),
+        Some(HarnessEvent::AssistantDelta { ref delta, .. }) if delta == "Hello "
+    ));
+    assert!(matches!(
+        tracker.filter_event(HarnessEvent::AssistantDelta {
+            turn_id: tid.clone(),
+            item_id: "acp_1".to_owned(),
+            channel: TurnDeltaChannel::Text,
+            delta: "world!".to_owned(),
+        }),
+        Some(HarnessEvent::AssistantDelta { ref delta, .. }) if delta == "world!"
+    ));
+    assert_eq!(
+        tracker.filter_event(HarnessEvent::AssistantMessage {
+            turn_id: tid.clone(),
+            item_id: "acp_1".to_owned(),
+            content: "Hello world!".to_owned(),
+        }),
+        None
+    );
+
+    // 2. Finalized message with unstreamed tail suffix -> emits ONLY the missing suffix!
+    tracker.reset();
+    let _ = tracker.filter_event(HarnessEvent::AssistantDelta {
+        turn_id: tid.clone(),
+        item_id: "acp_2".to_owned(),
+        channel: TurnDeltaChannel::Text,
+        delta: "Part A".to_owned(),
+    });
+    assert!(matches!(
+        tracker.filter_event(HarnessEvent::AssistantMessage {
+            turn_id: tid.clone(),
+            item_id: "acp_2".to_owned(),
+            content: "Part A + Part B".to_owned(),
+        }),
+        Some(HarnessEvent::AssistantDelta { ref delta, .. }) if delta == " + Part B"
+    ));
+
+    // 3. Finalized-only message without prior deltas -> forwarded cleanly as AssistantMessage!
+    tracker.reset();
+    assert!(matches!(
+        tracker.filter_event(HarnessEvent::AssistantMessage {
+            turn_id: tid.clone(),
+            item_id: "acp_3".to_owned(),
+            content: "Standalone reply".to_owned(),
+        }),
+        Some(HarnessEvent::AssistantMessage { ref content, .. }) if content == "Standalone reply"
+    ));
+    // Re-emitting same finalized text is suppressed.
+    assert_eq!(
+        tracker.filter_event(HarnessEvent::AssistantMessage {
+            turn_id: tid,
+            item_id: "acp_3".to_owned(),
+            content: "Standalone reply".to_owned(),
+        }),
+        None
+    );
+
+    // 4. Detached pipe-holder diagnostic message is explicit and actionable.
+    let diag = format_detached_pipe_holder_diagnostic("pi", Some(0), Duration::from_millis(250));
+    assert!(diag.contains("pi subprocess exited with code 0"));
+    assert!(diag.contains("250ms"));
+    assert!(diag.contains("detached background child"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_suppresses_duplicate_ended_and_response_assistant_text_and_forwards_finalized_only() {
+    use oap_harness::AcpHarness;
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    let sess = AcpHarness::with_binary(
+        AcpAgentVariant::OpenCode,
+        fixtures.path("acp-dedup-text.sh"),
+    )
+    .start(HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_acp_dedup").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::NativeLocal,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: None,
+        canary_token: None,
+    })
+    .await
+    .unwrap();
+    let mut rx = sess.events();
+
+    // Turn 1: streams "Hello " + "world!" then repeats "Hello world!" in ended chunk + prompt response.
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_dedup_1"),
+        prompt: "turn_dup".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let mut collected = String::new();
+    let mut msg_count = 0usize;
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            HarnessEvent::AssistantDelta { delta, .. } => collected.push_str(&delta),
+            HarnessEvent::AssistantMessage { content, .. } => {
+                msg_count += 1;
+                collected.push_str(&content);
+            }
+            HarnessEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnCompletionStatus::Succeeded);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(collected, "Hello world!");
+    assert_eq!(msg_count, 0, "duplicate finalized text must be suppressed");
+
+    // Turn 2: emits finalized-only text in ended chunk + repeats it in prompt response -> emitted ONCE!
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_dedup_2"),
+        prompt: "turn_ended_only".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let mut t2_messages = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            HarnessEvent::AssistantMessage { content, .. } => t2_messages.push(content),
+            HarnessEvent::AssistantDelta { delta, .. } => t2_messages.push(delta),
+            HarnessEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnCompletionStatus::Succeeded);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(t2_messages, vec!["Finalized only.".to_owned()]);
+    sess.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_reports_detached_pipe_holder_timeout_diagnostic_when_child_holds_stdout_open() {
+    use oap_harness::PiHarness;
+    let fixtures = script_fixtures();
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    for fixture in ["pi-detached-pipe-holder.sh", "pi-noisy-pipe.sh"] {
+        check_pipe_holder(PiHarness::with_binary(fixtures.path(fixture)), tmp.path()).await;
+    }
+}
+
+#[cfg(unix)]
+async fn check_pipe_holder(harness: oap_harness::PiHarness, workspace: &Path) {
+    let sess = harness
+        .with_pipe_holder_timeout(Duration::from_millis(120))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_pi_pipe").unwrap(),
+            workspace_path: workspace.to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = sess.events();
+    let started = std::time::Instant::now();
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_pi_pipe"),
+        prompt: "spawn detached".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+
+    let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("pipe-holder timeout must fire well before 2s detached sleep exits")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    match ev {
+        HarnessEvent::TurnCompleted {
+            turn_id: tid,
+            status,
+            summary,
+            error_code,
+            ..
+        } => {
+            assert_eq!(tid, turn_id("trn_pi_pipe"));
+            assert_eq!(status, TurnCompletionStatus::Failed);
+            assert_eq!(error_code, Some(RpcErrorCode::InternalError));
+            let msg = summary.expect("expected detached pipe-holder diagnostic");
+            assert!(
+                msg.contains("detached background child")
+                    && msg.contains("stdout/stderr remained open"),
+                "unexpected diagnostic: {msg}"
+            );
+        }
+        other => panic!("expected TurnCompleted(Failed), got {other:?}"),
+    }
+    assert!(sess.is_closed());
+}
+
+#[test]
+fn pi_delta_kinds_route_reasoning_and_drop_tool_json() {
+    use oap_domain::TurnDeltaChannel;
+
+    let tid = turn_id("trn_pi_channels");
+    for (kind, expected) in [
+        ("text_delta", Some(TurnDeltaChannel::Text)),
+        ("thinking_delta", Some(TurnDeltaChannel::Reasoning)),
+        ("toolcall_delta", None),
+        ("future_delta", None),
+    ] {
+        let line = serde_json::json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": kind, "delta": "payload"}
+        });
+        let events = parse_pi_line(&tid, &line.to_string()).unwrap();
+        if let Some(expected) = expected {
+            assert!(matches!(
+                events.as_slice(),
+                [HarnessEvent::AssistantDelta { channel, delta, .. }]
+                    if *channel == expected && delta == "payload"
+            ));
+        } else {
+            assert_eq!(events, Vec::new());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_and_pi_pair_tools_by_id_and_pi_falls_back_while_open() {
+    let fixtures = script_fixtures();
+    let claude = ClaudeHarness::with_binary(fixtures.path("claude-tool.sh"));
+    let pi = oap_harness::PiHarness::with_binary(fixtures.path("pi-tool.sh"));
+    for (harness, expected) in [
+        (&claude as &dyn Harness, TurnCompletionStatus::Succeeded),
+        (&pi as &dyn Harness, TurnCompletionStatus::Interrupted),
+    ] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let session = harness
+            .start(HarnessSessionConfig {
+                thread_id: ThreadId::new("thr_tool").unwrap(),
+                workspace_path: tmp.path().to_path_buf(),
+                trust_mode: TrustMode::NativeLocal,
+                interaction_mode: InteractionMode::Build,
+                model: None,
+                native_session_id: None,
+                canary_token: None,
+            })
+            .await
+            .unwrap();
+        let mut rx = session.events();
+        session
+            .send_turn(TurnRequest {
+                turn_id: turn_id("trn_tool"),
+                prompt: "read".to_owned(),
+                interaction_mode: InteractionMode::Build,
+                model: None,
+            })
+            .await
+            .unwrap();
+        let mut names = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                HarnessEvent::ToolCall {
+                    arguments_redacted,
+                    tool_name,
+                    ..
+                } => {
+                    let args = arguments_redacted.unwrap();
+                    assert!(args.contains("path"));
+                    assert!(!args.contains("secret-value"));
+                    names.push(tool_name);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    std::fs::write(tmp.path().join("tool-ready"), "").unwrap();
+                }
+                HarnessEvent::ToolResult {
+                    tool_name,
+                    duration_ms,
+                    output_preview,
+                    ..
+                } => {
+                    assert!(duration_ms > 0);
+                    assert_eq!(output_preview.as_deref(), Some("first\nlast"));
+                    names.push(tool_name);
+                }
+                HarnessEvent::TurnCompleted { status, .. } => {
+                    assert_eq!(status, expected);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(names, ["read", "read"]);
+        session.close().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_agent_end_will_retry_and_auto_retry_cancel_premature_completion() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let script = dir.path().join("pi-retry.sh");
+    // Emit agent_end with willRetry:true, sleep longer than PI_SETTLE_GRACE (250ms),
+    // then retry and finish cleanly with agent_settled.
+    let body = r#"#!/bin/sh
+IFS= read -r _req
+printf '%s\n' '{"type":"agent_end","willRetry":true,"stopReason":"error"}'
+sleep 0.35
+printf '%s\n' '{"type":"auto_retry_start"}'
+printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"recovered"}}'
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"recovered"}]}}'
+printf '%s\n' '{"type":"agent_settled","stopReason":"stop"}'
+"#;
+    std::fs::write(&script, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let harness = oap_harness::PiHarness::with_binary(script.to_string_lossy().into_owned());
+    let session = harness
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_retry").unwrap(),
+            workspace_path: dir.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = session.events();
+    session
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_retry"),
+            prompt: "retry".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    let mut saw_recovered = false;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessEvent::AssistantMessage { content, .. } if content == "recovered" => {
+                saw_recovered = true;
+            }
+            HarnessEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, TurnCompletionStatus::Succeeded);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_recovered,
+        "retry output must not be dropped by premature 250ms timer"
+    );
+    session.close().await.unwrap();
 }

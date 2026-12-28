@@ -1,4 +1,4 @@
-//! Dispatcher for all 21 Phase 1 RPC methods backed by durable SQLite receipts/reservations,
+//! Dispatcher for all 24 Phase 1 RPC methods backed by durable `SQLite` receipts/reservations,
 //! `Orchestrator::decide`, `oap-worktree`, `oap-harness` untrusted-config scanning, and `oap-pty`.
 
 use std::path::{Path, PathBuf};
@@ -15,29 +15,35 @@ use oap_protocol::{
     GitCommitResult, GitOpenPrParams, GitOpenPrResult, HealthStatus, ProjectListResult,
     ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
     PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary,
-    RpcMethod, SystemHealthResult, ThreadCreateParams, ThreadCreateResult, ThreadGetParams,
-    ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult, ThreadListParams,
-    ThreadListResult, ThreadQueueParams, ThreadQueueResult, ThreadRetryCheckpointParams,
-    ThreadRetryCheckpointResult, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
-    ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams, ThreadSteerResult,
-    WorkspaceCreateParams, WorkspaceCreateResult,
+    RpcMethod, SystemHealthResult, ThreadCreateParams, ThreadCreateResult, ThreadExportParams,
+    ThreadForkParams, ThreadForkResult, ThreadGetParams, ThreadGetResult, ThreadInterruptParams,
+    ThreadInterruptResult, ThreadListParams, ThreadListResult, ThreadQueueParams,
+    ThreadQueueResult, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
+    ThreadRevertParams, ThreadRevertResult, ThreadSendDisposition, ThreadSendParams,
+    ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams,
+    ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult,
 };
 use oap_pty::{PtyAttachInfo, PtyOpenRequest, PtyOutputEvent};
 use oap_store::{
     CommandReceiptStatus, CommandReservationOutcome, CommitRequest, EventSink, StoreError,
     ThreadEventCursor,
 };
+use oap_worktree::git::{
+    prepare_checkpoint_restore, release_revert_tree, rollback_checkpoint_restore,
+};
 use oap_worktree::{
     CommitOptions, DEFAULT_MAX_PATCH_BYTES, DiffOptions, GitWorktreeRuntime, LocalDirRuntime,
     OpenPrOptions, OpenPrResult, WorkspaceRuntime, WorkspaceSpec, WorktreeError,
-    commit_local_changes, current_branch, current_head, extract_diff, open_pull_request,
-    push_commit_sha, rollback_worktree, scan_outgoing_push_bytes, scan_workspace_candidate_bytes,
+    checkpoint_ref_name, commit_local_changes, current_branch, current_head, extract_diff,
+    open_pull_request, push_commit_sha, rollback_worktree, scan_outgoing_push_bytes,
+    scan_workspace_candidate_bytes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::export::{ExportThreadError, export_thread_scrubbed};
 use crate::security::ScanOutcome;
 use crate::state::{AppState, CommandDispatchError, generate_prefixed_id, hash_rpc_payload};
 
@@ -84,7 +90,7 @@ impl From<CommandDispatchError> for RpcCallError {
     }
 }
 
-/// Dispatches any of the 21 Phase 1 RPC methods for a WebSocket client.
+/// Dispatches any of the 24 Phase 1 RPC methods for a WebSocket client.
 pub async fn dispatch_rpc(
     state: &Arc<AppState>,
     client_id: u64,
@@ -105,6 +111,9 @@ pub async fn dispatch_rpc(
         RpcMethod::ThreadInterrupt => handle_thread_interrupt(state, params),
         RpcMethod::ThreadSetTriage => handle_thread_set_triage(state, params),
         RpcMethod::ThreadRetryCheckpoint => handle_thread_retry_checkpoint(state, params),
+        RpcMethod::ThreadFork => handle_thread_fork(state, params),
+        RpcMethod::ThreadRevert => handle_thread_revert(state, params).await,
+        RpcMethod::ThreadExport => handle_thread_export(state, params),
         RpcMethod::ApprovalResolve => handle_approval_resolve(state, params),
         RpcMethod::PtyOpen => handle_pty_open(state, client_id, params),
         RpcMethod::PtyClose => handle_pty_close(state, params),
@@ -1061,6 +1070,356 @@ fn handle_thread_retry_checkpoint(
     parse_stored_json(&outcome.response_json)
 }
 
+fn handle_thread_fork(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
+    let payload_sha256 = hash_rpc_payload(RpcMethod::ThreadFork.as_str(), &params);
+    let req: ThreadForkParams = parse_params(params)?;
+    let new_thread_id = new_thread_id()?;
+
+    let cmd = DomainCommand::ForkThread {
+        command_id: req.command_id,
+        source_thread_id: req.thread_id,
+        new_thread_id,
+        at_turn_id: req.at_turn_id,
+        title: req.title,
+    };
+
+    let (outcome, _) = state.decide_and_commit(cmd, payload_sha256, |receipt| match receipt {
+        DecisionReceipt::ThreadForked {
+            thread,
+            source_thread_id,
+            at_turn_id,
+        } => Ok(serde_json::to_string(&ThreadForkResult {
+            thread: thread.clone(),
+            source_thread_id: source_thread_id.clone(),
+            at_turn_id: at_turn_id.clone(),
+        })?),
+        _ => Err(CommandDispatchError::Internal("unexpected receipt type")),
+    })?;
+
+    parse_stored_json(&outcome.response_json)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RevertUndo {
+    workspace_id: WorkspaceId,
+    before_tree: String,
+    target_commit: String,
+}
+
+impl RevertUndo {
+    fn rollback(&self, path: &Path) -> Result<(), RpcCallError> {
+        rollback_checkpoint_restore(path, &self.before_tree, &self.target_commit).map_err(|_| {
+            RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "revert rollback blocked by workspace changes; recovery tree retained",
+            )
+        })
+    }
+}
+
+async fn handle_thread_revert(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
+    let hash = hash_rpc_payload(RpcMethod::ThreadRevert.as_str(), &params);
+    let req: ThreadRevertParams = parse_params(params)?;
+    let state = Arc::clone(state);
+    // A disconnected caller must not cancel the rollback or release the guard mid-restore.
+    let (response, close) = tokio::task::spawn_blocking(move || {
+        let _guard = req
+            .restore_files
+            .then(|| state.workspace_provision_mu.blocking_lock());
+        execute_revert(&state, &req, &hash)
+    })
+    .await
+    .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "revert task failed"))??;
+    if let Some(task) = close {
+        let _ = task.await;
+    }
+    parse_stored_json(&response)
+}
+
+type RevertOutcome = (String, Option<tokio::task::JoinHandle<()>>);
+
+fn execute_revert(
+    state: &Arc<AppState>,
+    req: &ThreadRevertParams,
+    hash: &str,
+) -> Result<RevertOutcome, RpcCallError> {
+    let id = &req.command_id;
+    let legacy = match reserve_durable_command(state, id, RpcMethod::ThreadRevert, hash)? {
+        CommandReservationOutcome::AlreadyCompleted { response_json } => {
+            return Ok((response_json, None));
+        }
+        CommandReservationOutcome::AlreadyFailed { error_json } => {
+            return Err(RpcCallError::from_stored_error(error_json));
+        }
+        CommandReservationOutcome::AlreadyInFlight { intermediate_json } => {
+            // Older receipts recorded the paths only after finishing the restore.
+            let paths = intermediate_json
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|value| serde_json::from_value(value["restored_files"].clone()).ok())
+                .ok_or_else(|| {
+                    RpcCallError::new(RpcErrorCode::Conflict, "revert already in flight")
+                })?;
+            Some(paths)
+        }
+        CommandReservationOutcome::Reserved => None,
+    };
+
+    let mut store = state
+        .store
+        .lock()
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+    let mut undo = None;
+    let replay = legacy.is_some();
+    let result = commit_revert(state, &mut store, req, hash, legacy, &mut undo);
+    if let Err(err) = &result {
+        if replay {
+            return result;
+        }
+        if let Some((path, plan)) = &undo {
+            plan.rollback(path)?;
+        }
+        store
+            .fail_reservation(id, &err.to_json_string(), AppState::now_ms())
+            .map_err(CommandDispatchError::from)?;
+    }
+    if let Some((path, plan)) = undo {
+        let _ = release_revert_tree(&path, hash, &plan.before_tree);
+    }
+    result
+}
+
+fn commit_revert(
+    state: &AppState,
+    store: &mut oap_store::SqliteEventStore,
+    req: &ThreadRevertParams,
+    hash: &str,
+    legacy: Option<Vec<String>>,
+    undo: &mut Option<(PathBuf, RevertUndo)>,
+) -> Result<RevertOutcome, RpcCallError> {
+    let now_ms = AppState::now_ms();
+    let snapshot = store
+        .load_domain_snapshot()
+        .map_err(CommandDispatchError::from)?;
+    let checkpoint = req
+        .restore_files
+        .then(|| checkpoint_ref_name(&req.thread_id, &req.target_turn_id));
+    let decide = |restored_files| {
+        let cmd = DomainCommand::RevertThread {
+            command_id: req.command_id.clone(),
+            thread_id: req.thread_id.clone(),
+            target_turn_id: req.target_turn_id.clone(),
+            restore_files: req.restore_files,
+            checkpoint_ref: checkpoint.clone(),
+            restored_files,
+        };
+        oap_domain::Orchestrator::decide(&snapshot, cmd, now_ms).map_err(CommandDispatchError::from)
+    };
+    let fresh = legacy.is_none();
+    let mut decision = decide(legacy.unwrap_or_default())?;
+    if fresh && let Some(checkpoint) = &checkpoint {
+        let workspace_id = &snapshot
+            .threads
+            .get(&req.thread_id)
+            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "thread not found"))?
+            .workspace_id;
+        if snapshot.turns.values().any(|turn| {
+            turn.status.is_active()
+                && snapshot
+                    .threads
+                    .get(&turn.thread_id)
+                    .is_some_and(|thread| &thread.workspace_id == workspace_id)
+        }) {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "another turn is active in this workspace",
+            ));
+        }
+        let workspace = snapshot
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "workspace not found"))?;
+        let path = PathBuf::from(&workspace.path);
+        let git_error = |err: WorktreeError| RpcCallError::new(err.rpc_code(), err.to_string());
+        let restore = prepare_checkpoint_restore(&path, checkpoint).map_err(git_error)?;
+        let record = RevertUndo {
+            workspace_id: workspace_id.clone(),
+            before_tree: restore.before_tree.clone(),
+            target_commit: restore.target_commit.clone(),
+        };
+        let raw = serde_json::to_string(&record).map_err(CommandDispatchError::from)?;
+        store
+            .update_reservation_intermediate(&req.command_id, &raw, now_ms)
+            .map_err(CommandDispatchError::from)?;
+        restore.pin(hash).map_err(git_error)?;
+        *undo = Some((path, record));
+        let files = restore.apply().map_err(git_error)?;
+        if state.take_revert_commit_failure() {
+            return Err(RpcCallError::new(
+                RpcErrorCode::InternalError,
+                "revert commit failed",
+            ));
+        }
+        decision = decide(files)?;
+    }
+
+    let response_json = encode_thread_revert_receipt(&decision.receipt)?;
+    let outcome = store
+        .commit_decision(CommitRequest {
+            decision,
+            payload_sha256: hash.to_owned(),
+            response_json,
+            now_ms,
+        })
+        .map_err(CommandDispatchError::from)?;
+    // Evict under the same store guard that admits the next prompt.
+    let close = state
+        .active_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&req.thread_id)
+        .map(|entry| {
+            tokio::spawn(async move {
+                let _ = entry.session.close().await;
+            })
+        });
+    for event in &outcome.committed_events {
+        state.hub.broadcast_event(event);
+    }
+    Ok((outcome.response_json, close))
+}
+
+pub(crate) fn recover_reverts(
+    store: &mut oap_store::SqliteEventStore,
+    reconciliation: &mut oap_store::StartupReconciliation,
+) -> Result<(), StoreError> {
+    let pending = &mut reconciliation.recoverable_in_flight_commands;
+    for receipt in pending.iter_mut() {
+        if receipt.method != RpcMethod::ThreadRevert.as_str() {
+            continue;
+        }
+        let Some(raw) = receipt.intermediate_json.as_deref() else {
+            continue;
+        };
+        let Ok(plan) = serde_json::from_str::<RevertUndo>(raw) else {
+            // A legacy post-restore receipt is finalized on an exact caller retry.
+            continue;
+        };
+        let snapshot = store.load_domain_snapshot()?;
+        let (ws_path, rollback_err) =
+            if let Some(workspace) = snapshot.workspaces.get(&plan.workspace_id) {
+                let path = Path::new(&workspace.path);
+                match plan.rollback(path) {
+                    Ok(()) => (Some(workspace.path.clone()), None),
+                    Err(err) => (
+                        Some(workspace.path.clone()),
+                        Some(format!("rollback failed: {}", err.message)),
+                    ),
+                }
+            } else {
+                (None, Some("workspace no longer exists".to_owned()))
+            };
+        if let Some(reason) = rollback_err {
+            // Keep the pinned recovery tree and mark only this command failed so one conflicted
+            // revert never blocks server startup for every other project.
+            eprintln!(
+                "oap-server startup reconciliation: revert recovery conflict for command {} (workspace={:?}, ref={}): {reason}; original tree retained",
+                receipt.command_id, ws_path, plan.before_tree
+            );
+            let err = RpcCallError::new(
+                RpcErrorCode::Conflict,
+                format!(
+                    "revert recovery conflict; original tree {} retained ({reason})",
+                    plan.before_tree
+                ),
+            );
+            store.fail_reservation(
+                &receipt.command_id,
+                &err.to_json_string(),
+                AppState::now_ms(),
+            )?;
+            receipt.status = CommandReceiptStatus::Failed;
+            receipt.error_json = Some(err.to_json_string());
+            reconciliation
+                .failed_abandoned_commands
+                .push(receipt.clone());
+            continue;
+        }
+        let err = RpcCallError::new(RpcErrorCode::Conflict, "interrupted revert rolled back");
+        store.fail_reservation(
+            &receipt.command_id,
+            &err.to_json_string(),
+            AppState::now_ms(),
+        )?;
+        if let Some(ref p) = ws_path {
+            let _ = release_revert_tree(Path::new(p), &receipt.payload_sha256, &plan.before_tree);
+        }
+        receipt.status = CommandReceiptStatus::Failed;
+        receipt.error_json = Some(err.to_json_string());
+        reconciliation
+            .failed_abandoned_commands
+            .push(receipt.clone());
+    }
+    pending.retain(|receipt| receipt.status == CommandReceiptStatus::InFlight);
+    Ok(())
+}
+
+fn encode_thread_revert_receipt(receipt: &DecisionReceipt) -> Result<String, CommandDispatchError> {
+    match receipt {
+        DecisionReceipt::ThreadReverted {
+            thread,
+            target_turn_id,
+            restore_files,
+            checkpoint_ref,
+            restored_files,
+        } => Ok(serde_json::to_string(&ThreadRevertResult {
+            thread: thread.clone(),
+            target_turn_id: target_turn_id.clone(),
+            restore_files: *restore_files,
+            checkpoint_ref: checkpoint_ref.clone(),
+            restored_files: restored_files.clone(),
+        })?),
+        _ => Err(CommandDispatchError::Internal("unexpected receipt type")),
+    }
+}
+
+fn handle_thread_export(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
+    let req: ThreadExportParams = parse_params(params)?;
+    let thread_canary = state.thread_canary(&req.thread_id);
+
+    let export_res = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        export_thread_scrubbed(
+            &store,
+            &state.secret_backstop,
+            &req.thread_id,
+            req.format,
+            thread_canary.as_deref(),
+        )
+    };
+
+    match export_res {
+        Ok(result) => to_value(&result),
+        Err(ExportThreadError::CanaryBlocked { reason_code }) => {
+            let _ = state.append_and_broadcast_event(DomainEvent::SecurityBlocked {
+                thread_id: req.thread_id,
+                turn_id: None,
+                reason_code: reason_code.to_owned(),
+                detail_summary: "Canary token detected in thread export; export withheld"
+                    .to_owned(),
+                occurred_at_ms: AppState::now_ms(),
+            });
+            Err(RpcCallError::new(
+                RpcErrorCode::Forbidden,
+                "thread export blocked by security boundary",
+            ))
+        }
+        Err(err) => Err(RpcCallError::new(err.rpc_code(), err.to_string())),
+    }
+}
+
 fn handle_approval_resolve(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
     let payload_sha256 = hash_rpc_payload(RpcMethod::ApprovalResolve.as_str(), &params);
     let req: ApprovalResolveParams = parse_params(params)?;
@@ -1537,6 +1896,7 @@ async fn handle_git_commit(state: &Arc<AppState>, params: Value) -> Result<Value
     let pending_commit = if let Some(existing) = resumed_commit {
         existing
     } else {
+        let _guard = state.workspace_provision_mu.lock().await;
         execute_local_commit_and_checkpoint_intermediate(state, &req, &workspace_path).await?
     };
 
@@ -1669,6 +2029,12 @@ async fn scan_commit_candidates_for_canaries(
             req.thread_id.clone(),
             "candidate commit blocked by canary guard",
         )),
+        Err(WorktreeError::Io(err))
+            if req.expected_diff_sha256.is_some() && err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            let drift = WorktreeError::DiffDrifted;
+            Err(RpcCallError::new(drift.rpc_code(), drift.to_string()))
+        }
         Err(err) => Err(RpcCallError::new(err.rpc_code(), err.to_string())),
     }
 }
@@ -1826,6 +2192,7 @@ async fn execute_local_commit_and_checkpoint_intermediate(
         message: req.message.clone(),
         stage_all: req.stage_all.unwrap_or(false),
         paths: req.paths.clone().unwrap_or_default(),
+        expected_diff_sha256: req.expected_diff_sha256.clone(),
         push: false,
         allow_hooks: false,
     };

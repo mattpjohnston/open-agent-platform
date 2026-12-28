@@ -10,6 +10,10 @@ export const VERBOSITY_OPTIONS: ReadonlyArray<{
   { id: "zen", label: "Zen" },
 ];
 
+export const INITIAL_MOUNT_BUDGET = 40;
+export const BACKFILL_MOUNT_STEP = 60;
+export const SERVER_PAGE_MOUNT_STEP = 200;
+
 export type TimelineItem =
   | {
       readonly kind: "message";
@@ -18,6 +22,7 @@ export type TimelineItem =
       readonly role: "user" | "assistant" | "system";
       readonly content: string;
       readonly isFinalAssistant: boolean;
+      readonly createdAtMs?: number;
     }
   | {
       readonly kind: "tool";
@@ -26,8 +31,11 @@ export type TimelineItem =
       readonly toolName: string;
       readonly summary: string;
       readonly status: "running" | "succeeded" | "failed" | "blocked";
+      readonly argumentsRedacted?: string;
       readonly outputPreview?: string;
       readonly durationMs?: number;
+      readonly startedAtMs?: number;
+      readonly completedAtMs?: number;
     }
   | {
       readonly kind: "notice";
@@ -36,8 +44,121 @@ export type TimelineItem =
       readonly label: string;
       readonly body: string;
       readonly meta?: string;
+      /** Raw identifier for hover text only. */
+      readonly detail?: string;
       readonly retryCheckpointTurnId?: string;
     };
+
+export interface MountBudgetWindow {
+  readonly items: readonly TimelineItem[];
+  readonly hiddenCount: number;
+  readonly mountedWeight: number;
+  readonly totalWeight: number;
+}
+
+/**
+ * Formats a tool or turn duration in milliseconds into a compact mono-friendly label.
+ */
+export function formatDurationMs(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs < 0) {
+    return "0ms";
+  }
+  if (durationMs < 1000) {
+    return `${Math.round(durationMs)}ms`;
+  }
+  if (durationMs < 60_000) {
+    const secs = durationMs / 1000;
+    return secs < 10 ? `${secs.toFixed(1)}s` : `${Math.round(secs)}s`;
+  }
+  const totalSeconds = Math.round(durationMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+/**
+ * Formats a Unix millisecond timestamp as a short 24-hour clock string (`HH:MM:SS`).
+ */
+export function formatTimestampShort(timestampMs: number | undefined): string {
+  if (timestampMs === undefined || !Number.isFinite(timestampMs)) {
+    return "";
+  }
+  const date = new Date(timestampMs);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const ss = String(date.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+/**
+ * Computes the static mount-budget weight of a single timeline item.
+ * Intentionally independent of transient UI disclosure state so expanding a tool
+ * card never shifts the mounted window or evicts items while reading.
+ */
+export function getTimelineItemWeight(item: TimelineItem): number {
+  if (item.kind === "message") {
+    if (item.content.length > 6000) {
+      return 3;
+    }
+    if (item.content.length > 2000) {
+      return 2;
+    }
+    return 1;
+  }
+  return 1;
+}
+
+/**
+ * Slices a timeline array from its newest tail to stay within an entry-weighted
+ * mount budget, always keeping at least the newest item mounted. When
+ * `pinnedFirstItemId` is provided (e.g. while scrolled up inspecting scrollback),
+ * the window never trims past that item so cards never vanish while reading.
+ */
+export function sliceTimelineByMountBudget(
+  items: readonly TimelineItem[],
+  budget: number,
+  pinnedFirstItemId?: string | null,
+): MountBudgetWindow {
+  if (items.length === 0) {
+    return { items: [], hiddenCount: 0, mountedWeight: 0, totalWeight: 0 };
+  }
+  const effectiveBudget = Math.max(1, Math.floor(budget));
+  let totalWeight = 0;
+  for (const item of items) {
+    totalWeight += getTimelineItemWeight(item);
+  }
+
+  let mountedWeight = 0;
+  let startIndex = items.length;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const weight = getTimelineItemWeight(items[i]!);
+    if (startIndex < items.length && mountedWeight + weight > effectiveBudget) {
+      break;
+    }
+    mountedWeight += weight;
+    startIndex = i;
+  }
+
+  if (pinnedFirstItemId) {
+    const pinnedIdx = items.findIndex((item) => item.id === pinnedFirstItemId);
+    if (pinnedIdx !== -1 && pinnedIdx < startIndex) {
+      for (let i = pinnedIdx; i < startIndex; i += 1) {
+        mountedWeight += getTimelineItemWeight(items[i]!);
+      }
+      startIndex = pinnedIdx;
+    }
+  }
+
+  return {
+    items: startIndex === 0 ? items : items.slice(startIndex),
+    hiddenCount: startIndex,
+    mountedWeight,
+    totalWeight,
+  };
+}
 
 /**
  * Pure projection from durable `SequencedEvent[]` to visible timeline cards under
@@ -49,6 +170,8 @@ export function deriveVisibleTimelineItems(
 ): readonly TimelineItem[] {
   const raw: TimelineItem[] = [];
   const messageIndex = new Map<string, number>();
+  const userPromptFromTurnStart = new Map<string, number>();
+  const explicitUserContentsByTurn = new Map<string, Set<string>>();
   const toolIndex = new Map<string, number>();
   const lastAssistantByTurn = new Map<string, string>();
   const capturedCheckpointTurns = new Set<string>();
@@ -56,6 +179,30 @@ export function deriveVisibleTimelineItems(
   for (const sequenced of events) {
     const ev = sequenced.event;
     switch (ev.kind) {
+      case "turn.started": {
+        const trimmedPrompt = ev.prompt.trim();
+        const seenExplicit = explicitUserContentsByTurn.get(ev.turn_id);
+        if (
+          trimmedPrompt.length > 0 &&
+          !userPromptFromTurnStart.has(ev.turn_id) &&
+          !(seenExplicit && seenExplicit.has(trimmedPrompt))
+        ) {
+          const id = `user-turn:${ev.turn_id}`;
+          const idx = raw.length;
+          messageIndex.set(id, idx);
+          userPromptFromTurnStart.set(ev.turn_id, idx);
+          raw.push({
+            kind: "message",
+            id,
+            turnId: ev.turn_id,
+            role: "user",
+            content: ev.prompt,
+            isFinalAssistant: false,
+            createdAtMs: ev.started_at_ms,
+          });
+        }
+        break;
+      }
       case "turn.delta": {
         if (ev.channel !== "text") {
           break;
@@ -82,22 +229,66 @@ export function deriveVisibleTimelineItems(
       }
       case "turn.message": {
         const existingIdx = messageIndex.get(ev.item_id);
-        const item: TimelineItem = {
-          kind: "message",
-          id: ev.item_id,
-          turnId: ev.turn_id,
-          role: ev.role,
-          content: ev.content,
-          isFinalAssistant: false,
-        };
+        // A steer is always a new message, even when it repeats the opening prompt word for word.
+        const isSteer = ev.item_id.startsWith("steer_");
+        const turnStartIdx =
+          ev.role === "user" && !isSteer ? userPromptFromTurnStart.get(ev.turn_id) : undefined;
+        const turnStartItem = turnStartIdx !== undefined ? raw[turnStartIdx] : undefined;
+        const matchesInitialPrompt =
+          turnStartItem !== undefined &&
+          turnStartItem.kind === "message" &&
+          turnStartItem.content.trim() === ev.content.trim();
+        let canonicalId = ev.item_id;
+
         if (existingIdx !== undefined) {
-          raw[existingIdx] = item;
+          const prev = raw[existingIdx];
+          canonicalId = prev && prev.kind === "message" ? prev.id : ev.item_id;
+          raw[existingIdx] = {
+            kind: "message",
+            id: canonicalId,
+            turnId: ev.turn_id,
+            role: ev.role,
+            content: ev.content,
+            isFinalAssistant: false,
+            createdAtMs: ev.created_at_ms,
+          };
+        } else if (turnStartIdx !== undefined && matchesInitialPrompt) {
+          // Deduplicate exact echo of the initial turn.started prompt in place.
+          canonicalId = turnStartItem.id;
+          raw[turnStartIdx] = {
+            kind: "message",
+            id: canonicalId,
+            turnId: ev.turn_id,
+            role: ev.role,
+            content: ev.content,
+            isFinalAssistant: false,
+            createdAtMs: ev.created_at_ms,
+          };
+          messageIndex.set(ev.item_id, turnStartIdx);
+          userPromptFromTurnStart.delete(ev.turn_id);
         } else {
+          // Append distinct messages, including mid-turn steered user prompts.
           messageIndex.set(ev.item_id, raw.length);
-          raw.push(item);
+          raw.push({
+            kind: "message",
+            id: ev.item_id,
+            turnId: ev.turn_id,
+            role: ev.role,
+            content: ev.content,
+            isFinalAssistant: false,
+            createdAtMs: ev.created_at_ms,
+          });
         }
-        if (ev.role === "assistant") {
-          lastAssistantByTurn.set(ev.turn_id, ev.item_id);
+
+        if (ev.role === "user" && !isSteer) {
+          let seen = explicitUserContentsByTurn.get(ev.turn_id);
+          if (!seen) {
+            seen = new Set<string>();
+            explicitUserContentsByTurn.set(ev.turn_id, seen);
+          }
+          seen.add(ev.content.trim());
+        } else if (ev.role === "assistant") {
+          lastAssistantByTurn.set(ev.turn_id, canonicalId);
         }
         break;
       }
@@ -110,6 +301,10 @@ export function deriveVisibleTimelineItems(
           toolName: ev.tool_name,
           summary: ev.summary,
           status: "running",
+          ...(ev.arguments_redacted !== undefined
+            ? { argumentsRedacted: ev.arguments_redacted }
+            : {}),
+          startedAtMs: ev.started_at_ms,
         };
         if (idx !== undefined) {
           raw[idx] = toolItem;
@@ -121,15 +316,24 @@ export function deriveVisibleTimelineItems(
       }
       case "tool.completed": {
         const idx = toolIndex.get(ev.item_id);
+        const prev = idx !== undefined ? raw[idx] : undefined;
+        const prevTool = prev && prev.kind === "tool" ? prev : undefined;
+        // Some harnesses only name the tool when it starts and send plain "tool" when it ends.
+        const toolName = ev.tool_name === "tool" && prevTool ? prevTool.toolName : ev.tool_name;
         const toolItem: TimelineItem = {
           kind: "tool",
           id: ev.item_id,
           turnId: ev.turn_id,
-          toolName: ev.tool_name,
+          toolName,
           summary: ev.summary,
           status: ev.status,
-          outputPreview: ev.output_preview,
+          ...(prevTool?.argumentsRedacted !== undefined
+            ? { argumentsRedacted: prevTool.argumentsRedacted }
+            : {}),
+          ...(ev.output_preview !== undefined ? { outputPreview: ev.output_preview } : {}),
           durationMs: ev.duration_ms,
+          ...(prevTool?.startedAtMs !== undefined ? { startedAtMs: prevTool.startedAtMs } : {}),
+          completedAtMs: ev.completed_at_ms,
         };
         if (idx !== undefined) {
           raw[idx] = toolItem;
@@ -148,6 +352,15 @@ export function deriveVisibleTimelineItems(
             label: `Turn ${ev.status}`,
             body: ev.summary ?? `Turn ended with status: ${ev.status}`,
             meta: ev.error_code,
+          });
+        } else if (ev.status === "interrupted") {
+          raw.push({
+            kind: "notice",
+            id: `turn-end-${ev.turn_id}-${sequenced.seq}`,
+            tone: "warn",
+            label: "Turn interrupted",
+            body: ev.summary ?? "Turn was interrupted.",
+            ...(ev.error_code !== undefined ? { meta: ev.error_code } : {}),
           });
         }
         break;
@@ -172,7 +385,7 @@ export function deriveVisibleTimelineItems(
             tone: "neutral",
             label: "Checkpoint skipped",
             body: "Non-Git workspace (no Git checkpoint created)",
-            meta: ev.turn_id,
+            detail: ev.turn_id,
           });
         } else {
           raw.push({
@@ -181,7 +394,7 @@ export function deriveVisibleTimelineItems(
             tone: "neutral",
             label: "Checkpoint",
             body: `${ev.files_changed} files (+${ev.insertions} -${ev.deletions})`,
-            meta: ev.git_ref,
+            detail: ev.git_ref,
           });
         }
         break;
@@ -196,19 +409,36 @@ export function deriveVisibleTimelineItems(
           retryCheckpointTurnId: ev.turn_id,
         });
         break;
+      case "git.committed":
+        raw.push({
+          kind: "notice",
+          id: `git-commit-${sequenced.seq}`,
+          tone: "neutral",
+          label: "Committed",
+          body: ev.summary,
+          meta: `${ev.branch} · ${ev.commit_sha.slice(0, 7)}`,
+        });
+        break;
+      case "git.pr_opened":
+        raw.push({
+          kind: "notice",
+          id: `git-pr-${sequenced.seq}`,
+          tone: "neutral",
+          label: `PR #${ev.pr_number} opened`,
+          body: `${ev.branch} -> ${ev.base_branch}`,
+          meta: ev.pr_url,
+        });
+        break;
       case "project.registered":
       case "workspace.created":
       case "workspace.updated":
       case "thread.created":
       case "thread.updated":
-      case "turn.started":
       case "turn.queued":
       case "turn.queue_updated":
       case "approval.requested":
       case "approval.resolved":
       case "context_edit.appended":
-      case "git.committed":
-      case "git.pr_opened":
         break;
       default: {
         const _exhaustive: never = ev;
@@ -250,14 +480,20 @@ export function deriveVisibleTimelineItems(
       return item.kind !== "tool" || item.status !== "succeeded";
     }
     if (verbosity === "hide_all") {
-      return item.kind !== "tool";
+      return item.kind !== "tool" || item.status === "failed" || item.status === "blocked";
     }
+    // `zen`: keep user prompts, final assistant replies, system notices/errors,
+    // non-neutral notices, and failed/blocked tool cards.
     if (item.kind === "tool") {
-      return false;
+      return item.status === "failed" || item.status === "blocked";
     }
     if (item.kind === "notice") {
       return item.tone !== "neutral";
     }
-    return item.role === "user" || (item.role === "assistant" && item.isFinalAssistant);
+    return (
+      item.role === "user" ||
+      item.role === "system" ||
+      (item.role === "assistant" && item.isFinalAssistant)
+    );
   });
 }

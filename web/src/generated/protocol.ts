@@ -76,6 +76,8 @@ export type QueueOp = "enqueue" | "edit" | "remove" | "reorder";
 
 export type ThreadSendDisposition = "started" | "steered" | "queued";
 
+export type ThreadExportFormat = "markdown" | "json";
+
 export type HealthResponse = { 
 /**
  * Server readiness state.
@@ -929,7 +931,7 @@ stream: CommandOutputStream,
  */
 data: string, };
 
-export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr";
+export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr";
 
 export type ClientFrame = { "type": "rpc", 
 /**
@@ -1557,6 +1559,103 @@ turn_id: TurnId,
  */
 thread: Thread, };
 
+export type ThreadForkParams = { 
+/**
+ * Durable client idempotency key.
+ */
+command_id: CommandId, 
+/**
+ * Source thread identifier to fork from.
+ */
+thread_id: ThreadId, 
+/**
+ * Optional turn identifier in the source thread marking the fork point.
+ */
+at_turn_id?: TurnId, 
+/**
+ * Optional custom title for the forked thread.
+ */
+title?: string, };
+
+export type ThreadForkResult = { 
+/**
+ * Newly created forked thread projection (`parent_thread_id == Some(source_thread_id)`).
+ */
+thread: Thread, 
+/**
+ * Source thread identifier that was forked.
+ */
+source_thread_id: ThreadId, 
+/**
+ * Branch-point turn identifier if specified.
+ */
+at_turn_id?: TurnId, };
+
+export type ThreadRevertParams = { 
+/**
+ * Durable client idempotency key.
+ */
+command_id: CommandId, 
+/**
+ * Target thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Target turn identifier within `thread_id` to revert to.
+ */
+target_turn_id: TurnId, 
+/**
+ * When `true`, restores tracked/authored files from `refs/oap/checkpoints/<thread>/<turn>`
+ * while strictly preserving `.gitignore`d files; when `false`, performs a chat-only revert.
+ */
+restore_files: boolean, };
+
+export type ThreadRevertResult = { 
+/**
+ * Updated thread projection.
+ */
+thread: Thread, 
+/**
+ * Target turn identifier reverted to.
+ */
+target_turn_id: TurnId, 
+/**
+ * Whether workspace files were restored from the hidden checkpoint ref.
+ */
+restore_files: boolean, 
+/**
+ * Hidden checkpoint Git ref restored from when `restore_files == true`.
+ */
+checkpoint_ref?: string, 
+/**
+ * Relative file paths restored when `restore_files == true`.
+ */
+restored_files: Array<string>, };
+
+export type ThreadExportParams = { 
+/**
+ * Target thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Export format (`"markdown"` or `"json"`).
+ */
+format: ThreadExportFormat, };
+
+export type ThreadExportResult = { 
+/**
+ * Exported thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Export format used.
+ */
+format: ThreadExportFormat, 
+/**
+ * Secret-scrubbed export payload (`markdown` or serialized `json`).
+ */
+content: string, };
+
 export type ApprovalResolveParams = { 
 /**
  * Durable client idempotency key.
@@ -1834,6 +1933,10 @@ stage_all?: boolean,
  */
 paths?: Array<string>, 
 /**
+ * Require the exact candidate changes to match this reviewed diff digest.
+ */
+expected_diff_sha256?: string, 
+/**
  * Push using host credentials after committing when `true`.
  */
 push?: boolean, };
@@ -1934,6 +2037,9 @@ export interface RpcMethodMap {
   "thread.interrupt": { params: ThreadInterruptParams; result: ThreadInterruptResult };
   "thread.set_triage": { params: ThreadSetTriageParams; result: ThreadSetTriageResult };
   "thread.retry_checkpoint": { params: ThreadRetryCheckpointParams; result: ThreadRetryCheckpointResult };
+  "thread.fork": { params: ThreadForkParams; result: ThreadForkResult };
+  "thread.revert": { params: ThreadRevertParams; result: ThreadRevertResult };
+  "thread.export": { params: ThreadExportParams; result: ThreadExportResult };
   "approval.resolve": { params: ApprovalResolveParams; result: ApprovalResolveResult };
   "pty.open": { params: PtyOpenParams; result: PtyOpenResult };
   "pty.close": { params: PtyCloseParams; result: PtyCloseResult };
@@ -1954,6 +2060,8 @@ export const MUTATING_RPC_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "thread.interrupt",
   "thread.set_triage",
   "thread.retry_checkpoint",
+  "thread.fork",
+  "thread.revert",
   "approval.resolve",
   "pty.open",
   "pty.close",

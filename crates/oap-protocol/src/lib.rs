@@ -1,4 +1,4 @@
-//! Normative OAP v2 wire protocol structs, WebSocket frames, 21 Phase 1 RPCs, and `ts-rs` codegen.
+//! Normative OAP v2 wire protocol structs, WebSocket frames, 24 Phase 1 RPCs, and `ts-rs` codegen.
 
 pub mod export;
 pub mod frames;
@@ -28,9 +28,11 @@ pub use rpc::{
     ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
     PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary,
     RpcMethod, SystemHealthParams, SystemHealthResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadExportFormat, ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadForkResult,
     ThreadGetParams, ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult,
     ThreadListParams, ThreadListResult, ThreadQueueParams, ThreadQueueResult,
-    ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadSendDisposition,
-    ThreadSendParams, ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult,
-    ThreadSteerParams, ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult,
+    ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadRevertParams,
+    ThreadRevertResult, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
+    ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams, ThreadSteerResult,
+    WorkspaceCreateParams, WorkspaceCreateResult,
 };

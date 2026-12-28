@@ -1513,6 +1513,7 @@ async fn handle_capture_checkpoint(
     turn_id: TurnId,
     workspace_id: WorkspaceId,
 ) -> OutboxExecutionOutcome {
+    let _guard = state.workspace_provision_mu.lock().await;
     let (ws_info, start_ref) =
         match load_checkpoint_context(&state, &thread_id, &turn_id, &workspace_id) {
             Ok(CheckpointContext::Ready { ws, start_ref }) => (ws, start_ref),

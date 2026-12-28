@@ -51,13 +51,29 @@ pnpm --dir web format:check
 pnpm --dir web test
 pnpm --dir web build
 
-echo "==> [7/7] Zero .map files in web/dist/"
+echo "==> [7/7] Zero .map files in web/dist/ & CSS @layer order check"
 map_files="$(find web/dist -type f -name '*.map' 2>/dev/null || true)"
 if [[ -n "$map_files" ]]; then
   echo "error: unexpected source map files found in web/dist/:" >&2
   echo "$map_files" >&2
   exit 1
 fi
+python3 - <<'PY'
+import re, sys
+css_path = "web/dist/assets/cockpit.css"
+css = open(css_path, encoding="utf-8").read()
+layers = []
+for name in re.findall(r"@layer\s+([^{;]+)[{;]", css):
+    if name not in layers:
+        layers.append(name)
+if "reset" not in layers or "components" not in layers:
+    print(f"error: expected @layer reset and components in {css_path}, found {layers}", file=sys.stderr)
+    sys.exit(1)
+if layers.index("reset") > layers.index("components"):
+    print(f"error: CSS @layer order inverted in {css_path}: {layers}", file=sys.stderr)
+    sys.exit(1)
+print(f"    verified CSS @layer order: {layers}")
+PY
 echo "    0 .map files in web/dist/"
 
 echo "ALL 7 OAP v2 VERIFICATION GATES PASSED."

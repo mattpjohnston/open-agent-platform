@@ -26,11 +26,13 @@ use crate::rpc::{
     ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
     PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary,
     RpcMethod, SystemHealthParams, SystemHealthResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadExportFormat, ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadForkResult,
     ThreadGetParams, ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult,
     ThreadListParams, ThreadListResult, ThreadQueueParams, ThreadQueueResult,
-    ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadSendDisposition,
-    ThreadSendParams, ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult,
-    ThreadSteerParams, ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult,
+    ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadRevertParams,
+    ThreadRevertResult, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
+    ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams, ThreadSteerResult,
+    WorkspaceCreateParams, WorkspaceCreateResult,
 };
 
 /// Canonical output filename inside the target generated directory.
@@ -115,6 +117,7 @@ fn push_domain_and_frame_decls(out: &mut String, cfg: &Config) {
     push_decl::<DiffFileStatus>(out, cfg);
     push_decl::<QueueOp>(out, cfg);
     push_decl::<ThreadSendDisposition>(out, cfg);
+    push_decl::<ThreadExportFormat>(out, cfg);
 
     // 3. Health & projection entities
     push_decl::<HealthResponse>(out, cfg);
@@ -141,7 +144,7 @@ fn push_domain_and_frame_decls(out: &mut String, cfg: &Config) {
 }
 
 fn push_rpc_decls(out: &mut String, cfg: &Config) {
-    // 6. All 21 Phase 1 RPC parameter & result types
+    // 6. All 24 Phase 1 RPC parameter & result types
     push_decl::<SystemHealthParams>(out, cfg);
     push_decl::<SystemHealthResult>(out, cfg);
     push_decl::<ProjectRegisterParams>(out, cfg);
@@ -168,6 +171,12 @@ fn push_rpc_decls(out: &mut String, cfg: &Config) {
     push_decl::<ThreadSetTriageResult>(out, cfg);
     push_decl::<ThreadRetryCheckpointParams>(out, cfg);
     push_decl::<ThreadRetryCheckpointResult>(out, cfg);
+    push_decl::<ThreadForkParams>(out, cfg);
+    push_decl::<ThreadForkResult>(out, cfg);
+    push_decl::<ThreadRevertParams>(out, cfg);
+    push_decl::<ThreadRevertResult>(out, cfg);
+    push_decl::<ThreadExportParams>(out, cfg);
+    push_decl::<ThreadExportResult>(out, cfg);
     push_decl::<ApprovalResolveParams>(out, cfg);
     push_decl::<ApprovalResolveResult>(out, cfg);
     push_decl::<PtyOpenParams>(out, cfg);
@@ -217,6 +226,9 @@ pub fn render_typescript_bundle() -> String {
          \x20 \"thread.interrupt\": { params: ThreadInterruptParams; result: ThreadInterruptResult };\n\
          \x20 \"thread.set_triage\": { params: ThreadSetTriageParams; result: ThreadSetTriageResult };\n\
          \x20 \"thread.retry_checkpoint\": { params: ThreadRetryCheckpointParams; result: ThreadRetryCheckpointResult };\n\
+         \x20 \"thread.fork\": { params: ThreadForkParams; result: ThreadForkResult };\n\
+         \x20 \"thread.revert\": { params: ThreadRevertParams; result: ThreadRevertResult };\n\
+         \x20 \"thread.export\": { params: ThreadExportParams; result: ThreadExportResult };\n\
          \x20 \"approval.resolve\": { params: ApprovalResolveParams; result: ApprovalResolveResult };\n\
          \x20 \"pty.open\": { params: PtyOpenParams; result: PtyOpenResult };\n\
          \x20 \"pty.close\": { params: PtyCloseParams; result: PtyCloseResult };\n\

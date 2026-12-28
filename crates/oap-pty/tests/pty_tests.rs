@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use oap_domain::{CommandId, CommandOutputStream, ThreadId, TurnId, WorkspaceId};
 use oap_pty::{
-    CommandOutputChunk, CommandOutputHub, PtyError, PtyManager, PtyOpenRequest, build_pty_command,
+    BoundedSpillBuffer, CommandOutputChunk, CommandOutputHub, DEFAULT_HEAD_SPILL_BYTES,
+    DEFAULT_TAIL_SPILL_BYTES, PtyError, PtyManager, PtyOpenRequest, build_pty_command,
 };
 use tempfile::TempDir;
 
@@ -530,4 +531,269 @@ async fn close_freezes_scrollback_and_blocks_post_close_output_chunks() {
     let snap_later = manager.attach(&opened.pty_id).unwrap();
     assert_eq!(snap_later.scrollback_seq, cseq);
     assert_eq!(snap_later.scrollback, snap.scrollback);
+}
+
+#[tokio::test]
+async fn pty_strips_vte_version_from_spawned_shell_environment() {
+    const CHILD_MARKER: &str = "OAP_PTY_VTE_STRIP_SUBTEST";
+
+    let temp = TempDir::new().unwrap();
+    let cmd = build_pty_command("/bin/sh", temp.path());
+    assert_eq!(cmd.get_env("VTE_VERSION"), None);
+    assert_eq!(cmd.get_env("OAP_AUTH_TOKEN"), None);
+
+    if std::env::var_os(CHILD_MARKER).is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .env("VTE_VERSION", "7800")
+            .env(CHILD_MARKER, "1")
+            .args([
+                "--exact",
+                "pty_strips_vte_version_from_spawned_shell_environment",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "subtest failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    assert_eq!(std::env::var("VTE_VERSION").as_deref(), Ok("7800"));
+
+    let manager = PtyManager::new();
+    let (opened, mut rx) = manager
+        .open_and_subscribe(&PtyOpenRequest {
+            command_id: None,
+            workspace_id: WorkspaceId::new("ws_vte_strip").unwrap(),
+            thread_id: None,
+            cwd: temp.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".to_owned()),
+        })
+        .unwrap();
+
+    manager
+        .write(
+            &opened.pty_id,
+            b"printf 'VTE=%s\\n' \"${VTE_VERSION:-ABSENT}\"\n",
+        )
+        .unwrap();
+
+    let mut captured = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+            && ev.pty_id == opened.pty_id
+        {
+            captured.push_str(&ev.data);
+            if captured.contains("VTE=ABSENT") {
+                break;
+            }
+        }
+    }
+    assert!(
+        captured.contains("VTE=ABSENT"),
+        "expected VTE_VERSION to be stripped inside PTY shell, got: {captured:?}"
+    );
+    manager.close(None, &opened.pty_id).unwrap();
+}
+
+#[tokio::test]
+async fn command_output_hub_enforces_bounded_head_plus_rolling_tail_spill_with_marker() {
+    assert_eq!(DEFAULT_HEAD_SPILL_BYTES, 3 * 1024 * 1024);
+    assert_eq!(DEFAULT_TAIL_SPILL_BYTES, 13 * 1024 * 1024);
+
+    // Pure BoundedSpillBuffer check.
+    let mut spill = BoundedSpillBuffer::new(16, 16);
+    assert_eq!(spill.push_bytes(b"HEAD_0123456789!"), 0);
+    assert_eq!(spill.push_bytes(b"MIDDLE_DROPPED_X"), 0);
+    assert!(!spill.is_truncated());
+    assert_eq!(spill.push_bytes(b"TAIL_ABCDEFGHIJK"), 16);
+    assert!(spill.is_truncated());
+    assert_eq!(spill.truncated_bytes(), 16);
+    assert_eq!(spill.retained_len(), 32);
+    let rendered = spill.render();
+    assert!(rendered.starts_with("HEAD_0123456789!"));
+    assert!(rendered.contains("16 bytes truncated; preserved head + rolling tail"));
+    assert!(rendered.ends_with("TAIL_ABCDEFGHIJK"));
+    assert!(!rendered.contains("MIDDLE_DROPPED_X"));
+
+    // CommandOutputHub streaming + snapshot check.
+    let hub = CommandOutputHub::with_spill_limits(64, 12, 12);
+    let mut rx = hub.subscribe();
+    let tid = ThreadId::new("thr_spill").unwrap();
+    let trn = TurnId::new("trn_spill").unwrap();
+
+    hub.publish(CommandOutputChunk {
+        thread_id: tid.clone(),
+        turn_id: trn.clone(),
+        stream: CommandOutputStream::Stdout,
+        data: "HEAD_1234567".to_owned(),
+    });
+    hub.publish(CommandOutputChunk {
+        thread_id: tid.clone(),
+        turn_id: trn.clone(),
+        stream: CommandOutputStream::Stdout,
+        data: "MID_DROPPED!".to_owned(),
+    });
+    hub.publish(CommandOutputChunk {
+        thread_id: tid.clone(),
+        turn_id: trn.clone(),
+        stream: CommandOutputStream::Stdout,
+        data: "FINAL_TAIL!!".to_owned(),
+    });
+
+    let c1 = rx.recv().await.unwrap();
+    let c2 = rx.recv().await.unwrap();
+    let c3 = rx.recv().await.unwrap();
+    assert_eq!(c1.data, "HEAD_1234567");
+    assert_eq!(c2.data, "MID_DROPPED!");
+    assert!(
+        c3.data
+            .contains("bytes truncated; preserved head + rolling tail")
+    );
+    assert!(c3.data.ends_with("FINAL_TAIL!!"));
+
+    let snap = hub
+        .snapshot(&tid, &trn, CommandOutputStream::Stdout)
+        .unwrap();
+    assert!(snap.starts_with("HEAD_1234567"));
+    assert!(snap.contains("12 bytes truncated; preserved head + rolling tail"));
+    assert!(snap.ends_with("FINAL_TAIL!!"));
+    assert!(!snap.contains("MID_DROPPED!"));
+
+    // Single oversized chunk is bounded immediately in live publish.
+    let tid2 = ThreadId::new("thr_spill_big").unwrap();
+    let trn2 = TurnId::new("trn_spill_big").unwrap();
+    let huge = format!("BEGIN_123456{}ENDING_65432", "Z".repeat(200));
+    hub.publish(CommandOutputChunk {
+        thread_id: tid2.clone(),
+        turn_id: trn2.clone(),
+        stream: CommandOutputStream::Stderr,
+        data: huge,
+    });
+    let bounded = rx.recv().await.unwrap();
+    assert!(bounded.data.starts_with("BEGIN_123456"));
+    assert!(
+        bounded
+            .data
+            .contains("200 bytes truncated; preserved head + rolling tail")
+    );
+    assert!(bounded.data.ends_with("ENDING_65432"));
+    hub.clear_turn(&tid2, &trn2);
+    hub.publish(CommandOutputChunk {
+        thread_id: tid2.clone(),
+        turn_id: trn2.clone(),
+        stream: CommandOutputStream::Stderr,
+        data: "late diagnostic".to_owned(),
+    });
+    assert_eq!(rx.recv().await.unwrap().data, "late diagnostic");
+    assert!(
+        hub.snapshot(&tid, &trn, CommandOutputStream::Stdout)
+            .is_some()
+    );
+    assert!(
+        hub.snapshot(&tid2, &trn2, CommandOutputStream::Stderr)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn pty_coalesces_tiny_output_bursts_without_losing_bytes() {
+    let temp = TempDir::new().unwrap();
+    let manager = PtyManager::new();
+    let (opened, mut rx) = manager
+        .open_and_subscribe(&PtyOpenRequest {
+            command_id: None,
+            workspace_id: WorkspaceId::new("ws_coalesce").unwrap(),
+            thread_id: None,
+            cwd: temp.path().to_path_buf(),
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".to_owned()),
+        })
+        .unwrap();
+
+    // Emit 120 tiny writes in a rapid burst.
+    manager
+        .write(
+            &opened.pty_id,
+            b"i=0; while [ $i -lt 120 ]; do printf 'B'; i=$((i+1)); done; printf '_END\\n'\n",
+        )
+        .unwrap();
+
+    let expected = format!("{}_END", "B".repeat(120));
+    let mut captured = String::new();
+    let mut burst_frames = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+            && ev.pty_id == opened.pty_id
+        {
+            if ev.data.contains('B') {
+                burst_frames += 1;
+            }
+            captured.push_str(&ev.data);
+            if captured.contains(&expected) {
+                break;
+            }
+        }
+    }
+    assert!(
+        captured.contains(&expected),
+        "all 120 burst bytes must arrive intact, got: {captured:?}"
+    );
+    assert!(
+        burst_frames < 120,
+        "expected rapid burst to coalesce into fewer than 120 frames, got {burst_frames}"
+    );
+    manager.close(None, &opened.pty_id).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_close_drains_output_written_before_the_shell_signal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let manager = PtyManager::new();
+    let (opened, mut rx) = manager.open_and_subscribe(&PtyOpenRequest {
+        command_id: None,
+        workspace_id: WorkspaceId::new("ws_drain")?,
+        thread_id: None,
+        cwd: temp.path().to_path_buf(),
+        cols: 80,
+        rows: 24,
+        shell: Some("/bin/sh".to_owned()),
+    })?;
+    let marker = "trailing-bytes".repeat(512);
+    manager.write(
+        &opened.pty_id,
+        b"printf '%0512d' 0 | sed 's/0/trailing-bytes/g'; : > ready; read wait_for_close\n",
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !temp.path().join("ready").exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(manager.close(None, &opened.pty_id)?);
+    let snapshot = manager.attach(&opened.pty_id)?;
+    assert!(snapshot.closed);
+    assert!(snapshot.scrollback.contains(&marker));
+    let mut live = String::new();
+    loop {
+        let event = rx.try_recv()?;
+        if event.closed {
+            assert_eq!(event.seq, snapshot.scrollback_seq);
+            break;
+        }
+        live.push_str(&event.data);
+    }
+    assert_eq!(live, snapshot.scrollback);
+    Ok(())
 }

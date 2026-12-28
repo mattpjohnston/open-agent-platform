@@ -60,7 +60,7 @@ pub struct AppState {
     pub version: String,
     /// Immutable active event log epoch ID.
     pub event_log_id: EventLogId,
-    /// Bundled SQLite WAL + FTS5 event sink (brief sync locks only, never held across `.await`).
+    /// Bundled SQLite WAL + FTS5 event sink. Never hold the guard across `.await`.
     pub store: Mutex<SqliteEventStore>,
     /// Single-encode WebSocket broadcast fan-out hub.
     pub hub: Arc<BroadcastHub>,
@@ -88,6 +88,7 @@ pub struct AppState {
     pub checkpoint_notify: Arc<Notify>,
     /// Deterministic one-shot fault injection flag for workspace commit rollback tests.
     fail_next_workspace_commit: AtomicBool,
+    fail_next_revert_commit: AtomicBool,
     /// Deterministic one-shot fault injection flag for workspace ownership verification tests.
     fail_next_workspace_ownership_check: AtomicBool,
     /// Deterministic one-shot fault injection flag for WebSocket subscribe SQLite failure tests.
@@ -96,8 +97,8 @@ pub struct AppState {
     fail_next_git_commit_intermediate: AtomicBool,
     /// Deterministic one-shot fault injection flag for `fail_reservation` double-fault tests.
     fail_next_reservation_fail: AtomicBool,
-    /// Async mutex serializing `workspace.create` provisioning, commit, ownership verification,
-    /// and rollback so concurrent callers can never race rollback against a winning commit.
+    /// Serialize workspace provisioning and rollback, local Git commits, checkpoint
+    /// capture and file restores. Acquire before taking the store guard.
     pub(crate) workspace_provision_mu: tokio::sync::Mutex<()>,
     /// Shutdown signal observed by active WebSocket session tasks so they release `Arc<AppState>`.
     ws_shutdown_tx: watch::Sender<bool>,
@@ -171,6 +172,7 @@ impl AppState {
             provider_notify: Arc::new(Notify::new()),
             checkpoint_notify: Arc::new(Notify::new()),
             fail_next_workspace_commit: AtomicBool::new(false),
+            fail_next_revert_commit: AtomicBool::new(false),
             fail_next_workspace_ownership_check: AtomicBool::new(false),
             fail_next_subscribe_load: AtomicBool::new(false),
             fail_next_git_commit_intermediate: AtomicBool::new(false),
@@ -247,6 +249,15 @@ impl AppState {
             }
         }
         out
+    }
+
+    /// Simulates a failed receipt commit after restoring workspace files.
+    pub fn inject_revert_commit_failure_once(&self) {
+        self.fail_next_revert_commit.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_revert_commit_failure(&self) -> bool {
+        self.fail_next_revert_commit.swap(false, Ordering::AcqRel)
     }
 
     /// Arms a one-shot simulated SQLite commit failure for `workspace.create` rollback testing.
@@ -443,7 +454,7 @@ impl AppState {
             // H4: Publish to BroadcastHub WHILE holding `store` lock so concurrent committers
             // can NEVER broadcast events out of `seq` order!
             for envelope in &outcome.committed_events {
-                self.hub.broadcast_event(envelope);
+                self.publish_committed(envelope);
             }
 
             (outcome, Some(receipt), lanes)
@@ -491,7 +502,7 @@ impl AppState {
                 now_ms,
             })?;
             for envelope in &outcome.committed_events {
-                self.hub.broadcast_event(envelope);
+                self.publish_committed(envelope);
             }
             outcome
         };
@@ -503,6 +514,16 @@ impl AppState {
             .ok_or(StoreError::InvalidState(
                 "event commit returned no envelope",
             ))
+    }
+
+    fn publish_committed(&self, envelope: &EventEnvelope) {
+        if let DomainEvent::TurnCompleted {
+            thread_id, turn_id, ..
+        } = &envelope.event
+        {
+            self.command_output_hub.clear_turn(thread_id, turn_id);
+        }
+        self.hub.broadcast_event(envelope);
     }
 
     /// Wakes every affected outbox lane worker.

@@ -35,45 +35,57 @@ function getStorage(kind: StorageKind): Storage | null {
   }
 }
 
-function safeReadMap<T>(key: string, kind: StorageKind = "local"): Record<string, T> {
+function safeReadMapWithStatus<T>(
+  key: string,
+  kind: StorageKind = "local",
+): { readonly ok: boolean; readonly data: Record<string, T> } {
   const storage = getStorage(kind);
   if (!storage) {
-    return {};
+    return { ok: false, data: {} };
   }
   try {
     const raw = storage.getItem(key);
     if (!raw) {
-      return {};
+      return { ok: true, data: {} };
     }
     const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, T>;
+      return { ok: true, data: parsed as Record<string, T> };
     }
+    return { ok: true, data: {} };
   } catch {
-    // Ignore storage access, quota, or malformed JSON failures.
+    return { ok: false, data: {} };
   }
-  return {};
 }
 
-function safeWriteMap<T>(key: string, data: Record<string, T>, kind: StorageKind = "local"): void {
+function safeReadMap<T>(key: string, kind: StorageKind = "local"): Record<string, T> {
+  return safeReadMapWithStatus<T>(key, kind).data;
+}
+
+function safeWriteMap<T>(
+  key: string,
+  data: Record<string, T>,
+  kind: StorageKind = "local",
+): boolean {
   const storage = getStorage(kind);
   if (!storage) {
-    return;
+    return false;
   }
   try {
     storage.setItem(key, JSON.stringify(data));
+    return true;
   } catch {
-    // Ignore storage access or quota failures; in-memory state stays authoritative.
+    return false;
   }
 }
 
-function safeReadDraftMap(): DraftMap {
-  const raw = safeReadMap<Partial<ThreadDraft>>(DRAFT_STORAGE_KEY, "local");
+function safeReadDraftMapWithStatus(): { readonly ok: boolean; readonly data: DraftMap } {
+  const res = safeReadMapWithStatus<Partial<ThreadDraft>>(DRAFT_STORAGE_KEY, "local");
   const normalized: DraftMap = {};
-  for (const [k, v] of Object.entries(raw)) {
+  for (const [k, v] of Object.entries(res.data)) {
     normalized[k] = normalizeDraft(v);
   }
-  return normalized;
+  return { ok: res.ok, data: normalized };
 }
 
 export function isEmptyThreadDraft(draft: ThreadDraft | undefined): boolean {
@@ -206,6 +218,7 @@ export class ComposerDraftStore {
   private readonly composerDraftClearedKeys = new Map<string, number>();
   private readonly revisions = new Map<string, number>();
   private history: Record<string, string[]>;
+  private persistenceWarning: string | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly listeners = new Set<() => void>();
   private storageHandler: ((ev: StorageEvent) => void) | null = null;
@@ -214,8 +227,13 @@ export class ComposerDraftStore {
 
   constructor(options?: { now?: () => number }) {
     this.now = options?.now ?? (() => Date.now());
-    this.drafts = safeReadDraftMap();
-    this.baseline = { ...this.drafts };
+    const initial = safeReadDraftMapWithStatus();
+    this.drafts = initial.data;
+    this.baseline = initial.ok ? { ...initial.data } : {};
+    if (!initial.ok && typeof window !== "undefined") {
+      this.persistenceWarning =
+        "Browser draft storage is unavailable — unsent drafts are kept in memory for this session.";
+    }
     this.history = safeReadMap<string[]>(HISTORY_STORAGE_KEY, "session");
     if (typeof window !== "undefined") {
       this.unloadHandler = () => {
@@ -295,6 +313,10 @@ export class ComposerDraftStore {
     return this.composerDraftClearedKeys;
   }
 
+  getPersistenceWarning(): string | null {
+    return this.persistenceWarning;
+  }
+
   getRevision(threadId: string): number {
     if (!threadId) {
       return 0;
@@ -347,7 +369,11 @@ export class ComposerDraftStore {
 
   private syncFromStorage(adoptExternalForThread?: string): boolean {
     const prevDrafts = this.drafts;
-    const incoming = safeReadDraftMap();
+    const readResult = safeReadDraftMapWithStatus();
+    if (!readResult.ok) {
+      return false;
+    }
+    const incoming = readResult.data;
     const merged = mergeComposerDraftStates(
       incoming,
       this.baseline,
@@ -402,27 +428,49 @@ export class ComposerDraftStore {
     }, DEBOUNCE_MS);
   }
 
-  flush(): void {
+  flush(): boolean {
     if (this.flushTimer !== undefined) {
       clearTimeout(this.flushTimer);
       this.flushTimer = undefined;
     }
     const prevDrafts = this.drafts;
-    const stored = safeReadDraftMap();
+    const prevWarning = this.persistenceWarning;
+    const readResult = safeReadDraftMapWithStatus();
+    if (!readResult.ok) {
+      if (typeof window !== "undefined") {
+        this.persistenceWarning =
+          "Browser draft storage is unavailable — unsent drafts are kept in memory for this session.";
+      }
+      if (this.persistenceWarning !== prevWarning) {
+        this.emit();
+      }
+      return false;
+    }
+    const stored = readResult.data;
     const merged = mergeComposerDraftStates(
       stored,
       this.baseline,
       this.drafts,
       this.composerDraftClearedKeys,
     );
-    this.retireReconciledClearedKeys(stored, merged);
+    const wrote = safeWriteMap(DRAFT_STORAGE_KEY, merged, "local");
     this.drafts = merged;
-    this.baseline = { ...merged };
+    if (wrote) {
+      this.retireReconciledClearedKeys(stored, merged);
+      this.baseline = { ...merged };
+      this.persistenceWarning = null;
+    } else {
+      // Never advance baseline past what actually persisted to storage (P0-08):
+      // unsent in-memory drafts remain dirty vs `stored` and are preserved across subsequent flushes.
+      this.baseline = { ...stored };
+      this.persistenceWarning =
+        "Browser storage quota exceeded — unsent drafts are kept in memory until space is available.";
+    }
     const mergedExternalChanges = this.bumpRevisionsForMergedChanges(prevDrafts, merged);
-    safeWriteMap(DRAFT_STORAGE_KEY, merged, "local");
-    if (mergedExternalChanges) {
+    if (mergedExternalChanges || this.persistenceWarning !== prevWarning) {
       this.emit();
     }
+    return wrote;
   }
 
   pushHistory(threadId: string, prompt: string): void {

@@ -52,13 +52,34 @@ export class RpcError extends Error {
   }
 }
 
+export type RpcTransportErrorPhase = "not_sent" | "uncertain";
+
 export class RpcTransportError extends Error {
   readonly method: RpcMethod;
+  readonly phase: RpcTransportErrorPhase;
 
-  constructor(method: RpcMethod, message: string) {
+  constructor(method: RpcMethod, message: string, phase: RpcTransportErrorPhase = "not_sent") {
     super(message);
     this.name = "RpcTransportError";
     this.method = method;
+    this.phase = phase;
+  }
+}
+
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "[::1]") {
+      return true;
+    }
+    const ipv4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4) {
+      return Number(ipv4[1]) <= 255 && Number(ipv4[2]) <= 255 && Number(ipv4[3]) <= 255;
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
 
@@ -128,6 +149,7 @@ function buildSocketUrl(baseUrl: string, token?: string): string {
  */
 export class OapConnection {
   private readonly url: string;
+  private readonly isLoopback: boolean;
   private readonly token?: string;
   private readonly flushIntervalMs: number;
   private readonly stallTimeoutMs: number;
@@ -175,6 +197,7 @@ export class OapConnection {
 
   constructor(options: OapConnectionOptions) {
     this.url = options.url;
+    this.isLoopback = isLoopbackUrl(options.url);
     this.token = options.token;
     this.flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
     this.stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
@@ -206,6 +229,19 @@ export class OapConnection {
 
   getPendingRpcCount(): number {
     return this.pendingRpcs.size;
+  }
+
+  getSubscribedThreadId(): ThreadId | undefined {
+    return this.subscribedThreadId;
+  }
+
+  private isTransportLive(): boolean {
+    return (
+      this.state === "connected" &&
+      this.handshakeComplete &&
+      this.socket !== null &&
+      this.socket.readyState === WS_OPEN
+    );
   }
 
   connect(): void {
@@ -244,8 +280,12 @@ export class OapConnection {
   }
 
   subscribe(threadId?: ThreadId): void {
+    const prev = this.subscribedThreadId;
+    if (prev !== undefined && prev !== threadId) {
+      this.unsubscribe(prev);
+    }
     this.subscribedThreadId = threadId;
-    if (!this.handshakeComplete || !this.socket || this.socket.readyState !== WS_OPEN) {
+    if (!this.isTransportLive()) {
       return;
     }
     this.sendSubscribeFrame(false);
@@ -255,7 +295,7 @@ export class OapConnection {
     if (threadId === undefined || this.subscribedThreadId === threadId) {
       this.subscribedThreadId = undefined;
     }
-    if (!this.handshakeComplete || !this.socket || this.socket.readyState !== WS_OPEN) {
+    if (!this.isTransportLive()) {
       return;
     }
     this.sendFrame({
@@ -268,10 +308,12 @@ export class OapConnection {
     method: M,
     params: RpcMethodMap[M]["params"],
   ): Promise<RpcMethodMap[M]["result"]> {
-    if (!this.handshakeComplete || !this.socket || this.socket.readyState !== WS_OPEN) {
-      return Promise.reject(
-        new RpcTransportError(method, "Connection is not live; call was not sent"),
-      );
+    if (!this.isTransportLive()) {
+      const reason =
+        this.state === "offline"
+          ? "Connection is offline; call was not sent"
+          : "Connection is not live; call was not sent";
+      return Promise.reject(new RpcTransportError(method, reason, "not_sent"));
     }
     this.rpcSeq += 1;
     const id = `req-${this.rpcSeq}`;
@@ -281,26 +323,41 @@ export class OapConnection {
         resolve: resolve as (value: unknown) => void,
         reject,
       });
-      this.sendFrame({ type: "rpc", id, method, params });
+      try {
+        this.sendFrame({ type: "rpc", id, method, params });
+      } catch {
+        this.pendingRpcs.delete(id);
+        reject(
+          new RpcTransportError(method, "WebSocket send failed; call was not sent", "not_sent"),
+        );
+      }
     });
   }
 
   sendPtyInput(ptyId: PtyId, data: string): boolean {
-    if (!this.handshakeComplete || !this.socket || this.socket.readyState !== WS_OPEN) {
+    if (!this.isTransportLive()) {
       return false;
     }
-    this.sendFrame({ type: "pty_input", pty_id: ptyId, data });
-    return true;
+    try {
+      this.sendFrame({ type: "pty_input", pty_id: ptyId, data });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   sendPtyResize(ptyId: PtyId, cols: number, rows: number): boolean {
-    if (!this.handshakeComplete || !this.socket || this.socket.readyState !== WS_OPEN) {
+    if (!this.isTransportLive()) {
       return false;
     }
     const clampedCols = Math.max(1, Math.min(1000, Math.floor(cols)));
     const clampedRows = Math.max(1, Math.min(1000, Math.floor(rows)));
-    this.sendFrame({ type: "pty_resize", pty_id: ptyId, cols: clampedCols, rows: clampedRows });
-    return true;
+    try {
+      this.sendFrame({ type: "pty_resize", pty_id: ptyId, cols: clampedCols, rows: clampedRows });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   flushPendingEvents(): void {
@@ -581,7 +638,7 @@ export class OapConnection {
       this.setState("disconnected");
       return;
     }
-    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    if (!this.isLoopback && typeof navigator !== "undefined" && navigator.onLine === false) {
       this.setState("offline");
       return;
     }
@@ -629,7 +686,7 @@ export class OapConnection {
     const entries = [...this.pendingRpcs.values()];
     this.pendingRpcs.clear();
     for (const pending of entries) {
-      pending.reject(new RpcTransportError(pending.method, reason));
+      pending.reject(new RpcTransportError(pending.method, reason, "uncertain"));
     }
   }
 
@@ -666,7 +723,7 @@ export class OapConnection {
       clearInterval(this.heartbeatTimer);
     }
     this.heartbeatTimer = setInterval(() => {
-      if (this.handshakeComplete && this.socket && this.socket.readyState === WS_OPEN) {
+      if (this.isTransportLive()) {
         this.sendFrame({ type: "ping", ts_ms: this.now() });
       }
     }, this.heartbeatIntervalMs);
@@ -717,9 +774,24 @@ export class OapConnection {
         this.resync(true);
       };
       this.offlineHandler = () => {
-        if (!this.manuallyClosed && !this.disposed) {
-          this.setState("offline");
+        if (this.manuallyClosed || this.disposed) {
+          return;
         }
+        if (this.isLoopback) {
+          // Local loopback daemons remain reachable without external network; probe liveness
+          // instead of falsely displaying offline over a live local socket (P0-05).
+          if (this.isTransportLive()) {
+            try {
+              this.sendFrame({ type: "ping", ts_ms: this.now() });
+            } catch {
+              this.handleSocketClosed("Loopback probe failed while offline; mutation not replayed");
+            }
+          }
+          return;
+        }
+        this.clearReconnectTimer();
+        this.teardownSocket("Browser went offline; mutation not replayed");
+        this.setState("offline");
       };
       window.addEventListener("online", this.onlineHandler);
       window.addEventListener("offline", this.offlineHandler);

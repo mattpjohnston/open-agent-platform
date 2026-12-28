@@ -1,4 +1,6 @@
-//! Single static `oap` CLI (`oap up`, `oap server`, `oap pair`, `oap doctor`, `oap db`).
+//! Single static `oap` CLI (`oap up`, `oap server`, `oap tui`, `oap export`, `oap pair`, `oap doctor`, `oap db`).
+
+mod export;
 
 use std::ffi::OsStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -36,12 +38,74 @@ enum Commands {
     Up(UpArgs),
     /// Run the OAP HTTP/WebSocket control-plane server.
     Server(ServerArgs),
+    /// Launch the native Ratatui terminal UI connected to a running `oap server`.
+    Tui(TuiArgs),
+    /// Export a thread's durable transcript and turns as redacted Markdown or JSON.
+    Export(ExportArgs),
     /// Manage in-process post-quantum remote pairing (`X25519MLKEM768`).
     Pair(PairArgs),
     /// Check Rust binary, Git, installed agent CLIs, SQLite WAL/FTS5, and PQ pairing health.
     Doctor(DoctorArgs),
     /// Database maintenance commands (epoch rotation after backup restore).
     Db(DbArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ThemeArg {
+    Dark,
+    Light,
+}
+
+impl From<ThemeArg> for oap_tui::TuiTheme {
+    fn from(value: ThemeArg) -> Self {
+        match value {
+            ThemeArg::Dark => Self::Dark,
+            ThemeArg::Light => Self::Light,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct TuiArgs {
+    /// WebSocket URL of the running `oap server`.
+    #[arg(long, default_value = "ws://127.0.0.1:47319/ws")]
+    url: String,
+    /// Optional bearer authentication token (also read from `OAP_AUTH_TOKEN`).
+    #[arg(long, env = "OAP_AUTH_TOKEN")]
+    token: Option<String>,
+    /// Semantic color theme (`dark` or `light`).
+    #[arg(long, value_enum, default_value_t = ThemeArg::Dark)]
+    theme: ThemeArg,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ExportFormatArg {
+    Md,
+    Json,
+}
+
+impl From<ExportFormatArg> for export::ExportFormat {
+    fn from(value: ExportFormatArg) -> Self {
+        match value {
+            ExportFormatArg::Md => Self::Markdown,
+            ExportFormatArg::Json => Self::Json,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct ExportArgs {
+    /// Thread identifier to export (for example `thr_...`).
+    thread_id: String,
+    /// SQLite WAL database path (defaults to XDG data dir).
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Output format (`md` or `json`).
+    #[arg(long, value_enum, default_value_t = ExportFormatArg::Md)]
+    format: ExportFormatArg,
+    /// Optional destination file path (writes to stdout when omitted).
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -267,6 +331,8 @@ async fn main() -> ExitCode {
     let result = match cli.command {
         Commands::Up(args) => run_up(args).await,
         Commands::Server(args) => run_server(args).await,
+        Commands::Tui(args) => run_tui(args).await,
+        Commands::Export(args) => run_export(&args),
         Commands::Pair(args) => run_pair(args),
         Commands::Doctor(args) => run_doctor(&args),
         Commands::Db(args) => run_db(&args),
@@ -351,6 +417,25 @@ async fn run_server(args: ServerArgs) -> Result<(), String> {
     wait_for_shutdown_signal().await;
     running.shutdown().await;
     Ok(())
+}
+
+async fn run_tui(args: TuiArgs) -> Result<(), String> {
+    let config = oap_tui::TuiConfig {
+        url: args.url,
+        token: args.token,
+        theme: args.theme.into(),
+    };
+    oap_tui::run(config).await.map_err(|err| err.to_string())
+}
+
+fn run_export(args: &ExportArgs) -> Result<(), String> {
+    let db_path = args
+        .db
+        .clone()
+        .or_else(default_db_path)
+        .ok_or_else(|| "unable to determine database path; pass --db <path>".to_owned())?;
+    let rendered = export::export_thread(&db_path, &args.thread_id, args.format.into())?;
+    export::write_export_output(&rendered, args.out.as_deref())
 }
 
 fn run_pair(args: PairArgs) -> Result<(), String> {

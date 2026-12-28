@@ -394,4 +394,84 @@ describe("ComposerDraftStore & 3-way cross-tab merge", () => {
     unsub();
     tabA.dispose();
   });
+
+  it("preserves unsent in-memory drafts and does not advance baseline on localStorage QuotaExceededError (P0-08)", () => {
+    let clock = 1_000;
+    const store = new ComposerDraftStore({ now: () => clock });
+    const notify = vi.fn();
+    const unsub = store.subscribe(notify);
+
+    let failWrites = true;
+    const backing = new Map<string, string>();
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (this === window.localStorage) {
+        if (failWrites) {
+          throw new DOMException("Storage quota exceeded", "QuotaExceededError");
+        }
+        backing.set(key, value);
+      }
+    });
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (this === window.localStorage) {
+        return backing.get(key) ?? null;
+      }
+      return null;
+    });
+
+    try {
+      // Save draft A while quota is full -> flush returns false and sets warning, draft A stays in memory.
+      store.patch("th-a", { text: "unfinished draft A" }, true);
+      expect(store.get("th-a").text).toBe("unfinished draft A");
+      expect(store.getPersistenceWarning()).toContain("quota");
+
+      // Save draft B while quota is STILL full -> baseline never advanced, so draft A MUST NOT be erased!
+      clock = 2_000;
+      store.patch("th-b", { text: "draft B" }, true);
+      expect(store.get("th-a").text).toBe("unfinished draft A");
+      expect(store.get("th-b").text).toBe("draft B");
+
+      // Once quota frees up, subsequent flush persists BOTH drafts and clears warning.
+      failWrites = false;
+      expect(store.flush()).toBe(true);
+      expect(store.getPersistenceWarning()).toBeNull();
+      const persisted = JSON.parse(backing.get("oap:v2:composer-drafts:v1") ?? "{}") as DraftMap;
+      expect(persisted["th-a"]?.text).toBe("unfinished draft A");
+      expect(persisted["th-b"]?.text).toBe("draft B");
+    } finally {
+      setItemSpy.mockRestore();
+      getItemSpy.mockRestore();
+      unsub();
+      store.dispose();
+    }
+  });
+
+  it("retains in-memory drafts when localStorage reads throw SecurityError (P0-08)", () => {
+    const store = new ComposerDraftStore();
+    store.patch("th-sec", { text: "safe in memory" });
+
+    const originalDescriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("localStorage disabled", "SecurityError");
+      },
+    });
+    try {
+      expect(store.flush()).toBe(false);
+      expect(store.get("th-sec").text).toBe("safe in memory");
+      expect(store.getPersistenceWarning()).toContain("unavailable");
+      store.dispose();
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(window, "localStorage", originalDescriptor);
+      }
+    }
+  });
 });

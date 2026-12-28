@@ -10,5 +10,5 @@ pub use store::{
     CommandReservationOutcome, CommitOutcome, CommitRequest, DEFAULT_MAX_REPLAY_GAP, EventSink,
     OutboxRecord, OutboxStatus, ReplayResult, SnapshotReason, SqliteEventStore,
     StartupReconciliation, StoreConfig, StoreError, StoredSnapshot, ThreadEventCursor,
-    ThreadEventPage, ThreadSearchHit, TurnRecord,
+    ThreadEventPage, ThreadSearchHit, TurnRecord, sanitize_fts5_query,
 };

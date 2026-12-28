@@ -384,6 +384,7 @@ async fn opus_l2_workspace_file_canary_blocks_checkpoint_and_git_commit_and_chor
             message: "chore: add debug log".to_owned(),
             stage_all: Some(true),
             paths: None,
+            expected_diff_sha256: None,
             push: Some(false),
         })
         .unwrap(),
@@ -824,6 +825,7 @@ async fn astra_7_git_commit_double_fault_surfaces_commit_sha_and_sqlite_failure(
             message: "feat: double fault test".to_owned(),
             stage_all: Some(true),
             paths: None,
+            expected_diff_sha256: None,
             push: Some(false),
         })
         .unwrap(),

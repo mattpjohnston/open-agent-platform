@@ -10,9 +10,9 @@ use crate::event::DomainEvent;
 use crate::id::{ApprovalId, CommandId, IdError, ProjectId, ThreadId, TurnId, WorkspaceId};
 use crate::types::{
     ActivityVerbosity, ApprovalDecision, ApprovalRequest, ApprovalStatus, ContextEditOp,
-    DeliveryMode, HarnessKind, InteractionMode, PriorityClass, Project, QueueOp, QueuedTurn,
-    QueuedTurnState, RpcErrorCode, Thread, ThreadSection, ThreadStatus, TrustMode, Turn,
-    TurnCompletionStatus, TurnLifecycleStatus, Workspace, WorkspaceKind,
+    DeliveryMode, HarnessKind, InteractionMode, MessageRole, PriorityClass, Project, QueueOp,
+    QueuedTurn, QueuedTurnState, RpcErrorCode, Thread, ThreadSection, ThreadStatus, TrustMode,
+    Turn, TurnCompletionStatus, TurnLifecycleStatus, Workspace, WorkspaceKind,
 };
 
 /// Independent execution lanes for post-commit outbox side effects.
@@ -249,6 +249,28 @@ pub enum DecisionReceipt {
         /// Initial turn ID if an initial prompt started a turn.
         turn_id: Option<TurnId>,
     },
+    /// Thread fork receipt (`thread.fork`).
+    ThreadForked {
+        /// Newly forked child thread (`parent_thread_id == Some(source_thread_id)`).
+        thread: Thread,
+        /// Source thread identifier that was forked.
+        source_thread_id: ThreadId,
+        /// Optional branch-point turn identifier in `source_thread_id`.
+        at_turn_id: Option<TurnId>,
+    },
+    /// Thread revert receipt (`thread.revert`).
+    ThreadReverted {
+        /// Updated thread projection after revert.
+        thread: Thread,
+        /// Target turn identifier reverted to.
+        target_turn_id: TurnId,
+        /// Whether workspace files were restored from the hidden checkpoint ref.
+        restore_files: bool,
+        /// Hidden checkpoint Git ref restored from when `restore_files == true`.
+        checkpoint_ref: Option<String>,
+        /// Restored relative file paths when `restore_files == true`.
+        restored_files: Vec<String>,
+    },
     /// Prompt submission receipt.
     PromptAccepted {
         /// Thread identifier.
@@ -450,6 +472,36 @@ pub enum DomainCommand {
         initial_prompt: Option<String>,
         /// Priority class (`Craft` by default; `Chore` subject to chore slot/budget caps).
         priority_class: PriorityClass,
+    },
+    /// Fork an existing thread into a new child thread (`parent_thread_id = Some(source_thread_id)`),
+    /// preserving project, workspace, harness, model, and trust mode atomically.
+    ForkThread {
+        /// Client idempotency key.
+        command_id: CommandId,
+        /// Source thread identifier to fork from.
+        source_thread_id: ThreadId,
+        /// Allocated child thread identifier.
+        new_thread_id: ThreadId,
+        /// Optional turn identifier in `source_thread_id` marking the branch point.
+        at_turn_id: Option<TurnId>,
+        /// Optional custom title for the forked thread.
+        title: Option<String>,
+    },
+    /// Revert a thread to `target_turn_id` (chat-only when `restore_files == false`, or with
+    /// host-verified checkpoint restoration when `restore_files == true`).
+    RevertThread {
+        /// Client idempotency key.
+        command_id: CommandId,
+        /// Target thread identifier.
+        thread_id: ThreadId,
+        /// Target turn identifier within `thread_id` to revert to.
+        target_turn_id: TurnId,
+        /// Whether workspace files were restored from the hidden checkpoint ref.
+        restore_files: bool,
+        /// Hidden checkpoint Git ref restored from when `restore_files == true`.
+        checkpoint_ref: Option<String>,
+        /// Relative file paths restored when `restore_files == true`.
+        restored_files: Vec<String>,
     },
     /// Submit a prompt to a thread (starts, steers, or queues depending on state).
     SendPrompt {
@@ -683,6 +735,8 @@ impl DomainCommand {
             Self::RegisterProject { command_id, .. }
             | Self::CreateWorkspace { command_id, .. }
             | Self::CreateThread { command_id, .. }
+            | Self::ForkThread { command_id, .. }
+            | Self::RevertThread { command_id, .. }
             | Self::SendPrompt { command_id, .. }
             | Self::SteerThread { command_id, .. }
             | Self::MutateQueue { command_id, .. }
@@ -706,6 +760,8 @@ impl DomainCommand {
             Self::RegisterProject { .. } => "project.register",
             Self::CreateWorkspace { .. } => "workspace.create",
             Self::CreateThread { .. } => "thread.create",
+            Self::ForkThread { .. } => "thread.fork",
+            Self::RevertThread { .. } => "thread.revert",
             Self::SendPrompt { .. } => "thread.send",
             Self::SteerThread { .. } => "thread.steer",
             Self::MutateQueue { .. } => "thread.queue",
@@ -974,14 +1030,25 @@ impl DomainSnapshot {
 
     /// Applies an entire [`Decision`] (events plus idempotency receipt) to this snapshot.
     pub fn apply_decision(&mut self, cmd: &DomainCommand, decision: &Decision) {
-        if let DomainCommand::CreateThread {
-            thread_id,
-            priority_class,
-            ..
-        } = cmd
-        {
-            self.thread_priorities
-                .insert(thread_id.clone(), *priority_class);
+        match cmd {
+            DomainCommand::CreateThread {
+                thread_id,
+                priority_class,
+                ..
+            } => {
+                self.thread_priorities
+                    .insert(thread_id.clone(), *priority_class);
+            }
+            DomainCommand::ForkThread {
+                source_thread_id,
+                new_thread_id,
+                ..
+            } => {
+                let inherited = self.priority_of(source_thread_id);
+                self.thread_priorities
+                    .insert(new_thread_id.clone(), inherited);
+            }
+            _ => {}
         }
         if !decision.replayed {
             for event in &decision.events {
@@ -1061,6 +1128,9 @@ impl Orchestrator {
             | DomainCommand::CreateWorkspace { .. }
             | DomainCommand::CreateThread { .. } => {
                 Self::dispatch_setup_command(state, cmd, now_ms)
+            }
+            DomainCommand::ForkThread { .. } | DomainCommand::RevertThread { .. } => {
+                Self::dispatch_branch_command(state, cmd, now_ms)
             }
             DomainCommand::SendPrompt { .. }
             | DomainCommand::SteerThread { .. }
@@ -1157,6 +1227,50 @@ impl Orchestrator {
                     group_id,
                     initial_prompt,
                     priority_class,
+                },
+                now_ms,
+            ),
+            _ => Err(DomainError::InvalidParams("unexpected command dispatch")),
+        }
+    }
+
+    fn dispatch_branch_command(
+        state: &DomainSnapshot,
+        cmd: DomainCommand,
+        now_ms: u64,
+    ) -> Result<Decision, DomainError> {
+        match cmd {
+            DomainCommand::ForkThread {
+                command_id,
+                source_thread_id,
+                new_thread_id,
+                at_turn_id,
+                title,
+            } => Self::decide_fork_thread(
+                state,
+                command_id,
+                source_thread_id,
+                new_thread_id,
+                at_turn_id,
+                title.as_deref(),
+                now_ms,
+            ),
+            DomainCommand::RevertThread {
+                command_id,
+                thread_id,
+                target_turn_id,
+                restore_files,
+                checkpoint_ref,
+                restored_files,
+            } => Self::decide_revert_thread(
+                state,
+                RevertThreadArgs {
+                    command_id,
+                    thread_id,
+                    target_turn_id,
+                    restore_files,
+                    checkpoint_ref,
+                    restored_files,
                 },
                 now_ms,
             ),
@@ -1729,6 +1843,149 @@ impl Orchestrator {
         })
     }
 
+    fn decide_fork_thread(
+        state: &DomainSnapshot,
+        command_id: CommandId,
+        source_thread_id: ThreadId,
+        new_thread_id: ThreadId,
+        at_turn_id: Option<TurnId>,
+        title: Option<&str>,
+        now_ms: u64,
+    ) -> Result<Decision, DomainError> {
+        let source = state
+            .threads
+            .get(&source_thread_id)
+            .ok_or(DomainError::NotFound { entity: "thread" })?;
+        let workspace =
+            state
+                .workspaces
+                .get(&source.workspace_id)
+                .ok_or(DomainError::NotFound {
+                    entity: "workspace",
+                })?;
+        if workspace.archived {
+            return Err(DomainError::Conflict("workspace is archived"));
+        }
+        if state.threads.contains_key(&new_thread_id) {
+            return Err(DomainError::Conflict("thread_id already exists"));
+        }
+        if let Some(ref turn_id) = at_turn_id {
+            let turn_belongs = state
+                .turns
+                .get(turn_id)
+                .is_some_and(|t| t.thread_id == source_thread_id);
+            if !turn_belongs {
+                return Err(DomainError::NotFound { entity: "turn" });
+            }
+        }
+
+        let resolved_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("Fork of {}", source.title), ToOwned::to_owned);
+
+        let mut forked = build_new_thread(
+            state.working_shelf_enabled,
+            workspace,
+            new_thread_id,
+            Some(source_thread_id.clone()),
+            source.group_id.clone(),
+            resolved_title,
+            source.harness,
+            source.model.clone(),
+            source.interaction_mode,
+            source.activity_verbosity,
+            None,
+            now_ms,
+        );
+        forked.project_id.clone_from(&source.project_id);
+        forked.trust_mode = source.trust_mode;
+
+        let mut events = vec![DomainEvent::ThreadCreated {
+            thread: forked.clone(),
+        }];
+        if let Some(point) = at_turn_id.as_ref().or(source.latest_turn_id.as_ref()) {
+            events.push(DomainEvent::TurnMessage {
+                thread_id: forked.id.clone(),
+                turn_id: point.clone(),
+                item_id: format!("fork_{command_id}"),
+                role: MessageRole::System,
+                content: format!("Forked from thread {source_thread_id} at turn {point}"),
+                created_at_ms: now_ms,
+            });
+        }
+        Ok(Decision {
+            command_id,
+            method: "thread.fork",
+            events,
+            effects: Vec::new(),
+            receipt: DecisionReceipt::ThreadForked {
+                thread: forked,
+                source_thread_id,
+                at_turn_id,
+            },
+            replayed: false,
+        })
+    }
+
+    fn decide_revert_thread(
+        state: &DomainSnapshot,
+        args: RevertThreadArgs,
+        now_ms: u64,
+    ) -> Result<Decision, DomainError> {
+        let existing = state
+            .threads
+            .get(&args.thread_id)
+            .ok_or(DomainError::NotFound { entity: "thread" })?;
+        if existing.archived {
+            return Err(DomainError::Conflict("cannot revert archived thread"));
+        }
+        if state.active_turn_for(&args.thread_id).is_some() {
+            return Err(DomainError::Conflict(
+                "cannot revert thread while a turn is active",
+            ));
+        }
+        if state.pending_checkpoints.contains(&args.thread_id) {
+            return Err(DomainError::CheckpointBarrierPending);
+        }
+        if existing.has_pending_approval || state.has_pending_approval(&args.thread_id) {
+            return Err(DomainError::ApprovalPending);
+        }
+        let target_turn = state
+            .turns
+            .get(&args.target_turn_id)
+            .filter(|t| t.thread_id == args.thread_id)
+            .ok_or(DomainError::NotFound { entity: "turn" })?;
+        if args.restore_files
+            && args
+                .checkpoint_ref
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            return Err(DomainError::InvalidParams(
+                "checkpoint_ref is required when restore_files is true",
+            ));
+        }
+
+        let (events, updated) = build_revert_events(state, existing, target_turn, &args, now_ms);
+
+        Ok(Decision {
+            command_id: args.command_id,
+            method: "thread.revert",
+            events,
+            effects: Vec::new(),
+            receipt: DecisionReceipt::ThreadReverted {
+                thread: updated,
+                target_turn_id: args.target_turn_id,
+                restore_files: args.restore_files,
+                checkpoint_ref: args.checkpoint_ref,
+                restored_files: args.restored_files,
+            },
+            replayed: false,
+        })
+    }
+
     fn decide_send_prompt(
         state: &DomainSnapshot,
         args: SendPromptArgs,
@@ -1784,8 +2041,9 @@ impl Orchestrator {
                     }
                     Ok(steer_active_send_decision(
                         args.command_id,
-                        args.thread_id,
+                        active_turn,
                         prompt,
+                        now_ms,
                     ))
                 }
                 DeliveryMode::Queue => {
@@ -1869,6 +2127,7 @@ impl Orchestrator {
             promoted = Some(item_id.to_owned());
         }
 
+        events.push(steer_message(active_turn, &command_id, &prompt, now_ms));
         Ok(Decision {
             command_id,
             method: "thread.steer",
@@ -2664,6 +2923,84 @@ struct SetTriageArgs {
     title: Option<String>,
 }
 
+struct RevertThreadArgs {
+    command_id: CommandId,
+    thread_id: ThreadId,
+    target_turn_id: TurnId,
+    restore_files: bool,
+    checkpoint_ref: Option<String>,
+    restored_files: Vec<String>,
+}
+
+fn build_revert_events(
+    state: &DomainSnapshot,
+    existing: &Thread,
+    target_turn: &Turn,
+    args: &RevertThreadArgs,
+    now_ms: u64,
+) -> (Vec<DomainEvent>, Thread) {
+    let mut later_turns: Vec<&Turn> = state
+        .turns
+        .values()
+        .filter(|turn| {
+            turn.thread_id == args.thread_id
+                && (turn.started_at_ms, turn.id.as_str())
+                    > (target_turn.started_at_ms, target_turn.id.as_str())
+        })
+        .collect();
+    later_turns.sort_by(|a, b| {
+        a.started_at_ms
+            .cmp(&b.started_at_ms)
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+
+    let mut events = Vec::with_capacity(later_turns.len() + 2);
+    for later in later_turns {
+        events.push(DomainEvent::ContextEditAppended {
+            thread_id: args.thread_id.clone(),
+            edit_id: format!("revert_{}_{}", args.command_id, later.id),
+            target_item_id: format!("turn:{}", later.id),
+            op: ContextEditOp::Omit,
+            replacement_text: None,
+            created_at_ms: now_ms,
+        });
+    }
+
+    let summary = if args.restore_files {
+        let ckpt = args.checkpoint_ref.as_deref().unwrap_or("checkpoint");
+        format!(
+            "Reverted thread to turn {} and restored {} file(s) from {ckpt}",
+            args.target_turn_id,
+            args.restored_files.len(),
+        )
+    } else {
+        format!(
+            "Reverted thread to turn {} (chat only; workspace files unchanged)",
+            args.target_turn_id,
+        )
+    };
+    events.push(DomainEvent::TurnMessage {
+        thread_id: args.thread_id.clone(),
+        turn_id: args.target_turn_id.clone(),
+        item_id: format!("revert_{}", args.command_id),
+        role: MessageRole::System,
+        content: summary,
+        created_at_ms: now_ms,
+    });
+
+    let mut updated = existing.clone();
+    updated.latest_turn_id = Some(args.target_turn_id.clone());
+    updated.has_unseen_failure = false;
+    updated.status = ThreadStatus::Ready;
+    updated.updated_at_ms = now_ms;
+    updated.recompute_section(state.working_shelf_enabled);
+
+    events.push(DomainEvent::ThreadUpdated {
+        thread: updated.clone(),
+    });
+    (events, updated)
+}
+
 struct RecordTurnCompletedArgs {
     command_id: CommandId,
     thread_id: ThreadId,
@@ -2901,15 +3238,28 @@ fn build_new_thread(
     thread
 }
 
+fn steer_message(turn: &Turn, command_id: &CommandId, prompt: &str, now_ms: u64) -> DomainEvent {
+    DomainEvent::TurnMessage {
+        thread_id: turn.thread_id.clone(),
+        turn_id: turn.id.clone(),
+        item_id: format!("steer_{command_id}"),
+        role: MessageRole::User,
+        content: prompt.to_owned(),
+        created_at_ms: now_ms,
+    }
+}
+
 fn steer_active_send_decision(
     command_id: CommandId,
-    thread_id: ThreadId,
+    active_turn: &Turn,
     prompt: String,
+    now_ms: u64,
 ) -> Decision {
+    let thread_id = active_turn.thread_id.clone();
     Decision {
+        events: vec![steer_message(active_turn, &command_id, &prompt, now_ms)],
         command_id,
         method: "thread.send",
-        events: Vec::new(),
         effects: vec![OutboxEffect {
             lane: OutboxLane::ProviderTurn,
             thread_id: Some(thread_id.clone()),

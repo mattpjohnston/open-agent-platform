@@ -21,6 +21,113 @@ import { OapConnection, type WebSocketLike } from "../src/runtime/connection";
 import { EMPTY_THREAD_DRAFT } from "../src/runtime/drafts";
 import { readPersistedPtyMap, writePersistedPtyMap } from "../src/runtime/ptyStorage";
 import { createCockpitStore } from "../src/runtime/store";
+import type {
+  TerminalDimensions,
+  TerminalSurface,
+  TerminalSurfaceFactory,
+} from "../src/runtime/terminalSurface";
+
+interface MockTerminalInstance {
+  readonly surface: TerminalSurface;
+  writtenText: string;
+  emitData: (data: string) => void;
+  emitResize: (cols: number, rows: number) => void;
+}
+
+function createMockTerminalSurfaceHarness() {
+  const instances: MockTerminalInstance[] = [];
+  const factory: TerminalSurfaceFactory = (_container, options) => {
+    let cols = options?.cols ?? 100;
+    let rows = options?.rows ?? 24;
+    const dataListeners = new Set<(data: string) => void>();
+    const resizeListeners = new Set<(size: TerminalDimensions) => void>();
+    const record: MockTerminalInstance = {
+      writtenText: "",
+      emitData(data: string) {
+        for (const listener of dataListeners) {
+          listener(data);
+        }
+      },
+      emitResize(nextCols: number, nextRows: number) {
+        cols = nextCols;
+        rows = nextRows;
+        for (const listener of resizeListeners) {
+          listener({ cols, rows });
+        }
+      },
+      surface: {
+        get cols() {
+          return cols;
+        },
+        get rows() {
+          return rows;
+        },
+        write(data: string, onDone?: () => void) {
+          record.writtenText += data;
+          onDone?.();
+        },
+        writeln(data: string, onDone?: () => void) {
+          record.writtenText += `${data}\r\n`;
+          onDone?.();
+        },
+        onData(listener) {
+          dataListeners.add(listener);
+          return () => dataListeners.delete(listener);
+        },
+        onResize(listener) {
+          resizeListeners.add(listener);
+          return () => resizeListeners.delete(listener);
+        },
+        fit() {
+          return { cols, rows };
+        },
+        resize(nextCols, nextRows) {
+          cols = nextCols;
+          rows = nextRows;
+        },
+        clear() {
+          record.writtenText = "";
+        },
+        reset() {
+          record.writtenText = "";
+        },
+        focus() {
+          return undefined;
+        },
+        setTheme() {
+          return undefined;
+        },
+        isAtBottom() {
+          return true;
+        },
+        scrollToBottom() {
+          return undefined;
+        },
+        dispose() {
+          dataListeners.clear();
+          resizeListeners.clear();
+        },
+      },
+    };
+    instances.push(record);
+    return record.surface;
+  };
+  return {
+    factory,
+    instances,
+    last(): MockTerminalInstance {
+      const latest = instances.at(-1);
+      if (!latest) {
+        throw new Error("Expected at least one mock terminal surface instance");
+      }
+      return latest;
+    },
+  };
+}
+
+function isGitBaseLookup(rpc: Extract<ClientFrame, { type: "rpc" }>): boolean {
+  return (rpc.params as { include_patch?: boolean }).include_patch === false;
+}
 
 afterEach(() => {
   cleanup();
@@ -266,7 +373,9 @@ describe("ThreadView verbosity modes, Build/Plan badge, approvals, and Esc Esc i
         onInterrupt={() => interrupted.push(1)}
         onToggleMode={() => toggledModes.push(1)}
         onVerbosityChange={(mode) => setVerbosity(mode)}
-        onResolveApproval={(id, decision) => resolved.push({ id, decision })}
+        onResolveApproval={(id, decision) => {
+          resolved.push({ id, decision });
+        }}
         onEditQueued={() => undefined}
         onPromoteQueued={() => undefined}
         onRemoveQueued={() => undefined}
@@ -308,9 +417,9 @@ describe("ThreadView verbosity modes, Build/Plan badge, approvals, and Esc Esc i
     expect(screen.queryByText("Intermediate thinking note")).toBeNull();
     expect(screen.getByText("Final fix explanation")).toBeTruthy();
 
-    // Shift+Tab in composer toggles Build/Plan mode; double Escape triggers interrupt!
+    // Alt+M in composer toggles Build/Plan mode; double Escape triggers interrupt!
     const composer = screen.getByLabelText("Thread composer");
-    fireEvent.keyDown(composer, { key: "Tab", shiftKey: true });
+    fireEvent.keyDown(composer, { key: "m", altKey: true });
     expect(toggledModes).toHaveLength(1);
 
     fireEvent.keyDown(composer, { key: "Escape" });
@@ -374,8 +483,11 @@ describe("App end-to-end runtime integration", () => {
       onCommandOutput: (frame) => store.appendCommandOutput(frame),
     });
 
+    const surfaces = createMockTerminalSurfaceHarness();
     connection.connect();
-    render(() => <App store={store} connection={connection} />);
+    render(() => (
+      <App store={store} connection={connection} ptySurfaceFactory={surfaces.factory} />
+    ));
 
     activeSocket!.emitOpen();
     activeSocket!.emitServerFrame({
@@ -464,17 +576,14 @@ describe("App end-to-end runtime integration", () => {
       data: "$ cargo check\nFinished dev\n",
     });
     flush();
-    expect(screen.getByText(/Finished dev/)).toBeTruthy();
+    expect(surfaces.last().writtenText).toContain("Finished dev");
 
-    const ptyInput = screen.getByLabelText("Terminal input");
-    fireEvent.input(ptyInput, { target: { value: "git status" } });
-    flush();
-    fireEvent.keyDown(ptyInput, { key: "Enter" });
-    fireEvent.click(screen.getByRole("button", { name: "100×24" }));
+    surfaces.last().emitData("git status\r");
+    surfaces.last().emitResize(120, 24);
     expect(activeSocket!.sent).toContainEqual({
       type: "pty_input",
       pty_id: "pty_9",
-      data: "git status\n",
+      data: "git status\r",
     });
     expect(activeSocket!.sent).toContainEqual({
       type: "pty_resize",
@@ -504,9 +613,10 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
           thread_id: "thr_1",
           workspace_id: "ws_1",
           scope: "turn",
+          turn_id: "trn_1",
           base_ref: "HEAD~1",
           head_ref: "HEAD",
-          diff_sha256: "abc",
+          diff_sha256: "a".repeat(64),
           excluded_base_drift_files: ["Cargo.lock"],
           truncated: false,
           files: [
@@ -528,24 +638,34 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
             },
           ],
         }}
+        activeThreadId="thr_1"
+        activeWorkspaceId="ws_1"
+        activeLatestTurnId="trn_1"
+        gitBase={{ headRef: "HEAD~1", branchBaseRef: "main_sha" }}
         scope="turn"
         loading={false}
         comments={[{ id: "rc_1", filePath: "src/lib.rs", line: 2, body: "Check edge case" }]}
         busyAction={null}
         onScopeChange={() => undefined}
         onRefresh={() => undefined}
-        onAddComment={(path, line, body) => added.push({ path, line, body })}
+        onAddComment={(path, line, body) => {
+          added.push({ path, line, body });
+        }}
         onRemoveComment={() => undefined}
-        onCommit={(msg, push) => commits.push({ msg, push })}
-        onOpenPr={(title, body) => prs.push({ title, body })}
+        onCommit={(msg, push) => {
+          commits.push({ msg, push });
+        }}
+        onOpenPr={(title, body) => {
+          prs.push({ title, body });
+        }}
       />
     ));
 
     expect(screen.getByText("1 drift excluded")).toBeTruthy();
     expect(screen.getByText("Check edge case")).toBeTruthy();
-    // L1: honest local-note notice is always surfaced when local comments exist.
+    // L1: a quiet note says where notes live whenever there are any.
     expect(screen.getByTestId("local-comment-notice").textContent).toContain(
-      "queued for the next milestone",
+      "Notes stay on this device",
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Comment on src/lib.rs:2" }));
@@ -578,7 +698,7 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
           scope: "turn",
           base_ref: "HEAD~1",
           head_ref: "HEAD",
-          diff_sha256: "abc",
+          diff_sha256: "a".repeat(64),
           excluded_base_drift_files: [],
           truncated: false,
           files: [],
@@ -593,7 +713,9 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
         onRefresh={() => undefined}
         onAddComment={() => undefined}
         onRemoveComment={() => undefined}
-        onCommit={(msg) => commits.push(msg)}
+        onCommit={(msg) => {
+          commits.push(msg);
+        }}
         onOpenPr={() => undefined}
       />
     ));
@@ -618,7 +740,7 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
           scope: "uncommitted",
           base_ref: "HEAD~1",
           head_ref: "HEAD",
-          diff_sha256: "abc",
+          diff_sha256: "a".repeat(64),
           excluded_base_drift_files: [],
           truncated: false,
           files: [],
@@ -636,7 +758,9 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
         onRefresh={() => undefined}
         onAddComment={() => undefined}
         onRemoveComment={() => undefined}
-        onCommit={(msg) => commits.push(msg)}
+        onCommit={(msg) => {
+          commits.push(msg);
+        }}
         onOpenPr={() => undefined}
       />
     ));
@@ -658,6 +782,7 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
 
   it("filters CommandPalette items and runs selected command, and renders PtyDrawer with owning workspace (H7)", () => {
     const ran: string[] = [];
+    const surfaces = createMockTerminalSurfaceHarness();
     render(() => (
       <>
         <CommandPalette
@@ -676,10 +801,13 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
             chunks: ["hello pty\n"],
             totalChars: 10,
             lastSeq: 1,
+            droppedChunks: 0,
+            hydrationGeneration: 0,
             closed: false,
           }}
           selectedWorkspaceId="ws_other"
           selectedWorkspaceName="other-ws"
+          surfaceFactory={surfaces.factory}
           onOpenPty={() => undefined}
           onClosePty={() => undefined}
           onSendInput={() => undefined}
@@ -694,16 +822,18 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
     flush();
     fireEvent.keyDown(search, { key: "Enter" });
     expect(ran).toEqual(["close", "mode"]);
-    expect(screen.getByText(/hello pty/)).toBeTruthy();
+    expect(surfaces.last().writtenText).toContain("hello pty");
     expect(screen.getByTestId("pty-workspace-label").textContent).toBe("owner-ws");
   });
 
-  it("restores submitted PTY command only on input errors, never on resize or stream lag errors, and triggers reattach on stream lag (Astra L1, M6)", () => {
+  it("surfaces PTY resize/input errors cleanly and triggers reattach only on stream lag (Astra L1, M6)", () => {
     const [buffer, setBuffer] = createSignal<{
       ptyId: string;
       chunks: string[];
       totalChars: number;
       lastSeq: number;
+      droppedChunks: number;
+      hydrationGeneration: number;
       closed: boolean;
       error?: {
         readonly id: number;
@@ -716,9 +846,13 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
       chunks: ["ready\n"],
       totalChars: 6,
       lastSeq: 1,
+      droppedChunks: 0,
+      hydrationGeneration: 0,
       closed: false,
     });
     const reattached: string[] = [];
+    const sentInputs: string[] = [];
+    const surfaces = createMockTerminalSurfaceHarness();
 
     render(() => (
       <PtyDrawer
@@ -727,9 +861,13 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
         buffer={buffer()}
         selectedWorkspaceId="ws_1"
         selectedWorkspaceName="main-ws"
+        surfaceFactory={surfaces.factory}
         onOpenPty={() => undefined}
         onClosePty={() => undefined}
-        onSendInput={() => true}
+        onSendInput={(_ptyId, data) => {
+          sentInputs.push(data);
+          return true;
+        }}
         onResize={() => undefined}
         onReattachPty={(id) => reattached.push(id)}
         onClearError={() => setBuffer((prev) => ({ ...prev, error: undefined }))}
@@ -737,40 +875,33 @@ describe("DiffPane, PtyDrawer, and CommandPalette interactions", () => {
       />
     ));
 
-    const input = screen.getByLabelText("Terminal input") as HTMLInputElement;
-    fireEvent.input(input, { target: { value: "git status" } });
-    flush();
-    fireEvent.keyDown(input, { key: "Enter" });
-    flush();
-    expect(input.value).toBe("");
+    surfaces.last().emitData("git status\r");
+    expect(sentInputs).toEqual(["git status\r"]);
 
-    // Resize error MUST NOT restore the already-executed command.
+    // Resize error displays banner without triggering stream reattach.
     setBuffer((prev) => ({
       ...prev,
       error: { id: 1, operation: "resize", code: "invalid_params", message: "bad size" },
     }));
     flush();
-    expect(input.value).toBe("");
+    expect(screen.getByTestId("pty-error-banner").textContent).toContain("resize:invalid_params");
     expect(reattached).toEqual([]);
 
-    // Input error MUST restore the failed command for retry.
+    // Input error displays banner without triggering stream reattach.
     setBuffer((prev) => ({
       ...prev,
       error: { id: 2, operation: "input", code: "rate_limited", message: "buffer full" },
     }));
     flush();
-    expect(input.value).toBe("git status");
+    expect(screen.getByTestId("pty-error-banner").textContent).toContain("input:rate_limited");
     expect(reattached).toEqual([]);
 
-    // Stream lag error triggers reattach without restoring executed input.
-    fireEvent.input(input, { target: { value: "" } });
-    flush();
+    // Stream lag error triggers automatic reattach and surfaces Reattach action.
     setBuffer((prev) => ({
       ...prev,
       error: { id: 3, operation: "stream", code: "rate_limited", message: "output lagged" },
     }));
     flush();
-    expect(input.value).toBe("");
     expect(reattached).toEqual(["pty_1"]);
     fireEvent.click(screen.getByRole("button", { name: "Reattach" }));
     expect(reattached).toEqual(["pty_1", "pty_1"]);
@@ -842,8 +973,11 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
             f.type === "rpc" && f.method === method,
         );
 
+    const surfaces = createMockTerminalSurfaceHarness();
     connection.connect();
-    render(() => <App store={store} connection={connection} />);
+    render(() => (
+      <App store={store} connection={connection} ptySurfaceFactory={surfaces.factory} />
+    ));
 
     activeWs!.emitOpen();
     activeWs!.emitServerFrame({
@@ -927,7 +1061,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
             status: "modified",
             insertions: 1,
             deletions: 0,
-            patch: "@@ -1,1 +1,2 @@\n+stale",
+            patch: "@@ -0,0 +1,1 @@\n+stale",
             hunks: [],
           },
         ],
@@ -1009,16 +1143,16 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
         scope: "turn",
         base_ref: "HEAD~1",
         head_ref: "HEAD",
-        diff_sha256: "fresh",
+        diff_sha256: "b".repeat(64),
         excluded_base_drift_files: [],
         truncated: false,
         files: [
           {
             path: "fresh_ws2.rs",
             status: "modified",
-            insertions: 2,
+            insertions: 1,
             deletions: 0,
-            patch: "@@ -1,1 +1,3 @@\n+fresh",
+            patch: "@@ -0,0 +1,1 @@\n+fresh",
             hunks: [],
           },
         ],
@@ -1069,9 +1203,14 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
 
     expect(screen.getByText("Page 1 history")).toBeTruthy();
     expect(screen.getByText("Page 2 history")).toBeTruthy();
-    expect(screen.getByText("fresh_ws2.rs")).toBeTruthy();
+    expect(document.querySelector('[data-diff-path="fresh_ws2.rs"]')).toBeTruthy();
+    // This turn diff names no turn, so a commit message alone must not enable Commit (P1-9).
+    fireEvent.input(screen.getByLabelText("Commit message or PR title"), {
+      target: { value: "feat: ws2 diff" },
+    });
+    flush();
     expect((screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement).disabled).toBe(
-      false,
+      true,
     );
 
     // M8 + L1: Send a prompt, type a follow-up while send is in flight -> newer text is preserved,
@@ -1187,8 +1326,11 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
         (f): f is Extract<ClientFrame, { type: "rpc" }> => f.type === "rpc" && f.method === method,
       );
 
+    const surfaces = createMockTerminalSurfaceHarness();
     connection.connect();
-    render(() => <App store={store} connection={connection} />);
+    render(() => (
+      <App store={store} connection={connection} ptySurfaceFactory={surfaces.factory} />
+    ));
 
     const ws = sockets[0]!;
     ws.emitOpen();
@@ -1291,7 +1433,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     flush();
     expect(screen.getByTestId("pty-workspace-label").textContent).toBe("v2-reboot");
     expect(screen.getByText("pty_live")).toBeTruthy();
-    expect(screen.getByText(/all green/)).toBeTruthy();
+    expect(surfaces.last().writtenText).toContain("all green");
 
     // Duplicate/older chunks at or below scrollback_seq (10) MUST be skipped; seq 11 appends cleanly!
     ws.emitServerFrame({
@@ -1313,16 +1455,12 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
       data: "live follow-up line\n",
     });
     flush();
-    expect(screen.queryByText(/STALE_DUP/)).toBeNull();
-    expect(screen.getByText(/live follow-up line/)).toBeTruthy();
+    expect(surfaces.last().writtenText).not.toContain("STALE_DUP");
+    expect(surfaces.last().writtenText).toContain("live follow-up line");
 
-    // Astra L1: `resize` pty_error MUST NOT restore an already-executed command!
-    const termInput = screen.getByLabelText("Terminal input") as HTMLInputElement;
-    fireEvent.input(termInput, { target: { value: "echo already-ran" } });
+    // Astra L1: `resize` pty_error surfaces explicit operation+code+message without reattaching.
+    surfaces.last().emitData("echo already-ran\r");
     flush();
-    fireEvent.keyDown(termInput, { key: "Enter" });
-    flush();
-    expect(termInput.value).toBe("");
     ws.emitServerFrame({
       type: "pty_error",
       pty_id: "pty_live",
@@ -1332,12 +1470,9 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     });
     flush();
     expect(screen.getByTestId("pty-error-banner").textContent).toContain("resize:invalid_params");
-    expect(termInput.value).toBe("");
 
-    // Astra #19 + L1: async `input` pty_error surfaces explicit operation+code+message and restores failed input!
-    fireEvent.input(termInput, { target: { value: "cargo test --release" } });
-    flush();
-    fireEvent.keyDown(termInput, { key: "Enter" });
+    // Astra #19 + L1: async `input` pty_error surfaces explicit operation+code+message.
+    surfaces.last().emitData("cargo test --release\r");
     flush();
     ws.emitServerFrame({
       type: "pty_error",
@@ -1349,11 +1484,8 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     flush();
     expect(screen.getByTestId("pty-error-banner").textContent).toContain("input:rate_limited");
     expect(screen.getByTestId("pty-error-banner").textContent).toContain("PTY input buffer full");
-    expect(termInput.value).toBe("cargo test --release");
 
-    // Astra M6: `stream` lag pty_error triggers automatic pty.attach reattach without restoring input!
-    fireEvent.input(termInput, { target: { value: "" } });
-    flush();
+    // Astra M6: `stream` lag pty_error triggers automatic pty.attach reattach!
     const attachCountBeforeLag = findRpcs("pty.attach").length;
     ws.emitServerFrame({
       type: "pty_error",
@@ -1365,7 +1497,6 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     flush();
     expect(screen.getByTestId("pty-error-banner").textContent).toContain("stream:rate_limited");
     expect(screen.getByRole("button", { name: "Reattach" })).toBeTruthy();
-    expect(termInput.value).toBe("");
     expect(findRpcs("pty.attach").length).toBe(attachCountBeforeLag + 1);
     const reattachRpc = findRpcs("pty.attach").at(-1)!;
     expect(reattachRpc.params).toEqual({ pty_id: "pty_live" });
@@ -1382,7 +1513,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     });
     await Promise.resolve();
     flush();
-    expect(screen.getByText(/recovered full scrollback after lag/)).toBeTruthy();
+    expect(surfaces.last().writtenText).toContain("recovered full scrollback after lag");
     expect(screen.queryByTestId("pty-error-banner")).toBeNull();
 
     // Closing the live shell explicitly clears ws_1 from localStorage too.
@@ -1485,7 +1616,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     const findDiffRpcs = () =>
       sent.filter(
         (f): f is Extract<ClientFrame, { type: "rpc" }> =>
-          f.type === "rpc" && f.method === "diff.get",
+          f.type === "rpc" && f.method === "diff.get" && !isGitBaseLookup(f),
       );
 
     const makeDiffResult = (scope: "turn" | "uncommitted", path: string, turnId?: string) => ({
@@ -1495,7 +1626,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
       ...(turnId ? { turn_id: turnId } : {}),
       base_ref: "HEAD~1",
       head_ref: "HEAD",
-      diff_sha256: `sha_${path}`,
+      diff_sha256: "c".repeat(64),
       excluded_base_drift_files: [],
       truncated: false,
       files: [
@@ -1504,11 +1635,41 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
           status: "modified",
           insertions: 1,
           deletions: 0,
-          patch: `@@ -1,1 +1,2 @@\n+${path}`,
+          patch: `@@ -0,0 +1,1 @@\n+${path}`,
           hunks: [],
         },
       ],
     });
+
+    // Answers the lookups that say where HEAD and the branch base are.
+    const answeredLookups = new Set<string | number>();
+    const answerGitBase = async (): Promise<void> => {
+      for (const rpc of sent) {
+        if (
+          rpc.type !== "rpc" ||
+          rpc.method !== "diff.get" ||
+          !isGitBaseLookup(rpc) ||
+          answeredLookups.has(rpc.id)
+        ) {
+          continue;
+        }
+        answeredLookups.add(rpc.id);
+        const { scope } = rpc.params as { scope: "uncommitted" | "branch" };
+        activeWs!.emitServerFrame({
+          type: "rpc_result",
+          id: rpc.id,
+          result: {
+            ...makeDiffResult("uncommitted", "changed.rs"),
+            scope,
+            base_ref: scope === "branch" ? "main_sha" : "HEAD~1",
+          },
+        });
+      }
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+      flush();
+    };
 
     connection.connect();
     render(() => <App store={store} connection={connection} />);
@@ -1547,8 +1708,13 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     await Promise.resolve();
     flush();
 
-    expect(screen.getByText("turn_v1.rs")).toBeTruthy();
+    await answerGitBase();
+    expect(document.querySelector('[data-diff-path="turn_v1.rs"]')).toBeTruthy();
     expect(screen.queryByTestId("diff-stale-badge")).toBeNull();
+    fireEvent.input(screen.getByLabelText("Commit message or PR title"), {
+      target: { value: "feat: turn diff" },
+    });
+    flush();
     expect((screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement).disabled).toBe(
       false,
     );
@@ -1644,7 +1810,8 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     await Promise.resolve();
     flush();
 
-    expect(screen.getByText("fresh_turn_v3.rs")).toBeTruthy();
+    await answerGitBase();
+    expect(document.querySelector('[data-diff-path="fresh_turn_v3.rs"]')).toBeTruthy();
     expect(screen.queryByTestId("diff-stale-badge")).toBeNull();
     expect((screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement).disabled).toBe(
       false,
@@ -1668,7 +1835,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     });
     await Promise.resolve();
     flush();
-    expect(screen.getByText("uncommitted_v3.rs")).toBeTruthy();
+    expect(document.querySelector('[data-diff-path="uncommitted_v3.rs"]')).toBeTruthy();
     expect((screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement).disabled).toBe(
       false,
     );
@@ -1713,7 +1880,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     await Promise.resolve();
     flush();
 
-    expect(screen.getByText("uncommitted_v4.rs")).toBeTruthy();
+    expect(document.querySelector('[data-diff-path="uncommitted_v4.rs"]')).toBeTruthy();
     expect(screen.queryByTestId("diff-stale-badge")).toBeNull();
     expect((screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement).disabled).toBe(
       false,
@@ -1943,7 +2110,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     expect(composer.value).toBe("Steer mid-turn prompt");
 
     // Capability rejection on toggling Plan mode surfaces error cleanly and preserves composer draft.
-    fireEvent.click(screen.getByRole("button", { name: "Toggle Build or Plan mode" }));
+    fireEvent.click(screen.getByRole("button", { name: /Mode: (Build|Plan)/i }));
     const triageRpc = findRpcs("thread.set_triage").at(-1)!;
     activeWs!.emitServerFrame({
       type: "rpc_error",
@@ -2051,7 +2218,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     const findDiffRpcs = () =>
       sent.filter(
         (f): f is Extract<ClientFrame, { type: "rpc" }> =>
-          f.type === "rpc" && f.method === "diff.get",
+          f.type === "rpc" && f.method === "diff.get" && !isGitBaseLookup(f),
       );
 
     const makeDiff = (scope: "turn" | "uncommitted", path: string, turnId?: string) => ({
@@ -2061,7 +2228,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
       ...(turnId ? { turn_id: turnId } : {}),
       base_ref: "HEAD~1",
       head_ref: "HEAD",
-      diff_sha256: `sha_${path}`,
+      diff_sha256: "c".repeat(64),
       excluded_base_drift_files: [],
       truncated: false,
       files: [
@@ -2070,11 +2237,41 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
           status: "modified",
           insertions: 1,
           deletions: 0,
-          patch: `@@ -1,1 +1,2 @@\n+${path}`,
+          patch: `@@ -0,0 +1,1 @@\n+${path}`,
           hunks: [],
         },
       ],
     });
+
+    // Answers the lookups that say where HEAD and the branch base are.
+    const answeredLookups = new Set<string | number>();
+    const answerGitBase = async (): Promise<void> => {
+      for (const rpc of sent) {
+        if (
+          rpc.type !== "rpc" ||
+          rpc.method !== "diff.get" ||
+          !isGitBaseLookup(rpc) ||
+          answeredLookups.has(rpc.id)
+        ) {
+          continue;
+        }
+        answeredLookups.add(rpc.id);
+        const { scope } = rpc.params as { scope: "uncommitted" | "branch" };
+        activeWs!.emitServerFrame({
+          type: "rpc_result",
+          id: rpc.id,
+          result: {
+            ...makeDiff("uncommitted", "changed.rs"),
+            scope,
+            base_ref: scope === "branch" ? "main_sha" : "HEAD~1",
+          },
+        });
+      }
+      for (let i = 0; i < 10; i += 1) {
+        await Promise.resolve();
+      }
+      flush();
+    };
 
     connection.connect();
     render(() => <App store={store} connection={connection} />);
@@ -2107,7 +2304,12 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     });
     await Promise.resolve();
     flush();
-    expect(screen.getByText("mid_turn.rs")).toBeTruthy();
+    await answerGitBase();
+    expect(document.querySelector('[data-diff-path="mid_turn.rs"]')).toBeTruthy();
+    fireEvent.input(screen.getByLabelText("Commit message or PR title"), {
+      target: { value: "feat: checkpoint diff" },
+    });
+    flush();
     expect((screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement).disabled).toBe(
       false,
     );
@@ -2154,7 +2356,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
         thread_id: "thr_1",
         turn_id: "trn_1",
         git_ref: "refs/oap/checkpoints/thr_1/trn_1",
-        diff_sha256: "post_ckpt_sha",
+        diff_sha256: "d".repeat(64),
         files_changed: 1,
         insertions: 1,
         deletions: 0,
@@ -2187,7 +2389,8 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     await Promise.resolve();
     flush();
 
-    expect(screen.getByText("post_checkpoint.rs")).toBeTruthy();
+    await answerGitBase();
+    expect(document.querySelector('[data-diff-path="post_checkpoint.rs"]')).toBeTruthy();
     expect(screen.queryByTestId("diff-stale-badge")).toBeNull();
     expect((screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement).disabled).toBe(
       false,
@@ -2238,7 +2441,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     await Promise.resolve();
     flush();
 
-    expect(screen.getByText("uncomm_after_fail.rs")).toBeTruthy();
+    expect(document.querySelector('[data-diff-path="uncomm_after_fail.rs"]')).toBeTruthy();
     expect(screen.queryByTestId("diff-stale-badge")).toBeNull();
     expect((screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement).disabled).toBe(
       false,
@@ -2319,8 +2522,11 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
       },
     });
 
+    const surfaces = createMockTerminalSurfaceHarness();
     connection.connect();
-    render(() => <App store={store} connection={connection} />);
+    render(() => (
+      <App store={store} connection={connection} ptySurfaceFactory={surfaces.factory} />
+    ));
 
     activeWs!.emitOpen();
     activeWs!.emitServerFrame({
@@ -2477,7 +2683,7 @@ describe("App concurrency & isolation regressions (H5, H7, H8, M8, L1)", () => {
     await Promise.resolve();
     flush();
 
-    expect(screen.getByText(/replayed output line/)).toBeTruthy();
+    expect(surfaces.last().writtenText).toContain("replayed output line");
     expect(screen.getByText("Exited (42)")).toBeTruthy();
     expect(store.state.ptyOutput["pty_replay"]?.lastSeq).toBe(12);
     expect(store.state.ptyOutput["pty_replay"]?.closed).toBe(true);

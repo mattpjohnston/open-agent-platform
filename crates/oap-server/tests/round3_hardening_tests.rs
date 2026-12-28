@@ -812,6 +812,7 @@ async fn astra_m1_git_commit_intermediate_failure_records_sha_and_prevents_in_fl
         message: "feat: m1 commit".to_owned(),
         stage_all: Some(true),
         paths: None,
+        expected_diff_sha256: None,
         push: Some(false),
     })
     .unwrap();

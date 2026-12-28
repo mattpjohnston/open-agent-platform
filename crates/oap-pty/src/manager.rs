@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,12 @@ const MAX_SCROLLBACK_BYTES: usize = 64 * 1024;
 const MAX_CACHED_RECEIPTS: usize = 1024;
 const MAX_CLOSED_SESSIONS: usize = 128;
 const PER_PTY_WRITE_QUEUE_CAPACITY: usize = 64;
+const PTY_READER_CHANNEL_CAPACITY: usize = 64;
+const PTY_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const PTY_COALESCE_WINDOW: Duration = Duration::from_millis(4);
+const PTY_COALESCE_IDLE_GAP: Duration = Duration::from_millis(20);
+const PTY_COALESCE_SINGLE_KEY_MAX_BYTES: usize = 64;
+const PTY_COALESCE_MAX_BYTES: usize = 16 * 1024;
 
 /// Typed errors returned by [`PtyManager`].
 #[derive(Debug, Error)]
@@ -91,12 +97,14 @@ pub struct PtyOpenRequest {
 }
 
 /// Builds a hardened [`CommandBuilder`] for a PTY shell, setting `TERM` and stripping
-/// `OAP_AUTH_TOKEN` so interactive terminal sessions never inherit the server bearer token.
+/// `OAP_AUTH_TOKEN` (so interactive shells never inherit server credentials) and `VTE_VERSION`
+/// (preventing nested TUIs from misdetecting host VTE terminal capabilities).
 pub fn build_pty_command(shell_bin: &str, cwd: &Path) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(shell_bin);
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env_remove("OAP_AUTH_TOKEN");
+    cmd.env_remove("VTE_VERSION");
     cmd
 }
 
@@ -175,6 +183,7 @@ pub struct PtyOutputEvent {
 
 #[derive(Debug, Default)]
 struct ScrollbackState {
+    drain_deadline: Option<Instant>,
     bytes: Vec<u8>,
     output_seq: u64,
     closed: bool,
@@ -190,6 +199,7 @@ struct PtySession {
     write_tx: Option<SyncSender<Vec<u8>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     scrollback: Arc<Mutex<ScrollbackState>>,
+    drained: Arc<Condvar>,
     pid: Option<u32>,
 }
 
@@ -558,6 +568,7 @@ impl PtyManager {
             write_tx: Some(write_tx),
             child: Arc::clone(&child_arc),
             scrollback: Arc::clone(&scrollback),
+            drained: Arc::new(Condvar::new()),
             pid: spawned.pid,
         };
         self.sessions
@@ -664,24 +675,29 @@ impl PtyManager {
             guard.get_mut(pty_id).map(|session| {
                 // Stop accepting new stdin immediately without blocking global session map.
                 session.write_tx.take();
-                Arc::clone(&session.child)
+                (
+                    Arc::clone(&session.child),
+                    Arc::clone(&session.scrollback),
+                    Arc::clone(&session.drained),
+                )
             })
         };
 
-        let closed = if let Some(child_arc) = target {
-            let exit_code = shutdown_child(&child_arc);
-            let mut guard = self.sessions.lock().map_err(|_| PtyError::LockPoisoned)?;
-            let mut history = self
-                .closed_history
-                .lock()
+        let closed = if let Some((child, scrollback, drained)) = target {
+            let exit_code = shutdown_child(&child);
+            let mut state = scrollback.lock().map_err(|_| PtyError::LockPoisoned)?;
+            state
+                .drain_deadline
+                .get_or_insert(Instant::now() + PTY_DRAIN_TIMEOUT);
+            state.exit_code = exit_code.or(state.exit_code);
+            // Only the coalescer can certify that the final read has been published.
+            let (state, _) = drained
+                .wait_timeout_while(state, PTY_DRAIN_TIMEOUT * 2, |s| !s.closed)
                 .map_err(|_| PtyError::LockPoisoned)?;
-            if let Some(session) = guard.remove(pty_id) {
-                finalize_closed_session(pty_id, &session, exit_code, &mut history, &self.output_tx);
-            } else if let Some(existing) = history.entries.get_mut(pty_id)
-                && existing.summary.exit_code.is_none()
-                && exit_code.is_some()
-            {
-                existing.summary.exit_code = exit_code;
+            if !state.closed {
+                return Err(PtyError::Runtime(
+                    "timed out draining PTY output".to_owned(),
+                ));
             }
             true
         } else {
@@ -704,12 +720,12 @@ impl PtyManager {
 
     /// Terminates and reaps every active PTY session (used during graceful server shutdown).
     pub fn close_all(&self) {
-        let sessions: Vec<PtySession> = match self.sessions.lock() {
-            Ok(mut guard) => guard.drain().map(|(_, s)| s).collect(),
+        let ids: Vec<_> = match self.sessions.lock() {
+            Ok(guard) => guard.keys().cloned().collect(),
             Err(_) => return,
         };
-        for mut session in sessions {
-            let _ = session.shutdown();
+        for id in ids {
+            let _ = self.close(None, &id);
         }
     }
 }
@@ -796,12 +812,12 @@ fn finalize_closed_session(
 ) {
     let mut summary = session.summary(pty_id);
     summary.closed = true;
-    summary.exit_code = exit_code;
 
     let (scroll_text, scroll_seq) = if let Ok(mut state) = session.scrollback.lock() {
         if !state.closed {
             state.closed = true;
-            state.exit_code = exit_code;
+            state.exit_code = state.exit_code.or(exit_code);
+            summary.exit_code = state.exit_code;
             state.output_seq = state.output_seq.saturating_add(1);
             let close_seq = state.output_seq;
             let _ = output_tx.send(PtyOutputEvent {
@@ -809,7 +825,7 @@ fn finalize_closed_session(
                 seq: close_seq,
                 data: String::new(),
                 closed: true,
-                exit_code,
+                exit_code: state.exit_code,
             });
         }
         (
@@ -821,6 +837,7 @@ fn finalize_closed_session(
     };
 
     history.record(summary, scroll_text, scroll_seq);
+    session.drained.notify_all();
 }
 
 fn spawn_reader_thread(
@@ -832,57 +849,144 @@ fn spawn_reader_thread(
     closed_history: Arc<Mutex<ClosedHistory>>,
     output_tx: broadcast::Sender<PtyOutputEvent>,
 ) {
-    let _ = thread::Builder::new()
-        .name(format!("oap-pty-rd-{}", pty_id.as_str()))
-        .spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let chunk = &buf[..n];
-                        let text = String::from_utf8_lossy(chunk).into_owned();
-                        if let Ok(mut state) = scrollback.lock() {
-                            // Never append, advance output_seq, or broadcast once closed.
-                            if state.closed {
-                                break;
-                            }
-                            state.bytes.extend_from_slice(chunk);
-                            if state.bytes.len() > MAX_SCROLLBACK_BYTES {
-                                let excess = state.bytes.len() - MAX_SCROLLBACK_BYTES;
-                                state.bytes.drain(..excess);
-                            }
-                            state.output_seq = state.output_seq.saturating_add(1);
-                            let seq = state.output_seq;
-                            // Send while holding `scrollback` so `attach_and_snapshot` sees a
-                            // strictly linearizable `(scrollback, scrollback_seq, rx)` cut.
-                            let _ = output_tx.send(PtyOutputEvent {
-                                pty_id: pty_id.clone(),
-                                seq,
-                                data: text,
-                                closed: false,
-                                exit_code: None,
-                            });
-                        } else {
-                            break;
-                        }
+    let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(PTY_READER_CHANNEL_CAPACITY);
+    let rd_name = format!("oap-pty-rd-{}", pty_id.as_str());
+    let _ = thread::Builder::new().name(rd_name).spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if chunk_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
                     }
                 }
             }
+        }
+    });
 
-            let exit_code = child
-                .lock()
-                .ok()
-                .and_then(|mut c| c.try_wait().ok().flatten())
-                .and_then(|status| i32::try_from(status.exit_code()).ok());
-
-            if let Ok(mut guard) = sessions.lock()
-                && let Some(session) = guard.remove(&pty_id)
-                && let Ok(mut history) = closed_history.lock()
-            {
-                finalize_closed_session(&pty_id, &session, exit_code, &mut history, &output_tx);
+    let coal_name = format!("oap-pty-coal-{}", pty_id.as_str());
+    let _ = thread::Builder::new().name(coal_name).spawn(move || {
+        let mut last_flush: Option<Instant> = None;
+        loop {
+            // Descendants may hold the slave open after the shell is reaped.
+            let deadline = scrollback.lock().ok().and_then(|s| s.drain_deadline);
+            let wait = deadline.map_or(PTY_DRAIN_TIMEOUT / 2, |end| {
+                end.saturating_duration_since(Instant::now())
+            });
+            if wait.is_zero() {
+                for chunk in chunk_rx.try_iter().take(PTY_READER_CHANNEL_CAPACITY) {
+                    flush_pty_batch(&pty_id, &chunk, &scrollback, &output_tx);
+                }
+                break;
             }
-        });
+            let mut batch = match chunk_rx.recv_timeout(wait) {
+                Ok(batch) => batch,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let eof = collect_coalesced_burst(&chunk_rx, &mut batch, last_flush);
+            if !flush_pty_batch(&pty_id, &batch, &scrollback, &output_tx) {
+                break;
+            }
+            last_flush = Some(Instant::now());
+            if eof {
+                break;
+            }
+        }
+
+        let exit_code = child
+            .lock()
+            .ok()
+            .and_then(|mut c| c.try_wait().ok().flatten())
+            .and_then(|status| i32::try_from(status.exit_code()).ok());
+
+        if let Ok(mut guard) = sessions.lock()
+            && let Some(session) = guard.remove(&pty_id)
+            && let Ok(mut history) = closed_history.lock()
+        {
+            finalize_closed_session(&pty_id, &session, exit_code, &mut history, &output_tx);
+        }
+    });
+}
+
+fn collect_coalesced_burst(
+    chunk_rx: &mpsc::Receiver<Vec<u8>>,
+    batch: &mut Vec<u8>,
+    last_flush: Option<Instant>,
+) -> bool {
+    let mut eof = false;
+    while batch.len() < PTY_COALESCE_MAX_BYTES {
+        match chunk_rx.try_recv() {
+            Ok(next) => batch.extend_from_slice(&next),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                eof = true;
+                break;
+            }
+        }
+    }
+    if eof || batch.len() >= PTY_COALESCE_MAX_BYTES {
+        return eof;
+    }
+
+    // Flush isolated single keystrokes after idle immediately (zero added echo latency);
+    // coalesce rapid tiny bursts within a <= 4 ms window.
+    let isolated_keystroke = batch.len() <= PTY_COALESCE_SINGLE_KEY_MAX_BYTES
+        && last_flush.is_none_or(|t| t.elapsed() >= PTY_COALESCE_IDLE_GAP);
+    if isolated_keystroke {
+        return false;
+    }
+
+    let deadline = Instant::now() + PTY_COALESCE_WINDOW;
+    while batch.len() < PTY_COALESCE_MAX_BYTES {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match chunk_rx.recv_timeout(remaining) {
+            Ok(next) => batch.extend_from_slice(&next),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                eof = true;
+                break;
+            }
+        }
+    }
+    eof
+}
+
+fn flush_pty_batch(
+    pty_id: &PtyId,
+    chunk: &[u8],
+    scrollback: &Arc<Mutex<ScrollbackState>>,
+    output_tx: &broadcast::Sender<PtyOutputEvent>,
+) -> bool {
+    let text = String::from_utf8_lossy(chunk).into_owned();
+    let Ok(mut state) = scrollback.lock() else {
+        return false;
+    };
+    // Never append, advance output_seq, or broadcast once closed.
+    if state.closed {
+        return false;
+    }
+    state.bytes.extend_from_slice(chunk);
+    if state.bytes.len() > MAX_SCROLLBACK_BYTES {
+        let excess = state.bytes.len() - MAX_SCROLLBACK_BYTES;
+        state.bytes.drain(..excess);
+    }
+    state.output_seq = state.output_seq.saturating_add(1);
+    let seq = state.output_seq;
+    // Send while holding `scrollback` so `attach_and_snapshot` sees a
+    // strictly linearizable `(scrollback, scrollback_seq, rx)` cut.
+    let _ = output_tx.send(PtyOutputEvent {
+        pty_id: pty_id.clone(),
+        seq,
+        data: text,
+        closed: false,
+        exit_code: None,
+    });
+    true
 }
 
 const fn validate_dims(cols: u16, rows: u16) -> Result<(), PtyError> {

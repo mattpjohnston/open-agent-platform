@@ -1523,10 +1523,12 @@ impl EventSink for SqliteEventStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<ThreadSearchHit>, StoreError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() || limit == 0 {
+        if limit == 0 {
             return Ok(Vec::new());
         }
+        let Some(fts_query) = sanitize_fts5_query(query) else {
+            return Ok(Vec::new());
+        };
         let limit_i64 = i64::try_from(limit).map_err(|_| StoreError::IntegerOverflow)?;
         let mut stmt = self.conn.prepare(
             "SELECT thread_id, project_id, title, snippet(thread_search, 3, '[', ']', '...', 12)
@@ -1535,7 +1537,7 @@ impl EventSink for SqliteEventStore {
              ORDER BY bm25(thread_search), thread_id ASC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![trimmed, limit_i64], |row| {
+        let rows = stmt.query_map(params![fts_query, limit_i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1555,6 +1557,40 @@ impl EventSink for SqliteEventStore {
             });
         }
         Ok(hits)
+    }
+}
+
+/// Sanitizes arbitrary user search input into a safe `SQLite` FTS5 `MATCH` expression.
+///
+/// Splits on whitespace (treating embedded NUL bytes as whitespace), drops terms containing no
+/// alphanumeric characters (such as `""`, `---`, or stray punctuation), escapes embedded double
+/// quotes as `""`, and wraps each term in FTS5 double quotes so punctuation, hyphens, colons,
+/// unmatched quotes, and boolean keywords (`AND`, `OR`, `NOT`, `NEAR`) are matched literally
+/// without ever failing with `fts5: syntax error`.
+///
+/// Returns `None` for empty input or more than 1024 bytes, 32 terms or 128 bytes per term.
+pub fn sanitize_fts5_query(query: &str) -> Option<String> {
+    if query.len() > 1024 {
+        return None;
+    }
+    let mut terms = Vec::new();
+    for raw in query.split(|c: char| c.is_whitespace() || c == '\0') {
+        if raw.len() > 128 {
+            return None;
+        }
+        if !raw.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        if terms.len() == 32 {
+            return None;
+        }
+        let escaped = raw.replace('"', "\"\"");
+        terms.push(format!("\"{escaped}\""));
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
     }
 }
 

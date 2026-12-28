@@ -19,14 +19,15 @@ use oap_protocol::{
     PtyAttachResult, PtyCloseParams, PtyCloseResult, PtyErrorOp, PtyId, PtyListParams,
     PtyListResult, PtyOpenParams, PtyOpenResult, PtyOutputFrame, PtySummary, QueueOp, QueuedTurn,
     QueuedTurnState, RpcErrorCode, RpcMethod, ServerFrame, SystemHealthParams, SystemHealthResult,
-    Thread, ThreadCreateParams, ThreadCreateResult, ThreadGetParams, ThreadGetResult, ThreadId,
-    ThreadInterruptParams, ThreadInterruptResult, ThreadListParams, ThreadListResult,
+    Thread, ThreadCreateParams, ThreadCreateResult, ThreadExportFormat, ThreadExportParams,
+    ThreadExportResult, ThreadForkParams, ThreadForkResult, ThreadGetParams, ThreadGetResult,
+    ThreadId, ThreadInterruptParams, ThreadInterruptResult, ThreadListParams, ThreadListResult,
     ThreadQueueParams, ThreadQueueResult, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
-    ThreadSection, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
-    ThreadSetTriageParams, ThreadSetTriageResult, ThreadStatus, ThreadSteerParams,
-    ThreadSteerResult, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
-    Workspace, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId, WorkspaceKind,
-    export_typescript, render_typescript_bundle, validate_pty_dimensions,
+    ThreadRevertParams, ThreadRevertResult, ThreadSection, ThreadSendDisposition, ThreadSendParams,
+    ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult, ThreadStatus,
+    ThreadSteerParams, ThreadSteerResult, ToolStatus, TrustMode, TurnCompletionStatus,
+    TurnDeltaChannel, TurnId, Workspace, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId,
+    WorkspaceKind, export_typescript, render_typescript_bundle, validate_pty_dimensions,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -523,13 +524,16 @@ fn all_22_domain_events_round_trip_with_exact_dot_namespaced_kind_tags() {
 }
 
 #[test]
-fn all_21_rpc_methods_and_payloads_round_trip_cleanly() {
-    assert_eq!(RpcMethod::ALL.len(), 21);
-    assert_eq!(RpcMethod::MUTATING.len(), 14);
+fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
+    assert_eq!(RpcMethod::ALL.len(), 24);
+    assert_eq!(RpcMethod::MUTATING.len(), 16);
 
     let mutating_count = RpcMethod::ALL.iter().filter(|m| m.is_mutating()).count();
-    assert_eq!(mutating_count, 14);
+    assert_eq!(mutating_count, 16);
     assert!(RpcMethod::ThreadRetryCheckpoint.is_mutating());
+    assert!(RpcMethod::ThreadFork.is_mutating());
+    assert!(RpcMethod::ThreadRevert.is_mutating());
+    assert!(!RpcMethod::ThreadExport.is_mutating());
     assert!(!RpcMethod::PtyAttach.is_mutating());
     assert!(!RpcMethod::PtyList.is_mutating());
 
@@ -551,6 +555,20 @@ fn all_21_rpc_methods_and_payloads_round_trip_cleanly() {
     assert!(
         serde_json::from_value::<ThreadRetryCheckpointParams>(json!({
             "thread_id": "thr_1"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadForkParams>(json!({
+            "thread_id": "thr_1"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadRevertParams>(json!({
+            "thread_id": "thr_1",
+            "target_turn_id": "trn_1",
+            "restore_files": false
         }))
         .is_err()
     );
@@ -821,6 +839,59 @@ fn all_21_rpc_methods_and_payloads_round_trip_cleanly() {
         }
     );
     assert_rt!(
+        ThreadForkParams,
+        ThreadForkParams {
+            command_id: cmd_id.clone(),
+            thread_id: thr_id.clone(),
+            at_turn_id: Some(trn_id.clone()),
+            title: Some("Branch experiment".to_owned()),
+        }
+    );
+    assert_rt!(
+        ThreadForkResult,
+        ThreadForkResult {
+            thread: sample_thread(),
+            source_thread_id: thr_id.clone(),
+            at_turn_id: Some(trn_id.clone()),
+        }
+    );
+    assert_rt!(
+        ThreadRevertParams,
+        ThreadRevertParams {
+            command_id: cmd_id.clone(),
+            thread_id: thr_id.clone(),
+            target_turn_id: trn_id.clone(),
+            restore_files: true,
+        }
+    );
+    assert_rt!(
+        ThreadRevertResult,
+        ThreadRevertResult {
+            thread: sample_thread(),
+            target_turn_id: trn_id.clone(),
+            restore_files: true,
+            checkpoint_ref: Some("refs/oap/checkpoints/thr_1/trn_1".to_owned()),
+            restored_files: vec!["src/lib.rs".to_owned()],
+        }
+    );
+    assert_rt!(ThreadExportFormat, ThreadExportFormat::Markdown);
+    assert_rt!(ThreadExportFormat, ThreadExportFormat::Json);
+    assert_rt!(
+        ThreadExportParams,
+        ThreadExportParams {
+            thread_id: thr_id.clone(),
+            format: ThreadExportFormat::Markdown,
+        }
+    );
+    assert_rt!(
+        ThreadExportResult,
+        ThreadExportResult {
+            thread_id: thr_id.clone(),
+            format: ThreadExportFormat::Json,
+            content: r#"{"thread_id":"thr_1"}"#.to_owned(),
+        }
+    );
+    assert_rt!(
         ApprovalResolveParams,
         ApprovalResolveParams {
             command_id: cmd_id.clone(),
@@ -974,6 +1045,7 @@ fn all_21_rpc_methods_and_payloads_round_trip_cleanly() {
             message: "feat: initial".to_owned(),
             stage_all: Some(true),
             paths: None,
+            expected_diff_sha256: Some("ab".repeat(32)),
             push: Some(false),
         }
     );
@@ -1035,10 +1107,14 @@ fn typescript_bundle_uses_number_not_bigint_and_detects_drift() {
         "\"approval_pending\"",
         "\"checkpoint.failed\"",
         "\"thread.retry_checkpoint\"",
+        "\"thread.fork\"",
+        "\"thread.revert\"",
+        "\"thread.export\"",
         "\"pty_error\"",
         "export type PtyErrorOp =",
         "operation: PtyErrorOp",
         "interaction_mode?: InteractionMode",
+        "expected_diff_sha256?: string",
         "\"pty.attach\"",
         "\"pty.list\"",
         "scrollback_seq: number",
@@ -1049,6 +1125,13 @@ fn typescript_bundle_uses_number_not_bigint_and_detects_drift() {
         "export type HarnessCapabilities =",
         "export type ThreadRetryCheckpointParams =",
         "export type ThreadRetryCheckpointResult =",
+        "export type ThreadForkParams =",
+        "export type ThreadForkResult =",
+        "export type ThreadRevertParams =",
+        "export type ThreadRevertResult =",
+        "export type ThreadExportFormat =",
+        "export type ThreadExportParams =",
+        "export type ThreadExportResult =",
         "export type PtySummary =",
         "export type PtyAttachParams =",
         "export type PtyAttachResult =",

@@ -449,6 +449,26 @@ pub(crate) fn extract_jsonrpc_error_summary(err: &serde_json::Value, fallback: &
         .map_or_else(|| fallback.to_owned(), |s| s.chars().take(200).collect())
 }
 
+/// Formats a clear diagnostic message (Pi pipe-holder trap `G-29`) when a subprocess has
+/// already exited (or cancel timed out) while a detached descendant process still holds
+/// stdout/stderr pipes open.
+pub fn format_detached_pipe_holder_diagnostic(
+    adapter_name: &str,
+    exit_code: Option<i32>,
+    drain_timeout: Duration,
+) -> String {
+    let exit_detail = match exit_code {
+        Some(code) => format!("exited with code {code}"),
+        None => "exited (or cancel timed out)".to_owned(),
+    };
+    format!(
+        "{adapter_name} subprocess {exit_detail}, but stdout/stderr remained open for {}ms \
+         (likely held open by a detached background child process; redirect background \
+         command stdio to /dev/null or terminate orphaned descendants)",
+        drain_timeout.as_millis()
+    )
+}
+
 pub(crate) async fn wait_exit_summary(
     child: &Arc<tokio::sync::Mutex<tokio::process::Child>>,
     adapter_name: &str,

@@ -16,10 +16,11 @@ use oap_worktree::{
     CommitOptions, DiffOptions, GitProbe, GitWorktreeRuntime, LocalDirRuntime, OpenPrOptions,
     WorkspaceRuntime, WorkspaceSpec, WorktreeError, add_worktree, capture_hidden_checkpoint,
     checkpoint_ref_name, commit_local_changes, current_branch, current_head, delete_checkpoint_ref,
-    extract_diff, is_git_repository, list_worktrees, open_pull_request, probe_git_repo,
-    push_branch, push_commit_sha, rollback_worktree, scan_commit_ref_bytes,
+    extract_diff, is_git_repository, list_worktrees, open_pull_request, preserve_reclaimed_commit,
+    probe_git_repo, push_branch, push_commit_sha, remove_worktree,
+    restore_checkpoint_preserving_ignored, rollback_worktree, scan_commit_ref_bytes,
     scan_outgoing_push_bytes, scan_workspace_candidate_bytes, validate_commit_sha,
-    validate_relative_path, validate_remote_name,
+    validate_relative_path, validate_remote_name, verify_worktree_backlink,
 };
 use tempfile::TempDir;
 
@@ -48,6 +49,131 @@ fn init_temp_repo() -> TempDir {
     git(dir.path(), &["add", "-A"]);
     git(dir.path(), &["commit", "-m", "initial commit"]);
     dir
+}
+
+#[test]
+fn scoped_commit_stages_both_rename_paths_and_keeps_other_changes_staged() {
+    for staged in [false, true] {
+        for guarded in [false, true] {
+            let repo = init_temp_repo();
+            let root = repo.path();
+            let old = "shared.txt";
+            let new = " renamed.txt ";
+            if staged {
+                git(root, &["mv", old, new]);
+            } else {
+                fs::rename(root.join(old), root.join(new)).unwrap();
+            }
+            let review = extract_diff(
+                root,
+                &DiffOptions {
+                    scope: DiffScope::Uncommitted,
+                    ..DiffOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(review.files.len(), 1);
+            let file = &review.files[0];
+            assert_eq!(file.old_path.as_deref(), Some(old));
+            assert_eq!(file.path, new);
+            let paths = vec![file.old_path.clone().unwrap(), file.path.clone()];
+
+            fs::write(root.join("README.md"), "unrelated\n").unwrap();
+            git(root, &["add", "README.md"]);
+            scan_workspace_candidate_bytes(root, Some(&paths), &mut |_, _| Ok(())).unwrap();
+            let result = oap_worktree::commit_changes(
+                root,
+                &CommitOptions {
+                    message: "rename".to_owned(),
+                    stage_all: false,
+                    paths,
+                    expected_diff_sha256: guarded.then_some(review.diff_sha256),
+                    push: false,
+                    allow_hooks: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(result.commit_sha, git(root, &["rev-parse", "HEAD"]));
+            assert_eq!(git(root, &["ls-tree", "HEAD", "--", old]), "");
+            assert_eq!(git(root, &["show", &format!("HEAD:{new}")]), "line1\nline2");
+            assert_eq!(git(root, &["show", "HEAD:README.md"]), "# initial");
+            assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "README.md");
+            assert_eq!(git(root, &["diff", "--name-only"]), "");
+        }
+    }
+}
+
+#[test]
+fn reviewed_commit_rejects_content_drift_without_touching_head_or_index() {
+    for (before, after) in [
+        (b"same count\n".as_slice(), b"other text\n".as_slice()),
+        (b"\0binary-a".as_slice(), b"\0binary-b".as_slice()),
+    ] {
+        let repo = init_temp_repo();
+        let root = repo.path();
+        let file = root.join("shared.txt");
+        fs::write(&file, before).unwrap();
+        let review = extract_diff(
+            root,
+            &DiffOptions {
+                scope: DiffScope::Uncommitted,
+                max_patch_bytes: 0,
+                ..DiffOptions::default()
+            },
+        )
+        .unwrap();
+        let head = current_head(root).unwrap();
+        let index = git(root, &["write-tree"]);
+        fs::write(&file, after).unwrap();
+        let mut opts = CommitOptions {
+            message: "reviewed changes".to_owned(),
+            stage_all: true,
+            paths: Vec::new(),
+            expected_diff_sha256: Some(review.diff_sha256),
+            push: false,
+            allow_hooks: false,
+        };
+        for stage_all in [true, false] {
+            opts.stage_all = stage_all;
+            opts.paths = vec!["shared.txt".to_owned()];
+            let err = commit_local_changes(root, &opts).unwrap_err();
+            assert_eq!(err.rpc_code(), RpcErrorCode::Conflict);
+            assert_eq!(current_head(root).unwrap(), head);
+            assert_eq!(git(root, &["write-tree"]), index);
+            assert_eq!(fs::read(&file).unwrap(), after);
+        }
+        fs::write(&file, before).unwrap();
+        opts.stage_all = true;
+        commit_local_changes(root, &opts).unwrap();
+        assert_ne!(current_head(root).unwrap(), head);
+        assert_eq!(git(root, &["status", "--porcelain"]), "");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_commit_refuses_symlink_escapes() {
+    let repo = init_temp_repo();
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("secret"), "outside").unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.path().join("link")).unwrap();
+    let head = current_head(repo.path()).unwrap();
+    for path in ["link", "link/secret"] {
+        let err = commit_local_changes(
+            repo.path(),
+            &CommitOptions {
+                message: "reject escape".to_owned(),
+                stage_all: false,
+                paths: vec![path.to_owned()],
+                expected_diff_sha256: None,
+                push: false,
+                allow_hooks: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.rpc_code(), RpcErrorCode::InvalidParams);
+        assert_eq!(current_head(repo.path()).unwrap(), head);
+    }
 }
 
 #[test]
@@ -88,6 +214,7 @@ fn worktree_lifecycle_refuses_dirty_and_unmerged_without_force() {
                 message: "feat: add dirty.txt".to_owned(),
                 stage_all: true,
                 paths: Vec::new(),
+                expected_diff_sha256: None,
                 push: false,
                 allow_hooks: false,
             },
@@ -248,14 +375,14 @@ fn commit_rejects_unsafe_paths_and_open_pr_fails_closed_without_remote() {
     for bad in [
         "",
         "../escape",
+        "..",
+        "dir/../file",
+        "bad\0path",
         "/etc/passwd",
         ".git/config",
         "-p",
         ":(top)sibling/other.txt",
         ":(glob)*.txt",
-        "*.log",
-        "foo?.txt",
-        "a[0-9].txt",
     ] {
         assert!(
             validate_relative_path(bad).is_err(),
@@ -264,13 +391,14 @@ fn commit_rejects_unsafe_paths_and_open_pr_fails_closed_without_remote() {
     }
     assert!(validate_relative_path("src/main.rs").is_ok());
 
-    for bad_path in [":(top)sibling/other.txt", "*.log", "foo?.txt"] {
+    for bad_path in [":(top)sibling/other.txt", ".git/config", "bad\0path"] {
         let err = commit_local_changes(
             &handle.path,
             &CommitOptions {
-                message: "reject magic or glob".to_owned(),
+                message: "reject invalid path".to_owned(),
                 stage_all: false,
                 paths: vec![bad_path.to_owned()],
+                expected_diff_sha256: None,
                 push: false,
                 allow_hooks: false,
             },
@@ -289,6 +417,7 @@ fn commit_rejects_unsafe_paths_and_open_pr_fails_closed_without_remote() {
                 message: "unsafe".to_owned(),
                 stage_all: false,
                 paths: vec!["../escape".to_owned()],
+                expected_diff_sha256: None,
                 push: false,
                 allow_hooks: false,
             },
@@ -368,6 +497,7 @@ fn git_cmd_blocks_repo_hooks_across_worktree_checkpoint_and_commit() {
             message: "feat: commit without hooks".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: true,
         },
@@ -424,6 +554,7 @@ fn push_commit_sha_pushes_exact_commit_and_rejects_local_branch_drift() {
             message: "feat: commit c1".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -438,6 +569,7 @@ fn push_commit_sha_pushes_exact_commit_and_rejects_local_branch_drift() {
             message: "feat: commit c2".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -576,6 +708,7 @@ fn git_config_hook_command_and_filter_clean_fail_closed_without_executing() {
             message: "must be blocked".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -839,6 +972,7 @@ fn subdirectory_commit_and_checkpoint_never_sweep_sibling_changes() {
             message: "feat(subdir): scoped commit".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -1086,6 +1220,7 @@ fn streaming_byte_scanners_catch_binary_large_file_outgoing_ancestors_and_delete
             message: "feat: ancestor with binary canary".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -1098,6 +1233,7 @@ fn streaming_byte_scanners_catch_binary_large_file_outgoing_ancestors_and_delete
             message: "chore: clean head commit".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -1127,6 +1263,7 @@ fn streaming_byte_scanners_catch_binary_large_file_outgoing_ancestors_and_delete
             message: format!("commit msg leaking {}", String::from_utf8_lossy(canary)),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -1740,6 +1877,7 @@ fn open_pull_request_rejects_drifted_pinned_sha_before_pushing() {
             message: "commit c1".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -1753,6 +1891,7 @@ fn open_pull_request_rejects_drifted_pinned_sha_before_pushing() {
             message: "commit c2".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -1813,6 +1952,7 @@ fn round7_forged_tracking_ref_cannot_bypass_outgoing_push_scan() {
             message: "leak commit".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -1937,6 +2077,7 @@ fn round7_push_blocks_follow_tags_from_repo_config() {
             message: "ok".to_owned(),
             stage_all: true,
             paths: Vec::new(),
+            expected_diff_sha256: None,
             push: false,
             allow_hooks: false,
         },
@@ -2458,6 +2599,7 @@ fn round9_file_url_validation_and_external_bare_remote_hooks_disabled() {
                 message: "next commit".to_owned(),
                 stage_all: true,
                 paths: Vec::new(),
+                expected_diff_sha256: None,
                 push: false,
                 allow_hooks: false,
             },
@@ -3323,4 +3465,1145 @@ fn round14_empty_subtree_name_and_turn_diff_ignore_all_gitlink() {
         "gitlink must not be misclassified as base drift: {:?}",
         diff.excluded_base_drift_files
     );
+}
+
+#[test]
+fn diff_disables_mnemonic_prefix_even_when_repo_sets_it_true() {
+    let repo = init_temp_repo();
+    git(
+        repo.path(),
+        &["config", "--local", "diff.mnemonicPrefix", "true"],
+    );
+    fs::write(repo.path().join("README.md"), "# mnemonic test\n").unwrap();
+
+    let diff = extract_diff(
+        repo.path(),
+        &DiffOptions {
+            scope: DiffScope::Uncommitted,
+            include_patch: true,
+            ..DiffOptions::default()
+        },
+    )
+    .unwrap();
+    let patch = diff
+        .files
+        .iter()
+        .find(|f| f.path == "README.md")
+        .and_then(|f| f.patch.as_deref())
+        .expect("README.md patch expected");
+    assert!(
+        patch.contains("diff --git a/README.md b/README.md"),
+        "expected canonical a/ and b/ diff prefixes, got:\n{patch}"
+    );
+    assert!(
+        patch.contains("--- a/README.md") && patch.contains("+++ b/README.md"),
+        "mnemonic prefixes must be disabled, got:\n{patch}"
+    );
+}
+
+#[test]
+fn worktree_safety_skips_nested_verifies_backlinks_and_preserves_reclaimed_commits() {
+    let repo = init_temp_repo();
+    let wt_parent = TempDir::new().unwrap();
+
+    // Main worktree passes backlink check.
+    assert!(verify_worktree_backlink(repo.path()).unwrap());
+
+    // Valid sibling worktree appears in list_worktrees and passes backlink verification.
+    let sibling_dir = wt_parent.path().join("sibling_wt");
+    let sibling = add_worktree(
+        repo.path(),
+        &sibling_dir,
+        Some("feat/sibling"),
+        Some("main"),
+    )
+    .unwrap();
+    assert!(verify_worktree_backlink(&sibling.path).unwrap());
+
+    // Nested linked worktree inside repo root is skipped by list_worktrees and directory scans.
+    let nested_dir = repo.path().join("nested_wt");
+    git(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/nested",
+            nested_dir.to_str().unwrap(),
+            "main",
+        ],
+    );
+    assert!(verify_worktree_backlink(&nested_dir).unwrap());
+    fs::write(nested_dir.join("nested_only.txt"), "OAP_NESTED_MARKER").unwrap();
+
+    let listed = list_worktrees(repo.path()).unwrap();
+    let canon_nested = nested_dir.canonicalize().unwrap();
+    let canon_sibling = sibling.path.canonicalize().unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|w| w.path.canonicalize().unwrap() == canon_sibling),
+        "valid sibling worktree must be listed"
+    );
+    assert!(
+        !listed
+            .iter()
+            .any(|w| w.path.canonicalize().unwrap() == canon_nested),
+        "nested linked worktree must be skipped by list_worktrees"
+    );
+
+    // Explicit directory scan skips verified nested linked worktree.
+    let mut visited = Vec::new();
+    scan_workspace_candidate_bytes(repo.path(), Some(&[".".to_owned()]), &mut |label, _| {
+        visited.push(label.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        !visited.iter().any(|l| l.contains("nested_only.txt")),
+        "directory scan must skip verified nested linked worktree: {visited:?}"
+    );
+
+    // Tampered `.git <-> gitdir` backlink fails verification and is skipped by list_worktrees.
+    let tampered_dir = wt_parent.path().join("tampered_wt");
+    let tampered = add_worktree(
+        repo.path(),
+        &tampered_dir,
+        Some("feat/tampered"),
+        Some("main"),
+    )
+    .unwrap();
+    let dot_git_raw = fs::read_to_string(tampered.path.join(".git")).unwrap();
+    let gitdir_path = Path::new(dot_git_raw.trim().strip_prefix("gitdir:").unwrap().trim());
+    fs::write(
+        gitdir_path.join("gitdir"),
+        wt_parent
+            .path()
+            .join("wrong/.git")
+            .to_string_lossy()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert!(!verify_worktree_backlink(&tampered.path).unwrap());
+    let listed_after_tamper = list_worktrees(repo.path()).unwrap();
+    let canon_tampered = tampered.path.canonicalize().unwrap();
+    assert!(
+        !listed_after_tamper
+            .iter()
+            .any(|w| w.path.canonicalize().unwrap() == canon_tampered),
+        "worktree with broken backlink must be skipped"
+    );
+
+    // Preserve reclaimed/orphan commit safely under refs/oap/reclaimed/<ts>-<id>.
+    fs::write(sibling.path.join("orphan.txt"), "keep me\n").unwrap();
+    let commit = commit_local_changes(
+        &sibling.path,
+        &CommitOptions {
+            message: "feat: orphan work".to_owned(),
+            stage_all: true,
+            paths: vec![],
+            expected_diff_sha256: None,
+            push: false,
+            allow_hooks: false,
+        },
+    )
+    .unwrap();
+    let reclaimed_ref = preserve_reclaimed_commit(
+        repo.path(),
+        &commit.commit_sha,
+        "wt_orphan_1",
+        1_700_000_000,
+    )
+    .unwrap();
+    assert_eq!(reclaimed_ref, "refs/oap/reclaimed/1700000000-wt_orphan_1");
+    assert_eq!(
+        git(repo.path(), &["rev-parse", &reclaimed_ref]),
+        commit.commit_sha
+    );
+
+    // Force-removing an unmerged worktree preserves its unmerged HEAD under refs/oap/reclaimed/.
+    remove_worktree(repo.path(), &sibling.path, true).unwrap();
+    let reclaimed_list = git(
+        repo.path(),
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/oap/reclaimed",
+        ],
+    );
+    assert!(
+        reclaimed_list.contains(&commit.commit_sha),
+        "expected unmerged commit preserved in refs/oap/reclaimed: {reclaimed_list}"
+    );
+}
+
+#[test]
+fn restore_checkpoint_preserving_ignored_restores_files_keeps_ignored_and_fails_closed() {
+    let repo = init_temp_repo();
+    fs::write(repo.path().join(".gitignore"), "*.ignored\n.env.local\n").unwrap();
+    fs::write(repo.path().join("app.txt"), "v1\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", "add gitignore and app"]);
+    let head_start = current_head(repo.path()).unwrap().unwrap();
+
+    // Create gitignored files and turn-1 tracked/authored changes.
+    fs::write(repo.path().join("notes.ignored"), "keep ignored v1\n").unwrap();
+    fs::write(repo.path().join(".env.local"), "LOCAL_FLAG=keep\n").unwrap();
+    fs::write(repo.path().join("app.txt"), "v2 turn 1\n").unwrap();
+    fs::write(repo.path().join("turn1_only.txt"), "from turn 1\n").unwrap();
+
+    let tid = ThreadId::new("thr_rev_test").unwrap();
+    let t1 = TurnId::new("trn_rev_1").unwrap();
+    let ckpt1 = capture_hidden_checkpoint(repo.path(), &tid, &t1, Some(&head_start)).unwrap();
+
+    // Turn 2 modifies app.txt, deletes turn1_only.txt, creates turn2_extra.txt, and modifies ignored files.
+    fs::write(repo.path().join("app.txt"), "v3 turn 2\n").unwrap();
+    fs::remove_file(repo.path().join("turn1_only.txt")).unwrap();
+    fs::write(repo.path().join("turn2_extra.txt"), "remove on revert\n").unwrap();
+    fs::write(
+        repo.path().join("notes.ignored"),
+        "updated ignored content\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.path().join("new_ignored.ignored"),
+        "brand new ignored\n",
+    )
+    .unwrap();
+
+    // Missing checkpoint ref MUST fail closed with CheckpointNotFound.
+    let missing_ref = checkpoint_ref_name(&tid, &TurnId::new("trn_missing").unwrap());
+    let missing_err = restore_checkpoint_preserving_ignored(repo.path(), &missing_ref).unwrap_err();
+    assert!(matches!(missing_err, WorktreeError::CheckpointNotFound));
+    assert_eq!(missing_err.rpc_code(), RpcErrorCode::NotFound);
+
+    // Ref outside refs/oap/checkpoints/ MUST fail closed with InvalidRef.
+    let bad_ref_err =
+        restore_checkpoint_preserving_ignored(repo.path(), "refs/heads/main").unwrap_err();
+    assert!(matches!(bad_ref_err, WorktreeError::InvalidRef(_)));
+
+    // Restore turn 1 checkpoint -> tracked/authored files restored, ALL .gitignore'd files preserved!
+    let restored = restore_checkpoint_preserving_ignored(repo.path(), &ckpt1.git_ref).unwrap();
+    assert!(restored.contains(&"app.txt".to_owned()));
+    assert!(restored.contains(&"turn1_only.txt".to_owned()));
+    assert!(restored.contains(&"turn2_extra.txt".to_owned()));
+    assert_eq!(
+        fs::read_to_string(repo.path().join("app.txt")).unwrap(),
+        "v2 turn 1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("turn1_only.txt")).unwrap(),
+        "from turn 1\n"
+    );
+    assert!(!repo.path().join("turn2_extra.txt").exists());
+    assert_eq!(
+        fs::read_to_string(repo.path().join("notes.ignored")).unwrap(),
+        "updated ignored content\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("new_ignored.ignored")).unwrap(),
+        "brand new ignored\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".env.local")).unwrap(),
+        "LOCAL_FLAG=keep\n"
+    );
+    assert_eq!(
+        current_head(repo.path()).unwrap().as_deref(),
+        Some(head_start.as_str())
+    );
+
+    // Disallowed repo-local git config MUST fail closed with UnsafeGitConfig.
+    git(
+        repo.path(),
+        &["config", "--local", "filter.evil.smudge", "echo pwned"],
+    );
+    let unsafe_err =
+        restore_checkpoint_preserving_ignored(repo.path(), &ckpt1.git_ref).unwrap_err();
+    assert!(matches!(unsafe_err, WorktreeError::UnsafeGitConfig(_)));
+    assert_eq!(unsafe_err.rpc_code(), RpcErrorCode::Forbidden);
+}
+
+fn reviewed_paths(workspace: &Path) -> CommitOptions {
+    let review = extract_diff(
+        workspace,
+        &DiffOptions {
+            scope: DiffScope::Uncommitted,
+            ..DiffOptions::default()
+        },
+    )
+    .unwrap();
+    CommitOptions {
+        message: "reviewed changes".to_owned(),
+        stage_all: false,
+        paths: review.files.into_iter().map(|file| file.path).collect(),
+        expected_diff_sha256: Some(review.diff_sha256),
+        push: false,
+        allow_hooks: false,
+    }
+}
+
+#[test]
+fn restore_refuses_ignored_file_and_directory_collisions_before_any_delete() {
+    for directory in [false, true] {
+        let repo = init_temp_repo();
+        let root = repo.path();
+        let dest = root.join("checkpoint.txt");
+        fs::write(&dest, "checkpoint content").unwrap();
+        let checkpoint = capture_hidden_checkpoint(
+            root,
+            &ThreadId::new("thr_collision").unwrap(),
+            &TurnId::new("trn_collision").unwrap(),
+            None,
+        )
+        .unwrap();
+        fs::write(root.join("added.txt"), "unrelated").unwrap();
+        let protected = if directory {
+            fs::remove_file(&dest).unwrap();
+            fs::create_dir_all(dest.join("nested")).unwrap();
+            fs::write(dest.join("other.txt"), "ordinary").unwrap();
+            dest.join("nested/secret")
+        } else {
+            dest.clone()
+        };
+        fs::write(
+            root.join(".git/info/exclude"),
+            if directory {
+                "secret\n"
+            } else {
+                "checkpoint.txt\n"
+            },
+        )
+        .unwrap();
+        fs::write(&protected, "preserve").unwrap();
+
+        let err = restore_checkpoint_preserving_ignored(root, &checkpoint.git_ref).unwrap_err();
+        assert!(matches!(err, WorktreeError::InvalidPath(_)));
+        assert_eq!(fs::read_to_string(&protected).unwrap(), "preserve");
+        assert_eq!(
+            fs::read_to_string(root.join("added.txt")).unwrap(),
+            "unrelated"
+        );
+        if directory {
+            assert_eq!(
+                fs::read_to_string(dest.join("other.txt")).unwrap(),
+                "ordinary"
+            );
+            fs::remove_file(protected).unwrap();
+            fs::remove_dir(dest.join("nested")).unwrap();
+            restore_checkpoint_preserving_ignored(root, &checkpoint.git_ref).unwrap();
+            assert_eq!(fs::read_to_string(dest).unwrap(), "checkpoint content");
+        }
+    }
+}
+
+#[test]
+fn restore_deletes_literal_paths_and_preserves_ignored_tracked_deletion() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    fs::remove_file(root.join("shared.txt")).unwrap();
+    let checkpoint = capture_hidden_checkpoint(
+        root,
+        &ThreadId::new("thr_ignored").unwrap(),
+        &TurnId::new("trn_ignored").unwrap(),
+        None,
+    )
+    .unwrap();
+    fs::write(root.join(".git/info/exclude"), "shared.txt\n").unwrap();
+    fs::write(root.join("shared.txt"), "local").unwrap();
+    fs::write(root.join(":extra.txt"), "remove").unwrap();
+    let restored = restore_checkpoint_preserving_ignored(root, &checkpoint.git_ref).unwrap();
+    assert_eq!(restored, vec![":extra.txt"]);
+    assert_eq!(
+        fs::read_to_string(root.join("shared.txt")).unwrap(),
+        "local"
+    );
+    assert!(!root.join(":extra.txt").exists());
+}
+
+#[test]
+fn forced_removal_stops_when_recovery_ref_cannot_be_written() {
+    let repo = init_temp_repo();
+    let parent = TempDir::new().unwrap();
+    let wt = add_worktree(
+        repo.path(),
+        &parent.path().join("unmerged"),
+        Some("unmerged"),
+        Some("main"),
+    )
+    .unwrap();
+    fs::write(wt.path.join("orphan"), "keep").unwrap();
+    git(&wt.path, &["add", "orphan"]);
+    git(&wt.path, &["commit", "-m", "unmerged"]);
+    git(&wt.path, &["switch", "--detach"]);
+    git(repo.path(), &["update-ref", "refs/oap/reclaimed", "HEAD"]);
+    let head = current_head(&wt.path).unwrap();
+    let err = remove_worktree(repo.path(), &wt.path, true).unwrap_err();
+    assert!(matches!(
+        err,
+        WorktreeError::GitCommandFailed {
+            command: "update-ref",
+            ..
+        }
+    ));
+    assert_eq!(current_head(&wt.path).unwrap(), head);
+    assert_eq!(fs::read_to_string(wt.path.join("orphan")).unwrap(), "keep");
+}
+
+#[test]
+fn reviewed_subdirectory_paths_scan_and_commit_only_the_workspace() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    let app = root.join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("page.tsx"), "selected").unwrap();
+    fs::write(root.join("README.md"), "sibling").unwrap();
+    git(root, &["add", "README.md"]);
+    let opts = reviewed_paths(&app);
+    assert_eq!(opts.paths, vec!["app/page.tsx"]);
+    let mut scanned = false;
+    scan_workspace_candidate_bytes(&app, Some(&opts.paths), &mut |_, chunk| {
+        scanned |= chunk == b"selected";
+        Ok(())
+    })
+    .unwrap();
+    assert!(scanned);
+    commit_local_changes(&app, &opts).unwrap();
+    assert_eq!(git(root, &["show", "HEAD:app/page.tsx"]), "selected");
+    assert_eq!(git(root, &["show", "HEAD:README.md"]), "# initial");
+    assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "README.md");
+}
+
+#[cfg(unix)]
+#[test]
+fn scoped_commit_treats_route_brackets_and_wildcards_literally() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    let paths = ["app/[slug]/page.tsx", "app/?.txt", "app/*.txt"];
+    fs::create_dir_all(root.join("app/[slug]")).unwrap();
+    for path in paths {
+        fs::write(root.join(path), path).unwrap();
+    }
+    fs::write(root.join("app/a.txt"), "outside selection").unwrap();
+    let mut opts = reviewed_paths(root);
+    opts.expected_diff_sha256 = None;
+    opts.paths = paths.map(str::to_owned).to_vec();
+    scan_workspace_candidate_bytes(root, Some(&opts.paths), &mut |_, _| Ok(())).unwrap();
+    commit_local_changes(root, &opts).unwrap();
+    for path in paths {
+        assert_eq!(git(root, &["show", &format!("HEAD:{path}")]), path);
+    }
+    assert_eq!(git(root, &["ls-tree", "HEAD", "--", "app/a.txt"]), "");
+}
+
+#[test]
+fn scoped_commit_rejects_in_progress_git_operations_and_unmerged_entries() {
+    let repo = init_temp_repo();
+    let root = repo.path();
+    fs::write(root.join("shared.txt"), "incoming").unwrap();
+    git(root, &["add", "shared.txt"]);
+    git(root, &["commit", "-m", "incoming"]);
+    git(root, &["switch", "-c", "other", "HEAD~"]);
+    fs::write(root.join("shared.txt"), "ours").unwrap();
+    git(root, &["add", "shared.txt"]);
+    git(root, &["commit", "-m", "our version"]);
+    fs::write(root.join("README.md"), "selected").unwrap();
+    let mut opts = reviewed_paths(root);
+    let head = current_head(root).unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    for name in [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ] {
+        let marker = root.join(".git").join(name);
+        fs::write(&marker, git(root, &["rev-parse", "main"])).unwrap();
+        assert!(matches!(
+            commit_local_changes(root, &opts),
+            Err(WorktreeError::CommitInProgress)
+        ));
+        assert_eq!(current_head(root).unwrap(), head);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        fs::remove_file(marker).unwrap();
+    }
+    for name in ["rebase-merge", "rebase-apply", "sequencer"] {
+        let marker = root.join(".git").join(name);
+        fs::create_dir(&marker).unwrap();
+        assert!(matches!(
+            commit_local_changes(root, &opts),
+            Err(WorktreeError::CommitInProgress)
+        ));
+        fs::remove_dir(marker).unwrap();
+    }
+    git(root, &["read-tree", "-m", "HEAD~", "HEAD", "main"]);
+    let unmerged = git(root, &["ls-files", "--unmerged"]);
+    assert!(unmerged.contains("shared.txt"));
+    opts.expected_diff_sha256 = None;
+    assert!(matches!(
+        commit_local_changes(root, &opts),
+        Err(WorktreeError::CommitInProgress)
+    ));
+    assert_eq!(git(root, &["ls-files", "--unmerged"]), unmerged);
+    assert_eq!(current_head(root).unwrap(), head);
+}
+
+#[test]
+fn failed_head_update_leaves_index_and_staged_sibling_intact() {
+    for guarded in [false, true] {
+        let repo = init_temp_repo();
+        let root = repo.path();
+        fs::write(root.join("shared.txt"), "reviewed").unwrap();
+        let mut opts = reviewed_paths(root);
+        if !guarded {
+            opts.expected_diff_sha256 = None;
+        }
+        fs::write(root.join("README.md"), "staged sibling").unwrap();
+        git(root, &["add", "README.md"]);
+        let index = fs::read(root.join(".git/index")).unwrap();
+        let head = current_head(root).unwrap();
+        fs::write(root.join(".git/refs/heads/main.lock"), "busy").unwrap();
+        assert!(matches!(
+            commit_local_changes(root, &opts),
+            Err(WorktreeError::GitCommandFailed {
+                command: "update-ref",
+                ..
+            })
+        ));
+        assert_eq!(current_head(root).unwrap(), head);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert!(!root.join(".git/index.lock").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn reviewed_directory_replacement_commits_old_children_without_following_links() {
+    for symlink in [false, true] {
+        let repo = init_temp_repo();
+        let root = repo.path();
+        let dir = root.join("app");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("old.txt"), "tracked").unwrap();
+        git(root, &["add", "app"]);
+        git(root, &["commit", "-m", "directory"]);
+        fs::remove_file(dir.join("old.txt")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        if symlink {
+            std::os::unix::fs::symlink("README.md", &dir).unwrap();
+        } else {
+            fs::write(&dir, "regular file").unwrap();
+        }
+        let opts = reviewed_paths(root);
+        assert!(opts.paths.iter().any(|path| path == "app/old.txt"));
+        assert!(opts.paths.iter().any(|path| path == "app"));
+        if symlink {
+            let mut invalid = opts.clone();
+            invalid.paths.push("app/untracked".to_owned());
+            assert!(matches!(
+                commit_local_changes(root, &invalid),
+                Err(WorktreeError::InvalidPath(_))
+            ));
+        }
+        scan_workspace_candidate_bytes(root, Some(&opts.paths), &mut |_, _| Ok(())).unwrap();
+        commit_local_changes(root, &opts).unwrap();
+        assert_eq!(
+            git(root, &["ls-tree", "-r", "--name-only", "HEAD", "--", "app"]),
+            "app"
+        );
+        assert_eq!(
+            git(root, &["show", "HEAD:app"]),
+            if symlink { "README.md" } else { "regular file" }
+        );
+        assert_eq!(git(root, &["status", "--porcelain"]), "");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn scoped_child_deletion_leaves_replacement_uncommitted_in_subdirectory() {
+    for symlink in [false, true] {
+        let repo = init_temp_repo();
+        let root = repo.path();
+        let ws = root.join("pkg");
+        let dir = ws.join("app");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old.txt"), "tracked").unwrap();
+        git(root, &["add", "pkg"]);
+        git(root, &["commit", "-m", "tracked child"]);
+        fs::remove_file(dir.join("old.txt")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("old.txt"), "external").unwrap();
+        if symlink {
+            std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+        } else {
+            fs::write(&dir, "replacement").unwrap();
+        }
+        let mut opts = reviewed_paths(&ws);
+        opts.expected_diff_sha256 = None;
+        opts.paths = vec!["pkg/app/old.txt".to_owned()];
+        scan_workspace_candidate_bytes(&ws, Some(&opts.paths), &mut |label, chunk| {
+            assert_ne!(chunk, b"external", "read outside workspace at {label}");
+            Ok(())
+        })
+        .unwrap();
+        commit_local_changes(&ws, &opts).unwrap();
+        assert_eq!(git(root, &["ls-tree", "-r", "HEAD", "--", "pkg/app"]), "");
+        assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(
+            git(root, &["status", "--porcelain", "--untracked-files=all"]),
+            "?? pkg/app"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("old.txt")).unwrap(),
+            "external"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn revert_and_undo_preserve_ignored_hard_links_and_later_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oap_worktree::git::{prepare_checkpoint_restore, rollback_checkpoint_restore};
+
+    let repo = init_temp_repo();
+    let root = repo.path();
+    let checkpoint = capture_hidden_checkpoint(
+        root,
+        &ThreadId::new("thr_undo")?,
+        &TurnId::new("trn_undo")?,
+        None,
+    )?;
+    fs::write(root.join(".git/info/exclude"), "private\n")?;
+    let file = root.join("README.md");
+    let private = root.join("private");
+    fs::write(&file, "before")?;
+    fs::hard_link(&file, &private)?;
+    let restore = prepare_checkpoint_restore(root, &checkpoint.git_ref)?;
+    let tree = restore.before_tree.clone();
+    restore.apply()?;
+    assert_eq!(fs::read_to_string(&private)?, "before");
+    assert_eq!(fs::read_to_string(&file)?, "# initial\n");
+    fs::write(&file, "later")?;
+    assert!(matches!(
+        rollback_checkpoint_restore(root, &tree, &checkpoint.commit_sha),
+        Err(WorktreeError::DiffDrifted)
+    ));
+    assert_eq!(fs::read_to_string(&file)?, "later");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn depth_two_dir_file_and_symlink_revert_force_added_stage_all_and_even_branch_base()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oap_worktree::git::{prepare_checkpoint_restore, rollback_checkpoint_restore};
+
+    let repo = init_temp_repo();
+    let root = repo.path();
+
+    // Branch diff on main with no unique commits returns HEAD (never HEAD~1).
+    fs::write(root.join("second.txt"), "second\n")?;
+    git(root, &["add", "second.txt"]);
+    git(root, &["commit", "-m", "second"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let branch_diff = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Branch,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert_eq!(branch_diff.base_ref, head);
+    assert_eq!(branch_diff.files, Vec::new());
+
+    // Force-added ignored staged file stays included when stage_all is true.
+    fs::write(root.join(".gitignore"), "gen/\n")?;
+    git(root, &["add", ".gitignore"]);
+    git(root, &["commit", "-m", "ignore gen"]);
+    fs::create_dir_all(root.join("gen"))?;
+    fs::write(root.join("gen/out.txt"), "keep force added\n")?;
+    git(root, &["add", "-f", "gen/out.txt"]);
+    let uncommitted_diff = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Uncommitted,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert!(
+        uncommitted_diff
+            .files
+            .iter()
+            .any(|f| f.path == "gen/out.txt"),
+        "Uncommitted review diff must include force-added staged entries"
+    );
+    let committed = commit_local_changes(
+        root,
+        &CommitOptions {
+            message: "feat: include force added".to_owned(),
+            stage_all: true,
+            paths: Vec::new(),
+            expected_diff_sha256: Some(uncommitted_diff.diff_sha256),
+            push: false,
+            allow_hooks: false,
+        },
+    )?;
+    assert!(
+        git(
+            root,
+            &["ls-tree", "-r", "--name-only", &committed.commit_sha]
+        )
+        .lines()
+        .any(|l| l == "gen/out.txt"),
+        "stage_all must preserve force-added staged entries"
+    );
+
+    // Depth-2 directory <-> file revert AND rollback both succeed.
+    fs::create_dir_all(root.join("pkg/sub"))?;
+    fs::write(root.join("pkg/sub/file.txt"), "nested\n")?;
+    git(root, &["add", "pkg/sub/file.txt"]);
+    git(root, &["commit", "-m", "add nested dir"]);
+    let before_swap = capture_hidden_checkpoint(
+        root,
+        &ThreadId::new("thr_d2")?,
+        &TurnId::new("trn_d2_before")?,
+        None,
+    )?;
+    fs::remove_dir_all(root.join("pkg"))?;
+    fs::write(root.join("pkg"), "now a file\n")?;
+    let plan = prepare_checkpoint_restore(root, &before_swap.git_ref)?;
+    let undo_tree = plan.before_tree.clone();
+    plan.apply()?;
+    assert_eq!(
+        fs::read_to_string(root.join("pkg/sub/file.txt"))?,
+        "nested\n"
+    );
+    rollback_checkpoint_restore(root, &undo_tree, &before_swap.commit_sha)?;
+    assert_eq!(fs::read_to_string(root.join("pkg"))?, "now a file\n");
+
+    // Depth-2 directory <-> symlink revert AND rollback both succeed.
+    fs::write(root.join("sym_target.txt"), "target\n")?;
+    fs::remove_file(root.join("pkg"))?;
+    std::os::unix::fs::symlink("sym_target.txt", root.join("pkg"))?;
+    let sym_plan = prepare_checkpoint_restore(root, &before_swap.git_ref)?;
+    let sym_undo = sym_plan.before_tree.clone();
+    sym_plan.apply()?;
+    assert_eq!(
+        fs::read_to_string(root.join("pkg/sub/file.txt"))?,
+        "nested\n"
+    );
+    rollback_checkpoint_restore(root, &sym_undo, &before_swap.commit_sha)?;
+    assert!(
+        fs::symlink_metadata(root.join("pkg"))?
+            .file_type()
+            .is_symlink()
+    );
+    Ok(())
+}
+
+#[test]
+fn path_scoped_commit_honors_cached_removal_of_ignored_file_with_expected_digest()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = init_temp_repo();
+    let root = repo.path();
+
+    fs::write(root.join("app.log"), "keep on disk\n")?;
+    git(root, &["add", "app.log"]);
+    git(root, &["commit", "-m", "track app.log"]);
+
+    fs::write(root.join(".gitignore"), "*.log\n")?;
+    git(root, &["rm", "--cached", "app.log"]);
+    assert_eq!(fs::read_to_string(root.join("app.log"))?, "keep on disk\n");
+
+    let uncommitted = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Uncommitted,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert!(
+        uncommitted.files.iter().any(|f| f.path == ".gitignore"),
+        "expected .gitignore in uncommitted diff: {:?}",
+        uncommitted.files
+    );
+    assert!(
+        uncommitted
+            .files
+            .iter()
+            .any(|f| f.path == "app.log" && f.status == DiffFileStatus::Deleted),
+        "expected deleted app.log in uncommitted diff: {:?}",
+        uncommitted.files
+    );
+
+    let reviewed_paths: Vec<String> = uncommitted.files.iter().map(|f| f.path.clone()).collect();
+    scan_workspace_candidate_bytes(root, Some(&reviewed_paths), &mut |_, _| Ok(()))?;
+
+    let committed = commit_local_changes(
+        root,
+        &CommitOptions {
+            message: "chore: untrack ignored log".to_owned(),
+            stage_all: false,
+            paths: reviewed_paths,
+            expected_diff_sha256: Some(uncommitted.diff_sha256),
+            push: false,
+            allow_hooks: false,
+        },
+    )?;
+    let tree_files = git(
+        root,
+        &["ls-tree", "-r", "--name-only", &committed.commit_sha],
+    );
+    assert!(tree_files.lines().any(|l| l == ".gitignore"));
+    assert!(!tree_files.lines().any(|l| l == "app.log"));
+    assert_eq!(fs::read_to_string(root.join("app.log"))?, "keep on disk\n");
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    Ok(())
+}
+
+#[test]
+fn preview_scan_catches_utf16_canary_in_force_added_ignored_file()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    let repo = init_temp_repo();
+    let root = repo.path();
+
+    fs::write(root.join(".gitignore"), "gen/\n")?;
+    fs::write(
+        root.join(".gitattributes"),
+        "gen/*.txt working-tree-encoding=UTF-16\n",
+    )?;
+    git(root, &["add", ".gitignore", ".gitattributes"]);
+    git(root, &["commit", "-m", "ignore gen with utf16 attribute"]);
+
+    fs::create_dir_all(root.join("gen"))?;
+    fs::write(root.join("gen/utf16.txt"), encode_utf16le_bom("clean\n"))?;
+    git(root, &["add", "-f", "gen/utf16.txt"]);
+
+    let canary = b"CANARY_UTF16_FORCE_ADDED_999";
+    fs::write(
+        root.join("gen/utf16.txt"),
+        encode_utf16le_bom("CANARY_UTF16_FORCE_ADDED_999\n"),
+    )?;
+
+    let mut check = |label: &str, bytes: &[u8]| -> Result<(), String> {
+        if bytes.windows(canary.len()).any(|w| w == canary) {
+            Err(format!("canary detected in {label}"))
+        } else {
+            Ok(())
+        }
+    };
+
+    assert!(matches!(
+        scan_workspace_candidate_bytes(root, None, &mut check),
+        Err(WorktreeError::ContentBlocked(_))
+    ));
+    assert!(matches!(
+        scan_workspace_candidate_bytes(root, Some(&["gen/utf16.txt".to_owned()]), &mut check),
+        Err(WorktreeError::ContentBlocked(_))
+    ));
+    assert_eq!(git(root, &["show", ":gen/utf16.txt"]), "clean");
+    Ok(())
+}
+
+#[test]
+fn same_second_edit_preserved_across_uncommitted_diff_and_commits()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, SystemTime};
+
+    fn set_mtime(path: &Path, t: SystemTime) -> Result<(), Box<dyn std::error::Error>> {
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_times(fs::FileTimes::new().set_modified(t))?;
+        Ok(())
+    }
+
+    fn stage_racily_clean(
+        root: &Path,
+        name: &str,
+        staged: &str,
+        edited: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let t0 = SystemTime::now() - Duration::from_secs(5);
+        let file = root.join(name);
+        fs::write(&file, staged)?;
+        set_mtime(&file, t0)?;
+        git(root, &["add", name]);
+        fs::write(&file, edited)?;
+        set_mtime(&file, t0)?;
+        set_mtime(&root.join(".git/index"), t0)?;
+        Ok(())
+    }
+
+    let repo = init_temp_repo();
+    let root = repo.path();
+    git(root, &["config", "core.trustctime", "false"]);
+    git(root, &["config", "core.checkStat", "minimal"]);
+
+    // Check A: Uncommitted diff sees same-second edit to `f` ("2", not "1").
+    stage_racily_clean(root, "f", "1\n", "2\n")?;
+    let diff = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Uncommitted,
+            include_patch: true,
+            ..DiffOptions::default()
+        },
+    )?;
+    let f_entry = diff
+        .files
+        .iter()
+        .find(|f| f.path == "f")
+        .expect("expected f in uncommitted diff");
+    let f_patch = f_entry.patch.as_deref().unwrap_or("");
+    assert!(
+        f_patch.lines().any(|l| l == "+2") && !f_patch.lines().any(|l| l == "+1"),
+        "expected +2 patch for racily-clean f, got: {f_patch}"
+    );
+
+    // Check B: unrelated path-scoped commit preserves `f`'s racily-clean edit.
+    fs::write(root.join("other.txt"), "other\n")?;
+    commit_local_changes(
+        root,
+        &CommitOptions {
+            message: "chore: commit unrelated".to_owned(),
+            stage_all: false,
+            paths: vec!["other.txt".to_owned()],
+            expected_diff_sha256: None,
+            push: false,
+            allow_hooks: false,
+        },
+    )?;
+    assert!(
+        git(root, &["diff", "--", "f"]).contains("+2"),
+        "unrelated commit hid racily-clean edit to f"
+    );
+    assert!(
+        !git(root, &["status", "--porcelain", "--", "f"]).is_empty(),
+        "f must remain modified after unrelated commit"
+    );
+
+    // Check C: path-scoped commit of `f` with expected_diff_sha256 records "2".
+    let diff_c = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Uncommitted,
+            ..DiffOptions::default()
+        },
+    )?;
+    commit_local_changes(
+        root,
+        &CommitOptions {
+            message: "feat: commit f".to_owned(),
+            stage_all: false,
+            paths: vec!["f".to_owned()],
+            expected_diff_sha256: Some(diff_c.diff_sha256),
+            push: false,
+            allow_hooks: false,
+        },
+    )?;
+    assert_eq!(git(root, &["show", "HEAD:f"]), "2");
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+
+    // Check D: stage_all commit on racily-clean `g` records "b".
+    stage_racily_clean(root, "g", "a\n", "b\n")?;
+    let diff_d = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Uncommitted,
+            ..DiffOptions::default()
+        },
+    )?;
+    commit_local_changes(
+        root,
+        &CommitOptions {
+            message: "feat: commit g".to_owned(),
+            stage_all: true,
+            paths: Vec::new(),
+            expected_diff_sha256: Some(diff_d.diff_sha256),
+            push: false,
+            allow_hooks: false,
+        },
+    )?;
+    assert_eq!(git(root, &["show", "HEAD:g"]), "b");
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    Ok(())
+}
+
+#[test]
+fn path_scoped_commit_handles_staged_removed_ignored_dir_and_submodule()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = init_temp_repo();
+    let root = repo.path();
+
+    // Part 1: File replaced by ignored directory with force-added child; unrelated staged file kept.
+    fs::write(root.join("pkg"), "old file\n")?;
+    fs::write(root.join("other.txt"), "v1\n")?;
+    git(root, &["add", "pkg", "other.txt"]);
+    git(root, &["commit", "-m", "initial pkg and other"]);
+
+    fs::write(root.join("other.txt"), "staged unrelated\n")?;
+    git(root, &["add", "other.txt"]);
+
+    fs::write(root.join(".gitignore"), "pkg/\n")?;
+    fs::remove_file(root.join("pkg"))?;
+    fs::create_dir_all(root.join("pkg"))?;
+    fs::write(root.join("pkg/x"), "child\n")?;
+    git(root, &["add", "-f", "pkg/x"]);
+
+    let paths = vec![
+        ".gitignore".to_owned(),
+        "pkg".to_owned(),
+        "pkg/x".to_owned(),
+    ];
+    scan_workspace_candidate_bytes(root, Some(&paths), &mut |_, _| Ok(()))?;
+    let committed = commit_local_changes(
+        root,
+        &CommitOptions {
+            message: "feat: replace pkg with dir".to_owned(),
+            stage_all: false,
+            paths,
+            expected_diff_sha256: None,
+            push: false,
+            allow_hooks: false,
+        },
+    )?;
+    let tree_files = git(
+        root,
+        &["ls-tree", "-r", "--name-only", &committed.commit_sha],
+    );
+    assert!(tree_files.lines().any(|l| l == ".gitignore"));
+    assert!(tree_files.lines().any(|l| l == "pkg/x"));
+    assert!(!tree_files.lines().any(|l| l == "pkg"));
+    assert_eq!(
+        git(
+            root,
+            &["show", &format!("{}:other.txt", committed.commit_sha)]
+        ),
+        "v1"
+    );
+    assert!(
+        git(root, &["diff", "--cached", "--name-only"])
+            .lines()
+            .any(|l| l == "other.txt")
+    );
+    git(root, &["commit", "-m", "commit other"]);
+
+    // Part 2: Ignored submodule removed with `git rm --cached sub`.
+    let sub_dir = root.join("sub");
+    fs::create_dir_all(&sub_dir)?;
+    git(&sub_dir, &["init"]);
+    git(&sub_dir, &["config", "user.name", "Test"]);
+    git(&sub_dir, &["config", "user.email", "test@example.com"]);
+    fs::write(sub_dir.join("a.txt"), "sub content\n")?;
+    git(&sub_dir, &["add", "a.txt"]);
+    git(&sub_dir, &["commit", "-m", "sub init"]);
+
+    git(root, &["add", "sub"]);
+    git(root, &["commit", "-m", "add sub"]);
+
+    fs::write(root.join(".gitignore"), "pkg/\nsub/\n")?;
+    git(root, &["rm", "--cached", "sub"]);
+
+    let uncommitted = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Uncommitted,
+            ..DiffOptions::default()
+        },
+    )?;
+    assert!(uncommitted.files.iter().any(|f| f.path == ".gitignore"));
+    assert!(
+        uncommitted
+            .files
+            .iter()
+            .any(|f| f.path == "sub" && f.status == DiffFileStatus::Deleted),
+        "expected deleted sub in uncommitted diff: {:?}",
+        uncommitted.files
+    );
+
+    let reviewed_paths: Vec<String> = uncommitted.files.iter().map(|f| f.path.clone()).collect();
+    scan_workspace_candidate_bytes(root, Some(&reviewed_paths), &mut |_, _| Ok(()))?;
+    let sub_committed = commit_local_changes(
+        root,
+        &CommitOptions {
+            message: "chore: untrack ignored submodule".to_owned(),
+            stage_all: false,
+            paths: reviewed_paths,
+            expected_diff_sha256: Some(uncommitted.diff_sha256),
+            push: false,
+            allow_hooks: false,
+        },
+    )?;
+    assert!(
+        !git(
+            root,
+            &["ls-tree", "-r", "--name-only", &sub_committed.commit_sha]
+        )
+        .lines()
+        .any(|l| l == "sub")
+    );
+    assert!(sub_dir.is_dir());
+
+    // Part 3: File moved into an ignored directory with similar content (Git reports R moved -> moved/x).
+    fs::write(
+        root.join("moved"),
+        "same line 1\nsame line 2\nsame line 3\n",
+    )?;
+    git(root, &["add", "moved"]);
+    git(root, &["commit", "-m", "add moved file"]);
+
+    fs::write(root.join(".gitignore"), "pkg/\nsub/\nmoved/\n")?;
+    fs::remove_file(root.join("moved"))?;
+    fs::create_dir_all(root.join("moved"))?;
+    fs::write(
+        root.join("moved/x"),
+        "same line 1\nsame line 2\nsame line 3\nappended\n",
+    )?;
+    git(root, &["add", "-f", "moved/x"]);
+
+    let moved_uncommitted = extract_diff(
+        root,
+        &DiffOptions {
+            scope: DiffScope::Uncommitted,
+            ..DiffOptions::default()
+        },
+    )?;
+    let mut moved_paths = Vec::new();
+    for file in &moved_uncommitted.files {
+        if let Some(ref old_path) = file.old_path {
+            moved_paths.push(old_path.clone());
+        }
+        moved_paths.push(file.path.clone());
+    }
+    scan_workspace_candidate_bytes(root, Some(&moved_paths), &mut |_, _| Ok(()))?;
+    let moved_committed = commit_local_changes(
+        root,
+        &CommitOptions {
+            message: "feat: move file into ignored dir".to_owned(),
+            stage_all: false,
+            paths: moved_paths,
+            expected_diff_sha256: Some(moved_uncommitted.diff_sha256),
+            push: false,
+            allow_hooks: false,
+        },
+    )?;
+    let moved_tree = git(
+        root,
+        &["ls-tree", "-r", "--name-only", &moved_committed.commit_sha],
+    );
+    assert!(moved_tree.lines().any(|l| l == "moved/x"));
+    assert!(moved_tree.lines().any(|l| l == ".gitignore"));
+    assert!(!moved_tree.lines().any(|l| l == "moved"));
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    Ok(())
 }

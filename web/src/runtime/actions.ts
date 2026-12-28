@@ -6,21 +6,40 @@ import type {
   ApprovalId,
   DiffGetResult,
   DiffScope,
+  InteractionMode,
+  ProjectRegisterResult,
   PtyId,
   Thread,
   ThreadId,
   TurnId,
   WorkspaceId,
 } from "../generated/protocol";
-import { OapConnection, RpcError, generateCommandId } from "./connection";
+import {
+  OapConnection,
+  RpcError,
+  RpcTransportError,
+  generateCommandId,
+  type ConnectionState,
+} from "./connection";
+import { hasReviewedDiffHash, type GitBaseEvidence } from "./diffLines";
 import { ComposerDraftStore, type ThreadDraft } from "./drafts";
+import { isShellControlKey } from "./platform";
 import {
   clearPersistedPty,
   clearPersistedPtyById,
   readPersistedPtyMap,
   setPersistedPty,
 } from "./ptyStorage";
-import { createCockpitStore, type CockpitStore } from "./store";
+import {
+  createCockpitStore,
+  type CockpitStore,
+  type ThreadNotice,
+  type ThreadNoticeKind,
+  type ThreadSnoozeSnapshot,
+  type ThreadVisitSnapshot,
+} from "./store";
+
+export type { ThreadNotice, ThreadNoticeKind };
 
 export interface PtySessionState {
   readonly ptyId: PtyId;
@@ -30,6 +49,46 @@ export interface PtySessionState {
 
 export type PtySessionMap = Record<WorkspaceId, PtySessionState | undefined>;
 export type CommentChipMap = Record<string, ReviewCommentChip[]>;
+
+export interface CommitOptions {
+  readonly message: string;
+  readonly stageAll: boolean;
+  readonly paths: readonly string[];
+  readonly push: boolean;
+  readonly expectedDiffSha256?: string;
+}
+
+function collectDiffFilePaths(diff: DiffGetResult): string[] {
+  const out: string[] = [];
+  for (const file of diff.files) {
+    if (file.old_path && file.old_path.length > 0) {
+      out.push(file.old_path);
+    }
+    if (file.path.length > 0) {
+      out.push(file.path);
+    }
+  }
+  return out;
+}
+
+export interface OpenPrOptions {
+  readonly title: string;
+  readonly body: string;
+  readonly baseBranch?: string;
+  readonly draft?: boolean;
+  readonly pushFirst?: boolean;
+}
+
+export interface ComposerShellResult {
+  readonly ok: boolean;
+  readonly ptyId?: PtyId;
+  readonly openedNewPty?: boolean;
+  readonly notice?: string;
+}
+
+export interface WakeDueThreadsOptions {
+  readonly onTransientFailure?: (threadIds: readonly ThreadId[]) => void;
+}
 
 export interface DiffTarget {
   readonly threadId: ThreadId;
@@ -46,8 +105,11 @@ export interface ScopedDiffState {
   readonly freshnessKey?: string;
   readonly generation: number;
   readonly data: DiffGetResult | null;
+  /** Undefined until the host has answered; its fields stay undefined when it could not. */
+  readonly gitBase?: GitBaseEvidence;
   readonly loading: boolean;
   readonly stale: boolean;
+  readonly error: string | null;
 }
 
 export const EMPTY_DIFF_STATE: ScopedDiffState = {
@@ -58,7 +120,40 @@ export const EMPTY_DIFF_STATE: ScopedDiffState = {
   data: null,
   loading: false,
   stale: false,
+  error: null,
 };
+
+interface PendingTriageQueues {
+  readonly visits: Set<ThreadId>;
+  readonly wakes: Set<ThreadId>;
+}
+
+const pendingTriageByStore = new WeakMap<CockpitStore, PendingTriageQueues>();
+
+function getPendingTriageQueues(store: CockpitStore): PendingTriageQueues {
+  let queues = pendingTriageByStore.get(store);
+  if (!queues) {
+    queues = { visits: new Set<ThreadId>(), wakes: new Set<ThreadId>() };
+    pendingTriageByStore.set(store, queues);
+  }
+  return queues;
+}
+
+function formatRpcOrTransportError(fallbackPrefix: string, err: unknown): string {
+  if (err instanceof RpcError) {
+    return err.message || `${fallbackPrefix} (${err.code}).`;
+  }
+  if (err instanceof RpcTransportError) {
+    if (err.phase === "uncertain") {
+      return `${fallbackPrefix} — connection dropped before confirmation. Check status after reconnecting.`;
+    }
+    return `${fallbackPrefix} — connection is not live.`;
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return `${fallbackPrefix}.`;
+}
 
 export function buildDiffFreshnessKey(
   thread:
@@ -78,7 +173,7 @@ export function readSelectionDiffInput(
   selectedThread: Thread | undefined,
   scope: DiffScope,
 ) {
-  const first = store.state.threads[0];
+  const first = store.state.threads.find((t) => !t.archived);
   return {
     firstId: first?.id ?? null,
     firstWsId: first?.workspace_id ?? null,
@@ -91,6 +186,8 @@ export function readSelectionDiffInput(
       ? buildDiffFreshnessKey(selectedThread, store.getThreadDiffVersion(selectedThread.id))
       : "",
     scope,
+    connectedVersion: store.state.connectedVersion,
+    connectionState: store.state.connectionState,
   };
 }
 
@@ -144,7 +241,15 @@ export function applySelectionDiffSync(
       freshnessKey: input.firstFreshness,
     });
   } else if (input.tid && input.wsId) {
-    actions.syncDiffSelection(input.tid, input.wsId, input.scope, input.turnId, input.freshness);
+    actions.syncDiffSelection(
+      input.tid,
+      input.wsId,
+      input.scope,
+      input.turnId,
+      input.freshness,
+      input.connectedVersion,
+      input.connectionState,
+    );
   }
 }
 
@@ -174,27 +279,26 @@ export function buildPaletteItems(options: {
       id: "cmd-toggle-mode",
       group: "Thread",
       label: "Toggle Build / Plan mode",
-      shortcut: "Shift+Tab",
+      shortcut: "Alt+M",
       onSelect: options.onToggleMode,
     },
-    ...options.threads.map((t) => ({
-      id: `thread-${t.id}`,
-      group: "Threads",
-      label: t.title,
-      detail: t.id,
-      onSelect: () => options.onSelectThread(t.id),
-    })),
+    ...options.threads
+      .filter((t) => !t.archived)
+      .map((t) => ({
+        id: `thread-${t.id}`,
+        group: "Threads",
+        label: t.title,
+        detail: t.id,
+        onSelect: () => options.onSelectThread(t.id),
+      })),
   ];
 }
 
 export function appendCommentChip(
   map: Record<string, ReviewCommentChip[]>,
   threadId: ThreadId,
-  filePath: string,
-  line: number,
-  body: string,
+  chip: ReviewCommentChip,
 ): Record<string, ReviewCommentChip[]> {
-  const chip: ReviewCommentChip = { id: `rc_${Date.now().toString(36)}`, filePath, line, body };
   return { ...map, [threadId]: [...(map[threadId] ?? []), chip] };
 }
 
@@ -258,7 +362,7 @@ export function attachAppLifecycle(options: {
     options.connection.connect();
   }
   const onKeyDown = (ev: KeyboardEvent): void => {
-    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k" && !isShellControlKey(ev)) {
       ev.preventDefault();
       options.onTogglePalette();
     }
@@ -280,16 +384,53 @@ export function wakeDueThreads(
   store: CockpitStore,
   connection: OapConnection,
   dueIds: readonly ThreadId[],
+  options?: WakeDueThreadsOptions,
 ): void {
+  if (dueIds.length === 0) {
+    return;
+  }
+  const queues = getPendingTriageQueues(store);
+  const snapshots = new Map<ThreadId, ThreadSnoozeSnapshot>();
+  for (const threadId of dueIds) {
+    const existing = store.getThread(threadId);
+    if (existing) {
+      snapshots.set(threadId, {
+        snoozed: existing.snoozed,
+        snoozed_until_ms: existing.snoozed_until_ms,
+        woke: existing.woke,
+      });
+    }
+  }
   store.wakeSnoozedThreads(dueIds);
   for (const threadId of dueIds) {
+    const prev = snapshots.get(threadId);
     void connection
       .rpc("thread.set_triage", {
         command_id: generateCommandId(),
         thread_id: threadId,
         snoozed: false,
       })
-      .catch(() => undefined);
+      .then((res) => {
+        queues.wakes.delete(threadId);
+        if (res?.thread) {
+          store.upsertThread(res.thread);
+        }
+      })
+      .catch((err: unknown) => {
+        if (err instanceof RpcTransportError) {
+          queues.wakes.add(threadId);
+          options?.onTransientFailure?.([threadId]);
+          return;
+        }
+        queues.wakes.delete(threadId);
+        if (prev) {
+          store.restoreThreadSnoozeState(threadId, prev);
+        }
+        store.setThreadNotice(threadId, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not wake snoozed thread", err),
+        });
+      });
   }
 }
 
@@ -303,16 +444,115 @@ export interface CockpitActionDeps {
   readonly getPtyForWorkspace: (workspaceId: WorkspaceId) => PtySessionState | undefined;
   readonly onDiffState: (state: ScopedDiffState) => void;
   readonly onTranscriptLoading: (loading: boolean) => void;
-  readonly onRedirectNotice: (notice: string | null) => void;
+  readonly onRedirectNotice?: (notice: string | null) => void;
   readonly onBusyGitAction: (action: string | null) => void;
   readonly onPtySessionChanged: (workspaceId: WorkspaceId, session: PtySessionState | null) => void;
   readonly onThreadSelected: (threadId: ThreadId) => void;
+  readonly onOpenPtyDrawer?: () => void;
 }
 
 export function createCockpitActions(deps: CockpitActionDeps) {
   let diffGeneration = 0;
   let hydrationGeneration = 0;
   let ptyRestoreGeneration = 0;
+  let selectionGeneration = 0;
+  let lastDiffAttemptConnectedVersion = 0;
+  const inFlightSends = new Map<ThreadId, number>();
+  const modeTransitionGen = new Map<ThreadId, number>();
+  const inFlightPtyOpens = new Map<WorkspaceId, Promise<PtySessionState | null>>();
+  const ptySessionGenByWorkspace = new Map<WorkspaceId, number>();
+  const pendingTriage = getPendingTriageQueues(deps.store);
+
+  const bumpPtySessionGen = (workspaceId: WorkspaceId): number => {
+    const next = (ptySessionGenByWorkspace.get(workspaceId) ?? 0) + 1;
+    ptySessionGenByWorkspace.set(workspaceId, next);
+    return next;
+  };
+
+  const setNotice = (threadId: ThreadId | null, notice: ThreadNotice | null): void => {
+    if (!threadId) {
+      return;
+    }
+    deps.store.setThreadNotice(threadId, notice);
+    if (deps.getSelectedThreadId() === threadId) {
+      deps.onRedirectNotice?.(notice ? notice.text : null);
+    }
+  };
+
+  const diffError = (threadId: ThreadId): string | null => deps.store.diffError(threadId);
+
+  const threadNotice = (threadId: ThreadId): ThreadNotice | null =>
+    deps.store.threadNotice(threadId);
+
+  const dismissThreadNotice = (threadId: ThreadId): void => {
+    deps.store.dismissThreadNotice(threadId);
+    if (deps.getSelectedThreadId() === threadId) {
+      deps.onRedirectNotice?.(null);
+    }
+  };
+
+  const getEffectiveInteractionMode = (threadId: ThreadId): InteractionMode =>
+    deps.store.getEffectiveInteractionMode(threadId);
+
+  const isApprovalBusy = (approvalId: ApprovalId): boolean => deps.store.isApprovalBusy(approvalId);
+
+  const approvalError = (approvalId: ApprovalId): string | null =>
+    deps.store.approvalError(approvalId);
+
+  const subscribeThread = (threadId: ThreadId | null): void => {
+    if (threadId === null) {
+      const prev = deps.connection.getSubscribedThreadId();
+      if (prev !== undefined) {
+        deps.connection.unsubscribe(prev);
+      }
+      return;
+    }
+    deps.connection.subscribe(threadId);
+  };
+
+  const reconcilePendingTriage = (): void => {
+    if (deps.connection.getState() !== "connected") {
+      return;
+    }
+    for (const threadId of pendingTriage.visits) {
+      void deps.connection
+        .rpc("thread.set_triage", {
+          command_id: generateCommandId(),
+          thread_id: threadId,
+          mark_visited: true,
+        })
+        .then((res) => {
+          pendingTriage.visits.delete(threadId);
+          if (res?.thread) {
+            deps.store.upsertThread(res.thread);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!(err instanceof RpcTransportError)) {
+            pendingTriage.visits.delete(threadId);
+          }
+        });
+    }
+    for (const threadId of pendingTriage.wakes) {
+      void deps.connection
+        .rpc("thread.set_triage", {
+          command_id: generateCommandId(),
+          thread_id: threadId,
+          snoozed: false,
+        })
+        .then((res) => {
+          pendingTriage.wakes.delete(threadId);
+          if (res?.thread) {
+            deps.store.upsertThread(res.thread);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!(err instanceof RpcTransportError)) {
+            pendingTriage.wakes.delete(threadId);
+          }
+        });
+    }
+  };
 
   const hydrateThread = (threadId: ThreadId): void => {
     const gen = ++hydrationGeneration;
@@ -390,6 +630,53 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     })();
   };
 
+  /**
+   * Asks the host which commit HEAD is on and where the branch starts. The displayed diff alone
+   * cannot say whether it is safe to commit or whether there is anything to open a PR with.
+   */
+  const loadGitBase = async (
+    loaded: ScopedDiffState & { readonly target: DiffTarget; readonly data: DiffGetResult },
+  ): Promise<void> => {
+    const { target, data } = loaded;
+    const summarize = async (
+      scope: Extract<DiffScope, "uncommitted" | "branch">,
+    ): Promise<DiffGetResult | undefined> => {
+      if (data.scope === scope) {
+        return data;
+      }
+      try {
+        const res = await deps.connection.rpc("diff.get", {
+          thread_id: target.threadId,
+          scope,
+          include_patch: false,
+        });
+        return res.workspace_id === target.workspaceId && res.scope === scope ? res : undefined;
+      } catch {
+        // Without an answer the evidence stays absent and the git buttons stay disabled.
+        return undefined;
+      }
+    };
+    const [uncommitted, branch] = await Promise.all([
+      summarize("uncommitted"),
+      summarize("branch"),
+    ]);
+    const liveFreshnessKey = buildDiffFreshnessKey(
+      deps.store.getThread(target.threadId),
+      deps.store.getThreadDiffVersion(target.threadId),
+    );
+    if (loaded.generation !== diffGeneration || liveFreshnessKey !== target.freshnessKey) {
+      return;
+    }
+    deps.onDiffState({
+      ...loaded,
+      gitBase: {
+        headRef: uncommitted?.base_ref,
+        branchBaseRef: branch?.base_ref,
+        hasUncommittedChanges: uncommitted ? uncommitted.files.length > 0 : undefined,
+      },
+    });
+  };
+
   const refreshDiff = (
     threadId: ThreadId,
     scope: DiffScope,
@@ -415,6 +702,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           data: null,
           loading: false,
           stale: false,
+          error: null,
         });
         return;
       }
@@ -431,6 +719,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         data: null,
         loading: false,
         stale: false,
+        error: null,
       });
       return;
     }
@@ -451,6 +740,10 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       prev.target?.workspaceId === workspaceId &&
       prev.target?.scope === scope;
 
+    lastDiffAttemptConnectedVersion =
+      deps.store.state.connectionState === "connected" ? deps.store.state.connectedVersion : 0;
+    deps.store.setDiffError(threadId, null);
+
     // Clear displayed diff immediately on switch so stale workspace data is never shown.
     // On same-thread/scope turn or checkpoint updates, keep the prior diff explicitly marked
     // stale while refreshing so source control actions remain disabled until the fresh diff loads.
@@ -462,6 +755,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       data: preserveStaleData ? prev.data : null,
       loading: true,
       stale: Boolean(options?.markStale),
+      error: null,
     });
 
     void deps.connection
@@ -477,7 +771,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           liveThread,
           deps.store.getThreadDiffVersion(target.threadId),
         );
-        const matchesActive =
+        const contextMatches =
           gen === diffGeneration &&
           deps.getSelectedThreadId() === target.threadId &&
           deps.getDiffScope() === target.scope &&
@@ -487,25 +781,18 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           liveFreshnessKey === target.freshnessKey &&
           res.thread_id === target.threadId &&
           res.workspace_id === target.workspaceId &&
-          res.scope === target.scope &&
-          (target.turnId === undefined ||
-            res.turn_id === undefined ||
-            res.turn_id === target.turnId);
-        if (!matchesActive) {
+          res.scope === target.scope;
+        if (!contextMatches) {
           return;
         }
-        deps.onDiffState({
-          target,
-          latestTurnId: target.latestTurnId,
-          freshnessKey: target.freshnessKey,
-          generation: gen,
-          data: res,
-          loading: false,
-          stale: false,
-        });
-      })
-      .catch(() => {
-        if (gen === diffGeneration) {
+        // Fail closed when a turn-scoped diff omits or mismatches turn_id while an active turn exists (Astra P1-9).
+        const turnMatches =
+          target.scope !== "turn" ||
+          (target.turnId === undefined ? res.turn_id === undefined : res.turn_id === target.turnId);
+        if (!turnMatches) {
+          const message =
+            "Turn diff response is missing or mismatched turn_id for the active turn; retry to reload.";
+          deps.store.setDiffError(target.threadId, message);
           deps.onDiffState({
             target,
             latestTurnId: undefined,
@@ -513,10 +800,49 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             generation: gen,
             data: null,
             loading: false,
-            stale: Boolean(options?.markStale),
+            stale: true,
+            error: message,
+          });
+          return;
+        }
+        deps.store.setDiffError(target.threadId, null);
+        const loaded = {
+          target,
+          latestTurnId: target.latestTurnId,
+          freshnessKey: target.freshnessKey,
+          generation: gen,
+          data: res,
+          loading: false,
+          stale: false,
+          error: null,
+        };
+        deps.onDiffState(loaded);
+        void loadGitBase(loaded);
+      })
+      .catch((err: unknown) => {
+        if (gen === diffGeneration) {
+          const message = formatRpcOrTransportError("Failed to load diff", err);
+          deps.store.setDiffError(target.threadId, message);
+          deps.onDiffState({
+            target,
+            latestTurnId: undefined,
+            freshnessKey: undefined,
+            generation: gen,
+            data: null,
+            loading: false,
+            stale: true,
+            error: message,
           });
         }
       });
+  };
+
+  const retryDiff = (threadId?: ThreadId): void => {
+    const targetId = threadId ?? deps.getSelectedThreadId();
+    if (!targetId) {
+      return;
+    }
+    refreshDiff(targetId, deps.getDiffScope());
   };
 
   const syncDiffSelection = (
@@ -525,17 +851,37 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     scope: DiffScope,
     latestTurnId: TurnId | undefined,
     freshnessKey: string,
+    connectedVersion?: number,
+    connectionState?: ConnectionState,
   ): void => {
     const current = deps.getDiffState();
     const target = current.target;
-    if (
-      target &&
+    const liveConnectedVersion = connectedVersion ?? deps.store.state.connectedVersion;
+    const liveConnectionState = connectionState ?? deps.store.state.connectionState;
+    const targetMatches =
+      target !== null &&
       target.threadId === threadId &&
       target.workspaceId === workspaceId &&
       target.scope === scope &&
       target.latestTurnId === latestTurnId &&
-      target.freshnessKey === freshnessKey
-    ) {
+      target.freshnessKey === freshnessKey;
+
+    if (targetMatches) {
+      // Automatically retry failed or pre-disconnect diffs once connection recovers (P1-13).
+      const needsReconnectRetry =
+        liveConnectionState === "connected" &&
+        liveConnectedVersion > 0 &&
+        liveConnectedVersion > lastDiffAttemptConnectedVersion &&
+        !current.loading;
+      if (!needsReconnectRetry) {
+        return;
+      }
+      refreshDiff(
+        threadId,
+        scope,
+        { workspaceId, latestTurnId, freshnessKey },
+        current.data !== null ? { markStale: true } : undefined,
+      );
       return;
     }
     const isFreshnessAdvance =
@@ -561,57 +907,140 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       readonly freshnessKey?: string;
     },
   ): void => {
+    selectionGeneration += 1;
+    deps.store.setSelectedThreadId(threadId);
     deps.onThreadSelected(threadId);
-    deps.onRedirectNotice(null);
+    deps.onRedirectNotice?.(deps.store.threadNotice(threadId)?.text ?? null);
+
+    const existing = deps.store.getThread(threadId);
+    const prevVisit: ThreadVisitSnapshot | undefined = existing
+      ? {
+          last_visited_at_ms: existing.last_visited_at_ms,
+          has_unseen_completion: existing.has_unseen_completion,
+          has_unseen_failure: existing.has_unseen_failure,
+          woke: existing.woke,
+        }
+      : undefined;
+
     deps.store.markThreadVisited(threadId, Date.now());
-    deps.connection.subscribe(threadId);
+    subscribeThread(threadId);
     void deps.connection
       .rpc("thread.set_triage", {
         command_id: generateCommandId(),
         thread_id: threadId,
         mark_visited: true,
       })
-      .catch(() => undefined);
+      .then((res) => {
+        pendingTriage.visits.delete(threadId);
+        if (res?.thread) {
+          deps.store.upsertThread(res.thread);
+        }
+      })
+      .catch((err: unknown) => {
+        if (err instanceof RpcTransportError) {
+          pendingTriage.visits.add(threadId);
+          return;
+        }
+        pendingTriage.visits.delete(threadId);
+        if (prevVisit) {
+          deps.store.restoreThreadVisitState(threadId, prevVisit);
+        }
+        setNotice(threadId, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not mark thread visited", err),
+        });
+      });
     refreshDiff(threadId, scopeOverride ?? deps.getDiffScope(), targetHint);
   };
 
-  const sendPrompt = (draft: ThreadDraft): void => {
-    const id = deps.getSelectedThreadId();
+  const sendPrompt = (draft: ThreadDraft, threadIdOverride?: ThreadId): Promise<void> => {
+    const id = threadIdOverride ?? deps.getSelectedThreadId();
     const thread = id ? deps.store.getThread(id) : undefined;
     const text = draft.text.trim();
     if (!thread || !text) {
-      return;
+      return Promise.resolve();
     }
     if (deps.store.getPendingApprovalsForThread(thread.id).length > 0) {
-      deps.onRedirectNotice(
-        "Resolve the pending approval card before sending a new prompt to this thread.",
-      );
-      return;
+      setNotice(thread.id, {
+        kind: "warn",
+        text: "Resolve the pending approval card before sending a new prompt to this thread.",
+      });
+      return Promise.resolve();
+    }
+    const connState = deps.connection.getState();
+    if (connState !== "connected") {
+      setNotice(thread.id, {
+        kind: "error",
+        text:
+          connState === "offline"
+            ? "Offline — prompt was not sent. Your draft is preserved."
+            : "Connection is not live — prompt was not sent. Your draft is preserved.",
+      });
+      return Promise.resolve();
     }
     const draftRevision = deps.drafts.getRevision(thread.id);
+    if (inFlightSends.get(thread.id) === draftRevision) {
+      return Promise.resolve();
+    }
+    inFlightSends.set(thread.id, draftRevision);
+
+    // Read pending desired mode as single source of truth so Build -> Plan + Enter never races (P0-07).
+    const interactionMode = deps.store.getEffectiveInteractionMode(thread.id);
+
     // Do not attach review_comment_ids until durable comment storage is supported server-side.
-    void deps.connection
+    return deps.connection
       .rpc("thread.send", {
         command_id: generateCommandId(),
         thread_id: thread.id,
         prompt: text,
         delivery_mode: draft.delivery,
-        interaction_mode: thread.interaction_mode,
+        interaction_mode: interactionMode,
       })
       .then(() => {
         deps.drafts.pushHistory(thread.id, text);
         deps.drafts.clearIfRevision(thread.id, draftRevision);
-        deps.onRedirectNotice(null);
+        setNotice(thread.id, null);
       })
       .catch((err: unknown) => {
         if (err instanceof RpcError) {
           if (err.code === "approval_pending") {
-            deps.onRedirectNotice(
-              "An approval arrived before your prompt could send. Resolve it above first.",
-            );
-          } else if (err.code === "invalid_params" || err.code === "forbidden") {
-            deps.onRedirectNotice(err.message);
+            setNotice(thread.id, {
+              kind: "warn",
+              text: "An approval arrived before your prompt could send. Resolve it above first.",
+            });
+          } else if (err.code === "conflict" || err.code === "rate_limited") {
+            setNotice(thread.id, {
+              kind: "warn",
+              text: err.message || `Prompt could not be sent (${err.code}).`,
+            });
+          } else {
+            setNotice(thread.id, {
+              kind: "error",
+              text: err.message || `Prompt send failed (${err.code}).`,
+            });
           }
+        } else if (err instanceof RpcTransportError) {
+          if (err.phase === "uncertain") {
+            setNotice(thread.id, {
+              kind: "warn",
+              text: "Delivery uncertain — connection dropped before confirmation. Wait for reconnect and check the thread before retrying.",
+            });
+          } else {
+            setNotice(thread.id, {
+              kind: "error",
+              text: "Offline — prompt was not sent. Your draft is preserved.",
+            });
+          }
+        } else {
+          setNotice(thread.id, {
+            kind: "error",
+            text: err instanceof Error && err.message ? err.message : "Failed to send prompt.",
+          });
+        }
+      })
+      .finally(() => {
+        if (inFlightSends.get(thread.id) === draftRevision) {
+          inFlightSends.delete(thread.id);
         }
       });
   };
@@ -623,7 +1052,12 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     }
     void deps.connection
       .rpc("thread.interrupt", { command_id: generateCommandId(), thread_id: id })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        setNotice(id, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not interrupt turn", err),
+        });
+      });
   };
 
   const retryCheckpoint = (threadId: ThreadId, turnId?: TurnId): void => {
@@ -633,40 +1067,77 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         thread_id: threadId,
         ...(turnId ? { turn_id: turnId } : {}),
       })
-      .then(() => {
-        deps.onRedirectNotice(null);
+      .then((res) => {
+        if (res?.thread) {
+          deps.store.upsertThread(res.thread);
+        }
+        setNotice(threadId, null);
       })
       .catch((err: unknown) => {
-        if (err instanceof RpcError) {
-          deps.onRedirectNotice(err.message);
+        setNotice(threadId, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not retry checkpoint", err),
+        });
+      });
+  };
+
+  const setInteractionMode = (threadId: ThreadId, mode: InteractionMode): Promise<boolean> => {
+    const thread = deps.store.getThread(threadId);
+    if (!thread) {
+      return Promise.resolve(false);
+    }
+    const prevAuthoritative = thread.interaction_mode;
+    const gen = (modeTransitionGen.get(threadId) ?? 0) + 1;
+    modeTransitionGen.set(threadId, gen);
+
+    // Record pending desired mode immediately so fast mode switch + Enter sends `mode` (P0-07).
+    deps.store.setPendingInteractionMode(threadId, mode);
+    deps.drafts.patch(threadId, { interactionMode: mode });
+
+    return deps.connection
+      .rpc("thread.set_triage", {
+        command_id: generateCommandId(),
+        thread_id: threadId,
+        interaction_mode: mode,
+      })
+      .then((res) => {
+        if (modeTransitionGen.get(threadId) !== gen) {
+          return true;
         }
+        if (res?.thread) {
+          deps.store.upsertThread(res.thread);
+          if (res.thread.interaction_mode !== mode) {
+            deps.store.setPendingInteractionMode(threadId, null);
+            deps.drafts.patch(threadId, { interactionMode: res.thread.interaction_mode });
+          }
+        }
+        setNotice(threadId, null);
+        return true;
+      })
+      .catch((err: unknown) => {
+        if (modeTransitionGen.get(threadId) !== gen) {
+          return false;
+        }
+        const liveAuthoritative =
+          deps.store.getThread(threadId)?.interaction_mode ?? prevAuthoritative;
+        deps.store.setPendingInteractionMode(threadId, null);
+        deps.drafts.patch(threadId, { interactionMode: liveAuthoritative });
+        setNotice(threadId, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not switch interaction mode", err),
+        });
+        return false;
       });
   };
 
   const toggleMode = (): void => {
     const id = deps.getSelectedThreadId();
-    const thread = id ? deps.store.getThread(id) : undefined;
-    if (!thread) {
+    if (!id || !deps.store.getThread(id)) {
       return;
     }
-    const prev = thread.interaction_mode;
-    const next = prev === "plan" ? "build" : "plan";
-    deps.drafts.patch(thread.id, { interactionMode: next });
-    void deps.connection
-      .rpc("thread.set_triage", {
-        command_id: generateCommandId(),
-        thread_id: thread.id,
-        interaction_mode: next,
-      })
-      .then(() => {
-        deps.onRedirectNotice(null);
-      })
-      .catch((err: unknown) => {
-        if (err instanceof RpcError && err.code === "invalid_params") {
-          deps.drafts.patch(thread.id, { interactionMode: prev });
-          deps.onRedirectNotice(err.message);
-        }
-      });
+    const current = deps.store.getEffectiveInteractionMode(id);
+    const next: InteractionMode = current === "plan" ? "build" : "plan";
+    void setInteractionMode(id, next);
   };
 
   const setVerbosity = (mode: ActivityVerbosity): void => {
@@ -680,30 +1151,61 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         thread_id: id,
         activity_verbosity: mode,
       })
-      .catch(() => undefined);
+      .then((res) => {
+        if (res?.thread) {
+          deps.store.upsertThread(res.thread);
+        }
+      })
+      .catch((err: unknown) => {
+        setNotice(id, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not update activity verbosity", err),
+        });
+      });
   };
 
   const resolveApproval = (
     approvalId: ApprovalId,
     decision: ApprovalDecision,
     feedback?: string,
-  ): void => {
-    void deps.connection
+    rulePatterns?: readonly string[],
+  ): Promise<boolean> => {
+    if (deps.store.isApprovalBusy(approvalId)) {
+      return Promise.resolve(false);
+    }
+    const targetThreadId =
+      deps.store.getApproval(approvalId)?.thread_id ?? deps.getSelectedThreadId();
+    deps.store.setApprovalBusy(approvalId, true);
+    deps.store.setApprovalError(approvalId, null);
+    return deps.connection
       .rpc("approval.resolve", {
         command_id: generateCommandId(),
         approval_id: approvalId,
         decision,
         feedback,
+        ...(rulePatterns && rulePatterns.length > 0 ? { rule_patterns: [...rulePatterns] } : {}),
       })
-      .catch(() => undefined);
+      .then(() => {
+        deps.store.setApprovalError(approvalId, null);
+        return true;
+      })
+      .catch((err: unknown) => {
+        const message = formatRpcOrTransportError("Could not resolve approval", err);
+        deps.store.setApprovalError(approvalId, message);
+        setNotice(targetThreadId, { kind: "error", text: message });
+        return false;
+      })
+      .finally(() => {
+        deps.store.setApprovalBusy(approvalId, false);
+      });
   };
 
-  const editQueued = (queueItemId: string, prompt: string): void => {
+  const editQueued = (queueItemId: string, prompt: string): Promise<void> => {
     const id = deps.getSelectedThreadId();
     if (!id) {
-      return;
+      return Promise.resolve();
     }
-    void deps.connection
+    return deps.connection
       .rpc("thread.queue", {
         command_id: generateCommandId(),
         thread_id: id,
@@ -711,15 +1213,24 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         queue_item_id: queueItemId,
         prompt,
       })
-      .catch(() => undefined);
+      .then(() => {
+        setNotice(id, null);
+      })
+      .catch((err: unknown) => {
+        setNotice(id, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not update queued prompt", err),
+        });
+        throw err;
+      });
   };
 
-  const promoteQueued = (queueItemId: string, prompt: string): void => {
+  const promoteQueued = (queueItemId: string, prompt: string): Promise<void> => {
     const id = deps.getSelectedThreadId();
     if (!id) {
-      return;
+      return Promise.resolve();
     }
-    void deps.connection
+    return deps.connection
       .rpc("thread.steer", {
         command_id: generateCommandId(),
         thread_id: id,
@@ -727,15 +1238,14 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         prompt,
       })
       .then(() => {
-        deps.onRedirectNotice(null);
+        setNotice(id, null);
       })
       .catch((err: unknown) => {
-        if (
-          err instanceof RpcError &&
-          (err.code === "invalid_params" || err.code === "forbidden")
-        ) {
-          deps.onRedirectNotice(err.message);
-        }
+        setNotice(id, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not steer queued prompt", err),
+        });
+        throw err;
       });
   };
 
@@ -751,42 +1261,232 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         op: "remove",
         queue_item_id: queueItemId,
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        setNotice(id, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not remove queued prompt", err),
+        });
+      });
   };
 
   const createThread = (workspaceId: WorkspaceId): void => {
+    const startSelectionGen = selectionGeneration;
+    const originThreadId = deps.getSelectedThreadId();
     void deps.connection
       .rpc("thread.create", { command_id: generateCommandId(), workspace_id: workspaceId })
-      .then((res) => selectThread(res.thread.id))
-      .catch(() => undefined);
+      .then((res) => {
+        // Upsert before selecting so reactive lookup never resolves undefined (P1-12).
+        deps.store.upsertThread(res.thread);
+        if (selectionGeneration === startSelectionGen) {
+          selectThread(res.thread.id, undefined, {
+            workspaceId: res.thread.workspace_id,
+            latestTurnId: res.thread.latest_turn_id,
+            freshnessKey: buildDiffFreshnessKey(
+              res.thread,
+              deps.store.getThreadDiffVersion(res.thread.id),
+            ),
+          });
+        }
+      })
+      .catch((err: unknown) => {
+        setNotice(originThreadId, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not create thread", err),
+        });
+      });
   };
 
-  const commitChanges = (workspaceId: WorkspaceId, message: string, push: boolean): void => {
+  const registerProject = (params: {
+    readonly rootPath: string;
+    readonly name?: string;
+  }): Promise<ProjectRegisterResult | null> => {
+    const rootPath = params.rootPath.trim();
+    const originThreadId = deps.getSelectedThreadId();
+    if (!rootPath) {
+      return Promise.resolve(null);
+    }
+    return deps.connection
+      .rpc("project.register", {
+        command_id: generateCommandId(),
+        root_path: rootPath,
+        ...(params.name?.trim() ? { name: params.name.trim() } : {}),
+      })
+      .then((res) => {
+        deps.store.upsertProject(res.project);
+        deps.store.upsertWorkspace(res.default_workspace);
+        return res;
+      })
+      .catch((err: unknown) => {
+        setNotice(originThreadId, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not register project", err),
+        });
+        return null;
+      });
+  };
+
+  const commit = async (threadId: ThreadId, opts: CommitOptions): Promise<boolean> => {
+    const thread = deps.store.getThread(threadId);
+    const diffState = deps.getDiffState();
+    const workspaceId =
+      thread?.workspace_id ??
+      (diffState.target?.threadId === threadId ? diffState.target.workspaceId : undefined);
+    if (!workspaceId) {
+      setNotice(threadId, {
+        source: "git",
+        kind: "error",
+        text: "Cannot commit: workspace not found for this thread.",
+      });
+      return false;
+    }
+    if (deps.connection.getState() !== "connected") {
+      setNotice(threadId, {
+        source: "git",
+        kind: "error",
+        text: "Offline — commit was not sent.",
+      });
+      return false;
+    }
+    const message = opts.message.trim();
+    if (!message) {
+      setNotice(threadId, {
+        source: "git",
+        kind: "warn",
+        text: "Enter a commit message before committing.",
+      });
+      return false;
+    }
+
+    const matchingDiff =
+      diffState.data &&
+      diffState.data.thread_id === threadId &&
+      diffState.data.workspace_id === workspaceId
+        ? diffState.data
+        : null;
+    const refuse = (text: string): false => {
+      setNotice(threadId, { source: "git", kind: "warn", text });
+      return false;
+    };
+    const { expectedDiffSha256 } = opts;
+    if (!hasReviewedDiffHash(expectedDiffSha256)) {
+      return refuse("Nothing was committed: the reviewed diff is missing. Refresh the diff.");
+    }
+    if (matchingDiff?.diff_sha256 !== expectedDiffSha256) {
+      return refuse("Diff changed since review — refresh and confirm before committing.");
+    }
+    if (opts.stageAll && matchingDiff.scope !== "uncommitted") {
+      return refuse("Review the Uncommitted diff before committing with Stage all.");
+    }
+
+    let resolvedPaths: string[] | undefined;
+    if (!opts.stageAll) {
+      // Preserve exact filenames verbatim (never .trim() paths) and include both old_path + path for renames (Opus P1-15, Astra P1-5).
+      const explicitPaths = opts.paths.filter((p) => p.length > 0);
+      const chosen = explicitPaths.length > 0 ? explicitPaths : collectDiffFilePaths(matchingDiff);
+      resolvedPaths = [...new Set(chosen)];
+      if (resolvedPaths.length === 0) {
+        setNotice(threadId, {
+          source: "git",
+          kind: "warn",
+          text: "No diff files selected to commit. Refresh the diff or explicitly choose Stage all.",
+        });
+        return false;
+      }
+    }
+
     deps.onBusyGitAction("commit");
-    void deps.connection
-      .rpc("git.commit", {
+    try {
+      const res = await deps.connection.rpc("git.commit", {
         command_id: generateCommandId(),
         workspace_id: workspaceId,
-        thread_id: deps.getSelectedThreadId() ?? undefined,
+        thread_id: threadId,
         message,
-        stage_all: true,
-        push,
-      })
-      .finally(() => deps.onBusyGitAction(null));
+        stage_all: opts.stageAll,
+        expected_diff_sha256: expectedDiffSha256,
+        ...(resolvedPaths ? { paths: resolvedPaths } : {}),
+        push: opts.push,
+      });
+      const shortSha = res.commit_sha.slice(0, 7);
+      const receipt = res.pushed
+        ? `Committed ${shortSha} on ${res.branch} and pushed${res.remote_ref ? ` to ${res.remote_ref}` : ""}.`
+        : `Committed ${shortSha} on ${res.branch}.`;
+      setNotice(threadId, { source: "git", kind: "info", text: receipt });
+      if (deps.getSelectedThreadId() === threadId) {
+        refreshDiff(threadId, deps.getDiffScope());
+      }
+      return true;
+    } catch (err: unknown) {
+      setNotice(threadId, {
+        source: "git",
+        kind: "error",
+        text: formatRpcOrTransportError("Commit failed", err),
+      });
+      return false;
+    } finally {
+      deps.onBusyGitAction(null);
+    }
   };
 
-  const openPullRequest = (workspaceId: WorkspaceId, title: string, body: string): void => {
+  const openPr = async (threadId: ThreadId, opts: OpenPrOptions): Promise<boolean> => {
+    const thread = deps.store.getThread(threadId);
+    const diffState = deps.getDiffState();
+    const workspaceId =
+      thread?.workspace_id ??
+      (diffState.target?.threadId === threadId ? diffState.target.workspaceId : undefined);
+    if (!workspaceId) {
+      setNotice(threadId, {
+        source: "git",
+        kind: "error",
+        text: "Cannot open PR: workspace not found for this thread.",
+      });
+      return false;
+    }
+    if (deps.connection.getState() !== "connected") {
+      setNotice(threadId, {
+        source: "git",
+        kind: "error",
+        text: "Offline — pull request was not opened.",
+      });
+      return false;
+    }
+    const title = opts.title.trim();
+    if (!title) {
+      setNotice(threadId, {
+        source: "git",
+        kind: "warn",
+        text: "Enter a pull request title before opening a PR.",
+      });
+      return false;
+    }
+
     deps.onBusyGitAction("pr");
-    void deps.connection
-      .rpc("git.open_pr", {
+    try {
+      const res = await deps.connection.rpc("git.open_pr", {
         command_id: generateCommandId(),
         workspace_id: workspaceId,
-        thread_id: deps.getSelectedThreadId() ?? undefined,
+        thread_id: threadId,
         title,
-        body,
-        push_first: true,
-      })
-      .finally(() => deps.onBusyGitAction(null));
+        body: opts.body,
+        ...(opts.baseBranch ? { base_branch: opts.baseBranch } : {}),
+        ...(opts.draft !== undefined ? { draft: opts.draft } : {}),
+        push_first: opts.pushFirst ?? true,
+      });
+      setNotice(threadId, {
+        source: "git",
+        kind: "info",
+        text: `Opened PR #${res.pr_number} (${res.branch} -> ${res.base_branch}): ${res.pr_url}`,
+      });
+      return true;
+    } catch (err: unknown) {
+      setNotice(threadId, {
+        source: "git",
+        kind: "error",
+        text: formatRpcOrTransportError("Open PR failed", err),
+      });
+      return false;
+    } finally {
+      deps.onBusyGitAction(null);
+    }
   };
 
   const openPty = (
@@ -794,9 +1494,15 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     workspaceName: string,
     cols: number,
     rows: number,
-  ): void => {
+  ): Promise<PtySessionState | null> => {
+    // Deduplicate concurrent in-flight pty.open requests per workspace (Astra P1-8).
+    const existingOpen = inFlightPtyOpens.get(workspaceId);
+    if (existingOpen) {
+      return existingOpen;
+    }
+    const openGen = bumpPtySessionGen(workspaceId);
     const originThreadId = deps.getSelectedThreadId() ?? undefined;
-    void deps.connection
+    const pending: Promise<PtySessionState | null> = deps.connection
       .rpc("pty.open", {
         command_id: generateCommandId(),
         workspace_id: workspaceId,
@@ -806,6 +1512,10 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       })
       .then((res) => {
         const ownerWorkspaceId = res.workspace_id || workspaceId;
+        if (ptySessionGenByWorkspace.get(workspaceId) !== openGen) {
+          // A newer close/restore/open superseded this workspace before pty.open settled (Astra P1-8).
+          return null;
+        }
         const ownerName = deps.store.getWorkspace(ownerWorkspaceId)?.name ?? workspaceName;
         if (res.scrollback !== undefined || res.closed !== undefined) {
           deps.store.hydratePtyBuffer(
@@ -823,25 +1533,135 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         } else {
           setPersistedPty(ownerWorkspaceId, res.pty_id);
         }
-        deps.onPtySessionChanged(ownerWorkspaceId, {
+        const session: PtySessionState = {
           ptyId: res.pty_id,
           workspaceId: ownerWorkspaceId,
           workspaceName: ownerName,
-        });
+        };
+        deps.onPtySessionChanged(ownerWorkspaceId, session);
+        return session;
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        if (ptySessionGenByWorkspace.get(workspaceId) === openGen) {
+          setNotice(originThreadId ?? null, {
+            kind: "error",
+            text: formatRpcOrTransportError("Could not open workspace terminal", err),
+          });
+        }
+        return null;
+      })
+      .finally(() => {
+        if (inFlightPtyOpens.get(workspaceId) === pending) {
+          inFlightPtyOpens.delete(workspaceId);
+        }
+      });
+    inFlightPtyOpens.set(workspaceId, pending);
+    return pending;
   };
 
-  const closePty = (workspaceId: WorkspaceId): void => {
+  const closePty = (workspaceId: WorkspaceId): Promise<boolean> => {
+    bumpPtySessionGen(workspaceId);
     const session = deps.getPtyForWorkspace(workspaceId);
     if (!session) {
       clearPersistedPty(workspaceId);
-      return;
+      return Promise.resolve(true);
     }
-    clearPersistedPty(workspaceId);
-    void deps.connection
+    const activeThreadId = deps.getSelectedThreadId();
+    const activeThread = activeThreadId ? deps.store.getThread(activeThreadId) : undefined;
+    const noticeThreadId =
+      activeThread && activeThread.workspace_id === workspaceId ? activeThread.id : null;
+
+    // Never clear persisted or visible session before server confirms closure (P1-18).
+    return deps.connection
       .rpc("pty.close", { command_id: generateCommandId(), pty_id: session.ptyId })
-      .finally(() => deps.onPtySessionChanged(workspaceId, null));
+      .then((res) => {
+        if (res.closed === false) {
+          deps.store.recordPtyError({
+            type: "pty_error",
+            pty_id: session.ptyId,
+            operation: "stream",
+            code: "internal_error",
+            message: "Host reported shell is still running; retry closing.",
+          });
+          setNotice(noticeThreadId, {
+            kind: "error",
+            text: "Shell did not close on host; it may still be running.",
+          });
+          return false;
+        }
+        clearPersistedPty(workspaceId);
+        deps.onPtySessionChanged(workspaceId, null);
+        return true;
+      })
+      .catch((err: unknown) => {
+        if (err instanceof RpcError && err.code === "not_found") {
+          clearPersistedPty(workspaceId);
+          deps.onPtySessionChanged(workspaceId, null);
+          return true;
+        }
+        const message = formatRpcOrTransportError(
+          "Could not close shell; it may still be running on host",
+          err,
+        );
+        deps.store.recordPtyError({
+          type: "pty_error",
+          pty_id: session.ptyId,
+          operation: "stream",
+          code: err instanceof RpcError ? err.code : "internal_error",
+          message,
+        });
+        setNotice(noticeThreadId, { kind: "error", text: message });
+        return false;
+      });
+  };
+
+  const runComposerShell = async (
+    workspaceId: WorkspaceId,
+    command: string,
+    attachToContext: boolean,
+  ): Promise<ComposerShellResult> => {
+    const trimmed = command.trim();
+    const activeThreadId = deps.getSelectedThreadId();
+    if (!trimmed) {
+      return { ok: false };
+    }
+    if (deps.connection.getState() !== "connected") {
+      const notice = "Offline — shell command was not sent.";
+      setNotice(activeThreadId, { kind: "error", text: notice });
+      return { ok: false, notice };
+    }
+
+    let session = deps.getPtyForWorkspace(workspaceId);
+    const existingBuf = session ? deps.store.state.ptyOutput[session.ptyId] : undefined;
+    let openedNewPty = false;
+
+    if (!session || existingBuf?.closed) {
+      const wsName = deps.store.getWorkspace(workspaceId)?.name ?? workspaceId;
+      const opened = await openPty(workspaceId, wsName, 100, 24);
+      if (!opened) {
+        const notice =
+          (activeThreadId ? deps.store.threadNotice(activeThreadId)?.text : undefined) ??
+          "Could not open workspace terminal for shell command.";
+        return { ok: false, notice };
+      }
+      session = opened;
+      openedNewPty = true;
+    }
+
+    deps.onOpenPtyDrawer?.();
+    const sent = deps.connection.sendPtyInput(session.ptyId, `${trimmed}\r`);
+    if (!sent) {
+      const notice = "Could not write command to workspace terminal — connection is not live.";
+      setNotice(activeThreadId, { kind: "error", text: notice });
+      return { ok: false, ptyId: session.ptyId, openedNewPty, notice };
+    }
+
+    // Honest copy: never claim command output is automatically attached to agent context (Opus P1-13).
+    const notice = attachToContext
+      ? "Sent command to workspace terminal. Output is not automatically attached to agent context yet."
+      : "Sent command to workspace terminal.";
+    setNotice(activeThreadId, { kind: "info", text: notice });
+    return { ok: true, ptyId: session.ptyId, openedNewPty, notice };
   };
 
   const reattachPty = (ptyId: PtyId): void => {
@@ -866,6 +1686,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             deps.store.getWorkspace(ownerWsId)?.name ??
             deps.getPtyForWorkspace(ownerWsId)?.workspaceName ??
             ownerWsId;
+          bumpPtySessionGen(ownerWsId);
           setPersistedPty(ownerWsId, res.pty_id);
           deps.onPtySessionChanged(ownerWsId, {
             ptyId: res.pty_id,
@@ -874,10 +1695,29 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           });
         }
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        if (err instanceof RpcError && err.code === "not_found") {
+          clearPersistedPtyById(ptyId);
+          const activeWsId = deps.getSelectedThreadId()
+            ? deps.store.getThread(deps.getSelectedThreadId()!)?.workspace_id
+            : undefined;
+          if (activeWsId && deps.getPtyForWorkspace(activeWsId)?.ptyId === ptyId) {
+            deps.onPtySessionChanged(activeWsId, null);
+          }
+          return;
+        }
+        deps.store.recordPtyError({
+          type: "pty_error",
+          pty_id: ptyId,
+          operation: "stream",
+          code: err instanceof RpcError ? err.code : "internal_error",
+          message: formatRpcOrTransportError("Could not reattach to shell", err),
+        });
+      });
   };
 
   const restorePtys = (): void => {
+    reconcilePendingTriage();
     const gen = ++ptyRestoreGeneration;
     void (async () => {
       const persisted = readPersistedPtyMap();
@@ -939,6 +1779,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
               deps.onPtySessionChanged(ownerWsId, null);
             }
           } else {
+            bumpPtySessionGen(ownerWsId);
             setPersistedPty(ownerWsId, res.pty_id);
             deps.onPtySessionChanged(ownerWsId, {
               ptyId: res.pty_id,
@@ -946,41 +1787,79 @@ export function createCockpitActions(deps: CockpitActionDeps) {
               workspaceName: ownerName,
             });
           }
-        } catch {
+        } catch (err: unknown) {
           if (gen !== ptyRestoreGeneration) {
             return;
           }
-          // Unavailable PTY on attach (e.g. server restarted) -> clear persisted & in-memory entry.
-          clearPersistedPty(wsId);
-          if (deps.getPtyForWorkspace(wsId)?.ptyId === ptyId) {
-            deps.onPtySessionChanged(wsId, null);
+          // Only treat definitive server `not_found` as absence; keep transient errors visible (P1-18).
+          if (err instanceof RpcError && err.code === "not_found") {
+            clearPersistedPty(wsId);
+            if (deps.getPtyForWorkspace(wsId)?.ptyId === ptyId) {
+              deps.onPtySessionChanged(wsId, null);
+            }
+          } else {
+            if (openByWorkspace.get(wsId) === ptyId) {
+              const ownerName =
+                deps.store.getWorkspace(wsId)?.name ??
+                deps.getPtyForWorkspace(wsId)?.workspaceName ??
+                wsId;
+              deps.onPtySessionChanged(wsId, {
+                ptyId,
+                workspaceId: wsId,
+                workspaceName: ownerName,
+              });
+            }
+            deps.store.recordPtyError({
+              type: "pty_error",
+              pty_id: ptyId,
+              operation: "stream",
+              code: err instanceof RpcError ? err.code : "internal_error",
+              message: formatRpcOrTransportError("Could not attach to shell; click Reattach", err),
+            });
           }
         }
       }
     })();
   };
 
+  const wakeThreads = (dueIds: readonly ThreadId[], options?: WakeDueThreadsOptions): void => {
+    wakeDueThreads(deps.store, deps.connection, dueIds, options);
+  };
+
   return {
     hydrateThread,
     loadEarlierEvents,
     refreshDiff,
+    retryDiff,
+    diffError,
+    threadNotice,
+    dismissThreadNotice,
     syncDiffSelection,
+    subscribeThread,
     selectThread,
     sendPrompt,
     interruptThread,
     retryCheckpoint,
+    setInteractionMode,
+    getEffectiveInteractionMode,
     toggleMode,
     setVerbosity,
+    isApprovalBusy,
+    approvalError,
     resolveApproval,
     editQueued,
     promoteQueued,
     removeQueued,
     createThread,
-    commitChanges,
-    openPullRequest,
+    registerProject,
+    commit,
+    openPr,
     openPty,
     closePty,
     reattachPty,
     restorePtys,
+    runComposerShell,
+    wakeDueThreads: wakeThreads,
+    reconcilePendingTriage,
   };
 }

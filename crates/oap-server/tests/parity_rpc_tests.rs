@@ -1,0 +1,889 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
+
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use oap_domain::{
+    CommandId, DomainEvent, HarnessKind, MessageRole, RpcErrorCode, ThreadId, TrustMode, TurnId,
+};
+use oap_harness::MockHarnessConfig;
+use oap_protocol::{
+    ClientFrame, ProjectRegisterParams, ProjectRegisterResult, RpcMethod, ServerFrame,
+    ThreadCreateParams, ThreadCreateResult, ThreadExportFormat, ThreadExportParams,
+    ThreadExportResult, ThreadForkParams, ThreadForkResult, ThreadRevertParams, ThreadRevertResult,
+    ThreadSendParams, ThreadSendResult,
+};
+use oap_server::{OapServer, SecretBackstop, ServerConfig, export_thread_scrubbed};
+use oap_store::{CommandReceiptStatus, EventSink};
+use tempfile::TempDir;
+use tokio_tungstenite::tungstenite::Message;
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn loopback_ephemeral() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("git command should spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_temp_repo() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "Test Author"]);
+    git(dir.path(), &["config", "user.email", "test@example.com"]);
+    fs::write(dir.path().join(".gitignore"), "*.ignored\n.env.local\n").unwrap();
+    fs::write(dir.path().join("README.md"), "# initial\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-m", "initial commit"]);
+    dir
+}
+
+async fn recv_frame(ws: &mut WsStream) -> ServerFrame {
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("timed out waiting for WS frame")
+            .expect("WS stream ended")
+            .expect("WS error");
+        if let Message::Text(txt) = msg {
+            return serde_json::from_str(&txt).expect("valid ServerFrame JSON");
+        }
+    }
+}
+
+async fn send_frame(ws: &mut WsStream, frame: &ClientFrame) {
+    let json = serde_json::to_string(frame).unwrap();
+    ws.send(Message::Text(json.into())).await.unwrap();
+}
+
+async fn rpc_call(
+    ws: &mut WsStream,
+    req_id: &str,
+    method: RpcMethod,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, (RpcErrorCode, String)> {
+    send_frame(
+        ws,
+        &ClientFrame::Rpc {
+            id: req_id.to_owned(),
+            method,
+            params,
+        },
+    )
+    .await;
+    loop {
+        match recv_frame(ws).await {
+            ServerFrame::RpcResult { id, result } if id == req_id => return Ok(result),
+            ServerFrame::RpcError { id, code, message } if id == req_id => {
+                return Err((code, message));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn wait_for_checkpoint(ws: &mut WsStream, target_turn_id: &TurnId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let ServerFrame::Event(env) = recv_frame(ws).await
+            && let DomainEvent::CheckpointCaptured { ref turn_id, .. } = env.event
+            && turn_id == target_turn_id
+        {
+            return;
+        }
+    }
+    panic!("timed out waiting for CheckpointCaptured for {target_turn_id}");
+}
+
+#[tokio::test]
+async fn thread_fork_rpc_creates_child_thread_and_enforces_idempotency() {
+    let repo = init_temp_repo();
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        mock_harness_config: MockHarnessConfig {
+            step_delay: Duration::from_millis(2),
+            slow_turn_delay: Duration::from_millis(50),
+        },
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Connected { .. }
+    ));
+    send_frame(
+        &mut ws,
+        &ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Snapshot { .. }
+    ));
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_fk_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: Some("ForkRepo".to_owned()),
+                default_trust_mode: Some(TrustMode::NativeLocal),
+                default_harness: Some(HarnessKind::Mock),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let created: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "t1",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_fk_create").unwrap(),
+                workspace_id: reg.default_workspace.id.clone(),
+                title: Some("Parent thread".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                model: Some("mock-v2".to_owned()),
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: Some("grp_tree".to_owned()),
+                initial_prompt: Some("Explore options".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let turn1 = created.turn_id.clone().unwrap();
+    wait_for_checkpoint(&mut ws, &turn1).await;
+
+    let fork_params = serde_json::to_value(ThreadForkParams {
+        command_id: CommandId::new("cmd_fk_fork1").unwrap(),
+        thread_id: created.thread.id.clone(),
+        at_turn_id: Some(turn1.clone()),
+        title: Some("Pi /tree branch".to_owned()),
+    })
+    .unwrap();
+    let forked: ThreadForkResult = serde_json::from_value(
+        rpc_call(&mut ws, "fk1", RpcMethod::ThreadFork, fork_params.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(forked.source_thread_id, created.thread.id);
+    assert_eq!(forked.at_turn_id, Some(turn1.clone()));
+    assert_eq!(
+        forked.thread.parent_thread_id,
+        Some(created.thread.id.clone())
+    );
+    assert_eq!(forked.thread.project_id, reg.project.id);
+    assert_eq!(forked.thread.workspace_id, reg.default_workspace.id);
+    assert_eq!(forked.thread.harness, HarnessKind::Mock);
+    assert_eq!(forked.thread.trust_mode, TrustMode::NativeLocal);
+    assert_eq!(forked.thread.title, "Pi /tree branch");
+
+    // Idempotent replay with same command_id returns identical forked thread without duplicating.
+    let replayed: ThreadForkResult = serde_json::from_value(
+        rpc_call(&mut ws, "fk1_replay", RpcMethod::ThreadFork, fork_params)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replayed.thread.id, forked.thread.id);
+
+    // Same command_id with conflicting payload fails with Conflict.
+    let conflict = rpc_call(
+        &mut ws,
+        "fk1_conflict",
+        RpcMethod::ThreadFork,
+        serde_json::to_value(ThreadForkParams {
+            command_id: CommandId::new("cmd_fk_fork1").unwrap(),
+            thread_id: created.thread.id,
+            at_turn_id: Some(turn1),
+            title: Some("Different title".to_owned()),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.0, RpcErrorCode::Conflict);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_revert_rpc_supports_chat_only_and_checkpoint_file_restore_preserving_ignored() {
+    let repo = init_temp_repo();
+    fs::write(repo.path().join(".env.local"), "KEEP_ME=1\n").unwrap();
+    fs::write(repo.path().join("notes.ignored"), "ignored data\n").unwrap();
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        mock_harness_config: MockHarnessConfig {
+            step_delay: Duration::from_millis(2),
+            slow_turn_delay: Duration::from_millis(50),
+        },
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Connected { .. }
+    ));
+    send_frame(
+        &mut ws,
+        &ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Snapshot { .. }
+    ));
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_rv_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: Some("RevertRepo".to_owned()),
+                default_trust_mode: Some(TrustMode::NativeLocal),
+                default_harness: Some(HarnessKind::Mock),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Turn 1: write `README.md` v1 before turn 1 checkpoint captures.
+    fs::write(repo.path().join("README.md"), "# turn 1 state\n").unwrap();
+    let created: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "t1",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_rv_t1").unwrap(),
+                workspace_id: reg.default_workspace.id.clone(),
+                title: Some("Revert test".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("Turn 1".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let turn1 = created.turn_id.clone().unwrap();
+    wait_for_checkpoint(&mut ws, &turn1).await;
+
+    // Turn 2: mutate tracked file + add extra non-ignored file + modify ignored file.
+    fs::write(repo.path().join("README.md"), "# turn 2 state\n").unwrap();
+    fs::write(repo.path().join("extra_turn2.txt"), "remove on restore\n").unwrap();
+    fs::write(repo.path().join("notes.ignored"), "ignored data v2\n").unwrap();
+    let sent2: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "s2",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_rv_t2").unwrap(),
+                thread_id: created.thread.id.clone(),
+                prompt: "Turn 2".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let turn2 = sent2.turn_id.clone().unwrap();
+    wait_for_checkpoint(&mut ws, &turn2).await;
+
+    let state = server.state();
+    let session = state.active_sessions.lock().unwrap()[&created.thread.id]
+        .session
+        .clone();
+    assert_eq!(
+        state.command_output_hub.snapshot(
+            &created.thread.id,
+            &turn2,
+            oap_domain::CommandOutputStream::Stdout,
+        ),
+        None
+    );
+
+    // Fail after files change but before the thread/receipt transaction commits.
+    state.inject_revert_commit_failure_once();
+    let failed_id = CommandId::new("cmd_rv_rollback").unwrap();
+    let failure = rpc_call(
+        &mut ws,
+        "rev_rollback",
+        RpcMethod::ThreadRevert,
+        serde_json::to_value(ThreadRevertParams {
+            command_id: failed_id.clone(),
+            thread_id: created.thread.id.clone(),
+            target_turn_id: turn1.clone(),
+            restore_files: true,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.0, RpcErrorCode::InternalError);
+    assert_eq!(
+        fs::read_to_string(repo.path().join("README.md")).unwrap(),
+        "# turn 2 state\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("extra_turn2.txt")).unwrap(),
+        "remove on restore\n"
+    );
+    {
+        let store = state.store.lock().unwrap();
+        let receipt = store.lookup_receipt(&failed_id).unwrap().unwrap();
+        assert_eq!(receipt.status, CommandReceiptStatus::Failed);
+        assert!(receipt.intermediate_json.unwrap().contains("before_tree"));
+        let snap = store.load_domain_snapshot().unwrap();
+        assert_eq!(
+            snap.threads[&created.thread.id].latest_turn_id,
+            Some(turn2.clone())
+        );
+    }
+    assert!(!session.is_closed());
+
+    // 1. Chat-only revert (`restore_files: false`) updates thread pointer while leaving files untouched.
+    let chat_rev: ThreadRevertResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "rev_chat",
+            RpcMethod::ThreadRevert,
+            serde_json::to_value(ThreadRevertParams {
+                command_id: CommandId::new("cmd_rv_chat").unwrap(),
+                thread_id: created.thread.id.clone(),
+                target_turn_id: turn1.clone(),
+                restore_files: false,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(session.is_closed());
+    assert!(
+        !state
+            .active_sessions
+            .lock()
+            .unwrap()
+            .contains_key(&created.thread.id)
+    );
+    assert!(!chat_rev.restore_files);
+    assert_eq!(chat_rev.checkpoint_ref, None);
+    assert_eq!(chat_rev.restored_files, Vec::<String>::new());
+    assert_eq!(chat_rev.thread.latest_turn_id, Some(turn1.clone()));
+    assert_eq!(
+        fs::read_to_string(repo.path().join("README.md")).unwrap(),
+        "# turn 2 state\n"
+    );
+
+    // 2. Full file revert (`restore_files: true`) restores turn 1 files while keeping `.gitignore`d files!
+    let file_rev_params = serde_json::to_value(ThreadRevertParams {
+        command_id: CommandId::new("cmd_rv_files").unwrap(),
+        thread_id: created.thread.id.clone(),
+        target_turn_id: turn1.clone(),
+        restore_files: true,
+    })
+    .unwrap();
+    let file_rev: ThreadRevertResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "rev_files",
+            RpcMethod::ThreadRevert,
+            file_rev_params.clone(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(file_rev.restore_files);
+    assert_eq!(
+        file_rev.checkpoint_ref.as_deref(),
+        Some(format!("refs/oap/checkpoints/{}/{turn1}", created.thread.id).as_str())
+    );
+    assert!(file_rev.restored_files.contains(&"README.md".to_owned()));
+    assert!(
+        file_rev
+            .restored_files
+            .contains(&"extra_turn2.txt".to_owned())
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("README.md")).unwrap(),
+        "# turn 1 state\n"
+    );
+    assert!(!repo.path().join("extra_turn2.txt").exists());
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".env.local")).unwrap(),
+        "KEEP_ME=1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join("notes.ignored")).unwrap(),
+        "ignored data v2\n"
+    );
+
+    // 3. Idempotent replay of `cmd_rv_files` returns cached receipt WITHOUT re-running git restore!
+    fs::write(repo.path().join("README.md"), "# post-revert edit\n").unwrap();
+    let replayed: ThreadRevertResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "rev_files_replay",
+            RpcMethod::ThreadRevert,
+            file_rev_params,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replayed.restored_files, file_rev.restored_files);
+    assert_eq!(
+        fs::read_to_string(repo.path().join("README.md")).unwrap(),
+        "# post-revert edit\n",
+        "idempotent replay must not re-overwrite workspace files"
+    );
+
+    // 4. Missing hidden checkpoint ref fails closed with NotFound!
+    git(
+        repo.path(),
+        &[
+            "update-ref",
+            "-d",
+            &format!("refs/oap/checkpoints/{}/{turn1}", created.thread.id),
+        ],
+    );
+    let missing = rpc_call(
+        &mut ws,
+        "rev_missing",
+        RpcMethod::ThreadRevert,
+        serde_json::to_value(ThreadRevertParams {
+            command_id: CommandId::new("cmd_rv_missing").unwrap(),
+            thread_id: created.thread.id.clone(),
+            target_turn_id: turn1.clone(),
+            restore_files: true,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing.0, RpcErrorCode::NotFound);
+
+    // 5. Disallowed repo-local git config fails closed with Forbidden!
+    git(
+        repo.path(),
+        &["config", "--local", "core.sshCommand", "echo pwned"],
+    );
+    let forbidden = rpc_call(
+        &mut ws,
+        "rev_unsafe_cfg",
+        RpcMethod::ThreadRevert,
+        serde_json::to_value(ThreadRevertParams {
+            command_id: CommandId::new("cmd_rv_unsafe").unwrap(),
+            thread_id: created.thread.id,
+            target_turn_id: turn2,
+            restore_files: true,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(forbidden.0, RpcErrorCode::Forbidden);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_export_rpc_and_helper_scrub_all_secrets_and_block_canaries() {
+    let repo = init_temp_repo();
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        mock_harness_config: MockHarnessConfig {
+            step_delay: Duration::from_millis(2),
+            slow_turn_delay: Duration::from_millis(50),
+        },
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let state = server.state();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Connected { .. }
+    ));
+    send_frame(
+        &mut ws,
+        &ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_frame(&mut ws).await,
+        ServerFrame::Snapshot { .. }
+    ));
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_ex_reg").unwrap(),
+                root_path: repo.path().to_string_lossy().into_owned(),
+                name: Some("ExportRepo".to_owned()),
+                default_trust_mode: Some(TrustMode::NativeLocal),
+                default_harness: Some(HarnessKind::Mock),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let fake_openai = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+    let fake_ghp = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let created: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "t1",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_ex_t1").unwrap(),
+                workspace_id: reg.default_workspace.id.clone(),
+                title: Some(format!("Investigate key {fake_openai}")),
+                harness: Some(HarnessKind::Mock),
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some(format!("Check token {fake_ghp} safely")),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let turn1 = created.turn_id.clone().unwrap();
+    wait_for_checkpoint(&mut ws, &turn1).await;
+
+    // 1. Export Markdown via RPC -> every secret scrubbed!
+    let md_res: ThreadExportResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "exp_md",
+            RpcMethod::ThreadExport,
+            serde_json::to_value(ThreadExportParams {
+                thread_id: created.thread.id.clone(),
+                format: ThreadExportFormat::Markdown,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(md_res.thread_id, created.thread.id);
+    assert_eq!(md_res.format, ThreadExportFormat::Markdown);
+    assert!(md_res.content.contains("[REDACTED]"));
+    assert!(!md_res.content.contains(fake_openai));
+    assert!(!md_res.content.contains(fake_ghp));
+
+    // 2. Export JSON via RPC -> valid JSON, every secret scrubbed!
+    let json_res: ThreadExportResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "exp_json",
+            RpcMethod::ThreadExport,
+            serde_json::to_value(ThreadExportParams {
+                thread_id: created.thread.id.clone(),
+                format: ThreadExportFormat::Json,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json_res.format, ThreadExportFormat::Json);
+    assert!(!json_res.content.contains(fake_openai));
+    assert!(!json_res.content.contains(fake_ghp));
+    assert!(json_res.content.contains("[REDACTED]"));
+    let parsed: serde_json::Value = serde_json::from_str(&json_res.content).unwrap();
+    assert_eq!(
+        parsed.get("thread_id").and_then(serde_json::Value::as_str),
+        Some(created.thread.id.as_str())
+    );
+
+    // 3. Direct reusable helper `oap_server::export_thread_scrubbed` works identically.
+    let helper_res = {
+        let store = state.store.lock().unwrap();
+        let backstop = SecretBackstop::new();
+        export_thread_scrubbed(
+            &store,
+            &backstop,
+            &created.thread.id,
+            ThreadExportFormat::Markdown,
+            None,
+        )
+        .unwrap()
+    };
+    assert!(!helper_res.content.contains(fake_openai));
+    assert!(!helper_res.content.contains(fake_ghp));
+
+    // 4. Honey-token canary in thread transcript fails closed with Forbidden!
+    let canary_thread_id: ThreadId = created.thread.id.clone();
+    state
+        .append_and_broadcast_event(DomainEvent::TurnMessage {
+            thread_id: canary_thread_id.clone(),
+            turn_id: turn1,
+            item_id: "canary_msg".to_owned(),
+            role: MessageRole::System,
+            content: "leak oap_canary_0123456789abcdef0123456789abcdef here".to_owned(),
+            created_at_ms: 9_999,
+        })
+        .unwrap();
+    let blocked = rpc_call(
+        &mut ws,
+        "exp_canary",
+        RpcMethod::ThreadExport,
+        serde_json::to_value(ThreadExportParams {
+            thread_id: canary_thread_id,
+            format: ThreadExportFormat::Json,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(blocked.0, RpcErrorCode::Forbidden);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_undoes_partial_revert_and_preserves_unrelated_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oap_server::rpc::dispatch_rpc;
+    use oap_worktree::{capture_hidden_checkpoint, git::prepare_checkpoint_restore};
+
+    let repo = init_temp_repo();
+    let db = TempDir::new()?;
+    let config = ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        db_path: Some(db.path().join("restart.db")),
+        ..ServerConfig::default()
+    };
+    let server = OapServer::start(config.clone()).await?;
+    let registration = dispatch_rpc(
+        &server.state(),
+        1,
+        RpcMethod::ProjectRegister,
+        serde_json::to_value(ProjectRegisterParams {
+            command_id: CommandId::new("cmd_restart_project")?,
+            root_path: repo.path().to_string_lossy().into_owned(),
+            name: None,
+            default_trust_mode: None,
+            default_harness: None,
+        })?,
+    )
+    .await
+    .map_err(|err| err.message)?;
+    let project: ProjectRegisterResult = serde_json::from_value(registration)?;
+    let checkpoint = capture_hidden_checkpoint(
+        repo.path(),
+        &ThreadId::new("thr_restart")?,
+        &TurnId::new("trn_restart")?,
+        None,
+    )?;
+    let readme = repo.path().join("README.md");
+    fs::write(&readme, "working copy")?;
+    fs::write(repo.path().join("extra"), "also working")?;
+    let plan = prepare_checkpoint_restore(repo.path(), &checkpoint.git_ref)?;
+    let id = CommandId::new("cmd_restart_restore")?;
+    let hash = "a".repeat(64);
+    let raw = serde_json::json!({
+        "workspace_id": project.default_workspace.id,
+        "before_tree": plan.before_tree,
+        "target_commit": plan.target_commit,
+    });
+    {
+        let state = server.state();
+        let mut store = state.store.lock().unwrap();
+        store.reserve_command(&id, "thread.revert", &hash, 1)?;
+        store.update_reservation_intermediate(&id, &raw.to_string(), 2)?;
+    }
+    plan.pin(&hash)?;
+    fs::remove_file(repo.path().join("extra"))?;
+    fs::write(repo.path().join("new"), "later edit")?;
+    server.shutdown().await;
+    let restarted = OapServer::start(config).await?;
+    assert_eq!(fs::read_to_string(readme)?, "working copy");
+    assert_eq!(
+        fs::read_to_string(repo.path().join("extra"))?,
+        "also working"
+    );
+    assert_eq!(fs::read_to_string(repo.path().join("new"))?, "later edit");
+    assert!(
+        restarted
+            .startup_reconciliation()
+            .failed_abandoned_commands
+            .iter()
+            .any(|receipt| receipt.command_id == id
+                && receipt.status == CommandReceiptStatus::Failed)
+    );
+    restarted.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicted_revert_recovery_fails_command_and_allows_server_startup()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oap_server::rpc::dispatch_rpc;
+    use oap_worktree::{capture_hidden_checkpoint, git::prepare_checkpoint_restore};
+
+    let repo = init_temp_repo();
+    let db_dir = TempDir::new()?;
+    let config = ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        db_path: Some(db_dir.path().join("oap.db")),
+        default_harness: HarnessKind::Mock,
+        ..ServerConfig::default()
+    };
+    let server = OapServer::start(config.clone()).await?;
+    let registration = dispatch_rpc(
+        &server.state(),
+        1,
+        RpcMethod::ProjectRegister,
+        serde_json::to_value(ProjectRegisterParams {
+            command_id: CommandId::new("cmd_conflict_proj")?,
+            root_path: repo.path().to_string_lossy().into_owned(),
+            name: None,
+            default_trust_mode: None,
+            default_harness: None,
+        })?,
+    )
+    .await
+    .map_err(|err| err.message)?;
+    let project: ProjectRegisterResult = serde_json::from_value(registration)?;
+    let checkpoint = capture_hidden_checkpoint(
+        repo.path(),
+        &ThreadId::new("thr_conflict")?,
+        &TurnId::new("trn_conflict")?,
+        None,
+    )?;
+    let readme = repo.path().join("README.md");
+    fs::write(&readme, "before revert")?;
+    let plan = prepare_checkpoint_restore(repo.path(), &checkpoint.git_ref)?;
+    let id = CommandId::new("cmd_conflict_revert")?;
+    let hash = "b".repeat(64);
+    let raw = serde_json::json!({
+        "workspace_id": project.default_workspace.id,
+        "before_tree": plan.before_tree,
+        "target_commit": plan.target_commit,
+    });
+    {
+        let state = server.state();
+        let mut store = state.store.lock().unwrap();
+        store.reserve_command(&id, "thread.revert", &hash, 1)?;
+        store.update_reservation_intermediate(&id, &raw.to_string(), 2)?;
+    }
+    plan.pin(&hash)?;
+    // Mutate the file so rollback detects drift and conflicts.
+    fs::write(&readme, "manual user edit")?;
+    server.shutdown().await;
+
+    // Server MUST still start cleanly while marking the conflicted revert Failed.
+    let restarted = OapServer::start(config).await?;
+    assert_eq!(fs::read_to_string(&readme)?, "manual user edit");
+    assert!(
+        restarted
+            .startup_reconciliation()
+            .failed_abandoned_commands
+            .iter()
+            .any(|receipt| receipt.command_id == id
+                && receipt.status == CommandReceiptStatus::Failed)
+    );
+    restarted.shutdown().await;
+    Ok(())
+}

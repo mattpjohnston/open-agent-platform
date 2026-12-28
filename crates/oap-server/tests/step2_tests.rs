@@ -235,6 +235,7 @@ async fn h1_m5_crash_restart_replays_resolved_approval_and_git_commit_push_witho
         message: "feat: atomic commit+push".to_owned(),
         stage_all: Some(true),
         paths: None,
+        expected_diff_sha256: None,
         push: Some(true),
     })
     .unwrap();
@@ -310,6 +311,80 @@ async fn h1_m5_crash_restart_replays_resolved_approval_and_git_commit_push_witho
     assert_eq!(srv2.state().latest_seq().unwrap(), seq_after_commit);
 
     srv2.shutdown().await;
+}
+
+#[tokio::test]
+async fn git_commit_checks_the_reviewed_diff_before_committing_a_scoped_rename() {
+    let repo = init_git_repo();
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws).await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::json!({"command_id": "cmd_reg", "root_path": repo.path()}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let created: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "create",
+            RpcMethod::ThreadCreate,
+            serde_json::json!({
+                "command_id": "cmd_create", "workspace_id": reg.default_workspace.id,
+                "harness": HarnessKind::Mock, "title": "Review",
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let new_path = " new.md ";
+    git(repo.path(), &["mv", "README.md", new_path]);
+    let review: DiffGetResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "review",
+            RpcMethod::DiffGet,
+            serde_json::json!({"thread_id": created.thread.id, "scope": DiffScope::Uncommitted}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let mut params = serde_json::json!({
+        "command_id": "cmd_stale", "workspace_id": reg.default_workspace.id,
+        "message": "rename", "expected_diff_sha256": review.diff_sha256,
+        "paths": [review.files[0].old_path, review.files[0].path],
+    });
+    let head = git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(repo.path().join(new_path), "# changed\n").unwrap();
+    let code = rpc_call(&mut ws, "stale", RpcMethod::GitCommit, params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(code, RpcErrorCode::Conflict);
+    assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), head);
+
+    fs::write(repo.path().join(new_path), "# initial\n").unwrap();
+    params["command_id"] = "cmd_reviewed".into();
+    rpc_call(&mut ws, "commit", RpcMethod::GitCommit, params)
+        .await
+        .unwrap();
+    assert_eq!(git(repo.path(), &["show", "HEAD: new.md "]), "# initial");
+    assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
+    srv.shutdown().await;
 }
 
 #[tokio::test]

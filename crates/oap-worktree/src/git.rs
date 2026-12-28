@@ -6,9 +6,12 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::HEXLOWER;
-use oap_domain::{DiffFile, DiffFileStatus, DiffHunkSummary, DiffScope, ThreadId, TurnId};
+use oap_domain::{
+    DiffFile, DiffFileStatus, DiffHunkSummary, DiffScope, ThreadId, TurnId, validate_id,
+};
 use sha2::{Digest, Sha256};
 
 use crate::error::WorktreeError;
@@ -21,6 +24,7 @@ const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const UNSAFE_LOCAL_CONFIG_MSG: &str =
     "repository git config defines disallowed executable command or signing override";
 const CHECKPOINT_REF_PREFIX: &str = "refs/oap/checkpoints/";
+const RECLAIMED_REF_PREFIX: &str = "refs/oap/reclaimed/";
 const SCAN_CHUNK_BYTES: usize = 64 * 1024;
 const SCAN_OVERLAP_BYTES: usize = 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -137,8 +141,10 @@ pub struct CommitOptions {
     pub message: String,
     /// Stage all tracked and untracked files when `true`.
     pub stage_all: bool,
-    /// Explicit relative paths to stage when `stage_all` is `false`.
+    /// Explicit paths from the repository diff or relative to the workspace for scoped commits.
     pub paths: Vec<String>,
+    /// Require the selected changes against HEAD to match this reviewed diff digest.
+    pub expected_diff_sha256: Option<String>,
     /// Push to `origin` after committing when `true`.
     pub push: bool,
     /// When `false` (default), disables repository Git hooks (`core.hooksPath=/dev/null`).
@@ -206,8 +212,7 @@ pub fn checkpoint_ref_name(thread_id: &ThreadId, turn_id: &TurnId) -> String {
 }
 
 /// Validates a user-supplied relative repository path, rejecting traversal, absolute paths,
-/// option injection (`-`), Git pathspec magic (`:`), glob metacharacters (`*`, `?`, `[`),
-/// null bytes, and `.git` internals.
+/// option injection (`-`), Git pathspec magic (`:`), null bytes, and `.git` internals.
 pub fn validate_relative_path(raw: &str) -> Result<(), WorktreeError> {
     if raw.is_empty() {
         return Err(WorktreeError::InvalidPath("path must not be empty"));
@@ -223,11 +228,6 @@ pub fn validate_relative_path(raw: &str) -> Result<(), WorktreeError> {
     if raw.starts_with(':') {
         return Err(WorktreeError::InvalidPath(
             "path must not start with git pathspec magic ':'",
-        ));
-    }
-    if raw.bytes().any(|b| matches!(b, b'*' | b'?' | b'[')) {
-        return Err(WorktreeError::InvalidPath(
-            "path must not contain glob metacharacters ('*', '?', '[')",
         ));
     }
     let path = Path::new(raw);
@@ -393,11 +393,152 @@ pub fn current_branch(dir: &Path) -> Result<Option<String>, WorktreeError> {
     }
 }
 
-/// Lists all Git worktrees associated with `repo_root`.
-pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>, WorktreeError> {
+/// Verifies the `.git <-> gitdir` backlink for a main or linked Git worktree.
+///
+/// - For a main worktree (`.git` directory), confirms `.git/HEAD` exists as a regular file.
+/// - For a linked worktree (`.git` regular file containing `gitdir: <path>`), confirms the
+///   referenced `gitdir` directory exists and its `gitdir` backlink file points right back to
+///   `<worktree_path>/.git`.
+/// - Returns `Ok(false)` (never following symlinked `.git`) for missing, symlinked, or tampered
+///   worktree pointers.
+pub fn verify_worktree_backlink(worktree_path: &Path) -> Result<bool, WorktreeError> {
+    let dot_git = worktree_path.join(".git");
+    let meta = match std::fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(WorktreeError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    if meta.is_dir() {
+        return Ok(dot_git.join("HEAD").is_file());
+    }
+    if !meta.is_file() {
+        return Ok(false);
+    }
+
+    let raw = std::fs::read_to_string(&dot_git)?;
+    let Some(target_raw) = raw
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+
+    let target_path = Path::new(target_raw);
+    let resolved_gitdir = if target_path.is_relative() {
+        worktree_path.join(target_path)
+    } else {
+        target_path.to_path_buf()
+    };
+    let Ok(canon_gitdir) = resolved_gitdir.canonicalize() else {
+        return Ok(false);
+    };
+    if !canon_gitdir.is_dir() {
+        return Ok(false);
+    }
+
+    let backlink_file = canon_gitdir.join("gitdir");
+    let Ok(backlink_meta) = std::fs::symlink_metadata(&backlink_file) else {
+        return Ok(false);
+    };
+    if backlink_meta.file_type().is_symlink() || !backlink_meta.is_file() {
+        return Ok(false);
+    }
+    let backlink_raw = std::fs::read_to_string(&backlink_file)?;
+    let backlink_trimmed = backlink_raw.trim_end_matches(['\r', '\n']).trim();
+    if backlink_trimmed.is_empty() {
+        return Ok(false);
+    }
+    let backlink_path = Path::new(backlink_trimmed);
+    let resolved_backlink = if backlink_path.is_relative() {
+        canon_gitdir.join(backlink_path)
+    } else {
+        backlink_path.to_path_buf()
+    };
+
+    let Ok(canon_dot_git) = dot_git.canonicalize() else {
+        return Ok(false);
+    };
+    let Ok(canon_backlink) = resolved_backlink.canonicalize() else {
+        return Ok(false);
+    };
+    Ok(canon_dot_git == canon_backlink)
+}
+
+fn is_verified_linked_worktree_dir(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    verify_worktree_backlink(dir).unwrap_or(false)
+}
+
+fn list_worktrees_raw(repo_root: &Path) -> Result<Vec<WorktreeInfo>, WorktreeError> {
     ensure_git_repo(repo_root)?;
     let raw = git_output(repo_root, "worktree", &["list", "--porcelain"])?;
     Ok(parse_worktree_porcelain(&raw))
+}
+
+/// Lists safe Git worktrees associated with `repo_root`, skipping nested linked worktrees and
+/// any linked worktree whose `.git <-> gitdir` backlink is missing or tampered (`G-32`).
+pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeInfo>, WorktreeError> {
+    let all = list_worktrees_raw(repo_root)?;
+    let canonical_paths: Vec<PathBuf> = all
+        .iter()
+        .map(|wt| canonicalize_best_effort(&wt.path))
+        .collect();
+
+    let mut safe = Vec::with_capacity(all.len());
+    for (idx, wt) in all.into_iter().enumerate() {
+        if idx > 0 {
+            let wt_canon = &canonical_paths[idx];
+            let is_nested = canonical_paths
+                .iter()
+                .enumerate()
+                .any(|(other_idx, other)| {
+                    other_idx != idx && wt_canon != other && wt_canon.starts_with(other)
+                });
+            if is_nested {
+                continue;
+            }
+            if !wt.bare && !verify_worktree_backlink(&wt.path).unwrap_or(false) {
+                continue;
+            }
+        }
+        safe.push(wt);
+    }
+    Ok(safe)
+}
+
+/// Preserves a reclaimed or orphaned commit SHA under `refs/oap/reclaimed/<ts>-<id>` instead of
+/// letting Git GC drop it (`G-32`), returning the created hidden ref name.
+pub fn preserve_reclaimed_commit(
+    repo_root: &Path,
+    commit_sha: &str,
+    id: &str,
+    timestamp_secs: u64,
+) -> Result<String, WorktreeError> {
+    ensure_git_repo(repo_root)?;
+    validate_commit_sha(commit_sha)?;
+    validate_id(id).map_err(|_| {
+        WorktreeError::InvalidRef("reclaimed id must be 1..=64 ASCII [A-Za-z0-9_-] characters")
+    })?;
+    let resolved = resolve_rev(repo_root, &format!("{commit_sha}^{{commit}}"))?;
+    let ref_name = format!("{RECLAIMED_REF_PREFIX}{timestamp_secs}-{id}");
+    validate_ref_name(&ref_name)?;
+    git_run(
+        repo_root,
+        "update-ref",
+        &["update-ref", &ref_name, &resolved],
+    )?;
+    Ok(ref_name)
 }
 
 /// Creates a new isolated Git worktree at `target_dir`.
@@ -528,6 +669,69 @@ pub fn delete_checkpoint_ref(dir: &Path, ref_name: &str) -> Result<(), WorktreeE
     git_run(dir, "update-ref", &["update-ref", "-d", ref_name])
 }
 
+struct CommitPaths {
+    working: Vec<String>,
+    removed_children: Vec<String>,
+}
+
+// Diff paths are repository-relative. The preview scan and the commit must resolve them
+// identically before passing workspace-relative pathspecs to Git.
+fn workspace_commit_paths(
+    workspace_dir: &Path,
+    repo_root: &Path,
+    paths: &[String],
+) -> Result<CommitPaths, WorktreeError> {
+    let prefix = workspace_rel_prefix(repo_root, workspace_dir);
+    let mut selected = BTreeSet::new();
+    for raw in paths {
+        validate_relative_path(raw)?;
+        let rel = prefix
+            .as_deref()
+            .and_then(|prefix| raw.strip_prefix(prefix)?.strip_prefix('/'))
+            .unwrap_or(raw);
+        validate_relative_path(rel)?;
+        selected.insert(rel);
+    }
+
+    // Walk down from the workspace, stopping at the first file or symlink. Only a tracked
+    // child can be deleted beneath a replacement, and it must never be read through it.
+    let mut working = Vec::new();
+    let mut removed_children = Vec::new();
+    'paths: for &rel in &selected {
+        let mut ancestor = PathBuf::new();
+        let mut components = Path::new(rel).components();
+        components.next_back();
+        for part in components {
+            ancestor.push(part);
+            match std::fs::symlink_metadata(workspace_dir.join(&ancestor)) {
+                Ok(meta) if meta.is_dir() => continue,
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(err.into()),
+            }
+            let old = git_output_bytes(
+                workspace_dir,
+                "ls-tree",
+                &["-z", "--name-only", "HEAD", "--", rel],
+            )?;
+            if old.strip_suffix(&[0]) != Some(rel.as_bytes()) {
+                return Err(WorktreeError::InvalidPath(
+                    "replacement can only delete a tracked child",
+                ));
+            }
+            if ancestor.to_str().is_none_or(|s| !selected.contains(s)) {
+                removed_children.push(rel.to_owned());
+            }
+            continue 'paths;
+        }
+        working.push(rel.to_owned());
+    }
+    Ok(CommitPaths {
+        working,
+        removed_children,
+    })
+}
+
 /// Streams raw candidate bytes for modified, staged, and untracked files in `workspace_dir`
 /// (including binary files, directories passed in `paths`, non-UTF-8 filenames, and arbitrarily
 /// large files in bounded 64 KiB chunks with 1 KiB overlap) to `scan`.
@@ -542,6 +746,10 @@ pub fn scan_workspace_candidate_bytes(
 ) -> Result<(), WorktreeError> {
     let repo_root = ensure_git_repo_root(workspace_dir)?;
     let ws_canon = workspace_dir.canonicalize()?;
+    let selected = paths
+        .map(|paths| workspace_commit_paths(workspace_dir, &repo_root, paths))
+        .transpose()?;
+    let paths = selected.as_ref();
 
     scan_local_config_values(&repo_root, scan)?;
 
@@ -566,7 +774,16 @@ pub fn scan_workspace_candidate_bytes(
     }
 
     if let Some(explicit_paths) = paths {
-        scan_explicit_workspace_paths(workspace_dir, &repo_root, &ws_canon, explicit_paths, scan)?;
+        for deleted in &explicit_paths.removed_children {
+            scan(deleted, b"").map_err(WorktreeError::ContentBlocked)?;
+        }
+        scan_explicit_workspace_paths(
+            workspace_dir,
+            &repo_root,
+            &ws_canon,
+            &explicit_paths.working,
+            scan,
+        )?;
     } else {
         scan_discovered_workspace_paths(workspace_dir, &repo_root, &ws_canon, scan)?;
     }
@@ -581,10 +798,6 @@ fn scan_explicit_workspace_paths(
     explicit_paths: &[String],
     scan: &mut impl FnMut(&str, &[u8]) -> Result<(), String>,
 ) -> Result<(), WorktreeError> {
-    for raw_path in explicit_paths {
-        validate_relative_path(raw_path)?;
-    }
-
     for rel in explicit_paths {
         ensure_no_parent_symlink_escape(workspace_dir, ws_canon, rel)?;
         let full = workspace_dir.join(rel);
@@ -593,7 +806,7 @@ fn scan_explicit_workspace_paths(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 // Only permit a missing working-tree file on an explicit path when Git confirms
                 // it is a tracked/staged deletion; never silently skip unexpected missing files.
-                if !is_tracked_or_staged_deletion(workspace_dir, rel)? {
+                if !is_tracked_or_staged_deletion(workspace_dir, repo_root, rel)? {
                     return Err(WorktreeError::Io(err));
                 }
                 scan(rel, b"").map_err(WorktreeError::ContentBlocked)?;
@@ -749,46 +962,85 @@ fn scan_raw_blob_entries(
     Ok(())
 }
 
-fn stage_preview_paths(
+fn stage_candidate_paths(
     workspace_dir: &Path,
+    repo_root: &Path,
     temp_index: &Path,
-    temp_objects: &Path,
-    real_objects_dir: &Path,
-    paths: Option<&[String]>,
+    object_dirs: Option<(&Path, &Path)>,
+    paths: Option<&CommitPaths>,
+    preserve_staged: bool,
 ) -> Result<(), WorktreeError> {
-    let run_add = |args: &[&str]| -> Result<(), WorktreeError> {
-        let out = git_cmd(workspace_dir)?
+    let run = |command: &'static str, args: &[&str]| -> Result<(), WorktreeError> {
+        let mut cmd = git_cmd(workspace_dir)?;
+        if let Some((temp_objects, real_objects_dir)) = object_dirs {
+            cmd.env("GIT_OBJECT_DIRECTORY", temp_objects)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", real_objects_dir);
+        }
+        let out = cmd
             .env("GIT_INDEX_FILE", temp_index)
-            .env("GIT_OBJECT_DIRECTORY", temp_objects)
-            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", real_objects_dir)
+            .arg(command)
             .args(args)
             .output()?;
         if !out.status.success() {
-            return Err(git_failed("add", &out.stderr));
+            return Err(git_failed(command, &out.stderr));
         }
         Ok(())
     };
     let Some(explicit_paths) = paths else {
-        return run_add(&["add", "-A", "--", "."]);
+        return run("add", &["-A", "--", "."]);
     };
+    let mut force_remove: Vec<&str> = explicit_paths
+        .removed_children
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut tracked_or_staged: Vec<&str> = Vec::new();
     let mut other: Vec<&str> = Vec::new();
-    for rel in explicit_paths {
-        if is_tracked_or_staged_deletion(workspace_dir, rel)? {
-            tracked_or_staged.push(rel.as_str());
-        } else {
-            other.push(rel.as_str());
+    for rel in &explicit_paths.working {
+        let meta = std::fs::symlink_metadata(workspace_dir.join(rel));
+        let exists = meta.is_ok();
+        let is_dir = meta.as_ref().is_ok_and(std::fs::Metadata::is_dir);
+        if is_staged_file_deletion(workspace_dir, repo_root, rel)? {
+            if !exists || (preserve_staged && is_git_ignored(workspace_dir, Path::new(rel))?) {
+                force_remove.push(rel.as_str());
+            } else if !is_dir && !preserve_staged {
+                tracked_or_staged.push(rel.as_str());
+            } else {
+                other.push(rel.as_str());
+            }
+            continue;
         }
+        if !is_dir {
+            if is_in_real_index(workspace_dir, rel)? {
+                tracked_or_staged.push(rel.as_str());
+                continue;
+            }
+        } else if let Some(mode) = real_index_entry_mode(workspace_dir, rel)? {
+            if mode == "160000" {
+                tracked_or_staged.push(rel.as_str());
+                continue;
+            }
+            if is_git_ignored(workspace_dir, Path::new(rel))? {
+                force_remove.push(rel.as_str());
+                continue;
+            }
+        }
+        other.push(rel.as_str());
+    }
+    if !force_remove.is_empty() {
+        let mut args = vec!["--force-remove", "--"];
+        args.extend(force_remove);
+        run("update-index", &args)?;
     }
     if !tracked_or_staged.is_empty() {
-        let mut args = vec!["add", "-f", "-A", "--"];
+        let mut args = vec!["-f", "-A", "--"];
         args.extend(tracked_or_staged);
-        run_add(&args)?;
+        run("add", &args)?;
     }
     if !other.is_empty() {
-        let mut args = vec!["add", "-A", "--"];
+        let mut args = vec!["-A", "--"];
         args.extend(other);
-        run_add(&args)?;
+        run("add", &args)?;
     }
     Ok(())
 }
@@ -801,11 +1053,12 @@ fn scan_staged_preview_blobs(
     workspace_dir: &Path,
     repo_root: &Path,
     ws_canon: &Path,
-    paths: Option<&[String]>,
+    paths: Option<&CommitPaths>,
     scan: &mut impl FnMut(&str, &[u8]) -> Result<(), String>,
 ) -> Result<(), WorktreeError> {
     if let Some(explicit_paths) = paths
-        && explicit_paths.is_empty()
+        && explicit_paths.working.is_empty()
+        && explicit_paths.removed_children.is_empty()
     {
         return Ok(());
     }
@@ -826,24 +1079,22 @@ fn scan_staged_preview_blobs(
     std::fs::create_dir_all(&temp_objects)?;
 
     let head_sha = current_head(workspace_dir)?;
-    if let Some(ref head) = head_sha {
-        let out = git_cmd(workspace_dir)?
-            .env("GIT_INDEX_FILE", &temp_index)
-            .env("GIT_OBJECT_DIRECTORY", &temp_objects)
-            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &real_objects_dir)
-            .args(["read-tree", head])
-            .output()?;
-        if !out.status.success() {
-            return Err(git_failed("read-tree", &out.stderr));
-        }
-    }
-
-    stage_preview_paths(
+    let preserve_staged = workspace_rel_prefix(repo_root, workspace_dir).is_none();
+    seed_candidate_index(
         workspace_dir,
+        head_sha.as_deref(),
         &temp_index,
-        &temp_objects,
-        &real_objects_dir,
+        Some((&temp_objects, &real_objects_dir)),
+        preserve_staged && paths.is_none(),
+    )?;
+
+    stage_candidate_paths(
+        workspace_dir,
+        repo_root,
+        &temp_index,
+        Some((&temp_objects, &real_objects_dir)),
         paths,
+        preserve_staged,
     )?;
 
     let empty_tree;
@@ -1286,7 +1537,7 @@ fn validate_local_push_target(
         };
         protected_roots.push(common_abs.canonicalize().unwrap_or(common_abs));
     }
-    for wt in list_worktrees(repo_root)? {
+    for wt in list_worktrees_raw(repo_root)? {
         protected_roots.push(canonicalize_best_effort(&wt.path));
     }
 
@@ -1426,7 +1677,22 @@ pub fn remove_worktree(
         return Err(WorktreeError::WorktreeNotFound);
     }
 
-    if !force {
+    if force {
+        if let Some(wt_head) = current_head(&canonical_target)?
+            && match current_head(repo_root)? {
+                Some(main_head) => {
+                    wt_head != main_head && !is_ancestor(repo_root, &wt_head, &main_head)?
+                }
+                None => true,
+            }
+        {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let id_suffix: String = wt_head.chars().take(12).collect();
+            preserve_reclaimed_commit(repo_root, &wt_head, &id_suffix, ts)?;
+        }
+    } else {
         let status = git_output(&canonical_target, "status", &["--porcelain"])?;
         if !status.trim().is_empty() {
             return Err(WorktreeError::DirtyWorktree);
@@ -1549,6 +1815,616 @@ pub fn capture_hidden_checkpoint(
     })
 }
 
+/// Restores tracked and authored working-tree files from a hidden OAP checkpoint ref
+/// (`refs/oap/checkpoints/<thread>/<turn>`) while strictly preserving `.gitignore`d files,
+/// user `HEAD`, and `.git/index`.
+///
+/// Fails closed if `workspace_dir` is not a valid Git repository, if repo/worktree Git config
+/// defines disallowed hooks/filters/commands, if `checkpoint_ref` is outside
+/// `refs/oap/checkpoints/` or does not exist, or if any restored path traverses symlinks or
+/// escapes `workspace_dir`. Uses `git_base_cmd` (via `git_cmd`) exclusively.
+pub fn restore_checkpoint_preserving_ignored(
+    workspace_dir: &Path,
+    checkpoint_ref: &str,
+) -> Result<Vec<String>, WorktreeError> {
+    prepare_checkpoint_restore(workspace_dir, checkpoint_ref)?.apply()
+}
+
+/// Validated restore with immutable Git object IDs for the durable undo record.
+#[derive(Debug)]
+pub struct CheckpointRestore {
+    repo_root: PathBuf,
+    workspace: PathBuf,
+    /// Tree containing the workspace immediately before this restore.
+    pub before_tree: String,
+    /// Resolved checkpoint commit, independent of subsequent ref changes.
+    pub target_commit: String,
+    ops: Vec<RestoreOp>,
+}
+
+impl CheckpointRestore {
+    /// Keep the undo tree reachable during a crash or concurrent Git maintenance.
+    pub fn pin(&self, key: &str) -> Result<(), WorktreeError> {
+        validate_non_zero_oid(key)?;
+        let name = format!("refs/oap/reverts/{key}");
+        git_run(
+            &self.repo_root,
+            "update-ref",
+            &["update-ref", &name, &self.before_tree, ""],
+        )
+    }
+
+    /// Apply exactly the operations validated at preparation time.
+    pub fn apply(self) -> Result<Vec<String>, WorktreeError> {
+        apply_checkpoint_restore(&self.repo_root, &self.workspace, self.ops)
+    }
+}
+
+/// Release the undo tree only after the reservation leaves the in-flight state.
+pub fn release_revert_tree(dir: &Path, key: &str, tree: &str) -> Result<(), WorktreeError> {
+    validate_non_zero_oid(key)?;
+    validate_non_zero_oid(tree)?;
+    let name = format!("refs/oap/reverts/{key}");
+    git_run(dir, "update-ref", &["update-ref", "-d", &name, tree])
+}
+
+/// Validate a hidden checkpoint and capture the original workspace before any writes.
+pub fn prepare_checkpoint_restore(
+    workspace_dir: &Path,
+    checkpoint_ref: &str,
+) -> Result<CheckpointRestore, WorktreeError> {
+    let repo_root = ensure_git_repo_root(workspace_dir)?;
+    if !checkpoint_ref.starts_with(CHECKPOINT_REF_PREFIX)
+        || checkpoint_ref.len() <= CHECKPOINT_REF_PREFIX.len()
+    {
+        return Err(WorktreeError::InvalidRef(
+            "restore_checkpoint_preserving_ignored only permits refs/oap/checkpoints/... refs",
+        ));
+    }
+    validate_ref_name(checkpoint_ref)?;
+
+    let commit_spec = format!("{checkpoint_ref}^{{commit}}");
+    let verify_out = git_cmd(&repo_root)?
+        .args(["rev-parse", "--verify", "--quiet", &commit_spec])
+        .output()?;
+    if !verify_out.status.success() {
+        return Err(WorktreeError::CheckpointNotFound);
+    }
+    let checkpoint_commit = String::from_utf8_lossy(&verify_out.stdout)
+        .trim()
+        .to_owned();
+    if checkpoint_commit.is_empty() {
+        return Err(WorktreeError::CheckpointNotFound);
+    }
+
+    let workspace = workspace_dir.canonicalize()?;
+    let head = current_head(&workspace)?;
+    let before_tree = snapshot_working_tree(&workspace, head.as_deref())?;
+    let entries = restore_diff(&repo_root, &workspace, &before_tree, &checkpoint_commit)?;
+    let ops = plan_checkpoint_restore(&repo_root, &workspace, entries)?;
+    Ok(CheckpointRestore {
+        repo_root,
+        workspace,
+        before_tree,
+        target_commit: checkpoint_commit,
+        ops,
+    })
+}
+
+/// Undo only paths changed by this restore. A newer edit to a touched path is a conflict,
+/// never permission to overwrite it. Repeating an interrupted rollback is safe.
+pub fn rollback_checkpoint_restore(
+    workspace_dir: &Path,
+    before_tree: &str,
+    target_commit: &str,
+) -> Result<(), WorktreeError> {
+    validate_non_zero_oid(before_tree)?;
+    validate_non_zero_oid(target_commit)?;
+    let root = ensure_git_repo_root(workspace_dir)?;
+    let workspace = workspace_dir.canonicalize()?;
+    let head = current_head(&workspace)?;
+    let live = snapshot_working_tree(&workspace, head.as_deref())?;
+    if live == before_tree {
+        return Ok(());
+    }
+    let changed_paths = |from, to| -> Result<BTreeSet<Vec<u8>>, WorktreeError> {
+        Ok(restore_diff(&root, &workspace, from, to)?
+            .into_iter()
+            .map(|entry| entry.raw_path)
+            .collect())
+    };
+    let planned = changed_paths(before_tree, target_commit)?;
+    let diverged = changed_paths(&live, target_commit)?;
+    let mut undo = restore_diff(&root, &workspace, &live, before_tree)?;
+    undo.retain(|entry| planned.contains(&entry.raw_path));
+    if undo.iter().any(|entry| diverged.contains(&entry.raw_path)) {
+        return Err(WorktreeError::DiffDrifted);
+    }
+    let count = undo.len();
+    let ops = plan_checkpoint_restore(&root, &workspace, undo)?;
+    if ops.len() != count || apply_checkpoint_restore(&root, &workspace, ops)?.len() != count {
+        return Err(WorktreeError::DiffDrifted);
+    }
+    Ok(())
+}
+
+fn restore_diff(
+    repo_root: &Path,
+    workspace: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<DiffRawEntry>, WorktreeError> {
+    let ws_prefix = workspace_rel_prefix(repo_root, workspace);
+    let mut diff_args: Vec<&str> = vec![
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--ignore-submodules=dirty",
+        "--no-renames",
+        "--raw",
+        "--no-abbrev",
+        "-z",
+        from,
+        to,
+    ];
+    if let Some(ref prefix) = ws_prefix {
+        diff_args.push("--");
+        diff_args.push(prefix.as_str());
+    }
+    let raw_diff = git_output_bytes(repo_root, "diff", &diff_args)?;
+    let ws_prefix_bytes = ws_prefix.as_deref().map(str::as_bytes);
+    Ok(parse_diff_raw_z(&raw_diff)?
+        .into_iter()
+        .filter(|e| path_in_workspace_bytes(&e.raw_path, ws_prefix_bytes))
+        .collect())
+}
+
+#[derive(Debug)]
+enum RestoreOp {
+    Delete {
+        rel_path: PathBuf,
+        display: String,
+    },
+    WriteFile {
+        rel_path: PathBuf,
+        display: String,
+        blob_oid: String,
+        executable: bool,
+    },
+    WriteSymlink {
+        rel_path: PathBuf,
+        display: String,
+        target: PathBuf,
+    },
+}
+
+fn validate_checkpoint_restore_path(raw: &[u8]) -> Result<PathBuf, WorktreeError> {
+    if raw.is_empty() {
+        return Err(WorktreeError::InvalidPath(
+            "checkpoint path must not be empty",
+        ));
+    }
+    if raw.contains(&0) {
+        return Err(WorktreeError::InvalidPath(
+            "checkpoint path contains null byte",
+        ));
+    }
+    let path = bytes_to_path_buf(raw);
+    if path.is_absolute() {
+        return Err(WorktreeError::InvalidPath(
+            "checkpoint path must be relative",
+        ));
+    }
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(WorktreeError::InvalidPath(
+                    "checkpoint path must not traverse outside workspace",
+                ));
+            }
+            Component::Normal(part) => {
+                if part == OsStr::new(".git") {
+                    return Err(WorktreeError::InvalidPath(
+                        "checkpoint path must not target .git",
+                    ));
+                }
+            }
+            Component::CurDir => {}
+        }
+    }
+    Ok(path)
+}
+
+/// Returns `Some(ancestor_path)` if walking ancestors of `rel_path` encounters a non-directory
+/// or symlink that is itself in `deletions` (meaning `rel_path` cannot exist beneath it on disk).
+fn deleted_blocking_ancestor(
+    repo_root: &Path,
+    rel_path: &Path,
+    deletions: &BTreeSet<PathBuf>,
+) -> Result<Option<PathBuf>, WorktreeError> {
+    let mut cur = repo_root.to_path_buf();
+    let comps: Vec<_> = rel_path.components().collect();
+    if comps.len() <= 1 {
+        return Ok(None);
+    }
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                if deletions.contains(&cur) {
+                    return Ok(Some(cur));
+                }
+                return Err(WorktreeError::InvalidPath(
+                    if meta.file_type().is_symlink() {
+                        "path must not traverse a symlink directory"
+                    } else {
+                        "path ancestor is not a directory"
+                    },
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
+                if let Some(found) = cur.ancestors().find(|a| deletions.contains(*a)) {
+                    return Ok(Some(found.to_path_buf()));
+                }
+                return Err(WorktreeError::Io(err));
+            }
+            Err(err) => return Err(WorktreeError::Io(err)),
+        }
+    }
+    Ok(None)
+}
+
+fn ensure_no_symlink_ancestors(repo_root: &Path, rel_path: &Path) -> Result<(), WorktreeError> {
+    ensure_no_symlink_ancestors_with_deletions(repo_root, rel_path, None)
+}
+
+fn ensure_no_symlink_ancestors_with_deletions(
+    repo_root: &Path,
+    rel_path: &Path,
+    deletions: Option<&BTreeSet<PathBuf>>,
+) -> Result<(), WorktreeError> {
+    if let Some(planned) = deletions {
+        let _ = deleted_blocking_ancestor(repo_root, rel_path, planned)?;
+        return Ok(());
+    }
+    let empty = BTreeSet::new();
+    let _ = deleted_blocking_ancestor(repo_root, rel_path, &empty)?;
+    Ok(())
+}
+
+fn is_git_ignored(repo_root: &Path, rel_path: &Path) -> Result<bool, WorktreeError> {
+    // check-ignore rejects literal pathspec magic. A ./ prefix protects leading ':' and '-'.
+    let out = git_cmd(repo_root)?
+        .args([
+            "--no-literal-pathspecs",
+            "check-ignore",
+            "--no-index",
+            "-q",
+            "--",
+        ])
+        .arg(Path::new(".").join(rel_path))
+        .output()?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_failed("check-ignore", &out.stderr)),
+    }
+}
+
+fn check_restore_collision(
+    repo_root: &Path,
+    rel_path: &Path,
+    deletions: &BTreeSet<PathBuf>,
+) -> Result<(), WorktreeError> {
+    let dest = repo_root.join(rel_path);
+    let meta = match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotADirectory
+                && dest.ancestors().any(|path| deletions.contains(path)) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    // Only directories emptied by planned deletes may be replaced. Ignored files are
+    // absent from the snapshot, so a tree diff alone cannot prove a directory is safe.
+    let mut dirs = vec![dest];
+    while let Some(dir) = dirs.pop() {
+        for item in std::fs::read_dir(dir)? {
+            let item = item?;
+            if item.file_type()?.is_dir() {
+                let path = item.path();
+                if std::fs::read_dir(&path)?.next().is_none() {
+                    return Err(WorktreeError::InvalidPath(
+                        "checkpoint would replace an untracked directory",
+                    ));
+                }
+                dirs.push(path);
+            } else if !deletions.contains(&item.path()) {
+                return Err(WorktreeError::InvalidPath(
+                    "checkpoint would replace a directory containing protected files",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan_checkpoint_restore(
+    repo_root: &Path,
+    ws_canon: &Path,
+    entries: Vec<DiffRawEntry>,
+) -> Result<Vec<RestoreOp>, WorktreeError> {
+    let mut deletes = Vec::new();
+    let mut writes = Vec::new();
+    let mut deletions = BTreeSet::new();
+    let mut validated = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let rel_path = validate_checkpoint_restore_path(&entry.raw_path)?;
+        if entry.status == "D" {
+            deletions.insert(repo_root.join(&rel_path));
+        }
+        validated.push((entry, rel_path));
+    }
+
+    // Check shortest paths first so an ignored file/symlink ancestor is removed from `deletions`
+    // before its descendants run `deleted_blocking_ancestor` (Git's `check-ignore` rejects paths
+    // beneath a symlink/file ancestor).
+    validated.sort_by_key(|(_, rel)| rel.components().count());
+    let mut ignored_flags = Vec::with_capacity(validated.len());
+    for (entry, rel_path) in &validated {
+        let ignored = if deleted_blocking_ancestor(repo_root, rel_path, &deletions)?.is_some() {
+            false
+        } else {
+            is_git_ignored(repo_root, rel_path)?
+        };
+        if entry.status == "D" && ignored {
+            deletions.remove(&repo_root.join(rel_path));
+        }
+        ignored_flags.push(ignored);
+    }
+
+    for ((entry, rel_path), ignored) in validated.into_iter().zip(ignored_flags) {
+        ensure_no_symlink_ancestors_with_deletions(repo_root, &rel_path, Some(&deletions))?;
+        let display = String::from_utf8_lossy(&entry.raw_path).into_owned();
+
+        if ignored {
+            if entry.status == "D" {
+                continue;
+            }
+            return Err(WorktreeError::InvalidPath(
+                "checkpoint would overwrite an ignored path",
+            ));
+        }
+        let dest_path = repo_root.join(&rel_path);
+        if entry.status == "D" {
+            deletes.push(RestoreOp::Delete { rel_path, display });
+            continue;
+        }
+
+        if entry.dst_mode == "160000" || entry.dst_mode == "040000" {
+            continue;
+        }
+        validate_non_zero_oid(&entry.dst_oid)?;
+
+        if entry.dst_mode == "120000" {
+            let target_bytes = read_git_object_bytes(repo_root, "blob", &entry.dst_oid, None)?;
+            let target = bytes_to_path_buf(&target_bytes);
+            if dest_path.parent().is_some_and(Path::exists) {
+                ensure_symlink_target_inside_workspace(ws_canon, &dest_path, &target)?;
+            } else {
+                ensure_uncreated_symlink_target_inside_workspace(ws_canon, &dest_path, &target)?;
+            }
+            writes.push(RestoreOp::WriteSymlink {
+                rel_path,
+                display,
+                target,
+            });
+        } else {
+            writes.push(RestoreOp::WriteFile {
+                rel_path,
+                display,
+                blob_oid: entry.dst_oid,
+                executable: entry.dst_mode == "100755",
+            });
+        }
+    }
+
+    for op in &writes {
+        if let RestoreOp::WriteFile { rel_path, .. } | RestoreOp::WriteSymlink { rel_path, .. } = op
+        {
+            check_restore_collision(repo_root, rel_path, &deletions)?;
+        }
+    }
+    deletes.extend(writes);
+    Ok(deletes)
+}
+
+fn apply_checkpoint_restore(
+    repo_root: &Path,
+    ws_canon: &Path,
+    ops: Vec<RestoreOp>,
+) -> Result<Vec<String>, WorktreeError> {
+    let deletions: BTreeSet<PathBuf> = ops
+        .iter()
+        .filter_map(|op| match op {
+            RestoreOp::Delete { rel_path, .. } => Some(repo_root.join(rel_path)),
+            _ => None,
+        })
+        .collect();
+    let mut restored = BTreeSet::new();
+    for op in ops {
+        match op {
+            RestoreOp::Delete { rel_path, display } => {
+                if deleted_blocking_ancestor(repo_root, &rel_path, &deletions)?.is_some() {
+                    continue;
+                }
+                if is_git_ignored(repo_root, &rel_path)? {
+                    continue;
+                }
+                let dest = repo_root.join(&rel_path);
+                match std::fs::symlink_metadata(&dest) {
+                    Ok(meta) if meta.file_type().is_symlink() || meta.is_file() => {
+                        std::fs::remove_file(&dest)?;
+                        prune_empty_parents(&dest, ws_canon);
+                        restored.insert(display);
+                    }
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(err) => return Err(WorktreeError::Io(err)),
+                }
+            }
+            RestoreOp::WriteFile {
+                rel_path,
+                display,
+                blob_oid,
+                executable,
+            } => {
+                let content = read_git_object_bytes(repo_root, "blob", &blob_oid, None)?;
+                let dest = prepare_restore_destination(repo_root, ws_canon, &rel_path)?;
+                // Publish complete bytes and mode together. In-place truncation can also
+                // change an ignored hard link or leave a torn file after an interruption.
+                let staging = tempfile::tempdir_in(dest.parent().unwrap_or(ws_canon))?;
+                let staged = staging.path().join("file");
+                std::fs::write(&staged, content)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = if executable { 0o755 } else { 0o644 };
+                    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode))?;
+                }
+                #[cfg(not(unix))]
+                let _ = executable;
+                std::fs::rename(staged, dest)?;
+                restored.insert(display);
+            }
+            RestoreOp::WriteSymlink {
+                rel_path,
+                display,
+                target,
+            } => {
+                let dest = prepare_restore_destination(repo_root, ws_canon, &rel_path)?;
+                ensure_symlink_target_inside_workspace(ws_canon, &dest, &target)?;
+                let staging = tempfile::tempdir_in(dest.parent().unwrap_or(ws_canon))?;
+                let staged = staging.path().join("link");
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &staged)?;
+                #[cfg(not(unix))]
+                std::fs::write(&staged, target.to_string_lossy().as_bytes())?;
+                std::fs::rename(staged, dest)?;
+                restored.insert(display);
+            }
+        }
+    }
+    Ok(restored.into_iter().collect())
+}
+
+fn prepare_restore_destination(
+    repo_root: &Path,
+    ws_canon: &Path,
+    rel_path: &Path,
+) -> Result<PathBuf, WorktreeError> {
+    ensure_no_symlink_ancestors(repo_root, rel_path)?;
+    if is_git_ignored(repo_root, rel_path)? {
+        return Err(WorktreeError::InvalidPath(
+            "checkpoint would overwrite an ignored path",
+        ));
+    }
+    let dest = repo_root.join(rel_path);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+        let parent_canon = parent.canonicalize()?;
+        if !parent_canon.starts_with(ws_canon) {
+            return Err(WorktreeError::InvalidPath(
+                "restore parent resolves outside workspace",
+            ));
+        }
+    }
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) if meta.is_dir() => {
+            let dir_canon = dest.canonicalize()?;
+            if !dir_canon.starts_with(ws_canon) || dir_canon == ws_canon {
+                return Err(WorktreeError::InvalidPath(
+                    "restore target directory escapes workspace",
+                ));
+            }
+            std::fs::remove_dir(&dest)?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(WorktreeError::Io(err)),
+    }
+    Ok(dest)
+}
+
+fn prune_empty_parents(removed_file: &Path, stop_at: &Path) {
+    let mut cur = removed_file.parent();
+    while let Some(dir) = cur {
+        let Ok(canon) = dir.canonicalize() else {
+            break;
+        };
+        if canon == stop_at || !canon.starts_with(stop_at) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+fn ensure_uncreated_symlink_target_inside_workspace(
+    ws_canon: &Path,
+    link_path: &Path,
+    target: &Path,
+) -> Result<(), WorktreeError> {
+    let mut cur = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        let parent = link_path.parent().ok_or(WorktreeError::InvalidPath(
+            "symlink parent cannot be resolved",
+        ))?;
+        let base = canonicalize_best_effort(parent);
+        if !base.starts_with(ws_canon) {
+            return Err(WorktreeError::InvalidPath(
+                "symlink target resolves outside workspace",
+            ));
+        }
+        base
+    };
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => cur.push(comp.as_os_str()),
+            Component::ParentDir => {
+                if !cur.pop() || !cur.starts_with(ws_canon) {
+                    return Err(WorktreeError::InvalidPath(
+                        "symlink target resolves outside workspace",
+                    ));
+                }
+            }
+            Component::Normal(seg) => cur.push(seg),
+        }
+    }
+    if !cur.starts_with(ws_canon) {
+        return Err(WorktreeError::InvalidPath(
+            "symlink target resolves outside workspace",
+        ));
+    }
+    Ok(())
+}
+
 /// Extracts a structured diff (`Turn` with `--diff-merges=remerge`, `Uncommitted`, or `Branch`).
 pub fn extract_diff(
     workspace_dir: &Path,
@@ -1568,7 +2444,11 @@ pub fn extract_diff(
 
     match opts.scope {
         DiffScope::Uncommitted => {
-            let tree_sha = snapshot_working_tree(workspace_dir, head_sha.as_deref())?;
+            let tree_sha = snapshot_working_tree_with_staged(
+                workspace_dir,
+                head_sha.as_deref(),
+                scope.ws_prefix.is_none(),
+            )?;
             build_diff_response(
                 scope,
                 &head_or_empty,
@@ -1607,7 +2487,7 @@ pub fn commit_local_changes(
     workspace_dir: &Path,
     opts: &CommitOptions,
 ) -> Result<CommitResult, WorktreeError> {
-    ensure_git_repo(workspace_dir)?;
+    let repo_root = ensure_git_repo_root(workspace_dir)?;
     let message = opts.message.trim();
     if message.is_empty() {
         return Err(WorktreeError::InvalidPath(
@@ -1615,72 +2495,199 @@ pub fn commit_local_changes(
         ));
     }
 
-    if !opts.stage_all {
-        if opts.paths.is_empty() {
-            return Err(WorktreeError::InvalidPath(
-                "at least one path is required when stage_all is false",
-            ));
-        }
-        for path in &opts.paths {
-            validate_relative_path(path)?;
-        }
-    }
-
-    // Scope staging, staged-change detection, and `--only` commit strictly to `workspace_dir`
-    // (or validated relative paths inside it) so committing in a subdirectory never sweeps
-    // unrelated pre-staged changes from sibling directories.
-    if opts.stage_all {
-        git_run(workspace_dir, "add", &["add", "-A", "--", "."])?;
+    let raw_dir = git_output_bytes(workspace_dir, "rev-parse", &["--absolute-git-dir"])?;
+    let git_dir = bytes_to_path_buf(raw_dir.strip_suffix(b"\n").unwrap_or(&raw_dir));
+    ensure_commit_ready(&repo_root, &git_dir)?;
+    let paths = selected_commit_paths(workspace_dir, &repo_root, opts)?;
+    let temp_dir = tempfile::tempdir()?;
+    let head = current_head(workspace_dir)?;
+    let branch = current_branch(workspace_dir)?;
+    let ws_prefix = workspace_rel_prefix(&repo_root, workspace_dir);
+    let tree = snapshot_paths(
+        workspace_dir,
+        &repo_root,
+        head.as_deref(),
+        &temp_dir.path().join("candidate.index"),
+        paths.as_ref(),
+        ws_prefix.is_none(),
+    )?;
+    let scope = RepoScope {
+        root: &repo_root,
+        ws_prefix: ws_prefix.as_deref(),
+    };
+    let empty;
+    let base = if let Some(parent) = head.as_deref() {
+        parent
     } else {
-        let mut add_args: Vec<&str> = vec!["add", "--"];
-        add_args.extend(opts.paths.iter().map(String::as_str));
-        git_run(workspace_dir, "add", &add_args)?;
+        empty = empty_tree_sha(&repo_root)?;
+        &empty
+    };
+    let digest = diff_digest(scope, base, &tree, None)?;
+    if opts
+        .expected_diff_sha256
+        .as_ref()
+        .is_some_and(|expected| &digest != expected)
+    {
+        return Err(WorktreeError::DiffDrifted);
     }
-
-    let mut diff_cmd = git_cmd(workspace_dir)?;
-    diff_cmd.args([
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ignore-submodules=dirty",
-        "--cached",
-        "--quiet",
-        "--",
-    ]);
-    if opts.stage_all {
-        diff_cmd.arg(".");
-    } else {
-        diff_cmd.args(&opts.paths);
-    }
-    let staged_check = diff_cmd.status()?;
-    if staged_check.success() {
+    if digest == sha256_hex(b"") {
         return Err(WorktreeError::NothingToCommit);
     }
 
-    // All host git commands run via `git_cmd` with hooks, fsmonitor, and ext protocol disabled.
-    let mut commit_cmd = git_cmd(workspace_dir)?;
-    apply_commit_identity_fallbacks(workspace_dir, &mut commit_cmd);
-    commit_cmd.args(["commit", "--only", "-m", message, "--"]);
-    if opts.stage_all {
-        commit_cmd.arg(".");
-    } else {
-        commit_cmd.args(&opts.paths);
+    let mut cmd = git_cmd(workspace_dir)?;
+    apply_commit_identity_fallbacks(workspace_dir, &mut cmd);
+    cmd.args(["commit-tree", &tree]);
+    if let Some(parent) = &head {
+        cmd.args(["-p", parent]);
     }
-    let commit_out = commit_cmd.output()?;
-    if !commit_out.status.success() {
-        return Err(git_failed("commit", &commit_out.stderr));
+    let out = cmd.args(["-m", message]).output()?;
+    if !out.status.success() {
+        return Err(git_failed("commit-tree", &out.stderr));
     }
+    let commit_sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    validate_commit_sha(&commit_sha)?;
 
-    let commit_sha = current_head(workspace_dir)?
-        .ok_or(WorktreeError::InvalidRef("HEAD missing after commit"))?;
-    let branch = current_branch(workspace_dir)?.unwrap_or_else(|| "HEAD".to_owned());
+    let lock = prepare_commit_index(
+        workspace_dir,
+        &git_dir,
+        temp_dir.path(),
+        &tree,
+        paths.as_ref(),
+    )?;
+    ensure_commit_ready(&repo_root, &git_dir)?;
+    if current_branch(workspace_dir)? != branch {
+        return Err(WorktreeError::BranchDrifted);
+    }
+    advance_head(workspace_dir, message, &commit_sha, head.as_deref())?;
+    lock.persist(git_dir.join("index"))
+        .map_err(|err| err.error)?;
 
     Ok(CommitResult {
-        branch,
+        branch: branch.unwrap_or_else(|| "HEAD".to_owned()),
         commit_sha,
         pushed: false,
         remote_ref: None,
     })
+}
+
+fn advance_head(
+    workspace_dir: &Path,
+    message: &str,
+    commit_sha: &str,
+    expected: Option<&str>,
+) -> Result<(), WorktreeError> {
+    let out = git_cmd(workspace_dir)?
+        .args([
+            "update-ref",
+            "-m",
+            message,
+            "HEAD",
+            commit_sha,
+            expected.unwrap_or(""),
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(if current_head(workspace_dir)?.as_deref() == expected {
+            git_failed("update-ref", &out.stderr)
+        } else {
+            WorktreeError::DiffDrifted
+        });
+    }
+    Ok(())
+}
+
+fn selected_commit_paths(
+    workspace_dir: &Path,
+    repo_root: &Path,
+    opts: &CommitOptions,
+) -> Result<Option<CommitPaths>, WorktreeError> {
+    if opts.stage_all {
+        return Ok(None);
+    }
+    if opts.paths.is_empty() {
+        return Err(WorktreeError::InvalidPath(
+            "at least one path is required when stage_all is false",
+        ));
+    }
+    let ws_canon = workspace_dir.canonicalize()?;
+    let selected = workspace_commit_paths(workspace_dir, repo_root, &opts.paths)?;
+    for path in &selected.working {
+        ensure_no_symlink_ancestors(workspace_dir, Path::new(path))?;
+        let full = workspace_dir.join(path);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_symlink() => {
+                ensure_symlink_inside_workspace(&ws_canon, &full)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !is_tracked_or_staged_deletion(workspace_dir, repo_root, path)? {
+                    return Err(if opts.expected_diff_sha256.is_some() {
+                        WorktreeError::DiffDrifted
+                    } else {
+                        WorktreeError::Io(err)
+                    });
+                }
+            }
+            Err(err) => return Err(err.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(Some(selected))
+}
+
+fn prepare_commit_index(
+    workspace_dir: &Path,
+    git_dir: &Path,
+    temp_dir: &Path,
+    tree: &str,
+    paths: Option<&CommitPaths>,
+) -> Result<tempfile::TempPath, WorktreeError> {
+    // Hold Git's index lock while preparing a copy that preserves unrelated staged entries.
+    // Publish it only after the old HEAD comparison succeeds, so failures leave the index intact.
+    let index = git_dir.join("index");
+    let lock_path = git_dir.join("index.lock");
+    std::fs::File::create_new(&lock_path)?;
+    let lock = tempfile::TempPath::try_from_path(lock_path)?;
+    let next_index = temp_dir.join("next.index");
+    if index.try_exists()? {
+        copy_preserving_mtime(&index, &next_index)?;
+    }
+    let mut reset = git_cmd(workspace_dir)?;
+    reset
+        .env("GIT_INDEX_FILE", &next_index)
+        .args(["reset", "-q", tree, "--"]);
+    if let Some(selected) = paths {
+        reset
+            .args(&selected.working)
+            .args(&selected.removed_children);
+    } else {
+        reset.arg(".");
+    }
+    let out = reset.output()?;
+    if !out.status.success() {
+        return Err(git_failed("reset", &out.stderr));
+    }
+    copy_preserving_mtime(&next_index, &lock)?;
+    Ok(lock)
+}
+
+fn ensure_commit_ready(repo_root: &Path, git_dir: &Path) -> Result<(), WorktreeError> {
+    for marker in [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ] {
+        if git_dir.join(marker).try_exists()? {
+            return Err(WorktreeError::CommitInProgress);
+        }
+    }
+    if !git_output_bytes(repo_root, "ls-files", &["--unmerged", "-z"])?.is_empty() {
+        return Err(WorktreeError::CommitInProgress);
+    }
+    Ok(())
 }
 
 fn verify_pinned_branch_head(
@@ -2193,6 +3200,33 @@ fn append_diff_filter_args(
     }
 }
 
+// Hash full object IDs, modes and literal NUL-delimited paths independently of patch
+// truncation, binary rendering and rename heuristics. Both sides of a rename participate.
+fn diff_digest(
+    scope: RepoScope<'_>,
+    base_ref: &str,
+    head_ref: &str,
+    path_filter: Option<&BTreeSet<Vec<u8>>>,
+) -> Result<String, WorktreeError> {
+    let mut args: Vec<_> = [
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--ignore-submodules=dirty",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "-z",
+        base_ref,
+        head_ref,
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect();
+    append_diff_filter_args(&mut args, path_filter, scope.ws_prefix);
+    Ok(sha256_hex(&git_output_bytes_os(scope.root, "diff", &args)?))
+}
+
 fn build_diff_response(
     scope: RepoScope<'_>,
     base_ref: &str,
@@ -2256,16 +3290,10 @@ fn build_diff_response(
         .filter(|pf| path_in_workspace_bytes(&pf.raw_path, ws_prefix_bytes))
         .collect();
 
-    let mut hasher = Sha256::new();
     let mut patch_bytes_used: usize = 0;
     let mut truncated = false;
 
     for pf in &mut parsed_files {
-        hasher.update(pf.file.path.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(pf.file.insertions.to_le_bytes());
-        hasher.update(pf.file.deletions.to_le_bytes());
-
         if !include_patch || pf.file.status == DiffFileStatus::Binary {
             continue;
         }
@@ -2282,7 +3310,6 @@ fn build_diff_response(
             pf.raw_old_path.as_deref(),
         )?;
         pf.file.hunks = parse_hunks(&patch_raw);
-        hasher.update(patch_raw.as_bytes());
         append_bounded_patch(
             &mut pf.file,
             patch_raw,
@@ -2295,7 +3322,7 @@ fn build_diff_response(
     Ok(DiffResponse {
         base_ref: base_ref.to_owned(),
         head_ref: head_ref.to_owned(),
-        diff_sha256: HEXLOWER.encode(&hasher.finalize()),
+        diff_sha256: diff_digest(scope, base_ref, head_ref, path_filter)?,
         excluded_base_drift_files,
         files: parsed_files.into_iter().map(|pf| pf.file).collect(),
         truncated,
@@ -2362,29 +3389,99 @@ fn snapshot_working_tree(
     workspace_dir: &Path,
     head_sha: Option<&str>,
 ) -> Result<String, WorktreeError> {
+    snapshot_working_tree_with_staged(workspace_dir, head_sha, false)
+}
+
+fn snapshot_working_tree_with_staged(
+    workspace_dir: &Path,
+    head_sha: Option<&str>,
+    preserve_staged: bool,
+) -> Result<String, WorktreeError> {
+    let repo_root = ensure_git_repo_root(workspace_dir)?;
     let temp_dir = tempfile::tempdir()?;
     let temp_index = temp_dir.path().join("oap.index");
 
+    snapshot_paths(
+        workspace_dir,
+        &repo_root,
+        head_sha,
+        &temp_index,
+        None,
+        preserve_staged,
+    )
+}
+
+fn copy_preserving_mtime(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
+    let mut src_file = std::fs::File::open(src)?;
+    let mtime = src_file.metadata()?.modified()?;
+    let mut dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst)?;
+    std::io::copy(&mut src_file, &mut dst_file)?;
+    dst_file.set_times(std::fs::FileTimes::new().set_modified(mtime))?;
+    Ok(())
+}
+
+fn seed_candidate_index(
+    workspace_dir: &Path,
+    head_sha: Option<&str>,
+    temp_index: &Path,
+    object_dirs: Option<(&Path, &Path)>,
+    preserve_staged: bool,
+) -> Result<(), WorktreeError> {
+    if preserve_staged {
+        let raw_dir = git_output_bytes(workspace_dir, "rev-parse", &["--absolute-git-dir"])?;
+        let git_dir = bytes_to_path_buf(raw_dir.strip_suffix(b"\n").unwrap_or(&raw_dir));
+        let real_index = git_dir.join("index");
+        if real_index.try_exists()? {
+            copy_preserving_mtime(&real_index, temp_index)?;
+            return Ok(());
+        }
+    }
     if let Some(head) = head_sha {
-        let out = git_cmd(workspace_dir)?
-            .env("GIT_INDEX_FILE", &temp_index)
-            .args(["read-tree", head])
-            .output()?;
+        let mut cmd = git_cmd(workspace_dir)?;
+        cmd.env("GIT_INDEX_FILE", temp_index);
+        if let Some((temp_objects, real_objects_dir)) = object_dirs {
+            cmd.env("GIT_OBJECT_DIRECTORY", temp_objects)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", real_objects_dir);
+        }
+        let out = cmd.args(["read-tree", head]).output()?;
         if !out.status.success() {
             return Err(git_failed("read-tree", &out.stderr));
         }
     }
+    Ok(())
+}
 
-    let add_out = git_cmd(workspace_dir)?
-        .env("GIT_INDEX_FILE", &temp_index)
-        .args(["add", "-A", "--", "."])
-        .output()?;
-    if !add_out.status.success() {
-        return Err(git_failed("add", &add_out.stderr));
-    }
+fn snapshot_paths(
+    workspace_dir: &Path,
+    repo_root: &Path,
+    head_sha: Option<&str>,
+    temp_index: &Path,
+    paths: Option<&CommitPaths>,
+    preserve_staged: bool,
+) -> Result<String, WorktreeError> {
+    seed_candidate_index(
+        workspace_dir,
+        head_sha,
+        temp_index,
+        None,
+        preserve_staged && paths.is_none(),
+    )?;
+
+    stage_candidate_paths(
+        workspace_dir,
+        repo_root,
+        temp_index,
+        None,
+        paths,
+        preserve_staged,
+    )?;
 
     let tree_out = git_cmd(workspace_dir)?
-        .env("GIT_INDEX_FILE", &temp_index)
+        .env("GIT_INDEX_FILE", temp_index)
         .args(["write-tree"])
         .output()?;
     if !tree_out.status.success() {
@@ -2460,7 +3557,7 @@ fn detect_branch_base(workspace_dir: &Path, head_or_empty: &str) -> Result<Strin
             .output()?;
         if out.status.success() {
             let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !sha.is_empty() && sha != head_or_empty {
+            if !sha.is_empty() {
                 return Ok(sha);
             }
         }
@@ -2562,6 +3659,8 @@ fn git_base_cmd(dir: &Path) -> Command {
             "protocol.ext.allow=never",
             "-c",
             "core.quotePath=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
             "-c",
             "maintenance.auto=false",
             "-c",
@@ -2728,7 +3827,7 @@ fn gh_cmd(dir: Option<&Path>) -> Command {
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_GRAFT_FILE", "/dev/null")
         .env("GIT_SHALLOW_FILE", "/dev/null")
-        .env("GIT_CONFIG_COUNT", "9")
+        .env("GIT_CONFIG_COUNT", "10")
         .env("GIT_CONFIG_KEY_0", "core.hooksPath")
         .env("GIT_CONFIG_VALUE_0", "/dev/null")
         .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
@@ -2746,7 +3845,9 @@ fn gh_cmd(dir: Option<&Path>) -> Command {
         .env("GIT_CONFIG_KEY_7", "pack.useBitmaps")
         .env("GIT_CONFIG_VALUE_7", "false")
         .env("GIT_CONFIG_KEY_8", "advice.graftFileDeprecated")
-        .env("GIT_CONFIG_VALUE_8", "false");
+        .env("GIT_CONFIG_VALUE_8", "false")
+        .env("GIT_CONFIG_KEY_9", "diff.mnemonicPrefix")
+        .env("GIT_CONFIG_VALUE_9", "false");
     cmd
 }
 
@@ -2801,6 +3902,7 @@ fn git_nul_raw_paths(
 }
 
 struct DiffRawEntry {
+    status: String,
     dst_mode: String,
     dst_oid: String,
     raw_path: Vec<u8>,
@@ -2892,6 +3994,7 @@ fn parse_diff_raw_z(raw: &[u8]) -> Result<Vec<DiffRawEntry>, WorktreeError> {
             path.to_vec()
         };
         entries.push(DiffRawEntry {
+            status: status.to_owned(),
             dst_mode: dst_mode.to_owned(),
             dst_oid: dst_oid.to_owned(),
             raw_path,
@@ -2937,13 +4040,34 @@ fn ensure_no_parent_symlink_escape(
     Ok(())
 }
 
-fn is_tracked_or_staged_deletion(workspace_dir: &Path, rel: &str) -> Result<bool, WorktreeError> {
-    let in_index = git_cmd(workspace_dir)?
-        .args(["ls-files", "--error-unmatch", "--", rel])
-        .output()?;
-    if in_index.status.success() {
-        return Ok(true);
+fn real_index_entry_mode(workspace_dir: &Path, rel: &str) -> Result<Option<String>, WorktreeError> {
+    let raw = git_output_bytes(workspace_dir, "ls-files", &["--stage", "-z", "--", rel])?;
+    for record in raw.split(|&b| b == 0) {
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        if &record[tab + 1..] == rel.as_bytes()
+            && let Some(mode) = record[..tab].split(|&b| b == b' ').next()
+        {
+            return Ok(Some(String::from_utf8_lossy(mode).into_owned()));
+        }
     }
+    Ok(None)
+}
+
+fn is_in_real_index(workspace_dir: &Path, rel: &str) -> Result<bool, WorktreeError> {
+    Ok(real_index_entry_mode(workspace_dir, rel)?.is_some())
+}
+
+fn is_staged_file_deletion(
+    workspace_dir: &Path,
+    repo_root: &Path,
+    rel: &str,
+) -> Result<bool, WorktreeError> {
+    let expected = match workspace_rel_prefix(repo_root, workspace_dir) {
+        Some(prefix) => format!("{prefix}/{rel}"),
+        None => rel.to_owned(),
+    };
     let staged_del = git_output_bytes(
         workspace_dir,
         "diff",
@@ -2953,6 +4077,7 @@ fn is_tracked_or_staged_deletion(workspace_dir: &Path, rel: &str) -> Result<bool
             "--no-relative",
             "--ignore-submodules=dirty",
             "--cached",
+            "--no-renames",
             "--name-only",
             "--diff-filter=D",
             "-z",
@@ -2960,7 +4085,18 @@ fn is_tracked_or_staged_deletion(workspace_dir: &Path, rel: &str) -> Result<bool
             rel,
         ],
     )?;
-    Ok(!staged_del.is_empty())
+    Ok(staged_del
+        .split(|&b| b == 0)
+        .any(|entry| entry == expected.as_bytes()))
+}
+
+fn is_tracked_or_staged_deletion(
+    workspace_dir: &Path,
+    repo_root: &Path,
+    rel: &str,
+) -> Result<bool, WorktreeError> {
+    Ok(is_in_real_index(workspace_dir, rel)?
+        || is_staged_file_deletion(workspace_dir, repo_root, rel)?)
 }
 
 fn empty_tree_sha(repo_root: &Path) -> Result<String, WorktreeError> {
@@ -3206,6 +4342,9 @@ fn scan_directory_recursive(
         if child_meta.file_type().is_symlink() {
             scan_symlink_entry(ws_canon, &child_label, &child_path, scan)?;
         } else if child_meta.is_dir() {
+            if is_verified_linked_worktree_dir(&child_path) {
+                continue;
+            }
             scan_directory_recursive(ws_canon, &child_path, &child_label, scan)?;
         } else if child_meta.is_file() {
             let file = std::fs::File::open(&child_path)?;
@@ -3533,4 +4672,38 @@ fn parse_hunk_range(part: &str) -> (u32, u32) {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     HEXLOWER.encode(&Sha256::digest(bytes))
+}
+
+#[test]
+fn stale_writer_cannot_replace_a_newer_head() -> Result<(), WorktreeError> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let init = git_base_cmd(root).args(["init", "-q"]).output()?;
+    if !init.status.success() {
+        return Err(git_failed("init", &init.stderr));
+    }
+    let commit = |message: &str| {
+        std::fs::write(root.join("file"), message)?;
+        commit_local_changes(
+            root,
+            &CommitOptions {
+                message: message.to_owned(),
+                stage_all: true,
+                paths: Vec::new(),
+                expected_diff_sha256: None,
+                push: false,
+                allow_hooks: false,
+            },
+        )
+    };
+    let base = commit("base")?.commit_sha;
+    let winner = commit("winner")?.commit_sha;
+    for expected in [None, Some(base.as_str())] {
+        assert!(matches!(
+            advance_head(root, "stale writer", &base, expected),
+            Err(WorktreeError::DiffDrifted)
+        ));
+        assert_eq!(current_head(root)?.as_deref(), Some(winner.as_str()));
+    }
+    Ok(())
 }

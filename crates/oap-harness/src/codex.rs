@@ -285,8 +285,9 @@ fn map_codex_notification(turn_id: &TurnId, method: &str, params: &Value) -> Vec
         }
         "item/agentMessage/delta" => map_codex_delta(turn_id, params),
         "item/commandExecution/outputDelta" => map_codex_command_output(turn_id, params),
-        "item/started" => map_codex_item_started(turn_id, params),
-        "item/completed" => map_codex_item_completed(turn_id, params),
+        "item/started" | "item/completed" => {
+            map_codex_item(turn_id, &params["item"], method == "item/completed")
+        }
         "turn/completed" => map_codex_turn_completed(turn_id, params),
         _ => Vec::new(),
     }
@@ -333,52 +334,63 @@ fn map_codex_command_output(turn_id: &TurnId, params: &Value) -> Vec<HarnessEven
     }]
 }
 
-fn map_codex_item_started(turn_id: &TurnId, params: &Value) -> Vec<HarnessEvent> {
-    let item_id = params
-        .get("itemId")
-        .or_else(|| params.get("item").and_then(|i| i.get("id")))
-        .and_then(Value::as_str)
-        .map_or_else(|| format!("codex_item_{turn_id}"), ToOwned::to_owned);
-    let tool_name = params
-        .get("item")
-        .and_then(|i| i.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or("tool")
-        .to_owned();
-    vec![HarnessEvent::ToolCall {
-        turn_id: turn_id.clone(),
-        item_id,
-        summary: format!("Started {tool_name}"),
-        tool_name,
-        arguments_redacted: None,
-    }]
-}
-
-fn map_codex_item_completed(turn_id: &TurnId, params: &Value) -> Vec<HarnessEvent> {
-    let item_id = params
-        .get("itemId")
-        .or_else(|| params.get("item").and_then(|i| i.get("id")))
-        .and_then(Value::as_str)
-        .map_or_else(|| format!("codex_item_{turn_id}"), ToOwned::to_owned);
-    let tool_name = params
-        .get("item")
-        .and_then(|i| i.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or("tool")
-        .to_owned();
-    let status = match params.get("status").and_then(Value::as_str) {
-        Some("failed" | "error") => ToolStatus::Failed,
-        Some("blocked" | "declined") => ToolStatus::Blocked,
-        _ => ToolStatus::Succeeded,
+fn map_codex_item(turn_id: &TurnId, item: &Value, completed: bool) -> Vec<HarnessEvent> {
+    let (Some(kind), Some(id)) = (item["type"].as_str(), item["id"].as_str()) else {
+        return Vec::new();
     };
+    let tool_name = match kind {
+        "agentMessage" if completed => {
+            let Some(content) = item["text"].as_str().filter(|text| !text.is_empty()) else {
+                return Vec::new();
+            };
+            return vec![HarnessEvent::AssistantMessage {
+                turn_id: turn_id.clone(),
+                item_id: id.to_owned(),
+                content: content.to_owned(),
+            }];
+        }
+        "commandExecution" | "fileChange" | "webSearch" | "imageView" | "imageGeneration" => kind,
+        "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => {
+            item["tool"].as_str().unwrap_or(kind)
+        }
+        _ => return Vec::new(),
+    };
+    let command = item["command"].as_str();
+    if !completed {
+        return vec![HarnessEvent::ToolCall {
+            turn_id: turn_id.clone(),
+            item_id: id.to_owned(),
+            summary: command.unwrap_or(tool_name).to_owned(),
+            tool_name: tool_name.to_owned(),
+            arguments_redacted: crate::tools::argument_preview(item.get("arguments")),
+        }];
+    }
+    let failed = item["exitCode"].as_i64().is_some_and(|code| code != 0)
+        || item["success"].as_bool() == Some(false)
+        || item["result"]["isError"].as_bool() == Some(true)
+        || !item["error"].is_null();
+    let status = match item["status"].as_str() {
+        Some("blocked" | "declined" | "denied") => ToolStatus::Blocked,
+        Some("completed" | "succeeded" | "success") if !failed => ToolStatus::Succeeded,
+        None if !failed
+            && (item["success"].as_bool() == Some(true)
+                || matches!(kind, "webSearch" | "imageView")) =>
+        {
+            ToolStatus::Succeeded
+        }
+        _ => ToolStatus::Failed,
+    };
+    let output_preview = ["aggregatedOutput", "output", "result", "contentItems"]
+        .iter()
+        .find_map(|key| crate::tools::text_preview(&item[*key]));
     vec![HarnessEvent::ToolResult {
         turn_id: turn_id.clone(),
-        item_id,
-        summary: format!("Completed {tool_name}"),
-        tool_name,
+        item_id: id.to_owned(),
+        tool_name: tool_name.to_owned(),
         status,
-        output_preview: None,
-        duration_ms: 0,
+        summary: command.unwrap_or(tool_name).to_owned(),
+        output_preview,
+        duration_ms: item["durationMs"].as_u64().unwrap_or(0),
     }]
 }
 

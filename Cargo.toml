@@ -9,6 +9,7 @@ members = [
     "crates/oap-pty",
     "crates/oap-harness",
     "crates/oap-server",
+    "crates/oap-tui",
     "crates/oap-cli",
 ]
 
@@ -51,8 +52,11 @@ oap-protocol = { path = "crates/oap-protocol" }
 oap-pty = { path = "crates/oap-pty" }
 oap-server = { path = "crates/oap-server" }
 oap-store = { path = "crates/oap-store" }
+oap-tui = { path = "crates/oap-tui" }
 oap-worktree = { path = "crates/oap-worktree" }
+crossterm = { version = "0.29", features = ["event-stream"] }
 portable-pty = "0.9"
+ratatui = "0.30"
 regex = "1.13"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "modern_sqlite"] }
 serde = { version = "1.0.219", features = ["derive"] }
@@ -65,3 +69,4 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "ti
 tokio-tungstenite = "0.28"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ts-rs = "12.0"
+unicode-width = "0.2"

@@ -18,6 +18,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use crate::framing::LfLineReader;
+use crate::tools::{ToolCalls, argument_preview, text_preview};
 use crate::traits::{
     Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
     HarnessSessionConfig, SessionTurnState, TurnRequest, apply_canary_env,
@@ -125,12 +126,26 @@ pub fn parse_claude_ndjson_line(
     turn_id: &TurnId,
     line: &str,
 ) -> Result<Vec<HarnessEvent>, HarnessError> {
+    parse_claude_frame(turn_id, line, &mut 0)
+}
+
+fn parse_claude_frame(
+    turn_id: &TurnId,
+    line: &str,
+    message_index: &mut u64,
+) -> Result<Vec<HarnessEvent>, HarnessError> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
     let val: Value =
         serde_json::from_str(trimmed).map_err(|_| HarnessError::Protocol("invalid claude JSON"))?;
+    if val
+        .get("parent_tool_use_id")
+        .is_some_and(|id| !id.is_null())
+    {
+        return Ok(Vec::new());
+    }
     let event_type = val
         .get("type")
         .and_then(Value::as_str)
@@ -151,15 +166,19 @@ pub fn parse_claude_ndjson_line(
             }
             Ok(Vec::new())
         }
-        "stream_event" => Ok(parse_stream_event(turn_id, &val)),
-        "assistant" => Ok(parse_assistant_message(turn_id, &val)),
+        "stream_event" => Ok(parse_stream_event(turn_id, &val, *message_index)),
+        "assistant" => {
+            let events = parse_assistant_message(turn_id, &val, *message_index);
+            *message_index += 1;
+            Ok(events)
+        }
         "user" => Ok(parse_tool_results_in_user_frame(turn_id, &val)),
         "result" => Ok(vec![parse_result_frame(turn_id, &val)]),
         _ => Ok(Vec::new()),
     }
 }
 
-fn parse_stream_event(turn_id: &TurnId, val: &Value) -> Vec<HarnessEvent> {
+fn parse_stream_event(turn_id: &TurnId, val: &Value, message_index: u64) -> Vec<HarnessEvent> {
     let Some(ev) = val.get("event") else {
         return Vec::new();
     };
@@ -184,25 +203,17 @@ fn parse_stream_event(turn_id: &TurnId, val: &Value) -> Vec<HarnessEvent> {
     if text.is_empty() {
         return Vec::new();
     }
-    let item_id = ev.get("index").and_then(Value::as_u64).map_or_else(
-        || format!("claude_{turn_id}"),
-        |idx| format!("claude_{turn_id}_{idx}"),
-    );
-
     vec![HarnessEvent::AssistantDelta {
         turn_id: turn_id.clone(),
-        item_id,
+        item_id: format!("claude_{turn_id}_{message_index}"),
         channel,
         delta: text.to_owned(),
     }]
 }
 
-fn parse_assistant_message(turn_id: &TurnId, val: &Value) -> Vec<HarnessEvent> {
+fn parse_assistant_message(turn_id: &TurnId, val: &Value, message_index: u64) -> Vec<HarnessEvent> {
     let mut events = Vec::new();
-    let item_base = val
-        .get("uuid")
-        .and_then(Value::as_str)
-        .map_or_else(|| format!("claude_msg_{turn_id}"), ToOwned::to_owned);
+    let item_base = format!("claude_{turn_id}_{message_index}");
 
     let Some(blocks) = val
         .get("message")
@@ -237,7 +248,7 @@ fn parse_assistant_message(turn_id: &TurnId, val: &Value) -> Vec<HarnessEvent> {
                     item_id,
                     summary: format!("Invoke {tool_name}"),
                     tool_name,
-                    arguments_redacted: None,
+                    arguments_redacted: argument_preview(block.get("input")),
                 });
             }
             _ => {}
@@ -274,10 +285,7 @@ fn parse_tool_results_in_user_frame(turn_id: &TurnId, val: &Value) -> Vec<Harnes
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let preview = block
-                .get("content")
-                .and_then(Value::as_str)
-                .map(|s| s.chars().take(240).collect());
+            let preview = block.get("content").and_then(text_preview);
             events.push(HarnessEvent::ToolResult {
                 turn_id: turn_id.clone(),
                 item_id,
@@ -458,6 +466,9 @@ impl Harness for ClaudeHarness {
         let reader_tx = events_tx.clone();
         tokio::spawn(async move {
             let mut reader = LfLineReader::new(BufReader::new(stdout));
+            // Block indices restart in each reply, and frame UUIDs are not shared with deltas.
+            let mut message_index = 0;
+            let mut tools = ToolCalls::default();
             let read_err = loop {
                 match reader.next_line().await {
                     Ok(Some(line)) => {
@@ -468,8 +479,10 @@ impl Harness for ClaudeHarness {
                         let Some(turn_id) = turn_opt else {
                             continue;
                         };
-                        if let Ok(events) = parse_claude_ndjson_line(&turn_id, &line) {
-                            for ev in events {
+                        if let Ok(events) = parse_claude_frame(&turn_id, &line, &mut message_index)
+                        {
+                            for mut ev in events {
+                                tools.observe(&mut ev);
                                 if let HarnessEvent::TurnStarted {
                                     native_session_id: Some(ref sid),
                                     ..
