@@ -21,18 +21,22 @@ use crate::frames::{
     ServerFrame,
 };
 use crate::rpc::{
-    ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, GitCommitParams,
-    GitCommitResult, GitOpenPrParams, GitOpenPrResult, ProjectListParams, ProjectListResult,
+    ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, FindSessionParams,
+    FindSessionResult, ForeignSessionFormatWire, GitCommitParams, GitCommitResult, GitOpenPrParams,
+    GitOpenPrResult, GitRestackGroupParam, GitRestackParams, GitRestackResult,
+    GuidanceInspectParams, GuidanceInspectResult, ProjectListParams, ProjectListResult,
     ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
     PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary,
-    RpcMethod, SystemHealthParams, SystemHealthResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadExportFormat, ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadForkResult,
-    ThreadGetParams, ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult,
-    ThreadListParams, ThreadListResult, ThreadQueueParams, ThreadQueueResult,
-    ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadRevertParams,
-    ThreadRevertResult, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
-    ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams, ThreadSteerResult,
-    WorkspaceCreateParams, WorkspaceCreateResult,
+    ReadSessionParams, ReadSessionResult, RpcMethod, SessionContextEditItem,
+    SessionHandoffDraftParams, SessionHandoffDraftResult, SessionImportParams, SessionImportResult,
+    SessionRecordItem, SessionSearchHitItem, SessionTurnItem, SystemHealthParams,
+    SystemHealthResult, ThreadCreateParams, ThreadCreateResult, ThreadExportFormat,
+    ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadForkResult, ThreadGetParams,
+    ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult, ThreadListParams,
+    ThreadListResult, ThreadQueueParams, ThreadQueueResult, ThreadRetryCheckpointParams,
+    ThreadRetryCheckpointResult, ThreadRevertParams, ThreadRevertResult, ThreadSendDisposition,
+    ThreadSendParams, ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult,
+    ThreadSteerParams, ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult,
 };
 
 /// Canonical output filename inside the target generated directory.
@@ -118,6 +122,7 @@ fn push_domain_and_frame_decls(out: &mut String, cfg: &Config) {
     push_decl::<QueueOp>(out, cfg);
     push_decl::<ThreadSendDisposition>(out, cfg);
     push_decl::<ThreadExportFormat>(out, cfg);
+    push_decl::<ForeignSessionFormatWire>(out, cfg);
 
     // 3. Health & projection entities
     push_decl::<HealthResponse>(out, cfg);
@@ -194,6 +199,24 @@ fn push_rpc_decls(out: &mut String, cfg: &Config) {
     push_decl::<GitCommitResult>(out, cfg);
     push_decl::<GitOpenPrParams>(out, cfg);
     push_decl::<GitOpenPrResult>(out, cfg);
+    // 6b. 6 Phase 2 RPC parameter, DTO, and result types
+    push_decl::<FindSessionParams>(out, cfg);
+    push_decl::<SessionSearchHitItem>(out, cfg);
+    push_decl::<FindSessionResult>(out, cfg);
+    push_decl::<ReadSessionParams>(out, cfg);
+    push_decl::<SessionTurnItem>(out, cfg);
+    push_decl::<SessionRecordItem>(out, cfg);
+    push_decl::<SessionContextEditItem>(out, cfg);
+    push_decl::<ReadSessionResult>(out, cfg);
+    push_decl::<GuidanceInspectParams>(out, cfg);
+    push_decl::<GuidanceInspectResult>(out, cfg);
+    push_decl::<GitRestackGroupParam>(out, cfg);
+    push_decl::<GitRestackParams>(out, cfg);
+    push_decl::<GitRestackResult>(out, cfg);
+    push_decl::<SessionImportParams>(out, cfg);
+    push_decl::<SessionImportResult>(out, cfg);
+    push_decl::<SessionHandoffDraftParams>(out, cfg);
+    push_decl::<SessionHandoffDraftResult>(out, cfg);
 }
 
 /// Renders the complete, self-contained `protocol.ts` TypeScript contract from `ts-rs`.
@@ -237,6 +260,12 @@ pub fn render_typescript_bundle() -> String {
          \x20 \"diff.get\": { params: DiffGetParams; result: DiffGetResult };\n\
          \x20 \"git.commit\": { params: GitCommitParams; result: GitCommitResult };\n\
          \x20 \"git.open_pr\": { params: GitOpenPrParams; result: GitOpenPrResult };\n\
+         \x20 \"session.find\": { params: FindSessionParams; result: FindSessionResult };\n\
+         \x20 \"session.read\": { params: ReadSessionParams; result: ReadSessionResult };\n\
+         \x20 \"guidance.inspect\": { params: GuidanceInspectParams; result: GuidanceInspectResult };\n\
+         \x20 \"git.restack\": { params: GitRestackParams; result: GitRestackResult };\n\
+         \x20 \"session.import\": { params: SessionImportParams; result: SessionImportResult };\n\
+         \x20 \"session.handoff_draft\": { params: SessionHandoffDraftParams; result: SessionHandoffDraftResult };\n\
          }\n\n",
     );
 

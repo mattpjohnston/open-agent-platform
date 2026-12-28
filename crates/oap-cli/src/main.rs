@@ -1,7 +1,9 @@
-//! Single static `oap` CLI (`oap up`, `oap server`, `oap tui`, `oap export`, `oap pair`, `oap doctor`, `oap db`).
+//! Single static `oap` CLI (`oap up`, `oap server`, `oap tui`, `oap export`, `oap find`,
+//! `oap restack`, `oap import`, `oap pair`, `oap doctor`, `oap inspect`, `oap db`).
 
 mod export;
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -16,9 +18,12 @@ use oap_pair::{
 };
 use oap_server::state::{generate_prefixed_id, sha256_hex};
 use oap_server::{
-    OapServer, ServerConfig, check_sqlite_health, probe_installed_harnesses, rotate_db_epoch,
+    ForeignSessionFormat, ImportSessionRequest, OapServer, RestackGroup, RestackOptions,
+    ScanOutcome, SecretBackstop, ServerConfig, check_sqlite_health, find_repo_root,
+    import_session_into_store, probe_installed_harnesses, restack_commits, rotate_db_epoch,
     scan_untrusted_workspace_configs,
 };
+use oap_store::{CommitRequest, EventSink, FindSessionQuery, SqliteEventStore};
 use serde::Serialize;
 
 #[derive(Debug, Parser)]
@@ -48,8 +53,109 @@ enum Commands {
     Doctor(DoctorArgs),
     /// Inspect discovered `AGENTS.md` guidance, `SKILL.md` index, and `.mcp.json` policy.
     Inspect(InspectArgs),
+    /// Search durable session memory via FTS5 and structured filters.
+    Find(FindArgs),
+    /// Reorganize a linear commit range with host-verified byte-equal tree equality.
+    Restack(RestackArgs),
+    /// Import a foreign CLI JSONL session rollout as a secret-scrubbed thread record.
+    Import(ImportArgs),
     /// Database maintenance commands (epoch rotation after backup restore).
     Db(DbArgs),
+}
+
+#[derive(Debug, Args)]
+struct FindArgs {
+    /// Keyword query and optional `project:`, `repo:`, `commit:`, `pr:`, `after:` filters.
+    query: Option<String>,
+    /// SQLite WAL database path (defaults to XDG data dir).
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Filter by project ID or display name.
+    #[arg(long)]
+    project: Option<String>,
+    /// Filter by registered repository root basename.
+    #[arg(long)]
+    repo: Option<String>,
+    /// Filter by full or abbreviated Git commit SHA.
+    #[arg(long)]
+    commit: Option<String>,
+    /// Filter by pull request number.
+    #[arg(long)]
+    pr: Option<u32>,
+    /// Filter by lower-bound timestamp (Unix milliseconds or UTC `YYYY-MM-DD`).
+    #[arg(long)]
+    after: Option<String>,
+    /// Filter by exact repository-relative file path.
+    #[arg(long)]
+    file: Option<String>,
+    /// Maximum number of hits returned.
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct RestackArgs {
+    /// Workspace or repository path (defaults to current directory).
+    #[arg(long)]
+    path: Option<PathBuf>,
+    /// Base ref or commit SHA bounding the linear range `base_ref..HEAD`.
+    #[arg(long)]
+    base_ref: String,
+    /// Commit group spec formatted as `<message>=<sha1>,<sha2>` (repeat for each group).
+    #[arg(long = "group", required = true)]
+    groups: Vec<String>,
+    /// Optional expected `HEAD` commit SHA for compare-and-swap verification.
+    #[arg(long)]
+    expected_head: Option<String>,
+    /// Validate the restack plan read-only without advancing `HEAD`.
+    #[arg(long)]
+    dry_check: bool,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ImportFormatArg {
+    Auto,
+    Claude,
+    Codex,
+    Pi,
+}
+
+impl ImportFormatArg {
+    fn to_harness_format(self) -> Option<ForeignSessionFormat> {
+        match self {
+            Self::Auto => None,
+            Self::Claude => Some(ForeignSessionFormat::Claude),
+            Self::Codex => Some(ForeignSessionFormat::Codex),
+            Self::Pi => Some(ForeignSessionFormat::Pi),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct ImportArgs {
+    /// Path to a foreign CLI JSONL session rollout file.
+    file: PathBuf,
+    /// Rollout format (`auto`, `claude`, `codex`, or `pi`).
+    #[arg(long, value_enum, default_value_t = ImportFormatArg::Auto)]
+    format: ImportFormatArg,
+    /// SQLite WAL database path (defaults to XDG data dir).
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Target workspace ID (`ws_...`) or project directory path.
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Optional title override (scrubbed before persistence).
+    #[arg(long)]
+    title: Option<String>,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -347,6 +453,9 @@ async fn main() -> ExitCode {
         Commands::Pair(args) => run_pair(args),
         Commands::Doctor(args) => run_doctor(&args),
         Commands::Inspect(args) => run_inspect(&args),
+        Commands::Find(args) => run_find(&args),
+        Commands::Restack(args) => run_restack(&args),
+        Commands::Import(args) => run_import(&args),
         Commands::Db(args) => run_db(&args),
     };
 
@@ -937,23 +1046,6 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-fn find_repo_root(target: &std::path::Path) -> std::path::PathBuf {
-    let mut cursor = if target.is_file() {
-        target.parent().unwrap_or(target)
-    } else {
-        target
-    };
-    loop {
-        if cursor.join(".git").exists() {
-            return cursor.to_path_buf();
-        }
-        match cursor.parent() {
-            Some(parent) => cursor = parent,
-            None => return target.to_path_buf(),
-        }
-    }
-}
-
 fn run_inspect(args: &InspectArgs) -> Result<(), String> {
     let target = match &args.path {
         Some(p) => p.clone(),
@@ -999,8 +1091,445 @@ fn run_inspect(args: &InspectArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Maximum rollout file size read by `oap import` (`16 MiB`).
+const MAX_CLI_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn scrub_cli_text(backstop: &SecretBackstop, raw: &str) -> Result<String, String> {
+    match backstop.scan(raw, None) {
+        ScanOutcome::Clean => Ok(raw.to_owned()),
+        ScanOutcome::Redacted { scrubbed, .. } => Ok(scrubbed),
+        ScanOutcome::CanaryBlocked { .. } => {
+            Err("output blocked by canary security guard".to_owned())
+        }
+    }
+}
+
+fn run_find(args: &FindArgs) -> Result<(), String> {
+    let db_path = args
+        .db
+        .clone()
+        .or_else(default_db_path)
+        .ok_or_else(|| "unable to determine database path; pass --db <path>".to_owned())?;
+    if !db_path.is_file() {
+        return Err(format!(
+            "database file not found: {} (pass --db <path>)",
+            db_path.display()
+        ));
+    }
+
+    let mut query_text = args.query.clone().unwrap_or_default();
+    let after_ms = match args.after.as_deref() {
+        Some(raw) => {
+            if let Ok(ms) = raw.parse::<u64>() {
+                Some(ms)
+            } else {
+                if !query_text.is_empty() {
+                    query_text.push(' ');
+                }
+                query_text.push_str("after:");
+                query_text.push_str(raw);
+                None
+            }
+        }
+        None => None,
+    };
+
+    let store = SqliteEventStore::open_read_only(&db_path)
+        .map_err(|err| format!("failed to open database read-only: {err}"))?;
+    let hits = store
+        .find_session(&FindSessionQuery {
+            query: query_text,
+            project: args.project.clone(),
+            repo: args.repo.clone(),
+            commit: args.commit.clone(),
+            pr: args.pr,
+            after_ms,
+            file: args.file.clone(),
+            limit: Some(args.limit.min(500)),
+        })
+        .map_err(|err| err.to_string())?;
+
+    let backstop = SecretBackstop::new();
+    let mut scrubbed = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let title = scrub_cli_text(&backstop, &hit.title)?;
+        let snippet = scrub_cli_text(&backstop, &hit.snippet)?;
+        let mut matched_paths = Vec::with_capacity(hit.matched_paths.len());
+        for p in hit.matched_paths {
+            matched_paths.push(scrub_cli_text(&backstop, &p)?);
+        }
+        scrubbed.push(serde_json::json!({
+            "thread_id": hit.thread_id.as_str(),
+            "project_id": hit.project_id.as_str(),
+            "title": title,
+            "snippet": snippet,
+            "rank": hit.rank,
+            "matched_paths": matched_paths,
+            "latest_at_ms": hit.latest_at_ms,
+        }));
+    }
+
+    if args.json {
+        let payload = serde_json::json!({ "hits": scrubbed });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?
+        );
+    } else if scrubbed.is_empty() {
+        println!("No matching sessions.");
+    } else {
+        for hit in scrubbed {
+            println!(
+                "{}  {}  {}",
+                hit["thread_id"].as_str().unwrap_or(""),
+                hit["title"].as_str().unwrap_or(""),
+                hit["snippet"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_restack_group(spec: &str) -> Result<RestackGroup, String> {
+    let (raw_msg, raw_commits) = spec
+        .rsplit_once('=')
+        .ok_or_else(|| format!("invalid --group '{spec}': expected '<message>=<sha1>,<sha2>'"))?;
+    let message = raw_msg.trim();
+    if message.is_empty() {
+        return Err(format!(
+            "invalid --group '{spec}': message must not be empty"
+        ));
+    }
+    let commits: Vec<String> = raw_commits
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if commits.is_empty() {
+        return Err(format!(
+            "invalid --group '{spec}': provide at least one commit SHA"
+        ));
+    }
+    Ok(RestackGroup {
+        message: message.to_owned(),
+        commits,
+    })
+}
+
+fn run_git_checked(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .current_dir(repo_root)
+        .env_remove("OAP_AUTH_TOKEN")
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("git {} failed: {stderr}", args.join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn dry_check_restack(repo_root: &Path, opts: &RestackOptions) -> Result<serde_json::Value, String> {
+    let top = PathBuf::from(run_git_checked(
+        repo_root,
+        &["rev-parse", "--show-toplevel"],
+    )?);
+    let dirty = run_git_checked(
+        &top,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )?;
+    if !dirty.is_empty() {
+        return Err("worktree has uncommitted changes".to_owned());
+    }
+    let base_sha = run_git_checked(
+        &top,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{commit}}", opts.base_ref),
+        ],
+    )?;
+    let head_sha = run_git_checked(&top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    if let Some(ref exp) = opts.expected_head {
+        let exp_sha = run_git_checked(
+            &top,
+            &["rev-parse", "--verify", &format!("{exp}^{{commit}}")],
+        )?;
+        if exp_sha != head_sha {
+            return Err("HEAD does not match --expected-head".to_owned());
+        }
+    }
+    if base_sha == head_sha {
+        return Err("restack commit range base_ref..HEAD is empty".to_owned());
+    }
+    run_git_checked(&top, &["merge-base", "--is-ancestor", &base_sha, &head_sha])?;
+    let rev_list = run_git_checked(
+        &top,
+        &[
+            "rev-list",
+            "--reverse",
+            "--parents",
+            &format!("{base_sha}..{head_sha}"),
+        ],
+    )?;
+    let mut expected_parent = base_sha.as_str();
+    let mut range_commits = HashSet::new();
+    for line in rev_list.lines().filter(|l| !l.trim().is_empty()) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() != 2 || parts[1] != expected_parent {
+            return Err(
+                "restack requires a strictly linear commit range without merges".to_owned(),
+            );
+        }
+        range_commits.insert(parts[0].to_owned());
+        expected_parent = parts[0];
+    }
+    if expected_parent != head_sha {
+        return Err("restack commit range could not be verified as linear".to_owned());
+    }
+
+    let mut seen = HashSet::new();
+    for group in &opts.groups {
+        for raw_sha in &group.commits {
+            let full = run_git_checked(
+                &top,
+                &["rev-parse", "--verify", &format!("{raw_sha}^{{commit}}")],
+            )?;
+            if !range_commits.contains(&full) {
+                return Err(format!("commit {raw_sha} is outside base_ref..HEAD"));
+            }
+            if !seen.insert(full) {
+                return Err(format!("duplicate commit {raw_sha} in restack groups"));
+            }
+        }
+    }
+    if seen.len() != range_commits.len() {
+        return Err("restack groups must cover every commit in base_ref..HEAD".to_owned());
+    }
+    Ok(serde_json::json!({
+        "dry_check": true,
+        "ok": true,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "commit_count": range_commits.len(),
+        "group_count": opts.groups.len(),
+    }))
+}
+
+fn run_restack(args: &RestackArgs) -> Result<(), String> {
+    let target = match &args.path {
+        Some(p) => p.clone(),
+        None => std::env::current_dir().map_err(|err| format!("failed to read cwd: {err}"))?,
+    };
+    let mut groups = Vec::with_capacity(args.groups.len());
+    for spec in &args.groups {
+        groups.push(parse_restack_group(spec)?);
+    }
+    let opts = RestackOptions {
+        base_ref: args.base_ref.clone(),
+        expected_head: args.expected_head.clone(),
+        groups,
+    };
+
+    if args.dry_check {
+        let payload = dry_check_restack(&target, &opts)?;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?
+            );
+        } else {
+            println!(
+                "Restack dry-check ok: {} commits into {} groups (base={}, head={})",
+                payload["commit_count"],
+                payload["group_count"],
+                payload["base_sha"].as_str().unwrap_or(""),
+                payload["head_sha"].as_str().unwrap_or("")
+            );
+        }
+        return Ok(());
+    }
+
+    let result = restack_commits(&target, &opts).map_err(|err| err.to_string())?;
+    let payload = serde_json::json!({
+        "dry_check": false,
+        "base_sha": result.base_sha,
+        "original_head": result.original_head,
+        "new_head": result.new_head,
+        "tree_sha": result.tree_sha,
+        "new_commits": result.new_commits,
+    });
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?
+        );
+    } else {
+        println!(
+            "Restacked {} -> {} ({} commits, tree={})",
+            result.original_head,
+            result.new_head,
+            result.new_commits.len(),
+            result.tree_sha
+        );
+    }
+    Ok(())
+}
+
+fn resolve_or_register_import_workspace(
+    store: &mut SqliteEventStore,
+    workspace_arg: Option<&str>,
+    now_ms: u64,
+) -> Result<WorkspaceId, String> {
+    let snap = store
+        .load_snapshot()
+        .map_err(|err| format!("failed to load store snapshot: {err}"))?;
+    if let Some(raw) = workspace_arg {
+        if let Some(ws) = snap.workspaces.iter().find(|w| w.id.as_str() == raw) {
+            return Ok(ws.id.clone());
+        }
+        let candidate = Path::new(raw);
+        if candidate.is_dir() {
+            let canon = candidate
+                .canonicalize()
+                .unwrap_or_else(|_| candidate.to_path_buf());
+            let canon_str = canon.to_string_lossy().into_owned();
+            if let Some(ws) = snap.workspaces.iter().find(|w| {
+                let wp = Path::new(&w.path);
+                wp.canonicalize().unwrap_or_else(|_| wp.to_path_buf()) == canon
+            }) {
+                return Ok(ws.id.clone());
+            }
+            let cmd_id =
+                CommandId::new(generate_prefixed_id("cmd_impws").map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            let project_id =
+                ProjectId::new(generate_prefixed_id("proj").map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            let ws_id = WorkspaceId::new(generate_prefixed_id("ws").map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let domain_snap = store
+                .load_domain_snapshot()
+                .map_err(|err| format!("failed to load domain snapshot: {err}"))?;
+            let decision = oap_domain::Orchestrator::decide(
+                &domain_snap,
+                DomainCommand::RegisterProject {
+                    command_id: cmd_id,
+                    project_id,
+                    default_workspace_id: ws_id.clone(),
+                    root_path: canon_str.clone(),
+                    name: None,
+                    default_trust_mode: None,
+                    default_harness: Some(HarnessKind::Mock),
+                },
+                now_ms,
+            )
+            .map_err(|err| err.to_string())?;
+            let resolved_ws_id = match &decision.receipt {
+                oap_domain::DecisionReceipt::ProjectRegistered {
+                    default_workspace, ..
+                } => default_workspace.id.clone(),
+                _ => ws_id,
+            };
+            let response_json =
+                serde_json::to_string(&decision.receipt).map_err(|e| e.to_string())?;
+            store
+                .commit_decision(CommitRequest {
+                    decision,
+                    payload_sha256: sha256_hex(canon_str.as_bytes()),
+                    response_json,
+                    now_ms,
+                })
+                .map_err(|err| format!("failed to register workspace: {err}"))?;
+            return Ok(resolved_ws_id);
+        }
+        return Err(format!(
+            "workspace '{raw}' not found in database and is not an existing directory"
+        ));
+    }
+
+    snap.workspaces
+        .iter()
+        .find(|w| !w.archived)
+        .or_else(|| snap.workspaces.first())
+        .map(|w| w.id.clone())
+        .ok_or_else(|| "no workspace found in database; pass --workspace <id-or-dir>".to_owned())
+}
+
+fn run_import(args: &ImportArgs) -> Result<(), String> {
+    let meta = std::fs::metadata(&args.file)
+        .map_err(|err| format!("failed to stat {}: {err}", args.file.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "import path is not a regular file: {}",
+            args.file.display()
+        ));
+    }
+    if meta.len() > MAX_CLI_IMPORT_BYTES {
+        return Err(format!(
+            "import file size {} exceeds maximum of {MAX_CLI_IMPORT_BYTES} bytes",
+            meta.len()
+        ));
+    }
+    let raw_bytes = std::fs::read(&args.file)
+        .map_err(|err| format!("failed to read {}: {err}", args.file.display()))?;
+    let db_path = args
+        .db
+        .clone()
+        .or_else(default_db_path)
+        .ok_or_else(|| "unable to determine database path; pass --db <path>".to_owned())?;
+    let mut store = SqliteEventStore::open_exclusive(&db_path)
+        .map_err(|err| format!("failed to open database: {err}"))?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let workspace_id =
+        resolve_or_register_import_workspace(&mut store, args.workspace.as_deref(), now_ms)?;
+    let cmd_id = CommandId::new(generate_prefixed_id("cmd_imp").map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let payload_sha256 = sha256_hex(&raw_bytes);
+    let max_bytes = usize::try_from(MAX_CLI_IMPORT_BYTES).unwrap_or(16 * 1024 * 1024);
+
+    let outcome = import_session_into_store(
+        &mut store,
+        &SecretBackstop::new(),
+        &ImportSessionRequest {
+            command_id: cmd_id,
+            workspace_id,
+            format: args.format.to_harness_format(),
+            raw_bytes: &raw_bytes,
+            max_bytes,
+            title_override: args.title.as_deref(),
+            payload_sha256,
+            now_ms,
+        },
+    )
+    .map_err(|err| err.message)?;
+
+    let res = outcome.result;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res).map_err(|err| err.to_string())?
+        );
+    } else {
+        let status = if res.already_imported {
+            "already imported"
+        } else {
+            "imported"
+        };
+        println!(
+            "{status}: {} ({} messages, format={:?}, title={})",
+            res.thread.id, res.imported_message_count, res.source_format, res.thread.title
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 mod tests {
     use tempfile::TempDir;
 
@@ -1035,5 +1564,140 @@ mod tests {
         let other_debug = repo.path().join("other").join("debug");
         std::fs::create_dir_all(&other_debug).unwrap();
         assert_eq!(resolve_web_dist_from_exe(&other_debug.join("oap")), None);
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn parse_restack_group_accepts_message_with_colons_and_equals() {
+        let g = parse_restack_group("feat(a::b): set x=1=abc1234,def5678").unwrap();
+        assert_eq!(g.message, "feat(a::b): set x=1");
+        assert_eq!(g.commits, vec!["abc1234", "def5678"]);
+        assert!(parse_restack_group("missing_equals").is_err());
+        assert!(parse_restack_group("=abc1234").is_err());
+        assert!(parse_restack_group("msg=,,,").is_err());
+    }
+
+    #[test]
+    fn cli_import_find_and_restack_end_to_end() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "base"]);
+        let base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "commit a"]);
+        let c1 = git(&repo, &["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-m", "commit b"]);
+        let c2 = git(&repo, &["rev-parse", "HEAD"]);
+        let tree_before = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+
+        // Dry-check validates cleanly without moving HEAD.
+        let dry = dry_check_restack(
+            &repo,
+            &RestackOptions {
+                base_ref: base_sha.clone(),
+                expected_head: Some(c2.clone()),
+                groups: vec![RestackGroup {
+                    message: "squashed".to_owned(),
+                    commits: vec![c1.clone(), c2.clone()],
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(dry["ok"], true);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), c2);
+
+        // Execute restack via run_restack.
+        run_restack(&RestackArgs {
+            path: Some(repo.clone()),
+            base_ref: base_sha,
+            groups: vec![format!("squashed={c1},{c2}")],
+            expected_head: Some(c2),
+            dry_check: false,
+            json: true,
+        })
+        .unwrap();
+        assert_eq!(git(&repo, &["rev-parse", "HEAD^{tree}"]), tree_before);
+
+        // Import a Claude rollout containing a secret and find it safely.
+        let db = dir.path().join("oap.db");
+        let rollout = dir.path().join("session.jsonl");
+        let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+        let line1 = serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-cli-1",
+            "message": { "role": "user", "content": format!("Check needleword token {secret}") }
+        });
+        let line2 = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4",
+                "content": [{ "type": "tool_use", "name": "Write", "input": { "file_path": "src/main.rs" } }, { "type": "text", "text": "Done." }]
+            }
+        });
+        std::fs::write(&rollout, format!("{line1}\n{line2}\n")).unwrap();
+
+        run_import(&ImportArgs {
+            file: rollout,
+            format: ImportFormatArg::Auto,
+            db: Some(db.clone()),
+            workspace: Some(repo.to_string_lossy().into_owned()),
+            title: Some("CLI imported".to_owned()),
+            json: true,
+        })
+        .unwrap();
+
+        // Confirm raw secret never entered SQLite and search finds the imported thread.
+        let store = SqliteEventStore::open_read_only(&db).unwrap();
+        let hits = store
+            .find_session(&FindSessionQuery {
+                query: "needleword".to_owned(),
+                file: Some("src/main.rs".to_owned()),
+                ..FindSessionQuery::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].snippet.contains(secret));
+        let raw_db = std::fs::read(&db).unwrap();
+        assert!(!String::from_utf8_lossy(&raw_db).contains(secret));
+
+        run_find(&FindArgs {
+            query: Some("needleword".to_owned()),
+            db: Some(db),
+            project: None,
+            repo: None,
+            commit: None,
+            pr: None,
+            after: None,
+            file: Some("src/main.rs".to_owned()),
+            limit: 10,
+            json: true,
+        })
+        .unwrap();
     }
 }

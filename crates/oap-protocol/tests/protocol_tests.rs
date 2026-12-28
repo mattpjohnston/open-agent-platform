@@ -12,14 +12,16 @@ use oap_protocol::{
     ApprovalResolveParams, ApprovalResolveResult, ApprovalStatus, ClientFrame, CommandId,
     CommandOutputFrame, CommandOutputStream, ContextEditOp, DeliveryMode, DiffFile, DiffFileStatus,
     DiffGetParams, DiffGetResult, DiffHunkSummary, DiffScope, DomainEvent, EventEnvelope,
-    EventLogId, ExportBundleError, GitCommitParams, GitCommitResult, GitOpenPrParams,
-    GitOpenPrResult, HarnessCapabilities, HarnessKind, HealthResponse, HealthStatus,
+    EventLogId, ExportBundleError, FindSessionParams, ForeignSessionFormatWire, GitCommitParams,
+    GitCommitResult, GitOpenPrParams, GitOpenPrResult, GitRestackGroupParam, GitRestackParams,
+    GuidanceInspectParams, HarnessCapabilities, HarnessKind, HealthResponse, HealthStatus,
     InteractionMode, MessageRole, PROTOCOL_TS_FILENAME, Project, ProjectId, ProjectListParams,
     ProjectListResult, ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams,
     PtyAttachResult, PtyCloseParams, PtyCloseResult, PtyErrorOp, PtyId, PtyListParams,
     PtyListResult, PtyOpenParams, PtyOpenResult, PtyOutputFrame, PtySummary, QueueOp, QueuedTurn,
-    QueuedTurnState, RpcErrorCode, RpcMethod, ServerFrame, SystemHealthParams, SystemHealthResult,
-    Thread, ThreadCreateParams, ThreadCreateResult, ThreadExportFormat, ThreadExportParams,
+    QueuedTurnState, ReadSessionParams, RpcErrorCode, RpcMethod, ServerFrame,
+    SessionHandoffDraftParams, SessionImportParams, SystemHealthParams, SystemHealthResult, Thread,
+    ThreadCreateParams, ThreadCreateResult, ThreadExportFormat, ThreadExportParams,
     ThreadExportResult, ThreadForkParams, ThreadForkResult, ThreadGetParams, ThreadGetResult,
     ThreadId, ThreadInterruptParams, ThreadInterruptResult, ThreadListParams, ThreadListResult,
     ThreadQueueParams, ThreadQueueResult, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
@@ -525,17 +527,23 @@ fn all_22_domain_events_round_trip_with_exact_dot_namespaced_kind_tags() {
 
 #[test]
 fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
-    assert_eq!(RpcMethod::ALL.len(), 24);
-    assert_eq!(RpcMethod::MUTATING.len(), 16);
+    assert_eq!(RpcMethod::ALL.len(), 30);
+    assert_eq!(RpcMethod::MUTATING.len(), 18);
 
     let mutating_count = RpcMethod::ALL.iter().filter(|m| m.is_mutating()).count();
-    assert_eq!(mutating_count, 16);
+    assert_eq!(mutating_count, 18);
     assert!(RpcMethod::ThreadRetryCheckpoint.is_mutating());
     assert!(RpcMethod::ThreadFork.is_mutating());
     assert!(RpcMethod::ThreadRevert.is_mutating());
+    assert!(RpcMethod::GitRestack.is_mutating());
+    assert!(RpcMethod::SessionImport.is_mutating());
     assert!(!RpcMethod::ThreadExport.is_mutating());
     assert!(!RpcMethod::PtyAttach.is_mutating());
     assert!(!RpcMethod::PtyList.is_mutating());
+    assert!(!RpcMethod::SessionFind.is_mutating());
+    assert!(!RpcMethod::SessionRead.is_mutating());
+    assert!(!RpcMethod::GuidanceInspect.is_mutating());
+    assert!(!RpcMethod::SessionHandoffDraft.is_mutating());
 
     for method in RpcMethod::ALL {
         let val = serde_json::to_value(method).unwrap();
@@ -1140,6 +1148,25 @@ fn typescript_bundle_uses_number_not_bigint_and_detects_drift() {
         "export type PtyAttachResult =",
         "export type PtyListParams =",
         "export type PtyListResult =",
+        "\"session.find\"",
+        "\"session.read\"",
+        "\"guidance.inspect\"",
+        "\"git.restack\"",
+        "\"session.import\"",
+        "\"session.handoff_draft\"",
+        "export type FindSessionParams =",
+        "export type FindSessionResult =",
+        "export type ReadSessionParams =",
+        "export type ReadSessionResult =",
+        "export type GuidanceInspectParams =",
+        "export type GuidanceInspectResult =",
+        "export type GitRestackParams =",
+        "export type GitRestackResult =",
+        "export type ForeignSessionFormatWire =",
+        "export type SessionImportParams =",
+        "export type SessionImportResult =",
+        "export type SessionHandoffDraftParams =",
+        "export type SessionHandoffDraftResult =",
     ] {
         assert!(ts.contains(symbol), "missing expected TS symbol: {symbol}");
     }
@@ -1163,4 +1190,107 @@ fn typescript_bundle_uses_number_not_bigint_and_detects_drift() {
 
     let drift_err = export_typescript(tmp.path(), true).unwrap_err();
     assert!(matches!(drift_err, ExportBundleError::DriftDetected { .. }));
+}
+
+#[test]
+fn phase2_rpc_payloads_round_trip_cleanly() {
+    let cmd_id = CommandId::new("cmd_p2_rt").unwrap();
+    let ws_id = WorkspaceId::new("ws_p2_rt").unwrap();
+    let thr_id = ThreadId::new("thr_p2_rt").unwrap();
+
+    // Mutating Phase 2 RPCs require command_id.
+    assert!(
+        serde_json::from_value::<GitRestackParams>(json!({
+            "workspace_id": "ws_1",
+            "base_ref": "main",
+            "groups": [{ "message": "g1", "commits": ["abcdef1"] }]
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<SessionImportParams>(json!({
+            "workspace_id": "ws_1",
+            "raw_jsonl": "{}"
+        }))
+        .is_err()
+    );
+
+    let find = FindSessionParams {
+        query: "oauth".to_owned(),
+        project: Some("proj_1".to_owned()),
+        repo: None,
+        commit: None,
+        pr: Some(42),
+        after_ms: Some(1_700_000_000_000),
+        file: Some("src/lib.rs".to_owned()),
+        limit: Some(10),
+    };
+    assert_eq!(
+        serde_json::from_value::<FindSessionParams>(serde_json::to_value(&find).unwrap()).unwrap(),
+        find
+    );
+
+    let read = ReadSessionParams {
+        thread_id: thr_id.clone(),
+        branch_id: Some("main".to_owned()),
+    };
+    assert_eq!(
+        serde_json::from_value::<ReadSessionParams>(serde_json::to_value(&read).unwrap()).unwrap(),
+        read
+    );
+
+    let inspect = GuidanceInspectParams {
+        workspace_id: Some(ws_id.clone()),
+        path: Some("crates/oap-server".to_owned()),
+    };
+    assert_eq!(
+        serde_json::from_value::<GuidanceInspectParams>(serde_json::to_value(&inspect).unwrap())
+            .unwrap(),
+        inspect
+    );
+
+    let restack = GitRestackParams {
+        command_id: cmd_id.clone(),
+        workspace_id: ws_id.clone(),
+        thread_id: Some(thr_id.clone()),
+        base_ref: "main".to_owned(),
+        expected_head: Some("0123456789abcdef".to_owned()),
+        groups: vec![GitRestackGroupParam {
+            message: "group 1".to_owned(),
+            commits: vec!["0123456".to_owned()],
+        }],
+    };
+    assert_eq!(
+        serde_json::from_value::<GitRestackParams>(serde_json::to_value(&restack).unwrap())
+            .unwrap(),
+        restack
+    );
+
+    let import = SessionImportParams {
+        command_id: cmd_id,
+        workspace_id: ws_id,
+        format: Some(ForeignSessionFormatWire::Claude),
+        raw_jsonl: "{\"type\":\"user\"}\n".to_owned(),
+        title: Some("Imported".to_owned()),
+    };
+    assert_eq!(
+        serde_json::from_value::<SessionImportParams>(serde_json::to_value(&import).unwrap())
+            .unwrap(),
+        import
+    );
+
+    let draft = SessionHandoffDraftParams {
+        thread_id: thr_id,
+        goal: "Ship Phase 2".to_owned(),
+        target_harness: HarnessKind::Codex,
+        target_model: None,
+        relevant_files: Some(vec!["crates/oap-server/src/rpc.rs".to_owned()]),
+        branch_id: None,
+        max_tokens: Some(8_000),
+    };
+    assert_eq!(
+        serde_json::from_value::<SessionHandoffDraftParams>(serde_json::to_value(&draft).unwrap())
+            .unwrap(),
+        draft
+    );
 }

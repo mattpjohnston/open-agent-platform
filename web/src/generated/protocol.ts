@@ -78,6 +78,8 @@ export type ThreadSendDisposition = "started" | "steered" | "queued";
 
 export type ThreadExportFormat = "markdown" | "json";
 
+export type ForeignSessionFormatWire = "claude" | "codex" | "pi";
+
 export type HealthResponse = { 
 /**
  * Server readiness state.
@@ -931,7 +933,7 @@ stream: CommandOutputStream,
  */
 data: string, };
 
-export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr";
+export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr" | "session.find" | "session.read" | "guidance.inspect" | "git.restack" | "session.import" | "session.handoff_draft";
 
 export type ClientFrame = { "type": "rpc", 
 /**
@@ -2035,6 +2037,445 @@ pr_url: string,
  */
 draft: boolean, };
 
+export type FindSessionParams = { 
+/**
+ * Literal keywords and optional `project:`, `repo:`, `commit:`, `pr:`, `after:`, `--file` filters.
+ */
+query: string, 
+/**
+ * Optional project ID or display name filter.
+ */
+project?: string, 
+/**
+ * Optional basename filter for the registered project root.
+ */
+repo?: string, 
+/**
+ * Optional full or abbreviated Git commit SHA filter.
+ */
+commit?: string, 
+/**
+ * Optional pull request number filter.
+ */
+pr?: number, 
+/**
+ * Optional lower bound timestamp in Unix milliseconds.
+ */
+after_ms?: number, 
+/**
+ * Optional exact repository-relative file path filter.
+ */
+file?: string, 
+/**
+ * Optional maximum number of hits returned (server caps at 200).
+ */
+limit?: number, };
+
+export type SessionSearchHitItem = { 
+/**
+ * Matching thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Owning project identifier.
+ */
+project_id: ProjectId, 
+/**
+ * Secret-scrubbed thread title.
+ */
+title: string, 
+/**
+ * Secret-scrubbed FTS5 match snippet or fallback label.
+ */
+snippet: string, 
+/**
+ * FTS5 BM25 rank (lower is better; filter-only hits have rank `0.0`).
+ */
+rank: number, 
+/**
+ * Matched repository-relative file paths.
+ */
+matched_paths: Array<string>, 
+/**
+ * Latest relevant timestamp in Unix milliseconds.
+ */
+latest_at_ms: number, };
+
+export type FindSessionResult = { 
+/**
+ * Secret-scrubbed search hits ordered by BM25 rank and recency.
+ */
+hits: Array<SessionSearchHitItem>, };
+
+export type ReadSessionParams = { 
+/**
+ * Target thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Optional branch identifier scoping append-only context edits.
+ */
+branch_id?: string, };
+
+export type SessionTurnItem = { 
+/**
+ * Turn identifier.
+ */
+id: TurnId, 
+/**
+ * Owning thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Secret-scrubbed user prompt that started the turn.
+ */
+prompt: string, 
+/**
+ * Delivery mode used to start the turn.
+ */
+delivery_mode: DeliveryMode, 
+/**
+ * Interaction mode active at turn start.
+ */
+interaction_mode: InteractionMode, 
+/**
+ * Harness executing the turn.
+ */
+harness: HarnessKind, 
+/**
+ * Optional model identifier.
+ */
+model?: string, 
+/**
+ * Lifecycle status (`running`, `awaiting_checkpoint`, `checkpoint_failed`, `succeeded`, etc.).
+ */
+status: string, 
+/**
+ * Whether completion stayed quiet.
+ */
+quiet: boolean, 
+/**
+ * Optional secret-scrubbed completion summary.
+ */
+summary?: string, 
+/**
+ * Optional structured error code on failure.
+ */
+error_code?: RpcErrorCode, 
+/**
+ * Start timestamp in Unix milliseconds.
+ */
+started_at_ms: number, 
+/**
+ * Completion timestamp in Unix milliseconds.
+ */
+completed_at_ms?: number, 
+/**
+ * Duration in milliseconds.
+ */
+duration_ms?: number, 
+/**
+ * Persisted Git start ref, if captured.
+ */
+start_ref?: string, 
+/**
+ * Hidden checkpoint Git ref, if captured.
+ */
+checkpoint_git_ref?: string, 
+/**
+ * SHA-256 digest of captured turn diff, if captured.
+ */
+checkpoint_diff_sha256?: string, 
+/**
+ * Secret-scrubbed checkpoint failure summary, if any.
+ */
+checkpoint_error?: string, };
+
+export type SessionRecordItem = { 
+/**
+ * Monotonic event sequence number.
+ */
+seq: number, 
+/**
+ * Secret-scrubbed original domain event.
+ */
+event: DomainEvent, 
+/**
+ * Edit identifier superseding this item on the requested branch, if any.
+ */
+superseded_by_edit_id?: string, };
+
+export type SessionContextEditItem = { 
+/**
+ * Unique edit identifier.
+ */
+edit_id: string, 
+/**
+ * Owning thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Optional branch scope.
+ */
+branch_id?: string, 
+/**
+ * Target transcript item identifier.
+ */
+target_item_id: string, 
+/**
+ * Edit operation (`omit` or `replace`).
+ */
+op: ContextEditOp, 
+/**
+ * Secret-scrubbed replacement text when `op == replace`.
+ */
+replacement_text?: string, 
+/**
+ * Creation timestamp in Unix milliseconds.
+ */
+created_at_ms: number, };
+
+export type ReadSessionResult = { 
+/**
+ * Read thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Ordered secret-scrubbed turns.
+ */
+turns: Array<SessionTurnItem>, 
+/**
+ * Ordered secret-scrubbed transcript records.
+ */
+records: Array<SessionRecordItem>, 
+/**
+ * Append-only secret-scrubbed context edits.
+ */
+context_edits: Array<SessionContextEditItem>, };
+
+export type GuidanceInspectParams = { 
+/**
+ * Optional registered workspace identifier to inspect.
+ */
+workspace_id?: WorkspaceId, 
+/**
+ * Optional directory or subdirectory path to inspect (validated against `workspace_id` or
+ * an enclosing Git repository root).
+ */
+path?: string, };
+
+export type GuidanceInspectResult = { 
+/**
+ * Discovered repository root directory path.
+ */
+repo_root: string, 
+/**
+ * Target directory inspected (equal to or nested beneath `repo_root`).
+ */
+target_path: string, 
+/**
+ * Serialized `oap_guidance::GuidanceInspection` JSON payload.
+ */
+inspection: Record<string, unknown>, };
+
+export type GitRestackGroupParam = { 
+/**
+ * Commit message for the reorganized commit created from this group.
+ */
+message: string, 
+/**
+ * Full or abbreviated commit SHAs from `base_ref..HEAD` folded into this group, in order.
+ */
+commits: Array<string>, };
+
+export type GitRestackParams = { 
+/**
+ * Durable client idempotency key.
+ */
+command_id: CommandId, 
+/**
+ * Target workspace identifier.
+ */
+workspace_id: WorkspaceId, 
+/**
+ * Optional associated thread identifier for security event attribution.
+ */
+thread_id?: ThreadId, 
+/**
+ * Base Git ref or commit SHA bounding the linear range `base_ref..HEAD`.
+ */
+base_ref: string, 
+/**
+ * Optional expected `HEAD` commit SHA for compare-and-swap verification.
+ */
+expected_head?: string, 
+/**
+ * Disjoint ordered partition covering every commit in `base_ref..HEAD`.
+ */
+groups: Array<GitRestackGroupParam>, };
+
+export type GitRestackResult = { 
+/**
+ * Workspace identifier.
+ */
+workspace_id: WorkspaceId, 
+/**
+ * Resolved base commit SHA.
+ */
+base_sha: string, 
+/**
+ * Original `HEAD` commit SHA before restack.
+ */
+original_head: string, 
+/**
+ * New `HEAD` commit SHA after restack.
+ */
+new_head: string, 
+/**
+ * Verified tree SHA (byte-for-byte identical before and after restack).
+ */
+tree_sha: string, 
+/**
+ * Newly created commit SHAs in group order.
+ */
+new_commits: Array<string>, };
+
+export type SessionImportParams = { 
+/**
+ * Durable client idempotency key.
+ */
+command_id: CommandId, 
+/**
+ * Workspace that will own the imported thread record.
+ */
+workspace_id: WorkspaceId, 
+/**
+ * Explicit rollout format; auto-detected when omitted.
+ */
+format?: ForeignSessionFormatWire, 
+/**
+ * Raw LF-delimited JSONL rollout bytes encoded as UTF-8 (bounded server-side).
+ */
+raw_jsonl: string, 
+/**
+ * Optional title override (scrubbed before persistence).
+ */
+title?: string, };
+
+export type SessionImportResult = { 
+/**
+ * Persisted (or deduplicated existing) thread projection.
+ */
+thread: Thread, 
+/**
+ * Deterministic SHA-256 content-hash deduplication identifier.
+ */
+dedup_id: string, 
+/**
+ * Detected or explicit source rollout format.
+ */
+source_format: ForeignSessionFormatWire, 
+/**
+ * Optional source native session identifier.
+ */
+source_session_id?: string, 
+/**
+ * Number of imported messages persisted in the thread.
+ */
+imported_message_count: number, 
+/**
+ * Sorted deduplicated workspace file paths recorded from the rollout.
+ */
+touched_files: Array<string>, 
+/**
+ * True when an identical import already existed in the target workspace.
+ */
+already_imported: boolean, };
+
+export type SessionHandoffDraftParams = { 
+/**
+ * Source thread identifier to draft a handoff from.
+ */
+thread_id: ThreadId, 
+/**
+ * Operator's new goal text (verbatim; never truncated).
+ */
+goal: string, 
+/**
+ * Target harness backend for the follow-up thread.
+ */
+target_harness: HarnessKind, 
+/**
+ * Optional target model identifier.
+ */
+target_model?: string, 
+/**
+ * Optional relevant workspace-relative file paths carried into the draft.
+ */
+relevant_files?: Array<string>, 
+/**
+ * Optional branch identifier scoping append-only context edits.
+ */
+branch_id?: string, 
+/**
+ * Optional token budget override (defaults to `16_000`).
+ */
+max_tokens?: number, };
+
+export type SessionHandoffDraftResult = { 
+/**
+ * Source thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Fixed system instruction for an optional synthesizer model.
+ */
+system_instruction: string, 
+/**
+ * Secret-scrubbed editable draft prompt containing verbatim `goal`.
+ */
+prompt: string, 
+/**
+ * Included relevant workspace-relative file paths.
+ */
+relevant_files: Array<string>, 
+/**
+ * Target harness backend.
+ */
+target_harness: HarnessKind, 
+/**
+ * Optional target model identifier.
+ */
+target_model?: string, 
+/**
+ * Trust boundary inherited from the source thread.
+ */
+target_trust_mode: TrustMode, 
+/**
+ * Effective token budget applied.
+ */
+token_budget: number, 
+/**
+ * Estimated total tokens (`ceil(bytes / 4)`).
+ */
+estimated_tokens: number, 
+/**
+ * Number of source messages included.
+ */
+included_messages: number, 
+/**
+ * Number of older source messages dropped to fit the budget.
+ */
+omitted_messages: number, 
+/**
+ * True if any message or file entry was omitted or trimmed.
+ */
+context_truncated: boolean, 
+/**
+ * True if `goal` + fixed framing alone exceeded `token_budget`.
+ */
+goal_exceeds_budget: boolean, };
+
 export interface RpcMethodMap {
   "system.health": { params: SystemHealthParams; result: SystemHealthResult };
   "project.register": { params: ProjectRegisterParams; result: ProjectRegisterResult };
@@ -2060,6 +2501,12 @@ export interface RpcMethodMap {
   "diff.get": { params: DiffGetParams; result: DiffGetResult };
   "git.commit": { params: GitCommitParams; result: GitCommitResult };
   "git.open_pr": { params: GitOpenPrParams; result: GitOpenPrResult };
+  "session.find": { params: FindSessionParams; result: FindSessionResult };
+  "session.read": { params: ReadSessionParams; result: ReadSessionResult };
+  "guidance.inspect": { params: GuidanceInspectParams; result: GuidanceInspectResult };
+  "git.restack": { params: GitRestackParams; result: GitRestackResult };
+  "session.import": { params: SessionImportParams; result: SessionImportResult };
+  "session.handoff_draft": { params: SessionHandoffDraftParams; result: SessionHandoffDraftResult };
 }
 
 export const MUTATING_RPC_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
@@ -2079,4 +2526,6 @@ export const MUTATING_RPC_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "pty.close",
   "git.commit",
   "git.open_pr",
+  "git.restack",
+  "session.import",
 ]);

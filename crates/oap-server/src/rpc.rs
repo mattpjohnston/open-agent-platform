@@ -1,42 +1,56 @@
-//! Dispatcher for all 24 Phase 1 RPC methods backed by durable `SQLite` receipts/reservations,
-//! `Orchestrator::decide`, `oap-worktree`, `oap-harness` untrusted-config scanning, and `oap-pty`.
+//! Dispatcher for all 30 RPC methods (24 Phase 1 + 6 Phase 2) backed by durable `SQLite`
+//! receipts/reservations, `Orchestrator::decide`, `oap-guidance`, `oap-worktree`, `oap-harness`,
+//! and `oap-pty`.
 
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use oap_domain::{
-    CommandId, Decision, DecisionReceipt, DeliveryMode, DiffScope, DomainCommand, DomainEvent,
-    PriorityClass, ProjectId, PromptDisposition, PtyId, RpcErrorCode, ThreadId, TurnId,
-    WorkspaceId, WorkspaceKind,
+    ActivityVerbosity, CommandId, ContextEditOp, Decision, DecisionReceipt, DeliveryMode,
+    DiffScope, DomainCommand, DomainEvent, InteractionMode, MessageRole, PriorityClass, ProjectId,
+    PromptDisposition, PtyId, RpcErrorCode, Thread, ThreadId, ThreadStatus, TurnCompletionStatus,
+    TurnDeltaChannel, TurnId, WorkspaceId, WorkspaceKind,
 };
-use oap_harness::scan_untrusted_workspace_configs;
+use oap_guidance::{
+    DiscoveryConfig, GuidanceBundle, GuidanceSessionTracker, SkillDiscoveryConfig, SkillIndex,
+    build_inspection, check_repo_mcp_json_policy,
+};
+use oap_harness::{
+    ForeignSessionFormat, HandoffRequest, ImportedMessage, detect_foreign_session_format,
+    import_foreign_session, scan_untrusted_workspace_configs,
+};
 use oap_protocol::{
-    ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, GitCommitParams,
-    GitCommitResult, GitOpenPrParams, GitOpenPrResult, HealthStatus, ProjectListResult,
-    ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
-    PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary,
-    RpcMethod, SystemHealthResult, ThreadCreateParams, ThreadCreateResult, ThreadExportParams,
-    ThreadForkParams, ThreadForkResult, ThreadGetParams, ThreadGetResult, ThreadInterruptParams,
-    ThreadInterruptResult, ThreadListParams, ThreadListResult, ThreadQueueParams,
-    ThreadQueueResult, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
-    ThreadRevertParams, ThreadRevertResult, ThreadSendDisposition, ThreadSendParams,
-    ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams,
-    ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult,
+    ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, FindSessionParams,
+    FindSessionResult, ForeignSessionFormatWire, GitCommitParams, GitCommitResult, GitOpenPrParams,
+    GitOpenPrResult, GitRestackParams, GitRestackResult, GuidanceInspectParams,
+    GuidanceInspectResult, HealthStatus, ProjectListResult, ProjectRegisterParams,
+    ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams, PtyCloseResult,
+    PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary, ReadSessionParams,
+    ReadSessionResult, RpcMethod, SessionContextEditItem, SessionHandoffDraftParams,
+    SessionHandoffDraftResult, SessionImportParams, SessionImportResult, SessionRecordItem,
+    SessionSearchHitItem, SessionTurnItem, SystemHealthResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadExportParams, ThreadForkParams, ThreadForkResult, ThreadGetParams,
+    ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult, ThreadListParams,
+    ThreadListResult, ThreadQueueParams, ThreadQueueResult, ThreadRetryCheckpointParams,
+    ThreadRetryCheckpointResult, ThreadRevertParams, ThreadRevertResult, ThreadSendDisposition,
+    ThreadSendParams, ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult,
+    ThreadSteerParams, ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult,
 };
 use oap_pty::{PtyAttachInfo, PtyOpenRequest, PtyOutputEvent};
 use oap_store::{
-    CommandReceiptStatus, CommandReservationOutcome, CommitRequest, EventSink, StoreError,
-    ThreadEventCursor,
+    CommandReceiptStatus, CommandReservationOutcome, CommitRequest, EventSink, FindSessionQuery,
+    ReadSessionRequest, SqliteEventStore, StoreError, ThreadEventCursor,
 };
 use oap_worktree::git::{
     prepare_checkpoint_restore, release_revert_tree, rollback_checkpoint_restore,
 };
 use oap_worktree::{
     CommitOptions, DEFAULT_MAX_PATCH_BYTES, DiffOptions, GitWorktreeRuntime, LocalDirRuntime,
-    OpenPrOptions, OpenPrResult, WorkspaceRuntime, WorkspaceSpec, WorktreeError,
-    checkpoint_ref_name, commit_local_changes, current_branch, current_head, extract_diff,
-    open_pull_request, push_commit_sha, rollback_worktree, scan_outgoing_push_bytes,
-    scan_workspace_candidate_bytes,
+    OpenPrOptions, OpenPrResult, RestackGroup, RestackOptions, WorkspaceRuntime, WorkspaceSpec,
+    WorktreeError, checkpoint_ref_name, commit_local_changes, current_branch, current_head,
+    extract_diff, open_pull_request, push_commit_sha, restack_commits, rollback_worktree,
+    scan_outgoing_push_bytes, scan_workspace_candidate_bytes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -44,8 +58,10 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::export::{ExportThreadError, export_thread_scrubbed};
-use crate::security::ScanOutcome;
-use crate::state::{AppState, CommandDispatchError, generate_prefixed_id, hash_rpc_payload};
+use crate::security::{ScanOutcome, SecretBackstop};
+use crate::state::{
+    AppState, CommandDispatchError, generate_prefixed_id, hash_rpc_payload, sha256_hex,
+};
 
 /// Value-free RPC failure returned as `ServerFrame::RpcError`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,7 +106,7 @@ impl From<CommandDispatchError> for RpcCallError {
     }
 }
 
-/// Dispatches any of the 24 Phase 1 RPC methods for a WebSocket client.
+/// Dispatches any of the 30 RPC methods (24 Phase 1 + 6 Phase 2) for a WebSocket client.
 pub async fn dispatch_rpc(
     state: &Arc<AppState>,
     client_id: u64,
@@ -122,6 +138,12 @@ pub async fn dispatch_rpc(
         RpcMethod::DiffGet => handle_diff_get(state, params).await,
         RpcMethod::GitCommit => handle_git_commit(state, params).await,
         RpcMethod::GitOpenPr => handle_git_open_pr(state, params).await,
+        RpcMethod::SessionFind => handle_session_find(state, params),
+        RpcMethod::SessionRead => handle_session_read(state, params),
+        RpcMethod::GuidanceInspect => handle_guidance_inspect(state, params).await,
+        RpcMethod::GitRestack => handle_git_restack(state, params).await,
+        RpcMethod::SessionImport => handle_session_import(state, params),
+        RpcMethod::SessionHandoffDraft => handle_session_handoff_draft(state, params),
     }
 }
 
@@ -2644,4 +2666,1274 @@ fn new_turn_id() -> Result<TurnId, RpcCallError> {
         .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "id generation failed"))?;
     TurnId::new(raw)
         .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "invalid generated id"))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 RPCs: session.find, session.read, guidance.inspect, git.restack,
+// session.import, session.handoff_draft
+// ---------------------------------------------------------------------------
+
+/// Maximum inbound JSONL rollout byte size accepted by `session.import` (`512 KiB`).
+pub const MAX_SESSION_IMPORT_BYTES: usize = 512 * 1024;
+
+/// Maximum number of hits returned by `session.find`.
+const MAX_SESSION_FIND_LIMIT: usize = 200;
+
+/// Default number of hits returned by `session.find` when `limit` is omitted.
+const DEFAULT_SESSION_FIND_LIMIT: usize = 50;
+
+/// Shared input for persisting a foreign JSONL session rollout via RPC or `oap import`.
+#[derive(Debug, Clone)]
+pub struct ImportSessionRequest<'a> {
+    /// Durable idempotency key (`CommandId`).
+    pub command_id: CommandId,
+    /// Target workspace owning the imported thread record.
+    pub workspace_id: WorkspaceId,
+    /// Optional explicit rollout format; auto-detected when `None`.
+    pub format: Option<ForeignSessionFormat>,
+    /// Raw UTF-8 LF-delimited JSONL rollout bytes.
+    pub raw_bytes: &'a [u8],
+    /// Maximum allowed input size in bytes.
+    pub max_bytes: usize,
+    /// Optional scrubbed title override.
+    pub title_override: Option<&'a str>,
+    /// Payload SHA-256 hex digest recorded in `command_receipts`.
+    pub payload_sha256: String,
+    /// Current wall-clock timestamp in Unix milliseconds.
+    pub now_ms: u64,
+}
+
+/// Result returned by [`import_session_into_store`].
+#[derive(Debug, Clone)]
+pub struct ImportSessionOutcome {
+    /// Serialized wire result (`SessionImportResult`).
+    pub result: SessionImportResult,
+    /// Newly committed domain events to broadcast (empty on idempotent/dedup hit).
+    pub committed_events: Vec<oap_domain::EventEnvelope>,
+}
+
+/// Walks upward from `target` to locate the enclosing Git repository root (supporting both
+/// `.git` directories and worktree `.git` files).
+pub fn find_repo_root(target: &Path) -> PathBuf {
+    let mut cursor = if target.is_file() {
+        target.parent().unwrap_or(target)
+    } else {
+        target
+    };
+    loop {
+        if cursor.join(".git").exists() {
+            return cursor.to_path_buf();
+        }
+        match cursor.parent() {
+            Some(parent) => cursor = parent,
+            None => return target.to_path_buf(),
+        }
+    }
+}
+
+fn has_git_root(target: &Path) -> Option<PathBuf> {
+    let mut cursor = if target.is_file() {
+        target.parent().unwrap_or(target)
+    } else {
+        target
+    };
+    loop {
+        if cursor.join(".git").exists() {
+            return Some(cursor.to_path_buf());
+        }
+        cursor = cursor.parent()?;
+    }
+}
+
+fn wire_format_to_harness(fmt: ForeignSessionFormatWire) -> ForeignSessionFormat {
+    match fmt {
+        ForeignSessionFormatWire::Claude => ForeignSessionFormat::Claude,
+        ForeignSessionFormatWire::Codex => ForeignSessionFormat::Codex,
+        ForeignSessionFormatWire::Pi => ForeignSessionFormat::Pi,
+    }
+}
+
+fn harness_format_to_wire(fmt: ForeignSessionFormat) -> ForeignSessionFormatWire {
+    match fmt {
+        ForeignSessionFormat::Claude => ForeignSessionFormatWire::Claude,
+        ForeignSessionFormat::Codex => ForeignSessionFormatWire::Codex,
+        ForeignSessionFormat::Pi => ForeignSessionFormatWire::Pi,
+    }
+}
+
+fn scrub_string(
+    raw: &str,
+    backstop: &SecretBackstop,
+    canary: Option<&str>,
+) -> Result<String, RpcCallError> {
+    match backstop.scan(raw, canary) {
+        ScanOutcome::Clean => Ok(raw.to_owned()),
+        ScanOutcome::Redacted { scrubbed, .. } => Ok(scrubbed),
+        ScanOutcome::CanaryBlocked { .. } => Err(RpcCallError::new(
+            RpcErrorCode::Forbidden,
+            "response blocked by canary guard",
+        )),
+    }
+}
+
+fn scrub_json_tree(
+    value: &mut Value,
+    backstop: &SecretBackstop,
+    canary: Option<&str>,
+) -> Result<(), RpcCallError> {
+    match value {
+        Value::String(s) => {
+            *s = scrub_string(s, backstop, canary)?;
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_json_tree(item, backstop, canary)?;
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_json_tree(val, backstop, canary)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    Ok(())
+}
+
+fn scrub_records_split_deltas(
+    records: &mut [SessionRecordItem],
+    backstop: &SecretBackstop,
+    canary: Option<&str>,
+) -> Result<(), RpcCallError> {
+    let mut grouped: HashMap<(TurnId, String, TurnDeltaChannel), Vec<usize>> = HashMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        if let DomainEvent::TurnDelta {
+            turn_id,
+            item_id,
+            channel,
+            ..
+        } = &rec.event
+        {
+            grouped
+                .entry((turn_id.clone(), item_id.clone(), *channel))
+                .or_default()
+                .push(idx);
+        }
+    }
+    for indices in grouped.into_values() {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let mut combined = String::new();
+        for &idx in &indices {
+            if let DomainEvent::TurnDelta { delta, .. } = &records[idx].event {
+                combined.push_str(delta);
+            }
+        }
+        match backstop.scan(&combined, canary) {
+            ScanOutcome::Clean => {}
+            ScanOutcome::CanaryBlocked { .. } => {
+                return Err(RpcCallError::new(
+                    RpcErrorCode::Forbidden,
+                    "session content blocked by canary guard",
+                ));
+            }
+            ScanOutcome::Redacted { scrubbed, .. } => {
+                for (pos, &idx) in indices.iter().enumerate() {
+                    if let DomainEvent::TurnDelta { delta, .. } = &mut records[idx].event {
+                        if pos == 0 {
+                            delta.clone_from(&scrubbed);
+                        } else {
+                            delta.clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scrub_or_block(
+    state: &Arc<AppState>,
+    thread_id: Option<&ThreadId>,
+    raw: &str,
+    canary: Option<&str>,
+    block_message: &'static str,
+) -> Result<String, RpcCallError> {
+    match scrub_string(raw, &state.secret_backstop, canary) {
+        Ok(v) => Ok(v),
+        Err(err) if err.code == RpcErrorCode::Forbidden => Err(emit_canary_blocked_rpc_error(
+            state,
+            thread_id.cloned(),
+            block_message,
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+fn handle_session_find(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
+    let req: FindSessionParams = if params.is_null() {
+        FindSessionParams::default()
+    } else {
+        parse_params(params)?
+    };
+    let limit = req.limit.map_or(DEFAULT_SESSION_FIND_LIMIT, |n| {
+        usize::try_from(n)
+            .unwrap_or(MAX_SESSION_FIND_LIMIT)
+            .min(MAX_SESSION_FIND_LIMIT)
+    });
+    let query = FindSessionQuery {
+        query: req.query,
+        project: req.project,
+        repo: req.repo,
+        commit: req.commit,
+        pr: req.pr,
+        after_ms: req.after_ms,
+        file: req.file,
+        limit: Some(limit),
+    };
+
+    let raw_hits = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        store.find_session(&query).map_err(|err| match err {
+            StoreError::InvalidSessionQuery(msg) => {
+                RpcCallError::new(RpcErrorCode::InvalidParams, msg)
+            }
+            other => RpcCallError::new(RpcErrorCode::InternalError, other.to_string()),
+        })?
+    };
+
+    let block_msg = "session search result blocked by canary guard";
+    let mut hits = Vec::with_capacity(raw_hits.len());
+    for hit in raw_hits {
+        let canary = state.thread_canary(&hit.thread_id);
+        let tid = Some(&hit.thread_id);
+        let title = scrub_or_block(state, tid, &hit.title, canary.as_deref(), block_msg)?;
+        let snippet = scrub_or_block(state, tid, &hit.snippet, canary.as_deref(), block_msg)?;
+        let mut matched_paths = Vec::with_capacity(hit.matched_paths.len());
+        for p in hit.matched_paths {
+            matched_paths.push(scrub_or_block(
+                state,
+                tid,
+                &p,
+                canary.as_deref(),
+                block_msg,
+            )?);
+        }
+        hits.push(SessionSearchHitItem {
+            thread_id: hit.thread_id,
+            project_id: hit.project_id,
+            title,
+            snippet,
+            rank: hit.rank,
+            matched_paths,
+            latest_at_ms: hit.latest_at_ms,
+        });
+    }
+
+    to_value(&FindSessionResult { hits })
+}
+
+fn turn_lifecycle_to_str(status: oap_domain::TurnLifecycleStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn map_session_turns(turns: Vec<oap_domain::Turn>) -> Vec<SessionTurnItem> {
+    turns
+        .into_iter()
+        .map(|t| SessionTurnItem {
+            id: t.id,
+            thread_id: t.thread_id,
+            prompt: t.prompt,
+            delivery_mode: t.delivery_mode,
+            interaction_mode: t.interaction_mode,
+            harness: t.harness,
+            model: t.model,
+            status: turn_lifecycle_to_str(t.status),
+            quiet: t.quiet,
+            summary: t.summary,
+            error_code: t.error_code,
+            started_at_ms: t.started_at_ms,
+            completed_at_ms: t.completed_at_ms,
+            duration_ms: t.duration_ms,
+            start_ref: t.start_ref,
+            checkpoint_git_ref: t.checkpoint_git_ref,
+            checkpoint_diff_sha256: t.checkpoint_diff_sha256,
+            checkpoint_error: t.checkpoint_error,
+        })
+        .collect()
+}
+
+fn handle_session_read(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
+    let req: ReadSessionParams = parse_params(params)?;
+    let canary = state.thread_canary(&req.thread_id);
+    let view = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        store
+            .read_session(&ReadSessionRequest {
+                thread_id: req.thread_id.clone(),
+                branch_id: req.branch_id,
+            })
+            .map_err(|err| match err {
+                StoreError::SessionNotFound => {
+                    RpcCallError::new(RpcErrorCode::NotFound, "session not found")
+                }
+                other => RpcCallError::new(RpcErrorCode::InternalError, other.to_string()),
+            })?
+    };
+
+    let turns = map_session_turns(view.turns);
+    let mut records: Vec<SessionRecordItem> = view
+        .records
+        .into_iter()
+        .map(|r| SessionRecordItem {
+            seq: r.seq,
+            event: r.event,
+            superseded_by_edit_id: r.superseded_by_edit_id,
+        })
+        .collect();
+
+    if let Err(err) =
+        scrub_records_split_deltas(&mut records, &state.secret_backstop, canary.as_deref())
+    {
+        if err.code == RpcErrorCode::Forbidden {
+            return Err(emit_canary_blocked_rpc_error(
+                state,
+                Some(req.thread_id),
+                "session read blocked by canary guard",
+            ));
+        }
+        return Err(err);
+    }
+
+    let context_edits = view
+        .context_edits
+        .into_iter()
+        .map(|e| SessionContextEditItem {
+            edit_id: e.edit_id,
+            thread_id: e.thread_id,
+            branch_id: e.branch_id,
+            target_item_id: e.target_item_id,
+            op: e.op,
+            replacement_text: e.replacement_text,
+            created_at_ms: e.created_at_ms,
+        })
+        .collect();
+
+    let mut payload = to_value(&ReadSessionResult {
+        thread_id: req.thread_id.clone(),
+        turns,
+        records,
+        context_edits,
+    })?;
+
+    if let Err(err) = scrub_json_tree(&mut payload, &state.secret_backstop, canary.as_deref()) {
+        if err.code == RpcErrorCode::Forbidden {
+            return Err(emit_canary_blocked_rpc_error(
+                state,
+                Some(req.thread_id),
+                "session read blocked by canary guard",
+            ));
+        }
+        return Err(err);
+    }
+    Ok(payload)
+}
+
+fn load_guidance_roots(
+    state: &Arc<AppState>,
+    workspace_id: Option<&WorkspaceId>,
+) -> Result<(Option<PathBuf>, Vec<PathBuf>), RpcCallError> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+    let snap = store.load_domain_snapshot().map_err(|_| {
+        RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "failed to load domain snapshot",
+        )
+    })?;
+    let ws_path = match workspace_id {
+        Some(wid) => Some(
+            snap.workspaces
+                .get(wid)
+                .map(|w| PathBuf::from(&w.path))
+                .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "workspace not found"))?,
+        ),
+        None => None,
+    };
+    let mut roots = Vec::with_capacity(snap.workspaces.len() + snap.projects.len());
+    for w in snap.workspaces.values() {
+        roots.push(PathBuf::from(&w.path));
+    }
+    for p in snap.projects.values() {
+        roots.push(PathBuf::from(&p.root_path));
+    }
+    Ok((ws_path, roots))
+}
+
+fn resolve_guidance_target(
+    state: &Arc<AppState>,
+    req: &GuidanceInspectParams,
+) -> Result<(PathBuf, PathBuf), RpcCallError> {
+    if req.workspace_id.is_none() && req.path.is_none() {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "either workspace_id or path is required",
+        ));
+    }
+    let (registered_ws_path, registered_roots) =
+        load_guidance_roots(state, req.workspace_id.as_ref())?;
+
+    if let Some(ref raw_path) = req.path
+        && (raw_path.trim().is_empty() || raw_path.contains('\0'))
+    {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "invalid guidance inspection path",
+        ));
+    }
+
+    let raw_target = match (registered_ws_path.as_ref(), req.path.as_deref()) {
+        (Some(ws), Some(p)) => {
+            let candidate = Path::new(p);
+            if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                if candidate
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(RpcCallError::new(
+                        RpcErrorCode::Forbidden,
+                        "inspection path escapes registered workspace",
+                    ));
+                }
+                ws.join(candidate)
+            }
+        }
+        (Some(ws), None) => ws.clone(),
+        (None, Some(p)) => PathBuf::from(p),
+        (None, None) => {
+            return Err(RpcCallError::new(
+                RpcErrorCode::InvalidParams,
+                "either workspace_id or path is required",
+            ));
+        }
+    };
+
+    let canonical_target = raw_target
+        .canonicalize()
+        .map_err(|_| RpcCallError::new(RpcErrorCode::NotFound, "inspection path not found"))?;
+    if !canonical_target.is_dir() {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "inspection path must be a directory",
+        ));
+    }
+
+    if let Some(ref ws_path) = registered_ws_path {
+        let canonical_ws = ws_path.canonicalize().unwrap_or_else(|_| ws_path.clone());
+        if !canonical_target.starts_with(&canonical_ws) {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Forbidden,
+                "inspection path escapes registered workspace",
+            ));
+        }
+        let repo_root = find_repo_root(&canonical_target);
+        let safe_root =
+            if repo_root.starts_with(&canonical_ws) || has_git_root(&canonical_target).is_some() {
+                repo_root
+            } else {
+                canonical_ws
+            };
+        return Ok((safe_root, canonical_target));
+    }
+
+    let inside_registered = registered_roots.iter().any(|root| {
+        let canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+        canonical_target.starts_with(&canon)
+    });
+    if let Some(git_root) = has_git_root(&canonical_target) {
+        return Ok((git_root, canonical_target));
+    }
+    if inside_registered {
+        return Ok((canonical_target.clone(), canonical_target));
+    }
+    Err(RpcCallError::new(
+        RpcErrorCode::InvalidParams,
+        "path is not inside a registered workspace or git repository",
+    ))
+}
+
+async fn handle_guidance_inspect(
+    state: &Arc<AppState>,
+    params: Value,
+) -> Result<Value, RpcCallError> {
+    let req: GuidanceInspectParams = parse_params(params)?;
+    let (repo_root, target_path) = resolve_guidance_target(state, &req)?;
+    let root_for_task = repo_root.clone();
+    let target_for_task = target_path.clone();
+
+    let mut inspection = tokio::task::spawn_blocking(move || -> Result<Value, RpcCallError> {
+        let discovery_cfg = DiscoveryConfig::with_repo_root(&root_for_task, &target_for_task);
+        let bundle = GuidanceBundle::discover(&discovery_cfg).map_err(|err| {
+            RpcCallError::new(
+                RpcErrorCode::InternalError,
+                format!("failed to discover guidance: {err}"),
+            )
+        })?;
+        let tracker = GuidanceSessionTracker::new(bundle);
+        let skill_cfg = SkillDiscoveryConfig::for_workspace(&root_for_task, &target_for_task);
+        let skills = SkillIndex::discover(&skill_cfg).map_err(|err| {
+            RpcCallError::new(
+                RpcErrorCode::InternalError,
+                format!("failed to discover skills: {err}"),
+            )
+        })?;
+        let mcp_policy = check_repo_mcp_json_policy(&root_for_task);
+        let report = build_inspection(&tracker, Some(&skills), Some(mcp_policy));
+        serde_json::to_value(report).map_err(|_| {
+            RpcCallError::new(
+                RpcErrorCode::InternalError,
+                "failed to encode guidance inspection",
+            )
+        })
+    })
+    .await
+    .map_err(|_| {
+        RpcCallError::new(RpcErrorCode::InternalError, "guidance inspect task failed")
+    })??;
+
+    let canaries = state.all_active_canaries();
+    let encoded = serde_json::to_vec(&inspection).map_err(|_| {
+        RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "failed to encode guidance inspection",
+        )
+    })?;
+    if state
+        .secret_backstop
+        .scan_bytes_for_canary(&encoded, &canaries)
+        .is_some()
+    {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Forbidden,
+            "guidance inspection blocked by canary guard",
+        ));
+    }
+    scrub_json_tree(&mut inspection, &state.secret_backstop, None)?;
+
+    to_value(&GuidanceInspectResult {
+        repo_root: repo_root.to_string_lossy().into_owned(),
+        target_path: target_path.to_string_lossy().into_owned(),
+        inspection,
+    })
+}
+
+fn scan_restack_request_for_canaries(
+    state: &Arc<AppState>,
+    req: &GitRestackParams,
+) -> Result<(), RpcCallError> {
+    let canaries = state.all_active_canaries();
+    let mut hit = state
+        .secret_backstop
+        .scan_bytes_for_canary(req.base_ref.as_bytes(), &canaries)
+        .is_some();
+    if let Some(ref exp) = req.expected_head {
+        hit |= state
+            .secret_backstop
+            .scan_bytes_for_canary(exp.as_bytes(), &canaries)
+            .is_some();
+    }
+    for group in &req.groups {
+        hit |= state
+            .secret_backstop
+            .scan_bytes_for_canary(group.message.as_bytes(), &canaries)
+            .is_some();
+        for sha in &group.commits {
+            hit |= state
+                .secret_backstop
+                .scan_bytes_for_canary(sha.as_bytes(), &canaries)
+                .is_some();
+        }
+    }
+    if hit {
+        return Err(emit_canary_blocked_rpc_error(
+            state,
+            req.thread_id.clone(),
+            "restack request blocked by canary guard",
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_git_restack(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
+    let payload_sha256 = hash_rpc_payload(RpcMethod::GitRestack.as_str(), &params);
+    let req: GitRestackParams = parse_params(params)?;
+
+    match reserve_durable_command(
+        state,
+        &req.command_id,
+        RpcMethod::GitRestack,
+        &payload_sha256,
+    )? {
+        CommandReservationOutcome::AlreadyCompleted { response_json } => {
+            return parse_stored_json(&response_json);
+        }
+        CommandReservationOutcome::AlreadyFailed { error_json } => {
+            return Err(RpcCallError::from_stored_error(error_json));
+        }
+        CommandReservationOutcome::AlreadyInFlight { .. } => {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "git.restack command_id is already in flight",
+            ));
+        }
+        CommandReservationOutcome::Reserved => {}
+    }
+
+    let res = execute_reserved_git_restack(state, &req).await;
+    if let Err(ref err) = res {
+        mark_reservation_failed(state, &req.command_id, err);
+    }
+    res
+}
+
+async fn execute_reserved_git_restack(
+    state: &Arc<AppState>,
+    req: &GitRestackParams,
+) -> Result<Value, RpcCallError> {
+    // Check revert status BEFORE acquiring `workspace_provision_mu` so concurrent restack calls
+    // return `Conflict` immediately instead of blocking behind `thread.revert`.
+    if state.is_workspace_reverting(&req.workspace_id) {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Conflict,
+            "workspace revert in progress",
+        ));
+    }
+
+    scan_restack_request_for_canaries(state, req)?;
+    for group in &req.groups {
+        oap_store::validate_commit_message_trailer(
+            &group.message,
+            state.config.session_trailer_enabled,
+        )
+        .map_err(|err| RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string()))?;
+    }
+
+    let workspace_path = lookup_workspace_path(state, &req.workspace_id)?;
+
+    let _guard = state.workspace_provision_mu.lock().await;
+    if state.is_workspace_reverting(&req.workspace_id) {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Conflict,
+            "workspace revert in progress",
+        ));
+    }
+
+    let opts = RestackOptions {
+        base_ref: req.base_ref.clone(),
+        expected_head: req.expected_head.clone(),
+        groups: req
+            .groups
+            .iter()
+            .map(|g| RestackGroup {
+                message: g.message.clone(),
+                commits: g.commits.clone(),
+            })
+            .collect(),
+    };
+    let path_for_task = workspace_path.clone();
+    let outcome = tokio::task::spawn_blocking(move || restack_commits(&path_for_task, &opts))
+        .await
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git restack task failed"))?
+        .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+
+    let wire_res = GitRestackResult {
+        workspace_id: req.workspace_id.clone(),
+        base_sha: outcome.base_sha,
+        original_head: outcome.original_head,
+        new_head: outcome.new_head.clone(),
+        tree_sha: outcome.tree_sha,
+        new_commits: outcome.new_commits,
+    };
+    let response_json = serde_json::to_string(&wire_res)
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "serialization failed"))?;
+
+    let mut store = state
+        .store
+        .lock()
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+    store
+        .complete_reservation(&req.command_id, &response_json, AppState::now_ms())
+        .map_err(|err| {
+            RpcCallError::new(
+                RpcErrorCode::InternalError,
+                format!(
+                    "git restack moved HEAD to {} but failed to persist command receipt: {err}",
+                    outcome.new_head
+                ),
+            )
+        })?;
+    drop(store);
+    to_value(&wire_res)
+}
+
+fn handle_session_import(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
+    let payload_sha256 = hash_rpc_payload(RpcMethod::SessionImport.as_str(), &params);
+    let req: SessionImportParams = parse_params(params)?;
+
+    match reserve_durable_command(
+        state,
+        &req.command_id,
+        RpcMethod::SessionImport,
+        &payload_sha256,
+    )? {
+        CommandReservationOutcome::AlreadyCompleted { response_json } => {
+            return parse_stored_json(&response_json);
+        }
+        CommandReservationOutcome::AlreadyFailed { error_json } => {
+            return Err(RpcCallError::from_stored_error(error_json));
+        }
+        CommandReservationOutcome::AlreadyInFlight { .. } => {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "session.import command_id is already in flight",
+            ));
+        }
+        CommandReservationOutcome::Reserved => {}
+    }
+
+    let canaries = state.all_active_canaries();
+    let title_hit = req.title.as_deref().is_some_and(|t| {
+        state
+            .secret_backstop
+            .scan_bytes_for_canary(t.as_bytes(), &canaries)
+            .is_some()
+    });
+    if state
+        .secret_backstop
+        .scan_bytes_for_canary(req.raw_jsonl.as_bytes(), &canaries)
+        .is_some()
+        || title_hit
+    {
+        let err = RpcCallError::new(
+            RpcErrorCode::Forbidden,
+            "imported session blocked by canary guard",
+        );
+        mark_reservation_failed(state, &req.command_id, &err);
+        return Err(err);
+    }
+
+    let import_req = ImportSessionRequest {
+        command_id: req.command_id.clone(),
+        workspace_id: req.workspace_id,
+        format: req.format.map(wire_format_to_harness),
+        raw_bytes: req.raw_jsonl.as_bytes(),
+        max_bytes: MAX_SESSION_IMPORT_BYTES,
+        title_override: req.title.as_deref(),
+        payload_sha256,
+        now_ms: AppState::now_ms(),
+    };
+
+    let outcome = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        match import_session_into_store(&mut store, &state.secret_backstop, &import_req) {
+            Ok(out) => {
+                for ev in &out.committed_events {
+                    state.hub.broadcast_event(ev);
+                }
+                out
+            }
+            Err(err) => {
+                drop(store);
+                mark_reservation_failed(state, &req.command_id, &err);
+                return Err(err);
+            }
+        }
+    };
+
+    to_value(&outcome.result)
+}
+
+struct PreparedImport {
+    format: ForeignSessionFormat,
+    dedup_id: String,
+    source_session_id: Option<String>,
+    title: String,
+    model: Option<String>,
+    messages: Vec<(MessageRole, String)>,
+    touched_files: Vec<String>,
+}
+
+fn parse_and_scrub_import(
+    backstop: &SecretBackstop,
+    req: &ImportSessionRequest<'_>,
+) -> Result<PreparedImport, RpcCallError> {
+    if req.raw_bytes.is_empty() {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "imported session payload must not be empty",
+        ));
+    }
+    if req.raw_bytes.len() > req.max_bytes {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            format!(
+                "imported session exceeds maximum size of {} bytes",
+                req.max_bytes
+            ),
+        ));
+    }
+    let format = match req.format {
+        Some(f) => f,
+        None => detect_foreign_session_format(req.raw_bytes).ok_or_else(|| {
+            RpcCallError::new(
+                RpcErrorCode::InvalidParams,
+                "unable to auto-detect foreign session format; specify claude, codex, or pi",
+            )
+        })?,
+    };
+    let imported = import_foreign_session(format, req.raw_bytes)
+        .map_err(|err| RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string()))?;
+
+    let raw_title = req
+        .title_override
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(imported.title.as_str());
+    let title = scrub_string(raw_title, backstop, None)?;
+    let model = imported
+        .model
+        .as_deref()
+        .map(|m| scrub_string(m, backstop, None))
+        .transpose()?;
+    let source_session_id = imported
+        .source_session_id
+        .as_deref()
+        .map(|sid| scrub_string(sid, backstop, None))
+        .transpose()?;
+    let mut messages = Vec::with_capacity(imported.messages.len());
+    for msg in &imported.messages {
+        messages.push((msg.role, scrub_string(&msg.content, backstop, None)?));
+    }
+    let mut touched_files = Vec::with_capacity(imported.touched_files.len());
+    for path in &imported.touched_files {
+        let safe = scrub_string(path, backstop, None)?;
+        if !safe.is_empty() && !safe.contains('\0') {
+            touched_files.push(safe);
+        }
+    }
+    Ok(PreparedImport {
+        format,
+        dedup_id: imported.dedup_id,
+        source_session_id,
+        title,
+        model,
+        messages,
+        touched_files,
+    })
+}
+
+fn build_imported_thread_and_events(
+    workspace: &oap_domain::Workspace,
+    thread_id: &ThreadId,
+    turn_id: &TurnId,
+    prepared: PreparedImport,
+    now_ms: u64,
+) -> (Thread, Vec<DomainEvent>, SessionImportResult) {
+    let harness = prepared.format.harness_kind();
+    let imported_message_count = u32::try_from(prepared.messages.len()).unwrap_or(u32::MAX);
+    let mut thread = Thread {
+        id: thread_id.clone(),
+        project_id: workspace.project_id.clone(),
+        workspace_id: workspace.id.clone(),
+        parent_thread_id: None,
+        group_id: None,
+        title: prepared.title,
+        harness,
+        model: prepared.model.clone(),
+        trust_mode: workspace.trust_mode,
+        status: ThreadStatus::Ready,
+        section: oap_domain::ThreadSection::Active,
+        interaction_mode: InteractionMode::Build,
+        activity_verbosity: ActivityVerbosity::All,
+        pinned: false,
+        settled: true,
+        archived: false,
+        snoozed: false,
+        snoozed_until_ms: None,
+        woke: false,
+        has_pending_approval: false,
+        has_unseen_completion: false,
+        has_unseen_failure: false,
+        latest_turn_quiet: true,
+        latest_turn_id: Some(turn_id.clone()),
+        turn_count: 1,
+        queue: Vec::new(),
+        last_visited_at_ms: Some(now_ms),
+        last_completed_at_ms: Some(now_ms),
+        last_failure_at_ms: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    thread.recompute_section(false);
+
+    let first_user_prompt = prepared
+        .messages
+        .iter()
+        .find(|(role, _)| *role == MessageRole::User)
+        .map_or_else(|| thread.title.clone(), |(_, c)| c.clone());
+
+    let mut events = Vec::with_capacity(prepared.messages.len() + 3);
+    events.push(DomainEvent::ThreadCreated {
+        thread: thread.clone(),
+    });
+    events.push(DomainEvent::TurnStarted {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        prompt: first_user_prompt,
+        delivery_mode: DeliveryMode::Queue,
+        interaction_mode: InteractionMode::Build,
+        harness,
+        model: prepared.model,
+        started_at_ms: now_ms,
+    });
+    for (idx, (role, content)) in prepared.messages.into_iter().enumerate() {
+        events.push(DomainEvent::TurnMessage {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: format!("imp_msg_{idx}"),
+            role,
+            content,
+            created_at_ms: now_ms,
+        });
+    }
+    events.push(DomainEvent::TurnCompleted {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        status: TurnCompletionStatus::Interrupted,
+        summary: Some("Imported foreign session history".to_owned()),
+        error_code: None,
+        quiet: true,
+        duration_ms: 0,
+        completed_at_ms: now_ms,
+    });
+
+    let result = SessionImportResult {
+        thread: thread.clone(),
+        dedup_id: prepared.dedup_id,
+        source_format: harness_format_to_wire(prepared.format),
+        source_session_id: prepared.source_session_id,
+        imported_message_count,
+        touched_files: prepared.touched_files,
+        already_imported: false,
+    };
+    (thread, events, result)
+}
+
+/// Parses, secret-scrubs, deduplicates, and atomically persists a foreign JSONL session rollout
+/// into `store` (shared between `session.import` RPC and `oap import` CLI).
+pub fn import_session_into_store(
+    store: &mut SqliteEventStore,
+    backstop: &SecretBackstop,
+    req: &ImportSessionRequest<'_>,
+) -> Result<ImportSessionOutcome, RpcCallError> {
+    let prepared = parse_and_scrub_import(backstop, req)?;
+    let snapshot = store.load_domain_snapshot().map_err(|_| {
+        RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "failed to load domain snapshot",
+        )
+    })?;
+    let workspace = snapshot
+        .workspaces
+        .get(&req.workspace_id)
+        .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "workspace not found"))?;
+
+    let dedup_key = format!("{}:{}", workspace.id.as_str(), prepared.dedup_id);
+    let digest = sha256_hex(dedup_key.as_bytes());
+    let short_hex = &digest[..24];
+    let thread_id = ThreadId::new(format!("thr_imp_{short_hex}"))
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "invalid import thread id"))?;
+    let turn_id = TurnId::new(format!("trn_imp_{short_hex}"))
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "invalid import turn id"))?;
+
+    if let Some(existing) = snapshot.threads.get(&thread_id) {
+        let imported_message_count = u32::try_from(prepared.messages.len()).unwrap_or(u32::MAX);
+        let result = SessionImportResult {
+            thread: existing.clone(),
+            dedup_id: prepared.dedup_id,
+            source_format: harness_format_to_wire(prepared.format),
+            source_session_id: prepared.source_session_id,
+            imported_message_count,
+            touched_files: prepared.touched_files,
+            already_imported: true,
+        };
+        let response_json = serde_json::to_string(&result)
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "serialization failed"))?;
+        if let Err(err) = store.complete_reservation(&req.command_id, &response_json, req.now_ms)
+            && !matches!(err, StoreError::ReservationNotFound)
+        {
+            return Err(RpcCallError::new(
+                RpcErrorCode::InternalError,
+                err.to_string(),
+            ));
+        }
+        return Ok(ImportSessionOutcome {
+            result,
+            committed_events: Vec::new(),
+        });
+    }
+
+    let (thread, events, result) =
+        build_imported_thread_and_events(workspace, &thread_id, &turn_id, prepared, req.now_ms);
+    let response_json = serde_json::to_string(&result)
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "serialization failed"))?;
+
+    let decision = Decision {
+        command_id: req.command_id.clone(),
+        method: RpcMethod::SessionImport.as_str(),
+        events,
+        effects: Vec::new(),
+        receipt: DecisionReceipt::ThreadCreated {
+            thread,
+            turn_id: Some(turn_id.clone()),
+        },
+        replayed: false,
+    };
+    let outcome = store
+        .commit_decision(CommitRequest {
+            decision,
+            payload_sha256: req.payload_sha256.clone(),
+            response_json,
+            now_ms: req.now_ms,
+        })
+        .map_err(CommandDispatchError::from)?;
+
+    if !result.touched_files.is_empty() {
+        store
+            .record_session_touched_files(
+                &thread_id,
+                &turn_id,
+                &result.touched_files,
+                None,
+                req.now_ms,
+            )
+            .map_err(|err| RpcCallError::new(RpcErrorCode::InternalError, err.to_string()))?;
+    }
+
+    Ok(ImportSessionOutcome {
+        result,
+        committed_events: outcome.committed_events,
+    })
+}
+
+fn validate_relative_handoff_path(raw: &str) -> Result<(), RpcCallError> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "relevant_files contains an empty or NUL path",
+        ));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "relevant_files entries must be workspace-relative paths",
+        ));
+    }
+    Ok(())
+}
+
+fn collect_handoff_messages(
+    state: &Arc<AppState>,
+    thread_id: &ThreadId,
+    branch_id: Option<&String>,
+    view: &oap_store::SessionTranscriptView,
+    canary: Option<&str>,
+) -> Result<Vec<ImportedMessage>, RpcCallError> {
+    let block_msg = "handoff draft blocked by canary guard";
+    let edits_by_id: BTreeMap<&str, (ContextEditOp, Option<&str>)> = view
+        .context_edits
+        .iter()
+        .filter(|e| e.branch_id.is_none() || e.branch_id.as_ref() == branch_id)
+        .map(|e| (e.edit_id.as_str(), (e.op, e.replacement_text.as_deref())))
+        .collect();
+
+    let mut turns_with_user_msg: HashSet<TurnId> = HashSet::new();
+    for rec in &view.records {
+        if let DomainEvent::TurnMessage {
+            turn_id,
+            role: MessageRole::User,
+            ..
+        } = &rec.event
+        {
+            turns_with_user_msg.insert(turn_id.clone());
+        }
+    }
+
+    let mut messages = Vec::new();
+    for rec in &view.records {
+        let (role, raw_text, ts) = match &rec.event {
+            DomainEvent::TurnStarted {
+                turn_id,
+                prompt,
+                started_at_ms,
+                ..
+            } if !turns_with_user_msg.contains(turn_id) => {
+                (MessageRole::User, prompt.as_str(), *started_at_ms)
+            }
+            DomainEvent::TurnMessage {
+                role,
+                content,
+                created_at_ms,
+                ..
+            } => (*role, content.as_str(), *created_at_ms),
+            _ => continue,
+        };
+        let text = match rec
+            .superseded_by_edit_id
+            .as_deref()
+            .and_then(|id| edits_by_id.get(id))
+        {
+            Some((ContextEditOp::Omit, _)) => continue,
+            Some((ContextEditOp::Replace, rep)) => rep.unwrap_or(""),
+            None => raw_text,
+        };
+        let scrubbed = scrub_or_block(state, Some(thread_id), text, canary, block_msg)?;
+        messages.push(ImportedMessage {
+            role,
+            content: scrubbed,
+            timestamp: Some(ts.to_string()),
+            tool_calls: Vec::new(),
+        });
+    }
+    Ok(messages)
+}
+
+fn handle_session_handoff_draft(
+    state: &Arc<AppState>,
+    params: Value,
+) -> Result<Value, RpcCallError> {
+    let req: SessionHandoffDraftParams = parse_params(params)?;
+    if req.goal.trim().is_empty() {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "handoff goal must not be empty",
+        ));
+    }
+    let relevant_files = req.relevant_files.unwrap_or_default();
+    if relevant_files.len() > oap_harness::MAX_IMPORTED_FILES {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "relevant_files exceeds maximum count",
+        ));
+    }
+    for file in &relevant_files {
+        validate_relative_handoff_path(file)?;
+    }
+
+    let canary = state.thread_canary(&req.thread_id);
+    let (trust_mode, view) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        let snap = store.load_domain_snapshot().map_err(|_| {
+            RpcCallError::new(
+                RpcErrorCode::InternalError,
+                "failed to load domain snapshot",
+            )
+        })?;
+        let trust_mode = snap
+            .threads
+            .get(&req.thread_id)
+            .map(|t| t.trust_mode)
+            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "thread not found"))?;
+        let view = store
+            .read_session(&ReadSessionRequest {
+                thread_id: req.thread_id.clone(),
+                branch_id: req.branch_id.clone(),
+            })
+            .map_err(|err| match err {
+                StoreError::SessionNotFound => {
+                    RpcCallError::new(RpcErrorCode::NotFound, "session not found")
+                }
+                other => RpcCallError::new(RpcErrorCode::InternalError, other.to_string()),
+            })?;
+        (trust_mode, view)
+    };
+
+    let block_msg = "handoff draft blocked by canary guard";
+    let tid = Some(&req.thread_id);
+    let canary_ref = canary.as_deref();
+    let messages = collect_handoff_messages(
+        state,
+        &req.thread_id,
+        req.branch_id.as_ref(),
+        &view,
+        canary_ref,
+    )?;
+    let safe_goal = scrub_or_block(state, tid, &req.goal, canary_ref, block_msg)?;
+    let safe_model = req
+        .target_model
+        .as_deref()
+        .map(|m| scrub_or_block(state, tid, m, canary_ref, block_msg))
+        .transpose()?;
+    let mut safe_files = Vec::with_capacity(relevant_files.len());
+    for f in &relevant_files {
+        safe_files.push(scrub_or_block(state, tid, f, canary_ref, block_msg)?);
+    }
+
+    let built = oap_harness::build_handoff_synthesis_prompt(&HandoffRequest {
+        goal: safe_goal,
+        messages,
+        relevant_files: safe_files,
+        target_harness: req.target_harness,
+        target_model: safe_model.clone(),
+        source_session_id: Some(req.thread_id.as_str().to_owned()),
+        max_tokens: req.max_tokens.and_then(|n| usize::try_from(n).ok()),
+    });
+
+    let safe_system = scrub_or_block(state, tid, &built.system_instruction, canary_ref, block_msg)?;
+    let safe_prompt = scrub_or_block(state, tid, &built.user_prompt, canary_ref, block_msg)?;
+
+    to_value(&SessionHandoffDraftResult {
+        thread_id: req.thread_id,
+        system_instruction: safe_system,
+        prompt: safe_prompt,
+        relevant_files: built.included_files,
+        target_harness: req.target_harness,
+        target_model: safe_model,
+        target_trust_mode: trust_mode,
+        token_budget: u32::try_from(built.token_budget).unwrap_or(u32::MAX),
+        estimated_tokens: u32::try_from(built.estimated_tokens).unwrap_or(u32::MAX),
+        included_messages: u32::try_from(built.included_messages).unwrap_or(u32::MAX),
+        omitted_messages: u32::try_from(built.omitted_messages).unwrap_or(u32::MAX),
+        context_truncated: built.context_truncated,
+        goal_exceeds_budget: built.goal_exceeds_budget,
+    })
 }
