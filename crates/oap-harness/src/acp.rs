@@ -18,7 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use oap_domain::{
     ApprovalDecision, ApprovalId, ApprovalKind, HarnessKind, InteractionMode, RpcErrorCode,
-    ToolStatus, TurnCompletionStatus, TurnDeltaChannel, TurnId,
+    ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -494,11 +494,12 @@ fn map_acp_session_update(turn_id: &TurnId, params: &Value) -> Vec<HarnessEvent>
     }
 }
 
-/// ACP BYO harness adapter spawning real stdio JSON-RPC 2.0 servers (`opencode`, `agy`, `copilot`, `freehand`).
+/// ACP BYO harness adapter spawning real stdio JSON-RPC 2.0 servers (`opencode`, `agy`, `copilot`, `freehand`, or custom).
 #[derive(Debug, Clone)]
 pub struct AcpHarness {
     variant: AcpAgentVariant,
     binary_override: Option<String>,
+    args_override: Option<Vec<String>>,
     cancel_timeout: Duration,
 }
 
@@ -514,6 +515,7 @@ impl AcpHarness {
         Self {
             variant,
             binary_override: None,
+            args_override: None,
             cancel_timeout: DEFAULT_ACP_CANCEL_TIMEOUT,
         }
     }
@@ -523,6 +525,17 @@ impl AcpHarness {
         Self {
             variant,
             binary_override: Some(binary.into()),
+            args_override: None,
+            cancel_timeout: DEFAULT_ACP_CANCEL_TIMEOUT,
+        }
+    }
+
+    /// Creates an [`AcpHarness`] for a user-defined custom ACP server binary and arguments.
+    pub fn custom(binary: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            variant: AcpAgentVariant::OpenCode,
+            binary_override: Some(binary.into()),
+            args_override: Some(args),
             cancel_timeout: DEFAULT_ACP_CANCEL_TIMEOUT,
         }
     }
@@ -544,6 +557,12 @@ impl AcpHarness {
         self.binary_override
             .as_deref()
             .unwrap_or_else(|| self.variant.binary())
+    }
+
+    fn args(&self) -> Vec<String> {
+        self.args_override
+            .clone()
+            .unwrap_or_else(|| self.variant.args())
     }
 }
 
@@ -753,7 +772,7 @@ impl Harness for AcpHarness {
         let init_line = encode_acp_initialize(1, &cwd)?;
 
         let mut cmd = Command::new(self.executable());
-        cmd.args(self.variant.args())
+        cmd.args(self.args())
             .current_dir(&cwd)
             .env_remove("OAP_AUTH_TOKEN")
             .stdin(Stdio::piped())
@@ -761,7 +780,11 @@ impl Harness for AcpHarness {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         apply_canary_env(&mut cmd, cfg.canary_token.as_deref());
-        let isolated_xdg = apply_acp_xdg_isolation(&mut cmd)?;
+        let isolated_xdg = if cfg.trust_mode == TrustMode::VaultSandbox {
+            apply_acp_xdg_isolation(&mut cmd)?
+        } else {
+            None
+        };
 
         let mut child = cmd.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {

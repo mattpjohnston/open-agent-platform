@@ -49,6 +49,7 @@ fn setup_base_snapshot() -> DomainSnapshot {
         name: Some("Demo".to_owned()),
         default_trust_mode: Some(TrustMode::NativeLocal),
         default_harness: Some(HarnessKind::Mock),
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, reg.clone(), 1_000).unwrap();
     state.apply_decision(&reg, &dec);
@@ -336,6 +337,7 @@ fn orchestrator_idempotency_replays_cached_receipt_and_rejects_conflicts() {
         group_id: None,
         initial_prompt: None,
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
 
     let first = Orchestrator::decide(&state, create_cmd.clone(), 2_000).unwrap();
@@ -365,6 +367,7 @@ fn orchestrator_idempotency_replays_cached_receipt_and_rejects_conflicts() {
         group_id: None,
         initial_prompt: None,
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let err = Orchestrator::decide(&state, conflicting, 3_500).unwrap_err();
     assert_eq!(err, DomainError::IdempotencyConflict);
@@ -388,6 +391,7 @@ fn both_steer_commands_record_each_prompt_once_on_the_running_turn() {
         group_id: None,
         initial_prompt: Some("Investigate".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let decision = Orchestrator::decide(&state, create.clone(), 2_000).unwrap();
     state.apply_decision(&create, &decision);
@@ -404,6 +408,7 @@ fn both_steer_commands_record_each_prompt_once_on_the_running_turn() {
             interaction_mode: None,
             harness: None,
             model: None,
+            harness_id: None,
         },
         DomainCommand::SteerThread {
             command_id: cid("cmd_steer"),
@@ -445,6 +450,7 @@ fn approval_pending_blocks_send_and_resolution_broadcasts_dismissal() {
         group_id: None,
         initial_prompt: Some("Run migrations".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 2_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -487,6 +493,7 @@ fn approval_pending_blocks_send_and_resolution_broadcasts_dismissal() {
         interaction_mode: None,
         harness: None,
         model: None,
+        harness_id: None,
     };
     let err = Orchestrator::decide(&state, blocked_send, 2_200).unwrap_err();
     assert_eq!(err, DomainError::ApprovalPending);
@@ -557,6 +564,7 @@ fn craft_mode_preempts_chore_and_is_strictly_unlimited() {
         group_id: None,
         initial_prompt: Some("Lint repo".to_owned()),
         priority_class: PriorityClass::Chore,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, chore1.clone(), 2_000).unwrap();
     state.apply_decision(&chore1, &dec);
@@ -576,6 +584,7 @@ fn craft_mode_preempts_chore_and_is_strictly_unlimited() {
         group_id: None,
         initial_prompt: Some("Check deps".to_owned()),
         priority_class: PriorityClass::Chore,
+        harness_id: None,
     };
     assert_eq!(
         Orchestrator::decide(&state, chore2, 2_100).unwrap_err(),
@@ -601,6 +610,7 @@ fn craft_mode_preempts_chore_and_is_strictly_unlimited() {
         group_id: None,
         initial_prompt: Some("Build OAP v2".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, craft.clone(), 2_200).unwrap();
     assert_eq!(dec.effects.len(), 1);
@@ -625,6 +635,7 @@ fn seen_failure_settling_and_cancel_lane_interrupt_flow() {
         group_id: None,
         initial_prompt: Some("Start".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 2_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -698,6 +709,7 @@ fn checkpoint_barrier_queue_mutations_and_context_edit_validation() {
         group_id: None,
         initial_prompt: Some("Fix compile error".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 3_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -728,6 +740,7 @@ fn checkpoint_barrier_queue_mutations_and_context_edit_validation() {
         interaction_mode: None,
         harness: None,
         model: None,
+        harness_id: None,
     };
     assert_eq!(
         Orchestrator::decide(&state, blocked_by_ckpt, 3_450).unwrap_err(),
@@ -745,6 +758,7 @@ fn checkpoint_barrier_queue_mutations_and_context_edit_validation() {
         interaction_mode: None,
         harness: None,
         model: None,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, queued.clone(), 3_460).unwrap();
     assert!(matches!(
@@ -825,6 +839,7 @@ fn checkpoint_failed_keeps_barrier_active_and_recovery_clears_it() {
         group_id: None,
         initial_prompt: Some("Edit file".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 1_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -874,6 +889,7 @@ fn checkpoint_failed_keeps_barrier_active_and_recovery_clears_it() {
         interaction_mode: None,
         harness: None,
         model: None,
+        harness_id: None,
     };
     assert_eq!(
         Orchestrator::decide(&state, blocked, 1_250).unwrap_err(),
@@ -919,6 +935,7 @@ fn checkpoint_captured_auto_progresses_oldest_queued_turn_and_strands_if_approva
         group_id: None,
         initial_prompt: Some("First turn".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 1_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -938,6 +955,7 @@ fn checkpoint_captured_auto_progresses_oldest_queued_turn_and_strands_if_approva
             interaction_mode: None,
             harness: None,
             model: None,
+            harness_id: None,
         };
         let dec = Orchestrator::decide(&state, q.clone(), 1_050).unwrap();
         state.apply_decision(&q, &dec);
@@ -1112,6 +1130,7 @@ fn context_edit_replace_requires_replacement_text_and_emits_append_event() {
         group_id: None,
         initial_prompt: None,
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 3_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -1162,6 +1181,7 @@ fn duplicate_checkpoint_captured_for_finalized_turn_is_rejected_and_prevents_dou
         group_id: None,
         initial_prompt: Some("Turn 1".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 1_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -1181,6 +1201,7 @@ fn duplicate_checkpoint_captured_for_finalized_turn_is_rejected_and_prevents_dou
             interaction_mode: None,
             harness: None,
             model: None,
+            harness_id: None,
         };
         let dec = Orchestrator::decide(&state, q.clone(), 1_050).unwrap();
         state.apply_decision(&q, &dec);
@@ -1299,6 +1320,7 @@ fn retry_checkpoint_transitions_failed_turn_back_to_awaiting_and_reenqueues_effe
         group_id: None,
         initial_prompt: Some("Patch code".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 1_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -1460,6 +1482,9 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         HarnessKind::Mock.capabilities(),
         HarnessCapabilities {
             supports_steer: true,
+            supports_resume: true,
+            supports_fork: true,
+            supports_permission_mediation: true,
             supports_plan_mode: true,
         }
     );
@@ -1467,6 +1492,9 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         HarnessKind::Native.capabilities(),
         HarnessCapabilities {
             supports_steer: true,
+            supports_resume: false,
+            supports_fork: false,
+            supports_permission_mediation: false,
             supports_plan_mode: true,
         }
     );
@@ -1474,18 +1502,34 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         HarnessKind::Claude.capabilities(),
         HarnessCapabilities {
             supports_steer: false,
+            supports_resume: true,
+            supports_fork: true,
+            supports_permission_mediation: false,
             supports_plan_mode: true,
         }
     );
-    for no_plan in [HarnessKind::Codex, HarnessKind::Pi, HarnessKind::Acp] {
+    for no_plan in [HarnessKind::Codex, HarnessKind::Acp] {
         assert_eq!(
             no_plan.capabilities(),
             HarnessCapabilities {
                 supports_steer: true,
+                supports_resume: true,
+                supports_fork: true,
+                supports_permission_mediation: true,
                 supports_plan_mode: false,
             }
         );
     }
+    assert_eq!(
+        HarnessKind::Pi.capabilities(),
+        HarnessCapabilities {
+            supports_steer: true,
+            supports_resume: true,
+            supports_fork: true,
+            supports_permission_mediation: false,
+            supports_plan_mode: false,
+        }
+    );
 
     let mut state = setup_base_snapshot();
 
@@ -1508,6 +1552,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
             group_id: None,
             initial_prompt: None,
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         };
         let err = Orchestrator::decide(&state, bad_create, 2_000).unwrap_err();
         assert!(matches!(err, DomainError::UnsupportedCapability(_)));
@@ -1529,6 +1574,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         group_id: None,
         initial_prompt: None,
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create_codex.clone(), 2_050).unwrap();
     state.apply_decision(&create_codex, &dec);
@@ -1543,6 +1589,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         interaction_mode: Some(InteractionMode::Plan),
         harness: None,
         model: None,
+        harness_id: None,
     };
     assert!(matches!(
         Orchestrator::decide(&state, send_plan, 2_060).unwrap_err(),
@@ -1583,6 +1630,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         group_id: None,
         initial_prompt: Some("Draft architecture".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create_claude.clone(), 2_100).unwrap();
     state.apply_decision(&create_claude, &dec);
@@ -1611,6 +1659,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         interaction_mode: None,
         harness: None,
         model: None,
+        harness_id: None,
     };
     let err = Orchestrator::decide(&state, active_steer_send, 2_120).unwrap_err();
     assert!(matches!(err, DomainError::UnsupportedCapability(_)));
@@ -1631,6 +1680,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         interaction_mode: None,
         harness: None,
         model: None,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, active_queue_send, 2_130).unwrap();
     assert!(matches!(
@@ -1652,6 +1702,7 @@ fn harness_capabilities_enforce_plan_mode_and_mid_turn_steer() {
         interaction_mode: None,
         harness: Some(HarnessKind::Codex),
         model: None,
+        harness_id: None,
     };
     assert!(matches!(
         Orchestrator::decide(&state, bad_switch, 2_140).unwrap_err(),
@@ -1678,6 +1729,7 @@ fn queued_plan_prompt_on_build_thread_starts_in_plan_mode_and_strands_if_unsuppo
         group_id: None,
         initial_prompt: Some("Build feature".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 1_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -1693,6 +1745,7 @@ fn queued_plan_prompt_on_build_thread_starts_in_plan_mode_and_strands_if_unsuppo
         interaction_mode: Some(InteractionMode::Plan),
         harness: None,
         model: None,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, queue_plan.clone(), 1_050).unwrap();
     state.apply_decision(&queue_plan, &dec);
@@ -1770,6 +1823,7 @@ fn queued_plan_prompt_on_build_thread_starts_in_plan_mode_and_strands_if_unsuppo
         interaction_mode: Some(InteractionMode::Plan),
         harness: None,
         model: None,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, queue_plan2.clone(), 1_250).unwrap();
     state.apply_decision(&queue_plan2, &dec);
@@ -1838,6 +1892,7 @@ fn queued_prompts_snapshot_effective_interaction_mode_across_intervening_mode_ch
         group_id: None,
         initial_prompt: Some("Initial plan".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 1_000).unwrap();
     state.apply_decision(&create, &dec);
@@ -1853,6 +1908,7 @@ fn queued_prompts_snapshot_effective_interaction_mode_across_intervening_mode_ch
         interaction_mode: Some(InteractionMode::Build),
         harness: None,
         model: None,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, queue_a.clone(), 1_010).unwrap();
     state.apply_decision(&queue_a, &dec);
@@ -1868,6 +1924,7 @@ fn queued_prompts_snapshot_effective_interaction_mode_across_intervening_mode_ch
         interaction_mode: None,
         harness: None,
         model: None,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, queue_b.clone(), 1_020).unwrap();
     state.apply_decision(&queue_b, &dec);
@@ -2056,6 +2113,7 @@ fn fork_and_revert_thread_enforce_invariants_and_idempotency() {
         group_id: Some("grp_alpha".to_owned()),
         initial_prompt: Some("First turn".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, create.clone(), 1_100).unwrap();
     state.apply_decision(&create, &dec);
@@ -2099,6 +2157,7 @@ fn fork_and_revert_thread_enforce_invariants_and_idempotency() {
         interaction_mode: None,
         harness: None,
         model: None,
+        harness_id: None,
     };
     let dec = Orchestrator::decide(&state, send2.clone(), 1_200).unwrap();
     state.apply_decision(&send2, &dec);

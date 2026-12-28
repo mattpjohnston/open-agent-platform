@@ -9,7 +9,7 @@ use oap_domain::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, CommandId, ContextEdit, ContextEditOp,
     Decision, DomainEvent, DomainSnapshot, EventEnvelope, EventLogId, IdError, OutboxEffect,
     OutboxEffectPayload, OutboxLane, Project, ProjectId, Thread, ThreadId, ThreadStatus, Turn,
-    TurnCompletionStatus, TurnId, TurnLifecycleStatus, Workspace,
+    TurnCompletionStatus, TurnId, TurnLifecycleStatus, Workspace, WorkspaceId,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -484,6 +484,27 @@ pub trait EventSink {
     /// Persists the exact Git `start_ref` (`HEAD` SHA) captured when `turn_id` started.
     fn set_turn_start_ref(&mut self, turn_id: &TurnId, start_ref: &str) -> Result<(), StoreError>;
 
+    /// Persists the native CLI session ID reported by a harness for resume continuity.
+    fn set_thread_native_session_id(
+        &mut self,
+        thread_id: &ThreadId,
+        native_session_id: &str,
+    ) -> Result<(), StoreError>;
+
+    /// Loads any persisted digest-keyed trust grant `(config_digest, granted_at_ms)` for `workspace_id`.
+    fn get_workspace_trust_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<(String, u64)>, StoreError>;
+
+    /// Upserts a digest-keyed trust grant for `workspace_id`.
+    fn set_workspace_trust_grant(
+        &mut self,
+        workspace_id: &WorkspaceId,
+        config_digest: &str,
+        granted_at_ms: u64,
+    ) -> Result<(), StoreError>;
+
     /// Loads a turn strictly verifying it belongs to `thread_id`.
     fn get_turn_for_thread(
         &self,
@@ -506,8 +527,16 @@ pub trait EventSink {
     /// Loads materialized projections and `latest_seq` for `ServerFrame::Snapshot`.
     fn load_snapshot(&self) -> Result<StoredSnapshot, StoreError>;
 
-    /// Loads domain projections needed by [`oap_domain::Orchestrator::decide`].
+    /// Loads domain projections needed by [`oap_domain::Orchestrator::decide`], deserializing
+    /// only active or checkpoint-holding `Turn` rows on the hot path.
     fn load_domain_snapshot(&self) -> Result<DomainSnapshot, StoreError>;
+
+    /// Loads domain projections plus every historical `Turn` row for `thread_id` (used by
+    /// `thread.fork` and `thread.revert`).
+    fn load_domain_snapshot_with_thread_turns(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<DomainSnapshot, StoreError>;
 
     /// Claims the next eligible pending outbox effect on `lane` without cross-lane blocking.
     fn claim_next_outbox(
@@ -784,6 +813,68 @@ impl SqliteEventStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    fn load_domain_snapshot_inner(
+        &self,
+        include_turns_for_thread: Option<&ThreadId>,
+    ) -> Result<DomainSnapshot, StoreError> {
+        let mut snapshot = DomainSnapshot::default();
+        for project in load_json_rows::<Project>(
+            &self.conn,
+            "SELECT payload_json FROM projects ORDER BY created_at_ms ASC, id ASC",
+        )? {
+            snapshot.projects.insert(project.id.clone(), project);
+        }
+        for workspace in load_json_rows::<Workspace>(
+            &self.conn,
+            "SELECT payload_json FROM workspaces ORDER BY created_at_ms ASC, id ASC",
+        )? {
+            snapshot.workspaces.insert(workspace.id.clone(), workspace);
+        }
+        for thread in load_json_rows::<Thread>(
+            &self.conn,
+            "SELECT payload_json FROM threads ORDER BY created_at_ms ASC, id ASC",
+        )? {
+            snapshot.threads.insert(thread.id.clone(), thread);
+        }
+        for approval in load_json_rows::<ApprovalRequest>(
+            &self.conn,
+            "SELECT payload_json FROM approvals ORDER BY created_at_ms ASC, id ASC",
+        )? {
+            snapshot.approvals.insert(approval.id.clone(), approval);
+        }
+        // Only deserialize active / checkpoint-holding turns on the hot path; targeted
+        // commands (fork/revert) opt in to loading all turns for one specific thread.
+        let turns = if let Some(tid) = include_turns_for_thread {
+            let mut stmt = self.conn.prepare(
+                "SELECT payload_json FROM turns
+                 WHERE status IN ('running', 'awaiting_checkpoint', 'checkpoint_failed')
+                    OR thread_id = ?1
+                 ORDER BY started_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![tid.as_str()], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let json = row?;
+                out.push(serde_json::from_str::<Turn>(&json)?);
+            }
+            out
+        } else {
+            load_json_rows::<Turn>(
+                &self.conn,
+                "SELECT payload_json FROM turns
+                 WHERE status IN ('running', 'awaiting_checkpoint', 'checkpoint_failed')
+                 ORDER BY started_at_ms ASC, id ASC",
+            )?
+        };
+        for turn in turns {
+            if turn.status.holds_checkpoint_barrier() {
+                snapshot.pending_checkpoints.insert(turn.thread_id.clone());
+            }
+            snapshot.turns.insert(turn.id.clone(), turn);
+        }
+        Ok(snapshot)
     }
 
     fn commit_decision_inner(
@@ -1235,6 +1326,71 @@ impl EventSink for SqliteEventStore {
         Ok(())
     }
 
+    fn set_thread_native_session_id(
+        &mut self,
+        thread_id: &ThreadId,
+        native_session_id: &str,
+    ) -> Result<(), StoreError> {
+        let trimmed = native_session_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut thread) = load_thread_in_tx(&tx, thread_id)? else {
+            return Err(StoreError::InvalidState(
+                "thread not found for native_session_id",
+            ));
+        };
+        if thread.native_session_id.as_deref() == Some(trimmed) {
+            tx.commit()?;
+            return Ok(());
+        }
+        thread.native_session_id = Some(trimmed.to_owned());
+        upsert_thread(&tx, &thread)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn get_workspace_trust_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT config_digest, granted_at_ms FROM workspace_trust_grants WHERE workspace_id = ?1",
+                params![workspace_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(digest, ts)| Ok((digest, from_i64(ts)?)))
+            .transpose()
+    }
+
+    fn set_workspace_trust_grant(
+        &mut self,
+        workspace_id: &WorkspaceId,
+        config_digest: &str,
+        granted_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let granted_i64 = to_i64(granted_at_ms)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO workspace_trust_grants(workspace_id, config_digest, granted_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(workspace_id) DO UPDATE SET
+               config_digest = excluded.config_digest,
+               granted_at_ms = excluded.granted_at_ms",
+            params![workspace_id.as_str(), config_digest, granted_i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn get_turn_for_thread(
         &self,
         thread_id: &ThreadId,
@@ -1381,41 +1537,14 @@ impl EventSink for SqliteEventStore {
     }
 
     fn load_domain_snapshot(&self) -> Result<DomainSnapshot, StoreError> {
-        let mut snapshot = DomainSnapshot::default();
-        for project in load_json_rows::<Project>(
-            &self.conn,
-            "SELECT payload_json FROM projects ORDER BY created_at_ms ASC, id ASC",
-        )? {
-            snapshot.projects.insert(project.id.clone(), project);
-        }
-        for workspace in load_json_rows::<Workspace>(
-            &self.conn,
-            "SELECT payload_json FROM workspaces ORDER BY created_at_ms ASC, id ASC",
-        )? {
-            snapshot.workspaces.insert(workspace.id.clone(), workspace);
-        }
-        for thread in load_json_rows::<Thread>(
-            &self.conn,
-            "SELECT payload_json FROM threads ORDER BY created_at_ms ASC, id ASC",
-        )? {
-            snapshot.threads.insert(thread.id.clone(), thread);
-        }
-        for approval in load_json_rows::<ApprovalRequest>(
-            &self.conn,
-            "SELECT payload_json FROM approvals ORDER BY created_at_ms ASC, id ASC",
-        )? {
-            snapshot.approvals.insert(approval.id.clone(), approval);
-        }
-        for turn in load_json_rows::<Turn>(
-            &self.conn,
-            "SELECT payload_json FROM turns ORDER BY started_at_ms ASC, id ASC",
-        )? {
-            if turn.status.holds_checkpoint_barrier() {
-                snapshot.pending_checkpoints.insert(turn.thread_id.clone());
-            }
-            snapshot.turns.insert(turn.id.clone(), turn);
-        }
-        Ok(snapshot)
+        self.load_domain_snapshot_inner(None)
+    }
+
+    fn load_domain_snapshot_with_thread_turns(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<DomainSnapshot, StoreError> {
+        self.load_domain_snapshot_inner(Some(thread_id))
     }
 
     fn claim_next_outbox(
@@ -1436,11 +1565,19 @@ impl EventSink for SqliteEventStore {
                    AND o.status = 'pending'
                    AND (
                      o.thread_id IS NULL
+                     OR (
+                       o.lane = 'provider_turn'
+                       AND json_extract(o.payload_json, '$.effect') IN ('steer_turn', 'forward_approval_resolution')
+                     )
                      OR NOT EXISTS (
                        SELECT 1 FROM outbox_effects active
                        WHERE active.lane = o.lane
                          AND active.thread_id = o.thread_id
                          AND active.status = 'claimed'
+                         AND (
+                           o.lane != 'provider_turn'
+                           OR json_extract(active.payload_json, '$.effect') = 'start_turn'
+                         )
                      )
                    )
                  ORDER BY o.id ASC
@@ -2648,11 +2785,13 @@ fn upsert_thread(tx: &Transaction<'_>, thread: &Thread) -> Result<(), StoreError
     let status = serde_json::to_string(&thread.status)?;
     let section = serde_json::to_string(&thread.section)?;
     tx.execute(
-        "INSERT INTO threads(id, project_id, workspace_id, parent_thread_id, group_id, title, harness, trust_mode, status, section, archived, created_at_ms, updated_at_ms, payload_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        "INSERT INTO threads(id, project_id, workspace_id, parent_thread_id, group_id, title, harness, harness_id, native_session_id, trust_mode, status, section, archived, created_at_ms, updated_at_ms, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(id) DO UPDATE SET
            title = excluded.title,
            harness = excluded.harness,
+           harness_id = excluded.harness_id,
+           native_session_id = excluded.native_session_id,
            trust_mode = excluded.trust_mode,
            status = excluded.status,
            section = excluded.section,
@@ -2667,6 +2806,8 @@ fn upsert_thread(tx: &Transaction<'_>, thread: &Thread) -> Result<(), StoreError
             thread.group_id,
             thread.title,
             trim_json_quotes(&harness),
+            thread.harness_id,
+            thread.native_session_id,
             trim_json_quotes(&trust_mode),
             trim_json_quotes(&status),
             trim_json_quotes(&section),

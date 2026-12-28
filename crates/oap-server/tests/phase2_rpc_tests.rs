@@ -173,6 +173,7 @@ async fn register_project(ws: &mut WsStream, cmd: &str, root: &Path) -> ProjectR
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -204,6 +205,7 @@ async fn create_thread(
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: initial_prompt.map(str::to_owned),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -596,6 +598,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1294,6 +1297,7 @@ async fn c2_atomic_touched_files_and_c3_import_emits_thread_updated() {
             name: None,
             default_trust_mode: None,
             default_harness: Some(HarnessKind::Mock),
+            harness_id: None,
         },
         100,
     )
@@ -1343,6 +1347,8 @@ async fn c2_atomic_touched_files_and_c3_import_emits_thread_updated() {
         last_failure_at_ms: None,
         created_at_ms: 100,
         updated_at_ms: 100,
+        harness_id: None,
+        native_session_id: None,
     };
     thread.recompute_section(false);
     let decision = Decision {

@@ -14,22 +14,25 @@ use oap_protocol::{
     DiffGetParams, DiffGetResult, DiffHunkSummary, DiffScope, DomainEvent, EventEnvelope,
     EventLogId, ExportBundleError, FindSessionParams, ForeignSessionFormatWire, GitCommitParams,
     GitCommitResult, GitOpenPrParams, GitOpenPrResult, GitRestackGroupParam, GitRestackParams,
-    GuidanceInspectParams, HarnessCapabilities, HarnessKind, HealthResponse, HealthStatus,
-    InteractionMode, MessageRole, PROTOCOL_TS_FILENAME, Project, ProjectId, ProjectListParams,
-    ProjectListResult, ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams,
-    PtyAttachResult, PtyCloseParams, PtyCloseResult, PtyErrorOp, PtyId, PtyListParams,
-    PtyListResult, PtyOpenParams, PtyOpenResult, PtyOutputFrame, PtySummary, QueueOp, QueuedTurn,
-    QueuedTurnState, ReadSessionParams, RpcErrorCode, RpcMethod, ServerFrame,
-    SessionHandoffDraftParams, SessionImportParams, SystemHealthParams, SystemHealthResult, Thread,
-    ThreadCreateParams, ThreadCreateResult, ThreadExportFormat, ThreadExportParams,
-    ThreadExportResult, ThreadForkParams, ThreadForkResult, ThreadGetParams, ThreadGetResult,
-    ThreadId, ThreadInterruptParams, ThreadInterruptResult, ThreadListParams, ThreadListResult,
-    ThreadQueueParams, ThreadQueueResult, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
-    ThreadRevertParams, ThreadRevertResult, ThreadSection, ThreadSendDisposition, ThreadSendParams,
-    ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult, ThreadStatus,
-    ThreadSteerParams, ThreadSteerResult, ToolStatus, TrustMode, TurnCompletionStatus,
-    TurnDeltaChannel, TurnId, Workspace, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceId,
-    WorkspaceKind, export_typescript, render_typescript_bundle, validate_pty_dimensions,
+    GuidanceInspectParams, HarnessCapabilities, HarnessDescriptor, HarnessKind, HarnessListParams,
+    HarnessListResult, HealthResponse, HealthStatus, InteractionMode, MessageRole,
+    PROTOCOL_TS_FILENAME, Project, ProjectId, ProjectListParams, ProjectListResult,
+    ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
+    PtyCloseResult, PtyErrorOp, PtyId, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult,
+    PtyOutputFrame, PtySummary, QueueOp, QueuedTurn, QueuedTurnState, ReadSessionParams,
+    RpcErrorCode, RpcMethod, ServerFrame, SessionHandoffDraftParams, SessionImportParams,
+    SystemHealthParams, SystemHealthResult, Thread, ThreadCreateParams, ThreadCreateResult,
+    ThreadExportFormat, ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadForkResult,
+    ThreadGetParams, ThreadGetResult, ThreadId, ThreadInterruptParams, ThreadInterruptResult,
+    ThreadListParams, ThreadListResult, ThreadQueueParams, ThreadQueueResult,
+    ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadRevertParams,
+    ThreadRevertResult, ThreadSection, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
+    ThreadSetTriageParams, ThreadSetTriageResult, ThreadStatus, ThreadSteerParams,
+    ThreadSteerResult, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
+    Workspace, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceGrantTrustParams,
+    WorkspaceGrantTrustResult, WorkspaceId, WorkspaceKind, WorkspaceTrustStatusParams,
+    WorkspaceTrustStatusResult, export_typescript, render_typescript_bundle,
+    validate_pty_dimensions,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -42,6 +45,7 @@ fn sample_project() -> Project {
         default_branch: Some("main".to_owned()),
         default_trust_mode: TrustMode::NativeLocal,
         default_harness: HarnessKind::Mock,
+        harness_id: None,
         created_at_ms: 1_000,
         updated_at_ms: 1_000,
     }
@@ -72,6 +76,8 @@ fn sample_thread() -> Thread {
         group_id: None,
         title: "Build core".to_owned(),
         harness: HarnessKind::Mock,
+        harness_id: None,
+        native_session_id: None,
         model: Some("mock-1".to_owned()),
         trust_mode: TrustMode::NativeLocal,
         status: ThreadStatus::Ready,
@@ -527,11 +533,11 @@ fn all_22_domain_events_round_trip_with_exact_dot_namespaced_kind_tags() {
 
 #[test]
 fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
-    assert_eq!(RpcMethod::ALL.len(), 30);
-    assert_eq!(RpcMethod::MUTATING.len(), 18);
+    assert_eq!(RpcMethod::ALL.len(), 33);
+    assert_eq!(RpcMethod::MUTATING.len(), 19);
 
     let mutating_count = RpcMethod::ALL.iter().filter(|m| m.is_mutating()).count();
-    assert_eq!(mutating_count, 18);
+    assert_eq!(mutating_count, 19);
     assert!(RpcMethod::ThreadRetryCheckpoint.is_mutating());
     assert!(RpcMethod::ThreadFork.is_mutating());
     assert!(RpcMethod::ThreadRevert.is_mutating());
@@ -628,6 +634,7 @@ fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         }
     );
     assert_rt!(
@@ -671,6 +678,7 @@ fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
             workspace_id: ws_id.clone(),
             title: None,
             harness: None,
+            harness_id: None,
             model: None,
             interaction_mode: None,
             activity_verbosity: None,
@@ -707,7 +715,63 @@ fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
         HarnessCapabilities,
         HarnessCapabilities {
             supports_steer: false,
+            supports_resume: true,
+            supports_fork: true,
+            supports_permission_mediation: false,
             supports_plan_mode: true,
+        }
+    );
+    assert_rt!(
+        HarnessDescriptor,
+        HarnessDescriptor {
+            id: "claude".to_owned(),
+            kind: HarnessKind::Claude,
+            display_name: "Claude Code".to_owned(),
+            binary_name: "claude".to_owned(),
+            available: true,
+            binary_path: Some("/usr/local/bin/claude".to_owned()),
+            version: Some("1.0.0".to_owned()),
+            is_custom: false,
+            default_model: None,
+            models: vec![],
+            capabilities: HarnessKind::Claude.capabilities(),
+        }
+    );
+    assert_rt!(HarnessListParams, HarnessListParams {});
+    assert_rt!(HarnessListResult, HarnessListResult { harnesses: vec![] });
+    assert_rt!(
+        WorkspaceTrustStatusParams,
+        WorkspaceTrustStatusParams {
+            workspace_id: WorkspaceId::new("ws_1").unwrap(),
+        }
+    );
+    assert_rt!(
+        WorkspaceTrustStatusResult,
+        WorkspaceTrustStatusResult {
+            workspace_id: WorkspaceId::new("ws_1").unwrap(),
+            trust_mode: TrustMode::NativeLocal,
+            detected_configs: vec![".mcp.json".to_owned()],
+            config_digest: "a".repeat(64),
+            trusted: false,
+            granted_at_ms: None,
+        }
+    );
+    assert_rt!(
+        WorkspaceGrantTrustParams,
+        WorkspaceGrantTrustParams {
+            command_id: CommandId::new("cmd_trust_1").unwrap(),
+            workspace_id: WorkspaceId::new("ws_1").unwrap(),
+            expected_digest: "a".repeat(64),
+        }
+    );
+    assert_rt!(
+        WorkspaceGrantTrustResult,
+        WorkspaceGrantTrustResult {
+            workspace_id: WorkspaceId::new("ws_1").unwrap(),
+            trust_mode: TrustMode::NativeLocal,
+            config_digest: "a".repeat(64),
+            trusted: true,
+            granted_at_ms: 1_234,
         }
     );
     assert_rt!(
@@ -744,6 +808,7 @@ fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
             delivery_mode: Some(DeliveryMode::Steer),
             interaction_mode: None,
             harness: None,
+            harness_id: None,
             model: None,
             review_comment_ids: None,
         }
@@ -924,6 +989,8 @@ fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
             cols: 120,
             rows: 36,
             shell: None,
+            attach_thread_id: None,
+            resume_native_session: None,
         }
     );
     assert_rt!(
@@ -1134,6 +1201,16 @@ fn typescript_bundle_uses_number_not_bigint_and_detects_drift() {
         "oldest_seq?: number",
         "newest_seq?: number",
         "export type HarnessCapabilities =",
+        "export type HarnessDescriptor =",
+        "\"harness.list\"",
+        "\"workspace.trust_status\"",
+        "\"workspace.grant_trust\"",
+        "export type HarnessListParams =",
+        "export type HarnessListResult =",
+        "export type WorkspaceTrustStatusParams =",
+        "export type WorkspaceTrustStatusResult =",
+        "export type WorkspaceGrantTrustParams =",
+        "export type WorkspaceGrantTrustResult =",
         "export type ThreadRetryCheckpointParams =",
         "export type ThreadRetryCheckpointResult =",
         "export type ThreadForkParams =",

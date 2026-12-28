@@ -4,9 +4,9 @@
 
 use oap_domain::{
     ActivityVerbosity, ApprovalDecision, ApprovalId, ApprovalRequest, CommandId, ContextEditOp,
-    DeliveryMode, DiffFile, DiffScope, DomainEvent, EventEnvelope, EventLogId, HarnessKind,
-    InteractionMode, Project, ProjectId, PtyId, QueueOp, QueuedTurn, RpcErrorCode, Thread,
-    ThreadId, TrustMode, TurnId, Workspace, WorkspaceId, WorkspaceKind,
+    DeliveryMode, DiffFile, DiffScope, DomainEvent, EventEnvelope, EventLogId, HarnessDescriptor,
+    HarnessKind, InteractionMode, Project, ProjectId, PtyId, QueueOp, QueuedTurn, RpcErrorCode,
+    Thread, ThreadId, TrustMode, TurnId, Workspace, WorkspaceId, WorkspaceKind,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -106,11 +106,20 @@ pub enum RpcMethod {
     /// Read-only: build an editable, secret-scrubbed handoff synthesis draft prompt.
     #[serde(rename = "session.handoff_draft")]
     SessionHandoffDraft,
+    /// Read-only: list built-in CLI and custom ACP harness descriptors with capabilities.
+    #[serde(rename = "harness.list")]
+    HarnessList,
+    /// Read-only: inspect detected repo config files, SHA-256 digest, and trust grant status.
+    #[serde(rename = "workspace.trust_status")]
+    WorkspaceTrustStatus,
+    /// Mutating: record a digest-keyed trust grant for a workspace's repo configs.
+    #[serde(rename = "workspace.grant_trust")]
+    WorkspaceGrantTrust,
 }
 
 impl RpcMethod {
-    /// All 30 RPC methods in canonical catalog order.
-    pub const ALL: [Self; 30] = [
+    /// All 33 RPC methods in canonical catalog order.
+    pub const ALL: [Self; 33] = [
         Self::SystemHealth,
         Self::ProjectRegister,
         Self::ProjectList,
@@ -141,10 +150,13 @@ impl RpcMethod {
         Self::GitRestack,
         Self::SessionImport,
         Self::SessionHandoffDraft,
+        Self::HarnessList,
+        Self::WorkspaceTrustStatus,
+        Self::WorkspaceGrantTrust,
     ];
 
-    /// All 18 mutating RPC methods requiring `command_id` and forbidden from auto-replay.
-    pub const MUTATING: [Self; 18] = [
+    /// All 19 mutating RPC methods requiring `command_id` and forbidden from auto-replay.
+    pub const MUTATING: [Self; 19] = [
         Self::ProjectRegister,
         Self::WorkspaceCreate,
         Self::ThreadCreate,
@@ -163,6 +175,7 @@ impl RpcMethod {
         Self::GitOpenPr,
         Self::GitRestack,
         Self::SessionImport,
+        Self::WorkspaceGrantTrust,
     ];
 
     /// Returns the exact dot-namespaced wire method string.
@@ -198,10 +211,13 @@ impl RpcMethod {
             Self::GitRestack => "git.restack",
             Self::SessionImport => "session.import",
             Self::SessionHandoffDraft => "session.handoff_draft",
+            Self::HarnessList => "harness.list",
+            Self::WorkspaceTrustStatus => "workspace.trust_status",
+            Self::WorkspaceGrantTrust => "workspace.grant_trust",
         }
     }
 
-    /// Returns `true` for the 18 mutating RPC methods requiring `command_id`.
+    /// Returns `true` for the 19 mutating RPC methods requiring `command_id`.
     pub const fn is_mutating(self) -> bool {
         !matches!(
             self,
@@ -217,6 +233,8 @@ impl RpcMethod {
                 | Self::SessionRead
                 | Self::GuidanceInspect
                 | Self::SessionHandoffDraft
+                | Self::HarnessList
+                | Self::WorkspaceTrustStatus
         )
     }
 }
@@ -261,6 +279,10 @@ pub struct ProjectRegisterParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub default_harness: Option<HarnessKind>,
+    /// Optional explicit default harness descriptor ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_id: Option<String>,
 }
 
 /// 2. Result for `project.register`.
@@ -336,6 +358,10 @@ pub struct ThreadCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness: Option<HarnessKind>,
+    /// Optional explicit harness descriptor ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_id: Option<String>,
     /// Optional model identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -494,6 +520,10 @@ pub struct ThreadSendParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness: Option<HarnessKind>,
+    /// Optional explicit harness descriptor ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_id: Option<String>,
     /// Optional model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -824,6 +854,14 @@ pub struct PtyOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub shell: Option<String>,
+    /// Optional thread whose native CLI session should be opened safely by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub attach_thread_id: Option<ThreadId>,
+    /// When attaching a thread, resume its persisted `native_session_id` (defaults to `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resume_native_session: Option<bool>,
 }
 
 /// 14. Result for `pty.open`.
@@ -1467,4 +1505,68 @@ pub struct SessionHandoffDraftResult {
     pub context_truncated: bool,
     /// True if `goal` + fixed framing alone exceeded `token_budget`.
     pub goal_exceeds_budget: bool,
+}
+
+/// 31. Params for `harness.list` (read-only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct HarnessListParams {}
+
+/// 31. Result for `harness.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct HarnessListResult {
+    /// Available built-in CLI and custom ACP harness descriptors.
+    pub harnesses: Vec<HarnessDescriptor>,
+}
+
+/// 32. Params for `workspace.trust_status` (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceTrustStatusParams {
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+}
+
+/// 32. Result for `workspace.trust_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceTrustStatusResult {
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Enforced trust mode for this workspace.
+    pub trust_mode: TrustMode,
+    /// Detected repo-level agent/MCP config files and directories.
+    pub detected_configs: Vec<String>,
+    /// Deterministic SHA-256 hex digest over detected repo config files/dirs.
+    pub config_digest: String,
+    /// `true` when no configs were detected or a grant matches `config_digest`.
+    pub trusted: bool,
+    /// Timestamp when the matching grant was recorded, if trusted by grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub granted_at_ms: Option<u64>,
+}
+
+/// 33. Params for `workspace.grant_trust` (mutating).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceGrantTrustParams {
+    /// Durable client idempotency key.
+    pub command_id: CommandId,
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Expected SHA-256 digest from `workspace.trust_status` (TOCTOU protection).
+    pub expected_digest: String,
+}
+
+/// 33. Result for `workspace.grant_trust`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceGrantTrustResult {
+    /// Target workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Enforced trust mode for this workspace.
+    pub trust_mode: TrustMode,
+    /// Granted SHA-256 digest matching live workspace configs.
+    pub config_digest: String,
+    /// `true` after grant persistence.
+    pub trusted: bool,
+    /// Timestamp when trust was granted in Unix milliseconds.
+    #[ts(type = "number")]
+    pub granted_at_ms: u64,
 }

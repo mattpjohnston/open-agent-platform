@@ -270,6 +270,7 @@ async fn ws_round_trip_mock_harness_idempotency_approvals_and_pty() {
         name: Some("demo".to_owned()),
         default_trust_mode: None,
         default_harness: Some(HarnessKind::Mock),
+        harness_id: None,
     })
     .unwrap();
 
@@ -334,6 +335,7 @@ async fn ws_round_trip_mock_harness_idempotency_approvals_and_pty() {
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: None,
+                harness_id: None,
             })
             .unwrap(),
         },
@@ -364,6 +366,7 @@ async fn ws_round_trip_mock_harness_idempotency_approvals_and_pty() {
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         },
@@ -425,6 +428,7 @@ async fn ws_round_trip_mock_harness_idempotency_approvals_and_pty() {
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         },
@@ -454,6 +458,7 @@ async fn ws_round_trip_mock_harness_idempotency_approvals_and_pty() {
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         },
@@ -515,6 +520,8 @@ async fn ws_round_trip_mock_harness_idempotency_approvals_and_pty() {
                 cols: 80,
                 rows: 24,
                 shell: Some("/bin/sh".to_owned()),
+                attach_thread_id: None,
+                resume_native_session: None,
             })
             .unwrap(),
         },
@@ -607,6 +614,7 @@ async fn dual_cursor_replay_mismatch_and_slow_consumer_close_4008() {
                 name: Some("seed".to_owned()),
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         },
@@ -735,6 +743,7 @@ async fn cancel_lane_interrupts_slow_turn_promptly() {
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         },
@@ -764,6 +773,7 @@ async fn cancel_lane_interrupts_slow_turn_promptly() {
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("[slow] long running task".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         },

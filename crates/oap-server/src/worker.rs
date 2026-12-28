@@ -27,7 +27,7 @@ use oap_domain::{
 };
 use oap_harness::{
     HarnessEvent, HarnessSession, HarnessSessionConfig, TurnRequest,
-    scan_untrusted_workspace_configs,
+    scan_workspace_config_fingerprint,
 };
 use oap_protocol::{CommandOutputFrame, PtyOutputFrame};
 use oap_pty::CommandOutputChunk;
@@ -36,7 +36,8 @@ use oap_worktree::{
     GitProbe, WorktreeError, capture_hidden_checkpoint, current_head, delete_checkpoint_ref,
     probe_git_repo, scan_commit_ref_bytes,
 };
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, Semaphore, broadcast, watch};
+use tokio::task::JoinSet;
 
 use crate::security::{
     ScanOutcome, StreamScanOutcome, StreamingSecretBackstop, generate_canary_token,
@@ -46,6 +47,7 @@ use crate::state::{
 };
 
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_CONCURRENT_PROVIDER_TASKS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutboxExecutionOutcome {
@@ -69,9 +71,8 @@ pub fn spawn_background_workers(
             Arc::clone(&state.cancel_notify),
             shutdown_rx.clone(),
         )),
-        tokio::spawn(run_lane_loop(
+        tokio::spawn(run_provider_lane_loop(
             Arc::clone(&state),
-            OutboxLane::ProviderTurn,
             Arc::clone(&state.provider_notify),
             shutdown_rx.clone(),
         )),
@@ -87,6 +88,88 @@ pub fn spawn_background_workers(
         )),
         tokio::spawn(run_command_output_bridge(state, shutdown_rx)),
     ]
+}
+
+async fn run_provider_lane_loop(
+    state: Arc<AppState>,
+    notify: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PROVIDER_TASKS));
+    let mut in_flight: JoinSet<()> = JoinSet::new();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        // Reap finished provider tasks eagerly without blocking claim dispatch.
+        while in_flight.try_join_next().is_some() {}
+
+        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+            tokio::select! {
+                _ = in_flight.join_next() => {}
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        };
+
+        let claimed = {
+            let now_ms = AppState::now_ms();
+            state.store.lock().ok().and_then(|mut s| {
+                s.claim_next_outbox(OutboxLane::ProviderTurn, now_ms)
+                    .ok()
+                    .flatten()
+            })
+        };
+
+        if let Some(record) = claimed {
+            let task_state = Arc::clone(&state);
+            in_flight.spawn(async move {
+                let _permit = permit;
+                let outbox_id = record.id;
+                let outcome = execute_outbox_record(Arc::clone(&task_state), record).await;
+                finalize_outbox_outcome(&task_state, outbox_id, outcome);
+            });
+            continue;
+        }
+        drop(permit);
+
+        tokio::select! {
+            () = notify.notified() => {}
+            () = tokio::time::sleep(FALLBACK_POLL_INTERVAL) => {}
+            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    while in_flight.join_next().await.is_some() {}
+}
+
+fn finalize_outbox_outcome(state: &Arc<AppState>, outbox_id: i64, outcome: OutboxExecutionOutcome) {
+    match outcome {
+        OutboxExecutionOutcome::AlreadyAcked => {}
+        OutboxExecutionOutcome::Completed => {
+            let now_ms = AppState::now_ms();
+            if let Ok(mut s) = state.store.lock() {
+                let _ = s.complete_outbox(outbox_id, now_ms);
+            }
+        }
+        OutboxExecutionOutcome::Failed => {
+            let now_ms = AppState::now_ms();
+            if let Ok(mut s) = state.store.lock() {
+                let _ = s.fail_outbox(outbox_id, now_ms);
+            }
+        }
+    }
 }
 
 async fn run_lane_loop(
@@ -112,21 +195,7 @@ async fn run_lane_loop(
         if let Some(record) = claimed {
             let outbox_id = record.id;
             let outcome = execute_outbox_record(Arc::clone(&state), record).await;
-            match outcome {
-                OutboxExecutionOutcome::AlreadyAcked => {}
-                OutboxExecutionOutcome::Completed => {
-                    let now_ms = AppState::now_ms();
-                    if let Ok(mut s) = state.store.lock() {
-                        let _ = s.complete_outbox(outbox_id, now_ms);
-                    }
-                }
-                OutboxExecutionOutcome::Failed => {
-                    let now_ms = AppState::now_ms();
-                    if let Ok(mut s) = state.store.lock() {
-                        let _ = s.fail_outbox(outbox_id, now_ms);
-                    }
-                }
-            }
+            finalize_outbox_outcome(&state, outbox_id, outcome);
             continue;
         }
 
@@ -165,6 +234,7 @@ async fn execute_outbox_record(
             turn_id,
             prompt,
             harness,
+            harness_id,
             model,
             interaction_mode,
         } => {
@@ -174,6 +244,7 @@ async fn execute_outbox_record(
                 turn_id,
                 prompt,
                 harness,
+                harness_id,
                 model,
                 interaction_mode,
             )
@@ -209,7 +280,7 @@ async fn execute_outbox_record(
                     OutboxExecutionOutcome::Failed
                 }
             } else {
-                OutboxExecutionOutcome::Completed
+                OutboxExecutionOutcome::Failed
             }
         }
         OutboxEffectPayload::CaptureCheckpoint {
@@ -356,18 +427,22 @@ async fn handle_interrupt_turn(
 }
 
 struct TurnWorkspaceContext {
+    workspace_id: WorkspaceId,
     path: PathBuf,
     kind: WorkspaceKind,
     trust_mode: TrustMode,
     has_git_metadata: bool,
+    persisted_native_session_id: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_start_turn(
     state: Arc<AppState>,
     thread_id: ThreadId,
     turn_id: TurnId,
     prompt: String,
     harness_kind: HarnessKind,
+    harness_id: Option<String>,
     model: Option<String>,
     interaction_mode: InteractionMode,
 ) -> bool {
@@ -388,7 +463,16 @@ async fn handle_start_turn(
         return false;
     };
 
-    if !check_untrusted_workspace_before_turn(&state, &thread_id, &turn_id, &ws_ctx.path).await {
+    if !check_untrusted_workspace_before_turn(
+        &state,
+        &thread_id,
+        &turn_id,
+        &ws_ctx.workspace_id,
+        ws_ctx.trust_mode,
+        &ws_ctx.path,
+    )
+    .await
+    {
         return false;
     }
 
@@ -407,10 +491,12 @@ async fn handle_start_turn(
         &state,
         &thread_id,
         harness_kind,
+        harness_id.clone(),
         ws_ctx.path,
         ws_ctx.trust_mode,
         interaction_mode,
         model.clone(),
+        ws_ctx.persisted_native_session_id,
     )
     .await
     {
@@ -433,6 +519,7 @@ async fn handle_start_turn(
         turn_id,
         prompt,
         harness_kind,
+        harness_id,
         model,
         interaction_mode,
         session,
@@ -451,10 +538,12 @@ fn load_turn_workspace_context(
         snap.workspaces
             .get(&t.workspace_id)
             .map(|ws| TurnWorkspaceContext {
+                workspace_id: ws.id.clone(),
                 path: PathBuf::from(&ws.path),
                 kind: ws.kind,
                 trust_mode: ws.trust_mode,
                 has_git_metadata: ws.branch.is_some() || ws.base_ref.is_some(),
+                persisted_native_session_id: t.native_session_id.clone(),
             })
     })
 }
@@ -463,19 +552,50 @@ async fn check_untrusted_workspace_before_turn(
     state: &Arc<AppState>,
     thread_id: &ThreadId,
     turn_id: &TurnId,
+    workspace_id: &WorkspaceId,
+    trust_mode: TrustMode,
     workspace_path: &Path,
 ) -> bool {
     let path_for_scan = workspace_path.to_path_buf();
-    let untrusted =
-        tokio::task::spawn_blocking(move || scan_untrusted_workspace_configs(&path_for_scan))
-            .await
-            .unwrap_or_else(|_| vec!["workspace_config_scan_failed".to_owned()]);
-    if untrusted.is_empty() {
+    let fp = tokio::task::spawn_blocking(move || scan_workspace_config_fingerprint(&path_for_scan))
+        .await;
+    let Ok(fp) = fp else {
+        let detail = "Workspace config fingerprint scan failed".to_owned();
+        let _ = state.append_and_broadcast_event(DomainEvent::SecurityBlocked {
+            thread_id: thread_id.clone(),
+            turn_id: Some(turn_id.clone()),
+            reason_code: "untrusted_workspace_config".to_owned(),
+            detail_summary: detail.clone(),
+            occurred_at_ms: AppState::now_ms(),
+        });
+        complete_turn_with_error(
+            state,
+            thread_id.clone(),
+            turn_id.clone(),
+            RpcErrorCode::Forbidden,
+            &detail,
+        );
+        return false;
+    };
+    if fp.detected_configs.is_empty() {
         return true;
     }
+
+    if trust_mode == TrustMode::NativeLocal {
+        let granted = state
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.get_workspace_trust_grant(workspace_id).ok().flatten());
+        if matches!(granted, Some((ref d, _)) if d == &fp.config_digest) {
+            return true;
+        }
+    }
+
     let detail = format!(
-        "Untrusted workspace config files detected: {}",
-        untrusted.join(", ")
+        "Workspace config trust required (digest {}): {}",
+        fp.config_digest,
+        fp.detected_configs.join(", ")
     );
     let _ = state.append_and_broadcast_event(DomainEvent::SecurityBlocked {
         thread_id: thread_id.clone(),
@@ -501,6 +621,7 @@ async fn dispatch_turn_on_session(
     turn_id: TurnId,
     prompt: String,
     harness_kind: HarnessKind,
+    harness_id: Option<String>,
     model: Option<String>,
     interaction_mode: InteractionMode,
     session: Arc<dyn HarnessSession>,
@@ -512,6 +633,8 @@ async fn dispatch_turn_on_session(
                 thread_id.clone(),
                 ActiveHarnessEntry {
                     harness: harness_kind,
+                    harness_id,
+                    model,
                     session,
                     canary,
                     active_turn_id: None,
@@ -527,6 +650,8 @@ async fn dispatch_turn_on_session(
             thread_id.clone(),
             ActiveHarnessEntry {
                 harness: harness_kind,
+                harness_id,
+                model: model.clone(),
                 session: Arc::clone(&session),
                 canary: canary.clone(),
                 active_turn_id: Some(turn_id.clone()),
@@ -683,29 +808,39 @@ async fn capture_and_persist_start_ref(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn acquire_or_replace_session(
     state: &Arc<AppState>,
     thread_id: &ThreadId,
     harness_kind: HarnessKind,
+    harness_id: Option<String>,
     workspace_path: PathBuf,
     trust_mode: TrustMode,
     interaction_mode: InteractionMode,
     model: Option<String>,
+    persisted_native_session_id: Option<String>,
 ) -> Result<(Arc<dyn HarnessSession>, String), RpcErrorCode> {
-    let (reusable, stale_to_close) = match state.active_sessions.lock() {
+    let (reusable, stale_to_close, fallback_native_id) = match state.active_sessions.lock() {
         Ok(mut guard) => match guard.get(thread_id) {
             Some(entry)
                 if !entry.session.is_closed()
                     && entry.harness == harness_kind
+                    && entry.harness_id == harness_id
+                    && entry.model == model
                     && entry.session.interaction_mode() == interaction_mode =>
             {
                 (
                     Some((Arc::clone(&entry.session), entry.canary.clone())),
                     None,
+                    None,
                 )
             }
-            Some(_) => (None, guard.remove(thread_id)),
-            None => (None, None),
+            Some(_) => {
+                let removed = guard.remove(thread_id);
+                let live_sid = removed.as_ref().and_then(|e| e.session.native_session_id());
+                (None, removed, live_sid)
+            }
+            None => (None, None, None),
         },
         Err(_) => return Err(RpcErrorCode::InternalError),
     };
@@ -718,10 +853,11 @@ async fn acquire_or_replace_session(
         return Ok(pair);
     }
 
+    let resume_session_id = persisted_native_session_id.or(fallback_native_id);
     let canary = generate_canary_token().map_err(|_| RpcErrorCode::InternalError)?;
     let adapter = state
         .harnesses
-        .get(harness_kind)
+        .resolve(harness_kind, harness_id.as_deref())
         .map_err(|err| err.rpc_code())?;
     let cfg = HarnessSessionConfig {
         thread_id: thread_id.clone(),
@@ -729,10 +865,15 @@ async fn acquire_or_replace_session(
         trust_mode,
         interaction_mode,
         model,
-        native_session_id: None,
+        native_session_id: resume_session_id,
         canary_token: Some(canary.clone()),
     };
     let boxed = adapter.start(cfg).await.map_err(|err| err.rpc_code())?;
+    if let Some(sid) = boxed.native_session_id()
+        && let Ok(mut store) = state.store.lock()
+    {
+        let _ = store.set_thread_native_session_id(thread_id, &sid);
+    }
     state.set_thread_canary(thread_id.clone(), canary.clone());
     Ok((Arc::from(boxed), canary))
 }
@@ -1152,6 +1293,17 @@ fn process_harness_event(
 ) -> Result<(), &'static str> {
     let now_ms = AppState::now_ms();
     match event {
+        HarnessEvent::TurnStarted {
+            native_session_id: Some(ref sid),
+            ..
+        } => {
+            if !sid.trim().is_empty()
+                && let Ok(mut store) = state.store.lock()
+            {
+                let _ = store.set_thread_native_session_id(thread_id, sid);
+            }
+            Ok(())
+        }
         HarnessEvent::TurnStarted { .. } => Ok(()),
         HarnessEvent::AssistantDelta {
             turn_id,

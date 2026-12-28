@@ -361,6 +361,7 @@ async fn exec_send_prompt<B: TuiBackend + ?Sized>(
         delivery_mode: Some(delivery_mode),
         interaction_mode: Some(interaction_mode),
         harness: Some(harness),
+        harness_id: None,
         model,
         review_comment_ids: None,
     };
@@ -395,6 +396,7 @@ async fn exec_create_thread<B: TuiBackend + ?Sized>(
         workspace_id,
         title,
         harness: Some(harness),
+        harness_id: None,
         model,
         interaction_mode: Some(interaction_mode),
         activity_verbosity: None,

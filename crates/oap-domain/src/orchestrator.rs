@@ -65,6 +65,9 @@ pub enum OutboxEffectPayload {
         prompt: String,
         /// Harness backend.
         harness: HarnessKind,
+        /// Optional explicit harness descriptor ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_id: Option<String>,
         /// Optional model override.
         model: Option<String>,
         /// Interaction mode (`build` or `plan`).
@@ -422,6 +425,8 @@ pub enum DomainCommand {
         default_trust_mode: Option<TrustMode>,
         /// Default harness backend (defaults to `Mock`).
         default_harness: Option<HarnessKind>,
+        /// Optional explicit default harness descriptor ID.
+        harness_id: Option<String>,
     },
     /// Create a workspace within an existing project.
     CreateWorkspace {
@@ -458,6 +463,8 @@ pub enum DomainCommand {
         title: Option<String>,
         /// Optional harness override.
         harness: Option<HarnessKind>,
+        /// Optional explicit harness descriptor ID.
+        harness_id: Option<String>,
         /// Optional model override.
         model: Option<String>,
         /// Optional interaction mode (`build` / `plan`).
@@ -521,6 +528,8 @@ pub enum DomainCommand {
         interaction_mode: Option<InteractionMode>,
         /// Optional harness switch.
         harness: Option<HarnessKind>,
+        /// Optional explicit harness descriptor ID.
+        harness_id: Option<String>,
         /// Optional model override.
         model: Option<String>,
     },
@@ -1163,6 +1172,7 @@ impl Orchestrator {
                 name,
                 default_trust_mode,
                 default_harness,
+                harness_id,
             } => Self::decide_register_project(
                 state,
                 command_id,
@@ -1172,6 +1182,7 @@ impl Orchestrator {
                 name.as_deref(),
                 default_trust_mode,
                 default_harness,
+                harness_id,
                 now_ms,
             ),
             DomainCommand::CreateWorkspace {
@@ -1204,6 +1215,7 @@ impl Orchestrator {
                 workspace_id,
                 title,
                 harness,
+                harness_id,
                 model,
                 interaction_mode,
                 activity_verbosity,
@@ -1220,6 +1232,7 @@ impl Orchestrator {
                     workspace_id,
                     title,
                     harness,
+                    harness_id,
                     model,
                     interaction_mode,
                     activity_verbosity,
@@ -1293,6 +1306,7 @@ impl Orchestrator {
                 delivery_mode,
                 interaction_mode,
                 harness,
+                harness_id,
                 model,
             } => Self::decide_send_prompt(
                 state,
@@ -1305,6 +1319,7 @@ impl Orchestrator {
                     delivery_mode,
                     interaction_mode,
                     harness,
+                    harness_id,
                     model,
                 },
                 now_ms,
@@ -1581,12 +1596,14 @@ impl Orchestrator {
         name: Option<&str>,
         default_trust_mode: Option<TrustMode>,
         default_harness: Option<HarnessKind>,
+        harness_id: Option<String>,
         now_ms: u64,
     ) -> Result<Decision, DomainError> {
         let trimmed_root = root_path.trim();
         if trimmed_root.is_empty() {
             return Err(DomainError::InvalidParams("root_path must not be empty"));
         }
+        let harness_id = normalize_harness_id(harness_id)?;
 
         if let Some(existing) = state
             .projects
@@ -1627,6 +1644,7 @@ impl Orchestrator {
             default_branch: None,
             default_trust_mode: default_trust_mode.unwrap_or(TrustMode::NativeLocal),
             default_harness: default_harness.unwrap_or(HarnessKind::Mock),
+            harness_id,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -1764,6 +1782,7 @@ impl Orchestrator {
             .ok_or(DomainError::NotFound { entity: "project" })?;
 
         let harness = args.harness.unwrap_or(project.default_harness);
+        let harness_id = resolve_thread_harness_id(project, args.harness, args.harness_id)?;
         let interaction_mode = args.interaction_mode.unwrap_or_default();
         check_interaction_mode_support(harness, interaction_mode)?;
         let activity_verbosity = args.activity_verbosity.unwrap_or_default();
@@ -1808,6 +1827,7 @@ impl Orchestrator {
             args.group_id,
             title,
             harness,
+            harness_id,
             args.model.clone(),
             interaction_mode,
             activity_verbosity,
@@ -1892,6 +1912,7 @@ impl Orchestrator {
             source.group_id.clone(),
             resolved_title,
             source.harness,
+            source.harness_id.clone(),
             source.model.clone(),
             source.interaction_mode,
             source.activity_verbosity,
@@ -2010,6 +2031,7 @@ impl Orchestrator {
 
         let effective_harness = args.harness.unwrap_or(existing.harness);
         let effective_interaction_mode = args.interaction_mode.unwrap_or(existing.interaction_mode);
+        let normalized_harness_id = normalize_harness_id(args.harness_id.clone())?;
         check_interaction_mode_support(effective_harness, effective_interaction_mode)?;
 
         if state.pending_checkpoints.contains(&args.thread_id) {
@@ -2063,6 +2085,10 @@ impl Orchestrator {
         }
 
         check_priority_admission(state, state.priority_of(&args.thread_id))?;
+        let args = SendPromptArgs {
+            harness_id: normalized_harness_id,
+            ..args
+        };
         Ok(start_turn_on_thread(state, existing, args, prompt, now_ms))
     }
 
@@ -2888,6 +2914,7 @@ struct CreateThreadArgs {
     workspace_id: WorkspaceId,
     title: Option<String>,
     harness: Option<HarnessKind>,
+    harness_id: Option<String>,
     model: Option<String>,
     interaction_mode: Option<InteractionMode>,
     activity_verbosity: Option<ActivityVerbosity>,
@@ -2906,6 +2933,7 @@ struct SendPromptArgs {
     delivery_mode: DeliveryMode,
     interaction_mode: Option<InteractionMode>,
     harness: Option<HarnessKind>,
+    harness_id: Option<String>,
     model: Option<String>,
 }
 
@@ -3087,6 +3115,7 @@ fn progress_queued_turn_after_checkpoint(
                 turn_id: next_tid.clone(),
                 prompt: item.prompt,
                 harness: updated_thread.harness,
+                harness_id: updated_thread.harness_id.clone(),
                 model: updated_thread.model.clone(),
                 interaction_mode: item_mode,
             },
@@ -3174,11 +3203,45 @@ fn attach_initial_turn(
             turn_id: turn_id.clone(),
             prompt,
             harness,
+            harness_id: thread.harness_id.clone(),
             model,
             interaction_mode,
         },
     });
     Some(turn_id)
+}
+
+fn resolve_thread_harness_id(
+    project: &Project,
+    explicit_harness: Option<HarnessKind>,
+    explicit_harness_id: Option<String>,
+) -> Result<Option<String>, DomainError> {
+    match normalize_harness_id(explicit_harness_id)? {
+        Some(hid) => Ok(Some(hid)),
+        None if explicit_harness.is_some_and(|h| h != project.default_harness) => Ok(None),
+        None => Ok(project.harness_id.clone()),
+    }
+}
+
+fn normalize_harness_id(raw: Option<String>) -> Result<Option<String>, DomainError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(DomainError::InvalidParams(
+            "harness_id must be 1..=64 ASCII alphanumeric, '-', or '_' characters",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3190,6 +3253,7 @@ fn build_new_thread(
     group_id: Option<String>,
     title: String,
     harness: HarnessKind,
+    harness_id: Option<String>,
     model: Option<String>,
     interaction_mode: InteractionMode,
     activity_verbosity: ActivityVerbosity,
@@ -3205,6 +3269,8 @@ fn build_new_thread(
         group_id,
         title,
         harness,
+        harness_id,
+        native_session_id: None,
         model,
         trust_mode: workspace.trust_mode,
         status: if has_initial {
@@ -3289,6 +3355,11 @@ fn start_turn_on_thread(
     if let Some(mode) = args.interaction_mode {
         updated.interaction_mode = mode;
     }
+    if let Some(hid) = args.harness_id {
+        updated.harness_id = Some(hid);
+    } else if args.harness.is_some_and(|h| h != existing.harness) {
+        updated.harness_id = None;
+    }
     if let Some(harness) = args.harness {
         updated.harness = harness;
     }
@@ -3306,6 +3377,7 @@ fn start_turn_on_thread(
     updated.recompute_section(state.working_shelf_enabled);
 
     let harness = updated.harness;
+    let harness_id = updated.harness_id.clone();
     let model = updated.model.clone();
     let interaction_mode = updated.interaction_mode;
 
@@ -3333,6 +3405,7 @@ fn start_turn_on_thread(
                 turn_id: args.turn_id.clone(),
                 prompt,
                 harness,
+                harness_id,
                 model,
                 interaction_mode,
             },

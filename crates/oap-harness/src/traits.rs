@@ -7,29 +7,16 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use data_encoding::HEXLOWER;
+pub use oap_domain::HarnessCapabilities;
 use oap_domain::{
     ApprovalDecision, ApprovalId, ApprovalKind, CommandOutputStream, HarnessKind, InteractionMode,
     RpcErrorCode, ThreadId, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::broadcast;
-
-/// Declarative capability flags inspected by orchestration and UI instead of vendor checks.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct HarnessCapabilities {
-    /// Supports immediate mid-turn steering.
-    pub supports_steer: bool,
-    /// Supports resuming an existing native session ID.
-    pub supports_resume: bool,
-    /// Supports forking an existing native session ID.
-    pub supports_fork: bool,
-    /// Supports host-mediated approval/permission callbacks.
-    pub supports_permission_mediation: bool,
-    /// Supports Build vs Plan interaction modes.
-    pub supports_plan_mode: bool,
-}
 
 /// Probe result returned by [`Harness::detect`] and `oap doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +346,104 @@ pub fn scan_untrusted_workspace_configs(workspace_dir: &Path) -> Vec<String> {
     }
 
     found
+}
+
+/// Deterministic scan result and SHA-256 fingerprint over repository-level agent/MCP configs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceConfigFingerprint {
+    /// Sorted deterministic list of detected relative config files and non-empty directories.
+    pub detected_configs: Vec<String>,
+    /// Lowercase hex SHA-256 digest covering all detected entries and their contents.
+    pub config_digest: String,
+}
+
+/// Scans `workspace_dir` (walking up to the enclosing Git root just like
+/// [`scan_untrusted_workspace_configs`]) and computes a deterministic SHA-256 digest over every
+/// detected config file or extension directory entry so trust grants are invalidated immediately
+/// whenever any config file is added, removed, retargeted, or edited.
+pub fn scan_workspace_config_fingerprint(workspace_dir: &Path) -> WorkspaceConfigFingerprint {
+    let mut detected_configs = scan_untrusted_workspace_configs(workspace_dir);
+    detected_configs.sort();
+    detected_configs.dedup();
+
+    let base = workspace_dir
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let mut hasher = Sha256::new();
+    for rel in &detected_configs {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let full = base.join(rel);
+        hash_config_entry(&mut hasher, &full, 0);
+    }
+
+    WorkspaceConfigFingerprint {
+        detected_configs,
+        config_digest: HEXLOWER.encode(&hasher.finalize()),
+    }
+}
+
+const MAX_CONFIG_FINGERPRINT_DEPTH: usize = 8;
+
+fn hash_config_entry(hasher: &mut Sha256, path: &Path, depth: usize) {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            hasher.update(b"unreadable\0");
+            hasher.update(format!("{:?}\0", err.kind()).as_bytes());
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        hasher.update(b"symlink\0");
+        match std::fs::read_link(path) {
+            Ok(target) => {
+                let bytes = target.as_os_str().as_encoded_bytes();
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            Err(err) => hasher.update(format!("{:?}\0", err.kind()).as_bytes()),
+        }
+        return;
+    }
+    if meta.is_file() {
+        hasher.update(b"file\0");
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+            Err(err) => hasher.update(format!("{:?}\0", err.kind()).as_bytes()),
+        }
+        return;
+    }
+    if meta.is_dir() {
+        hasher.update(b"dir\0");
+        if depth >= MAX_CONFIG_FINGERPRINT_DEPTH {
+            hasher.update(b"depth_limit\0");
+            return;
+        }
+        let mut children = match std::fs::read_dir(path) {
+            Ok(rd) => rd
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                hasher.update(format!("unreadable:{:?}\0", err.kind()).as_bytes());
+                return;
+            }
+        };
+        children.sort();
+        for name in children {
+            let name_bytes = name.as_encoded_bytes();
+            hasher.update(b"entry\0");
+            hasher.update((name_bytes.len() as u64).to_le_bytes());
+            hasher.update(name_bytes);
+            hash_config_entry(hasher, &path.join(name), depth + 1);
+        }
+        return;
+    }
+    hasher.update(b"other\0");
 }
 
 /// Symmetric mode-reset instruction injected when transitioning a thread from `Plan` back to `Build`

@@ -57,29 +57,92 @@ pub enum HarnessKind {
     Native,
 }
 
-/// Declarative orchestration capabilities supported by a [`HarnessKind`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+/// Declarative orchestration capabilities supported by a harness backend.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
 pub struct HarnessCapabilities {
     /// Whether the harness supports immediate mid-turn steering (`thread.steer` or active `steer` send).
     pub supports_steer: bool,
+    /// Whether the harness supports resuming an existing native session ID.
+    pub supports_resume: bool,
+    /// Whether the harness supports forking an existing native session ID.
+    pub supports_fork: bool,
+    /// Whether the harness supports host-mediated approval/permission callbacks.
+    pub supports_permission_mediation: bool,
     /// Whether the harness supports read-only `InteractionMode::Plan`.
     pub supports_plan_mode: bool,
+}
+
+/// Discovery descriptor describing a built-in CLI or custom ACP harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct HarnessDescriptor {
+    /// Stable harness identifier (for example `"claude"`, `"opencode"`, or custom ACP ID).
+    pub id: String,
+    /// Underlying adapter protocol kind.
+    pub kind: HarnessKind,
+    /// Human-readable display label.
+    pub display_name: String,
+    /// Executable name probed on `PATH` (or custom executable path).
+    pub binary_name: String,
+    /// `true` when the harness runtime or CLI binary is available locally.
+    pub available: bool,
+    /// Resolved executable path when detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub binary_path: Option<String>,
+    /// Reported version string when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
+    /// `true` for user-defined ACP descriptors loaded from `harnesses.json`.
+    pub is_custom: bool,
+    /// Optional default model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_model: Option<String>,
+    /// Optional advertised model identifiers.
+    pub models: Vec<String>,
+    /// Declarative orchestration capabilities.
+    pub capabilities: HarnessCapabilities,
 }
 
 impl HarnessKind {
     /// Returns the declarative orchestration capabilities for this harness backend.
     pub const fn capabilities(self) -> HarnessCapabilities {
         match self {
-            Self::Mock | Self::Native => HarnessCapabilities {
+            Self::Mock => HarnessCapabilities {
                 supports_steer: true,
+                supports_resume: true,
+                supports_fork: true,
+                supports_permission_mediation: true,
+                supports_plan_mode: true,
+            },
+            Self::Native => HarnessCapabilities {
+                supports_steer: true,
+                supports_resume: false,
+                supports_fork: false,
+                supports_permission_mediation: false,
                 supports_plan_mode: true,
             },
             Self::Claude => HarnessCapabilities {
                 supports_steer: false,
+                supports_resume: true,
+                supports_fork: true,
+                supports_permission_mediation: false,
                 supports_plan_mode: true,
             },
-            Self::Codex | Self::Pi | Self::Acp => HarnessCapabilities {
+            Self::Codex | Self::Acp => HarnessCapabilities {
                 supports_steer: true,
+                supports_resume: true,
+                supports_fork: true,
+                supports_permission_mediation: true,
+                supports_plan_mode: false,
+            },
+            Self::Pi => HarnessCapabilities {
+                supports_steer: true,
+                supports_resume: true,
+                supports_fork: true,
+                supports_permission_mediation: false,
                 supports_plan_mode: false,
             },
         }
@@ -612,6 +675,10 @@ pub struct Project {
     pub default_trust_mode: TrustMode,
     /// Default harness backend for new threads in this project.
     pub default_harness: HarnessKind,
+    /// Optional explicit harness descriptor ID (for example `"opencode"`, `"agy"`, or custom ACP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_id: Option<String>,
     /// Creation timestamp in Unix milliseconds.
     #[ts(type = "number")]
     pub created_at_ms: u64,
@@ -695,6 +762,14 @@ pub struct Thread {
     pub title: String,
     /// Harness backend executing turns on this thread.
     pub harness: HarnessKind,
+    /// Optional explicit harness descriptor ID (for example `"opencode"`, `"agy"`, or custom ACP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_id: Option<String>,
+    /// Optional persisted native CLI session identifier used for resume continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub native_session_id: Option<String>,
     /// Optional model identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

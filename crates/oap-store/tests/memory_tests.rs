@@ -40,6 +40,7 @@ fn register(store: &mut SqliteEventStore, path: &Path) -> TestResult {
             name: Some("memory-repo".to_owned()),
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         1_000,
     )
@@ -64,6 +65,7 @@ fn start(store: &mut SqliteEventStore, name: &str, title: &str) -> TestResult<(T
             group_id: None,
             initial_prompt: Some("First instruction".to_owned()),
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         2_000,
     )?;
@@ -398,6 +400,7 @@ fn read_session_keeps_edited_records_and_tool_outcomes_after_pruning() -> TestRe
             interaction_mode: None,
             harness: None,
             model: None,
+            harness_id: None,
         },
         4_000,
     )?;

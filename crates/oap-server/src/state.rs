@@ -26,13 +26,17 @@ use crate::config::ServerConfig;
 use crate::hub::BroadcastHub;
 use crate::security::SecretBackstop;
 
-/// Cached active harness session keyed by `ThreadId`, carrying its [`HarnessKind`] (for
-/// automatic replacement on harness switch), its per-session honey-token canary, and its
-/// currently executing [`TurnId`] (for exact turn-specific cancellation matching).
+/// Cached active harness session keyed by `ThreadId`, carrying its [`HarnessKind`], optional
+/// `harness_id`, optional effective `model`, per-session honey-token canary, and active
+/// [`TurnId`] so model/harness/mode switches restart and resume cleanly.
 #[derive(Clone)]
 pub struct ActiveHarnessEntry {
     /// Harness backend kind backing `session`.
     pub harness: HarnessKind,
+    /// Optional explicit harness descriptor ID backing `session`.
+    pub harness_id: Option<String>,
+    /// Optional effective model identifier configured on `session`.
+    pub model: Option<String>,
     /// Active multi-turn harness session handle.
     pub session: Arc<dyn HarnessSession>,
     /// Per-session random honey-token canary (`oap_canary_<32hex>`).
@@ -466,7 +470,7 @@ impl AppState {
                 }
             }
 
-            let mut snapshot = store.load_domain_snapshot()?;
+            let mut snapshot = load_snapshot_for_command(&store, &cmd)?;
             let revert_blocked = match &cmd {
                 DomainCommand::CreateThread {
                     workspace_id,
@@ -639,6 +643,21 @@ impl CommandDispatchError {
             Self::Store(StoreError::Id(_)) => RpcErrorCode::InvalidParams,
             Self::Store(_) | Self::Json(_) | Self::Internal(_) => RpcErrorCode::InternalError,
         }
+    }
+}
+
+fn load_snapshot_for_command(
+    store: &SqliteEventStore,
+    cmd: &DomainCommand,
+) -> Result<oap_domain::DomainSnapshot, StoreError> {
+    match cmd {
+        DomainCommand::ForkThread {
+            source_thread_id, ..
+        } => store.load_domain_snapshot_with_thread_turns(source_thread_id),
+        DomainCommand::RevertThread { thread_id, .. } => {
+            store.load_domain_snapshot_with_thread_turns(thread_id)
+        }
+        _ => store.load_domain_snapshot(),
     }
 }
 

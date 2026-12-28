@@ -299,6 +299,7 @@ async fn opus_l2_workspace_file_canary_blocks_checkpoint_and_git_commit_and_chor
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -325,6 +326,7 @@ async fn opus_l2_workspace_file_canary_blocks_checkpoint_and_git_commit_and_chor
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("[write-canary-file]".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -419,6 +421,7 @@ async fn opus_l2_workspace_file_canary_blocks_checkpoint_and_git_commit_and_chor
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -443,6 +446,7 @@ async fn opus_l2_workspace_file_canary_blocks_checkpoint_and_git_commit_and_chor
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -514,6 +518,7 @@ async fn astra_1_workspace_ownership_check_failure_fails_closed_and_serializes_c
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -637,6 +642,7 @@ async fn astra_2_duplicate_checkpoint_outbox_for_finalized_turn_is_noop_without_
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -662,6 +668,7 @@ async fn astra_2_duplicate_checkpoint_outbox_for_finalized_turn_is_noop_without_
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("[write-clean-file]".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -799,6 +806,7 @@ async fn astra_7_git_commit_double_fault_surfaces_commit_sha_and_sqlite_failure(
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -887,6 +895,7 @@ async fn astra_10_pty_open_replay_preserves_scrollback_closed_and_exit_code() {
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -905,6 +914,8 @@ async fn astra_10_pty_open_replay_preserves_scrollback_closed_and_exit_code() {
         cols: 80,
         rows: 24,
         shell: Some(banner_script.to_string_lossy().into_owned()),
+        attach_thread_id: None,
+        resume_native_session: None,
     })
     .unwrap();
 
@@ -987,6 +998,8 @@ async fn astra_10_pty_open_replay_preserves_scrollback_closed_and_exit_code() {
         cols: 80,
         rows: 24,
         shell: Some("/bin/sh".to_owned()),
+        attach_thread_id: None,
+        resume_native_session: None,
     })
     .unwrap();
 
@@ -1249,6 +1262,7 @@ async fn astra_11_failed_send_turn_aborts_event_pump_and_evicts_session() {
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1275,6 +1289,7 @@ async fn astra_11_failed_send_turn_aborts_event_pump_and_evicts_session() {
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("trigger send_turn error".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1347,6 +1362,7 @@ async fn astra_11_failed_send_turn_aborts_event_pump_and_evicts_session() {
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )

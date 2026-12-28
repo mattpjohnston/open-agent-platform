@@ -100,7 +100,16 @@ pub struct PtyOpenRequest {
 /// `OAP_AUTH_TOKEN` (so interactive shells never inherit server credentials) and `VTE_VERSION`
 /// (preventing nested TUIs from misdetecting host VTE terminal capabilities).
 pub fn build_pty_command(shell_bin: &str, cwd: &Path) -> CommandBuilder {
-    let mut cmd = CommandBuilder::new(shell_bin);
+    build_pty_command_with_args(shell_bin, &[], cwd)
+}
+
+/// Builds a hardened [`CommandBuilder`] for an explicit executable and argv slice (zero shell
+/// interpolation), preserving `TERM=xterm-256color` and stripping `OAP_AUTH_TOKEN`/`VTE_VERSION`.
+pub fn build_pty_command_with_args(program: &str, args: &[String], cwd: &Path) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(program);
+    for arg in args {
+        cmd.arg(arg);
+    }
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env_remove("OAP_AUTH_TOKEN");
@@ -527,19 +536,39 @@ impl PtyManager {
         &self,
         req: &PtyOpenRequest,
     ) -> Result<(PtyOpenResponse, broadcast::Receiver<PtyOutputEvent>), PtyError> {
+        self.open_and_subscribe_inner(req, None)
+    }
+
+    /// Opens a new interactive PTY executing an explicit `(program, args)` argv directly without
+    /// invoking a shell interpreter, preserving atomic live-subscription semantics.
+    pub fn open_and_subscribe_with_args(
+        &self,
+        req: &PtyOpenRequest,
+        program: &str,
+        args: &[String],
+    ) -> Result<(PtyOpenResponse, broadcast::Receiver<PtyOutputEvent>), PtyError> {
+        self.open_and_subscribe_inner(req, Some((program, args)))
+    }
+
+    fn open_and_subscribe_inner(
+        &self,
+        req: &PtyOpenRequest,
+        explicit_command: Option<(&str, &[String])>,
+    ) -> Result<(PtyOpenResponse, broadcast::Receiver<PtyOutputEvent>), PtyError> {
         validate_dims(req.cols, req.rows)?;
         if !req.cwd.is_dir() {
             return Err(PtyError::InvalidWorkingDir);
         }
 
         let fingerprint = format!(
-            "open:{}:{:?}:{}:{}:{}:{:?}",
+            "open:{}:{:?}:{}:{}:{}:{:?}:{:?}",
             req.workspace_id,
             req.thread_id,
             req.cwd.display(),
             req.cols,
             req.rows,
-            req.shell
+            req.shell,
+            explicit_command
         );
         if let Some(mut cached) = self.lookup_open_receipt(req.command_id.as_ref(), &fingerprint)? {
             if let Ok((snap, rx)) = self.attach_and_snapshot(&cached.pty_id) {
@@ -550,7 +579,7 @@ impl PtyManager {
             return Ok((cached, self.output_tx.subscribe()));
         }
 
-        let spawned = spawn_pty_io(req)?;
+        let spawned = spawn_pty_io(req, explicit_command)?;
         let pty_id = generate_pty_id()?;
         let child_arc: Arc<Mutex<Box<dyn Child + Send + Sync>>> =
             Arc::new(Mutex::new(spawned.child));
@@ -744,7 +773,10 @@ struct SpawnedPtyIo {
     pid: Option<u32>,
 }
 
-fn spawn_pty_io(req: &PtyOpenRequest) -> Result<SpawnedPtyIo, PtyError> {
+fn spawn_pty_io(
+    req: &PtyOpenRequest,
+    explicit_command: Option<(&str, &[String])>,
+) -> Result<SpawnedPtyIo, PtyError> {
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize {
@@ -755,13 +787,16 @@ fn spawn_pty_io(req: &PtyOpenRequest) -> Result<SpawnedPtyIo, PtyError> {
         })
         .map_err(|err| PtyError::Runtime(err.to_string()))?;
 
-    let shell_bin = req
-        .shell
-        .clone()
-        .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "/bin/sh".to_owned());
-
-    let cmd = build_pty_command(&shell_bin, &req.cwd);
+    let cmd = if let Some((program, args)) = explicit_command {
+        build_pty_command_with_args(program, args, &req.cwd)
+    } else {
+        let shell_bin = req
+            .shell
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        build_pty_command(&shell_bin, &req.cwd)
+    };
     let child = pair
         .slave
         .spawn_command(cmd)

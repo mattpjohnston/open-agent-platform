@@ -26,7 +26,8 @@ pub use http_routes::build_router;
 pub use hub::{BroadcastHub, DEFAULT_PER_CLIENT_QUEUE_CAPACITY};
 pub use oap_harness::{
     ForeignSessionFormat, HarnessProbe, HarnessRegistry, ImportedThread,
-    detect_foreign_session_format, import_foreign_session, scan_untrusted_workspace_configs,
+    WorkspaceConfigFingerprint, detect_foreign_session_format, import_foreign_session,
+    scan_untrusted_workspace_configs, scan_workspace_config_fingerprint,
 };
 pub use oap_protocol::ThreadExportFormat;
 pub use oap_store::StartupReconciliation;

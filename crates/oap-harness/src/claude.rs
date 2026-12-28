@@ -1,8 +1,9 @@
-//! Claude Code (`claude --bare -p --input-format stream-json --output-format stream-json --verbose`)
+//! Claude Code (`claude -p --input-format stream-json --output-format stream-json --verbose`)
 //! protocol framing and real stdio subprocess adapter.
 //!
-//! Enforces explicit `--permission-mode` on host-direct runs and `--strict-mcp-config` so
-//! untrusted repository `.mcp.json` files are never auto-trusted.
+//! Enforces explicit `--permission-mode` on host-direct runs. Strict `--bare --strict-mcp-config`
+//! isolation flags are enforced in `TrustMode::VaultSandbox`; `TrustMode::NativeLocal` preserves
+//! stock user configuration behind digest-keyed workspace trust grants.
 
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -76,18 +77,25 @@ impl ClaudeArgsConfig {
             ));
         }
 
-        let mut args = vec![
-            "--bare".to_owned(),
+        let mut args = Vec::with_capacity(14);
+        if self.trust_mode == TrustMode::VaultSandbox {
+            args.push("--bare".to_owned());
+        }
+        args.extend([
             "-p".to_owned(),
             "--input-format".to_owned(),
             "stream-json".to_owned(),
             "--output-format".to_owned(),
             "stream-json".to_owned(),
             "--verbose".to_owned(),
-            "--strict-mcp-config".to_owned(),
+        ]);
+        if self.trust_mode == TrustMode::VaultSandbox {
+            args.push("--strict-mcp-config".to_owned());
+        }
+        args.extend([
             "--permission-mode".to_owned(),
             self.permission_mode.as_flag().to_owned(),
-        ];
+        ]);
 
         if self.include_partial_messages {
             args.push("--include-partial-messages".to_owned());
@@ -414,7 +422,7 @@ impl Harness for ClaudeHarness {
             supports_steer: false,
             supports_resume: true,
             supports_fork: true,
-            supports_permission_mediation: true,
+            supports_permission_mediation: false,
             supports_plan_mode: true,
         }
     }
@@ -618,7 +626,9 @@ impl HarnessSession for ClaudeSession {
         _decision: ApprovalDecision,
         _feedback: Option<String>,
     ) -> Result<(), HarnessError> {
-        Ok(())
+        Err(HarnessError::Unsupported(
+            "claude stream-json does not support host permission mediation",
+        ))
     }
 
     fn events(&self) -> broadcast::Receiver<HarnessEvent> {

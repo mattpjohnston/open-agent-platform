@@ -305,6 +305,7 @@ async fn opus_5_concurrent_item_pem_streams_keep_independent_scanner_state() {
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -329,6 +330,7 @@ async fn opus_5_concurrent_item_pem_streams_keep_independent_scanner_state() {
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("interleaved pem".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -421,6 +423,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"r
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Claude),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -445,6 +448,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":5,"r
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("echo env".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -517,6 +521,7 @@ async fn astra_h1_m8_workspace_create_preserves_owned_worktree_and_surfaces_roll
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -666,6 +671,7 @@ async fn astra_h2_failed_checkpoint_outbox_for_awaiting_turn_recovers_on_restart
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             },
             10,
         )
@@ -691,6 +697,7 @@ async fn astra_h2_failed_checkpoint_outbox_for_awaiting_turn_recovers_on_restart
                 group_id: None,
                 initial_prompt: Some("prompt".to_owned()),
                 priority_class: PriorityClass::Craft,
+                harness_id: None,
             },
             11,
         )
@@ -793,6 +800,7 @@ async fn astra_m1_git_commit_intermediate_failure_records_sha_and_prevents_in_fl
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -900,6 +908,7 @@ async fn astra_m2_git_subdir_captures_real_checkpoint_and_corrupt_dot_git_fails_
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -925,6 +934,7 @@ async fn astra_m2_git_subdir_captures_real_checkpoint_and_corrupt_dot_git_fails_
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("run inside subdir".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -965,6 +975,7 @@ async fn astra_m2_git_subdir_captures_real_checkpoint_and_corrupt_dot_git_fails_
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -988,6 +999,7 @@ async fn astra_m2_git_subdir_captures_real_checkpoint_and_corrupt_dot_git_fails_
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("must fail on corrupt dot git".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1183,6 +1195,7 @@ async fn astra_m3_non_steering_acp_session_surfaces_explicit_notice_without_call
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Acp),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1207,6 +1220,7 @@ async fn astra_m3_non_steering_acp_session_surfaces_explicit_notice_without_call
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("start acp".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1306,6 +1320,7 @@ async fn astra_m5_m6_l1_pty_open_captures_early_output_and_lag_emits_stream_pty_
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1327,6 +1342,8 @@ async fn astra_m5_m6_l1_pty_open_captures_early_output_and_lag_emits_stream_pty_
                 cols: 80,
                 rows: 24,
                 shell: Some(script_path.to_string_lossy().into_owned()),
+                attach_thread_id: None,
+                resume_native_session: None,
             })
             .unwrap(),
         )

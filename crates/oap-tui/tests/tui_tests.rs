@@ -66,6 +66,7 @@ fn sample_project() -> Project {
         default_branch: Some("main".to_owned()),
         default_trust_mode: TrustMode::NativeLocal,
         default_harness: HarnessKind::Claude,
+        harness_id: None,
         created_at_ms: 1_000,
         updated_at_ms: 1_000,
     }
@@ -96,6 +97,8 @@ fn sample_thread(id: &str, title: &str, status: ThreadStatus) -> Thread {
         group_id: None,
         title: title.to_owned(),
         harness: HarnessKind::Claude,
+        harness_id: None,
+        native_session_id: None,
         model: Some("claude-sonnet".to_owned()),
         trust_mode: TrustMode::NativeLocal,
         status,

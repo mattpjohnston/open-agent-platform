@@ -8,10 +8,10 @@ use oap_domain::{
     ActivityVerbosity, ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ApprovalStatus,
     CommandId, CommandOutputStream, ContextEditOp, DeliveryMode, DiffFile, DiffFileStatus,
     DiffHunkSummary, DiffScope, DomainEvent, EventEnvelope, EventLogId, HarnessCapabilities,
-    HarnessKind, InteractionMode, MessageRole, Project, ProjectId, PtyId, QueueOp, QueuedTurn,
-    QueuedTurnState, RpcErrorCode, Thread, ThreadId, ThreadSection, ThreadStatus, ToolStatus,
-    TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId, Workspace, WorkspaceId,
-    WorkspaceKind,
+    HarnessDescriptor, HarnessKind, InteractionMode, MessageRole, Project, ProjectId, PtyId,
+    QueueOp, QueuedTurn, QueuedTurnState, RpcErrorCode, Thread, ThreadId, ThreadSection,
+    ThreadStatus, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId, Workspace,
+    WorkspaceId, WorkspaceKind,
 };
 use thiserror::Error;
 use ts_rs::{Config, TS};
@@ -24,19 +24,21 @@ use crate::rpc::{
     ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, FindSessionParams,
     FindSessionResult, ForeignSessionFormatWire, GitCommitParams, GitCommitResult, GitOpenPrParams,
     GitOpenPrResult, GitRestackGroupParam, GitRestackParams, GitRestackResult,
-    GuidanceInspectParams, GuidanceInspectResult, ProjectListParams, ProjectListResult,
-    ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
-    PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary,
-    ReadSessionParams, ReadSessionResult, RpcMethod, SessionContextEditItem,
-    SessionHandoffDraftParams, SessionHandoffDraftResult, SessionImportParams, SessionImportResult,
-    SessionRecordItem, SessionSearchHitItem, SessionTurnItem, SystemHealthParams,
-    SystemHealthResult, ThreadCreateParams, ThreadCreateResult, ThreadExportFormat,
-    ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadForkResult, ThreadGetParams,
-    ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult, ThreadListParams,
-    ThreadListResult, ThreadQueueParams, ThreadQueueResult, ThreadRetryCheckpointParams,
-    ThreadRetryCheckpointResult, ThreadRevertParams, ThreadRevertResult, ThreadSendDisposition,
-    ThreadSendParams, ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult,
-    ThreadSteerParams, ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult,
+    GuidanceInspectParams, GuidanceInspectResult, HarnessListParams, HarnessListResult,
+    ProjectListParams, ProjectListResult, ProjectRegisterParams, ProjectRegisterResult,
+    PtyAttachParams, PtyAttachResult, PtyCloseParams, PtyCloseResult, PtyListParams, PtyListResult,
+    PtyOpenParams, PtyOpenResult, PtySummary, ReadSessionParams, ReadSessionResult, RpcMethod,
+    SessionContextEditItem, SessionHandoffDraftParams, SessionHandoffDraftResult,
+    SessionImportParams, SessionImportResult, SessionRecordItem, SessionSearchHitItem,
+    SessionTurnItem, SystemHealthParams, SystemHealthResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadExportFormat, ThreadExportParams, ThreadExportResult,
+    ThreadForkParams, ThreadForkResult, ThreadGetParams, ThreadGetResult, ThreadInterruptParams,
+    ThreadInterruptResult, ThreadListParams, ThreadListResult, ThreadQueueParams,
+    ThreadQueueResult, ThreadRetryCheckpointParams, ThreadRetryCheckpointResult,
+    ThreadRevertParams, ThreadRevertResult, ThreadSendDisposition, ThreadSendParams,
+    ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams,
+    ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceGrantTrustParams,
+    WorkspaceGrantTrustResult, WorkspaceTrustStatusParams, WorkspaceTrustStatusResult,
 };
 
 /// Canonical output filename inside the target generated directory.
@@ -101,6 +103,7 @@ fn push_domain_and_frame_decls(out: &mut String, cfg: &Config) {
     push_decl::<WorkspaceKind>(out, cfg);
     push_decl::<HarnessKind>(out, cfg);
     push_decl::<HarnessCapabilities>(out, cfg);
+    push_decl::<HarnessDescriptor>(out, cfg);
     push_decl::<ThreadStatus>(out, cfg);
     push_decl::<ThreadSection>(out, cfg);
     push_decl::<ActivityVerbosity>(out, cfg);
@@ -217,6 +220,12 @@ fn push_rpc_decls(out: &mut String, cfg: &Config) {
     push_decl::<SessionImportResult>(out, cfg);
     push_decl::<SessionHandoffDraftParams>(out, cfg);
     push_decl::<SessionHandoffDraftResult>(out, cfg);
+    push_decl::<HarnessListParams>(out, cfg);
+    push_decl::<HarnessListResult>(out, cfg);
+    push_decl::<WorkspaceTrustStatusParams>(out, cfg);
+    push_decl::<WorkspaceTrustStatusResult>(out, cfg);
+    push_decl::<WorkspaceGrantTrustParams>(out, cfg);
+    push_decl::<WorkspaceGrantTrustResult>(out, cfg);
 }
 
 /// Renders the complete, self-contained `protocol.ts` TypeScript contract from `ts-rs`.
@@ -266,6 +275,9 @@ pub fn render_typescript_bundle() -> String {
          \x20 \"git.restack\": { params: GitRestackParams; result: GitRestackResult };\n\
          \x20 \"session.import\": { params: SessionImportParams; result: SessionImportResult };\n\
          \x20 \"session.handoff_draft\": { params: SessionHandoffDraftParams; result: SessionHandoffDraftResult };\n\
+         \x20 \"harness.list\": { params: HarnessListParams; result: HarnessListResult };\n\
+         \x20 \"workspace.trust_status\": { params: WorkspaceTrustStatusParams; result: WorkspaceTrustStatusResult };\n\
+         \x20 \"workspace.grant_trust\": { params: WorkspaceGrantTrustParams; result: WorkspaceGrantTrustResult };\n\
          }\n\n",
     );
 

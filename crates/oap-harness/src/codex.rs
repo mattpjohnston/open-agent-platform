@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use oap_domain::{
     ApprovalDecision, ApprovalId, ApprovalKind, CommandOutputStream, HarnessKind, InteractionMode,
-    RpcErrorCode, ToolStatus, TurnCompletionStatus, TurnDeltaChannel, TurnId,
+    RpcErrorCode, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -29,8 +29,7 @@ use crate::traits::{
 
 const DEFAULT_CODEX_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Returns the canonical command arguments for launching `codex app-server` over stdio with
-/// repository hook/plugin/MCP isolation flags supported by `codex app-server`.
+/// Returns strict sandbox isolation arguments for `codex app-server`.
 pub fn codex_app_server_args() -> Vec<String> {
     vec![
         "app-server".to_owned(),
@@ -43,6 +42,23 @@ pub fn codex_app_server_args() -> Vec<String> {
         "--listen".to_owned(),
         "stdio://".to_owned(),
     ]
+}
+
+/// Returns trust-aware arguments for `codex app-server`.
+///
+/// Enforces `--disable hooks --disable plugins -c mcp_servers={}` strictly in
+/// `TrustMode::VaultSandbox`; preserves stock user config in `TrustMode::NativeLocal` (gated by
+/// digest-keyed workspace trust grants).
+pub fn codex_app_server_args_for_trust(trust_mode: TrustMode) -> Vec<String> {
+    if trust_mode == TrustMode::VaultSandbox {
+        codex_app_server_args()
+    } else {
+        vec![
+            "app-server".to_owned(),
+            "--listen".to_owned(),
+            "stdio://".to_owned(),
+        ]
+    }
 }
 
 /// Decoded inbound message from `codex app-server --listen stdio://`.
@@ -92,12 +108,47 @@ pub fn encode_codex_initialize(id: u64, client_version: &str) -> Result<String, 
 
 /// Encodes `thread/start` request for `codex app-server`.
 pub fn encode_codex_thread_start(id: u64, cwd: &str) -> Result<String, HarnessError> {
+    encode_codex_thread_start_with_model(id, cwd, None)
+}
+
+/// Encodes `thread/start` request for `codex app-server` with an optional effective `model`.
+pub fn encode_codex_thread_start_with_model(
+    id: u64,
+    cwd: &str,
+    model: Option<&str>,
+) -> Result<String, HarnessError> {
+    let mut params = json!({ "cwd": cwd });
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        params["model"] = Value::String(m.to_owned());
+    }
     serde_json::to_string(&json!({
         "id": id,
         "method": "thread/start",
-        "params": { "cwd": cwd }
+        "params": params
     }))
     .map_err(|_| HarnessError::Protocol("failed to encode codex thread/start"))
+}
+
+/// Encodes `thread/resume` request for `codex app-server` with an optional effective `model`.
+pub fn encode_codex_thread_resume(
+    id: u64,
+    native_thread_id: &str,
+    cwd: &str,
+    model: Option<&str>,
+) -> Result<String, HarnessError> {
+    let mut params = json!({
+        "threadId": native_thread_id,
+        "cwd": cwd,
+    });
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        params["model"] = Value::String(m.to_owned());
+    }
+    serde_json::to_string(&json!({
+        "id": id,
+        "method": "thread/resume",
+        "params": params
+    }))
+    .map_err(|_| HarnessError::Protocol("failed to encode codex thread/resume"))
 }
 
 /// Encodes `turn/start` request for `codex app-server`.
@@ -106,13 +157,27 @@ pub fn encode_codex_turn_start(
     native_thread_id: &str,
     prompt: &str,
 ) -> Result<String, HarnessError> {
+    encode_codex_turn_start_with_model(id, native_thread_id, prompt, None)
+}
+
+/// Encodes `turn/start` request for `codex app-server` with an optional effective `model`.
+pub fn encode_codex_turn_start_with_model(
+    id: u64,
+    native_thread_id: &str,
+    prompt: &str,
+    model: Option<&str>,
+) -> Result<String, HarnessError> {
+    let mut params = json!({
+        "threadId": native_thread_id,
+        "input": [{ "type": "text", "text": prompt }]
+    });
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        params["model"] = Value::String(m.to_owned());
+    }
     serde_json::to_string(&json!({
         "id": id,
         "method": "turn/start",
-        "params": {
-            "threadId": native_thread_id,
-            "input": [{ "type": "text", "text": prompt }]
-        }
+        "params": params
     }))
     .map_err(|_| HarnessError::Protocol("failed to encode codex turn/start"))
 }
@@ -498,6 +563,7 @@ struct CodexSession {
     pending_requests: Arc<StdMutex<HashMap<u64, PendingCodexRequest>>>,
     pending_approvals: Arc<StdMutex<HashMap<ApprovalId, Value>>>,
     interaction_mode: InteractionMode,
+    session_model: Option<String>,
     events_tx: broadcast::Sender<HarnessEvent>,
 }
 
@@ -535,7 +601,7 @@ impl Harness for CodexHarness {
         cfg: HarnessSessionConfig,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
         let mut cmd = Command::new(&self.binary);
-        cmd.args(codex_app_server_args())
+        cmd.args(codex_app_server_args_for_trust(cfg.trust_mode))
             .current_dir(&cfg.workspace_path)
             .env_remove("OAP_AUTH_TOKEN")
             .stdin(Stdio::piped())
@@ -563,7 +629,13 @@ impl Harness for CodexHarness {
 
         let init_line = encode_codex_initialize(1, env!("CARGO_PKG_VERSION"))?;
         let cwd_str = cfg.workspace_path.to_string_lossy().into_owned();
-        let thread_line = encode_codex_thread_start(2, &cwd_str)?;
+        let thread_line = if let Some(ref sid) = cfg.native_session_id
+            && !sid.trim().is_empty()
+        {
+            encode_codex_thread_resume(2, sid.trim(), &cwd_str, cfg.model.as_deref())?
+        } else {
+            encode_codex_thread_start_with_model(2, &cwd_str, cfg.model.as_deref())?
+        };
         stdin.write_all(init_line.as_bytes()).await?;
         stdin.write_all(b"\n").await?;
         stdin.write_all(thread_line.as_bytes()).await?;
@@ -613,6 +685,7 @@ impl Harness for CodexHarness {
             pending_requests,
             pending_approvals,
             interaction_mode: cfg.interaction_mode,
+            session_model: cfg.model,
             events_tx,
         }))
     }
@@ -864,7 +937,13 @@ impl HarnessSession for CodexSession {
 
     async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
         let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let line = encode_codex_turn_start(id, &self.thread_key(), &req.prompt)?;
+        let effective_model = req.model.as_deref().or(self.session_model.as_deref());
+        let line = encode_codex_turn_start_with_model(
+            id,
+            &self.thread_key(),
+            &req.prompt,
+            effective_model,
+        )?;
         let mut guard = self.stdin.lock().await;
         {
             let mut state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;

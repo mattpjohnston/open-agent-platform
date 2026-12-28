@@ -32,9 +32,67 @@ export type HarnessCapabilities = {
  */
 supports_steer: boolean, 
 /**
+ * Whether the harness supports resuming an existing native session ID.
+ */
+supports_resume: boolean, 
+/**
+ * Whether the harness supports forking an existing native session ID.
+ */
+supports_fork: boolean, 
+/**
+ * Whether the harness supports host-mediated approval/permission callbacks.
+ */
+supports_permission_mediation: boolean, 
+/**
  * Whether the harness supports read-only `InteractionMode::Plan`.
  */
 supports_plan_mode: boolean, };
+
+export type HarnessDescriptor = { 
+/**
+ * Stable harness identifier (for example `"claude"`, `"opencode"`, or custom ACP ID).
+ */
+id: string, 
+/**
+ * Underlying adapter protocol kind.
+ */
+kind: HarnessKind, 
+/**
+ * Human-readable display label.
+ */
+display_name: string, 
+/**
+ * Executable name probed on `PATH` (or custom executable path).
+ */
+binary_name: string, 
+/**
+ * `true` when the harness runtime or CLI binary is available locally.
+ */
+available: boolean, 
+/**
+ * Resolved executable path when detected.
+ */
+binary_path?: string, 
+/**
+ * Reported version string when available.
+ */
+version?: string, 
+/**
+ * `true` for user-defined ACP descriptors loaded from `harnesses.json`.
+ */
+is_custom: boolean, 
+/**
+ * Optional default model identifier.
+ */
+default_model?: string, 
+/**
+ * Optional advertised model identifiers.
+ */
+models: Array<string>, 
+/**
+ * Declarative orchestration capabilities.
+ */
+capabilities: HarnessCapabilities, };
 
 export type ThreadStatus = "approval" | "input" | "action" | "request" | "connecting" | "reconnecting" | "offline" | "waiting" | "preparing" | "working" | "failed" | "limited" | "ready";
 
@@ -123,6 +181,10 @@ default_trust_mode: TrustMode,
  * Default harness backend for new threads in this project.
  */
 default_harness: HarnessKind, 
+/**
+ * Optional explicit harness descriptor ID (for example `"opencode"`, `"agy"`, or custom ACP).
+ */
+harness_id?: string, 
 /**
  * Creation timestamp in Unix milliseconds.
  */
@@ -233,6 +295,14 @@ title: string,
  * Harness backend executing turns on this thread.
  */
 harness: HarnessKind, 
+/**
+ * Optional explicit harness descriptor ID (for example `"opencode"`, `"agy"`, or custom ACP).
+ */
+harness_id?: string, 
+/**
+ * Optional persisted native CLI session identifier used for resume continuity.
+ */
+native_session_id?: string, 
 /**
  * Optional model identifier.
  */
@@ -933,7 +1003,7 @@ stream: CommandOutputStream,
  */
 data: string, };
 
-export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr" | "session.find" | "session.read" | "guidance.inspect" | "git.restack" | "session.import" | "session.handoff_draft";
+export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr" | "session.find" | "session.read" | "guidance.inspect" | "git.restack" | "session.import" | "session.handoff_draft" | "harness.list" | "workspace.trust_status" | "workspace.grant_trust";
 
 export type ClientFrame = { "type": "rpc", 
 /**
@@ -1115,7 +1185,11 @@ default_trust_mode?: TrustMode,
 /**
  * Optional default harness backend.
  */
-default_harness?: HarnessKind, };
+default_harness?: HarnessKind, 
+/**
+ * Optional explicit default harness descriptor ID.
+ */
+harness_id?: string, };
 
 export type ProjectRegisterResult = { 
 /**
@@ -1196,6 +1270,10 @@ title?: string,
  * Optional harness backend override.
  */
 harness?: HarnessKind, 
+/**
+ * Optional explicit harness descriptor ID.
+ */
+harness_id?: string, 
 /**
  * Optional model identifier.
  */
@@ -1354,6 +1432,10 @@ interaction_mode?: InteractionMode,
  * Optional harness override.
  */
 harness?: HarnessKind, 
+/**
+ * Optional explicit harness descriptor ID.
+ */
+harness_id?: string, 
 /**
  * Optional model override.
  */
@@ -1710,7 +1792,15 @@ rows: number,
 /**
  * Optional shell executable override.
  */
-shell?: string, };
+shell?: string, 
+/**
+ * Optional thread whose native CLI session should be opened safely by the server.
+ */
+attach_thread_id?: ThreadId, 
+/**
+ * When attaching a thread, resume its persisted `native_session_id` (defaults to `true`).
+ */
+resume_native_session?: boolean, };
 
 export type PtyOpenResult = { 
 /**
@@ -2476,6 +2566,82 @@ context_truncated: boolean,
  */
 goal_exceeds_budget: boolean, };
 
+export type HarnessListParams = Record<symbol, never>;
+
+export type HarnessListResult = { 
+/**
+ * Available built-in CLI and custom ACP harness descriptors.
+ */
+harnesses: Array<HarnessDescriptor>, };
+
+export type WorkspaceTrustStatusParams = { 
+/**
+ * Target workspace identifier.
+ */
+workspace_id: WorkspaceId, };
+
+export type WorkspaceTrustStatusResult = { 
+/**
+ * Target workspace identifier.
+ */
+workspace_id: WorkspaceId, 
+/**
+ * Enforced trust mode for this workspace.
+ */
+trust_mode: TrustMode, 
+/**
+ * Detected repo-level agent/MCP config files and directories.
+ */
+detected_configs: Array<string>, 
+/**
+ * Deterministic SHA-256 hex digest over detected repo config files/dirs.
+ */
+config_digest: string, 
+/**
+ * `true` when no configs were detected or a grant matches `config_digest`.
+ */
+trusted: boolean, 
+/**
+ * Timestamp when the matching grant was recorded, if trusted by grant.
+ */
+granted_at_ms?: number, };
+
+export type WorkspaceGrantTrustParams = { 
+/**
+ * Durable client idempotency key.
+ */
+command_id: CommandId, 
+/**
+ * Target workspace identifier.
+ */
+workspace_id: WorkspaceId, 
+/**
+ * Expected SHA-256 digest from `workspace.trust_status` (TOCTOU protection).
+ */
+expected_digest: string, };
+
+export type WorkspaceGrantTrustResult = { 
+/**
+ * Target workspace identifier.
+ */
+workspace_id: WorkspaceId, 
+/**
+ * Enforced trust mode for this workspace.
+ */
+trust_mode: TrustMode, 
+/**
+ * Granted SHA-256 digest matching live workspace configs.
+ */
+config_digest: string, 
+/**
+ * `true` after grant persistence.
+ */
+trusted: boolean, 
+/**
+ * Timestamp when trust was granted in Unix milliseconds.
+ */
+granted_at_ms: number, };
+
 export interface RpcMethodMap {
   "system.health": { params: SystemHealthParams; result: SystemHealthResult };
   "project.register": { params: ProjectRegisterParams; result: ProjectRegisterResult };
@@ -2507,6 +2673,9 @@ export interface RpcMethodMap {
   "git.restack": { params: GitRestackParams; result: GitRestackResult };
   "session.import": { params: SessionImportParams; result: SessionImportResult };
   "session.handoff_draft": { params: SessionHandoffDraftParams; result: SessionHandoffDraftResult };
+  "harness.list": { params: HarnessListParams; result: HarnessListResult };
+  "workspace.trust_status": { params: WorkspaceTrustStatusParams; result: WorkspaceTrustStatusResult };
+  "workspace.grant_trust": { params: WorkspaceGrantTrustParams; result: WorkspaceGrantTrustResult };
 }
 
 export const MUTATING_RPC_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
@@ -2528,4 +2697,5 @@ export const MUTATING_RPC_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "git.open_pr",
   "git.restack",
   "session.import",
+  "workspace.grant_trust",
 ]);

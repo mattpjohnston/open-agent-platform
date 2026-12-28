@@ -226,7 +226,8 @@ fn claude_golden_ndjson_and_permission_mode_guards() {
         Err(HarnessError::InvalidConfig(_))
     ));
 
-    // Safe host-direct args include --bare, stream-json, --strict-mcp-config, explicit --permission-mode.
+    // NativeLocal preserves stock user config (no --bare / --strict-mcp-config) while keeping
+    // explicit --permission-mode.
     let good = ClaudeArgsConfig {
         trust_mode: TrustMode::NativeLocal,
         permission_mode: ClaudePermissionMode::AcceptEdits,
@@ -235,11 +236,20 @@ fn claude_golden_ndjson_and_permission_mode_guards() {
         include_partial_messages: true,
     };
     let args = good.build_args().unwrap();
-    assert!(args.contains(&"--bare".to_owned()));
-    assert!(args.contains(&"--strict-mcp-config".to_owned()));
+    assert!(!args.contains(&"--bare".to_owned()));
+    assert!(!args.contains(&"--strict-mcp-config".to_owned()));
     assert!(args.contains(&"--permission-mode".to_owned()));
     assert!(args.contains(&"acceptEdits".to_owned()));
     assert!(!args.contains(&"none".to_owned()));
+
+    // VaultSandbox keeps --bare and --strict-mcp-config strictly enforced.
+    let sandbox = ClaudeArgsConfig {
+        trust_mode: TrustMode::VaultSandbox,
+        ..good
+    };
+    let sbx_args = sandbox.build_args().unwrap();
+    assert!(sbx_args.contains(&"--bare".to_owned()));
+    assert!(sbx_args.contains(&"--strict-mcp-config".to_owned()));
 
     let encoded_turn = encode_claude_user_turn("hello claude").unwrap();
     assert!(encoded_turn.contains("\"type\":\"user\""));
@@ -1181,9 +1191,40 @@ async fn real_stdio_subprocess_adapters_for_claude_codex_pi_and_acp() {
     assert!(c_msg && c_done);
     assert_eq!(c_sess.native_session_id().as_deref(), Some("c-sub-1"));
     let args_dump = std::fs::read_to_string(tmp.path().join("claude_args.txt")).unwrap();
-    assert!(args_dump.contains("--bare"));
-    assert!(args_dump.contains("--strict-mcp-config"));
+    // NativeLocal preserves stock user config (no --bare / --strict-mcp-config).
+    assert!(!args_dump.contains("--bare"));
+    assert!(!args_dump.contains("--strict-mcp-config"));
     assert!(args_dump.contains("acceptEdits"));
+    // VaultSandbox keeps strict isolation flags enforced.
+    let sandbox_args = ClaudeHarness::args_for_session(&HarnessSessionConfig {
+        thread_id: ThreadId::new("thr_c_sbx").unwrap(),
+        workspace_path: tmp.path().to_path_buf(),
+        trust_mode: TrustMode::VaultSandbox,
+        interaction_mode: InteractionMode::Build,
+        model: None,
+        native_session_id: Some("c-sub-1".to_owned()),
+        canary_token: None,
+    })
+    .unwrap();
+    assert!(sandbox_args.contains(&"--bare".to_owned()));
+    assert!(sandbox_args.contains(&"--strict-mcp-config".to_owned()));
+    assert!(sandbox_args.contains(&"--resume".to_owned()));
+    assert!(sandbox_args.contains(&"c-sub-1".to_owned()));
+    // Claude stream-json does not support host permission mediation.
+    assert!(
+        !ClaudeHarness::new()
+            .capabilities()
+            .supports_permission_mediation
+    );
+    let apr_err = c_sess
+        .resolve_approval(
+            oap_domain::ApprovalId::new("apr_c_unsupported").unwrap(),
+            ApprovalDecision::AllowOnce,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(apr_err, oap_harness::HarnessError::Unsupported(_)));
     c_sess.close().await.unwrap();
 
     // 2. Codex real stdio subprocess test (omitted "jsonrpc":"2.0" + approval reply).
@@ -1444,13 +1485,21 @@ fn claude_plan_vs_build_permission_mode_and_adapter_isolation_args() {
         canary_token: None,
     };
     let plan_args = ClaudeHarness::args_for_session(&plan_cfg).unwrap();
-    assert!(plan_args.contains(&"--bare".to_owned()));
-    assert!(plan_args.contains(&"--strict-mcp-config".to_owned()));
+    assert!(!plan_args.contains(&"--bare".to_owned()));
+    assert!(!plan_args.contains(&"--strict-mcp-config".to_owned()));
     let perm_pos = plan_args
         .iter()
         .position(|a| a == "--permission-mode")
         .expect("--permission-mode present");
     assert_eq!(plan_args[perm_pos + 1], "plan");
+
+    let sandbox_plan_cfg = HarnessSessionConfig {
+        trust_mode: TrustMode::VaultSandbox,
+        ..plan_cfg.clone()
+    };
+    let sandbox_plan_args = ClaudeHarness::args_for_session(&sandbox_plan_cfg).unwrap();
+    assert!(sandbox_plan_args.contains(&"--bare".to_owned()));
+    assert!(sandbox_plan_args.contains(&"--strict-mcp-config".to_owned()));
 
     let build_cfg = HarnessSessionConfig {
         interaction_mode: InteractionMode::Build,
@@ -2046,12 +2095,29 @@ async fn all_harness_subprocesses_strip_oap_auth_token_and_acp_isolates_empty_xd
     let p_env = std::fs::read_to_string(tmp.path().join("env_pi.txt")).unwrap();
     assert_eq!(p_env.trim(), "TOK=ABSENT");
 
-    // 4. ACP (also checks isolated XDG_CONFIG_HOME and XDG_DATA_HOME when unset in parent env!)
+    // 4. ACP: NativeLocal preserves user XDG env; VaultSandbox isolates XDG_CONFIG_HOME/DATA_HOME.
+    let a_native = AcpHarness::with_binary(AcpAgentVariant::OpenCode, fixtures.path("env-acp.sh"))
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_env_a_native").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    a_native.close().await.unwrap();
+    let a_native_env = std::fs::read_to_string(tmp.path().join("env_acp.txt")).unwrap();
+    assert!(a_native_env.contains("TOK=ABSENT"));
+    assert!(!a_native_env.contains("oap-acp-xdg-"));
+
     let a_sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, fixtures.path("env-acp.sh"))
         .start(HarnessSessionConfig {
             thread_id: ThreadId::new("thr_env_a").unwrap(),
             workspace_path: tmp.path().to_path_buf(),
-            trust_mode: TrustMode::NativeLocal,
+            trust_mode: TrustMode::VaultSandbox,
             interaction_mode: InteractionMode::Build,
             model: None,
             native_session_id: None,

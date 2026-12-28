@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use oap_domain::{
     ActivityVerbosity, CommandId, ContextEditOp, Decision, DecisionReceipt, DeliveryMode,
-    DiffScope, DomainCommand, DomainEvent, InteractionMode, MessageRole, PriorityClass, ProjectId,
-    PromptDisposition, PtyId, RpcErrorCode, Thread, ThreadId, ThreadStatus, TurnCompletionStatus,
-    TurnDeltaChannel, TurnId, WorkspaceId, WorkspaceKind,
+    DiffScope, DomainCommand, DomainEvent, HarnessKind, InteractionMode, MessageRole,
+    PriorityClass, ProjectId, PromptDisposition, PtyId, RpcErrorCode, Thread, ThreadId,
+    ThreadStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId, WorkspaceId,
+    WorkspaceKind,
 };
 use oap_guidance::{
     DiscoveryConfig, GuidanceBundle, GuidanceSessionTracker, SkillDiscoveryConfig, SkillIndex,
@@ -19,24 +20,26 @@ use oap_guidance::{
 use oap_harness::{
     EditableHandoffDraft, ForeignSessionFormat, HandoffRequest, ImportedMessage,
     MAX_HANDOFF_DRAFT_BYTES, detect_foreign_session_format, import_foreign_session,
-    scan_untrusted_workspace_configs,
+    scan_workspace_config_fingerprint,
 };
 use oap_protocol::{
     ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, FindSessionParams,
     FindSessionResult, ForeignSessionFormatWire, GitCommitParams, GitCommitResult, GitOpenPrParams,
     GitOpenPrResult, GitRestackParams, GitRestackResult, GuidanceInspectParams,
-    GuidanceInspectResult, HealthStatus, ProjectListResult, ProjectRegisterParams,
-    ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams, PtyCloseResult,
-    PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary, ReadSessionParams,
-    ReadSessionResult, RpcMethod, SessionContextEditItem, SessionHandoffDraftParams,
-    SessionHandoffDraftResult, SessionImportParams, SessionImportResult, SessionRecordItem,
-    SessionSearchHitItem, SessionTurnItem, SystemHealthResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadExportParams, ThreadForkParams, ThreadForkResult, ThreadGetParams,
-    ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult, ThreadListParams,
-    ThreadListResult, ThreadQueueParams, ThreadQueueResult, ThreadRetryCheckpointParams,
-    ThreadRetryCheckpointResult, ThreadRevertParams, ThreadRevertResult, ThreadSendDisposition,
-    ThreadSendParams, ThreadSendResult, ThreadSetTriageParams, ThreadSetTriageResult,
-    ThreadSteerParams, ThreadSteerResult, WorkspaceCreateParams, WorkspaceCreateResult,
+    GuidanceInspectResult, HarnessListResult, HealthStatus, ProjectListResult,
+    ProjectRegisterParams, ProjectRegisterResult, PtyAttachParams, PtyAttachResult, PtyCloseParams,
+    PtyCloseResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult, PtySummary,
+    ReadSessionParams, ReadSessionResult, RpcMethod, SessionContextEditItem,
+    SessionHandoffDraftParams, SessionHandoffDraftResult, SessionImportParams, SessionImportResult,
+    SessionRecordItem, SessionSearchHitItem, SessionTurnItem, SystemHealthResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadExportParams, ThreadForkParams, ThreadForkResult,
+    ThreadGetParams, ThreadGetResult, ThreadInterruptParams, ThreadInterruptResult,
+    ThreadListParams, ThreadListResult, ThreadQueueParams, ThreadQueueResult,
+    ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadRevertParams,
+    ThreadRevertResult, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
+    ThreadSetTriageParams, ThreadSetTriageResult, ThreadSteerParams, ThreadSteerResult,
+    WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceGrantTrustParams,
+    WorkspaceGrantTrustResult, WorkspaceTrustStatusParams, WorkspaceTrustStatusResult,
 };
 use oap_pty::{PtyAttachInfo, PtyOpenRequest, PtyOutputEvent};
 use oap_store::{
@@ -146,6 +149,9 @@ pub async fn dispatch_rpc(
         RpcMethod::GitRestack => handle_git_restack(state, params).await,
         RpcMethod::SessionImport => handle_session_import(state, params),
         RpcMethod::SessionHandoffDraft => handle_session_handoff_draft(state, params),
+        RpcMethod::HarnessList => handle_harness_list(state).await,
+        RpcMethod::WorkspaceTrustStatus => handle_workspace_trust_status(state, params).await,
+        RpcMethod::WorkspaceGrantTrust => handle_workspace_grant_trust(state, params).await,
     }
 }
 
@@ -226,18 +232,213 @@ fn mark_reservation_failed(state: &Arc<AppState>, command_id: &CommandId, err: &
     let _ = try_mark_reservation_failed(state, command_id, err);
 }
 
-fn check_workspace_configs_fail_closed(workspace_path: &Path) -> Result<(), RpcCallError> {
-    let detected = scan_untrusted_workspace_configs(workspace_path);
-    if !detected.is_empty() {
+fn check_workspace_configs_fail_closed(
+    state: &Arc<AppState>,
+    workspace_id: &WorkspaceId,
+    workspace_path: &Path,
+) -> Result<(), RpcCallError> {
+    let fp = scan_workspace_config_fingerprint(workspace_path);
+    if fp.detected_configs.is_empty() {
+        return Ok(());
+    }
+    let (trust_mode, grant) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        let snap = store
+            .load_domain_snapshot()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store read error"))?;
+        let mode = snap
+            .workspaces
+            .get(workspace_id)
+            .map_or(TrustMode::NativeLocal, |w| w.trust_mode);
+        let grant = store
+            .get_workspace_trust_grant(workspace_id)
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store read error"))?;
+        (mode, grant)
+    };
+    if trust_mode == TrustMode::NativeLocal
+        && matches!(grant, Some((ref d, _)) if d == &fp.config_digest)
+    {
+        return Ok(());
+    }
+    Err(RpcCallError::new(
+        RpcErrorCode::Forbidden,
+        format!(
+            "workspace config trust required (digest {}): {}",
+            fp.config_digest,
+            fp.detected_configs.join(", ")
+        ),
+    ))
+}
+
+async fn handle_harness_list(state: &Arc<AppState>) -> Result<Value, RpcCallError> {
+    let harnesses = Arc::clone(&state.harnesses);
+    let descriptors = tokio::task::spawn_blocking(move || harnesses.list_descriptors())
+        .await
+        .map_err(|_| {
+            RpcCallError::new(RpcErrorCode::InternalError, "harness probe task panicked")
+        })?;
+    to_value(&HarnessListResult {
+        harnesses: descriptors,
+    })
+}
+
+async fn handle_workspace_trust_status(
+    state: &Arc<AppState>,
+    params: Value,
+) -> Result<Value, RpcCallError> {
+    let req: WorkspaceTrustStatusParams = parse_params(params)?;
+    let (trust_mode, ws_path, grant) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        let snap = store
+            .load_domain_snapshot()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store read error"))?;
+        let ws = snap
+            .workspaces
+            .get(&req.workspace_id)
+            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "workspace not found"))?;
+        let grant = store
+            .get_workspace_trust_grant(&req.workspace_id)
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store read error"))?;
+        (ws.trust_mode, PathBuf::from(&ws.path), grant)
+    };
+
+    let fp = tokio::task::spawn_blocking(move || scan_workspace_config_fingerprint(&ws_path))
+        .await
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "config scan task panicked"))?;
+    let granted_at_ms = grant.and_then(|(digest, ts)| (digest == fp.config_digest).then_some(ts));
+    let trusted = fp.detected_configs.is_empty() || granted_at_ms.is_some();
+
+    to_value(&WorkspaceTrustStatusResult {
+        workspace_id: req.workspace_id,
+        trust_mode,
+        detected_configs: fp.detected_configs,
+        config_digest: fp.config_digest,
+        trusted,
+        granted_at_ms,
+    })
+}
+
+async fn handle_workspace_grant_trust(
+    state: &Arc<AppState>,
+    params: Value,
+) -> Result<Value, RpcCallError> {
+    let payload_sha256 = hash_rpc_payload(RpcMethod::WorkspaceGrantTrust.as_str(), &params);
+    let req: WorkspaceGrantTrustParams = parse_params(params)?;
+    let expected_digest = req.expected_digest.trim().to_ascii_lowercase();
+    if expected_digest.len() != 64 || !expected_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(RpcCallError::new(
-            RpcErrorCode::Forbidden,
-            format!(
-                "refused to dispatch turn: untrusted workspace config files detected ({})",
-                detected.join(", ")
-            ),
+            RpcErrorCode::InvalidParams,
+            "expected_digest must be a 64-character lowercase SHA-256 hex digest",
         ));
     }
-    Ok(())
+
+    match reserve_durable_command(
+        state,
+        &req.command_id,
+        RpcMethod::WorkspaceGrantTrust,
+        &payload_sha256,
+    )? {
+        CommandReservationOutcome::AlreadyCompleted { response_json } => {
+            return parse_stored_json(&response_json);
+        }
+        CommandReservationOutcome::AlreadyFailed { error_json } => {
+            return Err(RpcCallError::from_stored_error(error_json));
+        }
+        CommandReservationOutcome::AlreadyInFlight { .. } => {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "workspace.grant_trust command_id is already in flight",
+            ));
+        }
+        CommandReservationOutcome::Reserved => {}
+    }
+
+    let res = execute_workspace_grant_trust(state, &req, &expected_digest).await;
+    if let Err(ref err) = res {
+        mark_reservation_failed(state, &req.command_id, err);
+    }
+    res
+}
+
+async fn execute_workspace_grant_trust(
+    state: &Arc<AppState>,
+    req: &WorkspaceGrantTrustParams,
+    expected_digest: &str,
+) -> Result<Value, RpcCallError> {
+    use subtle::ConstantTimeEq;
+
+    let (trust_mode, ws_path) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        let snap = store
+            .load_domain_snapshot()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store read error"))?;
+        let ws = snap
+            .workspaces
+            .get(&req.workspace_id)
+            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "workspace not found"))?;
+        (ws.trust_mode, PathBuf::from(&ws.path))
+    };
+
+    let fp = tokio::task::spawn_blocking(move || scan_workspace_config_fingerprint(&ws_path))
+        .await
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "config scan task panicked"))?;
+
+    let matches = bool::from(
+        fp.config_digest
+            .as_bytes()
+            .ct_eq(expected_digest.as_bytes()),
+    );
+    if !matches {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Conflict,
+            "workspace config digest mismatch; inspect updated configs before granting trust",
+        ));
+    }
+
+    let now_ms = AppState::now_ms();
+    let result = WorkspaceGrantTrustResult {
+        workspace_id: req.workspace_id.clone(),
+        trust_mode,
+        config_digest: fp.config_digest.clone(),
+        trusted: true,
+        granted_at_ms: now_ms,
+    };
+    let response_json = serde_json::to_string(&result)
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "serialization failed"))?;
+
+    {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        store
+            .set_workspace_trust_grant(&req.workspace_id, &fp.config_digest, now_ms)
+            .map_err(|_| {
+                RpcCallError::new(
+                    RpcErrorCode::InternalError,
+                    "failed to persist workspace trust grant",
+                )
+            })?;
+        store
+            .complete_reservation(&req.command_id, &response_json, now_ms)
+            .map_err(|_| {
+                RpcCallError::new(
+                    RpcErrorCode::InternalError,
+                    "failed to finalize workspace.grant_trust receipt",
+                )
+            })?;
+    }
+
+    parse_stored_json(&response_json)
 }
 
 fn handle_system_health(state: &Arc<AppState>) -> Result<Value, RpcCallError> {
@@ -267,6 +468,7 @@ fn handle_project_register(state: &Arc<AppState>, params: Value) -> Result<Value
         name: req.name,
         default_trust_mode: req.default_trust_mode,
         default_harness: Some(req.default_harness.unwrap_or(state.config.default_harness)),
+        harness_id: req.harness_id,
     };
 
     let (outcome, _) = state.decide_and_commit(cmd, payload_sha256, |receipt| match receipt {
@@ -723,7 +925,7 @@ fn handle_thread_create(state: &Arc<AppState>, params: Value) -> Result<Value, R
     // Fail closed before dispatching an initial turn if untrusted workspace configs exist.
     if has_initial_prompt {
         let ws_path = lookup_workspace_path(state, &req.workspace_id)?;
-        check_workspace_configs_fail_closed(&ws_path)?;
+        check_workspace_configs_fail_closed(state, &req.workspace_id, &ws_path)?;
     }
 
     let thread_id = new_thread_id()?;
@@ -740,6 +942,7 @@ fn handle_thread_create(state: &Arc<AppState>, params: Value) -> Result<Value, R
         workspace_id: req.workspace_id,
         title: req.title,
         harness: req.harness,
+        harness_id: req.harness_id,
         model: req.model,
         interaction_mode: req.interaction_mode,
         activity_verbosity: req.activity_verbosity,
@@ -874,8 +1077,8 @@ fn handle_thread_send(state: &Arc<AppState>, params: Value) -> Result<Value, Rpc
     }
 
     // Fail closed before dispatching a harness turn if untrusted workspace configs exist.
-    if let Some(ws_path) = lookup_thread_workspace_path(state, &req.thread_id)? {
-        check_workspace_configs_fail_closed(&ws_path)?;
+    if let Some((ws_id, ws_path)) = lookup_thread_workspace(state, &req.thread_id)? {
+        check_workspace_configs_fail_closed(state, &ws_id, &ws_path)?;
     }
 
     let turn_id = new_turn_id()?;
@@ -891,6 +1094,7 @@ fn handle_thread_send(state: &Arc<AppState>, params: Value) -> Result<Value, Rpc
         delivery_mode: req.delivery_mode.unwrap_or(DeliveryMode::Steer),
         interaction_mode: req.interaction_mode,
         harness: req.harness,
+        harness_id: req.harness_id,
         model: req.model,
     };
 
@@ -1268,7 +1472,7 @@ fn restore_revert_files<'a>(
             .lock()
             .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
         let snapshot = store
-            .load_domain_snapshot()
+            .load_domain_snapshot_with_thread_turns(&req.thread_id)
             .map_err(CommandDispatchError::from)?;
         let _ = oap_domain::Orchestrator::decide(&snapshot, build_cmd(Vec::new()), now_ms)
             .map_err(CommandDispatchError::from)?;
@@ -1362,7 +1566,7 @@ fn commit_revert<'a>(
         .lock()
         .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
     let snapshot = store
-        .load_domain_snapshot()
+        .load_domain_snapshot_with_thread_turns(&req.thread_id)
         .map_err(CommandDispatchError::from)?;
     if fresh && checkpoint.is_some() {
         let _ = ensure_no_active_turn_in_workspace(&snapshot, &req.thread_id)?;
@@ -1571,20 +1775,45 @@ pub(crate) fn prepare_pty_open(
     let req: PtyOpenParams = parse_params(params)?;
     let cwd = lookup_workspace_path(state, &req.workspace_id)?;
 
+    let explicit_cmd = if let Some(ref attach_tid) = req.attach_thread_id {
+        if req.shell.is_some() {
+            return Err(RpcCallError::new(
+                RpcErrorCode::InvalidParams,
+                "shell override cannot be combined with attach_thread_id",
+            ));
+        }
+        let resume_native = req.resume_native_session.unwrap_or(true);
+        Some(build_safe_thread_terminal_argv(
+            state,
+            &req.workspace_id,
+            attach_tid,
+            resume_native,
+        )?)
+    } else {
+        None
+    };
+
     let open_req = PtyOpenRequest {
         command_id: Some(req.command_id),
         workspace_id: req.workspace_id,
-        thread_id: req.thread_id,
+        thread_id: req.thread_id.or(req.attach_thread_id),
         cwd,
         cols: req.cols,
         rows: req.rows,
         shell: req.shell,
     };
 
-    let (opened, initial_rx) = state
-        .pty_manager
-        .open_and_subscribe(&open_req)
-        .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+    let (opened, initial_rx) = if let Some((program, args)) = explicit_cmd {
+        state
+            .pty_manager
+            .open_and_subscribe_with_args(&open_req, program, &args)
+            .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?
+    } else {
+        state
+            .pty_manager
+            .open_and_subscribe(&open_req)
+            .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?
+    };
 
     let is_fresh_running = opened.scrollback_seq == 0
         && opened.scrollback.is_empty()
@@ -2612,10 +2841,10 @@ fn lookup_workspace_path(
         .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "workspace not found"))
 }
 
-fn lookup_thread_workspace_path(
+fn lookup_thread_workspace(
     state: &Arc<AppState>,
     thread_id: &ThreadId,
-) -> Result<Option<PathBuf>, RpcCallError> {
+) -> Result<Option<(WorkspaceId, PathBuf)>, RpcCallError> {
     let store = state
         .store
         .lock()
@@ -2629,8 +2858,89 @@ fn lookup_thread_workspace_path(
     Ok(snap.threads.get(thread_id).and_then(|t| {
         snap.workspaces
             .get(&t.workspace_id)
-            .map(|w| PathBuf::from(&w.path))
+            .map(|w| (w.id.clone(), PathBuf::from(&w.path)))
     }))
+}
+
+fn build_safe_thread_terminal_argv(
+    state: &Arc<AppState>,
+    expected_workspace_id: &WorkspaceId,
+    thread_id: &ThreadId,
+    resume_native_session: bool,
+) -> Result<(&'static str, Vec<String>), RpcCallError> {
+    let (harness, harness_id, native_session_id) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+        let snap = store.load_domain_snapshot().map_err(|_| {
+            RpcCallError::new(
+                RpcErrorCode::InternalError,
+                "failed to load domain snapshot",
+            )
+        })?;
+        let thread = snap
+            .threads
+            .get(thread_id)
+            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "thread not found"))?;
+        if &thread.workspace_id != expected_workspace_id {
+            return Err(RpcCallError::new(
+                RpcErrorCode::Forbidden,
+                "attached thread does not belong to requested workspace",
+            ));
+        }
+        (
+            thread.harness,
+            thread.harness_id.clone(),
+            thread.native_session_id.clone(),
+        )
+    };
+
+    let effective_id = harness_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(match harness {
+            HarnessKind::Claude => Some("claude"),
+            HarnessKind::Codex => Some("codex"),
+            HarnessKind::Pi => Some("pi"),
+            HarnessKind::Acp | HarnessKind::Mock | HarnessKind::Native => None,
+        });
+
+    let (program, resume_args): (&'static str, &[&str]) = match effective_id {
+        Some("claude") => ("claude", &["--resume"]),
+        Some("codex") => ("codex", &["resume"]),
+        Some("pi") => ("pi", &["--session-id"]),
+        Some("opencode") => ("opencode", &["-s"]),
+        Some("agy") => ("agy", &["--resume"]),
+        _ => {
+            return Err(RpcCallError::new(
+                RpcErrorCode::InvalidParams,
+                "terminal attach is only supported for claude, codex, pi, opencode, and agy threads",
+            ));
+        }
+    };
+
+    let mut args = Vec::new();
+    if resume_native_session && let Some(ref sid) = native_session_id {
+        let trimmed = sid.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with('-')
+                || trimmed.len() > 256
+                || trimmed.bytes().any(|b| b == 0 || b.is_ascii_control())
+            {
+                return Err(RpcCallError::new(
+                    RpcErrorCode::InvalidParams,
+                    "persisted native_session_id is not safe for CLI invocation",
+                ));
+            }
+            for flag in resume_args {
+                args.push((*flag).to_owned());
+            }
+            args.push(trimmed.to_owned());
+        }
+    }
+    Ok((program, args))
 }
 
 fn parse_stored_json(raw: &str) -> Result<Value, RpcCallError> {
@@ -3988,6 +4298,8 @@ fn build_imported_thread_and_events(
         group_id: None,
         title: prepared.title.clone(),
         harness,
+        harness_id: None,
+        native_session_id: None,
         model: prepared.model.clone(),
         trust_mode: workspace.trust_mode,
         status: ThreadStatus::Ready,

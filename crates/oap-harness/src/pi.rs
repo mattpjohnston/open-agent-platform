@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use oap_domain::{
     ApprovalDecision, ApprovalId, HarnessKind, InteractionMode, RpcErrorCode, ToolStatus,
-    TurnCompletionStatus, TurnDeltaChannel, TurnId,
+    TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -54,7 +54,7 @@ impl PiStream {
     }
 }
 
-/// Returns the canonical command arguments for launching `pi --no-extensions --no-mcp --mode rpc`.
+/// Returns strict sandbox isolation arguments for `pi --no-extensions --no-mcp --mode rpc`.
 pub fn pi_rpc_args() -> Vec<String> {
     vec![
         "--no-extensions".to_owned(),
@@ -62,6 +62,32 @@ pub fn pi_rpc_args() -> Vec<String> {
         "--mode".to_owned(),
         "rpc".to_owned(),
     ]
+}
+
+/// Returns session-aware CLI arguments for `pi --mode rpc`.
+///
+/// Enforces `--no-extensions --no-mcp` strictly in `TrustMode::VaultSandbox`; preserves stock user
+/// extensions and MCP configuration in `TrustMode::NativeLocal` (gated by digest-keyed trust
+/// grants). Passes `--session-id <id>` and `--model <model>` when configured.
+pub fn pi_rpc_args_for_session(cfg: &HarnessSessionConfig) -> Vec<String> {
+    let mut args = if cfg.trust_mode == TrustMode::VaultSandbox {
+        pi_rpc_args()
+    } else {
+        vec!["--mode".to_owned(), "rpc".to_owned()]
+    };
+    if let Some(ref model) = cfg.model
+        && !model.trim().is_empty()
+    {
+        args.push("--model".to_owned());
+        args.push(model.trim().to_owned());
+    }
+    if let Some(ref sid) = cfg.native_session_id
+        && !sid.trim().is_empty()
+    {
+        args.push("--session-id".to_owned());
+        args.push(sid.trim().to_owned());
+    }
+    args
 }
 
 /// Encodes a `pi --mode rpc` prompt command frame (terminated with LF by caller).
@@ -381,7 +407,7 @@ impl Harness for PiHarness {
         cfg: HarnessSessionConfig,
     ) -> Result<Box<dyn HarnessSession>, HarnessError> {
         let mut cmd = Command::new(&self.binary);
-        cmd.args(pi_rpc_args())
+        cmd.args(pi_rpc_args_for_session(&cfg))
             .current_dir(&cfg.workspace_path)
             .env_remove("OAP_AUTH_TOKEN")
             .stdin(Stdio::piped())

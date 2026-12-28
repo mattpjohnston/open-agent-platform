@@ -156,6 +156,7 @@ async fn h1_m5_crash_restart_replays_resolved_approval_and_git_commit_push_witho
                 name: Some("h1repo".to_owned()),
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -181,6 +182,7 @@ async fn h1_m5_crash_restart_replays_resolved_approval_and_git_commit_push_witho
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("please [approve]".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -412,6 +414,7 @@ async fn m6_workspace_create_rolls_back_git_worktree_when_sqlite_commit_fails() 
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -477,6 +480,7 @@ async fn h2_startup_reconciliation_interrupts_orphaned_turns_and_recovers_checkp
                 name: Some("h2".to_owned()),
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             },
             100,
         )
@@ -502,6 +506,7 @@ async fn h2_startup_reconciliation_interrupts_orphaned_turns_and_recovers_checkp
                 group_id: None,
                 initial_prompt: Some("orphan prompt".to_owned()),
                 priority_class: PriorityClass::Craft,
+                harness_id: None,
             },
             101,
         )
@@ -535,6 +540,7 @@ async fn h2_startup_reconciliation_interrupts_orphaned_turns_and_recovers_checkp
                 group_id: None,
                 initial_prompt: Some("ckpt prompt".to_owned()),
                 priority_class: PriorityClass::Craft,
+                harness_id: None,
             },
             103,
         )
@@ -814,6 +820,7 @@ async fn h3_pre_dispatch_cancel_and_stale_turn_interrupt_and_m7_harness_switch()
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             },
             10,
         )
@@ -838,6 +845,7 @@ async fn h3_pre_dispatch_cancel_and_stale_turn_interrupt_and_m7_harness_switch()
                 group_id: None,
                 initial_prompt: None,
                 priority_class: PriorityClass::Craft,
+                harness_id: None,
             },
             11,
         )
@@ -873,6 +881,7 @@ async fn h3_pre_dispatch_cancel_and_stale_turn_interrupt_and_m7_harness_switch()
                 interaction_mode: None,
                 harness: None,
                 model: None,
+                harness_id: None,
             },
             20,
         )
@@ -952,6 +961,7 @@ async fn h3_pre_dispatch_cancel_and_stale_turn_interrupt_and_m7_harness_switch()
                 harness: Some(HarnessKind::Mock),
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1032,6 +1042,7 @@ async fn h3_pre_dispatch_cancel_and_stale_turn_interrupt_and_m7_harness_switch()
                 harness: Some(HarnessKind::Pi),
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1177,6 +1188,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1202,6 +1214,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1225,6 +1238,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1247,6 +1261,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
             harness: None,
             model: None,
             review_comment_ids: Some(vec!["rc_1".to_owned()]),
+            harness_id: None,
         })
         .unwrap(),
     )
@@ -1269,6 +1284,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1293,6 +1309,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1393,6 +1410,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1447,6 +1465,7 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
             harness: None,
             model: None,
             review_comment_ids: None,
+            harness_id: None,
         })
         .unwrap(),
     )
@@ -1484,6 +1503,7 @@ async fn m9_ws_reconnect_pty_list_and_attach_restores_scrollback_and_live_stream
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1505,6 +1525,8 @@ async fn m9_ws_reconnect_pty_list_and_attach_restores_scrollback_and_live_stream
                 cols: 80,
                 rows: 24,
                 shell: Some("/bin/sh".to_owned()),
+                attach_thread_id: None,
+                resume_native_session: None,
             })
             .unwrap(),
         )

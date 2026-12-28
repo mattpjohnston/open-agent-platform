@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use crate::store::StoreError;
 
 /// Current SQLite schema version recorded in `meta`.
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 
 /// Active SQLite connection pragma values verified at open time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +181,12 @@ CREATE TABLE IF NOT EXISTS thread_search_corpus (
     title TEXT NOT NULL,
     body TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS workspace_trust_grants (
+    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id),
+    config_digest TEXT NOT NULL,
+    granted_at_ms INTEGER NOT NULL
+);
 ";
 
 /// Post-migration indexes referencing columns introduced by v2 additive migrations.
@@ -264,6 +270,16 @@ fn apply_additive_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {
             "turns",
             "cancel_requested_at_ms",
             "ALTER TABLE turns ADD COLUMN cancel_requested_at_ms INTEGER",
+        ),
+        (
+            "threads",
+            "native_session_id",
+            "ALTER TABLE threads ADD COLUMN native_session_id TEXT",
+        ),
+        (
+            "threads",
+            "harness_id",
+            "ALTER TABLE threads ADD COLUMN harness_id TEXT",
         ),
     ];
 

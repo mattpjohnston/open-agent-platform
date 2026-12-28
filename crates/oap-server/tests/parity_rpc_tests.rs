@@ -164,6 +164,7 @@ async fn thread_fork_rpc_creates_child_thread_and_enforces_idempotency() {
                 name: Some("ForkRepo".to_owned()),
                 default_trust_mode: Some(TrustMode::NativeLocal),
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -188,6 +189,7 @@ async fn thread_fork_rpc_creates_child_thread_and_enforces_idempotency() {
                 parent_thread_id: None,
                 group_id: Some("grp_tree".to_owned()),
                 initial_prompt: Some("Explore options".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -301,6 +303,7 @@ async fn thread_revert_rpc_supports_chat_only_and_checkpoint_file_restore_preser
                 name: Some("RevertRepo".to_owned()),
                 default_trust_mode: Some(TrustMode::NativeLocal),
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -327,6 +330,7 @@ async fn thread_revert_rpc_supports_chat_only_and_checkpoint_file_restore_preser
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("Turn 1".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -355,6 +359,7 @@ async fn thread_revert_rpc_supports_chat_only_and_checkpoint_file_restore_preser
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -612,6 +617,7 @@ async fn thread_export_rpc_and_helper_scrub_all_secrets_and_block_canaries() {
                 name: Some("ExportRepo".to_owned()),
                 default_trust_mode: Some(TrustMode::NativeLocal),
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -638,6 +644,7 @@ async fn thread_export_rpc_and_helper_scrub_all_secrets_and_block_canaries() {
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some(format!("Check token {fake_ghp} safely")),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -765,6 +772,7 @@ async fn startup_undoes_partial_revert_and_preserves_unrelated_edits()
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         })?,
     )
     .await
@@ -841,6 +849,7 @@ async fn conflicted_revert_recovery_fails_command_and_allows_server_startup()
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         })?,
     )
     .await
@@ -915,6 +924,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
                 name: Some("Repo A".to_owned()),
                 default_trust_mode: None,
                 default_harness: None,
+                harness_id: None,
             })?,
         )
         .await
@@ -931,6 +941,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
                 name: Some("Repo B".to_owned()),
                 default_trust_mode: None,
                 default_harness: None,
+                harness_id: None,
             })?,
         )
         .await
@@ -973,6 +984,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
                 initial_prompt: Some("Turn 1".to_owned()),
                 group_id: None,
                 parent_thread_id: None,
+                harness_id: None,
             })?,
         )
         .await
@@ -996,6 +1008,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })?,
         )
         .await
@@ -1019,6 +1032,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
                 initial_prompt: None,
                 group_id: None,
                 parent_thread_id: None,
+                harness_id: None,
             })?,
         )
         .await
@@ -1069,6 +1083,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
             harness: None,
             model: None,
             review_comment_ids: None,
+            harness_id: None,
         })?,
     )
     .await
@@ -1088,6 +1103,7 @@ async fn thread_revert_releases_store_lock_during_restore_and_blocks_same_worksp
             harness: None,
             model: None,
             review_comment_ids: None,
+            harness_id: None,
         })?,
     )
     .await
@@ -1133,6 +1149,7 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
                 name: Some("Trailer On".to_owned()),
                 default_trust_mode: None,
                 default_harness: None,
+                harness_id: None,
             })?,
         )
         .await
@@ -1154,6 +1171,7 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
                 initial_prompt: None,
                 group_id: None,
                 parent_thread_id: None,
+                harness_id: None,
             })?,
         )
         .await
@@ -1251,6 +1269,7 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
                 name: Some("Trailer Off".to_owned()),
                 default_trust_mode: None,
                 default_harness: None,
+                harness_id: None,
             })?,
         )
         .await
@@ -1272,6 +1291,7 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
                 initial_prompt: None,
                 group_id: None,
                 parent_thread_id: None,
+                harness_id: None,
             })?,
         )
         .await

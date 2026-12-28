@@ -76,6 +76,7 @@ fn file_backed_sqlite_enforces_wal_foreign_keys_busy_timeout_and_persists_log_ep
             name: Some("Alpha".to_owned()),
             default_trust_mode: Some(TrustMode::NativeLocal),
             default_harness: Some(HarnessKind::Mock),
+            harness_id: None,
         };
         let out = execute_cmd(&mut store, reg, b"reg-alpha", 1_000);
         assert!(!out.replayed);
@@ -109,6 +110,7 @@ fn idempotent_replay_produces_zero_duplicate_events_or_outbox_rows_and_detects_c
             name: Some("Idem".to_owned()),
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"reg",
         1_000,
@@ -128,6 +130,7 @@ fn idempotent_replay_produces_zero_duplicate_events_or_outbox_rows_and_detects_c
         group_id: None,
         initial_prompt: Some("Ship it".to_owned()),
         priority_class: PriorityClass::Craft,
+        harness_id: None,
     };
 
     let snap = store.load_domain_snapshot().unwrap();
@@ -179,6 +182,7 @@ fn atomic_transaction_rolls_back_completely_on_constraint_failure() {
         default_harness: HarnessKind::Mock,
         created_at_ms: 1_000,
         updated_at_ms: 1_000,
+        harness_id: None,
     };
     let bad_workspace = Workspace {
         id: wid("ws_orphan"),
@@ -260,6 +264,7 @@ fn dual_cursor_replay_gap_fallback_fts5_search_and_append_only_context_edits() {
             name: Some("SearchRepo".to_owned()),
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"1",
         1_000,
@@ -280,6 +285,7 @@ fn dual_cursor_replay_gap_fallback_fts5_search_and_append_only_context_edits() {
             group_id: None,
             initial_prompt: Some("Verify MLKEM768 exporter keying material".to_owned()),
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         b"2",
         1_100,
@@ -404,6 +410,7 @@ fn outbox_lane_isolation_never_blocks_cancel_behind_provider_turn() {
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"r",
         1_000,
@@ -426,6 +433,7 @@ fn outbox_lane_isolation_never_blocks_cancel_behind_provider_turn() {
             group_id: None,
             initial_prompt: Some("Long task".to_owned()),
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         b"t",
         1_100,
@@ -505,13 +513,26 @@ fn outbox_lane_isolation_never_blocks_cancel_behind_provider_turn() {
         OutboxEffectPayload::StartTurn { .. }
     ));
 
-    // Per-thread FIFO ordering within ProviderTurn holds back the second ProviderTurn effect.
-    assert!(
-        store
-            .claim_next_outbox(OutboxLane::ProviderTurn, 1_410)
-            .unwrap()
-            .is_none()
-    );
+    // SteerTurn and ForwardApprovalResolution on the same thread claim immediately without
+    // head-of-line blocking behind StartTurn's handshake.
+    let second_pt = store
+        .claim_next_outbox(OutboxLane::ProviderTurn, 1_410)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        second_pt.payload,
+        OutboxEffectPayload::SteerTurn { .. }
+    ));
+    assert!(second_pt.thread_seq > first_pt.thread_seq);
+
+    let third_pt = store
+        .claim_next_outbox(OutboxLane::ProviderTurn, 1_415)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        third_pt.payload,
+        OutboxEffectPayload::ForwardApprovalResolution { .. }
+    ));
 
     // Meanwhile, Cancel lane on the EXACT SAME thread is claimed immediately without blocking!
     let cancel = store
@@ -525,29 +546,8 @@ fn outbox_lane_isolation_never_blocks_cancel_behind_provider_turn() {
         OutboxEffectPayload::InterruptTurn { .. }
     ));
     store.complete_outbox(cancel.id, 1_425).unwrap();
-
-    // Completing the first ProviderTurn unblocks the second ProviderTurn in FIFO order.
     store.complete_outbox(first_pt.id, 1_430).unwrap();
-    let second_pt = store
-        .claim_next_outbox(OutboxLane::ProviderTurn, 1_440)
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        second_pt.payload,
-        OutboxEffectPayload::SteerTurn { .. }
-    ));
-    assert!(second_pt.thread_seq > first_pt.thread_seq);
     store.complete_outbox(second_pt.id, 1_450).unwrap();
-
-    // Third ProviderTurn (ForwardApprovalResolution) now claims cleanly.
-    let third_pt = store
-        .claim_next_outbox(OutboxLane::ProviderTurn, 1_460)
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        third_pt.payload,
-        OutboxEffectPayload::ForwardApprovalResolution { .. }
-    ));
     store.complete_outbox(third_pt.id, 1_470).unwrap();
     assert!(
         store
@@ -618,6 +618,7 @@ fn durable_receipt_lookup_and_in_flight_reservation_lifecycle() {
             name: Some("Res".to_owned()),
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         1_040,
     )
@@ -696,6 +697,7 @@ fn startup_reconciliation_retires_provider_outbox_interrupts_turns_and_resets_ch
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"rec-reg",
         1_000,
@@ -718,6 +720,7 @@ fn startup_reconciliation_retires_provider_outbox_interrupts_turns_and_resets_ch
             group_id: None,
             initial_prompt: Some("Work".to_owned()),
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         b"rec-t1",
         1_100,
@@ -744,6 +747,7 @@ fn startup_reconciliation_retires_provider_outbox_interrupts_turns_and_resets_ch
             group_id: None,
             initial_prompt: Some("Finish".to_owned()),
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         b"rec-t2",
         1_200,
@@ -842,6 +846,7 @@ fn turn_cancel_intent_start_ref_ownership_and_checkpoint_failed_survive_reopen()
                 name: None,
                 default_trust_mode: None,
                 default_harness: None,
+                harness_id: None,
             },
             b"tm-reg",
             1_000,
@@ -862,6 +867,7 @@ fn turn_cancel_intent_start_ref_ownership_and_checkpoint_failed_survive_reopen()
                 group_id: None,
                 initial_prompt: Some("Start".to_owned()),
                 priority_class: PriorityClass::Craft,
+                harness_id: None,
             },
             b"tm-t1",
             1_100,
@@ -957,6 +963,7 @@ fn epoch_rotation_triggers_snapshot_fallback_and_partial_indexes_exist() {
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"rot-1",
         1_000,
@@ -1135,6 +1142,7 @@ fn opening_raw_v1_database_runs_additive_migrations_before_post_migration_indexe
             name: Some("V2".to_owned()),
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"v2-reg",
         2_100,
@@ -1155,6 +1163,7 @@ fn opening_raw_v1_database_runs_additive_migrations_before_post_migration_indexe
             group_id: None,
             initial_prompt: Some("Verify migration".to_owned()),
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         b"v2-thr",
         2_200,
@@ -1192,6 +1201,7 @@ fn open_exclusive_blocks_second_writer_and_allows_read_only_inspector() {
                 name: Some("Exclusive".to_owned()),
                 default_trust_mode: None,
                 default_harness: None,
+                harness_id: None,
             },
             b"ex-1",
             1_000,
@@ -1235,6 +1245,7 @@ fn unix_permissions_enforce_0700_parent_dir_and_0600_db_sidecars() {
             name: Some("Perm".to_owned()),
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"perm-1",
         1_000,
@@ -1280,6 +1291,7 @@ fn commit_decision_with_outbox_ack_is_atomic_and_rolls_back_on_missing_outbox() 
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"oa-reg",
         1_000,
@@ -1300,6 +1312,7 @@ fn commit_decision_with_outbox_ack_is_atomic_and_rolls_back_on_missing_outbox() 
             group_id: None,
             initial_prompt: Some("First".to_owned()),
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         b"oa-t1",
         1_100,
@@ -1316,6 +1329,7 @@ fn commit_decision_with_outbox_ack_is_atomic_and_rolls_back_on_missing_outbox() 
             interaction_mode: None,
             harness: None,
             model: None,
+            harness_id: None,
         },
         b"oa-q1",
         1_150,
@@ -1456,6 +1470,7 @@ fn retry_checkpoint_persists_reset_state_and_reenqueues_checkpoint_effect() {
                 name: None,
                 default_trust_mode: None,
                 default_harness: None,
+                harness_id: None,
             },
             b"rck-reg",
             1_000,
@@ -1476,6 +1491,7 @@ fn retry_checkpoint_persists_reset_state_and_reenqueues_checkpoint_effect() {
                 group_id: None,
                 initial_prompt: Some("Edit".to_owned()),
                 priority_class: PriorityClass::Craft,
+                harness_id: None,
             },
             b"rck-t1",
             1_100,
@@ -1683,6 +1699,7 @@ fn thread_event_pagination_supports_tail_before_seq_and_after_seq_over_250_event
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"pg-reg",
         1_000,
@@ -1703,6 +1720,7 @@ fn thread_event_pagination_supports_tail_before_seq_and_after_seq_over_250_event
             group_id: None,
             initial_prompt: None,
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         b"pg-thr",
         1_100,
@@ -1797,6 +1815,7 @@ fn reconcile_startup_recovers_failed_and_missing_checkpoint_outbox_for_awaiting_
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"ac-reg",
         1_000,
@@ -1824,6 +1843,7 @@ fn reconcile_startup_recovers_failed_and_missing_checkpoint_outbox_for_awaiting_
                 group_id: None,
                 initial_prompt: Some("Work".to_owned()),
                 priority_class: PriorityClass::Craft,
+                harness_id: None,
             },
             format!("ac-thr-{suffix}").as_bytes(),
             ts,
@@ -1997,6 +2017,7 @@ fn symlink_alias_shares_exclusive_lock_and_tightens_canonical_permissions() {
             name: None,
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"sym-1",
         1_000,
@@ -2052,6 +2073,7 @@ fn search_threads_sanitizes_fts5_syntax_tokens_and_punctuation_without_errors() 
             name: Some("FtsRepo".to_owned()),
             default_trust_mode: None,
             default_harness: None,
+            harness_id: None,
         },
         b"fts-reg",
         1_000,
@@ -2072,6 +2094,7 @@ fn search_threads_sanitizes_fts5_syntax_tokens_and_punctuation_without_errors() 
             group_id: None,
             initial_prompt: Some("Saw error: \"unclosed near NOT (a:b) in C++ build".to_owned()),
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         b"fts-thr",
         1_100,
@@ -2118,6 +2141,7 @@ fn fork_and_revert_thread_commit_atomically_and_replay_idempotently_in_sqlite() 
             name: Some("SfRepo".to_owned()),
             default_trust_mode: Some(TrustMode::NativeLocal),
             default_harness: Some(HarnessKind::Mock),
+            harness_id: None,
         },
         b"sf-reg",
         1_000,
@@ -2138,6 +2162,7 @@ fn fork_and_revert_thread_commit_atomically_and_replay_idempotently_in_sqlite() 
             group_id: None,
             initial_prompt: Some("First step".to_owned()),
             priority_class: PriorityClass::Craft,
+            harness_id: None,
         },
         b"sf-t1",
         1_100,
@@ -2184,7 +2209,9 @@ fn fork_and_revert_thread_commit_atomically_and_replay_idempotently_in_sqlite() 
         at_turn_id: Some(turn_id("trn_sf_1")),
         title: Some("Forked branch".to_owned()),
     };
-    let snap = store.load_domain_snapshot().unwrap();
+    let snap = store
+        .load_domain_snapshot_with_thread_turns(&tid("thr_sf_src"))
+        .unwrap();
     let fork_dec = Orchestrator::decide(&snap, fork_cmd, 1_200).unwrap();
     let first = store
         .commit_decision(

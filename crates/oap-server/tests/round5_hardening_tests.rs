@@ -357,6 +357,7 @@ async fn opus_m3_m4_l3_binary_subdir_large_5mb_and_non_ascii_checkpoints_block_a
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -383,6 +384,7 @@ async fn opus_m3_m4_l3_binary_subdir_large_5mb_and_non_ascii_checkpoints_block_a
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("[binary-canary]".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -416,6 +418,7 @@ async fn opus_m3_m4_l3_binary_subdir_large_5mb_and_non_ascii_checkpoints_block_a
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("[large-5mb-canary]".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -449,6 +452,7 @@ async fn opus_m3_m4_l3_binary_subdir_large_5mb_and_non_ascii_checkpoints_block_a
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -470,6 +474,7 @@ async fn opus_m3_m4_l3_binary_subdir_large_5mb_and_non_ascii_checkpoints_block_a
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -531,6 +536,7 @@ async fn opus_m3_m4_m5_l1_git_commit_and_open_pr_block_binary_subdir_restarted_c
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -730,6 +736,7 @@ async fn astra_h2_opus_m2_git_open_pr_pins_scanned_sha_and_pushes_exact_commit()
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -828,6 +835,7 @@ async fn round7_git_open_pr_fails_closed_on_unborn_head() {
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -930,6 +938,7 @@ async fn round7_git_commit_push_blocks_canary_even_with_forged_remote_tracking_r
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1005,6 +1014,7 @@ async fn round8_diff_get_blocks_canary_in_filename_even_with_include_patch_false
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1029,6 +1039,7 @@ async fn round8_diff_get_blocks_canary_in_filename_even_with_include_patch_false
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1104,6 +1115,7 @@ async fn round9_git_commit_push_without_origin_blocks_local_origin_dir_hook() {
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )

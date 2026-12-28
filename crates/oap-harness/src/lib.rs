@@ -23,9 +23,11 @@ pub use claude::{
     parse_claude_ndjson_line,
 };
 pub use codex::{
-    CodexHarness, CodexInboundFrame, codex_app_server_args, encode_codex_approval_response,
-    encode_codex_initialize, encode_codex_thread_start, encode_codex_turn_interrupt,
-    encode_codex_turn_start, encode_codex_turn_steer, parse_codex_line,
+    CodexHarness, CodexInboundFrame, codex_app_server_args, codex_app_server_args_for_trust,
+    encode_codex_approval_response, encode_codex_initialize, encode_codex_thread_resume,
+    encode_codex_thread_start, encode_codex_thread_start_with_model, encode_codex_turn_interrupt,
+    encode_codex_turn_start, encode_codex_turn_start_with_model, encode_codex_turn_steer,
+    parse_codex_line,
 };
 pub use framing::{DEFAULT_MAX_LINE_BYTES, FramingError, LfLineReader, split_lf_lines};
 pub use import::{
@@ -37,11 +39,15 @@ pub use import::{
 pub use mock::{MockHarness, MockHarnessConfig};
 pub use pi::{
     PiHarness, encode_pi_abort, encode_pi_follow_up, encode_pi_prompt, encode_pi_steer,
-    parse_pi_line, pi_rpc_args,
+    parse_pi_line, pi_rpc_args, pi_rpc_args_for_session,
 };
-pub use registry::HarnessRegistry;
+pub use registry::{
+    CustomAcpConfig, HarnessRegistry, default_custom_harnesses_path,
+    load_custom_acp_configs_from_path,
+};
 pub use traits::{
     Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
-    HarnessSessionConfig, TurnRequest, format_detached_pipe_holder_diagnostic,
-    plan_to_build_reset_instruction, probe_binary, scan_untrusted_workspace_configs,
+    HarnessSessionConfig, TurnRequest, WorkspaceConfigFingerprint,
+    format_detached_pipe_holder_diagnostic, plan_to_build_reset_instruction, probe_binary,
+    scan_untrusted_workspace_configs, scan_workspace_config_fingerprint,
 };

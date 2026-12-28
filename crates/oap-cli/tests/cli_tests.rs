@@ -314,6 +314,7 @@ fn export_md_and_json_reads_sqlite_and_redacts_secrets() {
         default_branch: Some("main".to_owned()),
         default_trust_mode: TrustMode::NativeLocal,
         default_harness: HarnessKind::Mock,
+        harness_id: None,
         created_at_ms: 1_000,
         updated_at_ms: 1_000,
     };
@@ -338,6 +339,8 @@ fn export_md_and_json_reads_sqlite_and_redacts_secrets() {
         group_id: None,
         title: format!("Export audit with {fake_prompt_secret}"),
         harness: HarnessKind::Mock,
+        harness_id: None,
+        native_session_id: None,
         model: Some("mock-v1".to_owned()),
         trust_mode: TrustMode::NativeLocal,
         status: ThreadStatus::Ready,
@@ -655,6 +658,7 @@ fn opus_b1_cli_find_redacts_full_text_before_windowing_and_strips_controls() {
             name: None,
             default_trust_mode: None,
             default_harness: Some(HarnessKind::Mock),
+            harness_id: None,
         },
         1_000,
     )
@@ -680,6 +684,7 @@ fn opus_b1_cli_find_redacts_full_text_before_windowing_and_strips_controls() {
                 workspace_id: WorkspaceId::new("ws_f").unwrap(),
                 title: Some(format!("Case {idx}")),
                 harness: Some(HarnessKind::Mock),
+                harness_id: None,
                 model: None,
                 interaction_mode: None,
                 activity_verbosity: None,

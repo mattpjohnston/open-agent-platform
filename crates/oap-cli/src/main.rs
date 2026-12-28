@@ -663,14 +663,26 @@ fn build_mcp_hygiene_report(
         .iter()
         .map(|h| {
             let (cli_isolation, prespawn_config_scan, fail_closed) = match h.kind {
-                HarnessKind::Claude => ("--bare --strict-mcp-config", true, true),
-                HarnessKind::Codex => (
-                    "--disable hooks --disable plugins -c mcp_servers={}",
+                HarnessKind::Claude => (
+                    "vault-sandbox: --bare --strict-mcp-config; native-local: stock-config (digest-gated)",
                     true,
                     true,
                 ),
-                HarnessKind::Pi => ("--no-extensions --no-mcp", true, true),
-                HarnessKind::Acp => ("isolated-xdg-config-data", true, true),
+                HarnessKind::Codex => (
+                    "vault-sandbox: --disable hooks --disable plugins -c mcp_servers={}; native-local: stock-config (digest-gated)",
+                    true,
+                    true,
+                ),
+                HarnessKind::Pi => (
+                    "vault-sandbox: --no-extensions --no-mcp; native-local: stock-config (digest-gated)",
+                    true,
+                    true,
+                ),
+                HarnessKind::Acp => (
+                    "vault-sandbox: isolated-xdg-config-data; native-local: stock-config (digest-gated)",
+                    true,
+                    true,
+                ),
                 HarnessKind::Mock | HarnessKind::Native => ("in-process", true, true),
             };
             AdapterHygieneReport {
@@ -783,6 +795,7 @@ fn register_startup_project(
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(default_harness),
+                harness_id: None,
             },
             hash,
             |receipt| Ok(serde_json::to_string(receipt)?),
@@ -1199,6 +1212,7 @@ fn resolve_or_register_import_workspace(
                     name: None,
                     default_trust_mode: None,
                     default_harness: Some(HarnessKind::Mock),
+                    harness_id: None,
                 },
                 now_ms,
             )

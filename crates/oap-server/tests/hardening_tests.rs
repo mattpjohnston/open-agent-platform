@@ -542,6 +542,7 @@ async fn opus_m2_m3_m4_secret_backstop_streaming_fields_diff_canary_and_chore_ab
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -568,6 +569,7 @@ async fn opus_m2_m3_m4_secret_backstop_streaming_fields_diff_canary_and_chore_ab
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("[scrub-all]".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -663,6 +665,7 @@ async fn opus_m2_m3_m4_secret_backstop_streaming_fields_diff_canary_and_chore_ab
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -686,6 +689,7 @@ async fn opus_m2_m3_m4_secret_backstop_streaming_fields_diff_canary_and_chore_ab
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -760,6 +764,7 @@ async fn opus_m2_m3_m4_secret_backstop_streaming_fields_diff_canary_and_chore_ab
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -785,6 +790,7 @@ async fn opus_m2_m3_m4_secret_backstop_streaming_fields_diff_canary_and_chore_ab
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1061,6 +1067,7 @@ async fn opus_m6_untrusted_workspace_configs_fail_closed_without_spawning_harnes
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1086,6 +1093,7 @@ async fn opus_m6_untrusted_workspace_configs_fail_closed_without_spawning_harnes
             parent_thread_id: None,
             group_id: None,
             initial_prompt: Some("should fail closed".to_owned()),
+            harness_id: None,
         })
         .unwrap(),
     )
@@ -1112,6 +1120,7 @@ async fn opus_m6_untrusted_workspace_configs_fail_closed_without_spawning_harnes
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1133,6 +1142,7 @@ async fn opus_m6_untrusted_workspace_configs_fail_closed_without_spawning_harnes
             harness: None,
             model: None,
             review_comment_ids: None,
+            harness_id: None,
         })
         .unwrap(),
     )
@@ -1157,6 +1167,7 @@ async fn opus_m6_untrusted_workspace_configs_fail_closed_without_spawning_harnes
             harness: None,
             model: None,
             review_comment_ids: None,
+            harness_id: None,
         })
         .unwrap(),
     )
@@ -1289,6 +1300,7 @@ async fn astra_1_2_git_push_retry_rejects_drifted_branch_and_reconciliation_spli
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1394,6 +1406,7 @@ async fn astra_3_12_13_15_start_ref_fail_closed_worktree_missing_git_and_retry_c
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1446,6 +1459,7 @@ async fn astra_3_12_13_15_start_ref_fail_closed_worktree_missing_git_and_retry_c
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("must fail start_ref".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1490,6 +1504,7 @@ async fn astra_3_12_13_15_start_ref_fail_closed_worktree_missing_git_and_retry_c
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("edit file then lose dot git".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1543,6 +1558,7 @@ async fn astra_3_12_13_15_start_ref_fail_closed_worktree_missing_git_and_retry_c
             harness: None,
             model: None,
             review_comment_ids: None,
+            harness_id: None,
         })
         .unwrap(),
     )
@@ -1644,6 +1660,7 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Claude),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1669,6 +1686,7 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
             parent_thread_id: None,
             group_id: None,
             initial_prompt: None,
+            harness_id: None,
         })
         .unwrap(),
     )
@@ -1693,6 +1711,7 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
                 parent_thread_id: None,
                 group_id: None,
                 initial_prompt: Some("[slow] turn 1".to_owned()),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1740,6 +1759,7 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
             harness: None,
             model: None,
             review_comment_ids: None,
+            harness_id: None,
         })
         .unwrap(),
     )
@@ -1788,6 +1808,7 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1821,6 +1842,7 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
                 harness: None,
                 model: None,
                 review_comment_ids: None,
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1877,6 +1899,7 @@ async fn astra_18_19_20_pty_seq_watermark_pty_error_and_subscribe_fail_closed() 
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
             })
             .unwrap(),
         )
@@ -1946,6 +1969,8 @@ async fn astra_18_19_20_pty_seq_watermark_pty_error_and_subscribe_fail_closed() 
                 cols: 80,
                 rows: 24,
                 shell: Some("/bin/sh".to_owned()),
+                attach_thread_id: None,
+                resume_native_session: None,
             })
             .unwrap(),
         )
