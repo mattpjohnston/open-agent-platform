@@ -3,6 +3,13 @@
   "identifier": "default",
   "description": "Least-privilege cockpit permissions for the main OAP window.",
   "windows": ["main"],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*/*",
+      "http://localhost:*/*",
+      "https://*/*"
+    ]
+  },
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-emit",

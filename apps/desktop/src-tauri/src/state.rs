@@ -86,6 +86,11 @@ impl QuitGuard {
         QuitGuardDecision::PromptUser { active_runs }
     }
 
+    /// Evaluates an application-level quit request (`RunEvent::ExitRequested`, e.g. Cmd+Q).
+    pub const fn on_exit_requested(&mut self, active_runs: u32) -> QuitGuardDecision {
+        self.on_close_requested(active_runs)
+    }
+
     /// Resolves a pending Quit Guard prompt with the user's explicit choice.
     pub const fn resolve(&mut self, allow: bool) -> QuitGuardDecision {
         if allow {
@@ -266,6 +271,16 @@ impl AppShellState {
         }
     }
 
+    /// Returns the startup navigation URL for the desktop `WebView` (`bootstrap_url` for owned
+    /// child servers, plain `local_server_url` when attached to an existing server).
+    #[cfg(desktop)]
+    pub fn desktop_startup_navigation_url(&self) -> Option<String> {
+        if let Some(ref server) = self.owned_server {
+            return Some(server.bootstrap_url());
+        }
+        self.local_server_url.clone()
+    }
+
     /// Stops and reaps any managed local `oap server` child process.
     #[cfg(desktop)]
     pub fn shutdown_owned_server(&mut self) {
@@ -323,6 +338,24 @@ mod tests {
         guard.sync_active_runs(0);
         assert_eq!(guard.state(), QuitGuardState::Idle);
         assert_eq!(guard.on_close_requested(0), QuitGuardDecision::AllowClose);
+    }
+
+    #[test]
+    fn quit_guard_guards_exit_requested_same_as_close_requested() {
+        let mut guard = QuitGuard::new();
+        assert_eq!(
+            guard.on_exit_requested(1),
+            QuitGuardDecision::PromptUser { active_runs: 1 }
+        );
+        assert_eq!(guard.state(), QuitGuardState::PendingConfirmation);
+        assert_eq!(guard.resolve(false), QuitGuardDecision::StayOpen);
+        assert_eq!(guard.state(), QuitGuardState::Idle);
+        assert_eq!(
+            guard.on_exit_requested(2),
+            QuitGuardDecision::PromptUser { active_runs: 2 }
+        );
+        assert_eq!(guard.resolve(true), QuitGuardDecision::AllowClose);
+        assert_eq!(guard.on_exit_requested(2), QuitGuardDecision::AllowClose);
     }
 
     #[test]
