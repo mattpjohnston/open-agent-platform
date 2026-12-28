@@ -119,6 +119,7 @@ jobs:
             exit 1
           fi
           python3 scripts/names-guard
+          python3 scripts/check_port_reuse.py --root . --baseline scripts/port-reuse.baseline
           unformatted="$(gofmt -l .)"
           if [[ -n "${unformatted}" ]]; then
             echo "ERROR: unformatted Go files:" >&2

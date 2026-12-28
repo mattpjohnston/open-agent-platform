@@ -1,0 +1,4 @@
+# Shrink-only. Remove each entry when its helper is fixed. Never add new exceptions.
+apps/desktop/src-tauri/src/main.rs::pick_loopback_port
+web/e2e/cockpit.spec.ts::reserveLoopbackPort
+web/e2e/global-setup.ts::reserveLoopbackPort
