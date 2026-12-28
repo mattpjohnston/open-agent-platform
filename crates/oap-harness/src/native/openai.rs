@@ -199,6 +199,12 @@ impl TurnDecoder for Decoder {
         Progress::Continue
     }
 
+    fn observe_error_usage(&mut self, frame: &Value) {
+        if let Some(response) = frame.get("response").filter(|r| r.get("usage").is_some()) {
+            self.usage = usage(response);
+        }
+    }
+
     fn usage(&self) -> Usage {
         self.usage
     }

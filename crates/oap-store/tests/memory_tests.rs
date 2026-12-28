@@ -617,23 +617,37 @@ fn migrating_raw_v1_schema_without_thread_search_backfills_fts_and_git_tags() ->
             INSERT INTO projects VALUES ('proj_v1', 'Legacy', '/repos/legacy', 'main', 'native_local', 'mock', 1000, 1000, '{}');
             INSERT INTO workspaces VALUES ('ws_v1', 'proj_v1', 'Main', 'local', 'native_local', '/repos/legacy', 'main', NULL, 0, 1000, 1000, '{}');
             INSERT INTO threads VALUES ('thr_v1', 'proj_v1', 'ws_v1', NULL, NULL, 'LegacyTitleNeedle', 'mock', 'native_local', 'idle', 'inbox', 0, 1000, 2000, '{}');
+            INSERT INTO turns VALUES ('turn_v1', 'thr_v1', 'completed', 'RawV1PromptOnlyKeyword', 1500, 1600, '{}');
+            INSERT INTO events(event_log_id, thread_id, kind, payload_json, created_at_ms)
+            VALUES ('log_raw_v1', 'thr_v1', 'turn.message', '{"content":"RawV1MessageKeyword"}', 2500);
             INSERT INTO events(event_log_id, thread_id, kind, payload_json, created_at_ms)
             VALUES ('log_raw_v1', 'thr_v1', 'git.committed', '{"commit_sha":"deadbeef1234"}', 3000);
             "#,
         )?;
     }
 
-    let store = SqliteEventStore::open(&db)?;
-    let hits = store.find_session(&FindSessionQuery {
-        query: "LegacyTitleNeedle".to_owned(),
-        commit: Some("deadbeef".to_owned()),
-        ..Default::default()
-    })?;
-    let [hit] = hits.as_slice() else {
-        return Err("expected raw v1 migrated hit".into());
-    };
-    assert_eq!(hit.thread_id.as_str(), "thr_v1");
-    assert_eq!(hit.latest_at_ms, 3_000);
+    for _ in 0..2 {
+        let store = SqliteEventStore::open(&db)?;
+        let hits = store.find_session(&FindSessionQuery {
+            query: "LegacyTitleNeedle".to_owned(),
+            commit: Some("deadbeef".to_owned()),
+            ..Default::default()
+        })?;
+        let [hit] = hits.as_slice() else {
+            return Err("expected raw v1 migrated hit".into());
+        };
+        assert_eq!(hit.thread_id.as_str(), "thr_v1");
+        assert_eq!(hit.latest_at_ms, 3_000);
+
+        for needle in ["RawV1PromptOnlyKeyword", "RawV1MessageKeyword"] {
+            let found = store.find_session(&FindSessionQuery {
+                query: needle.to_owned(),
+                ..Default::default()
+            })?;
+            assert_eq!(found.len(), 1, "missing {needle}");
+            assert_eq!(found[0].thread_id.as_str(), "thr_v1");
+        }
+    }
     Ok(())
 }
 

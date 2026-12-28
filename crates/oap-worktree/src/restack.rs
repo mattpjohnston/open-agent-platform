@@ -370,7 +370,12 @@ fn collect_group_authors(
         let raw = git_output(
             repo_root,
             "show",
-            &["-s", "--format=%an%x00%ae%x00%aI", sha],
+            &[
+                "-s",
+                "--no-show-signature",
+                "--format=%an%x00%ae%x00%aI",
+                sha,
+            ],
         )?;
         let trimmed = raw.trim_end_matches(['\r', '\n']);
         let mut parts = trimmed.splitn(3, '\0');
@@ -408,15 +413,57 @@ fn append_coauthors(message: &str, authors: &[CommitAuthor]) -> String {
         return message.to_owned();
     }
     let mut out = message.trim_end_matches(['\r', '\n']).to_owned();
-    let has_trailer_block = out
-        .lines()
-        .rev()
-        .take_while(|line| !line.trim().is_empty())
-        .any(|line| line.contains(": "));
-    out.push_str(if has_trailer_block { "\n" } else { "\n\n" });
+    out.push_str(if has_git_trailer_block(&out) {
+        "\n"
+    } else {
+        "\n\n"
+    });
     out.push_str(&trailers.join("\n"));
     out.push('\n');
     out
+}
+
+fn has_git_trailer_block(message: &str) -> bool {
+    let normalized = message.replace("\r\n", "\n");
+    let mut paragraphs = Vec::new();
+    let mut current = Vec::new();
+    for line in normalized.split('\n') {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    if paragraphs.len() < 2 {
+        return false;
+    }
+    let Some(last) = paragraphs.last() else {
+        return false;
+    };
+    let Some((first, rest)) = last.split_first() else {
+        return false;
+    };
+    is_git_trailer_line(first)
+        && rest
+            .iter()
+            .all(|line| is_git_trailer_line(line) || line.starts_with([' ', '\t']))
+}
+
+fn is_git_trailer_line(line: &str) -> bool {
+    let Some((token, value)) = line.split_once(':') else {
+        return false;
+    };
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && value.starts_with([' ', '\t'])
+        && !value.trim().is_empty()
 }
 
 fn commit_tree_with_message(

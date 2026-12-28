@@ -93,12 +93,23 @@ impl ModelConfig {
                 long_context: None,
             },
             ProviderKind::AnthropicMessages => {
-                // Haiku 3/4.x require manual thinking budgets and lower output caps;
+                // Haiku 3/3.5/4.x require manual thinking budgets and lower output caps;
                 // Haiku 5.x+ and Sonnet/Opus 5.x+ use adaptive thinking and 128k output.
-                let legacy_haiku = lower.contains("haiku-3") || lower.contains("haiku-4");
-                let max_output = if lower.contains("haiku-3") {
+                let is_haiku_3_5 = lower.contains("3-5-haiku")
+                    || lower.contains("3.5-haiku")
+                    || lower.contains("haiku-3-5")
+                    || lower.contains("haiku-3.5");
+                let is_haiku_3 = !is_haiku_3_5
+                    && (lower.contains("claude-3-haiku") || lower.contains("haiku-3"));
+                let is_haiku_4 = lower.contains("haiku-4")
+                    || lower.contains("4-5-haiku")
+                    || lower.contains("4.5-haiku");
+                let legacy_haiku = is_haiku_3 || is_haiku_3_5 || is_haiku_4;
+                let max_output = if is_haiku_3 {
+                    4_096
+                } else if is_haiku_3_5 {
                     8_192
-                } else if lower.contains("haiku-4") {
+                } else if is_haiku_4 {
                     64_000
                 } else {
                     128_000

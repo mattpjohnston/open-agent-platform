@@ -392,8 +392,9 @@ impl ErrorInfo {
 
     /// Whether the provider refused the transcript's shape or content.
     ///
-    /// Requires the error payload to identify transcript history (messages/tool calls/signatures),
-    /// so unrelated HTTP 400 model-configuration failures never roll back valid context edits.
+    /// Requires the error payload to identify transcript history (indexed fields/tool calls/
+    /// signatures) and rejects parameter/model-configuration errors so unrelated HTTP 400
+    /// failures never roll back valid context edits.
     fn rejects_transcript_edit(&self, status: u16) -> bool {
         if !matches!(status, 200 | 400 | 422) {
             return false;
@@ -409,25 +410,39 @@ impl ErrorInfo {
         {
             return false;
         }
+        if self.mentions(&[
+            "unsupported parameter",
+            "unknown parameter",
+            "unknown model",
+            "model not found",
+            "does not support",
+            "not supported",
+            "invalid model",
+        ]) {
+            return false;
+        }
         self.is(&["invalid_prompt", "invalid_encrypted_content"])
+            || has_indexed_field(&self.message, "messages")
+            || has_indexed_field(&self.message, "input")
+            || has_indexed_field(&self.message, "contents")
             || self.mentions(&[
-                "messages.",
-                "messages[",
                 "messages:",
                 "'messages'",
                 "\"messages\"",
-                "input[",
-                "input.",
-                "contents",
+                "'contents'",
+                "\"contents\"",
                 "no tool call found",
                 "no tool output found",
+                "tool_use_id",
                 "tool_use",
                 "tool_result",
-                "tool_call",
-                "function call",
-                "function_call",
+                "call_id",
+                "function call output",
+                "function_call_output",
                 "function response",
-                "reasoning",
+                "reasoning item",
+                "reasoning_content",
+                "encrypted_content",
                 "encrypted content",
                 "thinking block",
                 "redacted_thinking",
@@ -464,6 +479,20 @@ impl ErrorInfo {
             ]);
         ProviderError::Stream { kind, retryable }
     }
+}
+
+fn has_indexed_field(haystack: &str, field: &str) -> bool {
+    let bracket = format!("{field}[");
+    if haystack.contains(&bracket) {
+        return true;
+    }
+    let dot = format!("{field}.");
+    haystack.match_indices(&dot).any(|(idx, matched)| {
+        haystack
+            .as_bytes()
+            .get(idx + matched.len())
+            .is_some_and(u8::is_ascii_digit)
+    })
 }
 
 /// Classifies a non-success HTTP response.

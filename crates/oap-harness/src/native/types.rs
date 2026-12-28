@@ -405,6 +405,7 @@ pub(super) enum Progress {
 /// Assembles one provider's frames into a reply.
 pub(super) trait TurnDecoder: Send {
     fn on_frame(&mut self, frame: &Value, emit: EventSink<'_>) -> Progress;
+    fn observe_error_usage(&mut self, _frame: &Value) {}
     fn usage(&self) -> Usage;
     fn finish(self: Box<Self>) -> Result<DecodedTurn, ProviderError>;
 }

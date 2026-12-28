@@ -2087,12 +2087,9 @@ CREATE INDEX IF NOT EXISTS idx_session_history ON session_history(thread_id, seq
          FROM events e
          WHERE e.thread_id IS NOT NULL
            AND e.kind IN ('git.committed','git.pr_opened')
-           AND NOT EXISTS (SELECT 1 FROM session_git_tags g WHERE g.seq = e.seq);
-         INSERT OR IGNORE INTO thread_search_corpus(thread_id, project_id, title, body)
-         SELECT t.id, t.project_id, t.title, ''
-         FROM threads t
-         WHERE NOT EXISTS (SELECT 1 FROM thread_search_corpus c WHERE c.thread_id = t.id);",
+           AND NOT EXISTS (SELECT 1 FROM session_git_tags g WHERE g.seq = e.seq);",
     )?;
+    backfill_missing_search_corpus(tx)?;
     let fts_count: i64 = tx.query_row("SELECT count(*) FROM thread_fts", [], |row| row.get(0))?;
     let corpus_count: i64 =
         tx.query_row("SELECT count(*) FROM thread_search_corpus", [], |row| {
@@ -2105,6 +2102,80 @@ CREATE INDEX IF NOT EXISTS idx_session_history ON session_history(thread_id, seq
              FROM thread_search_corpus c
              WHERE c.thread_id NOT IN (SELECT thread_id FROM thread_fts);",
         )?;
+    }
+    Ok(())
+}
+
+fn backfill_missing_search_corpus(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    let missing: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT t.id, t.project_id, t.title
+             FROM threads t
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM thread_search_corpus c WHERE c.thread_id = t.id
+             )",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut events_stmt =
+        tx.prepare("SELECT kind, payload_json FROM events WHERE thread_id = ?1 ORDER BY seq")?;
+    let mut turns_stmt =
+        tx.prepare("SELECT prompt FROM turns WHERE thread_id = ?1 ORDER BY started_at_ms")?;
+    let mut insert_stmt = tx.prepare(
+        "INSERT OR IGNORE INTO thread_search_corpus(thread_id, project_id, title, body)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (thread_id, project_id, title) in missing {
+        let mut snippets: Vec<String> = Vec::new();
+        let mut saw_turn_started = false;
+        let event_rows = events_stmt.query_map(params![&thread_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in event_rows {
+            let (kind, payload_json) = row?;
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
+                continue;
+            };
+            let push_field = |out: &mut Vec<String>, key: &str| {
+                if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_owned());
+                    }
+                }
+            };
+            match kind.as_str() {
+                "turn.started" => {
+                    saw_turn_started = true;
+                    push_field(&mut snippets, "prompt");
+                }
+                "turn.message" => push_field(&mut snippets, "content"),
+                "turn.completed" | "git.committed" => push_field(&mut snippets, "summary"),
+                "checkpoint.captured" => push_field(&mut snippets, "git_ref"),
+                "git.pr_opened" => {
+                    push_field(&mut snippets, "title");
+                    push_field(&mut snippets, "url");
+                }
+                _ => {}
+            }
+        }
+        if !saw_turn_started {
+            let turn_rows =
+                turns_stmt.query_map(params![&thread_id], |row| row.get::<_, String>(0))?;
+            for row in turn_rows {
+                let prompt = row?;
+                let trimmed = prompt.trim();
+                if !trimmed.is_empty() {
+                    snippets.push(trimmed.to_owned());
+                }
+            }
+        }
+        let body = snippets.join("\n");
+        insert_stmt.execute(params![thread_id, project_id, title, body])?;
     }
     Ok(())
 }

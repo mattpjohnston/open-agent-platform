@@ -1081,9 +1081,19 @@ async fn rejected_transcript_edits_roll_back_once() {
         respond(
             400,
             "",
+            &error(invalid, "Unsupported parameter: reasoning.effort").to_string(),
+        ),
+        respond(
+            400,
+            "",
+            &error(invalid, "Unsupported parameter: parallel_tool_calls").to_string(),
+        ),
+        respond(
+            400,
+            "",
             &error(
                 invalid,
-                "thinking.budget_tokens is not supported on /v1/messages",
+                "thinking.budget_tokens is not supported on /v1/messages.",
             )
             .to_string(),
         ),
@@ -1387,6 +1397,18 @@ fn model_config_uses_provider_defaults_and_prices_in_integer_ticks() {
         ),
         (
             ProviderKind::AnthropicMessages,
+            "claude-3-haiku-20240307",
+            4_096,
+            false,
+        ),
+        (
+            ProviderKind::AnthropicMessages,
+            "claude-3-5-haiku-20241022",
+            8_192,
+            false,
+        ),
+        (
+            ProviderKind::AnthropicMessages,
             "claude-haiku-4-5",
             64_000,
             false,
@@ -1645,6 +1667,15 @@ fn fuzzy_trailing_whitespace_edit_preserves_context_without_duplicating() {
 
     let next_ws = apply_edits("alpha\n  \ngamma\n", &[swap("alpha\n", "beta\n")]).unwrap();
     assert_eq!(next_ws.content, "beta\n  \ngamma\n");
+
+    let consume_ws = apply_edits("a  \n  ", &[swap("a\n  ", "b")]).unwrap();
+    assert_eq!(consume_ws.content, "b");
+
+    let delete_blank = apply_edits("a\n  \nb\n", &[swap("a\n\nb\n", "a\nb\n")]).unwrap();
+    assert_eq!(delete_blank.content, "a\nb\n");
+
+    let trailing_sp = apply_edits("a  \nb\n", &[swap("a\t", "b")]).unwrap();
+    assert_eq!(trailing_sp.content, "b\nb\n");
 }
 
 #[cfg(unix)]
@@ -1799,4 +1830,29 @@ async fn openai_refusal_part_surfaces_refusal_text() {
         .unwrap();
     assert_eq!(completion.stop, StopReason::Refusal);
     assert_eq!(completion.turn.text, "cannot comply");
+}
+
+#[tokio::test]
+async fn openai_response_failed_usage_is_included_in_completion_total() {
+    let failed = sse(&[json!({
+        "type": "response.failed",
+        "response": {
+            "error": { "code": "server_error", "message": "temporary failure" },
+            "usage": { "input_tokens": 120, "output_tokens": 7 }
+        }
+    })]);
+    let completed = sse(&[
+        json!({ "type": "response.output_item.done", "output_index": 0, "item": openai_message("ok") }),
+        json!({ "type": "response.completed", "response": {
+            "error": null,
+            "usage": { "input_tokens": 120, "output_tokens": 10 }
+        }}),
+    ]);
+    let stub = Stub::scripted(vec![failed, completed]).await;
+    let completion = run(&openai(&stub), &mut conversation("retry me"))
+        .await
+        .unwrap();
+    assert_eq!(completion.turn.text, "ok");
+    assert_eq!(completion.usage.input, 240);
+    assert_eq!(completion.usage.output, 17);
 }

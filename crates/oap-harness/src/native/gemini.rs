@@ -116,6 +116,17 @@ fn thinking_config(model: &str, caps: &ModelConfig, effort: Effort) -> Option<Va
     Some(json!({ "thinkingLevel": level, "includeThoughts": true }))
 }
 
+fn parse_usage(metadata: &Value) -> Usage {
+    let prompt = count(metadata, "/promptTokenCount");
+    let cache_read = count(metadata, "/cachedContentTokenCount").min(prompt);
+    Usage {
+        input: prompt - cache_read,
+        cache_read,
+        cache_write: 0,
+        output: count(metadata, "/candidatesTokenCount") + count(metadata, "/thoughtsTokenCount"),
+    }
+}
+
 fn translate_turn(turn: &AssistantTurn) -> Vec<Value> {
     let mut parts = Vec::new();
     if !turn.text.is_empty() {
@@ -186,20 +197,18 @@ impl TurnDecoder for Decoder {
             self.finish_reason = Some(reason.to_owned());
         }
         if let Some(metadata) = frame.get("usageMetadata") {
-            let prompt = count(metadata, "/promptTokenCount");
-            let cache_read = count(metadata, "/cachedContentTokenCount").min(prompt);
-            self.usage = Usage {
-                input: prompt - cache_read,
-                cache_read,
-                cache_write: 0,
-                output: count(metadata, "/candidatesTokenCount")
-                    + count(metadata, "/thoughtsTokenCount"),
-            };
+            self.usage = parse_usage(metadata);
             if self.finish_reason.is_some() {
                 return Progress::Complete;
             }
         }
         Progress::Continue
+    }
+
+    fn observe_error_usage(&mut self, frame: &Value) {
+        if let Some(metadata) = frame.get("usageMetadata") {
+            self.usage = parse_usage(metadata);
+        }
     }
 
     fn usage(&self) -> Usage {

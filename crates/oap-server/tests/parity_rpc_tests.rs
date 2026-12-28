@@ -1176,13 +1176,24 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
     )
     .await
     .map_err(|e| e.message)?;
-    let body = std::process::Command::new("git")
+    let subject = std::process::Command::new("git")
         .current_dir(repo_on.path())
-        .args(["log", "-1", "--format=%B"])
+        .args(["log", "-1", "--format=%s"])
         .output()?;
-    let body_text = String::from_utf8_lossy(&body.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&subject.stdout).trim(),
+        "feat: add alpha"
+    );
+    let trailers = std::process::Command::new("git")
+        .current_dir(repo_on.path())
+        .args(["log", "-1", "--format=%(trailers)"])
+        .output()?;
+    let trailers_text = String::from_utf8_lossy(&trailers.stdout);
     let expected_trailer = format!("OAP-Session-ID: {}", thr_on.thread.id);
-    assert!(body_text.contains(&expected_trailer), "{body_text}");
+    assert!(
+        trailers_text.contains(&expected_trailer),
+        "trailers={trailers_text:?}"
+    );
     srv_on.shutdown().await;
 
     let repo_off = init_temp_repo();

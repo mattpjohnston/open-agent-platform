@@ -268,6 +268,8 @@ impl NativeClient {
             let payload: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| ProviderError::Interrupted("malformed response body"))?;
             if let Some(error) = ErrorInfo::from_payload(&payload) {
+                decoder.observe_error_usage(&payload);
+                *attempt_usage = decoder.usage();
                 return Err(error.into_stream_error());
             }
             if let Some(lease) = lease.take() {
@@ -302,6 +304,8 @@ impl NativeClient {
                 let payload =
                     parsed.map_err(|_| ProviderError::Interrupted("malformed stream event"))?;
                 if let Some(error) = ErrorInfo::from_payload(&payload) {
+                    decoder.observe_error_usage(&payload);
+                    *attempt_usage = decoder.usage();
                     return Err(error.into_stream_error());
                 }
                 if !started {

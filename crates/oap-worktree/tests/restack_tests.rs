@@ -514,3 +514,58 @@ fn restack_preserves_author_identity_and_adds_coauthors_for_mixed_groups()
     );
     Ok(())
 }
+
+#[test]
+fn restack_appends_coauthors_as_real_git_trailers_for_conventional_and_prose_messages()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (msg, expected_subject) in [
+        ("fix(v2): squash a and b", "fix(v2): squash a and b"),
+        ("squash\n\nNote: see ticket\nmore prose", "squash"),
+        (
+            "fix(v2): with trailer\n\nSigned-off-by: Alice <alice@example.com>",
+            "fix(v2): with trailer",
+        ),
+    ] {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let base = init_repo(root)?;
+        fs::write(root.join("a.txt"), "alpha\n")?;
+        let c1 = commit_as(
+            root,
+            "add a",
+            "Alice",
+            "alice@example.com",
+            "2020-01-01T12:00:00+02:00",
+        )?;
+        fs::write(root.join("b.txt"), "beta\n")?;
+        let c2 = commit_as(
+            root,
+            "add b",
+            "Bob",
+            "bob@example.com",
+            "2021-02-02T13:00:00+00:00",
+        )?;
+        let res = restack_commits(
+            root,
+            &RestackOptions {
+                base_ref: base,
+                expected_head: Some(c2.clone()),
+                groups: vec![RestackGroup {
+                    message: msg.to_owned(),
+                    commits: vec![c1, c2],
+                }],
+            },
+        )?;
+        let subject = git_stdout(root, &["show", "-s", "--format=%s", &res.new_commits[0]])?;
+        assert_eq!(subject, expected_subject, "{msg}");
+        let trailers = git_stdout(
+            root,
+            &["show", "-s", "--format=%(trailers)", &res.new_commits[0]],
+        )?;
+        assert!(
+            trailers.contains("Co-authored-by: Bob <bob@example.com>"),
+            "msg={msg:?} trailers={trailers:?}"
+        );
+    }
+    Ok(())
+}

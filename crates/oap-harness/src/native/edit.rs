@@ -120,6 +120,7 @@ impl EditError {
 struct View {
     text: String,
     offsets: Vec<usize>,
+    end_offsets: Vec<usize>,
 }
 
 impl View {
@@ -128,6 +129,7 @@ impl View {
         let mut start = source.len() - body.len();
         let mut text = String::with_capacity(body.len());
         let mut offsets = Vec::with_capacity(body.len() + 1);
+        let mut end_offsets = Vec::with_capacity(body.len());
         for line in body.split_inclusive('\n') {
             let content = line_content(line);
             let kept = if tier == MatchTier::TrailingWhitespace {
@@ -143,15 +145,21 @@ impl View {
                 };
                 text.push(c);
                 offsets.resize(text.len(), start + at);
+                end_offsets.resize(text.len(), start + at + original.len_utf8());
             }
             if line.ends_with('\n') {
                 text.push('\n');
-                offsets.push(start + content.len());
+                offsets.push(start + kept.len());
+                end_offsets.push(start + line.len());
             }
             start += line.len();
         }
         offsets.push(source.len());
-        Self { text, offsets }
+        Self {
+            text,
+            offsets,
+            end_offsets,
+        }
     }
 
     /// Start of every occurrence, overlapping ones included.
@@ -312,26 +320,43 @@ fn locate(
     let tail_bytes: usize = old_needle_lens[old_lines.len() - tail..].iter().sum();
     let changed_start = start + head_bytes;
     let changed_end = end - tail_bytes;
-    let end_offset = if changed_end > changed_start
-        && view.text.as_bytes().get(changed_end - 1) == Some(&b'\n')
-    {
-        let nl = view.offsets[changed_end - 1];
-        if original[nl..].starts_with("\r\n") {
-            nl + 2
-        } else {
-            nl + 1
+    let start_offset = view.offsets[changed_start];
+    let advance_hws = |mut pos: usize| {
+        let bytes = original.as_bytes();
+        while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+            pos += 1;
         }
-    } else {
-        view.offsets[changed_end.max(changed_start)]
+        pos
     };
-    let range = view.offsets[changed_start]..end_offset;
+    let end_offset = if changed_end <= changed_start {
+        start_offset
+    } else {
+        let raw_end = view.end_offsets[changed_end - 1];
+        if tail == 0 && trimmed_tail {
+            advance_hws(raw_end)
+        } else {
+            raw_end
+        }
+    };
+    let range = start_offset..end_offset;
     let text = new_lines[head..new_lines.len() - tail].concat();
     let text = if line_ending(original, &range) == "\r\n" {
         text.replace('\n', "\r\n")
     } else {
         text
     };
-    let matched = view.offsets[start]..view.offsets[end];
+    let matched_start = view.offsets[start];
+    let matched_end = if end <= start {
+        matched_start
+    } else {
+        let raw_end = view.end_offsets[end - 1];
+        if trimmed_tail {
+            advance_hws(raw_end)
+        } else {
+            raw_end
+        }
+    };
+    let matched = matched_start..matched_end;
     Ok(Some((matched, TextReplacement { range, text })))
 }
 
@@ -474,26 +499,12 @@ fn similarity(a: &str, b: &str) -> usize {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FileKey {
-    #[cfg(unix)]
-    Inode { dev: u64, ino: u64 },
-    #[cfg(not(unix))]
     Path(PathBuf),
-}
-
-async fn file_key(target: &Path) -> io::Result<FileKey> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = tokio::fs::metadata(target).await?;
-        Ok(FileKey::Inode {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(FileKey::Path(target.to_owned()))
-    }
+    Inode {
+        dev: u64,
+        ino: u64,
+    },
 }
 
 /// Per-file queues that make read-modify-write edits from parallel tools take turns, in call order.
@@ -517,7 +528,10 @@ impl FileMutationQueues {
         queue.lock_owned().await
     }
 
-    /// Applies edits to a file under its queue. The file changes completely or not at all.
+    /// Applies edits to a file under a strict two-level `Path -> Inode` queue.
+    ///
+    /// Regular files are replaced via atomic rename; hard-linked files (`nlink > 1`) are
+    /// pre-staged to check capacity before an inode-preserving write with rollback on error.
     pub async fn edit_file(
         &self,
         path: &Path,
@@ -526,31 +540,52 @@ impl FileMutationQueues {
         let target = tokio::fs::canonicalize(path)
             .await
             .map_err(|source| EditError::io(path, source))?;
-        let key = file_key(&target)
-            .await
-            .map_err(|source| EditError::io(path, source))?;
-        let guard = self.lock_key(key).await;
+        let path_guard = self.lock_key(FileKey::Path(target.clone())).await;
+        let mut guards = vec![path_guard];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            loop {
+                let meta = tokio::fs::metadata(&target)
+                    .await
+                    .map_err(|source| EditError::io(path, source))?;
+                if meta.nlink() <= 1 {
+                    break;
+                }
+                let (dev, ino) = (meta.dev(), meta.ino());
+                let inode_guard = self.lock_key(FileKey::Inode { dev, ino }).await;
+                let rechecked = tokio::fs::metadata(&target)
+                    .await
+                    .map_err(|source| EditError::io(path, source))?;
+                if rechecked.dev() == dev && rechecked.ino() == ino {
+                    guards.push(inode_guard);
+                    break;
+                }
+            }
+        }
         let original = tokio::fs::read_to_string(&target)
             .await
             .map_err(|source| EditError::io(path, source))?;
         let applied = apply_edits(&original, edits)?;
-        write_files(vec![(target, applied.content.clone())], vec![guard])
+        write_files(vec![(target, original, applied.content.clone())], guards)
             .await
             .map_err(|(_, source)| EditError::io(path, source))?;
         Ok(applied)
     }
 }
 
-/// Replaces files one by one, each atomically (preserving inode when hard-linked so aliases stay
-/// attached). Holds the queue guards until the last write ends, even if the caller is cancelled.
+/// Replaces files one by one: atomic rename for regular files, and pre-staged inode-preserving
+/// write with rollback on error for hard-linked files (`nlink > 1`). Holds the queue guards until
+/// the last write ends, even if the caller is cancelled.
 pub(super) async fn write_files(
-    files: Vec<(PathBuf, String)>,
+    files: Vec<(PathBuf, String, String)>,
     guards: Vec<OwnedMutexGuard<()>>,
 ) -> Result<(), (PathBuf, io::Error)> {
     let write = tokio::task::spawn_blocking(move || {
         let _guards = guards;
-        for (path, content) in files {
-            replace_file(&path, content.as_bytes()).map_err(|error| (path, error))?;
+        for (path, original, content) in files {
+            replace_file(&path, original.as_bytes(), content.as_bytes())
+                .map_err(|error| (path, error))?;
         }
         Ok(())
     });
@@ -559,25 +594,41 @@ pub(super) async fn write_files(
         .unwrap_or_else(|join| Err((PathBuf::new(), io::Error::other(join))))
 }
 
-fn replace_file(path: &Path, content: &[u8]) -> io::Result<()> {
+fn replace_file(path: &Path, original: &[u8], content: &[u8]) -> io::Result<()> {
     let meta = std::fs::metadata(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() > 1 {
-            // Preserve the shared inode so hard-linked aliases do not diverge after an edit.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(path)?;
-            file.write_all(content)?;
-            file.sync_all()?;
-            return Ok(());
-        }
-    }
     let folder = path
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    #[cfg(unix)]
+    {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            // Stage first so ENOSPC or directory errors fail before touching the shared inode.
+            {
+                let mut probe = tempfile::NamedTempFile::new_in(folder)?;
+                probe.write_all(content)?;
+                probe.as_file().sync_all()?;
+            }
+            let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+            let write_res = (|| -> io::Result<()> {
+                file.write_all(content)?;
+                file.set_len(content.len() as u64)?;
+                file.sync_all()
+            })();
+            if let Err(err) = write_res {
+                let _ = (|| -> io::Result<()> {
+                    file.seek(SeekFrom::Start(0))?;
+                    file.write_all(original)?;
+                    file.set_len(original.len() as u64)?;
+                    file.sync_all()
+                })();
+                return Err(err);
+            }
+            return Ok(());
+        }
+    }
+    let _ = original;
     let permissions = meta.permissions();
     let mut staged = tempfile::NamedTempFile::new_in(folder)?;
     staged.write_all(content)?;
