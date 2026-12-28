@@ -7,6 +7,7 @@ pub mod codex;
 pub mod framing;
 pub mod import;
 pub mod mock;
+pub mod native;
 pub mod pi;
 pub mod registry;
 mod tools;
