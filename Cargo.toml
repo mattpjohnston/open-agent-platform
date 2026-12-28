@@ -45,6 +45,8 @@ data-encoding = "2.10"
 futures-util = "0.3"
 getrandom = "0.4"
 http = "1.5"
+httparse = "1.10"
+httpdate = "1.0"
 oap-domain = { path = "crates/oap-domain" }
 oap-harness = { path = "crates/oap-harness" }
 oap-pair = { path = "crates/oap-pair" }
@@ -67,6 +69,7 @@ tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "process", "signal", "fs"] }
 tokio-tungstenite = "0.28"
+tokio-util = "0.7"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ts-rs = "12.0"
 unicode-width = "0.2"

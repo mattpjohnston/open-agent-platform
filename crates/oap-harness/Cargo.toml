@@ -11,9 +11,13 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+http.workspace = true
+httparse.workspace = true
+httpdate.workspace = true
 oap-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
