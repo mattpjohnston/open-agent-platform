@@ -280,8 +280,15 @@ pub trait HarnessSession: Send + Sync + Debug {
     /// Dispatches a new turn on this session, streaming normalized [`HarnessEvent`]s.
     async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError>;
 
-    /// Injects an immediate mid-turn steering instruction into the active turn.
-    async fn steer(&self, prompt: String) -> Result<(), HarnessError>;
+    /// Injects an immediate mid-turn steering instruction into the active turn ONLY if
+    /// `expected_turn_id` is `None` or matches the currently active turn under this session's
+    /// lock. Returns `Ok(true)` when steered, or `Ok(false)` on a stale/mismatched turn without
+    /// touching any successor turn.
+    async fn steer(
+        &self,
+        expected_turn_id: Option<&TurnId>,
+        prompt: String,
+    ) -> Result<bool, HarnessError>;
 
     /// Requests immediate interruption ONLY if `expected_turn_id` matches the currently active
     /// turn under this session's lock. Returns `Ok(true)` when interrupted, or `Ok(false)` on a

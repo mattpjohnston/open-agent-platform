@@ -1007,10 +1007,17 @@ impl HarnessSession for CodexSession {
         Ok(())
     }
 
-    async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
+    async fn steer(
+        &self,
+        expected_turn_id: Option<&TurnId>,
+        prompt: String,
+    ) -> Result<bool, HarnessError> {
         let mut guard = self.stdin.lock().await;
         let active_turn_id = {
             let state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
+            if expected_turn_id.is_some_and(|exp| state.active_turn_id.as_ref() != Some(exp)) {
+                return Ok(false);
+            }
             if state.closed {
                 return Err(HarnessError::Closed);
             }
@@ -1041,7 +1048,7 @@ impl HarnessSession for CodexSession {
             }
             return Err(HarnessError::Io(err));
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn interrupt(

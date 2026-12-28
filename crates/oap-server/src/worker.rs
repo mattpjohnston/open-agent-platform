@@ -362,6 +362,37 @@ fn is_expected_turn_inactive(
 /// before calling `session.steer(...)`, emitting an explicit notice if unsupported or failed so
 /// operator steering input is never silently dropped. Enforces exact `expected_turn_id` matching
 /// so a delayed steer for a finished turn can never land on a subsequent turn.
+async fn wait_for_starting_session(state: &Arc<AppState>, thread_id: &ThreadId) -> bool {
+    // Allow enough time for a failed resume + single fresh-session retry to finish startup.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let waiting = state
+            .starting_sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(thread_id).cloned());
+        let Some(notify) = waiting else {
+            return false;
+        };
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let still_starting = state.starting_sessions.lock().is_ok_and(|m| {
+            m.get(thread_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &notify))
+        });
+        if !still_starting {
+            return false;
+        }
+        if tokio::time::timeout_at(wait_deadline, notified)
+            .await
+            .is_err()
+        {
+            return true;
+        }
+    }
+}
+
 async fn handle_steer_turn(
     state: &Arc<AppState>,
     thread_id: &ThreadId,
@@ -378,38 +409,7 @@ async fn handle_steer_turn(
         return OutboxExecutionOutcome::Failed;
     }
 
-    // Allow enough time for a failed resume + single fresh-session retry to finish startup.
-    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut timed_out = false;
-    loop {
-        let waiting = state
-            .starting_sessions
-            .lock()
-            .ok()
-            .and_then(|m| m.get(thread_id).cloned());
-        let Some(notify) = waiting else {
-            break;
-        };
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let still_starting = state.starting_sessions.lock().is_ok_and(|m| {
-            m.get(thread_id)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &notify))
-        });
-        if !still_starting {
-            break;
-        }
-        if tokio::time::timeout_at(wait_deadline, notified)
-            .await
-            .is_err()
-        {
-            timed_out = true;
-            break;
-        }
-    }
-
-    if timed_out {
+    if wait_for_starting_session(state, thread_id).await {
         emit_steer_failure_notice(
             state,
             thread_id,
@@ -457,8 +457,17 @@ async fn handle_steer_turn(
         return OutboxExecutionOutcome::Failed;
     }
 
-    match sess.steer(prompt).await {
-        Ok(()) => OutboxExecutionOutcome::Completed,
+    match sess.steer(expected_turn_id, prompt).await {
+        Ok(true) => OutboxExecutionOutcome::Completed,
+        Ok(false) => {
+            emit_steer_failure_notice(
+                state,
+                thread_id,
+                expected_turn_id.cloned(),
+                "Steer skipped: target turn already finished before steer was dispatched.",
+            );
+            OutboxExecutionOutcome::Failed
+        }
         Err(err) => {
             emit_steer_failure_notice(
                 state,
@@ -896,9 +905,12 @@ async fn dispatch_turn_on_session(
     }
 
     // Subscribe BEFORE sending the turn so zero emitted events can be missed.
+    // `dispatch_turn_on_session` exclusively owns `retry_ctx` until `send_turn` returns `Ok(())`,
+    // then hands it to `pump_turn_events` over `send_done_tx` (zero dual-retry race).
     let rx = session.events();
     let priority = state.thread_priority(&thread_id);
-    let retry_slot = Arc::new(std::sync::Mutex::new(retry_ctx));
+    let (send_done_tx, send_done_rx) =
+        tokio::sync::oneshot::channel::<Option<ResumeRetryContext>>();
     let pump_handle = tokio::spawn(pump_turn_events(
         Arc::clone(&state),
         thread_id.clone(),
@@ -906,7 +918,7 @@ async fn dispatch_turn_on_session(
         Arc::clone(&session),
         canary,
         priority,
-        Arc::clone(&retry_slot),
+        Some(send_done_rx),
         rx,
     ));
 
@@ -918,11 +930,13 @@ async fn dispatch_turn_on_session(
     };
     let send_res = session.send_turn(req).await;
     if let Err(err) = send_res {
-        // Astra #11: abort the pre-spawned event pump before retrying or evicting so neither the
-        // waiting pump task nor duplicate fresh-session retries can race.
+        // Drop `send_done_tx` before aborting and awaiting the pump so zero concurrent retry or
+        // terminal commit can race `dispatch_turn_on_session`.
+        drop(send_done_tx);
         pump_handle.abort();
+        let _ = pump_handle.await;
         if matches!(err, HarnessError::SessionNotFound(_))
-            && let Some(ctx) = retry_slot.lock().ok().and_then(|mut g| g.take())
+            && let Some(ctx) = retry_ctx
         {
             return retry_on_send_turn_not_found(
                 state,
@@ -953,6 +967,7 @@ async fn dispatch_turn_on_session(
         );
         return false;
     }
+    let _ = send_done_tx.send(retry_ctx);
     drop(starting_guard);
 
     // Close the micro-race window if Cancel arrived concurrently with `send_turn`.
@@ -988,7 +1003,7 @@ async fn retry_on_send_turn_not_found(
                 new_session,
                 new_canary,
                 priority,
-                Arc::new(std::sync::Mutex::new(None)),
+                None,
                 new_rx,
             ));
             true
@@ -1715,6 +1730,22 @@ async fn abort_turn_for_security(
     );
 }
 
+async fn await_send_handoff(
+    send_done_rx: &mut Option<tokio::sync::oneshot::Receiver<Option<ResumeRetryContext>>>,
+    retry_ctx: &mut Option<ResumeRetryContext>,
+) -> bool {
+    if let Some(rx) = send_done_rx.take() {
+        if let Ok(ctx) = rx.await {
+            *retry_ctx = ctx;
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn pump_turn_events(
     state: Arc<AppState>,
@@ -1723,10 +1754,11 @@ async fn pump_turn_events(
     mut session: Arc<dyn HarnessSession>,
     canary: String,
     priority: PriorityClass,
-    retry_slot: Arc<std::sync::Mutex<Option<ResumeRetryContext>>>,
+    mut send_done_rx: Option<tokio::sync::oneshot::Receiver<Option<ResumeRetryContext>>>,
     mut rx: broadcast::Receiver<HarnessEvent>,
 ) {
     let mut scanners = TurnStreamScanners::new(canary, priority);
+    let mut retry_ctx: Option<ResumeRetryContext> = None;
     let mut saw_turn_progress = false;
     let mut persist_failed = false;
 
@@ -1739,10 +1771,14 @@ async fn pump_turn_events(
                 if !matches!(event, HarnessEvent::TurnCompleted { .. }) {
                     saw_turn_progress = true;
                 }
+                let is_terminal = matches!(event, HarnessEvent::TurnCompleted { .. });
+                if is_terminal && !await_send_handoff(&mut send_done_rx, &mut retry_ctx).await {
+                    break;
+                }
                 let is_pre_init_not_found = is_not_found_failure(&event);
                 if is_pre_init_not_found
                     && !saw_turn_progress
-                    && let Some(ctx) = retry_slot.lock().ok().and_then(|mut g| g.take())
+                    && let Some(ctx) = retry_ctx.take()
                 {
                     if let Some((new_session, new_rx, new_scanners)) = attempt_fresh_session_retry(
                         &state,
@@ -1761,7 +1797,6 @@ async fn pump_turn_events(
                     }
                     break;
                 }
-                let is_terminal = matches!(event, HarnessEvent::TurnCompleted { .. });
                 if is_terminal {
                     if !is_pre_init_not_found {
                         persist_live_native_session_id(&state, &thread_id, &session);
@@ -1799,6 +1834,9 @@ async fn pump_turn_events(
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {}
             Err(broadcast::error::RecvError::Closed) => {
+                if !await_send_handoff(&mut send_done_rx, &mut retry_ctx).await {
+                    break;
+                }
                 handle_pump_channel_closed(
                     &state,
                     &session,

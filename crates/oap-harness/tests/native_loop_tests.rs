@@ -891,7 +891,7 @@ async fn steers_join_at_the_next_boundary_without_splitting_tool_results() {
     ])
     .await;
     let session = open(stub.config(), workspace.path(), InteractionMode::Build).await;
-    assert!(session.steer("too early".to_owned()).await.is_err());
+    assert!(session.steer(None, "too early".to_owned()).await.is_err());
 
     let mut events = session.events();
     session.send_turn(turn("turn_steer")).await.unwrap();
@@ -900,7 +900,7 @@ async fn steers_join_at_the_next_boundary_without_splitting_tool_results() {
     })
     .await;
     session
-        .steer("steer during a tool".to_owned())
+        .steer(None, "steer during a tool".to_owned())
         .await
         .unwrap();
     std::fs::write(workspace.path().join("go"), "").unwrap();
@@ -910,13 +910,13 @@ async fn steers_join_at_the_next_boundary_without_splitting_tool_results() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     session
-        .steer("steer during the answer".to_owned())
+        .steer(None, "steer during the answer".to_owned())
         .await
         .unwrap();
     gate.notify_one();
     let events = until(&mut events, is_end).await;
     assert_eq!(end(&events).0, TurnCompletionStatus::Succeeded);
-    assert!(session.steer("too late".to_owned()).await.is_err());
+    assert!(session.steer(None, "too late".to_owned()).await.is_err());
 
     let requests = stub.requests();
     assert_eq!(requests.len(), 3);
@@ -1158,7 +1158,7 @@ async fn a2_accepted_steer_survives_interrupt_and_immediate_successor() {
 
     // Accept a steer BEFORE interrupting and immediately dispatching the successor turn.
     session
-        .steer("accepted steer message".to_owned())
+        .steer(None, "accepted steer message".to_owned())
         .await
         .unwrap();
     assert!(session.interrupt(&request.turn_id, None).await.unwrap());
@@ -1266,7 +1266,7 @@ async fn astra_r2_immediate_successor_preserves_fifo_transcript_order() {
         let second_req = turn(&format!("turn_fifo_b_{i}"));
         session.send_turn(first_req.clone()).await.unwrap();
         let steer_msg = format!("steer_fifo_{i}");
-        let steered = session.steer(steer_msg.clone()).await.is_ok();
+        let steered = session.steer(None, steer_msg.clone()).await.is_ok();
         let _ = session.interrupt(&first_req.turn_id, None).await.unwrap();
         // Immediately enqueue successor without waiting for Turn A's task to run first.
         session.send_turn(second_req).await.unwrap();

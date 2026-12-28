@@ -772,7 +772,7 @@ impl StreamingSecretBackstop {
         const BEGIN: &str = "-----BEGIN";
         self.in_pem_block
             || self.pending.contains(BEGIN)
-            || (1..BEGIN.len()).any(|n| self.pending.ends_with(&BEGIN[..n]))
+            || (5..BEGIN.len()).any(|n| self.pending.ends_with(&BEGIN[..n]))
     }
 
     /// Flushes any buffered tail bytes cleanly at turn end or message boundary.

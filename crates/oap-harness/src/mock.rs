@@ -164,13 +164,20 @@ impl HarnessSession for MockSession {
         Ok(())
     }
 
-    async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
+    async fn steer(
+        &self,
+        expected_turn_id: Option<&TurnId>,
+        prompt: String,
+    ) -> Result<bool, HarnessError> {
         let mut guard = self.state.lock().map_err(|_| HarnessError::Closed)?;
+        if expected_turn_id.is_some_and(|exp| guard.current_turn_id.as_ref() != Some(exp)) {
+            return Ok(false);
+        }
         if guard.closed {
             return Err(HarnessError::Closed);
         }
         guard.steers.push(prompt);
-        Ok(())
+        Ok(true)
     }
 
     async fn interrupt(

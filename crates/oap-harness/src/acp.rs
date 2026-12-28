@@ -1466,15 +1466,33 @@ impl HarnessSession for AcpSession {
         Ok(())
     }
 
-    async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
+    async fn steer(
+        &self,
+        expected_turn_id: Option<&TurnId>,
+        prompt: String,
+    ) -> Result<bool, HarnessError> {
         if !self.supports_steering() {
             return Err(HarnessError::Unsupported(
                 "ACP agent did not advertise _meta.steering.supported",
             ));
         }
+        let mut guard = self.stdin.lock().await;
+        {
+            let state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
+            if expected_turn_id.is_some_and(|exp| state.active_turn_id.as_ref() != Some(exp)) {
+                return Ok(false);
+            }
+            if state.closed {
+                return Err(HarnessError::Closed);
+            }
+        }
         let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let line = encode_acp_prompt(id, &self.session_key(), &prompt, true)?;
-        self.write_line(&line).await
+        let stdin = guard.as_mut().ok_or(HarnessError::Closed)?;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        Ok(true)
     }
 
     async fn interrupt(

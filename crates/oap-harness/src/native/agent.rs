@@ -431,8 +431,17 @@ impl HarnessSession for NativeHarnessSession {
         Ok(())
     }
 
-    async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
+    async fn steer(
+        &self,
+        expected_turn_id: Option<&TurnId>,
+        prompt: String,
+    ) -> Result<bool, HarnessError> {
         let state = self.shared.state();
+        if let Some(exp) = expected_turn_id
+            && state.active.as_ref().is_none_or(|a| a.id != *exp)
+        {
+            return Ok(false);
+        }
         if state.closed {
             return Err(HarnessError::Closed);
         }
@@ -447,7 +456,7 @@ impl HarnessSession for NativeHarnessSession {
                     return Err(HarnessError::Unsupported("no turn is running to steer"));
                 }
                 ctrl.steers.push(prompt);
-                Ok(())
+                Ok(true)
             }
             _ => Err(HarnessError::Unsupported("no turn is running to steer")),
         }

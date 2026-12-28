@@ -1144,4 +1144,257 @@ describe("Stage 1 parity components & runtime modules", () => {
       }
     }
   });
+
+  it("does not stall valid post-hydration deep links behind an unknown open_thread (R6)", async () => {
+    const origTauri = (window as unknown as Record<string, unknown>).__TAURI__;
+    const handlers = new Map<string, (event: { event: string; payload: unknown }) => void>();
+    (window as unknown as Record<string, unknown>).__TAURI__ = {
+      core: { invoke: vi.fn(async () => null) },
+      event: {
+        listen: vi.fn(
+          async (name: string, cb: (event: { event: string; payload: unknown }) => void) => {
+            handlers.set(name, cb);
+            return () => {
+              handlers.delete(name);
+            };
+          },
+        ),
+      },
+    };
+    window.localStorage.clear();
+    let activeWs: { emitOpen: () => void; emitFrame: (f: unknown) => void } | null = null;
+    const store = createCockpitStore();
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: () => {
+        const ws: WebSocketLike & { emitOpen: () => void; emitFrame: (f: unknown) => void } = {
+          readyState: 0,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send: () => undefined,
+          close: () => undefined,
+          emitOpen: () => {
+            (ws as { readyState: number }).readyState = 1;
+            ws.onopen?.(new Event("open"));
+          },
+          emitFrame: (f) => {
+            ws.onmessage?.(new MessageEvent("message", { data: JSON.stringify(f) }));
+          },
+        };
+        activeWs = ws;
+        return ws;
+      },
+      onStateChange: (st) => store.setConnectionState(st),
+      onSnapshot: (snap) => store.applySnapshot(snap),
+      onEventBatch: (evs) => store.applyEventBatch(evs),
+    });
+    try {
+      conn.connect();
+      render(() => <App store={store} connection={conn} />);
+      flush();
+      await vi.waitFor(() => {
+        expect(handlers.has("oap://deep-link")).toBe(true);
+      });
+      activeWs!.emitOpen();
+      activeWs!.emitFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_r6_dl",
+        latest_seq: 1,
+        server_time_ms: 1000,
+      });
+      activeWs!.emitFrame({
+        type: "snapshot",
+        event_log_id: "log_r6_dl",
+        latest_seq: 1,
+        projects: [
+          {
+            id: "proj_1",
+            name: "oap",
+            root_path: "/repo",
+            default_trust_mode: "native_local",
+            default_harness: "codex",
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        workspaces: [
+          {
+            id: "ws_1",
+            project_id: "proj_1",
+            name: "main",
+            kind: "local_dir",
+            trust_mode: "native_local",
+            path: "/repo",
+            archived: false,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        threads: [
+          { ...SAMPLE_THREAD, id: "thr_a", title: "Thread A" },
+          { ...SAMPLE_THREAD, id: "thr_b", title: "Thread B" },
+        ],
+        approvals: [],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      flush();
+
+      // Post-hydration unknown thread MUST NOT block later valid links.
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "open_thread", thread_id: "thr_missing" },
+      });
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "open_thread", thread_id: "thr_b" },
+      });
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "After missing" },
+      });
+      flush();
+
+      expect(screen.getByRole("heading", { name: "Thread B" })).toBeTruthy();
+      expect((screen.getByLabelText("Thread composer") as HTMLTextAreaElement).value).toBe(
+        "After missing",
+      );
+    } finally {
+      conn.dispose();
+      if (origTauri === undefined) {
+        delete (window as unknown as Record<string, unknown>).__TAURI__;
+      } else {
+        (window as unknown as Record<string, unknown>).__TAURI__ = origTauri;
+      }
+    }
+  });
+
+  it("preserves pre-hydration prefill_compose across an empty snapshot until the first thread arrives (R6)", async () => {
+    const origTauri = (window as unknown as Record<string, unknown>).__TAURI__;
+    const handlers = new Map<string, (event: { event: string; payload: unknown }) => void>();
+    (window as unknown as Record<string, unknown>).__TAURI__ = {
+      core: { invoke: vi.fn(async () => null) },
+      event: {
+        listen: vi.fn(
+          async (name: string, cb: (event: { event: string; payload: unknown }) => void) => {
+            handlers.set(name, cb);
+            return () => {
+              handlers.delete(name);
+            };
+          },
+        ),
+      },
+    };
+    window.localStorage.clear();
+    let activeWs: { emitOpen: () => void; emitFrame: (f: unknown) => void } | null = null;
+    const store = createCockpitStore();
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: () => {
+        const ws: WebSocketLike & { emitOpen: () => void; emitFrame: (f: unknown) => void } = {
+          readyState: 0,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send: () => undefined,
+          close: () => undefined,
+          emitOpen: () => {
+            (ws as { readyState: number }).readyState = 1;
+            ws.onopen?.(new Event("open"));
+          },
+          emitFrame: (f) => {
+            ws.onmessage?.(new MessageEvent("message", { data: JSON.stringify(f) }));
+          },
+        };
+        activeWs = ws;
+        return ws;
+      },
+      onStateChange: (st) => store.setConnectionState(st),
+      onSnapshot: (snap) => store.applySnapshot(snap),
+      onEventBatch: (evs) => store.applyEventBatch(evs),
+    });
+    try {
+      conn.connect();
+      render(() => <App store={store} connection={conn} />);
+      flush();
+      await vi.waitFor(() => {
+        expect(handlers.has("oap://deep-link")).toBe(true);
+      });
+
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "Saved on empty workspace" },
+      });
+
+      activeWs!.emitOpen();
+      activeWs!.emitFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_r6_empty",
+        latest_seq: 1,
+        server_time_ms: 1000,
+      });
+      activeWs!.emitFrame({
+        type: "snapshot",
+        event_log_id: "log_r6_empty",
+        latest_seq: 1,
+        projects: [
+          {
+            id: "proj_1",
+            name: "oap",
+            root_path: "/repo",
+            default_trust_mode: "native_local",
+            default_harness: "codex",
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        workspaces: [
+          {
+            id: "ws_1",
+            project_id: "proj_1",
+            name: "main",
+            kind: "local_dir",
+            trust_mode: "native_local",
+            path: "/repo",
+            archived: false,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        threads: [],
+        approvals: [],
+      });
+      await Promise.resolve();
+      flush();
+
+      activeWs!.emitFrame({
+        type: "event",
+        event_log_id: "log_r6_empty",
+        seq: 2,
+        event: {
+          kind: "thread.created",
+          thread: { ...SAMPLE_THREAD, id: "thr_new", title: "First thread" },
+        },
+      });
+      await vi.waitFor(() => {
+        flush();
+        expect(screen.getByRole("heading", { name: "First thread" })).toBeTruthy();
+      });
+      expect((screen.getByLabelText("Thread composer") as HTMLTextAreaElement).value).toBe(
+        "Saved on empty workspace",
+      );
+    } finally {
+      conn.dispose();
+      if (origTauri === undefined) {
+        delete (window as unknown as Record<string, unknown>).__TAURI__;
+      } else {
+        (window as unknown as Record<string, unknown>).__TAURI__ = origTauri;
+      }
+    }
+  });
 });

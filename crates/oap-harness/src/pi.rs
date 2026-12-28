@@ -634,20 +634,6 @@ fn dispatch_pi_line(
     }
 }
 
-impl PiSession {
-    async fn write_line(&self, line: &str) -> Result<(), HarnessError> {
-        let mut guard = self.stdin.lock().await;
-        if self.is_closed() {
-            return Err(HarnessError::Closed);
-        }
-        let stdin = guard.as_mut().ok_or(HarnessError::Closed)?;
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
-        Ok(())
-    }
-}
-
 #[async_trait]
 impl HarnessSession for PiSession {
     fn native_session_id(&self) -> Option<String> {
@@ -693,9 +679,27 @@ impl HarnessSession for PiSession {
         Ok(())
     }
 
-    async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
+    async fn steer(
+        &self,
+        expected_turn_id: Option<&TurnId>,
+        prompt: String,
+    ) -> Result<bool, HarnessError> {
         let line = encode_pi_steer(&prompt)?;
-        self.write_line(&line).await
+        let mut guard = self.stdin.lock().await;
+        {
+            let state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
+            if expected_turn_id.is_some_and(|exp| state.active_turn_id.as_ref() != Some(exp)) {
+                return Ok(false);
+            }
+            if state.closed {
+                return Err(HarnessError::Closed);
+            }
+        }
+        let stdin = guard.as_mut().ok_or(HarnessError::Closed)?;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        Ok(true)
     }
 
     async fn interrupt(

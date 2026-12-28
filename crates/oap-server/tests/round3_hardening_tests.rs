@@ -236,8 +236,12 @@ impl HarnessSession for ConcurrentPemSession {
         Ok(())
     }
 
-    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
-        Ok(())
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
+        Ok(true)
     }
 
     async fn interrupt(
@@ -1130,7 +1134,11 @@ impl HarnessSession for NoSteerAcpSession {
         Ok(())
     }
 
-    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
         self.steer_calls.fetch_add(1, Ordering::SeqCst);
         Err(HarnessError::Unsupported("steering not negotiated"))
     }

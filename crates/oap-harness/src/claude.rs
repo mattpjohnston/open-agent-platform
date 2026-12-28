@@ -743,7 +743,11 @@ impl HarnessSession for ClaudeSession {
         Ok(())
     }
 
-    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
         Err(HarnessError::Unsupported(
             "claude stream-json does not support live mid-turn steer",
         ))

@@ -266,8 +266,12 @@ impl HarnessSession for R2Session {
         Ok(())
     }
 
-    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
-        Ok(())
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
+        Ok(true)
     }
 
     async fn interrupt(
@@ -1032,8 +1036,12 @@ impl HarnessSession for MixedOrderSession {
         });
         Ok(())
     }
-    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
-        Ok(())
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
+        Ok(true)
     }
     async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
         Ok(true)
@@ -1140,8 +1148,12 @@ impl HarnessSession for ToolPersistSession {
         });
         Ok(())
     }
-    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
-        Ok(())
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
+        Ok(true)
     }
     async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
         Ok(true)
@@ -1938,8 +1950,12 @@ impl HarnessSession for PemToolSession {
         });
         Ok(())
     }
-    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
-        Ok(())
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
+        Ok(true)
     }
     async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
         Ok(true)
@@ -2319,9 +2335,13 @@ impl HarnessSession for SteerRecordSession {
         }
         Ok(())
     }
-    async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        prompt: String,
+    ) -> Result<bool, HarnessError> {
         self.steers.lock().unwrap().push(prompt);
-        Ok(())
+        Ok(true)
     }
     async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
         Ok(true)
@@ -2516,5 +2536,352 @@ async fn stale_steer_bound_to_finished_turn_never_hits_later_turn() {
     );
     hold_turn_2.notify_waiters();
     let _ = wait_for_checkpoints(&mut ws, &tid, 2).await;
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_large_prompt_broken_pipe_stale_resume_retries_fresh_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("claude-big-stale.sh");
+    let log_path = dir.path().join("claude_big.log");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *"--resume stale_big_id"*)
+    printf '%s\n' 'No conversation found with session ID: stale_big_id' >&2
+    exit 1
+    ;;
+  *)
+    IFS= read -r _line
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"fresh_big_id"}}'
+    printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"recovered big prompt"}}]}}}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":3}}'
+    ;;
+esac
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(ClaudeHarness::with_binary(
+        script.to_string_lossy(),
+    )));
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r6_cb_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r6_cb_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Claude big prompt".to_owned()),
+                harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = thr.thread.id;
+    {
+        use oap_store::EventSink;
+        server
+            .state()
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_native_session_id(&tid, "stale_big_id")
+            .unwrap();
+    }
+
+    let big_prompt = "x".repeat(131_072);
+    rpc_call(
+        &mut ws,
+        "send_big",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r6_cb_s1").unwrap(),
+            thread_id: tid.clone(),
+            prompt: big_prompt,
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let done = wait_for_checkpoints(&mut ws, &tid, 1).await;
+    assert_eq!(
+        done.thread.native_session_id.as_deref(),
+        Some("fresh_big_id")
+    );
+    assert!(done.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::TurnMessage {
+            role: MessageRole::Assistant,
+            content,
+            ..
+        } if content == "recovered big prompt"
+    )));
+    assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 2);
+    server.shutdown().await;
+}
+
+#[derive(Debug)]
+struct HyphenToolHarness;
+struct HyphenToolSession {
+    tx: broadcast::Sender<HarnessEvent>,
+}
+impl std::fmt::Debug for HyphenToolSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HyphenToolSession").finish()
+    }
+}
+#[async_trait]
+impl Harness for HyphenToolHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Mock
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessKind::Mock.capabilities()
+    }
+    async fn detect(&self) -> HarnessProbe {
+        HarnessProbe {
+            kind: HarnessKind::Mock,
+            binary_name: "hyphentool".to_owned(),
+            available: true,
+            binary_path: None,
+            version: Some("1.0".to_owned()),
+            capabilities: self.capabilities(),
+        }
+    }
+    async fn start(
+        &self,
+        _cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let (tx, _) = broadcast::channel(64);
+        Ok(Box::new(HyphenToolSession { tx }))
+    }
+}
+#[async_trait]
+impl HarnessSession for HyphenToolSession {
+    fn native_session_id(&self) -> Option<String> {
+        Some("ht_sid".to_owned())
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn interaction_mode(&self) -> InteractionMode {
+        InteractionMode::Build
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let tx = self.tx.clone();
+        let tid = req.turn_id;
+        tokio::spawn(async move {
+            let _ = tx.send(HarnessEvent::TurnStarted {
+                turn_id: tid.clone(),
+                native_session_id: Some("ht_sid".to_owned()),
+            });
+            let _ = tx.send(HarnessEvent::AssistantDelta {
+                turn_id: tid.clone(),
+                item_id: "seg_dash".to_owned(),
+                channel: TurnDeltaChannel::Text,
+                delta: "Step one -".to_owned(),
+            });
+            let _ = tx.send(HarnessEvent::ToolCall {
+                turn_id: tid.clone(),
+                item_id: "tool_dash".to_owned(),
+                tool_name: "bash".to_owned(),
+                summary: "run".to_owned(),
+                arguments_redacted: None,
+            });
+            let _ = tx.send(HarnessEvent::ToolResult {
+                turn_id: tid.clone(),
+                item_id: "tool_dash".to_owned(),
+                tool_name: "bash".to_owned(),
+                status: ToolStatus::Succeeded,
+                summary: "ok".to_owned(),
+                output_preview: None,
+                duration_ms: 1,
+            });
+            let _ = tx.send(HarnessEvent::AssistantDelta {
+                turn_id: tid.clone(),
+                item_id: "seg_after".to_owned(),
+                channel: TurnDeltaChannel::Text,
+                delta: "Step two".to_owned(),
+            });
+            let _ = tx.send(HarnessEvent::TurnCompleted {
+                turn_id: tid,
+                status: TurnCompletionStatus::Succeeded,
+                summary: None,
+                error_code: None,
+                quiet: false,
+                duration_ms: 5,
+            });
+        });
+        Ok(())
+    }
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+    async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+    async fn resolve_approval(
+        &self,
+        _a: ApprovalId,
+        _d: ApprovalDecision,
+        _f: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.tx.subscribe()
+    }
+    async fn close(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn trailing_hyphen_text_flushes_before_tool_call() {
+    let dir = TempDir::new().unwrap();
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(HyphenToolHarness));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r6_ht_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r6_ht_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Hyphen tool".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("go".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let done = wait_for_checkpoints(&mut ws, &thr.thread.id, 1).await;
+    let pos_dash = done
+        .events
+        .iter()
+        .position(|e| matches!(&e.event, DomainEvent::TurnDelta { item_id, delta, .. } if item_id == "seg_dash" && delta == "Step one -"))
+        .expect("missing seg_dash");
+    let pos_tool = done
+        .events
+        .iter()
+        .position(|e| matches!(&e.event, DomainEvent::ToolStarted { item_id, .. } if item_id == "tool_dash"))
+        .expect("missing tool_dash");
+    let pos_after = done
+        .events
+        .iter()
+        .position(|e| matches!(&e.event, DomainEvent::TurnDelta { item_id, .. } if item_id == "seg_after"))
+        .expect("missing seg_after");
+    assert!(
+        pos_dash < pos_tool && pos_tool < pos_after,
+        "expected seg_dash ({pos_dash}) < tool ({pos_tool}) < seg_after ({pos_after})"
+    );
     server.shutdown().await;
 }

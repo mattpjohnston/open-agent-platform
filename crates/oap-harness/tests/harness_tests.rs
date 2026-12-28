@@ -86,7 +86,10 @@ async fn mock_harness_streams_turn_supports_steer_interrupt_and_approval() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
-    session.steer("keep it concise".to_owned()).await.unwrap();
+    session
+        .steer(None, "keep it concise".to_owned())
+        .await
+        .unwrap();
 
     let mut seen_started = false;
     let mut seen_delta = false;
@@ -1392,7 +1395,7 @@ async fn real_stdio_subprocess_adapters_for_claude_codex_pi_and_acp() {
             }
             HarnessEvent::AssistantDelta { delta, .. } if delta == "approved-ok" => {
                 a_approved = true;
-                a_sess.steer("adjust now".to_owned()).await.unwrap();
+                a_sess.steer(None, "adjust now".to_owned()).await.unwrap();
             }
             HarnessEvent::AssistantDelta { delta, .. } if delta == "steered-ok" => {
                 a_steered = true;
@@ -1698,7 +1701,7 @@ async fn subprocess_crash_mid_turn_emits_failed_and_marks_session_closed_across_
     assert_eq!(c_sess.interaction_mode(), InteractionMode::Plan);
     // Also verify Claude explicitly rejects live mid-turn steer.
     assert!(matches!(
-        c_sess.steer("pivot".to_owned()).await,
+        c_sess.steer(None, "pivot".to_owned()).await,
         Err(HarnessError::Unsupported(_))
     ));
     let mut c_rx = c_sess.events();
@@ -2299,7 +2302,7 @@ async fn codex_routes_jsonrpc_errors_strictly_by_request_id() {
     })
     .await
     .unwrap();
-    sess.steer("nudge".to_owned()).await.unwrap();
+    sess.steer(None, "nudge".to_owned()).await.unwrap();
 
     let mut saw_steer_notice = false;
     let mut turn_a_status = None;
@@ -2401,7 +2404,7 @@ async fn acp_tracks_pending_prompt_id_blocks_delayed_stop_reason_and_enforces_st
     .unwrap();
     assert!(!sess.supports_steering());
     assert!(matches!(
-        sess.steer("cannot steer".to_owned()).await,
+        sess.steer(None, "cannot steer".to_owned()).await,
         Err(HarnessError::Unsupported(_))
     ));
 
@@ -3876,4 +3879,100 @@ done
             && log.contains(r#""modelId":"openai/gpt-5""#)
     );
     assert!(log.contains(r#""method":"session/prompt""#));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_steer_checks_expected_turn_id_under_adapter_lock() {
+    use oap_harness::CodexHarness;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let script = tmp.path().join("codex-steer-check.sh");
+    let log_path = tmp.path().join("codex_steer.log");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"id":1,"result":{{}}}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"t_steer"}}}}}}' ;;
+    *'"method":"turn/start"'*) printf '%s\n' '{{"id":3,"result":{{"turn":{{"id":"turn_cdx_1"}}}}}}' ;;
+    *'"method":"turn/steer"'*) printf '%s\n' '{{"id":4,"result":{{}}}}' ;;
+  esac
+done
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sess = CodexHarness::with_binary(script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_cdx_steer").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+
+    let active_tid = turn_id("trn_active_1");
+    let wrong_tid = turn_id("trn_stale_0");
+    sess.send_turn(TurnRequest {
+        turn_id: active_tid.clone(),
+        prompt: "go".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+
+    let rejected = sess
+        .steer(Some(&wrong_tid), "stale".to_owned())
+        .await
+        .unwrap();
+    assert!(
+        !rejected,
+        "mismatched expected_turn_id must return Ok(false)"
+    );
+    let accepted = sess
+        .steer(Some(&active_tid), "fresh".to_owned())
+        .await
+        .unwrap();
+    assert!(accepted, "matching expected_turn_id must return Ok(true)");
+
+    // Wait for the fake shell script to read and log the queued frames before close() kills it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains(r#""method":"turn/steer""#) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for fake Codex script to log turn/steer: {log}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    sess.close().await.unwrap();
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let steer_lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(r#""method":"turn/steer""#))
+        .collect();
+    assert_eq!(
+        steer_lines.len(),
+        1,
+        "must emit only one turn/steer frame: {log}"
+    );
+    assert!(steer_lines[0].contains("fresh"));
+    assert!(!steer_lines[0].contains("stale"));
 }

@@ -817,7 +817,8 @@ export function App(props: AppProps) {
   );
 
   // Replay deferred deep links in strict FIFO order once snapshot hydrates so thread selection
-  // and compose prefill stay paired across batches.
+  // and compose prefill stay paired across batches. Empty snapshots preserve queued compose text
+  // until the first thread arrives; resolved missing threads never stall later valid links.
   createEffect(
     () => ({
       count: store.state.threads.length,
@@ -831,6 +832,7 @@ export function App(props: AppProps) {
         }
         const queued = pendingDeepLinks;
         pendingDeepLinks = [];
+        const remaining: TauriDeepLinkEvent[] = [];
         let currentTid: ThreadId | undefined =
           tid ?? store.state.threads.find((t) => !t.archived)?.id;
         let skipComposeUntilNextThread = false;
@@ -842,17 +844,26 @@ export function App(props: AppProps) {
               currentTid = ev.thread_id;
               skipComposeUntilNextThread = false;
             } else if (snap === 0) {
-              pendingDeepLinks.push(...queued.slice(i));
+              remaining.push(...queued.slice(i));
               break;
             } else {
-              // Target thread absent after snapshot hydration: never dump its draft elsewhere.
+              // Target thread absent after snapshot hydration: never dump its draft elsewhere
+              // and never stall subsequent valid links.
               skipComposeUntilNextThread = true;
             }
           } else if (ev.kind === "prefill_compose") {
-            if (!skipComposeUntilNextThread && currentTid) {
+            if (skipComposeUntilNextThread) {
+              continue;
+            }
+            if (currentTid) {
               applyDeepLinkCompose(currentTid, ev.text);
+            } else {
+              remaining.push(ev);
             }
           }
+        }
+        if (remaining.length > 0) {
+          pendingDeepLinks = remaining;
         }
       });
     },
@@ -965,13 +976,16 @@ export function App(props: AppProps) {
         if (cancelled) {
           return;
         }
-        if (pendingDeepLinks.length > 0) {
+        if (store.state.snapshotVersion === 0) {
           pendingDeepLinks.push(payload);
         } else if (payload.kind === "open_thread") {
           if (store.getThread(payload.thread_id)) {
             actions.selectThread(payload.thread_id);
-          } else {
-            pendingDeepLinks.push(payload);
+          } else if (latestSelectedThreadId) {
+            store.setThreadNotice(latestSelectedThreadId, {
+              kind: "warn",
+              text: "Deep-link thread was not found in this workspace.",
+            });
           }
         } else if (payload.kind === "prefill_compose") {
           const tid =

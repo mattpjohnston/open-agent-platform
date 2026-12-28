@@ -287,9 +287,13 @@ impl HarnessSession for FlexibleSession {
         Ok(())
     }
 
-    async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        prompt: String,
+    ) -> Result<bool, HarnessError> {
         self.steers.lock().unwrap().push(format!("steer:{prompt}"));
-        Ok(())
+        Ok(true)
     }
 
     async fn interrupt(
