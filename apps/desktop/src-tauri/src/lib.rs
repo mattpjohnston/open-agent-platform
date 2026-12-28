@@ -16,7 +16,7 @@ pub mod state;
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, Url, WindowEvent};
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 use crate::deeplink::parse_deep_link;
@@ -102,24 +102,47 @@ fn oap_notify(app: AppHandle, title: &str, body: &str) -> Result<NotificationRec
     })
 }
 
-#[allow(clippy::needless_pass_by_value)] // 2026-12-28: #[tauri::command] extracts State by value
+fn resolve_remote_host_update(url: &str) -> Result<Option<String>, String> {
+    if url.trim().is_empty() {
+        return Ok(None);
+    }
+    let validated = validate_remote_host_url(url).map_err(|err| err.to_string())?;
+    // Parse before mutating state so navigation never leaves state out of sync.
+    let _ = Url::parse(validated.as_str()).map_err(|_| "invalid remote host URL".to_owned())?;
+    Ok(Some(validated.as_str().to_owned()))
+}
+
+fn navigate_main_window(app: &AppHandle, target_url: &str) -> Result<(), String> {
+    let parsed = Url::parse(target_url).map_err(|_| "invalid navigation URL".to_owned())?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window unavailable".to_owned())?;
+    window
+        .navigate(parsed)
+        .map_err(|_| "failed to navigate main window".to_owned())
+}
+
+#[allow(clippy::needless_pass_by_value)] // 2026-12-28: #[tauri::command] extracts AppHandle and State by value
 #[tauri::command]
 fn oap_set_remote_host(
+    app: AppHandle,
     shared: State<'_, SharedState>,
-    url: Option<String>,
+    url: String,
+    navigate: Option<bool>,
 ) -> Result<Option<String>, String> {
-    let normalized = match url {
-        None => None,
-        Some(raw) if raw.trim().is_empty() => None,
-        Some(raw) => {
-            let validated = validate_remote_host_url(&raw).map_err(|err| err.to_string())?;
-            Some(validated.as_str().to_owned())
-        }
-    };
+    let normalized = resolve_remote_host_update(&url)?;
 
-    let mut guard = lock_state(&shared)?;
-    guard.remote_host.clone_from(&normalized);
-    guard.mode = resolve_runtime_mode(cfg!(mobile), guard.remote_host.is_some());
+    {
+        let mut guard = lock_state(&shared)?;
+        guard.remote_host.clone_from(&normalized);
+        guard.mode = resolve_runtime_mode(cfg!(mobile), guard.remote_host.is_some());
+    }
+
+    if navigate.unwrap_or(true)
+        && let Some(ref target) = normalized
+    {
+        navigate_main_window(&app, target)?;
+    }
     Ok(normalized)
 }
 
@@ -233,6 +256,22 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .manage(Mutex::new(initial))
+        .setup(|app| {
+            #[cfg(desktop)]
+            {
+                let target_url = app
+                    .state::<SharedState>()
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.desktop_startup_navigation_url());
+                if let Some(target) = target_url {
+                    let _ = navigate_main_window(app.handle(), &target);
+                }
+            }
+            #[cfg(mobile)]
+            let _ = app;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             oap_runtime_info,
             oap_set_attention_count,
@@ -251,72 +290,99 @@ pub fn run() {
         }
     };
 
-    app.run(|app_handle, event| {
-        let shared = app_handle.state::<SharedState>();
-        match event {
-            RunEvent::Resumed => {
-                emit_lifecycle(app_handle, shared.inner(), LifecycleState::Foreground);
-            }
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-            RunEvent::Opened { urls } => {
-                let raw: Vec<String> = urls.iter().map(ToString::to_string).collect();
-                handle_deep_links(app_handle, &raw);
-            }
-            RunEvent::WindowEvent {
-                label,
-                event: WindowEvent::CloseRequested { api, .. },
-                ..
-            } => {
-                let decision = shared
-                    .lock()
-                    .map_or(QuitGuardDecision::AllowClose, |mut guard| {
-                        let active_runs = guard.active_runs;
-                        guard.quit_guard.on_close_requested(active_runs)
-                    });
-                match decision {
-                    QuitGuardDecision::PromptUser { active_runs } => {
-                        api.prevent_close();
-                        let _ = app_handle
-                            .emit(EVENT_QUIT_GUARD, QuitGuardEventPayload { active_runs });
-                    }
-                    QuitGuardDecision::AllowClose => {
-                        #[cfg(desktop)]
-                        if let Ok(mut guard) = shared.lock() {
-                            guard.shutdown_owned_server();
-                        }
-                        let _ = label;
-                    }
-                    QuitGuardDecision::StayOpen => {
-                        api.prevent_close();
-                    }
-                }
-            }
-            RunEvent::WindowEvent {
-                event: WindowEvent::Focused(focused),
-                ..
-            } => {
-                let next = if focused {
-                    LifecycleState::Foreground
-                } else {
-                    LifecycleState::Background
-                };
-                emit_lifecycle(app_handle, shared.inner(), next);
-            }
-            RunEvent::WindowEvent {
-                label,
-                event: WindowEvent::Resized(_) | WindowEvent::Moved(_),
-                ..
-            } => {
-                update_window_geometry(app_handle, shared.inner(), &label);
-            }
-            RunEvent::Exit =>
-            {
-                #[cfg(desktop)]
-                if let Ok(mut guard) = shared.lock() {
-                    guard.shutdown_owned_server();
-                }
-            }
-            _ => {}
+    app.run(handle_run_event);
+}
+
+#[allow(clippy::needless_pass_by_value)] // 2026-12-28: matches tauri::App::run event callback signature
+fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
+    let shared = app_handle.state::<SharedState>();
+    match event {
+        RunEvent::Resumed => {
+            emit_lifecycle(app_handle, shared.inner(), LifecycleState::Foreground);
         }
-    });
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+        RunEvent::Opened { urls } => {
+            let raw: Vec<String> = urls.iter().map(ToString::to_string).collect();
+            handle_deep_links(app_handle, &raw);
+        }
+        RunEvent::WindowEvent {
+            event: WindowEvent::CloseRequested { api, .. },
+            ..
+        } => match evaluate_quit_guard(shared.inner()) {
+            QuitGuardDecision::PromptUser { active_runs } => {
+                api.prevent_close();
+                let _ = app_handle.emit(EVENT_QUIT_GUARD, QuitGuardEventPayload { active_runs });
+            }
+            QuitGuardDecision::AllowClose => shutdown_if_desktop(shared.inner()),
+            QuitGuardDecision::StayOpen => api.prevent_close(),
+        },
+        RunEvent::WindowEvent {
+            event: WindowEvent::Focused(focused),
+            ..
+        } => {
+            let next = if focused {
+                LifecycleState::Foreground
+            } else {
+                LifecycleState::Background
+            };
+            emit_lifecycle(app_handle, shared.inner(), next);
+        }
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::Resized(_) | WindowEvent::Moved(_),
+            ..
+        } => {
+            update_window_geometry(app_handle, shared.inner(), &label);
+        }
+        RunEvent::ExitRequested { api, .. } => match evaluate_quit_guard(shared.inner()) {
+            QuitGuardDecision::PromptUser { active_runs } => {
+                api.prevent_exit();
+                let _ = app_handle.emit(EVENT_QUIT_GUARD, QuitGuardEventPayload { active_runs });
+            }
+            QuitGuardDecision::AllowClose => shutdown_if_desktop(shared.inner()),
+            QuitGuardDecision::StayOpen => api.prevent_exit(),
+        },
+        RunEvent::Exit => shutdown_if_desktop(shared.inner()),
+        _ => {}
+    }
+}
+
+fn evaluate_quit_guard(shared: &SharedState) -> QuitGuardDecision {
+    shared
+        .lock()
+        .map_or(QuitGuardDecision::AllowClose, |mut guard| {
+            let active_runs = guard.active_runs;
+            guard.quit_guard.on_exit_requested(active_runs)
+        })
+}
+
+fn shutdown_if_desktop(shared: &SharedState) {
+    #[cfg(desktop)]
+    if let Ok(mut guard) = shared.lock() {
+        guard.shutdown_owned_server();
+    }
+    #[cfg(mobile)]
+    let _ = shared;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_host_update_validates_clears_and_parses_for_navigation() {
+        assert_eq!(resolve_remote_host_update(""), Ok(None));
+        assert_eq!(resolve_remote_host_update("   "), Ok(None));
+        assert_eq!(
+            resolve_remote_host_update("https://devbox.tail1234.ts.net:8443/"),
+            Ok(Some("https://devbox.tail1234.ts.net:8443".to_owned()))
+        );
+        assert_eq!(
+            resolve_remote_host_update("http://127.0.0.1:47319"),
+            Ok(Some("http://127.0.0.1:47319".to_owned()))
+        );
+        assert!(resolve_remote_host_update("javascript:alert(1)").is_err());
+        assert!(resolve_remote_host_update("https://user:pass@oap.example.com").is_err());
+        assert!(resolve_remote_host_update("http://oap.example.com:47319").is_err());
+    }
 }

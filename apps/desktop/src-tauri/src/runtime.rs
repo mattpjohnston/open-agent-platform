@@ -364,8 +364,8 @@ pub struct RedactedToken(String);
 
 #[cfg(desktop)]
 impl RedactedToken {
-    /// Exposes the raw token solely for spawning the owned loopback child process.
-    pub fn expose_for_spawn(&self) -> &str {
+    /// Exposes the raw token strictly in memory for child-process env injection and loopback bootstrap.
+    pub fn expose(&self) -> &str {
         &self.0
     }
 }
@@ -399,16 +399,26 @@ fn hex_encode_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Builds the exact argument vector passed to `oap server`.
+/// Builds the argument vector passed to `oap server` (token is supplied via `OAP_AUTH_TOKEN` env).
 #[cfg(desktop)]
-pub fn build_server_args(addr: SocketAddr, token: &str) -> [String; 5] {
-    [
-        "server".to_owned(),
-        "--listen".to_owned(),
-        addr.to_string(),
-        "--token".to_owned(),
-        token.to_owned(),
-    ]
+pub fn build_server_args(addr: SocketAddr) -> [String; 3] {
+    ["server".to_owned(), "--listen".to_owned(), addr.to_string()]
+}
+
+/// Builds the `oap server` command with `OAP_AUTH_TOKEN` injected via environment (never argv).
+#[cfg(desktop)]
+pub fn configure_server_command(
+    binary: PathBuf,
+    addr: SocketAddr,
+    token: &RedactedToken,
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.args(build_server_args(addr))
+        .env("OAP_AUTH_TOKEN", token.expose())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
 }
 
 /// Probes an already-running local `oap server` via `GET /api/v1/health` using stdlib TCP.
@@ -486,6 +496,13 @@ impl OwnedServer {
         format!("http://{}", self.addr)
     }
 
+    /// Returns the in-memory bootstrap URL carrying `#token=` for cookie exchange (`replaceState` strips it).
+    ///
+    /// Never log, persist, or expose this URL in `RuntimeInfo`.
+    pub fn bootstrap_url(&self) -> String {
+        format!("{}/#token={}", self.url(), self.token.expose())
+    }
+
     /// Terminates and reaps the child process cleanly.
     pub fn shutdown(&mut self) {
         let _ = self.child.kill();
@@ -554,13 +571,8 @@ pub fn discover_or_spawn_local_server() -> Result<DesktopServerAttach, RuntimeEr
     let port = allocate_free_loopback_port()?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let token = generate_ephemeral_token()?;
-    let args = build_server_args(addr, token.expose_for_spawn());
 
-    let mut child = Command::new(binary)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let mut child = configure_server_command(binary, addr, &token)
         .spawn()
         .map_err(|_| RuntimeError::LocalServerIo)?;
 
@@ -753,8 +765,8 @@ mod tests {
         let second = generate_ephemeral_token();
         assert!(first.is_ok() && second.is_ok());
         if let (Ok(t1), Ok(t2)) = (first, second) {
-            let s1 = t1.expose_for_spawn();
-            let s2 = t2.expose_for_spawn();
+            let s1 = t1.expose();
+            let s2 = t2.expose();
             assert_eq!(s1.len(), EPHEMERAL_TOKEN_BYTES * 2);
             assert_eq!(s2.len(), EPHEMERAL_TOKEN_BYTES * 2);
             assert!(
@@ -764,6 +776,80 @@ mod tests {
             assert!(s1.bytes().any(|b| b != b'0'));
             assert_ne!(s1, s2);
             assert_eq!(format!("{t1:?}"), "[REDACTED]");
+        }
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn configures_server_command_with_env_token_and_no_token_arg() {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 47319));
+        let token = generate_ephemeral_token();
+        assert!(token.is_ok());
+        if let Ok(tok) = token {
+            let cmd = configure_server_command(PathBuf::from("oap"), addr, &tok);
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, vec!["server", "--listen", "127.0.0.1:47319"]);
+            assert!(!args.iter().any(|a| a.contains("token")));
+
+            let env_token = cmd
+                .get_envs()
+                .find(|(k, _)| *k == "OAP_AUTH_TOKEN")
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned());
+            assert_eq!(env_token.as_deref(), Some(tok.expose()));
+        }
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn formats_bootstrap_url_without_leaking_into_runtime_info() {
+        let token = generate_ephemeral_token();
+        assert!(token.is_ok());
+        if let Ok(tok) = token {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 47320));
+            let expected = format!("http://{addr}/#token={}", tok.expose());
+            let mut state = crate::state::AppShellState::new(RuntimeMode::DesktopLocal);
+            state.local_server_url = Some(format!("http://{addr}"));
+            state.server_owned = true;
+            state.has_auth_token = true;
+
+            let info_json = serde_json::to_string(&state.snapshot());
+            assert!(info_json.is_ok());
+            if let Ok(json) = info_json {
+                assert!(!json.contains(tok.expose()));
+                assert!(json.contains("\"has_auth_token\":true"));
+            }
+
+            let formatted = format!("http://{addr}/#token={}", tok.expose());
+            assert_eq!(formatted, expected);
+            assert!(formatted.starts_with("http://127.0.0.1:47320/#token="));
+        }
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn owned_server_bootstrap_url_matches_spawned_child() {
+        let token = generate_ephemeral_token();
+        let child = Command::new("true").spawn();
+        assert!(token.is_ok() && child.is_ok());
+        if let (Ok(tok), Ok(proc_child)) = (token, child) {
+            let secret_copy = tok.expose().to_owned();
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 47321));
+            let mut owned = OwnedServer {
+                child: proc_child,
+                addr,
+                token: tok,
+            };
+            assert_eq!(owned.url(), "http://127.0.0.1:47321");
+            assert_eq!(
+                owned.bootstrap_url(),
+                format!("http://127.0.0.1:47321/#token={secret_copy}")
+            );
+            assert!(!format!("{owned:?}").contains(&secret_copy));
+            owned.shutdown();
         }
     }
 }
