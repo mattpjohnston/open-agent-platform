@@ -2590,7 +2590,7 @@ pub fn commit_local_changes(
     })
 }
 
-fn advance_head(
+pub(crate) fn advance_head(
     workspace_dir: &Path,
     message: &str,
     commit_sha: &str,
@@ -2690,7 +2690,7 @@ fn prepare_commit_index(
     Ok(lock)
 }
 
-fn ensure_commit_ready(repo_root: &Path, git_dir: &Path) -> Result<(), WorktreeError> {
+pub(crate) fn ensure_commit_ready(repo_root: &Path, git_dir: &Path) -> Result<(), WorktreeError> {
     for marker in [
         "MERGE_HEAD",
         "REBASE_HEAD",
@@ -3673,7 +3673,7 @@ fn evaluate_pr_eligibility(
     (true, None)
 }
 
-fn resolve_rev(workspace_dir: &Path, rev: &str) -> Result<String, WorktreeError> {
+pub(crate) fn resolve_rev(workspace_dir: &Path, rev: &str) -> Result<String, WorktreeError> {
     let out = git_output(workspace_dir, "rev-parse", &["--verify", rev])?;
     let trimmed = out.trim();
     if trimmed.is_empty() {
@@ -3690,7 +3690,11 @@ fn branch_exists(repo_root: &Path, branch: &str) -> Result<bool, WorktreeError> 
     Ok(status.success())
 }
 
-fn is_ancestor(repo_root: &Path, ancestor: &str, descendant: &str) -> Result<bool, WorktreeError> {
+pub(crate) fn is_ancestor(
+    repo_root: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool, WorktreeError> {
     let status = git_cmd(repo_root)?
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .status()?;
@@ -3704,7 +3708,7 @@ fn git_config_non_empty(dir: &Path, key: &str) -> bool {
         .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
 }
 
-fn apply_commit_identity_fallbacks(workspace_dir: &Path, cmd: &mut Command) {
+pub(crate) fn apply_commit_identity_fallbacks(workspace_dir: &Path, cmd: &mut Command) {
     if !git_config_non_empty(workspace_dir, "user.name") {
         cmd.args(["-c", "user.name=OAP Operator"]);
     }
@@ -3713,7 +3717,7 @@ fn apply_commit_identity_fallbacks(workspace_dir: &Path, cmd: &mut Command) {
     }
 }
 
-fn ensure_git_repo_root(dir: &Path) -> Result<PathBuf, WorktreeError> {
+pub(crate) fn ensure_git_repo_root(dir: &Path) -> Result<PathBuf, WorktreeError> {
     match probe_git_repo_internal(dir)? {
         Some(root) => Ok(root),
         None => Err(WorktreeError::NotGitRepository),
@@ -3908,7 +3912,7 @@ fn is_disallowed_repo_config_key(key: &str) -> bool {
 }
 
 /// Centralized host Git command builder guarded by [`reject_repo_local_exec_config`].
-fn git_cmd(dir: &Path) -> Result<Command, WorktreeError> {
+pub(crate) fn git_cmd(dir: &Path) -> Result<Command, WorktreeError> {
     reject_repo_local_exec_config(dir)?;
     Ok(git_base_cmd(dir))
 }
@@ -3964,7 +3968,7 @@ fn git_output_bytes_os(
     Ok(out.stdout)
 }
 
-fn git_output_bytes(
+pub(crate) fn git_output_bytes(
     dir: &Path,
     subcommand: &'static str,
     args: &[&str],
@@ -3978,7 +3982,7 @@ fn git_output_bytes(
     Ok(out.stdout)
 }
 
-fn git_output(
+pub(crate) fn git_output(
     dir: &Path,
     subcommand: &'static str,
     args: &[&str],
@@ -4114,7 +4118,7 @@ fn bytes_to_os_string(bytes: &[u8]) -> std::ffi::OsString {
     }
 }
 
-fn bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
+pub(crate) fn bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
     PathBuf::from(bytes_to_os_string(bytes))
 }
 
@@ -4561,7 +4565,7 @@ fn git_run(dir: &Path, label: &'static str, args: &[&str]) -> Result<(), Worktre
     Ok(())
 }
 
-fn git_failed(command: &'static str, stderr: &[u8]) -> WorktreeError {
+pub(crate) fn git_failed(command: &'static str, stderr: &[u8]) -> WorktreeError {
     let raw = String::from_utf8_lossy(stderr);
     let summary = raw
         .lines()

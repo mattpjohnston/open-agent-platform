@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod git;
+pub mod restack;
 pub mod runtime;
 
 pub use error::WorktreeError;
@@ -14,6 +15,9 @@ pub use git::{
     restore_checkpoint_preserving_ignored, rollback_worktree, scan_commit_ref_bytes,
     scan_outgoing_push_bytes, scan_workspace_candidate_bytes, validate_commit_sha,
     validate_ref_name, validate_relative_path, validate_remote_name, verify_worktree_backlink,
+};
+pub use restack::{
+    RestackGroup, RestackOptions, RestackResult, restack_commits, verify_restack_tree_equal,
 };
 pub use runtime::{
     GitWorktreeRuntime, LocalDirRuntime, WorkspaceHandle, WorkspaceRuntime, WorkspaceSpec,

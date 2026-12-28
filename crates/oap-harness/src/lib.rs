@@ -5,6 +5,7 @@ pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod framing;
+pub mod import;
 pub mod mock;
 pub mod pi;
 pub mod registry;
@@ -26,6 +27,12 @@ pub use codex::{
     encode_codex_turn_start, encode_codex_turn_steer, parse_codex_line,
 };
 pub use framing::{DEFAULT_MAX_LINE_BYTES, FramingError, LfLineReader, split_lf_lines};
+pub use import::{
+    DEFAULT_HANDOFF_TOKEN_BUDGET, EditableHandoffDraft, ForeignSessionFormat, HandoffPrompt,
+    HandoffRequest, ImportError, ImportedMessage, ImportedThread, MAX_HANDOFF_DRAFT_BYTES,
+    MAX_IMPORTED_FILES, build_handoff_synthesis_prompt, detect_foreign_session_format,
+    import_claude_session, import_codex_session, import_foreign_session, import_pi_session,
+};
 pub use mock::{MockHarness, MockHarnessConfig};
 pub use pi::{
     PiHarness, encode_pi_abort, encode_pi_follow_up, encode_pi_prompt, encode_pi_steer,
