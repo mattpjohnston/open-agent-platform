@@ -12,8 +12,9 @@ if [[ -n "${mcp_files}" ]]; then
   exit 1
 fi
 
-echo "[2/7] Running names-guard..."
+echo "[2/7] Running names-guard and review-test-names check..."
 python3 scripts/names-guard
+python3 scripts/check_review_test_names.py --root . --baseline scripts/review-test-names.baseline
 
 echo "[3/7] Checking gofmt formatting..."
 unformatted="$(gofmt -l .)"

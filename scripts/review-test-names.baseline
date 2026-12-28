@@ -1,0 +1,32 @@
+# Shrink-only baseline of pre-existing review-process test names on main.
+# Format: <rel-posix-path>::<file|test>::<identifier>
+# Delete entries as tests are renamed; stale entries fail CI until removed.
+# Do not add new entries.
+internal/control/sessions_review_fixes_test.go::file::sessions_review_fixes_test.go
+internal/control/sessions_review_fixes_test.go::test::TestFinding1HostileGitConfigNeverExecutesOnDiffOrRestack
+internal/control/sessions_review_fixes_test.go::test::TestFinding2RestackProtectsPrimaryCheckoutRunAndPushedHistory
+internal/control/sessions_review_fixes_test.go::test::TestFinding3RunCancelAndCrossProcessSQLiteEmitGlobalSSE
+internal/control/sessions_review_fixes_test.go::test::TestFinding5CraftInterrupt409WhenIdleAnd202WhenLive
+internal/control/sessions_review_fixes_test.go::test::TestFinding7ListSessionsAvoidsFullEventScanAndCoalescesSSE
+internal/control/sessions_review_fixes_test.go::test::TestFinding8IdleCraftReportsZeroWorkingOnStreamWhileLiveEngineReportsOne
+internal/control/sessions_review_fixes_test.go::test::TestFinding9SystemShutdownEnforcesAuthRoleLoopbackOptInAndGracefulExit
+internal/control/sessions_review_fixes_test.go::test::TestRound2Finding1HardenedGitConfigAndWorktreeChecks
+internal/control/sessions_review_fixes_test.go::test::TestRound2Finding5RestackFailsClosedOnRemotesGuardError
+internal/control/sessions_review_fixes_test.go::test::TestRound2Finding6SystemShutdownWaitsForFullDrainBeforeStartReturns
+internal/control/sse_hub_test.go::test::TestRound2Finding8ReleaseDispatchedLeasePublishesSSE
+internal/control/sse_hub_test.go::test::TestRound2Finding8SSECoalescerStopWaitsForInFlightFlush
+internal/craft/session_control_test.go::test::TestFinding4PlanModeDeniesMutationsAndPermitsReadOnlyInspection
+internal/craft/session_control_test.go::test::TestFinding4ResumeAppliesControlMetaConfig
+internal/craft/session_control_test.go::test::TestFinding5ActiveCraftEngineConsumesInterruptAndAcknowledges
+internal/craft/session_control_test.go::test::TestRound2Finding2PlanModeReadOnlyPersistenceAndAntiSpoof
+internal/craft/session_control_test.go::test::TestRound2Finding3PlanModeShellCommandHardening
+internal/craft/session_control_test.go::test::TestRound2Finding4InterruptCancelsOfflineVerifyHooksAndReview
+internal/nativeagent/m10_1_v2_test.go::test::TestRound1ProviderContextHarnessRegressions
+internal/proxy/execd_test.go::test::TestExecAgentRound1SecurityAndHashlineRegressions
+internal/scm/recovery_test.go::test::TestLoop3PublishRecordsDirImplicitRetryCancelledPacingAndSymlinkIntent
+web/tests/cockpit_review_fixes.test.tsx::file::cockpit_review_fixes.test.tsx
+web/tests/cockpit_review_fixes.test.tsx::test::Adversarial review fixes (Findings #3, #6, #10)
+web/tests/cockpit_review_fixes.test.tsx::test::Finding #10: prefills New Session repo from oap://open?dir=/repo/foo even when queued before auth completes
+web/tests/cockpit_review_fixes.test.tsx::test::Finding #3: server.connected SSE handshake refreshes BOTH session list and active session detail/diff
+web/tests/cockpit_review_fixes.test.tsx::test::Finding #6: ignores repeat & document.body digit keys, approves only when approval container is focused, and restores composer focus after send
+web/tests/cockpit_review_fixes.test.tsx::test::Round 2 Finding #7: defers cold-start oap://needs-approval until listSessions resolves without flashing empty notice
