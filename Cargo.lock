@@ -1846,6 +1846,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oap-tools"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "data-encoding",
+ "oap-guidance",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
 name = "oap-tui"
 version = "2.0.0-alpha.1"
 dependencies = [

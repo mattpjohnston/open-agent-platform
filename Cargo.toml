@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/oap-domain",
     "crates/oap-guidance",
+    "crates/oap-tools",
     "crates/oap-protocol",
     "crates/oap-store",
     "crates/oap-pair",
@@ -56,6 +57,7 @@ oap-protocol = { path = "crates/oap-protocol" }
 oap-pty = { path = "crates/oap-pty" }
 oap-server = { path = "crates/oap-server" }
 oap-store = { path = "crates/oap-store" }
+oap-tools = { path = "crates/oap-tools" }
 oap-tui = { path = "crates/oap-tui" }
 oap-worktree = { path = "crates/oap-worktree" }
 crossterm = { version = "0.29", features = ["event-stream"] }
