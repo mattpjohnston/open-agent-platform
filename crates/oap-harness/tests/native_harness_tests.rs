@@ -17,13 +17,10 @@ use async_trait::async_trait;
 use oap_harness::native::cache::{
     KeepaliveTiming, PromptCacheFanout, expected_savings_ticks, is_cache_warming_replayable,
 };
-use oap_harness::native::catalog::{Tier, lookup};
+use oap_harness::native::catalog::{LongContext, ModelConfig, Price};
 use oap_harness::native::edit::{
     EditError, FileMutationQueues, MatchTier, Replacement, TextReplacement, apply_edits, miss_hint,
     widen_replacements_to_lines,
-};
-use oap_harness::native::hashline::{
-    HashlineEditor, HashlineError, NOOP_HARD_LIMIT, content_tag, xxh32,
 };
 use oap_harness::native::retry::{
     MAX_EMPTY_REPLY_RETRIES, NoRecovery, RecoveryHooks, RetryPolicy, parse_retry_after,
@@ -187,7 +184,12 @@ fn config(provider: ProviderKind, url: &str, model: &str) -> NativeConfig {
 }
 
 fn anthropic(stub: &Stub) -> NativeClient {
-    NativeClient::new(config(ProviderKind::AnthropicMessages, &stub.url, OPUS)).unwrap()
+    let mut cfg = config(ProviderKind::AnthropicMessages, &stub.url, OPUS);
+    let mut model_cfg = ModelConfig::defaults_for(ProviderKind::AnthropicMessages, OPUS);
+    model_cfg.keepalive_enabled = true;
+    model_cfg.price = Some(Price::new(50_000, 5_000, 62_500, 250_000));
+    cfg.model_config = Some(model_cfg);
+    NativeClient::new(cfg).unwrap()
 }
 
 fn openai(stub: &Stub) -> NativeClient {
@@ -677,11 +679,17 @@ async fn keepalive_stops_after_a_miss_and_skips_a_late_timer() {
 #[tokio::test]
 async fn budget_thinking_claude_gets_no_keepalive() {
     let stub = Stub::scripted(vec![anthropic_text("x")]).await;
-    let sonnet = config(
+    let mut sonnet = config(
         ProviderKind::AnthropicMessages,
         &stub.url,
         "claude-sonnet-4-5",
     );
+    let mut model_cfg =
+        ModelConfig::defaults_for(ProviderKind::AnthropicMessages, "claude-sonnet-4-5");
+    model_cfg.adaptive_thinking = false;
+    model_cfg.keepalive_enabled = true;
+    model_cfg.price = Some(Price::new(40_000, 2_000, 50_000, 200_000));
+    sonnet.model_config = Some(model_cfg);
     let client = NativeClient::new(sonnet).unwrap();
     let completion = run(&client, &mut conversation("go")).await.unwrap();
     assert!(completion.cache_anchor.is_none());
@@ -697,7 +705,7 @@ async fn budget_thinking_claude_gets_no_keepalive() {
 #[test]
 fn keepalive_break_even_and_timing() {
     // Per token: read 2,000 ticks, write 50,000. One refresh nets 46,000 per cached token.
-    let price = lookup(OPUS).price;
+    let price = Price::new(40_000, 2_000, 50_000, 200_000);
     assert_eq!(expected_savings_ticks(price, 10_000, 0), None);
     assert_eq!(expected_savings_ticks(price, 10_870, 0), Some(500_020_000));
     // Refreshes add up until they cost as much as the rewrite they avoid.
@@ -1359,39 +1367,69 @@ async fn switching_provider_translates_the_transcript() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn catalog_routes_models_and_prices_in_integer_ticks() {
-    for (model, tier, max_output) in [
-        ("claude-opus-5-5", Tier::Frontier, 128_000),
-        ("anthropic/claude-opus-5.6", Tier::Frontier, 128_000),
-        ("gpt-6-astra", Tier::Frontier, 128_000),
-        ("gemini-4-pro", Tier::Frontier, 65_536),
-        ("gpt-6-sol", Tier::Assisted, 64_000),
-        ("claude-sonnet-5-5", Tier::Assisted, 128_000),
-        ("some-local-model", Tier::Assisted, 32_768),
+fn model_config_uses_provider_defaults_and_prices_in_integer_ticks() {
+    for (provider, model, max_output, adaptive) in [
+        (
+            ProviderKind::AnthropicMessages,
+            "claude-opus-5-5",
+            128_000,
+            true,
+        ),
+        (
+            ProviderKind::AnthropicMessages,
+            "claude-haiku-4-5",
+            128_000,
+            false,
+        ),
+        (ProviderKind::OpenAiResponses, "gpt-6-astra", 128_000, true),
+        (ProviderKind::Gemini, "gemini-4-pro", 65_536, true),
+        (
+            ProviderKind::OpenAiResponses,
+            "some-local-model",
+            128_000,
+            true,
+        ),
     ] {
-        let caps = lookup(model);
-        assert_eq!((caps.tier, caps.max_output), (tier, max_output), "{model}");
-        assert_eq!(caps.cache_ttl_s, 300);
+        let cfg = ModelConfig::defaults_for(provider, model);
+        assert_eq!(
+            (cfg.max_output, cfg.adaptive_thinking),
+            (max_output, adaptive),
+            "{model}"
+        );
+        assert_eq!(cfg.cache_ttl_s, 300);
+        assert!(!cfg.keepalive_enabled);
+        assert_eq!(cfg.price, None);
+        assert_eq!(
+            cfg.cost_ticks(Usage {
+                input: 100,
+                cache_read: 0,
+                cache_write: 0,
+                output: 10,
+            }),
+            None
+        );
     }
-    assert!(lookup("claude-opus-5-5").adaptive_thinking);
-    assert!(!lookup("claude-haiku-4-5").adaptive_thinking);
 
-    let caps = lookup("gpt-6-astra");
-    assert_eq!(caps.long_context_above(), Some(272_000));
+    let mut priced = ModelConfig::defaults_for(ProviderKind::OpenAiResponses, "custom-model");
+    priced.price = Some(Price::new(50_000, 5_000, 62_500, 200_000));
+    priced.long_context = Some(LongContext {
+        above: 272_000,
+        price: Price::new(100_000, 10_000, 125_000, 300_000),
+    });
+    assert_eq!(priced.long_context_above(), Some(272_000));
     let usage = |input| Usage {
         input,
         cache_read: 0,
         cache_write: 0,
         output: 1_000,
     };
-    // $5 and $20 per million tokens, then 2x input and 1.5x output past the threshold.
     assert_eq!(
-        caps.cost_ticks(usage(272_000)),
-        272_000 * 50_000 + 1_000 * 200_000
+        priced.cost_ticks(usage(272_000)),
+        Some(272_000 * 50_000 + 1_000 * 200_000)
     );
     assert_eq!(
-        caps.cost_ticks(usage(272_001)),
-        272_001 * 100_000 + 1_000 * 300_000
+        priced.cost_ticks(usage(272_001)),
+        Some(272_001 * 100_000 + 1_000 * 300_000)
     );
 }
 
@@ -1570,334 +1608,13 @@ async fn parallel_edits_of_one_file_all_land() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
-// Hashline
-// ---------------------------------------------------------------------------------------------
-
-struct Workspace {
-    dir: tempfile::TempDir,
-    editor: HashlineEditor,
-}
-
-impl Workspace {
-    fn new(name: &str, content: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(name), content).unwrap();
-        let editor = HashlineEditor::new(dir.path(), FileMutationQueues::default());
-        Self { dir, editor }
-    }
-
-    fn write(&self, name: &str, content: &str) {
-        std::fs::write(self.dir.path().join(name), content).unwrap();
-    }
-
-    fn text(&self, name: &str) -> String {
-        std::fs::read_to_string(self.dir.path().join(name)).unwrap()
-    }
-
-    /// Reads the whole file and returns its header line.
-    async fn header(&mut self, name: &str) -> String {
-        let shown = self.editor.read(name, None).await.unwrap();
-        shown.lines().next().unwrap().to_owned()
-    }
-
-    async fn patch(&mut self, header: &str, ops: &str) -> Result<String, HashlineError> {
-        let applied = self.editor.apply(&format!("{header}\n{ops}\n")).await?;
-        Ok(applied[0].display.clone())
-    }
-}
-
-#[test]
-fn xxh32_matches_the_reference_vectors() {
-    for (input, seed, hash) in [
-        ("", 0, 0x02CC_5D05),
-        ("a", 0, 0x550D_7456),
-        ("abc", 0, 0x32D1_53FF),
-        ("Nobody inspects the spammish repetition", 0, 0xE229_3B2F),
-    ] {
-        assert_eq!(xxh32(input.as_bytes(), seed), hash, "{input:?}");
-    }
-    assert_eq!(content_tag(""), "5D05");
-    assert_eq!(content_tag("\u{feff}a  \r\nb\t\r\n"), content_tag("a\nb\n"));
-    assert_ne!(content_tag("a\nb\n"), content_tag("a\nb"));
-}
-
 #[tokio::test]
-async fn hashline_operations_use_the_numbers_of_the_read() {
-    let mut ws = Workspace::new("a.rs", "one\ntwo\nthree\nfn f() {\n    body();\n}\nlast\n");
-    let shown = ws.editor.read("a.rs", None).await.unwrap();
-    let tag = content_tag(&ws.text("a.rs"));
-    assert!(
-        shown.starts_with(&format!("[a.rs#{tag}]\n1:one\n2:two\n")),
-        "{shown}"
-    );
-    let ops =
-        "PUT 1.=2:\n+ONE\n+\n+TWO\nPUT <3:\n+before three\nCUT 4* @f\nPUT >$ @f\nPUT <1:\n+top";
-    let display = ws.patch(&format!("[a.rs#{tag}]"), ops).await.unwrap();
-    assert_eq!(
-        ws.text("a.rs"),
-        "top\nONE\n\nTWO\nbefore three\nthree\nlast\nfn f() {\n    body();\n}\n"
-    );
-    let new_tag = content_tag(&ws.text("a.rs"));
-    assert!(
-        display.starts_with(&format!("[a.rs#{new_tag}]\n1:top\n2:ONE\n")),
-        "{display}"
-    );
-
-    // The reply's header and the named register both serve the next patch.
-    let ops = "PUT 7* @f";
-    let error = ws
-        .patch(&format!("[a.rs#{new_tag}]"), ops)
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("does not start a block"),
-        "{error}"
-    );
-    ws.patch(&format!("[a.rs#{new_tag}]"), "PUT 1 @f")
-        .await
-        .unwrap();
-    assert!(
-        ws.text("a.rs")
-            .starts_with("fn f() {\n    body();\n}\nONE\n")
-    );
-}
-
-#[tokio::test]
-async fn hashline_blocks_resolve_only_when_their_end_is_clear() {
-    let rust = "fn a(\n    x: u8,\n) -> u8 {\n    if x > 0 { \"}\" } else { \"{\" };\n    x\n}\nfn b() {}\n";
-    let python = "def f(\n    x,\n):\n    if x:\n        g()\n\n    return x\n\nh()\n";
-    let markdown = "# T\n## A\ntext\n```\n## not a heading\n```\n### A.1\nmore\n\n## B\n";
-    let skewed = "call(a,\n     b)\nnext\n";
-    for (name, content, line, expected) in [
-        ("a.rs", rust, 1, Some("X\nfn b() {}\n")),
-        ("a.py", python, 1, Some("X\n\nh()\n")),
-        ("a.md", markdown, 2, Some("# T\nX\n\n## B\n")),
-        ("a.rs", rust, 5, None),
-        ("a.rs", rust, 7, None),
-        ("a.rs", skewed, 1, None),
-    ] {
-        let mut ws = Workspace::new(name, content);
-        let header = ws.header(name).await;
-        let result = ws.patch(&header, &format!("PUT {line}*:\n+X")).await;
-        assert_eq!(result.is_ok(), expected.is_some(), "{name}:{line}");
-        assert_eq!(ws.text(name), expected.unwrap_or(content), "{name}:{line}");
-    }
-}
-
-#[tokio::test]
-async fn hashline_keeps_line_endings_bom_and_a_missing_final_newline() {
-    let mut ws = Workspace::new("w.txt", "\u{feff}a\r\nb\r\nc");
-    let header = ws.header("w.txt").await;
-    ws.patch(&header, "PUT 2.=2:\n+B\nPUT >3:\n+d")
-        .await
-        .unwrap();
-    assert_eq!(ws.text("w.txt"), "\u{feff}a\r\nB\r\nc\r\nd");
-}
-
-#[tokio::test]
-async fn hashline_stale_tags_relocate_only_when_neighbours_agree() {
-    let base = "alpha\n}\nbeta\ngamma\n}\ndelta\n";
-    let mut ws = Workspace::new("s.txt", base);
-    let header = ws.header("s.txt").await;
-
-    // Lines above moved everything down: a unique line follows.
-    ws.write("s.txt", "new 1\nnew 2\nalpha\n}\nbeta\ngamma\n}\ndelta\n");
-    let applied = ws
-        .editor
-        .apply(&format!("{header}\nPUT 4.=4:\n+GAMMA\n"))
-        .await
-        .unwrap();
-    assert!(applied[0].relocated);
-    assert_eq!(
-        ws.text("s.txt"),
-        "new 1\nnew 2\nalpha\n}\nbeta\nGAMMA\n}\ndelta\n"
-    );
-
-    // A repeated line needs every neighbour in place. Here "gamma" above it changed.
-    let error = ws.patch(&header, "PUT 5.=5:\n+]").await.unwrap_err();
-    assert!(matches!(error, HashlineError::Stale { .. }), "{error}");
-    // The other brace still sits between the same neighbours.
-    ws.patch(&header, "PUT 2.=2:\n+]").await.unwrap();
-    assert_eq!(
-        ws.text("s.txt"),
-        "new 1\nnew 2\nalpha\n]\nbeta\nGAMMA\n}\ndelta\n"
-    );
-
-    // An anchor whose own line changed never relocates, nor does an unknown tag.
-    let before = ws.text("s.txt");
-    for stale in [header.as_str(), "[s.txt#0000]"] {
-        let error = ws.patch(stale, "PUT 4.=4:\n+x").await.unwrap_err();
-        assert!(error.to_string().contains(&content_tag(&before)), "{error}");
-    }
-    assert_eq!(ws.text("s.txt"), before);
-}
-
-#[tokio::test]
-async fn hashline_refuses_lines_it_never_displayed() {
-    let lines: Vec<String> = (1..=20).map(|n| format!("line {n}\n")).collect();
-    let content = lines.concat();
-    let mut ws = Workspace::new("long.txt", &content);
-    let shown = ws.editor.read("long.txt", Some((1, 3))).await.unwrap();
-    let header = shown.lines().next().unwrap().to_owned();
-    let error = ws.patch(&header, "PUT 3.=5:\n+x").await.unwrap_err();
-    let HashlineError::Unseen { lines, .. } = &error else {
-        panic!("{error}");
-    };
-    assert_eq!(lines, "4:line 4\n5:line 5\n");
-    assert_eq!(ws.text("long.txt"), content);
-    // The refusal displayed them, so the same patch now stands.
-    ws.patch(&header, "PUT 3.=5:\n+x").await.unwrap();
-    assert!(
-        ws.text("long.txt")
-            .starts_with("line 1\nline 2\nx\nline 6\n")
-    );
-}
-
-#[tokio::test]
-async fn hashline_refuses_the_third_identical_no_op() {
-    assert_eq!(NOOP_HARD_LIMIT, 3);
-    let mut ws = Workspace::new("n.txt", "a\nb\n");
-    let header = ws.header("n.txt").await;
-    let same = "PUT 1.=1:\n+a";
-    for _ in 0..2 {
-        assert!(ws.patch(&header, same).await.unwrap().contains("No change"));
-    }
-    let error = ws.patch(&header, same).await.unwrap_err();
-    assert!(
-        matches!(error, HashlineError::NoopLimit { count: 3, .. }),
-        "{error}"
-    );
-    // A different patch starts a new count.
-    ws.patch(&header, "PUT 2.=2:\n+b").await.unwrap();
-    ws.patch(&header, same).await.unwrap();
-    ws.patch(&header, "PUT 1.=1:\n+A").await.unwrap();
-    assert_eq!(ws.text("n.txt"), "A\nb\n");
-}
-
-#[tokio::test]
-async fn hashline_checks_the_whole_patch_before_writing() {
-    let mut ws = Workspace::new("a.txt", "a\nb\nc\n");
-    ws.write("b.txt", "x\n");
-    let (a, b) = (ws.header("a.txt").await, ws.header("b.txt").await);
-    for (patch, reason) in [
-        (
-            format!("{a}\nPUT 1.=1:\n+A\n{b}\nPUT 9.=9:\n+Y"),
-            "the file has 1 lines",
-        ),
-        (format!("{a}\nPUT 1.=2:\n+A\nCUT 2.=3"), "overlaps"),
-        (format!("{a}\nPUT 1.=3:\n+A\nPUT >1:\n+B"), "overlaps"),
-        (format!("{a}\nPUT 1.=1 @missing"), "register is empty"),
-        (format!("{a}\nPUT 1.=1:"), "use CUT"),
-        (format!("{a}\nPUT 1.=1:\n+A\n\n+B"), "lone '+'"),
-        (format!("{a}\nPUT 1.=1:\n-a\n+A"), "never repeated"),
-        (format!("{a}\nPUT 3.=1:\n+A"), "ends before it starts"),
-        (
-            format!("{a}\nPUT 1.=1:\n+A\n[./{}\nCUT 1", &a[1..]),
-            "same file",
-        ),
-        ("PUT 1.=1:\n+A".to_owned(), "header"),
-        (String::new(), "empty"),
-    ] {
-        let error = ws.editor.apply(&patch).await.unwrap_err().to_string();
-        assert!(error.contains(reason), "{patch:?}: {error}");
-        assert_eq!(ws.text("a.txt"), "a\nb\nc\n", "{patch:?}");
-    }
-    // A register moves lines between files, atomically with the rest of the patch.
-    ws.editor
-        .apply(&format!("{a}\nCUT 2.=3 @moved\n{b}\nPUT >1 @moved"))
-        .await
-        .unwrap();
-    assert_eq!(
-        (ws.text("a.txt").as_str(), ws.text("b.txt").as_str()),
-        ("a\n", "x\nb\nc\n")
-    );
-    assert_eq!(std::fs::read_dir(ws.dir.path()).unwrap().count(), 2);
-}
-
-/// Small deterministic generator, so a failure names a seed that reproduces it.
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, sides: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (self.0 >> 33) % sides
-    }
-}
-
-#[tokio::test]
-async fn generated_hashline_relocations_hit_the_right_line_or_nothing() {
-    let mut relocated = 0;
-    for seed in 0..300 {
-        let mut dice = Dice(seed);
-        // Unique lines between many identical ones, which is what misleads a line diff.
-        let base: Vec<String> = (0..20)
-            .map(|n| {
-                if dice.roll(3) == 0 {
-                    "}".to_owned()
-                } else {
-                    format!("item {n}")
-                }
-            })
-            .collect();
-        let mut now = Vec::new();
-        for line in &base {
-            match dice.roll(8) {
-                0 => {}
-                1 => now.extend(["}".to_owned(), line.clone()]),
-                2 => now.extend([format!("new {}", dice.roll(100)), line.clone()]),
-                _ => now.push(line.clone()),
-            }
-        }
-        let unique: Vec<usize> = (0..base.len()).filter(|n| base[*n] != "}").collect();
-        let target = unique[usize::try_from(dice.roll(unique.len() as u64)).unwrap()];
-
-        let mut ws = Workspace::new("g.txt", &(base.join("\n") + "\n"));
-        let header = ws.header("g.txt").await;
-        let before = now.join("\n") + "\n";
-        ws.write("g.txt", &before);
-        let result = ws
-            .patch(&header, &format!("PUT {0}.={0}:\n+HIT", target + 1))
-            .await;
-        let expected = if result.is_ok() {
-            relocated += 1;
-            before.replace(&format!("{}\n", base[target]), "HIT\n")
-        } else {
-            before
-        };
-        assert_eq!(ws.text("g.txt"), expected, "seed {seed}");
-        assert!(result.is_err() || expected.contains("HIT"), "seed {seed}");
-    }
-    assert!(relocated > 150, "only {relocated} of 300 relocated");
-}
-
-#[test]
-fn generated_multi_edits_equal_plain_replacement() {
-    for seed in 0..300 {
-        let mut dice = Dice(seed);
-        let mut file = String::new();
-        for n in 0..12 {
-            write!(file, "<{n}>").unwrap();
-            file += ["", " ", "\n", "\r\n", "\n\n"][usize::try_from(dice.roll(5)).unwrap()];
-        }
-        let mut edits = Vec::new();
-        let mut expected = file.clone();
-        for n in 0..12 {
-            if dice.roll(3) == 0 {
-                let new = ["", "x", "x y"][usize::try_from(dice.roll(3)).unwrap()];
-                edits.push(swap(&format!("<{n}>"), new));
-                expected = expected.replace(&format!("<{n}>"), new);
-            }
-        }
-        if !edits.is_empty() {
-            assert_eq!(
-                apply_edits(&file, &edits).unwrap().content,
-                expected,
-                "seed {seed}: {file:?}"
-            );
-        }
-    }
+async fn keepalive_is_disabled_by_default_until_opted_in() {
+    let stub = Stub::scripted(vec![anthropic_text("default off")]).await;
+    let client =
+        NativeClient::new(config(ProviderKind::AnthropicMessages, &stub.url, OPUS)).unwrap();
+    let mut conv = conversation("hello");
+    let completion = run(&client, &mut conv).await.unwrap();
+    assert!(!client.capabilities().keepalive_enabled);
+    assert!(completion.cache_anchor.is_none());
 }

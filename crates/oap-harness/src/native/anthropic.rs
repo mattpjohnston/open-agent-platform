@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::catalog::ModelCapabilities;
+use super::catalog::ModelConfig;
 use super::types::{
     AssistantTurn, Conversation, DecodedTurn, Effort, EventSink, Message, Progress, ProviderError,
     ProviderKind, StopReason, StreamEvent, ToolCall, ToolInput, TruncatedToolCall, TurnDecoder,
@@ -23,7 +23,7 @@ const MAX_BREAKPOINTS: usize = 4;
 /// sibling sessions can share it.
 pub(super) fn build_request(
     model: &str,
-    caps: &ModelCapabilities,
+    caps: &ModelConfig,
     effort: Effort,
     conversation: &Conversation,
 ) -> Value {
@@ -82,7 +82,7 @@ fn ephemeral() -> Value {
     json!({ "type": "ephemeral" })
 }
 
-fn set_thinking(body: &mut Value, caps: &ModelCapabilities, effort: Effort) {
+fn set_thinking(body: &mut Value, caps: &ModelConfig, effort: Effort) {
     if caps.adaptive_thinking {
         if effort == Effort::Off && !caps.thinking_always_on {
             body["thinking"] = json!({ "type": "disabled" });

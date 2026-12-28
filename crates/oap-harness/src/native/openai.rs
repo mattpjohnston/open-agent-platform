@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use super::catalog::ModelCapabilities;
+use super::catalog::ModelConfig;
 use super::types::{
     AssistantTurn, Conversation, DecodedTurn, Effort, EventSink, Message, Progress, ProviderError,
     ProviderKind, StopReason, StreamEvent, ToolCall, ToolInput, TruncatedToolCall, TurnDecoder,
@@ -14,7 +14,7 @@ use super::types::{
 /// Builds a stateless `/v1/responses` request.
 pub(super) fn build_request(
     model: &str,
-    caps: &ModelCapabilities,
+    caps: &ModelConfig,
     effort: Effort,
     conversation: &Conversation,
 ) -> Value {

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::catalog::{ModelCapabilities, Price, TICKS_PER_USD};
+use super::catalog::{ModelConfig, Price, TICKS_PER_USD};
 use super::types::{Conversation, ProviderKind, Usage};
 use super::{NativeClient, anthropic};
 
@@ -67,11 +67,13 @@ impl CacheAnchor {
     ) -> Option<Self> {
         let cached_tokens = usage.cache_read.saturating_add(usage.cache_write);
         if client.config.provider != ProviderKind::AnthropicMessages
+            || !client.caps.keepalive_enabled
             || cached_tokens == 0
             || !is_cache_warming_replayable(&body)
         {
             return None;
         }
+        let price = client.caps.price_for(usage.prompt_tokens())?;
         // Everything else stays identical, or the refresh would miss the entry it means to extend.
         body["max_tokens"] = json!(0);
         body["stream"] = json!(false);
@@ -79,7 +81,7 @@ impl CacheAnchor {
             refresh_body: body,
             touched_at,
             cached_tokens,
-            price: client.caps.price_for(usage.prompt_tokens()),
+            price,
             timing: KeepaliveTiming::for_ttl(Duration::from_secs(client.caps.cache_ttl_s))?,
         })
     }
@@ -221,7 +223,7 @@ impl PromptCacheFanout {
     pub(super) async fn enter(
         self: &Arc<Self>,
         prefix: String,
-        caps: &ModelCapabilities,
+        caps: &ModelConfig,
     ) -> Option<WarmLease> {
         loop {
             let mut warming = {

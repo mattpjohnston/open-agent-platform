@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
-use super::catalog::ModelCapabilities;
+use super::catalog::ModelConfig;
 use super::types::{
     AssistantTurn, Conversation, DecodedTurn, Effort, EventSink, Message, Progress, ProviderError,
     ProviderKind, StopReason, StreamEvent, ToolCall, ToolInput, TruncatedToolCall, TurnDecoder,
@@ -17,7 +17,7 @@ const LOCAL_CALL_PREFIX: &str = "oap-gemini-";
 /// Builds a `streamGenerateContent` request.
 pub(super) fn build_request(
     model: &str,
-    caps: &ModelCapabilities,
+    caps: &ModelConfig,
     effort: Effort,
     conversation: &Conversation,
 ) -> Value {
@@ -80,7 +80,7 @@ pub(super) fn build_request(
 }
 
 /// Gemini 2.x takes a token budget; later families take a level and reject budgets of zero.
-fn thinking_config(model: &str, caps: &ModelCapabilities, effort: Effort) -> Option<Value> {
+fn thinking_config(model: &str, caps: &ModelConfig, effort: Effort) -> Option<Value> {
     if !caps.adaptive_thinking {
         return None;
     }

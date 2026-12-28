@@ -1,10 +1,10 @@
-//! Native reference harness core: provider wire engines, prompt-cache economics, stream recovery
-//! and the assisted edit toolkit. It performs one model turn at a time and runs no tools itself.
+//! Native reference harness core: provider wire engines, opt-in prompt-cache economics,
+//! stream recovery, and the fuzzy file-edit helper. It performs one model turn at a time and runs
+//! no tools itself.
 
 pub mod cache;
 pub mod catalog;
 pub mod edit;
-pub mod hashline;
 pub mod retry;
 pub mod sse;
 pub mod stall_watch;
@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use cache::PromptCacheFanout;
-use catalog::ModelCapabilities;
+use catalog::ModelConfig;
 use http::{Endpoint, Response};
 use retry::{ErrorInfo, RecoveryHooks, RetryPolicy, classify_status, parse_retry_after};
 use sse::SseDecoder;
@@ -60,10 +60,12 @@ pub struct NativeConfig {
     pub stall_timeout: Duration,
     /// Retry limits.
     pub retry: RetryPolicy,
+    /// Optional explicit model config override (`None` uses conservative provider defaults).
+    pub model_config: Option<ModelConfig>,
 }
 
 impl NativeConfig {
-    /// Configuration with default effort, stall limit and retry policy.
+    /// Configuration with default effort, stall limit, retry policy, and provider defaults.
     pub fn new(
         provider: ProviderKind,
         base_url: impl Into<String>,
@@ -78,7 +80,15 @@ impl NativeConfig {
             effort: Effort::High,
             stall_timeout: DEFAULT_STALL_TIMEOUT,
             retry: RetryPolicy::default(),
+            model_config: None,
         }
+    }
+
+    /// Overrides provider-level model defaults (e.g. from `oap.yaml`).
+    #[must_use]
+    pub fn with_model_config(mut self, model_config: ModelConfig) -> Self {
+        self.model_config = Some(model_config);
+        self
     }
 }
 
@@ -89,7 +99,7 @@ pub struct NativeClient {
     endpoint: Endpoint,
     path: String,
     headers: HeaderMap,
-    caps: &'static ModelCapabilities,
+    caps: ModelConfig,
     fanout: Option<Arc<PromptCacheFanout>>,
 }
 
@@ -132,8 +142,11 @@ impl NativeClient {
                 )
             }
         };
+        let caps = config
+            .model_config
+            .unwrap_or_else(|| ModelConfig::defaults_for(config.provider, &config.model));
         Ok(Self {
-            caps: catalog::lookup(&config.model),
+            caps,
             config,
             endpoint,
             path,
@@ -149,9 +162,9 @@ impl NativeClient {
         self
     }
 
-    /// Catalog entry of the configured model.
-    pub fn capabilities(&self) -> &'static ModelCapabilities {
-        self.caps
+    /// Effective configuration for the configured model.
+    pub fn capabilities(&self) -> &ModelConfig {
+        &self.caps
     }
 
     /// Runs one model turn and appends the reply to the conversation.
@@ -181,7 +194,7 @@ impl NativeClient {
         };
         build(
             &self.config.model,
-            self.caps,
+            &self.caps,
             self.config.effort,
             conversation,
         )
@@ -210,7 +223,9 @@ impl NativeClient {
         // Only a first request shares its prefix; later ones extend an entry this session wrote.
         let mut lease = match &self.fanout {
             Some(fanout) if conversation.request_ends().is_empty() => {
-                fanout.enter(self.prefix_key(conversation), self.caps).await
+                fanout
+                    .enter(self.prefix_key(conversation), &self.caps)
+                    .await
             }
             _ => None,
         };
