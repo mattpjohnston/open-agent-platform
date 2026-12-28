@@ -255,9 +255,19 @@ func (s *Snapshot) Cleanup() error {
 	return os.RemoveAll(s.RootDir)
 }
 
-// ExtractTarArchiveSafe unpacks a trusted tar stream into dstRoot while rejecting
-// traversal paths and oversized regular file entries.
+// ExtractTarArchiveSafe unpacks a tar stream strictly beneath dstRoot using os.Root,
+// rejecting path traversal, escaping or overwritten symlinks, hardlinks, special files,
+// and oversized regular file entries.
 func ExtractTarArchiveSafe(archive []byte, dstRoot string) error {
+	if err := os.MkdirAll(dstRoot, 0o750); err != nil {
+		return security.InvalidInputError("cannot create snapshot root directory")
+	}
+	root, err := os.OpenRoot(dstRoot)
+	if err != nil {
+		return security.InvalidInputError("cannot open snapshot root directory")
+	}
+	defer func() { _ = root.Close() }()
+
 	tr := tar.NewReader(bytes.NewReader(archive))
 	for {
 		hdr, err := tr.Next()
@@ -270,29 +280,50 @@ func ExtractTarArchiveSafe(archive []byte, dstRoot string) error {
 		if hdr.Name == "" || hdr.Name == "." || hdr.Name == "./" || hdr.Name == "pax_global_header" {
 			continue
 		}
-		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
-		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.ContainsRune(hdr.Name, '\x00') {
+		if strings.ContainsRune(hdr.Name, '\x00') || strings.ContainsRune(hdr.Name, '\\') {
 			return security.PathDeniedError("unsafe archive member path")
 		}
-		target := filepath.Join(dstRoot, rel)
+		rel := filepath.Clean(filepath.FromSlash(hdr.Name))
+		if rel == "." {
+			continue
+		}
+		if filepath.IsAbs(rel) || strings.HasPrefix(hdr.Name, "/") || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return security.PathDeniedError("unsafe archive member path")
+		}
 		switch hdr.Typeflag {
+		case tar.TypeXHeader, tar.TypeXGlobalHeader:
+			continue
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o750); err != nil {
+			if err := root.MkdirAll(rel, 0o750); err != nil {
+				if isRootEscapeErr(err) {
+					return security.SymlinkBlockedError("archive_symlink_escape")
+				}
 				return security.InvalidInputError("cannot create snapshot directory")
 			}
 		case tar.TypeReg:
-			if hdr.Size > maxSnapshotFileBytes {
+			if hdr.Size < 0 || hdr.Size > maxSnapshotFileBytes {
 				return security.InvalidInputError("archive file exceeds size limit")
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
-				return security.InvalidInputError("cannot create snapshot parent directory")
+			if parent := filepath.Dir(rel); parent != "." {
+				if err := root.MkdirAll(parent, 0o750); err != nil {
+					if isRootEscapeErr(err) {
+						return security.SymlinkBlockedError("archive_symlink_escape")
+					}
+					return security.InvalidInputError("cannot create snapshot parent directory")
+				}
+			}
+			if info, statErr := root.Lstat(rel); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return security.SymlinkBlockedError("archive_symlink_overwrite")
 			}
 			perm := hdr.FileInfo().Mode().Perm()
 			if perm&0o600 == 0 {
 				perm |= 0o600
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm) //nolint:gosec // extracted path verified strictly inside dstRoot (2026-12-09)
+			f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 			if err != nil {
+				if isRootEscapeErr(err) {
+					return security.SymlinkBlockedError("archive_symlink_escape")
+				}
 				return security.InvalidInputError("cannot write snapshot file")
 			}
 			written, copyErr := io.Copy(f, io.LimitReader(tr, maxSnapshotFileBytes+1))
@@ -304,15 +335,40 @@ func ExtractTarArchiveSafe(archive []byte, dstRoot string) error {
 				return security.InvalidInputError("archive file exceeds size limit")
 			}
 		case tar.TypeSymlink:
-			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
-				return security.InvalidInputError("cannot create snapshot symlink parent")
+			linkTarget := hdr.Linkname
+			if linkTarget == "" || strings.ContainsRune(linkTarget, '\x00') || strings.ContainsRune(linkTarget, '\\') ||
+				filepath.IsAbs(linkTarget) || strings.HasPrefix(linkTarget, "/") {
+				return security.SymlinkBlockedError("archive_symlink_escape")
 			}
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(rel), filepath.FromSlash(linkTarget)))
+			if filepath.IsAbs(resolved) || resolved == ".." || strings.HasPrefix(resolved, ".."+string(filepath.Separator)) {
+				return security.SymlinkBlockedError("archive_symlink_escape")
+			}
+			if parent := filepath.Dir(rel); parent != "." {
+				if err := root.MkdirAll(parent, 0o750); err != nil {
+					if isRootEscapeErr(err) {
+						return security.SymlinkBlockedError("archive_symlink_escape")
+					}
+					return security.InvalidInputError("cannot create snapshot symlink parent")
+				}
+			}
+			if err := root.Symlink(linkTarget, rel); err != nil {
+				if isRootEscapeErr(err) {
+					return security.SymlinkBlockedError("archive_symlink_escape")
+				}
 				return security.InvalidInputError("cannot write snapshot symlink")
 			}
+		case tar.TypeLink:
+			return security.PathDeniedError("hardlinks are not permitted in archive")
+		default:
+			return security.PathDeniedError("unsupported archive entry type")
 		}
 	}
 	return nil
+}
+
+func isRootEscapeErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "escapes from parent")
 }
 
 // VerifyCleanWorkspaceTree verifies tree has no banned .mcp.json files,

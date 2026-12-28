@@ -1,6 +1,8 @@
 package sandbox_test
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -182,6 +184,123 @@ func TestSnapshotDiffExtractionAndHostileTamperingBlocks(t *testing.T) {
 		}
 		if baseInfo.Size() != int64(len(bigContent)) {
 			t.Fatalf("expected un-truncated %d bytes in snapshot, got %d", len(bigContent), baseInfo.Size())
+		}
+	})
+}
+
+func buildTestTar(t *testing.T, entries []struct {
+	hdr  tar.Header
+	body string
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range entries {
+		hdr := entry.hdr
+		if hdr.Typeflag == tar.TypeReg {
+			hdr.Size = int64(len(entry.body))
+			if hdr.Mode == 0 {
+				hdr.Mode = 0o600
+			}
+		}
+		if err := tw.WriteHeader(&hdr); err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			if _, err := tw.Write([]byte(entry.body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestExtractTarArchiveSafeBlocksSymlinkTraversalAndHardlinks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects symlink directory escape followed by regular file write", func(t *testing.T) {
+		parent := t.TempDir()
+		outside := filepath.Join(parent, "outside")
+		if err := os.MkdirAll(outside, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(parent, "dst")
+
+		archive := buildTestTar(t, []struct {
+			hdr  tar.Header
+			body string
+		}{
+			{hdr: tar.Header{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "../outside"}},
+			{hdr: tar.Header{Name: "link/pwned", Typeflag: tar.TypeReg}, body: "escaped\n"},
+		})
+
+		err := sandbox.ExtractTarArchiveSafe(archive, dst)
+		if !errors.Is(err, security.ErrSymlinkEscape) {
+			t.Fatalf("expected ErrSymlinkEscape, got %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(outside, "pwned")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("tar extraction wrote outside dstRoot: stat err=%v", statErr)
+		}
+	})
+
+	t.Run("rejects absolute symlink target, symlink overwrite, and hardlink", func(t *testing.T) {
+		dst := t.TempDir()
+
+		absTar := buildTestTar(t, []struct {
+			hdr  tar.Header
+			body string
+		}{
+			{hdr: tar.Header{Name: "abs", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}},
+		})
+		if err := sandbox.ExtractTarArchiveSafe(absTar, dst); !errors.Is(err, security.ErrSymlinkEscape) {
+			t.Fatalf("expected ErrSymlinkEscape for absolute symlink, got %v", err)
+		}
+
+		overwriteTar := buildTestTar(t, []struct {
+			hdr  tar.Header
+			body string
+		}{
+			{hdr: tar.Header{Name: "real.txt", Typeflag: tar.TypeReg}, body: "orig\n"},
+			{hdr: tar.Header{Name: "alias.txt", Typeflag: tar.TypeSymlink, Linkname: "real.txt"}},
+			{hdr: tar.Header{Name: "alias.txt", Typeflag: tar.TypeReg}, body: "clobbered\n"},
+		})
+		if err := sandbox.ExtractTarArchiveSafe(overwriteTar, t.TempDir()); !errors.Is(err, security.ErrSymlinkEscape) {
+			t.Fatalf("expected ErrSymlinkEscape for symlink overwrite, got %v", err)
+		}
+
+		hardlinkTar := buildTestTar(t, []struct {
+			hdr  tar.Header
+			body string
+		}{
+			{hdr: tar.Header{Name: "a.txt", Typeflag: tar.TypeReg}, body: "a\n"},
+			{hdr: tar.Header{Name: "b.txt", Typeflag: tar.TypeLink, Linkname: "a.txt"}},
+		})
+		if err := sandbox.ExtractTarArchiveSafe(hardlinkTar, t.TempDir()); !errors.Is(err, security.ErrPathDenied) {
+			t.Fatalf("expected ErrPathDenied for hardlink, got %v", err)
+		}
+	})
+
+	t.Run("allows legitimate internal relative symlinks", func(t *testing.T) {
+		dst := t.TempDir()
+		archive := buildTestTar(t, []struct {
+			hdr  tar.Header
+			body string
+		}{
+			{hdr: tar.Header{Name: "target.txt", Typeflag: tar.TypeReg}, body: "ok\n"},
+			{hdr: tar.Header{Name: "sub/link.txt", Typeflag: tar.TypeSymlink, Linkname: "../target.txt"}},
+		})
+		if err := sandbox.ExtractTarArchiveSafe(archive, dst); err != nil {
+			t.Fatalf("expected internal relative symlink to succeed, got %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dst, "sub", "link.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "ok\n" {
+			t.Fatalf("unexpected content through internal symlink: %q", string(got))
 		}
 	})
 }
