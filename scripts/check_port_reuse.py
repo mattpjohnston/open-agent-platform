@@ -5921,6 +5921,28 @@ def analyze_file(rel_path: str, source: str | bytes, language: Language) -> list
     return analyze_rust(rel_path, text)
 
 
+_PYTHON_SHEBANG = re.compile(rb"^#!.*\bpython(?:\d+(?:\.\d+)*)?\b")
+
+
+def _shebang_language(path: Path) -> Language | None:
+    """Treat an extensionless file with a Python shebang as Python source."""
+    if path.suffix:
+        return None
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline(256)
+    except OSError:
+        return None
+    if _PYTHON_SHEBANG.match(first):
+        return Language.PYTHON
+    return None
+
+
+def _is_nested_checkout(directory: Path) -> bool:
+    """Return True when directory is a nested Git checkout or worktree."""
+    return (directory / ".git").exists()
+
+
 def _walk_source_files(
     directory: Path,
     excluded_dirs: frozenset[str] = IGNORED_DIRS,
@@ -5931,11 +5953,13 @@ def _walk_source_files(
         if entry.is_symlink():
             continue
         if entry.is_dir():
-            if entry.name in excluded_dirs:
+            if entry.name in excluded_dirs or _is_nested_checkout(entry):
                 continue
             yield from _walk_source_files(entry, excluded_dirs)
         elif entry.is_file():
             language = EXTENSION_LANGUAGE.get(entry.suffix.lower())
+            if language is None:
+                language = _shebang_language(entry)
             if language is not None:
                 yield entry, language
 

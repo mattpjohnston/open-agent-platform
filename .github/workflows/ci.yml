@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Lint GitHub Actions workflows
         shell: bash
@@ -120,6 +122,18 @@ jobs:
           fi
           python3 scripts/names-guard
           python3 scripts/check_port_reuse.py --root . --baseline scripts/port-reuse.baseline
+          if [[ "${{ github.event_name }}" == "pull_request" && -n "${{ github.event.pull_request.base.sha }}" ]] && git cat-file -e "${{ github.event.pull_request.base.sha }}:scripts/port-reuse.baseline" 2>/dev/null; then
+            base_keys=$(mktemp)
+            head_keys=$(mktemp)
+            git show "${{ github.event.pull_request.base.sha }}:scripts/port-reuse.baseline" | sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' | sort -u > "$base_keys"
+            sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' scripts/port-reuse.baseline | sort -u > "$head_keys"
+            added=$(comm -13 "$base_keys" "$head_keys" || true)
+            if [[ -n "$added" ]]; then
+              echo "FAIL: port-reuse baseline grew relative to the base revision:" >&2
+              printf '%s\n' "$added" >&2
+              exit 1
+            fi
+          fi
           unformatted="$(gofmt -l .)"
           if [[ -n "${unformatted}" ]]; then
             echo "ERROR: unformatted Go files:" >&2

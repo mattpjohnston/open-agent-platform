@@ -2,3 +2,4 @@
 apps/desktop/src-tauri/src/main.rs::pick_loopback_port
 web/e2e/cockpit.spec.ts::reserveLoopbackPort
 web/e2e/global-setup.ts::reserveLoopbackPort
+.agents/skills/verify-open-agent-platform/scripts/verify-open-agent-platform::allocate_port
