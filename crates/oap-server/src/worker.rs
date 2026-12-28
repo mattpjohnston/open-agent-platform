@@ -14,6 +14,7 @@
 //! - Atomic checkpoint completion/failure with outbox acknowledgment in one SQLite transaction,
 //!   and strict `WorkspaceKind` verification before emitting `skipped_non_git: true`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -358,10 +359,6 @@ fn is_expected_turn_inactive(
         .is_some_and(|t| !t.status.is_active())
 }
 
-/// Astra M3: Checks live `session.supports_steering()` (reflecting negotiated ACP capabilities)
-/// before calling `session.steer(...)`, emitting an explicit notice if unsupported or failed so
-/// operator steering input is never silently dropped. Enforces exact `expected_turn_id` matching
-/// so a delayed steer for a finished turn can never land on a subsequent turn.
 async fn wait_for_starting_session(state: &Arc<AppState>, thread_id: &ThreadId) -> bool {
     // Allow enough time for a failed resume + single fresh-session retry to finish startup.
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -393,6 +390,10 @@ async fn wait_for_starting_session(state: &Arc<AppState>, thread_id: &ThreadId) 
     }
 }
 
+/// Astra M3: Checks live `session.supports_steering()` (reflecting negotiated ACP capabilities)
+/// before calling `session.steer(...)`, emitting an explicit notice if unsupported or failed so
+/// operator steering input is never silently dropped. Enforces exact `expected_turn_id` matching
+/// so a delayed steer for a finished turn can never land on a subsequent turn.
 async fn handle_steer_turn(
     state: &Arc<AppState>,
     thread_id: &ThreadId,
@@ -1287,6 +1288,9 @@ struct TurnStreamScanners {
     /// Single insertion-ordered list uniting per-item scanners and buffered output so scanner
     /// holdbacks (e.g. single-byte `"B"` before `"Final answer."`) never reorder durable output.
     segments: Vec<DeltaSegment>,
+    /// Trailing `'-'` count (0..=4) carried across soft tool-call flushes per `(item_id, channel)`
+    /// so split opening PEM headers still redact without duplicating emitted dashes.
+    carried_pem_dashes: HashMap<(String, TurnDeltaChannel), usize>,
     stdout_scanner: StreamingSecretBackstop,
     stderr_scanner: StreamingSecretBackstop,
 }
@@ -1295,6 +1299,7 @@ impl TurnStreamScanners {
     fn new(canary: String, priority: PriorityClass) -> Self {
         Self {
             segments: Vec::new(),
+            carried_pem_dashes: HashMap::new(),
             stdout_scanner: StreamingSecretBackstop::new(Some(canary.clone())),
             stderr_scanner: StreamingSecretBackstop::new(Some(canary.clone())),
             canary,
@@ -1347,9 +1352,13 @@ impl TurnStreamScanners {
             idx
         } else {
             let idx = self.segments.len();
+            let carried = self.carried_pem_dashes.remove(key).unwrap_or(0);
             self.segments.push(DeltaSegment {
                 key: key.clone(),
-                scanner: Some(StreamingSecretBackstop::new(Some(self.canary.clone()))),
+                scanner: Some(StreamingSecretBackstop::with_carried_pem_dashes(
+                    Some(self.canary.clone()),
+                    carried,
+                )),
                 buffered: String::new(),
                 finalized_message: None,
             });
@@ -1368,9 +1377,10 @@ impl TurnStreamScanners {
     ) -> Result<(), &'static str> {
         let key = (item_id, channel);
         let idx = self.ensure_segment_idx(&key);
-        let scanner = self.segments[idx]
-            .scanner
-            .get_or_insert_with(|| StreamingSecretBackstop::new(Some(self.canary.clone())));
+        let scanner = self.segments[idx].scanner.get_or_insert_with(|| {
+            let carried = self.carried_pem_dashes.remove(&key).unwrap_or(0);
+            StreamingSecretBackstop::with_carried_pem_dashes(Some(self.canary.clone()), carried)
+        });
         let outcome = scanner.push(&state.secret_backstop, delta);
         handle_stream_delta_outcome(
             state,
@@ -1439,6 +1449,7 @@ impl TurnStreamScanners {
             content: safe_content,
             created_at_ms,
         };
+        self.carried_pem_dashes.retain(|k, _| k.0 != item_id);
         if let Some(seg) = self.segments.iter_mut().find(|s| {
             s.key.0 == item_id && s.key.1 == TurnDeltaChannel::Text && s.finalized_message.is_none()
         }) {
@@ -1523,13 +1534,24 @@ impl TurnStreamScanners {
     ) -> Result<(), ProcessEventError> {
         for idx in 0..self.segments.len() {
             if self.segments[idx].key.1 == TurnDeltaChannel::Text
+                && self.segments[idx].scanner.is_some()
                 && !self.segments[idx]
                     .scanner
                     .as_ref()
                     .is_some_and(StreamingSecretBackstop::has_open_pem_state)
             {
+                let carry = self.segments[idx]
+                    .scanner
+                    .as_ref()
+                    .map_or(0, StreamingSecretBackstop::trailing_pem_dashes_for_carry);
+                let key = self.segments[idx].key.clone();
                 self.flush_segment_scanner(idx, state, thread_id, turn_id)
                     .map_err(ProcessEventError::Security)?;
+                if carry > 0 {
+                    self.carried_pem_dashes.insert(key, carry);
+                } else {
+                    self.carried_pem_dashes.remove(&key);
+                }
             }
         }
         self.persist_segments(state, thread_id, turn_id, true, true)
@@ -1544,6 +1566,7 @@ impl TurnStreamScanners {
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Result<(), ProcessEventError> {
+        self.carried_pem_dashes.clear();
         for idx in 0..self.segments.len() {
             self.flush_segment_scanner(idx, state, thread_id, turn_id)
                 .map_err(ProcessEventError::Security)?;

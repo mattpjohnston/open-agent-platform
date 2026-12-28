@@ -651,6 +651,7 @@ pub struct StreamingSecretBackstop {
     pending: String,
     in_pem_block: bool,
     prev_ended_word: bool,
+    synthetic_prefix_len: usize,
     canary: Option<String>,
 }
 
@@ -661,8 +662,38 @@ impl StreamingSecretBackstop {
             pending: String::new(),
             in_pem_block: false,
             prev_ended_word: false,
+            synthetic_prefix_len: 0,
             canary,
         }
+    }
+
+    /// Creates a successor scanner seeded with 0..=4 already-emitted trailing `'-'` bytes so a
+    /// PEM header split across a soft tool boundary still redacts without duplicating dashes.
+    pub fn with_carried_pem_dashes(canary: Option<String>, carried_dashes: usize) -> Self {
+        let d = carried_dashes.min(4);
+        Self {
+            pending: "-".repeat(d),
+            in_pem_block: false,
+            prev_ended_word: false,
+            synthetic_prefix_len: d,
+            canary,
+        }
+    }
+
+    /// Returns the number of trailing `'-'` bytes (0..=4) to carry into a successor scanner
+    /// after a soft flush boundary (e.g. a tool call) so a PEM header split across a tool
+    /// boundary (`---` + tool + `--BEGIN PRIVATE KEY-----`) still redacts without delaying
+    /// ordinary prose ending in `-` / `--` / `---`.
+    pub fn trailing_pem_dashes_for_carry(&self) -> usize {
+        if self.in_pem_block {
+            return 0;
+        }
+        self.pending
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'-')
+            .count()
+            .min(4)
     }
 
     /// Feeds the next streaming chunk and returns scrubbed safe bytes ready to emit immediately.
@@ -682,6 +713,7 @@ impl StreamingSecretBackstop {
             self.pending.clear();
             self.in_pem_block = false;
             self.prev_ended_word = false;
+            self.synthetic_prefix_len = 0;
             return StreamScanOutcome::CanaryBlocked {
                 reason_code: "canary_exfiltration",
             };
@@ -692,6 +724,7 @@ impl StreamingSecretBackstop {
 
         loop {
             if self.in_pem_block {
+                self.synthetic_prefix_len = 0;
                 if let Some(ref end_re) = backstop.pem_end_re
                     && let Some(end_m) = end_re.find(&self.pending)
                 {
@@ -708,7 +741,8 @@ impl StreamingSecretBackstop {
             if let Some(ref begin_re) = backstop.pem_begin_re
                 && let Some(begin_m) = begin_re.find(&self.pending)
             {
-                let prefix = &self.pending[..begin_m.start()];
+                let skip = begin_m.start().min(self.synthetic_prefix_len);
+                let prefix = &self.pending[skip..begin_m.start()];
                 let (prefix_scrubbed, prefix_reason) =
                     backstop.scrub_token_patterns(prefix, self.prev_ended_word);
                 emitted.push_str(prefix_scrubbed.as_deref().unwrap_or(prefix));
@@ -717,6 +751,7 @@ impl StreamingSecretBackstop {
                     redacted_reason.get_or_insert(code);
                 }
                 redacted_reason.get_or_insert("private_key_block");
+                self.synthetic_prefix_len = 0;
 
                 if let Some(ref end_re) = backstop.pem_end_re
                     && let Some(end_m) = end_re.find_at(&self.pending, begin_m.end())
@@ -740,18 +775,22 @@ impl StreamingSecretBackstop {
                 backstop,
             );
             if hold_from > 0 {
-                let prefix = &self.pending[..hold_from];
-                let (prefix_scrubbed, prefix_reason) =
-                    backstop.scrub_token_patterns(prefix, self.prev_ended_word);
-                let safe_prefix = prefix_scrubbed.as_deref().unwrap_or(prefix);
-                emitted.push_str(safe_prefix);
-                if let Some(code) = prefix_reason {
-                    redacted_reason.get_or_insert(code);
+                let skip = hold_from.min(self.synthetic_prefix_len);
+                let prefix = &self.pending[skip..hold_from];
+                if !prefix.is_empty() {
+                    let (prefix_scrubbed, prefix_reason) =
+                        backstop.scrub_token_patterns(prefix, self.prev_ended_word);
+                    let safe_prefix = prefix_scrubbed.as_deref().unwrap_or(prefix);
+                    emitted.push_str(safe_prefix);
+                    if let Some(code) = prefix_reason {
+                        redacted_reason.get_or_insert(code);
+                    }
+                    self.prev_ended_word = safe_prefix
+                        .as_bytes()
+                        .last()
+                        .is_some_and(|&b| is_word_byte(b));
                 }
-                self.prev_ended_word = safe_prefix
-                    .as_bytes()
-                    .last()
-                    .is_some_and(|&b| is_word_byte(b));
+                self.synthetic_prefix_len -= skip;
                 self.pending.drain(..hold_from);
             }
             break;
@@ -786,6 +825,7 @@ impl StreamingSecretBackstop {
             self.pending.clear();
             self.in_pem_block = false;
             self.prev_ended_word = false;
+            self.synthetic_prefix_len = 0;
             if canary_hit {
                 return StreamScanOutcome::CanaryBlocked {
                     reason_code: "canary_exfiltration",
@@ -798,14 +838,23 @@ impl StreamingSecretBackstop {
 
         if self.pending.is_empty() {
             self.prev_ended_word = false;
+            self.synthetic_prefix_len = 0;
             return StreamScanOutcome::Clean {
                 emit: String::new(),
             };
         }
 
-        let rem = std::mem::take(&mut self.pending);
+        let rem_full = std::mem::take(&mut self.pending);
+        let skip = rem_full.len().min(self.synthetic_prefix_len);
+        self.synthetic_prefix_len = 0;
         let prev_word = self.prev_ended_word;
         self.prev_ended_word = false;
+        let rem = rem_full[skip..].to_owned();
+        if rem.is_empty() {
+            return StreamScanOutcome::Clean {
+                emit: String::new(),
+            };
+        }
 
         match backstop.scan_with_leading_word(&rem, self.canary.as_deref(), prev_word) {
             ScanOutcome::Clean => StreamScanOutcome::Clean { emit: rem },
@@ -1429,6 +1478,64 @@ mod tests {
         assert_eq!(
             backstop.scan_bytes_for_canary(b"\x00\xffclean binary payload\x00", &[]),
             None
+        );
+    }
+
+    #[test]
+    fn carried_pem_dashes_redact_split_header_without_duplicating_dashes() {
+        let backstop = SecretBackstop::new();
+
+        // Split opening PEM header across a soft tool boundary still redacts cleanly.
+        let mut s1 = StreamingSecretBackstop::with_carried_pem_dashes(None, 3);
+        let out = s1.push(
+            &backstop,
+            "--BEGIN PRIVATE KEY-----\nSECRET_SPLIT\n-----END PRIVATE KEY-----\nafter",
+        );
+        assert_eq!(
+            out,
+            StreamScanOutcome::Redacted {
+                emit: "[REDACTED]\nafter".to_owned(),
+                reason_code: "private_key_block",
+            }
+        );
+
+        // Ordinary prose following carried dashes emits without duplicating "---" (trailing 'o'
+        // may be held as a potential `oap_canary_` prefix until flush).
+        let mut s2 = StreamingSecretBackstop::with_carried_pem_dashes(None, 3);
+        let mut s2_out = String::new();
+        match s2.push(&backstop, "Step two") {
+            StreamScanOutcome::Clean { emit } => s2_out.push_str(&emit),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        match s2.flush(&backstop) {
+            StreamScanOutcome::Clean { emit } => s2_out.push_str(&emit),
+            other => panic!("unexpected flush outcome: {other:?}"),
+        }
+        assert_eq!(s2_out, "Step two");
+
+        // Flushing an untouched carried-dash scanner emits nothing.
+        let mut s3 = StreamingSecretBackstop::with_carried_pem_dashes(None, 3);
+        assert_eq!(
+            s3.flush(&backstop),
+            StreamScanOutcome::Clean {
+                emit: String::new(),
+            }
+        );
+
+        // Incremental 3 -> 4 -> 5 dashes stay carried without emitting duplicate dashes.
+        let mut s4 = StreamingSecretBackstop::with_carried_pem_dashes(None, 3);
+        assert_eq!(
+            s4.push(&backstop, "-"),
+            StreamScanOutcome::Clean {
+                emit: String::new(),
+            }
+        );
+        assert_eq!(s4.trailing_pem_dashes_for_carry(), 4);
+        assert_eq!(
+            s4.flush(&backstop),
+            StreamScanOutcome::Clean {
+                emit: "-".to_owned(),
+            }
         );
     }
 }

@@ -1243,11 +1243,20 @@ describe("Stage 1 parity components & runtime modules", () => {
       await Promise.resolve();
       flush();
 
-      // Post-hydration unknown thread MUST NOT block later valid links.
+      // Post-hydration unknown thread suppresses immediately following paired prefill_compose
+      // (preventing leakage onto Thread A) and MUST NOT block later valid links.
+      expect(screen.getByRole("heading", { name: "Thread A" })).toBeTruthy();
       handlers.get("oap://deep-link")?.({
         event: "oap://deep-link",
         payload: { kind: "open_thread", thread_id: "thr_missing" },
       });
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "Do not leak to A" },
+      });
+      flush();
+      expect((screen.getByLabelText("Thread composer") as HTMLTextAreaElement).value).toBe("");
+
       handlers.get("oap://deep-link")?.({
         event: "oap://deep-link",
         payload: { kind: "open_thread", thread_id: "thr_b" },

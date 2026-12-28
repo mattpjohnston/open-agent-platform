@@ -2885,3 +2885,404 @@ async fn trailing_hyphen_text_flushes_before_tool_call() {
     );
     server.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_stdout_only_stale_resume_with_broken_pipe_retries_fresh_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("claude-stdout-stale.sh");
+    let log_path = dir.path().join("claude_stdout_stale.log");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *"--resume stale_stdout_id"*)
+    printf '%s\n' '{{"type":"result","subtype":"error","is_error":true,"result":"No conversation found with session ID: stale_stdout_id"}}'
+    exit 1
+    ;;
+  *)
+    IFS= read -r _line
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"fresh_stdout_id"}}'
+    printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"recovered stdout stale"}}]}}}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":3}}'
+    ;;
+esac
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(ClaudeHarness::with_binary(
+        script.to_string_lossy(),
+    )));
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r7_cs_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r7_cs_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Claude stdout stale".to_owned()),
+                harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = thr.thread.id;
+    {
+        use oap_store::EventSink;
+        server
+            .state()
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_native_session_id(&tid, "stale_stdout_id")
+            .unwrap();
+    }
+
+    let big_prompt = "y".repeat(131_072);
+    rpc_call(
+        &mut ws,
+        "send_big_stdout",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r7_cs_s1").unwrap(),
+            thread_id: tid.clone(),
+            prompt: big_prompt,
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let done = wait_for_checkpoints(&mut ws, &tid, 1).await;
+    assert_eq!(
+        done.thread.native_session_id.as_deref(),
+        Some("fresh_stdout_id")
+    );
+    assert!(done.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::TurnMessage {
+            role: MessageRole::Assistant,
+            content,
+            ..
+        } if content == "recovered stdout stale"
+    )));
+    assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 2);
+    server.shutdown().await;
+}
+
+#[derive(Debug)]
+struct SplitPemToolHarness;
+struct SplitPemToolSession {
+    tx: broadcast::Sender<HarnessEvent>,
+}
+impl std::fmt::Debug for SplitPemToolSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplitPemToolSession").finish()
+    }
+}
+#[async_trait]
+impl Harness for SplitPemToolHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Mock
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessKind::Mock.capabilities()
+    }
+    async fn detect(&self) -> HarnessProbe {
+        HarnessProbe {
+            kind: HarnessKind::Mock,
+            binary_name: "splitpemtool".to_owned(),
+            available: true,
+            binary_path: None,
+            version: Some("1.0".to_owned()),
+            capabilities: self.capabilities(),
+        }
+    }
+    async fn start(
+        &self,
+        _cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let (tx, _) = broadcast::channel(64);
+        Ok(Box::new(SplitPemToolSession { tx }))
+    }
+}
+#[async_trait]
+impl HarnessSession for SplitPemToolSession {
+    fn native_session_id(&self) -> Option<String> {
+        Some("spt_sid".to_owned())
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn interaction_mode(&self) -> InteractionMode {
+        InteractionMode::Build
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let tx = self.tx.clone();
+        let tid = req.turn_id;
+        tokio::spawn(async move {
+            let _ = tx.send(HarnessEvent::TurnStarted {
+                turn_id: tid.clone(),
+                native_session_id: Some("spt_sid".to_owned()),
+            });
+            let _ = tx.send(HarnessEvent::AssistantDelta {
+                turn_id: tid.clone(),
+                item_id: "item_split".to_owned(),
+                channel: TurnDeltaChannel::Text,
+                delta: "Intro ---".to_owned(),
+            });
+            let _ = tx.send(HarnessEvent::ToolCall {
+                turn_id: tid.clone(),
+                item_id: "tool_split".to_owned(),
+                tool_name: "bash".to_owned(),
+                summary: "inspect".to_owned(),
+                arguments_redacted: None,
+            });
+            let _ = tx.send(HarnessEvent::ToolResult {
+                turn_id: tid.clone(),
+                item_id: "tool_split".to_owned(),
+                tool_name: "bash".to_owned(),
+                status: ToolStatus::Succeeded,
+                summary: "ok".to_owned(),
+                output_preview: None,
+                duration_ms: 1,
+            });
+            let _ = tx.send(HarnessEvent::AssistantDelta {
+                turn_id: tid.clone(),
+                item_id: "item_split".to_owned(),
+                channel: TurnDeltaChannel::Text,
+                delta: "--BEGIN PRIVATE KEY-----\nTOP_SECRET_ACROSS_TOOL\n-----END PRIVATE KEY-----\ndone".to_owned(),
+            });
+            let _ = tx.send(HarnessEvent::TurnCompleted {
+                turn_id: tid,
+                status: TurnCompletionStatus::Succeeded,
+                summary: None,
+                error_code: None,
+                quiet: false,
+                duration_ms: 5,
+            });
+        });
+        Ok(())
+    }
+    async fn steer(
+        &self,
+        _expected_turn_id: Option<&TurnId>,
+        _prompt: String,
+    ) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+    async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+    async fn resolve_approval(
+        &self,
+        _a: ApprovalId,
+        _d: ApprovalDecision,
+        _f: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.tx.subscribe()
+    }
+    async fn close(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn pem_header_split_across_tool_call_still_redacts_while_flushing_dashes() {
+    let dir = TempDir::new().unwrap();
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(SplitPemToolHarness));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: None,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_frame(&mut ws, "snapshot").await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r7_sp_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r7_sp_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Split PEM across tool".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("go".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut all_frames = String::new();
+    let mut saw_checkpoint = false;
+    for _ in 0..80 {
+        let frame = recv_frame(&mut ws, "split_pem").await;
+        all_frames.push_str(&serde_json::to_string(&frame).unwrap());
+        if matches!(
+            frame,
+            ServerFrame::Event(ref env) if matches!(env.event, DomainEvent::CheckpointCaptured { .. })
+        ) {
+            saw_checkpoint = true;
+            break;
+        }
+    }
+    assert!(saw_checkpoint);
+    assert!(
+        !all_frames.contains("TOP_SECRET_ACROSS_TOOL"),
+        "split PEM header across tool call must still redact body in live frames"
+    );
+
+    let done = wait_for_checkpoints(&mut ws, &thr.thread.id, 1).await;
+    let persisted_json = serde_json::to_string(&done.events).unwrap();
+    assert!(!persisted_json.contains("TOP_SECRET_ACROSS_TOOL"));
+    let pos_intro = done
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                &e.event,
+                DomainEvent::TurnDelta { item_id, delta, .. }
+                    if item_id == "item_split" && delta == "Intro ---"
+            )
+        })
+        .expect("missing flushed Intro --- delta");
+    let pos_tool = done
+        .events
+        .iter()
+        .position(|e| matches!(&e.event, DomainEvent::ToolStarted { item_id, .. } if item_id == "tool_split"))
+        .expect("missing tool_split");
+    let pos_tool_done = done
+        .events
+        .iter()
+        .position(|e| matches!(&e.event, DomainEvent::ToolCompleted { item_id, .. } if item_id == "tool_split"))
+        .expect("missing tool_split completion");
+    let after_delta = done
+        .events
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| match &e.event {
+            DomainEvent::TurnDelta { item_id, delta, .. }
+                if i > pos_tool_done && item_id == "item_split" =>
+            {
+                Some(delta.as_str())
+            }
+            _ => None,
+        })
+        .expect("missing post-tool delta");
+    assert!(
+        pos_intro < pos_tool,
+        "expected Intro --- ({pos_intro}) < ToolStarted ({pos_tool})"
+    );
+    assert_eq!(after_delta, "[REDACTED]\ndone");
+    server.shutdown().await;
+}

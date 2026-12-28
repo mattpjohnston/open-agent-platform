@@ -564,6 +564,13 @@ async fn is_claude_stale_resume(
     false
 }
 
+fn is_stdout_stale_resume_line(had_resume_id: bool, saw_init: bool, line: &str) -> bool {
+    had_resume_id
+        && !saw_init
+        && !line.contains(r#""subtype":"init""#)
+        && is_session_not_found_message(line)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_claude_reader(
     stdout: tokio::process::ChildStdout,
@@ -581,10 +588,14 @@ fn spawn_claude_reader(
         // Block indices restart in each reply, and frame UUIDs are not shared with deltas.
         let mut message_index = 0;
         let mut saw_init = false;
+        let mut saw_stale_resume = false;
         let mut tools = ToolCalls::default();
         let read_err = loop {
             match reader.next_line().await {
                 Ok(Some(line)) => {
+                    if is_stdout_stale_resume_line(had_resume_id, saw_init, &line) {
+                        saw_stale_resume = true;
+                    }
                     let turn_opt = reader_state
                         .lock()
                         .ok()
@@ -629,6 +640,7 @@ fn spawn_claude_reader(
                                     )
                                     .await
                                     {
+                                        saw_stale_resume = true;
                                         *error_code = Some(RpcErrorCode::NotFound);
                                         if let Ok(mut g) = reader_native.lock() {
                                             *g = None;
@@ -650,9 +662,10 @@ fn spawn_claude_reader(
 
         let active_turn = mark_closed_and_take_turn(&reader_state);
         let summary = wait_exit_summary(&reader_child, "claude", read_err.as_deref()).await;
-        let is_stale = had_resume_id
-            && !saw_init
-            && is_claude_stale_resume(Some(&summary), &stderr_buf, &mut stderr_task).await;
+        let is_stale = saw_stale_resume
+            || (had_resume_id
+                && !saw_init
+                && is_claude_stale_resume(Some(&summary), &stderr_buf, &mut stderr_task).await);
         if is_stale && let Ok(mut g) = reader_native.lock() {
             *g = None;
         }

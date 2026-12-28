@@ -178,6 +178,7 @@ function subscribeMediaQuery(
 export function App(props: AppProps) {
   let authCheckInFlight = false;
   let pendingDeepLinks: TauriDeepLinkEvent[] = [];
+  let skipComposeUntilThreadSelected = false;
   let handleHandshakeFailure: () => void = () => undefined;
 
   const deps = untrack(() =>
@@ -314,6 +315,9 @@ export function App(props: AppProps) {
         return next;
       }),
     onThreadSelected: (threadId) => {
+      if (threadId !== null) {
+        skipComposeUntilThreadSelected = false;
+      }
       latestSelectedThreadId = threadId;
       setSelectedThreadId(threadId);
       store.setSelectedThreadId(threadId);
@@ -835,7 +839,7 @@ export function App(props: AppProps) {
         const remaining: TauriDeepLinkEvent[] = [];
         let currentTid: ThreadId | undefined =
           tid ?? store.state.threads.find((t) => !t.archived)?.id;
-        let skipComposeUntilNextThread = false;
+        let skipComposeUntilNextThread = skipComposeUntilThreadSelected;
         for (let i = 0; i < queued.length; i += 1) {
           const ev = queued[i]!;
           if (ev.kind === "open_thread") {
@@ -862,6 +866,7 @@ export function App(props: AppProps) {
             }
           }
         }
+        skipComposeUntilThreadSelected = skipComposeUntilNextThread;
         if (remaining.length > 0) {
           pendingDeepLinks = remaining;
         }
@@ -980,14 +985,21 @@ export function App(props: AppProps) {
           pendingDeepLinks.push(payload);
         } else if (payload.kind === "open_thread") {
           if (store.getThread(payload.thread_id)) {
+            skipComposeUntilThreadSelected = false;
             actions.selectThread(payload.thread_id);
-          } else if (latestSelectedThreadId) {
-            store.setThreadNotice(latestSelectedThreadId, {
-              kind: "warn",
-              text: "Deep-link thread was not found in this workspace.",
-            });
+          } else {
+            skipComposeUntilThreadSelected = true;
+            if (latestSelectedThreadId) {
+              store.setThreadNotice(latestSelectedThreadId, {
+                kind: "warn",
+                text: "Deep-link thread was not found in this workspace.",
+              });
+            }
           }
         } else if (payload.kind === "prefill_compose") {
+          if (skipComposeUntilThreadSelected) {
+            return;
+          }
           const tid =
             latestSelectedThreadId ??
             untrack(selectedThreadId) ??
