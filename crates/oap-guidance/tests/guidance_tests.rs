@@ -362,7 +362,7 @@ fn ignore_guidance_files_flag_isolates_repo_and_user_layers() -> TestResult {
             body: "BUILTIN_BODY".to_string(),
             include_tools: Vec::new(),
         });
-    s_cfg.add_tier_dir(SkillTier::System, system_dir.join("skills"));
+    s_cfg.add_tier_dir(SkillTier::Builtin, system_dir.join("skills"));
     let skills = SkillIndex::discover(&s_cfg)?;
     assert!(skills.get_summary("safe-builtin").is_some());
     assert!(skills.get_summary("deploy").is_none());
@@ -383,8 +383,8 @@ fn ignore_guidance_files_flag_isolates_repo_and_user_layers() -> TestResult {
 }
 
 #[test]
-fn eleven_tier_skills_progressive_disclosure_and_inline_draft_expansion() -> TestResult {
-    assert_eq!(SkillTier::ALL.len(), 11);
+fn four_scope_skills_progressive_disclosure_and_inline_draft_expansion() -> TestResult {
+    assert_eq!(SkillTier::ALL.len(), 4);
     assert!(SkillTier::ALL.windows(2).all(|w| w[0].rank() < w[1].rank()));
 
     let tmp = TempDir::new("skills")?;
@@ -417,15 +417,15 @@ fn eleven_tier_skills_progressive_disclosure_and_inline_draft_expansion() -> Tes
             body: "BUILTIN_BODY".to_string(),
             include_tools: Vec::new(),
         });
-    cfg.add_tier_dir(SkillTier::ExplicitCli, &cli_dir);
+    cfg.add_tier_dir(SkillTier::Local, &cli_dir);
     let mut index = SkillIndex::discover(&cfg)?;
     assert_eq!(index.len(), 2);
 
-    // Highest tier (ExplicitCli) wins over Builtin, RepoClaude, and RepoAgents.
+    // Highest scope (Local, with explicit CLI dir appended last) wins over Builtin and Repo.
     let review_summary = index
         .get_summary("review")
         .ok_or("missing review summary")?;
-    assert_eq!(review_summary.tier, SkillTier::ExplicitCli);
+    assert_eq!(review_summary.tier, SkillTier::Local);
     assert_eq!(review_summary.description, "Explicit CLI override");
 
     // Upfront progressive index contains names/descriptions ONLY — never full bodies.

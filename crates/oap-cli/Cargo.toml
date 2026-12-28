@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 oap-domain.workspace = true
+oap-guidance.workspace = true
 oap-pair.workspace = true
 oap-server.workspace = true
 oap-store.workspace = true

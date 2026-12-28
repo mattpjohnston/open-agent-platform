@@ -1710,6 +1710,7 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "clap",
  "oap-domain",
+ "oap-guidance",
  "oap-pair",
  "oap-server",
  "oap-store",
@@ -1745,9 +1746,11 @@ name = "oap-harness"
 version = "2.0.0-alpha.1"
 dependencies = [
  "async-trait",
+ "data-encoding",
  "oap-domain",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",

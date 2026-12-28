@@ -1,4 +1,4 @@
-//! Progressive hierarchical guidance, glob rule matching, 11-tier `SKILL.md`
+//! Progressive hierarchical guidance, glob rule matching, 4-scope `SKILL.md`
 //! disclosure, provenance inspection, and host-allowlisted lazy MCP filtering
 //! for Open Agent Platform v2.
 //!

@@ -1,5 +1,5 @@
-//! 11-tier `SKILL.md` progressive disclosure index, `:skill-name` inline draft
-//! expander, and host-allowlisted lazy MCP tool disclosure helper.
+//! 4-scope `SKILL.md` progressive disclosure index (`builtin`, `user`, `repo`, `local`),
+//! `:skill-name` inline draft expander, and host-allowlisted lazy MCP tool disclosure helper.
 //!
 //! Security boundary: repository `.mcp.json` files are never read, parsed, or
 //! executed. Lazy `includeTools` entries are filtered strictly against an
@@ -19,51 +19,28 @@ use crate::{
 
 const MAX_SKILL_NAME_LEN: usize = 64;
 
-/// 11-tier skill discovery precedence order (lowest index 0 to highest index 10).
+/// 4-scope skill discovery precedence order (`builtin < user < repo < local`).
+///
+/// Compatibility directories within each scope are scanned in ordered priority
+/// (e.g. `[.claude/skills, .oap/skills, .agents/skills]`) as plain data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillTier {
-    /// Bundled built-in skills (lowest precedence, preserved under isolation).
+    /// Bundled built-in skills and host/admin system skills (preserved under isolation).
     Builtin = 0,
-    /// Host/admin system skill directory (preserved under isolation).
-    System = 1,
-    /// User-global OAP skills (`<user_config>/oap/skills`).
-    UserOap = 2,
-    /// User-global shared agent skills (`<user_home>/.agents/skills`).
-    UserAgents = 3,
-    /// Repository `.claude/skills` compatibility tier.
-    RepoClaude = 4,
-    /// Repository `.oap/skills` tier.
-    RepoOap = 5,
-    /// Repository `.agents/skills` canonical tier.
-    RepoAgents = 6,
-    /// Working-directory `.claude/skills` compatibility tier.
-    CwdClaude = 7,
-    /// Working-directory `.oap/skills` tier.
-    CwdOap = 8,
-    /// Working-directory `.agents/skills` canonical tier.
-    CwdAgents = 9,
-    /// Explicit CLI or session-pinned skill directory (highest precedence).
-    ExplicitCli = 10,
+    /// User-global skill directories (`<config>/oap/skills`, `<home>/.agents/skills`).
+    User = 1,
+    /// Repository-level skill directories (`.claude/skills`, `.oap/skills`, `.agents/skills`).
+    Repo = 2,
+    /// Working-directory and explicit CLI skill directories (highest precedence).
+    Local = 3,
 }
 
 impl SkillTier {
-    /// All 11 skill tiers in ascending precedence order.
-    pub const ALL: [Self; 11] = [
-        Self::Builtin,
-        Self::System,
-        Self::UserOap,
-        Self::UserAgents,
-        Self::RepoClaude,
-        Self::RepoOap,
-        Self::RepoAgents,
-        Self::CwdClaude,
-        Self::CwdOap,
-        Self::CwdAgents,
-        Self::ExplicitCli,
-    ];
+    /// All 4 skill scopes in ascending precedence order.
+    pub const ALL: [Self; 4] = [Self::Builtin, Self::User, Self::Repo, Self::Local];
 
-    /// Numeric precedence rank (`0..=10`), where higher values override lower values.
+    /// Numeric precedence rank (`0..=3`), where higher values override lower values.
     pub fn rank(self) -> u8 {
         self as u8
     }
@@ -72,22 +49,15 @@ impl SkillTier {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Builtin => "builtin",
-            Self::System => "system",
-            Self::UserOap => "user_oap",
-            Self::UserAgents => "user_agents",
-            Self::RepoClaude => "repo_claude",
-            Self::RepoOap => "repo_oap",
-            Self::RepoAgents => "repo_agents",
-            Self::CwdClaude => "cwd_claude",
-            Self::CwdOap => "cwd_oap",
-            Self::CwdAgents => "cwd_agents",
-            Self::ExplicitCli => "explicit_cli",
+            Self::User => "user",
+            Self::Repo => "repo",
+            Self::Local => "local",
         }
     }
 
-    /// Returns `true` for tiers that remain active when `OAP_IGNORE_GUIDANCE_FILES` is set.
+    /// Returns `true` for scopes that remain active when `OAP_IGNORE_GUIDANCE_FILES` is set.
     pub fn survives_isolation(self) -> bool {
-        matches!(self, Self::Builtin | Self::System)
+        matches!(self, Self::Builtin)
     }
 }
 
@@ -104,7 +74,7 @@ pub struct BuiltinSkill {
     pub include_tools: Vec<String>,
 }
 
-/// Configuration for 11-tier `SKILL.md` discovery.
+/// Configuration for 4-scope `SKILL.md` discovery.
 #[derive(Debug, Clone)]
 pub struct SkillDiscoveryConfig {
     /// Built-in skills registered directly in memory.
@@ -140,19 +110,13 @@ impl SkillDiscoveryConfig {
             repo_root: Some(repo.clone()),
             ..Self::default()
         };
-        cfg.add_tier_dir(SkillTier::RepoClaude, repo.join(".claude").join("skills"));
-        cfg.add_tier_dir(SkillTier::RepoOap, repo.join(".oap").join("skills"));
-        cfg.add_tier_dir(SkillTier::RepoAgents, repo.join(".agents").join("skills"));
+        for dir in [".claude/skills", ".oap/skills", ".agents/skills"] {
+            cfg.add_tier_dir(SkillTier::Repo, repo.join(dir));
+        }
         if cwd_path != repo {
-            cfg.add_tier_dir(
-                SkillTier::CwdClaude,
-                cwd_path.join(".claude").join("skills"),
-            );
-            cfg.add_tier_dir(SkillTier::CwdOap, cwd_path.join(".oap").join("skills"));
-            cfg.add_tier_dir(
-                SkillTier::CwdAgents,
-                cwd_path.join(".agents").join("skills"),
-            );
+            for dir in [".claude/skills", ".oap/skills", ".agents/skills"] {
+                cfg.add_tier_dir(SkillTier::Local, cwd_path.join(dir));
+            }
         }
         cfg
     }
@@ -253,7 +217,7 @@ pub(crate) struct ShadowedSkill {
     pub(crate) shadowed_by: String,
 }
 
-/// Progressive disclosure index across all 11 [`SkillTier`] layers.
+/// Progressive disclosure index across the 4 [`SkillTier`] scopes.
 ///
 /// Discovers only frontmatter metadata upfront; full skill bodies are read from
 /// disk strictly when [`Self::load_skill`] or [`Self::expand_draft`] is called.

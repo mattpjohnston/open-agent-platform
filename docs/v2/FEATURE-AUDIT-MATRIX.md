@@ -3,6 +3,11 @@
 > **DOCUMENT CLASSIFICATION: INTERNAL ENGINEERING AUDIT & DESIGN REFERENCE**
 > This document is an internal engineering audit for the OAP v2 (`Rust + Solid 2.0 + Tauri 2`) reboot. It is **not** public user-facing copy or marketing documentation. It mines primary-source dossiers, live `pingdotgg/t3code` commits/docs, installed macOS native app bundles, and existing OAP specs so zero desired features, subtle engineering invariants, or deliberate refusals are lost during the v2 rebuild.
 
+> **Pragmatic Engineering Filter (2026-12-28):** Competitor and paper studies (FreeHand, Amp, OhMyPi, Grok Build, T3 Code) are **empirical evidence to cherry-pick from, not specifications to implement verbatim**. The following items are intentionally **simplified or deferred pending empirical `oap bench` evidence**:
+> - **Dropped:** `frontier` vs `assisted` dual-harness taxonomy and hardcoded 35-model capability tables (replaced by one loop + thin overridable `ModelConfig`), Hashline v2 custom patch DSL (single clean `edit.rs` retained), and 11-tier `SkillTier` enum (simplified to 4 scopes `builtin | user | repo | local` with ordered compat dirs).
+> - **Deferred until proven by real usage / `oap bench`:** speculative blue-dot LLM diff reordering & duplicate-block diffing (`P2-03`), injected `< 5 KB` DOM feedback widget & clickable Mermaid AST links (`P2-08`/`P2-09`), Starlark `execpolicy` interpreter & LLM Guardian classifier (`P3-04`; start with declarative `oap.yaml` rules + `exit 2` hooks + OS sandbox), and `xai-hunk-tracker` (`P3-05`).
+> - **Kept:** lean prefix + deferred tools, wire-faithful HTTP/SSE hygiene (`session_id`, `max_tokens`, `stop_reason`, `_StallWatch`, `Retry-After`, HTTP 413 compaction), append-only `context_edits`, byte-equal `restack`, FTS5 `find_session`/`read_session`, progressive `AGENTS.md`/`SKILL.md`, and strict CSP/security boundaries.
+
 **Audit Date:** 2026-12-25
 **Target Architecture:** OAP v2 Rust Cargo Workspace (`oap-domain`, `oap-protocol`, `oap-store`, `oap-pair`, `oap-worktree`, `oap-pty`, `oap-harness`, `oap-server`, `oap-cli`) + Solid 2.0 / Vite 8 (`web/`) + thin Tauri 2 shell (`apps/desktop/`).
 

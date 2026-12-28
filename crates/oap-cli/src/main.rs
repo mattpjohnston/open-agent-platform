@@ -46,8 +46,19 @@ enum Commands {
     Pair(PairArgs),
     /// Check Rust binary, Git, installed agent CLIs, SQLite WAL/FTS5, and PQ pairing health.
     Doctor(DoctorArgs),
+    /// Inspect discovered `AGENTS.md` guidance, `SKILL.md` index, and `.mcp.json` policy.
+    Inspect(InspectArgs),
     /// Database maintenance commands (epoch rotation after backup restore).
     Db(DbArgs),
+}
+
+#[derive(Debug, Args)]
+struct InspectArgs {
+    /// Repository or working directory to inspect (defaults to current directory).
+    path: Option<PathBuf>,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -335,6 +346,7 @@ async fn main() -> ExitCode {
         Commands::Export(args) => run_export(&args),
         Commands::Pair(args) => run_pair(args),
         Commands::Doctor(args) => run_doctor(&args),
+        Commands::Inspect(args) => run_inspect(&args),
         Commands::Db(args) => run_db(&args),
     };
 
@@ -923,6 +935,50 @@ async fn wait_for_shutdown_signal() {
         () = ctrl_c => {}
         () = terminate => {}
     }
+}
+
+fn run_inspect(args: &InspectArgs) -> Result<(), String> {
+    let target = match &args.path {
+        Some(p) => p.clone(),
+        None => std::env::current_dir().map_err(|err| format!("failed to read cwd: {err}"))?,
+    };
+    let canonical_target = target.canonicalize().unwrap_or(target);
+    let discovery_cfg =
+        oap_guidance::DiscoveryConfig::with_repo_root(&canonical_target, &canonical_target);
+    let bundle = oap_guidance::GuidanceBundle::discover(&discovery_cfg)
+        .map_err(|err| format!("failed to discover guidance: {err}"))?;
+    let tracker = oap_guidance::GuidanceSessionTracker::new(bundle);
+    let skill_cfg =
+        oap_guidance::SkillDiscoveryConfig::for_workspace(&canonical_target, &canonical_target);
+    let skills = oap_guidance::SkillIndex::discover(&skill_cfg)
+        .map_err(|err| format!("failed to discover skills: {err}"))?;
+    let mcp_policy = oap_guidance::check_repo_mcp_json_policy(&canonical_target);
+    let report = oap_guidance::build_inspection(&tracker, Some(&skills), Some(mcp_policy));
+    if args.json {
+        let json = report
+            .to_json_pretty()
+            .map_err(|err| format!("failed to encode inspection json: {err}"))?;
+        println!("{json}");
+    } else {
+        println!(
+            "Guidance: {} base bytes (~{} tokens), {} skills indexed, isolated={}",
+            report.base_prompt_bytes,
+            report.base_prompt_projected_tokens,
+            skills.len(),
+            report.isolated
+        );
+        for entry in &report.entries {
+            println!(
+                "  [{}:{}] {} ({} bytes, ~{} tok)",
+                entry.trigger.as_str(),
+                entry.tier,
+                entry.source,
+                entry.bytes,
+                entry.projected_tokens
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

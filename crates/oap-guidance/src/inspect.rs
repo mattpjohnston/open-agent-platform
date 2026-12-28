@@ -17,7 +17,7 @@ pub enum GuidanceTrigger {
     Glob,
     /// Discovered lazily from a subdirectory `AGENTS.md` / rule on file touch.
     Subtree,
-    /// Indexed from 11-tier `SKILL.md` frontmatter and loaded strictly on demand.
+    /// Indexed from 4-scope `SKILL.md` frontmatter and loaded strictly on demand.
     Skill,
 }
 
