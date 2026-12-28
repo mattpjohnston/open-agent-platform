@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Check that test filenames and declarations do not use review-process names."""
+"""Check that test filenames and declarations do not use review-process names.
+
+CI shrink-only usage:
+  git show origin/main:<baseline> > /tmp/base-baseline.txt
+  python3 scripts/check_review_test_names.py \\
+    --root . --baseline <baseline> --base-baseline /tmp/base-baseline.txt
+"""
 
 from __future__ import annotations
 
@@ -44,36 +50,62 @@ NUMBERED_MARKERS: frozenset[str] = frozenset({"round", "loop", "finding", "nit",
 REVIEW_FOLLOWERS: frozenset[str] = frozenset(
     {"fix", "fixes", "loop", "round", "finding", "findings", "nit", "nits", "pass", "feedback"},
 )
-REVIEW_PREFIXES: frozenset[str] = frozenset({"post", "pr", "code"})
+REVIEW_PREFIXES: frozenset[str] = frozenset({"post", "pr"})
+JOINED_REVIEW_MARKERS: frozenset[str] = frozenset(
+    {
+        "postreview",
+        "prreview",
+        "reviewfeedback",
+        "reviewfinding",
+        "reviewfindings",
+        "reviewfix",
+        "reviewfixes",
+        "reviewloop",
+        "reviewnit",
+        "reviewnits",
+        "reviewpass",
+        "reviewround",
+    },
+)
+ROUND_NUMERIC_UNITS: frozenset[str] = frozenset(
+    {"decimal", "decimals", "digit", "digits", "place", "places", "dp", "sf", "sigfig", "sigfigs"},
+)
 
-TS_JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)$")
+TS_JS_EXT_RE = re.compile(r"\.(?:[cm]?[jt]s|[jt]sx)$")
+TS_JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$")
+TS_JS_DTS_SUFFIXES: tuple[str, ...] = (".d.ts", ".d.mts", ".d.cts")
 GO_TEST_FUNC_RE = re.compile(
-    r"^[ \t]*func[ \t]+(?:\([^)\n]*\)[ \t]+)?((?:Test|Benchmark|Fuzz|Example)[A-Za-z0-9_]*)[ \t]*\(",
+    r"^[ \t]*func[ \t]+((?:Test|Benchmark|Fuzz|Example)\w*)[ \t]*\(",
     re.MULTILINE,
 )
 PY_FALLBACK_DECL_RE = re.compile(
-    r"^[ \t]*(?:(?:async[ \t]+)?def[ \t]+(test_[A-Za-z0-9_]*)[ \t]*\(|class[ \t]+(Test[A-Za-z0-9_]*)\b)",
+    r"^[ \t]*(?:(?:async[ \t]+)?def[ \t]+(test(?:_|[A-Z])\w*)[ \t]*\(|class[ \t]+(Test\w*)\b)",
     re.MULTILINE,
 )
 
-ALNUM_CHUNK_RE = re.compile(r"[A-Za-z0-9]+")
+ALNUM_CHUNK_RE = re.compile(r"[^\W_]+")
 TOKEN_SPLIT_RE = re.compile(
-    r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])",
+    r"(?<=[^\W\d_A-Z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[^\W\d_])(?=[0-9])|(?<=[0-9])(?=[^\W\d_])",
 )
 NUMBERED_JOINER_RE = re.compile(r"^(?:[_.-]?#?|\s+#?\s*)$")
+ROUND_UNIT_JOINER_RE = re.compile(r"^(?:[_.-]?|\s+)$")
 COMPOUND_JOINER_RE = re.compile(r"^[\s_.-]*$")
 
 RUST_TEST_ATTR_RE = re.compile(
     r"^(?:::)?(?:test|(?:[A-Za-z_][A-Za-z0-9_]*::)+test|(?:[A-Za-z_][A-Za-z0-9_]*::)*rstest)(?:\s*\(.*\))?$",
     re.DOTALL,
 )
+RUST_CFG_ATTR_RE = re.compile(r"^(?:::)?cfg_attr\s*\((.*)\)$", re.DOTALL)
 RUST_FN_QUALIFIERS: frozenset[str] = frozenset({"pub", "async", "unsafe", "const", "extern"})
 RUST_RESET_KEYWORDS: frozenset[str] = frozenset(
     {"mod", "struct", "enum", "trait", "impl", "type", "use", "static", "macro_rules"},
 )
 
 TS_JS_CALL_BASES: frozenset[str] = frozenset({"describe", "it", "test"})
-TS_JS_MODIFIERS: frozenset[str] = frozenset({"only", "skip"})
+TS_JS_CHAIN_MODIFIERS: frozenset[str] = frozenset(
+    {"only", "skip", "todo", "concurrent", "sequential", "fails", "failing", "serial", "parallel", "fixme", "step"},
+)
+TS_JS_TABLE_MODIFIERS: frozenset[str] = frozenset({"each", "for"})
 TS_JS_BLOCKED_PREV_PUNCT: frozenset[str] = frozenset({".", "?."})
 TS_JS_BLOCKED_PREV_IDENT: frozenset[str] = frozenset(
     {"function", "class", "const", "let", "var", "import", "export"},
@@ -82,7 +114,20 @@ TS_JS_REGEX_PREFIX_KEYWORDS: frozenset[str] = frozenset(
     {"return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await", "else", "do"},
 )
 TS_JS_REGEX_BLOCKED_PUNCT: frozenset[str] = frozenset({")", "]", "++", "--", "<"})
-SIMPLE_ESCAPES: dict[str, str] = {"n": " ", "r": "", "t": "\t", "\\": "\\", "'": "'", '"': '"', "`": "`"}
+SIMPLE_ESCAPES: dict[str, str] = {
+    "n": " ",
+    "r": "",
+    "t": "\t",
+    "b": "\b",
+    "f": "\f",
+    "v": "\v",
+    "0": "\0",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "`": "`",
+}
+HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 
 
 class CheckerConfigError(Exception):
@@ -138,11 +183,12 @@ class CheckReport:
     violations: tuple[Violation, ...]
     unbaselined: tuple[Violation, ...]
     stale_entries: tuple[str, ...]
+    added_baseline_entries: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
-        """Return True when no unbaselined violations or stale baseline entries exist."""
-        return not self.unbaselined and not self.stale_entries
+        """Return True when no unbaselined, stale, or added baseline issues exist."""
+        return not self.unbaselined and not self.stale_entries and not self.added_baseline_entries
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,10 +224,25 @@ def _is_decimal_number(text: str, end_offset: int) -> bool:
     )
 
 
+def _is_round_numeric_unit(
+    text: str,
+    tokens: Sequence[NameToken],
+    index: int,
+    between: str,
+) -> bool:
+    if tokens[index].lower != "round" or "#" in between or index + 2 >= len(tokens):
+        return False
+    after_between = text[tokens[index + 1].end : tokens[index + 2].start]
+    return ROUND_UNIT_JOINER_RE.match(after_between) is not None and tokens[index + 2].lower in ROUND_NUMERIC_UNITS
+
+
 def find_review_marker(text: str) -> str | None:
     """Return the first review-process marker found in text, or None."""
     tokens = tokenize_name(text)
     for index, token in enumerate(tokens):
+        if token.lower in JOINED_REVIEW_MARKERS:
+            return token.lower
+
         next_token = tokens[index + 1] if index + 1 < len(tokens) else None
         if next_token is None:
             continue
@@ -199,6 +260,7 @@ def find_review_marker(text: str) -> str | None:
             and next_token.text.isdigit()
             and NUMBERED_JOINER_RE.match(between)
             and not _is_decimal_number(text, next_token.end)
+            and not _is_round_numeric_unit(text, tokens, index, between)
         ):
             return text[token.start : next_token.end].lower()
 
@@ -210,7 +272,9 @@ def classify_file(rel_path: PurePosixPath) -> tuple[Language, bool] | None:
     name = rel_path.name
     if name.endswith("_test.go"):
         return ("go", True)
-    if TS_JS_TEST_RE.search(name):
+    if TS_JS_TEST_RE.search(name) or (
+        "__tests__" in rel_path.parts[:-1] and TS_JS_EXT_RE.search(name) and not name.endswith(TS_JS_DTS_SUFFIXES)
+    ):
         return ("ts_js", True)
     if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
         return ("python", True)
@@ -285,19 +349,32 @@ def extract_go_declarations(source: str) -> list[Declaration]:
     return declarations
 
 
+def _is_python_test_func_name(name: str, *, in_class: bool) -> bool:
+    if name.startswith("test_"):
+        return True
+    return in_class and len(name) > 4 and name.startswith("test") and (name[4].isupper() or name[4].isdigit())
+
+
 def _extract_python_ast_declarations(tree: ast.AST) -> list[Declaration]:
     declarations: list[Declaration] = []
 
-    def visit(node: ast.AST) -> None:
+    def visit(node: ast.AST, *, in_class: bool) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("test_"):
+            if _is_python_test_func_name(node.name, in_class=in_class):
                 declarations.append(Declaration(name=node.name, line=node.lineno))
-        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-            declarations.append(Declaration(name=node.name, line=node.lineno))
+            for child in ast.iter_child_nodes(node):
+                visit(child, in_class=False)
+            return
+        if isinstance(node, ast.ClassDef):
+            if node.name.startswith("Test"):
+                declarations.append(Declaration(name=node.name, line=node.lineno))
+            for child in node.body:
+                visit(child, in_class=True)
+            return
         for child in ast.iter_child_nodes(node):
-            visit(child)
+            visit(child, in_class=in_class)
 
-    visit(tree)
+    visit(tree, in_class=False)
     declarations.sort(key=lambda decl: (decl.line, decl.name))
     return declarations
 
@@ -318,6 +395,56 @@ def extract_python_declarations(source: str) -> list[Declaration]:
     return _extract_python_ast_declarations(tree)
 
 
+def _normalise_escaped_char(codepoint: int) -> str:
+    if codepoint == 0x0A:
+        return " "
+    if codepoint == 0x0D:
+        return ""
+    return chr(codepoint)
+
+
+def _decode_js_unicode_escape(source: str, pos: int) -> tuple[str, int]:
+    length = len(source)
+    if pos + 2 < length and source[pos + 2] == "{":
+        close = source.find("}", pos + 3)
+        if close > pos + 3:
+            hex_body = source[pos + 3 : close]
+            if all(ch in HEX_DIGITS for ch in hex_body):
+                codepoint = int(hex_body, 16)
+                if codepoint <= 0x10FFFF:
+                    return _normalise_escaped_char(codepoint), close + 1
+    if pos + 6 <= length:
+        hex4 = source[pos + 2 : pos + 6]
+        if all(ch in HEX_DIGITS for ch in hex4):
+            unit = int(hex4, 16)
+            if 0xD800 <= unit <= 0xDBFF and pos + 12 <= length and source[pos + 6 : pos + 8] == "\\u":
+                low_hex = source[pos + 8 : pos + 12]
+                if all(ch in HEX_DIGITS for ch in low_hex):
+                    low = int(low_hex, 16)
+                    if 0xDC00 <= low <= 0xDFFF:
+                        scalar = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                        return chr(scalar), pos + 12
+            return _normalise_escaped_char(unit), pos + 6
+    return "u", pos + 2
+
+
+def _decode_js_escape(source: str, pos: int, line: int) -> tuple[str, int, int]:
+    length = len(source)
+    nxt = source[pos + 1]
+    if nxt == "\r" and pos + 2 < length and source[pos + 2] == "\n":
+        return "", pos + 3, line + 1
+    if nxt == "\n":
+        return "", pos + 2, line + 1
+    if nxt == "x" and pos + 4 <= length:
+        hex2 = source[pos + 2 : pos + 4]
+        if all(ch in HEX_DIGITS for ch in hex2):
+            return _normalise_escaped_char(int(hex2, 16)), pos + 4, line
+    if nxt == "u":
+        decoded, next_pos = _decode_js_unicode_escape(source, pos)
+        return decoded, next_pos, line
+    return SIMPLE_ESCAPES.get(nxt, nxt), pos + 2, line
+
+
 def _decode_js_string(source: str, start: int, quote: str, line: int) -> tuple[str | None, int, int]:
     """Decode a single- or double-quoted JS string; return None text if unterminated before newline."""
     chars: list[str] = []
@@ -326,16 +453,8 @@ def _decode_js_string(source: str, start: int, quote: str, line: int) -> tuple[s
     while pos < length:
         ch = source[pos]
         if ch == "\\" and pos + 1 < length:
-            nxt = source[pos + 1]
-            if nxt == "\r" and pos + 2 < length and source[pos + 2] == "\n":
-                line += 1
-                pos += 3
-                continue
-            if nxt == "\n":
-                line += 1
-            else:
-                chars.append(SIMPLE_ESCAPES.get(nxt, nxt))
-            pos += 2
+            decoded, pos, line = _decode_js_escape(source, pos, line)
+            chars.append(decoded)
             continue
         if ch == quote:
             return "".join(chars), pos + 1, line
@@ -357,16 +476,8 @@ def _scan_js_template(source: str, start: int, line: int) -> tuple[str, int, int
     while pos < length:
         ch = source[pos]
         if ch == "\\" and pos + 1 < length:
-            nxt = source[pos + 1]
-            if nxt == "\r" and pos + 2 < length and source[pos + 2] == "\n":
-                line += 1
-                pos += 3
-                continue
-            if nxt == "\n":
-                line += 1
-            else:
-                chars.append(SIMPLE_ESCAPES.get(nxt, nxt))
-            pos += 2
+            decoded, pos, line = _decode_js_escape(source, pos, line)
+            chars.append(decoded)
             continue
         if ch == "$" and pos + 1 < length and source[pos + 1] == "{":
             return "".join(chars), pos + 2, line, True
@@ -389,7 +500,7 @@ def _scan_js_template(source: str, start: int, line: int) -> tuple[str, int, int
 def _can_start_js_regex(prev_token: _LexToken | None, source: str, pos: int) -> bool:
     if prev_token is None or prev_token.kind in ("template_open", "template_mid"):
         return True
-    if prev_token.kind in ("string", "template_close", "number", "regex"):
+    if prev_token.kind in ("string", "template_plain", "template_close", "number", "regex"):
         return False
     if prev_token.kind == "ident":
         return prev_token.value in TS_JS_REGEX_PREFIX_KEYWORDS
@@ -456,7 +567,7 @@ def _scan_js_word_or_number(source: str, pos: int, line: int) -> tuple[_LexToken
 
 def _scan_js_punct(source: str, pos: int, line: int) -> tuple[_LexToken, int]:
     two = source[pos : pos + 2]
-    if two in ("?.", "++", "--"):
+    if two in ("?.", "++", "--", "=>"):
         return _LexToken("punct", two, line), pos + 2
     return _LexToken("punct", source[pos], line), pos + 1
 
@@ -480,7 +591,7 @@ def _advance_js_template(
         template_brace_stack.append(brace_depth)
         kind = "template_mid" if is_resume else "template_open"
         return _LexToken(kind, segment, start_line), pos, line, brace_depth
-    kind = "template_close" if is_resume else "string"
+    kind = "template_close" if is_resume else "template_plain"
     return _LexToken(kind, segment, start_line), pos, line, brace_depth
 
 
@@ -548,47 +659,91 @@ def _is_blocked_ts_js_prev(prev: _LexToken) -> bool:
     return prev.kind == "ident" and prev.value in TS_JS_BLOCKED_PREV_IDENT
 
 
-def _fold_js_plus_chain(tokens: Sequence[_LexToken]) -> str | None:
-    acc: str | int | None = None
+def _has_matching_outer_parens(tokens: Sequence[_LexToken]) -> bool:
+    if len(tokens) < 2 or tokens[0].kind != "punct" or tokens[0].value != "(":
+        return False
+    if tokens[-1].kind != "punct" or tokens[-1].value != ")":
+        return False
+    depth = 0
     for idx, tok in enumerate(tokens):
-        if idx % 2 == 1:
-            if tok.kind != "punct" or tok.value != "+":
-                return None
+        if tok.kind == "punct" and tok.value == "(":
+            depth += 1
+        elif tok.kind == "punct" and tok.value == ")":
+            depth -= 1
+            if depth == 0 and idx < len(tokens) - 1:
+                return False
+    return depth == 0
+
+
+def _split_js_top_level_plus(tokens: Sequence[_LexToken]) -> list[list[_LexToken]]:
+    parts: list[list[_LexToken]] = []
+    current: list[_LexToken] = []
+    paren_depth = 0
+    tmpl_depth = 0
+    for tok in tokens:
+        if tok.kind == "template_open":
+            tmpl_depth += 1
+        elif tok.kind == "template_close" and tmpl_depth > 0:
+            tmpl_depth -= 1
+        elif tok.kind == "punct" and tok.value in ("(", "[", "{"):
+            paren_depth += 1
+        elif tok.kind == "punct" and tok.value in (")", "]", "}") and paren_depth > 0:
+            paren_depth -= 1
+        elif tok.kind == "punct" and tok.value == "+" and paren_depth == 0 and tmpl_depth == 0:
+            parts.append(current)
+            current = []
             continue
-        if tok.kind == "string":
-            acc = tok.value if acc is None else f"{acc}{tok.value}"
-        elif tok.kind == "number":
-            if isinstance(acc, str):
-                acc = f"{acc}{tok.value}"
-            elif tok.value.isascii() and tok.value.isdigit():
-                acc = int(tok.value) if acc is None else acc + int(tok.value)
-            else:
-                return None
-        else:
+        current.append(tok)
+    parts.append(current)
+    return parts
+
+
+def _eval_js_plus_parts(parts: Sequence[Sequence[_LexToken]]) -> str | int | None:
+    acc: str | int | None = None
+    for part in parts:
+        val = _eval_js_static_expr(part)
+        if val is None:
             return None
-    return None if acc is None else str(acc)
+        if acc is None:
+            acc = val
+        elif isinstance(acc, int) and isinstance(val, int):
+            acc = acc + val
+        else:
+            acc = f"{acc}{val}"
+    return acc
+
+
+def _eval_js_static_expr(tokens: Sequence[_LexToken]) -> str | int | None:
+    stripped = list(tokens)
+    while _has_matching_outer_parens(stripped):
+        stripped = stripped[1:-1]
+    if not stripped:
+        return None
+
+    parts = _split_js_top_level_plus(stripped)
+    if len(parts) > 1:
+        return _eval_js_plus_parts(parts)
+
+    if stripped[0].kind == "template_open":
+        nested = _extract_ts_js_template_title(stripped, 0)
+        return nested[0] if nested is not None and nested[1] == len(stripped) - 1 else None
+    if len(stripped) == 1:
+        tok = stripped[0]
+        if tok.kind in ("string", "template_plain"):
+            return tok.value
+        if tok.kind == "number" and tok.value.isascii() and tok.value.isdigit():
+            return int(tok.value)
+    return None
 
 
 def _fold_js_template_expr(expr_tokens: Sequence[_LexToken]) -> str | None:
     stripped = list(expr_tokens)
-    while (
-        len(stripped) >= 2
-        and stripped[0].kind == "punct"
-        and stripped[0].value == "("
-        and stripped[-1].kind == "punct"
-        and stripped[-1].value == ")"
-    ):
+    while _has_matching_outer_parens(stripped):
         stripped = stripped[1:-1]
-    if not stripped:
-        return None
-    if stripped[0].kind == "template_open":
-        nested = _extract_ts_js_template_title(stripped, 0)
-        return nested[0] if nested is not None and nested[1] == len(stripped) - 1 else None
-    if len(stripped) == 1 and stripped[0].kind in ("number", "string"):
+    if len(stripped) == 1 and stripped[0].kind == "number":
         return stripped[0].value
-    if len(stripped) % 2 == 1:
-        return _fold_js_plus_chain(stripped)
-    return None
+    evaluated = _eval_js_static_expr(stripped)
+    return None if evaluated is None else str(evaluated)
 
 
 def _extract_ts_js_template_title(tokens: Sequence[_LexToken], start: int) -> tuple[str, int] | None:
@@ -622,28 +777,102 @@ def _extract_ts_js_template_title(tokens: Sequence[_LexToken], start: int) -> tu
     return None
 
 
-def _extract_ts_js_title_arg(tokens: Sequence[_LexToken], open_paren_index: int) -> str | None:
-    total = len(tokens)
-    if (
-        open_paren_index + 2 >= total
-        or tokens[open_paren_index].kind != "punct"
-        or tokens[open_paren_index].value != "("
-    ):
+def _skip_js_balanced_parens(tokens: Sequence[_LexToken], start: int) -> int | None:
+    if start >= len(tokens) or tokens[start].kind != "punct" or tokens[start].value != "(":
         return None
-    arg_tok = tokens[open_paren_index + 1]
-    if arg_tok.kind == "string":
-        title = re.sub(r"[\r\n]+", " ", arg_tok.value)
-        end_arg = open_paren_index + 1
-    elif arg_tok.kind == "template_open":
-        extracted = _extract_ts_js_template_title(tokens, open_paren_index + 1)
-        if extracted is None:
+    depth = 0
+    cursor = start
+    while cursor < len(tokens):
+        tok = tokens[cursor]
+        if tok.kind == "punct" and tok.value == "(":
+            depth += 1
+        elif tok.kind == "punct" and tok.value == ")":
+            depth -= 1
+            if depth == 0:
+                return cursor + 1
+        cursor += 1
+    return None
+
+
+def _skip_js_generic_type_args(tokens: Sequence[_LexToken], start: int) -> int | None:
+    if start >= len(tokens) or tokens[start].kind != "punct" or tokens[start].value != "<":
+        return None
+    angle_depth = 0
+    bracket_depth = 0
+    cursor = start
+    while cursor < len(tokens):
+        tok = tokens[cursor]
+        if tok.kind == "punct":
+            if tok.value in ("(", "[", "{"):
+                bracket_depth += 1
+            elif tok.value in (")", "]", "}") and bracket_depth > 0:
+                bracket_depth -= 1
+            elif tok.value == "<" and bracket_depth == 0:
+                angle_depth += 1
+            elif tok.value == ">" and bracket_depth == 0:
+                angle_depth -= 1
+                if angle_depth == 0:
+                    return cursor + 1
+        cursor += 1
+    return None
+
+
+def _skip_js_table_arg(tokens: Sequence[_LexToken], start: int) -> int | None:
+    if start >= len(tokens):
+        return None
+    cursor = start
+    if tokens[cursor].kind == "punct" and tokens[cursor].value == "<":
+        after_generics = _skip_js_generic_type_args(tokens, cursor)
+        if after_generics is None or after_generics >= len(tokens):
             return None
-        title, end_arg = extracted
-    else:
+        cursor = after_generics
+    tok = tokens[cursor]
+    if tok.kind == "punct" and tok.value == "(":
+        return _skip_js_balanced_parens(tokens, cursor)
+    if tok.kind == "template_plain":
+        return cursor + 1
+    if tok.kind == "template_open":
+        extracted = _extract_ts_js_template_title(tokens, cursor)
+        return None if extracted is None else extracted[1] + 1
+    return None
+
+
+def _collect_first_js_arg_tokens(tokens: Sequence[_LexToken], open_paren_index: int) -> list[_LexToken] | None:
+    total = len(tokens)
+    if open_paren_index >= total or tokens[open_paren_index].kind != "punct" or tokens[open_paren_index].value != "(":
         return None
-    if end_arg + 1 >= total or tokens[end_arg + 1].kind != "punct" or tokens[end_arg + 1].value not in (",", ")"):
+    arg_tokens: list[_LexToken] = []
+    depth = 0
+    tmpl_depth = 0
+    cursor = open_paren_index + 1
+    while cursor < total:
+        tok = tokens[cursor]
+        if tok.kind == "template_open":
+            tmpl_depth += 1
+        elif tok.kind == "template_close" and tmpl_depth > 0:
+            tmpl_depth -= 1
+        elif tok.kind == "punct" and tok.value in ("(", "[", "{"):
+            depth += 1
+        elif tok.kind == "punct" and tok.value in (")", "]", "}"):
+            if depth == 0 and tmpl_depth == 0 and tok.value == ")":
+                return arg_tokens
+            if depth > 0:
+                depth -= 1
+        elif tok.kind == "punct" and tok.value == "," and depth == 0 and tmpl_depth == 0:
+            return arg_tokens
+        arg_tokens.append(tok)
+        cursor += 1
+    return None
+
+
+def _extract_ts_js_title_arg(tokens: Sequence[_LexToken], open_paren_index: int) -> str | None:
+    arg_tokens = _collect_first_js_arg_tokens(tokens, open_paren_index)
+    if not arg_tokens:
         return None
-    return title
+    evaluated = _eval_js_static_expr(arg_tokens)
+    if not isinstance(evaluated, str):
+        return None
+    return re.sub(r"[\r\n]+", " ", evaluated)
 
 
 def _match_ts_js_test_call(tokens: Sequence[_LexToken], index: int) -> Declaration | None:
@@ -655,24 +884,20 @@ def _match_ts_js_test_call(tokens: Sequence[_LexToken], index: int) -> Declarati
 
     cursor = index + 1
     total = len(tokens)
-    if (
-        tok.value == "test"
-        and cursor + 1 < total
-        and tokens[cursor].kind == "punct"
-        and tokens[cursor].value == "."
-        and tokens[cursor + 1].kind == "ident"
-        and tokens[cursor + 1].value == "describe"
-    ):
-        cursor += 2
-
-    if (
-        cursor + 1 < total
-        and tokens[cursor].kind == "punct"
-        and tokens[cursor].value == "."
-        and tokens[cursor + 1].kind == "ident"
-        and tokens[cursor + 1].value in TS_JS_MODIFIERS
-    ):
-        cursor += 2
+    while cursor + 1 < total and tokens[cursor].kind == "punct" and tokens[cursor].value == ".":
+        mod_tok = tokens[cursor + 1]
+        if mod_tok.kind != "ident":
+            break
+        if mod_tok.value in TS_JS_CHAIN_MODIFIERS or (tok.value == "test" and mod_tok.value == "describe"):
+            cursor += 2
+            continue
+        if mod_tok.value in TS_JS_TABLE_MODIFIERS:
+            after_table = _skip_js_table_arg(tokens, cursor + 2)
+            if after_table is None:
+                return None
+            cursor = after_table
+            break
+        break
 
     title = _extract_ts_js_title_arg(tokens, cursor)
     return None if title is None else Declaration(name=title, line=tok.line)
@@ -921,10 +1146,47 @@ def _strip_rust_comments(text: str) -> str:
     return "".join(out)
 
 
+def _split_rust_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    pos = 0
+    depth = 0
+    length = len(text)
+    while pos < length:
+        ch = text[pos]
+        nxt = text[pos + 1] if pos + 1 < length else ""
+        raw_str = _scan_rust_raw_string(text, pos, 1)
+        if raw_str is not None:
+            pos, _ = raw_str
+            continue
+        if ch == '"' or (ch in ("b", "c") and nxt == '"'):
+            pos, _ = _scan_rust_string(text, pos if ch == '"' else pos + 1, 1)
+            continue
+        if ch == "'" or (ch == "b" and nxt == "'"):
+            _, pos = _scan_rust_char_or_lifetime(text, pos if ch == "'" else pos + 1)
+            continue
+        if ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}") and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:pos].strip())
+            start = pos + 1
+        pos += 1
+    parts.append(text[start:].strip())
+    return parts
+
+
 def _is_rust_test_attr(attr_inner: str) -> bool:
     cleaned = _strip_rust_comments(attr_inner).strip()
     normalized = re.sub(r"\s*::\s*", "::", cleaned)
-    return RUST_TEST_ATTR_RE.match(normalized) is not None
+    if RUST_TEST_ATTR_RE.match(normalized) is not None:
+        return True
+    cfg_match = RUST_CFG_ATTR_RE.match(normalized)
+    if cfg_match is None:
+        return False
+    args = _split_rust_top_level_commas(cfg_match.group(1))
+    return any(_is_rust_test_attr(sub_attr) for sub_attr in args[1:] if sub_attr)
 
 
 def _skip_rust_paren_group(tokens: Sequence[_LexToken], start: int) -> int:
@@ -1128,7 +1390,12 @@ def scan_root(root: Path) -> tuple[int, tuple[Violation, ...]]:
     return scanned_files, tuple(violations)
 
 
-def evaluate_root(root: Path, baseline_entries: Mapping[str, int]) -> CheckReport:
+def evaluate_root(
+    root: Path,
+    baseline_entries: Mapping[str, int],
+    *,
+    base_baseline_entries: Mapping[str, int] | None = None,
+) -> CheckReport:
     """Scan root and compare discovered violations against baseline_entries by count."""
     scanned_files, violations = scan_root(root)
     remaining: Counter[str] = Counter(baseline_entries)
@@ -1140,18 +1407,29 @@ def evaluate_root(root: Path, baseline_entries: Mapping[str, int]) -> CheckRepor
         else:
             unbaselined.append(item)
     stale_entries = tuple(entry for entry in sorted(remaining) for _ in range(remaining[entry]) if remaining[entry] > 0)
+    added_entries: tuple[str, ...] = ()
+    if base_baseline_entries is not None:
+        added_entries = tuple(
+            entry
+            for entry in sorted(baseline_entries)
+            for _ in range(max(0, baseline_entries[entry] - base_baseline_entries.get(entry, 0)))
+        )
     return CheckReport(
         scanned_files=scanned_files,
         violations=violations,
         unbaselined=tuple(unbaselined),
         stale_entries=stale_entries,
+        added_baseline_entries=added_entries,
     )
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
-        description="Reject review-process names in test filenames and test declarations.",
+        description=(
+            "Reject review-process names in test filenames and test declarations. "
+            "Pass --base-baseline with the base branch's baseline file in CI to enforce shrink-only updates."
+        ),
     )
     parser.add_argument(
         "--root",
@@ -1165,6 +1443,12 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         required=True,
         help="Path to the shrink-only baseline file",
     )
+    parser.add_argument(
+        "--base-baseline",
+        type=Path,
+        default=None,
+        help="Optional base revision baseline file; fails if --baseline adds entries or raises counts",
+    )
     return parser.parse_args(argv)
 
 
@@ -1173,7 +1457,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         baseline_entries = load_baseline(args.baseline)
-        report = evaluate_root(args.root, baseline_entries)
+        base_entries = load_baseline(args.base_baseline) if args.base_baseline is not None else None
+        report = evaluate_root(args.root, baseline_entries, base_baseline_entries=base_entries)
     except CheckerConfigError as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 2
@@ -1189,6 +1474,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"{violation.format_diagnostic()}\n")
     for entry in report.stale_entries:
         sys.stderr.write(f"stale baseline entry: {entry}; delete it from {args.baseline}\n")
+    for entry in report.added_baseline_entries:
+        sys.stderr.write(
+            f"added baseline entry: {entry}; baseline is shrink-only relative to {args.base_baseline}\n",
+        )
     return 1
 
 
