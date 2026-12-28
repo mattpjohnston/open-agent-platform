@@ -134,6 +134,7 @@ describe("Stage 1 parity components & runtime modules", () => {
           trust_mode: "native_local",
           detected_configs: [".oap.yaml", ".mcp.json"],
           config_digest: "sha256:deadbeef",
+          truncated: false,
           trusted: false,
         }}
         onClose={() => undefined}

@@ -603,6 +603,7 @@ export function App(props: AppProps) {
               trust_mode: res.trust_mode,
               detected_configs: existing?.detected_configs ?? [],
               config_digest: res.config_digest,
+              truncated: false,
               trusted: res.trusted,
               granted_at_ms: res.granted_at_ms,
             },
