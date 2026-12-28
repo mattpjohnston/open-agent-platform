@@ -39,6 +39,9 @@ pub enum WorktreeError {
     /// Local branch tip drifted away from the reserved commit SHA before push.
     #[error("local branch tip drifted away from the reserved commit SHA")]
     BranchDrifted,
+    /// Reorganized restack candidate tree did not match the original `HEAD` tree byte-for-byte.
+    #[error("restack verification failed: candidate tree differs from original HEAD tree")]
+    RestackTreeMismatch,
     /// Repository-local Git config defines disallowed executable hook or filter commands.
     #[error("unsafe repository git config: {0}")]
     UnsafeGitConfig(&'static str),
@@ -78,7 +81,8 @@ impl WorktreeError {
             | Self::CommitInProgress
             | Self::NothingToCommit
             | Self::DiffDrifted
-            | Self::BranchDrifted => RpcErrorCode::Conflict,
+            | Self::BranchDrifted
+            | Self::RestackTreeMismatch => RpcErrorCode::Conflict,
             Self::WorktreeNotFound | Self::CheckpointNotFound | Self::PrUnavailable(_) => {
                 RpcErrorCode::NotFound
             }

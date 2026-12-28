@@ -1,0 +1,404 @@
+//! Integration tests for host-verified byte-equal commit restacking (`P2-03`).
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use oap_worktree::{
+    CommitOptions, RestackGroup, RestackOptions, WorktreeError, commit_local_changes, current_head,
+    restack_commits, verify_restack_tree_equal,
+};
+
+fn init_repo(root: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let init = Command::new("git")
+        .current_dir(root)
+        .args(["init", "-q", "-b", "main"])
+        .output()?;
+    assert!(init.status.success(), "git init failed");
+    fs::write(root.join("base.txt"), "base line\n")?;
+    Ok(commit_file(root, "initial base")?)
+}
+
+fn commit_file(root: &Path, message: &str) -> Result<String, WorktreeError> {
+    let res = commit_local_changes(
+        root,
+        &CommitOptions {
+            message: message.to_owned(),
+            stage_all: true,
+            paths: Vec::new(),
+            expected_diff_sha256: None,
+            push: false,
+            allow_hooks: false,
+        },
+    )?;
+    Ok(res.commit_sha)
+}
+
+fn git_stdout(root: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+    let out = Command::new("git").current_dir(root).args(args).output()?;
+    assert!(out.status.success(), "git {args:?} failed");
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+#[test]
+fn restack_squashes_reorders_and_preserves_exact_tree() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    fs::write(root.join("a.txt"), "alpha\n")?;
+    let c1 = commit_file(root, "add a")?;
+
+    fs::write(root.join("b.txt"), "beta\n")?;
+    let c2 = commit_file(root, "add b")?;
+
+    fs::write(root.join("c.txt"), "gamma\n")?;
+    let c3 = commit_file(root, "add c")?;
+
+    let tree_before = git_stdout(root, &["rev-parse", "HEAD^{tree}"])?;
+
+    let res = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: Some(c3.clone()),
+            groups: vec![
+                RestackGroup {
+                    message: "feat: c and a".to_owned(),
+                    commits: vec![c3, c1],
+                },
+                RestackGroup {
+                    message: "feat: b".to_owned(),
+                    commits: vec![c2],
+                },
+            ],
+        },
+    )?;
+
+    let tree_after = git_stdout(root, &["rev-parse", "HEAD^{tree}"])?;
+    assert_eq!(res.base_sha, base);
+    assert_eq!(res.tree_sha, tree_before);
+    assert_eq!(tree_after, tree_before);
+    assert_eq!(res.new_commits.len(), 2);
+    assert_eq!(current_head(root)?.as_deref(), Some(res.new_head.as_str()));
+    assert_eq!(
+        git_stdout(root, &["log", "--format=%s", &format!("{base}..HEAD")])?,
+        "feat: b\nfeat: c and a"
+    );
+    assert_eq!(git_stdout(root, &["status", "--porcelain"])?, "");
+    Ok(())
+}
+
+#[test]
+fn restack_preserves_binary_and_executable_mode() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    let bin_path = root.join("blob.bin");
+    fs::write(&bin_path, [0u8, 1, 2, 255, 254, 10])?;
+    let c1 = commit_file(root, "add binary")?;
+
+    let script_path = root.join("run.sh");
+    fs::write(&script_path, "#!/bin/sh\necho ok\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
+    }
+    let c2 = commit_file(root, "add script")?;
+
+    let tree_before = git_stdout(root, &["rev-parse", "HEAD^{tree}"])?;
+    let res = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(c2.clone()),
+            groups: vec![RestackGroup {
+                message: "squash binary and script".to_owned(),
+                commits: vec![c2, c1],
+            }],
+        },
+    )?;
+
+    assert_eq!(res.tree_sha, tree_before);
+    assert_eq!(
+        git_stdout(root, &["rev-parse", "HEAD^{tree}"])?,
+        tree_before
+    );
+    assert_eq!(fs::read(&bin_path)?, vec![0u8, 1, 2, 255, 254, 10]);
+    assert_eq!(
+        git_stdout(root, &["ls-files", "-s", "run.sh"])?
+            .split_whitespace()
+            .next(),
+        Some("100755")
+    );
+    Ok(())
+}
+
+#[test]
+fn restack_rejects_one_byte_tree_mismatch_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let _base = init_repo(root)?;
+
+    fs::write(root.join("note.txt"), "hello world\n")?;
+    let _c1 = commit_file(root, "write hello")?;
+    let tree_before = git_stdout(root, &["rev-parse", "HEAD^{tree}"])?;
+
+    fs::write(root.join("note.txt"), "hello worlD\n")?;
+    let _c2 = commit_file(root, "flip one byte")?;
+    let tree_after = git_stdout(root, &["rev-parse", "HEAD^{tree}"])?;
+
+    assert!(matches!(
+        verify_restack_tree_equal(root, &tree_before, &tree_after),
+        Err(WorktreeError::RestackTreeMismatch)
+    ));
+    assert!(verify_restack_tree_equal(root, &tree_after, &tree_after).is_ok());
+    Ok(())
+}
+
+#[test]
+fn restack_rejects_dirty_worktree_and_in_progress_ops() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    fs::write(root.join("a.txt"), "alpha\n")?;
+    let c1 = commit_file(root, "add a")?;
+
+    fs::write(root.join("untracked.txt"), "dirty\n")?;
+    let dirty_err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: Some(c1.clone()),
+            groups: vec![RestackGroup {
+                message: "reword".to_owned(),
+                commits: vec![c1.clone()],
+            }],
+        },
+    );
+    assert!(matches!(dirty_err, Err(WorktreeError::DirtyWorktree)));
+    assert_eq!(current_head(root)?.as_deref(), Some(c1.as_str()));
+
+    fs::remove_file(root.join("untracked.txt"))?;
+    fs::write(root.join(".git/MERGE_HEAD"), format!("{base}\n"))?;
+    let merge_err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(c1.clone()),
+            groups: vec![RestackGroup {
+                message: "reword".to_owned(),
+                commits: vec![c1.clone()],
+            }],
+        },
+    );
+    assert!(matches!(merge_err, Err(WorktreeError::CommitInProgress)));
+    assert_eq!(current_head(root)?.as_deref(), Some(c1.as_str()));
+    Ok(())
+}
+
+#[test]
+fn restack_rejects_invalid_duplicate_missing_and_stale_head()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    fs::write(root.join("a.txt"), "alpha\n")?;
+    let c1 = commit_file(root, "add a")?;
+    fs::write(root.join("b.txt"), "beta\n")?;
+    let c2 = commit_file(root, "add b")?;
+
+    let empty_groups = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: None,
+            groups: Vec::new(),
+        },
+    );
+    assert!(matches!(empty_groups, Err(WorktreeError::InvalidRef(_))));
+
+    let empty_commit_group = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: None,
+            groups: vec![RestackGroup {
+                message: "empty".to_owned(),
+                commits: Vec::new(),
+            }],
+        },
+    );
+    assert!(matches!(
+        empty_commit_group,
+        Err(WorktreeError::InvalidRef(_))
+    ));
+
+    let dup_err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: None,
+            groups: vec![
+                RestackGroup {
+                    message: "one".to_owned(),
+                    commits: vec![c1.clone(), c2.clone()],
+                },
+                RestackGroup {
+                    message: "dup".to_owned(),
+                    commits: vec![c1[..7].to_owned()],
+                },
+            ],
+        },
+    );
+    assert!(matches!(dup_err, Err(WorktreeError::InvalidRef(_))));
+
+    let missing_err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: None,
+            groups: vec![RestackGroup {
+                message: "only c1".to_owned(),
+                commits: vec![c1.clone()],
+            }],
+        },
+    );
+    assert!(matches!(missing_err, Err(WorktreeError::InvalidRef(_))));
+
+    let stale_err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(c1),
+            groups: vec![RestackGroup {
+                message: "all".to_owned(),
+                commits: vec![c2.clone()],
+            }],
+        },
+    );
+    assert!(matches!(stale_err, Err(WorktreeError::BranchDrifted)));
+    assert_eq!(current_head(root)?.as_deref(), Some(c2.as_str()));
+    Ok(())
+}
+
+#[test]
+fn restack_rejects_conflict_and_unsafe_local_config_without_mutating_head()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    fs::write(root.join("shared.txt"), "line 1\n")?;
+    let c1 = commit_file(root, "create shared")?;
+    fs::write(root.join("shared.txt"), "line 1\nline 2\n")?;
+    let c2 = commit_file(root, "edit shared")?;
+
+    let conflict_err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: Some(c2.clone()),
+            groups: vec![
+                RestackGroup {
+                    message: "c2 before c1".to_owned(),
+                    commits: vec![c2.clone()],
+                },
+                RestackGroup {
+                    message: "c1 second".to_owned(),
+                    commits: vec![c1.clone()],
+                },
+            ],
+        },
+    );
+    assert!(matches!(
+        conflict_err,
+        Err(WorktreeError::GitCommandFailed {
+            command: "merge-tree",
+            ..
+        })
+    ));
+    assert_eq!(current_head(root)?.as_deref(), Some(c2.as_str()));
+    assert_eq!(git_stdout(root, &["status", "--porcelain"])?, "");
+
+    let cfg = Command::new("git")
+        .current_dir(root)
+        .args(["config", "--local", "diff.external", "/bin/true"])
+        .output()?;
+    assert!(cfg.status.success());
+
+    let unsafe_err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(c2.clone()),
+            groups: vec![RestackGroup {
+                message: "all".to_owned(),
+                commits: vec![c1, c2.clone()],
+            }],
+        },
+    );
+    assert!(matches!(unsafe_err, Err(WorktreeError::UnsafeGitConfig(_))));
+    assert_eq!(git_stdout(root, &["rev-parse", "HEAD"])?, c2);
+    Ok(())
+}
+
+#[test]
+fn restack_rejects_merge_commits_in_range() -> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    let checkout_side = Command::new("git")
+        .current_dir(root)
+        .args(["checkout", "-q", "-b", "side"])
+        .output()?;
+    assert!(checkout_side.status.success());
+    fs::write(root.join("side.txt"), "side\n")?;
+    let _side = commit_file(root, "side commit")?;
+
+    let checkout_main = Command::new("git")
+        .current_dir(root)
+        .args(["checkout", "-q", "main"])
+        .output()?;
+    assert!(checkout_main.status.success());
+    fs::write(root.join("main.txt"), "main\n")?;
+    let _main = commit_file(root, "main commit")?;
+
+    let merge = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "merge side",
+            "side",
+        ])
+        .output()?;
+    assert!(merge.status.success());
+    let merge_head = git_stdout(root, &["rev-parse", "HEAD"])?;
+
+    let err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(merge_head.clone()),
+            groups: vec![RestackGroup {
+                message: "try".to_owned(),
+                commits: vec![merge_head.clone()],
+            }],
+        },
+    );
+    assert!(matches!(err, Err(WorktreeError::InvalidRef(_))));
+    assert_eq!(current_head(root)?.as_deref(), Some(merge_head.as_str()));
+    Ok(())
+}
