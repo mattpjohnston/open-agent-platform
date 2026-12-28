@@ -1284,6 +1284,79 @@ describe("createCockpitActions P0/P1/P2 regressions", () => {
       await Promise.resolve();
       expect(readPersistedPtyMap()).toEqual({ ws_1: "pty_keep" });
       expect(h.getPtyMap()["ws_1"]?.ptyId).toBe("pty_keep");
+
+      // Closing an already-exited shell PTY (`closed: false`) succeeds, clears persisted ID & state, and emits zero errors.
+      h.store.setThreadNotice("thr_1", null);
+      const exitedClosePromise = h.actions.closePty("ws_1");
+      const exitedCloseRpc = h.findRpcs("pty.close").at(-1)!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: exitedCloseRpc.id,
+        result: { pty_id: "pty_keep", closed: false },
+      });
+      expect(await exitedClosePromise).toBe(true);
+      expect(h.getPtyMap()["ws_1"]).toBeUndefined();
+      expect(readPersistedPtyMap()).toEqual({});
+      expect(h.store.threadNotice("thr_1")).toBeNull();
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("closes an already-exited agent PTY cleanly when host returns closed: false (R5)", async () => {
+    const h = setupHarness();
+    const agentPtys = new Map<
+      string,
+      {
+        ptyId: string;
+        workspaceId: string;
+        workspaceName: string;
+        purpose?: "shell" | "agent";
+        threadId?: string;
+      }
+    >();
+    const r5Actions = createCockpitActions({
+      connection: h.connection,
+      store: h.store,
+      drafts: h.drafts,
+      getSelectedThreadId: () => "thr_1",
+      getDiffScope: () => "turn",
+      getDiffState: () => h.getDiffState(),
+      getPtyForWorkspace: () => undefined,
+      getAgentPtyForThread: (tid) => agentPtys.get(tid),
+      onDiffState: h.setDiffState,
+      onTranscriptLoading: () => undefined,
+      onBusyGitAction: () => undefined,
+      onOpenPtyDrawer: () => undefined,
+      onPtyDrawerMode: () => undefined,
+      onPtySessionChanged: () => undefined,
+      onAgentPtySessionChanged: (tid, session) => {
+        if (session) {
+          agentPtys.set(tid, session);
+        } else {
+          agentPtys.delete(tid);
+        }
+      },
+      onThreadSelected: () => undefined,
+    });
+    try {
+      agentPtys.set("thr_1", {
+        ptyId: "pty_agent_exited",
+        workspaceId: "ws_1",
+        workspaceName: "main-ws",
+        purpose: "agent",
+        threadId: "thr_1",
+      });
+      const closePromise = r5Actions.closeAgentPty("thr_1");
+      const closeRpc = h.findRpcs("pty.close").at(-1)!;
+      h.currentSocket().emitServerFrame({
+        type: "rpc_result",
+        id: closeRpc.id,
+        result: { pty_id: "pty_agent_exited", closed: false },
+      });
+      expect(await closePromise).toBe(true);
+      expect(agentPtys.get("thr_1")).toBeUndefined();
+      expect(h.store.threadNotice("thr_1")).toBeNull();
     } finally {
       h.cleanup();
     }

@@ -2455,3 +2455,58 @@ fn queued_provider_switch_without_harness_id_preserves_target_harness_and_model(
                 && model.as_deref() == Some("pi-fast")
     )));
 }
+
+#[test]
+fn steer_turn_outbox_effect_binds_active_turn_id() {
+    let mut state = setup_base_snapshot();
+    let create = DomainCommand::CreateThread {
+        command_id: cid("cmd_st_tc"),
+        thread_id: tid("thr_st"),
+        initial_turn_id: Some(turn_id("trn_st_1")),
+        workspace_id: wid("ws_1"),
+        title: Some("Steer bind".to_owned()),
+        harness: Some(HarnessKind::Mock),
+        model: None,
+        interaction_mode: Some(InteractionMode::Build),
+        activity_verbosity: None,
+        parent_thread_id: None,
+        group_id: None,
+        initial_prompt: Some("go".to_owned()),
+        priority_class: PriorityClass::Craft,
+        harness_id: None,
+    };
+    let dec = Orchestrator::decide(&state, create.clone(), 1_000).unwrap();
+    state.apply_decision(&create, &dec);
+
+    let send_steer = DomainCommand::SendPrompt {
+        command_id: cid("cmd_st_sp"),
+        thread_id: tid("thr_st"),
+        turn_id: turn_id("trn_unused"),
+        queue_item_id: "q_unused".to_owned(),
+        prompt: "adjust course".to_owned(),
+        delivery_mode: DeliveryMode::Steer,
+        interaction_mode: None,
+        harness: None,
+        model: None,
+        harness_id: None,
+    };
+    let dec = Orchestrator::decide(&state, send_steer, 1_010).unwrap();
+    assert!(dec.effects.iter().any(|ef| matches!(
+        &ef.payload,
+        OutboxEffectPayload::SteerTurn { thread_id, turn_id: bound_turn_id, .. }
+            if *thread_id == tid("thr_st") && *bound_turn_id == Some(turn_id("trn_st_1"))
+    )));
+
+    let direct_steer = DomainCommand::SteerThread {
+        command_id: cid("cmd_st_direct"),
+        thread_id: tid("thr_st"),
+        prompt: "adjust again".to_owned(),
+        queue_item_id: None,
+    };
+    let dec = Orchestrator::decide(&state, direct_steer, 1_020).unwrap();
+    assert!(dec.effects.iter().any(|ef| matches!(
+        &ef.payload,
+        OutboxEffectPayload::SteerTurn { thread_id, turn_id: bound_turn_id, .. }
+            if *thread_id == tid("thr_st") && *bound_turn_id == Some(turn_id("trn_st_1"))
+    )));
+}

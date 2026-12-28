@@ -77,6 +77,9 @@ pub enum OutboxEffectPayload {
     SteerTurn {
         /// Thread identifier.
         thread_id: ThreadId,
+        /// Target turn identifier captured at steer acceptance so stale steers never hit a later turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<TurnId>,
         /// Steering prompt.
         prompt: String,
     },
@@ -2183,6 +2186,7 @@ impl Orchestrator {
                 thread_id: Some(thread_id.clone()),
                 payload: OutboxEffectPayload::SteerTurn {
                     thread_id: thread_id.clone(),
+                    turn_id: Some(active_turn.id.clone()),
                     prompt,
                 },
             }],
@@ -3387,6 +3391,7 @@ fn steer_active_send_decision(
             thread_id: Some(thread_id.clone()),
             payload: OutboxEffectPayload::SteerTurn {
                 thread_id: thread_id.clone(),
+                turn_id: Some(active_turn.id.clone()),
                 prompt,
             },
         }],

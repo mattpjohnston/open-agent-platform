@@ -109,6 +109,8 @@ pub struct AppState {
     fail_next_reservation_fail: AtomicBool,
     /// Deterministic one-shot fault injection flag for `ToolStarted`/`ToolCompleted` persistence tests.
     fail_next_tool_event_persist: AtomicBool,
+    /// Deterministic one-shot fault injection flag specifically for `ToolCompleted` persistence tests.
+    fail_next_tool_completed_persist: AtomicBool,
     /// Workspaces currently executing an unlocked `thread.revert` file restore.
     reverting_workspaces: Mutex<HashSet<WorkspaceId>>,
     /// Optional two-step test barrier waited on twice inside `thread.revert`'s unlocked restore window.
@@ -188,6 +190,7 @@ impl AppState {
             fail_next_git_commit_intermediate: AtomicBool::new(false),
             fail_next_reservation_fail: AtomicBool::new(false),
             fail_next_tool_event_persist: AtomicBool::new(false),
+            fail_next_tool_completed_persist: AtomicBool::new(false),
             reverting_workspaces: Mutex::new(HashSet::new()),
             revert_apply_barrier: Mutex::new(None),
             workspace_provision_mu: tokio::sync::Mutex::new(()),
@@ -412,6 +415,17 @@ impl AppState {
             .swap(false, Ordering::AcqRel)
     }
 
+    /// Arms a one-shot simulated SQLite failure specifically when persisting `ToolCompleted`.
+    pub fn inject_tool_completed_persist_failure_once(&self) {
+        self.fail_next_tool_completed_persist
+            .store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_tool_completed_persist_failure(&self) -> bool {
+        self.fail_next_tool_completed_persist
+            .swap(false, Ordering::AcqRel)
+    }
+
     /// Subscribes to server shutdown notifications for active WebSocket sessions.
     pub(crate) fn subscribe_ws_shutdown(&self) -> watch::Receiver<bool> {
         self.ws_shutdown_tx.subscribe()
@@ -595,6 +609,13 @@ impl AppState {
         {
             return Err(StoreError::InvalidState(
                 "injected tool event persistence failure",
+            ));
+        }
+        if matches!(event, DomainEvent::ToolCompleted { .. })
+            && self.take_tool_completed_persist_failure()
+        {
+            return Err(StoreError::InvalidState(
+                "injected tool completed persistence failure",
             ));
         }
         let now_ms = Self::now_ms();

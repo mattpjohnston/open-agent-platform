@@ -298,9 +298,11 @@ async fn execute_outbox_record(
                 OutboxExecutionOutcome::Failed
             }
         }
-        OutboxEffectPayload::SteerTurn { thread_id, prompt } => {
-            handle_steer_turn(&state, &thread_id, prompt).await
-        }
+        OutboxEffectPayload::SteerTurn {
+            thread_id,
+            turn_id,
+            prompt,
+        } => handle_steer_turn(&state, &thread_id, turn_id.as_ref(), prompt).await,
         OutboxEffectPayload::ForwardApprovalResolution {
             approval_id,
             thread_id,
@@ -337,14 +339,45 @@ async fn execute_outbox_record(
     }
 }
 
+fn is_expected_turn_inactive(
+    state: &Arc<AppState>,
+    thread_id: &ThreadId,
+    expected_turn_id: Option<&TurnId>,
+) -> bool {
+    let Some(expected) = expected_turn_id else {
+        return false;
+    };
+    if is_turn_cancelled_durable(state, expected) {
+        return true;
+    }
+    state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.get_turn_for_thread(thread_id, expected).ok().flatten())
+        .is_some_and(|t| !t.status.is_active())
+}
+
 /// Astra M3: Checks live `session.supports_steering()` (reflecting negotiated ACP capabilities)
 /// before calling `session.steer(...)`, emitting an explicit notice if unsupported or failed so
-/// operator steering input is never silently dropped.
+/// operator steering input is never silently dropped. Enforces exact `expected_turn_id` matching
+/// so a delayed steer for a finished turn can never land on a subsequent turn.
 async fn handle_steer_turn(
     state: &Arc<AppState>,
     thread_id: &ThreadId,
+    expected_turn_id: Option<&TurnId>,
     prompt: String,
 ) -> OutboxExecutionOutcome {
+    if is_expected_turn_inactive(state, thread_id, expected_turn_id) {
+        emit_steer_failure_notice(
+            state,
+            thread_id,
+            expected_turn_id.cloned(),
+            "Steer skipped: target turn already finished before steer was dispatched.",
+        );
+        return OutboxExecutionOutcome::Failed;
+    }
+
     // Allow enough time for a failed resume + single fresh-session retry to finish startup.
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut timed_out = false;
@@ -380,7 +413,7 @@ async fn handle_steer_turn(
         emit_steer_failure_notice(
             state,
             thread_id,
-            None,
+            expected_turn_id.cloned(),
             "Steer failed: harness session is still starting; retry once the turn begins.",
         );
         return OutboxExecutionOutcome::Failed;
@@ -396,11 +429,23 @@ async fn handle_steer_turn(
         emit_steer_failure_notice(
             state,
             thread_id,
-            None,
+            expected_turn_id.cloned(),
             "Steer failed: no active harness session is running for this thread.",
         );
         return OutboxExecutionOutcome::Failed;
     };
+
+    if let Some(expected) = expected_turn_id
+        && (active_turn_id.as_ref() != Some(expected) || is_turn_cancelled_durable(state, expected))
+    {
+        emit_steer_failure_notice(
+            state,
+            thread_id,
+            Some(expected.clone()),
+            "Steer skipped: target turn already finished before steer was dispatched.",
+        );
+        return OutboxExecutionOutcome::Failed;
+    }
 
     if !sess.supports_steering() {
         emit_steer_failure_notice(
@@ -853,6 +898,7 @@ async fn dispatch_turn_on_session(
     // Subscribe BEFORE sending the turn so zero emitted events can be missed.
     let rx = session.events();
     let priority = state.thread_priority(&thread_id);
+    let retry_slot = Arc::new(std::sync::Mutex::new(retry_ctx));
     let pump_handle = tokio::spawn(pump_turn_events(
         Arc::clone(&state),
         thread_id.clone(),
@@ -860,7 +906,7 @@ async fn dispatch_turn_on_session(
         Arc::clone(&session),
         canary,
         priority,
-        retry_ctx,
+        Arc::clone(&retry_slot),
         rx,
     ));
 
@@ -871,13 +917,27 @@ async fn dispatch_turn_on_session(
         model,
     };
     let send_res = session.send_turn(req).await;
-    // Hold `starting_guard` until AFTER `send_turn` returns so queued steers never overtake
-    // initial `turn/start` dispatch on the session's stdin mutex.
-    drop(starting_guard);
     if let Err(err) = send_res {
-        // Astra #11: abort the pre-spawned event pump and evict/close the failed session so
-        // neither the waiting pump task nor broadcast receiver/session leaks.
+        // Astra #11: abort the pre-spawned event pump before retrying or evicting so neither the
+        // waiting pump task nor duplicate fresh-session retries can race.
         pump_handle.abort();
+        if matches!(err, HarnessError::SessionNotFound(_))
+            && let Some(ctx) = retry_slot.lock().ok().and_then(|mut g| g.take())
+        {
+            return retry_on_send_turn_not_found(
+                state,
+                thread_id,
+                turn_id,
+                session,
+                ctx,
+                priority,
+                starting_guard,
+            )
+            .await;
+        }
+        // Hold `starting_guard` until AFTER `send_turn` and any immediate stale-resume retry
+        // finish so queued steers never overtake initial dispatch.
+        drop(starting_guard);
         let evicted = remove_active_session_if_match(&state, &thread_id, &session);
         if let Some(entry) = evicted {
             let _ = entry.session.close().await;
@@ -893,6 +953,7 @@ async fn dispatch_turn_on_session(
         );
         return false;
     }
+    drop(starting_guard);
 
     // Close the micro-race window if Cancel arrived concurrently with `send_turn`.
     if is_turn_cancelled_durable(&state, &turn_id) {
@@ -900,6 +961,48 @@ async fn dispatch_turn_on_session(
     }
 
     true
+}
+
+async fn retry_on_send_turn_not_found(
+    state: Arc<AppState>,
+    thread_id: ThreadId,
+    turn_id: TurnId,
+    dead_session: Arc<dyn HarnessSession>,
+    ctx: ResumeRetryContext,
+    priority: PriorityClass,
+    starting_guard: Option<StartingSessionGuard>,
+) -> bool {
+    let outcome =
+        retry_turn_with_fresh_session(&state, &thread_id, &turn_id, &dead_session, ctx).await;
+    drop(starting_guard);
+    match outcome {
+        Ok(RetryFreshOutcome::Started {
+            session: new_session,
+            canary: new_canary,
+            rx: new_rx,
+        }) => {
+            tokio::spawn(pump_turn_events(
+                state,
+                thread_id,
+                turn_id,
+                new_session,
+                new_canary,
+                priority,
+                Arc::new(std::sync::Mutex::new(None)),
+                new_rx,
+            ));
+            true
+        }
+        Ok(RetryFreshOutcome::Cancelled) => {
+            clear_active_turn_if_match(&state, &thread_id, &turn_id);
+            complete_turn_cancelled_pre_dispatch(&state, thread_id, turn_id);
+            true
+        }
+        Err(code) => {
+            fail_after_resume_retry(&state, thread_id, turn_id, code);
+            false
+        }
+    }
 }
 
 /// Captures and persists `turns.start_ref` BEFORE dispatching a turn on any Git workspace.
@@ -1336,13 +1439,21 @@ impl TurnStreamScanners {
             });
         }
 
-        while !self.segments.is_empty() {
-            let ready = self.segments[0].finalized_message.is_some()
-                || (self.segments[0].scanner.is_none() && self.segments[0].key.0 == item_id);
-            if !ready {
+        let mut idx = 0;
+        while idx < self.segments.len() {
+            if self.segments[idx].key.1 == TurnDeltaChannel::Reasoning {
+                if self.segments[idx].scanner.is_none() && self.segments[idx].key.0 == item_id {
+                    self.persist_segment_at(idx, state, thread_id, turn_id)?;
+                    continue;
+                }
+                idx += 1;
+                continue;
+            }
+            if self.segments[idx].finalized_message.is_some() {
+                self.persist_segment_at(idx, state, thread_id, turn_id)?;
+            } else {
                 break;
             }
-            self.persist_segment_at(0, state, thread_id, turn_id)?;
         }
         Ok(())
     }
@@ -1386,9 +1497,9 @@ impl TurnStreamScanners {
         Ok(())
     }
 
-    /// Flushes and durably persists all pending text segments in exact insertion order right
+    /// Flushes and durably persists pending non-PEM text segments in exact insertion order right
     /// before emitting a tool call so interleaved `text -> tool -> text` transcripts reload in
-    /// chronological order and survive mid-turn crashes.
+    /// chronological order without breaking another concurrent item's open PEM scanner state.
     fn flush_before_tool(
         &mut self,
         state: &Arc<AppState>,
@@ -1396,12 +1507,17 @@ impl TurnStreamScanners {
         turn_id: &TurnId,
     ) -> Result<(), ProcessEventError> {
         for idx in 0..self.segments.len() {
-            if self.segments[idx].key.1 == TurnDeltaChannel::Text {
+            if self.segments[idx].key.1 == TurnDeltaChannel::Text
+                && !self.segments[idx]
+                    .scanner
+                    .as_ref()
+                    .is_some_and(StreamingSecretBackstop::has_open_pem_state)
+            {
                 self.flush_segment_scanner(idx, state, thread_id, turn_id)
                     .map_err(ProcessEventError::Security)?;
             }
         }
-        self.persist_segments(state, thread_id, turn_id, true)
+        self.persist_segments(state, thread_id, turn_id, true, true)
     }
 
     /// Flushes all remaining delta and command output scanners at turn end or stream EOF and
@@ -1425,7 +1541,7 @@ impl TurnStreamScanners {
             handle_stream_cmd_outcome(state, thread_id, turn_id, self.priority, stream, outcome)
                 .map_err(ProcessEventError::Security)?;
         }
-        self.persist_segments(state, thread_id, turn_id, false)
+        self.persist_segments(state, thread_id, turn_id, false, false)
     }
 
     fn persist_segments(
@@ -1434,10 +1550,17 @@ impl TurnStreamScanners {
         thread_id: &ThreadId,
         turn_id: &TurnId,
         text_only: bool,
+        skip_open_pem: bool,
     ) -> Result<(), ProcessEventError> {
         let mut idx = 0;
         while idx < self.segments.len() {
-            if text_only && self.segments[idx].key.1 != TurnDeltaChannel::Text {
+            if (text_only && self.segments[idx].key.1 != TurnDeltaChannel::Text)
+                || (skip_open_pem
+                    && self.segments[idx]
+                        .scanner
+                        .as_ref()
+                        .is_some_and(StreamingSecretBackstop::has_open_pem_state))
+            {
                 idx += 1;
                 continue;
             }
@@ -1600,7 +1723,7 @@ async fn pump_turn_events(
     mut session: Arc<dyn HarnessSession>,
     canary: String,
     priority: PriorityClass,
-    mut retry_ctx: Option<ResumeRetryContext>,
+    retry_slot: Arc<std::sync::Mutex<Option<ResumeRetryContext>>>,
     mut rx: broadcast::Receiver<HarnessEvent>,
 ) {
     let mut scanners = TurnStreamScanners::new(canary, priority);
@@ -1619,7 +1742,7 @@ async fn pump_turn_events(
                 let is_pre_init_not_found = is_not_found_failure(&event);
                 if is_pre_init_not_found
                     && !saw_turn_progress
-                    && let Some(ctx) = retry_ctx.take()
+                    && let Some(ctx) = retry_slot.lock().ok().and_then(|mut g| g.take())
                 {
                     if let Some((new_session, new_rx, new_scanners)) = attempt_fresh_session_retry(
                         &state,

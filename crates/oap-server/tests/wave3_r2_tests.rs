@@ -1730,3 +1730,791 @@ async fn slow_harness_list_never_blocks_ws_subscribe() {
     }
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn tool_completed_persistence_failure_marks_turn_failed() {
+    let dir = TempDir::new().unwrap();
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(ToolPersistHarness));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    server.state().inject_tool_completed_persist_failure_once();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r5_tc_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r5_tc_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("ToolCompleted fail".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("go".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let g: ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    &mut ws,
+                    "tg_tc",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(ThreadGetParams {
+                        thread_id: thr.thread.id.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(100),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            if let Some(ev) = g.events.iter().find_map(|e| match &e.event {
+                DomainEvent::TurnCompleted {
+                    status, summary, ..
+                } => Some((*status, summary.clone())),
+                _ => None,
+            }) {
+                assert_eq!(ev.0, TurnCompletionStatus::Failed);
+                assert_eq!(
+                    ev.1.as_deref(),
+                    Some("Failed to persist assistant output to SQLite")
+                );
+                assert!(
+                    g.events
+                        .iter()
+                        .any(|e| matches!(e.event, DomainEvent::ToolStarted { .. })),
+                    "ToolStarted should have committed before ToolCompleted fault triggered"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    server.shutdown().await;
+}
+
+#[derive(Debug)]
+struct PemToolHarness;
+struct PemToolSession {
+    tx: broadcast::Sender<HarnessEvent>,
+}
+impl std::fmt::Debug for PemToolSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PemToolSession").finish()
+    }
+}
+#[async_trait]
+impl Harness for PemToolHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Mock
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessKind::Mock.capabilities()
+    }
+    async fn detect(&self) -> HarnessProbe {
+        HarnessProbe {
+            kind: HarnessKind::Mock,
+            binary_name: "pemtool".to_owned(),
+            available: true,
+            binary_path: None,
+            version: Some("1.0".to_owned()),
+            capabilities: self.capabilities(),
+        }
+    }
+    async fn start(
+        &self,
+        _cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let (tx, _) = broadcast::channel(64);
+        Ok(Box::new(PemToolSession { tx }))
+    }
+}
+#[async_trait]
+impl HarnessSession for PemToolSession {
+    fn native_session_id(&self) -> Option<String> {
+        Some("pemtool_sid".to_owned())
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn interaction_mode(&self) -> InteractionMode {
+        InteractionMode::Build
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let tx = self.tx.clone();
+        let tid = req.turn_id;
+        tokio::spawn(async move {
+            let _ = tx.send(HarnessEvent::TurnStarted {
+                turn_id: tid.clone(),
+                native_session_id: Some("pemtool_sid".to_owned()),
+            });
+            let _ = tx.send(HarnessEvent::AssistantDelta {
+                turn_id: tid.clone(),
+                item_id: "item_b".to_owned(),
+                channel: TurnDeltaChannel::Text,
+                delta: "start_b\n-----BEGIN PRIVATE KEY-----\nSECRET_LINE_ONE\n".to_owned(),
+            });
+            let _ = tx.send(HarnessEvent::ToolCall {
+                turn_id: tid.clone(),
+                item_id: "tool_1".to_owned(),
+                tool_name: "bash".to_owned(),
+                summary: "inspect".to_owned(),
+                arguments_redacted: None,
+            });
+            let _ = tx.send(HarnessEvent::ToolResult {
+                turn_id: tid.clone(),
+                item_id: "tool_1".to_owned(),
+                tool_name: "bash".to_owned(),
+                status: ToolStatus::Succeeded,
+                summary: "ok".to_owned(),
+                output_preview: Some("done".to_owned()),
+                duration_ms: 1,
+            });
+            let _ = tx.send(HarnessEvent::AssistantDelta {
+                turn_id: tid.clone(),
+                item_id: "item_b".to_owned(),
+                channel: TurnDeltaChannel::Text,
+                delta: "SECRET_LINE_TWO\n-----END PRIVATE KEY-----\nafter_b".to_owned(),
+            });
+            let _ = tx.send(HarnessEvent::TurnCompleted {
+                turn_id: tid,
+                status: TurnCompletionStatus::Succeeded,
+                summary: None,
+                error_code: None,
+                quiet: false,
+                duration_ms: 5,
+            });
+        });
+        Ok(())
+    }
+    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+    async fn resolve_approval(
+        &self,
+        _a: ApprovalId,
+        _d: ApprovalDecision,
+        _f: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.tx.subscribe()
+    }
+    async fn close(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn tool_call_never_resets_concurrent_item_open_pem_scanner() {
+    let dir = TempDir::new().unwrap();
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(PemToolHarness));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: None,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_frame(&mut ws, "snapshot").await;
+
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r5_pt_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r5_pt_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("PEM tool".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("go".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut all_frames = String::new();
+    let mut item_b_deltas = String::new();
+    let mut done = false;
+    for _ in 0..80 {
+        let frame = recv_frame(&mut ws, "pem_tool").await;
+        all_frames.push_str(&serde_json::to_string(&frame).unwrap());
+        match frame {
+            ServerFrame::TurnDelta(td) if td.item_id == "item_b" => {
+                item_b_deltas.push_str(&td.delta);
+            }
+            ServerFrame::Event(env) => match env.event {
+                DomainEvent::TurnDelta { item_id, delta, .. } if item_id == "item_b" => {
+                    item_b_deltas.push_str(&delta);
+                }
+                DomainEvent::CheckpointCaptured { .. } => {
+                    done = true;
+                    break;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert!(done);
+    assert!(!all_frames.contains("SECRET_LINE_ONE"));
+    assert!(
+        !all_frames.contains("SECRET_LINE_TWO"),
+        "intervening ToolCall must not reset item_b's open PEM scanner state"
+    );
+    assert!(item_b_deltas.contains("[REDACTED]"));
+    assert!(item_b_deltas.contains("after_b"));
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_immediate_pre_stdin_stale_resume_exit_retries_fresh_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("claude-early-exit.sh");
+    let log_path = dir.path().join("claude_early.log");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *"--resume stale_early_id"*)
+    printf '%s\n' 'No conversation found with session ID: stale_early_id' >&2
+    exit 1
+    ;;
+  *)
+    read -r _line
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"fresh_early_id"}}'
+    printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"recovered early"}}]}}}}'
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":3}}'
+    ;;
+esac
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(ClaudeHarness::with_binary(
+        script.to_string_lossy(),
+    )));
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r5_ce_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r5_ce_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Claude early exit".to_owned()),
+                harness: Some(HarnessKind::Claude),
+                harness_id: Some("claude".to_owned()),
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = thr.thread.id;
+    {
+        use oap_store::EventSink;
+        server
+            .state()
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_native_session_id(&tid, "stale_early_id")
+            .unwrap();
+    }
+
+    rpc_call(
+        &mut ws,
+        "send_early",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r5_ce_s1").unwrap(),
+            thread_id: tid.clone(),
+            prompt: "hello".to_owned(),
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let done = wait_for_checkpoints(&mut ws, &tid, 1).await;
+    assert_eq!(
+        done.thread.native_session_id.as_deref(),
+        Some("fresh_early_id")
+    );
+    assert!(done.events.iter().any(|e| matches!(
+        &e.event,
+        DomainEvent::TurnMessage {
+            role: MessageRole::Assistant,
+            content,
+            ..
+        } if content == "recovered early"
+    )));
+    assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 2);
+    server.shutdown().await;
+}
+
+#[derive(Debug)]
+struct SteerRecordHarness {
+    steers: Arc<Mutex<Vec<String>>>,
+    hold_turn_2: Arc<Notify>,
+    turn_2_started: Arc<Notify>,
+    turn_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+struct SteerRecordSession {
+    steers: Arc<Mutex<Vec<String>>>,
+    hold_turn_2: Arc<Notify>,
+    turn_2_started: Arc<Notify>,
+    turn_count: Arc<std::sync::atomic::AtomicUsize>,
+    tx: broadcast::Sender<HarnessEvent>,
+}
+impl std::fmt::Debug for SteerRecordSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SteerRecordSession").finish()
+    }
+}
+#[async_trait]
+impl Harness for SteerRecordHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Mock
+    }
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessKind::Mock.capabilities()
+    }
+    async fn detect(&self) -> HarnessProbe {
+        HarnessProbe {
+            kind: HarnessKind::Mock,
+            binary_name: "steerrec".to_owned(),
+            available: true,
+            binary_path: None,
+            version: Some("1.0".to_owned()),
+            capabilities: self.capabilities(),
+        }
+    }
+    async fn start(
+        &self,
+        _cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let (tx, _) = broadcast::channel(64);
+        Ok(Box::new(SteerRecordSession {
+            steers: Arc::clone(&self.steers),
+            hold_turn_2: Arc::clone(&self.hold_turn_2),
+            turn_2_started: Arc::clone(&self.turn_2_started),
+            turn_count: Arc::clone(&self.turn_count),
+            tx,
+        }))
+    }
+}
+#[async_trait]
+impl HarnessSession for SteerRecordSession {
+    fn native_session_id(&self) -> Option<String> {
+        Some("sr_sid".to_owned())
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn interaction_mode(&self) -> InteractionMode {
+        InteractionMode::Build
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let n = self
+            .turn_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.tx.send(HarnessEvent::TurnStarted {
+            turn_id: req.turn_id.clone(),
+            native_session_id: Some("sr_sid".to_owned()),
+        });
+        if n == 0 {
+            let _ = self.tx.send(HarnessEvent::AssistantMessage {
+                turn_id: req.turn_id.clone(),
+                item_id: "t1_msg".to_owned(),
+                content: "t1 done".to_owned(),
+            });
+            let _ = self.tx.send(HarnessEvent::TurnCompleted {
+                turn_id: req.turn_id,
+                status: TurnCompletionStatus::Succeeded,
+                summary: None,
+                error_code: None,
+                quiet: false,
+                duration_ms: 2,
+            });
+        } else {
+            self.turn_2_started.notify_waiters();
+            let hold = Arc::clone(&self.hold_turn_2);
+            let tx = self.tx.clone();
+            let tid = req.turn_id;
+            tokio::spawn(async move {
+                hold.notified().await;
+                let _ = tx.send(HarnessEvent::AssistantMessage {
+                    turn_id: tid.clone(),
+                    item_id: "t2_msg".to_owned(),
+                    content: "t2 done".to_owned(),
+                });
+                let _ = tx.send(HarnessEvent::TurnCompleted {
+                    turn_id: tid,
+                    status: TurnCompletionStatus::Succeeded,
+                    summary: None,
+                    error_code: None,
+                    quiet: false,
+                    duration_ms: 2,
+                });
+            });
+        }
+        Ok(())
+    }
+    async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
+        self.steers.lock().unwrap().push(prompt);
+        Ok(())
+    }
+    async fn interrupt(&self, _t: &TurnId, _r: Option<String>) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+    async fn resolve_approval(
+        &self,
+        _a: ApprovalId,
+        _d: ApprovalDecision,
+        _f: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.tx.subscribe()
+    }
+    async fn close(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn stale_steer_bound_to_finished_turn_never_hits_later_turn() {
+    use oap_domain::{Decision, DecisionReceipt, OutboxEffect, OutboxEffectPayload, OutboxLane};
+    use oap_store::{CommitRequest, EventSink};
+
+    let dir = TempDir::new().unwrap();
+    let steers = Arc::new(Mutex::new(Vec::new()));
+    let hold_turn_2 = Arc::new(Notify::new());
+    let turn_2_started = Arc::new(Notify::new());
+    let mut registry = HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(SteerRecordHarness {
+        steers: Arc::clone(&steers),
+        hold_turn_2: Arc::clone(&hold_turn_2),
+        turn_2_started: Arc::clone(&turn_2_started),
+        turn_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    }));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", server.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws, "connected").await;
+    let reg: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_r5_st_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let thr: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "tc",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_r5_st_tc").unwrap(),
+                workspace_id: reg.default_workspace.id,
+                title: Some("Stale steer".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: Some(InteractionMode::Build),
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some("turn 1".to_owned()),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tid = thr.thread.id;
+    let turn_1_id = thr.turn_id.unwrap();
+    let _ = wait_for_checkpoints(&mut ws, &tid, 1).await;
+
+    rpc_call(
+        &mut ws,
+        "send2",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_r5_st_s2").unwrap(),
+            thread_id: tid.clone(),
+            prompt: "turn 2".to_owned(),
+            delivery_mode: Some(DeliveryMode::Steer),
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), turn_2_started.notified())
+        .await
+        .unwrap();
+
+    // Enqueue a delayed steer bound strictly to already-finished `turn_1_id` while `turn_2` is active.
+    {
+        let state = server.state();
+        let mut store = state.store.lock().unwrap();
+        store
+            .commit_decision(CommitRequest {
+                decision: Decision {
+                    command_id: CommandId::new("cmd_r5_st_stale_outbox").unwrap(),
+                    method: "thread.steer",
+                    events: Vec::new(),
+                    effects: vec![OutboxEffect {
+                        lane: OutboxLane::ProviderTurn,
+                        thread_id: Some(tid.clone()),
+                        payload: OutboxEffectPayload::SteerTurn {
+                            thread_id: tid.clone(),
+                            turn_id: Some(turn_1_id),
+                            prompt: "stale steer for turn 1".to_owned(),
+                        },
+                    }],
+                    receipt: DecisionReceipt::ThreadSteered {
+                        thread_id: tid.clone(),
+                        accepted: true,
+                        promoted_queue_item_id: None,
+                    },
+                    replayed: false,
+                },
+                payload_sha256: "stale_steer_r5".to_owned(),
+                response_json: "{}".to_owned(),
+                now_ms: 9_999,
+            })
+            .unwrap();
+    }
+    server.state().provider_notify.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let g: ThreadGetResult = serde_json::from_value(
+                rpc_call(
+                    &mut ws,
+                    "tg_st",
+                    RpcMethod::ThreadGet,
+                    serde_json::to_value(ThreadGetParams {
+                        thread_id: tid.clone(),
+                        after_seq: None,
+                        before_seq: None,
+                        tail: Some(true),
+                        limit: Some(100),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            if g.events.iter().any(|e| {
+                matches!(
+                    &e.event,
+                    DomainEvent::TurnMessage {
+                        role: MessageRole::System,
+                        content,
+                        ..
+                    } if content.contains("target turn already finished")
+                )
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        steers.lock().unwrap().is_empty(),
+        "stale steer bound to turn_1 must NEVER hit active turn_2"
+    );
+    hold_turn_2.notify_waiters();
+    let _ = wait_for_checkpoints(&mut ws, &tid, 2).await;
+    server.shutdown().await;
+}

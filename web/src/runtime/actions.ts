@@ -1936,14 +1936,8 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     }
     return deps.connection
       .rpc("pty.close", { command_id: generateCommandId(), pty_id: session.ptyId })
-      .then((res) => {
-        if (res.closed === false) {
-          setNotice(threadId, {
-            kind: "error",
-            text: "Attached terminal did not close on host; it may still be running.",
-          });
-          return false;
-        }
+      .then(() => {
+        // Host `manager.rs` returns `{ closed: false }` when the PTY is already exited/gone.
         deps.onAgentPtySessionChanged?.(threadId, null);
         return true;
       })
@@ -1978,21 +1972,8 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     // Never clear persisted or visible session before server confirms closure (P1-18).
     return deps.connection
       .rpc("pty.close", { command_id: generateCommandId(), pty_id: session.ptyId })
-      .then((res) => {
-        if (res.closed === false) {
-          deps.store.recordPtyError({
-            type: "pty_error",
-            pty_id: session.ptyId,
-            operation: "stream",
-            code: "internal_error",
-            message: "Host reported shell is still running; retry closing.",
-          });
-          setNotice(noticeThreadId, {
-            kind: "error",
-            text: "Shell did not close on host; it may still be running.",
-          });
-          return false;
-        }
+      .then(() => {
+        // Host `manager.rs` returns `{ closed: false }` when the PTY is already exited/gone.
         clearPersistedPty(workspaceId);
         deps.onPtySessionChanged(workspaceId, null);
         return true;

@@ -414,6 +414,7 @@ struct ClaudeSession {
     child: Arc<AsyncMutex<Child>>,
     turn_state: Arc<StdMutex<SessionTurnState>>,
     native_session_id: Arc<StdMutex<Option<String>>>,
+    exit_stale_rx: tokio::sync::watch::Receiver<Option<bool>>,
     interaction_mode: InteractionMode,
     events_tx: broadcast::Sender<HarnessEvent>,
 }
@@ -491,6 +492,7 @@ impl Harness for ClaudeHarness {
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
         let native_session_id = Arc::new(StdMutex::new(cfg.native_session_id));
+        let (exit_stale_tx, exit_stale_rx) = tokio::sync::watch::channel::<Option<bool>>(None);
 
         spawn_claude_reader(
             stdout,
@@ -499,6 +501,7 @@ impl Harness for ClaudeHarness {
             Arc::clone(&child_arc),
             Arc::clone(&turn_state),
             Arc::clone(&native_session_id),
+            exit_stale_tx,
             had_resume_id,
             events_tx.clone(),
         );
@@ -508,6 +511,7 @@ impl Harness for ClaudeHarness {
             child: child_arc,
             turn_state,
             native_session_id,
+            exit_stale_rx,
             interaction_mode: cfg.interaction_mode,
             events_tx,
         }))
@@ -568,6 +572,7 @@ fn spawn_claude_reader(
     reader_child: Arc<AsyncMutex<Child>>,
     reader_state: Arc<StdMutex<SessionTurnState>>,
     reader_native: Arc<StdMutex<Option<String>>>,
+    exit_stale_tx: tokio::sync::watch::Sender<Option<bool>>,
     had_resume_id: bool,
     reader_tx: broadcast::Sender<HarnessEvent>,
 ) {
@@ -643,15 +648,19 @@ fn spawn_claude_reader(
             }
         };
 
-        if let Some(turn_id) = mark_closed_and_take_turn(&reader_state) {
-            let summary = wait_exit_summary(&reader_child, "claude", read_err.as_deref()).await;
-            let error_code = if had_resume_id
-                && !saw_init
-                && is_claude_stale_resume(Some(&summary), &stderr_buf, &mut stderr_task).await
-            {
-                if let Ok(mut g) = reader_native.lock() {
-                    *g = None;
-                }
+        let active_turn = mark_closed_and_take_turn(&reader_state);
+        let summary = wait_exit_summary(&reader_child, "claude", read_err.as_deref()).await;
+        let is_stale = had_resume_id
+            && !saw_init
+            && is_claude_stale_resume(Some(&summary), &stderr_buf, &mut stderr_task).await;
+        if is_stale && let Ok(mut g) = reader_native.lock() {
+            *g = None;
+        }
+        // Always publish exit classification before returning so `send_turn` racing an
+        // immediate pre-stdin exit (or BrokenPipe on large prompts) detects stale `--resume`.
+        let _ = exit_stale_tx.send(Some(is_stale));
+        if let Some(turn_id) = active_turn {
+            let error_code = if is_stale {
                 RpcErrorCode::NotFound
             } else {
                 RpcErrorCode::InternalError
@@ -666,6 +675,19 @@ fn spawn_claude_reader(
             });
         }
     });
+}
+
+impl ClaudeSession {
+    async fn classify_send_failure(&self, fallback: HarnessError) -> HarnessError {
+        let mut rx = self.exit_stale_rx.clone();
+        if let Ok(Ok(val)) =
+            tokio::time::timeout(Duration::from_secs(2), rx.wait_for(Option::is_some)).await
+            && *val == Some(true)
+        {
+            return HarnessError::SessionNotFound("claude rejected stale --resume session");
+        }
+        fallback
+    }
 }
 
 #[async_trait]
@@ -689,16 +711,23 @@ impl HarnessSession for ClaudeSession {
     async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
         let line = encode_claude_user_turn(&req.prompt)?;
         let mut stdin_guard = self.stdin.lock().await;
-        {
+        let closed = {
             let mut state = self.turn_state.lock().map_err(|_| HarnessError::Closed)?;
             if state.closed {
-                return Err(HarnessError::Closed);
+                true
+            } else {
+                state.active_turn_id = Some(req.turn_id.clone());
+                false
             }
-            state.active_turn_id = Some(req.turn_id.clone());
+        };
+        if closed {
+            drop(stdin_guard);
+            return Err(self.classify_send_failure(HarnessError::Closed).await);
         }
         let Some(stdin) = stdin_guard.as_mut() else {
             clear_state_turn_if_match(&self.turn_state, &req.turn_id);
-            return Err(HarnessError::Closed);
+            drop(stdin_guard);
+            return Err(self.classify_send_failure(HarnessError::Closed).await);
         };
         if let Err(err) = async {
             stdin.write_all(line.as_bytes()).await?;
@@ -708,7 +737,8 @@ impl HarnessSession for ClaudeSession {
         .await
         {
             clear_state_turn_if_match(&self.turn_state, &req.turn_id);
-            return Err(HarnessError::Io(err));
+            drop(stdin_guard);
+            return Err(self.classify_send_failure(HarnessError::Io(err)).await);
         }
         Ok(())
     }

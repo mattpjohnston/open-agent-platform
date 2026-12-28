@@ -766,6 +766,15 @@ impl StreamingSecretBackstop {
         }
     }
 
+    /// Returns `true` when the scanner is inside an unclosed PEM private key block or holding
+    /// an incomplete PEM header prefix so concurrent tool boundaries never break PEM redaction.
+    pub fn has_open_pem_state(&self) -> bool {
+        const BEGIN: &str = "-----BEGIN";
+        self.in_pem_block
+            || self.pending.contains(BEGIN)
+            || (1..BEGIN.len()).any(|n| self.pending.ends_with(&BEGIN[..n]))
+    }
+
     /// Flushes any buffered tail bytes cleanly at turn end or message boundary.
     pub fn flush(&mut self, backstop: &SecretBackstop) -> StreamScanOutcome {
         if self.in_pem_block {

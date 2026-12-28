@@ -177,8 +177,7 @@ function subscribeMediaQuery(
 
 export function App(props: AppProps) {
   let authCheckInFlight = false;
-  let pendingDeepLinkThreadId: ThreadId | null = null;
-  let pendingDeepLinkComposeTexts: string[] = [];
+  let pendingDeepLinks: TauriDeepLinkEvent[] = [];
   let handleHandshakeFailure: () => void = () => undefined;
 
   const deps = untrack(() =>
@@ -188,6 +187,7 @@ export function App(props: AppProps) {
     }),
   );
   const { store, drafts, connection } = deps;
+  let latestSelectedThreadId: ThreadId | null = null;
   const [selectedThreadId, setSelectedThreadId] = createSignal<ThreadId | null>(null);
   const [draftVersion, setDraftVersion] = createSignal(0);
   const [paletteOpen, setPaletteOpen] = createSignal(false);
@@ -291,7 +291,7 @@ export function App(props: AppProps) {
     store,
     connection,
     drafts,
-    getSelectedThreadId: () => untrack(selectedThreadId),
+    getSelectedThreadId: () => latestSelectedThreadId ?? untrack(selectedThreadId),
     getDiffScope: () => untrack(diffScope),
     getDiffState: () => untrack(diffState),
     getPtyForWorkspace: (wsId) => untrack(ptyByWorkspace)[wsId],
@@ -314,6 +314,7 @@ export function App(props: AppProps) {
         return next;
       }),
     onThreadSelected: (threadId) => {
+      latestSelectedThreadId = threadId;
       setSelectedThreadId(threadId);
       store.setSelectedThreadId(threadId);
       setRailDrawerOpen(false);
@@ -750,7 +751,13 @@ export function App(props: AppProps) {
 
   createEffect(
     () => readSelectionDiffInput(store, selectedThreadId(), selectedThread(), diffScope()),
-    (input) => untrack(() => applySelectionDiffSync(actions, input)),
+    (input) =>
+      untrack(() => {
+        if (input.tid === null && latestSelectedThreadId !== null) {
+          return;
+        }
+        applySelectionDiffSync(actions, input);
+      }),
   );
 
   createEffect(
@@ -809,24 +816,41 @@ export function App(props: AppProps) {
     },
   );
 
-  // Resolve deferred deep-link thread selection & compose prefill once snapshot hydrates.
+  // Replay deferred deep links in strict FIFO order once snapshot hydrates so thread selection
+  // and compose prefill stay paired across batches.
   createEffect(
-    () => ({ count: store.state.threads.length, tid: selectedThreadId() }),
-    ({ tid }) => {
+    () => ({
+      count: store.state.threads.length,
+      snap: store.state.snapshotVersion,
+      tid: selectedThreadId(),
+    }),
+    ({ count, snap, tid }) => {
       untrack(() => {
-        if (pendingDeepLinkThreadId && store.getThread(pendingDeepLinkThreadId)) {
-          const target = pendingDeepLinkThreadId;
-          pendingDeepLinkThreadId = null;
-          actions.selectThread(target);
+        if (pendingDeepLinks.length === 0 || (snap === 0 && count === 0)) {
           return;
         }
-        if (pendingDeepLinkComposeTexts.length > 0) {
-          const target = tid ?? store.state.threads.find((t) => !t.archived)?.id;
-          if (target) {
-            const queued = pendingDeepLinkComposeTexts;
-            pendingDeepLinkComposeTexts = [];
-            for (const text of queued) {
-              applyDeepLinkCompose(target, text);
+        const queued = pendingDeepLinks;
+        pendingDeepLinks = [];
+        let currentTid: ThreadId | undefined =
+          tid ?? store.state.threads.find((t) => !t.archived)?.id;
+        let skipComposeUntilNextThread = false;
+        for (let i = 0; i < queued.length; i += 1) {
+          const ev = queued[i]!;
+          if (ev.kind === "open_thread") {
+            if (store.getThread(ev.thread_id)) {
+              actions.selectThread(ev.thread_id);
+              currentTid = ev.thread_id;
+              skipComposeUntilNextThread = false;
+            } else if (snap === 0) {
+              pendingDeepLinks.push(...queued.slice(i));
+              break;
+            } else {
+              // Target thread absent after snapshot hydration: never dump its draft elsewhere.
+              skipComposeUntilNextThread = true;
+            }
+          } else if (ev.kind === "prefill_compose") {
+            if (!skipComposeUntilNextThread && currentTid) {
+              applyDeepLinkCompose(currentTid, ev.text);
             }
           }
         }
@@ -941,18 +965,23 @@ export function App(props: AppProps) {
         if (cancelled) {
           return;
         }
-        if (payload.kind === "open_thread") {
+        if (pendingDeepLinks.length > 0) {
+          pendingDeepLinks.push(payload);
+        } else if (payload.kind === "open_thread") {
           if (store.getThread(payload.thread_id)) {
             actions.selectThread(payload.thread_id);
           } else {
-            pendingDeepLinkThreadId = payload.thread_id;
+            pendingDeepLinks.push(payload);
           }
         } else if (payload.kind === "prefill_compose") {
-          const tid = untrack(selectedThreadId) ?? store.state.threads.find((t) => !t.archived)?.id;
+          const tid =
+            latestSelectedThreadId ??
+            untrack(selectedThreadId) ??
+            store.state.threads.find((t) => !t.archived)?.id;
           if (tid) {
             applyDeepLinkCompose(tid, payload.text);
           } else {
-            pendingDeepLinkComposeTexts.push(payload.text);
+            pendingDeepLinks.push(payload);
           }
         }
       }).then((fn) => {

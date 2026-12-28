@@ -1005,4 +1005,143 @@ describe("Stage 1 parity components & runtime modules", () => {
       }
     }
   });
+
+  it("preserves FIFO thread-to-compose pairing across multiple pre-hydration deep links (R5)", async () => {
+    const origTauri = (window as unknown as Record<string, unknown>).__TAURI__;
+    const handlers = new Map<string, (event: { event: string; payload: unknown }) => void>();
+    (window as unknown as Record<string, unknown>).__TAURI__ = {
+      core: {
+        invoke: vi.fn(async () => null),
+      },
+      event: {
+        listen: vi.fn(
+          async (name: string, cb: (event: { event: string; payload: unknown }) => void) => {
+            handlers.set(name, cb);
+            return () => {
+              handlers.delete(name);
+            };
+          },
+        ),
+      },
+    };
+
+    window.localStorage.clear();
+    let activeWs: { emitOpen: () => void; emitFrame: (f: unknown) => void } | null = null;
+    const store = createCockpitStore();
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: () => {
+        const ws: WebSocketLike & { emitOpen: () => void; emitFrame: (f: unknown) => void } = {
+          readyState: 0,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send: () => undefined,
+          close: () => undefined,
+          emitOpen: () => {
+            (ws as { readyState: number }).readyState = 1;
+            ws.onopen?.(new Event("open"));
+          },
+          emitFrame: (f) => {
+            ws.onmessage?.(new MessageEvent("message", { data: JSON.stringify(f) }));
+          },
+        };
+        activeWs = ws;
+        return ws;
+      },
+      onStateChange: (st) => store.setConnectionState(st),
+      onSnapshot: (snap) => store.applySnapshot(snap),
+      onEventBatch: (evs) => store.applyEventBatch(evs),
+    });
+    try {
+      conn.connect();
+      render(() => <App store={store} connection={conn} />);
+      flush();
+      await vi.waitFor(() => {
+        expect(handlers.has("oap://deep-link")).toBe(true);
+      });
+
+      // Emit TWO open_thread + prefill_compose pairs BEFORE snapshot arrives.
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "open_thread", thread_id: "thr_a" },
+      });
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "Draft for A" },
+      });
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "open_thread", thread_id: "thr_b" },
+      });
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "Draft for B" },
+      });
+
+      activeWs!.emitOpen();
+      activeWs!.emitFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_r5_dl",
+        latest_seq: 1,
+        server_time_ms: 1000,
+      });
+      activeWs!.emitFrame({
+        type: "snapshot",
+        event_log_id: "log_r5_dl",
+        latest_seq: 1,
+        projects: [
+          {
+            id: "proj_1",
+            name: "oap",
+            root_path: "/repo",
+            default_trust_mode: "native_local",
+            default_harness: "codex",
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        workspaces: [
+          {
+            id: "ws_1",
+            project_id: "proj_1",
+            name: "main",
+            kind: "local_dir",
+            trust_mode: "native_local",
+            path: "/repo",
+            archived: false,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        threads: [
+          { ...SAMPLE_THREAD, id: "thr_a", title: "Thread A" },
+          { ...SAMPLE_THREAD, id: "thr_b", title: "Thread B" },
+        ],
+        approvals: [],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      flush();
+
+      expect(screen.getByRole("heading", { name: "Thread B" })).toBeTruthy();
+      const composer = screen.getByLabelText("Thread composer") as HTMLTextAreaElement;
+      expect(composer.value).toBe("Draft for B");
+
+      fireEvent.click(screen.getByRole("button", { name: /Thread A/ }));
+      flush();
+      expect((screen.getByLabelText("Thread composer") as HTMLTextAreaElement).value).toBe(
+        "Draft for A",
+      );
+    } finally {
+      conn.dispose();
+      if (origTauri === undefined) {
+        delete (window as unknown as Record<string, unknown>).__TAURI__;
+      } else {
+        (window as unknown as Record<string, unknown>).__TAURI__ = origTauri;
+      }
+    }
+  });
 });
