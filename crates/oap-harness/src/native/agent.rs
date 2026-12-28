@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
+use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -30,7 +30,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use super::edit::{FileMutationQueues, MatchTier, Replacement, write_files};
+use super::edit::{FileMutationQueues, MatchTier, Replacement};
 use super::retry::NoRecovery;
 use super::{
     ApiKey, Conversation, Message, NativeClient, NativeConfig, ProviderError, ProviderKind,
@@ -274,12 +274,26 @@ struct SessionState {
     active: Option<ActiveTurn>,
 }
 
+#[derive(Debug, Default)]
+struct TurnControl {
+    /// Accepted steers owned by this turn until transcript finalization.
+    steers: Vec<String>,
+    /// Set once this turn reaches a terminal outcome or is released.
+    finished: bool,
+}
+
 #[derive(Debug)]
 struct ActiveTurn {
     id: TurnId,
     cancel: CancellationToken,
-    /// Accepted but not yet shown to the model.
-    steers: Vec<String>,
+    control: Arc<Mutex<TurnControl>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinishOutcome {
+    Succeeded,
+    Steered,
+    Cancelled,
 }
 
 struct Shared {
@@ -352,6 +366,7 @@ impl HarnessSession for NativeHarnessSession {
     async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
         let client = client(&with_model(&self.shared.config, req.model.as_deref()))?;
         let cancel = CancellationToken::new();
+        let control = Arc::new(Mutex::new(TurnControl::default()));
         {
             let mut state = self.shared.state();
             if state.closed {
@@ -369,7 +384,7 @@ impl HarnessSession for NativeHarnessSession {
             state.active = Some(ActiveTurn {
                 id: req.turn_id.clone(),
                 cancel: cancel.clone(),
-                steers: Vec::new(),
+                control: Arc::clone(&control),
             });
         }
         let turn = Arc::new(Turn {
@@ -377,6 +392,7 @@ impl HarnessSession for NativeHarnessSession {
             client,
             id: req.turn_id,
             cancel,
+            control,
             plan: self.shared.interaction_mode == InteractionMode::Plan
                 || req.interaction_mode == InteractionMode::Plan,
         });
@@ -402,13 +418,21 @@ impl HarnessSession for NativeHarnessSession {
     }
 
     async fn steer(&self, prompt: String) -> Result<(), HarnessError> {
-        let mut state = self.shared.state();
+        let state = self.shared.state();
         if state.closed {
             return Err(HarnessError::Closed);
         }
-        match &mut state.active {
+        match &state.active {
             Some(active) if !active.cancel.is_cancelled() => {
-                active.steers.push(prompt);
+                // Lock order is strictly `state -> control`.
+                let mut ctrl = active
+                    .control
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if ctrl.finished {
+                    return Err(HarnessError::Unsupported("no turn is running to steer"));
+                }
+                ctrl.steers.push(prompt);
                 Ok(())
             }
             _ => Err(HarnessError::Unsupported("no turn is running to steer")),
@@ -428,6 +452,14 @@ impl HarnessSession for NativeHarnessSession {
         else {
             return Ok(false);
         };
+        // Lock order is strictly `state -> control`, matching `finish_turn` and `release`.
+        let ctrl = active
+            .control
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ctrl.finished {
+            return Ok(false);
+        }
         active.cancel.cancel();
         Ok(true)
     }
@@ -507,6 +539,8 @@ struct Turn {
     client: NativeClient,
     id: TurnId,
     cancel: CancellationToken,
+    /// Per-turn steer queue and completion flag (lock order: `shared.state -> control`).
+    control: Arc<Mutex<TurnControl>>,
     /// Refuses every tool that can change something.
     plan: bool,
 }
@@ -547,6 +581,9 @@ impl Turn {
     async fn drive(&self, conversation: &mut Conversation) -> TurnEnd {
         let mut cutoffs = 0;
         for step in 0..MAX_STEPS {
+            if self.cancel.is_cancelled() {
+                return TurnEnd::interrupted();
+            }
             for steer in self.take_steers() {
                 conversation.push(Message::User(steer));
             }
@@ -586,6 +623,26 @@ impl Turn {
                 });
             }
 
+            // Check terminal stop reasons before executing any tool call so refused, truncated,
+            // or aborted responses never dispatch tools or leave orphaned tool results.
+            match reply.stop {
+                StopReason::Refusal => {
+                    return TurnEnd::failed("the provider declined this request");
+                }
+                StopReason::Other(_) => {
+                    return TurnEnd::failed("the provider stopped the reply early");
+                }
+                StopReason::MaxTokens if cutoffs < MAX_CUTOFFS => {
+                    cutoffs += 1;
+                    conversation.push(Message::User(CUTOFF_NUDGE.to_owned()));
+                    continue;
+                }
+                StopReason::MaxTokens => {
+                    return TurnEnd::failed("the model kept running into its output limit");
+                }
+                StopReason::EndTurn | StopReason::ToolUse => {}
+            }
+
             if !reply.turn.tool_calls.is_empty() {
                 cutoffs = 0;
                 // The anchor exists only when keepalive is enabled for the model and pays off.
@@ -601,62 +658,52 @@ impl Turn {
                 }
                 continue;
             }
-            match reply.stop {
-                StopReason::EndTurn | StopReason::ToolUse => {
-                    if self.finish_unless_steered() {
-                        return TurnEnd::succeeded();
-                    }
-                }
-                StopReason::MaxTokens if cutoffs < MAX_CUTOFFS => {
-                    cutoffs += 1;
-                    conversation.push(Message::User(CUTOFF_NUDGE.to_owned()));
-                }
-                StopReason::MaxTokens => {
-                    return TurnEnd::failed("the model kept running into its output limit");
-                }
-                StopReason::Refusal => {
-                    return TurnEnd::failed("the provider declined this request");
-                }
-                StopReason::Other(_) => {
-                    return TurnEnd::failed("the provider stopped the reply early");
-                }
+            match self.finish_turn() {
+                FinishOutcome::Succeeded => return TurnEnd::succeeded(),
+                FinishOutcome::Cancelled => return TurnEnd::interrupted(),
+                FinishOutcome::Steered => {}
             }
         }
         TurnEnd::failed(format!("the turn stopped after {MAX_STEPS} model requests"))
     }
 
-    /// Runs `act` on this turn's entry, unless a newer turn has replaced it.
-    fn with_active<T: Default>(&self, act: impl FnOnce(&mut Option<ActiveTurn>) -> T) -> T {
-        let mut state = self.shared.state();
-        match &state.active {
-            Some(active) if active.id == self.id => act(&mut state.active),
-            _ => T::default(),
-        }
-    }
-
     fn take_steers(&self) -> Vec<String> {
-        self.with_active(|active| {
-            active
-                .as_mut()
-                .map(|active| std::mem::take(&mut active.steers))
-                .unwrap_or_default()
-        })
+        let mut ctrl = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut ctrl.steers)
     }
 
-    /// Ends the turn, returning steers the model has not seen.
+    /// Marks this turn finished, clears `state.active` only if it still names this turn, and
+    /// returns any accepted steers the model has not seen yet (even if a successor replaced it).
     fn release(&self) -> Vec<String> {
-        self.with_active(|active| active.take().map(|a| a.steers).unwrap_or_default())
+        let mut state = self.shared.state();
+        let mut ctrl = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        ctrl.finished = true;
+        if state.active.as_ref().is_some_and(|a| a.id == self.id) {
+            state.active = None;
+        }
+        std::mem::take(&mut ctrl.steers)
     }
 
-    /// Ends the turn in one step with the check for steers, so none can slip in between.
-    fn finish_unless_steered(&self) -> bool {
-        self.with_active(|active| {
-            let done = active.as_ref().is_some_and(|a| a.steers.is_empty());
-            if done {
-                *active = None;
+    /// Resolves cancellation, pending steers, and successful completion atomically under the same
+    /// `state -> control` lock pair as `interrupt` and `steer`.
+    fn finish_turn(&self) -> FinishOutcome {
+        let mut state = self.shared.state();
+        let mut ctrl = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.cancel.is_cancelled() {
+            ctrl.finished = true;
+            if state.active.as_ref().is_some_and(|a| a.id == self.id) {
+                state.active = None;
             }
-            done
-        })
+            return FinishOutcome::Cancelled;
+        }
+        if !ctrl.steers.is_empty() {
+            return FinishOutcome::Steered;
+        }
+        ctrl.finished = true;
+        if state.active.as_ref().is_some_and(|a| a.id == self.id) {
+            state.active = None;
+        }
+        FinishOutcome::Succeeded
     }
 
     /// Answers every call exactly once, in order.
@@ -775,7 +822,7 @@ impl Turn {
         let applied = self
             .shared
             .queues
-            .edit_file(&path, &edits)
+            .edit_file_cancellable(&path, &edits, &self.cancel)
             .await
             .map_err(|error| error.to_string())?;
         let note = match applied.tier {
@@ -794,11 +841,12 @@ impl Turn {
     async fn write(&self, input: &Value) -> Result<String, String> {
         let args: WriteArgs = parse(input)?;
         let done = format!("Wrote {} bytes to {}.", args.content.len(), args.path);
-        if let Some((path, original)) = self.blocking(input, create_or_load).await? {
-            write_files(vec![(path, original, args.content)], Vec::new())
-                .await
-                .map_err(|(_, error)| format!("{}: {error}", args.path))?;
-        }
+        let path = self.blocking(input, prepare_write_path).await?;
+        self.shared
+            .queues
+            .write_file(&path, args.content, &self.cancel)
+            .await
+            .map_err(|error| error.to_string())?;
         Ok(done)
     }
 
@@ -1199,17 +1247,18 @@ fn editable_file(root: &Path, _: &CancellationToken, args: &PathArgs) -> Result<
     Ok(path)
 }
 
-/// Creates a missing file, or returns an existing one with its text for an atomic replacement.
-fn create_or_load(
+/// Resolves a write target inside the workspace, ensuring missing parent directories exist
+/// and verifying an existing target is a regular UTF-8 file within size limits.
+fn prepare_write_path(
     root: &Path,
     _: &CancellationToken,
     args: &WriteArgs,
-) -> Result<Option<(PathBuf, String)>, String> {
+) -> Result<PathBuf, String> {
     let raw = &args.path;
     let path = resolve_for_write(root, raw)?;
     if path.exists() {
-        let original = read_text(&path, raw)?;
-        return Ok(Some((path, original)));
+        read_text(&path, raw)?;
+        return Ok(path);
     }
     let fail = |error: io::Error| format!("{raw}: {error}");
     let folder = path
@@ -1217,20 +1266,7 @@ fn create_or_load(
         .ok_or_else(|| format!("{raw} is not a file path."))?;
     std::fs::create_dir_all(folder).map_err(fail)?;
     contained(root, raw, folder.canonicalize().map_err(fail)?)?;
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Staging files default to 0600. The umask still applies to this.
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let mut staged = builder.tempfile_in(folder).map_err(fail)?;
-    staged.write_all(args.content.as_bytes()).map_err(fail)?;
-    staged.as_file().sync_all().map_err(fail)?;
-    staged
-        .persist_noclobber(&path)
-        .map_err(|error| fail(error.error))?;
-    Ok(None)
+    Ok(path)
 }
 
 /// Translates a glob. Brackets stay literal because route files are often named like `[id].tsx`.
@@ -1322,12 +1358,23 @@ fn relative(path: &Path, base: &Path) -> String {
         .into_owned()
 }
 
+fn match_target(path: &Path, start: &Path) -> String {
+    if start.is_file() {
+        start
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        relative(path, start)
+    }
+}
+
 fn glob(root: &Path, cancel: &CancellationToken, args: &GlobArgs) -> Result<String, String> {
     let matcher = glob_regex(&args.pattern)?;
     let start = resolve_existing(root, args.path.as_deref().unwrap_or("."))?;
     let mut found = Vec::new();
     let complete = walk(&start, cancel, |path| {
-        if matcher.is_match(&relative(path, &start)) {
+        if matcher.is_match(&match_target(path, &start)) {
             if found.len() == MAX_GLOB_MATCHES {
                 return ControlFlow::Break(());
             }
@@ -1347,7 +1394,7 @@ fn grep(root: &Path, cancel: &CancellationToken, args: &GrepArgs) -> Result<Stri
     let complete = walk(&start, cancel, |path| {
         if filter
             .as_ref()
-            .is_some_and(|filter| !filter.is_match(&relative(path, &start)))
+            .is_some_and(|filter| !filter.is_match(&match_target(path, &start)))
         {
             return ControlFlow::Continue(());
         }

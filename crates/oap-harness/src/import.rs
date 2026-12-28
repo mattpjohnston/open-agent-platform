@@ -31,9 +31,6 @@ pub const MAX_HANDOFF_DRAFT_BYTES: usize = 256 * 1024;
 /// Maximum metadata string length (`model` / `source_session_id`) on [`EditableHandoffDraft`].
 const MAX_DRAFT_METADATA_BYTES: usize = 128;
 
-/// Maximum derived thread title length in Unicode scalar values.
-const MAX_TITLE_CHARS: usize = 80;
-
 /// Supported foreign session rollout formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -853,13 +850,13 @@ fn derive_title_from_messages(messages: &[ImportedMessage]) -> Option<String> {
         .iter()
         .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
         .or_else(|| messages.iter().find(|m| !m.content.trim().is_empty()))?;
+    // Leave truncation to callers (e.g. `oap-server`) so secret redaction runs on the full line.
     let first_line = source
         .content
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())?;
-    let title: String = first_line.chars().take(MAX_TITLE_CHARS).collect();
-    (!title.is_empty()).then_some(title)
+    (!first_line.is_empty()).then(|| first_line.to_owned())
 }
 
 fn non_empty_str(val: Option<&Value>) -> Option<String> {

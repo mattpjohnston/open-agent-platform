@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::error::WorktreeError;
@@ -55,6 +55,44 @@ pub struct RestackResult {
     pub new_commits: Vec<String>,
 }
 
+/// Validated restack plan produced by [`validate_restack_plan`] using hardened Git invocations.
+#[derive(Debug)]
+pub struct ValidatedRestackPlan {
+    repo_root: PathBuf,
+    /// Resolved base commit SHA.
+    pub base_sha: String,
+    /// Resolved current `HEAD` commit SHA.
+    pub head_sha: String,
+    /// Optional checked-out branch name (`None` when detached).
+    pub before_branch: Option<String>,
+    /// Number of commits in `base_sha..head_sha`.
+    pub commit_count: usize,
+    /// Number of target commit groups.
+    pub group_count: usize,
+    parent_map: HashMap<String, String>,
+    resolved_groups: Vec<ResolvedGroup>,
+}
+
+/// Pure-ODB candidate restack prepared by [`prepare_restack_plan`] before advancing `HEAD`.
+#[derive(Debug)]
+pub struct PreparedRestack {
+    repo_root: PathBuf,
+    git_dir: PathBuf,
+    /// Optional checked-out branch name (`None` when detached).
+    pub before_branch: Option<String>,
+    /// Resolved base commit SHA.
+    pub base_sha: String,
+    /// Original `HEAD` commit SHA prior to restack.
+    pub original_head: String,
+    /// Candidate `HEAD` commit SHA verified byte-for-byte tree-equal to `original_head`.
+    pub new_head: String,
+    /// Verified tree SHA (identical before and after restack).
+    pub tree_sha: String,
+    /// New commit SHAs created for each group, in group order.
+    pub new_commits: Vec<String>,
+}
+
+#[derive(Debug)]
 struct ResolvedGroup {
     message: String,
     commits: Vec<String>,
@@ -90,13 +128,13 @@ pub fn verify_restack_tree_equal(
     Ok(())
 }
 
-/// Reorganizes the linear commit range `opts.base_ref..HEAD` according to `opts.groups` without
-/// modifying the working tree or live index, verifying byte-for-byte tree equality before
-/// advancing `HEAD` via compare-and-swap.
-pub fn restack_commits(
+/// Validates a restack plan using hardened `git_cmd`, `validate_ref_name`,
+/// `validate_commit_sha`, linearity checks, and complete disjoint group checks without modifying
+/// the object database, working tree, index, or `HEAD`.
+pub fn validate_restack_plan(
     workspace_dir: &Path,
     opts: &RestackOptions,
-) -> Result<RestackResult, WorktreeError> {
+) -> Result<ValidatedRestackPlan, WorktreeError> {
     let repo_root = ensure_git_repo_root(workspace_dir)?;
     let raw_git_dir = git_output_bytes(&repo_root, "rev-parse", &["--absolute-git-dir"])?;
     let git_dir = bytes_to_path_buf(raw_git_dir.strip_suffix(b"\n").unwrap_or(&raw_git_dir));
@@ -125,21 +163,66 @@ pub fn restack_commits(
 
     let parent_map = collect_linear_range(&repo_root, &base_sha, &head_sha)?;
     let resolved_groups = validate_and_resolve_groups(&repo_root, &opts.groups, &parent_map)?;
-    let before_tree = resolve_rev(&repo_root, &format!("{head_sha}^{{tree}}"))?;
+    Ok(ValidatedRestackPlan {
+        repo_root,
+        base_sha,
+        head_sha,
+        before_branch,
+        commit_count: parent_map.len(),
+        group_count: resolved_groups.len(),
+        parent_map,
+        resolved_groups,
+    })
+}
 
-    let (new_head, new_commits) =
-        build_restack_commits(&repo_root, &base_sha, &resolved_groups, &parent_map)?;
-    let after_tree = resolve_rev(&repo_root, &format!("{new_head}^{{tree}}"))?;
+/// Validates `opts`, constructs candidate commits purely inside the Git object database, and
+/// verifies byte-for-byte tree equality without modifying the working tree, index, or `HEAD`.
+pub fn prepare_restack_plan(
+    workspace_dir: &Path,
+    opts: &RestackOptions,
+) -> Result<PreparedRestack, WorktreeError> {
+    let plan = validate_restack_plan(workspace_dir, opts)?;
+    let raw_git_dir = git_output_bytes(&plan.repo_root, "rev-parse", &["--absolute-git-dir"])?;
+    let git_dir = bytes_to_path_buf(raw_git_dir.strip_suffix(b"\n").unwrap_or(&raw_git_dir));
+    let before_tree = resolve_rev(&plan.repo_root, &format!("{}^{{tree}}", plan.head_sha))?;
 
-    verify_restack_tree_equal(&repo_root, &before_tree, &after_tree)?;
+    let (new_head, new_commits) = build_restack_commits(
+        &plan.repo_root,
+        &plan.base_sha,
+        &plan.resolved_groups,
+        &plan.parent_map,
+    )?;
+    let after_tree = resolve_rev(&plan.repo_root, &format!("{new_head}^{{tree}}"))?;
 
-    ensure_commit_ready(&repo_root, &git_dir)?;
-    ensure_worktree_clean(&repo_root)?;
-    if current_branch(&repo_root)? != before_branch {
+    verify_restack_tree_equal(&plan.repo_root, &before_tree, &after_tree)?;
+    Ok(PreparedRestack {
+        repo_root: plan.repo_root,
+        git_dir,
+        before_branch: plan.before_branch,
+        base_sha: plan.base_sha,
+        original_head: plan.head_sha,
+        new_head,
+        tree_sha: before_tree,
+        new_commits,
+    })
+}
+
+/// Advances `HEAD` via compare-and-swap for a [`PreparedRestack`], re-checking that the worktree
+/// is clean and the active branch has not drifted since preparation.
+pub fn apply_prepared_restack(prepared: &PreparedRestack) -> Result<RestackResult, WorktreeError> {
+    ensure_commit_ready(&prepared.repo_root, &prepared.git_dir)?;
+    ensure_worktree_clean(&prepared.repo_root)?;
+    if current_branch(&prepared.repo_root)? != prepared.before_branch {
         return Err(WorktreeError::BranchDrifted);
     }
 
-    advance_head(&repo_root, "oap restack", &new_head, Some(&head_sha)).map_err(|err| {
+    advance_head(
+        &prepared.repo_root,
+        "oap restack",
+        &prepared.new_head,
+        Some(&prepared.original_head),
+    )
+    .map_err(|err| {
         if matches!(err, WorktreeError::DiffDrifted) {
             WorktreeError::BranchDrifted
         } else {
@@ -148,12 +231,59 @@ pub fn restack_commits(
     })?;
 
     Ok(RestackResult {
-        base_sha,
-        original_head: head_sha,
-        new_head,
-        tree_sha: before_tree,
-        new_commits,
+        base_sha: prepared.base_sha.clone(),
+        original_head: prepared.original_head.clone(),
+        new_head: prepared.new_head.clone(),
+        tree_sha: prepared.tree_sha.clone(),
+        new_commits: prepared.new_commits.clone(),
     })
+}
+
+/// Completes a crash-recovered restack whose `HEAD` is still at `original_head` by re-verifying
+/// branch stability, clean worktree, and byte-equal tree SHA before CAS-advancing `HEAD`.
+pub fn apply_restack_recovery_cas(
+    workspace_dir: &Path,
+    expected_branch: Option<&str>,
+    original_head: &str,
+    new_head: &str,
+    expected_tree_sha: &str,
+) -> Result<(), WorktreeError> {
+    let repo_root = ensure_git_repo_root(workspace_dir)?;
+    let raw_git_dir = git_output_bytes(&repo_root, "rev-parse", &["--absolute-git-dir"])?;
+    let git_dir = bytes_to_path_buf(raw_git_dir.strip_suffix(b"\n").unwrap_or(&raw_git_dir));
+    validate_commit_sha(original_head)?;
+    validate_commit_sha(new_head)?;
+    validate_commit_sha(expected_tree_sha)?;
+
+    ensure_commit_ready(&repo_root, &git_dir)?;
+    ensure_worktree_clean(&repo_root)?;
+    if current_branch(&repo_root)?.as_deref() != expected_branch {
+        return Err(WorktreeError::BranchDrifted);
+    }
+    let head_tree = resolve_rev(&repo_root, &format!("{original_head}^{{tree}}"))?;
+    let new_tree = resolve_rev(&repo_root, &format!("{new_head}^{{tree}}"))?;
+    verify_restack_tree_equal(&repo_root, expected_tree_sha, &head_tree)?;
+    verify_restack_tree_equal(&repo_root, expected_tree_sha, &new_tree)?;
+
+    advance_head(&repo_root, "oap restack", new_head, Some(original_head)).map_err(|err| {
+        if matches!(err, WorktreeError::DiffDrifted) {
+            WorktreeError::BranchDrifted
+        } else {
+            err
+        }
+    })?;
+    Ok(())
+}
+
+/// Reorganizes the linear commit range `opts.base_ref..HEAD` according to `opts.groups` without
+/// modifying the working tree or live index, verifying byte-for-byte tree equality before
+/// advancing `HEAD` via compare-and-swap.
+pub fn restack_commits(
+    workspace_dir: &Path,
+    opts: &RestackOptions,
+) -> Result<RestackResult, WorktreeError> {
+    let prepared = prepare_restack_plan(workspace_dir, opts)?;
+    apply_prepared_restack(&prepared)
 }
 
 fn ensure_worktree_clean(repo_root: &Path) -> Result<(), WorktreeError> {

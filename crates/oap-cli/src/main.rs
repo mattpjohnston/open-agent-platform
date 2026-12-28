@@ -3,7 +3,6 @@
 
 mod export;
 
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -19,9 +18,9 @@ use oap_pair::{
 use oap_server::state::{generate_prefixed_id, sha256_hex};
 use oap_server::{
     ForeignSessionFormat, ImportSessionRequest, OapServer, RestackGroup, RestackOptions,
-    ScanOutcome, SecretBackstop, ServerConfig, check_sqlite_health, find_repo_root,
-    import_session_into_store, probe_installed_harnesses, restack_commits, rotate_db_epoch,
-    scan_untrusted_workspace_configs,
+    ScanOutcome, SecretBackstop, ServerConfig, build_scrubbed_snippet, check_sqlite_health,
+    find_repo_root, import_session_into_store, probe_installed_harnesses, restack_commits,
+    rotate_db_epoch, scan_untrusted_workspace_configs, validate_restack_plan,
 };
 use oap_store::{CommitRequest, EventSink, FindSessionQuery, SqliteEventStore};
 use serde::Serialize;
@@ -1104,6 +1103,12 @@ fn scrub_cli_text(backstop: &SecretBackstop, raw: &str) -> Result<String, String
     }
 }
 
+fn strip_terminal_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 fn run_find(args: &FindArgs) -> Result<(), String> {
     let db_path = args
         .db
@@ -1138,7 +1143,7 @@ fn run_find(args: &FindArgs) -> Result<(), String> {
         .map_err(|err| format!("failed to open database read-only: {err}"))?;
     let hits = store
         .find_session(&FindSessionQuery {
-            query: query_text,
+            query: query_text.clone(),
             project: args.project.clone(),
             repo: args.repo.clone(),
             commit: args.commit.clone(),
@@ -1152,12 +1157,18 @@ fn run_find(args: &FindArgs) -> Result<(), String> {
     let backstop = SecretBackstop::new();
     let mut scrubbed = Vec::with_capacity(hits.len());
     for hit in hits {
-        let title = scrub_cli_text(&backstop, &hit.title)?;
-        let snippet = scrub_cli_text(&backstop, &hit.snippet)?;
+        let (full_title, full_body) = store
+            .load_thread_search_text(&hit.thread_id)
+            .map_err(|err| err.to_string())?;
+        // Check canaries and scrub secrets on the full un-truncated title/body BEFORE building
+        // any token window or `[match]` highlight markers.
+        let title = scrub_cli_text(&backstop, &full_title)?;
+        let body = scrub_cli_text(&backstop, &full_body)?;
         let mut matched_paths = Vec::with_capacity(hit.matched_paths.len());
         for p in hit.matched_paths {
             matched_paths.push(scrub_cli_text(&backstop, &p)?);
         }
+        let snippet = build_scrubbed_snippet(&title, &body, &query_text, &matched_paths, 18);
         scrubbed.push(serde_json::json!({
             "thread_id": hit.thread_id.as_str(),
             "project_id": hit.project_id.as_str(),
@@ -1181,9 +1192,9 @@ fn run_find(args: &FindArgs) -> Result<(), String> {
         for hit in scrubbed {
             println!(
                 "{}  {}  {}",
-                hit["thread_id"].as_str().unwrap_or(""),
-                hit["title"].as_str().unwrap_or(""),
-                hit["snippet"].as_str().unwrap_or("")
+                strip_terminal_controls(hit["thread_id"].as_str().unwrap_or("")),
+                strip_terminal_controls(hit["title"].as_str().unwrap_or("")),
+                strip_terminal_controls(hit["snippet"].as_str().unwrap_or(""))
             );
         }
     }
@@ -1217,107 +1228,6 @@ fn parse_restack_group(spec: &str) -> Result<RestackGroup, String> {
     })
 }
 
-fn run_git_checked(repo_root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .current_dir(repo_root)
-        .env_remove("OAP_AUTH_TOKEN")
-        .args(args)
-        .output()
-        .map_err(|err| format!("failed to run git {}: {err}", args.join(" ")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(format!("git {} failed: {stderr}", args.join(" ")));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
-
-fn dry_check_restack(repo_root: &Path, opts: &RestackOptions) -> Result<serde_json::Value, String> {
-    let top = PathBuf::from(run_git_checked(
-        repo_root,
-        &["rev-parse", "--show-toplevel"],
-    )?);
-    let dirty = run_git_checked(
-        &top,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
-    )?;
-    if !dirty.is_empty() {
-        return Err("worktree has uncommitted changes".to_owned());
-    }
-    let base_sha = run_git_checked(
-        &top,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("{}^{{commit}}", opts.base_ref),
-        ],
-    )?;
-    let head_sha = run_git_checked(&top, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    if let Some(ref exp) = opts.expected_head {
-        let exp_sha = run_git_checked(
-            &top,
-            &["rev-parse", "--verify", &format!("{exp}^{{commit}}")],
-        )?;
-        if exp_sha != head_sha {
-            return Err("HEAD does not match --expected-head".to_owned());
-        }
-    }
-    if base_sha == head_sha {
-        return Err("restack commit range base_ref..HEAD is empty".to_owned());
-    }
-    run_git_checked(&top, &["merge-base", "--is-ancestor", &base_sha, &head_sha])?;
-    let rev_list = run_git_checked(
-        &top,
-        &[
-            "rev-list",
-            "--reverse",
-            "--parents",
-            &format!("{base_sha}..{head_sha}"),
-        ],
-    )?;
-    let mut expected_parent = base_sha.as_str();
-    let mut range_commits = HashSet::new();
-    for line in rev_list.lines().filter(|l| !l.trim().is_empty()) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() != 2 || parts[1] != expected_parent {
-            return Err(
-                "restack requires a strictly linear commit range without merges".to_owned(),
-            );
-        }
-        range_commits.insert(parts[0].to_owned());
-        expected_parent = parts[0];
-    }
-    if expected_parent != head_sha {
-        return Err("restack commit range could not be verified as linear".to_owned());
-    }
-
-    let mut seen = HashSet::new();
-    for group in &opts.groups {
-        for raw_sha in &group.commits {
-            let full = run_git_checked(
-                &top,
-                &["rev-parse", "--verify", &format!("{raw_sha}^{{commit}}")],
-            )?;
-            if !range_commits.contains(&full) {
-                return Err(format!("commit {raw_sha} is outside base_ref..HEAD"));
-            }
-            if !seen.insert(full) {
-                return Err(format!("duplicate commit {raw_sha} in restack groups"));
-            }
-        }
-    }
-    if seen.len() != range_commits.len() {
-        return Err("restack groups must cover every commit in base_ref..HEAD".to_owned());
-    }
-    Ok(serde_json::json!({
-        "dry_check": true,
-        "ok": true,
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "commit_count": range_commits.len(),
-        "group_count": opts.groups.len(),
-    }))
-}
-
 fn run_restack(args: &RestackArgs) -> Result<(), String> {
     let target = match &args.path {
         Some(p) => p.clone(),
@@ -1334,7 +1244,15 @@ fn run_restack(args: &RestackArgs) -> Result<(), String> {
     };
 
     if args.dry_check {
-        let payload = dry_check_restack(&target, &opts)?;
+        let plan = validate_restack_plan(&target, &opts).map_err(|err| err.to_string())?;
+        let payload = serde_json::json!({
+            "dry_check": true,
+            "ok": true,
+            "base_sha": plan.base_sha,
+            "head_sha": plan.head_sha,
+            "commit_count": plan.commit_count,
+            "group_count": plan.group_count,
+        });
         if args.json {
             println!(
                 "{}",
@@ -1343,10 +1261,7 @@ fn run_restack(args: &RestackArgs) -> Result<(), String> {
         } else {
             println!(
                 "Restack dry-check ok: {} commits into {} groups (base={}, head={})",
-                payload["commit_count"],
-                payload["group_count"],
-                payload["base_sha"].as_str().unwrap_or(""),
-                payload["head_sha"].as_str().unwrap_or("")
+                plan.commit_count, plan.group_count, plan.base_sha, plan.head_sha
             );
         }
         return Ok(());
@@ -1616,7 +1531,7 @@ mod tests {
         let tree_before = git(&repo, &["rev-parse", "HEAD^{tree}"]);
 
         // Dry-check validates cleanly without moving HEAD.
-        let dry = dry_check_restack(
+        let dry = validate_restack_plan(
             &repo,
             &RestackOptions {
                 base_ref: base_sha.clone(),
@@ -1628,7 +1543,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(dry["ok"], true);
+        assert_eq!(dry.commit_count, 2);
+        assert_eq!(dry.group_count, 1);
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]), c2);
 
         // Execute restack via run_restack.

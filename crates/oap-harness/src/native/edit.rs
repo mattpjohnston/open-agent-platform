@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 
 pub(super) const BOM: char = '\u{feff}';
 const HINT_LINES: usize = 12;
@@ -97,6 +98,9 @@ pub enum EditError {
         /// Later edit number.
         second: usize,
     },
+    /// The caller was cancelled before the write began.
+    #[error("[oap] The operator interrupted the turn.")]
+    Cancelled,
     /// The file could not be read or written.
     #[error("{}: {source}", path.display())]
     Io {
@@ -523,7 +527,11 @@ pub struct FileMutationQueues {
 }
 
 impl FileMutationQueues {
-    async fn lock_key(&self, key: FileKey) -> OwnedMutexGuard<()> {
+    async fn lock_key_cancellable(
+        &self,
+        key: FileKey,
+        cancel: &CancellationToken,
+    ) -> Result<OwnedMutexGuard<()>, EditError> {
         let queue = {
             let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
             files.retain(|_, queue| queue.strong_count() > 0);
@@ -534,7 +542,51 @@ impl FileMutationQueues {
                 queue
             })
         };
-        queue.lock_owned().await
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(EditError::Cancelled),
+            guard = queue.lock_owned() => Ok(guard),
+        }
+    }
+
+    async fn lock_file_queues(
+        &self,
+        target: &Path,
+        display_path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<OwnedMutexGuard<()>>, EditError> {
+        let path_guard = self
+            .lock_key_cancellable(FileKey::Path(target.to_owned()), cancel)
+            .await?;
+        let mut guards = vec![path_guard];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            loop {
+                let meta = match tokio::fs::metadata(target).await {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                    Err(source) => return Err(EditError::io(display_path, source)),
+                };
+                if meta.nlink() <= 1 {
+                    break;
+                }
+                let (dev, ino) = (meta.dev(), meta.ino());
+                let inode_guard = self
+                    .lock_key_cancellable(FileKey::Inode { dev, ino }, cancel)
+                    .await?;
+                let rechecked = match tokio::fs::metadata(target).await {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                    Err(source) => return Err(EditError::io(display_path, source)),
+                };
+                if rechecked.dev() == dev && rechecked.ino() == ino {
+                    guards.push(inode_guard);
+                    break;
+                }
+            }
+        }
+        Ok(guards)
     }
 
     /// Applies edits to a file under a strict two-level `Path -> Inode` queue.
@@ -546,31 +598,24 @@ impl FileMutationQueues {
         path: &Path,
         edits: &[Replacement],
     ) -> Result<AppliedEdit, EditError> {
+        self.edit_file_cancellable(path, edits, &CancellationToken::new())
+            .await
+    }
+
+    /// Same as [`Self::edit_file`], checking `cancel` immediately after acquiring the queue
+    /// guards and before reading or modifying the file.
+    pub async fn edit_file_cancellable(
+        &self,
+        path: &Path,
+        edits: &[Replacement],
+        cancel: &CancellationToken,
+    ) -> Result<AppliedEdit, EditError> {
         let target = tokio::fs::canonicalize(path)
             .await
             .map_err(|source| EditError::io(path, source))?;
-        let path_guard = self.lock_key(FileKey::Path(target.clone())).await;
-        let mut guards = vec![path_guard];
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            loop {
-                let meta = tokio::fs::metadata(&target)
-                    .await
-                    .map_err(|source| EditError::io(path, source))?;
-                if meta.nlink() <= 1 {
-                    break;
-                }
-                let (dev, ino) = (meta.dev(), meta.ino());
-                let inode_guard = self.lock_key(FileKey::Inode { dev, ino }).await;
-                let rechecked = tokio::fs::metadata(&target)
-                    .await
-                    .map_err(|source| EditError::io(path, source))?;
-                if rechecked.dev() == dev && rechecked.ino() == ino {
-                    guards.push(inode_guard);
-                    break;
-                }
-            }
+        let guards = self.lock_file_queues(&target, path, cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(EditError::Cancelled);
         }
         let original = tokio::fs::read_to_string(&target)
             .await
@@ -580,6 +625,75 @@ impl FileMutationQueues {
             .await
             .map_err(|(_, source)| EditError::io(path, source))?;
         Ok(applied)
+    }
+
+    /// Creates or atomically replaces a file under the same two-level `Path -> Inode` queue as
+    /// [`Self::edit_file_cancellable`], checking `cancel` immediately after acquiring the queue.
+    ///
+    /// `path` must already have its existing parent directory canonicalized (and created for new
+    /// files). Existing files are replaced via atomic rename (or pre-staged inode-preserving write
+    /// with rollback when `nlink > 1`); missing files are staged and published with
+    /// `persist_noclobber`.
+    pub async fn write_file(
+        &self,
+        path: &Path,
+        content: String,
+        cancel: &CancellationToken,
+    ) -> Result<(), EditError> {
+        let target = match tokio::fs::canonicalize(path).await {
+            Ok(canon) => canon,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => path.to_owned(),
+            Err(source) => return Err(EditError::io(path, source)),
+        };
+        let guards = self.lock_file_queues(&target, path, cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(EditError::Cancelled);
+        }
+        match tokio::fs::metadata(&target).await {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(EditError::io(
+                        path,
+                        io::Error::new(io::ErrorKind::InvalidInput, "is not a regular file"),
+                    ));
+                }
+                let original = tokio::fs::read_to_string(&target)
+                    .await
+                    .map_err(|source| EditError::io(path, source))?;
+                write_files(vec![(target, original, content)], guards)
+                    .await
+                    .map_err(|(_, source)| EditError::io(path, source))?;
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let target_owned = target;
+                let write = tokio::task::spawn_blocking(move || {
+                    let _guards = guards;
+                    let folder = target_owned
+                        .parent()
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+                    let mut builder = tempfile::Builder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        // Staging files default to 0600. The umask still applies to this.
+                        builder.permissions(std::fs::Permissions::from_mode(0o666));
+                    }
+                    let mut staged = builder.tempfile_in(folder)?;
+                    staged.write_all(content.as_bytes())?;
+                    staged.as_file().sync_all()?;
+                    staged
+                        .persist_noclobber(&target_owned)
+                        .map_err(|error| error.error)?;
+                    Ok::<(), io::Error>(())
+                });
+                write
+                    .await
+                    .unwrap_or_else(|join| Err(io::Error::other(join)))
+                    .map_err(|source| EditError::io(path, source))
+            }
+            Err(source) => Err(EditError::io(path, source)),
+        }
     }
 }
 

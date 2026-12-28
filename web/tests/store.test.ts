@@ -1272,4 +1272,103 @@ describe("createCockpitStore fine-grained state, O(1) maps, and approval.resolve
 
     ctx.dispose();
   });
+
+  it("converges imported thread state on final thread.updated event (Astra C3)", () => {
+    const ctx = createRoot((rootDispose) => ({
+      store: createCockpitStore(),
+      dispose: rootDispose,
+    }));
+    const { store } = ctx;
+
+    store.applySnapshot({
+      type: "snapshot",
+      event_log_id: "log_imp",
+      latest_seq: 0,
+      projects: [SAMPLE_PROJECT],
+      workspaces: [SAMPLE_WORKSPACE],
+      threads: [],
+      approvals: [],
+    });
+
+    const baseThread = makeThread({
+      id: "thr_imp_c3",
+      status: "ready",
+      section: "active",
+      settled: false,
+      turn_count: 0,
+      latest_turn_quiet: false,
+    });
+    const finalThread = {
+      ...baseThread,
+      section: "settled" as const,
+      settled: true,
+      turn_count: 1,
+      latest_turn_id: "trn_imp_c3",
+      latest_turn_quiet: true,
+      last_completed_at_ms: 5000,
+    };
+
+    store.applyEventBatch([
+      {
+        seq: 1,
+        event_log_id: "log_imp",
+        event: { kind: "thread.created", thread: baseThread },
+      },
+      {
+        seq: 2,
+        event_log_id: "log_imp",
+        event: {
+          kind: "turn.started",
+          thread_id: "thr_imp_c3",
+          turn_id: "trn_imp_c3",
+          prompt: "Imported task",
+          delivery_mode: "queue",
+          interaction_mode: "build",
+          harness: "claude",
+          started_at_ms: 5000,
+        },
+      },
+      {
+        seq: 3,
+        event_log_id: "log_imp",
+        event: {
+          kind: "turn.message",
+          thread_id: "thr_imp_c3",
+          turn_id: "trn_imp_c3",
+          item_id: "imp_msg_0",
+          role: "user",
+          content: "Imported task",
+          created_at_ms: 5000,
+        },
+      },
+      {
+        seq: 4,
+        event_log_id: "log_imp",
+        event: {
+          kind: "turn.completed",
+          thread_id: "thr_imp_c3",
+          turn_id: "trn_imp_c3",
+          status: "interrupted",
+          summary: "Imported foreign session history",
+          quiet: true,
+          duration_ms: 0,
+          completed_at_ms: 5000,
+        },
+      },
+      {
+        seq: 5,
+        event_log_id: "log_imp",
+        event: { kind: "thread.updated", thread: finalThread },
+      },
+    ]);
+    flush();
+
+    const projected = store.getThread("thr_imp_c3")!;
+    expect(projected.turn_count).toBe(1);
+    expect(projected.settled).toBe(true);
+    expect(projected.status).toBe("ready");
+    expect(projected.section).toBe("settled");
+
+    ctx.dispose();
+  });
 });

@@ -1058,3 +1058,192 @@ async fn provider_failures_end_the_turn_without_quoting_the_provider() {
         assert!(!ended.2.contains(KEY), "{}", ended.2);
     }
 }
+
+#[tokio::test]
+async fn a1_and_a5_write_and_edit_share_queue_and_observe_cancellation() {
+    use oap_harness::native::edit::{EditError, FileMutationQueues, Replacement};
+    use tokio_util::sync::CancellationToken;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("shared.txt");
+    std::fs::write(&path, "alpha\nbeta\n").unwrap();
+
+    // Cancelled tokens abort both edit and write without modifying the file.
+    let queues = FileMutationQueues::default();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let edit_err = queues
+        .edit_file_cancellable(
+            &path,
+            &[Replacement {
+                old_text: "alpha".to_owned(),
+                new_text: "ALPHA".to_owned(),
+            }],
+            &cancelled,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(edit_err, EditError::Cancelled), "{edit_err:?}");
+    let write_err = queues
+        .write_file(&path, "overwritten\n".to_owned(), &cancelled)
+        .await
+        .unwrap_err();
+    assert!(matches!(write_err, EditError::Cancelled), "{write_err:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\nbeta\n");
+
+    // Concurrent edit + write through two sessions sharing a workspace serialize on the queue.
+    let mut edits = Vec::new();
+    for _ in 0..20 {
+        let q1 = queues.clone();
+        let q2 = queues.clone();
+        let p1 = path.clone();
+        let p2 = path.clone();
+        std::fs::write(&path, "v0\n").unwrap();
+        let t1 = tokio::spawn(async move {
+            q1.write_file(&p1, "v1\n".to_owned(), &CancellationToken::new())
+                .await
+        });
+        let t2 = tokio::spawn(async move {
+            q2.edit_file_cancellable(
+                &p2,
+                &[Replacement {
+                    old_text: "v1".to_owned(),
+                    new_text: "v2".to_owned(),
+                }],
+                &CancellationToken::new(),
+            )
+            .await
+        });
+        let (r1, r2) = tokio::join!(t1, t2);
+        edits.push((r1.unwrap().is_ok(), r2.unwrap().is_ok()));
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            matches!(content.as_str(), "v1\n" | "v2\n"),
+            "unexpected interleaved content: {content:?}"
+        );
+    }
+    assert!(edits.iter().all(|(w, _)| *w));
+}
+
+#[tokio::test]
+async fn a2_accepted_steer_survives_interrupt_and_immediate_successor() {
+    let workspace = tempfile::tempdir().unwrap();
+    let stub = Stub::http(vec![
+        Reply::Now(calls(
+            &[
+                ("bash", json!({ "command": "echo ready; sleep 300" })),
+                ("bash", json!({ "command": "echo skipped" })),
+            ],
+            "tool_use",
+        )),
+        Reply::Now(says("successor finished")),
+    ])
+    .await;
+    let session = open(stub.config(), workspace.path(), InteractionMode::Build).await;
+    let mut events = session.events();
+    let request = turn("turn_steered_kill");
+    session.send_turn(request.clone()).await.unwrap();
+    until(
+        &mut events,
+        |event| matches!(event, HarnessEvent::CommandOutput { data, .. } if data.contains("ready")),
+    )
+    .await;
+
+    // Accept a steer BEFORE interrupting and immediately dispatching the successor turn.
+    session
+        .steer("accepted steer message".to_owned())
+        .await
+        .unwrap();
+    assert!(session.interrupt(&request.turn_id, None).await.unwrap());
+    session.send_turn(turn("turn_after_steer")).await.unwrap();
+
+    let first = until(&mut events, is_end).await;
+    let second = until(&mut events, is_end).await;
+    let mut ends = [end(&first).0, end(&second).0];
+    ends.sort_by_key(|status| *status == TurnCompletionStatus::Succeeded);
+    assert_eq!(
+        ends,
+        [
+            TurnCompletionStatus::Interrupted,
+            TurnCompletionStatus::Succeeded
+        ]
+    );
+
+    let requests = stub.requests();
+    assert_eq!(requests.len(), 2);
+    let body_text = requests[1].body.to_string();
+    assert!(
+        body_text.contains("accepted steer message"),
+        "accepted steer was dropped during interrupt replacement: {body_text}"
+    );
+    assert!(
+        body_text.contains("prompt of turn_after_steer"),
+        "successor prompt missing: {body_text}"
+    );
+}
+
+#[tokio::test]
+async fn a3_acknowledged_interrupt_never_reports_succeeded() {
+    let workspace = tempfile::tempdir().unwrap();
+    let stub = Stub::http(vec![Reply::Now(says("done"))]).await;
+    let session = open(stub.config(), workspace.path(), InteractionMode::Build).await;
+    for i in 0..80 {
+        let mut events = session.events();
+        let req = turn(&format!("turn_race_{i}"));
+        session.send_turn(req.clone()).await.unwrap();
+        let ack = session.interrupt(&req.turn_id, None).await.unwrap();
+        let finished = until(&mut events, is_end).await;
+        let status = end(&finished).0;
+        if ack {
+            assert_ne!(
+                status,
+                TurnCompletionStatus::Succeeded,
+                "interrupt returned true for turn_race_{i} yet terminal status was Succeeded"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a4_refusal_with_tool_calls_never_dispatches_tools() {
+    let workspace = tempfile::tempdir().unwrap();
+    let write = json!({ "path": "refused.txt", "content": "should not exist" });
+    let stub = Stub::http(vec![Reply::Now(calls(&[("write", write)], "refusal"))]).await;
+    let session = open(stub.config(), workspace.path(), InteractionMode::Build).await;
+    let events = run(session.as_ref(), "turn_refusal").await;
+    assert_eq!(end(&events).0, TurnCompletionStatus::Failed);
+    assert_eq!(statuses(&events), []);
+    assert!(!workspace.path().join("refused.txt").exists());
+}
+
+#[tokio::test]
+async fn a6_single_file_grep_with_glob_matches_file_name() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/main.rs"), "fn needle_a6() {}\n").unwrap();
+    let stub = Stub::http(vec![
+        Reply::Now(calls(
+            &[(
+                "grep",
+                json!({
+                    "pattern": "needle_a6",
+                    "path": "src/main.rs",
+                    "glob": "*.rs"
+                }),
+            )],
+            "tool_use",
+        )),
+        Reply::Now(says("found it")),
+    ])
+    .await;
+    let session = open(stub.config(), workspace.path(), InteractionMode::Build).await;
+    let events = run(session.as_ref(), "turn_grep_a6").await;
+    assert_eq!(end(&events).0, TurnCompletionStatus::Succeeded);
+    assert_eq!(statuses(&events), [("grep", ToolStatus::Succeeded)]);
+    let blocks = last_blocks(&stub.requests()[1].body);
+    let text = outcome(&blocks[0]).1;
+    assert!(
+        text.contains("src/main.rs:1:fn needle_a6() {}"),
+        "single-file grep failed to match glob: {text}"
+    );
+}

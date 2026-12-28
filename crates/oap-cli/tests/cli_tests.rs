@@ -611,3 +611,220 @@ fn export_md_and_json_reads_sqlite_and_redacts_secrets() {
         assert_eq!(fs::read_to_string(&json_path).unwrap(), json_raw);
     }
 }
+
+#[test]
+fn c5_restack_dry_check_rejects_non_sha_group_and_fsmonitor_config() {
+    let dir = TempDir::new().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "base"]);
+    let base_sha = run_git(&["rev-parse", "HEAD"]);
+    fs::write(dir.path().join("b.txt"), "one\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "one"]);
+    let c1 = run_git(&["rev-parse", "HEAD"]);
+
+    // C5: symbolic revision `HEAD` in --group must be rejected by --dry-check (matching execution).
+    let bad = Command::new(oap_bin())
+        .args([
+            "restack",
+            "--path",
+            dir.path().to_str().unwrap(),
+            "--base-ref",
+            &base_sha,
+            "--group",
+            "Check=HEAD",
+            "--dry-check",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "dry-check must reject non-SHA HEAD");
+
+    // Valid SHA passes dry-check.
+    let ok = Command::new(oap_bin())
+        .args([
+            "restack",
+            "--path",
+            dir.path().to_str().unwrap(),
+            "--base-ref",
+            &base_sha,
+            "--group",
+            &format!("Check={c1}"),
+            "--dry-check",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "valid SHA dry-check failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["dry_check"], true);
+
+    // Opus C#2: hardened git_cmd disables core.fsmonitor so the script must NOT execute during --dry-check.
+    let marker = dir.path().join("fsmonitor_ran");
+    let script = format!("sh -c 'echo ran > {}'", marker.display());
+    run_git(&["config", "core.fsmonitor", &script]);
+    let safe = Command::new(oap_bin())
+        .args([
+            "restack",
+            "--path",
+            dir.path().to_str().unwrap(),
+            "--base-ref",
+            &base_sha,
+            "--group",
+            &format!("Check={c1}"),
+            "--dry-check",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        safe.status.success(),
+        "dry-check should succeed safely with core.fsmonitor disabled: {}",
+        String::from_utf8_lossy(&safe.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "core.fsmonitor script executed during dry-check!"
+    );
+}
+
+#[test]
+fn opus_b1_cli_find_redacts_full_text_before_windowing_and_strips_controls() {
+    use oap_domain::{CommandId, DomainCommand, HarnessKind, ProjectId, ThreadId, WorkspaceId};
+    use oap_store::{CommitRequest, EventSink, SqliteEventStore};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("find.db");
+    let proj_dir = dir.path().join("repo");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let mut store = SqliteEventStore::open(&db_path).unwrap();
+    let snap = store.load_domain_snapshot().unwrap();
+    let d_proj = oap_domain::Orchestrator::decide(
+        &snap,
+        DomainCommand::RegisterProject {
+            command_id: CommandId::new("cmd_f_proj").unwrap(),
+            project_id: ProjectId::new("proj_f").unwrap(),
+            default_workspace_id: WorkspaceId::new("ws_f").unwrap(),
+            root_path: proj_dir.to_string_lossy().into_owned(),
+            name: None,
+            default_trust_mode: None,
+            default_harness: Some(HarnessKind::Mock),
+        },
+        1_000,
+    )
+    .unwrap();
+    store
+        .commit_decision(CommitRequest::from_decision(d_proj, b"proj", 1_000).unwrap())
+        .unwrap();
+
+    let fake_rsa = "-----BEGIN RSA PRIVATE KEY-----\nFAKE10abc/def+ghi/jkl+mno0123456789\n-----END RSA PRIVATE KEY-----\nfor staging deploy\x1b[31m";
+    let fake_bearer = "Authorization: Bearer FAKEabcdef0123456789abcdef01234567890123";
+    let fake_ghp = "ghp_FAKE0123456789abcdefghijklmnopqrstuvwxyz";
+    let fake_canary = "oap_canary_0123456789abcdef0123456789abcdef";
+    for (idx, prompt) in [fake_rsa, fake_bearer, fake_ghp, fake_canary]
+        .iter()
+        .enumerate()
+    {
+        let snap = store.load_domain_snapshot().unwrap();
+        let d_thr = oap_domain::Orchestrator::decide(
+            &snap,
+            DomainCommand::CreateThread {
+                command_id: CommandId::new(format!("cmd_f_t{idx}")).unwrap(),
+                thread_id: ThreadId::new(format!("thr_f_{idx}")).unwrap(),
+                workspace_id: WorkspaceId::new("ws_f").unwrap(),
+                title: Some(format!("Case {idx}")),
+                harness: Some(HarnessKind::Mock),
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: Some((*prompt).to_owned()),
+                initial_turn_id: Some(oap_domain::TurnId::new(format!("trn_f_{idx}")).unwrap()),
+                priority_class: oap_domain::PriorityClass::Craft,
+            },
+            1_100 + idx as u64,
+        )
+        .unwrap();
+        store
+            .commit_decision(
+                CommitRequest::from_decision(
+                    d_thr,
+                    format!("t{idx}").as_bytes(),
+                    1_100 + idx as u64,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    for (query, forbidden) in [
+        ("staging", "FAKE10abc"),
+        ("bearer", "FAKEabcdef"),
+        ("ghp", "FAKE0123456789"),
+    ] {
+        let out = Command::new(oap_bin())
+            .args(["find", query, "--db", db_path.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "oap find {query} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !stdout.contains(forbidden),
+            "oap find {query} leaked secret fragment: {stdout}"
+        );
+    }
+
+    // Plain-text output strips terminal escape control characters.
+    let plain = Command::new(oap_bin())
+        .args(["find", "staging", "--db", db_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let plain_out = String::from_utf8(plain.stdout).unwrap();
+    assert!(!plain_out.contains('\x1b'));
+
+    // Querying "oap" against a canary-containing prompt must fail closed (never "[oap]_canary_...").
+    let canary_out = Command::new(oap_bin())
+        .args(["find", "oap", "--db", db_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !canary_out.status.success(),
+        "oap find oap must block canary, stdout={}",
+        String::from_utf8_lossy(&canary_out.stdout)
+    );
+    assert!(
+        !String::from_utf8_lossy(&canary_out.stdout).contains("oap_canary_"),
+        "canary leaked into stdout"
+    );
+}

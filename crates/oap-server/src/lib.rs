@@ -31,11 +31,13 @@ pub use oap_harness::{
 pub use oap_protocol::ThreadExportFormat;
 pub use oap_store::StartupReconciliation;
 pub use oap_worktree::{
-    RestackGroup, RestackOptions, RestackResult, WorktreeError, restack_commits,
+    PreparedRestack, RestackGroup, RestackOptions, RestackResult, ValidatedRestackPlan,
+    WorktreeError, apply_prepared_restack, prepare_restack_plan, restack_commits,
+    validate_restack_plan,
 };
 pub use rpc::{
-    ImportSessionOutcome, ImportSessionRequest, MAX_SESSION_IMPORT_BYTES, find_repo_root,
-    import_session_into_store,
+    ImportSessionOutcome, ImportSessionRequest, MAX_SESSION_IMPORT_BYTES, build_scrubbed_snippet,
+    find_repo_root, import_session_into_store,
 };
 pub use security::{
     STRICT_CSP_HEADER, ScanOutcome, SecretBackstop, StreamScanOutcome, StreamingSecretBackstop,
@@ -141,6 +143,7 @@ impl OapServer {
             })?;
             let mut rec = store.reconcile_startup(now_ms)?;
             rpc::recover_reverts(&mut store, &mut rec)?;
+            rpc::recover_restacks(&mut store, &mut rec)?;
             for failed in &rec.failed_abandoned_commands {
                 eprintln!(
                     "oap-server startup reconciliation: marked abandoned in-flight command {} ({}) failed",

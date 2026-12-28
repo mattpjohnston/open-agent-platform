@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use oap_domain::{
-    CommandId, ContextEditOp, DomainEvent, HarnessKind, MessageRole, RpcErrorCode, TurnId,
+    CommandId, ContextEditOp, Decision, DecisionReceipt, DomainEvent, HarnessKind, MessageRole,
+    RpcErrorCode, ThreadSection, ThreadStatus, TurnId,
 };
-use oap_harness::MockHarnessConfig;
+use oap_harness::{MAX_HANDOFF_DRAFT_BYTES, MockHarnessConfig};
 use oap_protocol::{
     ClientFrame, FindSessionParams, FindSessionResult, ForeignSessionFormatWire,
     GitRestackGroupParam, GitRestackParams, GitRestackResult, GuidanceInspectParams,
@@ -25,7 +26,12 @@ use oap_protocol::{
     SessionHandoffDraftResult, SessionImportParams, SessionImportResult, ThreadCreateParams,
     ThreadCreateResult, ThreadRevertParams, ThreadSendParams, ThreadSendResult,
 };
-use oap_server::{MAX_SESSION_IMPORT_BYTES, OapServer, ServerConfig};
+use oap_server::state::hash_rpc_payload;
+use oap_server::{
+    MAX_SESSION_IMPORT_BYTES, OapServer, RestackGroup, RestackOptions, ServerConfig,
+    apply_prepared_restack, prepare_restack_plan,
+};
+use oap_store::{CommandReceiptStatus, CommitRequest, EventSink, SqliteEventStore};
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -880,6 +886,590 @@ async fn session_import_and_handoff_draft_over_ws() {
     .await
     .unwrap_err();
     assert_eq!(hd_can_code, RpcErrorCode::Forbidden);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn opus_b1_session_find_and_import_title_redact_full_text_before_windowing() {
+    let repo = init_temp_repo();
+    let server = start_test_server(None).await;
+    let state = server.state();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_b1_proj", repo.path()).await;
+
+    let fake_rsa = "-----BEGIN RSA PRIVATE KEY-----\nFAKE10abc/def+ghi/jkl+mno0123456789abcdefghijklmnopqrstuvwxyz\n-----END RSA PRIVATE KEY-----\nfor staging deploy";
+    let fake_bearer = "Authorization: Bearer FAKEabcdef0123456789abcdef01234567890123";
+    let fake_ghp = "ghp_FAKE0123456789abcdefghijklmnopqrstuvwxyz";
+
+    let t_rsa = create_thread(
+        &mut ws,
+        "cmd_b1_rsa",
+        &proj.default_workspace.id,
+        Some(fake_rsa),
+    )
+    .await;
+    wait_for_checkpoint(&mut ws, t_rsa.turn_id.as_ref().unwrap()).await;
+
+    let rsa_hits: FindSessionResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "b1_rsa",
+            RpcMethod::SessionFind,
+            serde_json::json!({ "query": "staging" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rsa_hits.hits.len(), 1);
+    assert!(!rsa_hits.hits[0].snippet.contains("FAKE10abc"));
+    assert!(!rsa_hits.hits[0].snippet.contains("END RSA PRIVATE KEY"));
+    assert!(rsa_hits.hits[0].snippet.contains("[staging]"));
+
+    let t_bearer = create_thread(
+        &mut ws,
+        "cmd_b1_bearer",
+        &proj.default_workspace.id,
+        Some(fake_bearer),
+    )
+    .await;
+    wait_for_checkpoint(&mut ws, t_bearer.turn_id.as_ref().unwrap()).await;
+
+    let bearer_hits: FindSessionResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "b1_bearer",
+            RpcMethod::SessionFind,
+            serde_json::json!({ "query": "bearer" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bearer_hits.hits.len(), 1);
+    assert!(!bearer_hits.hits[0].snippet.contains("FAKEabcdef"));
+
+    let t_ghp = create_thread(
+        &mut ws,
+        "cmd_b1_ghp",
+        &proj.default_workspace.id,
+        Some(fake_ghp),
+    )
+    .await;
+    wait_for_checkpoint(&mut ws, t_ghp.turn_id.as_ref().unwrap()).await;
+
+    let ghp_hits: FindSessionResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "b1_ghp",
+            RpcMethod::SessionFind,
+            serde_json::json!({ "query": "ghp" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ghp_hits.hits.len(), 1);
+    assert!(!ghp_hits.hits[0].snippet.contains("FAKE0123456789"));
+
+    // Querying "oap" against a canary-containing prompt must still trigger Forbidden (not "[oap]_canary_...").
+    let t_can = create_thread(
+        &mut ws,
+        "cmd_b1_can",
+        &proj.default_workspace.id,
+        Some("clean canary setup"),
+    )
+    .await;
+    let can_turn_id = t_can.turn_id.unwrap();
+    wait_for_checkpoint(&mut ws, &can_turn_id).await;
+    state.set_thread_canary(t_can.thread.id.clone(), FAKE_CANARY.to_owned());
+    state
+        .append_and_broadcast_event(DomainEvent::TurnMessage {
+            thread_id: t_can.thread.id.clone(),
+            turn_id: can_turn_id,
+            item_id: "b1_canary_msg".to_owned(),
+            role: MessageRole::Assistant,
+            content: format!("token is {FAKE_CANARY}"),
+            created_at_ms: 1_700_000_000_000,
+        })
+        .unwrap();
+
+    let (can_code, _) = rpc_call(
+        &mut ws,
+        "b1_can",
+        RpcMethod::SessionFind,
+        serde_json::json!({ "query": "oap" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(can_code, RpcErrorCode::Forbidden);
+
+    // Imported title spanning the 80-char boundary must redact before truncation.
+    let prefix = "p".repeat(68);
+    let long_rollout = format!(
+        "{}\n",
+        serde_json::json!({
+            "type": "user",
+            "message": { "role": "user", "content": format!("{prefix} {fake_ghp}") }
+        })
+    );
+    let imported: SessionImportResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "b1_imp",
+            RpcMethod::SessionImport,
+            serde_json::to_value(SessionImportParams {
+                command_id: CommandId::new("cmd_b1_imp").unwrap(),
+                workspace_id: proj.default_workspace.id,
+                format: Some(ForeignSessionFormatWire::Claude),
+                raw_jsonl: long_rollout,
+                title: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!imported.thread.title.contains("ghp_FAKE"));
+    assert!(!imported.thread.title.contains("FAKE0123"));
+    assert!(imported.thread.title.contains("[REDACTED]"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn c1_restack_recovery_completes_moved_head_resumes_original_and_rejects_drift() {
+    let repo = init_temp_repo();
+    let base_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(repo.path().join("a.txt"), "alpha\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", "c1"]);
+    let c1 = git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(repo.path().join("b.txt"), "beta\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", "c2"]);
+    let c2 = git(repo.path(), &["rev-parse", "HEAD"]);
+
+    let db_dir = TempDir::new().unwrap();
+    let db_path = db_dir.path().join("oap.db");
+
+    // 1. Register workspace via initial server, then shut down to inject crash states.
+    let server = start_test_server(Some(db_path.clone())).await;
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_c1_proj", repo.path()).await;
+    server.shutdown().await;
+
+    let opts = RestackOptions {
+        base_ref: base_sha.clone(),
+        expected_head: Some(c2.clone()),
+        groups: vec![RestackGroup {
+            message: "combined c1+c2".to_owned(),
+            commits: vec![c1.clone(), c2.clone()],
+        }],
+    };
+    let prepared = prepare_restack_plan(repo.path(), &opts).unwrap();
+    let moved_cmd = CommandId::new("cmd_c1_moved").unwrap();
+    let orig_cmd = CommandId::new("cmd_c1_orig").unwrap();
+    let drift_cmd = CommandId::new("cmd_c1_drift").unwrap();
+
+    let params_moved = serde_json::to_value(GitRestackParams {
+        command_id: moved_cmd.clone(),
+        workspace_id: proj.default_workspace.id.clone(),
+        thread_id: None,
+        base_ref: base_sha.clone(),
+        expected_head: Some(c2.clone()),
+        groups: vec![GitRestackGroupParam {
+            message: "combined c1+c2".to_owned(),
+            commits: vec![c1.clone(), c2.clone()],
+        }],
+    })
+    .unwrap();
+    let params_orig = serde_json::to_value(GitRestackParams {
+        command_id: orig_cmd.clone(),
+        workspace_id: proj.default_workspace.id.clone(),
+        thread_id: None,
+        base_ref: base_sha.clone(),
+        expected_head: Some(c2.clone()),
+        groups: vec![GitRestackGroupParam {
+            message: "combined c1+c2".to_owned(),
+            commits: vec![c1.clone(), c2.clone()],
+        }],
+    })
+    .unwrap();
+    let params_drift = serde_json::to_value(GitRestackParams {
+        command_id: drift_cmd.clone(),
+        workspace_id: proj.default_workspace.id.clone(),
+        thread_id: None,
+        base_ref: base_sha.clone(),
+        expected_head: None,
+        groups: vec![GitRestackGroupParam {
+            message: "drift".to_owned(),
+            commits: vec![c1.clone(), c2.clone()],
+        }],
+    })
+    .unwrap();
+
+    let pending_json = serde_json::json!({
+        "workspace_id": proj.default_workspace.id,
+        "base_sha": prepared.base_sha,
+        "original_head": prepared.original_head,
+        "new_head": prepared.new_head,
+        "tree_sha": prepared.tree_sha,
+        "new_commits": prepared.new_commits,
+        "expected_branch": prepared.before_branch,
+    })
+    .to_string();
+
+    // Case A: HEAD already moved to new_head before crash -> startup marks completed!
+    apply_prepared_restack(&prepared).unwrap();
+    {
+        let mut store = SqliteEventStore::open_exclusive(&db_path).unwrap();
+        let h_moved = hash_rpc_payload(RpcMethod::GitRestack.as_str(), &params_moved);
+        store
+            .reserve_command(&moved_cmd, RpcMethod::GitRestack.as_str(), &h_moved, 100)
+            .unwrap();
+        store
+            .update_reservation_intermediate(&moved_cmd, &pending_json, 101)
+            .unwrap();
+        let h_drift = hash_rpc_payload(RpcMethod::GitRestack.as_str(), &params_drift);
+        store
+            .reserve_command(&drift_cmd, RpcMethod::GitRestack.as_str(), &h_drift, 102)
+            .unwrap();
+        let drift_json = serde_json::json!({
+            "workspace_id": proj.default_workspace.id,
+            "base_sha": base_sha,
+            "original_head": "1111111111111111111111111111111111111111",
+            "new_head": "2222222222222222222222222222222222222222",
+            "tree_sha": prepared.tree_sha,
+            "new_commits": ["2222222222222222222222222222222222222222"],
+            "expected_branch": prepared.before_branch,
+        })
+        .to_string();
+        store
+            .update_reservation_intermediate(&drift_cmd, &drift_json, 103)
+            .unwrap();
+    }
+
+    let server_a = start_test_server(Some(db_path.clone())).await;
+    assert!(
+        server_a
+            .startup_reconciliation()
+            .failed_abandoned_commands
+            .iter()
+            .any(|r| r.command_id == drift_cmd && r.status == CommandReceiptStatus::Failed)
+    );
+    let mut ws_a = connect_ws(server_a.local_addr()).await;
+    let recovered: GitRestackResult = serde_json::from_value(
+        rpc_call(&mut ws_a, "c1_a", RpcMethod::GitRestack, params_moved)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recovered.new_head, prepared.new_head);
+    let (drift_code, _) = rpc_call(&mut ws_a, "c1_d", RpcMethod::GitRestack, params_drift)
+        .await
+        .unwrap_err();
+    assert_eq!(drift_code, RpcErrorCode::Conflict);
+    server_a.shutdown().await;
+
+    // Case B: HEAD still at original_head -> preserved on startup, resumed by caller retry!
+    git(repo.path(), &["reset", "--hard", &c2]);
+    {
+        let mut store = SqliteEventStore::open_exclusive(&db_path).unwrap();
+        let h_orig = hash_rpc_payload(RpcMethod::GitRestack.as_str(), &params_orig);
+        store
+            .reserve_command(&orig_cmd, RpcMethod::GitRestack.as_str(), &h_orig, 200)
+            .unwrap();
+        store
+            .update_reservation_intermediate(&orig_cmd, &pending_json, 201)
+            .unwrap();
+    }
+    let server_b = start_test_server(Some(db_path)).await;
+    assert!(
+        server_b
+            .startup_reconciliation()
+            .recoverable_in_flight_commands
+            .iter()
+            .any(|r| r.command_id == orig_cmd)
+    );
+    let mut ws_b = connect_ws(server_b.local_addr()).await;
+    let resumed: GitRestackResult = serde_json::from_value(
+        rpc_call(&mut ws_b, "c1_b", RpcMethod::GitRestack, params_orig)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resumed.new_head, prepared.new_head);
+    assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), prepared.new_head);
+    server_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn c2_atomic_touched_files_and_c3_import_emits_thread_updated() {
+    let repo = init_temp_repo();
+    let server = start_test_server(None).await;
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_c23_proj", repo.path()).await;
+
+    // C3: observe live WebSocket events for session.import and verify final ThreadUpdated.
+    send_frame(
+        &mut ws,
+        &ClientFrame::Rpc {
+            id: "c3_imp".to_owned(),
+            method: RpcMethod::SessionImport,
+            params: serde_json::to_value(SessionImportParams {
+                command_id: CommandId::new("cmd_c3_imp").unwrap(),
+                workspace_id: proj.default_workspace.id.clone(),
+                format: Some(ForeignSessionFormatWire::Claude),
+                raw_jsonl: claude_rollout_with_secret(),
+                title: None,
+            })
+            .unwrap(),
+        },
+    )
+    .await;
+    let mut seen_events = Vec::new();
+    let import_res: SessionImportResult = loop {
+        match recv_frame(&mut ws).await {
+            ServerFrame::Event(env) => seen_events.push(env.event),
+            ServerFrame::RpcResult { id, result } if id == "c3_imp" => {
+                break serde_json::from_value(result).unwrap();
+            }
+            ServerFrame::RpcError { id, code, message } if id == "c3_imp" => {
+                panic!("import failed unexpectedly: {code:?} {message}");
+            }
+            _ => {}
+        }
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline
+        && !seen_events
+            .iter()
+            .any(|ev| matches!(ev, DomainEvent::ThreadUpdated { .. }))
+    {
+        if let ServerFrame::Event(env) = recv_frame(&mut ws).await {
+            seen_events.push(env.event);
+        }
+    }
+    let thread_events: Vec<&DomainEvent> = seen_events
+        .iter()
+        .filter(|ev| match ev {
+            DomainEvent::ThreadCreated { thread } | DomainEvent::ThreadUpdated { thread } => {
+                thread.id == import_res.thread.id
+            }
+            DomainEvent::TurnStarted { thread_id, .. }
+            | DomainEvent::TurnMessage { thread_id, .. }
+            | DomainEvent::TurnCompleted { thread_id, .. } => *thread_id == import_res.thread.id,
+            _ => false,
+        })
+        .collect();
+    assert!(matches!(
+        thread_events.first(),
+        Some(DomainEvent::ThreadCreated { thread })
+            if thread.turn_count == 0 && !thread.settled && thread.section == ThreadSection::Active
+    ));
+    assert!(matches!(
+        thread_events.last(),
+        Some(DomainEvent::ThreadUpdated { thread })
+            if thread.id == import_res.thread.id
+                && thread.turn_count == 1
+                && thread.settled
+                && thread.status == ThreadStatus::Ready
+                && thread.section == ThreadSection::Settled
+    ));
+
+    // C2: verify touched-file failure rolls back receipt + thread atomically.
+    let mut store = SqliteEventStore::open_in_memory().unwrap();
+    let cmd_proj = CommandId::new("cmd_c2_p").unwrap();
+    let snap = store.load_domain_snapshot().unwrap();
+    let d_proj = oap_domain::Orchestrator::decide(
+        &snap,
+        oap_domain::DomainCommand::RegisterProject {
+            command_id: cmd_proj,
+            project_id: oap_domain::ProjectId::new("proj_c2").unwrap(),
+            default_workspace_id: oap_domain::WorkspaceId::new("ws_c2").unwrap(),
+            root_path: repo.path().to_string_lossy().into_owned(),
+            name: None,
+            default_trust_mode: None,
+            default_harness: Some(HarnessKind::Mock),
+        },
+        100,
+    )
+    .unwrap();
+    store
+        .commit_decision(CommitRequest {
+            decision: d_proj,
+            payload_sha256: "aa".repeat(32),
+            response_json: "{}".to_owned(),
+            now_ms: 100,
+        })
+        .unwrap();
+    let ws_id = oap_domain::WorkspaceId::new("ws_c2").unwrap();
+    let snap2 = store.load_domain_snapshot().unwrap();
+    let workspace = snap2.workspaces.get(&ws_id).unwrap();
+    let thr_id = oap_domain::ThreadId::new("thr_c2_fail").unwrap();
+    let turn_id = TurnId::new("trn_c2_fail").unwrap();
+    let mut thread = oap_domain::Thread {
+        id: thr_id.clone(),
+        project_id: workspace.project_id.clone(),
+        workspace_id: workspace.id.clone(),
+        parent_thread_id: None,
+        group_id: None,
+        title: "Atomic rollback".to_owned(),
+        harness: HarnessKind::Claude,
+        model: None,
+        trust_mode: workspace.trust_mode,
+        status: ThreadStatus::Ready,
+        section: ThreadSection::Settled,
+        interaction_mode: oap_domain::InteractionMode::Build,
+        activity_verbosity: oap_domain::ActivityVerbosity::All,
+        pinned: false,
+        settled: true,
+        archived: false,
+        snoozed: false,
+        snoozed_until_ms: None,
+        woke: false,
+        has_pending_approval: false,
+        has_unseen_completion: false,
+        has_unseen_failure: false,
+        latest_turn_quiet: true,
+        latest_turn_id: Some(turn_id.clone()),
+        turn_count: 1,
+        queue: Vec::new(),
+        last_visited_at_ms: Some(100),
+        last_completed_at_ms: Some(100),
+        last_failure_at_ms: None,
+        created_at_ms: 100,
+        updated_at_ms: 100,
+    };
+    thread.recompute_section(false);
+    let decision = Decision {
+        command_id: CommandId::new("cmd_c2_fail").unwrap(),
+        method: RpcMethod::SessionImport.as_str(),
+        events: vec![
+            DomainEvent::ThreadCreated {
+                thread: thread.clone(),
+            },
+            DomainEvent::TurnStarted {
+                thread_id: thr_id.clone(),
+                turn_id: turn_id.clone(),
+                prompt: "hi".to_owned(),
+                delivery_mode: oap_domain::DeliveryMode::Queue,
+                interaction_mode: oap_domain::InteractionMode::Build,
+                harness: HarnessKind::Claude,
+                model: None,
+                started_at_ms: 100,
+            },
+        ],
+        effects: Vec::new(),
+        receipt: DecisionReceipt::ThreadCreated {
+            thread,
+            turn_id: Some(turn_id.clone()),
+        },
+        replayed: false,
+    };
+    let bad_paths = vec!["bad\0path".to_owned()];
+    let err = store.commit_decision_with_touched_files(
+        CommitRequest {
+            decision,
+            payload_sha256: "bb".repeat(32),
+            response_json: "{}".to_owned(),
+            now_ms: 100,
+        },
+        Some((&thr_id, &turn_id, bad_paths.as_slice())),
+    );
+    assert!(err.is_err());
+    assert!(
+        !store
+            .load_domain_snapshot()
+            .unwrap()
+            .threads
+            .contains_key(&thr_id),
+        "thread must roll back when touched-file index insert fails"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn c4_and_c7_handoff_preserves_opening_prompt_and_enforces_goal_limit() {
+    let repo = init_temp_repo();
+    let server = start_test_server(None).await;
+    let state = server.state();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_c47_proj", repo.path()).await;
+    let thr = create_thread(
+        &mut ws,
+        "cmd_c47_thr",
+        &proj.default_workspace.id,
+        Some("Implement OAuth"),
+    )
+    .await;
+    let turn_id = thr.turn_id.unwrap();
+    wait_for_checkpoint(&mut ws, &turn_id).await;
+
+    state
+        .append_and_broadcast_event(DomainEvent::TurnMessage {
+            thread_id: thr.thread.id.clone(),
+            turn_id,
+            item_id: "steer_1".to_owned(),
+            role: MessageRole::User,
+            content: "Include tests".to_owned(),
+            created_at_ms: 1_700_000_000_001,
+        })
+        .unwrap();
+
+    let draft: SessionHandoffDraftResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "c4_hd",
+            RpcMethod::SessionHandoffDraft,
+            serde_json::to_value(SessionHandoffDraftParams {
+                thread_id: thr.thread.id.clone(),
+                goal: "Wrap up PR".to_owned(),
+                target_harness: HarnessKind::Codex,
+                target_model: None,
+                relevant_files: None,
+                branch_id: None,
+                max_tokens: Some(4_000),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        draft.prompt.contains("Implement OAuth"),
+        "opening prompt dropped on steered turn: {}",
+        draft.prompt
+    );
+    assert!(
+        draft.prompt.contains("Include tests"),
+        "steer message missing: {}",
+        draft.prompt
+    );
+
+    let (oversized_code, _) = rpc_call(
+        &mut ws,
+        "c7_hd",
+        RpcMethod::SessionHandoffDraft,
+        serde_json::to_value(SessionHandoffDraftParams {
+            thread_id: thr.thread.id,
+            goal: "g".repeat(MAX_HANDOFF_DRAFT_BYTES + 1),
+            target_harness: HarnessKind::Codex,
+            target_model: None,
+            relevant_files: None,
+            branch_id: None,
+            max_tokens: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(oversized_code, RpcErrorCode::InvalidParams);
 
     server.shutdown().await;
 }

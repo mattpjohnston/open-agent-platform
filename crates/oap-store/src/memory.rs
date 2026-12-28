@@ -205,7 +205,7 @@ pub(crate) fn checkpoint_touches(
     Ok(touches)
 }
 
-fn record_paths(
+pub(crate) fn record_paths(
     tx: &Transaction<'_>,
     thread: &ThreadId,
     turn: &TurnId,
@@ -426,6 +426,35 @@ impl SqliteEventStore {
             });
         }
         Ok(hits)
+    }
+
+    /// Loads the full un-truncated `(title, body)` search corpus for `thread_id` so callers can
+    /// run canary checks and secret redaction before generating highlighted snippets.
+    pub fn load_thread_search_text(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(String, String), StoreError> {
+        if let Some(pair) = self
+            .conn
+            .query_row(
+                "SELECT title, body FROM thread_search_corpus WHERE thread_id = ?1",
+                params![thread_id.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(pair);
+        }
+        let fallback = self
+            .conn
+            .query_row(
+                "SELECT title FROM threads WHERE id = ?1",
+                params![thread_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        Ok((fallback, String::new()))
     }
 
     /// Read every original and its edits in one snapshot, including active turns.

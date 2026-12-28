@@ -459,6 +459,15 @@ pub trait EventSink {
         complete_outbox_id: Option<i64>,
     ) -> Result<CommitOutcome, StoreError>;
 
+    /// Same atomic `BEGIN IMMEDIATE` transaction as [`Self::commit_decision`], additionally
+    /// recording `touched_files` for `(thread_id, turn_id)` inside the same transaction so a
+    /// receipt and its search index cannot split across a crash.
+    fn commit_decision_with_touched_files(
+        &mut self,
+        request: CommitRequest,
+        touched_files: Option<(&ThreadId, &TurnId, &[String])>,
+    ) -> Result<CommitOutcome, StoreError>;
+
     /// Returns a bounded, ascending-ordered page of durable sequenced events for `thread_id`
     /// supporting tail (`ORDER BY seq DESC`), backward (`before_seq`), and forward (`after_seq`)
     /// pagination.
@@ -776,6 +785,127 @@ impl SqliteEventStore {
         }
         Ok(out)
     }
+
+    fn commit_decision_inner(
+        &mut self,
+        request: CommitRequest,
+        complete_outbox_id: Option<i64>,
+        touched_files: Option<(&ThreadId, &TurnId, &[String])>,
+    ) -> Result<CommitOutcome, StoreError> {
+        let now_i64 = to_i64(request.now_ms)?;
+        let touches = crate::memory::checkpoint_touches(&self.conn, &request.decision.events);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // 1. Check command_receipts first: replay Completed, upgrade matching InFlight, reject conflicts.
+        let upgrade_in_flight = match check_receipt_for_commit(
+            &tx,
+            request.decision.command_id.as_str(),
+            request.decision.method,
+            &request.payload_sha256,
+        )? {
+            ReceiptCommitAction::ReplayCompleted(existing_response) => {
+                if let Some(outbox_id) = complete_outbox_id {
+                    complete_claimed_outbox(&tx, outbox_id, now_i64)?;
+                }
+                tx.commit()?;
+                return Ok(CommitOutcome {
+                    replayed: true,
+                    response_json: existing_response,
+                    committed_events: Vec::new(),
+                    enqueued_outbox_ids: Vec::new(),
+                });
+            }
+            ReceiptCommitAction::UpgradeInFlight => true,
+            ReceiptCommitAction::InsertNew => false,
+        };
+
+        // 2. Insert or atomically finalize the command_receipts row.
+        if upgrade_in_flight {
+            tx.execute(
+                "UPDATE command_receipts
+                 SET status = 'completed', response_json = ?1, updated_at_ms = ?2, committed_at_ms = ?2
+                 WHERE command_id = ?3 AND status = 'in_flight'",
+                params![
+                    request.response_json,
+                    now_i64,
+                    request.decision.command_id.as_str(),
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO command_receipts(
+                    command_id, method, payload_sha256, status, response_json,
+                    intermediate_json, error_json, created_at_ms, updated_at_ms, committed_at_ms
+                 ) VALUES (?1, ?2, ?3, 'completed', ?4, NULL, NULL, ?5, ?5, ?5)",
+                params![
+                    request.decision.command_id.as_str(),
+                    request.decision.method,
+                    request.payload_sha256,
+                    request.response_json,
+                    now_i64,
+                ],
+            )?;
+        }
+
+        // 3. Append DomainEvent rows with strictly monotonic seq + update projections & FTS5.
+        let mut committed_events = Vec::with_capacity(request.decision.events.len());
+        let cmd_id_str = Some(request.decision.command_id.as_str());
+        for event in request.decision.events {
+            let envelope =
+                append_event_and_project(&tx, &self.event_log_id, cmd_id_str, event, now_i64)?;
+            committed_events.push(envelope);
+        }
+
+        for touch in touches? {
+            touch.record(&tx)?;
+        }
+
+        // 4. Enqueue outbox_effects (and persist turn cancel intent / checkpoint retry resets atomically).
+        let mut enqueued_outbox_ids = Vec::with_capacity(request.decision.effects.len());
+        for effect in request.decision.effects {
+            match &effect.payload {
+                OutboxEffectPayload::InterruptTurn {
+                    turn_id: Some(tid),
+                    requested_at_ms,
+                    ..
+                } => {
+                    mark_turn_cancel_requested_in_tx(&tx, tid, *requested_at_ms)?;
+                }
+                OutboxEffectPayload::CaptureCheckpoint { turn_id, .. } => {
+                    reset_failed_checkpoint_turn_in_tx(&tx, turn_id)?;
+                }
+                _ => {}
+            }
+            let outbox_id = enqueue_outbox_in_tx(&tx, &effect, now_i64)?;
+            enqueued_outbox_ids.push(outbox_id);
+        }
+
+        // 5. Atomically mark the triggering claimed outbox effect completed in the same tx.
+        if let Some(outbox_id) = complete_outbox_id {
+            let updated = complete_claimed_outbox(&tx, outbox_id, now_i64)?;
+            if updated == 0 {
+                return Err(StoreError::OutboxNotFound);
+            }
+        }
+
+        // 6. Atomically record imported/explicit touched-file index rows in the same tx.
+        if let Some((thread_id, turn_id, paths)) = touched_files
+            && !paths.is_empty()
+        {
+            crate::memory::record_paths(&tx, thread_id, turn_id, paths, None, request.now_ms)?;
+        }
+
+        tx.commit()?;
+
+        Ok(CommitOutcome {
+            replayed: false,
+            response_json: request.response_json,
+            committed_events,
+            enqueued_outbox_ids,
+        })
+    }
 }
 
 impl EventSink for SqliteEventStore {
@@ -957,112 +1087,15 @@ impl EventSink for SqliteEventStore {
         request: CommitRequest,
         complete_outbox_id: Option<i64>,
     ) -> Result<CommitOutcome, StoreError> {
-        let now_i64 = to_i64(request.now_ms)?;
-        let touches = crate::memory::checkpoint_touches(&self.conn, &request.decision.events);
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.commit_decision_inner(request, complete_outbox_id, None)
+    }
 
-        // 1. Check command_receipts first: replay Completed, upgrade matching InFlight, reject conflicts.
-        let upgrade_in_flight = match check_receipt_for_commit(
-            &tx,
-            request.decision.command_id.as_str(),
-            request.decision.method,
-            &request.payload_sha256,
-        )? {
-            ReceiptCommitAction::ReplayCompleted(existing_response) => {
-                if let Some(outbox_id) = complete_outbox_id {
-                    complete_claimed_outbox(&tx, outbox_id, now_i64)?;
-                }
-                tx.commit()?;
-                return Ok(CommitOutcome {
-                    replayed: true,
-                    response_json: existing_response,
-                    committed_events: Vec::new(),
-                    enqueued_outbox_ids: Vec::new(),
-                });
-            }
-            ReceiptCommitAction::UpgradeInFlight => true,
-            ReceiptCommitAction::InsertNew => false,
-        };
-
-        // 2. Insert or atomically finalize the command_receipts row.
-        if upgrade_in_flight {
-            tx.execute(
-                "UPDATE command_receipts
-                 SET status = 'completed', response_json = ?1, updated_at_ms = ?2, committed_at_ms = ?2
-                 WHERE command_id = ?3 AND status = 'in_flight'",
-                params![
-                    request.response_json,
-                    now_i64,
-                    request.decision.command_id.as_str(),
-                ],
-            )?;
-        } else {
-            tx.execute(
-                "INSERT INTO command_receipts(
-                    command_id, method, payload_sha256, status, response_json,
-                    intermediate_json, error_json, created_at_ms, updated_at_ms, committed_at_ms
-                 ) VALUES (?1, ?2, ?3, 'completed', ?4, NULL, NULL, ?5, ?5, ?5)",
-                params![
-                    request.decision.command_id.as_str(),
-                    request.decision.method,
-                    request.payload_sha256,
-                    request.response_json,
-                    now_i64,
-                ],
-            )?;
-        }
-
-        // 3. Append DomainEvent rows with strictly monotonic seq + update projections & FTS5.
-        let mut committed_events = Vec::with_capacity(request.decision.events.len());
-        let cmd_id_str = Some(request.decision.command_id.as_str());
-        for event in request.decision.events {
-            let envelope =
-                append_event_and_project(&tx, &self.event_log_id, cmd_id_str, event, now_i64)?;
-            committed_events.push(envelope);
-        }
-
-        for touch in touches? {
-            touch.record(&tx)?;
-        }
-
-        // 4. Enqueue outbox_effects (and persist turn cancel intent / checkpoint retry resets atomically).
-        let mut enqueued_outbox_ids = Vec::with_capacity(request.decision.effects.len());
-        for effect in request.decision.effects {
-            match &effect.payload {
-                OutboxEffectPayload::InterruptTurn {
-                    turn_id: Some(tid),
-                    requested_at_ms,
-                    ..
-                } => {
-                    mark_turn_cancel_requested_in_tx(&tx, tid, *requested_at_ms)?;
-                }
-                OutboxEffectPayload::CaptureCheckpoint { turn_id, .. } => {
-                    reset_failed_checkpoint_turn_in_tx(&tx, turn_id)?;
-                }
-                _ => {}
-            }
-            let outbox_id = enqueue_outbox_in_tx(&tx, &effect, now_i64)?;
-            enqueued_outbox_ids.push(outbox_id);
-        }
-
-        // 5. Atomically mark the triggering claimed outbox effect completed in the same tx.
-        if let Some(outbox_id) = complete_outbox_id {
-            let updated = complete_claimed_outbox(&tx, outbox_id, now_i64)?;
-            if updated == 0 {
-                return Err(StoreError::OutboxNotFound);
-            }
-        }
-
-        tx.commit()?;
-
-        Ok(CommitOutcome {
-            replayed: false,
-            response_json: request.response_json,
-            committed_events,
-            enqueued_outbox_ids,
-        })
+    fn commit_decision_with_touched_files(
+        &mut self,
+        request: CommitRequest,
+        touched_files: Option<(&ThreadId, &TurnId, &[String])>,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.commit_decision_inner(request, None, touched_files)
     }
 
     fn list_thread_events_page(

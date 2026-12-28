@@ -17,8 +17,9 @@ use oap_guidance::{
     build_inspection, check_repo_mcp_json_policy,
 };
 use oap_harness::{
-    ForeignSessionFormat, HandoffRequest, ImportedMessage, detect_foreign_session_format,
-    import_foreign_session, scan_untrusted_workspace_configs,
+    EditableHandoffDraft, ForeignSessionFormat, HandoffRequest, ImportedMessage,
+    MAX_HANDOFF_DRAFT_BYTES, detect_foreign_session_format, import_foreign_session,
+    scan_untrusted_workspace_configs,
 };
 use oap_protocol::{
     ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, FindSessionParams,
@@ -48,9 +49,10 @@ use oap_worktree::git::{
 use oap_worktree::{
     CommitOptions, DEFAULT_MAX_PATCH_BYTES, DiffOptions, GitWorktreeRuntime, LocalDirRuntime,
     OpenPrOptions, OpenPrResult, RestackGroup, RestackOptions, WorkspaceRuntime, WorkspaceSpec,
-    WorktreeError, checkpoint_ref_name, commit_local_changes, current_branch, current_head,
-    extract_diff, open_pull_request, push_commit_sha, restack_commits, rollback_worktree,
-    scan_outgoing_push_bytes, scan_workspace_candidate_bytes,
+    WorktreeError, apply_prepared_restack, apply_restack_recovery_cas, checkpoint_ref_name,
+    commit_local_changes, current_branch, current_head, extract_diff, open_pull_request,
+    prepare_restack_plan, push_commit_sha, rollback_worktree, scan_outgoing_push_bytes,
+    scan_workspace_candidate_bytes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -2872,6 +2874,107 @@ fn scrub_or_block(
     }
 }
 
+const DEFAULT_SESSION_FIND_SNIPPET_TOKENS: usize = 18;
+const MAX_IMPORT_TITLE_CHARS: usize = 80;
+
+fn extract_query_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut words = query.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "--file" {
+            let _ = words.next();
+            continue;
+        }
+        if let Some((name, _)) = word.split_once(':')
+            && matches!(
+                name,
+                "project" | "repo" | "commit" | "pr" | "after" | "file"
+            )
+        {
+            continue;
+        }
+        let lower = word
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '*'))
+            .to_ascii_lowercase();
+        if !lower.is_empty() {
+            terms.push(lower);
+        }
+    }
+    terms
+}
+
+fn token_matches_query(token: &str, terms: &[String]) -> bool {
+    let lower = token.to_ascii_lowercase();
+    terms.iter().any(|term| lower.contains(term))
+}
+
+/// Builds a bounded, highlighted snippet from ALREADY canary-checked and secret-scrubbed text.
+///
+/// Callers must canary-check and redact the full `title` and `body` before calling this function
+/// so truncation and `[` `]` highlighting can never break secret or canary patterns.
+pub fn build_scrubbed_snippet(
+    scrubbed_title: &str,
+    scrubbed_body: &str,
+    query: &str,
+    matched_paths: &[String],
+    max_tokens: usize,
+) -> String {
+    let terms = extract_query_terms(query);
+    if terms.is_empty() {
+        return matched_paths
+            .first()
+            .cloned()
+            .unwrap_or_else(|| scrubbed_title.to_owned());
+    }
+    let body_tokens: Vec<&str> = scrubbed_body.split_whitespace().collect();
+    let title_tokens: Vec<&str> = scrubbed_title.split_whitespace().collect();
+    let (tokens, first_hit) = if let Some(idx) = body_tokens
+        .iter()
+        .position(|tok| token_matches_query(tok, &terms))
+    {
+        (&body_tokens, Some(idx))
+    } else if let Some(idx) = title_tokens
+        .iter()
+        .position(|tok| token_matches_query(tok, &terms))
+    {
+        (&title_tokens, Some(idx))
+    } else if !body_tokens.is_empty() {
+        (&body_tokens, None)
+    } else {
+        (&title_tokens, None)
+    };
+    if tokens.is_empty() || max_tokens == 0 {
+        return String::new();
+    }
+    let (start, end) = if tokens.len() <= max_tokens {
+        (0, tokens.len())
+    } else if let Some(hit) = first_hit {
+        let half = max_tokens / 2;
+        let s = hit.saturating_sub(half);
+        let e = (s + max_tokens).min(tokens.len());
+        let s = e.saturating_sub(max_tokens);
+        (s, e)
+    } else {
+        (0, max_tokens)
+    };
+    let mut parts = Vec::with_capacity(end - start);
+    for &tok in &tokens[start..end] {
+        if token_matches_query(tok, &terms) && !(tok.starts_with('[') && tok.ends_with(']')) {
+            parts.push(format!("[{tok}]"));
+        } else {
+            parts.push(tok.to_owned());
+        }
+    }
+    let mut out = parts.join(" ");
+    if start > 0 {
+        out.insert_str(0, "...");
+    }
+    if end < tokens.len() {
+        out.push_str("...");
+    }
+    out
+}
+
 fn handle_session_find(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
     let req: FindSessionParams = if params.is_null() {
         FindSessionParams::default()
@@ -2899,21 +3002,31 @@ fn handle_session_find(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
             .store
             .lock()
             .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
-        store.find_session(&query).map_err(|err| match err {
+        let found = store.find_session(&query).map_err(|err| match err {
             StoreError::InvalidSessionQuery(msg) => {
                 RpcCallError::new(RpcErrorCode::InvalidParams, msg)
             }
             other => RpcCallError::new(RpcErrorCode::InternalError, other.to_string()),
-        })?
+        })?;
+        let mut with_text = Vec::with_capacity(found.len());
+        for hit in found {
+            let (full_title, full_body) = store
+                .load_thread_search_text(&hit.thread_id)
+                .map_err(|err| RpcCallError::new(RpcErrorCode::InternalError, err.to_string()))?;
+            with_text.push((hit, full_title, full_body));
+        }
+        with_text
     };
 
     let block_msg = "session search result blocked by canary guard";
     let mut hits = Vec::with_capacity(raw_hits.len());
-    for hit in raw_hits {
+    for (hit, full_title, full_body) in raw_hits {
         let canary = state.thread_canary(&hit.thread_id);
         let tid = Some(&hit.thread_id);
-        let title = scrub_or_block(state, tid, &hit.title, canary.as_deref(), block_msg)?;
-        let snippet = scrub_or_block(state, tid, &hit.snippet, canary.as_deref(), block_msg)?;
+        // Check canaries and scrub Secrets on the FULL un-truncated title/body BEFORE building
+        // any token window or `[match]` highlight markers.
+        let title = scrub_or_block(state, tid, &full_title, canary.as_deref(), block_msg)?;
+        let body = scrub_or_block(state, tid, &full_body, canary.as_deref(), block_msg)?;
         let mut matched_paths = Vec::with_capacity(hit.matched_paths.len());
         for p in hit.matched_paths {
             matched_paths.push(scrub_or_block(
@@ -2924,6 +3037,13 @@ fn handle_session_find(state: &Arc<AppState>, params: Value) -> Result<Value, Rp
                 block_msg,
             )?);
         }
+        let snippet = build_scrubbed_snippet(
+            &title,
+            &body,
+            &query.query,
+            &matched_paths,
+            DEFAULT_SESSION_FIND_SNIPPET_TOKENS,
+        );
         hits.push(SessionSearchHitItem {
             thread_id: hit.thread_id,
             project_id: hit.project_id,
@@ -3279,11 +3399,106 @@ fn scan_restack_request_for_canaries(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingRestack {
+    workspace_id: WorkspaceId,
+    base_sha: String,
+    original_head: String,
+    new_head: String,
+    tree_sha: String,
+    new_commits: Vec<String>,
+    expected_branch: Option<String>,
+}
+
+impl PendingRestack {
+    fn to_wire_result(&self) -> GitRestackResult {
+        GitRestackResult {
+            workspace_id: self.workspace_id.clone(),
+            base_sha: self.base_sha.clone(),
+            original_head: self.original_head.clone(),
+            new_head: self.new_head.clone(),
+            tree_sha: self.tree_sha.clone(),
+            new_commits: self.new_commits.clone(),
+        }
+    }
+}
+
+pub(crate) fn recover_restacks(
+    store: &mut oap_store::SqliteEventStore,
+    reconciliation: &mut oap_store::StartupReconciliation,
+) -> Result<(), StoreError> {
+    let pending = &mut reconciliation.recoverable_in_flight_commands;
+    for receipt in pending.iter_mut() {
+        if receipt.method != RpcMethod::GitRestack.as_str() {
+            continue;
+        }
+        let Some(raw) = receipt.intermediate_json.as_deref() else {
+            continue;
+        };
+        let Ok(plan) = serde_json::from_str::<PendingRestack>(raw) else {
+            let err = RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "restack recovery record is corrupted",
+            );
+            let err_json = err.to_json_string();
+            store.fail_reservation(&receipt.command_id, &err_json, AppState::now_ms())?;
+            receipt.status = CommandReceiptStatus::Failed;
+            receipt.error_json = Some(err_json);
+            reconciliation
+                .failed_abandoned_commands
+                .push(receipt.clone());
+            continue;
+        };
+        let snapshot = store.load_domain_snapshot()?;
+        let head_state = snapshot
+            .workspaces
+            .get(&plan.workspace_id)
+            .map(|ws| current_head(Path::new(&ws.path)));
+        match head_state {
+            Some(Ok(Some(head))) if head == plan.new_head => {
+                let response_json = serde_json::to_string(&plan.to_wire_result())
+                    .unwrap_or_else(|_| "{}".to_owned());
+                store.complete_reservation(
+                    &receipt.command_id,
+                    &response_json,
+                    AppState::now_ms(),
+                )?;
+                receipt.status = CommandReceiptStatus::Completed;
+                receipt.response_json = Some(response_json);
+            }
+            Some(Ok(Some(head))) if head == plan.original_head => {
+                // Leave `in_flight` so exact caller retry runs CAS apply + completion.
+            }
+            other => {
+                let reason = match other {
+                    None => "workspace no longer exists".to_owned(),
+                    Some(Ok(Some(_))) => "HEAD drifted away from recorded restack refs".to_owned(),
+                    Some(Ok(None)) => "HEAD is unborn".to_owned(),
+                    Some(Err(err)) => format!("unable to inspect HEAD: {err}"),
+                };
+                let err = RpcCallError::new(
+                    RpcErrorCode::Conflict,
+                    format!("restack recovery conflict ({reason})"),
+                );
+                let err_json = err.to_json_string();
+                store.fail_reservation(&receipt.command_id, &err_json, AppState::now_ms())?;
+                receipt.status = CommandReceiptStatus::Failed;
+                receipt.error_json = Some(err_json);
+                reconciliation
+                    .failed_abandoned_commands
+                    .push(receipt.clone());
+            }
+        }
+    }
+    pending.retain(|receipt| receipt.status == CommandReceiptStatus::InFlight);
+    Ok(())
+}
+
 async fn handle_git_restack(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
     let payload_sha256 = hash_rpc_payload(RpcMethod::GitRestack.as_str(), &params);
     let req: GitRestackParams = parse_params(params)?;
 
-    match reserve_durable_command(
+    let resumed = match reserve_durable_command(
         state,
         &req.command_id,
         RpcMethod::GitRestack,
@@ -3295,51 +3510,238 @@ async fn handle_git_restack(state: &Arc<AppState>, params: Value) -> Result<Valu
         CommandReservationOutcome::AlreadyFailed { error_json } => {
             return Err(RpcCallError::from_stored_error(error_json));
         }
-        CommandReservationOutcome::AlreadyInFlight { .. } => {
-            return Err(RpcCallError::new(
-                RpcErrorCode::Conflict,
-                "git.restack command_id is already in flight",
-            ));
+        CommandReservationOutcome::AlreadyInFlight { intermediate_json } => {
+            if let Some(raw) = intermediate_json
+                && let Ok(pending) = serde_json::from_str::<PendingRestack>(&raw)
+            {
+                Some(pending)
+            } else {
+                return Err(RpcCallError::new(
+                    RpcErrorCode::Conflict,
+                    "git.restack command_id is already in flight",
+                ));
+            }
         }
-        CommandReservationOutcome::Reserved => {}
+        CommandReservationOutcome::Reserved => None,
+    };
+
+    let res = match resumed {
+        Some(pending) => resume_reserved_git_restack(state, &req, &payload_sha256, pending).await,
+        None => execute_reserved_git_restack(state, &req, &payload_sha256).await,
+    };
+    match res {
+        Ok(value) => Ok(value),
+        Err((err, mark_failed)) => {
+            if mark_failed {
+                mark_reservation_failed(state, &req.command_id, &err);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn complete_restack_reservation(
+    state: &Arc<AppState>,
+    command_id: &CommandId,
+    payload_sha256: &str,
+    wire_res: &GitRestackResult,
+) -> Result<Value, RpcCallError> {
+    let response_json = serde_json::to_string(wire_res)
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "serialization failed"))?;
+    let mut store = state
+        .store
+        .lock()
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+    match store.complete_reservation(command_id, &response_json, AppState::now_ms()) {
+        Ok(()) => {
+            drop(store);
+            to_value(wire_res)
+        }
+        Err(StoreError::ReservationNotFound) => {
+            let outcome = store
+                .reserve_command(
+                    command_id,
+                    RpcMethod::GitRestack.as_str(),
+                    payload_sha256,
+                    AppState::now_ms(),
+                )
+                .map_err(|err| RpcCallError::new(RpcErrorCode::InternalError, err.to_string()))?;
+            match outcome {
+                CommandReservationOutcome::AlreadyCompleted { response_json } => {
+                    drop(store);
+                    parse_stored_json(&response_json)
+                }
+                CommandReservationOutcome::AlreadyFailed { error_json } => {
+                    drop(store);
+                    Err(RpcCallError::from_stored_error(error_json))
+                }
+                CommandReservationOutcome::Reserved => {
+                    let err = RpcCallError::new(
+                        RpcErrorCode::InternalError,
+                        format!(
+                            "git restack moved HEAD to {} but reservation was missing",
+                            wire_res.new_head
+                        ),
+                    );
+                    let _ = store.fail_reservation(
+                        command_id,
+                        &err.to_json_string(),
+                        AppState::now_ms(),
+                    );
+                    Err(err)
+                }
+                CommandReservationOutcome::AlreadyInFlight { .. } => Err(RpcCallError::new(
+                    RpcErrorCode::InternalError,
+                    format!(
+                        "git restack moved HEAD to {} but reservation state could not be finalized",
+                        wire_res.new_head
+                    ),
+                )),
+            }
+        }
+        Err(err) => Err(RpcCallError::new(
+            RpcErrorCode::InternalError,
+            format!(
+                "git restack moved HEAD to {} but failed to persist command receipt: {err}",
+                wire_res.new_head
+            ),
+        )),
+    }
+}
+
+async fn resume_reserved_git_restack(
+    state: &Arc<AppState>,
+    req: &GitRestackParams,
+    payload_sha256: &str,
+    pending: PendingRestack,
+) -> Result<Value, (RpcCallError, bool)> {
+    // Do not destroy a recoverable restack receipt during a transient workspace revert.
+    if state.is_workspace_reverting(&req.workspace_id) {
+        return Err((
+            RpcCallError::new(RpcErrorCode::Conflict, "workspace revert in progress"),
+            false,
+        ));
+    }
+    let workspace_path = lookup_workspace_path(state, &req.workspace_id).map_err(|e| (e, true))?;
+    let _guard = state.workspace_provision_mu.lock().await;
+    if state.is_workspace_reverting(&req.workspace_id) {
+        return Err((
+            RpcCallError::new(RpcErrorCode::Conflict, "workspace revert in progress"),
+            false,
+        ));
     }
 
-    let res = execute_reserved_git_restack(state, &req).await;
-    if let Err(ref err) = res {
-        mark_reservation_failed(state, &req.command_id, err);
-    }
-    res
+    let pending_for_task = pending.clone();
+    let path_for_task = workspace_path;
+    tokio::task::spawn_blocking(move || -> Result<(), RpcCallError> {
+        let head = current_head(&path_for_task)
+            .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+        match head {
+            Some(ref sha) if sha == &pending_for_task.new_head => Ok(()),
+            Some(ref sha) if sha == &pending_for_task.original_head => apply_restack_recovery_cas(
+                &path_for_task,
+                pending_for_task.expected_branch.as_deref(),
+                &pending_for_task.original_head,
+                &pending_for_task.new_head,
+                &pending_for_task.tree_sha,
+            )
+            .map_err(|err| RpcCallError::new(RpcErrorCode::Conflict, err.to_string())),
+            _ => Err(RpcCallError::new(
+                RpcErrorCode::Conflict,
+                "HEAD drifted away from recorded restack refs",
+            )),
+        }
+    })
+    .await
+    .map_err(|_| {
+        (
+            RpcCallError::new(RpcErrorCode::InternalError, "git restack recovery failed"),
+            true,
+        )
+    })?
+    .map_err(|e| (e, true))?;
+
+    let wire_res = pending.to_wire_result();
+    // Never mark failed after HEAD is confirmed at `new_head`.
+    complete_restack_reservation(state, &req.command_id, payload_sha256, &wire_res)
+        .map_err(|e| (e, false))
+}
+
+fn persist_pending_restack(
+    state: &Arc<AppState>,
+    command_id: &CommandId,
+    workspace_id: &WorkspaceId,
+    prepared: &oap_worktree::PreparedRestack,
+) -> Result<(), (RpcCallError, bool)> {
+    let pending = PendingRestack {
+        workspace_id: workspace_id.clone(),
+        base_sha: prepared.base_sha.clone(),
+        original_head: prepared.original_head.clone(),
+        new_head: prepared.new_head.clone(),
+        tree_sha: prepared.tree_sha.clone(),
+        new_commits: prepared.new_commits.clone(),
+        expected_branch: prepared.before_branch.clone(),
+    };
+    let pending_json = serde_json::to_string(&pending).map_err(|_| {
+        (
+            RpcCallError::new(RpcErrorCode::InternalError, "serialization failed"),
+            true,
+        )
+    })?;
+    let mut store = state.store.lock().map_err(|_| {
+        (
+            RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"),
+            true,
+        )
+    })?;
+    store
+        .update_reservation_intermediate(command_id, &pending_json, AppState::now_ms())
+        .map_err(|err| {
+            (
+                RpcCallError::new(
+                    RpcErrorCode::InternalError,
+                    format!("failed to persist restack recovery record: {err}"),
+                ),
+                true,
+            )
+        })
 }
 
 async fn execute_reserved_git_restack(
     state: &Arc<AppState>,
     req: &GitRestackParams,
-) -> Result<Value, RpcCallError> {
+    payload_sha256: &str,
+) -> Result<Value, (RpcCallError, bool)> {
     // Check revert status BEFORE acquiring `workspace_provision_mu` so concurrent restack calls
     // return `Conflict` immediately instead of blocking behind `thread.revert`.
     if state.is_workspace_reverting(&req.workspace_id) {
-        return Err(RpcCallError::new(
-            RpcErrorCode::Conflict,
-            "workspace revert in progress",
+        return Err((
+            RpcCallError::new(RpcErrorCode::Conflict, "workspace revert in progress"),
+            true,
         ));
     }
 
-    scan_restack_request_for_canaries(state, req)?;
+    scan_restack_request_for_canaries(state, req).map_err(|e| (e, true))?;
     for group in &req.groups {
         oap_store::validate_commit_message_trailer(
             &group.message,
             state.config.session_trailer_enabled,
         )
-        .map_err(|err| RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string()))?;
+        .map_err(|err| {
+            (
+                RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string()),
+                true,
+            )
+        })?;
     }
 
-    let workspace_path = lookup_workspace_path(state, &req.workspace_id)?;
+    let workspace_path = lookup_workspace_path(state, &req.workspace_id).map_err(|e| (e, true))?;
 
     let _guard = state.workspace_provision_mu.lock().await;
     if state.is_workspace_reverting(&req.workspace_id) {
-        return Err(RpcCallError::new(
-            RpcErrorCode::Conflict,
-            "workspace revert in progress",
+        return Err((
+            RpcCallError::new(RpcErrorCode::Conflict, "workspace revert in progress"),
+            true,
         ));
     }
 
@@ -3355,40 +3757,40 @@ async fn execute_reserved_git_restack(
             })
             .collect(),
     };
-    let path_for_task = workspace_path.clone();
-    let outcome = tokio::task::spawn_blocking(move || restack_commits(&path_for_task, &opts))
+    let path_for_prep = workspace_path.clone();
+    let prepared = tokio::task::spawn_blocking(move || prepare_restack_plan(&path_for_prep, &opts))
         .await
-        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git restack task failed"))?
-        .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
+        .map_err(|_| {
+            (
+                RpcCallError::new(RpcErrorCode::InternalError, "git restack task failed"),
+                true,
+            )
+        })?
+        .map_err(|err| (RpcCallError::new(err.rpc_code(), err.to_string()), true))?;
+
+    persist_pending_restack(state, &req.command_id, &req.workspace_id, &prepared)?;
+
+    let outcome = tokio::task::spawn_blocking(move || apply_prepared_restack(&prepared))
+        .await
+        .map_err(|_| {
+            (
+                RpcCallError::new(RpcErrorCode::InternalError, "git restack task failed"),
+                true,
+            )
+        })?
+        .map_err(|err| (RpcCallError::new(err.rpc_code(), err.to_string()), true))?;
 
     let wire_res = GitRestackResult {
         workspace_id: req.workspace_id.clone(),
         base_sha: outcome.base_sha,
         original_head: outcome.original_head,
-        new_head: outcome.new_head.clone(),
+        new_head: outcome.new_head,
         tree_sha: outcome.tree_sha,
         new_commits: outcome.new_commits,
     };
-    let response_json = serde_json::to_string(&wire_res)
-        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "serialization failed"))?;
-
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
-    store
-        .complete_reservation(&req.command_id, &response_json, AppState::now_ms())
-        .map_err(|err| {
-            RpcCallError::new(
-                RpcErrorCode::InternalError,
-                format!(
-                    "git restack moved HEAD to {} but failed to persist command receipt: {err}",
-                    outcome.new_head
-                ),
-            )
-        })?;
-    drop(store);
-    to_value(&wire_res)
+    // Never mark failed after `apply_prepared_restack` moved HEAD to `new_head`.
+    complete_restack_reservation(state, &req.command_id, payload_sha256, &wire_res)
+        .map_err(|e| (e, false))
 }
 
 fn handle_session_import(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
@@ -3517,7 +3919,13 @@ fn parse_and_scrub_import(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .unwrap_or(imported.title.as_str());
-    let title = scrub_string(raw_title, backstop, None)?;
+    let scrubbed_title = scrub_string(raw_title, backstop, None)?;
+    // Truncate only AFTER secret redaction so credentials spanning the 80-char boundary are
+    // scrubbed completely instead of leaking a trailing fragment.
+    let title: String = scrubbed_title
+        .chars()
+        .take(MAX_IMPORT_TITLE_CHARS)
+        .collect();
     let model = imported
         .model
         .as_deref()
@@ -3559,13 +3967,13 @@ fn build_imported_thread_and_events(
 ) -> (Thread, Vec<DomainEvent>, SessionImportResult) {
     let harness = prepared.format.harness_kind();
     let imported_message_count = u32::try_from(prepared.messages.len()).unwrap_or(u32::MAX);
-    let mut thread = Thread {
+    let initial_thread = Thread {
         id: thread_id.clone(),
         project_id: workspace.project_id.clone(),
         workspace_id: workspace.id.clone(),
         parent_thread_id: None,
         group_id: None,
-        title: prepared.title,
+        title: prepared.title.clone(),
         harness,
         model: prepared.model.clone(),
         trust_mode: workspace.trust_mode,
@@ -3574,7 +3982,7 @@ fn build_imported_thread_and_events(
         interaction_mode: InteractionMode::Build,
         activity_verbosity: ActivityVerbosity::All,
         pinned: false,
-        settled: true,
+        settled: false,
         archived: false,
         snoozed: false,
         snoozed_until_ms: None,
@@ -3582,16 +3990,22 @@ fn build_imported_thread_and_events(
         has_pending_approval: false,
         has_unseen_completion: false,
         has_unseen_failure: false,
-        latest_turn_quiet: true,
-        latest_turn_id: Some(turn_id.clone()),
-        turn_count: 1,
+        latest_turn_quiet: false,
+        latest_turn_id: None,
+        turn_count: 0,
         queue: Vec::new(),
         last_visited_at_ms: Some(now_ms),
-        last_completed_at_ms: Some(now_ms),
+        last_completed_at_ms: None,
         last_failure_at_ms: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     };
+    let mut thread = initial_thread.clone();
+    thread.settled = true;
+    thread.latest_turn_quiet = true;
+    thread.latest_turn_id = Some(turn_id.clone());
+    thread.turn_count = 1;
+    thread.last_completed_at_ms = Some(now_ms);
     thread.recompute_section(false);
 
     let first_user_prompt = prepared
@@ -3600,9 +4014,9 @@ fn build_imported_thread_and_events(
         .find(|(role, _)| *role == MessageRole::User)
         .map_or_else(|| thread.title.clone(), |(_, c)| c.clone());
 
-    let mut events = Vec::with_capacity(prepared.messages.len() + 3);
+    let mut events = Vec::with_capacity(prepared.messages.len() + 4);
     events.push(DomainEvent::ThreadCreated {
-        thread: thread.clone(),
+        thread: initial_thread,
     });
     events.push(DomainEvent::TurnStarted {
         thread_id: thread_id.clone(),
@@ -3633,6 +4047,10 @@ fn build_imported_thread_and_events(
         quiet: true,
         duration_ms: 0,
         completed_at_ms: now_ms,
+    });
+    // Emit authoritative final projection so live reducers converge with the persisted thread.
+    events.push(DomainEvent::ThreadUpdated {
+        thread: thread.clone(),
     });
 
     let result = SessionImportResult {
@@ -3717,26 +4135,22 @@ pub fn import_session_into_store(
         },
         replayed: false,
     };
+    let touched = (!result.touched_files.is_empty()).then_some((
+        &thread_id,
+        &turn_id,
+        result.touched_files.as_slice(),
+    ));
     let outcome = store
-        .commit_decision(CommitRequest {
-            decision,
-            payload_sha256: req.payload_sha256.clone(),
-            response_json,
-            now_ms: req.now_ms,
-        })
+        .commit_decision_with_touched_files(
+            CommitRequest {
+                decision,
+                payload_sha256: req.payload_sha256.clone(),
+                response_json,
+                now_ms: req.now_ms,
+            },
+            touched,
+        )
         .map_err(CommandDispatchError::from)?;
-
-    if !result.touched_files.is_empty() {
-        store
-            .record_session_touched_files(
-                &thread_id,
-                &turn_id,
-                &result.touched_files,
-                None,
-                req.now_ms,
-            )
-            .map_err(|err| RpcCallError::new(RpcErrorCode::InternalError, err.to_string()))?;
-    }
 
     Ok(ImportSessionOutcome {
         result,
@@ -3783,15 +4197,33 @@ fn collect_handoff_messages(
         .map(|e| (e.edit_id.as_str(), (e.op, e.replacement_text.as_deref())))
         .collect();
 
-    let mut turns_with_user_msg: HashSet<TurnId> = HashSet::new();
+    let mut turn_start_prompts: HashMap<&TurnId, &str> = HashMap::new();
+    for rec in &view.records {
+        if let DomainEvent::TurnStarted {
+            turn_id, prompt, ..
+        } = &rec.event
+        {
+            turn_start_prompts.insert(turn_id, prompt.trim());
+        }
+    }
+
+    // Match `web/src/runtime/timeline.ts`: only non-steer user messages matching the opening
+    // prompt suppress `TurnStarted.prompt`, so steered turns keep their original task.
+    let mut echoed_opening_turns: HashSet<&TurnId> = HashSet::new();
     for rec in &view.records {
         if let DomainEvent::TurnMessage {
             turn_id,
+            item_id,
             role: MessageRole::User,
+            content,
             ..
         } = &rec.event
+            && !item_id.starts_with("steer_")
+            && turn_start_prompts
+                .get(turn_id)
+                .is_some_and(|opening| *opening == content.trim())
         {
-            turns_with_user_msg.insert(turn_id.clone());
+            echoed_opening_turns.insert(turn_id);
         }
     }
 
@@ -3803,7 +4235,7 @@ fn collect_handoff_messages(
                 prompt,
                 started_at_ms,
                 ..
-            } if !turns_with_user_msg.contains(turn_id) => {
+            } if !echoed_opening_turns.contains(turn_id) => {
                 (MessageRole::User, prompt.as_str(), *started_at_ms)
             }
             DomainEvent::TurnMessage {
@@ -3834,6 +4266,40 @@ fn collect_handoff_messages(
     Ok(messages)
 }
 
+fn load_handoff_thread_and_view(
+    state: &Arc<AppState>,
+    thread_id: &ThreadId,
+    branch_id: Option<String>,
+) -> Result<(oap_domain::TrustMode, oap_store::SessionTranscriptView), RpcCallError> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
+    let snap = store.load_domain_snapshot().map_err(|_| {
+        RpcCallError::new(
+            RpcErrorCode::InternalError,
+            "failed to load domain snapshot",
+        )
+    })?;
+    let trust_mode = snap
+        .threads
+        .get(thread_id)
+        .map(|t| t.trust_mode)
+        .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "thread not found"))?;
+    let view = store
+        .read_session(&ReadSessionRequest {
+            thread_id: thread_id.clone(),
+            branch_id,
+        })
+        .map_err(|err| match err {
+            StoreError::SessionNotFound => {
+                RpcCallError::new(RpcErrorCode::NotFound, "session not found")
+            }
+            other => RpcCallError::new(RpcErrorCode::InternalError, other.to_string()),
+        })?;
+    Ok((trust_mode, view))
+}
+
 fn handle_session_handoff_draft(
     state: &Arc<AppState>,
     params: Value,
@@ -3843,6 +4309,12 @@ fn handle_session_handoff_draft(
         return Err(RpcCallError::new(
             RpcErrorCode::InvalidParams,
             "handoff goal must not be empty",
+        ));
+    }
+    if req.goal.len() > MAX_HANDOFF_DRAFT_BYTES {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "handoff goal exceeds maximum byte limit",
         ));
     }
     let relevant_files = req.relevant_files.unwrap_or_default();
@@ -3857,35 +4329,8 @@ fn handle_session_handoff_draft(
     }
 
     let canary = state.thread_canary(&req.thread_id);
-    let (trust_mode, view) = {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
-        let snap = store.load_domain_snapshot().map_err(|_| {
-            RpcCallError::new(
-                RpcErrorCode::InternalError,
-                "failed to load domain snapshot",
-            )
-        })?;
-        let trust_mode = snap
-            .threads
-            .get(&req.thread_id)
-            .map(|t| t.trust_mode)
-            .ok_or_else(|| RpcCallError::new(RpcErrorCode::NotFound, "thread not found"))?;
-        let view = store
-            .read_session(&ReadSessionRequest {
-                thread_id: req.thread_id.clone(),
-                branch_id: req.branch_id.clone(),
-            })
-            .map_err(|err| match err {
-                StoreError::SessionNotFound => {
-                    RpcCallError::new(RpcErrorCode::NotFound, "session not found")
-                }
-                other => RpcCallError::new(RpcErrorCode::InternalError, other.to_string()),
-            })?;
-        (trust_mode, view)
-    };
+    let (trust_mode, view) =
+        load_handoff_thread_and_view(state, &req.thread_id, req.branch_id.clone())?;
 
     let block_msg = "handoff draft blocked by canary guard";
     let tid = Some(&req.thread_id);
@@ -3920,6 +4365,18 @@ fn handle_session_handoff_draft(
 
     let safe_system = scrub_or_block(state, tid, &built.system_instruction, canary_ref, block_msg)?;
     let safe_prompt = scrub_or_block(state, tid, &built.user_prompt, canary_ref, block_msg)?;
+
+    let draft = EditableHandoffDraft {
+        prompt: safe_prompt.clone(),
+        relevant_files: built.included_files.clone(),
+        target_harness: req.target_harness,
+        target_model: safe_model.clone(),
+        target_trust_mode: trust_mode,
+        source_session_id: Some(req.thread_id.as_str().to_owned()),
+    };
+    draft
+        .validate()
+        .map_err(|err| RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string()))?;
 
     to_value(&SessionHandoffDraftResult {
         thread_id: req.thread_id,
