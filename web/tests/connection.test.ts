@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ClientFrame, SequencedEvent, ServerFrame } from "../src/generated/protocol";
 import {
+  checkAuthStatus,
+  exchangeAuthToken,
+  extractAndStripBootstrapToken,
+  logoutAuth,
+} from "../src/runtime/auth";
+import {
   OapConnection,
   RpcTransportError,
   isLoopbackUrl,
@@ -8,6 +14,7 @@ import {
   type SnapshotFrame,
   type WebSocketLike,
 } from "../src/runtime/connection";
+import type { EphemeralTurnDeltaFrame } from "../src/runtime/stage1Types";
 
 class FakeWebSocket implements WebSocketLike {
   readyState = 0;
@@ -570,5 +577,101 @@ describe("OapConnection runtime supervisor", () => {
     expect(conn.getSubscribedThreadId()).toBe("thr_2");
 
     conn.dispose();
+  });
+
+  it("routes ephemeral turn_delta frames without touching durable lastSeq/eventLogId and never appends ?token=", () => {
+    const sockets: FakeWebSocket[] = [];
+    const deltas: EphemeralTurnDeltaFrame[] = [];
+    const batches: Array<readonly SequencedEvent[]> = [];
+
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      onTurnDelta: (frame) => deltas.push(frame),
+      onEventBatch: (evs) => batches.push(evs),
+    });
+
+    conn.connect();
+    const ws = sockets[0]!;
+    expect(ws.url).toBe("ws://127.0.0.1:47319/ws");
+    expect(ws.url).not.toContain("token=");
+
+    ws.emitOpen();
+    ws.emitServerFrame(makeConnected("log_ephemeral", 5));
+    ws.emitServerFrame(makeSnapshot("log_ephemeral", 5));
+    expect(conn.getCursor()).toEqual({ lastSeq: 5, eventLogId: "log_ephemeral" });
+
+    // Deliver ephemeral frame without seq or event_log_id -> must NOT mutate cursor or trigger recovery.
+    ws.emitServerFrame({
+      type: "turn_delta",
+      thread_id: "thr_1",
+      turn_id: "trn_1",
+      item_id: "msg_stream_1",
+      channel: "text",
+      delta: "Hello ",
+      created_at_ms: 1234,
+    } as unknown as ServerFrame);
+
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]).toEqual({
+      type: "turn_delta",
+      thread_id: "thr_1",
+      turn_id: "trn_1",
+      item_id: "msg_stream_1",
+      channel: "text",
+      delta: "Hello ",
+      created_at_ms: 1234,
+    });
+    expect(conn.getCursor()).toEqual({ lastSeq: 5, eventLogId: "log_ephemeral" });
+    expect(batches).toHaveLength(0);
+    // Only initial subscribe was sent — zero snapshot recovery requests triggered!
+    expect(ws.sent.filter((f) => f.type === "subscribe")).toHaveLength(1);
+
+    conn.dispose();
+  });
+
+  it("exchanges tokens via same-origin cookies and strips #token= from URL fragment", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), init });
+      if (String(input).endsWith("/status")) {
+        return new Response(JSON.stringify({ auth_required: true, authenticated: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (String(input).endsWith("/exchange")) {
+        const body = JSON.parse(String(init?.body)) as { token: string };
+        return new Response(null, { status: body.token === "secret-tok" ? 204 : 401 });
+      }
+      return new Response(null, { status: 204 });
+    };
+
+    expect(await checkAuthStatus(fakeFetch)).toEqual({
+      auth_required: true,
+      authenticated: false,
+    });
+    expect((await exchangeAuthToken("bad", fakeFetch)).ok).toBe(false);
+    expect((await exchangeAuthToken("secret-tok", fakeFetch)).ok).toBe(true);
+    expect(await logoutAuth(fakeFetch)).toBe(true);
+    for (const call of calls) {
+      expect(call.init?.credentials).toBe("same-origin");
+    }
+
+    const replaceState = vi.fn();
+    const extracted = extractAndStripBootstrapToken({
+      location: {
+        hash: "#token=boot_123&view=main",
+        pathname: "/",
+        search: "",
+      } as Location,
+      history: { replaceState } as unknown as History,
+    });
+    expect(extracted).toBe("boot_123");
+    expect(replaceState).toHaveBeenCalledWith(null, "", "/#view=main");
   });
 });

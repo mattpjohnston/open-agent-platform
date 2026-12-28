@@ -412,7 +412,7 @@ describe("App shell responsive layout, onboarding, a11y & CSP hygiene", () => {
     let viewport: "desktop" | "tablet" = "desktop";
     const mm = mockMatchMedia((query) => {
       if (viewport === "tablet") {
-        return query.includes("min-width: 768px") && query.includes("max-width: 1120px");
+        return query.includes("min-width: 720px") && query.includes("max-width: 1199px");
       }
       return false;
     });
@@ -442,7 +442,7 @@ describe("App shell responsive layout, onboarding, a11y & CSP hygiene", () => {
 
       // Switch to tablet viewport -> Rail opens slide-over drawer with scrim + Esc close.
       viewport = "tablet";
-      mm.notify("(min-width: 768px) and (max-width: 1120px)", true);
+      mm.notify("(min-width: 720px) and (max-width: 1199px)", true);
       flush();
       expect(railBtn.getAttribute("aria-expanded")).toBe("false");
 

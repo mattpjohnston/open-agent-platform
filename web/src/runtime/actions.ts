@@ -4,16 +4,23 @@ import type {
   ActivityVerbosity,
   ApprovalDecision,
   ApprovalId,
+  CommandId,
   DiffGetResult,
   DiffScope,
+  HarnessKind,
   InteractionMode,
+  ProjectId,
   ProjectRegisterResult,
   PtyId,
+  SessionHandoffDraftParams,
+  SessionHandoffDraftResult,
   Thread,
   ThreadId,
   TurnId,
+  Workspace,
   WorkspaceId,
 } from "../generated/protocol";
+import type { HarnessDescriptor, WorkspaceTrustStatusResult } from "./stage1Types";
 import {
   OapConnection,
   RpcError,
@@ -218,6 +225,7 @@ export function initCockpitRuntime(options: {
       onStateChange: (next) => store.setConnectionState(next),
       onSnapshot: (frame) => store.applySnapshot(frame),
       onEventBatch: (events) => store.applyEventBatch(events),
+      onTurnDelta: (frame) => store.applyTurnDelta(frame),
       onPtyOutput: (frame) => {
         store.appendPtyOutput(frame);
         if (frame.closed) {
@@ -458,6 +466,17 @@ export function createCockpitActions(deps: CockpitActionDeps) {
   let selectionGeneration = 0;
   let lastDiffAttemptConnectedVersion = 0;
   const inFlightSends = new Map<ThreadId, number>();
+  // Reuse the same `command_id` on retries of an unchanged draft after an uncertain transport failure.
+  const pendingSendCommands = new Map<
+    ThreadId,
+    {
+      readonly draftRevision: number;
+      readonly prompt: string;
+      readonly deliveryMode: "steer" | "queue";
+      readonly interactionMode: InteractionMode;
+      readonly commandId: CommandId;
+    }
+  >();
   const modeTransitionGen = new Map<ThreadId, number>();
   const inFlightPtyOpens = new Map<WorkspaceId, Promise<PtySessionState | null>>();
   const ptySessionGenByWorkspace = new Map<WorkspaceId, number>();
@@ -956,7 +975,11 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     refreshDiff(threadId, scopeOverride ?? deps.getDiffScope(), targetHint);
   };
 
-  const sendPrompt = (draft: ThreadDraft, threadIdOverride?: ThreadId): Promise<void> => {
+  const sendPrompt = (
+    draft: ThreadDraft,
+    threadIdOverride?: ThreadId,
+    options?: { readonly harnessId?: string },
+  ): Promise<void> => {
     const id = threadIdOverride ?? deps.getSelectedThreadId();
     const thread = id ? deps.store.getThread(id) : undefined;
     const text = draft.text.trim();
@@ -989,17 +1012,37 @@ export function createCockpitActions(deps: CockpitActionDeps) {
 
     // Read pending desired mode as single source of truth so Build -> Plan + Enter never races (P0-07).
     const interactionMode = deps.store.getEffectiveInteractionMode(thread.id);
+    const prevPending = pendingSendCommands.get(thread.id);
+    const commandId =
+      prevPending &&
+      prevPending.draftRevision === draftRevision &&
+      prevPending.prompt === text &&
+      prevPending.deliveryMode === draft.delivery &&
+      prevPending.interactionMode === interactionMode
+        ? prevPending.commandId
+        : generateCommandId();
+    pendingSendCommands.set(thread.id, {
+      draftRevision,
+      prompt: text,
+      deliveryMode: draft.delivery,
+      interactionMode,
+      commandId,
+    });
 
     // Do not attach review_comment_ids until durable comment storage is supported server-side.
     return deps.connection
-      .rpc("thread.send", {
-        command_id: generateCommandId(),
+      .rpcStage1("thread.send", {
+        command_id: commandId,
         thread_id: thread.id,
         prompt: text,
         delivery_mode: draft.delivery,
         interaction_mode: interactionMode,
+        ...(options?.harnessId ? { harness_id: options.harnessId } : {}),
       })
       .then(() => {
+        if (pendingSendCommands.get(thread.id)?.commandId === commandId) {
+          pendingSendCommands.delete(thread.id);
+        }
         deps.drafts.pushHistory(thread.id, text);
         deps.drafts.clearIfRevision(thread.id, draftRevision);
         setNotice(thread.id, null);
@@ -1272,11 +1315,30 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       });
   };
 
-  const createThread = (workspaceId: WorkspaceId): void => {
+  const createThread = (
+    workspaceId: WorkspaceId,
+    options?: {
+      readonly title?: string;
+      readonly harness?: HarnessKind;
+      readonly harnessId?: string;
+      readonly model?: string;
+      readonly interactionMode?: InteractionMode;
+      readonly initialPrompt?: string;
+    },
+  ): Promise<Thread | null> => {
     const startSelectionGen = selectionGeneration;
     const originThreadId = deps.getSelectedThreadId();
-    void deps.connection
-      .rpc("thread.create", { command_id: generateCommandId(), workspace_id: workspaceId })
+    return deps.connection
+      .rpcStage1("thread.create", {
+        command_id: generateCommandId(),
+        workspace_id: workspaceId,
+        ...(options?.title ? { title: options.title } : {}),
+        ...(options?.harness ? { harness: options.harness } : {}),
+        ...(options?.harnessId ? { harness_id: options.harnessId } : {}),
+        ...(options?.model ? { model: options.model } : {}),
+        ...(options?.interactionMode ? { interaction_mode: options.interactionMode } : {}),
+        ...(options?.initialPrompt ? { initial_prompt: options.initialPrompt } : {}),
+      })
       .then((res) => {
         // Upsert before selecting so reactive lookup never resolves undefined (P1-12).
         deps.store.upsertThread(res.thread);
@@ -1290,14 +1352,141 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             ),
           });
         }
+        return res.thread;
       })
       .catch((err: unknown) => {
         setNotice(originThreadId, {
           kind: "error",
           text: formatRpcOrTransportError("Could not create thread", err),
         });
+        return null;
       });
   };
+
+  const createWorktreeThread = async (
+    projectId: ProjectId,
+    sourceWorkspace: Workspace,
+    options?: {
+      readonly name?: string;
+      readonly harness?: HarnessKind;
+      readonly harnessId?: string;
+      readonly model?: string;
+    },
+  ): Promise<Thread | null> => {
+    const originThreadId = deps.getSelectedThreadId();
+    try {
+      const slug = options?.name?.trim() || `wt-${Date.now().toString(36)}`;
+      const wsRes = await deps.connection.rpc("workspace.create", {
+        command_id: generateCommandId(),
+        project_id: projectId,
+        kind: "git_worktree",
+        name: slug,
+        ...(sourceWorkspace.base_ref ? { base_ref: sourceWorkspace.base_ref } : {}),
+      });
+      deps.store.upsertWorkspace(wsRes.workspace);
+      return await createThread(wsRes.workspace.id, {
+        title: `Worktree: ${wsRes.workspace.branch ?? wsRes.workspace.name}`,
+        harness: options?.harness,
+        harnessId: options?.harnessId,
+        model: options?.model,
+      });
+    } catch (err: unknown) {
+      setNotice(originThreadId, {
+        kind: "error",
+        text: formatRpcOrTransportError("Could not create isolated worktree thread", err),
+      });
+      return null;
+    }
+  };
+
+  const forkThread = (
+    threadId: ThreadId,
+    atTurnId?: TurnId,
+    title?: string,
+  ): Promise<Thread | null> => {
+    const startSelectionGen = selectionGeneration;
+    return deps.connection
+      .rpc("thread.fork", {
+        command_id: generateCommandId(),
+        thread_id: threadId,
+        ...(atTurnId ? { at_turn_id: atTurnId } : {}),
+        ...(title?.trim() ? { title: title.trim() } : {}),
+      })
+      .then((res) => {
+        deps.store.upsertThread(res.thread);
+        if (selectionGeneration === startSelectionGen) {
+          selectThread(res.thread.id, undefined, {
+            workspaceId: res.thread.workspace_id,
+            latestTurnId: res.thread.latest_turn_id,
+            freshnessKey: buildDiffFreshnessKey(
+              res.thread,
+              deps.store.getThreadDiffVersion(res.thread.id),
+            ),
+          });
+        }
+        return res.thread;
+      })
+      .catch((err: unknown) => {
+        setNotice(threadId, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not fork thread", err),
+        });
+        return null;
+      });
+  };
+
+  const revertThread = (
+    threadId: ThreadId,
+    targetTurnId: TurnId,
+    restoreFiles: boolean,
+  ): Promise<boolean> => {
+    return deps.connection
+      .rpc("thread.revert", {
+        command_id: generateCommandId(),
+        thread_id: threadId,
+        target_turn_id: targetTurnId,
+        restore_files: restoreFiles,
+      })
+      .then((res) => {
+        deps.store.upsertThread(res.thread);
+        hydrateThread(threadId);
+        refreshDiff(threadId, deps.getDiffScope());
+        const fileNote = res.restore_files
+          ? ` and restored ${res.restored_files.length} file${res.restored_files.length === 1 ? "" : "s"}`
+          : " (chat only)";
+        setNotice(threadId, {
+          kind: "info",
+          text: `Reverted to turn ${targetTurnId.slice(0, 10)}${fileNote}.`,
+        });
+        return true;
+      })
+      .catch((err: unknown) => {
+        setNotice(threadId, {
+          kind: "error",
+          text: formatRpcOrTransportError("Could not revert thread", err),
+        });
+        return false;
+      });
+  };
+
+  const draftHandoff = (params: SessionHandoffDraftParams): Promise<SessionHandoffDraftResult> =>
+    deps.connection.rpc("session.handoff_draft", params);
+
+  const listHarnesses = (): Promise<readonly HarnessDescriptor[]> =>
+    deps.connection.rpcStage1("harness.list", {}).then((res) => res.harnesses);
+
+  const getWorkspaceTrustStatus = (workspaceId: WorkspaceId): Promise<WorkspaceTrustStatusResult> =>
+    deps.connection.rpcStage1("workspace.trust_status", { workspace_id: workspaceId });
+
+  const grantWorkspaceTrust = (
+    workspaceId: WorkspaceId,
+    expectedDigest: string,
+  ): Promise<WorkspaceTrustStatusResult> =>
+    deps.connection.rpcStage1("workspace.grant_trust", {
+      command_id: generateCommandId(),
+      workspace_id: workspaceId,
+      expected_digest: expectedDigest,
+    });
 
   const registerProject = (params: {
     readonly rootPath: string;
@@ -1497,19 +1686,29 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     workspaceName: string,
     cols: number,
     rows: number,
+    attachOptions?: {
+      readonly attachThreadId?: ThreadId;
+      readonly resumeNativeSession?: boolean;
+    },
   ): Promise<PtySessionState | null> => {
     // Deduplicate concurrent in-flight pty.open requests per workspace (Astra P1-8).
     const existingOpen = inFlightPtyOpens.get(workspaceId);
-    if (existingOpen) {
+    if (existingOpen && !attachOptions?.attachThreadId) {
       return existingOpen;
     }
     const openGen = bumpPtySessionGen(workspaceId);
-    const originThreadId = deps.getSelectedThreadId() ?? undefined;
+    const originThreadId = attachOptions?.attachThreadId ?? deps.getSelectedThreadId() ?? undefined;
     const pending: Promise<PtySessionState | null> = deps.connection
-      .rpc("pty.open", {
+      .rpcStage1("pty.open", {
         command_id: generateCommandId(),
         workspace_id: workspaceId,
         thread_id: originThreadId,
+        ...(attachOptions?.attachThreadId
+          ? { attach_thread_id: attachOptions.attachThreadId }
+          : {}),
+        ...(attachOptions?.resumeNativeSession !== undefined
+          ? { resume_native_session: attachOptions.resumeNativeSession }
+          : {}),
         cols,
         rows,
       })
@@ -1560,6 +1759,20 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       });
     inFlightPtyOpens.set(workspaceId, pending);
     return pending;
+  };
+
+  const openThreadInTerminal = async (
+    threadId: ThreadId,
+    workspaceId: WorkspaceId,
+    workspaceName: string,
+    cols = 100,
+    rows = 24,
+  ): Promise<PtySessionState | null> => {
+    deps.onOpenPtyDrawer?.();
+    return openPty(workspaceId, workspaceName, cols, rows, {
+      attachThreadId: threadId,
+      resumeNativeSession: true,
+    });
   };
 
   const closePty = (workspaceId: WorkspaceId): Promise<boolean> => {
@@ -1854,10 +2067,18 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     promoteQueued,
     removeQueued,
     createThread,
+    createWorktreeThread,
+    forkThread,
+    revertThread,
+    draftHandoff,
+    listHarnesses,
+    getWorkspaceTrustStatus,
+    grantWorkspaceTrust,
     registerProject,
     commit,
     openPr,
     openPty,
+    openThreadInTerminal,
     closePty,
     reattachPty,
     restorePtys,

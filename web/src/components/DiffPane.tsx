@@ -80,6 +80,7 @@ export interface DiffPaneProps {
     meta?: ReviewCommentMeta,
   ) => string | void;
   readonly onRemoveComment: (commentId: string) => void;
+  readonly onInsertCommentsToComposer?: () => void;
   readonly onCommit: (
     message: string,
     push: boolean,
@@ -524,8 +525,18 @@ export function DiffPane(props: DiffPaneProps) {
         </Show>
 
         <Show when={props.comments.length > 0}>
-          <div class="diff-notes-hint" data-testid="local-comment-notice">
-            Notes stay on this device
+          <div class="diff-notes-bar" data-testid="local-comment-notice">
+            <span class="diff-notes-hint">Notes stay on this device</span>
+            <Show when={props.onInsertCommentsToComposer}>
+              <button
+                type="button"
+                class="btn btn-sm"
+                data-testid="diff-insert-comments-btn"
+                onClick={() => props.onInsertCommentsToComposer?.()}
+              >
+                Insert into composer ({props.comments.length})
+              </button>
+            </Show>
           </div>
         </Show>
 

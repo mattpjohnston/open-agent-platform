@@ -47,6 +47,8 @@ export interface TopBarProps {
   /** False until a project exists, when there is no rail, diff or terminal to show. */
   readonly showPaneControls?: boolean;
   readonly theme?: "dark" | "light";
+  readonly showSignOut?: boolean;
+  readonly onSignOut?: () => void;
   readonly onToggleRail: () => void;
   readonly onOpenPalette: () => void;
   readonly onToggleDiff: () => void;
@@ -118,6 +120,11 @@ export function TopBar(props: TopBarProps) {
             onClick={() => props.onToggleTheme?.()}
           >
             {props.theme === "dark" ? "Light" : "Dark"}
+          </button>
+        </Show>
+        <Show when={props.showSignOut && props.onSignOut}>
+          <button type="button" class="btn btn-ghost btn-sm" onClick={() => props.onSignOut?.()}>
+            Sign out
           </button>
         </Show>
         <Show when={props.onOpenHotkeys}>

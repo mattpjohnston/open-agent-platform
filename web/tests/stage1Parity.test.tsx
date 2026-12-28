@@ -1,0 +1,395 @@
+import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { flush } from "solid-js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AuthModal } from "../src/components/AuthModal";
+import { HandoffModal } from "../src/components/HandoffModal";
+import { HarnessPicker } from "../src/components/HarnessPicker";
+import { RevertDialog } from "../src/components/RevertDialog";
+import { ThreadComposer } from "../src/components/ThreadComposer";
+import { TrustConfigModal } from "../src/components/TrustConfigModal";
+import type { SessionHandoffDraftResult, Thread } from "../src/generated/protocol";
+import { EMPTY_THREAD_DRAFT } from "../src/runtime/drafts";
+import { attachVisualViewportInset } from "../src/runtime/platform";
+import {
+  formatReviewCommentsForComposer,
+  readPersistedReviewComments,
+  writePersistedReviewComments,
+} from "../src/runtime/reviewComments";
+import type { HarnessDescriptor } from "../src/runtime/stage1Types";
+import { createCockpitStore } from "../src/runtime/store";
+import { deriveVisibleTimelineItems, mergeEphemeralDeltas } from "../src/runtime/timeline";
+import { WORKFLOW_DEFINITIONS, matchSlashEntries } from "../src/runtime/workflows";
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+  vi.restoreAllMocks();
+});
+
+const SAMPLE_HARNESSES: readonly HarnessDescriptor[] = [
+  {
+    id: "claude-stock",
+    kind: "claude",
+    display_name: "Claude Code",
+    binary_name: "claude",
+    available: true,
+    is_custom: false,
+    default_model: "sonnet-4",
+    models: ["sonnet-4", "opus-4"],
+    capabilities: {
+      supports_steer: true,
+      supports_resume: true,
+      supports_fork: true,
+      supports_permission_mediation: true,
+      supports_plan_mode: true,
+    },
+  },
+  {
+    id: "my-acp",
+    kind: "acp",
+    display_name: "Custom ACP",
+    binary_name: "my-acp",
+    available: false,
+    is_custom: true,
+    models: [],
+    capabilities: {
+      supports_steer: false,
+      supports_resume: false,
+      supports_fork: false,
+      supports_permission_mediation: false,
+      supports_plan_mode: true,
+    },
+  },
+];
+
+const SAMPLE_THREAD: Thread = {
+  id: "thr_1",
+  project_id: "proj_1",
+  workspace_id: "ws_1",
+  title: "Auth refactor",
+  harness: "claude",
+  trust_mode: "native_local",
+  status: "ready",
+  section: "active",
+  interaction_mode: "build",
+  activity_verbosity: "hide_successful",
+  pinned: false,
+  settled: false,
+  archived: false,
+  snoozed: false,
+  woke: false,
+  has_pending_approval: false,
+  has_unseen_completion: false,
+  has_unseen_failure: false,
+  latest_turn_quiet: false,
+  turn_count: 2,
+  queue: [],
+  created_at_ms: 1000,
+  updated_at_ms: 2000,
+};
+
+describe("Stage 1 parity components & runtime modules", () => {
+  it("submits AuthModal token cleanly and shows inline rejection alerts", async () => {
+    const submitted: string[] = [];
+    render(() => (
+      <AuthModal
+        open={true}
+        error="Token rejected."
+        onSubmit={async (tok) => {
+          submitted.push(tok);
+          return true;
+        }}
+      />
+    ));
+    flush();
+
+    expect(screen.getByTestId("auth-modal-error").textContent).toContain("Token rejected.");
+    const input = screen.getByLabelText("Access token");
+    fireEvent.input(input, { target: { value: "  tok_abc  " } });
+    flush();
+    fireEvent.submit(input.closest("form")!);
+    await Promise.resolve();
+    expect(submitted).toEqual(["tok_abc"]);
+  });
+
+  it("displays detected configs and SHA-256 digest in TrustConfigModal and grants trust", () => {
+    const granted: Array<{ wsId: string; digest: string }> = [];
+    render(() => (
+      <TrustConfigModal
+        open={true}
+        workspaceId="ws_1"
+        workspaceName="oap-main"
+        status={{
+          workspace_id: "ws_1",
+          trust_mode: "native_local",
+          detected_configs: [".oap.yaml", ".mcp.json"],
+          config_digest: "sha256:deadbeef",
+          trusted: false,
+        }}
+        onClose={() => undefined}
+        onGrantTrust={(wsId, digest) => granted.push({ wsId, digest })}
+      />
+    ));
+    flush();
+
+    expect(screen.getByTestId("trust-config-digest").textContent).toBe("sha256:deadbeef");
+    expect(screen.getByTestId("trust-config-files").textContent).toContain(".mcp.json");
+    fireEvent.click(screen.getByRole("button", { name: "Trust repo config" }));
+    expect(granted).toEqual([{ wsId: "ws_1", digest: "sha256:deadbeef" }]);
+  });
+
+  it("generates and edits HandoffModal draft before launching a cross-provider thread", async () => {
+    const launched: unknown[] = [];
+    const draftResult: SessionHandoffDraftResult = {
+      thread_id: "thr_1",
+      system_instruction: "Summarize concisely",
+      prompt: "Continue auth refactor with cookie exchange.",
+      relevant_files: ["web/src/runtime/auth.ts"],
+      target_harness: "codex",
+      target_trust_mode: "native_local",
+      token_budget: 16_000,
+      estimated_tokens: 420,
+      included_messages: 5,
+      omitted_messages: 2,
+      context_truncated: true,
+      goal_exceeds_budget: false,
+    };
+
+    render(() => (
+      <HandoffModal
+        open={true}
+        thread={SAMPLE_THREAD}
+        harnesses={SAMPLE_HARNESSES}
+        relevantFiles={["web/src/runtime/auth.ts"]}
+        onClose={() => undefined}
+        onGenerateDraft={async () => draftResult}
+        onLaunch={async (opts) => {
+          launched.push(opts);
+          return true;
+        }}
+      />
+    ));
+    flush();
+
+    fireEvent.input(screen.getByLabelText("Goal for the next session"), {
+      target: { value: "Finish cookie auth tests" },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Generate draft" }));
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+
+    expect(screen.getByTestId("handoff-draft-preview").textContent).toContain("2 omitted");
+    expect(screen.getByTestId("handoff-files").textContent).toContain("web/src/runtime/auth.ts");
+    fireEvent.input(screen.getByLabelText("Editable handoff brief"), {
+      target: { value: "Edited handoff brief" },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Launch handoff thread" }));
+    await Promise.resolve();
+    expect(launched).toHaveLength(1);
+    expect(launched[0]).toMatchObject({ prompt: "Edited handoff brief" });
+  });
+
+  it("toggles RevertDialog between chat-only and restore-files scopes", () => {
+    const confirmed: Array<{ turnId: string; restoreFiles: boolean }> = [];
+    render(() => (
+      <RevertDialog
+        open={true}
+        targetTurnId="trn_42"
+        onCancel={() => undefined}
+        onConfirm={(turnId, restoreFiles) => confirmed.push({ turnId, restoreFiles })}
+      />
+    ));
+    flush();
+
+    fireEvent.click(screen.getByRole("button", { name: "Revert chat only" }));
+    expect(confirmed).toEqual([{ turnId: "trn_42", restoreFiles: false }]);
+
+    fireEvent.click(screen.getByRole("radio", { name: /Restore files/i }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Revert & restore files" }));
+    expect(confirmed[1]).toEqual({ turnId: "trn_42", restoreFiles: true });
+  });
+
+  it("renders HarnessPicker stock + custom ACP descriptors, availability, capabilities, and models", () => {
+    const selected: HarnessDescriptor[] = [];
+    render(() => (
+      <HarnessPicker
+        harnesses={SAMPLE_HARNESSES}
+        selectedHarnessId="claude-stock"
+        selectedModel="sonnet-4"
+        onSelectHarness={(h) => selected.push(h)}
+        onSelectModel={() => undefined}
+      />
+    ));
+    flush();
+
+    expect(screen.getByTestId("harness-meta").textContent).toContain("Available");
+    expect(screen.getByTestId("harness-meta").textContent).toContain("steer");
+    fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "my-acp" } });
+    expect(selected[0]?.id).toBe("my-acp");
+  });
+
+  it("persists durable review comments in localStorage and formats quoted path:line feedback", () => {
+    const map = {
+      thr_1: [
+        {
+          id: "rc_1",
+          filePath: "src/app.ts",
+          line: 42,
+          side: "new" as const,
+          body: "Check null return here",
+        },
+      ],
+    };
+    expect(writePersistedReviewComments(map)).toBe(true);
+    expect(readPersistedReviewComments()).toEqual(map);
+    expect(formatReviewCommentsForComposer(map.thr_1)).toContain("> src/app.ts:42 (new)");
+    expect(formatReviewCommentsForComposer(map.thr_1)).toContain("> Check null return here");
+  });
+
+  it("previews all 6 workflows inspectably via chips and slash menu before inserting", () => {
+    expect(WORKFLOW_DEFINITIONS.map((w) => w.label)).toEqual([
+      "Plan",
+      "Implement",
+      "Debug",
+      "Verify",
+      "Review",
+      "Handoff",
+    ]);
+    expect(matchSlashEntries("/pl").map((e) => e.command)).toEqual(["/plan"]);
+
+    let draftText = "";
+    const modes: string[] = [];
+    let handoffOpened = 0;
+    render(() => (
+      <ThreadComposer
+        threadId="thr_1"
+        interactionMode="build"
+        isActiveTurn={false}
+        queue={[]}
+        draft={{ ...EMPTY_THREAD_DRAFT, text: "/pl" }}
+        approvalRedirectNotice={null}
+        onDismissRedirectNotice={() => undefined}
+        onDraftChange={(p) => {
+          if (p.text !== undefined) {
+            draftText = p.text;
+          }
+        }}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onToggleMode={() => undefined}
+        onSetInteractionMode={(m) => modes.push(m)}
+        onOpenHandoff={() => {
+          handoffOpened += 1;
+        }}
+        onEditQueued={() => undefined}
+        onPromoteQueued={() => undefined}
+        onRemoveQueued={() => undefined}
+      />
+    ));
+    flush();
+
+    expect(screen.getByTestId("composer-slash-menu").textContent).toContain("/plan");
+    fireEvent.click(screen.getByRole("button", { name: "Plan" }));
+    flush();
+    expect(screen.getByTestId("workflow-preview-card").textContent).toContain("Mode: Plan");
+    fireEvent.click(screen.getByRole("button", { name: "Insert into composer" }));
+    expect(draftText).toContain("propose a minimal plan");
+    expect(modes).toEqual(["plan"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Handoff" }));
+    expect(handoffOpened).toBe(1);
+  });
+
+  it("streams ephemeral turn_delta entries without touching latestSeq and clears on turn.message", () => {
+    const store = createCockpitStore();
+    store.applySnapshot({
+      type: "snapshot",
+      event_log_id: "log_ephem",
+      latest_seq: 10,
+      projects: [],
+      workspaces: [],
+      threads: [SAMPLE_THREAD],
+      approvals: [],
+    });
+    flush();
+
+    store.applyTurnDelta({
+      type: "turn_delta",
+      thread_id: "thr_1",
+      turn_id: "trn_2",
+      item_id: "msg_ephem",
+      channel: "text",
+      delta: "Hello ",
+      created_at_ms: 5000,
+    });
+    store.applyTurnDelta({
+      type: "turn_delta",
+      thread_id: "thr_1",
+      turn_id: "trn_2",
+      item_id: "msg_ephem",
+      channel: "text",
+      delta: "world",
+      created_at_ms: 5001,
+    });
+    flush();
+
+    expect(store.state.latestSeq).toBe(10);
+    expect(store.state.eventLogId).toBe("log_ephem");
+    const projected = mergeEphemeralDeltas(
+      deriveVisibleTimelineItems(store.getThreadEvents("thr_1"), "all"),
+      store.getThreadEphemeralDeltas("thr_1"),
+    );
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({ kind: "message", content: "Hello world" });
+
+    store.applyEventBatch([
+      {
+        seq: 11,
+        event_log_id: "log_ephem",
+        event: {
+          kind: "turn.message",
+          thread_id: "thr_1",
+          turn_id: "trn_2",
+          item_id: "msg_ephem",
+          role: "assistant",
+          content: "Hello world!",
+          created_at_ms: 5002,
+        },
+      },
+    ]);
+    flush();
+    expect(store.getThreadEphemeralDeltas("thr_1")).toHaveLength(0);
+    expect(store.state.latestSeq).toBe(11);
+  });
+
+  it("updates --oap-keyboard-inset from visualViewport and resets on dispose", () => {
+    const listeners = new Map<string, Set<() => void>>();
+    const vv = {
+      height: 500,
+      offsetTop: 0,
+      addEventListener: (type: string, cb: () => void) => {
+        if (!listeners.has(type)) {
+          listeners.set(type, new Set());
+        }
+        listeners.get(type)!.add(cb);
+      },
+      removeEventListener: (type: string, cb: () => void) => {
+        listeners.get(type)?.delete(cb);
+      },
+    };
+    const fakeWin = {
+      innerHeight: 844,
+      visualViewport: vv,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    } as unknown as Window;
+    const detach = attachVisualViewportInset(fakeWin, document.documentElement);
+    expect(document.documentElement.style.getPropertyValue("--oap-keyboard-inset")).toBe("344px");
+    detach();
+    expect(document.documentElement.style.getPropertyValue("--oap-keyboard-inset")).toBe("0px");
+  });
+});

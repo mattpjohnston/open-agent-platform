@@ -13,6 +13,7 @@ import type {
   ThreadId,
   ThreadSection,
   ThreadStatus,
+  TurnDeltaChannel,
   TurnId,
   Workspace,
   WorkspaceId,
@@ -24,6 +25,7 @@ import type {
   PtyOutputFrame,
   SnapshotFrame,
 } from "./connection";
+import type { EphemeralTurnDeltaFrame } from "./stage1Types";
 
 /**
  * Exact 13-state `ThreadStatus` precedence (highest to lowest) matching `docs/v2/PROTOCOL.md`.
@@ -252,6 +254,14 @@ export interface CommandOutputBuffer {
   stderr: string;
 }
 
+export interface EphemeralTurnDeltaEntry {
+  turnId: TurnId;
+  itemId: string;
+  channel: TurnDeltaChannel;
+  content: string;
+  createdAtMs: number;
+}
+
 export type ThreadNoticeKind = "info" | "warn" | "error";
 
 export interface ThreadNotice {
@@ -298,6 +308,7 @@ export interface CockpitStoreState {
   selectedThreadId: ThreadId | null;
   ptyOutput: Record<PtyId, PtyBuffer>;
   commandOutput: Record<string, CommandOutputBuffer>;
+  ephemeralDeltas: Record<ThreadId, Record<string, EphemeralTurnDeltaEntry>>;
   connectionState: ConnectionState;
   connectedVersion: number;
   eventLogId: string | null;
@@ -307,6 +318,7 @@ export interface CockpitStoreState {
 
 export const MAX_PTY_CHARS = 256_000;
 export const MAX_COMMAND_OUTPUT_CHARS = 128_000;
+export const MAX_EPHEMERAL_DELTA_CHARS = 256_000;
 export const MAX_COMMAND_OUTPUT_TURNS_PER_THREAD = 8;
 export const MAX_COMMAND_OUTPUT_ENTRIES = 32;
 
@@ -387,6 +399,7 @@ export interface CockpitStore {
   getThreadHistoryGeneration(id: ThreadId): number;
   bumpThreadHistoryGeneration(id: ThreadId): number;
   getThreadDiffVersion(id: ThreadId): number;
+  getThreadEphemeralDeltas(id: ThreadId): readonly EphemeralTurnDeltaEntry[];
   getPendingApprovalsForThread(id: ThreadId): ApprovalRequest[];
   upsertProject(project: Project): void;
   upsertWorkspace(workspace: Workspace): void;
@@ -406,6 +419,7 @@ export interface CockpitStore {
   setConnectionState(next: ConnectionState): void;
   applySnapshot(frame: SnapshotFrame): void;
   applyEventBatch(events: readonly SequencedEvent[]): void;
+  applyTurnDelta(frame: EphemeralTurnDeltaFrame): void;
   hydrateThreadEvents(
     threadId: ThreadId,
     eventLogId: string,
@@ -457,6 +471,7 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
     selectedThreadId: null,
     ptyOutput: {},
     commandOutput: {},
+    ephemeralDeltas: {},
     connectionState: "disconnected",
     connectedVersion: 0,
     eventLogId: null,
@@ -621,6 +636,40 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
     }
   };
 
+  const clearEphemeralItem = (
+    draft: CockpitStoreState,
+    threadId: ThreadId,
+    itemId: string,
+  ): void => {
+    const bucket = draft.ephemeralDeltas[threadId];
+    if (!bucket || !(itemId in bucket)) {
+      return;
+    }
+    delete bucket[itemId];
+    if (Object.keys(bucket).length === 0) {
+      delete draft.ephemeralDeltas[threadId];
+    }
+  };
+
+  const clearEphemeralTurn = (
+    draft: CockpitStoreState,
+    threadId: ThreadId,
+    turnId: TurnId,
+  ): void => {
+    const bucket = draft.ephemeralDeltas[threadId];
+    if (!bucket) {
+      return;
+    }
+    for (const [itemId, entry] of Object.entries(bucket)) {
+      if (entry.turnId === turnId) {
+        delete bucket[itemId];
+      }
+    }
+    if (Object.keys(bucket).length === 0) {
+      delete draft.ephemeralDeltas[threadId];
+    }
+  };
+
   const applyOneEvent = (draft: CockpitStoreState, item: SequencedEvent): void => {
     const ev = item.event;
     appendSequencedEvent(draft, item);
@@ -690,6 +739,7 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
       }
       case "turn.completed": {
         bumpThreadDiffVersion(draft, ev.thread_id);
+        clearEphemeralTurn(draft, ev.thread_id, ev.turn_id);
         const idx = threadIndex.get(ev.thread_id);
         if (idx !== undefined) {
           const thread = draft.threads[idx];
@@ -800,6 +850,8 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
         break;
       case "turn.delta":
       case "turn.message":
+        clearEphemeralItem(draft, ev.thread_id, ev.item_id);
+        break;
       case "tool.started":
       case "tool.completed":
       case "context_edit.appended":
@@ -862,6 +914,11 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
 
     getThreadDiffVersion(id) {
       return state.threadDiffVersion[id] ?? 0;
+    },
+
+    getThreadEphemeralDeltas(id) {
+      const bucket = state.ephemeralDeltas[id];
+      return bucket ? Object.values(bucket) : [];
     },
 
     getPendingApprovalsForThread(id) {
@@ -1045,6 +1102,7 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
           draft.approvalBusyById = {};
           draft.approvalErrorById = {};
           draft.commandOutput = {};
+          draft.ephemeralDeltas = {};
           pendingInteractionModeMap.clear();
           approvalBusySet.clear();
           commandOutputLru.clear();
@@ -1086,6 +1144,36 @@ export function createCockpitStore(options?: CockpitStoreOptions): CockpitStore 
       setState((draft) => {
         for (const item of events) {
           applyOneEvent(draft, item);
+        }
+      });
+    },
+
+    applyTurnDelta(frame) {
+      // Ephemeral turn deltas MUST NOT touch durable `latestSeq`, `eventLogId`, or `events`.
+      if (frame.delta.length === 0) {
+        return;
+      }
+      setState((draft) => {
+        let bucket = draft.ephemeralDeltas[frame.thread_id];
+        if (!bucket) {
+          bucket = {};
+          draft.ephemeralDeltas[frame.thread_id] = bucket;
+        }
+        const existing = bucket[frame.item_id];
+        const chunk =
+          frame.delta.length > MAX_EPHEMERAL_DELTA_CHARS
+            ? trimTail(frame.delta, MAX_EPHEMERAL_DELTA_CHARS)
+            : detachString(frame.delta);
+        if (existing && existing.turnId === frame.turn_id && existing.channel === frame.channel) {
+          existing.content = trimTail(existing.content + chunk, MAX_EPHEMERAL_DELTA_CHARS);
+        } else {
+          bucket[frame.item_id] = {
+            turnId: frame.turn_id,
+            itemId: frame.item_id,
+            channel: frame.channel,
+            content: chunk,
+            createdAtMs: frame.created_at_ms,
+          };
         }
       });
     },

@@ -579,6 +579,102 @@
     gap: 8px;
   }
 
+  .thread-header-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .turn-action-btn {
+    padding: 1px 5px;
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+
+  .workflow-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .workflow-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    color: var(--ink-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+
+    &:hover:not(:disabled),
+    &.active {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    &.workflow-chip-accent {
+      background: var(--accent-bg);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    &:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+  }
+
+  .workflow-preview-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+  }
+
+  .workflow-preview-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+  }
+
+  .harness-picker {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .harness-select {
+    min-width: 0;
+    padding: 3px 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--ink);
+    font-size: 12px;
+  }
+
+  .harness-meta {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .harness-cap-badge {
+    font-size: 10.5px;
+    padding: 1px 5px;
+  }
+
   @media (pointer: coarse) {
     .thread-text-input {
       font-size: 16px;
@@ -590,7 +686,11 @@
     .md-path-btn,
     .mode-toggle,
     .composer-mention-item,
-    .thread-tail-btn {
+    .thread-tail-btn,
+    .workflow-chip,
+    .harness-select,
+    .turn-action-btn,
+    .modal-radio-option {
       min-height: 44px;
     }
   }

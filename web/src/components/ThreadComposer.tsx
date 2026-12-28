@@ -1,6 +1,14 @@
 import { For, Show, createEffect, createMemo, createSignal, onSettled, untrack } from "solid-js";
 import type { InteractionMode, QueuedTurn } from "../generated/protocol";
 import type { ThreadDraft } from "../runtime/drafts";
+import type { HarnessDescriptor } from "../runtime/stage1Types";
+import {
+  WORKFLOW_DEFINITIONS,
+  matchSlashEntries,
+  type SlashMenuEntry,
+  type WorkflowDefinition,
+} from "../runtime/workflows";
+import { HarnessPicker } from "./HarnessPicker";
 
 export interface ThreadComposerProps {
   readonly threadId?: string;
@@ -29,6 +37,15 @@ export interface ThreadComposerProps {
   readonly availablePaths?: readonly string[];
   readonly onOpenHotkeys?: () => void;
   readonly onRunShell?: (command: string, attachToContext: boolean) => void;
+  readonly harnesses?: readonly HarnessDescriptor[];
+  readonly selectedHarnessId?: string;
+  readonly selectedModel?: string;
+  readonly onSelectHarness?: (harness: HarnessDescriptor) => void;
+  readonly onSelectModel?: (model: string) => void;
+  readonly onSetInteractionMode?: (mode: InteractionMode) => void;
+  readonly onOpenHandoff?: () => void;
+  readonly pendingCommentCount?: number;
+  readonly onInsertReviewComments?: () => void;
 }
 
 interface ShellCommandSpec {
@@ -195,6 +212,9 @@ export function ThreadComposer(props: ThreadComposerProps) {
   const [escArmed, setEscArmed] = createSignal(false);
   const [hotkeysOpen, setHotkeysOpen] = createSignal(false);
   const [mentionIndex, setMentionIndex] = createSignal(0);
+  const [slashIndex, setSlashIndex] = createSignal(0);
+  const [dismissedSlash, setDismissedSlash] = createSignal<string | null>(null);
+  const [previewWorkflow, setPreviewWorkflow] = createSignal<WorkflowDefinition | null>(null);
 
   // Key all transient composer state by threadId so switching threads never leaks locks or edits.
   const [submittingByThread, setSubmittingByThread] = createSignal<
@@ -310,6 +330,14 @@ export function ThreadComposer(props: ThreadComposerProps) {
   });
 
   const mentionMenuOpen = createMemo(() => mentionMatches().length > 0);
+  const slashMatches = createMemo<readonly SlashMenuEntry[]>(() => {
+    const text = props.draft.text;
+    if (dismissedSlash() === text) {
+      return [];
+    }
+    return matchSlashEntries(text);
+  });
+  const slashMenuOpen = createMemo(() => !mentionMenuOpen() && slashMatches().length > 0);
 
   const disarmEsc = (): void => {
     lastEscAt = null;
@@ -326,6 +354,9 @@ export function ThreadComposer(props: ThreadComposerProps) {
     () => {
       disarmEsc();
       setMentionIndex(0);
+      setSlashIndex(0);
+      setDismissedSlash(null);
+      setPreviewWorkflow(null);
     },
   );
 
@@ -334,6 +365,15 @@ export function ThreadComposer(props: ThreadComposerProps) {
     (len) => {
       if (len === 0 || untrack(mentionIndex) >= len) {
         setMentionIndex(0);
+      }
+    },
+  );
+
+  createEffect(
+    () => slashMatches().length,
+    (len) => {
+      if (len === 0 || untrack(slashIndex) >= len) {
+        setSlashIndex(0);
       }
     },
   );
@@ -390,6 +430,72 @@ export function ThreadComposer(props: ThreadComposerProps) {
     });
   };
 
+  const selectWorkflow = (workflow: WorkflowDefinition): void => {
+    setDismissedSlash(null);
+    if (workflow.opensHandoffModal) {
+      setPreviewWorkflow(null);
+      if (props.draft.text.trim().toLowerCase() === workflow.slashCommand) {
+        props.onDraftChange({ text: "" });
+      }
+      props.onOpenHandoff?.();
+      return;
+    }
+    setPreviewWorkflow(workflow);
+  };
+
+  const applyPreviewWorkflow = (workflow: WorkflowDefinition): void => {
+    const existing = props.draft.text.trim();
+    const isOnlySlash = existing.startsWith("/") && !/\s/.test(existing);
+    const nextText =
+      !existing || isOnlySlash ? workflow.template : `${workflow.template}${existing}`;
+    props.onDraftChange({ text: nextText, interactionMode: workflow.mode });
+    if (props.onSetInteractionMode && props.interactionMode !== workflow.mode) {
+      props.onSetInteractionMode(workflow.mode);
+    } else if (!props.onSetInteractionMode && props.interactionMode !== workflow.mode) {
+      props.onToggleMode();
+    }
+    setPreviewWorkflow(null);
+    queueMicrotask(() => {
+      if (textareaEl) {
+        textareaEl.focus();
+        textareaEl.setSelectionRange(nextText.length, nextText.length);
+      }
+    });
+  };
+
+  const applySlashEntry = (entry: SlashMenuEntry): void => {
+    if (entry.workflow) {
+      selectWorkflow(entry.workflow);
+      return;
+    }
+    const tid = threadKey();
+    if (entry.builtIn === "copy") {
+      if (props.lastAssistantReply) {
+        props.onDraftChange({ text: "" });
+        void copyToClipboard(props.lastAssistantReply).then((ok) => {
+          setThreadNotice(tid, {
+            kind: ok ? "info" : "warn",
+            text: ok
+              ? "Copied last assistant reply to clipboard."
+              : "Clipboard unavailable over HTTP — select the reply and copy manually.",
+          });
+        });
+      } else {
+        setThreadNotice(tid, { kind: "warn", text: "No assistant reply to copy yet." });
+      }
+      return;
+    }
+    if (entry.builtIn === "hotkeys") {
+      props.onDraftChange({ text: "" });
+      setThreadNotice(tid, null);
+      if (props.onOpenHotkeys) {
+        props.onOpenHotkeys();
+      } else {
+        setHotkeysOpen((open) => !open);
+      }
+    }
+  };
+
   const handleSubmit = (): void => {
     const tid = threadKey();
     if (props.disabled || isSending()) {
@@ -426,6 +532,12 @@ export function ThreadComposer(props: ThreadComposerProps) {
       } else {
         setHotkeysOpen((open) => !open);
       }
+      return;
+    }
+
+    if (trimmed === "/handoff") {
+      props.onDraftChange({ text: "" });
+      props.onOpenHandoff?.();
       return;
     }
 
@@ -610,6 +722,47 @@ export function ThreadComposer(props: ThreadComposerProps) {
         setThreadDismissedMention(threadKey(), mentionKey());
         return;
       }
+    }
+
+    if (slashMenuOpen()) {
+      const list = slashMatches();
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        setSlashIndex((idx) => (idx + 1) % list.length);
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        setSlashIndex((idx) => (idx - 1 + list.length) % list.length);
+        return;
+      }
+      if (ev.key === "Tab" && !ev.shiftKey) {
+        ev.preventDefault();
+        const chosen = list[slashIndex()];
+        if (chosen) {
+          applySlashEntry(chosen);
+        }
+        return;
+      }
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        const chosen = list[slashIndex()];
+        if (chosen?.workflow) {
+          ev.preventDefault();
+          applySlashEntry(chosen);
+          return;
+        }
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        setDismissedSlash(props.draft.text);
+        return;
+      }
+    }
+
+    if (ev.key === "Escape" && previewWorkflow()) {
+      ev.preventDefault();
+      setPreviewWorkflow(null);
+      return;
     }
 
     if (ev.key === "Escape" && hotkeysOpen()) {
@@ -869,6 +1022,114 @@ export function ThreadComposer(props: ThreadComposerProps) {
           </div>
         </Show>
 
+        <Show when={slashMenuOpen()}>
+          <div
+            class="composer-mention-menu"
+            role="listbox"
+            aria-label="Workflow and slash commands"
+            data-testid="composer-slash-menu"
+          >
+            <For each={slashMatches()}>
+              {(entry, idx) => (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={idx() === slashIndex() ? "true" : "false"}
+                  class={["composer-mention-item", { active: idx() === slashIndex() }]}
+                  onMouseEnter={() => setSlashIndex(idx())}
+                  onClick={() => applySlashEntry(entry)}
+                >
+                  <span class="mono">{entry.command}</span>
+                  <span class="text-xs text-muted">{entry.label}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={previewWorkflow()}>
+          {(wf) => (
+            <div
+              class="workflow-preview-card"
+              role="region"
+              aria-label={`${wf().label} workflow preview`}
+              data-testid="workflow-preview-card"
+            >
+              <div class="event-header">
+                <span class="row-inline">
+                  <strong>{wf().label}</strong>
+                  <span class={["badge", wf().mode === "plan" ? "badge-accent" : ""]}>
+                    Mode: {wf().mode === "plan" ? "Plan" : "Build"}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  onClick={() => setPreviewWorkflow(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+              <pre class="event-output workflow-preview-text">{wf().template}</pre>
+              <div class="row-inline">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  onClick={() => applyPreviewWorkflow(wf())}
+                >
+                  Insert into composer
+                </button>
+                <span class="text-xs text-muted">{wf().summary}</span>
+              </div>
+            </div>
+          )}
+        </Show>
+
+        <div class="workflow-chips" role="group" aria-label="Workflows">
+          <For each={WORKFLOW_DEFINITIONS}>
+            {(wf) => (
+              <button
+                type="button"
+                class={["workflow-chip", { active: previewWorkflow()?.id === wf.id }]}
+                disabled={Boolean(props.disabled)}
+                title={wf.summary}
+                onClick={() => selectWorkflow(wf)}
+              >
+                {wf.label}
+              </button>
+            )}
+          </For>
+          <Show when={(props.pendingCommentCount ?? 0) > 0 && props.onInsertReviewComments}>
+            <button
+              type="button"
+              class="workflow-chip workflow-chip-accent"
+              data-testid="insert-review-comments-btn"
+              onClick={() => props.onInsertReviewComments?.()}
+            >
+              Insert {props.pendingCommentCount}{" "}
+              {props.pendingCommentCount === 1 ? "review note" : "review notes"}
+            </button>
+          </Show>
+        </div>
+
+        <Show
+          when={
+            props.harnesses &&
+            props.harnesses.length > 0 &&
+            props.onSelectHarness &&
+            props.onSelectModel
+          }
+        >
+          <HarnessPicker
+            harnesses={props.harnesses!}
+            selectedHarnessId={props.selectedHarnessId ?? ""}
+            selectedModel={props.selectedModel ?? ""}
+            disabled={props.disabled}
+            onSelectHarness={props.onSelectHarness!}
+            onSelectModel={props.onSelectModel!}
+          />
+        </Show>
+
         <div class="composer-controls">
           <div class="row-inline">
             <button
@@ -953,6 +1214,7 @@ export function ThreadComposer(props: ThreadComposerProps) {
                 : el.value.length;
             const tid = threadKey();
             setThreadDismissedMention(tid, null);
+            setDismissedSlash(null);
             setThreadCursorPos(tid, nextPos);
             props.onDraftChange({ text: el.value });
           }}
