@@ -15,6 +15,109 @@ use subtle::ConstantTimeEq;
 /// Strict Content-Security-Policy applied to HTML and static assets served from `web/dist`.
 pub const STRICT_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+/// Name of the `HttpOnly; SameSite=Strict` session cookie set by `POST /api/v1/auth/exchange`.
+pub const AUTH_COOKIE_NAME: &str = "oap_session";
+
+/// Generates a per-server 256-bit HMAC signing key for session cookies using OS entropy.
+pub fn generate_session_cookie_key() -> Result<[u8; 32], getrandom::Error> {
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key)?;
+    Ok(key)
+}
+
+/// Computes an RFC 2104 HMAC-SHA256 lowercase hex tag (zero external HMAC crate).
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    HEXLOWER.encode(&outer.finalize())
+}
+
+/// Computes the deterministic session cookie HMAC tag bound to this server instance and token.
+pub fn compute_session_cookie_tag(session_key: &[u8; 32], auth_token: &str) -> String {
+    let mut msg = Vec::with_capacity(16 + auth_token.len());
+    msg.extend_from_slice(b"oap-session-v1:\0");
+    msg.extend_from_slice(auth_token.as_bytes());
+    hmac_sha256_hex(session_key, &msg)
+}
+
+/// Verifies `Cookie: oap_session=<tag>` in constant time against `expected_tag`.
+pub fn verify_session_cookie(headers: &HeaderMap, expected_tag: &str) -> bool {
+    if expected_tag.is_empty() {
+        return false;
+    }
+    let expected_digest = Sha256::digest(expected_tag.as_bytes());
+    for raw_val in headers.get_all(header::COOKIE) {
+        let Ok(cookie_str) = raw_val.to_str() else {
+            continue;
+        };
+        for pair in cookie_str.split(';') {
+            let trimmed = pair.trim();
+            if let Some((name, value)) = trimmed.split_once('=')
+                && name.trim() == AUTH_COOKIE_NAME
+            {
+                let candidate_digest = Sha256::digest(value.trim().as_bytes());
+                if bool::from(
+                    expected_digest
+                        .as_slice()
+                        .ct_eq(candidate_digest.as_slice()),
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Formats the `Set-Cookie` header value establishing an authenticated browser session.
+pub fn format_session_cookie(tag: &str, secure: bool) -> String {
+    if secure {
+        format!("{AUTH_COOKIE_NAME}={tag}; HttpOnly; SameSite=Strict; Path=/; Secure")
+    } else {
+        format!("{AUTH_COOKIE_NAME}={tag}; HttpOnly; SameSite=Strict; Path=/")
+    }
+}
+
+/// Formats the `Set-Cookie` header value clearing the authenticated browser session cookie.
+pub fn format_clear_session_cookie(secure: bool) -> String {
+    if secure {
+        format!("{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure")
+    } else {
+        format!("{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    }
+}
+
+/// Detects whether the client reached the server over HTTPS (via `X-Forwarded-Proto`).
+pub fn request_is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',')
+                .next()
+                .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+        })
+}
+
 /// Overlap tail retained across streaming chunks for split-prefix detection (bytes).
 const STREAM_OVERLAP_BYTES: usize = 96;
 

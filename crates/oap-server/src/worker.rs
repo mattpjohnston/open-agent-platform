@@ -29,7 +29,7 @@ use oap_harness::{
     HarnessEvent, HarnessSession, HarnessSessionConfig, TurnRequest,
     scan_workspace_config_fingerprint,
 };
-use oap_protocol::{CommandOutputFrame, PtyOutputFrame};
+use oap_protocol::{CommandOutputFrame, PtyOutputFrame, TurnDeltaFrame};
 use oap_pty::CommandOutputChunk;
 use oap_store::{EventSink, OutboxRecord};
 use oap_worktree::{
@@ -916,6 +916,7 @@ struct TurnStreamScanners {
     canary: String,
     priority: PriorityClass,
     delta_scanners: HashMap<(String, TurnDeltaChannel), StreamingSecretBackstop>,
+    pending_deltas: HashMap<(String, TurnDeltaChannel), String>,
     stdout_scanner: StreamingSecretBackstop,
     stderr_scanner: StreamingSecretBackstop,
 }
@@ -924,6 +925,7 @@ impl TurnStreamScanners {
     fn new(canary: String, priority: PriorityClass) -> Self {
         Self {
             delta_scanners: HashMap::new(),
+            pending_deltas: HashMap::new(),
             stdout_scanner: StreamingSecretBackstop::new(Some(canary.clone())),
             stderr_scanner: StreamingSecretBackstop::new(Some(canary.clone())),
             canary,
@@ -983,7 +985,15 @@ impl TurnStreamScanners {
             .entry(key.clone())
             .or_insert_with(|| StreamingSecretBackstop::new(Some(canary)));
         let outcome = scanner.push(&state.secret_backstop, delta);
-        handle_stream_delta_outcome(state, thread_id, turn_id, self.priority, Some(key), outcome)
+        handle_stream_delta_outcome(
+            state,
+            thread_id,
+            turn_id,
+            self.priority,
+            Some(key),
+            outcome,
+            &mut self.pending_deltas,
+        )
     }
 
     /// Flushes and removes ONLY scanners belonging to `item_id` so concurrent items/tools keep
@@ -1006,13 +1016,22 @@ impl TurnStreamScanners {
                     self.priority,
                     Some(key),
                     outcome,
+                    &mut self.pending_deltas,
                 )?;
             }
         }
         Ok(())
     }
 
-    /// Flushes all remaining delta and command output scanners at turn end or stream EOF.
+    /// Drops buffered partial text once the authoritative `AssistantMessage` for `item_id`
+    /// has been emitted durably.
+    fn clear_finalized_text(&mut self, item_id: &str) {
+        self.pending_deltas
+            .remove(&(item_id.to_owned(), TurnDeltaChannel::Text));
+    }
+
+    /// Flushes all remaining delta and command output scanners at turn end or stream EOF and
+    /// persists one durable `DomainEvent::TurnDelta` per unfinalized `(item_id, channel)`.
     fn flush_all(
         &mut self,
         state: &Arc<AppState>,
@@ -1030,6 +1049,7 @@ impl TurnStreamScanners {
                     self.priority,
                     Some(key),
                     outcome,
+                    &mut self.pending_deltas,
                 )?;
             }
         }
@@ -1039,6 +1059,18 @@ impl TurnStreamScanners {
         ] {
             let outcome = scanner.flush(&state.secret_backstop);
             handle_stream_cmd_outcome(state, thread_id, turn_id, self.priority, stream, outcome)?;
+        }
+        let unfinalized = std::mem::take(&mut self.pending_deltas);
+        for ((item_id, channel), accumulated) in unfinalized {
+            if !accumulated.is_empty() {
+                let _ = state.append_and_broadcast_event(DomainEvent::TurnDelta {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id,
+                    channel,
+                    delta: accumulated,
+                });
+            }
         }
         Ok(())
     }
@@ -1051,19 +1083,25 @@ fn handle_stream_delta_outcome(
     priority: PriorityClass,
     key: Option<(String, TurnDeltaChannel)>,
     outcome: StreamScanOutcome,
+    pending_deltas: &mut HashMap<(String, TurnDeltaChannel), String>,
 ) -> Result<(), &'static str> {
     match outcome {
         StreamScanOutcome::Clean { emit } => {
             if !emit.is_empty()
                 && let Some((item_id, channel)) = key
             {
-                let _ = state.append_and_broadcast_event(DomainEvent::TurnDelta {
+                state.hub.broadcast_turn_delta(&TurnDeltaFrame {
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
-                    item_id,
+                    item_id: item_id.clone(),
                     channel,
-                    delta: emit,
+                    delta: emit.clone(),
+                    created_at_ms: AppState::now_ms(),
                 });
+                pending_deltas
+                    .entry((item_id, channel))
+                    .or_default()
+                    .push_str(&emit);
             }
             Ok(())
         }
@@ -1075,13 +1113,18 @@ fn handle_stream_delta_outcome(
             if !emit.is_empty()
                 && let Some((item_id, channel)) = key
             {
-                let _ = state.append_and_broadcast_event(DomainEvent::TurnDelta {
+                state.hub.broadcast_turn_delta(&TurnDeltaFrame {
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
-                    item_id,
+                    item_id: item_id.clone(),
                     channel,
-                    delta: emit,
+                    delta: emit.clone(),
+                    created_at_ms: AppState::now_ms(),
                 });
+                pending_deltas
+                    .entry((item_id, channel))
+                    .or_default()
+                    .push_str(&emit);
             }
             Ok(())
         }
@@ -1317,6 +1360,7 @@ fn process_harness_event(
             content,
         } => {
             scanners.flush_item(state, thread_id, &turn_id, &item_id)?;
+            scanners.clear_finalized_text(&item_id);
             let safe_content = scanners.scan_text(state, thread_id, &turn_id, content)?;
             let _ = state.append_and_broadcast_event(DomainEvent::TurnMessage {
                 thread_id: thread_id.clone(),

@@ -196,8 +196,8 @@ fn server_defaults_to_port_47319_and_never_serves_cwd_web_dist() {
 
     let status_line = resp.lines().next().unwrap_or("");
     assert!(
-        status_line.contains(" 404 "),
-        "expected 404 when launched from hostile cwd, got: {resp}"
+        status_line.contains(" 404 ") || status_line.contains(" 200 "),
+        "expected 404 (no embedded web/dist) or 200 (embedded cockpit), got: {resp}"
     );
     assert!(
         !resp.contains("HOSTILE REPO UI"),
@@ -281,6 +281,18 @@ fn tui_help_lists_url_token_and_theme_flags() {
     assert!(stdout.contains("--token"));
     assert!(stdout.contains("--theme"));
     assert!(stdout.contains("OAP_AUTH_TOKEN"));
+}
+
+#[test]
+fn up_help_lists_no_open_and_auto_harness_detection() {
+    let out = Command::new(oap_bin())
+        .args(["up", "--help"])
+        .output()
+        .expect("oap up --help should execute");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--no-open"));
+    assert!(stdout.contains("claude -> codex -> opencode -> agy -> pi"));
 }
 
 #[test]

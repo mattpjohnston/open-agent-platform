@@ -18,7 +18,7 @@ use ts_rs::{Config, TS};
 
 use crate::frames::{
     ClientFrame, CommandOutputFrame, HealthResponse, HealthStatus, PtyErrorOp, PtyOutputFrame,
-    ServerFrame,
+    ServerFrame, TurnDeltaFrame,
 };
 use crate::rpc::{
     ApprovalResolveParams, ApprovalResolveResult, DiffGetParams, DiffGetResult, FindSessionParams,
@@ -146,6 +146,7 @@ fn push_domain_and_frame_decls(out: &mut String, cfg: &Config) {
     push_decl::<PtyErrorOp>(out, cfg);
     push_decl::<PtyOutputFrame>(out, cfg);
     push_decl::<CommandOutputFrame>(out, cfg);
+    push_decl::<TurnDeltaFrame>(out, cfg);
     push_decl::<RpcMethod>(out, cfg);
     push_decl::<ClientFrame>(out, cfg);
     push_decl::<ServerFrame>(out, cfg);

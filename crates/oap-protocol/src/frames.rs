@@ -2,7 +2,7 @@
 
 use oap_domain::{
     ApprovalRequest, CommandOutputStream, EventEnvelope, EventLogId, Project, PtyId, RpcErrorCode,
-    Thread, ThreadId, TurnId, Workspace,
+    Thread, ThreadId, TurnDeltaChannel, TurnId, Workspace,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -95,6 +95,24 @@ pub struct CommandOutputFrame {
     pub stream: CommandOutputStream,
     /// UTF-8 output chunk.
     pub data: String,
+}
+
+/// Ephemeral scoped streaming delta frame (zero SQLite write per token; never increments `seq`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TurnDeltaFrame {
+    /// Owning thread identifier.
+    pub thread_id: ThreadId,
+    /// Owning turn identifier.
+    pub turn_id: TurnId,
+    /// Transcript item identifier.
+    pub item_id: String,
+    /// Output channel (`text` or `reasoning`).
+    pub channel: TurnDeltaChannel,
+    /// Incremental UTF-8 text chunk.
+    pub delta: String,
+    /// Wall-clock emission timestamp in Unix milliseconds.
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
 }
 
 /// Alias matching `PROTOCOL.md` Section 3.1 `SequencedEvent`.
@@ -227,6 +245,8 @@ pub enum ServerFrame {
     },
     /// Ephemeral live command stdout/stderr frame (never persisted to SQLite).
     CommandOutput(CommandOutputFrame),
+    /// Ephemeral scoped live assistant/reasoning delta frame (never persisted per token).
+    TurnDelta(TurnDeltaFrame),
     /// Heartbeat pong echoing client `ts_ms`.
     Pong {
         /// Echoed timestamp in Unix milliseconds.

@@ -1,38 +1,47 @@
-//! Axum HTTP router: `/api/v1/health`, anti-CSWSH & authenticated `/ws`, and static `web/dist`
-//! asset serving with strict CSP, exact MIME types, SPA fallback, and canonical path-traversal
-//! rejection.
+//! Axum HTTP router: `/api/v1/health`, cookie auth (`/api/v1/auth/{status,exchange,logout}`),
+//! anti-CSWSH & authenticated `/ws` (Bearer header or `HttpOnly; SameSite=Strict` cookie — never
+//! `?token=`), and static `web/dist` asset serving (explicit `--web-dist` or embedded assets) with
+//! strict CSP, exact MIME types, SPA fallback, and canonical path-traversal rejection.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::{Query, Request, State, WebSocketUpgrade};
+use axum::extract::{Request, State, WebSocketUpgrade};
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::{StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use oap_protocol::{HealthResponse, HealthStatus, MAX_CLIENT_FRAME_BYTES};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::security::{
-    STRICT_CSP_HEADER, validate_host_header, validate_ws_origin_header, verify_bearer_token,
+    STRICT_CSP_HEADER, format_clear_session_cookie, format_session_cookie, request_is_https,
+    validate_host_header, validate_ws_origin_header, verify_bearer_token, verify_session_cookie,
 };
 use crate::state::AppState;
 use crate::ws::handle_socket;
 
+mod embedded_assets {
+    include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
+}
+
 /// Builds the complete Axum router for `oap-server`, enforcing `Host` validation across all
-/// HTTP endpoints and `Origin` validation on `GET /ws` BEFORE WebSocket upgrade extraction.
+/// HTTP endpoints and `Origin` validation on `GET /ws` and auth cookie mutation endpoints.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let ws_route = Router::new()
+    let origin_guarded = Router::new()
         .route("/ws", get(ws_upgrade_handler))
+        .route("/api/v1/auth/exchange", post(auth_exchange_handler))
+        .route("/api/v1/auth/logout", post(auth_logout_handler))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             ws_origin_guard,
         ));
     Router::new()
         .route("/api/v1/health", get(health_handler))
-        .merge(ws_route)
+        .route("/api/v1/auth/status", get(auth_status_handler))
+        .merge(origin_guarded)
         .fallback(get(static_asset_handler))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -82,25 +91,102 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     (StatusCode::OK, Json(body)).into_response()
 }
 
+#[derive(Debug, Serialize)]
+struct AuthStatusResponse {
+    auth_required: bool,
+    authenticated: bool,
+}
+
 #[derive(Debug, Deserialize)]
-struct WsAuthQuery {
-    #[serde(default)]
-    token: Option<String>,
+struct AuthExchangeRequest {
+    token: String,
+}
+
+fn is_request_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(expected_token) = state.config.normalized_auth_token() else {
+        return true;
+    };
+    if let Some(bearer) = extract_bearer_header(headers)
+        && verify_bearer_token(expected_token, bearer)
+    {
+        return true;
+    }
+    if let Some(cookie_tag) = state.expected_session_cookie_tag()
+        && verify_session_cookie(headers, &cookie_tag)
+    {
+        return true;
+    }
+    false
+}
+
+async fn auth_status_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let auth_required = state.config.normalized_auth_token().is_some();
+    let authenticated = is_request_authenticated(&state, &headers);
+    (
+        StatusCode::OK,
+        Json(AuthStatusResponse {
+            auth_required,
+            authenticated,
+        }),
+    )
+        .into_response()
+}
+
+async fn auth_exchange_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    payload: Result<Json<AuthExchangeRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Some(expected_token) = state.config.normalized_auth_token() else {
+        return (
+            StatusCode::OK,
+            Json(AuthStatusResponse {
+                auth_required: false,
+                authenticated: true,
+            }),
+        )
+            .into_response();
+    };
+    let Ok(Json(req)) = payload else {
+        return (StatusCode::BAD_REQUEST, "invalid auth payload").into_response();
+    };
+    if !verify_bearer_token(expected_token, req.token.trim()) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(tag) = state.expected_session_cookie_tag() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "auth unavailable").into_response();
+    };
+    let cookie = format_session_cookie(&tag, request_is_https(&headers));
+    let mut response = (
+        StatusCode::OK,
+        Json(AuthStatusResponse {
+            auth_required: true,
+            authenticated: true,
+        }),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    response
+}
+
+async fn auth_logout_handler(headers: HeaderMap) -> Response {
+    let cookie = format_clear_session_cookie(request_is_https(&headers));
+    let mut response = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    response
 }
 
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<WsAuthQuery>,
 ) -> Response {
-    if let Some(expected_token) = state.config.normalized_auth_token() {
-        let supplied = extract_bearer_header(&headers).or(query.token.as_deref());
-        let authorized =
-            supplied.is_some_and(|candidate| verify_bearer_token(expected_token, candidate));
-        if !authorized {
-            return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-        }
+    if !is_request_authenticated(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
     ws.max_message_size(MAX_CLIENT_FRAME_BYTES)
@@ -129,47 +215,54 @@ async fn static_asset_handler(State(state): State<Arc<AppState>>, uri: Uri) -> R
         return with_security_headers((StatusCode::BAD_REQUEST, "invalid path").into_response());
     }
 
-    let Some(ref dist_dir) = state.config.web_dist_dir else {
-        return with_security_headers(
-            (StatusCode::NOT_FOUND, "web_dist not configured").into_response(),
-        );
-    };
-    let Ok(canonical_root) = tokio::fs::canonicalize(dist_dir).await else {
-        return with_security_headers(
-            (StatusCode::NOT_FOUND, "web_dist directory unavailable").into_response(),
-        );
-    };
-
     let rel = raw_path.trim_start_matches('/');
-    let requested = if rel.is_empty() {
-        PathBuf::from("index.html")
-    } else {
-        PathBuf::from(rel)
-    };
-
+    let requested_rel = if rel.is_empty() { "index.html" } else { rel };
+    let requested = PathBuf::from(requested_rel);
     if !is_safe_relative_subpath(&requested) {
         return with_security_headers((StatusCode::BAD_REQUEST, "invalid path").into_response());
     }
 
-    let candidate = canonical_root.join(&requested);
-    match resolve_within_root(&canonical_root, &candidate).await {
-        ResolveResult::File(safe_path) => serve_file(&safe_path).await,
-        ResolveResult::EscapedRoot => {
-            with_security_headers((StatusCode::FORBIDDEN, "forbidden path").into_response())
-        }
-        ResolveResult::Missing => {
-            // SPA fallback ONLY for non-asset client routes without a file extension.
-            if should_spa_fallback(rel) {
-                let index_path = canonical_root.join("index.html");
-                if let ResolveResult::File(safe_index) =
-                    resolve_within_root(&canonical_root, &index_path).await
-                {
-                    return serve_file(&safe_index).await;
-                }
+    if let Some(ref dist_dir) = state.config.web_dist_dir {
+        let Ok(canonical_root) = tokio::fs::canonicalize(dist_dir).await else {
+            return with_security_headers(
+                (StatusCode::NOT_FOUND, "web_dist directory unavailable").into_response(),
+            );
+        };
+        let candidate = canonical_root.join(&requested);
+        return match resolve_within_root(&canonical_root, &candidate).await {
+            ResolveResult::File(safe_path) => serve_file(&safe_path).await,
+            ResolveResult::EscapedRoot => {
+                with_security_headers((StatusCode::FORBIDDEN, "forbidden path").into_response())
             }
-            with_security_headers((StatusCode::NOT_FOUND, "not found").into_response())
-        }
+            ResolveResult::Missing => {
+                if should_spa_fallback(rel) {
+                    let index_path = canonical_root.join("index.html");
+                    if let ResolveResult::File(safe_index) =
+                        resolve_within_root(&canonical_root, &index_path).await
+                    {
+                        return serve_file(&safe_index).await;
+                    }
+                }
+                with_security_headers((StatusCode::NOT_FOUND, "not found").into_response())
+            }
+        };
     }
+
+    if let Some(bytes) = lookup_embedded_asset(requested_rel) {
+        return serve_static_bytes(bytes, Path::new(requested_rel));
+    }
+    if should_spa_fallback(rel)
+        && let Some(index_bytes) = lookup_embedded_asset("index.html")
+    {
+        return serve_static_bytes(index_bytes, Path::new("index.html"));
+    }
+    with_security_headers((StatusCode::NOT_FOUND, "web_dist not configured").into_response())
+}
+
+fn lookup_embedded_asset(rel: &str) -> Option<&'static [u8]> {
+    embedded_assets::EMBEDDED_WEB_DIST
+        .iter()
+        .find_map(|(path, bytes)| (*path == rel).then_some(*bytes))
 }
 
 enum ResolveResult {
@@ -195,6 +288,14 @@ async fn serve_file(path: &Path) -> Response {
     let Ok(bytes) = tokio::fs::read(path).await else {
         return with_security_headers((StatusCode::NOT_FOUND, "not found").into_response());
     };
+    serve_bytes(bytes, path)
+}
+
+fn serve_static_bytes(bytes: &'static [u8], path: &Path) -> Response {
+    serve_bytes(bytes.to_vec(), path)
+}
+
+fn serve_bytes(bytes: Vec<u8>, path: &Path) -> Response {
     let mime = mime_for_path(path);
     let mut response = (StatusCode::OK, bytes).into_response();
     if let Ok(ct) = HeaderValue::from_str(mime) {

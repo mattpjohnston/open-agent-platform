@@ -569,7 +569,10 @@ async fn handle_server_text(
                     .is_ok()
             }
         }
-        ServerFrame::Pong { .. } | ServerFrame::PtyOutput(_) | ServerFrame::PtyError { .. } => true,
+        ServerFrame::Pong { .. }
+        | ServerFrame::PtyOutput(_)
+        | ServerFrame::PtyError { .. }
+        | ServerFrame::TurnDelta(_) => true,
     }
 }
 

@@ -24,7 +24,7 @@ use tokio::sync::{Notify, watch};
 use crate::ServerError;
 use crate::config::ServerConfig;
 use crate::hub::BroadcastHub;
-use crate::security::SecretBackstop;
+use crate::security::{SecretBackstop, compute_session_cookie_tag, generate_session_cookie_key};
 
 /// Cached active harness session keyed by `ThreadId`, carrying its [`HarnessKind`], optional
 /// `harness_id`, optional effective `model`, per-session honey-token canary, and active
@@ -78,6 +78,8 @@ pub struct AppState {
     pub active_sessions: Mutex<HashMap<ThreadId, ActiveHarnessEntry>>,
     /// Active/most-recent per-thread honey-token canary used for streaming and `diff.get` scanning.
     pub thread_canaries: Mutex<HashMap<ThreadId, String>>,
+    /// Per-server CSPRNG HMAC key used to sign/verify `HttpOnly` `oap_session` cookies.
+    session_cookie_key: [u8; 32],
     /// Optional per-thread execution priority override (defaults to [`PriorityClass::Craft`]).
     pub thread_priorities: Mutex<HashMap<ThreadId, PriorityClass>>,
     /// Linear-time secret scanner and canary guard.
@@ -148,6 +150,8 @@ impl AppState {
         }));
         let hub = Arc::new(BroadcastHub::new(config.per_client_queue_capacity));
         let (ws_shutdown_tx, _) = watch::channel(false);
+        let session_cookie_key = generate_session_cookie_key()
+            .map_err(|err| ServerError::Store(StoreError::RandomFailure(err.to_string())))?;
 
         Ok(Self {
             config,
@@ -161,6 +165,7 @@ impl AppState {
             harnesses,
             active_sessions: Mutex::new(HashMap::new()),
             thread_canaries: Mutex::new(HashMap::new()),
+            session_cookie_key,
             thread_priorities: Mutex::new(HashMap::new()),
             secret_backstop: SecretBackstop::new(),
             cancel_notify: Arc::new(Notify::new()),
@@ -179,6 +184,13 @@ impl AppState {
             active_ws_tasks: AtomicUsize::new(0),
             ws_drained_notify: Notify::new(),
         })
+    }
+
+    /// Returns the expected `oap_session` cookie HMAC tag when an auth token is configured.
+    pub fn expected_session_cookie_tag(&self) -> Option<String> {
+        self.config
+            .normalized_auth_token()
+            .map(|tok| compute_session_cookie_tag(&self.session_cookie_key, tok))
     }
 
     /// Returns the current wall-clock Unix timestamp in milliseconds.

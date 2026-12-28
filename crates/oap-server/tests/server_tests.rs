@@ -188,19 +188,82 @@ async fn health_endpoint_and_static_csp_mime_and_traversal_rejection() {
         assert!(!body.contains("top-secret"));
     }
 
-    // 4. WebSocket requires token when configured.
+    // 4. WebSocket requires Bearer header or HttpOnly session cookie (NEVER ?token= in URL).
     let unauth = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await;
     assert!(unauth.is_err(), "unauthenticated WS upgrade must fail");
 
-    let (mut ws_q, _) =
+    let query_token_res =
         tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=test-secret-token-123"))
-            .await
-            .unwrap();
+            .await;
+    match query_token_res {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected HTTP 401 for ?token= query auth, got {other:?}"),
+    }
+
+    // Auth status before exchange reports auth_required=true, authenticated=false.
+    let (st_code, _, st_body) = http_get(addr, "/api/v1/auth/status", None).await;
+    assert_eq!(st_code, 200);
+    let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+    assert_eq!(st_json["auth_required"], true);
+    assert_eq!(st_json["authenticated"], false);
+
+    // Exchange token for HttpOnly; SameSite=Strict cookie.
+    let body_json = r#"{"token":"test-secret-token-123"}"#;
+    let mut ex_stream = TcpStream::connect(addr).await.unwrap();
+    let ex_req = format!(
+        "POST /api/v1/auth/exchange HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+        addr.port(),
+        body_json.len()
+    );
+    ex_stream.write_all(ex_req.as_bytes()).await.unwrap();
+    let mut ex_raw = Vec::new();
+    ex_stream.read_to_end(&mut ex_raw).await.unwrap();
+    let ex_text = String::from_utf8_lossy(&ex_raw);
+    let (ex_head, _) = ex_text.split_once("\r\n\r\n").unwrap();
+    assert!(ex_head.starts_with("HTTP/1.1 200"));
+    let set_cookie_line = ex_head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .expect("missing Set-Cookie header");
+    assert!(set_cookie_line.contains("HttpOnly"));
+    assert!(set_cookie_line.contains("SameSite=Strict"));
+    assert!(set_cookie_line.contains("Path=/"));
+    let cookie_pair = set_cookie_line
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // WS upgrade with exchanged cookie succeeds.
+    let mut cookie_req = format!("ws://{addr}/ws").into_client_request().unwrap();
+    cookie_req
+        .headers_mut()
+        .insert("Cookie", cookie_pair.parse().unwrap());
+    let (mut ws_cookie, _) = tokio_tungstenite::connect_async(cookie_req).await.unwrap();
     assert!(matches!(
-        recv_server_frame(&mut ws_q).await,
+        recv_server_frame(&mut ws_cookie).await,
         ServerFrame::Connected { .. }
     ));
 
+    // Logout clears cookie.
+    let mut lo_stream = TcpStream::connect(addr).await.unwrap();
+    let lo_req = format!(
+        "POST /api/v1/auth/logout HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    lo_stream.write_all(lo_req.as_bytes()).await.unwrap();
+    let mut lo_raw = Vec::new();
+    lo_stream.read_to_end(&mut lo_raw).await.unwrap();
+    let lo_text = String::from_utf8_lossy(&lo_raw);
+    assert!(lo_text.contains("Max-Age=0"));
+
+    // Authorization: Bearer header also succeeds.
     let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
     req.headers_mut().insert(
         "Authorization",
@@ -789,9 +852,7 @@ async fn cancel_lane_interrupts_slow_turn_promptly() {
 
     // Wait until turn starts emitting delta, then interrupt immediately via Cancel lane.
     loop {
-        if let ServerFrame::Event(env) = recv_server_frame(&mut ws).await
-            && matches!(env.event, DomainEvent::TurnDelta { .. })
-        {
+        if let ServerFrame::TurnDelta(_) = recv_server_frame(&mut ws).await {
             break;
         }
     }

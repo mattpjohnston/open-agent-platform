@@ -1003,6 +1003,32 @@ stream: CommandOutputStream,
  */
 data: string, };
 
+export type TurnDeltaFrame = { 
+/**
+ * Owning thread identifier.
+ */
+thread_id: ThreadId, 
+/**
+ * Owning turn identifier.
+ */
+turn_id: TurnId, 
+/**
+ * Transcript item identifier.
+ */
+item_id: string, 
+/**
+ * Output channel (`text` or `reasoning`).
+ */
+channel: TurnDeltaChannel, 
+/**
+ * Incremental UTF-8 text chunk.
+ */
+delta: string, 
+/**
+ * Wall-clock emission timestamp in Unix milliseconds.
+ */
+created_at_ms: number, };
+
 export type RpcMethod = "system.health" | "project.register" | "project.list" | "workspace.create" | "thread.create" | "thread.list" | "thread.get" | "thread.send" | "thread.steer" | "thread.queue" | "thread.interrupt" | "thread.set_triage" | "thread.retry_checkpoint" | "thread.fork" | "thread.revert" | "thread.export" | "approval.resolve" | "pty.open" | "pty.close" | "pty.attach" | "pty.list" | "diff.get" | "git.commit" | "git.open_pr" | "session.find" | "session.read" | "guidance.inspect" | "git.restack" | "session.import" | "session.handoff_draft" | "harness.list" | "workspace.trust_status" | "workspace.grant_trust";
 
 export type ClientFrame = { "type": "rpc", 
@@ -1135,7 +1161,7 @@ code: RpcErrorCode,
 /**
  * Human-readable, value-free error summary.
  */
-message: string, } | { "type": "command_output" } & CommandOutputFrame | { "type": "pong", 
+message: string, } | { "type": "command_output" } & CommandOutputFrame | { "type": "turn_delta" } & TurnDeltaFrame | { "type": "pong", 
 /**
  * Echoed timestamp in Unix milliseconds.
  */

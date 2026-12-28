@@ -753,3 +753,421 @@ async fn provider_lane_does_not_head_of_line_block_across_threads() {
 
     srv.shutdown().await;
 }
+
+#[derive(Debug)]
+struct DeltaStreamHarness {
+    partial_only_thread: Arc<Mutex<Option<ThreadId>>>,
+}
+
+struct DeltaStreamSession {
+    partial_only: bool,
+    interaction_mode: InteractionMode,
+    tx: broadcast::Sender<HarnessEvent>,
+}
+
+impl std::fmt::Debug for DeltaStreamSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeltaStreamSession").finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Harness for DeltaStreamHarness {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Mock
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        HarnessKind::Mock.capabilities()
+    }
+
+    async fn detect(&self) -> HarnessProbe {
+        HarnessProbe {
+            kind: HarnessKind::Mock,
+            binary_name: "mock".to_owned(),
+            available: true,
+            binary_path: None,
+            version: None,
+            capabilities: self.capabilities(),
+        }
+    }
+
+    async fn start(
+        &self,
+        cfg: HarnessSessionConfig,
+    ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+        let partial_only = self
+            .partial_only_thread
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| t == &cfg.thread_id);
+        let (tx, _) = broadcast::channel(64);
+        Ok(Box::new(DeltaStreamSession {
+            partial_only,
+            interaction_mode: cfg.interaction_mode,
+            tx,
+        }))
+    }
+}
+
+#[async_trait]
+impl HarnessSession for DeltaStreamSession {
+    fn native_session_id(&self) -> Option<String> {
+        None
+    }
+
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    fn interaction_mode(&self) -> InteractionMode {
+        self.interaction_mode
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
+    async fn send_turn(&self, req: TurnRequest) -> Result<(), HarnessError> {
+        let item_id = format!("itm_{}", req.turn_id);
+        for chunk in ["tok1 ", "tok2 ", "tok3"] {
+            let _ = self.tx.send(HarnessEvent::AssistantDelta {
+                turn_id: req.turn_id.clone(),
+                item_id: item_id.clone(),
+                channel: oap_domain::TurnDeltaChannel::Text,
+                delta: chunk.to_owned(),
+            });
+        }
+        if !self.partial_only {
+            let _ = self.tx.send(HarnessEvent::AssistantMessage {
+                turn_id: req.turn_id.clone(),
+                item_id,
+                content: "tok1 tok2 tok3".to_owned(),
+            });
+        }
+        let _ = self.tx.send(HarnessEvent::TurnCompleted {
+            turn_id: req.turn_id,
+            status: if self.partial_only {
+                TurnCompletionStatus::Interrupted
+            } else {
+                TurnCompletionStatus::Succeeded
+            },
+            summary: None,
+            error_code: None,
+            quiet: false,
+            duration_ms: 5,
+        });
+        Ok(())
+    }
+
+    async fn steer(&self, _prompt: String) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
+    async fn interrupt(
+        &self,
+        _expected_turn_id: &TurnId,
+        _reason: Option<String>,
+    ) -> Result<bool, HarnessError> {
+        Ok(true)
+    }
+
+    async fn resolve_approval(
+        &self,
+        _approval_id: ApprovalId,
+        _decision: ApprovalDecision,
+        _feedback: Option<String>,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
+    fn events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.tx.subscribe()
+    }
+
+    async fn close(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn ephemeral_turn_deltas_are_thread_scoped_and_flush_unfinalized_on_interrupt() {
+    let dir = TempDir::new().unwrap();
+    let partial_only_thread = Arc::new(Mutex::new(None));
+    let mut reg = HarnessRegistry::default();
+    reg.register(Arc::new(DeltaStreamHarness {
+        partial_only_thread: Arc::clone(&partial_only_thread),
+    }));
+
+    let srv = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(reg),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let (mut ws_a, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws_a, "ws_a connected").await;
+    let (mut ws_b, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap();
+    let _ = recv_frame(&mut ws_b, "ws_b connected").await;
+
+    let reg_res: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut ws_a,
+            "reg",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_td_reg").unwrap(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+                default_trust_mode: None,
+                default_harness: Some(HarnessKind::Mock),
+                harness_id: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let ws_id = reg_res.default_workspace.id;
+
+    let t_final: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws_a,
+            "tf",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_td_tf").unwrap(),
+                workspace_id: ws_id.clone(),
+                title: Some("Finalized".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let t_part: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws_a,
+            "tp",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_td_tp").unwrap(),
+                workspace_id: ws_id,
+                title: Some("Partial".to_owned()),
+                harness: Some(HarnessKind::Mock),
+                harness_id: None,
+                model: None,
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    *partial_only_thread.lock().unwrap() = Some(t_part.thread.id.clone());
+
+    // Subscribe ws_a strictly to t_final and ws_b strictly to t_part.
+    ws_a.send(Message::Text(
+        serde_json::to_string(&ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: Some(t_final.thread.id.clone()),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_frame(&mut ws_a, "ws_a snap").await;
+
+    ws_b.send(Message::Text(
+        serde_json::to_string(&ClientFrame::Subscribe {
+            last_seq: None,
+            event_log_id: None,
+            thread_id: Some(t_part.thread.id.clone()),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_frame(&mut ws_b, "ws_b snap").await;
+
+    // Trigger t_final turn (emits 3 deltas + AssistantMessage).
+    let _ = rpc_call(
+        &mut ws_a,
+        "send_final",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_td_s1").unwrap(),
+            thread_id: t_final.thread.id.clone(),
+            prompt: "final".to_owned(),
+            delivery_mode: None,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // ws_a receives live TurnDelta frames for t_final, while ws_b receives zero TurnDelta frames for t_final.
+    let mut final_deltas = String::new();
+    let mut last_seq = 0u64;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match recv_frame(&mut ws_a, "ws_a stream").await {
+                ServerFrame::TurnDelta(td) => {
+                    assert_eq!(td.thread_id, t_final.thread.id);
+                    final_deltas.push_str(&td.delta);
+                }
+                ServerFrame::Event(env) => {
+                    if last_seq > 0 {
+                        assert_eq!(env.seq, last_seq + 1, "event seq must stay contiguous");
+                    }
+                    last_seq = env.seq;
+                    if matches!(env.event, DomainEvent::CheckpointCaptured { .. }) {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(final_deltas, "tok1 tok2 tok3");
+
+    // Durable log for t_final contains ZERO TurnDelta rows (ephemeral live deltas + AssistantMessage only).
+    let tf_get: ThreadGetResult = serde_json::from_value(
+        rpc_call(
+            &mut ws_a,
+            "tf_get",
+            RpcMethod::ThreadGet,
+            serde_json::to_value(ThreadGetParams {
+                thread_id: t_final.thread.id.clone(),
+                after_seq: None,
+                before_seq: None,
+                tail: Some(true),
+                limit: Some(50),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !tf_get
+            .events
+            .iter()
+            .any(|e| matches!(e.event, DomainEvent::TurnDelta { .. })),
+        "finalized turn must not persist per-token TurnDelta rows"
+    );
+
+    // Trigger t_part turn (emits 3 deltas, NO AssistantMessage, interrupts).
+    let _ = rpc_call(
+        &mut ws_b,
+        "send_part",
+        RpcMethod::ThreadSend,
+        serde_json::to_value(ThreadSendParams {
+            command_id: CommandId::new("cmd_td_s2").unwrap(),
+            thread_id: t_part.thread.id.clone(),
+            prompt: "partial".to_owned(),
+            delivery_mode: None,
+            interaction_mode: None,
+            harness: None,
+            harness_id: None,
+            model: None,
+            review_comment_ids: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // ws_b must NOT have received any TurnDelta belonging to t_final; waits for t_part completion.
+    let mut part_live_deltas = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match recv_frame(&mut ws_b, "ws_b stream").await {
+                ServerFrame::TurnDelta(td) => {
+                    assert_eq!(
+                        td.thread_id, t_part.thread.id,
+                        "client subscribed to t_part received cross-thread delta"
+                    );
+                    part_live_deltas.push_str(&td.delta);
+                }
+                ServerFrame::Event(env) => {
+                    if matches!(
+                        env.event,
+                        DomainEvent::TurnCompleted { ref thread_id, .. }
+                            if thread_id == &t_part.thread.id
+                    ) {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(part_live_deltas, "tok1 tok2 tok3");
+
+    // Durable log for t_part contains EXACTLY ONE coalesced TurnDelta flush preserving partial text!
+    let tp_get: ThreadGetResult = serde_json::from_value(
+        rpc_call(
+            &mut ws_b,
+            "tp_get",
+            RpcMethod::ThreadGet,
+            serde_json::to_value(ThreadGetParams {
+                thread_id: t_part.thread.id,
+                after_seq: None,
+                before_seq: None,
+                tail: Some(true),
+                limit: Some(50),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let durable_deltas: Vec<&str> = tp_get
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            DomainEvent::TurnDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(durable_deltas, vec!["tok1 tok2 tok3"]);
+
+    srv.shutdown().await;
+}

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use oap_domain::{EventEnvelope, PtyId, RpcErrorCode, ThreadId};
-use oap_protocol::{CommandOutputFrame, PtyErrorOp, PtyOutputFrame, ServerFrame};
+use oap_protocol::{CommandOutputFrame, PtyErrorOp, PtyOutputFrame, ServerFrame, TurnDeltaFrame};
 use tokio::sync::{mpsc, oneshot};
 
 /// Default bounded per-client outbound frame queue capacity (`PROTOCOL.md` Section 7.2).
@@ -186,6 +186,20 @@ impl BroadcastHub {
         self.fan_out(
             |entry| entry.subscribed_threads.contains(tid) || entry.subscribed_global,
             || ServerFrame::CommandOutput(frame.clone()),
+        )
+    }
+
+    /// Encodes an ephemeral [`TurnDeltaFrame`] **once** into `Arc<str>` and routes strictly to
+    /// clients subscribed to `frame.thread_id` (or global subscribers that have set no thread
+    /// filter), preventing cross-thread delta spam.
+    pub fn broadcast_turn_delta(&self, frame: &TurnDeltaFrame) -> usize {
+        let tid = &frame.thread_id;
+        self.fan_out(
+            |entry| {
+                entry.subscribed_threads.contains(tid)
+                    || (entry.subscribed_global && entry.subscribed_threads.is_empty())
+            },
+            || ServerFrame::TurnDelta(frame.clone()),
         )
     }
 

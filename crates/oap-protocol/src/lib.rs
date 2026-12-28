@@ -11,7 +11,8 @@ pub use export::{
 pub use frames::{
     ClientFrame, CommandOutputFrame, DEFAULT_REPLAY_WINDOW_MAX_GAP, HealthResponse, HealthStatus,
     MAX_CLIENT_FRAME_BYTES, PTY_DIM_MAX, PTY_DIM_MIN, PtyErrorOp, PtyOutputFrame, SequencedEvent,
-    ServerFrame, WS_CLOSE_SLOW_CONSUMER, WS_CLOSE_SLOW_CONSUMER_REASON, validate_pty_dimensions,
+    ServerFrame, TurnDeltaFrame, WS_CLOSE_SLOW_CONSUMER, WS_CLOSE_SLOW_CONSUMER_REASON,
+    validate_pty_dimensions,
 };
 pub use oap_domain::{
     ActivityVerbosity, ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ApprovalStatus,

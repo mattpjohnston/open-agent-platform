@@ -1515,9 +1515,9 @@ async fn astra_3_12_13_15_start_ref_fail_closed_worktree_missing_git_and_retry_c
     let retry_turn = thr_retry.turn_id.unwrap();
 
     // Wait for TurnDelta (turn is running, start_ref persisted), then edit a file and delete `.git`.
-    for _ in 0..30 {
-        if let ServerFrame::Event(env) = recv_frame(&mut ws).await
-            && matches!(env.event, DomainEvent::TurnDelta { ref turn_id, .. } if turn_id == &retry_turn)
+    for _ in 0..40 {
+        if let ServerFrame::TurnDelta(td) = recv_frame(&mut ws).await
+            && td.turn_id == retry_turn
         {
             break;
         }
@@ -1721,9 +1721,9 @@ async fn astra_9_16_17_opus_m1_claude_interrupt_eviction_mode_switch_and_steer_r
     .unwrap();
     let turn1 = thr.turn_id.unwrap();
 
-    for _ in 0..30 {
-        if let ServerFrame::Event(env) = recv_frame(&mut ws).await
-            && matches!(env.event, DomainEvent::TurnDelta { ref turn_id, .. } if turn_id == &turn1)
+    for _ in 0..40 {
+        if let ServerFrame::TurnDelta(td) = recv_frame(&mut ws).await
+            && td.turn_id == turn1
         {
             break;
         }

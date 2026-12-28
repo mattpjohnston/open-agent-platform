@@ -28,11 +28,11 @@ use oap_protocol::{
     ThreadRetryCheckpointParams, ThreadRetryCheckpointResult, ThreadRevertParams,
     ThreadRevertResult, ThreadSection, ThreadSendDisposition, ThreadSendParams, ThreadSendResult,
     ThreadSetTriageParams, ThreadSetTriageResult, ThreadStatus, ThreadSteerParams,
-    ThreadSteerResult, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel, TurnId,
-    Workspace, WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceGrantTrustParams,
-    WorkspaceGrantTrustResult, WorkspaceId, WorkspaceKind, WorkspaceTrustStatusParams,
-    WorkspaceTrustStatusResult, export_typescript, render_typescript_bundle,
-    validate_pty_dimensions,
+    ThreadSteerResult, ToolStatus, TrustMode, TurnCompletionStatus, TurnDeltaChannel,
+    TurnDeltaFrame, TurnId, Workspace, WorkspaceCreateParams, WorkspaceCreateResult,
+    WorkspaceGrantTrustParams, WorkspaceGrantTrustResult, WorkspaceId, WorkspaceKind,
+    WorkspaceTrustStatusParams, WorkspaceTrustStatusResult, export_typescript,
+    render_typescript_bundle, validate_pty_dimensions,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -800,6 +800,17 @@ fn all_24_rpc_methods_and_payloads_round_trip_cleanly() {
         }
     );
     assert_rt!(
+        TurnDeltaFrame,
+        TurnDeltaFrame {
+            thread_id: thr_id.clone(),
+            turn_id: trn_id.clone(),
+            item_id: "item_1".to_owned(),
+            channel: TurnDeltaChannel::Text,
+            delta: "hello".to_owned(),
+            created_at_ms: 1_500,
+        }
+    );
+    assert_rt!(
         ThreadSendParams,
         ThreadSendParams {
             command_id: cmd_id.clone(),
@@ -1190,6 +1201,8 @@ fn typescript_bundle_uses_number_not_bigint_and_detects_drift() {
         "\"thread.export\"",
         "\"pty_error\"",
         "export type PtyErrorOp =",
+        "export type TurnDeltaFrame =",
+        "\"turn_delta\"",
         "operation: PtyErrorOp",
         "interaction_mode?: InteractionMode",
         "expected_diff_sha256?: string",

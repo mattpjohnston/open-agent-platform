@@ -343,19 +343,28 @@ async fn opus_5_concurrent_item_pem_streams_keep_independent_scanner_state() {
     let mut item_b_deltas = String::new();
     let mut all_events = String::new();
     let mut done = false;
-    for _ in 0..50 {
-        if let ServerFrame::Event(env) = recv_frame(&mut ws).await {
-            all_events.push_str(&serde_json::to_string(&env.event).unwrap());
-            match &env.event {
-                DomainEvent::TurnDelta { item_id, delta, .. } if item_id == "item_b" => {
-                    item_b_deltas.push_str(delta);
+    for _ in 0..80 {
+        match recv_frame(&mut ws).await {
+            ServerFrame::TurnDelta(td) => {
+                all_events.push_str(&td.delta);
+                if td.item_id == "item_b" {
+                    item_b_deltas.push_str(&td.delta);
                 }
-                DomainEvent::CheckpointCaptured { turn_id, .. } if *turn_id == tid => {
-                    done = true;
-                    break;
-                }
-                _ => {}
             }
+            ServerFrame::Event(env) => {
+                all_events.push_str(&serde_json::to_string(&env.event).unwrap());
+                match &env.event {
+                    DomainEvent::TurnDelta { item_id, delta, .. } if item_id == "item_b" => {
+                        item_b_deltas.push_str(delta);
+                    }
+                    DomainEvent::CheckpointCaptured { turn_id, .. } if *turn_id == tid => {
+                        done = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
     assert!(done);
@@ -1231,9 +1240,9 @@ async fn astra_m3_non_steering_acp_session_surfaces_explicit_notice_without_call
     let turn_id = thr.turn_id.unwrap();
 
     // Wait for turn to be active on session.
-    for _ in 0..30 {
-        if let ServerFrame::Event(env) = recv_frame(&mut ws).await
-            && matches!(env.event, DomainEvent::TurnDelta { ref turn_id, .. } if turn_id == &thr.thread.latest_turn_id.clone().unwrap())
+    for _ in 0..40 {
+        if let ServerFrame::TurnDelta(td) = recv_frame(&mut ws).await
+            && td.turn_id == thr.thread.latest_turn_id.clone().unwrap()
         {
             break;
         }

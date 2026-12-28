@@ -1422,8 +1422,8 @@ async fn h6_m1_m2_l1_checkpoint_failed_queued_auto_start_turn_diff_and_review_co
 
     // Wait until the turn begins streaming (after `start_ref` was captured), then corrupt `.git/HEAD`.
     for _ in 0..40 {
-        if let ServerFrame::Event(env) = recv_frame(&mut ws).await
-            && matches!(env.event, DomainEvent::TurnDelta { ref turn_id, .. } if turn_id == &broken_turn_id)
+        if let ServerFrame::TurnDelta(td) = recv_frame(&mut ws).await
+            && td.turn_id == broken_turn_id
         {
             break;
         }

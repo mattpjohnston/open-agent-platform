@@ -257,9 +257,12 @@ struct UpArgs {
     /// Optional bearer auth token (required for non-loopback binds).
     #[arg(long, env = "OAP_AUTH_TOKEN")]
     token: Option<String>,
-    /// Default harness backend.
-    #[arg(long, value_enum, default_value_t = HarnessArg::Mock)]
-    harness: HarnessArg,
+    /// Default harness backend (when omitted, auto-selects first installed CLI: claude -> codex -> opencode -> agy -> pi, falling back to mock with a warning).
+    #[arg(long, value_enum)]
+    harness: Option<HarnessArg>,
+    /// Do not automatically open the cockpit URL in a browser on interactive startup.
+    #[arg(long)]
+    no_open: bool,
 }
 
 #[derive(Debug, Args)]
@@ -468,12 +471,20 @@ async fn run_up(args: UpArgs) -> Result<(), String> {
     let db_path = args.db.or_else(default_db_path);
     let web_dist = args.web_dist.or_else(detect_default_web_dist);
 
+    let (default_harness, default_harness_id, fell_back_to_mock) =
+        resolve_default_up_harness(args.harness);
+    if fell_back_to_mock {
+        eprintln!(
+            "warning: no installed agent CLI found (checked claude, codex, opencode, agy, pi); falling back to mock harness"
+        );
+    }
+
     let config = ServerConfig {
         listen_addr: args.listen,
         db_path,
         web_dist_dir: web_dist,
         auth_token: args.token,
-        default_harness: args.harness.into(),
+        default_harness,
         ..ServerConfig::default()
     };
 
@@ -482,7 +493,12 @@ async fn run_up(args: UpArgs) -> Result<(), String> {
         .map_err(|err| err.to_string())?;
 
     // Auto-register the launched folder + default local_dir workspace idempotently.
-    register_startup_project(&running.state(), &canonical_project, args.harness.into())?;
+    register_startup_project(
+        &running.state(),
+        &canonical_project,
+        default_harness,
+        default_harness_id.clone(),
+    )?;
 
     let addr = running.local_addr();
     let display_host = if addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) {
@@ -490,16 +506,95 @@ async fn run_up(args: UpArgs) -> Result<(), String> {
     } else {
         addr.ip().to_string()
     };
+    let cockpit_url = format!("http://{display_host}:{}", addr.port());
+    println!("OAP v2 cockpit listening on {cockpit_url}");
+    if !addr.ip().is_loopback()
+        && let Some(ts_ip) = detect_tailscale_ipv4()
+    {
+        println!("Tailscale hint: http://{ts_ip}:{}", addr.port());
+    }
     println!(
-        "OAP v2 cockpit listening on http://{display_host}:{}",
-        addr.port()
+        "Harness: {}",
+        default_harness_id.as_deref().unwrap_or("mock")
     );
     println!("Project: {}", canonical_project.display());
     println!("Press Ctrl+C to stop.");
 
+    let ci_set = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    if !args.no_open && !ci_set {
+        try_open_browser(&cockpit_url);
+    }
+
     wait_for_shutdown_signal().await;
     running.shutdown().await;
     Ok(())
+}
+
+fn resolve_default_up_harness(explicit: Option<HarnessArg>) -> (HarnessKind, Option<String>, bool) {
+    if let Some(arg) = explicit {
+        let kind: HarnessKind = arg.into();
+        let id = match arg {
+            HarnessArg::Claude => Some("claude".to_owned()),
+            HarnessArg::Codex => Some("codex".to_owned()),
+            HarnessArg::Pi => Some("pi".to_owned()),
+            HarnessArg::Mock => Some("mock".to_owned()),
+            HarnessArg::Acp => None,
+        };
+        return (kind, id, false);
+    }
+    for (binary, kind) in [
+        ("claude", HarnessKind::Claude),
+        ("codex", HarnessKind::Codex),
+        ("opencode", HarnessKind::Acp),
+        ("agy", HarnessKind::Acp),
+        ("pi", HarnessKind::Pi),
+    ] {
+        if find_in_path(binary).is_some() {
+            return (kind, Some(binary.to_owned()), false);
+        }
+    }
+    (HarnessKind::Mock, Some("mock".to_owned()), true)
+}
+
+fn detect_tailscale_ipv4() -> Option<String> {
+    let ts_bin = find_in_path("tailscale")?;
+    let out = Command::new(ts_bin)
+        .args(["ip", "-4"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn try_open_browser(url: &str) {
+    use std::process::Stdio;
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 async fn run_server(args: ServerArgs) -> Result<(), String> {
@@ -775,6 +870,7 @@ fn register_startup_project(
     state: &std::sync::Arc<oap_server::AppState>,
     root_path: &Path,
     default_harness: HarnessKind,
+    harness_id: Option<String>,
 ) -> Result<(), String> {
     let raw_cid = generate_prefixed_id("cmd_up").map_err(|err| err.to_string())?;
     let command_id = CommandId::new(raw_cid).map_err(|err| err.to_string())?;
@@ -795,7 +891,7 @@ fn register_startup_project(
                 name: None,
                 default_trust_mode: None,
                 default_harness: Some(default_harness),
-                harness_id: None,
+                harness_id,
             },
             hash,
             |receipt| Ok(serde_json::to_string(receipt)?),
