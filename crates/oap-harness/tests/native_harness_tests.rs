@@ -1048,6 +1048,15 @@ async fn rejected_transcript_edits_roll_back_once() {
     let rejected = [
         respond(400, "", &error(invalid, "input[0]: bad item").to_string()),
         respond(
+            400,
+            "",
+            &error(
+                invalid,
+                "messages.1.content.0: tool_result is not supported in assistant messages",
+            )
+            .to_string(),
+        ),
+        respond(
             422,
             "",
             &error("unprocessable", "input[3].content: missing field").to_string(),
@@ -1676,6 +1685,12 @@ fn fuzzy_trailing_whitespace_edit_preserves_context_without_duplicating() {
 
     let trailing_sp = apply_edits("a  \nb\n", &[swap("a\t", "b")]).unwrap();
     assert_eq!(trailing_sp.content, "b\nb\n");
+
+    let zero_width_ws = apply_edits("a  \n  ", &[swap("a\n  ", "a\nb")]).unwrap();
+    assert_eq!(zero_width_ws.content, "a  \nb");
+
+    let zero_width_nl = apply_edits("a  \n  \nb\n", &[swap("a\n  ", "a\nb")]).unwrap();
+    assert_eq!(zero_width_nl.content, "a  \nb\nb\n");
 }
 
 #[cfg(unix)]
@@ -1855,4 +1870,31 @@ async fn openai_response_failed_usage_is_included_in_completion_total() {
     assert_eq!(completion.turn.text, "ok");
     assert_eq!(completion.usage.input, 240);
     assert_eq!(completion.usage.output, 17);
+}
+
+#[tokio::test]
+async fn gemini_null_usage_metadata_on_error_frame_preserves_prior_usage() {
+    let failing = sse(&[
+        json!({
+            "candidates": [{ "content": { "parts": [{ "text": "part" }] } }],
+            "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 4 }
+        }),
+        json!({
+            "error": { "status": "UNAVAILABLE", "message": "transient" },
+            "usageMetadata": null
+        }),
+    ]);
+    let ok = sse(&[json!({
+        "candidates": [{ "content": { "parts": [{ "text": "ok" }] }, "finishReason": "STOP" }],
+        "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 6 }
+    })]);
+    let stub = Stub::scripted(vec![failing, ok]).await;
+    let client =
+        NativeClient::new(config(ProviderKind::Gemini, &stub.url, "gemini-4-pro")).unwrap();
+    let completion = run(&client, &mut conversation("retry gemini"))
+        .await
+        .unwrap();
+    assert_eq!(completion.turn.text, "ok");
+    assert_eq!(completion.usage.input, 100);
+    assert_eq!(completion.usage.output, 10);
 }

@@ -17,7 +17,8 @@ pub use git::{
     validate_ref_name, validate_relative_path, validate_remote_name, verify_worktree_backlink,
 };
 pub use restack::{
-    RestackGroup, RestackOptions, RestackResult, restack_commits, verify_restack_tree_equal,
+    RestackGroup, RestackOptions, RestackResult, append_git_trailers, restack_commits,
+    verify_restack_tree_equal,
 };
 pub use runtime::{
     GitWorktreeRuntime, LocalDirRuntime, WorkspaceHandle, WorkspaceRuntime, WorkspaceSpec,

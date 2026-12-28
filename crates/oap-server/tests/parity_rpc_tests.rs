@@ -1165,7 +1165,7 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
         RpcMethod::GitCommit,
         serde_json::to_value(GitCommitParams {
             command_id: CommandId::new("cmd_tr_on_c")?,
-            workspace_id: proj_on.default_workspace.id,
+            workspace_id: proj_on.default_workspace.id.clone(),
             thread_id: Some(thr_on.thread.id.clone()),
             message: "feat: add alpha".to_owned(),
             stage_all: Some(true),
@@ -1194,6 +1194,40 @@ async fn git_commit_appends_session_trailer_and_rejects_manual_insertion_when_di
         trailers_text.contains(&expected_trailer),
         "trailers={trailers_text:?}"
     );
+    std::fs::write(repo_on.path().join("a2.txt"), "alpha2\n")?;
+    dispatch_rpc(
+        &st_on,
+        4,
+        RpcMethod::GitCommit,
+        serde_json::to_value(GitCommitParams {
+            command_id: CommandId::new("cmd_tr_on_mixed")?,
+            workspace_id: proj_on.default_workspace.id,
+            thread_id: Some(thr_on.thread.id.clone()),
+            message: "feat: mixed\n\nSigned-off-by: Alice <alice@example.com>\nFixes:#123"
+                .to_owned(),
+            stage_all: Some(true),
+            paths: None,
+            expected_diff_sha256: None,
+            push: Some(false),
+        })?,
+    )
+    .await
+    .map_err(|e| e.message)?;
+    let mixed_trailers = std::process::Command::new("git")
+        .current_dir(repo_on.path())
+        .args(["log", "-1", "--format=%(trailers)"])
+        .output()?;
+    let mixed_trailers_text = String::from_utf8_lossy(&mixed_trailers.stdout);
+    for expected in [
+        "Signed-off-by: Alice <alice@example.com>",
+        "Fixes: #123",
+        expected_trailer.as_str(),
+    ] {
+        assert!(
+            mixed_trailers_text.contains(expected),
+            "missing {expected:?} in trailers={mixed_trailers_text:?}"
+        );
+    }
     srv_on.shutdown().await;
 
     let repo_off = init_temp_repo();

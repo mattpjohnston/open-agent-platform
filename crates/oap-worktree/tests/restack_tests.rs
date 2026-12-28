@@ -518,12 +518,23 @@ fn restack_preserves_author_identity_and_adds_coauthors_for_mixed_groups()
 #[test]
 fn restack_appends_coauthors_as_real_git_trailers_for_conventional_and_prose_messages()
 -> Result<(), Box<dyn std::error::Error>> {
-    for (msg, expected_subject) in [
-        ("fix(v2): squash a and b", "fix(v2): squash a and b"),
-        ("squash\n\nNote: see ticket\nmore prose", "squash"),
+    for (msg, expected_subject, expected_extra) in [
+        ("fix(v2): squash a and b", "fix(v2): squash a and b", None),
+        ("squash\n\nNote: see ticket\nmore prose", "squash", None),
         (
             "fix(v2): with trailer\n\nSigned-off-by: Alice <alice@example.com>",
             "fix(v2): with trailer",
+            Some("Signed-off-by: Alice <alice@example.com>"),
+        ),
+        (
+            "fix(v2): mixed trailers\n\nSigned-off-by: Alice <alice@example.com>\nFixes:#123",
+            "fix(v2): mixed trailers",
+            Some("Signed-off-by: Alice <alice@example.com>"),
+        ),
+        (
+            "fix(v2): cherry\n\nSigned-off-by: Alice <alice@example.com>\n(cherry picked from commit deadbeef)",
+            "fix(v2): cherry",
+            Some("Signed-off-by: Alice <alice@example.com>"),
         ),
     ] {
         let repo = tempfile::tempdir()?;
@@ -566,6 +577,12 @@ fn restack_appends_coauthors_as_real_git_trailers_for_conventional_and_prose_mes
             trailers.contains("Co-authored-by: Bob <bob@example.com>"),
             "msg={msg:?} trailers={trailers:?}"
         );
+        if let Some(extra) = expected_extra {
+            assert!(
+                trailers.contains(extra),
+                "msg={msg:?} missing {extra:?} in trailers={trailers:?}"
+            );
+        }
     }
     Ok(())
 }

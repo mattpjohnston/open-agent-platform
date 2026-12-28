@@ -320,7 +320,12 @@ fn locate(
     let tail_bytes: usize = old_needle_lens[old_lines.len() - tail..].iter().sum();
     let changed_start = start + head_bytes;
     let changed_end = end - tail_bytes;
-    let start_offset = view.offsets[changed_start];
+    let start_offset =
+        if changed_start > start && view.text.as_bytes().get(changed_start - 1) == Some(&b'\n') {
+            view.end_offsets[changed_start - 1]
+        } else {
+            view.offsets[changed_start]
+        };
     let advance_hws = |mut pos: usize| {
         let bytes = original.as_bytes();
         while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
@@ -329,7 +334,11 @@ fn locate(
         pos
     };
     let end_offset = if changed_end <= changed_start {
-        start_offset
+        if tail == 0 && trimmed_tail {
+            advance_hws(start_offset)
+        } else {
+            start_offset
+        }
     } else {
         let raw_end = view.end_offsets[changed_end - 1];
         if tail == 0 && trimmed_tail {

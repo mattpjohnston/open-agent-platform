@@ -304,7 +304,7 @@ fn build_restack_commits(
 
         let authors = collect_group_authors(repo_root, &group.commits)?;
         let primary_author = authors.first();
-        let message = append_coauthors(&group.message, &authors);
+        let message = append_coauthors(repo_root, &group.message, &authors)?;
         let group_commit = commit_tree_with_message(
             repo_root,
             &final_tree,
@@ -389,9 +389,46 @@ fn collect_group_authors(
     Ok(authors)
 }
 
-fn append_coauthors(message: &str, authors: &[CommitAuthor]) -> String {
+/// Appends Git commit trailers using `git interpret-trailers --if-exists addIfDifferent`.
+///
+/// Uses Git's own parser so conventional-commit subjects, multi-paragraph prose, and mixed
+/// trailer blocks (e.g. `Signed-off-by:` followed by `Fixes:#123` or cherry-pick notices) are
+/// preserved verbatim.
+pub fn append_git_trailers(
+    repo_root: &Path,
+    message: &str,
+    trailers: &[String],
+) -> Result<String, WorktreeError> {
+    if trailers.is_empty() {
+        return Ok(message.to_owned());
+    }
+    let mut cmd = git_cmd(repo_root)?;
+    cmd.args(["interpret-trailers", "--if-exists", "addIfDifferent"]);
+    for trailer in trailers {
+        cmd.args(["--trailer", trailer]);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(message.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(git_failed("interpret-trailers", &out.stderr));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn append_coauthors(
+    repo_root: &Path,
+    message: &str,
+    authors: &[CommitAuthor],
+) -> Result<String, WorktreeError> {
     let Some(primary) = authors.first() else {
-        return message.to_owned();
+        return Ok(message.to_owned());
     };
     let mut seen: HashSet<(String, String)> = HashSet::new();
     seen.insert((primary.name.clone(), primary.email.clone()));
@@ -409,61 +446,7 @@ fn append_coauthors(message: &str, authors: &[CommitAuthor]) -> String {
             trailers.push(trailer);
         }
     }
-    if trailers.is_empty() {
-        return message.to_owned();
-    }
-    let mut out = message.trim_end_matches(['\r', '\n']).to_owned();
-    out.push_str(if has_git_trailer_block(&out) {
-        "\n"
-    } else {
-        "\n\n"
-    });
-    out.push_str(&trailers.join("\n"));
-    out.push('\n');
-    out
-}
-
-fn has_git_trailer_block(message: &str) -> bool {
-    let normalized = message.replace("\r\n", "\n");
-    let mut paragraphs = Vec::new();
-    let mut current = Vec::new();
-    for line in normalized.split('\n') {
-        if line.trim().is_empty() {
-            if !current.is_empty() {
-                paragraphs.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(line);
-        }
-    }
-    if !current.is_empty() {
-        paragraphs.push(current);
-    }
-    if paragraphs.len() < 2 {
-        return false;
-    }
-    let Some(last) = paragraphs.last() else {
-        return false;
-    };
-    let Some((first, rest)) = last.split_first() else {
-        return false;
-    };
-    is_git_trailer_line(first)
-        && rest
-            .iter()
-            .all(|line| is_git_trailer_line(line) || line.starts_with([' ', '\t']))
-}
-
-fn is_git_trailer_line(line: &str) -> bool {
-    let Some((token, value)) = line.split_once(':') else {
-        return false;
-    };
-    !token.is_empty()
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && value.starts_with([' ', '\t'])
-        && !value.trim().is_empty()
+    append_git_trailers(repo_root, message, &trailers)
 }
 
 fn commit_tree_with_message(

@@ -415,8 +415,6 @@ impl ErrorInfo {
             "unknown parameter",
             "unknown model",
             "model not found",
-            "does not support",
-            "not supported",
             "invalid model",
         ]) {
             return false;

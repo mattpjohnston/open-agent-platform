@@ -2255,49 +2255,6 @@ async fn scan_open_pr_for_canaries(
     }
 }
 
-fn has_git_trailer_block(message: &str) -> bool {
-    let normalized = message.replace("\r\n", "\n");
-    let mut paragraphs = Vec::new();
-    let mut current = Vec::new();
-    for line in normalized.split('\n') {
-        if line.trim().is_empty() {
-            if !current.is_empty() {
-                paragraphs.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(line);
-        }
-    }
-    if !current.is_empty() {
-        paragraphs.push(current);
-    }
-    if paragraphs.len() < 2 {
-        return false;
-    }
-    let Some(last) = paragraphs.last() else {
-        return false;
-    };
-    let Some((first, rest)) = last.split_first() else {
-        return false;
-    };
-    is_git_trailer_line(first)
-        && rest
-            .iter()
-            .all(|line| is_git_trailer_line(line) || line.starts_with([' ', '\t']))
-}
-
-fn is_git_trailer_line(line: &str) -> bool {
-    let Some((token, value)) = line.split_once(':') else {
-        return false;
-    };
-    !token.is_empty()
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && value.starts_with([' ', '\t'])
-        && !value.trim().is_empty()
-}
-
 fn emit_canary_blocked_rpc_error(
     state: &Arc<AppState>,
     thread_id: Option<ThreadId>,
@@ -2325,14 +2282,14 @@ async fn execute_local_commit_and_checkpoint_intermediate(
         return Err(err);
     }
 
-    let mut message = req.message.clone();
+    let message = req.message.clone();
     let trailer_enabled = state.config.session_trailer_enabled;
     if let Err(err) = oap_store::validate_commit_message_trailer(&message, trailer_enabled) {
         let rpc_err = RpcCallError::new(RpcErrorCode::InvalidParams, err.to_string());
         mark_reservation_failed(state, &req.command_id, &rpc_err);
         return Err(rpc_err);
     }
-    if trailer_enabled
+    let session_trailer = if trailer_enabled
         && let Some(ref tid) = req.thread_id
         && let Some(trailer) = oap_store::format_session_trailer(tid, true)
     {
@@ -2340,18 +2297,12 @@ async fn execute_local_commit_and_checkpoint_intermediate(
             line.split_once(':')
                 .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("OAP-Session-ID"))
         });
-        if !has_trailer {
-            let trimmed = message.trim_end();
-            let sep = if has_git_trailer_block(trimmed) {
-                "\n"
-            } else {
-                "\n\n"
-            };
-            message = format!("{trimmed}{sep}{trailer}\n");
-        }
-    }
+        (!has_trailer).then_some(trailer)
+    } else {
+        None
+    };
 
-    let opts = CommitOptions {
+    let mut opts = CommitOptions {
         message,
         stage_all: req.stage_all.unwrap_or(false),
         paths: req.paths.clone().unwrap_or_default(),
@@ -2360,10 +2311,16 @@ async fn execute_local_commit_and_checkpoint_intermediate(
         allow_hooks: false,
     };
     let path_clone = workspace_path.to_path_buf();
-    let local_res = tokio::task::spawn_blocking(move || commit_local_changes(&path_clone, &opts))
-        .await
-        .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git commit task failed"))
-        .and_then(|r| r.map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string())));
+    let local_res = tokio::task::spawn_blocking(move || {
+        if let Some(trailer) = session_trailer {
+            opts.message =
+                oap_worktree::append_git_trailers(&path_clone, &opts.message, &[trailer])?;
+        }
+        commit_local_changes(&path_clone, &opts)
+    })
+    .await
+    .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git commit task failed"))
+    .and_then(|r| r.map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string())));
 
     let local = match local_res {
         Ok(c) => c,

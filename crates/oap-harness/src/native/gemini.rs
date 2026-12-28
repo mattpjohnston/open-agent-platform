@@ -196,7 +196,7 @@ impl TurnDecoder for Decoder {
         if let Some(reason) = reason {
             self.finish_reason = Some(reason.to_owned());
         }
-        if let Some(metadata) = frame.get("usageMetadata") {
+        if let Some(metadata) = frame.get("usageMetadata").filter(|v| v.is_object()) {
             self.usage = parse_usage(metadata);
             if self.finish_reason.is_some() {
                 return Progress::Complete;
@@ -206,7 +206,7 @@ impl TurnDecoder for Decoder {
     }
 
     fn observe_error_usage(&mut self, frame: &Value) {
-        if let Some(metadata) = frame.get("usageMetadata") {
+        if let Some(metadata) = frame.get("usageMetadata").filter(|v| v.is_object()) {
             self.usage = parse_usage(metadata);
         }
     }
