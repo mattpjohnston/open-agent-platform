@@ -23,8 +23,8 @@ use crate::framing::LfLineReader;
 use crate::traits::{
     Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessProbe, HarnessSession,
     HarnessSessionConfig, SessionTurnState, TurnRequest, apply_canary_env,
-    clear_state_turn_if_match, extract_jsonrpc_error_summary, mark_closed_and_take_turn,
-    probe_binary, wait_exit_summary,
+    clear_state_turn_if_match, extract_jsonrpc_error_summary, generate_session_approval_tag,
+    mark_closed_and_take_turn, probe_binary, wait_exit_summary,
 };
 
 const DEFAULT_CODEX_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -239,6 +239,16 @@ pub fn parse_codex_line(
     turn_id: &TurnId,
     line: &str,
 ) -> Result<Option<CodexInboundFrame>, HarnessError> {
+    parse_codex_line_with_session(turn_id, line, "")
+}
+
+/// Parses one LF-delimited JSON-RPC frame, scoping provider-local approval IDs with `session_tag`
+/// so concurrent Codex sessions cannot collide on identical request numbers.
+pub fn parse_codex_line_with_session(
+    turn_id: &TurnId,
+    line: &str,
+    session_tag: &str,
+) -> Result<Option<CodexInboundFrame>, HarnessError> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -255,7 +265,8 @@ pub fn parse_codex_line(
 
     match (id, method) {
         (Some(req_id), Some(method_name)) => {
-            let event = map_codex_server_request(turn_id, &req_id, &method_name, &params);
+            let event =
+                map_codex_server_request(turn_id, &req_id, &method_name, &params, session_tag);
             Ok(Some(CodexInboundFrame::ServerRequest {
                 id: req_id,
                 method: method_name,
@@ -285,6 +296,7 @@ fn map_codex_server_request(
     req_id: &Value,
     method: &str,
     params: &Value,
+    session_tag: &str,
 ) -> Option<HarnessEvent> {
     let kind = match method {
         "item/commandExecution/requestApproval" => ApprovalKind::Command,
@@ -294,20 +306,35 @@ fn map_codex_server_request(
         _ => return None,
     };
 
-    let raw_id = match req_id {
-        Value::Number(n) => format!("apr_codex_{n}"),
-        Value::String(s) => format!(
-            "apr_codex_{}",
-            s.chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .take(40)
-                .collect::<String>()
-        ),
-        _ => format!("apr_codex_{turn_id}"),
+    let prefix = if session_tag.is_empty() {
+        "apr_codex_".to_owned()
+    } else {
+        format!("apr_codex_{session_tag}_")
+    };
+    let max_suffix = 64usize.saturating_sub(prefix.len());
+    let suffix = match req_id {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(max_suffix)
+            .collect::<String>(),
+        _ => turn_id.as_str().chars().take(max_suffix).collect(),
+    };
+    let raw_id = format!("{prefix}{suffix}");
+    let fallback_raw = if session_tag.is_empty() {
+        format!("apr_cdx_{turn_id}")
+    } else {
+        let trunc: String = turn_id
+            .as_str()
+            .chars()
+            .take(64usize.saturating_sub(9 + session_tag.len()))
+            .collect();
+        format!("apr_cdx_{session_tag}_{trunc}")
     };
     let approval_id = ApprovalId::new(raw_id)
         .ok()
-        .or_else(|| ApprovalId::new(format!("apr_cdx_{turn_id}")).ok())?;
+        .or_else(|| ApprovalId::new(fallback_raw).ok())?;
 
     let summary = params
         .get("reason")
@@ -665,6 +692,7 @@ impl Harness for CodexHarness {
         let turn_state = Arc::new(StdMutex::new(SessionTurnState::default()));
         let native_thread_id = Arc::new(StdMutex::new(resolved_thread_id));
         let pending_approvals = Arc::new(StdMutex::new(HashMap::new()));
+        let session_tag = generate_session_approval_tag();
 
         spawn_codex_reader(
             reader,
@@ -673,6 +701,7 @@ impl Harness for CodexHarness {
             Arc::clone(&native_thread_id),
             Arc::clone(&pending_requests),
             Arc::clone(&pending_approvals),
+            session_tag,
             events_tx.clone(),
         );
 
@@ -811,6 +840,7 @@ fn handle_codex_rpc_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_codex_reader(
     mut reader: LfLineReader<BufReader<ChildStdout>>,
     child: Arc<AsyncMutex<Child>>,
@@ -818,6 +848,7 @@ fn spawn_codex_reader(
     native_thread_id: Arc<StdMutex<String>>,
     pending_requests: Arc<StdMutex<HashMap<u64, PendingCodexRequest>>>,
     pending_approvals: Arc<StdMutex<HashMap<ApprovalId, Value>>>,
+    session_tag: String,
     events_tx: broadcast::Sender<HarnessEvent>,
 ) {
     tokio::spawn(async move {
@@ -835,7 +866,9 @@ fn spawn_codex_reader(
             let Some(parse_turn_id) = real_active_turn.or_else(|| fallback_turn.clone()) else {
                 continue;
             };
-            let Ok(Some(frame)) = parse_codex_line(&parse_turn_id, &line) else {
+            let Ok(Some(frame)) =
+                parse_codex_line_with_session(&parse_turn_id, &line, &session_tag)
+            else {
                 continue;
             };
             match frame {

@@ -28,6 +28,7 @@ use crate::traits::{
 };
 
 const DEFAULT_PI_PIPE_HOLDER_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_PI_GET_STATE_TIMEOUT: Duration = Duration::from_secs(3);
 const PI_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PI_SETTLE_GRACE: Duration = Duration::from_millis(250);
 
@@ -88,6 +89,31 @@ pub fn pi_rpc_args_for_session(cfg: &HarnessSessionConfig) -> Vec<String> {
         args.push(sid.trim().to_owned());
     }
     args
+}
+
+/// Encodes a `pi --mode rpc` `get_state` query frame (terminated with LF by caller).
+pub fn encode_pi_get_state() -> Result<String, HarnessError> {
+    serde_json::to_string(&json!({ "type": "get_state" }))
+        .map_err(|_| HarnessError::Protocol("failed to encode pi get_state"))
+}
+
+/// Extracts `data.sessionId` from a Pi `response` frame for `command: "get_state"`.
+fn extract_pi_get_state_session_id(line: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(line.trim()).ok()?;
+    if val.get("type").and_then(Value::as_str) != Some("response") {
+        return None;
+    }
+    if val.get("command").and_then(Value::as_str) != Some("get_state") {
+        return None;
+    }
+    if val.get("success").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    val.pointer("/data/sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 /// Encodes a `pi --mode rpc` prompt command frame (terminated with LF by caller).
@@ -424,7 +450,7 @@ impl Harness for PiHarness {
             }
         })?;
 
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or(HarnessError::Protocol("failed to capture pi stdin"))?;
@@ -433,13 +459,26 @@ impl Harness for PiHarness {
             .take()
             .ok_or(HarnessError::Protocol("failed to capture pi stdout"))?;
 
+        let mut reader = LfLineReader::new(BufReader::new(stdout));
+        let mut initial_session_id = cfg.native_session_id;
+        // Pi 1.12.0 emits `agent_start` without `sessionId`; query `get_state` on startup so
+        // `native_session_id()` is populated immediately for model-change and restart continuity.
+        let get_state_line = encode_pi_get_state()?;
+        if stdin.write_all(get_state_line.as_bytes()).await.is_ok()
+            && stdin.write_all(b"\n").await.is_ok()
+            && stdin.flush().await.is_ok()
+            && let Some(sid) = probe_pi_session_id(&mut reader).await
+        {
+            initial_session_id = Some(sid);
+        }
+
         let (events_tx, _) = broadcast::channel(1024);
         let child_arc = Arc::new(AsyncMutex::new(child));
         let turn_state = Arc::new(StdMutex::new(SessionTurnState::default()));
-        let native_session_id = Arc::new(StdMutex::new(cfg.native_session_id));
+        let native_session_id = Arc::new(StdMutex::new(initial_session_id));
 
         spawn_pi_reader(
-            stdout,
+            reader,
             Arc::clone(&child_arc),
             Arc::clone(&turn_state),
             Arc::clone(&native_session_id),
@@ -458,8 +497,24 @@ impl Harness for PiHarness {
     }
 }
 
+async fn probe_pi_session_id(
+    reader: &mut LfLineReader<BufReader<tokio::process::ChildStdout>>,
+) -> Option<String> {
+    let deadline = Instant::now() + DEFAULT_PI_GET_STATE_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, reader.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if let Some(sid) = extract_pi_get_state_session_id(&line) {
+                    return Some(sid);
+                }
+            }
+            Ok(Ok(None) | Err(_)) | Err(_) => return None,
+        }
+    }
+}
+
 fn spawn_pi_reader(
-    stdout: tokio::process::ChildStdout,
+    mut reader: LfLineReader<BufReader<tokio::process::ChildStdout>>,
     reader_child: Arc<AsyncMutex<Child>>,
     reader_state: Arc<StdMutex<SessionTurnState>>,
     reader_native: Arc<StdMutex<Option<String>>>,
@@ -467,7 +522,6 @@ fn spawn_pi_reader(
     pipe_holder_timeout: Duration,
 ) {
     tokio::spawn(async move {
-        let mut reader = LfLineReader::new(BufReader::new(stdout));
         let mut detached_pipe_holder_exit = None;
         let mut stream = PiStream::default();
         let mut exit_poll = tokio::time::interval(PI_EXIT_POLL_INTERVAL);
@@ -548,6 +602,12 @@ fn dispatch_pi_line(
     reader_native: &Arc<StdMutex<Option<String>>>,
     reader_tx: &broadcast::Sender<HarnessEvent>,
 ) {
+    if let Some(sid) = extract_pi_get_state_session_id(line)
+        && let Ok(mut g) = reader_native.lock()
+    {
+        *g = Some(sid);
+        return;
+    }
     let turn_opt = reader_state
         .lock()
         .ok()

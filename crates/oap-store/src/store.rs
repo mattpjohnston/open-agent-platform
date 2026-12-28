@@ -491,6 +491,10 @@ pub trait EventSink {
         native_session_id: &str,
     ) -> Result<(), StoreError>;
 
+    /// Clears any persisted native CLI session ID on `thread_id` (for example after a failed
+    /// resume so the next attempt starts cleanly instead of looping on a stale session ID).
+    fn clear_thread_native_session_id(&mut self, thread_id: &ThreadId) -> Result<(), StoreError>;
+
     /// Loads any persisted digest-keyed trust grant `(config_digest, granted_at_ms)` for `workspace_id`.
     fn get_workspace_trust_grant(
         &self,
@@ -503,6 +507,18 @@ pub trait EventSink {
         workspace_id: &WorkspaceId,
         config_digest: &str,
         granted_at_ms: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Atomically upserts a digest-keyed trust grant AND completes its `in_flight` command receipt
+    /// inside a single `BEGIN IMMEDIATE` transaction so a crash cannot persist a grant whose
+    /// command receipt later reconciles as failed.
+    fn complete_workspace_trust_grant(
+        &mut self,
+        command_id: &CommandId,
+        workspace_id: &WorkspaceId,
+        config_digest: &str,
+        response_json: &str,
+        now_ms: u64,
     ) -> Result<(), StoreError>;
 
     /// Loads a turn strictly verifying it belongs to `thread_id`.
@@ -1353,6 +1369,25 @@ impl EventSink for SqliteEventStore {
         Ok(())
     }
 
+    fn clear_thread_native_session_id(&mut self, thread_id: &ThreadId) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut thread) = load_thread_in_tx(&tx, thread_id)? else {
+            return Err(StoreError::InvalidState(
+                "thread not found for clearing native_session_id",
+            ));
+        };
+        if thread.native_session_id.is_none() {
+            tx.commit()?;
+            return Ok(());
+        }
+        thread.native_session_id = None;
+        upsert_thread(&tx, &thread)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn get_workspace_trust_grant(
         &self,
         workspace_id: &WorkspaceId,
@@ -1387,6 +1422,39 @@ impl EventSink for SqliteEventStore {
                granted_at_ms = excluded.granted_at_ms",
             params![workspace_id.as_str(), config_digest, granted_i64],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn complete_workspace_trust_grant(
+        &mut self,
+        command_id: &CommandId,
+        workspace_id: &WorkspaceId,
+        config_digest: &str,
+        response_json: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let now_i64 = to_i64(now_ms)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO workspace_trust_grants(workspace_id, config_digest, granted_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(workspace_id) DO UPDATE SET
+               config_digest = excluded.config_digest,
+               granted_at_ms = excluded.granted_at_ms",
+            params![workspace_id.as_str(), config_digest, now_i64],
+        )?;
+        let updated = tx.execute(
+            "UPDATE command_receipts
+             SET status = 'completed', response_json = ?1, updated_at_ms = ?2, committed_at_ms = ?2
+             WHERE command_id = ?3 AND status = 'in_flight'",
+            params![response_json, now_i64, command_id.as_str()],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::ReservationNotFound);
+        }
         tx.commit()?;
         Ok(())
     }

@@ -26,7 +26,7 @@ use oap_domain::{
     TurnId, WorkspaceId, WorkspaceKind,
 };
 use oap_harness::{
-    HarnessEvent, HarnessSession, HarnessSessionConfig, TurnRequest,
+    HarnessError, HarnessEvent, HarnessSession, HarnessSessionConfig, TurnRequest,
     scan_workspace_config_fingerprint,
 };
 use oap_protocol::{CommandOutputFrame, PtyOutputFrame, TurnDeltaFrame};
@@ -128,11 +128,18 @@ async fn run_provider_lane_loop(
         };
 
         if let Some(record) = claimed {
+            let starting_guard = match record.payload {
+                OutboxEffectPayload::StartTurn { ref thread_id, .. } => {
+                    Some(StartingSessionGuard::register(&state, thread_id.clone()))
+                }
+                _ => None,
+            };
             let task_state = Arc::clone(&state);
             in_flight.spawn(async move {
                 let _permit = permit;
                 let outbox_id = record.id;
-                let outcome = execute_outbox_record(Arc::clone(&task_state), record).await;
+                let outcome =
+                    execute_outbox_record(Arc::clone(&task_state), record, starting_guard).await;
                 finalize_outbox_outcome(&task_state, outbox_id, outcome);
             });
             continue;
@@ -194,7 +201,7 @@ async fn run_lane_loop(
 
         if let Some(record) = claimed {
             let outbox_id = record.id;
-            let outcome = execute_outbox_record(Arc::clone(&state), record).await;
+            let outcome = execute_outbox_record(Arc::clone(&state), record, None).await;
             finalize_outbox_outcome(&state, outbox_id, outcome);
             continue;
         }
@@ -211,9 +218,45 @@ async fn run_lane_loop(
     }
 }
 
+/// RAII registration keeping `starting_sessions[thread_id]` populated while `StartTurn` is
+/// preparing/starting a harness session so concurrent `SteerTurn` waits instead of failing.
+struct StartingSessionGuard {
+    state: Arc<AppState>,
+    thread_id: ThreadId,
+    notify: Arc<Notify>,
+}
+
+impl StartingSessionGuard {
+    fn register(state: &Arc<AppState>, thread_id: ThreadId) -> Self {
+        let notify = Arc::new(Notify::new());
+        if let Ok(mut guard) = state.starting_sessions.lock() {
+            guard.insert(thread_id.clone(), Arc::clone(&notify));
+        }
+        Self {
+            state: Arc::clone(state),
+            thread_id,
+            notify,
+        }
+    }
+}
+
+impl Drop for StartingSessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.starting_sessions.lock()
+            && guard
+                .get(&self.thread_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.notify))
+        {
+            guard.remove(&self.thread_id);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 async fn execute_outbox_record(
     state: Arc<AppState>,
     record: OutboxRecord,
+    starting_guard: Option<StartingSessionGuard>,
 ) -> OutboxExecutionOutcome {
     let outbox_id = record.id;
     match record.payload {
@@ -247,6 +290,7 @@ async fn execute_outbox_record(
                 harness_id,
                 model,
                 interaction_mode,
+                starting_guard,
             )
             .await
             {
@@ -302,6 +346,34 @@ async fn handle_steer_turn(
     thread_id: &ThreadId,
     prompt: String,
 ) -> OutboxExecutionOutcome {
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let waiting = state
+            .starting_sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(thread_id).cloned());
+        let Some(notify) = waiting else {
+            break;
+        };
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let still_starting = state.starting_sessions.lock().is_ok_and(|m| {
+            m.get(thread_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &notify))
+        });
+        if !still_starting {
+            break;
+        }
+        if tokio::time::timeout_at(wait_deadline, notified)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
     let active = state.active_sessions.lock().ok().and_then(|m| {
         m.get(thread_id)
             .filter(|e| !e.session.is_closed())
@@ -432,6 +504,8 @@ struct TurnWorkspaceContext {
     kind: WorkspaceKind,
     trust_mode: TrustMode,
     has_git_metadata: bool,
+    thread_harness: HarnessKind,
+    thread_harness_id: Option<String>,
     persisted_native_session_id: Option<String>,
 }
 
@@ -445,14 +519,17 @@ async fn handle_start_turn(
     harness_id: Option<String>,
     model: Option<String>,
     interaction_mode: InteractionMode,
+    starting_guard: Option<StartingSessionGuard>,
 ) -> bool {
     // Check durable cancellation intent BEFORE touching any harness adapter or Git repo.
     if is_turn_cancelled_durable(&state, &turn_id) {
+        drop(starting_guard);
         complete_turn_cancelled_pre_dispatch(&state, thread_id, turn_id);
         return true;
     }
 
     let Some(ws_ctx) = load_turn_workspace_context(&state, &thread_id) else {
+        drop(starting_guard);
         complete_turn_with_error(
             &state,
             thread_id,
@@ -473,21 +550,35 @@ async fn handle_start_turn(
     )
     .await
     {
+        drop(starting_guard);
         return false;
     }
 
     // Capture and persist exact starting Git HEAD SHA BEFORE launching any turn on a Git workspace.
     if let Err((code, msg)) = capture_and_persist_start_ref(&state, &ws_ctx, &turn_id).await {
+        drop(starting_guard);
         complete_turn_with_error(&state, thread_id, turn_id, code, &msg);
         return false;
     }
 
     if is_turn_cancelled_durable(&state, &turn_id) {
+        drop(starting_guard);
         complete_turn_cancelled_pre_dispatch(&state, thread_id, turn_id);
         return true;
     }
 
-    let (session, canary) = match acquire_or_replace_session(
+    let matching_native_sid = if HarnessKind::same_identity(
+        ws_ctx.thread_harness,
+        ws_ctx.thread_harness_id.as_deref(),
+        harness_kind,
+        harness_id.as_deref(),
+    ) {
+        ws_ctx.persisted_native_session_id
+    } else {
+        None
+    };
+
+    let (session, canary, resumed_fresh) = match acquire_or_replace_session(
         &state,
         &thread_id,
         harness_kind,
@@ -496,12 +587,13 @@ async fn handle_start_turn(
         ws_ctx.trust_mode,
         interaction_mode,
         model.clone(),
-        ws_ctx.persisted_native_session_id,
+        matching_native_sid,
     )
     .await
     {
-        Ok(pair) => pair,
+        Ok(triple) => triple,
         Err(code) => {
+            drop(starting_guard);
             complete_turn_with_error(
                 &state,
                 thread_id,
@@ -512,6 +604,10 @@ async fn handle_start_turn(
             return false;
         }
     };
+
+    if resumed_fresh {
+        emit_fresh_session_notice(&state, &thread_id, &turn_id);
+    }
 
     dispatch_turn_on_session(
         state,
@@ -524,8 +620,21 @@ async fn handle_start_turn(
         interaction_mode,
         session,
         canary,
+        starting_guard,
     )
     .await
+}
+
+fn emit_fresh_session_notice(state: &Arc<AppState>, thread_id: &ThreadId, turn_id: &TurnId) {
+    let _ = state.append_and_broadcast_event(DomainEvent::TurnMessage {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        item_id: format!("sys_resume_reset_{turn_id}"),
+        role: MessageRole::System,
+        content: "Previous native session could not be resumed; started a fresh session."
+            .to_owned(),
+        created_at_ms: AppState::now_ms(),
+    });
 }
 
 fn load_turn_workspace_context(
@@ -543,6 +652,8 @@ fn load_turn_workspace_context(
                 kind: ws.kind,
                 trust_mode: ws.trust_mode,
                 has_git_metadata: ws.branch.is_some() || ws.base_ref.is_some(),
+                thread_harness: t.harness,
+                thread_harness_id: t.harness_id.clone(),
                 persisted_native_session_id: t.native_session_id.clone(),
             })
     })
@@ -626,6 +737,7 @@ async fn dispatch_turn_on_session(
     interaction_mode: InteractionMode,
     session: Arc<dyn HarnessSession>,
     canary: String,
+    starting_guard: Option<StartingSessionGuard>,
 ) -> bool {
     if is_turn_cancelled_durable(&state, &turn_id) {
         if let Ok(mut guard) = state.active_sessions.lock() {
@@ -641,6 +753,7 @@ async fn dispatch_turn_on_session(
                 },
             );
         }
+        drop(starting_guard);
         complete_turn_cancelled_pre_dispatch(&state, thread_id, turn_id);
         return true;
     }
@@ -658,6 +771,9 @@ async fn dispatch_turn_on_session(
             },
         );
     }
+    // Release startup waiter AFTER `active_sessions` holds the live session so queued steers
+    // immediately observe it.
+    drop(starting_guard);
 
     // Subscribe BEFORE sending the turn so zero emitted events can be missed.
     let rx = session.events();
@@ -819,13 +935,17 @@ async fn acquire_or_replace_session(
     interaction_mode: InteractionMode,
     model: Option<String>,
     persisted_native_session_id: Option<String>,
-) -> Result<(Arc<dyn HarnessSession>, String), RpcErrorCode> {
+) -> Result<(Arc<dyn HarnessSession>, String, bool), RpcErrorCode> {
     let (reusable, stale_to_close, fallback_native_id) = match state.active_sessions.lock() {
         Ok(mut guard) => match guard.get(thread_id) {
             Some(entry)
                 if !entry.session.is_closed()
-                    && entry.harness == harness_kind
-                    && entry.harness_id == harness_id
+                    && HarnessKind::same_identity(
+                        entry.harness,
+                        entry.harness_id.as_deref(),
+                        harness_kind,
+                        harness_id.as_deref(),
+                    )
                     && entry.model == model
                     && entry.session.interaction_mode() == interaction_mode =>
             {
@@ -837,7 +957,16 @@ async fn acquire_or_replace_session(
             }
             Some(_) => {
                 let removed = guard.remove(thread_id);
-                let live_sid = removed.as_ref().and_then(|e| e.session.native_session_id());
+                let live_sid = removed.as_ref().and_then(|e| {
+                    HarnessKind::same_identity(
+                        e.harness,
+                        e.harness_id.as_deref(),
+                        harness_kind,
+                        harness_id.as_deref(),
+                    )
+                    .then(|| e.session.native_session_id())
+                    .flatten()
+                });
                 (None, removed, live_sid)
             }
             None => (None, None, None),
@@ -849,8 +978,8 @@ async fn acquire_or_replace_session(
         let _ = old_entry.session.close().await;
     }
 
-    if let Some(pair) = reusable {
-        return Ok(pair);
+    if let Some((sess, canary)) = reusable {
+        return Ok((sess, canary, false));
     }
 
     let resume_session_id = persisted_native_session_id.or(fallback_native_id);
@@ -859,23 +988,45 @@ async fn acquire_or_replace_session(
         .harnesses
         .resolve(harness_kind, harness_id.as_deref())
         .map_err(|err| err.rpc_code())?;
+    let had_resume_id = resume_session_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let cfg = HarnessSessionConfig {
         thread_id: thread_id.clone(),
-        workspace_path,
+        workspace_path: workspace_path.clone(),
         trust_mode,
         interaction_mode,
-        model,
+        model: model.clone(),
         native_session_id: resume_session_id,
         canary_token: Some(canary.clone()),
     };
-    let boxed = adapter.start(cfg).await.map_err(|err| err.rpc_code())?;
+    let (boxed, resumed_fresh) = match adapter.start(cfg).await {
+        Ok(sess) => (sess, false),
+        Err(err) if had_resume_id && !matches!(err, HarnessError::Unavailable(_)) => {
+            if let Ok(mut store) = state.store.lock() {
+                let _ = store.clear_thread_native_session_id(thread_id);
+            }
+            let fresh_cfg = HarnessSessionConfig {
+                thread_id: thread_id.clone(),
+                workspace_path,
+                trust_mode,
+                interaction_mode,
+                model,
+                native_session_id: None,
+                canary_token: Some(canary.clone()),
+            };
+            let sess = adapter.start(fresh_cfg).await.map_err(|e| e.rpc_code())?;
+            (sess, true)
+        }
+        Err(err) => return Err(err.rpc_code()),
+    };
     if let Some(sid) = boxed.native_session_id()
         && let Ok(mut store) = state.store.lock()
     {
         let _ = store.set_thread_native_session_id(thread_id, &sid);
     }
     state.set_thread_canary(thread_id.clone(), canary.clone());
-    Ok((Arc::from(boxed), canary))
+    Ok((Arc::from(boxed), canary, resumed_fresh))
 }
 
 fn is_turn_cancelled_durable(state: &Arc<AppState>, turn_id: &TurnId) -> bool {
@@ -912,11 +1063,20 @@ fn remove_active_session_if_match(
     }
 }
 
+type PendingDeltaEntry = ((String, TurnDeltaChannel), String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessEventError {
+    Security(&'static str),
+    Persist,
+}
+
 struct TurnStreamScanners {
     canary: String,
     priority: PriorityClass,
     delta_scanners: HashMap<(String, TurnDeltaChannel), StreamingSecretBackstop>,
-    pending_deltas: HashMap<(String, TurnDeltaChannel), String>,
+    /// Insertion-ordered unfinalized deltas so durable flushes preserve exact transcript order.
+    pending_deltas: Vec<PendingDeltaEntry>,
     stdout_scanner: StreamingSecretBackstop,
     stderr_scanner: StreamingSecretBackstop,
 }
@@ -925,7 +1085,7 @@ impl TurnStreamScanners {
     fn new(canary: String, priority: PriorityClass) -> Self {
         Self {
             delta_scanners: HashMap::new(),
-            pending_deltas: HashMap::new(),
+            pending_deltas: Vec::new(),
             stdout_scanner: StreamingSecretBackstop::new(Some(canary.clone())),
             stderr_scanner: StreamingSecretBackstop::new(Some(canary.clone())),
             canary,
@@ -1024,20 +1184,54 @@ impl TurnStreamScanners {
     }
 
     /// Drops buffered partial text once the authoritative `AssistantMessage` for `item_id`
-    /// has been emitted durably.
+    /// has been persisted durably.
     fn clear_finalized_text(&mut self, item_id: &str) {
         self.pending_deltas
-            .remove(&(item_id.to_owned(), TurnDeltaChannel::Text));
+            .retain(|((id, ch), _)| !(id == item_id && *ch == TurnDeltaChannel::Text));
+    }
+
+    /// Flushes and durably persists all pending text segments in exact insertion order right
+    /// before emitting a tool call so interleaved `text -> tool -> text` transcripts reload in
+    /// chronological order and survive mid-turn crashes.
+    fn flush_before_tool(
+        &mut self,
+        state: &Arc<AppState>,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<(), ProcessEventError> {
+        let text_keys: Vec<(String, TurnDeltaChannel)> = self
+            .delta_scanners
+            .keys()
+            .filter(|(_, ch)| *ch == TurnDeltaChannel::Text)
+            .cloned()
+            .collect();
+        for key in text_keys {
+            if let Some(mut scanner) = self.delta_scanners.remove(&key) {
+                let outcome = scanner.flush(&state.secret_backstop);
+                handle_stream_delta_outcome(
+                    state,
+                    thread_id,
+                    turn_id,
+                    self.priority,
+                    Some(key),
+                    outcome,
+                    &mut self.pending_deltas,
+                )
+                .map_err(ProcessEventError::Security)?;
+            }
+        }
+        self.persist_pending_deltas(state, thread_id, turn_id, true)
     }
 
     /// Flushes all remaining delta and command output scanners at turn end or stream EOF and
-    /// persists one durable `DomainEvent::TurnDelta` per unfinalized `(item_id, channel)`.
+    /// persists one durable `DomainEvent::TurnDelta` per unfinalized `(item_id, channel)` in exact
+    /// insertion order. Entries are removed only AFTER persistence succeeds.
     fn flush_all(
         &mut self,
         state: &Arc<AppState>,
         thread_id: &ThreadId,
         turn_id: &TurnId,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), ProcessEventError> {
         let keys: Vec<(String, TurnDeltaChannel)> = self.delta_scanners.keys().cloned().collect();
         for key in keys {
             if let Some(mut scanner) = self.delta_scanners.remove(&key) {
@@ -1050,7 +1244,8 @@ impl TurnStreamScanners {
                     Some(key),
                     outcome,
                     &mut self.pending_deltas,
-                )?;
+                )
+                .map_err(ProcessEventError::Security)?;
             }
         }
         for (stream, scanner) in [
@@ -1058,21 +1253,55 @@ impl TurnStreamScanners {
             (CommandOutputStream::Stderr, &mut self.stderr_scanner),
         ] {
             let outcome = scanner.flush(&state.secret_backstop);
-            handle_stream_cmd_outcome(state, thread_id, turn_id, self.priority, stream, outcome)?;
+            handle_stream_cmd_outcome(state, thread_id, turn_id, self.priority, stream, outcome)
+                .map_err(ProcessEventError::Security)?;
         }
-        let unfinalized = std::mem::take(&mut self.pending_deltas);
-        for ((item_id, channel), accumulated) in unfinalized {
-            if !accumulated.is_empty() {
-                let _ = state.append_and_broadcast_event(DomainEvent::TurnDelta {
+        self.persist_pending_deltas(state, thread_id, turn_id, false)
+    }
+
+    fn persist_pending_deltas(
+        &mut self,
+        state: &Arc<AppState>,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        text_only: bool,
+    ) -> Result<(), ProcessEventError> {
+        let mut idx = 0;
+        while idx < self.pending_deltas.len() {
+            let ((item_id, channel), accumulated) = &self.pending_deltas[idx];
+            if text_only && *channel != TurnDeltaChannel::Text {
+                idx += 1;
+                continue;
+            }
+            if !accumulated.is_empty()
+                && let Err(err) = state.append_and_broadcast_event(DomainEvent::TurnDelta {
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
-                    item_id,
-                    channel,
-                    delta: accumulated,
-                });
+                    item_id: item_id.clone(),
+                    channel: *channel,
+                    delta: accumulated.clone(),
+                })
+            {
+                eprintln!(
+                    "oap-server: failed to persist buffered turn delta for {thread_id}/{turn_id}: {err}"
+                );
+                return Err(ProcessEventError::Persist);
             }
+            self.pending_deltas.remove(idx);
         }
         Ok(())
+    }
+}
+
+fn push_pending_delta(
+    pending_deltas: &mut Vec<PendingDeltaEntry>,
+    key: (String, TurnDeltaChannel),
+    emit: &str,
+) {
+    if let Some((_, buf)) = pending_deltas.iter_mut().find(|(k, _)| *k == key) {
+        buf.push_str(emit);
+    } else {
+        pending_deltas.push((key, emit.to_owned()));
     }
 }
 
@@ -1083,7 +1312,7 @@ fn handle_stream_delta_outcome(
     priority: PriorityClass,
     key: Option<(String, TurnDeltaChannel)>,
     outcome: StreamScanOutcome,
-    pending_deltas: &mut HashMap<(String, TurnDeltaChannel), String>,
+    pending_deltas: &mut Vec<PendingDeltaEntry>,
 ) -> Result<(), &'static str> {
     match outcome {
         StreamScanOutcome::Clean { emit } => {
@@ -1098,10 +1327,7 @@ fn handle_stream_delta_outcome(
                     delta: emit.clone(),
                     created_at_ms: AppState::now_ms(),
                 });
-                pending_deltas
-                    .entry((item_id, channel))
-                    .or_default()
-                    .push_str(&emit);
+                push_pending_delta(pending_deltas, (item_id, channel), &emit);
             }
             Ok(())
         }
@@ -1121,10 +1347,7 @@ fn handle_stream_delta_outcome(
                     delta: emit.clone(),
                     created_at_ms: AppState::now_ms(),
                 });
-                pending_deltas
-                    .entry((item_id, channel))
-                    .or_default()
-                    .push_str(&emit);
+                push_pending_delta(pending_deltas, (item_id, channel), &emit);
             }
             Ok(())
         }
@@ -1246,25 +1469,33 @@ async fn pump_turn_events(
                 }
                 let is_terminal = matches!(event, HarnessEvent::TurnCompleted { .. });
                 if is_terminal {
+                    if let Some(sid) = session.native_session_id()
+                        && let Ok(mut store) = state.store.lock()
+                    {
+                        let _ = store.set_thread_native_session_id(&thread_id, &sid);
+                    }
                     clear_active_turn_if_match(&state, &thread_id, &expected_turn_id);
                 }
-                if let Err(reason_code) = process_harness_event(
+                match process_harness_event(
                     &state,
                     &thread_id,
                     &expected_turn_id,
                     &mut scanners,
                     event,
                 ) {
-                    abort_turn_for_security(
-                        &state,
-                        &session,
-                        &thread_id,
-                        &expected_turn_id,
-                        reason_code,
-                        priority,
-                    )
-                    .await;
-                    break;
+                    Err(ProcessEventError::Security(reason_code)) => {
+                        abort_turn_for_security(
+                            &state,
+                            &session,
+                            &thread_id,
+                            &expected_turn_id,
+                            reason_code,
+                            priority,
+                        )
+                        .await;
+                        break;
+                    }
+                    Ok(()) | Err(ProcessEventError::Persist) => {}
                 }
                 if is_terminal {
                     break;
@@ -1272,8 +1503,14 @@ async fn pump_turn_events(
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {}
             Err(broadcast::error::RecvError::Closed) => {
+                if let Some(sid) = session.native_session_id()
+                    && let Ok(mut store) = state.store.lock()
+                {
+                    let _ = store.set_thread_native_session_id(&thread_id, &sid);
+                }
                 clear_active_turn_if_match(&state, &thread_id, &expected_turn_id);
-                if let Err(reason_code) = scanners.flush_all(&state, &thread_id, &expected_turn_id)
+                if let Err(ProcessEventError::Security(reason_code)) =
+                    scanners.flush_all(&state, &thread_id, &expected_turn_id)
                 {
                     abort_turn_for_security(
                         &state,
@@ -1333,7 +1570,7 @@ fn process_harness_event(
     expected_turn_id: &TurnId,
     scanners: &mut TurnStreamScanners,
     event: HarnessEvent,
-) -> Result<(), &'static str> {
+) -> Result<(), ProcessEventError> {
     let now_ms = AppState::now_ms();
     match event {
         HarnessEvent::TurnStarted {
@@ -1353,23 +1590,35 @@ fn process_harness_event(
             item_id,
             channel,
             delta,
-        } => scanners.push_delta(state, thread_id, &turn_id, item_id, channel, &delta),
+        } => scanners
+            .push_delta(state, thread_id, &turn_id, item_id, channel, &delta)
+            .map_err(ProcessEventError::Security),
         HarnessEvent::AssistantMessage {
             turn_id,
             item_id,
             content,
         } => {
-            scanners.flush_item(state, thread_id, &turn_id, &item_id)?;
-            scanners.clear_finalized_text(&item_id);
-            let safe_content = scanners.scan_text(state, thread_id, &turn_id, content)?;
-            let _ = state.append_and_broadcast_event(DomainEvent::TurnMessage {
+            scanners
+                .flush_item(state, thread_id, &turn_id, &item_id)
+                .map_err(ProcessEventError::Security)?;
+            let safe_content = scanners
+                .scan_text(state, thread_id, &turn_id, content)
+                .map_err(ProcessEventError::Security)?;
+            if let Err(err) = state.append_and_broadcast_event(DomainEvent::TurnMessage {
                 thread_id: thread_id.clone(),
-                turn_id,
-                item_id,
+                turn_id: turn_id.clone(),
+                item_id: item_id.clone(),
                 role: MessageRole::Assistant,
                 content: safe_content,
                 created_at_ms: now_ms,
-            });
+            }) {
+                eprintln!(
+                    "oap-server: failed to persist assistant message for {thread_id}/{turn_id}: {err}"
+                );
+                return Err(ProcessEventError::Persist);
+            }
+            // Only discard buffered streaming text AFTER the final message committed durably.
+            scanners.clear_finalized_text(&item_id);
             Ok(())
         }
         HarnessEvent::ToolCall { .. } | HarnessEvent::ToolResult { .. } => {
@@ -1396,6 +1645,7 @@ fn process_harness_event(
                 stream,
                 outcome,
             )
+            .map_err(ProcessEventError::Security)
         }
         HarnessEvent::ApprovalRequested { .. } | HarnessEvent::TurnCompleted { .. } => {
             process_lifecycle_harness_event(
@@ -1416,7 +1666,7 @@ fn process_tool_harness_event(
     scanners: &mut TurnStreamScanners,
     event: HarnessEvent,
     now_ms: u64,
-) -> Result<(), &'static str> {
+) -> Result<(), ProcessEventError> {
     match event {
         HarnessEvent::ToolCall {
             turn_id,
@@ -1425,10 +1675,18 @@ fn process_tool_harness_event(
             summary,
             arguments_redacted,
         } => {
-            let safe_name = scanners.scan_text(state, thread_id, &turn_id, tool_name)?;
-            let safe_summary = scanners.scan_text(state, thread_id, &turn_id, summary)?;
-            let safe_args =
-                scanners.scan_opt_text(state, thread_id, &turn_id, arguments_redacted)?;
+            // Flush pending text segments BEFORE persisting the tool call so transcripts preserve
+            // exact chronological order (`text -> tool -> text`) and survive mid-turn crashes.
+            scanners.flush_before_tool(state, thread_id, &turn_id)?;
+            let safe_name = scanners
+                .scan_text(state, thread_id, &turn_id, tool_name)
+                .map_err(ProcessEventError::Security)?;
+            let safe_summary = scanners
+                .scan_text(state, thread_id, &turn_id, summary)
+                .map_err(ProcessEventError::Security)?;
+            let safe_args = scanners
+                .scan_opt_text(state, thread_id, &turn_id, arguments_redacted)
+                .map_err(ProcessEventError::Security)?;
             let _ = state.append_and_broadcast_event(DomainEvent::ToolStarted {
                 thread_id: thread_id.clone(),
                 turn_id,
@@ -1451,11 +1709,18 @@ fn process_tool_harness_event(
         } => {
             // Flush ONLY this `item_id`'s scanner so unrelated concurrent tools/items keep their
             // open-PEM and overlap-tail state intact.
-            scanners.flush_item(state, thread_id, &turn_id, &item_id)?;
-            let safe_name = scanners.scan_text(state, thread_id, &turn_id, tool_name)?;
-            let safe_summary = scanners.scan_text(state, thread_id, &turn_id, summary)?;
-            let safe_preview =
-                scanners.scan_opt_text(state, thread_id, &turn_id, output_preview)?;
+            scanners
+                .flush_item(state, thread_id, &turn_id, &item_id)
+                .map_err(ProcessEventError::Security)?;
+            let safe_name = scanners
+                .scan_text(state, thread_id, &turn_id, tool_name)
+                .map_err(ProcessEventError::Security)?;
+            let safe_summary = scanners
+                .scan_text(state, thread_id, &turn_id, summary)
+                .map_err(ProcessEventError::Security)?;
+            let safe_preview = scanners
+                .scan_opt_text(state, thread_id, &turn_id, output_preview)
+                .map_err(ProcessEventError::Security)?;
             let _ = state.append_and_broadcast_event(DomainEvent::ToolCompleted {
                 thread_id: thread_id.clone(),
                 turn_id,
@@ -1480,66 +1745,10 @@ fn process_lifecycle_harness_event(
     scanners: &mut TurnStreamScanners,
     event: HarnessEvent,
     now_ms: u64,
-) -> Result<(), &'static str> {
+) -> Result<(), ProcessEventError> {
     match event {
-        HarnessEvent::ApprovalRequested {
-            turn_id,
-            approval_id,
-            kind,
-            title,
-            summary,
-            arguments_redacted,
-            patch_preview,
-            proposed_always_patterns,
-        } => {
-            let safe_title = scanners.scan_text(state, thread_id, &turn_id, title)?;
-            let safe_summary = scanners.scan_text(state, thread_id, &turn_id, summary)?;
-            let safe_args =
-                scanners.scan_opt_text(state, thread_id, &turn_id, arguments_redacted)?;
-            let safe_patch = scanners.scan_opt_text(state, thread_id, &turn_id, patch_preview)?;
-            let safe_patterns = match proposed_always_patterns {
-                Some(pats) => {
-                    let mut out = Vec::with_capacity(pats.len());
-                    for pat in pats {
-                        out.push(scanners.scan_text(state, thread_id, &turn_id, pat)?);
-                    }
-                    Some(out)
-                }
-                None => None,
-            };
-
-            let Ok(raw_cid) = generate_prefixed_id("cmd_apr") else {
-                return Ok(());
-            };
-            let Ok(command_id) = CommandId::new(raw_cid) else {
-                return Ok(());
-            };
-            let approval = ApprovalRequest {
-                id: approval_id,
-                thread_id: thread_id.clone(),
-                turn_id: Some(turn_id),
-                kind,
-                status: ApprovalStatus::Pending,
-                title: safe_title,
-                summary: safe_summary,
-                arguments_redacted: safe_args,
-                patch_preview: safe_patch,
-                proposed_always_patterns: safe_patterns,
-                decision: None,
-                feedback: None,
-                created_at_ms: now_ms,
-                resolved_at_ms: None,
-            };
-            let hash = sha256_hex(approval.id.as_str().as_bytes());
-            let _ = state.decide_and_commit(
-                DomainCommand::RequestApproval {
-                    command_id,
-                    approval,
-                },
-                hash,
-                |r| Ok(serde_json::to_string(r)?),
-            );
-            Ok(())
+        HarnessEvent::ApprovalRequested { .. } => {
+            process_approval_requested_event(state, thread_id, scanners, event, now_ms)
         }
         HarnessEvent::TurnCompleted {
             turn_id,
@@ -1549,14 +1758,19 @@ fn process_lifecycle_harness_event(
             quiet,
             duration_ms,
         } => {
-            scanners.flush_all(state, thread_id, expected_turn_id)?;
-            let safe_summary = scanners.scan_opt_text(state, thread_id, &turn_id, summary)?;
+            let flush_res = scanners.flush_all(state, thread_id, expected_turn_id);
+            if let Err(ProcessEventError::Security(code)) = flush_res {
+                return Err(ProcessEventError::Security(code));
+            }
+            let safe_summary = scanners
+                .scan_opt_text(state, thread_id, &turn_id, summary)
+                .map_err(ProcessEventError::Security)?;
 
             let Ok(raw_cid) = generate_prefixed_id("cmd_done") else {
-                return Ok(());
+                return flush_res;
             };
             let Ok(command_id) = CommandId::new(raw_cid) else {
-                return Ok(());
+                return flush_res;
             };
             let hash = sha256_hex(format!("{thread_id}:{turn_id}:{status:?}").as_bytes());
             let _ = state.decide_and_commit(
@@ -1573,10 +1787,91 @@ fn process_lifecycle_harness_event(
                 hash,
                 |r| Ok(serde_json::to_string(r)?),
             );
-            Ok(())
+            flush_res
         }
         _ => Ok(()),
     }
+}
+
+fn process_approval_requested_event(
+    state: &Arc<AppState>,
+    thread_id: &ThreadId,
+    scanners: &mut TurnStreamScanners,
+    event: HarnessEvent,
+    now_ms: u64,
+) -> Result<(), ProcessEventError> {
+    let HarnessEvent::ApprovalRequested {
+        turn_id,
+        approval_id,
+        kind,
+        title,
+        summary,
+        arguments_redacted,
+        patch_preview,
+        proposed_always_patterns,
+    } = event
+    else {
+        return Ok(());
+    };
+    let safe_title = scanners
+        .scan_text(state, thread_id, &turn_id, title)
+        .map_err(ProcessEventError::Security)?;
+    let safe_summary = scanners
+        .scan_text(state, thread_id, &turn_id, summary)
+        .map_err(ProcessEventError::Security)?;
+    let safe_args = scanners
+        .scan_opt_text(state, thread_id, &turn_id, arguments_redacted)
+        .map_err(ProcessEventError::Security)?;
+    let safe_patch = scanners
+        .scan_opt_text(state, thread_id, &turn_id, patch_preview)
+        .map_err(ProcessEventError::Security)?;
+    let safe_patterns = match proposed_always_patterns {
+        Some(pats) => {
+            let mut out = Vec::with_capacity(pats.len());
+            for pat in pats {
+                out.push(
+                    scanners
+                        .scan_text(state, thread_id, &turn_id, pat)
+                        .map_err(ProcessEventError::Security)?,
+                );
+            }
+            Some(out)
+        }
+        None => None,
+    };
+
+    let Ok(raw_cid) = generate_prefixed_id("cmd_apr") else {
+        return Ok(());
+    };
+    let Ok(command_id) = CommandId::new(raw_cid) else {
+        return Ok(());
+    };
+    let approval = ApprovalRequest {
+        id: approval_id,
+        thread_id: thread_id.clone(),
+        turn_id: Some(turn_id),
+        kind,
+        status: ApprovalStatus::Pending,
+        title: safe_title,
+        summary: safe_summary,
+        arguments_redacted: safe_args,
+        patch_preview: safe_patch,
+        proposed_always_patterns: safe_patterns,
+        decision: None,
+        feedback: None,
+        created_at_ms: now_ms,
+        resolved_at_ms: None,
+    };
+    let hash = sha256_hex(approval.id.as_str().as_bytes());
+    let _ = state.decide_and_commit(
+        DomainCommand::RequestApproval {
+            command_id,
+            approval,
+        },
+        hash,
+        |r| Ok(serde_json::to_string(r)?),
+    );
+    Ok(())
 }
 
 fn complete_turn_cancelled_pre_dispatch(

@@ -76,6 +76,9 @@ pub struct AppState {
     pub harnesses: Arc<HarnessRegistry>,
     /// Active multi-turn harness sessions keyed by `ThreadId`.
     pub active_sessions: Mutex<HashMap<ThreadId, ActiveHarnessEntry>>,
+    /// In-flight session startup signals keyed by `ThreadId` so `steer_turn` waits for startup
+    /// instead of racing ahead and failing with "no active harness session".
+    pub starting_sessions: Mutex<HashMap<ThreadId, Arc<Notify>>>,
     /// Active/most-recent per-thread honey-token canary used for streaming and `diff.get` scanning.
     pub thread_canaries: Mutex<HashMap<ThreadId, String>>,
     /// Per-server CSPRNG HMAC key used to sign/verify `HttpOnly` `oap_session` cookies.
@@ -164,6 +167,7 @@ impl AppState {
             command_output_hub: Arc::new(CommandOutputHub::default()),
             harnesses,
             active_sessions: Mutex::new(HashMap::new()),
+            starting_sessions: Mutex::new(HashMap::new()),
             thread_canaries: Mutex::new(HashMap::new()),
             session_cookie_key,
             thread_priorities: Mutex::new(HashMap::new()),

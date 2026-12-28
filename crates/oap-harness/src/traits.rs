@@ -1,9 +1,12 @@
 //! Async `Harness` and `HarnessSession` traits, capability descriptors, and normalized events.
 
+use std::collections::HashSet;
 use std::fmt::Debug;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -299,6 +302,8 @@ pub fn scan_untrusted_workspace_configs(workspace_dir: &Path) -> Vec<String> {
         ".codex/hooks.json",
         ".claude/settings.json",
         ".claude/settings.local.json",
+        ".pi/mcp.json",
+        ".pi/settings.json",
     ];
     const UNTRUSTED_DIRS: &[&str] = &[".opencode", ".pi/extensions"];
 
@@ -370,11 +375,12 @@ pub fn scan_workspace_config_fingerprint(workspace_dir: &Path) -> WorkspaceConfi
         .canonicalize()
         .unwrap_or_else(|_| workspace_dir.to_path_buf());
     let mut hasher = Sha256::new();
+    let mut budget = ConfigHashBudget::default();
     for rel in &detected_configs {
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
         let full = base.join(rel);
-        hash_config_entry(&mut hasher, &full, 0);
+        hash_config_entry(&mut hasher, &full, &mut budget);
     }
 
     WorkspaceConfigFingerprint {
@@ -383,9 +389,23 @@ pub fn scan_workspace_config_fingerprint(workspace_dir: &Path) -> WorkspaceConfi
     }
 }
 
-const MAX_CONFIG_FINGERPRINT_DEPTH: usize = 8;
+const MAX_CONFIG_FINGERPRINT_ENTRIES: usize = 4096;
+const MAX_CONFIG_FINGERPRINT_BYTES: u64 = 16 * 1024 * 1024;
 
-fn hash_config_entry(hasher: &mut Sha256, path: &Path, depth: usize) {
+#[derive(Default)]
+struct ConfigHashBudget {
+    visited_stack: HashSet<PathBuf>,
+    entries: usize,
+    bytes: u64,
+}
+
+fn hash_config_entry(hasher: &mut Sha256, path: &Path, budget: &mut ConfigHashBudget) {
+    budget.entries = budget.entries.saturating_add(1);
+    if budget.entries > MAX_CONFIG_FINGERPRINT_ENTRIES {
+        hasher.update(b"entry_limit\0");
+        return;
+    }
+
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) => {
@@ -404,46 +424,114 @@ fn hash_config_entry(hasher: &mut Sha256, path: &Path, depth: usize) {
             }
             Err(err) => hasher.update(format!("{:?}\0", err.kind()).as_bytes()),
         }
+        match std::fs::canonicalize(path) {
+            Ok(resolved) => {
+                if budget.visited_stack.contains(&resolved) {
+                    hasher.update(b"cycle\0");
+                    return;
+                }
+                hasher.update(b"symlink_target\0");
+                hash_config_entry(hasher, &resolved, budget);
+            }
+            Err(err) => {
+                hasher.update(b"broken_symlink\0");
+                hasher.update(format!("{:?}\0", err.kind()).as_bytes());
+            }
+        }
         return;
     }
     if meta.is_file() {
-        hasher.update(b"file\0");
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                hasher.update((bytes.len() as u64).to_le_bytes());
-                hasher.update(&bytes);
-            }
-            Err(err) => hasher.update(format!("{:?}\0", err.kind()).as_bytes()),
-        }
+        hash_config_file(hasher, path, budget);
         return;
     }
     if meta.is_dir() {
-        hasher.update(b"dir\0");
-        if depth >= MAX_CONFIG_FINGERPRINT_DEPTH {
-            hasher.update(b"depth_limit\0");
-            return;
-        }
-        let mut children = match std::fs::read_dir(path) {
-            Ok(rd) => rd
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name())
-                .collect::<Vec<_>>(),
-            Err(err) => {
-                hasher.update(format!("unreadable:{:?}\0", err.kind()).as_bytes());
-                return;
-            }
-        };
-        children.sort();
-        for name in children {
-            let name_bytes = name.as_encoded_bytes();
-            hasher.update(b"entry\0");
-            hasher.update((name_bytes.len() as u64).to_le_bytes());
-            hasher.update(name_bytes);
-            hash_config_entry(hasher, &path.join(name), depth + 1);
-        }
+        hash_config_dir(hasher, path, budget);
         return;
     }
     hasher.update(b"other\0");
+}
+
+fn hash_config_file(hasher: &mut Sha256, path: &Path, budget: &mut ConfigHashBudget) {
+    hasher.update(b"file\0");
+    let remaining = MAX_CONFIG_FINGERPRINT_BYTES.saturating_sub(budget.bytes);
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            hasher.update(format!("{:?}\0", err.kind()).as_bytes());
+            return;
+        }
+    };
+    let mut buf = Vec::new();
+    let limit = remaining.saturating_add(1);
+    match file.by_ref().take(limit).read_to_end(&mut buf) {
+        Ok(_) => {
+            let truncated = (buf.len() as u64) > remaining;
+            let keep = if truncated {
+                usize::try_from(remaining).unwrap_or(buf.len())
+            } else {
+                buf.len()
+            };
+            budget.bytes = budget.bytes.saturating_add(keep as u64);
+            hasher.update((keep as u64).to_le_bytes());
+            hasher.update(&buf[..keep]);
+            if truncated {
+                hasher.update(b"byte_limit\0");
+            }
+        }
+        Err(err) => hasher.update(format!("{:?}\0", err.kind()).as_bytes()),
+    }
+}
+
+fn hash_config_dir(hasher: &mut Sha256, path: &Path, budget: &mut ConfigHashBudget) {
+    hasher.update(b"dir\0");
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !budget.visited_stack.insert(canonical.clone()) {
+        hasher.update(b"cycle\0");
+        return;
+    }
+    let mut children = match std::fs::read_dir(path) {
+        Ok(rd) => rd
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>(),
+        Err(err) => {
+            hasher.update(format!("unreadable:{:?}\0", err.kind()).as_bytes());
+            budget.visited_stack.remove(&canonical);
+            return;
+        }
+    };
+    children.sort();
+    for name in children {
+        if budget.entries >= MAX_CONFIG_FINGERPRINT_ENTRIES {
+            hasher.update(b"entry_limit\0");
+            break;
+        }
+        let name_bytes = name.as_encoded_bytes();
+        hasher.update(b"entry\0");
+        hasher.update((name_bytes.len() as u64).to_le_bytes());
+        hasher.update(name_bytes);
+        hash_config_entry(hasher, &path.join(name), budget);
+    }
+    budget.visited_stack.remove(&canonical);
+}
+
+/// Generates a compact, process-unique 8-hex-char tag for scoping provider-local approval IDs
+/// across concurrent harness sessions while remaining randomized across server restarts.
+pub(crate) fn generate_session_approval_tag() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    static PROCESS_SEED: OnceLock<u32> = OnceLock::new();
+    static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let seed = *PROCESS_SEED.get_or_init(|| {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        let raw = h.finish();
+        u32::try_from(raw & 0xffff_ffff).unwrap_or(0)
+    });
+    let seq = u32::try_from(SESSION_SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff_ffff).unwrap_or(0);
+    format!("{:08x}", seed ^ seq)
 }
 
 /// Symmetric mode-reset instruction injected when transitioning a thread from `Plan` back to `Build`

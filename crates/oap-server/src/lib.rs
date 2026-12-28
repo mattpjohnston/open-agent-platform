@@ -22,7 +22,7 @@ use tokio::sync::watch;
 
 pub use config::{DEFAULT_LISTEN_PORT, ServerConfig};
 pub use export::{ExportThreadError, export_thread_scrubbed};
-pub use http_routes::build_router;
+pub use http_routes::{HAS_EMBEDDED_WEB_DIST, build_router};
 pub use hub::{BroadcastHub, DEFAULT_PER_CLIENT_QUEUE_CAPACITY};
 pub use oap_harness::{
     ForeignSessionFormat, HarnessProbe, HarnessRegistry, ImportedThread,

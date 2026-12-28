@@ -37,6 +37,11 @@ fn main() {
         );
     }
     src.push_str("];\n");
+    let has_index = assets.iter().any(|(rel, _)| rel == "index.html");
+    let _ = writeln!(
+        src,
+        "pub(super) const HAS_EMBEDDED_WEB_DIST: bool = {has_index};"
+    );
 
     let target = out_dir.join("embedded_web_dist.rs");
     let _ = fs::write(target, src);

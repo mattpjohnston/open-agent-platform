@@ -258,6 +258,10 @@ delivery_mode: DeliveryMode,
  */
 interaction_mode?: InteractionMode, 
 /**
+ * Optional explicit harness identifier override captured when this prompt was queued.
+ */
+harness_id?: string, 
+/**
  * Current lifecycle state.
  */
 state: QueuedTurnState, 

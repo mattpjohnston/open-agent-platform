@@ -107,6 +107,54 @@ pub struct HarnessDescriptor {
 }
 
 impl HarnessKind {
+    /// Resolves the adapter protocol kind matching a normalized explicit `harness_id`.
+    ///
+    /// Built-in non-ACP IDs map to their dedicated variants; built-in ACP variants
+    /// (`"opencode"`, `"agy"`, `"copilot"`, `"freehand"`) and user-defined custom descriptors
+    /// map to [`Self::Acp`].
+    pub fn from_harness_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "mock" => Self::Mock,
+            "claude" => Self::Claude,
+            "codex" => Self::Codex,
+            "pi" => Self::Pi,
+            "native" => Self::Native,
+            _ => Self::Acp,
+        }
+    }
+
+    /// Returns the canonical built-in `harness_id` for non-ACP harness kinds.
+    pub const fn canonical_id(self) -> Option<&'static str> {
+        match self {
+            Self::Mock => Some("mock"),
+            Self::Claude => Some("claude"),
+            Self::Codex => Some("codex"),
+            Self::Pi => Some("pi"),
+            Self::Native => Some("native"),
+            Self::Acp => None,
+        }
+    }
+
+    /// Returns `true` when two `(kind, harness_id)` pairs identify the same concrete harness
+    /// (treating `(Claude, None)` and `(Claude, Some("claude"))` as equivalent while keeping
+    /// distinct ACP variants such as `"opencode"` and `"agy"` separate).
+    pub fn same_identity(
+        a_kind: Self,
+        a_id: Option<&str>,
+        b_kind: Self,
+        b_id: Option<&str>,
+    ) -> bool {
+        let norm_a = a_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| a_kind.canonical_id());
+        let norm_b = b_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| b_kind.canonical_id());
+        a_kind == b_kind && norm_a == norm_b
+    }
+
     /// Returns the declarative orchestration capabilities for this harness backend.
     pub const fn capabilities(self) -> HarnessCapabilities {
         match self {
@@ -733,6 +781,10 @@ pub struct QueuedTurn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub interaction_mode: Option<InteractionMode>,
+    /// Optional explicit harness identifier override captured when this prompt was queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_id: Option<String>,
     /// Current lifecycle state.
     pub state: QueuedTurnState,
     /// Enqueue timestamp in Unix milliseconds.

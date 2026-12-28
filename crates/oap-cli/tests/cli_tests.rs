@@ -195,10 +195,21 @@ fn server_defaults_to_port_47319_and_never_serves_cwd_web_dist() {
     let _ = child.wait();
 
     let status_line = resp.lines().next().unwrap_or("");
-    assert!(
-        status_line.contains(" 404 ") || status_line.contains(" 200 "),
-        "expected 404 (no embedded web/dist) or 200 (embedded cockpit), got: {resp}"
-    );
+    if oap_server::HAS_EMBEDDED_WEB_DIST {
+        assert!(
+            status_line.contains(" 200 "),
+            "expected 200 with embedded web/dist, got: {resp}"
+        );
+        assert!(
+            resp.contains("assets/cockpit.js"),
+            "expected embedded cockpit markup, got: {resp}"
+        );
+    } else {
+        assert!(
+            status_line.contains(" 404 "),
+            "expected 404 without embedded web/dist, got: {resp}"
+        );
+    }
     assert!(
         !resp.contains("HOSTILE REPO UI"),
         "oap server must NEVER serve cwd/web/dist/index.html"

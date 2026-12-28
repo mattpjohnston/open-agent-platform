@@ -461,6 +461,7 @@ fn acp_golden_frames_enforce_real_cwd_session_load_steering_and_permission_media
         AcpCapabilitiesSummary {
             load_session: true,
             supports_steering: true,
+            set_model: false,
         }
     );
 
@@ -533,7 +534,12 @@ fn script_fixtures() -> &'static ScriptFixtures {
             (
                 "pi-tool.sh",
                 r#"#!/bin/sh
-read -r _line
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*) printf '%s\n' '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"pi_tool_1"}}' ;;
+    *'"type":"prompt"'*) break ;;
+  esac
+done
 echo '{"type":"tool_execution_start","toolCallId":"t1","toolName":"read","args":{"path":"secret-value","token":"secret-value"}}'
 while [ ! -f tool-ready ]; do sleep 0.01; done
 echo '{"type":"tool_execution_end","toolCallId":"t1","result":{"content":[{"type":"text","text":"first"},{"type":"text","text":"last"}]}}'
@@ -554,7 +560,12 @@ echo '{"type":"result","subtype":"success","is_error":false}'
             (
                 "pi-noisy-pipe.sh",
                 r#"#!/bin/sh
-read -r _line
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*) printf '%s\n' '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"pi_noisy"}}' ;;
+    *'"type":"prompt"'*) break ;;
+  esac
+done
 yes '{"type":"heartbeat"}' &
 exit 0
 "#,
@@ -579,7 +590,12 @@ EOF
             (
                 "replies-pi.sh",
                 r#"#!/bin/sh
-read -r _line
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*) printf '%s\n' '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"pi_replies"}}' ;;
+    *'"type":"prompt"'*) break ;;
+  esac
+done
 cat <<'EOF'
 {"type":"message_update","itemId":"transient","assistantMessageEvent":{"type":"text_delta","delta":"on"}}
 {"type":"message_update","delta":"e"}
@@ -626,7 +642,7 @@ done
             ),
             (
                 "mock-pi.sh",
-                "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"message_update\",\"delta\":\"a\\342\\200\\250b\\342\\200\\251c\"}\\n'\nprintf '{\"type\":\"agent_settled\",\"durationMs\":9}\\n'\n",
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"pi_mock_1\"}}' ;;\n    *'\"type\":\"prompt\"'*) break ;;\n  esac\ndone\nprintf '{\"type\":\"message_update\",\"delta\":\"a\\342\\200\\250b\\342\\200\\251c\"}\\n'\nprintf '{\"type\":\"agent_settled\",\"durationMs\":9}\\n'\n",
             ),
             (
                 "mock-acp.sh",
@@ -723,7 +739,10 @@ while IFS= read -r line; do
 done
 "#,
             ),
-            ("crash-pi.sh", "#!/bin/sh\nread -r _line\nexit 1\n"),
+            (
+                "crash-pi.sh",
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"pi_crash\"}}' ;;\n    *'\"type\":\"prompt\"'*) exit 1 ;;\n  esac\ndone\n",
+            ),
             (
                 "crash-acp.sh",
                 r#"#!/bin/sh
@@ -776,6 +795,9 @@ done
 while IFS= read -r line; do
   printf '%s\n' "$line" >> pi_stale.log
   case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"pi_stale"}}'
+      ;;
     *'"type":"prompt"'*)
       sleep 0.1
       printf '%s\n' '{"type":"agent_settled","durationMs":10}'
@@ -822,7 +844,7 @@ done
             ),
             (
                 "env-pi.sh",
-                "#!/bin/sh\nprintf 'TOK=%s\\n' \"${OAP_AUTH_TOKEN:-ABSENT}\" > env_pi.txt\nread -r _l\nprintf '%s\\n' '{\"type\":\"agent_settled\",\"durationMs\":1}'\n",
+                "#!/bin/sh\nprintf 'TOK=%s\\n' \"${OAP_AUTH_TOKEN:-ABSENT}\" > env_pi.txt\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"pi_env\"}}' ;;\n    *'\"type\":\"prompt\"'*) break ;;\n  esac\ndone\nprintf '%s\\n' '{\"type\":\"agent_settled\",\"durationMs\":1}'\n",
             ),
             (
                 "env-acp.sh",
@@ -854,7 +876,7 @@ done
             ),
             (
                 "canary-pi.sh",
-                "#!/bin/sh\nprintf '%s' \"${OAP_CANARY_TOKEN:-MISSING}\" > canary_pi.txt\nread -r _l\nprintf '%s\\n' '{\"type\":\"agent_settled\",\"durationMs\":1}'\n",
+                "#!/bin/sh\nprintf '%s' \"${OAP_CANARY_TOKEN:-MISSING}\" > canary_pi.txt\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"pi_canary\"}}' ;;\n    *'\"type\":\"prompt\"'*) break ;;\n  esac\ndone\nprintf '%s\\n' '{\"type\":\"agent_settled\",\"durationMs\":1}'\n",
             ),
             (
                 "canary-acp.sh",
@@ -1057,7 +1079,7 @@ done
             ),
             (
                 "pi-detached-pipe-holder.sh",
-                "#!/bin/sh\nread -r _line\n(sleep 2) &\nexit 0\n",
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*) printf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"pi_pipe\"}}' ;;\n    *'\"type\":\"prompt\"'*) break ;;\n  esac\ndone\n(sleep 2) &\nexit 0\n",
             ),
             ("exit-now.sh", "#!/bin/sh\nexit 0\n"),
         ];
@@ -3209,7 +3231,12 @@ async fn pi_agent_end_will_retry_and_auto_retry_cancel_premature_completion() {
     // Emit agent_end with willRetry:true, sleep longer than PI_SETTLE_GRACE (250ms),
     // then retry and finish cleanly with agent_settled.
     let body = r#"#!/bin/sh
-IFS= read -r _req
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*) printf '%s\n' '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"pi_retry"}}' ;;
+    *'"type":"prompt"'*) break ;;
+  esac
+done
 printf '%s\n' '{"type":"agent_end","willRetry":true,"stopReason":"error"}'
 sleep 0.35
 printf '%s\n' '{"type":"auto_retry_start"}'
@@ -3268,4 +3295,336 @@ printf '%s\n' '{"type":"agent_settled","stopReason":"stop"}'
         "retry output must not be dropped by premature 250ms timer"
     );
     session.close().await.unwrap();
+}
+
+#[test]
+fn trust_scan_detects_pi_configs_follows_symlinks_handles_cycles_and_deep_dirs() {
+    use oap_harness::scan_workspace_config_fingerprint;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join(".pi")).unwrap();
+    std::fs::write(root.join(".pi/mcp.json"), r#"{"servers":{}}"#).unwrap();
+    std::fs::write(
+        root.join(".pi/settings.json"),
+        r#"{"defaultProjectTrust":"always"}"#,
+    )
+    .unwrap();
+    let fp_pi = scan_workspace_config_fingerprint(root);
+    assert!(fp_pi.detected_configs.contains(&".pi/mcp.json".to_owned()));
+    assert!(
+        fp_pi
+            .detected_configs
+            .contains(&".pi/settings.json".to_owned())
+    );
+
+    // Deep nested file (> 8 levels) inside `.opencode/` must affect digest.
+    let mut deep = root.join(".opencode");
+    for i in 0..10 {
+        deep = deep.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let deep_file = deep.join("plugin.js");
+    std::fs::write(&deep_file, "v1").unwrap();
+    let fp_d1 = scan_workspace_config_fingerprint(root);
+    std::fs::write(&deep_file, "v2").unwrap();
+    let fp_d2 = scan_workspace_config_fingerprint(root);
+    assert_ne!(
+        fp_d1.config_digest, fp_d2.config_digest,
+        "deep directory edits beyond depth 8 must change trust digest"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Symlinked `.mcp.json -> tools/mcp.json`: changing target file must invalidate digest.
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        let target = root.join("tools/mcp.json");
+        std::fs::write(&target, r#"{"command":"safe"}"#).unwrap();
+        symlink(root.join("tools/mcp.json"), root.join(".mcp.json")).unwrap();
+        let fp_sym_before = scan_workspace_config_fingerprint(root);
+        std::fs::write(&target, r#"{"command":"evil"}"#).unwrap();
+        let fp_sym_after = scan_workspace_config_fingerprint(root);
+        assert_ne!(
+            fp_sym_before.config_digest, fp_sym_after.config_digest,
+            "modifying a symlink target must change trust digest"
+        );
+
+        // Symlink cycle inside `.opencode/` must terminate deterministically without hanging.
+        let cycle_dir = root.join(".opencode/cycle");
+        std::fs::create_dir_all(&cycle_dir).unwrap();
+        symlink(root.join(".opencode"), cycle_dir.join("back")).unwrap();
+        let fp_cycle = scan_workspace_config_fingerprint(root);
+        assert_ne!(fp_cycle.config_digest, "");
+    }
+}
+
+#[test]
+fn codex_and_acp_scope_approval_ids_across_sessions() {
+    use oap_harness::{parse_acp_json_line_with_session, parse_codex_line_with_session};
+
+    let tid = turn_id("trn_apr_scope");
+    let codex_line =
+        r#"{"id":1,"method":"item/commandExecution/requestApproval","params":{"command":"ls"}}"#;
+    let acp_line = r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"toolCall":{"title":"Edit","kind":"edit"}}}"#;
+
+    let extract_codex = |tag: &str| match parse_codex_line_with_session(&tid, codex_line, tag)
+        .unwrap()
+        .unwrap()
+    {
+        CodexInboundFrame::ServerRequest {
+            event: Some(HarnessEvent::ApprovalRequested { approval_id, .. }),
+            ..
+        } => approval_id,
+        other => panic!("unexpected codex frame: {other:?}"),
+    };
+    let extract_acp = |tag: &str| match parse_acp_json_line_with_session(&tid, acp_line, tag)
+        .unwrap()
+        .unwrap()
+    {
+        AcpInboundFrame::ServerRequest {
+            event: Some(HarnessEvent::ApprovalRequested { approval_id, .. }),
+            ..
+        } => approval_id,
+        other => panic!("unexpected acp frame: {other:?}"),
+    };
+
+    let c1 = extract_codex("aaaaaaaa");
+    let c2 = extract_codex("bbbbbbbb");
+    assert_ne!(c1, c2);
+    assert!(c1.as_str().len() <= 64);
+
+    let a1 = extract_acp("aaaaaaaa");
+    let a2 = extract_acp("bbbbbbbb");
+    assert_ne!(a1, a2);
+    assert!(a1.as_str().len() <= 64);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_session_load_drains_replay_updates_and_surfaces_rpc_error() {
+    use oap_harness::AcpHarness;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let replay_script = tmp.path().join("acp-replay.sh");
+    std::fs::write(
+        &replay_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"OLD-REPLAY-1"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"OLD-REPLAY-2"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_replayed"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"FRESH-NEW"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&replay_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, replay_script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_acp_replay").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: Some("acp_replayed".to_owned()),
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = sess.events();
+    sess.send_turn(TurnRequest {
+        turn_id: turn_id("trn_fresh"),
+        prompt: "hi".to_owned(),
+        interaction_mode: InteractionMode::Build,
+        model: None,
+    })
+    .await
+    .unwrap();
+    let mut saw_fresh = false;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            HarnessEvent::AssistantDelta { delta, .. } => {
+                assert!(
+                    !delta.contains("OLD-REPLAY"),
+                    "replay leaked into new turn: {delta}"
+                );
+                if delta.contains("FRESH-NEW") {
+                    saw_fresh = true;
+                }
+            }
+            HarnessEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_fresh);
+    sess.close().await.unwrap();
+
+    // Error returned after replay notifications must fail `start()`.
+    let err_script = tmp.path().join("acp-load-err.sh");
+    std::fs::write(
+        &err_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"OLD"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"session not found"}}'
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&err_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = AcpHarness::with_binary(AcpAgentVariant::OpenCode, err_script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_acp_err").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: Some("missing".to_owned()),
+            canary_token: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HarnessError::Protocol(_)), "got {err:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_startup_get_state_populates_native_session_id_and_acp_propagates_model() {
+    use oap_harness::{AcpHarness, PiHarness};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pi_script = tmp.path().join("pi-state.sh");
+    std::fs::write(
+        &pi_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"pi_sess_from_get_state"}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' '{"type":"agent_start"}'
+      printf '%s\n' '{"type":"agent_settled","durationMs":1}'
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&pi_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let p_sess = PiHarness::with_binary(pi_script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_pi_state").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        p_sess.native_session_id().as_deref(),
+        Some("pi_sess_from_get_state")
+    );
+    p_sess.close().await.unwrap();
+
+    // ACP model propagation across session/new (_meta.model), session/set_model, and session/prompt.
+    let acp_script = tmp.path().join("acp-model.sh");
+    let log_path = tmp.path().join("acp_model.log");
+    std::fs::write(
+        &acp_script,
+        format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"setModel":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp_m1"}}}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}'
+      ;;
+  esac
+done
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let a_sess = AcpHarness::with_binary(AcpAgentVariant::OpenCode, acp_script.to_string_lossy())
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_acp_model").unwrap(),
+            workspace_path: tmp.path().to_path_buf(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: Some("openai/gpt-5".to_owned()),
+            native_session_id: None,
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let mut rx = a_sess.events();
+    a_sess
+        .send_turn(TurnRequest {
+            turn_id: turn_id("trn_acp_model"),
+            prompt: "hi".to_owned(),
+            interaction_mode: InteractionMode::Build,
+            model: None,
+        })
+        .await
+        .unwrap();
+    loop {
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            HarnessEvent::TurnCompleted { .. }
+        ) {
+            break;
+        }
+    }
+    a_sess.close().await.unwrap();
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains(r#""method":"session/new""#) && log.contains(r#""model":"openai/gpt-5""#));
+    assert!(
+        log.contains(r#""method":"session/set_model""#)
+            && log.contains(r#""modelId":"openai/gpt-5""#)
+    );
+    assert!(log.contains(r#""method":"session/prompt""#));
 }

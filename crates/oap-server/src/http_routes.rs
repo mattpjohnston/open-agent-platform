@@ -27,6 +27,9 @@ mod embedded_assets {
     include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
 }
 
+/// `true` when `web/dist/index.html` was embedded into `oap-server` at compile time.
+pub const HAS_EMBEDDED_WEB_DIST: bool = embedded_assets::HAS_EMBEDDED_WEB_DIST;
+
 /// Builds the complete Axum router for `oap-server`, enforcing `Host` validation across all
 /// HTTP endpoints and `Origin` validation on `GET /ws` and auth cookie mutation endpoints.
 pub fn build_router(state: Arc<AppState>) -> Router {

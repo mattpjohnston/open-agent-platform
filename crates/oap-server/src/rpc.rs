@@ -421,19 +421,17 @@ async fn execute_workspace_grant_trust(
             .lock()
             .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "store lock poisoned"))?;
         store
-            .set_workspace_trust_grant(&req.workspace_id, &fp.config_digest, now_ms)
+            .complete_workspace_trust_grant(
+                &req.command_id,
+                &req.workspace_id,
+                &fp.config_digest,
+                &response_json,
+                now_ms,
+            )
             .map_err(|_| {
                 RpcCallError::new(
                     RpcErrorCode::InternalError,
-                    "failed to persist workspace trust grant",
-                )
-            })?;
-        store
-            .complete_reservation(&req.command_id, &response_json, now_ms)
-            .map_err(|_| {
-                RpcCallError::new(
-                    RpcErrorCode::InternalError,
-                    "failed to finalize workspace.grant_trust receipt",
+                    "failed to atomically persist workspace trust grant and receipt",
                 )
             })?;
     }
@@ -1782,6 +1780,7 @@ pub(crate) fn prepare_pty_open(
                 "shell override cannot be combined with attach_thread_id",
             ));
         }
+        check_workspace_configs_fail_closed(state, &req.workspace_id, &cwd)?;
         let resume_native = req.resume_native_session.unwrap_or(true);
         Some(build_safe_thread_terminal_argv(
             state,

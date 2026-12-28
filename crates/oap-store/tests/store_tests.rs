@@ -2272,3 +2272,102 @@ fn search_budgets_reject_oversized_queries_without_fts_errors() -> Result<(), St
     }
     Ok(())
 }
+
+#[test]
+fn clear_native_session_id_and_atomic_trust_grant_rollback() -> Result<(), StoreError> {
+    let mut store = SqliteEventStore::open_in_memory()?;
+    let project_id = pid("proj_r1");
+    let workspace_id = wid("ws_r1");
+    let thread_id = tid("thr_r1");
+    let cmd_register = cid("cmd_r1_reg");
+    let cmd_thread = cid("cmd_r1_thr");
+
+    let snap = store.load_domain_snapshot()?;
+    let reg_dec = oap_domain::Orchestrator::decide(
+        &snap,
+        oap_domain::DomainCommand::RegisterProject {
+            command_id: cmd_register,
+            project_id,
+            default_workspace_id: workspace_id.clone(),
+            root_path: "/tmp/r1".to_owned(),
+            name: Some("r1".to_owned()),
+            default_trust_mode: None,
+            default_harness: Some(HarnessKind::Claude),
+            harness_id: Some("claude".to_owned()),
+        },
+        10,
+    )
+    .unwrap();
+    store.commit_decision(oap_store::CommitRequest {
+        decision: reg_dec,
+        payload_sha256: "h1".to_owned(),
+        response_json: "{}".to_owned(),
+        now_ms: 10,
+    })?;
+
+    let snap2 = store.load_domain_snapshot()?;
+    let thr_dec = oap_domain::Orchestrator::decide(
+        &snap2,
+        oap_domain::DomainCommand::CreateThread {
+            command_id: cmd_thread,
+            thread_id: thread_id.clone(),
+            workspace_id: workspace_id.clone(),
+            parent_thread_id: None,
+            group_id: None,
+            title: Some("t".to_owned()),
+            harness: Some(HarnessKind::Claude),
+            harness_id: Some("claude".to_owned()),
+            model: None,
+            interaction_mode: None,
+            activity_verbosity: None,
+            priority_class: oap_domain::PriorityClass::Craft,
+            initial_prompt: None,
+            initial_turn_id: None,
+        },
+        20,
+    )
+    .unwrap();
+    store.commit_decision(oap_store::CommitRequest {
+        decision: thr_dec,
+        payload_sha256: "h2".to_owned(),
+        response_json: "{}".to_owned(),
+        now_ms: 20,
+    })?;
+
+    store.set_thread_native_session_id(&thread_id, "claude_sess_9")?;
+    assert_eq!(
+        store.load_domain_snapshot()?.threads[&thread_id]
+            .native_session_id
+            .as_deref(),
+        Some("claude_sess_9")
+    );
+    store.clear_thread_native_session_id(&thread_id)?;
+    assert_eq!(
+        store.load_domain_snapshot()?.threads[&thread_id].native_session_id,
+        None
+    );
+
+    // Atomic trust grant rolls back when the command reservation does not exist.
+    let missing_cmd = cid("cmd_r1_missing");
+    let err = store
+        .complete_workspace_trust_grant(&missing_cmd, &workspace_id, "deadbeef", "{}", 30)
+        .unwrap_err();
+    assert!(matches!(err, StoreError::ReservationNotFound));
+    assert_eq!(store.get_workspace_trust_grant(&workspace_id)?, None);
+
+    // With a valid `in_flight` reservation, both trust grant and receipt commit atomically.
+    let grant_cmd = cid("cmd_r1_grant");
+    store.reserve_command(&grant_cmd, "workspace.grant_trust", "h3", 40)?;
+    store.complete_workspace_trust_grant(
+        &grant_cmd,
+        &workspace_id,
+        "cafebabe",
+        r#"{"trusted":true}"#,
+        41,
+    )?;
+    assert_eq!(
+        store.get_workspace_trust_grant(&workspace_id)?,
+        Some(("cafebabe".to_owned(), 41))
+    );
+    Ok(())
+}
