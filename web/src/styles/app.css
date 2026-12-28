@@ -587,6 +587,30 @@
     .cockpit-main[data-mobile-tab="rail"] > .rail-pane {
       display: flex;
     }
+
+    .thread-pane {
+      overflow-y: auto;
+    }
+
+    .thread-pane > .pane-header {
+      padding: 4px 8px;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+    }
+
+    .composer-shell {
+      flex-shrink: 0;
+      max-height: 62%;
+      overflow-y: auto;
+      padding: 6px 8px;
+      gap: 4px;
+    }
+
+    .composer-input {
+      min-height: 44px;
+      max-height: 88px;
+      padding: 6px 8px;
+    }
   }
 }
 
@@ -765,14 +789,15 @@
     min-height: 0;
     overflow-y: auto;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
-    padding: 32px 16px;
+    padding: 24px 16px;
     background: var(--bg);
   }
 
   .onboarding-card {
     width: min(520px, 100%);
+    margin: auto;
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     background: var(--surface);

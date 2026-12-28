@@ -325,6 +325,23 @@ export function removeCommentChip(
   return { ...map, [threadId]: (map[threadId] ?? []).filter((c) => c.id !== commentId) };
 }
 
+function readPtyPurpose(raw: unknown): "shell" | "agent" {
+  if (raw && typeof raw === "object" && (raw as { purpose?: unknown }).purpose === "agent") {
+    return "agent";
+  }
+  return "shell";
+}
+
+function readPtyThreadId(raw: unknown): ThreadId | undefined {
+  if (raw && typeof raw === "object") {
+    const val = (raw as { thread_id?: unknown }).thread_id;
+    if (typeof val === "string" && val.length > 0) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
 export function resolveActivePtySession(
   store: CockpitStore,
   workspaceId: WorkspaceId | undefined,
@@ -509,10 +526,32 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     return next;
   };
 
-  const bestEffortClosePty = (ptyId: PtyId): void => {
-    void deps.connection
-      .rpc("pty.close", { command_id: generateCommandId(), pty_id: ptyId })
-      .catch(() => undefined);
+  const closePtyAndReportIfFailed = async (
+    ptyId: PtyId,
+    threadId: ThreadId,
+    failurePrefix: string,
+  ): Promise<void> => {
+    try {
+      const closeRes = await deps.connection.rpc("pty.close", {
+        command_id: generateCommandId(),
+        pty_id: ptyId,
+      });
+      if (closeRes.closed === false) {
+        setNotice(threadId, {
+          kind: "warn",
+          text: `${failurePrefix} — host reported the terminal may still be running.`,
+        });
+      }
+    } catch (err: unknown) {
+      if (err instanceof RpcError && err.code === "not_found") {
+        return;
+      }
+      const detail = formatRpcOrTransportError(failurePrefix, err);
+      setNotice(threadId, {
+        kind: "warn",
+        text: detail.startsWith(failurePrefix) ? detail : `${failurePrefix}: ${detail}`,
+      });
+    }
   };
 
   const setNotice = (threadId: ThreadId | null, notice: ThreadNotice | null): void => {
@@ -1825,15 +1864,33 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         cols,
         rows,
       })
-      .then((res) => {
+      .then(async (res) => {
         if (agentPtyGenByThread.get(threadId) !== openGen) {
           if (!res.closed) {
-            bestEffortClosePty(res.pty_id);
+            await closePtyAndReportIfFailed(
+              res.pty_id,
+              threadId,
+              "Could not close superseded attached terminal",
+            );
           }
           return null;
         }
         if (prevSession && prevSession.ptyId !== res.pty_id) {
-          bestEffortClosePty(prevSession.ptyId);
+          await closePtyAndReportIfFailed(
+            prevSession.ptyId,
+            threadId,
+            "Could not close previous attached terminal",
+          );
+          if (agentPtyGenByThread.get(threadId) !== openGen) {
+            if (!res.closed) {
+              await closePtyAndReportIfFailed(
+                res.pty_id,
+                threadId,
+                "Could not close superseded attached terminal",
+              );
+            }
+            return null;
+          }
         }
         const ownerWorkspaceId = res.workspace_id || workspaceId;
         const ownerName = deps.store.getWorkspace(ownerWorkspaceId)?.name ?? workspaceName;
@@ -2023,6 +2080,8 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       .rpc("pty.attach", { pty_id: ptyId })
       .then((res) => {
         const ownerWsId = res.workspace_id;
+        const purpose = readPtyPurpose(res);
+        const attachedThreadId = readPtyThreadId(res);
         deps.store.hydratePtyBuffer(
           res.pty_id,
           res.scrollback,
@@ -2030,6 +2089,29 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           res.closed,
           res.exit_code,
         );
+        if (purpose === "agent") {
+          if (attachedThreadId) {
+            if (res.closed) {
+              if (deps.getAgentPtyForThread?.(attachedThreadId)?.ptyId === res.pty_id) {
+                deps.onAgentPtySessionChanged?.(attachedThreadId, null);
+              }
+            } else {
+              const ownerName =
+                deps.store.getWorkspace(ownerWsId)?.name ??
+                deps.getAgentPtyForThread?.(attachedThreadId)?.workspaceName ??
+                ownerWsId;
+              bumpAgentPtyGen(attachedThreadId);
+              deps.onAgentPtySessionChanged?.(attachedThreadId, {
+                ptyId: res.pty_id,
+                workspaceId: ownerWsId,
+                workspaceName: ownerName,
+                purpose: "agent",
+                threadId: attachedThreadId,
+              });
+            }
+          }
+          return;
+        }
         if (res.closed) {
           clearPersistedPty(ownerWsId);
           if (deps.getPtyForWorkspace(ownerWsId)?.ptyId === res.pty_id) {
@@ -2046,14 +2128,19 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             ptyId: res.pty_id,
             workspaceId: ownerWsId,
             workspaceName: ownerName,
+            purpose: "shell",
           });
         }
       })
       .catch((err: unknown) => {
         if (err instanceof RpcError && err.code === "not_found") {
           clearPersistedPtyById(ptyId);
-          const activeWsId = deps.getSelectedThreadId()
-            ? deps.store.getThread(deps.getSelectedThreadId()!)?.workspace_id
+          const selectedTid = deps.getSelectedThreadId();
+          if (selectedTid && deps.getAgentPtyForThread?.(selectedTid)?.ptyId === ptyId) {
+            deps.onAgentPtySessionChanged?.(selectedTid, null);
+          }
+          const activeWsId = selectedTid
+            ? deps.store.getThread(selectedTid)?.workspace_id
             : undefined;
           if (activeWsId && deps.getPtyForWorkspace(activeWsId)?.ptyId === ptyId) {
             deps.onPtySessionChanged(activeWsId, null);
@@ -2075,35 +2162,66 @@ export function createCockpitActions(deps: CockpitActionDeps) {
     const gen = ++ptyRestoreGeneration;
     void (async () => {
       const persisted = readPersistedPtyMap();
-      let serverSessions: Array<{ pty_id: PtyId; workspace_id: WorkspaceId; closed: boolean }> = [];
+      let serverSessions: Array<{
+        pty_id: PtyId;
+        workspace_id: WorkspaceId;
+        closed: boolean;
+        purpose?: "shell" | "agent";
+        thread_id?: ThreadId;
+      }> = [];
       try {
         const listed = await deps.connection.rpc("pty.list", {});
         if (gen !== ptyRestoreGeneration) {
           return;
         }
-        serverSessions = listed.sessions;
+        serverSessions = listed.sessions.map((s) => ({
+          pty_id: s.pty_id,
+          workspace_id: s.workspace_id,
+          closed: s.closed,
+          purpose: readPtyPurpose(s),
+          thread_id: readPtyThreadId(s),
+        }));
       } catch {
         return;
       }
 
-      const openByWorkspace = new Map<WorkspaceId, PtyId>();
+      // Attach every live server PTY (shell and agent separately — never collapse per workspace)
+      // plus any persisted shell PTY IDs so closed shells are cleaned up or scrollback hydrated.
+      const attachQueue: Array<{
+        readonly ptyId: PtyId;
+        readonly workspaceId: WorkspaceId;
+        readonly fromServerOpen: boolean;
+        readonly hintedPurpose: "shell" | "agent";
+        readonly hintedThreadId?: ThreadId;
+      }> = [];
+      const seenPtyIds = new Set<PtyId>();
+
       for (const s of serverSessions) {
-        if (!s.closed) {
-          openByWorkspace.set(s.workspace_id, s.pty_id);
+        if (!s.closed && !seenPtyIds.has(s.pty_id)) {
+          seenPtyIds.add(s.pty_id);
+          attachQueue.push({
+            ptyId: s.pty_id,
+            workspaceId: s.workspace_id,
+            fromServerOpen: true,
+            hintedPurpose: s.purpose ?? "shell",
+            hintedThreadId: s.thread_id,
+          });
+        }
+      }
+      for (const [wsId, ptyId] of Object.entries(persisted)) {
+        if (!seenPtyIds.has(ptyId)) {
+          seenPtyIds.add(ptyId);
+          attachQueue.push({
+            ptyId,
+            workspaceId: wsId,
+            fromServerOpen: false,
+            hintedPurpose: "shell",
+          });
         }
       }
 
-      // Build workspace-scoped attach plan: prefer active server PTYs, plus persisted IDs
-      // so we hydrate final exit scrollback or clear unavailable/closed persisted entries.
-      const attachTargets = new Map<WorkspaceId, PtyId>();
-      for (const [wsId, ptyId] of Object.entries(persisted)) {
-        attachTargets.set(wsId, ptyId);
-      }
-      for (const [wsId, ptyId] of openByWorkspace.entries()) {
-        attachTargets.set(wsId, ptyId);
-      }
-
-      for (const [wsId, ptyId] of attachTargets.entries()) {
+      for (const target of attachQueue) {
+        const { ptyId, workspaceId: wsId } = target;
         if (gen !== ptyRestoreGeneration) {
           return;
         }
@@ -2113,10 +2231,8 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             return;
           }
           const ownerWsId = res.workspace_id || wsId;
-          const ownerName =
-            deps.store.getWorkspace(ownerWsId)?.name ??
-            deps.getPtyForWorkspace(ownerWsId)?.workspaceName ??
-            ownerWsId;
+          const purpose = target.hintedPurpose === "agent" ? "agent" : readPtyPurpose(res);
+          const attachedThreadId = readPtyThreadId(res) ?? target.hintedThreadId;
           deps.store.hydratePtyBuffer(
             res.pty_id,
             res.scrollback,
@@ -2124,6 +2240,33 @@ export function createCockpitActions(deps: CockpitActionDeps) {
             res.closed,
             res.exit_code,
           );
+          if (purpose === "agent") {
+            if (attachedThreadId) {
+              if (res.closed) {
+                if (deps.getAgentPtyForThread?.(attachedThreadId)?.ptyId === res.pty_id) {
+                  deps.onAgentPtySessionChanged?.(attachedThreadId, null);
+                }
+              } else {
+                const ownerName =
+                  deps.store.getWorkspace(ownerWsId)?.name ??
+                  deps.getAgentPtyForThread?.(attachedThreadId)?.workspaceName ??
+                  ownerWsId;
+                bumpAgentPtyGen(attachedThreadId);
+                deps.onAgentPtySessionChanged?.(attachedThreadId, {
+                  ptyId: res.pty_id,
+                  workspaceId: ownerWsId,
+                  workspaceName: ownerName,
+                  purpose: "agent",
+                  threadId: attachedThreadId,
+                });
+              }
+            }
+            continue;
+          }
+          const ownerName =
+            deps.store.getWorkspace(ownerWsId)?.name ??
+            deps.getPtyForWorkspace(ownerWsId)?.workspaceName ??
+            ownerWsId;
           if (res.closed) {
             clearPersistedPty(wsId);
             clearPersistedPty(ownerWsId);
@@ -2139,6 +2282,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
               ptyId: res.pty_id,
               workspaceId: ownerWsId,
               workspaceName: ownerName,
+              purpose: "shell",
             });
           }
         } catch (err: unknown) {
@@ -2147,28 +2291,50 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           }
           // Only treat definitive server `not_found` as absence; keep transient errors visible (P1-18).
           if (err instanceof RpcError && err.code === "not_found") {
-            clearPersistedPty(wsId);
-            if (deps.getPtyForWorkspace(wsId)?.ptyId === ptyId) {
-              deps.onPtySessionChanged(wsId, null);
+            if (target.hintedPurpose === "agent" && target.hintedThreadId) {
+              if (deps.getAgentPtyForThread?.(target.hintedThreadId)?.ptyId === ptyId) {
+                deps.onAgentPtySessionChanged?.(target.hintedThreadId, null);
+              }
+            } else {
+              clearPersistedPty(wsId);
+              if (deps.getPtyForWorkspace(wsId)?.ptyId === ptyId) {
+                deps.onPtySessionChanged(wsId, null);
+              }
             }
           } else {
-            if (openByWorkspace.get(wsId) === ptyId) {
+            if (target.fromServerOpen) {
               const ownerName =
                 deps.store.getWorkspace(wsId)?.name ??
-                deps.getPtyForWorkspace(wsId)?.workspaceName ??
+                (target.hintedPurpose === "agent" && target.hintedThreadId
+                  ? deps.getAgentPtyForThread?.(target.hintedThreadId)?.workspaceName
+                  : deps.getPtyForWorkspace(wsId)?.workspaceName) ??
                 wsId;
-              deps.onPtySessionChanged(wsId, {
-                ptyId,
-                workspaceId: wsId,
-                workspaceName: ownerName,
-              });
+              if (target.hintedPurpose === "agent" && target.hintedThreadId) {
+                deps.onAgentPtySessionChanged?.(target.hintedThreadId, {
+                  ptyId,
+                  workspaceId: wsId,
+                  workspaceName: ownerName,
+                  purpose: "agent",
+                  threadId: target.hintedThreadId,
+                });
+              } else if (target.hintedPurpose === "shell") {
+                deps.onPtySessionChanged(wsId, {
+                  ptyId,
+                  workspaceId: wsId,
+                  workspaceName: ownerName,
+                  purpose: "shell",
+                });
+              }
             }
             deps.store.recordPtyError({
               type: "pty_error",
               pty_id: ptyId,
               operation: "stream",
               code: err instanceof RpcError ? err.code : "internal_error",
-              message: formatRpcOrTransportError("Could not attach to shell; click Reattach", err),
+              message: formatRpcOrTransportError(
+                "Could not attach to terminal; click Reattach",
+                err,
+              ),
             });
           }
         }

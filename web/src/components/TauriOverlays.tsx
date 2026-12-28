@@ -52,8 +52,11 @@ export function TauriConnectCard(props: TauriConnectCardProps) {
           </header>
           <form class="modal-body" onSubmit={handleSubmit}>
             <p class="modal-lead">
-              Enter the URL of your <span class="mono">oap server</span> over Tailscale, LAN, or
-              HTTPS (for example <span class="mono">http://100.64.0.10:47319</span>).
+              Use an HTTPS URL (recommended, for example{" "}
+              <span class="mono">https://my-host.tailnet.ts.net</span> via{" "}
+              <span class="mono">tailscale serve</span>) for full native Tauri lifecycle and
+              deep-link integration. Plaintext <span class="mono">http://</span> works in a browser
+              or PWA without remote Tauri IPC.
             </p>
             <Show when={props.error}>
               {(err) => (

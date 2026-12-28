@@ -711,4 +711,21 @@
       flex-shrink: 0;
     }
   }
+
+  @media (vertical-viewport-segments: 2) {
+    .workflow-chips,
+    .harness-picker {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      max-width: 100%;
+      padding-bottom: 2px;
+    }
+
+    .workflow-chip,
+    .harness-select,
+    .mode-toggle {
+      min-height: 36px;
+      flex-shrink: 0;
+    }
+  }
 }

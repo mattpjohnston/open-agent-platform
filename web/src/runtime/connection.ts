@@ -499,9 +499,6 @@ export class OapConnection {
     this.handshakeComplete = true;
     this.hasEverConnected = true;
     this.reconnectAttempt = 0;
-    this.setState("connected");
-    this.startHeartbeat();
-    this.onConnected?.(frame);
 
     const logMismatch = this.eventLogId !== null && this.eventLogId !== frame.event_log_id;
     const seqAhead = this.lastSeq !== null && this.lastSeq > frame.latest_seq;
@@ -510,7 +507,12 @@ export class OapConnection {
       this.awaitingSnapshotRecovery = true;
     }
 
+    // Send `subscribe` BEFORE transitioning state to `"connected"` so cold-start effects
+    // (`pty.list`, `harness.list`) never overtake snapshot subscription on the wire.
+    this.startHeartbeat();
     this.sendSubscribeFrame(false);
+    this.setState("connected");
+    this.onConnected?.(frame);
     flush();
   }
 

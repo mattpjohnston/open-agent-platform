@@ -736,7 +736,7 @@ describe("Stage 1 parity components & runtime modules", () => {
       });
       flush();
       expect((screen.getByLabelText("Thread composer") as HTMLTextAreaElement).value).toBe(
-        "Draft from deep link",
+        "Hello codex\n\nDraft from deep link",
       );
       expect(sent.filter((f) => f.type === "rpc" && f.method === "thread.send")).toHaveLength(
         sendCountBefore,
@@ -796,6 +796,203 @@ describe("Stage 1 parity components & runtime modules", () => {
       ));
       flush();
       expect(screen.getByText(/2 agent turns are still running/)).toBeTruthy();
+    } finally {
+      conn.dispose();
+      if (origTauri === undefined) {
+        delete (window as unknown as Record<string, unknown>).__TAURI__;
+      } else {
+        (window as unknown as Record<string, unknown>).__TAURI__ = origTauri;
+      }
+    }
+  });
+
+  it("fails closed on truncated TrustConfigModal status (R2)", () => {
+    const granted: string[] = [];
+    const truncatedStatus = {
+      workspace_id: "ws_1",
+      trust_mode: "native_local" as const,
+      detected_configs: [".oap.yaml"],
+      config_digest: "sha256:truncated",
+      trusted: false,
+      truncated: true,
+    };
+    render(() => (
+      <TrustConfigModal
+        open={true}
+        workspaceId="ws_1"
+        workspaceName="oap-main"
+        status={truncatedStatus}
+        onClose={() => undefined}
+        onGrantTrust={(_, digest) => granted.push(digest)}
+      />
+    ));
+    flush();
+
+    expect(screen.getByTestId("trust-config-truncated-badge").textContent).toBe("Incomplete");
+    expect(screen.getByTestId("trust-config-truncated").textContent).toContain("4,096-entry");
+    const trustBtn = screen.getByRole("button", { name: "Trust repo config" }) as HTMLButtonElement;
+    expect(trustBtn.disabled).toBe(true);
+    fireEvent.click(trustBtn);
+    expect(granted).toEqual([]);
+  });
+
+  it("shows workspace-loading before first snapshot and handles R2 Tauri guards, deferred append deep link, startup note, and HTTPS card", async () => {
+    const invoked: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const handlers = new Map<string, (ev: { event: string; payload: unknown }) => void>();
+    const origTauri = (window as unknown as Record<string, unknown>).__TAURI__;
+    (window as unknown as Record<string, unknown>).__TAURI__ = {
+      core: {
+        invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          invoked.push({ cmd, args });
+          if (cmd === "oap_runtime_info") {
+            return {
+              mode: "desktop_local",
+              platform: "linux",
+              server_url: null,
+              server_owned: false,
+              has_auth_token: false,
+              remote_host: null,
+              attention_count: 0,
+              active_runs: 0,
+              quit_guard_pending: false,
+              connectivity_stage: "stage1",
+              startup_note: "Local server failed to bind port 47319.",
+              app_version: "2.0.0",
+            };
+          }
+          return args?.count ?? 0;
+        },
+      },
+      event: {
+        listen: async (event: string, cb: (ev: { event: string; payload: unknown }) => void) => {
+          handlers.set(event, cb);
+          return () => handlers.delete(event);
+        },
+      },
+    };
+
+    let activeWs: { emitOpen: () => void; emitFrame: (f: unknown) => void } | null = null;
+    const store = createCockpitStore();
+    const conn = new OapConnection({
+      url: "ws://127.0.0.1:47319/ws",
+      socketFactory: () => {
+        const ws: WebSocketLike & { emitOpen: () => void; emitFrame: (f: unknown) => void } = {
+          readyState: 0,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send: () => undefined,
+          close: () => undefined,
+          emitOpen: () => {
+            (ws as { readyState: number }).readyState = 1;
+            ws.onopen?.(new Event("open"));
+          },
+          emitFrame: (f) => {
+            ws.onmessage?.(new MessageEvent("message", { data: JSON.stringify(f) }));
+          },
+        };
+        activeWs = ws;
+        return ws;
+      },
+      onStateChange: (st) => store.setConnectionState(st),
+      onSnapshot: (snap) => store.applySnapshot(snap),
+      onEventBatch: (evs) => store.applyEventBatch(evs),
+    });
+
+    try {
+      conn.connect();
+      render(() => <App store={store} connection={conn} />);
+      flush();
+
+      // Cold start before first snapshot renders Loading workspace instead of OnboardingEmptyState.
+      expect(screen.getByTestId("workspace-loading").textContent).toContain("Loading workspace…");
+      expect(screen.queryByRole("heading", { name: "Get started" })).toBeNull();
+
+      await vi.waitFor(() => {
+        expect(screen.getByTestId("desktop-startup-note").textContent).toContain(
+          "Local server failed to bind port 47319.",
+        );
+      });
+
+      // Emit prefill_compose BEFORE snapshot arrives -> deferred until hydration.
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "Deferred deep link" },
+      });
+
+      activeWs!.emitOpen();
+      activeWs!.emitFrame({
+        type: "connected",
+        version: "2.0.0",
+        event_log_id: "log_r2",
+        latest_seq: 1,
+        server_time_ms: 1000,
+      });
+      activeWs!.emitFrame({
+        type: "snapshot",
+        event_log_id: "log_r2",
+        latest_seq: 1,
+        projects: [
+          {
+            id: "proj_1",
+            name: "oap",
+            root_path: "/repo",
+            default_trust_mode: "native_local",
+            default_harness: "codex",
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        workspaces: [
+          {
+            id: "ws_1",
+            project_id: "proj_1",
+            name: "main",
+            kind: "local_dir",
+            trust_mode: "native_local",
+            path: "/repo",
+            archived: false,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+          },
+        ],
+        threads: [
+          { ...SAMPLE_THREAD, id: "thr_appr", status: "approval" },
+          { ...SAMPLE_THREAD, id: "thr_wait", status: "waiting" },
+          { ...SAMPLE_THREAD, id: "thr_in", status: "input" },
+        ],
+        approvals: [],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      flush();
+
+      // approval, waiting, and input threads ALL count toward Tauri quit guard active runs.
+      expect(invoked.some((c) => c.cmd === "oap_set_active_runs" && c.args?.count === 3)).toBe(
+        true,
+      );
+
+      // Deferred prefill populated composer cleanly after hydration.
+      const composer = screen.getByLabelText("Thread composer") as HTMLTextAreaElement;
+      expect(composer.value).toBe("Deferred deep link");
+
+      // Second prefill_compose appends instead of overwriting unsent draft and surfaces notice.
+      fireEvent.input(composer, { target: { value: "Existing unsent draft" } });
+      flush();
+      handlers.get("oap://deep-link")?.({
+        event: "oap://deep-link",
+        payload: { kind: "prefill_compose", text: "Second link text" },
+      });
+      flush();
+      expect(composer.value).toBe("Existing unsent draft\n\nSecond link text");
+      expect(document.body.textContent).toContain("Appended deep-link text to your unsent draft.");
+
+      // Mobile connect card recommends HTTPS via tailscale serve.
+      render(() => <TauriConnectCard open={true} onConnect={() => undefined} />);
+      flush();
+      expect(document.body.textContent).toContain("https://my-host.tailnet.ts.net");
+      expect(document.body.textContent).toContain("tailscale serve");
     } finally {
       conn.dispose();
       if (origTauri === undefined) {
