@@ -327,7 +327,7 @@ export interface RestackDraftGroup {
   readonly needsReconciliation?: boolean;
   readonly restorePoint?: RestackGroupRestorePoint;
   readonly dormantDisputes?: RestackDormantDisputes;
-  readonly dormantRedactedTexts?: readonly string[];
+  readonly dormantRedactedDrafts?: readonly string[];
 }
 
 export interface RestackMessageSegment {
@@ -387,6 +387,54 @@ export function collectGroupDisputes(group: RestackDraftGroup): RestackDormantDi
     }
   }
   return { texts: [...texts], empty };
+}
+
+function redactedDraftFingerprint(trimmed: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  let h3 = 0x85ebca77;
+  let h4 = 0xc2b2ae3d;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const c = trimmed.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    h3 = Math.imul((h3 << 5) - h3 + c, 0xc2b2ae35);
+    h4 = Math.imul(h4 ^ ((c << 7) | (c >>> 25)) ^ i, 0x27d4eb2f);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 0x85ebca6b);
+  h2 = Math.imul(h2 ^ (h2 >>> 15), 0xc2b2ae35);
+  h3 = Math.imul(h3 ^ (h3 >>> 13), 0x27d4eb2f);
+  h4 = Math.imul(h4 ^ (h4 >>> 16), 0x01000193);
+  return `${trimmed.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}:${(h3 >>> 0).toString(16)}:${(h4 >>> 0).toString(16)}`;
+}
+
+export function rememberRedactedDraft(group: RestackDraftGroup): readonly string[] | undefined {
+  if (!group.hadRedactedPreview) {
+    return group.dormantRedactedDrafts;
+  }
+  const trimmed = normalizeLineEndings(group.message).trim();
+  if (!trimmed.includes("[REDACTED]")) {
+    return group.dormantRedactedDrafts;
+  }
+  const fp = redactedDraftFingerprint(trimmed);
+  if (group.dormantRedactedDrafts?.includes(fp)) {
+    return group.dormantRedactedDrafts;
+  }
+  return [...(group.dormantRedactedDrafts ?? []), fp];
+}
+
+export function matchesDormantRedactedDraft(
+  group: RestackDraftGroup,
+  trimmedMessage: string,
+): boolean {
+  if (
+    !trimmedMessage.includes("[REDACTED]") ||
+    !group.dormantRedactedDrafts ||
+    group.dormantRedactedDrafts.length === 0
+  ) {
+    return false;
+  }
+  return group.dormantRedactedDrafts.includes(redactedDraftFingerprint(trimmedMessage));
 }
 
 export function pruneManualBlocks(
@@ -557,7 +605,7 @@ export function reconcileEditedGroupManualBlocks(
       restoredOriginals: true,
     };
   }
-  const revivedRedacted = Boolean(group.dormantRedactedTexts?.includes(nextTrimmed));
+  const revivedRedacted = matchesDormantRedactedDraft(group, nextTrimmed);
   const groupHadRedacted = Boolean(group.hadRedactedPreview || revivedRedacted);
   const allDisputed = collected.texts;
   const hasEmptyDispute = collected.empty;
