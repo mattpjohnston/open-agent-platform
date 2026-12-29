@@ -499,6 +499,35 @@ function findUnambiguousInteriorBoundary(
   return found;
 }
 
+function paragraphCount(text: string): number {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return 0;
+  }
+  return trimmed.split(/\n{2,}/).filter((p) => p.trim().length > 0).length;
+}
+
+function countSegmentOccurrences(text: string, needle: string): number {
+  if (needle.length === 0) {
+    return 0;
+  }
+  let count = 0;
+  let pos = 0;
+  while (pos <= text.length - needle.length) {
+    const idx = text.indexOf(needle, pos);
+    if (idx === -1) {
+      break;
+    }
+    const before = text[idx - 1];
+    const after = text[idx + needle.length];
+    if ((before === undefined || before === "\n") && (after === undefined || after === "\n")) {
+      count += 1;
+    }
+    pos = idx + 1;
+  }
+  return count;
+}
+
 function reconcileAgainstSegments(
   active: readonly RestackMessageSegment[],
   nextMessage: string,
@@ -516,11 +545,15 @@ function reconcileAgainstSegments(
   // (e.g. Signed-off-by or a body paragraph) stays attached to that commit rather than moving
   // onto the following commit.
   while (hi > lo) {
-    const before = stripTrailingSegment(rem, active[hi]!);
+    const target = active[hi]!;
+    if (countSegmentOccurrences(rem, target.text) > 1) {
+      break;
+    }
+    const before = stripTrailingSegment(rem, target);
     if (before === null) {
       break;
     }
-    const kept = segmentToManualBlock(active[hi]!);
+    const kept = segmentToManualBlock(target);
     if (kept) {
       suffixBlocks.unshift(kept);
     }
@@ -529,40 +562,56 @@ function reconcileAgainstSegments(
   }
   while (lo < hi) {
     const seg = active[lo]!;
+    if (countSegmentOccurrences(rem, seg.text) > 1) {
+      break;
+    }
     const after = stripLeadingSegment(rem, seg);
     if (after === null) {
       break;
     }
     const nextNeedle = active[lo + 1]!.text;
-    if (nextNeedle.length > 0 && !startsWithCleanSegment(after, nextNeedle)) {
-      let boundary = findUnambiguousInteriorBoundary(after, nextNeedle);
-      if (boundary === null && nextNeedle.includes("\n")) {
-        const firstLine = nextNeedle.split("\n")[0]!;
-        if (firstLine.length > 0 && firstLine !== seg.text) {
-          boundary = findUnambiguousInteriorBoundary(after, firstLine);
-        }
-      }
-      if (boundary === "ambiguous") {
-        break;
-      }
-      if (typeof boundary === "number") {
-        prefixBlocks.push({
-          shas: [...seg.shas],
-          text: `${seg.rawText}\n\n${after.slice(0, boundary)}`,
-          ...(seg.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
-          ...(seg.needsReconciliation ? { needsReconciliation: true } : {}),
-        });
-        rem = after.slice(boundary + 2);
-        lo += 1;
-        continue;
-      }
+    const nextFirstLine = nextNeedle.includes("\n") ? nextNeedle.split("\n")[0]! : nextNeedle;
+    if (countSegmentOccurrences(rem, nextNeedle) > 1) {
+      break;
     }
-    const kept = segmentToManualBlock(seg);
-    if (kept) {
-      prefixBlocks.push(kept);
+    if (
+      nextNeedle.length === 0 ||
+      startsWithCleanSegment(after, nextNeedle) ||
+      (nextFirstLine.length > 0 && startsWithCleanSegment(after, nextFirstLine))
+    ) {
+      const kept = segmentToManualBlock(seg);
+      if (kept) {
+        prefixBlocks.push(kept);
+      }
+      rem = after;
+      lo += 1;
+      continue;
     }
-    rem = after;
-    lo += 1;
+    const boundary = findUnambiguousInteriorBoundary(after, nextNeedle);
+    if (boundary === "ambiguous") {
+      break;
+    }
+    if (typeof boundary === "number") {
+      prefixBlocks.push({
+        shas: [...seg.shas],
+        text: `${seg.text}\n\n${after.slice(0, boundary)}`,
+        ...(seg.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+        ...(seg.needsReconciliation ? { needsReconciliation: true } : {}),
+      });
+      rem = after.slice(boundary + 2);
+      lo += 1;
+      continue;
+    }
+    if (lo + 1 === hi && paragraphCount(after) <= paragraphCount(nextNeedle)) {
+      const kept = segmentToManualBlock(seg);
+      if (kept) {
+        prefixBlocks.push(kept);
+      }
+      rem = after;
+      lo += 1;
+      continue;
+    }
+    break;
   }
 
   const middle = active.slice(lo, hi + 1);
@@ -617,6 +666,20 @@ export function reconcileEditedGroupManualBlocks(
   commitEdits?: Readonly<Record<string, string>>,
 ): RestackEditReconciliation {
   const normalizedNext = normalizeLineEndings(nextMessage);
+  if (
+    group.needsReconciliation &&
+    normalizedNext.trim() === normalizeLineEndings(group.message).trim()
+  ) {
+    return {
+      manualBlocks: (group.manualBlocks ?? []).map((b) => ({
+        shas: [...b.shas],
+        text: b.text,
+        ...(b.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+        ...(b.needsReconciliation ? { needsReconciliation: true } : {}),
+      })),
+      clearedCommitEdits: [],
+    };
+  }
   const groupHadRedacted = Boolean(group.hadRedactedPreview);
   const segments = computeGroupMessageSegments(
     group.commits,

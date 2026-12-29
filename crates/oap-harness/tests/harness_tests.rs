@@ -4794,3 +4794,96 @@ async fn pi_unreadable_session_dir_reports_io_error_instead_of_not_found() {
         "case-only mismatch must preserve session ID, got {err:?}"
     );
 }
+
+#[test]
+fn pi_round10_unicode_paths_bom_settings_file_dot_pi_and_header_prefixes() {
+    use oap_harness::{PiSessionLookup, resolve_exact_pi_workspace_session_path_for_agent_dir};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. Plain multibyte sessionDir (日本語) resolves without slicing panic.
+    let uni_agent = tmp.path().join("uni-agent");
+    let uni_sessions = tmp.path().join("日本語");
+    std::fs::create_dir_all(&uni_agent).unwrap();
+    std::fs::create_dir_all(&uni_sessions).unwrap();
+    let uni_file = uni_sessions.join("uni.jsonl");
+    std::fs::write(
+        &uni_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "uni_id", "cwd": ws })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        uni_agent.join("settings.json"),
+        serde_json::json!({ "sessionDir": uni_sessions }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_for_agent_dir(&ws, "uni_id", &uni_agent),
+        PiSessionLookup::Found(uni_file)
+    );
+
+    // 2. Uppercase FILE:// is treated as a relative path under workspace, matching Pi 1.12.0.
+    let upper_agent = tmp.path().join("upper-agent");
+    let upper_sessions = ws.join("FILE:/tmp/upper");
+    std::fs::create_dir_all(&upper_agent).unwrap();
+    std::fs::create_dir_all(&upper_sessions).unwrap();
+    let upper_file = upper_sessions.join("upper.jsonl");
+    std::fs::write(
+        &upper_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "upper_id", "cwd": ws })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        upper_agent.join("settings.json"),
+        serde_json::json!({ "sessionDir": "FILE:///tmp/upper" }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_for_agent_dir(&ws, "upper_id", &upper_agent),
+        PiSessionLookup::Found(upper_file)
+    );
+
+    // 3. BOM-prefixed settings.json and workspace `.pi` as a regular file both succeed.
+    let bom_agent = tmp.path().join("bom-agent");
+    let bom_sessions = tmp.path().join("bom-sessions");
+    std::fs::create_dir_all(&bom_agent).unwrap();
+    std::fs::create_dir_all(&bom_sessions).unwrap();
+    std::fs::write(ws.join(".pi"), "not a directory").unwrap();
+    std::fs::write(
+        bom_agent.join("settings.json"),
+        format!(
+            "\u{feff}{}",
+            serde_json::json!({ "sessionDir": bom_sessions })
+        ),
+    )
+    .unwrap();
+    let header = serde_json::json!({ "type": "session", "id": "hdr_id", "cwd": ws }).to_string();
+    let hdr_file = bom_sessions.join("hdr.jsonl");
+
+    // 4. Header prefixes matching Pi 1.12.0: null, falsy values, and invalid UTF-8 skip; `{}` stops.
+    for prefix in [b"null\n".as_slice(), b"false\n0\n\"\"\n", b"\xff\n"] {
+        let mut content = prefix.to_vec();
+        content.extend_from_slice(header.as_bytes());
+        content.push(b'\n');
+        std::fs::write(&hdr_file, content).unwrap();
+        assert_eq!(
+            resolve_exact_pi_workspace_session_path_for_agent_dir(&ws, "hdr_id", &bom_agent),
+            PiSessionLookup::Found(hdr_file.clone()),
+            "expected prefix {prefix:?} to resolve session"
+        );
+    }
+
+    std::fs::write(&hdr_file, format!("{{}}\n{header}\n")).unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_for_agent_dir(&ws, "hdr_id", &bom_agent),
+        PiSessionLookup::NotFound
+    );
+}

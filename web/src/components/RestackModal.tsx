@@ -277,6 +277,24 @@ export function RestackModal(props: RestackModalProps) {
     if (target.commits.length === 1) {
       const sha = target.commits[0]!;
       const meta = bySha.get(sha);
+      if (
+        target.needsReconciliation &&
+        normalizeLineEndings(message).trim() === normalizeLineEndings(target.message).trim()
+      ) {
+        setCommitEdits((prev) => ({ ...prev, [sha]: message }));
+        setGroups((prev) =>
+          prev.map((g, idx) =>
+            idx === groupIndex
+              ? {
+                  ...g,
+                  message,
+                  originalSha: undefined,
+                }
+              : g,
+          ),
+        );
+        return;
+      }
       if (meta && normalizeLineEndings(message).trim() === originalCommitText(sha, bySha)) {
         setCommitEdits((prev) => {
           const next = { ...prev };

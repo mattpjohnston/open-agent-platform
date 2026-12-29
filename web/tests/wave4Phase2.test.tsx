@@ -3115,4 +3115,285 @@ describe("Wave 4 Round-6 regressions", () => {
       (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement).disabled,
     ).toBe(true);
   });
+
+  it("closes Wave 4 Round-9 multi-commit paste and whitespace reconciliation regressions", async () => {
+    const cA = {
+      sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      short_sha: "aaaaaaa",
+      subject: "feat: alpha",
+      message: "feat: alpha",
+      message_redacted: false,
+      author_name: "Alice",
+      authored_at_iso: "",
+    };
+    const cB = {
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      short_sha: "bbbbbbb",
+      subject: "fix: beta",
+      message: "fix: beta",
+      message_redacted: false,
+      author_name: "Bob",
+      authored_at_iso: "",
+    };
+    const cC = {
+      sha: "cccccccccccccccccccccccccccccccccccccccc",
+      short_sha: "ccccccc",
+      subject: "chore: gamma",
+      message: "chore: gamma\n\nSigned-off-by: Carol <c@example.com>",
+      message_redacted: false,
+      author_name: "Carol",
+      authored_at_iso: "",
+    };
+    const cD = {
+      sha: "dddddddddddddddddddddddddddddddddddddddd",
+      short_sha: "ddddddd",
+      subject: "docs: delta",
+      message: "docs: delta",
+      message_redacted: false,
+      author_name: "Dan",
+      authored_at_iso: "",
+    };
+    const cWip1 = {
+      sha: "1111111111111111111111111111111111111111",
+      short_sha: "1111111",
+      subject: "wip",
+      message: "wip\n\nfirst part",
+      message_redacted: false,
+      author_name: "Eve",
+      authored_at_iso: "",
+    };
+    const cWip2 = {
+      sha: "2222222222222222222222222222222222222222",
+      short_sha: "2222222",
+      subject: "wip",
+      message: "wip\n\nsecond part",
+      message_redacted: false,
+      author_name: "Eve",
+      authored_at_iso: "",
+    };
+    const cACrlf = {
+      sha: "3333333333333333333333333333333333333333",
+      short_sha: "3333333",
+      subject: "feat: alpha",
+      message: "feat: alpha\r",
+      message_redacted: false,
+      author_name: "Alice",
+      authored_at_iso: "",
+    };
+
+    const [commits, setCommits] = createSignal([cA, cB, cC]);
+    const [wsId, setWsId] = createSignal("ws_r10_1");
+    render(() => (
+      <RestackModal
+        open={true}
+        workspaceId={wsId()}
+        workspaceName="r10"
+        defaultBaseRef="main"
+        onClose={() => undefined}
+        onListCommits={async (id) => ({
+          workspace_id: id,
+          base_ref: "main",
+          base_sha: "0000000000000000000000000000000000000000",
+          head_sha: commits()[commits().length - 1]!.sha,
+          branch: "feat/r10",
+          linear: true,
+          clean: true,
+          commits: commits(),
+        })}
+        onRestack={async (params) => {
+          const head = params.expected_head ?? cC.sha;
+          return {
+            workspace_id: params.workspace_id,
+            base_sha: "0000000000000000000000000000000000000000",
+            original_head: head,
+            new_head: head,
+            tree_sha: head,
+            new_commits: [head],
+          };
+        }}
+      />
+    ));
+
+    const expectReconcileBlocked = () => {
+      expect(screen.getByTestId("restack-reconcile-warning")).toBeTruthy();
+      expect(
+        (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+    };
+
+    // 1. Bob under B + amended C subject asks for confirmation instead of moving Bob onto C.
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: {
+        value:
+          "feat: alpha\n\nfix: beta\n\nSigned-off-by: Bob <b@example.com>\n\nchore: gamma amended\n\nSigned-off-by: Carol <c@example.com>\n\nReviewed-by: Chris",
+      },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expectReconcileBlocked();
+
+    // 2. Period appended to B subject (`feat: alpha\n\npa\n\nfix: beta.\n\npb`) blocks silently.
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: `feat: alpha\n\npa\n\nfix: beta.\n\npb\n\n${cC.message}` },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expectReconcileBlocked();
+
+    // 3. Shared `wip` first line on B and C reworded in one paste + split A preserves A and keeps
+    //    both reworded parts on BC.
+    setCommits([cA, cWip1, cWip2]);
+    setWsId("ws_r10_wip");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: {
+        value: "feat: alpha\n\nwip\n\nfirst part reworded\n\nwip\n\nsecond part reworded",
+      },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "wip\n\nfirst part reworded\n\nwip\n\nsecond part reworded",
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      "feat: alpha",
+    );
+    expect(screen.queryByTestId("restack-reconcile-warning")).toBeNull();
+
+    // 4. All three duplicate-B rows block submission instead of guessing silently.
+    const dupRows = [
+      "feat: alpha\n\npa\n\nfix: beta\n\npb\n\nfix: beta\n\npc",
+      "feat: alpha\n\nfix: beta\n\npb\n\nfix: beta\n\npc",
+      "feat: alpha\n\npa\n\nfix: beta\n\npb\n\nfix: beta",
+    ];
+    for (let i = 0; i < dupRows.length; i += 1) {
+      setCommits([cA, cB]);
+      setWsId(`ws_r10_dup_${i}`);
+      await vi.waitFor(() => {
+        flush();
+        expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+      flush();
+      fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+        target: { value: dupRows[i]! },
+      });
+      flush();
+      fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+      flush();
+      expectReconcileBlocked();
+    }
+
+    // 5. CRLF bare CR on A produces exactly two newlines in two-body paste.
+    setCommits([cACrlf, cB]);
+    setWsId("ws_r10_crlf");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "feat: alpha\n\npa\n\nfix: beta\n\npb" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "feat: alpha\n\npa",
+    );
+
+    // 6. Whitespace-only edits preserve pending review on ABD, split ABC, and 1-commit AB.
+    setCommits([cA, cB, cC, cD]);
+    setWsId("ws_r10_ws_abd");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 4 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[1]!);
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+      target: { value: "Unified BC" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[1]!);
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit bbbbbbb up" }));
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+    flush();
+    const abdTa = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.input(abdTa, { target: { value: "A modified\n\nUnified BC\n\nD modified" } });
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(abdTa, { target: { value: "A modified\n\nUnified BC\n\nD modified " } });
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(abdTa, { target: { value: "A modified\n\nUnified BC\n\nD modified\n" } });
+    flush();
+    expectReconcileBlocked();
+
+    setCommits([cA, cB, cC]);
+    setWsId("ws_r10_ws_abc");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Unified ABC" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Unified ABC " },
+    });
+    flush();
+    expectReconcileBlocked();
+
+    setCommits([cA, cB]);
+    setWsId("ws_r10_ws_ab");
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Unified AB" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[1]!);
+    flush();
+    expectReconcileBlocked();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Unified AB " },
+    });
+    flush();
+    expectReconcileBlocked();
+  });
 });

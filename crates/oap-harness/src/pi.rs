@@ -182,10 +182,18 @@ fn read_pi_settings_session_dir(
 ) -> Result<Option<PathBuf>, &'static str> {
     let raw = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(_) => return Err("failed to read pi settings file"),
     };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+    let raw_no_bom = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(val) = serde_json::from_str::<Value>(raw_no_bom) else {
         return Ok(None);
     };
     let Some(dir) = val
@@ -210,14 +218,17 @@ fn hex_val(byte: u8) -> Option<u8> {
 
 fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
     let rest = raw
-        .get(7..)
+        .strip_prefix("file://")
         .ok_or("invalid file:// sessionDir URL")?
         .split(['?', '#'])
         .next()
         .unwrap_or("");
     let encoded_path = if rest.starts_with('/') {
         rest
-    } else if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+    } else if rest
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+    {
         &rest[9..]
     } else {
         return Err("unsupported non-local file:// sessionDir URL");
@@ -238,6 +249,9 @@ fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
             if b == 0 {
                 return Err("NUL byte in file:// sessionDir URL");
             }
+            if b == b'/' {
+                return Err("encoded slash in file:// sessionDir URL");
+            }
             decoded.push(b);
             i += 3;
         } else {
@@ -254,7 +268,7 @@ fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
 
 fn normalize_pi_path_from(raw: &str, base_dir: &Path) -> Result<PathBuf, &'static str> {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if trimmed.starts_with("file://") {
         let path = decode_file_url_to_path(trimmed)?;
         return Ok(normalize_lexical_abs_from(&path, base_dir));
     }
@@ -416,19 +430,28 @@ fn read_pi_session_header_limited(path: &Path) -> Result<Option<Value>, std::io:
         if scanned > MAX_PI_SESSION_HEADER_SCAN_BYTES {
             return Ok(None);
         }
-        let Ok(raw_line) = std::str::from_utf8(&buf) else {
-            return Ok(None);
-        };
+        let raw_line = String::from_utf8_lossy(&buf);
         // Match Pi 1.12.0's readSessionHeader / parseSessionHeaderCandidate:
-        // skip blank and malformed/non-JSON lines (including BOM/NBSP-prefixed lines) until the
-        // first valid JSON value, which must be a "session" header with string "id".
-        let line_no_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        // decode lossily (skipping invalid UTF-8 lines), skip blank, malformed/non-JSON
+        // (including BOM/NBSP-prefixed), and falsy JSON lines until the first truthy JSON value,
+        // which must be a "session" header with string "id".
+        let line_no_nl = raw_line.strip_suffix('\n').unwrap_or(&raw_line);
         if line_no_nl.trim().is_empty() {
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(line_no_nl) else {
             continue;
         };
+        let is_falsy = match &val {
+            Value::Null => true,
+            Value::Bool(b) => !*b,
+            Value::String(s) => s.is_empty(),
+            Value::Number(n) => n.as_f64() == Some(0.0),
+            Value::Array(_) | Value::Object(_) => false,
+        };
+        if is_falsy {
+            continue;
+        }
         return Ok((val.get("type").and_then(Value::as_str) == Some("session")
             && val.get("id").and_then(Value::as_str).is_some())
         .then_some(val));
@@ -1525,10 +1548,26 @@ mod tests {
             Ok(PathBuf::from("/tmp/my sessions"))
         );
         assert_eq!(
-            decode_file_url_to_path("FILE://localhost/tmp/custom?x=1#y"),
+            decode_file_url_to_path("file://localhost/tmp/custom?x=1#y"),
             Ok(PathBuf::from("/tmp/custom"))
         );
+        assert!(decode_file_url_to_path("FILE://localhost/tmp/custom").is_err());
+        assert!(decode_file_url_to_path("file:///tmp/my%2Fsessions").is_err());
+        assert!(decode_file_url_to_path("file:///tmp/my%2fsessions").is_err());
+        assert!(decode_file_url_to_path("file://abcdefghi日/tmp/test").is_err());
         assert!(decode_file_url_to_path("file://example.com/tmp/custom").is_err());
         assert!(decode_file_url_to_path("file:///tmp/bad%00path").is_err());
+
+        let ws = Path::new("/tmp/ws");
+        assert!(normalize_pi_path_from("~/会话", ws).is_ok());
+        assert!(normalize_pi_path_from("~/Données/pi", ws).is_ok());
+        assert_eq!(
+            normalize_pi_path_from("/tmp/日本語", ws),
+            Ok(PathBuf::from("/tmp/日本語"))
+        );
+        assert_eq!(
+            normalize_pi_path_from("FILE:///tmp/upper", ws),
+            Ok(ws.join("FILE:/tmp/upper"))
+        );
     }
 }
