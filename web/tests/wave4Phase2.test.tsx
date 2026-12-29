@@ -5507,4 +5507,222 @@ describe("Wave 4 Round-6 regressions", () => {
     }
     expect(wrongSamples).toEqual([]);
   });
+
+  it("closes Wave 4 Round-15 body-line subject collision and rollback reconciliation findings", async () => {
+    const mk = (sha: string, message: string): GitCommitSummary => ({
+      sha,
+      short_sha: sha.slice(0, 7),
+      subject: message.split("\n")[0]!,
+      message,
+      message_redacted: false,
+      author_name: "Test",
+      authored_at_iso: "",
+    });
+    const cA = mk("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "feat: alpha");
+    const cB = mk("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "fix: beta");
+    const cCStates = mk(
+      "cccccccccccccccccccccccccccccccccccccccc",
+      "chore: gamma\n\nSupported states:\nready\nwip\ndone",
+    );
+    const cCStatesOpen = mk(
+      "cccccccccccccccccccccccccccccccccccccccc",
+      "chore: gamma\n\nSupported states:\nready\nopen\ndone",
+    );
+    const cCStatesBlank = mk(
+      "cccccccccccccccccccccccccccccccccccccccc",
+      "chore: gamma\n\nSupported states:\nready\n\nwip\n\ndone",
+    );
+    const cCStatesIndent = mk(
+      "cccccccccccccccccccccccccccccccccccccccc",
+      "chore: gamma\n\nSupported states:\nready\n  wip  \ndone",
+    );
+    const cCPrep = mk(
+      "cccccccccccccccccccccccccccccccccccccccc",
+      "chore: gamma\n\nPrepares for:\ndocs: delta",
+    );
+    const cDBody = mk("dddddddddddddddddddddddddddddddddddddddd", "docs: delta\n\ndelta body");
+    const cDWipSubj = mk("dddddddddddddddddddddddddddddddddddddddd", "wip");
+    const cWip1 = mk("1111111111111111111111111111111111111111", "wip\n\nfirst part");
+    const cWip2 = mk("2222222222222222222222222222222222222222", "wip\n\nsecond part");
+    const cWip2Extra = mk(
+      "2222222222222222222222222222222222222222",
+      "wip\n\nsecond part\n\nSupported states:\nready\nwip\ndone",
+    );
+    const cWip3 = mk("3333333333333333333333333333333333333333", "wip\n\nthird part");
+
+    const [commits, setCommits] = createSignal<GitCommitSummary[]>([cA, cB, cCStates, cWip3]);
+    const [wsId, setWsId] = createSignal("ws_r16_init");
+    const submitted: Array<
+      readonly {
+        message: string;
+        commits: readonly string[];
+        preserve_original_message?: boolean;
+      }[]
+    > = [];
+    render(() => (
+      <RestackModal
+        open={true}
+        workspaceId={wsId()}
+        workspaceName="r16"
+        defaultBaseRef="main"
+        onClose={() => undefined}
+        onListCommits={async (id) => ({
+          workspace_id: id,
+          base_ref: "main",
+          base_sha: "0000000000000000000000000000000000000000",
+          head_sha: commits()[commits().length - 1]!.sha,
+          branch: "feat/r16",
+          linear: true,
+          clean: true,
+          commits: commits(),
+        })}
+        onRestack={async (params) => {
+          submitted.push(
+            params.groups.map((g) => ({
+              message: g.message,
+              commits: g.commits,
+              ...(g.preserve_original_message ? { preserve_original_message: true } : {}),
+            })),
+          );
+          const head = params.expected_head ?? cA.sha;
+          return {
+            workspace_id: params.workspace_id,
+            base_sha: "0000000000000000000000000000000000000000",
+            original_head: head,
+            new_head: head,
+            tree_sha: head,
+            new_commits: [head],
+          };
+        }}
+      />
+    ));
+
+    const loadSquashed = async (id: string, list: GitCommitSummary[]) => {
+      setCommits(list);
+      setWsId(id);
+      await vi.waitFor(() => {
+        flush();
+        expect(screen.getByLabelText(`Group ${list.length} commit message`)).toBeTruthy();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+      flush();
+    };
+
+    const p4States =
+      "feat: alpha\n\ndocs: new delta\n\nthird part\n\nReviewed-by: Chris\n\nfix: beta\n\nchore: gamma\n\nSupported states:\nready\nwip\ndone";
+    const blockedCases: ReadonlyArray<readonly [string, GitCommitSummary[], string]> = [
+      ["4c_unchanged_states", [cA, cB, cCStates, cWip3], p4States],
+      ["4c_open_to_wip", [cA, cB, cCStatesOpen, cWip3], p4States],
+      ["4c_subject_only_d", [cA, cB, cCStates, cDWipSubj], p4States],
+      [
+        "4c_blank_line_before_wip",
+        [cA, cB, cCStatesBlank, cWip3],
+        "feat: alpha\n\ndocs: new delta\n\nthird part\n\nReviewed-by: Chris\n\nfix: beta\n\nchore: gamma\n\nSupported states:\nready\n\nwip\n\ndone",
+      ],
+      [
+        "4c_indented_wip",
+        [cA, cB, cCStatesIndent, cWip3],
+        "feat: alpha\n\ndocs: new delta\n\nthird part\n\nReviewed-by: Chris\n\nfix: beta\n\nchore: gamma\n\nSupported states:\nready\n  wip  \ndone",
+      ],
+      [
+        "4c_all_wip_extra_c",
+        [cA, cWip1, cWip2Extra, cWip3],
+        "feat: alpha\n\ndocs: new delta\n\nthird part\n\nReviewed-by: Chris\n\nwip\n\nfirst part\n\nwip\n\nsecond part\n\nSupported states:\nready\nwip\ndone",
+      ],
+      [
+        "3c_astra2_b_cont",
+        [cA, cWip1, cWip2],
+        "feat: alpha\n\nfix: beta v2\n\nfirst part\n\nchore: new gamma\n\nsecond part\n\nReviewed-by: Chris\n\nwip\n\nfirst part\nSupported states:\nready\nwip\ndone",
+      ],
+      [
+        "3c_astra2_b_blank_cont",
+        [cA, cWip1, cWip2],
+        "feat: alpha\n\nfix: beta v2\n\nfirst part\n\nchore: new gamma\n\nsecond part\n\nReviewed-by: Chris\n\nwip\n\nfirst part\n\nSupported states:\nready\nwip\ndone",
+      ],
+      [
+        "opus_nb1_prepares_for",
+        [cA, cB, cCPrep, cDBody],
+        "feat: alpha\n\nfix: beta v2\n\ndocs: new delta\n\ndelta body\n\nfix: beta\n\nchore: gamma\n\nPrepares for:\ndocs: delta",
+      ],
+    ];
+    for (const [label, list, paste] of blockedCases) {
+      await loadSquashed(`ws_r16_${label}`, list);
+      fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+        target: { value: paste },
+      });
+      flush();
+      fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
+      flush();
+      expect(screen.getByTestId("restack-reconcile-warning")).toBeTruthy();
+      expect(
+        (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+    }
+
+    // In-place 4-commit control keeps pa on A, pb + unchanged C on BC, and pd on D.
+    await loadSquashed("ws_r16_inplace_ctrl", [cA, cB, cCStates, cWip3]);
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: {
+        value:
+          "feat: alpha\n\npa\n\nfix: beta\n\npb\n\nchore: gamma\n\nSupported states:\nready\nwip\ndone\n\nwip\n\nthird part\n\npd",
+      },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[3]!);
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
+    flush();
+    expect(screen.queryByTestId("restack-reconcile-warning")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Restack & verify tree" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(submitted).toHaveLength(1);
+    });
+    expect(submitted[0]).toEqual([
+      {
+        message: "fix: beta\n\npb\n\nchore: gamma\n\nSupported states:\nready\nwip\ndone",
+        commits: [cB.sha, cCStates.sha],
+      },
+      { message: "feat: alpha\n\npa", commits: [cA.sha] },
+      { message: "wip\n\nthird part\n\npd", commits: [cWip3.sha] },
+    ]);
+
+    // 100-commit single paste preserves exact edits for commit 50 and remaining 99 commits.
+    const c100 = Array.from({ length: 100 }, (_, i) => {
+      const idx = String(i).padStart(3, "0");
+      return mk(`${idx.padStart(40, "0")}`, `fix: case ${idx}`);
+    });
+    const bySha100 = new Map(c100.map((c) => [c.sha, c]));
+    const shas100 = c100.map((c) => c.sha);
+    const edited100 = c100.map((c) => `${c.message}\n\nReviewed-by: Alice`);
+    const group100: RestackDraftGroup = {
+      id: "g0",
+      commits: [...shas100],
+      ...buildAutoGroupState(shas100, bySha100, {}, []),
+    };
+    const { manualBlocks } = reconcileEditedGroupManualBlocks(
+      group100,
+      edited100.join("\n\n"),
+      bySha100,
+      {},
+    );
+    const remaining100 = shas100.filter((_, i) => i !== 50);
+    const remAuto100 = buildAutoGroupState(
+      remaining100,
+      bySha100,
+      {},
+      pruneManualBlocks(manualBlocks, remaining100),
+    );
+    const splitAuto100 = buildAutoGroupState(
+      [shas100[50]!],
+      bySha100,
+      {},
+      manualBlocks.filter((b) => b.shas.length === 1 && b.shas[0] === shas100[50]),
+    );
+    expect(remAuto100.needsReconciliation).toBe(false);
+    expect(splitAuto100.needsReconciliation).toBe(false);
+    expect(splitAuto100.message).toBe("fix: case 050\n\nReviewed-by: Alice");
+    expect(remAuto100.message).toBe(edited100.filter((_, i) => i !== 50).join("\n\n"));
+  });
 });

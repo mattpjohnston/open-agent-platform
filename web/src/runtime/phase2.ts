@@ -874,6 +874,7 @@ function reconcileAgainstSegments(
     rem = before;
     hi -= 1;
   }
+  let interiorCheckpoint: { lo: number; rem: string; prefixLen: number } | null = null;
   while (lo < hi) {
     const seg = active[lo]!;
     if (
@@ -921,31 +922,6 @@ function reconcileAgainstSegments(
       ) {
         break;
       }
-      if (lo + 1 < hi) {
-        const tailAfterNext = remAfter.slice(nextNeedle.length);
-        let missingLater = false;
-        for (let k = lo + 2; k <= hi; k += 1) {
-          const laterText = active[k]!.text;
-          if (laterText.length === 0) {
-            continue;
-          }
-          const laterFirst = firstLineOf(laterText);
-          const hasText =
-            countSegmentOccurrences(tailAfterNext, laterText) >=
-            activeOccurrenceCount(active, lo + 2, hi, laterText);
-          const hasFirst =
-            laterFirst.length > 0 &&
-            countSegmentOccurrences(tailAfterNext, laterFirst) >=
-              activeFirstLineCount(active, lo + 2, hi, laterFirst);
-          if (!hasText && !hasFirst) {
-            missingLater = true;
-            break;
-          }
-        }
-        if (missingLater) {
-          break;
-        }
-      }
       let crossedOther = false;
       for (let k = lo; k <= hi; k += 1) {
         if (k === lo + 1) {
@@ -973,6 +949,9 @@ function reconcileAgainstSegments(
       if (crossedOther) {
         break;
       }
+      if (interiorCheckpoint === null) {
+        interiorCheckpoint = { lo, rem, prefixLen: prefixBlocks.length };
+      }
       prefixBlocks.push({
         shas: [...seg.shas],
         text: `${seg.text}\n\n${added}`,
@@ -999,6 +978,25 @@ function reconcileAgainstSegments(
       continue;
     }
     break;
+  }
+
+  if (interiorCheckpoint !== null) {
+    // An interior split is only safe when the forward walk accounts for every remaining
+    // segment in order through `hi` and anchors `rem` to `active[hi]`; otherwise roll back
+    // speculative interior splits so ambiguous ownership asks for confirmation.
+    const last = active[hi]!;
+    const lastText = last.text;
+    const lastFirst = firstLineOf(lastText);
+    const tailAnchored =
+      lo === hi &&
+      (lastText.length === 0 ||
+        startsWithCleanSegment(rem, lastText) ||
+        (lastFirst.length > 0 && startsWithCleanSegment(rem, lastFirst)));
+    if (!tailAnchored) {
+      lo = interiorCheckpoint.lo;
+      rem = interiorCheckpoint.rem;
+      prefixBlocks.length = interiorCheckpoint.prefixLen;
+    }
   }
 
   const middle = active.slice(lo, hi + 1);
