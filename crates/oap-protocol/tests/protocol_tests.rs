@@ -1359,6 +1359,7 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
         groups: vec![GitRestackGroupParam {
             message: "group 1".to_owned(),
             commits: vec!["0123456".to_owned()],
+            preserve_original_message: Some(true),
         }],
     };
     assert_eq!(
@@ -1449,6 +1450,8 @@ fn phase2_rpc_payloads_round_trip_cleanly() {
             sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
             short_sha: "fedcba9".to_owned(),
             subject: "feat: wire wave 4".to_owned(),
+            message: "feat: wire wave 4\n\nBody line.\n".to_owned(),
+            message_redacted: false,
             author_name: "Alice".to_owned(),
             authored_at_iso: "2026-12-29T14:00:00Z".to_owned(),
         }],

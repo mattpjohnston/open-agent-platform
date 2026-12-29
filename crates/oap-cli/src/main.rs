@@ -1195,6 +1195,7 @@ fn parse_restack_group(spec: &str) -> Result<RestackGroup, String> {
     Ok(RestackGroup {
         message: message.to_owned(),
         commits,
+        preserve_original_message: false,
     })
 }
 
@@ -1510,6 +1511,7 @@ mod tests {
                 groups: vec![RestackGroup {
                     message: "squashed".to_owned(),
                     commits: vec![c1.clone(), c2.clone()],
+                    preserve_original_message: false,
                 }],
             },
         )

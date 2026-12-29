@@ -1973,8 +1973,23 @@ async fn native_harness_steer_checks_expected_turn_id() {
     assert!(accepted, "matching expected_turn_id must return Ok(true)");
 
     release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if stub.requests.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second provider request carrying fresh native steer must arrive");
     session.close().await.unwrap();
     let seen = stub.requests.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|r| r.body.to_string().contains("fresh native steer")),
+        "matching steer must be delivered to provider"
+    );
     assert!(
         seen.iter()
             .all(|r| !r.body.to_string().contains("stale native steer")),

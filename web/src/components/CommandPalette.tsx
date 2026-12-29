@@ -46,6 +46,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
   const [activeIndex, setActiveIndex] = createSignal(0);
   const [historyHits, setHistoryHits] = createSignal<readonly SessionSearchHitItem[]>([]);
+  const [historyQuery, setHistoryQuery] = createSignal("");
   const [historyLoading, setHistoryLoading] = createSignal(false);
   const [historyError, setHistoryError] = createSignal<string | null>(null);
   let dialogEl: HTMLDivElement | undefined;
@@ -84,7 +85,11 @@ export function CommandPalette(props: CommandPaletteProps) {
       kind: "local",
       local: item,
     }));
-    if (props.onSearchSessions && shouldSearchHistory(query())) {
+    if (
+      props.onSearchSessions &&
+      shouldSearchHistory(query()) &&
+      historyQuery() === query().trim()
+    ) {
       for (const hit of historyHits()) {
         out.push({
           key: `history-${hit.thread_id}`,
@@ -118,6 +123,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         setQuery("");
         setActiveIndex(0);
         setHistoryHits([]);
+        setHistoryQuery("");
         setHistoryError(null);
         setHistoryLoading(false);
         if (inputEl) {
@@ -152,8 +158,9 @@ export function CommandPalette(props: CommandPaletteProps) {
     }),
     ({ open, raw, hasSearcher }) => {
       clearPendingSearch();
+      setHistoryHits([]);
+      setHistoryQuery("");
       if (!open || !hasSearcher || !shouldSearchHistory(raw)) {
-        setHistoryHits([]);
         setHistoryLoading(false);
         setHistoryError(null);
         return;
@@ -174,6 +181,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               return;
             }
             setHistoryHits(hits);
+            setHistoryQuery(trimmed);
             setHistoryError(null);
           })
           .catch((err: unknown) => {
@@ -181,6 +189,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               return;
             }
             setHistoryHits([]);
+            setHistoryQuery("");
             setHistoryError(
               err instanceof Error && err.message ? err.message : "Could not search history.",
             );
@@ -370,6 +379,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           <div id={LISTBOX_ID} class="palette-list" role="listbox" aria-label="Command results">
             <For
               each={entries()}
+              keyed={(entry) => entry.key}
               fallback={<div class="empty-state">No matching commands or threads.</div>}
             >
               {(entry, idx) => (
@@ -377,26 +387,26 @@ export function CommandPalette(props: CommandPaletteProps) {
                   type="button"
                   id={optionId(idx())}
                   data-option-index={idx()}
-                  data-history-thread-id={entry.hit?.thread_id}
+                  data-history-thread-id={entry().hit?.thread_id}
                   role="option"
                   aria-selected={idx() === clampedIndex() ? "true" : "false"}
                   class={["palette-item", { active: idx() === clampedIndex() }]}
                   onFocus={() => setActiveIndex(idx())}
                   onMouseEnter={() => setActiveIndex(idx())}
-                  onClick={() => runEntry(entry)}
+                  onClick={() => runEntry(entry())}
                 >
                   <Show
-                    when={entry.kind === "history" && entry.hit}
+                    when={entry().kind === "history" && entry().hit}
                     fallback={
                       <>
                         <span class="palette-item-main">
-                          <span class="text-xs text-muted">{entry.local?.group} · </span>
-                          <span>{entry.local?.label}</span>
-                          <Show when={entry.local?.detail}>
+                          <span class="text-xs text-muted">{entry().local?.group} · </span>
+                          <span>{entry().local?.label}</span>
+                          <Show when={entry().local?.detail}>
                             {(detail) => <span class="text-xs text-muted mono"> {detail()}</span>}
                           </Show>
                         </span>
-                        <Show when={entry.local?.shortcut}>
+                        <Show when={entry().local?.shortcut}>
                           {(shortcut) => <kbd class="badge mono">{shortcut()}</kbd>}
                         </Show>
                       </>

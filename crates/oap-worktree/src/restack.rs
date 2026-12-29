@@ -26,6 +26,9 @@ pub struct RestackGroup {
     pub message: String,
     /// Full or abbreviated commit SHAs from `base_ref..HEAD` folded into this group, in order.
     pub commits: Vec<String>,
+    /// When `true` on a single-commit group, copies the original commit's verbatim `%B` message
+    /// (multiline body and trailers) instead of rewriting it from `message`.
+    pub preserve_original_message: bool,
 }
 
 /// Options for [`restack_commits`].
@@ -49,6 +52,8 @@ pub struct RestackCommitSummary {
     pub short_sha: String,
     /// Commit subject line.
     pub subject: String,
+    /// Full commit message (subject, body, and trailers).
+    pub message: String,
     /// Author display name.
     pub author_name: String,
     /// Author timestamp in strict ISO 8601 format.
@@ -85,7 +90,7 @@ pub fn list_restack_commits(
     let base_sha = resolve_rev(&repo_root, &format!("{base_ref}^{{commit}}"))?;
     let head_sha = current_head(&repo_root)?.ok_or(WorktreeError::InvalidRef("HEAD is unborn"))?;
     let branch = current_branch(&repo_root)?;
-    let clean = ensure_worktree_clean(&repo_root).is_ok();
+    let clean = is_worktree_clean_readonly(&repo_root)?;
 
     if base_sha == head_sha {
         return Ok(RestackCommitList {
@@ -170,30 +175,49 @@ fn read_commit_summaries(
 ) -> Result<Vec<RestackCommitSummary>, WorktreeError> {
     let mut commits = Vec::with_capacity(ordered_shas.len());
     for sha in ordered_shas {
-        let raw = git_output(
+        let raw = git_output_bytes(
             repo_root,
             "show",
             &[
                 "-s",
                 "--no-show-signature",
-                "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI",
+                "--format=%H%x00%h%x00%s%x00%an%x00%aI%x00%B",
                 sha,
             ],
         )?;
-        let trimmed = raw.trim_end_matches(['\r', '\n']);
-        let mut parts = trimmed.splitn(5, '\x1f');
-        let full_sha = parts.next().unwrap_or(sha).to_owned();
-        let short_sha = parts
+        let mut parts = raw.splitn(6, |b| *b == 0);
+        let full_sha = parts
             .next()
-            .unwrap_or_else(|| &sha[..sha.len().min(7)])
-            .to_owned();
-        let subject = parts.next().unwrap_or("").to_owned();
-        let author_name = parts.next().unwrap_or("").to_owned();
-        let authored_at_iso = parts.next().unwrap_or("").to_owned();
+            .map_or_else(|| sha.clone(), |b| String::from_utf8_lossy(b).into_owned());
+        let short_sha = parts.next().map_or_else(
+            || sha[..sha.len().min(7)].to_owned(),
+            |b| String::from_utf8_lossy(b).into_owned(),
+        );
+        let subject = parts
+            .next()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let author_name = parts
+            .next()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let authored_at_iso = parts
+            .next()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let message = parts
+            .next()
+            .map(|b| {
+                String::from_utf8_lossy(b)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned()
+            })
+            .unwrap_or_default();
         commits.push(RestackCommitSummary {
             sha: full_sha,
             short_sha,
             subject,
+            message,
             author_name,
             authored_at_iso,
         });
@@ -257,6 +281,7 @@ pub struct PreparedRestack {
 struct ResolvedGroup {
     message: String,
     commits: Vec<String>,
+    preserve_original_message: bool,
 }
 
 /// Verifies byte-for-byte Git tree equality using both exact tree SHA comparison and
@@ -447,6 +472,22 @@ pub fn restack_commits(
     apply_prepared_restack(&prepared)
 }
 
+fn is_worktree_clean_readonly(repo_root: &Path) -> Result<bool, WorktreeError> {
+    let out = git_cmd(repo_root)?
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(git_failed("status", &out.stderr));
+    }
+    Ok(out.stdout.is_empty())
+}
+
 fn ensure_worktree_clean(repo_root: &Path) -> Result<(), WorktreeError> {
     let status = git_output_bytes(
         repo_root,
@@ -519,7 +560,13 @@ fn validate_and_resolve_groups(
     let mut resolved_groups = Vec::with_capacity(groups.len());
 
     for group in groups {
-        if group.message.trim().is_empty() {
+        if group.preserve_original_message {
+            if group.commits.len() != 1 {
+                return Err(WorktreeError::InvalidRef(
+                    "preserve_original_message requires a single-commit group",
+                ));
+            }
+        } else if group.message.trim().is_empty() {
             return Err(WorktreeError::InvalidRef(
                 "restack group message must not be empty",
             ));
@@ -550,6 +597,7 @@ fn validate_and_resolve_groups(
         resolved_groups.push(ResolvedGroup {
             message: group.message.clone(),
             commits,
+            preserve_original_message: group.preserve_original_message,
         });
     }
 
@@ -595,7 +643,21 @@ fn build_restack_commits(
 
         let authors = collect_group_authors(repo_root, &group.commits)?;
         let primary_author = authors.first();
-        let message = append_coauthors(repo_root, &group.message, &authors)?;
+        let message = if group.preserve_original_message {
+            let raw_msg = git_output_bytes(
+                repo_root,
+                "show",
+                &[
+                    "-s",
+                    "--no-show-signature",
+                    "--format=%B",
+                    &group.commits[0],
+                ],
+            )?;
+            String::from_utf8_lossy(&raw_msg).into_owned()
+        } else {
+            append_coauthors(repo_root, &group.message, &authors)?
+        };
         let group_commit = commit_tree_with_message(
             repo_root,
             &final_tree,

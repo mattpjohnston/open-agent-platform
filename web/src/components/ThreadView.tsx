@@ -796,6 +796,7 @@ export function ThreadView(props: ThreadViewProps) {
                           onClick={() => {
                             if (moreMenuEl) {
                               moreMenuEl.open = false;
+                              moreMenuEl.querySelector("summary")?.focus();
                             }
                             props.onOpenSessionInspector?.();
                           }}
@@ -811,6 +812,7 @@ export function ThreadView(props: ThreadViewProps) {
                           onClick={() => {
                             if (moreMenuEl) {
                               moreMenuEl.open = false;
+                              moreMenuEl.querySelector("summary")?.focus();
                             }
                             props.onOpenGuidanceInspector?.();
                           }}
@@ -826,6 +828,7 @@ export function ThreadView(props: ThreadViewProps) {
                           onClick={() => {
                             if (moreMenuEl) {
                               moreMenuEl.open = false;
+                              moreMenuEl.querySelector("summary")?.focus();
                             }
                             props.onOpenSessionImport?.();
                           }}
@@ -841,6 +844,7 @@ export function ThreadView(props: ThreadViewProps) {
                           onClick={() => {
                             if (moreMenuEl) {
                               moreMenuEl.open = false;
+                              moreMenuEl.querySelector("summary")?.focus();
                             }
                             props.onOpenRestack?.();
                           }}

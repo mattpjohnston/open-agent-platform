@@ -4081,6 +4081,9 @@ async fn execute_reserved_git_restack(
 
     scan_restack_request_for_canaries(state, req).map_err(|e| (e, true))?;
     for group in &req.groups {
+        if group.preserve_original_message == Some(true) {
+            continue;
+        }
         oap_store::validate_commit_message_trailer(
             &group.message,
             state.config.session_trailer_enabled,
@@ -4116,6 +4119,7 @@ async fn execute_reserved_git_restack(
             .map(|g| RestackGroup {
                 message: g.message.clone(),
                 commits: g.commits.clone(),
+                preserve_original_message: g.preserve_original_message.unwrap_or(false),
             })
             .collect(),
     };
@@ -4800,6 +4804,12 @@ fn prepare_session_attach(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
+    if req.harness == HarnessKind::Acp && normalized_harness_id.is_none() {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "harness_id is required when attaching an ACP CLI session",
+        ));
+    }
     if let Some(ref hid) = normalized_harness_id {
         let resolved = state
             .harnesses
@@ -4840,6 +4850,12 @@ fn prepare_session_attach(
         return Err(RpcCallError::new(
             RpcErrorCode::Forbidden,
             "session attach request blocked by canary guard",
+        ));
+    }
+    if scrub_string(&validated_sid, &state.secret_backstop, None)? != validated_sid {
+        return Err(RpcCallError::new(
+            RpcErrorCode::InvalidParams,
+            "native_session_id contains secret-like material and cannot be persisted",
         ));
     }
 
@@ -5076,7 +5092,39 @@ async fn handle_git_list_commits(
     .map_err(|_| RpcCallError::new(RpcErrorCode::InternalError, "git list commits task failed"))?
     .map_err(|err| RpcCallError::new(err.rpc_code(), err.to_string()))?;
 
+    let result = scrub_git_commit_list(state, req.workspace_id, &base_ref, list)?;
+    to_value(&result)
+}
+
+fn scrub_git_commit_list(
+    state: &Arc<AppState>,
+    workspace_id: WorkspaceId,
+    base_ref: &str,
+    list: oap_worktree::RestackCommitList,
+) -> Result<GitListCommitsResult, RpcCallError> {
     let canaries = state.all_active_canaries();
+    let header_canary_hit = state
+        .secret_backstop
+        .scan_bytes_for_canary(base_ref.as_bytes(), &canaries)
+        .is_some()
+        || list.branch.as_deref().is_some_and(|b| {
+            state
+                .secret_backstop
+                .scan_bytes_for_canary(b.as_bytes(), &canaries)
+                .is_some()
+        });
+    if header_canary_hit {
+        return Err(RpcCallError::new(
+            RpcErrorCode::Forbidden,
+            "commit listing blocked by canary guard",
+        ));
+    }
+    let scrubbed_base_ref = scrub_string(base_ref, &state.secret_backstop, None)?;
+    let scrubbed_branch = list
+        .branch
+        .as_deref()
+        .map(|b| scrub_string(b, &state.secret_backstop, None))
+        .transpose()?;
     let mut commits = Vec::with_capacity(list.commits.len());
     for c in list.commits {
         let hit = state
@@ -5085,7 +5133,15 @@ async fn handle_git_list_commits(
             .is_some()
             || state
                 .secret_backstop
+                .scan_bytes_for_canary(c.message.as_bytes(), &canaries)
+                .is_some()
+            || state
+                .secret_backstop
                 .scan_bytes_for_canary(c.author_name.as_bytes(), &canaries)
+                .is_some()
+            || state
+                .secret_backstop
+                .scan_bytes_for_canary(c.authored_at_iso.as_bytes(), &canaries)
                 .is_some();
         if hit {
             return Err(RpcCallError::new(
@@ -5094,22 +5150,27 @@ async fn handle_git_list_commits(
             ));
         }
         let subject = scrub_string(&c.subject, &state.secret_backstop, None)?;
+        let message = scrub_string(&c.message, &state.secret_backstop, None)?;
+        let message_redacted = message != c.message;
         let author_name = scrub_string(&c.author_name, &state.secret_backstop, None)?;
+        let authored_at_iso = scrub_string(&c.authored_at_iso, &state.secret_backstop, None)?;
         commits.push(GitCommitSummary {
             sha: c.sha,
             short_sha: c.short_sha,
             subject,
+            message,
+            message_redacted,
             author_name,
-            authored_at_iso: c.authored_at_iso,
+            authored_at_iso,
         });
     }
 
-    to_value(&GitListCommitsResult {
-        workspace_id: req.workspace_id,
-        base_ref,
+    Ok(GitListCommitsResult {
+        workspace_id,
+        base_ref: scrubbed_base_ref,
         base_sha: list.base_sha,
         head_sha: list.head_sha,
-        branch: list.branch,
+        branch: scrubbed_branch,
         linear: list.linear,
         clean: list.clean,
         commits,

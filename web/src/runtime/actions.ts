@@ -1571,28 +1571,71 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       ...(branchId?.trim() ? { branch_id: branchId.trim() } : {}),
     });
 
+  const createPendingCommandTracker = () => {
+    let pending: { fingerprint: string; commandId: CommandId } | undefined;
+    return {
+      commandIdFor(fingerprint: string): CommandId {
+        if (pending && pending.fingerprint === fingerprint) {
+          return pending.commandId;
+        }
+        const commandId = generateCommandId();
+        pending = { fingerprint, commandId };
+        return commandId;
+      },
+      settleSuccess(commandId: CommandId): void {
+        if (pending?.commandId === commandId) {
+          pending = undefined;
+        }
+      },
+      settleError(commandId: CommandId, err: unknown): void {
+        if (pending?.commandId !== commandId) {
+          return;
+        }
+        if (
+          err instanceof RpcError ||
+          (err instanceof RpcTransportError && err.phase !== "uncertain")
+        ) {
+          pending = undefined;
+        }
+      },
+    };
+  };
+
+  const pendingImportCommand = createPendingCommandTracker();
+  const pendingAttachCommand = createPendingCommandTracker();
+  const pendingRestackCommand = createPendingCommandTracker();
+
   const importSession = (
     params: Omit<SessionImportParams, "command_id">,
-  ): Promise<SessionImportResult> =>
-    deps.connection
+  ): Promise<SessionImportResult> => {
+    const commandId = pendingImportCommand.commandIdFor(JSON.stringify(params));
+    return deps.connection
       .rpc("session.import", {
-        command_id: generateCommandId(),
+        command_id: commandId,
         ...params,
       })
       .then((res) => {
+        pendingImportCommand.settleSuccess(commandId);
         deps.store.upsertThread(res.thread);
         return res;
+      })
+      .catch((err: unknown) => {
+        pendingImportCommand.settleError(commandId, err);
+        throw err;
       });
+  };
 
   const attachCliSession = (
     params: Omit<SessionAttachParams, "command_id">,
-  ): Promise<SessionAttachResult> =>
-    deps.connection
+  ): Promise<SessionAttachResult> => {
+    const commandId = pendingAttachCommand.commandIdFor(JSON.stringify(params));
+    return deps.connection
       .rpc("session.attach", {
-        command_id: generateCommandId(),
+        command_id: commandId,
         ...params,
       })
       .then((res) => {
+        pendingAttachCommand.settleSuccess(commandId);
         deps.store.upsertThread(res.thread);
         selectThread(res.thread.id, undefined, {
           workspaceId: res.thread.workspace_id,
@@ -1607,7 +1650,12 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           text: `Attached CLI session ${res.thread.native_session_id ?? ""}.`.replace(" .", "."),
         });
         return res;
+      })
+      .catch((err: unknown) => {
+        pendingAttachCommand.settleError(commandId, err);
+        throw err;
       });
+  };
 
   const inspectGuidance = (params: GuidanceInspectParams): Promise<GuidanceInspectResult> =>
     deps.connection.rpc("guidance.inspect", params);
@@ -1625,13 +1673,15 @@ export function createCockpitActions(deps: CockpitActionDeps) {
 
   const restackCommits = (
     params: Omit<GitRestackParams, "command_id">,
-  ): Promise<GitRestackResult> =>
-    deps.connection
+  ): Promise<GitRestackResult> => {
+    const commandId = pendingRestackCommand.commandIdFor(JSON.stringify(params));
+    return deps.connection
       .rpc("git.restack", {
-        command_id: generateCommandId(),
+        command_id: commandId,
         ...params,
       })
       .then((res) => {
+        pendingRestackCommand.settleSuccess(commandId);
         const selectedTid = deps.getSelectedThreadId();
         const selected = selectedTid ? deps.store.getThread(selectedTid) : undefined;
         if (selectedTid && selected && selected.workspace_id === params.workspace_id) {
@@ -1643,7 +1693,12 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           });
         }
         return res;
+      })
+      .catch((err: unknown) => {
+        pendingRestackCommand.settleError(commandId, err);
+        throw err;
       });
+  };
 
   const listHarnesses = (): Promise<readonly HarnessDescriptor[]> =>
     deps.connection.rpc("harness.list", {}).then((res) => res.harnesses);

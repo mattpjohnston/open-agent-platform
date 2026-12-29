@@ -34,6 +34,7 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
   let branchInputEl: HTMLInputElement | undefined;
   let previousFocus: HTMLElement | null = null;
   let wasOpen = false;
+  let lastThreadId: ThreadId | null = null;
   let loadGen = 0;
 
   const loadSession = (threadId: ThreadId, branchId?: string): void => {
@@ -84,8 +85,13 @@ export function SessionInspectorModal(props: SessionInspectorModalProps) {
         }
       }
       if (open && tid) {
+        if (tid !== lastThreadId) {
+          lastThreadId = tid;
+          setBranchFilter("");
+        }
         loadSession(tid, untrack(branchFilter));
       } else if (!open) {
+        lastThreadId = null;
         setData(null);
         setError(null);
         setLoading(false);

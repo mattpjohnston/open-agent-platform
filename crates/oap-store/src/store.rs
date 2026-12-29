@@ -596,6 +596,19 @@ impl std::fmt::Debug for SqliteEventStore {
 }
 
 impl SqliteEventStore {
+    /// Returns the status string (`pending`, `claimed`, `completed`, `failed`, etc.) for an outbox
+    /// row, or `None` when no row exists.
+    pub fn outbox_status(&self, outbox_id: i64) -> Result<Option<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT status FROM outbox_effects WHERE id = ?1")?;
+        let mut rows = stmt.query(params![outbox_id])?;
+        if let Some(row) = rows.next()? {
+            return Ok(Some(row.get(0)?));
+        }
+        Ok(None)
+    }
+
     /// Opens or creates a file-backed SQLite WAL database at `path` without acquiring the
     /// exclusive process lock (suitable for single-caller tools/tests; servers and maintenance
     /// writers MUST prefer [`Self::open_exclusive`]).

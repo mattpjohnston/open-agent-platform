@@ -2428,7 +2428,12 @@ message: string,
 /**
  * Full or abbreviated commit SHAs from `base_ref..HEAD` folded into this group, in order.
  */
-commits: Array<string>, };
+commits: Array<string>, 
+/**
+ * When `true` on a single-commit group, preserves the original commit's verbatim message
+ * (including multiline body and trailers) instead of rewriting it from `message`.
+ */
+preserve_original_message?: boolean, };
 
 export type GitRestackParams = { 
 /**
@@ -2761,6 +2766,14 @@ short_sha: string,
  * Secret-scrubbed commit subject line.
  */
 subject: string, 
+/**
+ * Secret-scrubbed full commit message (subject, body, and trailers).
+ */
+message: string, 
+/**
+ * `true` when `message` was altered by secret redaction before returning.
+ */
+message_redacted: boolean, 
 /**
  * Secret-scrubbed author display name.
  */

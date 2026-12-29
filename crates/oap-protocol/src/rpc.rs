@@ -1,6 +1,7 @@
-//! All 30 RPC method definitions (24 Phase 1 + 6 Phase 2), request parameter structs, and response structs.
+//! All 35 RPC method definitions (24 Phase 1 + 6 Phase 2 + 5 Wave 3/4), request parameter structs,
+//! and response structs.
 //!
-//! All 18 mutating RPCs require a validated [`CommandId`] for durable server-side idempotency.
+//! All 20 mutating RPCs require a validated [`CommandId`] for durable server-side idempotency.
 
 use oap_domain::{
     ActivityVerbosity, ApprovalDecision, ApprovalId, ApprovalRequest, CommandId, ContextEditOp,
@@ -1376,6 +1377,11 @@ pub struct GitRestackGroupParam {
     pub message: String,
     /// Full or abbreviated commit SHAs from `base_ref..HEAD` folded into this group, in order.
     pub commits: Vec<String>,
+    /// When `true` on a single-commit group, preserves the original commit's verbatim message
+    /// (including multiline body and trailers) instead of rewriting it from `message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preserve_original_message: Option<bool>,
 }
 
 /// 28. Params for `git.restack` (mutating).
@@ -1651,6 +1657,10 @@ pub struct GitCommitSummary {
     pub short_sha: String,
     /// Secret-scrubbed commit subject line.
     pub subject: String,
+    /// Secret-scrubbed full commit message (subject, body, and trailers).
+    pub message: String,
+    /// `true` when `message` was altered by secret redaction before returning.
+    pub message_redacted: bool,
     /// Secret-scrubbed author display name.
     pub author_name: String,
     /// Author timestamp formatted as strict ISO 8601.

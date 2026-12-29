@@ -1043,6 +1043,19 @@ async fn read_acp_handshake_response(
     }
 }
 
+fn ensure_acp_resume_supported(
+    native_session_id: Option<&str>,
+    negotiated_caps: AcpCapabilitiesSummary,
+) -> Result<bool, HarnessError> {
+    let has_resume_id = native_session_id.is_some_and(|s| !s.trim().is_empty());
+    if has_resume_id && !negotiated_caps.load_session {
+        return Err(HarnessError::Protocol(
+            "ACP agent does not advertise loadSession capability; cannot resume attached session",
+        ));
+    }
+    Ok(has_resume_id)
+}
+
 async fn perform_acp_handshake(
     stdin: &mut ChildStdin,
     reader: &mut LfLineReader<BufReader<tokio::process::ChildStdout>>,
@@ -1073,9 +1086,7 @@ async fn perform_acp_handshake(
     )
     .await?;
     let negotiated_caps = init_caps.unwrap_or_default();
-
-    let is_resume =
-        negotiated_caps.load_session && native_session_id.is_some_and(|s| !s.trim().is_empty());
+    let is_resume = ensure_acp_resume_supported(native_session_id, negotiated_caps)?;
     let open_line =
         encode_acp_session_open_with_model(2, cwd, native_session_id, negotiated_caps, model)?;
     stdin.write_all(open_line.as_bytes()).await?;

@@ -66,10 +66,12 @@ fn restack_squashes_reorders_and_preserves_exact_tree() -> Result<(), Box<dyn st
                 RestackGroup {
                     message: "feat: c and a".to_owned(),
                     commits: vec![c3, c1],
+                    preserve_original_message: false,
                 },
                 RestackGroup {
                     message: "feat: b".to_owned(),
                     commits: vec![c2],
+                    preserve_original_message: false,
                 },
             ],
         },
@@ -117,6 +119,7 @@ fn restack_preserves_binary_and_executable_mode() -> Result<(), Box<dyn std::err
             groups: vec![RestackGroup {
                 message: "squash binary and script".to_owned(),
                 commits: vec![c2, c1],
+                preserve_original_message: false,
             }],
         },
     )?;
@@ -176,6 +179,7 @@ fn restack_rejects_dirty_worktree_and_in_progress_ops() -> Result<(), Box<dyn st
             groups: vec![RestackGroup {
                 message: "reword".to_owned(),
                 commits: vec![c1.clone()],
+                preserve_original_message: false,
             }],
         },
     );
@@ -192,6 +196,7 @@ fn restack_rejects_dirty_worktree_and_in_progress_ops() -> Result<(), Box<dyn st
             groups: vec![RestackGroup {
                 message: "reword".to_owned(),
                 commits: vec![c1.clone()],
+                preserve_original_message: false,
             }],
         },
     );
@@ -230,6 +235,7 @@ fn restack_rejects_invalid_duplicate_missing_and_stale_head()
             groups: vec![RestackGroup {
                 message: "empty".to_owned(),
                 commits: Vec::new(),
+                preserve_original_message: false,
             }],
         },
     );
@@ -247,10 +253,12 @@ fn restack_rejects_invalid_duplicate_missing_and_stale_head()
                 RestackGroup {
                     message: "one".to_owned(),
                     commits: vec![c1.clone(), c2.clone()],
+                    preserve_original_message: false,
                 },
                 RestackGroup {
                     message: "dup".to_owned(),
                     commits: vec![c1[..7].to_owned()],
+                    preserve_original_message: false,
                 },
             ],
         },
@@ -265,6 +273,7 @@ fn restack_rejects_invalid_duplicate_missing_and_stale_head()
             groups: vec![RestackGroup {
                 message: "only c1".to_owned(),
                 commits: vec![c1.clone()],
+                preserve_original_message: false,
             }],
         },
     );
@@ -278,6 +287,7 @@ fn restack_rejects_invalid_duplicate_missing_and_stale_head()
             groups: vec![RestackGroup {
                 message: "all".to_owned(),
                 commits: vec![c2.clone()],
+                preserve_original_message: false,
             }],
         },
     );
@@ -307,10 +317,12 @@ fn restack_rejects_conflict_and_unsafe_local_config_without_mutating_head()
                 RestackGroup {
                     message: "c2 before c1".to_owned(),
                     commits: vec![c2.clone()],
+                    preserve_original_message: false,
                 },
                 RestackGroup {
                     message: "c1 second".to_owned(),
                     commits: vec![c1.clone()],
+                    preserve_original_message: false,
                 },
             ],
         },
@@ -339,6 +351,7 @@ fn restack_rejects_conflict_and_unsafe_local_config_without_mutating_head()
             groups: vec![RestackGroup {
                 message: "all".to_owned(),
                 commits: vec![c1, c2.clone()],
+                preserve_original_message: false,
             }],
         },
     );
@@ -395,6 +408,7 @@ fn restack_rejects_merge_commits_in_range() -> Result<(), Box<dyn std::error::Er
             groups: vec![RestackGroup {
                 message: "try".to_owned(),
                 commits: vec![merge_head.clone()],
+                preserve_original_message: false,
             }],
         },
     );
@@ -470,10 +484,12 @@ fn restack_preserves_author_identity_and_adds_coauthors_for_mixed_groups()
                 RestackGroup {
                     message: "a reworded".to_owned(),
                     commits: vec![c1],
+                    preserve_original_message: false,
                 },
                 RestackGroup {
                     message: "b and c squashed".to_owned(),
                     commits: vec![c2, c3],
+                    preserve_original_message: false,
                 },
             ],
         },
@@ -493,6 +509,7 @@ fn restack_preserves_author_identity_and_adds_coauthors_for_mixed_groups()
             groups: vec![RestackGroup {
                 message: "all together".to_owned(),
                 commits: single.new_commits,
+                preserve_original_message: false,
             }],
         },
     )?;
@@ -569,6 +586,7 @@ fn restack_appends_coauthors_as_real_git_trailers_for_conventional_and_prose_mes
                 groups: vec![RestackGroup {
                     message: msg.to_owned(),
                     commits: vec![c1, c2],
+                    preserve_original_message: false,
                 }],
             },
         )?;
@@ -658,5 +676,69 @@ fn list_restack_commits_reports_linear_dirty_merge_and_empty_states()
     assert!(!merged.linear);
     assert!(merged.clean);
     assert!(merged.commits.len() >= 3);
+    Ok(())
+}
+
+#[test]
+fn list_and_restack_preserve_nul_framing_bodies_and_trailers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
+    let base = init_repo(root)?;
+
+    let body1 = "feat: unit-sep\x1fsubject\n\nMultiline explanation.\n\nSigned-off-by: Alice <alice@example.com>";
+    fs::write(root.join("m1.txt"), "one\n")?;
+    let c1 = commit_file(root, body1)?;
+
+    fs::write(root.join("m2.txt"), "two\n")?;
+    let c2 = commit_file(root, "feat: second")?;
+
+    let listed = list_restack_commits(root, &base, 50)?;
+    assert_eq!(listed.commits.len(), 2);
+    assert!(listed.commits[0].subject.contains('\x1f'));
+    assert_eq!(listed.commits[0].message, body1);
+    assert!(
+        listed.commits[0].authored_at_iso.contains('T'),
+        "unexpected timestamp {:?}",
+        listed.commits[0].authored_at_iso
+    );
+
+    // Multi-commit group with preserve_original_message must fail closed.
+    let err = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base.clone(),
+            expected_head: Some(c2.clone()),
+            groups: vec![RestackGroup {
+                message: String::new(),
+                commits: vec![c1.clone(), c2.clone()],
+                preserve_original_message: true,
+            }],
+        },
+    );
+    assert!(matches!(err, Err(WorktreeError::InvalidRef(_))));
+
+    // Untouched single-commit group preserves multiline body + trailers verbatim.
+    let res = restack_commits(
+        root,
+        &RestackOptions {
+            base_ref: base,
+            expected_head: Some(c2.clone()),
+            groups: vec![
+                RestackGroup {
+                    message: String::new(),
+                    commits: vec![c1],
+                    preserve_original_message: true,
+                },
+                RestackGroup {
+                    message: "feat: edited second".to_owned(),
+                    commits: vec![c2],
+                    preserve_original_message: false,
+                },
+            ],
+        },
+    )?;
+    let full_first = git_stdout(root, &["show", "-s", "--format=%B", &res.new_commits[0]])?;
+    assert_eq!(full_first.trim_end_matches(['\r', '\n']), body1);
     Ok(())
 }

@@ -73,6 +73,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
   let closeBtnEl: HTMLButtonElement | undefined;
   let previousFocus: HTMLElement | null = null;
   let wasOpen = false;
+  let modalGen = 0;
 
   const cliHarnessOptions = createMemo(() => {
     const filtered = props.harnesses.filter((h) => h.kind !== "mock" && h.kind !== "native");
@@ -99,16 +100,16 @@ export function SessionImportModal(props: SessionImportModalProps) {
     (isOpen) => {
       if (isOpen && !wasOpen) {
         wasOpen = true;
+        modalGen += 1;
         previousFocus =
           document.activeElement instanceof HTMLElement ? document.activeElement : null;
         setImportError(null);
         setAttachError(null);
         setImportResult(null);
-        const fallbackWs = props.activeWorkspaceId ?? props.workspaces[0]?.id ?? "";
-        const currentWs = untrack(workspaceId);
-        if (!currentWs || !props.workspaces.some((w) => w.id === currentWs)) {
-          setWorkspaceId(fallbackWs);
-        }
+        setImportBusy(false);
+        setAttachBusy(false);
+        const fallbackWs = untrack(() => props.activeWorkspaceId ?? props.workspaces[0]?.id ?? "");
+        setWorkspaceId(fallbackWs);
         const opts = untrack(cliHarnessOptions);
         if (!untrack(attachHarnessId) && opts[0]) {
           setAttachHarnessId(opts[0].id);
@@ -120,6 +121,9 @@ export function SessionImportModal(props: SessionImportModalProps) {
         }
       } else if (!isOpen && wasOpen) {
         wasOpen = false;
+        modalGen += 1;
+        setImportBusy(false);
+        setAttachBusy(false);
         const restore = previousFocus;
         previousFocus = null;
         if (restore?.isConnected) {
@@ -215,6 +219,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
     setImportBusy(true);
     setImportError(null);
     setImportResult(null);
+    const gen = modalGen;
     try {
       const res = await props.onImport({
         workspace_id: wsId,
@@ -222,13 +227,19 @@ export function SessionImportModal(props: SessionImportModalProps) {
         raw_jsonl: rawJsonl(),
         ...(importTitle().trim() ? { title: importTitle().trim() } : {}),
       });
-      setImportResult(res);
+      if (wasOpen && gen === modalGen) {
+        setImportResult(res);
+      }
     } catch (err: unknown) {
-      setImportError(
-        err instanceof Error && err.message ? err.message : "Could not import session.",
-      );
+      if (wasOpen && gen === modalGen) {
+        setImportError(
+          err instanceof Error && err.message ? err.message : "Could not import session.",
+        );
+      }
     } finally {
-      setImportBusy(false);
+      if (wasOpen && gen === modalGen) {
+        setImportBusy(false);
+      }
     }
   };
 
@@ -242,6 +253,7 @@ export function SessionImportModal(props: SessionImportModalProps) {
     }
     setAttachBusy(true);
     setAttachError(null);
+    const gen = modalGen;
     try {
       await props.onAttach({
         workspace_id: wsId,
@@ -251,16 +263,22 @@ export function SessionImportModal(props: SessionImportModalProps) {
         ...(attachModel().trim() ? { model: attachModel().trim() } : {}),
         ...(attachTitle().trim() ? { title: attachTitle().trim() } : {}),
       });
-      setAttachSessionId("");
-      setAttachModel("");
-      setAttachTitle("");
-      props.onClose();
+      if (wasOpen && gen === modalGen) {
+        setAttachSessionId("");
+        setAttachModel("");
+        setAttachTitle("");
+        props.onClose();
+      }
     } catch (err: unknown) {
-      setAttachError(
-        err instanceof Error && err.message ? err.message : "Could not attach CLI session.",
-      );
+      if (wasOpen && gen === modalGen) {
+        setAttachError(
+          err instanceof Error && err.message ? err.message : "Could not attach CLI session.",
+        );
+      }
     } finally {
-      setAttachBusy(false);
+      if (wasOpen && gen === modalGen) {
+        setAttachBusy(false);
+      }
     }
   };
 
@@ -497,7 +515,8 @@ export function SessionImportModal(props: SessionImportModalProps) {
               <form class="modal-section" onSubmit={(ev) => void handleAttachSubmit(ev)}>
                 <p class="modal-lead">
                   Bind an existing native CLI session ID to a new OAP thread so future turns and
-                  Open in terminal resume it directly.
+                  Open in terminal resume it directly. ACP agents must advertise loadSession to
+                  resume an attached ID; otherwise OAP fails instead of starting a new session.
                 </p>
 
                 <Show when={attachError()}>

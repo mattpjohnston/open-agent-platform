@@ -504,6 +504,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
         groups: vec![GitRestackGroupParam {
             message: "combined alpha and beta".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
+            preserve_original_message: None,
         }],
     })
     .unwrap();
@@ -542,6 +543,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
             groups: vec![GitRestackGroupParam {
                 message: "conflicting message".to_owned(),
                 commits: vec![first.new_head.clone()],
+                preserve_original_message: None,
             }],
         })
         .unwrap(),
@@ -575,6 +577,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
             groups: vec![GitRestackGroupParam {
                 message: format!("leak {FAKE_CANARY}"),
                 commits: vec![first.new_head.clone()],
+                preserve_original_message: None,
             }],
         })
         .unwrap(),
@@ -650,6 +653,7 @@ async fn git_restack_idempotency_conflict_canary_and_revert_guard() {
             groups: vec![GitRestackGroupParam {
                 message: "should block".to_owned(),
                 commits: vec![first.new_head],
+                preserve_original_message: None,
             }],
         })
         .unwrap(),
@@ -1071,6 +1075,7 @@ async fn c1_restack_recovery_completes_moved_head_resumes_original_and_rejects_d
         groups: vec![RestackGroup {
             message: "combined c1+c2".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
+            preserve_original_message: false,
         }],
     };
     let prepared = prepare_restack_plan(repo.path(), &opts).unwrap();
@@ -1087,6 +1092,7 @@ async fn c1_restack_recovery_completes_moved_head_resumes_original_and_rejects_d
         groups: vec![GitRestackGroupParam {
             message: "combined c1+c2".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
+            preserve_original_message: None,
         }],
     })
     .unwrap();
@@ -1099,6 +1105,7 @@ async fn c1_restack_recovery_completes_moved_head_resumes_original_and_rejects_d
         groups: vec![GitRestackGroupParam {
             message: "combined c1+c2".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
+            preserve_original_message: None,
         }],
     })
     .unwrap();
@@ -1111,6 +1118,7 @@ async fn c1_restack_recovery_completes_moved_head_resumes_original_and_rejects_d
         groups: vec![GitRestackGroupParam {
             message: "drift".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
+            preserve_original_message: None,
         }],
     })
     .unwrap();
@@ -1505,6 +1513,7 @@ async fn astra_r2_concurrent_restack_retry_checks_receipt_under_workspace_lock()
         groups: vec![RestackGroup {
             message: "combined".to_owned(),
             commits: vec![c1.clone(), c2.clone()],
+            preserve_original_message: false,
         }],
     };
     let prepared = prepare_restack_plan(repo.path(), &opts).unwrap();
@@ -1518,6 +1527,7 @@ async fn astra_r2_concurrent_restack_retry_checks_receipt_under_workspace_lock()
         groups: vec![GitRestackGroupParam {
             message: "combined".to_owned(),
             commits: vec![c1, c2.clone()],
+            preserve_original_message: None,
         }],
     })
     .unwrap();
@@ -1870,7 +1880,7 @@ async fn git_list_commits_scrubs_secrets_blocks_canaries_and_reports_state() {
         "glc_can",
         RpcMethod::GitListCommits,
         serde_json::to_value(GitListCommitsParams {
-            workspace_id: proj.default_workspace.id,
+            workspace_id: proj.default_workspace.id.clone(),
             base_ref: Some(base_sha),
             limit: None,
         })
@@ -1879,6 +1889,171 @@ async fn git_list_commits_scrubs_secrets_blocks_canaries_and_reports_state() {
     .await
     .unwrap_err();
     assert_eq!(canary_code, RpcErrorCode::Forbidden);
+
+    // Canary inside checked-out branch name blocks response even on empty range (base == HEAD).
+    let head_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+    git(
+        repo.path(),
+        &["checkout", "-q", "-b", &format!("branch-{FAKE_CANARY}")],
+    );
+    let (branch_canary_code, _) = rpc_call(
+        &mut ws,
+        "glc_bcan",
+        RpcMethod::GitListCommits,
+        serde_json::to_value(GitListCommitsParams {
+            workspace_id: proj.default_workspace.id,
+            base_ref: Some(head_sha),
+            limit: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(branch_canary_code, RpcErrorCode::Forbidden);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_attach_blocks_secrets_and_requires_acp_harness_id() {
+    let repo = init_temp_repo();
+    let server = start_test_server(None).await;
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_sa_sec_proj", repo.path()).await;
+
+    // Secret-bearing native_session_id must be rejected before persistence.
+    let (sec_code, _) = rpc_call(
+        &mut ws,
+        "sa_sec",
+        RpcMethod::SessionAttach,
+        serde_json::to_value(SessionAttachParams {
+            command_id: CommandId::new("cmd_sa_sec").unwrap(),
+            workspace_id: proj.default_workspace.id.clone(),
+            harness: HarnessKind::Claude,
+            harness_id: Some("claude".to_owned()),
+            native_session_id: format!("sess-{FAKE_GH_SECRET}"),
+            model: None,
+            title: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(sec_code, RpcErrorCode::InvalidParams);
+
+    // ACP attach without explicit harness_id must be rejected.
+    let (acp_code, _) = rpc_call(
+        &mut ws,
+        "sa_acp",
+        RpcMethod::SessionAttach,
+        serde_json::to_value(SessionAttachParams {
+            command_id: CommandId::new("cmd_sa_acp").unwrap(),
+            workspace_id: proj.default_workspace.id,
+            harness: HarnessKind::Acp,
+            harness_id: None,
+            native_session_id: "acp-sess-123".to_owned(),
+            model: None,
+            title: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(acp_code, RpcErrorCode::InvalidParams);
+
+    let list: oap_protocol::ThreadListResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "sa_tl",
+            RpcMethod::ThreadList,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list.threads, []);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn git_list_marks_redacted_message_and_restack_preserves_original_body() {
+    let repo = init_temp_repo();
+    let base_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+    let body_with_secret = format!(
+        "chore: keep body\n\nSecret note: {FAKE_GH_SECRET}\n\nSigned-off-by: Dev <dev@example.com>"
+    );
+    fs::write(repo.path().join("s1.txt"), "s1\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", &body_with_secret]);
+    fs::write(repo.path().join("s2.txt"), "s2\n").unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", "chore: second"]);
+
+    let server = start_test_server(None).await;
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_r2_rs_proj", repo.path()).await;
+
+    let listed: GitListCommitsResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "r2_glc",
+            RpcMethod::GitListCommits,
+            serde_json::to_value(GitListCommitsParams {
+                workspace_id: proj.default_workspace.id.clone(),
+                base_ref: Some(base_sha.clone()),
+                limit: Some(100),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(listed.commits.len(), 2);
+    assert!(listed.commits[0].message_redacted);
+    assert!(listed.commits[0].message.contains("[REDACTED]"));
+    assert!(!listed.commits[0].message.contains(FAKE_GH_SECRET));
+    assert!(!listed.commits[1].message_redacted);
+
+    // Restack keeping commit 0 untouched must preserve original %B verbatim (no [REDACTED]).
+    let restacked: GitRestackResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "r2_gr",
+            RpcMethod::GitRestack,
+            serde_json::to_value(GitRestackParams {
+                command_id: CommandId::new("cmd_r2_preserve").unwrap(),
+                workspace_id: proj.default_workspace.id,
+                thread_id: None,
+                base_ref: base_sha,
+                expected_head: Some(listed.head_sha),
+                groups: vec![
+                    GitRestackGroupParam {
+                        message: String::new(),
+                        commits: vec![listed.commits[0].sha.clone()],
+                        preserve_original_message: Some(true),
+                    },
+                    GitRestackGroupParam {
+                        message: "chore: renamed second".to_owned(),
+                        commits: vec![listed.commits[1].sha.clone()],
+                        preserve_original_message: None,
+                    },
+                ],
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let kept_msg = git(
+        repo.path(),
+        &["show", "-s", "--format=%B", &restacked.new_commits[0]],
+    );
+    assert_eq!(kept_msg.trim_end_matches(['\r', '\n']), body_with_secret);
+    assert!(!kept_msg.contains("[REDACTED]"));
 
     server.shutdown().await;
 }

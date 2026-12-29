@@ -38,6 +38,7 @@ export function GuidanceInspectorModal(props: GuidanceInspectorModalProps) {
   let closeBtnEl: HTMLButtonElement | undefined;
   let previousFocus: HTMLElement | null = null;
   let wasOpen = false;
+  let lastWorkspaceId: WorkspaceId | null = null;
   let loadGen = 0;
 
   const runInspect = (wsId: WorkspaceId, relPath?: string): void => {
@@ -91,8 +92,13 @@ export function GuidanceInspectorModal(props: GuidanceInspectorModalProps) {
         }
       }
       if (open && wsId) {
+        if (wsId !== lastWorkspaceId) {
+          lastWorkspaceId = wsId;
+          setSubpath("");
+        }
         runInspect(wsId, untrack(subpath));
       } else if (!open) {
+        lastWorkspaceId = null;
         setResult(null);
         setError(null);
         setLoading(false);

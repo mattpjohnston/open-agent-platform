@@ -642,7 +642,7 @@ export type RpcMethod =
 
 ### 6.1 Idempotency Contract (`command_id`)
 
-All **16 mutating RPCs** require a client-generated `command_id: CommandId`:
+All **20 mutating RPCs** require a client-generated `command_id: CommandId`:
 
 - On first execution, `oap-store` commits the `command_receipts` row (`command_id`, `method`, `payload_sha256`, `response_json`, `committed_at_ms`), decided `events`, materialized projections, and `outbox_effects` inside a single `BEGIN IMMEDIATE` transaction.
 - If the same `command_id` arrives again with the same `method` and `payload_sha256`, the server returns the stored `response_json` directly with **zero duplicate events and zero duplicate outbox effects**.

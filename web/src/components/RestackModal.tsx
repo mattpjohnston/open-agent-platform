@@ -7,7 +7,11 @@ import type {
   ThreadId,
   WorkspaceId,
 } from "../generated/protocol";
-import { validateRestackDraft, type RestackDraftGroup } from "../runtime/phase2";
+import {
+  isUntouchedSingleCommitGroup,
+  validateRestackDraft,
+  type RestackDraftGroup,
+} from "../runtime/phase2";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -22,15 +26,20 @@ export interface RestackModalProps {
   readonly onListCommits: (
     workspaceId: WorkspaceId,
     baseRef?: string,
+    limit?: number,
   ) => Promise<GitListCommitsResult>;
   readonly onRestack: (params: Omit<GitRestackParams, "command_id">) => Promise<GitRestackResult>;
 }
 
+const RESTACK_LIST_LIMIT = 100;
+
 function buildOnePerCommit(commits: readonly GitCommitSummary[]): RestackDraftGroup[] {
   return commits.map((c, idx) => ({
     id: `grp_${idx}_${c.short_sha}`,
-    message: c.subject,
+    message: c.message,
     commits: [c.sha],
+    originalSha: c.sha,
+    edited: false,
   }));
 }
 
@@ -47,7 +56,9 @@ export function RestackModal(props: RestackModalProps) {
   let closeBtnEl: HTMLButtonElement | undefined;
   let previousFocus: HTMLElement | null = null;
   let wasOpen = false;
+  let lastOpenWsId: WorkspaceId | null = null;
   let loadGen = 0;
+  let submitGen = 0;
 
   const loadCommits = (wsId: WorkspaceId, refName: string, preserveReceipt = false): void => {
     const gen = ++loadGen;
@@ -57,7 +68,7 @@ export function RestackModal(props: RestackModalProps) {
       setReceipt(null);
     }
     void props
-      .onListCommits(wsId, refName.trim() || undefined)
+      .onListCommits(wsId, refName.trim() || undefined, RESTACK_LIST_LIMIT)
       .then((res) => {
         if (gen !== loadGen) {
           return;
@@ -88,19 +99,37 @@ export function RestackModal(props: RestackModalProps) {
         wasOpen = true;
         previousFocus =
           document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        const initialRef = props.defaultBaseRef || "main";
-        setBaseRef(initialRef);
         if (closeBtnEl) {
           closeBtnEl.focus();
         } else {
           queueMicrotask(() => closeBtnEl?.focus());
         }
-        if (wsId) {
-          loadCommits(wsId, initialRef);
+      }
+      if (open) {
+        if (wsId !== lastOpenWsId) {
+          lastOpenWsId = wsId;
+          loadGen += 1;
+          submitGen += 1;
+          setSubmitting(false);
+          setListing(null);
+          setGroups([]);
+          setReceipt(null);
+          setError(null);
+          const initialRef = untrack(() => props.defaultBaseRef) || "main";
+          setBaseRef(initialRef);
+          if (wsId) {
+            loadCommits(wsId, initialRef);
+          } else {
+            setLoading(false);
+          }
         }
-      } else if (!open && wasOpen) {
+      } else if (wasOpen) {
         wasOpen = false;
+        lastOpenWsId = null;
         loadGen += 1;
+        submitGen += 1;
+        setLoading(false);
+        setSubmitting(false);
         setReceipt(null);
         setError(null);
         const restore = previousFocus;
@@ -160,6 +189,12 @@ export function RestackModal(props: RestackModalProps) {
     if (!res) {
       return null;
     }
+    if (res.workspace_id !== props.workspaceId) {
+      return "Workspace changed. Reloading commits before restacking.";
+    }
+    if (baseRef().trim() !== res.base_ref) {
+      return "Base ref changed. Click Load commits to refresh before restacking.";
+    }
     if (!res.clean) {
       return "Worktree has uncommitted or untracked changes. Commit or stash before restacking.";
     }
@@ -176,6 +211,8 @@ export function RestackModal(props: RestackModalProps) {
     Boolean(
       props.workspaceId &&
       listing() &&
+      listing()!.workspace_id === props.workspaceId &&
+      baseRef().trim() === listing()!.base_ref &&
       listing()!.clean &&
       listing()!.linear &&
       validation().valid &&
@@ -185,7 +222,9 @@ export function RestackModal(props: RestackModalProps) {
   );
 
   const updateGroupMessage = (groupIndex: number, message: string): void => {
-    setGroups((prev) => prev.map((g, idx) => (idx === groupIndex ? { ...g, message } : g)));
+    setGroups((prev) =>
+      prev.map((g, idx) => (idx === groupIndex ? { ...g, message, edited: true } : g)),
+    );
   };
 
   const squashAll = (): void => {
@@ -193,11 +232,16 @@ export function RestackModal(props: RestackModalProps) {
     if (commits.length === 0) {
       return;
     }
+    const combined = commits
+      .map((c) => c.message.trim())
+      .filter((m) => m.length > 0)
+      .join("\n\n");
     setGroups([
       {
         id: `grp_squash_${Date.now()}`,
-        message: commits[0]!.subject,
+        message: combined,
         commits: commits.map((c) => c.sha),
+        edited: true,
       },
     ]);
   };
@@ -212,10 +256,15 @@ export function RestackModal(props: RestackModalProps) {
       if (!target || !current) {
         return prev;
       }
+      const combined = [target.message.trim(), current.message.trim()]
+        .filter((m) => m.length > 0)
+        .join("\n\n");
       const next = [...prev];
       next[groupIndex - 1] = {
-        ...target,
+        id: target.id,
+        message: combined,
         commits: [...target.commits, ...current.commits],
+        edited: true,
       };
       next.splice(groupIndex, 1);
       return next;
@@ -233,13 +282,20 @@ export function RestackModal(props: RestackModalProps) {
         return prev;
       }
       const remaining = grp.commits.filter((_, i) => i !== commitIndex);
-      const subject = commitsBySha().get(sha)?.subject ?? `Restacked ${sha.slice(0, 7)}`;
+      const meta = commitsBySha().get(sha);
       const next = [...prev];
-      next[groupIndex] = { ...grp, commits: remaining };
+      next[groupIndex] = {
+        id: grp.id,
+        message: grp.message,
+        commits: remaining,
+        edited: true,
+      };
       next.splice(groupIndex + 1, 0, {
         id: `grp_split_${sha.slice(0, 7)}_${Date.now()}`,
-        message: subject,
+        message: meta?.message ?? `Restacked ${sha.slice(0, 7)}`,
         commits: [sha],
+        originalSha: sha,
+        edited: false,
       });
       return next;
     });
@@ -272,10 +328,10 @@ export function RestackModal(props: RestackModalProps) {
       const destCommits = delta < 0 ? [...dest.commits, sha] : [sha, ...dest.commits];
       const next = prev.map((g, i) => {
         if (i === groupIndex) {
-          return { ...g, commits: srcCommits };
+          return { id: g.id, message: g.message, commits: srcCommits, edited: true };
         }
         if (i === destGroupIdx) {
-          return { ...g, commits: destCommits };
+          return { id: g.id, message: g.message, commits: destCommits, edited: true };
         }
         return g;
       });
@@ -285,34 +341,47 @@ export function RestackModal(props: RestackModalProps) {
 
   const handleSubmit = async (): Promise<void> => {
     const res = listing();
-    if (!canSubmit() || !props.workspaceId || !res) {
+    if (!canSubmit() || !res) {
       return;
     }
     setSubmitting(true);
     setError(null);
     setReceipt(null);
-    const submitGen = loadGen;
+    const mySubmitGen = ++submitGen;
+    const myLoadGen = loadGen;
     try {
       const done = await props.onRestack({
-        workspace_id: props.workspaceId,
+        workspace_id: res.workspace_id,
         ...(props.threadId ? { thread_id: props.threadId } : {}),
         base_ref: res.base_ref,
         expected_head: res.head_sha,
-        groups: groups().map((g) => ({
-          message: g.message.trim(),
-          commits: [...g.commits],
-        })),
+        groups: groups().map((g) =>
+          isUntouchedSingleCommitGroup(g)
+            ? {
+                message: "",
+                commits: [...g.commits],
+                preserve_original_message: true,
+              }
+            : {
+                message: g.message.trim(),
+                commits: [...g.commits],
+              },
+        ),
       });
-      if (wasOpen && submitGen === loadGen) {
+      if (wasOpen && mySubmitGen === submitGen && myLoadGen === loadGen) {
         setReceipt(done);
-        loadCommits(props.workspaceId, res.base_ref, true);
+        loadCommits(res.workspace_id, res.base_ref, true);
       }
     } catch (err: unknown) {
-      setError(err instanceof Error && err.message ? err.message : "Restack failed.");
+      if (wasOpen && mySubmitGen === submitGen) {
+        setError(err instanceof Error && err.message ? err.message : "Restack failed.");
+      }
     } finally {
-      setSubmitting(false);
-      if (wasOpen && dialogEl && !dialogEl.contains(document.activeElement)) {
-        closeBtnEl?.focus();
+      if (wasOpen && mySubmitGen === submitGen) {
+        setSubmitting(false);
+        if (dialogEl && !dialogEl.contains(document.activeElement)) {
+          closeBtnEl?.focus();
+        }
       }
     }
   };
@@ -488,88 +557,105 @@ export function RestackModal(props: RestackModalProps) {
                     </div>
 
                     <div class="phase2-card-list" data-testid="restack-groups">
-                      <For each={groups()}>
-                        {(group, gIdx) => (
-                          <article class="restack-group-card">
-                            <div class="modal-kv-row">
-                              <label class="form-label" for={`oap-restack-msg-${group.id}`}>
-                                Group {gIdx() + 1} commit message
-                              </label>
-                              <Show when={gIdx() > 0}>
-                                <button
-                                  type="button"
-                                  class="btn btn-ghost btn-sm"
-                                  onClick={() => mergeWithPrevious(gIdx())}
+                      <For each={groups()} keyed={(g) => g.id}>
+                        {(group, gIdx) => {
+                          const hasRedactedDraft = () =>
+                            (group().edited || group().commits.length > 1) &&
+                            group().commits.some(
+                              (sha) => commitsBySha().get(sha)?.message_redacted,
+                            );
+                          return (
+                            <article class="restack-group-card">
+                              <div class="modal-kv-row">
+                                <label class="form-label" for={`oap-restack-msg-${group().id}`}>
+                                  Group {gIdx() + 1} commit message
+                                </label>
+                                <Show when={gIdx() > 0}>
+                                  <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    onClick={() => mergeWithPrevious(gIdx())}
+                                  >
+                                    Merge with previous
+                                  </button>
+                                </Show>
+                              </div>
+                              <textarea
+                                id={`oap-restack-msg-${group().id}`}
+                                rows={3}
+                                class="text-input"
+                                value={group().message}
+                                onInput={(ev) => updateGroupMessage(gIdx(), ev.currentTarget.value)}
+                              />
+                              <Show when={hasRedactedDraft()}>
+                                <div
+                                  class="onboarding-error"
+                                  role="status"
+                                  data-testid="restack-redacted-warning"
                                 >
-                                  Merge with previous
-                                </button>
+                                  Preview text contains [REDACTED] from secret scrubbing. Review and
+                                  edit this commit message before restacking.
+                                </div>
                               </Show>
-                            </div>
-                            <input
-                              id={`oap-restack-msg-${group.id}`}
-                              type="text"
-                              class="text-input"
-                              value={group.message}
-                              onInput={(ev) => updateGroupMessage(gIdx(), ev.currentTarget.value)}
-                            />
-                            <div class="phase2-card-list">
-                              <For each={group.commits}>
-                                {(sha, cIdx) => {
-                                  const meta = () => commitsBySha().get(sha);
-                                  return (
-                                    <div class="restack-commit-row">
-                                      <div class="restack-commit-info">
-                                        <span class="badge mono">
-                                          {meta()?.short_sha ?? sha.slice(0, 7)}
-                                        </span>
-                                        <span class="restack-commit-subject">
-                                          {meta()?.subject ?? sha}
-                                        </span>
-                                        <Show when={meta()?.author_name}>
-                                          {(author) => (
-                                            <span class="text-xs text-muted">{author()}</span>
-                                          )}
-                                        </Show>
-                                      </div>
-                                      <div class="row-inline">
-                                        <button
-                                          type="button"
-                                          class="btn btn-ghost btn-sm"
-                                          aria-label={`Move commit ${meta()?.short_sha ?? sha.slice(0, 7)} up`}
-                                          disabled={gIdx() === 0 && cIdx() === 0}
-                                          onClick={() => moveCommit(gIdx(), cIdx(), -1)}
-                                        >
-                                          Up
-                                        </button>
-                                        <button
-                                          type="button"
-                                          class="btn btn-ghost btn-sm"
-                                          aria-label={`Move commit ${meta()?.short_sha ?? sha.slice(0, 7)} down`}
-                                          disabled={
-                                            gIdx() === groups().length - 1 &&
-                                            cIdx() === group.commits.length - 1
-                                          }
-                                          onClick={() => moveCommit(gIdx(), cIdx(), 1)}
-                                        >
-                                          Down
-                                        </button>
-                                        <Show when={group.commits.length > 1}>
+                              <div class="phase2-card-list">
+                                <For each={group().commits}>
+                                  {(sha, cIdx) => {
+                                    const meta = () => commitsBySha().get(sha);
+                                    return (
+                                      <div class="restack-commit-row">
+                                        <div class="restack-commit-info">
+                                          <span class="badge mono">
+                                            {meta()?.short_sha ?? sha.slice(0, 7)}
+                                          </span>
+                                          <span class="restack-commit-subject">
+                                            {meta()?.subject ?? sha}
+                                          </span>
+                                          <Show when={meta()?.author_name}>
+                                            {(author) => (
+                                              <span class="text-xs text-muted">{author()}</span>
+                                            )}
+                                          </Show>
+                                        </div>
+                                        <div class="row-inline">
                                           <button
                                             type="button"
                                             class="btn btn-ghost btn-sm"
-                                            onClick={() => splitCommitOut(gIdx(), cIdx())}
+                                            aria-label={`Move commit ${meta()?.short_sha ?? sha.slice(0, 7)} up`}
+                                            disabled={gIdx() === 0 && cIdx() === 0}
+                                            onClick={() => moveCommit(gIdx(), cIdx(), -1)}
                                           >
-                                            Split
+                                            Up
                                           </button>
-                                        </Show>
+                                          <button
+                                            type="button"
+                                            class="btn btn-ghost btn-sm"
+                                            aria-label={`Move commit ${meta()?.short_sha ?? sha.slice(0, 7)} down`}
+                                            disabled={
+                                              gIdx() === groups().length - 1 &&
+                                              cIdx() === group().commits.length - 1
+                                            }
+                                            onClick={() => moveCommit(gIdx(), cIdx(), 1)}
+                                          >
+                                            Down
+                                          </button>
+                                          <Show when={group().commits.length > 1}>
+                                            <button
+                                              type="button"
+                                              class="btn btn-ghost btn-sm"
+                                              onClick={() => splitCommitOut(gIdx(), cIdx())}
+                                            >
+                                              Split
+                                            </button>
+                                          </Show>
+                                        </div>
                                       </div>
-                                    </div>
-                                  );
-                                }}
-                              </For>
-                            </div>
-                          </article>
-                        )}
+                                    );
+                                  }}
+                                </For>
+                              </div>
+                            </article>
+                          );
+                        }}
                       </For>
                     </div>
                   </Show>

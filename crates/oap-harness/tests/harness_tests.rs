@@ -3595,6 +3595,47 @@ done
         "expected SessionNotFound, got {err:?}"
     );
 
+    // ACP resume without loadSession capability MUST fail closed with Protocol (never session/new).
+    let no_load_log = tmp.path().join("acp-no-load.log");
+    let no_load_script = tmp.path().join("acp-no-load.sh");
+    write_exec_script(
+        &no_load_script,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{}"
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":false}}}}}}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"wrong_new"}}}}' ;;
+  esac
+done
+"#,
+            no_load_log.display()
+        ),
+    );
+    let no_load_err =
+        AcpHarness::with_binary(AcpAgentVariant::OpenCode, no_load_script.to_string_lossy())
+            .start(HarnessSessionConfig {
+                thread_id: ThreadId::new("thr_acp_noload").unwrap(),
+                workspace_path: tmp.path().to_path_buf(),
+                trust_mode: TrustMode::NativeLocal,
+                interaction_mode: InteractionMode::Build,
+                model: None,
+                native_session_id: Some("sess_attached".to_owned()),
+                canary_token: None,
+            })
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(no_load_err, HarnessError::Protocol(_)),
+        "expected Protocol without loadSession, got {no_load_err:?}"
+    );
+    let logged = std::fs::read_to_string(&no_load_log).unwrap_or_default();
+    assert!(
+        !logged.contains("\"method\":\"session/new\""),
+        "ACP resume without loadSession must never issue session/new: {logged}"
+    );
+
     // Codex non-not-found resume error (e.g. bad model) MUST remain Protocol, not SessionNotFound.
     let codex_err = tmp.path().join("codex-bad-model.sh");
     write_exec_script(

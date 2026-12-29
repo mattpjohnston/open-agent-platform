@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
-import { flush } from "solid-js";
+import { createSignal, flush } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import { CommandPalette } from "../src/components/CommandPalette";
@@ -7,6 +7,7 @@ import { GuidanceInspectorModal } from "../src/components/GuidanceInspectorModal
 import { RestackModal } from "../src/components/RestackModal";
 import { SessionImportModal } from "../src/components/SessionImportModal";
 import { SessionInspectorModal } from "../src/components/SessionInspectorModal";
+import { ThreadView } from "../src/components/ThreadView";
 import type {
   GitCommitSummary,
   GitListCommitsResult,
@@ -19,7 +20,8 @@ import type {
   Thread,
   Workspace,
 } from "../src/generated/protocol";
-import { OapConnection, type WebSocketLike } from "../src/runtime/connection";
+import { createCockpitActions, EMPTY_DIFF_STATE } from "../src/runtime/actions";
+import { OapConnection, RpcTransportError, type WebSocketLike } from "../src/runtime/connection";
 import {
   MAX_SESSION_IMPORT_BYTES,
   parseGuidanceInspection,
@@ -152,6 +154,8 @@ describe("Wave 4 Phase 2 helpers", () => {
         sha: "aaa1111",
         short_sha: "aaa1111",
         subject: "c1",
+        message: "c1",
+        message_redacted: false,
         author_name: "A",
         authored_at_iso: "",
       },
@@ -159,27 +163,37 @@ describe("Wave 4 Phase 2 helpers", () => {
         sha: "bbb2222",
         short_sha: "bbb2222",
         subject: "c2",
+        message: "c2",
+        message_redacted: false,
         author_name: "B",
         authored_at_iso: "",
       },
     ];
     expect(
       validateRestackDraft(commits, [
-        { id: "g1", message: "squash", commits: ["aaa1111", "bbb2222"] },
+        { id: "g1", message: "squash", commits: ["aaa1111", "bbb2222"], edited: true },
       ]).valid,
     ).toBe(true);
     expect(
-      validateRestackDraft(commits, [{ id: "g1", message: "", commits: ["aaa1111", "bbb2222"] }])
-        .valid,
-    ).toBe(false);
-    expect(
-      validateRestackDraft(commits, [{ id: "g1", message: "only one", commits: ["aaa1111"] }])
-        .valid,
+      validateRestackDraft(commits, [
+        { id: "g1", message: "", commits: ["aaa1111", "bbb2222"], edited: true },
+      ]).valid,
     ).toBe(false);
     expect(
       validateRestackDraft(commits, [
-        { id: "g1", message: "a", commits: ["aaa1111", "aaa1111"] },
-        { id: "g2", message: "b", commits: ["bbb2222"] },
+        { id: "g1", message: "", commits: ["aaa1111"], originalSha: "aaa1111", edited: false },
+        { id: "g2", message: "", commits: ["bbb2222"], originalSha: "bbb2222", edited: false },
+      ]).valid,
+    ).toBe(true);
+    expect(
+      validateRestackDraft(commits, [
+        { id: "g1", message: "only one", commits: ["aaa1111"], edited: true },
+      ]).valid,
+    ).toBe(false);
+    expect(
+      validateRestackDraft(commits, [
+        { id: "g1", message: "a", commits: ["aaa1111", "aaa1111"], edited: true },
+        { id: "g2", message: "b", commits: ["bbb2222"], edited: true },
       ]).valid,
     ).toBe(false);
     expect(utf8ByteLength("héllo")).toBe(6);
@@ -506,6 +520,8 @@ describe("Wave 4 Phase 2 UI components", () => {
           sha: "1111111111111111111111111111111111111111",
           short_sha: "1111111",
           subject: "first",
+          message: "first\n\nBody one.",
+          message_redacted: false,
           author_name: "Alice",
           authored_at_iso: "",
         },
@@ -513,6 +529,8 @@ describe("Wave 4 Phase 2 UI components", () => {
           sha: "2222222222222222222222222222222222222222",
           short_sha: "2222222",
           subject: "second",
+          message: "second\n\nBody two.",
+          message_redacted: false,
           author_name: "Bob",
           authored_at_iso: "",
         },
@@ -552,6 +570,8 @@ describe("Wave 4 Phase 2 UI components", () => {
                 sha: restackRes.new_head,
                 short_sha: "3333333",
                 subject: "first",
+                message: "first\n\nBody one.\n\nsecond\n\nBody two.",
+                message_redacted: false,
                 author_name: "Alice",
                 authored_at_iso: "",
               },
@@ -594,7 +614,7 @@ describe("Wave 4 Phase 2 UI components", () => {
       base_ref: "main",
       groups: [
         {
-          message: "first",
+          message: "first\n\nBody one.\n\nsecond\n\nBody two.",
           commits: [
             "1111111111111111111111111111111111111111",
             "2222222222222222222222222222222222222222",
@@ -723,5 +743,348 @@ describe("Wave 4 Phase 2 UI components", () => {
         (window as unknown as Record<string, unknown>).__TAURI__ = origTauri;
       }
     }
+  });
+});
+
+describe("Wave 4 Round-2 regressions", () => {
+  it("preserves textarea focus, sends preserve_original_message, guards ws/base_ref drift, and warns on redaction", async () => {
+    const restackCalls: unknown[] = [];
+    const listCalls: Array<{ wsId: string; baseRef?: string; limit?: number }> = [];
+    const [wsId, setWsId] = createSignal("ws_a");
+    const makeList = (id: string, redacted: boolean): GitListCommitsResult => ({
+      workspace_id: id,
+      base_ref: "main",
+      base_sha: "0000000000000000000000000000000000000000",
+      head_sha: "2222222222222222222222222222222222222222",
+      branch: "feat/r2",
+      linear: true,
+      clean: true,
+      commits: [
+        {
+          sha: `${id === "ws_a" ? "a" : "c"}111111111111111111111111111111111111111`,
+          short_sha: id === "ws_a" ? "a111111" : "c111111",
+          subject: "first",
+          message: redacted ? "first\n\n[REDACTED]" : "first\n\nSigned-off-by: Dev <d@example.com>",
+          message_redacted: redacted,
+          author_name: "Dev",
+          authored_at_iso: "",
+        },
+        {
+          sha: `${id === "ws_a" ? "b" : "d"}222222222222222222222222222222222222222`,
+          short_sha: id === "ws_a" ? "b222222" : "d222222",
+          subject: "second",
+          message: "second",
+          message_redacted: false,
+          author_name: "Dev",
+          authored_at_iso: "",
+        },
+      ],
+    });
+
+    render(() => (
+      <RestackModal
+        open={true}
+        workspaceId={wsId()}
+        workspaceName={wsId()}
+        defaultBaseRef="main"
+        onClose={() => undefined}
+        onListCommits={async (id, ref, limit) => {
+          listCalls.push({ wsId: id, baseRef: ref, limit });
+          return makeList(id, id === "ws_a");
+        }}
+        onRestack={async (params) => {
+          restackCalls.push(params);
+          return {
+            workspace_id: params.workspace_id,
+            base_sha: "0000000000000000000000000000000000000000",
+            original_head: "2222222222222222222222222222222222222222",
+            new_head: "3333333333333333333333333333333333333333",
+            tree_sha: "4444444444444444444444444444444444444444",
+            new_commits: ["3333333333333333333333333333333333333333"],
+          };
+        }}
+      />
+    ));
+
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+    });
+    expect(listCalls[0]?.limit).toBe(100);
+
+    // Keyed textarea stays mounted and focused across keystrokes.
+    const msg2 = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    msg2.focus();
+    fireEvent.input(msg2, { target: { value: "second edited" } });
+    flush();
+    const msg2After = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    expect(msg2After).toBe(msg2);
+    expect(document.activeElement).toBe(msg2);
+
+    // Editing group 1 with message_redacted: true shows warning.
+    const msg1 = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.input(msg1, { target: { value: "first cleaned" } });
+    flush();
+    expect(screen.getByTestId("restack-redacted-warning")).toBeTruthy();
+
+    // Editing base_ref without reloading blocks submission.
+    const baseInput = screen.getByLabelText("Base ref") as HTMLInputElement;
+    fireEvent.input(baseInput, { target: { value: "release" } });
+    flush();
+    expect(
+      (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByTestId("restack-blocked").textContent).toContain("Base ref changed");
+
+    // Switching workspaceId reloads commits for ws_b and submits ws_b commits against ws_b.
+    setWsId("ws_b");
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(listCalls.some((c) => c.wsId === "ws_b")).toBe(true);
+      expect(screen.getByLabelText("Group 2 commit message")).toBeTruthy();
+      expect(screen.queryByTestId("restack-blocked")).toBeNull();
+    });
+    const wsBMsg2 = screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement;
+    fireEvent.input(wsBMsg2, { target: { value: "ws_b second edited" } });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Restack & verify tree" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(restackCalls).toHaveLength(1);
+    });
+    expect(restackCalls[0]).toMatchObject({
+      workspace_id: "ws_b",
+      groups: [
+        {
+          message: "",
+          commits: ["c111111111111111111111111111111111111111"],
+          preserve_original_message: true,
+        },
+        {
+          message: "ws_b second edited",
+          commits: ["d222222222222222222222222222222222222222"],
+        },
+      ],
+    });
+  });
+
+  it("resets SessionImportModal workspace on reopen and ignores late attach completion", async () => {
+    const [open, setOpen] = createSignal(true);
+    const [activeWs, setActiveWs] = createSignal("ws_a");
+    const onClose = vi.fn(() => setOpen(false));
+    const attachResolvers: Array<() => void> = [];
+    const attachCalls: Array<{ workspace_id: string; native_session_id: string }> = [];
+    const workspaces: Workspace[] = [
+      { ...SAMPLE_WORKSPACE, id: "ws_a", name: "Alpha" },
+      { ...SAMPLE_WORKSPACE, id: "ws_b", name: "Beta" },
+    ];
+
+    render(() => (
+      <SessionImportModal
+        open={open()}
+        workspaces={workspaces}
+        activeWorkspaceId={activeWs()}
+        harnesses={SAMPLE_HARNESSES}
+        onClose={onClose}
+        onImport={async () => {
+          throw new Error("unused");
+        }}
+        onAttach={(params) =>
+          new Promise((resolve) => {
+            attachCalls.push({
+              workspace_id: params.workspace_id,
+              native_session_id: params.native_session_id,
+            });
+            attachResolvers.push(() => resolve({ thread: SAMPLE_THREAD }));
+          })
+        }
+        onOpenThread={() => undefined}
+      />
+    ));
+    flush();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Attach CLI session" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Native CLI session ID"), {
+      target: { value: "sess-first" },
+    });
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Attach session" }));
+    flush();
+    expect(attachCalls).toHaveLength(1);
+    expect(attachCalls[0]).toEqual({ workspace_id: "ws_a", native_session_id: "sess-first" });
+
+    // Close modal, switch workspace to ws_b, reopen and enter new draft before first attach resolves.
+    setOpen(false);
+    setActiveWs("ws_b");
+    flush();
+    setOpen(true);
+    flush();
+    expect((screen.getByLabelText("Target workspace") as HTMLSelectElement).value).toBe("ws_b");
+    fireEvent.input(screen.getByLabelText("Native CLI session ID"), {
+      target: { value: "sess-second" },
+    });
+    flush();
+
+    // Late resolution of first attach MUST NOT clear new draft or close modal.
+    attachResolvers[0]!();
+    await Promise.resolve();
+    flush();
+    expect(onClose).not.toHaveBeenCalled();
+    expect((screen.getByLabelText("Native CLI session ID") as HTMLInputElement).value).toBe(
+      "sess-second",
+    );
+  });
+
+  it("clears previous CommandPalette history hits immediately on query change", async () => {
+    vi.useFakeTimers();
+    const selected: SessionSearchHitItem[] = [];
+    const searchFn = vi.fn(async (q: string): Promise<readonly SessionSearchHitItem[]> =>
+      q === "old"
+        ? [
+            {
+              thread_id: "thr_old",
+              project_id: "proj_1",
+              title: "Old Hit",
+              snippet: "[old] result",
+              rank: -1,
+              matched_paths: [],
+              latest_at_ms: 1,
+            },
+          ]
+        : [],
+    );
+
+    render(() => (
+      <CommandPalette
+        open={true}
+        items={[]}
+        onClose={() => undefined}
+        onSearchSessions={searchFn}
+        onSelectSearchHit={(hit) => selected.push(hit)}
+      />
+    ));
+    flush();
+
+    const input = screen.getByRole("combobox", { name: "Filter commands and threads" });
+    fireEvent.input(input, { target: { value: "old" } });
+    flush();
+    await vi.advanceTimersByTimeAsync(160);
+    await Promise.resolve();
+    flush();
+    expect(screen.getByText("Old Hit")).toBeTruthy();
+
+    fireEvent.input(input, { target: { value: "new" } });
+    flush();
+    expect(screen.queryByText("Old Hit")).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    flush();
+    expect(selected).toHaveLength(0);
+    vi.useRealTimers();
+  });
+
+  it("reuses command_id when retrying attachCliSession after uncertain transport error", async () => {
+    const commandIds: string[] = [];
+    let attempt = 0;
+    const store = createCockpitStore();
+    const fakeConn = {
+      subscribe: () => undefined,
+      unsubscribe: () => undefined,
+      rpc: vi.fn(async (method: string, params: { command_id?: string }) => {
+        if (method === "session.attach") {
+          commandIds.push(params.command_id ?? "");
+          attempt += 1;
+          if (attempt === 1) {
+            throw new RpcTransportError("session.attach", "connection dropped", "uncertain");
+          }
+          return { thread: SAMPLE_THREAD };
+        }
+        return {};
+      }),
+    } as unknown as OapConnection;
+    const actions = createCockpitActions({
+      connection: fakeConn,
+      store,
+      drafts: {
+        getDraft: () => ({
+          text: "",
+          delivery: "steer" as const,
+          interactionMode: "build" as const,
+          attachedCommentIds: [],
+          updatedAt: 0,
+        }),
+        getRevision: () => 0,
+        setText: () => undefined,
+        setDelivery: () => undefined,
+        clearIfRevision: () => undefined,
+        pushHistory: () => undefined,
+      } as never,
+      getSelectedThreadId: () => null,
+      getDiffScope: () => "turn",
+      getDiffState: () => EMPTY_DIFF_STATE,
+      getPtyForWorkspace: () => undefined,
+      onDiffState: () => undefined,
+      onTranscriptLoading: () => undefined,
+      onBusyGitAction: () => undefined,
+      onPtySessionChanged: () => undefined,
+      onThreadSelected: () => undefined,
+    });
+
+    const params = {
+      workspace_id: "ws_1",
+      harness: "claude" as const,
+      harness_id: "claude",
+      native_session_id: "claude-retry-1",
+    };
+    await expect(actions.attachCliSession(params)).rejects.toThrow("connection dropped");
+    await actions.attachCliSession(params);
+    expect(commandIds).toHaveLength(2);
+    expect(commandIds[0]).toBe(commandIds[1]);
+  });
+
+  it("focuses More summary before opening a modal from ThreadView menu", () => {
+    const focusOrder: string[] = [];
+    const onOpen = vi.fn(() => {
+      focusOrder.push(document.activeElement?.tagName ?? "NONE");
+    });
+
+    render(() => (
+      <ThreadView
+        thread={SAMPLE_THREAD}
+        workspace={SAMPLE_WORKSPACE}
+        events={[]}
+        approvals={[]}
+        commandOutput={undefined}
+        draft={{
+          text: "",
+          delivery: "steer",
+          interactionMode: "build",
+          attachedCommentIds: [],
+          updatedAt: 0,
+        }}
+        approvalRedirectNotice={null}
+        onDismissRedirectNotice={() => undefined}
+        onDraftChange={() => undefined}
+        onSend={() => undefined}
+        onInterrupt={() => undefined}
+        onToggleMode={() => undefined}
+        onVerbosityChange={() => undefined}
+        onResolveApproval={() => undefined}
+        onEditQueued={() => undefined}
+        onPromoteQueued={() => undefined}
+        onRemoveQueued={() => undefined}
+        onOpenRestack={onOpen}
+      />
+    ));
+    flush();
+
+    const details = screen.getByTestId("thread-more-menu") as HTMLDetailsElement;
+    details.open = true;
+    fireEvent.click(screen.getByRole("menuitem", { name: "Restack commits (Advanced)" }));
+    flush();
+    expect(details.open).toBe(false);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(focusOrder).toEqual(["SUMMARY"]);
   });
 });

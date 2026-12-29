@@ -298,11 +298,22 @@ export interface RestackDraftGroup {
   readonly id: string;
   readonly message: string;
   readonly commits: readonly string[];
+  readonly originalSha?: string;
+  readonly edited: boolean;
 }
 
 export interface RestackDraftValidation {
   readonly valid: boolean;
   readonly reason: string | null;
+}
+
+export function isUntouchedSingleCommitGroup(group: RestackDraftGroup): boolean {
+  return (
+    !group.edited &&
+    group.commits.length === 1 &&
+    group.originalSha !== undefined &&
+    group.originalSha === group.commits[0]
+  );
 }
 
 export function validateRestackDraft(
@@ -319,7 +330,7 @@ export function validateRestackDraft(
   const seen = new Set<string>();
   for (let i = 0; i < groups.length; i += 1) {
     const group = groups[i]!;
-    if (group.message.trim().length === 0) {
+    if (!isUntouchedSingleCommitGroup(group) && group.message.trim().length === 0) {
       return { valid: false, reason: `Group ${i + 1} needs a commit message.` };
     }
     if (group.commits.length === 0) {

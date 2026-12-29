@@ -3628,10 +3628,10 @@ async fn worker_steer_ok_false_emits_skipped_notice_and_marks_outbox_failed() {
         .await
         .unwrap();
 
-    {
+    let steer_outbox_id = {
         let state = server.state();
         let mut store = state.store.lock().unwrap();
-        store
+        let outcome = store
             .commit_decision(CommitRequest {
                 decision: Decision {
                     command_id: CommandId::new("cmd_sf_steer_outbox").unwrap(),
@@ -3658,7 +3658,8 @@ async fn worker_steer_ok_false_emits_skipped_notice_and_marks_outbox_failed() {
                 now_ms: 10_000,
             })
             .unwrap();
-    }
+        outcome.enqueued_outbox_ids[0]
+    };
     server.state().provider_notify.notify_waiters();
     tokio::time::timeout(Duration::from_secs(5), steer_called.notified())
         .await
@@ -3701,6 +3702,21 @@ async fn worker_steer_ok_false_emits_skipped_notice_and_marks_outbox_failed() {
     })
     .await
     .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = {
+                let state = server.state();
+                let store = state.store.lock().unwrap();
+                store.outbox_status(steer_outbox_id).unwrap()
+            };
+            if status.as_deref() == Some("failed") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("steer outbox row returning Ok(false) must be marked failed");
     release.notify_waiters();
     let _ = wait_for_checkpoints(&mut ws, &thr.thread.id, 1).await;
     server.shutdown().await;
