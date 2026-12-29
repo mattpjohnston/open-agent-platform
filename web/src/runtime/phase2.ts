@@ -544,6 +544,46 @@ function firstLineOf(text: string): string {
   return nl === -1 ? text : text.slice(0, nl);
 }
 
+function hasBlankLine(text: string): boolean {
+  return /\n[^\S\n]*\n/.test(text);
+}
+
+function segmentNeedles(
+  seg: RestackMessageSegment,
+  bySha: ReadonlyMap<string, GitCommitSummary>,
+  commitEdits?: Readonly<Record<string, string>>,
+): string[] {
+  const needles = new Set<string>();
+  if (seg.text.length > 0) {
+    needles.add(seg.text);
+    const first = firstLineOf(seg.text);
+    if (first.length > 0) {
+      needles.add(first);
+    }
+  }
+  if (seg.shas.length > 1) {
+    for (const sha of seg.shas) {
+      const orig = originalCommitText(sha, bySha);
+      const base = baselineCommitText(sha, bySha, commitEdits);
+      if (orig.length > 0) {
+        needles.add(orig);
+        const origFirst = firstLineOf(orig);
+        if (origFirst.length > 0) {
+          needles.add(origFirst);
+        }
+      }
+      if (base.length > 0) {
+        needles.add(base);
+        const baseFirst = firstLineOf(base);
+        if (baseFirst.length > 0) {
+          needles.add(baseFirst);
+        }
+      }
+    }
+  }
+  return [...needles];
+}
+
 function activeOccurrenceCount(
   active: readonly RestackMessageSegment[],
   lo: number,
@@ -698,17 +738,29 @@ function trySingleSegmentEdit(
   const target = active[idx]!;
   const newSegText = next.slice(spans[idx]!.start, editEndNew + (spans[idx]!.end - editEndOld));
   const inserted = next.slice(editStart, editEndNew);
-  if (inserted.includes("\n\n")) {
-    if (idx > 0 && firstLineOf(newSegText.trim()) !== firstLineOf(target.text)) {
+  const strictlyInterior = editStart > spans[idx]!.start && editEndOld < spans[idx]!.end;
+  if (hasBlankLine(inserted)) {
+    const subject = firstLineOf(target.text);
+    if (idx > 0 && firstLineOf(newSegText.trim()) !== subject) {
       return null;
     }
-    for (const seg of active) {
+    if (!strictlyInterior) {
       if (
-        seg.text.length > 0 &&
-        (countSegmentOccurrences(inserted, seg.text) > 0 ||
-          countSegmentOccurrences(next, seg.text) > countSegmentOccurrences(prev, seg.text))
+        idx > 0 &&
+        subject.length > 0 &&
+        countSegmentOccurrences(newSegText, subject) > countSegmentOccurrences(target.text, subject)
       ) {
         return null;
+      }
+      for (const seg of active) {
+        for (const needle of segmentNeedles(seg, bySha, commitEdits)) {
+          if (
+            countSegmentOccurrences(inserted, needle) > 0 ||
+            countSegmentOccurrences(next, needle) > countSegmentOccurrences(prev, needle)
+          ) {
+            return null;
+          }
+        }
       }
     }
   }
@@ -854,15 +906,36 @@ function reconcileAgainstSegments(
         break;
       }
       const added = after.slice(0, boundary);
+      if (
+        nextFirstLine.length > 0 &&
+        (countSegmentOccurrences(added, nextFirstLine) > 0 ||
+          countSegmentOccurrences(after, nextFirstLine) >
+            activeFirstLineCount(active, lo + 1, hi, nextFirstLine))
+      ) {
+        break;
+      }
       let crossedOther = false;
       for (let k = lo; k <= hi; k += 1) {
         if (k === lo + 1) {
           continue;
         }
-        const other = active[k]!.text;
-        if (other.length > 0 && countSegmentOccurrences(added, other) > 0) {
-          crossedOther = true;
+        for (const other of segmentNeedles(active[k]!, bySha, commitEdits)) {
+          if (countSegmentOccurrences(added, other) > 0) {
+            crossedOther = true;
+            break;
+          }
+        }
+        if (crossedOther) {
           break;
+        }
+      }
+      if (!crossedOther) {
+        for (let k = lo + 2; k <= hi; k += 1) {
+          const fl = firstLineOf(active[k]!.text);
+          if (fl.length > 0 && added.includes(fl)) {
+            crossedOther = true;
+            break;
+          }
         }
       }
       if (crossedOther) {

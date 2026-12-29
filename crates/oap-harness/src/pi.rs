@@ -3,6 +3,7 @@
 //! Maps `prompt`, `steer`, `follow_up`, `abort`, and settles on `agent_settled` with `agent_end`
 //! fallback while preserving literal UTF-8 `U+2028` and `U+2029` inside JSONL frames.
 
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader as StdBufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -302,6 +303,26 @@ fn is_double_dot_url_segment(seg: &str) -> bool {
         || seg.eq_ignore_ascii_case("%2e%2e")
 }
 
+fn is_windows_drive_letter(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && matches!(bytes[1], b':' | b'|')
+}
+
+fn is_normalized_windows_drive_letter(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn normalize_drive_letter(seg: &str) -> Cow<'_, str> {
+    if seg.as_bytes().get(1) == Some(&b'|') {
+        let mut owned = seg.to_owned();
+        owned.replace_range(1..2, ":");
+        Cow::Owned(owned)
+    } else {
+        Cow::Borrowed(seg)
+    }
+}
+
 fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
     let stripped = raw
         .strip_prefix("file://")
@@ -316,28 +337,38 @@ fn decode_file_url_to_path(raw: &str) -> Result<PathBuf, &'static str> {
     let before_qf = cleaned.split(['?', '#']).next().unwrap_or("");
     let normalized = before_qf.replace('\\', "/");
     let (host_raw, path_raw) = normalized.split_once('/').unwrap_or((&normalized, ""));
-    if !host_raw.is_empty() {
+    let mut raw_segments: Vec<Cow<'_, str>> = Vec::new();
+    if is_windows_drive_letter(host_raw) {
+        // Per WHATWG "file host state", a Windows drive letter in host position starts the path.
+        raw_segments.push(normalize_drive_letter(host_raw));
+    } else if !host_raw.is_empty() {
         let decoded_host = percent_decode_url_component(host_raw, false)?;
         if !decoded_host.eq_ignore_ascii_case("localhost") {
             return Err("unsupported non-local file:// sessionDir URL");
         }
     }
-    // Resolve WHATWG dot-segments BEFORE percent-decoding while preserving empty segments so
-    // `file:///tmp/work//../chat` pops the empty segment (yielding `/tmp/work/chat`) and
-    // `file:///tmp/%2F/../valid` discards `%2F` before checking surviving segments.
-    let mut raw_segments: Vec<&str> = Vec::new();
+    // Resolve WHATWG dot-segments BEFORE percent-decoding while preserving empty segments and
+    // retaining a first literal Windows drive root (`C:` / `C|`).
     if !path_raw.is_empty() {
         for seg in path_raw.split('/') {
             if is_double_dot_url_segment(seg) {
-                raw_segments.pop();
+                let retain_drive_root = raw_segments.len() == 1
+                    && is_normalized_windows_drive_letter(raw_segments[0].as_ref());
+                if !retain_drive_root {
+                    raw_segments.pop();
+                }
             } else if !is_single_dot_url_segment(seg) {
-                raw_segments.push(seg);
+                if raw_segments.is_empty() && is_windows_drive_letter(seg) {
+                    raw_segments.push(normalize_drive_letter(seg));
+                } else {
+                    raw_segments.push(Cow::Borrowed(seg));
+                }
             }
         }
     }
     let mut out = String::new();
     for seg in raw_segments {
-        let decoded = percent_decode_url_component(seg, true)?;
+        let decoded = percent_decode_url_component(seg.as_ref(), true)?;
         out.push('/');
         out.push_str(&decoded);
     }
@@ -1725,6 +1756,71 @@ mod tests {
         assert!(decode_file_url_to_path("file://abcdefghi日/tmp/test").is_err());
         assert!(decode_file_url_to_path("file://example.com/tmp/custom").is_err());
         assert!(decode_file_url_to_path("file:///tmp/bad%00path").is_err());
+    }
+
+    #[test]
+    fn decode_file_url_handles_windows_drive_letters_like_node() {
+        assert_eq!(
+            decode_file_url_to_path("file:///C:/tmp/chat"),
+            Ok(PathBuf::from("/C:/tmp/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///C:/../tmp/chat"),
+            Ok(PathBuf::from("/C:/tmp/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///C:/%2F/../../tmp/chat"),
+            Ok(PathBuf::from("/C:/tmp/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///C|/chat"),
+            Ok(PathBuf::from("/C:/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///C|/../tmp/chat"),
+            Ok(PathBuf::from("/C:/tmp/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///c|/x"),
+            Ok(PathBuf::from("/c:/x"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///C%3A/../tmp/chat"),
+            Ok(PathBuf::from("/tmp/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file://C:/chat"),
+            Ok(PathBuf::from("/C:/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file://C|/chat"),
+            Ok(PathBuf::from("/C:/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file://C:"),
+            Ok(PathBuf::from("/C:"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file://C|"),
+            Ok(PathBuf::from("/C:"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file://localhost/C:/../tmp/chat"),
+            Ok(PathBuf::from("/C:/tmp/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///a/C:/../b"),
+            Ok(PathBuf::from("/a/b"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///tmp/C|/chat"),
+            Ok(PathBuf::from("/tmp/C|/chat"))
+        );
+        assert_eq!(
+            decode_file_url_to_path("file:///./C:/../b"),
+            Ok(PathBuf::from("/C:/b"))
+        );
+        assert!(decode_file_url_to_path("file:///C:/..%2f/b").is_err());
     }
 
     #[test]

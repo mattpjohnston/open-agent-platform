@@ -5291,3 +5291,82 @@ async fn pi_round12_url_dot_segments_encoded_localhost_and_zero_override() {
         PiSessionLookup::IoError(_)
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_round13_non_root_vertical_bar_stays_literal() {
+    use oap_harness::{
+        PiHarness, PiSessionLookup, resolve_exact_pi_workspace_session_path_with_home,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let fake_home = tmp.path().join("home");
+    let agent = tmp.path().join("agent");
+    let bar_dir = tmp.path().join("C|").join("chat");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::create_dir_all(&bar_dir).unwrap();
+    let bar_file = bar_dir.join("bar.jsonl");
+    std::fs::write(
+        &bar_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "bar_id", "cwd": ws })
+        ),
+    )
+    .unwrap();
+    let bar_url = format!("file://{}/C|/chat", tmp.path().display());
+    std::fs::write(
+        agent.join("settings.json"),
+        serde_json::json!({ "sessionDir": bar_url }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_home(&ws, "bar_id", &agent, Some(&fake_home)),
+        PiSessionLookup::Found(bar_file.clone())
+    );
+
+    std::fs::create_dir_all(ws.join(".pi")).unwrap();
+    std::fs::write(
+        ws.join(".pi").join("settings.json"),
+        serde_json::json!({ "sessionDir": bar_url }).to_string(),
+    )
+    .unwrap();
+    let argv_log = tmp.path().join("argv.log");
+    let state_reply = serde_json::json!({
+        "type": "response",
+        "command": "get_state",
+        "success": true,
+        "data": { "sessionId": "bar_id", "sessionFile": bar_file }
+    })
+    .to_string();
+    let script = tmp.path().join("pi-bar.sh");
+    write_exec_script(
+        &script,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{log}'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"type\":\"get_state\"'*) printf '%s\\n' '{reply}' ;;\n  esac\ndone\n",
+            log = argv_log.display(),
+            reply = state_reply
+        ),
+    );
+    let session = PiHarness::with_binary(script.to_string_lossy())
+        .with_local_session_file_verification(true)
+        .start(HarnessSessionConfig {
+            thread_id: ThreadId::new("thr_r13_bar").unwrap(),
+            workspace_path: ws.clone(),
+            trust_mode: TrustMode::NativeLocal,
+            interaction_mode: InteractionMode::Build,
+            model: None,
+            native_session_id: Some("bar_id".to_owned()),
+            canary_token: None,
+        })
+        .await
+        .unwrap();
+    let logged = std::fs::read_to_string(&argv_log).unwrap();
+    let args: Vec<&str> = logged.lines().collect();
+    let sess_idx = args.iter().position(|a| *a == "--session").unwrap();
+    assert_eq!(args.get(sess_idx + 1).copied(), bar_file.to_str());
+    session.close().await.unwrap();
+}
