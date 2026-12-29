@@ -475,27 +475,68 @@ fn pi_golden_jsonl_preserves_u2028_u2029_and_handles_settled_and_end() {
     .unwrap();
     assert_eq!(steer_err, [] as [HarnessEvent; 0]);
 
-    let big_err = "é".repeat(1_000);
-    let big_frame = serde_json::json!({
+    let straddle_err = format!("{}{}", "a".repeat(1_023), "🚀");
+    let straddle_frame = serde_json::json!({
         "id": tid.as_str(),
         "type": "response",
         "command": "prompt",
         "success": false,
-        "error": big_err,
+        "error": straddle_err,
     })
     .to_string();
-    let truncated = parse_pi_line(&tid, &big_frame).unwrap();
-    match &truncated[0] {
+    let straddle_truncated = parse_pi_line(&tid, &straddle_frame).unwrap();
+    match &straddle_truncated[0] {
         HarnessEvent::TurnCompleted {
             status: TurnCompletionStatus::Failed,
             summary: Some(msg),
             ..
         } => {
-            assert!(msg.len() <= 1024);
-            assert!(!msg.ends_with('\n'));
-            assert!(msg.chars().all(|c| c == 'é'));
+            assert_eq!(msg.as_str(), "a".repeat(1_023));
         }
-        other => panic!("expected truncated failed TurnCompleted, got {other:?}"),
+        other => panic!("expected straddle-truncated failed TurnCompleted, got {other:?}"),
+    }
+
+    let exact_fit_prefix = format!("{}{}", "a".repeat(1_020), "🚀");
+    let exact_fit_frame = serde_json::json!({
+        "id": tid.as_str(),
+        "type": "response",
+        "command": "prompt",
+        "success": false,
+        "error": format!("{exact_fit_prefix}z"),
+    })
+    .to_string();
+    let exact_fit_truncated = parse_pi_line(&tid, &exact_fit_frame).unwrap();
+    match &exact_fit_truncated[0] {
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Failed,
+            summary: Some(msg),
+            ..
+        } => {
+            assert_eq!(msg.len(), 1024);
+            assert_eq!(msg, &exact_fit_prefix);
+        }
+        other => panic!("expected exact-fit failed TurnCompleted, got {other:?}"),
+    }
+
+    let trailing_nl_frame = serde_json::json!({
+        "id": tid.as_str(),
+        "type": "response",
+        "command": "prompt",
+        "success": false,
+        "error": format!("{}\nmore", "a".repeat(1_023)),
+    })
+    .to_string();
+    let trailing_nl_truncated = parse_pi_line(&tid, &trailing_nl_frame).unwrap();
+    match &trailing_nl_truncated[0] {
+        HarnessEvent::TurnCompleted {
+            status: TurnCompletionStatus::Failed,
+            summary: Some(msg),
+            ..
+        } => {
+            assert_eq!(msg.as_str(), "a".repeat(1_023));
+            assert!(!msg.ends_with('\n'));
+        }
+        other => panic!("expected trimmed failed TurnCompleted, got {other:?}"),
     }
 }
 
@@ -5457,12 +5498,21 @@ while IFS= read -r line; do
       ;;
     *'"type":"prompt"'*)
       n=$((n + 1))
+      req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
       if [ "$n" -eq 1 ]; then
-        printf '%s\n' '{"id":"trn_rej_1","type":"response","command":"prompt","success":false,"error":"No API key found"}'
+        if [ -z "$req_id" ]; then
+          printf '%s\n' '{"id":"missing_id","type":"response","command":"prompt","success":false,"error":"missing outgoing id"}'
+        else
+          printf '{"id":"%s","type":"response","command":"prompt","success":false,"error":"No API key found"}\n' "$req_id"
+        fi
       else
-        printf '%s\n' '{"type":"agent_start","sessionId":"sid_rej_1"}'
-        printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"recovered ok"}]}}'
-        printf '%s\n' '{"type":"agent_settled","durationMs":12}'
+        if [ -z "$req_id" ]; then
+          printf '%s\n' '{"type":"response","command":"prompt","success":false,"error":"missing outgoing id on retry"}'
+        else
+          printf '%s\n' '{"type":"agent_start","sessionId":"sid_rej_1"}'
+          printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"recovered ok"}]}}'
+          printf '%s\n' '{"type":"agent_settled","durationMs":12}'
+        fi
       fi
       ;;
   esac

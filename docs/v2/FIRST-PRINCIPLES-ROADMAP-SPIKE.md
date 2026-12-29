@@ -137,8 +137,8 @@ Wire the remaining already-built Phase 2 RPCs into Solid 2.0 right after Stage 1
 - Experiment with **opt-in local CPU voice** (`oap-speech` + AudioWorklet) later; **defer computer use** to disposable VMs with mandatory visual watch indicator; **reject unconfirmed agent-installed JS plugins forever**.
 
 ### Stage 4 — Dominate Amp & Grok Build (Orbs & Enterprise Cloud)
-- Implement remote `WorkspaceRuntime` + outbound-only `/worker` frames (zero inbound ports), persist `PriorityClass` before enabling unattended Chores, add `CallerContext` → RBAC + scoped replay cursors, and offer hosted Orbs / team seats / policy / SIEM audit (dedicated single-tenant VPC cells with Firecracker microVMs for untrusted multi-tenant bare metal).
-- **Open architecture decision (undecided):** The Stage 3 and Stage 4 cloud-agent and Orb VM architecture, including whether and how it integrates with **Gantry**, remains open and undecided. Do not commit to `oap.runner.v2` or build a second hypervisor yet.
+- Implement remote `WorkspaceRuntime` + outbound-only `/worker` frames (zero inbound ports), persist `PriorityClass` before enabling unattended Chores, add `CallerContext` → RBAC + scoped replay cursors, and offer hosted Orbs / team seats / policy / SIEM audit.
+- **Open architecture decision (undecided):** The Stage 3 and Stage 4 cloud-agent and Orb VM architecture — including VM/isolation topology and whether or how it integrates with **Gantry** — remains open and undecided. Do not commit to `oap.runner.v2` or build a second hypervisor yet.
 - **Kill gate:** Reproducible evidence, `< 10s` warm Orb resume, negative cross-tenant isolation test, zero leaked secrets/canaries, clean CBOM.
 
 ---

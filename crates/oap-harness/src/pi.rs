@@ -850,33 +850,43 @@ fn parse_pi_frame(
             if val.get("command").and_then(Value::as_str) == Some("prompt")
                 && val.get("success").and_then(Value::as_bool) == Some(false) =>
         {
-            if let Some(resp_id) = val.get("id").and_then(Value::as_str)
-                && resp_id != turn_id.as_str()
-            {
-                return Ok(Vec::new());
-            }
-            if matches!(val.get("id"), Some(id_val) if !id_val.is_null() && !id_val.is_string()) {
-                return Ok(Vec::new());
-            }
-            stream.fallback = None;
-            let raw_error = val
-                .get("error")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("pi rejected prompt");
-            let summary = truncate_utf8_bytes(raw_error, MAX_PI_ERROR_SUMMARY_BYTES).to_owned();
-            Ok(vec![HarnessEvent::TurnCompleted {
-                turn_id: turn_id.clone(),
-                status: TurnCompletionStatus::Failed,
-                summary: Some(summary),
-                error_code: Some(RpcErrorCode::InternalError),
-                quiet: false,
-                duration_ms: 0,
-            }])
+            Ok(parse_pi_prompt_rejection(turn_id, &val, stream))
         }
         _ => Ok(Vec::new()),
     }
+}
+
+fn parse_pi_prompt_rejection(
+    turn_id: &TurnId,
+    val: &Value,
+    stream: &mut PiStream,
+) -> Vec<HarnessEvent> {
+    if let Some(resp_id) = val.get("id").and_then(Value::as_str)
+        && resp_id != turn_id.as_str()
+    {
+        return Vec::new();
+    }
+    if matches!(val.get("id"), Some(id_val) if !id_val.is_null() && !id_val.is_string()) {
+        return Vec::new();
+    }
+    stream.fallback = None;
+    let raw_error = val
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pi rejected prompt");
+    let summary = truncate_utf8_bytes(raw_error, MAX_PI_ERROR_SUMMARY_BYTES)
+        .trim_end()
+        .to_owned();
+    vec![HarnessEvent::TurnCompleted {
+        turn_id: turn_id.clone(),
+        status: TurnCompletionStatus::Failed,
+        summary: Some(summary),
+        error_code: Some(RpcErrorCode::InternalError),
+        quiet: false,
+        duration_ms: 0,
+    }]
 }
 
 fn parse_pi_delta(turn_id: &TurnId, val: &Value, message_index: u64) -> Vec<HarnessEvent> {

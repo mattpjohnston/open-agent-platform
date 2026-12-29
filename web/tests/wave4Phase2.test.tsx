@@ -4653,6 +4653,187 @@ describe("Wave 4 Round-6 regressions", () => {
     flush();
     await Promise.resolve();
     expect(document.activeElement).toBe(screen.getByLabelText("Group 3 commit message"));
+
+    // 10. Round-24 focus recovery, outside-focus preservation, held-Enter repeat suppression,
+    //     boundary Move fallback, multi-commit Confirm, and same-task workspace switch.
+    const outsideBtn = document.createElement("button");
+    outsideBtn.type = "button";
+    outsideBtn.textContent = "Outside control";
+    document.body.appendChild(outsideBtn);
+    try {
+      // Outside focus BEFORE action stays outside.
+      await loadCommits("ws_r24_outside_before", [cA, cB]);
+      outsideBtn.focus();
+      expect(document.activeElement).toBe(outsideBtn);
+      fireEvent.click(screen.getByRole("button", { name: "Merge with previous" }));
+      flush();
+      await Promise.resolve();
+      expect(document.activeElement).toBe(outsideBtn);
+
+      // Outside focus BETWEEN dispatch and microtask recovery stays outside (Merge, Split, Move, Confirm).
+      await loadCommits("ws_r24_outside_between_merge", [cA, cB]);
+      const mergeOutside = screen.getByRole("button", { name: "Merge with previous" });
+      mergeOutside.focus();
+      fireEvent.click(mergeOutside);
+      flush();
+      outsideBtn.focus();
+      expect(document.activeElement).toBe(outsideBtn);
+      await Promise.resolve();
+      expect(document.activeElement).toBe(outsideBtn);
+
+      await loadCommits("ws_r24_outside_between_split", [cA, cB, cSecret]);
+      fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+      flush();
+      fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+        target: { value: "Edited ABC" },
+      });
+      flush();
+      const splitOutside = screen.getAllByRole("button", { name: "Split" })[2]!;
+      splitOutside.focus();
+      fireEvent.click(splitOutside);
+      flush();
+      outsideBtn.focus();
+      expect(document.activeElement).toBe(outsideBtn);
+      await Promise.resolve();
+      expect(document.activeElement).toBe(outsideBtn);
+
+      const confirmOutside = screen.getByRole("button", { name: "Confirm message" });
+      confirmOutside.focus();
+      fireEvent.click(confirmOutside);
+      flush();
+      outsideBtn.focus();
+      expect(document.activeElement).toBe(outsideBtn);
+      await Promise.resolve();
+      expect(document.activeElement).toBe(outsideBtn);
+
+      await loadCommits("ws_r24_outside_between_move", [cA, cB]);
+      const moveOutside = screen.getByRole("button", { name: `Move commit ${cA.short_sha} down` });
+      moveOutside.focus();
+      fireEvent.click(moveOutside);
+      flush();
+      outsideBtn.focus();
+      expect(document.activeElement).toBe(outsideBtn);
+      await Promise.resolve();
+      expect(document.activeElement).toBe(outsideBtn);
+    } finally {
+      outsideBtn.remove();
+    }
+
+    // Move at top & bottom boundaries falls back to the enabled opposite Move button.
+    await loadCommits("ws_r24_move_boundaries", [cA, cB, cSecret, cD]);
+    const bUp = screen.getByRole("button", { name: `Move commit ${cB.short_sha} up` });
+    bUp.focus();
+    fireEvent.click(bUp);
+    flush();
+    await Promise.resolve();
+    const bUpInTopGroup = screen.getByRole("button", {
+      name: `Move commit ${cB.short_sha} up`,
+    }) as HTMLButtonElement;
+    expect(bUpInTopGroup.disabled).toBe(false);
+    expect(document.activeElement).toBe(bUpInTopGroup);
+    fireEvent.click(bUpInTopGroup);
+    flush();
+    await Promise.resolve();
+    const bDownAfterTop = screen.getByRole("button", {
+      name: `Move commit ${cB.short_sha} down`,
+    }) as HTMLButtonElement;
+    expect(
+      (screen.getByRole("button", { name: `Move commit ${cB.short_sha} up` }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(bDownAfterTop.disabled).toBe(false);
+    expect(document.activeElement).toBe(bDownAfterTop);
+
+    const cDown = screen.getByRole("button", { name: `Move commit ${cSecret.short_sha} down` });
+    cDown.focus();
+    fireEvent.click(cDown);
+    flush();
+    await Promise.resolve();
+    const cDownInBottomGroup = screen.getByRole("button", {
+      name: `Move commit ${cSecret.short_sha} down`,
+    }) as HTMLButtonElement;
+    expect(cDownInBottomGroup.disabled).toBe(false);
+    expect(document.activeElement).toBe(cDownInBottomGroup);
+    fireEvent.click(cDownInBottomGroup);
+    flush();
+    await Promise.resolve();
+    const cUpAfterBottom = screen.getByRole("button", {
+      name: `Move commit ${cSecret.short_sha} up`,
+    }) as HTMLButtonElement;
+    expect(
+      (
+        screen.getByRole("button", {
+          name: `Move commit ${cSecret.short_sha} down`,
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect(cUpAfterBottom.disabled).toBe(false);
+    expect(document.activeElement).toBe(cUpAfterBottom);
+
+    // Multi-commit Confirm recovers focus to that card's textarea.
+    await loadCommits("ws_r24_multi_confirm_focus", [cA, cB, cSecret]);
+    fireEvent.click(screen.getByRole("button", { name: "Squash all into 1 group" }));
+    flush();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Edited all three" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    const multiConfirmBtn = screen.getByRole("button", { name: "Confirm message" });
+    multiConfirmBtn.focus();
+    fireEvent.click(multiConfirmBtn);
+    flush();
+    await Promise.resolve();
+    expect(document.activeElement).toBe(screen.getByLabelText("Group 1 commit message"));
+
+    // Held-Enter repeat suppression after focus recovery to a textarea.
+    const dispatchEnter = (target: Element, repeat: boolean) => {
+      const ev = new KeyboardEvent("keydown", {
+        key: "Enter",
+        repeat,
+        bubbles: true,
+        cancelable: true,
+      });
+      target.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+
+    await loadCommits("ws_r24_held_enter_keyup", [cA, cB]);
+    const mergeForKeyup = screen.getByRole("button", { name: "Merge with previous" });
+    mergeForKeyup.focus();
+    fireEvent.click(mergeForKeyup);
+    flush();
+    await Promise.resolve();
+    const taKeyup = screen.getByLabelText("Group 1 commit message");
+    expect(document.activeElement).toBe(taKeyup);
+    expect(dispatchEnter(taKeyup, true)).toBe(true);
+    taKeyup.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+    expect(dispatchEnter(taKeyup, false)).toBe(false);
+    expect(dispatchEnter(taKeyup, true)).toBe(false);
+
+    await loadCommits("ws_r24_held_enter_fresh_press", [cA, cB]);
+    const mergeForFresh = screen.getByRole("button", { name: "Merge with previous" });
+    mergeForFresh.focus();
+    fireEvent.click(mergeForFresh);
+    flush();
+    await Promise.resolve();
+    const taFresh = screen.getByLabelText("Group 1 commit message");
+    expect(document.activeElement).toBe(taFresh);
+    expect(dispatchEnter(taFresh, false)).toBe(false);
+    expect(dispatchEnter(taFresh, true)).toBe(false);
+
+    // Same-task workspace switch recovers focus to Close instead of dropping to document.body.
+    await loadCommits("ws_r24_ws_switch_from", [cA, cB]);
+    const mergeBeforeSwitch = screen.getByRole("button", { name: "Merge with previous" });
+    mergeBeforeSwitch.focus();
+    expect(document.activeElement).toBe(mergeBeforeSwitch);
+    setWsId("ws_r24_ws_switch_to");
+    flush();
+    await Promise.resolve();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Close restack modal" }),
+    );
   });
 
   const runBlockedRestackAttacks = async (
