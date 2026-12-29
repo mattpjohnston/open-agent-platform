@@ -29,8 +29,8 @@ use oap_protocol::{
     ApprovalResolveParams, ApprovalResolveResult, ClientFrame, DiffGetParams, DiffGetResult,
     GitCommitParams, GitCommitResult, ProjectRegisterParams, ProjectRegisterResult,
     PtyAttachParams, PtyAttachResult, PtyListParams, PtyListResult, PtyOpenParams, PtyOpenResult,
-    RpcMethod, ServerFrame, ThreadCreateParams, ThreadCreateResult, ThreadSendParams,
-    ThreadSendResult, WorkspaceCreateParams,
+    RpcMethod, ServerFrame, SessionAttachParams, ThreadCreateParams, ThreadCreateResult,
+    ThreadSendParams, ThreadSendResult, WorkspaceCreateParams,
 };
 use oap_server::{OapServer, ServerConfig};
 use oap_store::{CommitRequest, EventSink, SqliteEventStore};
@@ -1100,6 +1100,33 @@ async fn h4_m3_replay_1500_events_and_concurrent_commits_stay_ordered_without_40
             })
             .unwrap();
     }
+    let repo_for_attach = init_git_repo();
+    let mut rpc_ws = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
+        .await
+        .unwrap()
+        .0;
+    let _ = recv_frame(&mut rpc_ws).await;
+    let reg_res: ProjectRegisterResult = serde_json::from_value(
+        rpc_call(
+            &mut rpc_ws,
+            "reg_ord",
+            RpcMethod::ProjectRegister,
+            serde_json::to_value(ProjectRegisterParams {
+                command_id: CommandId::new("cmd_reg_ord").unwrap(),
+                root_path: repo_for_attach.path().to_string_lossy().into_owned(),
+                name: Some("ord-attach".to_owned()),
+                default_harness: None,
+                harness_id: None,
+                default_trust_mode: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let seeded_seq = srv.state().latest_seq().unwrap();
+
     let log_id = srv.state().event_log_id.clone();
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", srv.local_addr()))
@@ -1107,7 +1134,7 @@ async fn h4_m3_replay_1500_events_and_concurrent_commits_stay_ordered_without_40
         .unwrap();
     let _ = recv_frame(&mut ws).await;
 
-    // Subscribe from seq=0 while concurrently committing 10 additional live events!
+    // Subscribe from seq=0 while concurrently committing live events and session.attach RPCs!
     send_frame(
         &mut ws,
         &ClientFrame::Subscribe {
@@ -1134,9 +1161,34 @@ async fn h4_m3_replay_1500_events_and_concurrent_commits_stay_ordered_without_40
             tokio::task::yield_now().await;
         }
     });
+    let attach_ws_id = reg_res.default_workspace.id;
+    let attacher = tokio::spawn(async move {
+        for i in 0..5u64 {
+            let _ = rpc_call(
+                &mut rpc_ws,
+                &format!("att_ord_{i}"),
+                RpcMethod::SessionAttach,
+                serde_json::to_value(SessionAttachParams {
+                    command_id: CommandId::new(format!("cmd_att_ord_{i}")).unwrap(),
+                    workspace_id: attach_ws_id.clone(),
+                    harness: HarnessKind::Claude,
+                    harness_id: Some("claude".to_owned()),
+                    native_session_id: format!("sess-ord-{i}"),
+                    model: None,
+                    title: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
+        }
+    });
 
+    let total_expected = seeded_seq + 10 + 5;
     let mut expected_seq = 1u64;
-    while expected_seq <= 1510 {
+    let mut saw_attached = 0usize;
+    while expected_seq <= total_expected {
         match recv_frame(&mut ws).await {
             ServerFrame::Event(env) => {
                 assert_eq!(env.event_log_id, log_id);
@@ -1144,12 +1196,25 @@ async fn h4_m3_replay_1500_events_and_concurrent_commits_stay_ordered_without_40
                     env.seq, expected_seq,
                     "events must arrive strictly contiguous without gaps or duplicates"
                 );
+                if let DomainEvent::ThreadCreated { thread } = &env.event
+                    && thread
+                        .native_session_id
+                        .as_deref()
+                        .is_some_and(|sid| sid.starts_with("sess-ord-"))
+                {
+                    saw_attached += 1;
+                }
                 expected_seq += 1;
             }
-            other => panic!("unexpected frame during 1,510-event replay: {other:?}"),
+            other => panic!("unexpected frame during concurrent replay: {other:?}"),
         }
     }
     committer.await.unwrap();
+    attacher.await.unwrap();
+    assert_eq!(
+        saw_attached, 5,
+        "all session.attach events must arrive in-order"
+    );
     srv.shutdown().await;
 }
 

@@ -1804,6 +1804,7 @@ pub(crate) fn prepare_pty_open(
         Some(build_safe_thread_terminal_argv(
             state,
             &req.workspace_id,
+            &cwd,
             attach_tid,
             resume_native,
         )?)
@@ -2908,6 +2909,7 @@ fn validate_native_session_id(raw: &str, reject_whitespace: bool) -> Result<Stri
 fn build_safe_thread_terminal_argv(
     state: &Arc<AppState>,
     expected_workspace_id: &WorkspaceId,
+    workspace_path: &Path,
     thread_id: &ThreadId,
     resume_native_session: bool,
 ) -> Result<(&'static str, Vec<String>), RpcCallError> {
@@ -2975,16 +2977,31 @@ fn build_safe_thread_terminal_argv(
                 "persisted native_session_id is not safe for CLI invocation",
             )
         })?;
-        if effective_id == Some("pi") && !oap_harness::is_valid_pi_session_id(&safe_sid) {
-            return Err(RpcCallError::new(
-                RpcErrorCode::InvalidParams,
-                "pi native_session_id must be a valid session ID (alphanumeric, '-', '_', '.') and not a file path",
-            ));
-        }
+        let session_arg = if effective_id == Some("pi") {
+            if !oap_harness::is_valid_pi_session_id(&safe_sid) {
+                return Err(RpcCallError::new(
+                    RpcErrorCode::InvalidParams,
+                    "pi native_session_id must be a valid session ID (alphanumeric, '-', '_', '.') and not a file path",
+                ));
+            }
+            // Pass the exact workspace-local .jsonl path so Pi 1.12.0 takes its direct-path
+            // branch instead of falling back to prefix matching or cross-workspace prompts.
+            let exact_path =
+                oap_harness::resolve_exact_pi_workspace_session_path(workspace_path, &safe_sid)
+                    .ok_or_else(|| {
+                        RpcCallError::new(
+                            RpcErrorCode::NotFound,
+                            "Pi session was not found in this workspace; cannot open terminal for a missing or cross-workspace Pi session",
+                        )
+                    })?;
+            exact_path.to_string_lossy().into_owned()
+        } else {
+            safe_sid
+        };
         for flag in resume_args {
             args.push((*flag).to_owned());
         }
-        args.push(safe_sid);
+        args.push(session_arg);
     }
     Ok((program, args))
 }
@@ -4909,7 +4926,7 @@ fn commit_attached_thread(
     workspace_id: &WorkspaceId,
     payload_sha256: String,
     prepared: PreparedSessionAttach,
-) -> Result<(SessionAttachResult, Vec<oap_domain::EventEnvelope>), RpcCallError> {
+) -> Result<SessionAttachResult, RpcCallError> {
     let thread_id = new_thread_id()?;
     let now_ms = AppState::now_ms();
     let mut store = state
@@ -4993,7 +5010,10 @@ fn commit_attached_thread(
             now_ms,
         })
         .map_err(|err| RpcCallError::from(CommandDispatchError::from(err)))?;
-    Ok((wire_res, outcome.committed_events))
+    for ev in &outcome.committed_events {
+        state.hub.broadcast_event(ev);
+    }
+    Ok(wire_res)
 }
 
 fn handle_session_attach(state: &Arc<AppState>, params: Value) -> Result<Value, RpcCallError> {
@@ -5028,7 +5048,7 @@ fn handle_session_attach(state: &Arc<AppState>, params: Value) -> Result<Value, 
             return Err(err);
         }
     };
-    let (result, committed_events) = match commit_attached_thread(
+    let result = match commit_attached_thread(
         state,
         &req.command_id,
         &req.workspace_id,
@@ -5042,9 +5062,6 @@ fn handle_session_attach(state: &Arc<AppState>, params: Value) -> Result<Value, 
         }
     };
 
-    for ev in &committed_events {
-        state.hub.broadcast_event(ev);
-    }
     to_value(&result)
 }
 

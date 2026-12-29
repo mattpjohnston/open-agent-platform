@@ -1594,6 +1594,29 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       uncertain: boolean;
     }
     const entries = new Map<string, Entry>();
+    const trimSettledOverflow = (skipKey?: string, targetMax = HARD_PENDING_COMMANDS_CAP): void => {
+      while (entries.size > targetMax) {
+        let evictKey: string | undefined;
+        for (const [k, v] of entries) {
+          if (k !== skipKey && v.inFlightPromise === null && !v.uncertain) {
+            evictKey = k;
+            break;
+          }
+        }
+        if (evictKey === undefined) {
+          for (const [k, v] of entries) {
+            if (k !== skipKey && v.inFlightPromise === null) {
+              evictKey = k;
+              break;
+            }
+          }
+        }
+        if (evictKey === undefined) {
+          break;
+        }
+        entries.delete(evictKey);
+      }
+    };
     const settleError = (entry: Entry, fingerprint: string, err: unknown): void => {
       if (entries.get(fingerprint)?.commandId !== entry.commandId) {
         return;
@@ -1602,6 +1625,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
       if (err instanceof RpcError) {
         if (err.code === "conflict" && err.message.toLowerCase().includes("in flight")) {
           entry.uncertain = true;
+          trimSettledOverflow(fingerprint);
           return;
         }
         entries.delete(fingerprint);
@@ -1615,6 +1639,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
         // Unknown transport failure: keep command_id so retry stays idempotent.
         entry.uncertain = true;
       }
+      trimSettledOverflow(fingerprint);
     };
     const track = (
       entry: Entry,
@@ -1626,6 +1651,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           if (entries.get(fingerprint)?.commandId === entry.commandId) {
             entries.delete(fingerprint);
           }
+          trimSettledOverflow();
           return res;
         },
         (err: unknown) => {
@@ -1648,7 +1674,7 @@ export function createCockpitActions(deps: CockpitActionDeps) {
           return track(existing, fingerprint, execute);
         }
         const commandId = generateCommandId();
-        if (entries.size >= MAX_PENDING_COMMANDS) {
+        while (entries.size >= MAX_PENDING_COMMANDS) {
           let evictKey: string | undefined;
           for (const [k, v] of entries) {
             if (v.inFlightPromise === null && !v.uncertain) {
@@ -1656,19 +1682,13 @@ export function createCockpitActions(deps: CockpitActionDeps) {
               break;
             }
           }
-          if (evictKey !== undefined) {
-            entries.delete(evictKey);
-          } else if (entries.size >= HARD_PENDING_COMMANDS_CAP) {
-            for (const [k, v] of entries) {
-              if (v.inFlightPromise === null) {
-                evictKey = k;
-                break;
-              }
-            }
-            if (evictKey !== undefined) {
-              entries.delete(evictKey);
-            }
+          if (evictKey === undefined) {
+            break;
           }
+          entries.delete(evictKey);
+        }
+        if (entries.size >= HARD_PENDING_COMMANDS_CAP) {
+          trimSettledOverflow(undefined, HARD_PENDING_COMMANDS_CAP - 1);
         }
         const entry: Entry = { commandId, inFlightPromise: null, uncertain: false };
         entries.set(fingerprint, entry);

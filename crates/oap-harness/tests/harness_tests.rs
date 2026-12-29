@@ -4410,9 +4410,158 @@ async fn pi_resume_uses_existing_session_only_and_fails_closed() {
         "#!/bin/sh\nread -r _\nprintf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"sess_abc-1.2\"}}'\nsleep 1\n",
     );
     let sess = PiHarness::with_binary(script.to_string_lossy())
-        .start(cfg)
+        .start(cfg.clone())
         .await
         .unwrap();
     assert_eq!(sess.native_session_id().as_deref(), Some("sess_abc-1.2"));
     sess.close().await.unwrap();
+
+    // 5. Unrelated exit 1 (including unknown model containing "not found", extension failure,
+    //    or "aborted") returns Protocol, NOT SessionNotFound.
+    for msg in [
+        "Model 'bad-model' not found",
+        "Extension failed to load: ENOENT config.json",
+        "No models available. Startup aborted.",
+    ] {
+        write_exec_script(
+            &script,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"{msg}\" >&2\nexit 1\n"),
+        );
+        let err = PiHarness::with_binary(script.to_string_lossy())
+            .start(cfg.clone())
+            .await;
+        assert!(
+            matches!(err, Err(HarnessError::Protocol(_))),
+            "expected Protocol for {msg:?}, got {err:?}"
+        );
+    }
+
+    // 6. Configurable short resume timeout fails with Protocol naming timeout.
+    write_exec_script(&script, "#!/bin/sh\nsleep 2\n");
+    let err = PiHarness::with_binary(script.to_string_lossy())
+        .with_resume_get_state_timeout(Duration::from_millis(200))
+        .start(cfg.clone())
+        .await;
+    match err {
+        Err(HarnessError::Protocol(msg)) => {
+            assert!(msg.contains("timed out"), "expected timeout msg: {msg}");
+        }
+        other => panic!("expected Protocol timeout, got {other:?}"),
+    }
+
+    // 7. Slow-starting resume (>3s) succeeds under the default 20s resume timeout.
+    write_exec_script(
+        &script,
+        "#!/bin/sh\nread -r _\nsleep 3.3\nprintf '%s\\n' '{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"sess_abc-1.2\"}}'\nsleep 1\n",
+    );
+    let sess = PiHarness::with_binary(script.to_string_lossy())
+        .start(cfg)
+        .await
+        .expect("slow >3s Pi resume should succeed under 20s timeout");
+    assert_eq!(sess.native_session_id().as_deref(), Some("sess_abc-1.2"));
+    sess.close().await.unwrap();
+}
+
+#[test]
+fn pi_exact_workspace_session_lookup_rejects_prefix_and_other_workspaces() {
+    use oap_harness::resolve_exact_pi_workspace_session_path_with_dirs;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let agent_dir = tmp.path().join("agent");
+    let ws_a = tmp.path().join("ws-a");
+    let ws_b = tmp.path().join("ws-b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+
+    let safe_dir = |ws: &std::path::Path| {
+        let s = ws.to_string_lossy();
+        let safe = s
+            .trim_start_matches(['/', '\\'])
+            .replace(['/', '\\', ':'], "-");
+        agent_dir.join("sessions").join(format!("--{safe}--"))
+    };
+    let dir_a = safe_dir(&ws_a);
+    let dir_b = safe_dir(&ws_b);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let prefix_file = dir_a.join("2026-01-01_other.jsonl");
+    std::fs::write(
+        &prefix_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "sess_abc-extra", "cwd": ws_a })
+        ),
+    )
+    .unwrap();
+    let other_ws_file = dir_b.join("2026-01-01_b.jsonl");
+    std::fs::write(
+        &other_ws_file,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "sess_other_ws", "cwd": ws_b })
+        ),
+    )
+    .unwrap();
+
+    // Missing exact ID with prefix-matching local session MUST return None.
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_dirs(&ws_a, "sess_abc", &agent_dir, None),
+        None
+    );
+    // Session belonging to another workspace MUST return None.
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_dirs(&ws_a, "sess_other_ws", &agent_dir, None),
+        None
+    );
+    // Exact local ID resolves to the exact .jsonl file.
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_dirs(
+            &ws_a,
+            "sess_abc-extra",
+            &agent_dir,
+            None
+        ),
+        Some(prefix_file)
+    );
+
+    // Custom sessionDir filters strictly by header cwd.
+    let custom_dir = tmp.path().join("custom-sessions");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    let custom_a = custom_dir.join("a.jsonl");
+    let custom_b = custom_dir.join("b.jsonl");
+    std::fs::write(
+        &custom_a,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "sess_custom_a", "cwd": ws_a })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &custom_b,
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "sess_custom_b", "cwd": ws_b })
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_dirs(
+            &ws_a,
+            "sess_custom_b",
+            &agent_dir,
+            Some(&custom_dir)
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_exact_pi_workspace_session_path_with_dirs(
+            &ws_a,
+            "sess_custom_a",
+            &agent_dir,
+            Some(&custom_dir)
+        ),
+        Some(custom_a)
+    );
 }

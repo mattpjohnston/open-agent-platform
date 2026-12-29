@@ -855,7 +855,19 @@ describe("Wave 4 Round-2 regressions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Move commit a111111 down" }));
     flush();
     const editedMerged = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    // Editing only the non-redacted tail keeps the redacted commit untouched and untainted.
     fireEvent.input(editedMerged, { target: { value: `${editedMerged.value} custom` } });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
+    flush();
+    expect(screen.queryByTestId("restack-redacted-warning")).toBeNull();
+    // Editing across the redacted segment keeps the taint warning even after split.
+    fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+    flush();
+    fireEvent.click(screen.getByRole("button", { name: "Move commit a111111 down" }));
+    flush();
+    const taintedMerged = screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement;
+    fireEvent.input(taintedMerged, { target: { value: `prefix ${taintedMerged.value} custom` } });
     flush();
     fireEvent.click(screen.getAllByRole("button", { name: "Split" })[0]!);
     flush();
@@ -2425,5 +2437,201 @@ describe("Wave 4 Round-6 regressions", () => {
     const firstCmd = commandIds[0]!.split(":")[1];
     const retryCmd = commandIds[257]!.split(":")[1];
     expect(retryCmd).toBe(firstCmd);
+
+    // Once all 257 settle as uncertain, the cache trims oldest settled entries down to <=256.
+    for (let i = 1; i < 257; i += 1) {
+      rejectors.get(`active-${i}#${i + 1}`)!(
+        new RpcTransportError("session.attach", `dropped ${i}`, "uncertain"),
+      );
+    }
+    await Promise.all(pending);
+    // Retrying active-1 (within the newest 256) reuses its original command_id;
+    // retrying active-0 (evicted after settling) gets a fresh command_id.
+    const check1 = actions
+      .attachCliSession({
+        workspace_id: "ws_1",
+        harness: "claude",
+        harness_id: "claude",
+        native_session_id: "active-1",
+      })
+      .catch((e: unknown) => e);
+    const active1Orig = commandIds[1]!.split(":")[1];
+    const active1Retry = commandIds[258]!.split(":")[1];
+    expect(active1Retry).toBe(active1Orig);
+    rejectors.get("active-1#259")!(new RpcTransportError("session.attach", "done", "uncertain"));
+    await check1;
+
+    const check0 = actions
+      .attachCliSession({
+        workspace_id: "ws_1",
+        harness: "claude",
+        harness_id: "claude",
+        native_session_id: "active-0",
+      })
+      .catch((e: unknown) => e);
+    const active0AfterTrim = commandIds[259]!.split(":")[1];
+    expect(active0AfterTrim).not.toBe(firstCmd);
+    rejectors.get("active-0#260")!(new RpcTransportError("session.attach", "done", "uncertain"));
+    await check0;
+  });
+
+  it("preserves segment boundaries across combined RestackModal edits, undo, and total overwrite reconciliation", async () => {
+    const c1 = {
+      sha: "1111111111111111111111111111111111111111",
+      short_sha: "1111111",
+      subject: "feat: alpha",
+      message: "feat: alpha",
+      message_redacted: false,
+      author_name: "Alice",
+      authored_at_iso: "",
+    };
+    const c2 = {
+      sha: "2222222222222222222222222222222222222222",
+      short_sha: "2222222",
+      subject: "fix: beta",
+      message: "fix: beta",
+      message_redacted: false,
+      author_name: "Bob",
+      authored_at_iso: "",
+    };
+    const c3 = {
+      sha: "3333333333333333333333333333333333333333",
+      short_sha: "3333333",
+      subject: "chore: gamma",
+      message: "chore: gamma",
+      message_redacted: false,
+      author_name: "Carol",
+      authored_at_iso: "",
+    };
+    const editedC = "Edited C\n\nSigned-off-by: Carol <c@example.com>";
+    const editedCv2 = "Edited C v2\n\nSigned-off-by: Carol <c@example.com>";
+    const submitted: Array<readonly { message: string; commits: readonly string[] }[]> = [];
+    render(() => (
+      <RestackModal
+        open={true}
+        workspaceId="ws_r7"
+        workspaceName="r7"
+        defaultBaseRef="main"
+        onClose={() => undefined}
+        onListCommits={async () => ({
+          workspace_id: "ws_r7",
+          base_ref: "main",
+          base_sha: "0000000000000000000000000000000000000000",
+          head_sha: c3.sha,
+          branch: "feat/r7",
+          linear: true,
+          clean: true,
+          commits: [c1, c2, c3],
+        })}
+        onRestack={async (params) => {
+          submitted.push(params.groups.map((g) => ({ message: g.message, commits: g.commits })));
+          return {
+            workspace_id: "ws_r7",
+            base_sha: "0000000000000000000000000000000000000000",
+            original_head: c3.sha,
+            new_head: c3.sha,
+            tree_sha: c3.sha,
+            new_commits: [c1.sha, c3.sha],
+          };
+        }}
+      />
+    ));
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+
+    const mergeAbAndC = () => {
+      fireEvent.click(screen.getByRole("button", { name: "Reset 1 per commit" }));
+      flush();
+      fireEvent.click(screen.getAllByRole("button", { name: "Merge with previous" })[0]!);
+      flush();
+      fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+        target: { value: "Custom AB" },
+      });
+      fireEvent.input(screen.getByLabelText("Group 2 commit message"), {
+        target: { value: editedC },
+      });
+      flush();
+      fireEvent.click(screen.getByRole("button", { name: "Merge with previous" }));
+      flush();
+    };
+
+    // 1. Edit Custom AB -> Revised AB in combined textarea, then split C out.
+    mergeAbAndC();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: `Revised AB\n\n${editedC}` },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "Revised AB",
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      editedC,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restack & verify tree" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(submitted).toHaveLength(1);
+    });
+    expect(submitted[0]).toEqual([
+      { message: "Revised AB", commits: [c1.sha, c2.sha] },
+      { message: editedC, commits: [c3.sha] },
+    ]);
+    await vi.waitFor(() => {
+      flush();
+      expect(screen.getByLabelText("Group 3 commit message")).toBeTruthy();
+    });
+
+    // 2. Edit Custom AB -> Revised AB, then undo back to Custom AB, then split C out.
+    mergeAbAndC();
+    const combined = screen.getByLabelText("Group 1 commit message");
+    fireEvent.input(combined, { target: { value: `Revised AB\n\n${editedC}` } });
+    fireEvent.input(combined, { target: { value: `Custom AB\n\n${editedC}` } });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "Custom AB",
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      editedC,
+    );
+
+    // 3. Edit C's segment inside the combined textarea, then split C out.
+    mergeAbAndC();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: `Custom AB\n\n${editedCv2}` },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expect((screen.getByLabelText("Group 1 commit message") as HTMLTextAreaElement).value).toBe(
+      "Custom AB",
+    );
+    expect((screen.getByLabelText("Group 2 commit message") as HTMLTextAreaElement).value).toBe(
+      editedCv2,
+    );
+
+    // 4. Total overwrite then split requires explicit reconciliation before submit.
+    mergeAbAndC();
+    fireEvent.input(screen.getByLabelText("Group 1 commit message"), {
+      target: { value: "Completely unified" },
+    });
+    flush();
+    fireEvent.click(screen.getAllByRole("button", { name: "Split" })[2]!);
+    flush();
+    expect(screen.getByTestId("restack-reconcile-warning")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm message" }));
+    flush();
+    expect(screen.queryByTestId("restack-reconcile-warning")).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: "Restack & verify tree" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
   });
 });

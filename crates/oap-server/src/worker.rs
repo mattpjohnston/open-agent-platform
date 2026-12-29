@@ -646,22 +646,25 @@ async fn handle_start_turn(
     .await
     {
         Ok(triple) => triple,
-        Err(code) => {
+        Err((code, detail)) => {
             drop(starting_guard);
             let msg = if is_attached_resume {
                 match code {
                     RpcErrorCode::NotFound => {
-                        "Attached CLI session was not found in this workspace; attach an existing session or start a new thread"
+                        "Attached CLI session was not found in this workspace; attach an existing session or start a new thread".to_owned()
                     }
                     RpcErrorCode::InvalidParams => {
-                        "Attached CLI session cannot be resumed by this harness; start a new thread or use a harness that supports resume"
+                        "Attached CLI session cannot be resumed by this harness; start a new thread or use a harness that supports resume".to_owned()
                     }
-                    _ => "Harness failed to start session",
+                    _ if !detail.is_empty() => format!("Harness failed to start session: {detail}"),
+                    _ => "Harness failed to start session".to_owned(),
                 }
+            } else if !detail.is_empty() {
+                format!("Harness failed to start session: {detail}")
             } else {
-                "Harness failed to start session"
+                "Harness failed to start session".to_owned()
             };
-            complete_turn_with_error(&state, thread_id, turn_id, code, msg);
+            complete_turn_with_error(&state, thread_id, turn_id, code, &msg);
             return false;
         }
     };
@@ -1159,6 +1162,18 @@ async fn capture_and_persist_start_ref(
     Ok(())
 }
 
+fn harness_start_error_message(err: &HarnessError) -> &'static str {
+    match err {
+        HarnessError::Unavailable(msg)
+        | HarnessError::SessionNotFound(msg)
+        | HarnessError::InvalidConfig(msg)
+        | HarnessError::Protocol(msg)
+        | HarnessError::Unsupported(msg) => msg,
+        HarnessError::Closed => "harness session closed before starting",
+        HarnessError::Io(_) => "harness process I/O error while starting session",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn acquire_or_replace_session(
     state: &Arc<AppState>,
@@ -1170,7 +1185,7 @@ async fn acquire_or_replace_session(
     interaction_mode: InteractionMode,
     model: Option<String>,
     persisted_native_session_id: Option<String>,
-) -> Result<(Arc<dyn HarnessSession>, String, bool), RpcErrorCode> {
+) -> Result<(Arc<dyn HarnessSession>, String, bool), (RpcErrorCode, String)> {
     let (reusable, stale_to_close, fallback_native_id) = match state.active_sessions.lock() {
         Ok(mut guard) => match guard.get(thread_id) {
             Some(entry)
@@ -1206,7 +1221,7 @@ async fn acquire_or_replace_session(
             }
             None => (None, None, None),
         },
-        Err(_) => return Err(RpcErrorCode::InternalError),
+        Err(_) => return Err((RpcErrorCode::InternalError, String::new())),
     };
 
     if let Some(old_entry) = stale_to_close {
@@ -1218,11 +1233,12 @@ async fn acquire_or_replace_session(
     }
 
     let resume_session_id = persisted_native_session_id.or(fallback_native_id);
-    let canary = generate_canary_token().map_err(|_| RpcErrorCode::InternalError)?;
+    let canary =
+        generate_canary_token().map_err(|_| (RpcErrorCode::InternalError, String::new()))?;
     let adapter = state
         .harnesses
         .resolve(harness_kind, harness_id.as_deref())
-        .map_err(|err| err.rpc_code())?;
+        .map_err(|err| (err.rpc_code(), harness_start_error_message(&err).to_owned()))?;
     let (boxed, resumed_fresh) = start_with_resume_fallback(
         state,
         thread_id,
@@ -1255,7 +1271,7 @@ async fn start_with_resume_fallback(
     model: Option<String>,
     resume_session_id: Option<String>,
     canary: String,
-) -> Result<(Box<dyn HarnessSession>, bool), RpcErrorCode> {
+) -> Result<(Box<dyn HarnessSession>, bool), (RpcErrorCode, String)> {
     let resume_id_for_check = resume_session_id
         .as_deref()
         .map(str::trim)
@@ -1288,7 +1304,7 @@ async fn start_with_resume_fallback(
                 None => true,
             };
             if explicitly_attached {
-                return Err(err.rpc_code());
+                return Err((err.rpc_code(), harness_start_error_message(&err).to_owned()));
             }
             if let Ok(mut store) = state.store.lock() {
                 let _ = store.clear_thread_native_session_id(thread_id);
@@ -1302,10 +1318,13 @@ async fn start_with_resume_fallback(
                 native_session_id: None,
                 canary_token: Some(canary),
             };
-            let sess = adapter.start(fresh_cfg).await.map_err(|e| e.rpc_code())?;
+            let sess = adapter
+                .start(fresh_cfg)
+                .await
+                .map_err(|e| (e.rpc_code(), harness_start_error_message(&e).to_owned()))?;
             Ok((sess, true))
         }
-        Err(err) => Err(err.rpc_code()),
+        Err(err) => Err((err.rpc_code(), harness_start_error_message(&err).to_owned())),
     }
 }
 
@@ -2134,7 +2153,8 @@ async fn retry_turn_with_fresh_session(
         ctx.model.clone(),
         None,
     )
-    .await?;
+    .await
+    .map_err(|(code, _)| code)?;
     if is_turn_cancelled_durable(state, turn_id) {
         let _ = new_session.close().await;
         return Ok(RetryFreshOutcome::Cancelled);

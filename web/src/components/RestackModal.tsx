@@ -12,6 +12,7 @@ import {
   buildAutoGroupState,
   isUntouchedSingleCommitGroup,
   pruneManualBlocks,
+  reconcileEditedGroupManualBlocks,
   utf8ByteLength,
   validateRestackDraft,
   type RestackDraftGroup,
@@ -276,25 +277,44 @@ export function RestackModal(props: RestackModalProps) {
       setGroups((prev) =>
         prev.map((g, idx) =>
           idx === groupIndex
-            ? { ...g, message, originalSha: undefined, manualBlocks: [], userEdited: false }
+            ? {
+                ...g,
+                message,
+                originalSha: undefined,
+                manualBlocks: [],
+                userEdited: false,
+                needsReconciliation: false,
+              }
             : g,
         ),
       );
       return;
     }
-    const manualBlocks = [
-      {
-        shas: [...target.commits],
-        text: message,
-        ...(target.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
-      },
-    ];
+    const manualBlocks = reconcileEditedGroupManualBlocks(
+      target,
+      message,
+      commitsBySha(),
+      commitEdits(),
+    );
     setGroups((prev) =>
       prev.map((g, idx) =>
         idx === groupIndex
-          ? { ...g, message, originalSha: undefined, manualBlocks, userEdited: true }
+          ? {
+              ...g,
+              message,
+              originalSha: undefined,
+              manualBlocks,
+              userEdited: manualBlocks.length > 0,
+              needsReconciliation: false,
+            }
           : g,
       ),
+    );
+  };
+
+  const confirmGroupMessage = (groupIndex: number): void => {
+    setGroups((prev) =>
+      prev.map((g, idx) => (idx === groupIndex ? { ...g, needsReconciliation: false } : g)),
     );
   };
 
@@ -306,11 +326,13 @@ export function RestackModal(props: RestackModalProps) {
     }
     const blocks = currentGroups.flatMap((g) => g.manualBlocks ?? []);
     const auto = buildAutoGroupState(shas, commitsBySha(), commitEdits(), blocks);
+    const needsReconciliation = currentGroups.some((g) => Boolean(g.needsReconciliation));
     setGroups([
       {
         id: `grp_squash_${Date.now()}`,
         commits: shas,
         ...auto,
+        ...(needsReconciliation ? { needsReconciliation: true } : {}),
       },
     ]);
   };
@@ -330,11 +352,15 @@ export function RestackModal(props: RestackModalProps) {
       const mergedCommits = [...target.commits, ...current.commits];
       const mergedBlocks = [...(target.manualBlocks ?? []), ...(current.manualBlocks ?? [])];
       const auto = buildAutoGroupState(mergedCommits, bySha, edits, mergedBlocks);
+      const needsReconciliation = Boolean(
+        target.needsReconciliation || current.needsReconciliation,
+      );
       const next = [...prev];
       next[groupIndex - 1] = {
         id: target.id,
         commits: mergedCommits,
         ...auto,
+        ...(needsReconciliation ? { needsReconciliation: true } : {}),
       };
       next.splice(groupIndex, 1);
       return next;
@@ -354,14 +380,22 @@ export function RestackModal(props: RestackModalProps) {
         return prev;
       }
       const remaining = grp.commits.filter((_, i) => i !== commitIndex);
+      const shrunkOpaqueBlock = (grp.manualBlocks ?? []).some(
+        (b) => b.shas.length > 1 && b.shas.includes(sha),
+      );
       const remBlocks = pruneManualBlocks(grp.manualBlocks, remaining);
       const remAuto = buildAutoGroupState(remaining, bySha, edits, remBlocks);
+      const remNeedsReconciliation =
+        remBlocks.length > 0 && (shrunkOpaqueBlock || Boolean(grp.needsReconciliation));
       const splitBlocks = (grp.manualBlocks ?? []).filter(
         (b) => b.shas.length === 1 && b.shas[0] === sha,
       );
       const splitAuto = buildAutoGroupState([sha], bySha, edits, splitBlocks);
       const splitMessage =
-        splitAuto.message === "" && edits[sha] === undefined && !bySha.has(sha)
+        splitAuto.message === "" &&
+        edits[sha] === undefined &&
+        splitBlocks.length === 0 &&
+        !bySha.has(sha)
           ? `Restacked ${sha.slice(0, 7)}`
           : splitAuto.message;
       const next = [...prev];
@@ -369,6 +403,7 @@ export function RestackModal(props: RestackModalProps) {
         id: grp.id,
         commits: remaining,
         ...remAuto,
+        ...(remNeedsReconciliation ? { needsReconciliation: true } : {}),
       };
       next.splice(groupIndex + 1, 0, {
         id: `grp_split_${sha.slice(0, 7)}_${Date.now()}`,
@@ -405,6 +440,7 @@ export function RestackModal(props: RestackModalProps) {
                 id: g.id,
                 commits: reordered,
                 ...auto,
+                ...(g.needsReconciliation ? { needsReconciliation: true } : {}),
               }
             : g,
         );
@@ -415,16 +451,26 @@ export function RestackModal(props: RestackModalProps) {
         return prev;
       }
       const srcCommits = grp.commits.filter((_, i) => i !== commitIndex);
+      const shrunkOpaqueBlock =
+        srcCommits.length > 0 &&
+        (grp.manualBlocks ?? []).some((b) => b.shas.length > 1 && b.shas.includes(sha));
       const destCommits = delta < 0 ? [...dest.commits, sha] : [sha, ...dest.commits];
       const movedBlocks =
         srcCommits.length === 0
           ? (grp.manualBlocks ?? [])
           : (grp.manualBlocks ?? []).filter((b) => b.shas.length === 1 && b.shas[0] === sha);
       const srcBlocks = pruneManualBlocks(grp.manualBlocks, srcCommits);
+      const srcNeedsReconciliation =
+        srcCommits.length > 0 &&
+        srcBlocks.length > 0 &&
+        (shrunkOpaqueBlock || Boolean(grp.needsReconciliation));
       const destBlocks =
         delta < 0
           ? [...(dest.manualBlocks ?? []), ...movedBlocks]
           : [...movedBlocks, ...(dest.manualBlocks ?? [])];
+      const destNeedsReconciliation = Boolean(
+        dest.needsReconciliation || (srcCommits.length === 0 && grp.needsReconciliation),
+      );
       const next = prev.map((g, i) => {
         if (i === groupIndex) {
           const srcAuto = buildAutoGroupState(srcCommits, bySha, edits, srcBlocks);
@@ -432,6 +478,7 @@ export function RestackModal(props: RestackModalProps) {
             id: g.id,
             commits: srcCommits,
             ...srcAuto,
+            ...(srcNeedsReconciliation ? { needsReconciliation: true } : {}),
           };
         }
         if (i === destGroupIdx) {
@@ -440,6 +487,7 @@ export function RestackModal(props: RestackModalProps) {
             id: g.id,
             commits: destCommits,
             ...destAuto,
+            ...(destNeedsReconciliation ? { needsReconciliation: true } : {}),
           };
         }
         return g;
@@ -703,6 +751,26 @@ export function RestackModal(props: RestackModalProps) {
                                 disabled={draftControlsDisabled()}
                                 onInput={(ev) => updateGroupMessage(gIdx(), ev.currentTarget.value)}
                               />
+                              <Show when={group().needsReconciliation}>
+                                <div
+                                  class="onboarding-error modal-kv-row"
+                                  role="status"
+                                  data-testid="restack-reconcile-warning"
+                                >
+                                  <span>
+                                    A manually edited multi-commit message was split. Review this
+                                    message before restacking.
+                                  </span>
+                                  <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    disabled={draftControlsDisabled()}
+                                    onClick={() => confirmGroupMessage(gIdx())}
+                                  >
+                                    Confirm message
+                                  </button>
+                                </div>
+                              </Show>
                               <Show when={hasRedactedDraft()}>
                                 <div
                                   class="onboarding-error"

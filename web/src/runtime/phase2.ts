@@ -311,6 +311,15 @@ export interface RestackDraftGroup {
   readonly userEdited: boolean;
   readonly hadRedactedPreview?: boolean;
   readonly manualBlocks?: readonly RestackManualBlock[];
+  readonly needsReconciliation?: boolean;
+}
+
+export interface RestackMessageSegment {
+  readonly shas: readonly string[];
+  readonly text: string;
+  readonly rawText: string;
+  readonly isManualBlock: boolean;
+  readonly hadRedactedPreview?: boolean;
 }
 
 export interface RestackDraftValidation {
@@ -340,6 +349,172 @@ export function pruneManualBlocks(
   return pruned;
 }
 
+export function computeGroupMessageSegments(
+  commits: readonly string[],
+  bySha: ReadonlyMap<string, GitCommitSummary>,
+  commitEdits?: Readonly<Record<string, string>>,
+  manualBlocks?: readonly RestackManualBlock[],
+): RestackMessageSegment[] {
+  const prunedBlocks = pruneManualBlocks(manualBlocks, commits);
+  const blockBySha = new Map<string, RestackManualBlock>();
+  for (const block of prunedBlocks) {
+    for (const sha of block.shas) {
+      if (!blockBySha.has(sha)) {
+        blockBySha.set(sha, block);
+      }
+    }
+  }
+  const emittedBlocks = new Set<RestackManualBlock>();
+  const segments: RestackMessageSegment[] = [];
+  for (const sha of commits) {
+    const block = blockBySha.get(sha);
+    if (block) {
+      if (!emittedBlocks.has(block)) {
+        emittedBlocks.add(block);
+        segments.push({
+          shas: [...block.shas],
+          text: block.text.trim(),
+          rawText: block.text,
+          isManualBlock: true,
+          ...(block.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+        });
+      }
+      continue;
+    }
+    const meta = bySha.get(sha);
+    const raw = commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "";
+    segments.push({
+      shas: [sha],
+      text: raw.trim(),
+      rawText: raw,
+      isManualBlock: false,
+      ...(meta?.message_redacted ? { hadRedactedPreview: true } : {}),
+    });
+  }
+  return segments;
+}
+
+function stripLeadingSegment(rem: string, seg: RestackMessageSegment): string | null {
+  const trimmedStart = rem.trimStart();
+  for (const text of trimmedStart === rem ? [rem] : [rem, trimmedStart]) {
+    for (const candidate of [seg.rawText, seg.text]) {
+      if (candidate.length > 0 && text.startsWith(`${candidate}\n\n`)) {
+        return text.slice(candidate.length + 2);
+      }
+    }
+  }
+  return null;
+}
+
+function stripTrailingSegment(rem: string, seg: RestackMessageSegment): string | null {
+  const trimmedEnd = rem.trimEnd();
+  for (const text of trimmedEnd === rem ? [rem] : [rem, trimmedEnd]) {
+    for (const candidate of [seg.rawText, seg.text]) {
+      if (candidate.length > 0 && text.endsWith(`\n\n${candidate}`)) {
+        return text.slice(0, text.length - candidate.length - 2);
+      }
+    }
+  }
+  return null;
+}
+
+function segmentToManualBlock(seg: RestackMessageSegment): RestackManualBlock | null {
+  if (!seg.isManualBlock) {
+    return null;
+  }
+  return {
+    shas: [...seg.shas],
+    text: seg.rawText,
+    ...(seg.hadRedactedPreview ? { hadRedactedPreview: true } : {}),
+  };
+}
+
+function reconcileAgainstSegments(
+  active: readonly RestackMessageSegment[],
+  nextMessage: string,
+  groupHadRedacted: boolean,
+): RestackManualBlock[] {
+  let lo = 0;
+  let hi = active.length - 1;
+  let rem = nextMessage;
+  const prefixBlocks: RestackManualBlock[] = [];
+  const suffixBlocks: RestackManualBlock[] = [];
+
+  while (lo < hi) {
+    const after = stripLeadingSegment(rem, active[lo]!);
+    if (after === null) {
+      break;
+    }
+    const kept = segmentToManualBlock(active[lo]!);
+    if (kept) {
+      prefixBlocks.push(kept);
+    }
+    rem = after;
+    lo += 1;
+  }
+  while (hi > lo) {
+    const before = stripTrailingSegment(rem, active[hi]!);
+    if (before === null) {
+      break;
+    }
+    const kept = segmentToManualBlock(active[hi]!);
+    if (kept) {
+      suffixBlocks.unshift(kept);
+    }
+    rem = before;
+    hi -= 1;
+  }
+
+  const middle = active.slice(lo, hi + 1);
+  if (middle.length === 1 && !middle[0]!.isManualBlock && rem.trim() === middle[0]!.text) {
+    return [...prefixBlocks, ...suffixBlocks];
+  }
+  const middleRedacted =
+    middle.some((s) => Boolean(s.hadRedactedPreview)) ||
+    (prefixBlocks.length === 0 && suffixBlocks.length === 0 && groupHadRedacted);
+  const middleBlock: RestackManualBlock = {
+    shas: middle.flatMap((s) => s.shas),
+    text: rem,
+    ...(middleRedacted ? { hadRedactedPreview: true } : {}),
+  };
+  return [...prefixBlocks, middleBlock, ...suffixBlocks];
+}
+
+export function reconcileEditedGroupManualBlocks(
+  group: RestackDraftGroup,
+  nextMessage: string,
+  bySha: ReadonlyMap<string, GitCommitSummary>,
+  commitEdits?: Readonly<Record<string, string>>,
+): RestackManualBlock[] {
+  const groupHadRedacted = Boolean(group.hadRedactedPreview);
+  const segments = computeGroupMessageSegments(
+    group.commits,
+    bySha,
+    commitEdits,
+    group.manualBlocks,
+  );
+  const active = segments.filter((s) => s.text.length > 0 || s.isManualBlock);
+  if (active.length > 1) {
+    return reconcileAgainstSegments(active, nextMessage, groupHadRedacted);
+  }
+  if (active.length === 1 && active[0]!.shas.length > 1) {
+    // Recover individual commit boundaries if an earlier edit collapsed the group and the user
+    // restored unchanged leading/trailing commit messages (e.g. via Undo).
+    const baselineSegments = computeGroupMessageSegments(group.commits, bySha, commitEdits, []);
+    const activeBaseline = baselineSegments.filter((s) => s.text.length > 0);
+    if (activeBaseline.length > 1) {
+      return reconcileAgainstSegments(activeBaseline, nextMessage, groupHadRedacted);
+    }
+  }
+  return [
+    {
+      shas: [...group.commits],
+      text: nextMessage,
+      ...(groupHadRedacted ? { hadRedactedPreview: true } : {}),
+    },
+  ];
+}
+
 export function buildAutoGroupState(
   commits: readonly string[],
   bySha: ReadonlyMap<string, GitCommitSummary>,
@@ -362,35 +537,8 @@ export function buildAutoGroupState(
       userEdited: false,
     };
   }
-  const blockBySha = new Map<string, RestackManualBlock>();
-  for (const block of prunedBlocks) {
-    for (const sha of block.shas) {
-      if (!blockBySha.has(sha)) {
-        blockBySha.set(sha, block);
-      }
-    }
-  }
-  const emittedBlocks = new Set<RestackManualBlock>();
-  const parts: string[] = [];
-  for (const sha of commits) {
-    const block = blockBySha.get(sha);
-    if (block) {
-      if (!emittedBlocks.has(block)) {
-        emittedBlocks.add(block);
-        const text = block.text.trim();
-        if (text.length > 0) {
-          parts.push(text);
-        }
-      }
-      continue;
-    }
-    const meta = bySha.get(sha);
-    const raw = commitEdits?.[sha] ?? meta?.message ?? meta?.subject ?? "";
-    const text = raw.trim();
-    if (text.length > 0) {
-      parts.push(text);
-    }
-  }
+  const segments = computeGroupMessageSegments(commits, bySha, commitEdits, prunedBlocks);
+  const parts = segments.map((s) => s.text).filter((t) => t.length > 0);
   return {
     message: parts.join("\n\n"),
     originalSha: undefined,
@@ -425,6 +573,13 @@ export function validateRestackDraft(
   const seen = new Set<string>();
   for (let i = 0; i < groups.length; i += 1) {
     const group = groups[i]!;
+    if (group.needsReconciliation) {
+      return {
+        valid: false,
+        reason:
+          "A manually edited multi-commit message was split. Review, edit, or confirm the remaining group message before restacking.",
+      };
+    }
     if (!isUntouchedSingleCommitGroup(group) && group.message.trim().length === 0) {
       return { valid: false, reason: `Group ${i + 1} needs a commit message.` };
     }

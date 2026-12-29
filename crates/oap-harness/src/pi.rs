@@ -3,6 +3,8 @@
 //! Maps `prompt`, `steer`, `follow_up`, `abort`, and settles on `agent_settled` with `agent_end`
 //! fallback while preserving literal UTF-8 `U+2028` and `U+2029` inside JSONL frames.
 
+use std::io::{BufRead, BufReader as StdBufReader, Read};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -29,6 +31,8 @@ use crate::traits::{
 
 const DEFAULT_PI_PIPE_HOLDER_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_PI_GET_STATE_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_PI_RESUME_GET_STATE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_PI_SESSION_HEADER_SCAN_BYTES: usize = 1024 * 1024;
 const PI_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PI_SETTLE_GRACE: Duration = Duration::from_millis(250);
 
@@ -63,6 +67,232 @@ pub fn pi_rpc_args() -> Vec<String> {
         "--mode".to_owned(),
         "rpc".to_owned(),
     ]
+}
+
+/// Resolves the exact workspace-local Pi `.jsonl` session file matching `session_id` without
+/// prefix matching, cross-workspace fallback, or directory creation.
+pub fn resolve_exact_pi_workspace_session_path(
+    workspace_path: &Path,
+    session_id: &str,
+) -> Option<PathBuf> {
+    let agent_dir = pi_agent_dir(workspace_path);
+    let custom_session_dir = pi_custom_session_dir(workspace_path, &agent_dir);
+    resolve_exact_pi_workspace_session_path_with_dirs(
+        workspace_path,
+        session_id,
+        &agent_dir,
+        custom_session_dir.as_deref(),
+    )
+}
+
+/// Resolves the exact workspace-local Pi `.jsonl` session file using explicit Pi agent and
+/// optional custom session directories (keeps tests isolated from process env vars).
+pub fn resolve_exact_pi_workspace_session_path_with_dirs(
+    workspace_path: &Path,
+    session_id: &str,
+    agent_dir: &Path,
+    custom_session_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if !is_valid_pi_session_id(session_id) {
+        return None;
+    }
+    let candidates = pi_candidate_workspace_paths(workspace_path);
+    let default_dirs: Vec<PathBuf> = candidates
+        .iter()
+        .map(|cwd| pi_default_session_dir_path(cwd, agent_dir))
+        .collect();
+    if let Some(custom_dir) = custom_session_dir {
+        let dir = normalize_lexical_abs_from(custom_dir, workspace_path);
+        let dir_canon = std::fs::canonicalize(&dir).ok();
+        let filter_cwd = !default_dirs
+            .iter()
+            .any(|d| d == &dir || dir_canon.as_ref().is_some_and(|c| d == c));
+        return find_exact_pi_session_in_dir(&dir, session_id, filter_cwd, &candidates);
+    }
+    for dir in &default_dirs {
+        if let Some(found) = find_exact_pi_session_in_dir(dir, session_id, false, &candidates) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn pi_agent_dir(workspace_path: &Path) -> PathBuf {
+    if let Some(raw) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
+        return normalize_pi_path_from(&raw.to_string_lossy(), workspace_path);
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    home.join(".pi").join("agent")
+}
+
+fn pi_custom_session_dir(workspace_path: &Path, agent_dir: &Path) -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|v| !v.is_empty()) {
+        return Some(normalize_pi_path_from(
+            &raw.to_string_lossy(),
+            workspace_path,
+        ));
+    }
+    for settings_path in [
+        workspace_path.join(".pi").join("settings.json"),
+        agent_dir.join("settings.json"),
+    ] {
+        if let Some(dir) = read_pi_settings_session_dir(&settings_path, workspace_path) {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn read_pi_settings_session_dir(path: &Path, workspace_path: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let dir = val
+        .get("sessionDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(normalize_pi_path_from(dir, workspace_path))
+}
+
+fn normalize_pi_path_from(raw: &str, base_dir: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    let expanded = if trimmed == "~" {
+        std::env::var_os("HOME").map_or_else(|| PathBuf::from("~"), PathBuf::from)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        std::env::var_os("HOME")
+            .map_or_else(|| PathBuf::from(trimmed), |h| PathBuf::from(h).join(rest))
+    } else {
+        PathBuf::from(trimmed)
+    };
+    normalize_lexical_abs_from(&expanded, base_dir)
+}
+
+fn normalize_lexical_abs_from(path: &Path, base_dir: &Path) -> PathBuf {
+    let base = if path.is_absolute() {
+        path.to_path_buf()
+    } else if base_dir.is_absolute() {
+        base_dir.join(path)
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(base_dir)
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn pi_candidate_workspace_paths(workspace_path: &Path) -> Vec<PathBuf> {
+    let cwd_base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let lexical = normalize_lexical_abs_from(workspace_path, &cwd_base);
+    let mut out = vec![lexical.clone()];
+    if let Ok(canon) = std::fs::canonicalize(workspace_path)
+        && canon != lexical
+    {
+        out.push(canon);
+    }
+    out
+}
+
+fn pi_default_session_dir_path(resolved_cwd: &Path, agent_dir: &Path) -> PathBuf {
+    let cwd_str = resolved_cwd.to_string_lossy();
+    let safe = cwd_str
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\', ':'], "-");
+    normalize_lexical_abs_from(agent_dir, resolved_cwd)
+        .join("sessions")
+        .join(format!("--{safe}--"))
+}
+
+fn find_exact_pi_session_in_dir(
+    dir: &Path,
+    session_id: &str,
+    filter_cwd: bool,
+    candidate_cwds: &[PathBuf],
+) -> Option<PathBuf> {
+    let read_dir = std::fs::read_dir(dir).ok()?;
+    let mut paths: Vec<PathBuf> = read_dir
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Some(header) = read_pi_session_header_limited(&path) else {
+            continue;
+        };
+        if header.get("id").and_then(Value::as_str) != Some(session_id) {
+            continue;
+        }
+        if filter_cwd {
+            let Some(raw_cwd) = header
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let hdr_candidates = pi_candidate_workspace_paths(Path::new(raw_cwd));
+            if !hdr_candidates
+                .iter()
+                .any(|hc| candidate_cwds.iter().any(|cc| cc == hc))
+            {
+                continue;
+            }
+        }
+        return Some(path);
+    }
+    None
+}
+
+fn read_pi_session_header_limited(path: &Path) -> Option<Value> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = StdBufReader::new(file.take((MAX_PI_SESSION_HEADER_SCAN_BYTES as u64) + 1));
+    let mut scanned = 0usize;
+    let mut buf = Vec::new();
+    while scanned < MAX_PI_SESSION_HEADER_SCAN_BYTES {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            return None;
+        }
+        scanned += n;
+        if scanned > MAX_PI_SESSION_HEADER_SCAN_BYTES {
+            return None;
+        }
+        let line = std::str::from_utf8(&buf)
+            .ok()?
+            .trim_start_matches('\u{feff}')
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(line).ok()?;
+        return (val.get("type").and_then(Value::as_str) == Some("session")
+            && val.get("id").and_then(Value::as_str).is_some())
+        .then_some(val);
+    }
+    None
 }
 
 /// Returns `true` when `raw` matches Pi 1.12.0's strict session ID syntax and cannot trigger
@@ -377,6 +607,7 @@ fn parse_pi_completed(turn_id: &TurnId, val: &Value) -> HarnessEvent {
 pub struct PiHarness {
     binary: String,
     pipe_holder_timeout: Duration,
+    resume_get_state_timeout: Duration,
 }
 
 impl Default for PiHarness {
@@ -391,6 +622,7 @@ impl PiHarness {
         Self {
             binary: "pi".to_owned(),
             pipe_holder_timeout: DEFAULT_PI_PIPE_HOLDER_TIMEOUT,
+            resume_get_state_timeout: DEFAULT_PI_RESUME_GET_STATE_TIMEOUT,
         }
     }
 
@@ -399,6 +631,7 @@ impl PiHarness {
         Self {
             binary: binary.into(),
             pipe_holder_timeout: DEFAULT_PI_PIPE_HOLDER_TIMEOUT,
+            resume_get_state_timeout: DEFAULT_PI_RESUME_GET_STATE_TIMEOUT,
         }
     }
 
@@ -407,6 +640,13 @@ impl PiHarness {
     #[must_use]
     pub const fn with_pipe_holder_timeout(mut self, timeout: Duration) -> Self {
         self.pipe_holder_timeout = timeout;
+        self
+    }
+
+    /// Overrides how long startup waits for `get_state` when resuming an existing Pi session.
+    #[must_use]
+    pub const fn with_resume_get_state_timeout(mut self, timeout: Duration) -> Self {
+        self.resume_get_state_timeout = timeout;
         self
     }
 }
@@ -506,22 +746,22 @@ impl Harness for PiHarness {
         let write_ok = stdin.write_all(get_state_line.as_bytes()).await.is_ok()
             && stdin.write_all(b"\n").await.is_ok()
             && stdin.flush().await.is_ok();
-        let (probed_sid, stdout_diag) = if write_ok {
-            probe_pi_startup_state(&mut reader).await
+        let probe_timeout = if requested_sid.is_some() {
+            self.resume_get_state_timeout
         } else {
-            (None, String::new())
+            DEFAULT_PI_GET_STATE_TIMEOUT
+        };
+        let probe = if write_ok {
+            probe_pi_startup_state(&mut reader, probe_timeout).await
+        } else {
+            PiStartupProbe::Closed {
+                stdout_diag: String::new(),
+            }
         };
         if let Some(expected_sid) = requested_sid.as_deref() {
-            verify_pi_resume_startup(
-                &mut child,
-                stderr_task,
-                expected_sid,
-                probed_sid.as_deref(),
-                &stdout_diag,
-            )
-            .await?;
+            verify_pi_resume_startup(&mut child, stderr_task, expected_sid, probe).await?;
             initial_session_id = Some(expected_sid.to_owned());
-        } else if let Some(sid) = probed_sid {
+        } else if let PiStartupProbe::SessionId(sid) = probe {
             initial_session_id = Some(sid);
         }
 
@@ -571,25 +811,52 @@ fn spawn_bounded_stderr_drain(
     })
 }
 
+enum PiStartupProbe {
+    SessionId(String),
+    Closed { stdout_diag: String },
+    TimedOut { stdout_diag: String },
+}
+
+fn append_bounded_utf8_line(dst: &mut String, line: &str, max_bytes: usize) {
+    if dst.len() >= max_bytes {
+        return;
+    }
+    let remaining = max_bytes - dst.len();
+    if line.len() < remaining {
+        dst.push_str(line);
+        dst.push('\n');
+        return;
+    }
+    let mut end = remaining.min(line.len());
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    dst.push_str(&line[..end]);
+}
+
+fn is_pi_session_not_found_diag(combined_lower: &str) -> bool {
+    combined_lower.contains("no session found matching")
+        || combined_lower.contains("session found in different project")
+}
+
 async fn probe_pi_startup_state(
     reader: &mut LfLineReader<BufReader<tokio::process::ChildStdout>>,
-) -> (Option<String>, String) {
-    let deadline = Instant::now() + DEFAULT_PI_GET_STATE_TIMEOUT;
+    timeout: Duration,
+) -> PiStartupProbe {
+    let deadline = Instant::now() + timeout;
     let mut diag = String::new();
     loop {
         match tokio::time::timeout_at(deadline, reader.next_line()).await {
             Ok(Ok(Some(line))) => {
                 if let Some(sid) = extract_pi_get_state_session_id(&line) {
-                    return (Some(sid), diag);
+                    return PiStartupProbe::SessionId(sid);
                 }
-                if diag.len() < MAX_PI_STARTUP_DIAG_BYTES && !line.trim_start().starts_with('{') {
-                    let remaining = MAX_PI_STARTUP_DIAG_BYTES - diag.len();
-                    let snippet: String = line.chars().take(remaining).collect();
-                    diag.push_str(&snippet);
-                    diag.push('\n');
+                if !line.trim_start().starts_with('{') {
+                    append_bounded_utf8_line(&mut diag, &line, MAX_PI_STARTUP_DIAG_BYTES);
                 }
             }
-            Ok(Ok(None) | Err(_)) | Err(_) => return (None, diag),
+            Ok(Ok(None) | Err(_)) => return PiStartupProbe::Closed { stdout_diag: diag },
+            Err(_) => return PiStartupProbe::TimedOut { stdout_diag: diag },
         }
     }
 }
@@ -598,24 +865,31 @@ async fn verify_pi_resume_startup(
     child: &mut Child,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
     expected_sid: &str,
-    probed_sid: Option<&str>,
-    stdout_diag: &str,
+    probe: PiStartupProbe,
 ) -> Result<(), HarnessError> {
-    if let Some(actual_sid) = probed_sid {
-        if actual_sid == expected_sid {
-            return Ok(());
+    let (stdout_diag, timed_out) = match probe {
+        PiStartupProbe::SessionId(actual_sid) => {
+            if actual_sid == expected_sid {
+                return Ok(());
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(HarnessError::SessionNotFound(
+                "pi resolved a different session ID than requested",
+            ));
         }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(HarnessError::SessionNotFound(
-            "pi resolved a different session ID than requested",
-        ));
-    }
-    let exited = match child.try_wait() {
-        Ok(Some(_)) => true,
-        _ => tokio::time::timeout(Duration::from_millis(150), child.wait())
-            .await
-            .is_ok(),
+        PiStartupProbe::Closed { stdout_diag } => (stdout_diag, false),
+        PiStartupProbe::TimedOut { stdout_diag } => (stdout_diag, true),
+    };
+    let exited = if timed_out {
+        false
+    } else {
+        match child.try_wait() {
+            Ok(Some(_)) => true,
+            _ => tokio::time::timeout(Duration::from_millis(150), child.wait())
+                .await
+                .is_ok(),
+        }
     };
     if !exited {
         let _ = child.kill().await;
@@ -630,22 +904,17 @@ async fn verify_pi_resume_startup(
         None => String::new(),
     };
     let combined_lower = format!("{stdout_diag}\n{stderr_diag}").to_ascii_lowercase();
-    let missing_hint = [
-        "no session found",
-        "different project",
-        "aborted",
-        "enoent",
-        "not found",
-    ]
-    .iter()
-    .any(|needle| combined_lower.contains(needle));
-    if missing_hint || exited {
+    if is_pi_session_not_found_diag(&combined_lower) {
         Err(HarnessError::SessionNotFound(
             "pi session not found in workspace",
         ))
+    } else if timed_out {
+        Err(HarnessError::Protocol(
+            "pi timed out waiting to confirm resumed session state",
+        ))
     } else {
         Err(HarnessError::Protocol(
-            "pi did not confirm resumed session state before timeout",
+            "pi exited before confirming resumed session state",
         ))
     }
 }
@@ -885,5 +1154,37 @@ impl HarnessSession for PiSession {
         let _ = child.kill().await;
         let _ = child.wait().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_bounded_utf8_line_respects_byte_limit_for_multibyte_chars() {
+        let mut dst = String::new();
+        let line = "😀".repeat(5_000);
+        append_bounded_utf8_line(&mut dst, &line, MAX_PI_STARTUP_DIAG_BYTES);
+        assert!(dst.len() <= MAX_PI_STARTUP_DIAG_BYTES);
+        assert_eq!(dst.len(), MAX_PI_STARTUP_DIAG_BYTES);
+        // Appending again is a no-op once at capacity.
+        append_bounded_utf8_line(&mut dst, "extra", MAX_PI_STARTUP_DIAG_BYTES);
+        assert_eq!(dst.len(), MAX_PI_STARTUP_DIAG_BYTES);
+    }
+
+    #[test]
+    fn pi_missing_diag_only_matches_exact_pi_messages() {
+        assert!(is_pi_session_not_found_diag(
+            "no session found matching 'missing-42'"
+        ));
+        assert!(is_pi_session_not_found_diag(
+            "session found in different project: /other"
+        ));
+        assert!(!is_pi_session_not_found_diag("model 'bad' not found"));
+        assert!(!is_pi_session_not_found_diag(
+            "extension error: enoent opening plugin.js"
+        ));
+        assert!(!is_pi_session_not_found_diag("startup aborted by hook"));
     }
 }

@@ -22,10 +22,11 @@ use oap_protocol::{
     ClientFrame, FindSessionParams, FindSessionResult, ForeignSessionFormatWire,
     GitListCommitsParams, GitListCommitsResult, GitRestackGroupParam, GitRestackParams,
     GitRestackResult, GuidanceInspectParams, GuidanceInspectResult, ProjectRegisterParams,
-    ProjectRegisterResult, ReadSessionParams, ReadSessionResult, RpcMethod, ServerFrame,
-    SessionAttachParams, SessionAttachResult, SessionHandoffDraftParams, SessionHandoffDraftResult,
-    SessionImportParams, SessionImportResult, ThreadCreateParams, ThreadCreateResult,
-    ThreadRevertParams, ThreadSendParams, ThreadSendResult,
+    ProjectRegisterResult, PtyCloseParams, PtyOpenParams, PtyOpenResult, ReadSessionParams,
+    ReadSessionResult, RpcMethod, ServerFrame, SessionAttachParams, SessionAttachResult,
+    SessionHandoffDraftParams, SessionHandoffDraftResult, SessionImportParams, SessionImportResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadRevertParams, ThreadSendParams, ThreadSendResult,
+    WorkspaceGrantTrustParams, WorkspaceTrustStatusParams, WorkspaceTrustStatusResult,
 };
 use oap_server::state::hash_rpc_payload;
 use oap_server::{
@@ -148,6 +149,47 @@ async fn wait_for_checkpoint(ws: &mut WsStream, target_turn_id: &TurnId) {
         }
     }
     panic!("timed out waiting for CheckpointCaptured for {target_turn_id}");
+}
+
+async fn wait_for_turn_completed(
+    ws: &mut WsStream,
+    thread_id: &oap_domain::ThreadId,
+    target_turn_id: &TurnId,
+) -> oap_protocol::ThreadGetResult {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let tg: oap_protocol::ThreadGetResult = serde_json::from_value(
+            rpc_call(
+                ws,
+                "pi_r7_poll_tg",
+                RpcMethod::ThreadGet,
+                serde_json::to_value(oap_protocol::ThreadGetParams {
+                    thread_id: thread_id.clone(),
+                    after_seq: None,
+                    before_seq: None,
+                    tail: Some(true),
+                    limit: Some(50),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        if tg.events.iter().any(|e| {
+            matches!(
+                &e.event,
+                DomainEvent::TurnCompleted { turn_id, .. } if turn_id == target_turn_id
+            )
+        }) {
+            return tg;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for TurnCompleted for {target_turn_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn start_test_server(db_path: Option<std::path::PathBuf>) -> oap_server::RunningServer {
@@ -2806,5 +2848,463 @@ esac
     .expect("ordinary Pi thread should recover fresh");
 
     drop(state);
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_unrelated_startup_error_and_timeout_preserve_session_id() {
+    let repo = init_temp_repo();
+    let tmp_dir = TempDir::new().unwrap();
+    let flag_path = tmp_dir.path().join("mode.txt");
+    let log_path = tmp_dir.path().join("pi_r7.log");
+    let script_path = tmp_dir.path().join("pi_r7.sh");
+    fs::write(&flag_path, "ok").unwrap();
+    let script_body = format!(
+        r#"#!/bin/sh
+mode=$(cat "{}")
+printf '%s %s\n' "$mode" "$*" >> "{}"
+if [ "$mode" = "fail" ]; then
+  printf '%s\n' "Model 'bad-model' not found" >&2
+  exit 1
+fi
+if [ "$mode" = "slow" ]; then
+  sleep 2
+  exit 0
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"get_state"'*) printf '%s\n' '{{"type":"response","command":"get_state","success":true,"data":{{"sessionId":"pi_r7_saved"}}}}' ;;
+    *'"prompt"'*)
+      printf '%s\n' '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"ok"}}}}'
+      printf '%s\n' '{{"type":"agent_settled","stopReason":"stop"}}'
+      ;;
+  esac
+done
+"#,
+        flag_path.display(),
+        log_path.display()
+    );
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&script_path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        writer
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script_body.as_bytes())
+            .unwrap();
+    }
+    assert!(writer.wait().unwrap().success());
+
+    let mut registry = oap_harness::HarnessRegistry::with_mock_config(MockHarnessConfig::default());
+    registry.register(Arc::new(
+        oap_harness::PiHarness::with_binary(script_path.to_string_lossy())
+            .with_resume_get_state_timeout(Duration::from_millis(250)),
+    ));
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        harness_registry: Some(registry),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj = register_project(&mut ws, "cmd_pi_r7_proj", repo.path()).await;
+
+    let ord: ThreadCreateResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_r7_ord",
+            RpcMethod::ThreadCreate,
+            serde_json::to_value(ThreadCreateParams {
+                command_id: CommandId::new("cmd_pi_r7_ord").unwrap(),
+                workspace_id: proj.default_workspace.id.clone(),
+                harness: Some(HarnessKind::Pi),
+                harness_id: Some("pi".to_owned()),
+                model: None,
+                title: Some("ordinary pi r7".to_owned()),
+                interaction_mode: None,
+                activity_verbosity: None,
+                parent_thread_id: None,
+                group_id: None,
+                initial_prompt: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed an active persisted session ID on the ordinary thread.
+    {
+        let state = server.state();
+        let mut store = state.store.lock().unwrap();
+        store
+            .set_thread_native_session_id(&ord.thread.id, "pi_r7_saved")
+            .unwrap();
+    }
+
+    // Turn 1: unrelated exit 1 with "Model 'bad-model' not found" preserves native_session_id.
+    fs::write(&flag_path, "fail").unwrap();
+    let t1: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_r7_t1",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_pi_r7_t1").unwrap(),
+                thread_id: ord.thread.id.clone(),
+                prompt: "turn 1 fails".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tg1 = wait_for_turn_completed(&mut ws, &ord.thread.id, t1.turn_id.as_ref().unwrap()).await;
+    assert_eq!(tg1.thread.native_session_id.as_deref(), Some("pi_r7_saved"));
+    let fail_summary_1 = tg1
+        .events
+        .iter()
+        .find_map(|e| match &e.event {
+            DomainEvent::TurnCompleted {
+                turn_id, summary, ..
+            } if Some(turn_id) == t1.turn_id.as_ref() => summary.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        fail_summary_1.contains("exited before confirming resumed session state"),
+        "got {fail_summary_1}"
+    );
+    assert_eq!(fs::read_to_string(&log_path).unwrap().lines().count(), 1);
+
+    // Turn 2: timeout preserves native_session_id and names timeout.
+    fs::write(&flag_path, "slow").unwrap();
+    let t2: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_r7_t2",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_pi_r7_t2").unwrap(),
+                thread_id: ord.thread.id.clone(),
+                prompt: "turn 2 times out".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let tg2 = wait_for_turn_completed(&mut ws, &ord.thread.id, t2.turn_id.as_ref().unwrap()).await;
+    assert_eq!(tg2.thread.native_session_id.as_deref(), Some("pi_r7_saved"));
+    let fail_summary_2 = tg2
+        .events
+        .iter()
+        .find_map(|e| match &e.event {
+            DomainEvent::TurnCompleted {
+                turn_id, summary, ..
+            } if Some(turn_id) == t2.turn_id.as_ref() => summary.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(fail_summary_2.contains("timed out"), "got {fail_summary_2}");
+
+    // Turn 3: once error clears, ordinary thread resumes the original session ID.
+    fs::write(&flag_path, "ok").unwrap();
+    let t3: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_r7_t3",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_pi_r7_t3").unwrap(),
+                thread_id: ord.thread.id.clone(),
+                prompt: "turn 3 recovers".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = wait_for_turn_completed(&mut ws, &ord.thread.id, t3.turn_id.as_ref().unwrap()).await;
+    let log = fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected 3 invocations without fresh retry: {log}"
+    );
+    assert!(lines[2].contains("--session pi_r7_saved"), "got {log}");
+
+    // Attached thread unrelated startup failure reports startup reason, not "not found".
+    let attached: SessionAttachResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_r7_att",
+            RpcMethod::SessionAttach,
+            serde_json::to_value(SessionAttachParams {
+                command_id: CommandId::new("cmd_pi_r7_att").unwrap(),
+                workspace_id: proj.default_workspace.id,
+                harness: HarnessKind::Pi,
+                harness_id: Some("pi".to_owned()),
+                native_session_id: "pi_r7_saved".to_owned(),
+                model: None,
+                title: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(&flag_path, "fail").unwrap();
+    let t_att: ThreadSendResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_r7_att_send",
+            RpcMethod::ThreadSend,
+            serde_json::to_value(ThreadSendParams {
+                command_id: CommandId::new("cmd_pi_r7_att_send").unwrap(),
+                thread_id: attached.thread.id.clone(),
+                prompt: "attached unrelated error".to_owned(),
+                delivery_mode: None,
+                interaction_mode: None,
+                harness: None,
+                harness_id: None,
+                model: None,
+                review_comment_ids: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let attached_state = wait_for_turn_completed(
+        &mut ws,
+        &attached.thread.id,
+        t_att.turn_id.as_ref().unwrap(),
+    )
+    .await;
+    let att_summary = attached_state
+        .events
+        .iter()
+        .find_map(|e| match &e.event {
+            DomainEvent::TurnCompleted {
+                turn_id, summary, ..
+            } if Some(turn_id) == t_att.turn_id.as_ref() => summary.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        !att_summary.contains("was not found"),
+        "attached unrelated error should not claim missing session: {att_summary}"
+    );
+    assert!(
+        att_summary.contains("exited before confirming resumed session state"),
+        "got {att_summary}"
+    );
+
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pi_terminal_attach_rejects_prefix_and_cross_workspace_sessions() {
+    let repo_a = init_temp_repo();
+    let repo_b = init_temp_repo();
+    let sessions_dir = TempDir::new().unwrap();
+    fs::create_dir_all(repo_a.path().join(".pi")).unwrap();
+    fs::write(
+        repo_a.path().join(".pi").join("settings.json"),
+        serde_json::json!({ "sessionDir": sessions_dir.path() }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.path().join("prefix.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "sess_abc-extra", "cwd": repo_a.path() })
+        ),
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.path().join("other.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "session", "id": "sess_other_ws", "cwd": repo_b.path() })
+        ),
+    )
+    .unwrap();
+
+    let server = OapServer::start(ServerConfig {
+        listen_addr: loopback_ephemeral(),
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut ws = connect_ws(server.local_addr()).await;
+    let proj_a = register_project(&mut ws, "cmd_pi_term_proj", repo_a.path()).await;
+    let trust_status: WorkspaceTrustStatusResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_term_ts",
+            RpcMethod::WorkspaceTrustStatus,
+            serde_json::to_value(WorkspaceTrustStatusParams {
+                workspace_id: proj_a.default_workspace.id.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = rpc_call(
+        &mut ws,
+        "pi_term_gt",
+        RpcMethod::WorkspaceGrantTrust,
+        serde_json::to_value(WorkspaceGrantTrustParams {
+            command_id: CommandId::new("cmd_pi_term_gt").unwrap(),
+            workspace_id: proj_a.default_workspace.id.clone(),
+            expected_digest: trust_status.config_digest,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    for (idx, sid) in ["sess_abc", "sess_other_ws"].iter().enumerate() {
+        let attached: SessionAttachResult = serde_json::from_value(
+            rpc_call(
+                &mut ws,
+                &format!("pi_term_att_{idx}"),
+                RpcMethod::SessionAttach,
+                serde_json::to_value(SessionAttachParams {
+                    command_id: CommandId::new(format!("cmd_pi_term_att_{idx}")).unwrap(),
+                    workspace_id: proj_a.default_workspace.id.clone(),
+                    harness: HarnessKind::Pi,
+                    harness_id: Some("pi".to_owned()),
+                    native_session_id: (*sid).to_owned(),
+                    model: None,
+                    title: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let (code, msg) = rpc_call(
+            &mut ws,
+            &format!("pi_term_open_{idx}"),
+            RpcMethod::PtyOpen,
+            serde_json::to_value(PtyOpenParams {
+                command_id: CommandId::new(format!("cmd_pi_term_open_{idx}")).unwrap(),
+                workspace_id: proj_a.default_workspace.id.clone(),
+                thread_id: None,
+                cols: 80,
+                rows: 24,
+                shell: None,
+                attach_thread_id: Some(attached.thread.id),
+                resume_native_session: Some(true),
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code, RpcErrorCode::NotFound, "sid={sid} msg={msg}");
+    }
+
+    // Exact workspace-local Pi session passes exact lookup (does not return NotFound).
+    let exact: SessionAttachResult = serde_json::from_value(
+        rpc_call(
+            &mut ws,
+            "pi_term_att_exact",
+            RpcMethod::SessionAttach,
+            serde_json::to_value(SessionAttachParams {
+                command_id: CommandId::new("cmd_pi_term_att_exact").unwrap(),
+                workspace_id: proj_a.default_workspace.id.clone(),
+                harness: HarnessKind::Pi,
+                harness_id: Some("pi".to_owned()),
+                native_session_id: "sess_abc-extra".to_owned(),
+                model: None,
+                title: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let opened = rpc_call(
+        &mut ws,
+        "pi_term_open_exact",
+        RpcMethod::PtyOpen,
+        serde_json::to_value(PtyOpenParams {
+            command_id: CommandId::new("cmd_pi_term_open_exact").unwrap(),
+            workspace_id: proj_a.default_workspace.id,
+            thread_id: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            attach_thread_id: Some(exact.thread.id),
+            resume_native_session: Some(true),
+        })
+        .unwrap(),
+    )
+    .await;
+    match opened {
+        Ok(val) => {
+            let res: PtyOpenResult = serde_json::from_value(val).unwrap();
+            let _ = rpc_call(
+                &mut ws,
+                "pi_term_close_exact",
+                RpcMethod::PtyClose,
+                serde_json::to_value(PtyCloseParams {
+                    command_id: CommandId::new("cmd_pi_term_close_exact").unwrap(),
+                    pty_id: res.pty_id,
+                })
+                .unwrap(),
+            )
+            .await;
+        }
+        Err((code, msg)) => {
+            assert_ne!(
+                code,
+                RpcErrorCode::NotFound,
+                "exact session must pass lookup: {msg}"
+            );
+        }
+    }
+
     server.shutdown().await;
 }
